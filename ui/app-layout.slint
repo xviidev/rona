@@ -1,0 +1,411 @@
+import { Theme } from "./theme.slint";
+import { Dock, DockButton } from "./components/dock.slint";
+import { Button } from "./components/button.slint";
+
+export component RailItem inherits Rectangle {
+    in property <string> label;
+    in property <image> icon-source;
+    in property <bool> is-active: false;
+    callback clicked();
+
+    height: 38px;
+    border-radius: Theme.radius-md;
+    background: root.is-active ? #25252e : touch.has-hover ? #1c1c22 : transparent;
+    animate background { duration: 150ms; easing: ease-out; }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 12px;
+
+        VerticalLayout {
+            alignment: center;
+            width: 18px;
+            Image {
+                source: root.icon-source;
+                width: 18px;
+                height: 18px;
+                colorize: root.is-active ? #818cf8 : #8a8a93;
+                horizontal-alignment: center;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Text {
+                text: root.label;
+                font-size: 13px;
+                font-weight: root.is-active ? 600 : 500;
+                color: root.is-active ? #ffffff : #a1a1aa;
+                overflow: elide;
+            }
+        }
+    }
+}
+
+export component DesktopSidebar inherits Rectangle {
+    in property <string> active-tool: "launcher";
+    callback switch-tool(string);
+
+    width: 232px;
+    background: Theme.sidebar;
+
+    // Garis batas kanan (right border)
+    Rectangle {
+        x: parent.width - 1px;
+        width: 1px;
+        background: Theme.border;
+    }
+
+    VerticalLayout {
+        padding-top: 24px;
+        padding-bottom: 20px;
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 4px;
+
+        // Brand Header (Evetry Rona)
+        Rectangle {
+            height: 38px;
+            HorizontalLayout {
+                padding-left: 6px;
+                spacing: 10px;
+
+                VerticalLayout {
+                    alignment: center;
+                    width: 26px;
+                    Rectangle {
+                        width: 26px;
+                        height: 26px;
+                        border-radius: Theme.radius-md;
+                        background: Theme.primary;
+                        Text {
+                            text: "R";
+                            font-size: 14px;
+                            font-weight: 800;
+                            color: Theme.primary-foreground;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    Text {
+                        text: "Evetry Rona";
+                        font-size: 15px;
+                        font-weight: 600;
+                        letter-spacing: -0.35px;
+                        color: Theme.foreground;
+                    }
+                }
+            }
+        }
+
+        Rectangle { height: 8px; }
+
+        // Nav item: Beranda
+        RailItem {
+            label: "Beranda";
+            icon-source: @image-url("./icons/house.svg");
+            is-active: root.active-tool == "launcher";
+            clicked => { root.switch-tool("launcher"); }
+        }
+
+        // Section Label: APLIKASI
+        HorizontalLayout {
+            padding-top: 24px;
+            padding-bottom: 8px;
+            padding-left: 10px;
+            Text {
+                text: "APLIKASI";
+                font-size: 11px;
+                font-weight: 600;
+                color: Theme.subtle-foreground;
+            }
+        }
+
+        // Nav item: Forma
+        RailItem {
+            label: "Forma";
+            icon-source: @image-url("./icons/layers-2.svg");
+            is-active: root.active-tool == "forma";
+            clicked => { root.switch-tool("forma"); }
+        }
+
+        // Nav item: Spark
+        RailItem {
+            label: "Spark";
+            icon-source: @image-url("./icons/sparkles.svg");
+            is-active: root.active-tool == "spark";
+            clicked => { root.switch-tool("spark"); }
+        }
+
+        // Nav item: Reel
+        RailItem {
+            label: "Reel";
+            icon-source: @image-url("./icons/clapperboard.svg");
+            is-active: root.active-tool == "reel";
+            clicked => { root.switch-tool("reel"); }
+        }
+
+        // Nav item: Still
+        RailItem {
+            label: "Still";
+            icon-source: @image-url("./icons/scan.svg");
+            is-active: root.active-tool == "still";
+            clicked => { root.switch-tool("still"); }
+        }
+
+        // Nav item: Relay
+        RailItem {
+            label: "Relay";
+            icon-source: @image-url("./icons/arrow-left-right.svg");
+            is-active: root.active-tool == "relay";
+            clicked => { root.switch-tool("relay"); }
+        }
+
+        // Spacer bawah
+        Rectangle { vertical-stretch: 1; }
+
+        Rectangle { height: 1px; background: Theme.border; }
+
+        HorizontalLayout {
+            padding-top: 10px;
+            alignment: space-between;
+            Text {
+                text: "Versi Native";
+                font-size: 10px;
+                color: Theme.subtle-foreground;
+            }
+            Text {
+                text: "v0.1.0";
+                font-size: 10px;
+                color: Theme.subtle-foreground;
+            }
+        }
+    }
+}
+
+export component TopBar inherits Rectangle {
+    in property <string> active-tool: "launcher";
+    in property <string> status-text: "";
+    in property <bool> is-mobile: false;
+    callback import-project();
+    callback go-home();
+
+    height: 56px;
+    background: Theme.sidebar;
+
+    // Bottom Border
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.border;
+    }
+
+    HorizontalLayout {
+        padding-left: 24px;
+        padding-right: 24px;
+        alignment: space-between;
+
+        // Breadcrumb Khas Lab
+        HorizontalLayout {
+            spacing: 8px;
+
+            VerticalLayout {
+                alignment: center;
+                home-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.go-home(); }
+                    Text {
+                        text: "Lab";
+                        font-size: 13px;
+                        font-weight: 500;
+                        color: home-touch.has-hover ? #ffffff : Theme.muted-foreground;
+                    }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                Text {
+                    text: "/";
+                    font-size: 13px;
+                    color: #52525b;
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                Text {
+                    text: root.active-tool == "launcher" ? "Beranda" :
+                          root.active-tool == "forma" ? "Forma Studio" :
+                          root.active-tool == "spark" ? "Spark Studio" :
+                          root.active-tool == "still" ? "Still Studio" :
+                          root.active-tool == "relay" ? "Relay Hub" : "Editor";
+                    font-size: 13px;
+                    font-weight: 600;
+                    color: Theme.foreground;
+                }
+            }
+        }
+
+        // Status & Aksi Cepat
+        HorizontalLayout {
+            spacing: 12px;
+
+            if (root.status-text != ""): VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    height: 26px;
+                    border-radius: Theme.radius-sm;
+                    background: #1e1e24;
+
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        alignment: center;
+                        Text {
+                            text: root.status-text;
+                            font-size: 12px;
+                            font-weight: 500;
+                            color: #d4d4d8;
+                        }
+                    }
+                }
+            }
+
+            Button {
+                variant: "outline";
+                size: "sm";
+                icon: @image-url("./icons/upload.svg");
+                has-icon: true;
+                text: "Impor Proyek";
+                clicked => { root.import-project(); }
+            }
+        }
+    }
+}
+
+export component MobileBottomNav inherits Dock {
+    in property <string> active-tool: "launcher";
+    callback switch-tool(string);
+
+    orientation: "horizontal";
+    height: 60px;
+
+    HorizontalLayout {
+        padding-top: 5px;
+        padding-bottom: 5px;
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 4px;
+        alignment: space-around;
+
+        DockButton {
+            orientation: "horizontal";
+            label: "Beranda";
+            icon-source: @image-url("./icons/house.svg");
+            is-active: root.active-tool == "launcher";
+            clicked => { root.switch-tool("launcher"); }
+        }
+
+        DockButton {
+            orientation: "horizontal";
+            label: "Forma";
+            icon-source: @image-url("./icons/layers-2.svg");
+            is-active: root.active-tool == "forma";
+            clicked => { root.switch-tool("forma"); }
+        }
+
+        DockButton {
+            orientation: "horizontal";
+            label: "Spark";
+            icon-source: @image-url("./icons/sparkles.svg");
+            is-active: root.active-tool == "spark";
+            clicked => { root.switch-tool("spark"); }
+        }
+
+        DockButton {
+            orientation: "horizontal";
+            label: "Reel";
+            icon-source: @image-url("./icons/clapperboard.svg");
+            is-active: root.active-tool == "reel";
+            clicked => { root.switch-tool("reel"); }
+        }
+
+        DockButton {
+            orientation: "horizontal";
+            label: "Still";
+            icon-source: @image-url("./icons/scan.svg");
+            is-active: root.active-tool == "still";
+            clicked => { root.switch-tool("still"); }
+        }
+
+        DockButton {
+            orientation: "horizontal";
+            label: "Relay";
+            icon-source: @image-url("./icons/arrow-left-right.svg");
+            is-active: root.active-tool == "relay";
+            clicked => { root.switch-tool("relay"); }
+        }
+    }
+}
+
+export component AppLayout inherits Rectangle {
+    in property <string> active-tool: "launcher";
+    in property <string> status-text: "";
+    in property <bool> is-mobile: false;
+
+    callback switch-tool(string);
+    callback import-project();
+    callback go-home();
+
+    VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        padding: 0px;
+        spacing: 0px;
+
+        HorizontalLayout {
+            vertical-stretch: 1;
+
+            // Desktop Sidebar (hanya tampil jika bukan mobile)
+            if (!root.is-mobile): DesktopSidebar {
+                active-tool: root.active-tool;
+                switch-tool(tool) => { root.switch-tool(tool); }
+            }
+
+            // Area Kerja Kanan
+            VerticalLayout {
+                horizontal-stretch: 1;
+
+                // TopBar Global (Hanya tampil jika bukan di dalam editor Reel)
+                if (root.active-tool != "reel"): TopBar {
+                    active-tool: root.active-tool;
+                    status-text: root.status-text;
+                    is-mobile: root.is-mobile;
+                    import-project => { root.import-project(); }
+                    go-home => { root.go-home(); }
+                }
+
+                @children
+            }
+        }
+
+        // Mobile Bottom Nav (hanya tampil jika mobile di bawah dan BUKAN di dalam editor Reel)
+        if (root.is-mobile && root.active-tool != "reel"): MobileBottomNav {
+            active-tool: root.active-tool;
+            switch-tool(tool) => { root.switch-tool(tool); }
+        }
+    }
+}

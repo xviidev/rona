@@ -1,0 +1,236 @@
+import { Theme } from "../../theme.slint";
+import { Sheet } from "../../components/sheet.slint";
+import { ReelHeader } from "./header.slint";
+import { ReelDock } from "./dock.slint";
+import { ReelToolPanel } from "./tool-panel.slint";
+import { ReelMonitor } from "./monitor.slint";
+import { ReelToolbar } from "./toolbar.slint";
+import { ReelTimelineRuler } from "./timeline-ruler.slint";
+import { ReelTimeline } from "./timeline.slint";
+
+export component ReelView inherits Rectangle {
+    in property <bool> is-mobile: false;
+    in property <string> export-status: "";
+    in property <bool> is-exporting: false;
+    in property <string> project-title: "Proyek Rona #1";
+
+    in-out property <string> active-section: "media";
+    // Default tertutup di mobile, default terbuka di desktop
+    in-out property <bool> tool-panel-open: !root.is-mobile;
+
+    // Dynamic Data & Media
+    in-out property <bool> has-media: false;
+    in-out property <string> media-title: "";
+    in-out property <string> media-meta: "";
+    in-out property <bool> has-video-clip: false;
+    in-out property <string> video-clip-title: "";
+    in-out property <bool> has-element-clip: false;
+    in-out property <string> element-clip-title: "";
+    in-out property <bool> has-audio-clip: false;
+    in-out property <string> audio-clip-title: "";
+
+    // Properti Playback & Scrubbing
+    in property <bool> is-playing: false;
+    in property <bool> is-looping: false;
+    in property <string> timecode-text: "0.00 / 15.00 dtk";
+    in property <float> current-time: 0.0;
+    in property <float> total-duration: 15.0;
+
+    // Properti Frame Pratinjau Nyata
+    in property <image> preview-frame;
+    in property <bool> has-preview-frame: false;
+
+    // Properti Editing & Klip
+    in property <int> clip-count: root.has-video-clip ? 1 : 0;
+    in property <string> clip-1-title: root.video-clip-title;
+    in property <float> clip-1-ratio: 1.0;
+    in property <string> clip-2-title: "";
+    in property <float> clip-2-ratio: 0.0;
+    in property <int> selected-clip-idx: 0;
+
+    // Callbacks
+    callback export-video();
+    callback add-media();
+    callback split-clip();
+    callback duplicate-clip();
+    callback remove-clip();
+    callback go-home();
+
+    callback toggle-play();
+    callback skip-start();
+    callback skip-end();
+    callback toggle-loop();
+    callback seek(float);
+    callback select-clip(int, int);
+
+    // 1. WORKSPACE UTAMA
+    VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: root.is-mobile ? (parent.height - 60px) : parent.height;
+        padding: 0px;
+        spacing: 0px;
+
+        // Header Editor Commandbar
+        ReelHeader {
+            project-title: root.project-title;
+            is-exporting: root.is-exporting;
+            go-home => { root.go-home(); }
+            export-video => { root.export-video(); }
+        }
+
+        // Area Tengah: Dock Vertikal (Desktop) + Tool Panel Inline (Desktop) + Kanvas Monitor Video
+        HorizontalLayout {
+            vertical-stretch: 1;
+
+            // Dock Rail Kiri (Hanya tampil di Desktop, lebar 68px)
+            if (!root.is-mobile): ReelDock {
+                width: 68px;
+                is-mobile: false;
+                panel-open: root.tool-panel-open;
+                active-section: root.active-section;
+                select-section(sec) => {
+                    if (root.active-section == sec && root.tool-panel-open) {
+                        root.tool-panel-open = false;
+                    } else {
+                        root.active-section = sec;
+                        root.tool-panel-open = true;
+                    }
+                }
+            }
+
+            // Panel Alat Kiri Inline (310px, jika open di Desktop)
+            if (root.tool-panel-open && !root.is-mobile): ReelToolPanel {
+                width: 310px;
+                is-mobile: false;
+                active-section: root.active-section;
+                has-media <=> root.has-media;
+                media-title <=> root.media-title;
+                media-meta <=> root.media-meta;
+                close-panel => { root.tool-panel-open = false; }
+                import-media => {
+                    root.has-media = true;
+                    if (root.media-title == "") {
+                        root.media-title = "Koleksi_Evetry_01.mp4";
+                        root.media-meta = "1080×1920 • 30 fps";
+                    }
+                    root.add-media();
+                }
+                add-clip-to-timeline => {
+                    root.has-video-clip = true;
+                    root.video-clip-title = root.media-title != "" ? root.media-title : "Klip_Utama.mp4";
+                }
+            }
+
+            // Kanvas Tengah Monitor Video 9:16
+            ReelMonitor {
+                is-mobile: root.is-mobile;
+                is-playing: root.is-playing;
+                is-looping: root.is-looping;
+                current-time: root.current-time;
+                total-duration: root.total-duration;
+                timecode-text: root.timecode-text;
+                preview-frame: root.preview-frame;
+                has-preview-frame: root.has-preview-frame;
+                toggle-play => { root.toggle-play(); }
+                skip-start => { root.skip-start(); }
+                skip-end => { root.skip-end(); }
+                toggle-loop => { root.toggle-loop(); }
+                seek(t) => { root.seek(t); }
+            }
+        }
+
+        // Area Bawah: Timeline Multi-Track
+        VerticalLayout {
+            spacing: 0px;
+
+            ReelToolbar {
+                is-mobile: root.is-mobile;
+                split-clip => { root.split-clip(); }
+                duplicate-clip => { root.duplicate-clip(); }
+                remove-clip => { root.remove-clip(); }
+            }
+
+            ReelTimelineRuler {
+                duration: root.total-duration;
+                playhead-time: root.current-time;
+                seek(t) => { root.seek(t); }
+            }
+
+            ReelTimeline {
+                is-mobile: root.is-mobile;
+                has-video-clip: root.has-video-clip;
+                video-clip-title: root.video-clip-title;
+                has-element-clip: root.has-element-clip;
+                element-clip-title: root.element-clip-title;
+                has-audio-clip: root.has-audio-clip;
+                audio-clip-title: root.audio-clip-title;
+
+                clip-count: root.clip-count;
+                clip-1-title: root.clip-1-title;
+                clip-1-ratio: root.clip-1-ratio;
+                clip-2-title: root.clip-2-title;
+                clip-2-ratio: root.clip-2-ratio;
+                selected-clip-idx: root.selected-clip-idx;
+                current-time: root.current-time;
+                total-duration: root.total-duration;
+
+                select-clip(tr, cl) => { root.select-clip(tr, cl); }
+                seek(t) => { root.seek(t); }
+            }
+        }
+    }
+
+    // 2. MOBILE FIXED TOOLBAR
+    if (root.is-mobile): ReelDock {
+        x: 0px;
+        y: parent.height - 60px;
+        width: parent.width;
+        height: 60px;
+        is-mobile: true;
+        panel-open: root.tool-panel-open;
+        active-section: root.active-section;
+        select-section(sec) => {
+            if (root.active-section == sec && root.tool-panel-open) {
+                root.tool-panel-open = false;
+            } else {
+                root.active-section = sec;
+                root.tool-panel-open = true;
+            }
+        }
+    }
+
+    // 3. MOBILE PANEL OVERLAY
+    if (root.is-mobile): Sheet {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        offset-bottom: 60px;
+        height: parent.height - self.offset-bottom;
+        is-open: root.tool-panel-open;
+        sheet-height: min(380px, parent.height - 40px);
+        close => { root.tool-panel-open = false; }
+
+        ReelToolPanel {
+            is-mobile: true;
+            active-section: root.active-section;
+            has-media <=> root.has-media;
+            media-title <=> root.media-title;
+            media-meta <=> root.media-meta;
+            close-panel => { root.tool-panel-open = false; }
+            import-media => {
+                root.has-media = true;
+                if (root.media-title == "") {
+                    root.media-title = "Koleksi_Evetry_01.mp4";
+                    root.media-meta = "1080×1920 • 30 fps";
+                }
+                root.add-media();
+            }
+            add-clip-to-timeline => {
+                root.has-video-clip = true;
+                root.video-clip-title = root.media-title != "" ? root.media-title : "Klip_Utama.mp4";
+            }
+        }
+    }
+}

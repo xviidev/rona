@@ -1,0 +1,65 @@
+import { Theme } from "../theme.slint";
+
+export component Checkbox inherits Rectangle {
+    in-out property <bool> checked: false;
+    in property <bool> enabled: true;
+    in property <string> text: "";
+
+    callback toggled(bool);
+
+    height: 22px;
+    opacity: root.enabled ? 1.0 : 0.5;
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+
+        // Kotak Cek
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 18px;
+                height: 18px;
+                border-radius: Theme.radius-sm;
+                border-width: 1px;
+                border-color: root.checked ? Theme.primary : touch.has-hover ? Theme.border-hover : Theme.border;
+                background: root.checked ? (touch.has-hover ? Theme.primary-hover : Theme.primary) : (touch.has-hover ? #202028 : #16161c);
+                animate background, border-color { duration: 120ms; easing: ease-out; }
+
+                if (root.checked): HorizontalLayout {
+                    alignment: center;
+                    VerticalLayout {
+                        alignment: center;
+                        Image {
+                            source: @image-url("../icons/check.svg");
+                            width: 12px;
+                            height: 12px;
+                            colorize: #ffffff;
+                            horizontal-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Label Teks
+        if (root.text != ""): VerticalLayout {
+            alignment: center;
+            Text {
+                text: root.text;
+                font-size: 13px;
+                color: root.enabled ? Theme.foreground : Theme.muted-foreground;
+                vertical-alignment: center;
+            }
+        }
+    }
+}

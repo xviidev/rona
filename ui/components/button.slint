@@ -1,0 +1,224 @@
+import { Theme } from "../theme.slint";
+
+export component Button inherits Rectangle {
+    in property <string> text: "";
+    in property <image> icon;
+    in property <bool> has-icon: false;
+    in property <string> icon-position: "left"; // "left" | "right"
+    in property <string> variant: "default"; // "default" / "primary" | "secondary" | "outline" | "ghost" | "destructive" / "danger"
+    in property <string> size: "default"; // "sm" | "default" / "md" | "lg" | "icon"
+    in property <bool> enabled: true;
+    in property <bool> loading: false;
+    in property <bool> is-active: false;
+    in property <length> custom-height: 0px;
+
+    callback clicked();
+
+    // Resolusi Varian
+    property <bool> is-var-primary: root.variant == "default" || root.variant == "primary";
+    property <bool> is-var-secondary: root.variant == "secondary";
+    property <bool> is-var-outline: root.variant == "outline";
+    property <bool> is-var-ghost: root.variant == "ghost";
+    property <bool> is-var-danger: root.variant == "destructive" || root.variant == "danger";
+
+    // Resolusi Ukuran
+    property <bool> is-sz-sm: root.size == "sm";
+    property <bool> is-sz-lg: root.size == "lg";
+    property <bool> is-sz-icon: root.size == "icon";
+
+    property <length> eff-height:
+        root.custom-height > 0px ? root.custom-height :
+        root.is-sz-sm ? 28px :
+        root.is-sz-lg ? 40px :
+        34px;
+
+    property <length> eff-pad-h:
+        root.is-sz-icon ? 0px :
+        root.is-sz-sm ? 10px :
+        root.is-sz-lg ? 16px :
+        12px;
+
+    property <length> eff-icon-size:
+        root.is-sz-sm ? 13px :
+        root.is-sz-lg ? 17px :
+        15px;
+
+    property <length> eff-font-size:
+        root.is-sz-sm ? 11px :
+        root.is-sz-lg ? 13px :
+        12px;
+
+    property <color> content-color:
+        !root.enabled ? #63636e :
+        root.is-var-primary || root.is-var-danger ? #ffffff :
+        root.is-var-secondary ? #f4f4f5 :
+        root.is-var-outline ? (touch.has-hover || root.is-active ? #ffffff : #d4d4d8) :
+        // Ghost:
+        (touch.has-hover || root.is-active ? #ffffff : #a1a1aa);
+
+    height: root.eff-height;
+    min-width: root.is-sz-icon ? self.height : btn-layout.min-width;
+    preferred-width: root.is-sz-icon ? self.height : btn-layout.preferred-width;
+
+    border-radius: root.is-sz-sm ? Theme.radius-sm : Theme.radius-md;
+    border-width: root.is-var-outline ? 1px : 0px;
+    border-color: root.is-var-outline ? (touch.has-hover ? #3f3f46 : Theme.border) : transparent;
+    opacity: (!root.enabled || root.loading) ? 0.55 : 1.0;
+
+    background:
+        !root.enabled ? (root.is-var-outline || root.is-var-ghost ? transparent : #1e1e24) :
+        root.is-var-primary ? (touch.pressed ? #3730a3 : touch.has-hover ? Theme.primary-hover : Theme.primary) :
+        root.is-var-danger ? (touch.pressed ? #991b1b : touch.has-hover ? #b91c1c : #dc2626) :
+        root.is-var-secondary ? (touch.pressed ? #18181f : touch.has-hover ? #2a2a34 : #22222a) :
+        root.is-var-outline ? (touch.pressed ? #1c1c24 : touch.has-hover ? #22222c : (root.is-active ? #1e1e26 : transparent)) :
+        // Ghost:
+        (touch.pressed ? #1c1c24 : touch.has-hover ? #1e1e26 : (root.is-active ? #252530 : transparent));
+
+    animate background, border-color, opacity { duration: 150ms; easing: ease-out; }
+
+    touch := TouchArea {
+        enabled: root.enabled && !root.loading;
+        mouse-cursor: (root.enabled && !root.loading) ? pointer : default;
+        clicked => {
+            if (root.enabled && !root.loading) {
+                root.clicked();
+            }
+        }
+    }
+
+    btn-layout := HorizontalLayout {
+        alignment: center;
+        spacing: 6px;
+        padding-left: root.eff-pad-h;
+        padding-right: root.eff-pad-h;
+
+        // Ikon Sisi Kiri
+        if (root.has-icon && root.icon-position == "left"): VerticalLayout {
+            alignment: center;
+            Image {
+                source: root.icon;
+                width: root.eff-icon-size;
+                height: root.eff-icon-size;
+                colorize: root.content-color;
+            }
+        }
+
+        // Teks Label
+        if (root.text != ""): VerticalLayout {
+            alignment: center;
+            Text {
+                text: root.text;
+                font-size: root.eff-font-size;
+                font-weight: 550;
+                color: root.content-color;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                min-width: self.preferred-width;
+            }
+        }
+
+        // Ikon Sisi Kanan
+        if (root.has-icon && root.icon-position == "right"): VerticalLayout {
+            alignment: center;
+            Image {
+                source: root.icon;
+                width: root.eff-icon-size;
+                height: root.eff-icon-size;
+                colorize: root.content-color;
+            }
+        }
+    }
+}
+
+export component IconButton inherits Rectangle {
+    in property <image> icon-source;
+    in property <string> variant: "ghost"; // "ghost" | "default" / "primary" | "secondary" | "outline" | "destructive" / "danger"
+    in property <string> size: "default"; // "sm" | "default" | "lg"
+    in property <length> icon-size: 0px;
+    in property <length> button-size: 0px;
+    in property <bool> is-active: false;
+    in property <bool> enabled: true;
+    in property <bool> loading: false;
+
+    // Kompatibilitas properti lama
+    in property <bool> is-primary: false;
+    in property <bool> is-danger: false;
+    in property <color> icon-color: transparent;
+
+    callback clicked();
+
+    property <string> eff-variant:
+        root.is-primary ? "primary" :
+        root.is-danger ? "destructive" :
+        root.variant;
+
+    property <bool> is-var-primary: root.eff-variant == "default" || root.eff-variant == "primary";
+    property <bool> is-var-secondary: root.eff-variant == "secondary";
+    property <bool> is-var-outline: root.eff-variant == "outline";
+    property <bool> is-var-ghost: root.eff-variant == "ghost";
+    property <bool> is-var-danger: root.eff-variant == "destructive" || root.eff-variant == "danger";
+
+    property <length> eff-btn-size:
+        root.button-size > 0px ? root.button-size :
+        root.size == "sm" ? 28px :
+        root.size == "lg" ? 40px :
+        32px;
+
+    property <length> eff-icn-size:
+        root.icon-size > 0px ? root.icon-size :
+        root.size == "sm" ? 14px :
+        root.size == "lg" ? 18px :
+        16px;
+
+    property <color> content-color:
+        root.icon-color != transparent ? root.icon-color :
+        !root.enabled ? #63636e :
+        root.eff-variant == "primary" ? #ffffff :
+        root.eff-variant == "destructive" ? (touch.has-hover ? #ffffff : #f87171) :
+        root.is-var-secondary ? #f4f4f5 :
+        root.is-var-outline ? (touch.has-hover || root.is-active ? #ffffff : #d4d4d8) :
+        // Ghost:
+        (root.is-active ? Theme.primary : touch.has-hover ? #ffffff : #a1a1aa);
+
+    width: self.eff-btn-size;
+    height: self.eff-btn-size;
+    border-radius: root.size == "sm" ? Theme.radius-sm : Theme.radius-md;
+    border-width: root.is-var-outline ? 1px : 0px;
+    border-color: root.is-var-outline ? (touch.has-hover ? #3f3f46 : Theme.border) : transparent;
+    opacity: (!root.enabled || root.loading) ? 0.55 : 1.0;
+
+    background:
+        !root.enabled ? (root.is-var-outline || root.is-var-ghost ? transparent : #1e1e24) :
+        root.is-var-primary ? (touch.pressed ? #3730a3 : touch.has-hover ? Theme.primary-hover : Theme.primary) :
+        root.is-var-danger ? (touch.pressed ? #450a0a : touch.has-hover ? #321818 : transparent) :
+        root.is-var-secondary ? (touch.pressed ? #18181f : touch.has-hover ? #2a2a34 : #22222a) :
+        root.is-var-outline ? (touch.pressed ? #1c1c24 : touch.has-hover ? #22222c : (root.is-active ? #1e1e26 : transparent)) :
+        // Ghost:
+        root.is-active ? #22222a : (touch.pressed ? #191920 : touch.has-hover ? #1f1f26 : transparent);
+
+    animate background, border-color, opacity { duration: 150ms; easing: ease-out; }
+
+    touch := TouchArea {
+        enabled: root.enabled && !root.loading;
+        mouse-cursor: (root.enabled && !root.loading) ? pointer : default;
+        clicked => {
+            if (root.enabled && !root.loading) {
+                root.clicked();
+            }
+        }
+    }
+
+    btn-layout := HorizontalLayout {
+        alignment: center;
+        VerticalLayout {
+            alignment: center;
+            Image {
+                source: root.icon-source;
+                width: root.eff-icn-size;
+                height: root.eff-icn-size;
+                colorize: root.content-color;
+                horizontal-alignment: center;
+            }
+        }
+    }
+}

@@ -1,0 +1,57 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rona-core",
+    "crates/rona-render",
+    "crates/rona-text",
+    "crates/rona-media",
+    "crates/rona-mcp",
+    "crates/rona-forma",
+    "crates/rona-reel",
+    "crates/rona-spark",
+    "crates/rona-still",
+    "crates/rona-relay",
+    "crates/rona-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["Evetry"]
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Internal domain crates
+rona-core = { path = "crates/rona-core" }
+rona-render = { path = "crates/rona-render" }
+rona-text = { path = "crates/rona-text" }
+rona-media = { path = "crates/rona-media" }
+rona-mcp = { path = "crates/rona-mcp" }
+rona-forma = { path = "crates/rona-forma" }
+rona-reel = { path = "crates/rona-reel" }
+rona-spark = { path = "crates/rona-spark" }
+rona-still = { path = "crates/rona-still" }
+rona-relay = { path = "crates/rona-relay" }
+
+# Data & Serialisasi
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+uuid = { version = "1.10", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+# Logging & Diagnostik
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# GUI Desktop
+eframe = "0.31"
+egui = "0.31"
+egui_extras = { version = "0.31", features = ["svg"] }
+
+# Graphics, Render & Tipografi
+wgpu = "24.0"
+bytemuck = { version = "1.18", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+cosmic-text = "0.12"

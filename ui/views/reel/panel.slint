@@ -1,0 +1,110 @@
+import { Theme } from "../../theme.slint";
+
+export component PanelHeading inherits Text {
+    font-size: 14px;
+    font-weight: 600;
+    color: Theme.foreground;
+    vertical-alignment: center;
+}
+
+export component PanelSection inherits Rectangle {
+    in property <string> title: "";
+
+    background: #121217;
+    border-radius: Theme.radius-sm;
+    border-width: 1px;
+    border-color: #1e1e24;
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 10px;
+
+        if (root.title != ""): HorizontalLayout {
+            alignment: space-between;
+            Text {
+                text: root.title;
+                font-size: 11px;
+                font-weight: 600;
+                color: #d4d4d8;
+                vertical-alignment: center;
+            }
+        }
+
+        @children
+    }
+}
+
+export component Panel inherits Rectangle {
+    in property <string> title: "";
+    in property <bool> is-mobile: false;
+    callback close-panel();
+
+    background: Theme.sidebar;
+
+    // Desktop: Border kanan (mengambil tempat inline 310px di samping Toolbar)
+    if (!root.is-mobile): Rectangle {
+        x: parent.width - 1px;
+        width: 1px;
+        background: Theme.border;
+    }
+
+    VerticalLayout {
+        spacing: 0px;
+
+        // Panel Header Standar (Judul + Tombol Tutup ✕ khusus Desktop)
+        Rectangle {
+            height: root.is-mobile ? 40px : 48px;
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 12px;
+                alignment: space-between;
+
+                // Judul Panel: Presisi di tengah secara vertikal
+                VerticalLayout {
+                    alignment: center;
+                    PanelHeading {
+                        text: root.title;
+                    }
+                }
+
+                // Tombol Tutup ✕: Hanya tampil di Desktop (di Mobile ditutup via controller handle bar pada Sheet)
+                if (!root.is-mobile): VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 28px;
+                        height: 28px;
+                        border-radius: Theme.radius-sm;
+                        background: close-touch.has-hover ? #22222a : transparent;
+                        animate background { duration: 120ms; easing: ease-out; }
+                        close-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.close-panel(); }
+                        }
+                        HorizontalLayout {
+                            alignment: center;
+                            VerticalLayout {
+                                alignment: center;
+                                Image {
+                                    source: @image-url("../../icons/x.svg");
+                                    width: 14px;
+                                    height: 14px;
+                                    colorize: close-touch.has-hover ? #ffffff : Theme.muted-foreground;
+                                    animate colorize { duration: 120ms; easing: ease-out; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Garis Pembatas Header
+        Rectangle {
+            height: 1px;
+            background: Theme.border;
+        }
+
+        // Body Konten Alat
+        @children
+    }
+}

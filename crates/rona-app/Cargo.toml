@@ -1,0 +1,26 @@
+[package]
+name = "rona-app"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+rona-core.workspace = true
+rona-render.workspace = true
+rona-text.workspace = true
+rona-media.workspace = true
+rona-mcp.workspace = true
+rona-forma.workspace = true
+rona-reel.workspace = true
+rona-spark.workspace = true
+rona-still.workspace = true
+rona-relay.workspace = true
+eframe.workspace = true
+egui.workspace = true
+egui_extras.workspace = true
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+serde_json.workspace = true
+rfd = "0.15"

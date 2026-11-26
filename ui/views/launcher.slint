@@ -1,0 +1,219 @@
+import { Theme } from "../theme.slint";
+import { LabAppCard } from "./app-card.slint";
+
+export component LauncherView inherits VerticalLayout {
+    in property <bool> is-mobile: false;
+    callback switch-tool(string);
+
+    padding-left: 36px;
+    padding-right: 36px;
+    padding-top: 36px;
+    padding-bottom: 40px;
+    spacing: 32px;
+
+    // Heading Launcher
+    VerticalLayout {
+        spacing: 8px;
+        Text {
+            text: "Evetry Rona";
+            font-size: root.is-mobile ? 24px : 28px;
+            font-weight: 600;
+            letter-spacing: -0.7px;
+            color: Theme.foreground;
+        }
+        Text {
+            text: "Ruang kerja aplikasi kreatif native berbasis Rust, Slint, dan GPU acceleration.";
+            font-size: 13px;
+            color: Theme.muted-foreground;
+        }
+    }
+
+    // Section: Aplikasi (5)
+    VerticalLayout {
+        spacing: 16px;
+
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: "Aplikasi";
+                font-size: 14px;
+                font-weight: 600;
+                color: Theme.foreground;
+            }
+            Text {
+                text: "5";
+                font-size: 12px;
+                color: Theme.subtle-foreground;
+                vertical-alignment: center;
+            }
+        }
+
+        // ====================================================================
+        // GRID RESMI SLINT (2 Kolom di Desktop, 1 Kolom di Mobile)
+        // ====================================================================
+        if (!root.is-mobile): GridLayout {
+            spacing: 20px;
+
+            Row {
+                LabAppCard {
+                    title: "Forma";
+                    description: "Banner & desain promosi";
+                    icon-source: @image-url("../icons/layers-2.svg");
+                    symbol-bg: Theme.forma-surface;
+                    symbol-color: Theme.forma-ink;
+                    open => { root.switch-tool("forma"); }
+                }
+                LabAppCard {
+                    title: "Spark";
+                    description: "Prompt foto dan video AI";
+                    icon-source: @image-url("../icons/sparkles.svg");
+                    symbol-bg: Theme.spark-surface;
+                    symbol-color: Theme.spark-ink;
+                    open => { root.switch-tool("spark"); }
+                }
+            }
+
+            Row {
+                LabAppCard {
+                    title: "Reel";
+                    description: "Video editor timeline native";
+                    icon-source: @image-url("../icons/clapperboard.svg");
+                    symbol-bg: Theme.reel-surface;
+                    symbol-color: Theme.reel-ink;
+                    open => { root.switch-tool("reel"); }
+                }
+                LabAppCard {
+                    title: "Still";
+                    description: "Ambil gambar presisi dari video";
+                    icon-source: @image-url("../icons/scan.svg");
+                    symbol-bg: Theme.still-surface;
+                    symbol-color: Theme.still-ink;
+                    open => { root.switch-tool("still"); }
+                }
+            }
+
+            Row {
+                LabAppCard {
+                    title: "Relay";
+                    description: "Kirim teks antarperangkat";
+                    icon-source: @image-url("../icons/arrow-left-right.svg");
+                    symbol-bg: Theme.relay-surface;
+                    symbol-color: Theme.relay-ink;
+                    open => { root.switch-tool("relay"); }
+                }
+            }
+        }
+
+        // Mode Mobile: 1 Kolom Penuh
+        if (root.is-mobile): GridLayout {
+            spacing: 14px;
+
+            Row {
+                LabAppCard {
+                    title: "Forma";
+                    description: "Banner & desain promosi";
+                    icon-source: @image-url("../icons/layers-2.svg");
+                    symbol-bg: Theme.forma-surface;
+                    symbol-color: Theme.forma-ink;
+                    open => { root.switch-tool("forma"); }
+                }
+            }
+            Row {
+                LabAppCard {
+                    title: "Spark";
+                    description: "Prompt foto dan video AI";
+                    icon-source: @image-url("../icons/sparkles.svg");
+                    symbol-bg: Theme.spark-surface;
+                    symbol-color: Theme.spark-ink;
+                    open => { root.switch-tool("spark"); }
+                }
+            }
+            Row {
+                LabAppCard {
+                    title: "Reel";
+                    description: "Video editor timeline native";
+                    icon-source: @image-url("../icons/clapperboard.svg");
+                    symbol-bg: Theme.reel-surface;
+                    symbol-color: Theme.reel-ink;
+                    open => { root.switch-tool("reel"); }
+                }
+            }
+            Row {
+                LabAppCard {
+                    title: "Still";
+                    description: "Ambil gambar presisi dari video";
+                    icon-source: @image-url("../icons/scan.svg");
+                    symbol-bg: Theme.still-surface;
+                    symbol-color: Theme.still-ink;
+                    open => { root.switch-tool("still"); }
+                }
+            }
+            Row {
+                LabAppCard {
+                    title: "Relay";
+                    description: "Kirim teks antarperangkat";
+                    icon-source: @image-url("../icons/arrow-left-right.svg");
+                    symbol-bg: Theme.relay-surface;
+                    symbol-color: Theme.relay-ink;
+                    open => { root.switch-tool("relay"); }
+                }
+            }
+        }
+    }
+
+    // Section: Proyek
+    VerticalLayout {
+        spacing: 16px;
+
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: "Proyek";
+                font-size: 14px;
+                font-weight: 600;
+                color: Theme.foreground;
+            }
+            Text {
+                text: "0";
+                font-size: 12px;
+                color: Theme.subtle-foreground;
+                vertical-alignment: center;
+            }
+        }
+
+        // Empty State Khas Lab
+        Rectangle {
+            height: 160px;
+            background: Theme.sidebar;
+            border-radius: Theme.radius-lg;
+            border-width: 1px;
+            border-color: Theme.border;
+
+            VerticalLayout {
+                alignment: center;
+                spacing: 8px;
+
+                Image {
+                    source: @image-url("../icons/folder.svg");
+                    width: 26px;
+                    height: 26px;
+                    colorize: Theme.subtle-foreground;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: "Belum ada proyek lokal";
+                    font-size: 13px;
+                    font-weight: 600;
+                    color: #d4d4d8;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: "Mulai dengan membuat proyek baru di salah satu aplikasi di atas.";
+                    font-size: 12px;
+                    color: Theme.subtle-foreground;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+    }
+}

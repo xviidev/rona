@@ -1,0 +1,206 @@
+import { Theme } from "../../theme.slint";
+import { IconButton, Button } from "../../components/button.slint";
+
+export component WorkspaceCommandbar inherits Rectangle {
+    in property <string> app-name: "Reel";
+    in property <string> project-title: "Proyek Rona #1";
+    in property <string> meta-text: "1080×1920 30 fps";
+    in property <string> save-status: "Tersimpan";
+    in property <string> primary-action-label: "Ekspor";
+    in property <image> primary-action-icon: @image-url("../../icons/video.svg");
+    in property <bool> is-busy: false;
+
+    callback go-home();
+    callback undo();
+    callback redo();
+    callback delete-selected();
+    callback primary-action();
+
+    height: 52px;
+    background: Theme.sidebar;
+
+    // Bottom border
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.border;
+    }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 16px;
+        alignment: space-between;
+
+        // KIRI: Back, Brand Identity, Dropdown Judul Dokumen, Status Simpan
+        HorizontalLayout {
+            spacing: 12px;
+
+            // Tombol Back
+            VerticalLayout {
+                alignment: center;
+                IconButton {
+                    icon-source: @image-url("../../icons/arrow-left.svg");
+                    icon-size: 16px;
+                    button-size: 32px;
+                    clicked => { root.go-home(); }
+                }
+            }
+
+            // Identitas Dokumen Khas Lab (EVETRY + Nama Tool + Dropdown)
+            HorizontalLayout {
+                spacing: 8px;
+
+                VerticalLayout {
+                    alignment: center;
+                    Text {
+                        text: "EVETRY";
+                        font-size: 13px;
+                        font-weight: 700;
+                        letter-spacing: -0.2px;
+                        color: Theme.foreground;
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    Text {
+                        text: root.app-name;
+                        font-size: 13px;
+                        font-weight: 500;
+                        color: Theme.muted-foreground;
+                    }
+                }
+
+                Rectangle {
+                    width: 1px;
+                    height: 14px;
+                    background: Theme.border;
+                }
+
+                // Dropdown Judul Dokumen
+                Rectangle {
+                    height: 28px;
+                    border-radius: 4px;
+                    background: proj-touch.has-hover ? #1f1f28 : transparent;
+                    proj-touch := TouchArea {}
+
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 6px;
+                        spacing: 4px;
+
+                        VerticalLayout {
+                            alignment: center;
+                            Text {
+                                text: root.project-title;
+                                font-size: 12px;
+                                font-weight: 550;
+                                color: Theme.foreground;
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            Image {
+                                source: @image-url("../../icons/chevron-down.svg");
+                                width: 12px;
+                                height: 12px;
+                                colorize: Theme.muted-foreground;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Indikator Status Simpan
+            HorizontalLayout {
+                spacing: 5px;
+                VerticalLayout {
+                    alignment: center;
+                    Image {
+                        source: @image-url("../../icons/check.svg");
+                        width: 12px;
+                        height: 12px;
+                        colorize: #4ade80;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Text {
+                        text: root.save-status;
+                        font-size: 11px;
+                        color: Theme.muted-foreground;
+                    }
+                }
+            }
+        }
+
+        // KANAN: Meta Info, Undo/Redo/Delete, Tombol Aksi Utama
+        HorizontalLayout {
+            spacing: 12px;
+            alignment: end;
+
+            // Meta Info (Resolusi / FPS / Status)
+            if (root.meta-text != ""): VerticalLayout {
+                alignment: center;
+                Text {
+                    text: root.meta-text;
+                    font-size: 11px;
+                    font-weight: 500;
+                    color: Theme.muted-foreground;
+                }
+            }
+
+            Rectangle {
+                width: 1px;
+                height: 16px;
+                background: Theme.border;
+            }
+
+            // Undo
+            VerticalLayout {
+                alignment: center;
+                IconButton {
+                    icon-source: @image-url("../../icons/undo-2.svg");
+                    icon-size: 15px;
+                    button-size: 30px;
+                    clicked => { root.undo(); }
+                }
+            }
+
+            // Redo
+            VerticalLayout {
+                alignment: center;
+                IconButton {
+                    icon-source: @image-url("../../icons/redo-2.svg");
+                    icon-size: 15px;
+                    button-size: 30px;
+                    clicked => { root.redo(); }
+                }
+            }
+
+            // Delete
+            VerticalLayout {
+                alignment: center;
+                IconButton {
+                    icon-source: @image-url("../../icons/trash-2.svg");
+                    icon-size: 15px;
+                    button-size: 30px;
+                    is-danger: true;
+                    clicked => { root.delete-selected(); }
+                }
+            }
+
+            // Tombol Utama (Solid Primary Indigo via Reusable Button)
+            Button {
+                variant: "primary";
+                size: "default";
+                icon: root.primary-action-icon;
+                has-icon: true;
+                text: root.is-busy ? "Memproses…" : root.primary-action-label;
+                loading: root.is-busy;
+                clicked => { root.primary-action(); }
+            }
+        }
+    }
+}

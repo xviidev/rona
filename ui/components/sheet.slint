@@ -1,0 +1,112 @@
+import { Theme } from "../theme.slint";
+
+export component Sheet inherits Rectangle {
+    in property <bool> is-open: false;
+    in property <length> offset-bottom: 0px;
+    in property <length> sheet-height: 380px;
+    callback close();
+
+    // Offset posisi ketika handle bar ditarik/didrag ke bawah
+    out property <length> drag-offset: 0px;
+
+    clip: true;
+    visible: root.is-open || sheet.y < self.height;
+
+    // 1. BACKDROP GELAP (Menutup area luar lembar sheet)
+    backdrop := Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: #00000075;
+        opacity: root.is-open ? 1.0 : 0.0;
+        animate opacity { duration: 200ms; easing: ease-out; }
+
+        // Klik pada backdrop AKAN menutup sheet
+        TouchArea {
+            enabled: root.is-open;
+            clicked => { root.close(); }
+        }
+    }
+
+    // 2. LEMBAR SHEET
+    sheet := Rectangle {
+        x: 0px;
+        y: root.is-open ? (parent.height - self.height + root.drag-offset) : parent.height;
+        animate y { duration: 240ms; easing: ease-out; }
+        width: parent.width;
+        height: root.sheet-height;
+        background: Theme.sidebar;
+        border-top-left-radius: 14px;
+        border-top-right-radius: 14px;
+        clip: true;
+
+        // Garis pembatas atas
+        Rectangle {
+            y: 0px;
+            height: 1px;
+            background: Theme.border;
+        }
+
+        // TOUCH SHIELD / EVENT BLOCKER:
+        // Menelan seluruh klik di dalam area lembar sheet agar TIDAK tembus ke backdrop di bawahnya!
+        TouchArea {
+            // Sengaja tidak memiliki callback clicked, murni untuk mengonsumsi event klik di dalam sheet
+        }
+
+        VerticalLayout {
+            spacing: 0px;
+
+            // CONTROLLER HANDLE BAR INTERAKTIF
+            Rectangle {
+                height: 28px;
+                handle-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    moved => {
+                        if (self.pressed) {
+                            let dy = self.mouse-y - self.pressed-y;
+                            if (dy > 0px) {
+                                root.drag-offset = dy;
+                            } else {
+                                root.drag-offset = 0px;
+                            }
+                            if (dy > 60px) {
+                                root.close();
+                                root.drag-offset = 0px;
+                            }
+                        }
+                    }
+                    pointer-event(event) => {
+                        if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+                            root.drag-offset = 0px;
+                        }
+                    }
+                    clicked => {
+                        root.drag-offset = 0px;
+                        root.close();
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: center;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: handle-touch.pressed ? 52px : handle-touch.has-hover ? 44px : 36px;
+                            height: 4px;
+                            border-radius: 2px;
+                            background: handle-touch.pressed ? #a1a1aa : handle-touch.has-hover ? #71717a : #3f3f46;
+                            animate width, background { duration: 150ms; easing: ease-out; }
+                        }
+                    }
+                }
+            }
+
+            // KONTEN DALAM SHEET (@children yang dibungkus, seperti Panel)
+            VerticalLayout {
+                vertical-stretch: 1;
+                @children
+            }
+        }
+    }
+}

@@ -1,0 +1,42 @@
+use std::io::Read;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+pub struct VideoDecoder;
+
+impl VideoDecoder {
+    /// Mengekstrak satu frame mentah RGBA pada timestamp tertentu langsung melalui pipe stdout FFmpeg
+    pub fn decode_frame_at<P: AsRef<Path>>(
+        video_path: P,
+        timestamp_sec: f64,
+        target_width: u32,
+        target_height: u32,
+    ) -> Result<Vec<u8>, std::io::Error> {
+        let vf = format!(
+            "scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2:color=#000000",
+            target_width, target_height, target_width, target_height
+        );
+        let mut child = Command::new("ffmpeg")
+            .arg("-ss").arg(format!("{:.3}", timestamp_sec))
+            .arg("-i").arg(video_path.as_ref())
+            .arg("-vframes").arg("1")
+            .arg("-vf").arg(&vf)
+            .arg("-f").arg("rawvideo")
+            .arg("-pix_fmt").arg("rgba")
+            .arg("-")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+
+        let mut stdout = child.stdout.take().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::Other, "Gagal membuka pipe stdout FFmpeg")
+        })?;
+
+        let expected_size = (target_width * target_height * 4) as usize;
+        let mut buffer = vec![0u8; expected_size];
+        stdout.read_exact(&mut buffer)?;
+
+        let _ = child.wait();
+        Ok(buffer)
+    }
+}

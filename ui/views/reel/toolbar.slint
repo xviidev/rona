@@ -1,0 +1,175 @@
+import { Theme } from "../../theme.slint";
+
+export component ReelToolbar inherits Rectangle {
+    in property <bool> is-mobile: false;
+    callback split-clip();
+    callback duplicate-clip();
+    callback remove-clip();
+
+    height: 40px;
+    background: Theme.sidebar;
+
+    // Top border
+    Rectangle {
+        y: 0px;
+        height: 1px;
+        background: Theme.border;
+    }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        alignment: space-between;
+
+        // Group Aksi Klip Kiri: Pisah klip, Hapus klip, Gandakan
+        HorizontalLayout {
+            spacing: 6px;
+
+            // Pisah klip (dengan icon scissors inline-end)
+            Rectangle {
+                height: 28px;
+                border-radius: Theme.radius-sm;
+                background: split-touch.has-hover ? #22222a : #18181e;
+                border-width: 1px;
+                border-color: #272733;
+
+                split-touch := TouchArea { clicked => { root.split-clip(); } }
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 8px;
+                    spacing: 6px;
+
+                    VerticalLayout {
+                        alignment: center;
+                        Text {
+                            text: "Pisah klip";
+                            font-size: 11px;
+                            font-weight: 500;
+                            color: #f4f4f5;
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        Image {
+                            source: @image-url("../../icons/scissors.svg");
+                            width: 13px;
+                            height: 13px;
+                            colorize: #a1a1aa;
+                        }
+                    }
+                }
+            }
+
+            // Hapus klip (dengan icon trash inline-end)
+            Rectangle {
+                height: 28px;
+                border-radius: Theme.radius-sm;
+                background: del-touch.has-hover ? #331a1a : #18181e;
+                border-width: 1px;
+                border-color: del-touch.has-hover ? #552222 : #272733;
+
+                del-touch := TouchArea { clicked => { root.remove-clip(); } }
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 8px;
+                    spacing: 6px;
+
+                    VerticalLayout {
+                        alignment: center;
+                        Text {
+                            text: "Hapus klip";
+                            font-size: 11px;
+                            font-weight: 500;
+                            color: del-touch.has-hover ? #f87171 : #a1a1aa;
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        Image {
+                            source: @image-url("../../icons/trash-2.svg");
+                            width: 13px;
+                            height: 13px;
+                            colorize: del-touch.has-hover ? #f87171 : #71717a;
+                        }
+                    }
+                }
+            }
+
+            // Gandakan (dengan icon copy inline-start)
+            Rectangle {
+                height: 28px;
+                border-radius: Theme.radius-sm;
+                background: dup-touch.has-hover ? #22222a : #18181e;
+                border-width: 1px;
+                border-color: #272733;
+
+                dup-touch := TouchArea { clicked => { root.duplicate-clip(); } }
+
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 10px;
+                    spacing: 6px;
+
+                    VerticalLayout {
+                        alignment: center;
+                        Image {
+                            source: @image-url("../../icons/copy.svg");
+                            width: 13px;
+                            height: 13px;
+                            colorize: #a1a1aa;
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        Text {
+                            text: "Gandakan";
+                            font-size: 11px;
+                            font-weight: 500;
+                            color: #a1a1aa;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Kanan: Zoom Slider
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+
+            VerticalLayout {
+                alignment: center;
+                Text {
+                    text: "Zoom";
+                    font-size: 11px;
+                    font-weight: 500;
+                    color: Theme.muted-foreground;
+                }
+            }
+
+            // Zoom Track Line
+            Rectangle {
+                width: 90px;
+                height: 4px;
+                background: #252530;
+                border-radius: 2px;
+                VerticalLayout {
+                    alignment: center;
+                    // Active Zoom Thumb
+                    Rectangle {
+                        x: 24px;
+                        width: 10px;
+                        height: 10px;
+                        border-radius: 5px;
+                        background: Theme.primary;
+                    }
+                }
+            }
+        }
+    }
+}

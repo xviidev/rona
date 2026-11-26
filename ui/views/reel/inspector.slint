@@ -1,0 +1,245 @@
+import { Theme } from "../../theme.slint";
+import { Button } from "std-widgets.slint";
+
+export component ReelInspector inherits Rectangle {
+    in property <bool> is-mobile: false;
+    in property <bool> is-exporting: false;
+    in property <string> export-status: "";
+    in property <string> selected-clip-title: "Klip Video #1";
+
+    callback export-video();
+    callback reset-transform();
+
+    background: Theme.sidebar;
+    border-radius: Theme.radius-md;
+    border-width: 1px;
+    border-color: Theme.border;
+
+    VerticalLayout {
+        padding: 14px;
+        spacing: 12px;
+
+        // Header Inspektor
+        HorizontalLayout {
+            alignment: space-between;
+            Text {
+                text: "Inspektor Klip";
+                font-size: 13px;
+                font-weight: 600;
+                color: #fafafa;
+                vertical-alignment: center;
+            }
+            Rectangle {
+                background: #202028;
+                border-radius: 4px;
+                height: 22px;
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    Text {
+                        text: "Video";
+                        font-size: 10px;
+                        font-weight: 500;
+                        color: Theme.reel-ink;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        // Section: Timing & Durasi
+        Rectangle {
+            background: #111115;
+            border-radius: Theme.radius-sm;
+            border-width: 1px;
+            border-color: #1e1e24;
+
+            VerticalLayout {
+                padding: 10px;
+                spacing: 8px;
+
+                Text {
+                    text: "Timing & Transisi";
+                    font-size: 11px;
+                    font-weight: 600;
+                    color: #d4d4d8;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        Text { text: "Durasi (detik)"; font-size: 10px; color: Theme.subtle-foreground; }
+                        Rectangle {
+                            height: 28px;
+                            background: #17171d;
+                            border-radius: 4px;
+                            border-width: 1px;
+                            border-color: #272733;
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                Text { text: "5.00s"; font-size: 11px; color: #f4f4f5; vertical-alignment: center; }
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        Text { text: "Transisi"; font-size: 10px; color: Theme.subtle-foreground; }
+                        Rectangle {
+                            height: 28px;
+                            background: #17171d;
+                            border-radius: 4px;
+                            border-width: 1px;
+                            border-color: #272733;
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                Text { text: "Fade (0.3s)"; font-size: 11px; color: #f4f4f5; vertical-alignment: center; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Section: Transform & Geometri
+        Rectangle {
+            background: #111115;
+            border-radius: Theme.radius-sm;
+            border-width: 1px;
+            border-color: #1e1e24;
+
+            VerticalLayout {
+                padding: 10px;
+                spacing: 8px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text {
+                        text: "Transform";
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: #d4d4d8;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: "Reset";
+                        font-size: 10px;
+                        color: Theme.primary;
+                        vertical-alignment: center;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        Text { text: "Posisi X / Y"; font-size: 10px; color: Theme.subtle-foreground; }
+                        Rectangle {
+                            height: 28px;
+                            background: #17171d;
+                            border-radius: 4px;
+                            border-width: 1px;
+                            border-color: #272733;
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                Text { text: "0 px , 0 px"; font-size: 11px; color: #f4f4f5; vertical-alignment: center; }
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        Text { text: "Skala"; font-size: 10px; color: Theme.subtle-foreground; }
+                        Rectangle {
+                            height: 28px;
+                            background: #17171d;
+                            border-radius: 4px;
+                            border-width: 1px;
+                            border-color: #272733;
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                Text { text: "100 %"; font-size: 11px; color: #f4f4f5; vertical-alignment: center; }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        Text { text: "Opacity"; font-size: 10px; color: Theme.subtle-foreground; }
+                        Rectangle {
+                            height: 28px;
+                            background: #17171d;
+                            border-radius: 4px;
+                            border-width: 1px;
+                            border-color: #272733;
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                Text { text: "100 %"; font-size: 11px; color: #f4f4f5; vertical-alignment: center; }
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        Text { text: "Rotasi"; font-size: 10px; color: Theme.subtle-foreground; }
+                        Rectangle {
+                            height: 28px;
+                            background: #17171d;
+                            border-radius: 4px;
+                            border-width: 1px;
+                            border-color: #272733;
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                Text { text: "0 °"; font-size: 11px; color: #f4f4f5; vertical-alignment: center; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Rectangle { vertical-stretch: 1; }
+
+        // Section: Ekspor Native
+        Rectangle {
+            background: #141419;
+            border-radius: Theme.radius-sm;
+            border-width: 1px;
+            border-color: #282836;
+
+            VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
+
+                Text {
+                    text: "Ekspor Video Native";
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: #fafafa;
+                }
+
+                Text {
+                    text: "Render frame-by-frame dialirkan ke GPU Hardware Encoder.";
+                    font-size: 10px;
+                    color: Theme.muted-foreground;
+                    wrap: word-wrap;
+                }
+
+                if (root.export-status != ""): Text {
+                    text: root.export-status;
+                    font-size: 10px;
+                    color: Theme.reel-ink;
+                    wrap: word-wrap;
+                }
+
+                Button {
+                    text: root.is-exporting ? "Sedang Merender..." : "Ekspor MP4 Native";
+                    primary: true;
+                    enabled: !root.is-exporting;
+                    clicked => { root.export-video(); }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,143 @@
+import { Theme } from "../../theme.slint";
+import { IconButton } from "../../components/button.slint";
+
+export component PlaybackBar inherits Rectangle {
+    in property <bool> is-playing: false;
+    in property <bool> is-looping: false;
+    in property <float> current-time: 0.0;
+    in property <float> total-duration: 15.0;
+    in property <string> timecode-text: "0.00 / 15.00 dtk";
+
+    callback toggle-play();
+    callback skip-start();
+    callback skip-end();
+    callback toggle-loop();
+    callback seek(float);
+
+    height: 40px;
+
+    HorizontalLayout {
+        spacing: 10px;
+        alignment: center;
+
+        // Ke Awal (|◀)
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon-source: @image-url("../../icons/skip-back.svg");
+                icon-size: 14px;
+                button-size: 28px;
+                clicked => { root.skip-start(); }
+            }
+        }
+
+        // Tombol Play Lingkaran Ungu (▶)
+        Rectangle {
+            width: 34px;
+            height: 34px;
+            border-radius: 17px;
+            background: play-touch.has-hover ? Theme.primary-hover : Theme.primary;
+            play-touch := TouchArea { clicked => { root.toggle-play(); } }
+            VerticalLayout {
+                alignment: center;
+                Image {
+                    source: root.is-playing ? @image-url("../../icons/pause.svg") : @image-url("../../icons/play.svg");
+                    width: 14px;
+                    height: 14px;
+                    colorize: #ffffff;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+
+        // Ke Akhir (▶|)
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon-source: @image-url("../../icons/skip-forward.svg");
+                icon-size: 14px;
+                button-size: 28px;
+                clicked => { root.skip-end(); }
+            }
+        }
+
+        // Toggle Putar Berulang (🔁)
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon-source: @image-url("../../icons/repeat-2.svg");
+                icon-size: 14px;
+                button-size: 28px;
+                is-active: root.is-looping;
+                clicked => { root.toggle-loop(); }
+            }
+        }
+
+        // Garis Scrubber Slider
+        progress-track := Rectangle {
+            horizontal-stretch: 1;
+            height: 20px;
+            background: transparent;
+
+            // Track latar belakang
+            Rectangle {
+                x: 0px;
+                y: (parent.height - 4px) / 2;
+                width: 100%;
+                height: 4px;
+                background: #252530;
+                border-radius: 2px;
+                clip: true;
+
+                Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    height: 100%;
+                    width: root.total-duration > 0.0 ? parent.width * (root.current-time / root.total-duration) : 0px;
+                    background: Theme.primary;
+                    border-radius: 2px;
+                }
+            }
+
+            // Handle thumb scrubber
+            Rectangle {
+                x: root.total-duration > 0.0 ? (parent.width * (root.current-time / root.total-duration) - 5px) : -5px;
+                y: (parent.height - 10px) / 2;
+                width: 10px;
+                height: 10px;
+                border-radius: 5px;
+                background: #ffffff;
+                border-width: 1.5px;
+                border-color: Theme.primary;
+                opacity: (scrub-touch.has-hover || scrub-touch.pressed) ? 1.0 : 0.7;
+            }
+
+            scrub-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    if (parent.width > 0px && root.total-duration > 0.0) {
+                        let ratio = (self.mouse-x / parent.width).max(0.0).min(1.0);
+                        root.seek(ratio * root.total-duration);
+                    }
+                }
+                moved => {
+                    if (self.pressed && parent.width > 0px && root.total-duration > 0.0) {
+                        let ratio = (self.mouse-x / parent.width).max(0.0).min(1.0);
+                        root.seek(ratio * root.total-duration);
+                    }
+                }
+            }
+        }
+
+        // Waktu Pemutaran Dinamis
+        VerticalLayout {
+            alignment: center;
+            Text {
+                text: root.timecode-text;
+                font-size: 11px;
+                font-weight: 500;
+                color: Theme.muted-foreground;
+            }
+        }
+    }
+}

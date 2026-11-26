@@ -1,0 +1,340 @@
+import { Theme } from "../../../theme.slint";
+import { Button, IconButton } from "../../../components/button.slint";
+import { SearchInput } from "../../../components/input.slint";
+import { Badge } from "../../../components/badge.slint";
+
+export component MediaPanel inherits VerticalLayout {
+    in property <bool> is-mobile: false;
+    in-out property <bool> has-media: false;
+    in-out property <string> media-title: "Koleksi_Evetry_01.mp4";
+    in-out property <string> media-meta: "1080×1920 • 30 fps";
+    in-out property <string> media-duration: "0:15";
+    in-out property <string> media-kind: "video"; // "video" | "image"
+
+    in-out property <string> filter-type: "all"; // "all" | "video" | "image"
+    in-out property <string> search-query: "";
+
+    callback import-media();
+    callback add-clip-to-timeline();
+    callback delete-media();
+
+    spacing: 12px;
+    padding-left: 14px;
+    padding-right: 14px;
+    padding-top: 12px;
+    padding-bottom: 12px;
+    vertical-stretch: 1;
+
+    // 1. TOMBOL AKSI UTAMA: Impor Media Baru
+    Button {
+        variant: "primary";
+        size: "default";
+        icon: @image-url("../../../icons/upload.svg");
+        has-icon: true;
+        text: "Impor Media";
+        clicked => {
+            root.has-media = true;
+            if (root.media-title == "") {
+                root.media-title = "Koleksi_Evetry_01.mp4";
+                root.media-meta = "1080×1920 • 30 fps";
+            }
+            root.import-media();
+        }
+    }
+
+    // 2. KOTAK PENCARIAN STANDAR
+    SearchInput {
+        placeholder: "Cari aset media...";
+        edited(q) => { root.search-query = q; }
+        cleared => { root.search-query = ""; }
+    }
+
+    // 3. FILTER TIPE MEDIA (Semua, Video, Foto)
+    HorizontalLayout {
+        spacing: 6px;
+        alignment: start;
+
+        // Filter: Semua
+        Button {
+            variant: root.filter-type == "all" ? "secondary" : "ghost";
+            size: "sm";
+            text: "Semua";
+            is-active: root.filter-type == "all";
+            clicked => { root.filter-type = "all"; }
+        }
+
+        // Filter: Video
+        Button {
+            variant: root.filter-type == "video" ? "secondary" : "ghost";
+            size: "sm";
+            icon: @image-url("../../../icons/film.svg");
+            has-icon: true;
+            text: "Video";
+            is-active: root.filter-type == "video";
+            clicked => { root.filter-type = "video"; }
+        }
+
+        // Filter: Foto
+        Button {
+            variant: root.filter-type == "image" ? "secondary" : "ghost";
+            size: "sm";
+            icon: @image-url("../../../icons/scan.svg");
+            has-icon: true;
+            text: "Foto";
+            is-active: root.filter-type == "image";
+            clicked => { root.filter-type = "image"; }
+        }
+    }
+
+    // 4. DAFTAR ASET MEDIA
+    // Kondisi filter:
+    property <bool> filter-matches: root.filter-type == "all" || root.filter-type == root.media-kind;
+
+    // KONDISI A: Ada Media Terimpor
+    if (root.has-media && root.filter-matches): VerticalLayout {
+        spacing: 8px;
+
+        // Kartu Aset Media Berbasis Rhea UI
+        Rectangle {
+            height: 72px;
+            border-radius: Theme.radius-sm;
+            background: card-touch.has-hover ? #1c1c24 : #16161c;
+            border-width: 1px;
+            border-color: card-touch.has-hover ? Theme.border-hover : Theme.border;
+            animate background, border-color { duration: 130ms; easing: ease-out; }
+
+            card-touch := TouchArea {
+                mouse-cursor: pointer;
+            }
+
+            HorizontalLayout {
+                padding: 10px;
+                spacing: 10px;
+
+                // Thumbnail Pratinjau Kotak
+                Rectangle {
+                    width: 64px;
+                    height: 52px;
+                    border-radius: 4px;
+                    background: #0d0d12;
+                    border-width: 1px;
+                    border-color: #202028;
+                    clip: true;
+
+                    // Ikon roll/klip presisi di tengah
+                    Image {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        source: root.media-kind == "video" ? @image-url("../../../icons/film.svg") : @image-url("../../../icons/scan.svg");
+                        width: 20px;
+                        height: 20px;
+                        colorize: Theme.reel-ink;
+                    }
+
+                    // Durasi Badge di pojok bawah thumbnail
+                    if (root.media-kind == "video"): VerticalLayout {
+                        alignment: end;
+                        padding: 3px;
+                        HorizontalLayout {
+                            alignment: end;
+                            Badge {
+                                size: "sm";
+                                variant: "secondary";
+                                text: root.media-duration;
+                            }
+                        }
+                    }
+                }
+
+                // Info Judul & Resolusi
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    spacing: 3px;
+
+                    Text {
+                        text: root.media-title;
+                        font-size: 13px;
+                        font-weight: 600;
+                        color: Theme.foreground;
+                        overflow: elide;
+                    }
+
+                    Text {
+                        text: root.media-meta;
+                        font-size: 11px;
+                        color: Theme.muted-foreground;
+                        overflow: elide;
+                    }
+                }
+
+                // Aksi: Hapus & Tambah (+) ke Timeline
+                HorizontalLayout {
+                    spacing: 4px;
+                    alignment: center;
+
+                    // Tombol Hapus Aset
+                    IconButton {
+                        icon-source: @image-url("../../../icons/trash-2.svg");
+                        icon-size: 13px;
+                        button-size: 28px;
+                        is-danger: true;
+                        clicked => {
+                            root.has-media = false;
+                            root.delete-media();
+                        }
+                    }
+
+                    // Tombol Tambah ke Timeline (+)
+                    IconButton {
+                        icon-source: @image-url("../../../icons/plus.svg");
+                        icon-size: 14px;
+                        button-size: 30px;
+                        variant: "secondary";
+                        clicked => {
+                            root.add-clip-to-timeline();
+                        }
+                    }
+                }
+            }
+        }
+
+        // Info Aset Tambahan
+        HorizontalLayout {
+            padding-top: 4px;
+            alignment: space-between;
+
+            Badge {
+                variant: "outline";
+                size: "sm";
+                text: "1 Berkas Terdaftar";
+            }
+
+            Button {
+                variant: "ghost";
+                size: "sm";
+                icon: @image-url("../../../icons/plus.svg");
+                has-icon: true;
+                text: "Tambah Lainnya";
+                clicked => { root.import-media(); }
+            }
+        }
+    }
+
+    // KONDISI B: Filter Tidak Cocok
+    if (root.has-media && !root.filter-matches): Rectangle {
+        border-radius: Theme.radius-md;
+        background: #111115;
+        border-width: 1px;
+        border-color: #202028;
+        min-height: 120px;
+
+        VerticalLayout {
+            alignment: center;
+            padding: 16px;
+            spacing: 8px;
+
+            Text {
+                text: "Tidak ada aset " + (root.filter-type == "video" ? "video" : "foto") + " ditemukan.";
+                font-size: 12px;
+                color: Theme.muted-foreground;
+                horizontal-alignment: center;
+            }
+
+            HorizontalLayout {
+                alignment: center;
+                Button {
+                    variant: "ghost";
+                    size: "sm";
+                    text: "Tampilkan Semua";
+                    clicked => { root.filter-type = "all"; }
+                }
+            }
+        }
+    }
+
+    // KONDISI C: Empty State (Belum ada media diimpor)
+    if (!root.has-media): Rectangle {
+        border-radius: Theme.radius-md;
+        background: #111115;
+        border-width: 1px;
+        border-color: #202028;
+        min-height: 190px;
+
+        VerticalLayout {
+            alignment: center;
+            padding: 24px;
+            spacing: 14px;
+
+            // Lingkaran Ikon Media Presisi di Tengah
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 48px;
+                    height: 48px;
+                    border-radius: 24px;
+                    background: #181820;
+                    border-width: 1px;
+                    border-color: #242430;
+
+                    // Ikon roll film presisi matematis tepat di tengah lingkaran
+                    Image {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        source: @image-url("../../../icons/film.svg");
+                        width: 22px;
+                        height: 22px;
+                        colorize: Theme.reel-ink;
+                    }
+                }
+            }
+
+            // Teks Keterangan
+            VerticalLayout {
+                spacing: 4px;
+                alignment: center;
+
+                Text {
+                    text: "Belum Ada Media";
+                    font-size: 13px;
+                    font-weight: 600;
+                    color: Theme.foreground;
+                    horizontal-alignment: center;
+                }
+
+                Text {
+                    text: "Impor klip video MP4 atau gambar untuk mulai menyusun timeline.";
+                    font-size: 11px;
+                    color: Theme.muted-foreground;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+            }
+
+            // Tombol Aksi Alternatif
+            HorizontalLayout {
+                alignment: center;
+                Button {
+                    variant: "outline";
+                    size: "sm";
+                    icon: @image-url("../../../icons/upload.svg");
+                    has-icon: true;
+                    text: "Pilih Berkas MP4 / Foto";
+                    clicked => {
+                        root.has-media = true;
+                        if (root.media-title == "") {
+                            root.media-title = "Koleksi_Evetry_01.mp4";
+                            root.media-meta = "1080×1920 • 30 fps";
+                        }
+                        root.import-media();
+                    }
+                }
+            }
+        }
+    }
+
+    // Spacer Pengisi Bagian Bawah
+    Rectangle {
+        vertical-stretch: 1;
+    }
+}

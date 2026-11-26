@@ -1,0 +1,162 @@
+import { Theme } from "../theme.slint";
+import { Button } from "std-widgets.slint";
+
+export component FormaView inherits VerticalLayout {
+    in property <bool> is-mobile: false;
+
+    padding: 24px;
+    spacing: 16px;
+
+    Text {
+        text: "Forma — Studio Banner Grafis";
+        font-size: 20px;
+        font-weight: 600;
+        color: Theme.foreground;
+    }
+
+    Rectangle {
+        height: 480px;
+        background: Theme.sidebar;
+        border-radius: Theme.radius-lg;
+        border-width: 1px;
+        border-color: Theme.border;
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 8px;
+            Text {
+                text: "🎨 Kanvas Banner Forma (GPU Vector & Bitmap)";
+                font-size: 14px;
+                font-weight: 600;
+                color: Theme.forma-ink;
+                horizontal-alignment: center;
+            }
+            Text {
+                text: "Komposisi tata letak, produk katalog, dan penyesuaian teks.";
+                font-size: 12px;
+                color: Theme.subtle-foreground;
+                horizontal-alignment: center;
+            }
+        }
+    }
+}
+
+export component SparkView inherits VerticalLayout {
+    in property <bool> is-mobile: false;
+
+    padding: 24px;
+    spacing: 16px;
+
+    Text {
+        text: "Spark — Prompt Foto & Video AI";
+        font-size: 20px;
+        font-weight: 600;
+        color: Theme.foreground;
+    }
+
+    Rectangle {
+        height: 480px;
+        background: Theme.sidebar;
+        border-radius: Theme.radius-lg;
+        border-width: 1px;
+        border-color: Theme.border;
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 8px;
+            Text {
+                text: "✦ Alur Kerja Spark (Mix & Match, Foto Produk, Atribut JSON, Storyboard)";
+                font-size: 14px;
+                font-weight: 600;
+                color: Theme.spark-ink;
+                horizontal-alignment: center;
+            }
+            Text {
+                text: "Engine prompt terstruktur dan penyusun deskripsi visual frame-by-frame.";
+                font-size: 12px;
+                color: Theme.subtle-foreground;
+                horizontal-alignment: center;
+            }
+        }
+    }
+}
+
+export component StillView inherits VerticalLayout {
+    in property <bool> is-mobile: false;
+
+    padding: 24px;
+    spacing: 16px;
+
+    Text {
+        text: "Still — Ekstraksi Frame Presisi";
+        font-size: 20px;
+        font-weight: 600;
+        color: Theme.foreground;
+    }
+
+    Rectangle {
+        height: 480px;
+        background: Theme.sidebar;
+        border-radius: Theme.radius-lg;
+        border-width: 1px;
+        border-color: Theme.border;
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 8px;
+            Text {
+                text: "⚲ Ekstraktor Gambar Video Beresolusi Penuh";
+                font-size: 14px;
+                font-weight: 600;
+                color: Theme.still-ink;
+                horizontal-alignment: center;
+            }
+            Text {
+                text: "Scrub video detik demi detik dan simpan still frame beresolusi asli.";
+                font-size: 12px;
+                color: Theme.subtle-foreground;
+                horizontal-alignment: center;
+            }
+        }
+    }
+}
+
+export component RelayView inherits VerticalLayout {
+    in property <bool> is-mobile: false;
+
+    padding: 24px;
+    spacing: 16px;
+
+    Text {
+        text: "Relay — Transfer Antarperangkat";
+        font-size: 20px;
+        font-weight: 600;
+        color: Theme.foreground;
+    }
+
+    Rectangle {
+        height: 380px;
+        background: Theme.sidebar;
+        border-radius: Theme.radius-lg;
+        border-width: 1px;
+        border-color: Theme.border;
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 8px;
+            Text {
+                text: "⇄ Pengiriman Teks dan Aset Cepat";
+                font-size: 14px;
+                font-weight: 600;
+                color: Theme.relay-ink;
+                horizontal-alignment: center;
+            }
+            Text {
+                text: "Sinkronisasi clipboard dan draft ke perangkat ponsel atau browser secara instan.";
+                font-size: 12px;
+                color: Theme.subtle-foreground;
+                horizontal-alignment: center;
+            }
+        }
+    }
+}
