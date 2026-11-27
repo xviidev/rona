@@ -60,34 +60,39 @@ pub fn apply_theme(ctx: &egui::Context) {
     visuals.hyperlink_color = REEL_INK;
     visuals.selection.bg_fill = PRIMARY;
     visuals.selection.stroke = Stroke::new(1.0, PRIMARY_FOREGROUND);
+    visuals.slider_trailing_fill = true;
 
     visuals.widgets.noninteractive.bg_fill = CARD;
     visuals.widgets.noninteractive.weak_bg_fill = SIDEBAR;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, MUTED_FOREGROUND);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(RADIUS_MD);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(RADIUS_SM);
 
-    visuals.widgets.inactive.bg_fill = CARD;
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(0x2a, 0x2a, 0x34);
     visuals.widgets.inactive.weak_bg_fill = CARD;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, FOREGROUND);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(RADIUS_MD);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(RADIUS_SM);
 
     visuals.widgets.hovered.bg_fill = CARD_HOVER;
     visuals.widgets.hovered.weak_bg_fill = CARD_HOVER;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, BORDER_HOVER);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, FOREGROUND);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(RADIUS_MD);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(RADIUS_SM);
 
     visuals.widgets.active.bg_fill = ACCENT_ACTIVE;
     visuals.widgets.active.weak_bg_fill = ACCENT_ACTIVE;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0, PRIMARY);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0, FOREGROUND);
-    visuals.widgets.active.corner_radius = CornerRadius::same(RADIUS_MD);
+    visuals.widgets.active.corner_radius = CornerRadius::same(RADIUS_SM);
 
     style.visuals = visuals;
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);
     style.spacing.button_padding = egui::vec2(12.0, 7.0);
+    style.spacing.interact_size.y = 12.0;
+    style.spacing.slider_rail_height = 3.0;
+    style.spacing.icon_width = 14.0;
+    style.spacing.icon_spacing = 6.0;
     style.spacing.window_margin = Margin::same(0);
 
     ctx.set_style(style);
@@ -100,6 +105,10 @@ pub fn draw_panel_border(ctx: &egui::Context, resp: &egui::Response, side: EdgeS
     let edge = resp.rect;
     let stroke = Stroke::new(1.0, BORDER);
     match side {
+        EdgeSide::Left => {
+            let x = edge.min.x + 0.5;
+            p.line_segment([egui::pos2(x, edge.min.y), egui::pos2(x, edge.max.y)], stroke);
+        }
         EdgeSide::Right => {
             let x = edge.max.x - 0.5;
             p.line_segment([egui::pos2(x, edge.min.y), egui::pos2(x, edge.max.y)], stroke);
@@ -117,6 +126,7 @@ pub fn draw_panel_border(ctx: &egui::Context, resp: &egui::Response, side: EdgeS
 
 #[derive(Debug, Clone, Copy)]
 pub enum EdgeSide {
+    Left,
     Right,
     Bottom,
     Top,
@@ -131,4 +141,95 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
         (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t).round() as u8,
         (a.a() as f32 + (b.a() as f32 - a.a() as f32) * t).round() as u8,
     )
+}
+
+/// Daftarkan font sistem untuk pratinjau teks di Reel agar pilihan `font_family` dan `bold`
+/// langsung terlihat di canvas monitor (bukan hanya saat export).
+pub fn register_text_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let prop_fallbacks = fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    let mono_fallbacks = fonts
+        .families
+        .get(&egui::FontFamily::Monospace)
+        .cloned()
+        .unwrap_or_else(|| prop_fallbacks.clone());
+
+    let specs: &[(&str, &str, Option<&str>, bool)] = &[
+        ("Segoe UI", "segoeui.ttf", Some("segoeuib.ttf"), false),
+        ("Arial", "arial.ttf", Some("arialbd.ttf"), false),
+        ("Impact", "impact.ttf", None, false),
+        ("Georgia", "georgia.ttf", Some("georgiab.ttf"), false),
+        ("Trebuchet MS", "trebuc.ttf", Some("trebucbd.ttf"), false),
+        ("Consolas", "consola.ttf", Some("consolab.ttf"), true),
+    ];
+
+    let font_dirs = [
+        std::path::Path::new(r"C:\Windows\Fonts"),
+        std::path::Path::new("/usr/share/fonts"),
+    ];
+
+    let load_font = |file: &str| -> Option<std::sync::Arc<egui::FontData>> {
+        for dir in &font_dirs {
+            let p = dir.join(file);
+            if let Ok(bytes) = std::fs::read(&p) {
+                return Some(std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+            }
+        }
+        None
+    };
+
+    for &(name, reg_file, bold_file, is_mono) in specs {
+        let base_fb = if is_mono {
+            &mono_fallbacks
+        } else {
+            &prop_fallbacks
+        };
+
+        let mut reg_list = Vec::new();
+        if let Some(data) = load_font(reg_file) {
+            let key = format!("rona_{name}_regular");
+            fonts.font_data.insert(key.clone(), data);
+            reg_list.push(key);
+        }
+        reg_list.extend(base_fb.iter().cloned());
+        fonts
+            .families
+            .insert(egui::FontFamily::Name(name.into()), reg_list.clone());
+
+        let mut bold_list = Vec::new();
+        if let Some(bf) = bold_file {
+            if let Some(data) = load_font(bf) {
+                let key = format!("rona_{name}_bold");
+                fonts.font_data.insert(key.clone(), data);
+                bold_list.push(key);
+            }
+        }
+        bold_list.extend(reg_list);
+        fonts.families.insert(
+            egui::FontFamily::Name(format!("{name}:bold").into()),
+            bold_list,
+        );
+    }
+
+    ctx.set_fonts(fonts);
+}
+
+/// Mengembalikan `FontFamily` egui yang sesuai dengan nama font & ketebalan klip teks.
+pub fn resolve_text_font_family(font_family: &str, bold: bool) -> egui::FontFamily {
+    let known = matches!(
+        font_family,
+        "Segoe UI" | "Arial" | "Impact" | "Georgia" | "Trebuchet MS" | "Consolas"
+    );
+    if !known {
+        return egui::FontFamily::Proportional;
+    }
+    if bold {
+        egui::FontFamily::Name(format!("{font_family}:bold").into())
+    } else {
+        egui::FontFamily::Name(font_family.to_string().into())
+    }
 }

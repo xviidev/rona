@@ -21,6 +21,7 @@ pub fn show(
     ui_state: &mut ReelUiState,
     workspace: &ReelWorkspace,
     preview_texture: Option<&egui::TextureHandle>,
+    preview_prev_texture: Option<&egui::TextureHandle>,
 ) -> ReelActions {
     let mut actions = ReelActions::default();
 
@@ -41,41 +42,52 @@ pub fn show(
                     ui_state,
                     workspace,
                     preview_texture,
+                    preview_prev_texture,
                     &mut actions,
                 );
             });
         return actions;
     }
 
-    // 1. Header Commandbar
+    // 1. Header Commandbar (kanan App Sidebar)
     header::show(ctx, status_text, export_status, is_exporting, &mut actions);
 
-    // 2. Mobile Dock Bar di paling bawah
-    if is_mobile {
-        dock::show(ctx, true, ui_state);
-    }
-
-    // 3. Bottom Timeline Panel (resizable, mentok di tinggi konten sebenarnya)
-    let max_tl_h = timeline::content_height(workspace).max(160.0);
-    let default_tl_h = max_tl_h.min(if is_mobile { 180.0 } else { 200.0 });
-    let tl_resp = egui::TopBottomPanel::bottom("reel_timeline")
-        .default_height(default_tl_h)
-        .height_range(130.0..=max_tl_h)
-        .resizable(true)
-        .show_separator_line(false)
-        .frame(egui::Frame::NONE.fill(theme::SIDEBAR).inner_margin(Margin::same(0)))
-        .show(ctx, |ui| {
-            timeline::show(ui, is_mobile, ui_state, workspace, &mut actions);
-        });
-    theme::draw_panel_border(ctx, &tl_resp.response, theme::EdgeSide::Top);
-
-    // 4. Desktop Dock Rail (68px) + Panel (310px) / Mobile Sheet Overlay
+    // 2. Desktop: Dock Rail & Tool Panel mentok sampai bawah, baru Timeline di area sisa kanan
+    //    Mobile: Bottom Dock -> Timeline -> Sheet Overlay
     if !is_mobile {
         dock::show(ctx, false, ui_state);
         if ui_state.tool_panel_open {
             tool_panel::show_desktop(ctx, ui_state, workspace, &mut actions);
         }
+
+        let max_tl_h = timeline::content_height(workspace).max(160.0);
+        let default_tl_h = max_tl_h.min(220.0);
+        let tl_resp = egui::TopBottomPanel::bottom("reel_timeline")
+            .default_height(default_tl_h)
+            .height_range(130.0..=max_tl_h)
+            .resizable(true)
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE.fill(theme::SIDEBAR).inner_margin(Margin::same(0)))
+            .show(ctx, |ui| {
+                timeline::show(ui, false, ui_state, workspace, &mut actions);
+            });
+        theme::draw_panel_border(ctx, &tl_resp.response, theme::EdgeSide::Top);
     } else {
+        dock::show(ctx, true, ui_state);
+
+        let max_tl_h = timeline::content_height(workspace).max(160.0);
+        let default_tl_h = max_tl_h.min(180.0);
+        let tl_resp = egui::TopBottomPanel::bottom("reel_timeline")
+            .default_height(default_tl_h)
+            .height_range(130.0..=max_tl_h)
+            .resizable(true)
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE.fill(theme::SIDEBAR).inner_margin(Margin::same(0)))
+            .show(ctx, |ui| {
+                timeline::show(ui, true, ui_state, workspace, &mut actions);
+            });
+        theme::draw_panel_border(ctx, &tl_resp.response, theme::EdgeSide::Top);
+
         let mut close = false;
         sheet(
             ctx,
@@ -107,6 +119,7 @@ pub fn show(
                 ui_state,
                 workspace,
                 preview_texture,
+                preview_prev_texture,
                 &mut actions,
             );
         });

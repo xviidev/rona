@@ -1,12 +1,35 @@
 pub mod export;
 pub use export::{ExportError, ExportStats, VideoExporter};
 
+use std::collections::HashMap;
+use std::path::Path;
+
+use rona_core::rona::{
+    apply_easing, eval_animation, evaluate_rona, load_rnf as core_load_rnf, parse_hex_rgba,
+    save_rnf as core_save_rnf, AnimProp, Bindable, CanvasSpec, DropShadow, EasingKind,
+    EvalTransform, Keyframe, Paint, RenderPlan, Rona, RonaBody, RonaKind, RonaPackage, RonaTiming,
+    StrokeSpec, TextAlign, TextBackground, TransitionKind, VerticalAlign,
+};
+use rona_core::RonaError;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// Jenis jalur track di timeline `rona-reel`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackKind {
+    Video,
+    Audio,
+    Text,
+}
+
+const EXTRA_TRACK_KIND: &str = "track_kind";
+
+/// State sesi editor Reel (menyimpan dokumen proyek langsung sebagai `root: Rona`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReelWorkspace {
-    pub timeline: Timeline,
+    /// Pohon dokumen Rona tunggal (`RonaKind::Project` -> children = Layer track -> children = Klip).
+    pub root: Rona,
     pub current_time: f64,
     pub is_playing: bool,
     pub is_looping: bool,
@@ -16,8 +39,27 @@ pub struct ReelWorkspace {
 
 impl Default for ReelWorkspace {
     fn default() -> Self {
+        let mut root = Rona::new(RonaKind::Project, "Proyek Reel", RonaBody::Empty)
+            .with_timing(RonaTiming {
+                start: 0.0,
+                duration: Some(15.0),
+                ..Default::default()
+            })
+            .with_canvas(CanvasSpec {
+                width: 1080,
+                height: 1920,
+                fps: 30,
+                background: None,
+            });
+
+        root.children = vec![
+            make_track("Overlay", TrackKind::Text, 2),
+            make_track("Video Utama", TrackKind::Video, 0),
+            make_track("Audio / Musik", TrackKind::Audio, 1),
+        ];
+
         Self {
-            timeline: Timeline::default(),
+            root,
             current_time: 0.0,
             is_playing: false,
             is_looping: false,
@@ -27,213 +69,712 @@ impl Default for ReelWorkspace {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Timeline {
-    pub duration: f64,
-    pub fps: u32,
-    pub tracks: Vec<TimelineTrack>,
+pub fn make_track(name: impl Into<String>, kind: TrackKind, z_index: i32) -> Rona {
+    let mut layer = Rona::new(RonaKind::Layer, name, RonaBody::Empty).with_timing(RonaTiming {
+        start: 0.0,
+        duration: None,
+        z_index,
+        ..Default::default()
+    });
+    set_track_kind(&mut layer, kind);
+    layer
 }
 
-impl Default for Timeline {
-    fn default() -> Self {
-        Self {
-            duration: 15.0,
-            fps: 30,
-            tracks: vec![
-                TimelineTrack {
-                    id: Uuid::new_v4(),
-                    name: "Teks / Subtitle".to_string(),
-                    kind: TrackKind::Text,
-                    clips: Vec::new(),
-                },
-                TimelineTrack {
-                    id: Uuid::new_v4(),
-                    name: "Video Utama".to_string(),
-                    kind: TrackKind::Video,
-                    clips: Vec::new(),
-                },
-                TimelineTrack {
-                    id: Uuid::new_v4(),
-                    name: "Audio / Musik".to_string(),
-                    kind: TrackKind::Audio,
-                    clips: Vec::new(),
-                },
-            ],
-        }
+pub fn set_track_kind(track: &mut Rona, kind: TrackKind) {
+    if let Ok(val) = serde_json::to_value(kind) {
+        track.extra.insert(EXTRA_TRACK_KIND.to_string(), val);
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TrackKind {
-    Video,
-    Audio,
-    Text,
+pub fn track_kind(track: &Rona) -> TrackKind {
+    if let Some(val) = track.extra.get(EXTRA_TRACK_KIND) {
+        if let Ok(kind) = serde_json::from_value::<TrackKind>(val.clone()) {
+            return kind;
+        }
+    }
+    match track.kind {
+        RonaKind::Audio => TrackKind::Audio,
+        RonaKind::Text => TrackKind::Text,
+        _ => TrackKind::Video,
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TimelineTrack {
-    pub id: Uuid,
-    pub name: String,
-    pub kind: TrackKind,
-    pub clips: Vec<TimelineClip>,
+/// Membuat `RonaBody::Text` standar dengan parameter tipografi siap pakai.
+pub fn default_text_body(text: impl Into<String>) -> RonaBody {
+    RonaBody::Text {
+        text: Bindable::Static(text.into()),
+        font_family: Bindable::Static("Segoe UI".to_string()),
+        font_size: 48.0,
+        font_weight: 700,
+        italic: false,
+        underline: false,
+        strikethrough: false,
+        uppercase: false,
+        letter_spacing: 0.0,
+        line_height: 1.2,
+        align: TextAlign::Center,
+        vertical_align: VerticalAlign::Middle,
+        wrap_width: Some(950.0),
+        ellipsis: false,
+        fill: Bindable::Static(Paint::Solid("#ffffff".to_string())),
+        stroke: None,
+        background: None,
+        shadow: None,
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TimelineClip {
-    pub id: Uuid,
-    pub asset_id: Option<Uuid>, // Merujuk ke SharedAsset / RealMediaAsset
-    pub name: String,
-    pub start_time: f64,        // Posisi mulai pada timeline (detik)
-    pub duration: f64,          // Durasi pada timeline (detik)
-    pub in_point: f64,          // Titik mulai dari file sumber asli (detik)
-    pub speed: f64,             // Kecepatan putar (default 1.0)
-    pub volume: f32,            // 0.0 - 1.0
-    #[serde(default)]
-    pub muted: bool,
-    #[serde(default)]
-    pub reversed: bool,
-    pub scale: f32,             // 0.1 - 5.0 (default 1.0)
-    pub position_x: f32,        // Offset posisi horizontal
-    pub position_y: f32,        // Offset posisi vertikal
-    pub opacity: f32,           // 0.0 - 1.0 (default 1.0)
-    pub text_content: Option<String>,
-    #[serde(default)]
-    pub keyframes: Vec<rona_core::scene::Keyframe>,
-    #[serde(default)]
-    pub param_values: std::collections::HashMap<String, serde_json::Value>,
-}
-
-impl TimelineClip {
-    pub fn new_video(name: String, asset_id: Option<Uuid>, duration: f64) -> Self {
-        Self {
-            id: Uuid::new_v4(),
+/// Membuat node klip video/elemen berbasis `Rona`.
+pub fn new_video_clip(name: impl Into<String>, asset_id: Option<Uuid>, duration: f64) -> Rona {
+    let name_s = name.into();
+    Rona::new(
+        RonaKind::Clip,
+        name_s,
+        RonaBody::Video {
             asset_id,
-            name,
-            start_time: 0.0,
-            duration,
+            src: Bindable::Static(String::new()),
+            width: 1080.0,
+            height: 1920.0,
+            fit: Default::default(),
             in_point: 0.0,
             speed: 1.0,
             volume: 1.0,
             muted: false,
             reversed: false,
-            scale: 1.0,
-            position_x: 0.0,
-            position_y: 0.0,
-            opacity: 1.0,
-            text_content: None,
-            keyframes: Vec::new(),
-            param_values: std::collections::HashMap::new(),
-        }
-    }
+            loop_media: false,
+            freeze_frame: None,
+        },
+    )
+    .with_timing(RonaTiming {
+        start: 0.0,
+        duration: Some(duration.max(0.1)),
+        ..Default::default()
+    })
+}
 
-    /// Mengevaluasi `(scale, position_x, position_y, opacity)` pada waktu timeline tertentu.
-    pub fn eval_transform(&self, timeline_time: f64) -> (f32, f32, f32, f32) {
-        if self.keyframes.is_empty() {
-            return (self.scale, self.position_x, self.position_y, self.opacity);
-        }
-        let local_t = (timeline_time - self.start_time).clamp(0.0, self.duration);
-        let tf = rona_core::scene::eval_keyframes(&self.keyframes, local_t, self.duration);
-        (tf.scale_x, tf.x, tf.y, tf.opacity)
-    }
+/// Membuat node klip audio berbasis `Rona`.
+pub fn new_audio_clip(name: impl Into<String>, asset_id: Option<Uuid>, duration: f64) -> Rona {
+    Rona::new(
+        RonaKind::Audio,
+        name,
+        RonaBody::Audio {
+            asset_id,
+            src: Bindable::Static(String::new()),
+            in_point: 0.0,
+            speed: 1.0,
+            volume: 1.0,
+            muted: false,
+            fade_in: 0.0,
+            fade_out: 0.0,
+            pan: 0.0,
+            loop_media: false,
+        },
+    )
+    .with_timing(RonaTiming {
+        start: 0.0,
+        duration: Some(duration.max(0.1)),
+        ..Default::default()
+    })
+}
 
-    /// Mengecek apakah ada keyframe di sekitar `local_t` (toleransi 0.05 detik).
-    pub fn has_keyframe_near(&self, local_t: f64) -> bool {
-        self.keyframes.iter().any(|k| (k.time - local_t).abs() <= 0.05)
-    }
+/// Membuat node klip teks berbasis `Rona`.
+pub fn new_text_clip(text: impl Into<String>, body: RonaBody, duration: f64) -> Rona {
+    let text_s = text.into();
+    let label: String = text_s.lines().next().unwrap_or("Teks").chars().take(24).collect();
+    let final_body = match body {
+        RonaBody::Text {
+            font_family,
+            font_size,
+            font_weight,
+            italic,
+            underline,
+            strikethrough,
+            uppercase,
+            letter_spacing,
+            line_height,
+            align,
+            vertical_align,
+            wrap_width,
+            ellipsis,
+            fill,
+            stroke,
+            background,
+            shadow,
+            ..
+        } => RonaBody::Text {
+            text: Bindable::Static(text_s),
+            font_family,
+            font_size,
+            font_weight,
+            italic,
+            underline,
+            strikethrough,
+            uppercase,
+            letter_spacing,
+            line_height,
+            align,
+            vertical_align,
+            wrap_width,
+            ellipsis,
+            fill,
+            stroke,
+            background,
+            shadow,
+        },
+        other => other,
+    };
 
-    /// Menambah atau memperbarui keyframe pada waktu lokal klip `local_t`.
-    pub fn upsert_keyframe_at(
-        &mut self,
-        local_t: f64,
-        scale: f32,
-        pos_x: f32,
-        pos_y: f32,
-        opacity: f32,
-    ) {
-        let clamped_t = local_t.clamp(0.0, self.duration);
-        if let Some(existing) = self
-            .keyframes
-            .iter_mut()
-            .find(|k| (k.time - clamped_t).abs() <= 0.05)
-        {
-            existing.scale_x = Some(scale);
-            existing.scale_y = Some(scale);
-            existing.x = Some(pos_x);
-            existing.y = Some(pos_y);
-            existing.opacity = Some(opacity);
-            return;
-        }
-        self.keyframes.push(rona_core::scene::Keyframe {
-            time: clamped_t,
-            from_end: false,
-            x: Some(pos_x),
-            y: Some(pos_y),
-            scale_x: Some(scale),
-            scale_y: Some(scale),
-            rotation_deg: None,
-            skew_x: None,
-            skew_y: None,
-            opacity: Some(opacity),
-            trim_start: None,
-            trim_end: None,
-            clip_left: None,
-            clip_right: None,
-            clip_top: None,
-            clip_bottom: None,
-            easing: rona_core::scene::EasingKind::EaseInOut,
-        });
-        self.keyframes.sort_by(|a, b| a.time.total_cmp(&b.time));
-    }
-
-    /// Menghapus keyframe di sekitar `local_t` (toleransi 0.05 detik).
-    pub fn remove_keyframe_near(&mut self, local_t: f64) -> bool {
-        let before = self.keyframes.len();
-        self.keyframes.retain(|k| (k.time - local_t).abs() > 0.05);
-        self.keyframes.len() != before
-    }
-
-    /// Menghitung timestamp sumber video untuk waktu timeline tertentu
-    pub fn source_timestamp_at(&self, timeline_time: f64) -> f64 {
-        let offset = (timeline_time - self.start_time).clamp(0.0, self.duration);
-        if self.reversed {
-            self.in_point + ((self.duration - offset).max(0.0) * self.speed)
+    Rona::new(
+        RonaKind::Text,
+        if label.is_empty() {
+            "Teks".to_string()
         } else {
-            self.in_point + (offset * self.speed)
-        }
-    }
+            label
+        },
+        final_body,
+    )
+    .with_timing(RonaTiming {
+        start: 0.0,
+        duration: Some(duration.max(0.1)),
+        ..Default::default()
+    })
+}
 
-    /// Apakah klip mencakup titik waktu timeline tertentu
-    pub fn contains_time(&self, timeline_time: f64) -> bool {
-        timeline_time >= self.start_time && timeline_time < (self.start_time + self.duration)
+/// Mengambil waktu mulai klip (detik).
+#[inline]
+pub fn clip_start(clip: &Rona) -> f64 {
+    clip.timing.start
+}
+
+/// Mengambil durasi klip (detik).
+#[inline]
+pub fn clip_duration(clip: &Rona) -> f64 {
+    clip.timing.duration.unwrap_or(5.0)
+}
+
+#[inline]
+pub fn clip_asset_id(clip: &Rona) -> Option<Uuid> {
+    match &clip.body {
+        RonaBody::Video { asset_id, .. }
+        | RonaBody::Audio { asset_id, .. }
+        | RonaBody::Image { asset_id, .. } => *asset_id,
+        _ => None,
     }
 }
 
-impl Timeline {
-    /// Menghitung ulang total durasi dari semua klip di seluruh track
-    pub fn recalculate_duration(&mut self) -> f64 {
-        let max_end = self
-            .tracks
-            .iter()
-            .flat_map(|t| t.clips.iter())
-            .map(|c| c.start_time + c.duration)
-            .fold(0.0, f64::max);
-        self.duration = max_end.max(5.0); // Minimal 5 detik
-        self.duration
+#[inline]
+pub fn clip_in_point(clip: &Rona) -> f64 {
+    match &clip.body {
+        RonaBody::Video { in_point, .. } | RonaBody::Audio { in_point, .. } => *in_point,
+        _ => 0.0,
+    }
+}
+
+#[inline]
+pub fn clip_speed(clip: &Rona) -> f64 {
+    match &clip.body {
+        RonaBody::Video { speed, .. } | RonaBody::Audio { speed, .. } => *speed,
+        _ => 1.0,
+    }
+}
+
+#[inline]
+pub fn clip_volume(clip: &Rona) -> f32 {
+    match &clip.body {
+        RonaBody::Video { volume, .. } | RonaBody::Audio { volume, .. } => *volume,
+        _ => 1.0,
+    }
+}
+
+#[inline]
+pub fn clip_muted(clip: &Rona) -> bool {
+    if clip.timing.muted {
+        return true;
+    }
+    match &clip.body {
+        RonaBody::Video { muted, .. } | RonaBody::Audio { muted, .. } => *muted,
+        _ => false,
+    }
+}
+
+#[inline]
+pub fn clip_reversed(clip: &Rona) -> bool {
+    match &clip.body {
+        RonaBody::Video { reversed, .. } => *reversed,
+        _ => false,
+    }
+}
+
+pub fn set_clip_in_point(clip: &mut Rona, val: f64) {
+    match &mut clip.body {
+        RonaBody::Video { in_point, .. } | RonaBody::Audio { in_point, .. } => {
+            *in_point = val.max(0.0);
+        }
+        _ => {}
+    }
+}
+
+pub fn set_clip_speed(clip: &mut Rona, val: f64) {
+    match &mut clip.body {
+        RonaBody::Video { speed, .. } | RonaBody::Audio { speed, .. } => {
+            *speed = val.clamp(0.1, 10.0);
+        }
+        _ => {}
+    }
+}
+
+pub fn set_clip_volume(clip: &mut Rona, val: f32) {
+    match &mut clip.body {
+        RonaBody::Video { volume, .. } | RonaBody::Audio { volume, .. } => {
+            *volume = val.clamp(0.0, 2.0);
+        }
+        _ => {}
+    }
+}
+
+pub fn set_clip_muted(clip: &mut Rona, val: bool) {
+    clip.timing.muted = val;
+    match &mut clip.body {
+        RonaBody::Video { muted, .. } | RonaBody::Audio { muted, .. } => *muted = val,
+        _ => {}
+    }
+}
+
+pub fn set_clip_reversed(clip: &mut Rona, val: bool) {
+    if let RonaBody::Video { reversed, .. } = &mut clip.body {
+        *reversed = val;
+    }
+}
+
+/// Mengambil `(fade_in, fade_out, pan)` dari klip audio.
+pub fn clip_audio_params(clip: &Rona) -> (f64, f64, f32) {
+    if let RonaBody::Audio {
+        fade_in,
+        fade_out,
+        pan,
+        ..
+    } = &clip.body
+    {
+        (*fade_in, *fade_out, *pan)
+    } else {
+        (0.0, 0.0, 0.0)
+    }
+}
+
+pub fn set_audio_fade_and_pan(clip: &mut Rona, fade_in_val: f64, fade_out_val: f64, pan_val: f32) {
+    if let RonaBody::Audio {
+        fade_in,
+        fade_out,
+        pan,
+        ..
+    } = &mut clip.body
+    {
+        *fade_in = fade_in_val.max(0.0);
+        *fade_out = fade_out_val.max(0.0);
+        *pan = pan_val.clamp(-1.0, 1.0);
+    }
+}
+
+/// Membuat node transisi berbasis `Rona`.
+pub fn new_transition_clip(
+    name: impl Into<String>,
+    kind: TransitionKind,
+    duration: f64,
+    direction_deg: f32,
+    easing: EasingKind,
+) -> Rona {
+    let dur = duration.clamp(0.15, 5.0);
+    Rona::new(
+        RonaKind::Transition,
+        name,
+        RonaBody::Transition {
+            kind,
+            duration: dur,
+            direction_deg,
+            easing,
+            target_a: None,
+            target_b: None,
+            custom_wgsl: None,
+            uniforms: HashMap::new(),
+        },
+    )
+    .with_timing(RonaTiming {
+        start: 0.0,
+        duration: Some(dur),
+        z_index: 10,
+        ..Default::default()
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ActiveTransitionInfo {
+    pub kind: TransitionKind,
+    pub progress: f32,
+    pub direction_deg: f32,
+    pub clip_a_id: Option<Uuid>,
+    pub clip_b_id: Option<Uuid>,
+    pub start: f64,
+    pub end: f64,
+}
+
+/// Mengecek transisi aktif pada Track Video (Track 1) di waktu `time` beserta ID klip sebelum (`target_a`) dan sesudah (`target_b`).
+pub fn active_transition_info_at(
+    workspace: &ReelWorkspace,
+    time: f64,
+) -> Option<ActiveTransitionInfo> {
+    let video_track = workspace.track(1)?;
+    for clip in &video_track.children {
+        if let RonaBody::Transition {
+            kind,
+            duration,
+            direction_deg,
+            easing,
+            target_a,
+            target_b,
+            ..
+        } = &clip.body
+        {
+            let dur = clip.timing.duration.unwrap_or(*duration).max(0.01);
+            if time >= clip.timing.start && time <= clip.timing.start + dur {
+                let raw = ((time - clip.timing.start) / dur).clamp(0.0, 1.0) as f32;
+                let progress = apply_easing(easing, raw);
+                return Some(ActiveTransitionInfo {
+                    kind: *kind,
+                    progress,
+                    direction_deg: *direction_deg,
+                    clip_a_id: *target_a,
+                    clip_b_id: *target_b,
+                    start: clip.timing.start,
+                    end: clip.timing.start + dur,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Mengecek transisi aktif pada Track Video (Track 1) di waktu `time` dan mengembalikan `(TransitionKind, progress_0_1, direction_deg)`.
+pub fn active_transition_at(workspace: &ReelWorkspace, time: f64) -> Option<(TransitionKind, f32, f32)> {
+    active_transition_info_at(workspace, time).map(|t| (t.kind, t.progress, t.direction_deg))
+}
+
+/// Memasang atau mengganti transisi pada batas antara `clip_a_id` dan `clip_b_id` di `cut_time`.
+#[allow(clippy::too_many_arguments)]
+pub fn set_boundary_transition(
+    workspace: &mut ReelWorkspace,
+    clip_a_id: Uuid,
+    clip_b_id: Uuid,
+    cut_time: f64,
+    name: impl Into<String>,
+    kind: TransitionKind,
+    duration: f64,
+    direction_deg: f32,
+    easing: EasingKind,
+) -> Option<Uuid> {
+    let track = workspace.track_mut(1)?;
+    let dur_a = track
+        .children
+        .iter()
+        .find(|c| c.id == clip_a_id)
+        .map(clip_duration)
+        .unwrap_or(duration);
+    let dur_b = track
+        .children
+        .iter()
+        .find(|c| c.id == clip_b_id)
+        .map(clip_duration)
+        .unwrap_or(duration);
+    let max_dur = (dur_a.min(dur_b) * 0.9).max(0.15);
+    let dur = duration.clamp(0.15, max_dur);
+
+    track.children.retain(|c| {
+        if let RonaBody::Transition {
+            target_a,
+            target_b,
+            ..
+        } = &c.body
+        {
+            let same_pair = *target_a == Some(clip_a_id) && *target_b == Some(clip_b_id);
+            let same_seam = (c.timing.start + clip_duration(c) * 0.5 - cut_time).abs() < 0.05;
+            !(same_pair || same_seam)
+        } else {
+            true
+        }
+    });
+
+    let mut tr = new_transition_clip(name, kind, dur, direction_deg, easing);
+    tr.timing.start = (cut_time - dur * 0.5).max(0.0);
+    if let RonaBody::Transition {
+        ref mut target_a,
+        ref mut target_b,
+        ..
+    } = tr.body
+    {
+        *target_a = Some(clip_a_id);
+        *target_b = Some(clip_b_id);
+    }
+    let id = tr.id;
+    track.children.push(tr);
+    Some(id)
+}
+
+/// Membaca nilai teks jika klip bertipe `RonaBody::Text`.
+pub fn clip_text(clip: &Rona) -> Option<&str> {
+    if let RonaBody::Text { text, .. } = &clip.body {
+        Some(text.fallback().as_str())
+    } else {
+        None
+    }
+}
+
+/// Mengambil nilai parameter dari `clip.extra["param_values"]`.
+pub fn clip_param_values(clip: &Rona) -> HashMap<String, serde_json::Value> {
+    clip.extra
+        .get("param_values")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default()
+}
+
+pub fn set_clip_param_value(clip: &mut Rona, key: &str, value: serde_json::Value) {
+    let mut map = clip_param_values(clip);
+    map.insert(key.to_string(), value);
+    if let Ok(v) = serde_json::to_value(map) {
+        clip.extra.insert("param_values".to_string(), v);
+    }
+}
+
+/// Mengevaluasi seluruh properti animasi `EvalTransform` klip pada waktu timeline tertentu.
+pub fn eval_clip_anim(clip: &Rona, timeline_time: f64) -> EvalTransform {
+    let dur = clip_duration(clip);
+    let local_t = (timeline_time - clip.timing.start).clamp(0.0, dur);
+    let base = EvalTransform {
+        x: clip.placement.x,
+        y: clip.placement.y,
+        scale_x: clip.placement.scale_x,
+        scale_y: clip.placement.scale_y,
+        rotation_deg: clip.placement.rotation_deg,
+        skew_x: clip.placement.skew_x,
+        skew_y: clip.placement.skew_y,
+        anchor_x: clip.placement.anchor_x,
+        anchor_y: clip.placement.anchor_y,
+        opacity: clip.style.opacity.clamp(0.0, 1.0),
+        volume: Some(clip_volume(clip)),
+        ..Default::default()
+    };
+    eval_animation(&clip.anim, local_t, dur, &base)
+}
+
+/// Mengevaluasi `(scale, position_x, position_y, opacity)` klip pada waktu timeline tertentu.
+pub fn eval_clip_transform(clip: &Rona, timeline_time: f64) -> (f32, f32, f32, f32) {
+    let tf = eval_clip_anim(clip, timeline_time);
+    (tf.scale_x, tf.x, tf.y, tf.opacity)
+}
+
+/// Mengevaluasi warna RGB teranimasi dari `clip.anim` pada waktu timeline tertentu.
+pub fn eval_clip_color(clip: &Rona, timeline_time: f64) -> Option<[u8; 3]> {
+    if clip.anim.keyframes.is_empty() {
+        return None;
+    }
+    let dur = clip_duration(clip);
+    let local_t = (timeline_time - clip.timing.start).clamp(0.0, dur);
+    let tf = eval_animation(&clip.anim, local_t, dur, &EvalTransform::default());
+    let hex = tf.color?;
+    let [r, g, b, _] = parse_hex_rgba(&hex)?;
+    Some([r, g, b])
+}
+
+pub fn has_clip_keyframe_near(clip: &Rona, local_t: f64) -> bool {
+    clip.anim
+        .keyframes
+        .iter()
+        .any(|k| (k.time - local_t).abs() <= 0.05)
+}
+
+pub fn set_keyframe_easing(clip: &mut Rona, local_t: f64, easing: EasingKind) -> bool {
+    let dur = clip_duration(clip);
+    let clamped_t = local_t.clamp(0.0, dur);
+    if let Some(existing) = clip
+        .anim
+        .keyframes
+        .iter_mut()
+        .find(|k| (k.time - clamped_t).abs() <= 0.05)
+    {
+        existing.easing = easing;
+        return true;
+    }
+    false
+}
+
+pub fn upsert_clip_keyframe(
+    clip: &mut Rona,
+    local_t: f64,
+    scale: f32,
+    pos_x: f32,
+    pos_y: f32,
+    opacity: f32,
+) {
+    let dur = clip_duration(clip);
+    let clamped_t = local_t.clamp(0.0, dur);
+    let rot = clip.placement.rotation_deg;
+    let vol = clip_volume(clip);
+    if let Some(existing) = clip
+        .anim
+        .keyframes
+        .iter_mut()
+        .find(|k| (k.time - clamped_t).abs() <= 0.05)
+    {
+        existing.set_f32(AnimProp::ScaleX, scale);
+        existing.set_f32(AnimProp::ScaleY, scale);
+        existing.set_f32(AnimProp::X, pos_x);
+        existing.set_f32(AnimProp::Y, pos_y);
+        existing.set_f32(AnimProp::RotationDeg, rot);
+        existing.set_f32(AnimProp::Opacity, opacity);
+        existing.set_f32(AnimProp::Volume, vol);
+        return;
+    }
+    let default_color = match &clip.body {
+        RonaBody::Text { fill, .. } => Some(fill.fallback().primary_hex().to_string()),
+        _ => clip_param_values(clip)
+            .get("color")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned),
+    };
+    let mut kf = Keyframe::at(clamped_t)
+        .with_f32(AnimProp::X, pos_x)
+        .with_f32(AnimProp::Y, pos_y)
+        .with_f32(AnimProp::ScaleX, scale)
+        .with_f32(AnimProp::ScaleY, scale)
+        .with_f32(AnimProp::RotationDeg, rot)
+        .with_f32(AnimProp::Opacity, opacity)
+        .with_f32(AnimProp::Volume, vol)
+        .with_easing(EasingKind::EaseInOut);
+    if let Some(col) = default_color {
+        kf.set_color(AnimProp::Color, col);
+    }
+    clip.anim.keyframes.push(kf);
+    clip.anim.keyframes.sort_by(|a, b| a.time.total_cmp(&b.time));
+}
+
+pub fn upsert_clip_color_keyframe(clip: &mut Rona, local_t: f64, hex: &str) {
+    let dur = clip_duration(clip);
+    let clamped_t = local_t.clamp(0.0, dur);
+    if let Some(existing) = clip
+        .anim
+        .keyframes
+        .iter_mut()
+        .find(|k| (k.time - clamped_t).abs() <= 0.05)
+    {
+        existing.set_color(AnimProp::Color, hex);
+        return;
+    }
+    let (s, px, py, op) = eval_clip_transform(clip, clip.timing.start + clamped_t);
+    let kf = Keyframe::at(clamped_t)
+        .with_f32(AnimProp::X, px)
+        .with_f32(AnimProp::Y, py)
+        .with_f32(AnimProp::ScaleX, s)
+        .with_f32(AnimProp::ScaleY, s)
+        .with_f32(AnimProp::Opacity, op)
+        .with_color(AnimProp::Color, hex)
+        .with_easing(EasingKind::EaseInOut);
+    clip.anim.keyframes.push(kf);
+    clip.anim.keyframes.sort_by(|a, b| a.time.total_cmp(&b.time));
+}
+
+pub fn remove_clip_keyframe_near(clip: &mut Rona, local_t: f64) -> bool {
+    let before = clip.anim.keyframes.len();
+    clip.anim
+        .keyframes
+        .retain(|k| (k.time - local_t).abs() > 0.05);
+    clip.anim.keyframes.len() != before
+}
+
+pub fn clip_source_timestamp(clip: &Rona, timeline_time: f64) -> f64 {
+    let dur = clip_duration(clip);
+    let offset = (timeline_time - clip.timing.start).clamp(0.0, dur);
+    let in_pt = clip_in_point(clip);
+    let spd = clip_speed(clip);
+    if clip_reversed(clip) {
+        in_pt + ((dur - offset).max(0.0) * spd)
+    } else {
+        in_pt + (offset * spd)
+    }
+}
+
+pub fn clip_contains_time(clip: &Rona, timeline_time: f64) -> bool {
+    let dur = clip_duration(clip);
+    timeline_time >= clip.timing.start && timeline_time < (clip.timing.start + dur)
+}
+
+impl ReelWorkspace {
+    pub fn tracks(&self) -> &[Rona] {
+        &self.root.children
     }
 
-    /// Menambahkan klip ke track tertentu
-    pub fn add_clip(&mut self, track_idx: usize, mut clip: TimelineClip) -> Uuid {
-        if let Some(track) = self.tracks.get_mut(track_idx) {
-            // Tempatkan di ujung klip terakhir atau start_time yang ditentukan
-            if track.clips.is_empty() {
-                clip.start_time = 0.0;
+    pub fn tracks_mut(&mut self) -> &mut Vec<Rona> {
+        &mut self.root.children
+    }
+
+    pub fn track(&self, idx: usize) -> Option<&Rona> {
+        self.root.children.get(idx)
+    }
+
+    pub fn track_mut(&mut self, idx: usize) -> Option<&mut Rona> {
+        self.root.children.get_mut(idx)
+    }
+
+    pub fn duration(&self) -> f64 {
+        self.root.timing.duration.unwrap_or(15.0)
+    }
+
+    pub fn fps(&self) -> u32 {
+        self.root.canvas.as_ref().map_or(30, |c| c.fps)
+    }
+
+    pub fn find_clip(&self, clip_id: Uuid) -> Option<(usize, &Rona)> {
+        self.root
+            .children
+            .iter()
+            .enumerate()
+            .find_map(|(t_idx, t)| t.children.iter().find(|c| c.id == clip_id).map(|c| (t_idx, c)))
+    }
+
+    pub fn find_clip_mut(&mut self, clip_id: Uuid) -> Option<(usize, &mut Rona)> {
+        self.root.children.iter_mut().enumerate().find_map(|(t_idx, t)| {
+            t.children
+                .iter_mut()
+                .find(|c| c.id == clip_id)
+                .map(|c| (t_idx, c))
+        })
+    }
+
+    /// Menghitung ulang total durasi dari semua klip di seluruh track.
+    pub fn recalculate_duration(&mut self) -> f64 {
+        let max_end = self
+            .root
+            .children
+            .iter()
+            .flat_map(|t| t.children.iter())
+            .map(|c| c.timing.start + clip_duration(c))
+            .fold(0.0, f64::max);
+        let dur = max_end.max(5.0);
+        self.root.timing.duration = Some(dur);
+        dur
+    }
+
+    /// Menambahkan klip `Rona` ke track tertentu.
+    pub fn add_clip(&mut self, track_idx: usize, mut clip: Rona) -> Uuid {
+        if let Some(track) = self.root.children.get_mut(track_idx) {
+            if track.children.is_empty() {
+                clip.timing.start = 0.0;
             } else {
-                let last_end = track.clips.iter().map(|c| c.start_time + c.duration).fold(0.0, f64::max);
-                clip.start_time = last_end;
+                let last_end = track
+                    .children
+                    .iter()
+                    .map(|c| c.timing.start + clip_duration(c))
+                    .fold(0.0, f64::max);
+                clip.timing.start = last_end;
             }
             let clip_id = clip.id;
-            track.clips.push(clip);
+            track.children.push(clip);
             self.recalculate_duration();
             clip_id
         } else {
@@ -241,61 +782,91 @@ impl Timeline {
         }
     }
 
-    /// Membagi klip (Split / Pisah Klip) di titik waktu `split_time`
-    pub fn split_clip(&mut self, track_idx: usize, clip_id: Uuid, split_time: f64) -> Result<(Uuid, Uuid), String> {
-        let track = self.tracks.get_mut(track_idx).ok_or_else(|| "Track tidak ditemukan".to_string())?;
-        
-        let clip_pos = track.clips.iter().position(|c| c.id == clip_id)
+    /// Membagi klip pada titik waktu `split_time`.
+    pub fn split_clip(
+        &mut self,
+        track_idx: usize,
+        clip_id: Uuid,
+        split_time: f64,
+    ) -> Result<(Uuid, Uuid), String> {
+        let track = self
+            .root
+            .children
+            .get_mut(track_idx)
+            .ok_or_else(|| "Track tidak ditemukan".to_string())?;
+
+        let clip_pos = track
+            .children
+            .iter()
+            .position(|c| c.id == clip_id)
             .ok_or_else(|| "Klip tidak ditemukan".to_string())?;
-        
-        let original = &track.clips[clip_pos];
-        if split_time <= original.start_time || split_time >= (original.start_time + original.duration) {
+
+        let original = &track.children[clip_pos];
+        let orig_dur = clip_duration(original);
+        if split_time <= original.timing.start
+            || split_time >= (original.timing.start + orig_dur)
+        {
             return Err("Titik pisah berada di luar durasi klip".to_string());
         }
 
-        let left_duration = split_time - original.start_time;
-        let right_duration = original.duration - left_duration;
-        let right_in_point = original.in_point + (left_duration * original.speed);
+        let left_duration = split_time - original.timing.start;
+        let right_duration = orig_dur - left_duration;
+        let right_in_point = clip_in_point(original) + (left_duration * clip_speed(original));
 
         let mut left_clip = original.clone();
-        left_clip.duration = left_duration;
+        left_clip.timing.duration = Some(left_duration);
 
-        let right_clip = TimelineClip {
-            id: Uuid::new_v4(),
-            asset_id: original.asset_id,
-            name: format!("{}_part2", original.name),
-            start_time: split_time,
-            duration: right_duration,
-            in_point: right_in_point,
-            speed: original.speed,
-            volume: original.volume,
-            muted: original.muted,
-            reversed: original.reversed,
-            scale: original.scale,
-            position_x: original.position_x,
-            position_y: original.position_y,
-            opacity: original.opacity,
-            text_content: original.text_content.clone(),
-            keyframes: Vec::new(),
-            param_values: original.param_values.clone(),
-        };
+        let mut right_clip = original.clone();
+        right_clip.id = Uuid::new_v4();
+        right_clip.name = format!("{}_part2", original.name);
+        right_clip.timing.start = split_time;
+        right_clip.timing.duration = Some(right_duration);
+        right_clip.anim.keyframes.clear();
+        set_clip_in_point(&mut right_clip, right_in_point);
 
         let left_id = left_clip.id;
         let right_id = right_clip.id;
 
-        track.clips[clip_pos] = left_clip;
-        track.clips.insert(clip_pos + 1, right_clip);
+        track.children[clip_pos] = left_clip;
+        track.children.insert(clip_pos + 1, right_clip);
         self.recalculate_duration();
 
         Ok((left_id, right_id))
     }
 
-    /// Menghapus klip berdasarkan ID
+    /// Merapatkan semua klip Video di Track 1 secara magnetik agar tidak ada celah kosong.
+    pub fn pack_video_track(&mut self) {
+        if let Some(track) = self.root.children.get_mut(1) {
+            let mut videos: Vec<Rona> = Vec::new();
+            let mut others: Vec<Rona> = Vec::new();
+            for c in track.children.drain(..) {
+                if matches!(c.body, RonaBody::Video { .. }) {
+                    videos.push(c);
+                } else {
+                    others.push(c);
+                }
+            }
+            videos.sort_by(|a, b| a.timing.start.total_cmp(&b.timing.start));
+            let mut cursor = 0.0_f64;
+            for mut v in videos {
+                let dur = clip_duration(&v);
+                v.timing.start = cursor;
+                cursor += dur;
+                track.children.push(v);
+            }
+            track.children.extend(others);
+        }
+    }
+
+    /// Menghapus klip berdasarkan ID.
     pub fn delete_clip(&mut self, track_idx: usize, clip_id: Uuid) -> bool {
-        if let Some(track) = self.tracks.get_mut(track_idx) {
-            let initial_len = track.clips.len();
-            track.clips.retain(|c| c.id != clip_id);
-            if track.clips.len() != initial_len {
+        if let Some(track) = self.root.children.get_mut(track_idx) {
+            let initial_len = track.children.len();
+            track.children.retain(|c| c.id != clip_id);
+            if track.children.len() != initial_len {
+                if track_idx == 1 {
+                    self.pack_video_track();
+                }
                 self.recalculate_duration();
                 return true;
             }
@@ -303,51 +874,85 @@ impl Timeline {
         false
     }
 
-    /// Menggandakan klip (Duplicate)
+    /// Menggandakan klip (Duplicate).
     pub fn duplicate_clip(&mut self, track_idx: usize, clip_id: Uuid) -> Option<Uuid> {
-        let track = self.tracks.get_mut(track_idx)?;
-        let clip_pos = track.clips.iter().position(|c| c.id == clip_id)?;
-        let original = track.clips[clip_pos].clone();
-        
-        let new_id = Uuid::new_v4();
-        let dup_clip = TimelineClip {
-            id: new_id,
-            asset_id: original.asset_id,
-            name: format!("{}_copy", original.name),
-            start_time: original.start_time + original.duration,
-            duration: original.duration,
-            in_point: original.in_point,
-            speed: original.speed,
-            volume: original.volume,
-            muted: original.muted,
-            reversed: original.reversed,
-            scale: original.scale,
-            position_x: original.position_x,
-            position_y: original.position_y,
-            opacity: original.opacity,
-            text_content: original.text_content.clone(),
-            keyframes: Vec::new(),
-            param_values: original.param_values.clone(),
-        };
+        let track = self.root.children.get_mut(track_idx)?;
+        let clip_pos = track.children.iter().position(|c| c.id == clip_id)?;
+        let original = track.children[clip_pos].clone();
+        let orig_dur = clip_duration(&original);
 
-        track.clips.insert(clip_pos + 1, dup_clip);
+        let new_id = Uuid::new_v4();
+        let mut dup_clip = original.clone();
+        dup_clip.id = new_id;
+        dup_clip.name = format!("{}_copy", original.name);
+        dup_clip.timing.start = original.timing.start + orig_dur;
+        dup_clip.anim.keyframes.clear();
+
+        track.children.insert(clip_pos + 1, dup_clip);
+        if track_idx == 1 {
+            self.pack_video_track();
+        }
         self.recalculate_duration();
         Some(new_id)
     }
 
-    /// Menggeser posisi awal klip pada track
+    /// Menggeser posisi awal klip pada track (Track Video otomatis merapat ke klip sebelumnya).
     pub fn move_clip(&mut self, track_idx: usize, clip_id: Uuid, new_start_time: f64) -> bool {
-        if let Some(track) = self.tracks.get_mut(track_idx) {
-            if let Some(clip) = track.clips.iter_mut().find(|c| c.id == clip_id) {
-                clip.start_time = new_start_time.max(0.0);
-                self.recalculate_duration();
-                return true;
+        let mut moved = false;
+        if let Some(track) = self.root.children.get_mut(track_idx) {
+            if let Some(clip) = track.children.iter_mut().find(|c| c.id == clip_id) {
+                clip.timing.start = new_start_time.max(0.0);
+                moved = true;
             }
         }
-        false
+        if moved {
+            if track_idx == 1 {
+                self.pack_video_track();
+            }
+            self.recalculate_duration();
+        }
+        moved
     }
 
-    /// Mengatur trim kiri/kanan klip pada track
+    /// Memindahkan urutan klip Video pada Track 1 ke indeks target lalu merapatkan posisi secara magnetik.
+    pub fn reorder_video_clip(&mut self, clip_id: Uuid, target_index: usize) -> bool {
+        let Some(track) = self.root.children.get_mut(1) else {
+            return false;
+        };
+        let mut videos: Vec<Rona> = Vec::new();
+        let mut others: Vec<Rona> = Vec::new();
+        for c in track.children.drain(..) {
+            if matches!(c.body, RonaBody::Video { .. }) {
+                videos.push(c);
+            } else {
+                others.push(c);
+            }
+        }
+        videos.sort_by(|a, b| a.timing.start.total_cmp(&b.timing.start));
+
+        let Some(cur_idx) = videos.iter().position(|c| c.id == clip_id) else {
+            track.children.extend(videos);
+            track.children.extend(others);
+            return false;
+        };
+
+        let clip = videos.remove(cur_idx);
+        let insert_idx = target_index.min(videos.len());
+        videos.insert(insert_idx, clip);
+
+        let mut cursor = 0.0_f64;
+        for mut v in videos {
+            let dur = clip_duration(&v);
+            v.timing.start = cursor;
+            cursor += dur;
+            track.children.push(v);
+        }
+        track.children.extend(others);
+        self.recalculate_duration();
+        true
+    }
+
+    /// Mengatur trim kiri/kanan klip pada track (Track Video otomatis merapat tanpa celah).
     pub fn trim_clip(
         &mut self,
         track_idx: usize,
@@ -356,41 +961,153 @@ impl Timeline {
         new_duration: f64,
         new_in_point: f64,
     ) -> bool {
-        if let Some(track) = self.tracks.get_mut(track_idx) {
-            if let Some(clip) = track.clips.iter_mut().find(|c| c.id == clip_id) {
-                clip.start_time = new_start_time.max(0.0);
-                clip.duration = new_duration.max(0.2);
-                clip.in_point = new_in_point.max(0.0);
-                self.recalculate_duration();
-                return true;
+        let mut trimmed = false;
+        if let Some(track) = self.root.children.get_mut(track_idx) {
+            if let Some(clip) = track.children.iter_mut().find(|c| c.id == clip_id) {
+                clip.timing.start = new_start_time.max(0.0);
+                clip.timing.duration = Some(new_duration.max(0.2));
+                set_clip_in_point(clip, new_in_point);
+                trimmed = true;
             }
         }
-        false
+        if trimmed {
+            if track_idx == 1 {
+                self.pack_video_track();
+            }
+            self.recalculate_duration();
+        }
+        trimmed
     }
 
-    /// Mencari klip video aktif pada titik waktu tertentu
-    pub fn find_active_video_clip(&self, time: f64) -> Option<(&TimelineClip, f64)> {
-        // Track 1 adalah Track Video Utama
-        let video_track = self.tracks.iter().find(|t| t.kind == TrackKind::Video)?;
-        for clip in &video_track.clips {
-            if clip.contains_time(time) {
-                let src_time = clip.source_timestamp_at(time);
+    /// Mencari klip video aktif pada titik waktu tertentu.
+    pub fn find_active_video_clip(&self, time: f64) -> Option<(&Rona, f64)> {
+        let video_track = self
+            .root
+            .children
+            .iter()
+            .find(|t| track_kind(t) == TrackKind::Video)?;
+        for clip in &video_track.children {
+            if matches!(clip.body, RonaBody::Video { .. } | RonaBody::Image { .. })
+                && clip_contains_time(clip, time)
+            {
+                let src_time = clip_source_timestamp(clip, time);
                 return Some((clip, src_time));
             }
         }
         None
     }
+
+    /// Mengevaluasi seluruh proyek Reel pada waktu `time` via `rona_core::rona::evaluate_rona`.
+    pub fn evaluate_at(&self, time: f64) -> RenderPlan {
+        evaluate_rona(&self.root, time, &HashMap::new())
+    }
+
+    /// Menyimpan proyek Reel langsung ke file `.rnf`.
+    pub fn save_rnf(&self, path: &Path) -> Result<(), RonaError> {
+        let pkg = RonaPackage::new(self.root.clone());
+        core_save_rnf(path, &pkg)
+    }
+
+    /// Memuat proyek Reel dari file `.rnf`.
+    pub fn load_rnf(path: &Path) -> Result<Self, RonaError> {
+        let pkg = core_load_rnf(path)?;
+        Ok(Self {
+            root: pkg.root,
+            current_time: 0.0,
+            is_playing: false,
+            is_looping: false,
+            selected_track: 1,
+            selected_clip_id: None,
+        })
+    }
 }
 
-pub struct ReelEngine;
+/// Helper builder cepat untuk `TextBackground` dan `StrokeSpec` dari UI.
+pub fn make_text_bg(color: &str, radius: f32) -> TextBackground {
+    TextBackground {
+        paint: Paint::Solid(color.to_string()),
+        padding_x: 16.0,
+        padding_y: 8.0,
+        corner_radius: radius,
+    }
+}
 
-impl ReelEngine {
-    pub fn calculate_total_duration(timeline: &Timeline) -> f64 {
-        timeline
-            .tracks
-            .iter()
-            .flat_map(|t| t.clips.iter())
-            .map(|c| c.start_time + c.duration)
-            .fold(0.0, f64::max)
+pub fn make_text_stroke(color: &str, width: f32) -> StrokeSpec {
+    StrokeSpec {
+        paint: Paint::Solid(color.to_string()),
+        width,
+        ..Default::default()
+    }
+}
+
+pub fn make_text_shadow() -> DropShadow {
+    DropShadow {
+        color: "#000000AA".to_string(),
+        offset_x: 2.0,
+        offset_y: 2.0,
+        blur: 4.0,
+        spread: 0.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rona_core::rona::MotionPresetKind;
+
+    #[test]
+    fn rona_native_workspace_clip_lifecycle_and_rnf_roundtrip() {
+        let mut ws = ReelWorkspace::default();
+        assert_eq!(ws.tracks().len(), 3);
+
+        let v_id = ws.add_clip(1, new_video_clip("Intro.mp4", Some(Uuid::new_v4()), 4.0));
+        assert_ne!(v_id, Uuid::nil());
+
+        let (left_id, right_id) = ws.split_clip(1, v_id, 1.5).expect("split should succeed");
+        assert_ne!(left_id, right_id);
+        assert_eq!(ws.track(1).unwrap().children.len(), 2);
+
+        let dup_id = ws.duplicate_clip(1, right_id).expect("dup should succeed");
+        assert_eq!(ws.track(1).unwrap().children.len(), 3);
+        assert!(ws.move_clip(1, dup_id, 50.0));
+        // Magnetic track video: tidak boleh ada celah kosong, dup_id otomatis menempel di akhir klip sebelumnya
+        let v_clips = &ws.track(1).unwrap().children;
+        assert!((v_clips[2].timing.start - (v_clips[1].timing.start + clip_duration(&v_clips[1]))).abs() < 1e-6);
+        assert!(ws.trim_clip(1, left_id, 0.0, 1.2, 0.2));
+
+        let mut text_clip = new_text_clip("Halo Rona", default_text_body("Halo Rona"), 3.0);
+        text_clip.anim.in_preset = Some(rona_core::rona::MotionPreset {
+            kind: MotionPresetKind::PopIn,
+            duration: 0.5,
+            ..Default::default()
+        });
+        let t_id = ws.add_clip(0, text_clip);
+        let (_, tc) = ws.find_clip_mut(t_id).unwrap();
+        upsert_clip_keyframe(tc, 0.0, 1.0, 0.0, 0.0, 1.0);
+        upsert_clip_keyframe(tc, 1.0, 1.5, 50.0, -20.0, 0.8);
+        assert!(set_keyframe_easing(tc, 0.0, EasingKind::EaseOutBack));
+
+        let (_, tc_ref) = ws.find_clip(t_id).unwrap();
+        let tf = eval_clip_anim(tc_ref, 0.5);
+        assert!(tf.scale_x > 1.0);
+
+        let plan = ws.evaluate_at(0.5);
+        assert!(!plan.items.is_empty());
+
+        let tmp = std::env::temp_dir().join(format!("reel_ws_{}.rnf", Uuid::new_v4()));
+        ws.save_rnf(&tmp).expect("save_rnf should succeed");
+        let loaded = ReelWorkspace::load_rnf(&tmp).expect("load_rnf should succeed");
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(loaded.tracks().len(), 3);
+        assert!(ws.delete_clip(1, dup_id));
+
+        // Uji reorder_video_clip pada Track 1
+        assert!(ws.reorder_video_clip(right_id, 0));
+        let v_after = &ws.track(1).unwrap().children;
+        assert_eq!(v_after[0].id, right_id);
+        assert!((v_after[0].timing.start - 0.0).abs() < 1e-6);
+        assert_eq!(v_after[1].id, left_id);
+        assert!((v_after[1].timing.start - clip_duration(&v_after[0])).abs() < 1e-6);
     }
 }

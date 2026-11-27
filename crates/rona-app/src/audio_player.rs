@@ -82,12 +82,14 @@ impl AudioPreviewPlayer {
 
         let mut segments = Vec::new();
         for track_idx in [1usize, 2usize] {
-            if let Some(track) = workspace.timeline.tracks.get(track_idx) {
-                for clip in &track.clips {
-                    if clip.muted || clip.volume <= 0.01 || clip.duration <= 0.01 {
+            if let Some(track) = workspace.track(track_idx) {
+                for clip in &track.children {
+                    let dur = rona_reel::clip_duration(clip);
+                    let vol = rona_reel::clip_volume(clip);
+                    if rona_reel::clip_muted(clip) || vol <= 0.01 || dur <= 0.01 {
                         continue;
                     }
-                    let Some(aid) = clip.asset_id else {
+                    let Some(aid) = rona_reel::clip_asset_id(clip) else {
                         continue;
                     };
                     let Some(asset) = assets.get(&aid) else {
@@ -106,12 +108,12 @@ impl AudioPreviewPlayer {
                     if let Some(samples) = cached {
                         if !samples.is_empty() {
                             segments.push(AudioSegment {
-                                start_time: clip.start_time,
-                                end_time: clip.start_time + clip.duration,
-                                in_point: clip.in_point.max(0.0),
-                                speed: clip.speed.max(0.1),
-                                volume: clip.volume,
-                                reversed: clip.reversed,
+                                start_time: clip.timing.start,
+                                end_time: clip.timing.start + dur,
+                                in_point: rona_reel::clip_in_point(clip).max(0.0),
+                                speed: rona_reel::clip_speed(clip).max(0.1),
+                                volume: vol,
+                                reversed: rona_reel::clip_reversed(clip),
                                 samples,
                             });
                         }

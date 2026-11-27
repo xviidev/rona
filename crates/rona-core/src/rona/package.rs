@@ -1,0 +1,218 @@
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Cursor, Read, Write};
+use std::path::{Path, PathBuf};
+
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+use crate::RonaError;
+
+use super::{CanvasSpec, Rona, RonaKind};
+
+/// Metadata tingkat paket untuk file `.rnf` (Rona File).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RonaManifest {
+    pub format_version: u32,
+    #[serde(default = "default_manifest_version")]
+    pub version: u32,
+    pub id: Uuid,
+    #[serde(default)]
+    pub kind: RonaKind,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub canvas: CanvasSpec,
+    #[serde(default)]
+    pub duration: Option<f64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+fn default_manifest_version() -> u32 {
+    1
+}
+
+impl RonaManifest {
+    pub fn from_root(root: &Rona) -> Self {
+        let now = Utc::now().timestamp();
+        Self {
+            format_version: 1,
+            version: 1,
+            id: root.id,
+            kind: root.kind.clone(),
+            name: root.name.clone(),
+            description: String::new(),
+            author: String::new(),
+            tags: Vec::new(),
+            category: String::new(),
+            canvas: root.canvas.clone().unwrap_or_default(),
+            duration: root.timing.duration,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+}
+
+/// Bundel arsip `.rnf` terpadu yang menyimpan satu pohon `Rona` beserta aset & thumbnail.
+#[derive(Debug, Clone)]
+pub struct RonaPackage {
+    pub manifest: RonaManifest,
+    pub root: Rona,
+    pub assets: HashMap<String, Vec<u8>>,
+    pub thumbnail_png: Option<Vec<u8>>,
+}
+
+impl RonaPackage {
+    pub fn new(root: Rona) -> Self {
+        let manifest = RonaManifest::from_root(&root);
+        Self {
+            manifest,
+            root,
+            assets: HashMap::new(),
+            thumbnail_png: None,
+        }
+    }
+}
+
+/// Direktori default pengguna untuk menyimpan paket `.rnf` (`Documents/Rona/Library`).
+pub fn default_rona_dir() -> PathBuf {
+    let base = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("Documents").join("Rona").join("Library")
+}
+
+/// Direktori default elemen `.rnf` (`%APPDATA%/Evetry/Rona/elements`).
+pub fn default_elements_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|b| PathBuf::from(b).join("Evetry").join("Rona").join("elements"))
+}
+
+/// Menyimpan `RonaPackage` ke file `.rnf` berbasis arsip ZIP.
+pub fn save_rnf(path: &Path, pkg: &RonaPackage) -> Result<(), RonaError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let file = File::create(path)?;
+    let mut zip = ZipWriter::new(file);
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    let manifest_json = serde_json::to_vec_pretty(&pkg.manifest)?;
+    zip.start_file("manifest.json", opts)?;
+    zip.write_all(&manifest_json)?;
+
+    let rona_json = serde_json::to_vec_pretty(&pkg.root)?;
+    zip.start_file("rona.json", opts)?;
+    zip.write_all(&rona_json)?;
+
+    if let Some(ref thumb) = pkg.thumbnail_png {
+        zip.start_file("thumbnail.png", opts)?;
+        zip.write_all(thumb)?;
+    }
+
+    for (rel_path, bytes) in &pkg.assets {
+        let clean = rel_path.trim_start_matches('/').replace('\\', "/");
+        if clean.is_empty() || clean.contains("..") {
+            continue;
+        }
+        let archive_path = if clean.starts_with("assets/") {
+            clean
+        } else {
+            format!("assets/{clean}")
+        };
+        zip.start_file(&archive_path, opts)?;
+        zip.write_all(bytes)?;
+    }
+
+    zip.finish()?;
+    Ok(())
+}
+
+/// Membaca `RonaPackage` dari file `.rnf` di disk.
+pub fn load_rnf(path: &Path) -> Result<RonaPackage, RonaError> {
+    let bytes = std::fs::read(path)?;
+    load_rnf_bytes(&bytes)
+}
+
+/// Membaca `RonaPackage` dari buffer byte `.rnf` (berguna untuk aset bawaan/embedded).
+pub fn load_rnf_bytes(bytes: &[u8]) -> Result<RonaPackage, RonaError> {
+    let cursor = Cursor::new(bytes);
+    let mut zip = ZipArchive::new(cursor)?;
+
+    let mut manifest_bytes = Vec::new();
+    zip.by_name("manifest.json")
+        .map_err(|_| RonaError::InvalidPackage("manifest.json tidak ditemukan di .rnf".into()))?
+        .read_to_end(&mut manifest_bytes)?;
+    let manifest: RonaManifest = serde_json::from_slice(&manifest_bytes)?;
+
+    let mut rona_bytes = Vec::new();
+    zip.by_name("rona.json")
+        .map_err(|_| RonaError::InvalidPackage("rona.json tidak ditemukan di .rnf".into()))?
+        .read_to_end(&mut rona_bytes)?;
+    let root: Rona = serde_json::from_slice(&rona_bytes)?;
+
+    let mut thumbnail_png = None;
+    let mut assets = HashMap::new();
+
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i)?;
+        if entry.is_dir() {
+            continue;
+        }
+        let name = entry.name().replace('\\', "/");
+        if name == "thumbnail.png" {
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf)?;
+            thumbnail_png = Some(buf);
+        } else if let Some(rel) = name.strip_prefix("assets/") {
+            if !rel.is_empty() {
+                let mut buf = Vec::new();
+                entry.read_to_end(&mut buf)?;
+                assets.insert(rel.to_string(), buf);
+            }
+        }
+    }
+
+    Ok(RonaPackage {
+        manifest,
+        root,
+        assets,
+        thumbnail_png,
+    })
+}
+
+/// Memindai seluruh file `.rnf` di sebuah direktori dan mengembalikan `(PathBuf, RonaManifest)`.
+pub fn scan_rnf_dir(dir: &Path) -> Vec<(PathBuf, RonaManifest)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("rnf"))
+        {
+            if let Ok(pkg) = load_rnf(&path) {
+                out.push((path, pkg.manifest));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+    out
+}

@@ -75,10 +75,12 @@ pub struct ReelUiState {
     pub selected_media_id: Option<Uuid>,
     pub media_search: String,
     pub media_filter: MediaFilter,
-    pub elements: Vec<rona_core::element::LoadedElement>,
+    pub elements: Vec<rona_core::rona::RonaPackage>,
     pub timeline_px_per_sec: f32,
     pub preview_zoom: f32,
+    pub preview_pan: egui::Vec2,
     pub preview_fullscreen: bool,
+    pub transition_boundary: Option<(Uuid, Uuid, f64)>,
 }
 
 impl Default for ReelUiState {
@@ -93,7 +95,9 @@ impl Default for ReelUiState {
             elements: Vec::new(),
             timeline_px_per_sec: 56.0,
             preview_zoom: 1.0,
+            preview_pan: egui::Vec2::ZERO,
             preview_fullscreen: false,
+            transition_boundary: None,
         }
     }
 }
@@ -119,6 +123,7 @@ pub struct ReelActions {
     pub select_clip: Option<(usize, usize, Uuid)>,
     pub deselect_clip: bool,
     pub move_clip: Option<(usize, Uuid, f64)>,
+    pub reorder_video_clip: Option<(Uuid, usize)>,
     pub trim_clip: Option<(usize, Uuid, f64, f64, f64)>,
     /// `(track_idx, clip_id, scale, position_x, position_y)`
     pub transform_clip: Option<(usize, Uuid, f32, f32, f32)>,
@@ -130,4 +135,114 @@ pub struct ReelActions {
     pub move_keyframe: Option<(usize, Uuid, usize, f64)>,
     /// `(track_idx, clip_id, muted, reversed)`
     pub toggle_clip_flags: Option<(usize, Uuid, bool, bool)>,
+    pub set_clip_rotation: Option<(usize, Uuid, f32)>,
+    pub set_keyframe_easing: Option<(usize, Uuid, f64, rona_core::rona::EasingKind)>,
+    pub set_clip_motion: Option<(
+        usize,
+        Uuid,
+        Option<rona_core::rona::MotionPreset>,
+        Option<rona_core::rona::MotionPreset>,
+    )>,
+    pub add_text_preset: Option<(String, rona_core::rona::RonaBody)>,
+    pub update_text_clip: Option<(usize, Uuid, String, rona_core::rona::RonaBody)>,
+    pub add_transition_clip: Option<(
+        String,
+        rona_core::rona::TransitionKind,
+        f64,
+        f32,
+        rona_core::rona::EasingKind,
+    )>,
+    pub open_transition_boundary: Option<(Uuid, Uuid, f64, Option<Uuid>)>,
+    pub set_audio_fade_pan: Option<(usize, Uuid, f64, f64, f32)>,
+    pub update_document_settings: Option<(String, u32, u32, u32, Option<String>)>,
+    pub save_project_rnf: bool,
+    pub open_project_rnf: Option<std::path::PathBuf>,
+    pub new_project: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormaSection {
+    Templates,
+    Content,
+    Assets,
+    Text,
+    Shapes,
+    Layers,
+    Projects,
+}
+
+impl FormaSection {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Templates => "Desain",
+            Self::Content => "Konten",
+            Self::Assets => "Aset",
+            Self::Text => "Teks",
+            Self::Shapes => "Bentuk",
+            Self::Layers => "Lapisan",
+            Self::Projects => "Proyek",
+        }
+    }
+}
+
+pub struct FormaUiState {
+    pub active_section: FormaSection,
+    pub panel_open: bool,
+    pub canvas_zoom: f32,
+    pub canvas_pan: egui::Vec2,
+}
+
+impl Default for FormaUiState {
+    fn default() -> Self {
+        Self {
+            active_section: FormaSection::Templates,
+            panel_open: true,
+            canvas_zoom: 1.0,
+            canvas_pan: egui::Vec2::ZERO,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct FormaActions {
+    pub go_home: bool,
+    pub undo: bool,
+    pub redo: bool,
+    pub export_png: bool,
+    pub save_rnf: bool,
+    pub open_rnf: bool,
+    pub new_project: bool,
+    pub import_media: bool,
+    pub apply_template: Option<String>,
+    pub apply_palette: Option<&'static str>,
+    pub add_rect: Option<(String, f32, f32, &'static str, f32)>,
+    pub add_circle: Option<(String, f32, &'static str)>,
+    pub add_polygon: Option<(String, u32, f32, &'static str)>,
+    pub add_text: Option<(String, String, f32, &'static str, u16)>,
+    pub add_image: Option<Uuid>,
+    pub add_element: Option<Uuid>,
+    pub select_layer: Option<Uuid>,
+    pub deselect_layer: bool,
+    pub move_layer_pos: Option<(Uuid, f32, f32)>,
+    pub resize_layer: Option<(Uuid, f32, f32)>,
+    pub duplicate_layer: Option<Uuid>,
+    pub delete_layer: Option<Uuid>,
+    pub reorder_layer: Option<(Uuid, isize)>,
+    pub toggle_layer_visible: Option<Uuid>,
+    /// `(layer_id, fill_hex, opacity, rot_deg, corner_radius, stroke_opt)`
+    pub update_layer_style: Option<(
+        Uuid,
+        Option<String>,
+        Option<f32>,
+        Option<f32>,
+        Option<f32>,
+        Option<Option<(String, f32)>>,
+    )>,
+    /// `(layer_id, text, font_family, font_size, font_weight, italic, align)`
+    pub update_text_layer: Option<(Uuid, String, String, f32, u16, bool, rona_core::rona::TextAlign)>,
+    pub set_page_spec: Option<(u32, u32, String)>,
+    pub select_page: Option<usize>,
+    pub add_page: bool,
+    pub duplicate_page: bool,
+    pub delete_page: Option<usize>,
 }

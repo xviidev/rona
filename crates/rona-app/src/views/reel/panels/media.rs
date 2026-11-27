@@ -1,14 +1,16 @@
+use crate::components::button::{icon_button, icon_button_bg, ButtonSize};
 use crate::components::icons::Icon;
+use crate::components::panel::{panel_content, panel_header_tabs, panel_tab};
 use crate::state::{MediaFilter, ReelActions, ReelUiState};
 use crate::theme;
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 
 pub fn show(ui: &mut egui::Ui, ui_state: &mut ReelUiState, actions: &mut ReelActions) {
-    egui::Frame::NONE
-        .inner_margin(Margin::symmetric(14, 12))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 12.0;
+    panel_header_tabs(
+        ui,
+        "media_filter_tabs",
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
 
             if ui
                 .add(
@@ -46,44 +48,27 @@ pub fn show(ui: &mut egui::Ui, ui_state: &mut ReelUiState, actions: &mut ReelAct
                         );
                     });
                 });
+        },
+        |ui| {
+            for (target, icon, label) in [
+                (MediaFilter::All, None, "Semua"),
+                (MediaFilter::Video, Some(Icon::Film), "Video"),
+                (MediaFilter::Image, Some(Icon::Scan), "Foto"),
+                (MediaFilter::Audio, Some(Icon::Music), "Audio"),
+            ] {
+                if panel_tab(ui, icon, label, ui_state.media_filter == target) {
+                    ui_state.media_filter = target;
+                }
+            }
+        },
+    );
 
-            // Filter pills: Semua, Video, Foto, Audio
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                filter_pill(ui, &mut ui_state.media_filter, MediaFilter::All, None, "Semua");
-                filter_pill(
-                    ui,
-                    &mut ui_state.media_filter,
-                    MediaFilter::Video,
-                    Some(Icon::Film),
-                    "Video",
-                );
-                filter_pill(
-                    ui,
-                    &mut ui_state.media_filter,
-                    MediaFilter::Image,
-                    Some(Icon::Scan),
-                    "Foto",
-                );
-                filter_pill(
-                    ui,
-                    &mut ui_state.media_filter,
-                    MediaFilter::Audio,
-                    Some(Icon::Music),
-                    "Audio",
-                );
-            });
-
-            // Scroll khusus pada daftar media agar tombol impor, search, & filter tetap diam
-            egui::ScrollArea::vertical()
-                .id_salt("media_list_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if !ui_state.media_items.is_empty() {
+    panel_content(ui, "media_list_scroll", |ui, _| {
+        if !ui_state.media_items.is_empty() {
                         let query = ui_state.media_search.trim().to_ascii_lowercase();
                         let mut shown = 0usize;
 
-                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.spacing_mut().item_spacing.y = 6.0;
                         for item in &ui_state.media_items {
                             let matches_filter = match ui_state.media_filter {
                                 MediaFilter::All => true,
@@ -126,10 +111,12 @@ pub fn show(ui: &mut egui::Ui, ui_state: &mut ReelUiState, actions: &mut ReelAct
                                 egui::StrokeKind::Inside,
                             );
 
-                            // 1. MediaCover (64x38px aspect-video)
+                            // 1. MediaCover (persegi dengan padding tipis di kiri, atas, bawah)
+                            let thumb_pad = 2.0;
+                            let thumb_side = row_rect.height() - thumb_pad * 2.0;
                             let thumb_rect = egui::Rect::from_min_size(
-                                egui::pos2(row_rect.min.x + 8.0, row_rect.center().y - 19.0),
-                                Vec2::new(64.0, 38.0),
+                                egui::pos2(row_rect.min.x + thumb_pad, row_rect.min.y + thumb_pad),
+                                Vec2::splat(thumb_side),
                             );
                             p.rect_filled(
                                 thumb_rect,
@@ -156,7 +143,10 @@ pub fn show(ui: &mut egui::Ui, ui_state: &mut ReelUiState, actions: &mut ReelAct
                                         egui::pos2(1.0, y0 + h),
                                     )
                                 };
-                                p.image(tex.id(), thumb_rect, uv, Color32::WHITE);
+                                egui::Image::new((tex.id(), thumb_rect.size()))
+                                    .uv(uv)
+                                    .corner_radius(CornerRadius::same(theme::RADIUS_SM))
+                                    .paint_at(ui, thumb_rect);
                             } else {
                                 let (fallback_icon, tint) = match item.kind {
                                     rona_core::AssetKind::Video => {
@@ -181,94 +171,79 @@ pub fn show(ui: &mut egui::Ui, ui_state: &mut ReelUiState, actions: &mut ReelAct
 
                             // 2. Tombol Hapus & Add
                             let add_rect = egui::Rect::from_center_size(
-                                egui::pos2(row_rect.max.x - 20.0, row_rect.center().y),
-                                Vec2::splat(26.0),
+                                egui::pos2(row_rect.max.x - 22.0, row_rect.center().y),
+                                Vec2::splat(30.0),
                             );
                             let del_rect = egui::Rect::from_center_size(
-                                egui::pos2(add_rect.min.x - 17.0, row_rect.center().y),
-                                Vec2::splat(26.0),
+                                egui::pos2(add_rect.min.x - 19.0, row_rect.center().y),
+                                Vec2::splat(30.0),
                             );
 
-                            let add_resp = ui.interact(
-                                add_rect,
-                                ui.id().with(("media_add", item.id)),
-                                egui::Sense::click(),
-                            );
-                            let del_resp = ui.interact(
-                                del_rect,
-                                ui.id().with(("media_del", item.id)),
-                                egui::Sense::click(),
-                            );
+                            let (add_resp, del_resp) = ui
+                                .push_id(item.id, |ui| {
+                                    let mut add_ui = ui.new_child(
+                                        egui::UiBuilder::new().max_rect(add_rect),
+                                    );
+                                    let add_resp = icon_button_bg(
+                                        &mut add_ui,
+                                        Icon::Plus,
+                                        false,
+                                        ButtonSize::Medium,
+                                        theme::BG,
+                                        "Tambahkan ke Timeline",
+                                    );
+                                    let mut del_ui = ui.new_child(
+                                        egui::UiBuilder::new().max_rect(del_rect),
+                                    );
+                                    let del_resp = icon_button(
+                                        &mut del_ui,
+                                        Icon::Trash,
+                                        false,
+                                        ButtonSize::Medium,
+                                        "Hapus media (Del)",
+                                    );
+                                    (add_resp, del_resp)
+                                })
+                                .inner;
 
-                            let add_t = ui.ctx().animate_bool(add_resp.id, add_resp.hovered());
-                            let add_bg = theme::lerp_color(theme::CARD, theme::PRIMARY, add_t);
-                            let add_border =
-                                theme::lerp_color(theme::BORDER, theme::PRIMARY_HOVER, add_t);
-                            let add_tint = theme::lerp_color(
-                                theme::FOREGROUND,
-                                theme::PRIMARY_FOREGROUND,
-                                add_t,
-                            );
-                            p.rect(
-                                add_rect,
-                                CornerRadius::same(theme::RADIUS_MD),
-                                add_bg,
-                                Stroke::new(1.0, add_border),
-                                egui::StrokeKind::Inside,
-                            );
-                            Icon::Plus.image(14.0, add_tint).paint_at(
-                                ui,
-                                egui::Rect::from_center_size(add_rect.center(), Vec2::splat(14.0)),
-                            );
-
-                            let del_t = ui.ctx().animate_bool(del_resp.id, del_resp.hovered());
-                            let del_bg = theme::lerp_color(
-                                Color32::TRANSPARENT,
-                                Color32::from_rgb(0x3b, 0x18, 0x1c),
-                                del_t,
-                            );
-                            let del_tint = theme::lerp_color(
-                                theme::MUTED_FOREGROUND,
-                                Color32::from_rgb(0xf8, 0x71, 0x71),
-                                del_t,
-                            );
-                            p.rect_filled(del_rect, CornerRadius::same(theme::RADIUS_SM), del_bg);
-                            Icon::Trash.image(14.0, del_tint).paint_at(
-                                ui,
-                                egui::Rect::from_center_size(del_rect.center(), Vec2::splat(14.0)),
-                            );
-
-                            // 3. Judul + Meta
+                            // 3. Judul + Meta (dengan elipsis '...' jika kepanjangan)
                             let text_left = thumb_rect.max.x + 10.0;
                             let text_right = del_rect.min.x - 6.0;
-                            let text_clip = egui::Rect::from_min_max(
-                                egui::pos2(text_left, row_rect.min.y),
-                                egui::pos2(text_right.max(text_left), row_rect.max.y),
+                            let text_w = (text_right - text_left).max(10.0);
+                            let text_rect = egui::Rect::from_min_max(
+                                egui::pos2(text_left, row_rect.min.y + 10.0),
+                                egui::pos2(text_left + text_w, row_rect.max.y - 8.0),
                             );
-                            let tp = ui.painter_at(text_clip);
-                            tp.text(
-                                egui::pos2(text_left, row_rect.center().y - 8.0),
-                                egui::Align2::LEFT_CENTER,
-                                &item.title,
-                                egui::FontId::proportional(12.5),
-                                theme::FOREGROUND,
+                            let mut text_ui =
+                                ui.new_child(egui::UiBuilder::new().max_rect(text_rect));
+                            text_ui.spacing_mut().item_spacing.y = 2.0;
+                            text_ui.add(
+                                egui::Label::new(
+                                    RichText::new(&item.title)
+                                        .size(12.5)
+                                        .color(theme::FOREGROUND),
+                                )
+                                .selectable(false)
+                                .truncate(),
                             );
-                            tp.text(
-                                egui::pos2(text_left, row_rect.center().y + 9.0),
-                                egui::Align2::LEFT_CENTER,
-                                &item.meta,
-                                egui::FontId::proportional(11.0),
-                                theme::MUTED_FOREGROUND,
+                            text_ui.add(
+                                egui::Label::new(
+                                    RichText::new(&item.meta)
+                                        .size(11.0)
+                                        .color(theme::MUTED_FOREGROUND),
+                                )
+                                .selectable(false)
+                                .truncate(),
                             );
 
                             if row_resp.hovered() || add_resp.hovered() || del_resp.hovered() {
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
 
-                            if add_resp.on_hover_text("Tambahkan ke Timeline").clicked() {
+                            if add_resp.clicked() {
                                 ui_state.selected_media_id = Some(item.id);
                                 actions.add_clip_asset_id = Some(item.id);
-                            } else if del_resp.on_hover_text("Hapus media (Del)").clicked() {
+                            } else if del_resp.clicked() {
                                 actions.remove_media_asset_id = Some(item.id);
                             } else if row_resp.clicked() {
                                 ui_state.selected_media_id = Some(item.id);
@@ -285,56 +260,15 @@ pub fn show(ui: &mut egui::Ui, ui_state: &mut ReelUiState, actions: &mut ReelAct
                                 );
                             });
                         }
-                    } else {
-                        ui.add_space(20.0);
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new("Belum ada media.")
-                                    .size(12.5)
-                                    .color(theme::MUTED_FOREGROUND),
-                            );
-                        });
-                    }
-                });
-        });
-}
-
-fn filter_pill(
-    ui: &mut egui::Ui,
-    current: &mut MediaFilter,
-    target: MediaFilter,
-    icon: Option<Icon>,
-    label: &str,
-) {
-    let active = *current == target;
-    let fill = if active {
-        theme::ACCENT_ACTIVE
-    } else {
-        Color32::TRANSPARENT
-    };
-    let text_color = if active {
-        theme::FOREGROUND
-    } else {
-        theme::MUTED_FOREGROUND
-    };
-
-    let btn = if let Some(ic) = icon {
-        egui::Button::image_and_text(
-            ic.image(13.0, text_color),
-            RichText::new(label).size(11.5).color(text_color),
-        )
-    } else {
-        egui::Button::new(RichText::new(label).size(11.5).color(text_color))
-    }
-    .fill(fill)
-    .stroke(if active {
-        Stroke::new(1.0, theme::BORDER)
-    } else {
-        Stroke::NONE
-    })
-    .corner_radius(CornerRadius::same(theme::RADIUS_SM));
-
-    if ui.add(btn).clicked() {
-        *current = target;
-    }
+        } else {
+            ui.add_space(20.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new("Belum ada media.")
+                        .size(12.5)
+                        .color(theme::MUTED_FOREGROUND),
+                );
+            });
+        }
+    });
 }

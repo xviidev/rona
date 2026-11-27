@@ -12,3 +12,5 @@ serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 tracing.workspace = true
+resvg = "0.37.0"
+image.workspace = true

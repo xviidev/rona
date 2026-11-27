@@ -3105,6 +3105,8 @@ dependencies = [
 name = "rona-forma"
 version = "0.1.0"
 dependencies = [
+ "image",
+ "resvg",
  "rona-core",
  "serde",
  "serde_json",

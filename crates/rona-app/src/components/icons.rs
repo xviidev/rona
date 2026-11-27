@@ -30,6 +30,11 @@ pub enum Icon {
     Video,
     Close,
     Minimize,
+    DiamondPlus,
+    DiamondMinus,
+    Eyedrop,
+    Transition,
+    TransitionFade,
 }
 
 impl Icon {
@@ -65,6 +70,13 @@ impl Icon {
             Self::Video => egui::include_image!("../../assets/icons/video.svg"),
             Self::Close => egui::include_image!("../../assets/icons/x.svg"),
             Self::Minimize => egui::include_image!("../../assets/icons/minimize-2.svg"),
+            Self::DiamondPlus => egui::include_image!("../../assets/icons/diamon-plus.svg"),
+            Self::DiamondMinus => egui::include_image!("../../assets/icons/diamon-minus.svg"),
+            Self::Eyedrop => egui::include_image!("../../assets/icons/pipette.svg"),
+            Self::Transition => egui::include_image!("../../assets/icons/transition.svg"),
+            Self::TransitionFade => {
+                egui::include_image!("../../assets/icons/transition-fade.svg")
+            }
         }
     }
 

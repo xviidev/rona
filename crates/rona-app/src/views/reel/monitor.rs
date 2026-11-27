@@ -1,10 +1,9 @@
-use crate::components::button::icon_button;
+use crate::components::button::{icon_button, symbol_button, ButtonSize, IconButtonSize};
 use crate::components::icons::Icon;
 use crate::state::{ReelActions, ReelUiState};
 use crate::theme;
 use egui::{Color32, CornerRadius, Mesh, Pos2, RichText, Stroke, Vec2};
-use rona_core::element::LoadedElement;
-use rona_core::scene::{eval_keyframes, eval_layer_keyframes, SceneNode};
+use rona_core::rona::{eval_animation, EvalTransform, ParamKind, RonaBody, RonaPackage};
 use rona_reel::export::rasterize_svg_path_rgba;
 use rona_reel::ReelWorkspace;
 use std::collections::HashMap;
@@ -31,6 +30,7 @@ pub fn show(
     ui_state: &mut ReelUiState,
     workspace: &ReelWorkspace,
     preview_texture: Option<&egui::TextureHandle>,
+    preview_prev_texture: Option<&egui::TextureHandle>,
     actions: &mut ReelActions,
 ) {
     let avail = ui.available_size();
@@ -40,23 +40,94 @@ pub fn show(
     let fit_h = (viewport_rect.height() - 24.0).max(160.0);
     let fit_w = (fit_h * (9.0 / 16.0)).min((viewport_rect.width() - 16.0).max(90.0));
     let fit_h = fit_w * (16.0 / 9.0);
-    let zoom = ui_state.preview_zoom.clamp(0.25, 2.5);
+
+    // Zoom cubitan layar (Android/touch) atau scroll mouse langsung di area kerja kanvas,
+    // serta geser dua jari di touchscreen.
+    let mut zoom_req: Option<(f32, Pos2)> = None;
+    if let Some(mt) = ui.input(|i| i.multi_touch()) {
+        if viewport_rect.contains(mt.center_pos) {
+            if mt.translation_delta.length_sq() > 0.01 && ui_state.preview_zoom > 1.0 {
+                ui_state.preview_pan += mt.translation_delta;
+            }
+            if (mt.zoom_delta - 1.0).abs() > 0.001 {
+                zoom_req = Some((mt.zoom_delta, mt.center_pos));
+            }
+        }
+    }
+    if zoom_req.is_none() && ui.rect_contains_pointer(viewport_rect) {
+        let z_delta = ui.input(|i| i.zoom_delta());
+        if (z_delta - 1.0).abs() > 0.001 {
+            let anchor = ui
+                .ctx()
+                .pointer_latest_pos()
+                .unwrap_or_else(|| viewport_rect.center());
+            zoom_req = Some((z_delta, anchor));
+        } else {
+            let wheel_y = ui.input(|i| i.smooth_scroll_delta.y);
+            if wheel_y.abs() > 0.01 {
+                let factor = (1.0 + wheel_y * 0.003).clamp(0.75, 1.35);
+                let anchor = ui
+                    .ctx()
+                    .pointer_latest_pos()
+                    .unwrap_or_else(|| viewport_rect.center());
+                zoom_req = Some((factor, anchor));
+                ui.input_mut(|i| {
+                    i.smooth_scroll_delta.y = 0.0;
+                    i.raw_scroll_delta.y = 0.0;
+                });
+            }
+        }
+    }
+    if let Some((factor, anchor)) = zoom_req {
+        let old_zoom = ui_state.preview_zoom.clamp(0.25, 5.0);
+        let new_zoom = (old_zoom * factor).clamp(0.25, 5.0);
+        if (new_zoom - old_zoom).abs() > 0.001 {
+            let ratio = new_zoom / old_zoom;
+            let offset = anchor - viewport_rect.center();
+            ui_state.preview_pan = offset - (offset - ui_state.preview_pan) * ratio;
+            ui_state.preview_zoom = new_zoom;
+        }
+    }
+
+    // Geser area kerja saat mouse klik kiri ditahan di luar kanvas (atau drag tengah)
+    let pan_resp = ui.interact(
+        viewport_rect,
+        ui.id().with("preview_viewport_pan"),
+        egui::Sense::drag(),
+    );
+    if pan_resp.dragged() {
+        ui_state.preview_pan += pan_resp.drag_delta();
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    } else if ui.rect_contains_pointer(viewport_rect)
+        && ui.input(|i| i.pointer.middle_down())
+        && ui_state.preview_zoom > 1.0
+    {
+        ui_state.preview_pan += ui.input(|i| i.pointer.delta());
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    } else if pan_resp.hovered() && ui_state.preview_zoom > 1.0 {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    }
+
+    let zoom = ui_state.preview_zoom.clamp(0.25, 5.0);
     let frame_w = (fit_w * zoom).max(90.0);
     let frame_h = (fit_h * zoom).max(160.0);
 
-    // Canvas rect mengisi penuh hingga tepi viewport saat di-zoom
-    let full_canvas_rect =
-        egui::Rect::from_center_size(viewport_rect.center(), Vec2::new(frame_w, frame_h));
-    let rect = full_canvas_rect.intersect(viewport_rect);
-
-    // Scroll wheel di atas viewport untuk zoom preview
-    if ui.rect_contains_pointer(viewport_rect) {
-        let scroll_y = ui.input(|i| i.raw_scroll_delta.y);
-        if scroll_y.abs() > 0.5 && ui.input(|i| i.modifiers.ctrl || i.modifiers.command || zoom != 1.0) {
-            let factor = if scroll_y > 0.0 { 1.08 } else { 0.92 };
-            ui_state.preview_zoom = (ui_state.preview_zoom * factor).clamp(0.25, 2.5);
-        }
+    if zoom <= 1.0 {
+        ui_state.preview_pan = Vec2::ZERO;
+    } else {
+        let max_x = (frame_w - viewport_rect.width()).max(0.0) * 0.5 + viewport_rect.width() * 0.25;
+        let max_y =
+            (frame_h - viewport_rect.height()).max(0.0) * 0.5 + viewport_rect.height() * 0.25;
+        ui_state.preview_pan.x = ui_state.preview_pan.x.clamp(-max_x, max_x);
+        ui_state.preview_pan.y = ui_state.preview_pan.y.clamp(-max_y, max_y);
     }
+
+    // Canvas rect mengisi penuh hingga tepi viewport saat di-zoom
+    let full_canvas_rect = egui::Rect::from_center_size(
+        viewport_rect.center() + ui_state.preview_pan,
+        Vec2::new(frame_w, frame_h),
+    );
+    let rect = full_canvas_rect.intersect(viewport_rect);
 
     let painter = ui.painter_at(rect);
     painter.rect(
@@ -68,50 +139,172 @@ pub fn show(
     );
 
         let active_video_clip = workspace
-            .timeline
-            .tracks
-            .get(1)
+            .track(1)
             .and_then(|t| {
-                t.clips
+                t.children
                     .iter()
                     .enumerate()
-                    .find(|(_, c)| c.contains_time(workspace.current_time))
+                    .find(|(_, c)| rona_reel::clip_contains_time(c, workspace.current_time))
             });
 
-        let has_elements = workspace
-            .timeline
-            .tracks
-            .first()
-            .is_some_and(|t| t.clips.iter().any(|c| c.contains_time(workspace.current_time)));
+        let has_overlays = workspace.track(0).is_some_and(|t| {
+            t.children
+                .iter()
+                .any(|c| rona_reel::clip_contains_time(c, workspace.current_time))
+        });
 
+        let active_tr = rona_reel::active_transition_at(workspace, workspace.current_time);
         let mut video_box: Option<(usize, uuid::Uuid, egui::Rect, f32, f32, f32)> = None;
         if let Some(tex) = preview_texture {
             let inner = full_canvas_rect.shrink(1.0);
-            let (v_scale, v_px, v_py, v_opacity, v_info) =
+            let (v_sx, v_sy, v_px, v_py, v_rot_deg, v_opacity, v_info) =
                 if let Some((c_idx, vclip)) = active_video_clip {
-                    let (s, px, py, op) = vclip.eval_transform(workspace.current_time);
-                    (s, px, py, op, Some((c_idx, vclip.id)))
+                    let tf = rona_reel::eval_clip_anim(vclip, workspace.current_time);
+                    (
+                        tf.scale_x,
+                        tf.scale_y,
+                        tf.x,
+                        tf.y,
+                        tf.rotation_deg,
+                        tf.opacity,
+                        Some((c_idx, vclip.id)),
+                    )
                 } else {
-                    (1.0, 0.0, 0.0, 1.0, None)
+                    (1.0, 1.0, 0.0, 0.0, 0.0, 1.0, None)
                 };
-            let vw = inner.width() * v_scale;
-            let vh = inner.height() * v_scale;
+            let mut tr_scale = 1.0_f32;
+            let mut tr_dx = 0.0_f32;
+            let mut tr_alpha = 1.0_f32;
+            let mut tr_uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+            let mut tr_clip_rect = inner;
+            let mut dip_white_alpha = 0.0_f32;
+
+            let mut out_scale = 1.0_f32;
+            let mut out_dx = 0.0_f32;
+            let mut out_alpha = 1.0_f32;
+            let has_prev = preview_prev_texture.is_some();
+
+            if let Some((kind, p, dir_deg)) = active_tr {
+                use rona_core::rona::TransitionKind;
+                let tri = 1.0 - (p * 2.0 - 1.0).abs();
+                match kind {
+                    TransitionKind::Crossfade | TransitionKind::Blur => {
+                        tr_alpha = p;
+                        out_alpha = 1.0;
+                    }
+                    TransitionKind::DipToBlack => {
+                        if has_prev {
+                            if p < 0.5 {
+                                out_alpha = 1.0 - p * 2.0;
+                                tr_alpha = 0.0;
+                            } else {
+                                out_alpha = 0.0;
+                                tr_alpha = (p - 0.5) * 2.0;
+                            }
+                        } else {
+                            tr_alpha = 1.0 - tri;
+                        }
+                    }
+                    TransitionKind::DipToWhite => {
+                        if has_prev {
+                            if p < 0.5 {
+                                out_alpha = 1.0 - p * 2.0;
+                                tr_alpha = 0.0;
+                            } else {
+                                out_alpha = 0.0;
+                                tr_alpha = (p - 0.5) * 2.0;
+                            }
+                        } else {
+                            tr_alpha = 1.0 - tri;
+                        }
+                        dip_white_alpha = tri;
+                    }
+                    TransitionKind::Wipe => {
+                        let frac = p.clamp(0.01, 1.0);
+                        if dir_deg > 90.0 && dir_deg < 270.0 {
+                            tr_uv.min.x = 1.0 - frac;
+                            tr_clip_rect.min.x = inner.max.x - inner.width() * frac;
+                        } else {
+                            tr_uv.max.x = frac;
+                            tr_clip_rect.max.x = inner.min.x + inner.width() * frac;
+                        }
+                    }
+                    TransitionKind::Slide => {
+                        let sign = if dir_deg > 90.0 && dir_deg < 270.0 { 1.0 } else { -1.0 };
+                        tr_dx = inner.width() * (1.0 - p) * sign;
+                    }
+                    TransitionKind::Push => {
+                        let sign = if dir_deg > 90.0 && dir_deg < 270.0 { 1.0 } else { -1.0 };
+                        tr_dx = inner.width() * (1.0 - p) * sign;
+                        out_dx = -inner.width() * p * sign;
+                    }
+                    TransitionKind::ZoomIn => {
+                        tr_scale = 0.65 + 0.35 * p;
+                        tr_alpha = p;
+                        out_scale = 1.0 + 0.35 * p;
+                        out_alpha = 1.0 - p;
+                    }
+                    TransitionKind::ZoomOut => {
+                        tr_scale = 1.35 - 0.35 * p;
+                        tr_alpha = p;
+                        out_scale = 1.0 - 0.35 * p;
+                        out_alpha = 1.0 - p;
+                    }
+                    TransitionKind::Glitch => {
+                        tr_dx = ((p * 28.0).sin() * 18.0) * (1.0 - p);
+                        out_alpha = 1.0 - p;
+                        tr_alpha = p;
+                    }
+                    TransitionKind::CustomWgsl => {}
+                }
+            }
+
+            // Gambar klip sebelumnya (A) terlebih dahulu saat berada di dalam transisi
+            if let Some(prev_tex) = preview_prev_texture {
+                if active_tr.is_some() && out_alpha > 0.005 {
+                    let aw = inner.width() * v_sx * out_scale;
+                    let ah = inner.height() * v_sy * out_scale;
+                    let acenter = inner.center()
+                        + egui::vec2(
+                            v_px * (full_canvas_rect.width() / 1080.0) + out_dx,
+                            v_py * (full_canvas_rect.height() / 1920.0),
+                        );
+                    let arect = egui::Rect::from_center_size(acenter, Vec2::new(aw, ah));
+                    let a_uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                    let a_tint = Color32::from_white_alpha(
+                        (v_opacity * out_alpha).clamp(0.0, 1.0).mul_add(255.0, 0.0).round() as u8,
+                    );
+                    let ap = painter.with_clip_rect(inner);
+                    paint_rotated_uv_quad(&ap, prev_tex.id(), arect, a_uv, a_tint, v_rot_deg.to_radians());
+                }
+            }
+
+            let vw = inner.width() * v_sx * tr_scale;
+            let vh = inner.height() * v_sy * tr_scale;
             let vcenter = inner.center()
                 + egui::vec2(
-                    v_px * (full_canvas_rect.width() / 1080.0),
+                    v_px * (full_canvas_rect.width() / 1080.0) + tr_dx,
                     v_py * (full_canvas_rect.height() / 1920.0),
                 );
             let vrect = egui::Rect::from_center_size(vcenter, Vec2::new(vw, vh));
-            painter.image(
-                tex.id(),
-                vrect,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                Color32::from_white_alpha((v_opacity.clamp(0.0, 1.0) * 255.0).round() as u8),
+            let vp = painter.with_clip_rect(inner.intersect(tr_clip_rect));
+            let v_tint = Color32::from_white_alpha(
+                (v_opacity * tr_alpha).clamp(0.0, 1.0).mul_add(255.0, 0.0).round() as u8,
             );
-            if let Some((_, vid)) = v_info {
-                video_box = Some((1, vid, vrect, v_scale, v_px, v_py));
+            if tr_alpha > 0.005 {
+                paint_rotated_uv_quad(&vp, tex.id(), vrect, tr_uv, v_tint, v_rot_deg.to_radians());
             }
-        } else if !has_elements {
+            if dip_white_alpha > 0.01 {
+                painter.rect_filled(
+                    inner,
+                    CornerRadius::ZERO,
+                    Color32::from_white_alpha((dip_white_alpha * 255.0).round() as u8),
+                );
+            }
+            if let Some((_, vid)) = v_info {
+                video_box = Some((1, vid, vrect, v_sx, v_px, v_py));
+            }
+        } else if !has_overlays {
             let icon_rect = egui::Rect::from_center_size(
                 rect.center() - egui::vec2(0.0, 12.0),
                 Vec2::splat(28.0),
@@ -135,28 +328,55 @@ pub fn show(
             interactables.push((t_idx, 0, vid, vrect, vs, vpx, vpy));
         }
 
-        if let Some(el_track) = workspace.timeline.tracks.first() {
+        // Render overlay elemen `.rnf` dan klip Teks aktif pada Track 0 + kumpulkan bounding box untuk live controller
+        if let Some(overlay_track) = workspace.track(0) {
             let t = workspace.current_time;
-            for (c_idx, clip) in el_track.clips.iter().enumerate() {
-                if !clip.contains_time(t) {
+            for (c_idx, clip) in overlay_track.children.iter().enumerate() {
+                if !rona_reel::clip_contains_time(clip, t) {
                     continue;
                 }
-                if let Some(el_id) = clip.asset_id {
+                if matches!(clip.body, RonaBody::Text { .. }) {
+                    let mut body = clip.body.clone();
+                    if let Some([r, g, b]) = rona_reel::eval_clip_color(clip, t) {
+                        if let RonaBody::Text { ref mut fill, .. } = body {
+                            *fill = rona_core::rona::Bindable::Static(
+                                rona_core::rona::Paint::Solid(format!(
+                                    "#{:02x}{:02x}{:02x}",
+                                    r, g, b
+                                )),
+                            );
+                        }
+                    }
+                    let tf = rona_reel::eval_clip_anim(clip, t);
+                    let bbox = draw_text_overlay(
+                        &painter,
+                        full_canvas_rect,
+                        &body,
+                        &tf,
+                    );
+                    if bbox != egui::Rect::NOTHING {
+                        interactables.push((0, c_idx, clip.id, bbox, tf.scale_x, tf.x, tf.y));
+                    }
+                } else if let Some(el_id) = rona_reel::clip_asset_id(clip) {
                     if let Some(el) = ui_state.elements.iter().find(|e| e.manifest.id == el_id) {
-                        let local_t = (t - clip.start_time).max(0.0);
-                        let (k_scale, k_px, k_py, k_op) = clip.eval_transform(t);
-                        let color_rgb = resolve_clip_color_rgb(el, &clip.param_values);
+                        let dur = rona_reel::clip_duration(clip);
+                        let local_t = (t - clip.timing.start).max(0.0);
+                        let c_tf = rona_reel::eval_clip_anim(clip, t);
+                        let pv = rona_reel::clip_param_values(clip);
+                        let color_rgb = rona_reel::eval_clip_color(clip, t)
+                            .unwrap_or_else(|| resolve_clip_color_rgb(el, &pv));
                         let bbox = draw_element_overlay(
                             ui,
                             &painter,
                             full_canvas_rect,
                             el,
                             local_t,
-                            clip.duration,
-                            k_scale,
-                            k_px,
-                            k_py,
-                            k_op,
+                            dur,
+                            c_tf.scale_x,
+                            c_tf.x,
+                            c_tf.y,
+                            c_tf.rotation_deg,
+                            c_tf.opacity,
                             color_rgb,
                         );
                         interactables.push((
@@ -164,9 +384,9 @@ pub fn show(
                             c_idx,
                             clip.id,
                             bbox,
-                            k_scale,
-                            k_px,
-                            k_py,
+                            c_tf.scale_x,
+                            c_tf.x,
+                            c_tf.y,
                         ));
                     }
                 }
@@ -201,7 +421,7 @@ pub fn show(
                                 RichText::new(format!(
                                     "{} / {}",
                                     format_timecode(workspace.current_time),
-                                    format_timecode(workspace.timeline.duration)
+                                    format_timecode(workspace.duration())
                                 ))
                                 .monospace()
                                 .size(11.5)
@@ -210,7 +430,7 @@ pub fn show(
 
                             ui.separator();
 
-                            if icon_button(ui, Icon::SkipBack, false, "Ke awal").clicked() {
+                            if icon_button(ui, Icon::SkipBack, false, IconButtonSize::Medium, "Ke awal").clicked() {
                                 actions.skip_start = true;
                             }
 
@@ -244,10 +464,10 @@ pub fn show(
                                 actions.toggle_play = true;
                             }
 
-                            if icon_button(ui, Icon::SkipForward, false, "Ke akhir").clicked() {
+                            if icon_button(ui, Icon::SkipForward, false, IconButtonSize::Medium, "Ke akhir").clicked() {
                                 actions.skip_end = true;
                             }
-                            if icon_button(ui, Icon::Repeat, workspace.is_looping, "Ulangi (Loop)")
+                            if icon_button(ui, Icon::Repeat, workspace.is_looping, IconButtonSize::Medium, "Ulangi (Loop)")
                                 .clicked()
                             {
                                 actions.toggle_loop = true;
@@ -256,34 +476,35 @@ pub fn show(
                             if !is_mobile {
                                 ui.separator();
 
-                                let zoom_btn = |ui: &mut egui::Ui, lbl: &str, tip: &str| -> bool {
-                                    ui.add(
-                                        egui::Button::new(
-                                            RichText::new(lbl).size(11.0).color(theme::FOREGROUND),
-                                        )
-                                        .fill(theme::CARD)
-                                        .stroke(Stroke::new(1.0, theme::BORDER))
-                                        .corner_radius(CornerRadius::same(6))
-                                        .min_size(Vec2::new(22.0, 22.0)),
-                                    )
-                                    .on_hover_text(tip)
+                                if symbol_button(ui, "−", false, ButtonSize::Small, "Perkecil canvas")
                                     .clicked()
-                                };
-
-                                if zoom_btn(ui, "−", "Perkecil canvas") {
+                                {
                                     ui_state.preview_zoom =
                                         (ui_state.preview_zoom - 0.15).max(0.25);
                                 }
                                 let zoom_pct = (ui_state.preview_zoom * 100.0).round() as u32;
-                                if zoom_btn(
-                                    ui,
-                                    &format!("{}%", zoom_pct),
-                                    "Klik untuk reset Fit (100%)",
-                                ) {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(format!("{}%", zoom_pct))
+                                                .size(11.0)
+                                                .color(theme::FOREGROUND),
+                                        )
+                                        .fill(theme::CARD)
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+                                        .min_size(Vec2::new(38.0, 24.0)),
+                                    )
+                                    .on_hover_text("Klik untuk reset Fit (100%)")
+                                    .clicked()
+                                {
                                     ui_state.preview_zoom = 1.0;
+                                    ui_state.preview_pan = Vec2::ZERO;
                                 }
-                                if zoom_btn(ui, "+", "Perbesar canvas") {
-                                    ui_state.preview_zoom = (ui_state.preview_zoom + 0.15).min(2.5);
+                                if symbol_button(ui, "+", false, ButtonSize::Small, "Perbesar canvas")
+                                    .clicked()
+                                {
+                                    ui_state.preview_zoom = (ui_state.preview_zoom + 0.15).min(5.0);
                                 }
                             }
 
@@ -298,6 +519,7 @@ pub fn show(
                                 ui,
                                 fs_icon,
                                 ui_state.preview_fullscreen,
+                                IconButtonSize::Medium,
                                 if ui_state.preview_fullscreen {
                                     "Kecilkan layar (Esc)"
                                 } else {
@@ -321,21 +543,263 @@ fn format_timecode(secs: f64) -> String {
     format!("{:02}:{:05.2}", mins, rem)
 }
 
+fn parse_hex_color_with_alpha(hex: &str, alpha: f32) -> Color32 {
+    let s = hex.trim().trim_start_matches('#');
+    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+    if s.len() >= 6 {
+        let r = u8::from_str_radix(&s[0..2], 16).unwrap_or(255);
+        let g = u8::from_str_radix(&s[2..4], 16).unwrap_or(255);
+        let b = u8::from_str_radix(&s[4..6], 16).unwrap_or(255);
+        Color32::from_rgba_unmultiplied(r, g, b, a)
+    } else {
+        Color32::from_white_alpha(a)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_text_galley(
+    painter: &egui::Painter,
+    text: &str,
+    font_family: &str,
+    font_weight: u16,
+    italic: bool,
+    align: rona_core::rona::TextAlign,
+    font_px: f32,
+    max_width: f32,
+    extra_spacing: f32,
+    line_h: Option<f32>,
+    color: Color32,
+) -> std::sync::Arc<egui::Galley> {
+    let is_bold = font_weight >= 600;
+    let font_id = egui::FontId::new(
+        font_px,
+        theme::resolve_text_font_family(font_family, is_bold),
+    );
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = max_width;
+    job.halign = match align {
+        rona_core::rona::TextAlign::Left | rona_core::rona::TextAlign::Justify => egui::Align::LEFT,
+        rona_core::rona::TextAlign::Center => egui::Align::Center,
+        rona_core::rona::TextAlign::Right => egui::Align::RIGHT,
+    };
+    let format = egui::text::TextFormat {
+        font_id,
+        extra_letter_spacing: extra_spacing,
+        line_height: line_h,
+        color,
+        italics: italic,
+        ..Default::default()
+    };
+    job.append(text, 0.0, format);
+    painter.layout_job(job)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_overlay(
+    painter: &egui::Painter,
+    canvas_rect: egui::Rect,
+    body: &rona_core::rona::RonaBody,
+    tf: &EvalTransform,
+) -> egui::Rect {
+    let clip_scale = tf.scale_x;
+    let clip_pos_x = tf.x;
+    let clip_pos_y = tf.y;
+    let clip_opacity = tf.opacity;
+    let rot_rad = tf.rotation_deg.to_radians();
+
+    let rona_core::rona::RonaBody::Text {
+        text,
+        font_family,
+        font_size,
+        font_weight,
+        italic,
+        letter_spacing,
+        line_height,
+        align,
+        fill,
+        stroke,
+        background,
+        shadow,
+        ..
+    } = body
+    else {
+        return egui::Rect::NOTHING;
+    };
+    let full_text = text.fallback();
+    if full_text.is_empty() {
+        return egui::Rect::NOTHING;
+    }
+    let sliced: String = if tf.text_reveal < 0.999 {
+        let count = full_text.chars().count();
+        let visible = ((count as f32) * tf.text_reveal.clamp(0.0, 1.0)).round() as usize;
+        full_text.chars().take(visible).collect()
+    } else {
+        full_text.clone()
+    };
+    let raw_text = sliced.as_str();
+    if raw_text.is_empty() {
+        return egui::Rect::NOTHING;
+    }
+
+    let px_ratio = canvas_rect.width() / 1080.0;
+    let font_px = (tf.font_size.unwrap_or(*font_size) * clip_scale * px_ratio).max(8.0);
+    let fg = parse_hex_color_with_alpha(fill.fallback().primary_hex(), clip_opacity);
+    let max_width = (canvas_rect.width() * 0.88).max(40.0);
+    let extra_spacing = (*letter_spacing + tf.letter_spacing) * px_ratio * clip_scale;
+    let line_h = Some(font_px * line_height.clamp(0.7, 2.5));
+    let family = font_family.fallback();
+
+    let galley = make_text_galley(
+        painter,
+        raw_text,
+        family,
+        *font_weight,
+        *italic,
+        *align,
+        font_px,
+        max_width,
+        extra_spacing,
+        line_h,
+        fg,
+    );
+
+    let center = egui::pos2(
+        canvas_rect.center().x + clip_pos_x * px_ratio,
+        canvas_rect.center().y + clip_pos_y * (canvas_rect.height() / 1920.0),
+    );
+    let pad_x = if background.is_some() {
+        16.0 * px_ratio * clip_scale
+    } else {
+        4.0
+    };
+    let pad_y = if background.is_some() {
+        9.0 * px_ratio * clip_scale
+    } else {
+        4.0
+    };
+    let bbox = egui::Rect::from_center_size(
+        center,
+        galley.size() + Vec2::new(pad_x * 2.0, pad_y * 2.0),
+    );
+
+    let (sin_r, cos_r) = rot_rad.sin_cos();
+    let rot_pt = |p: Pos2| -> Pos2 {
+        if rot_rad.abs() <= 1e-4 {
+            return p;
+        }
+        let dx = p.x - center.x;
+        let dy = p.y - center.y;
+        Pos2::new(center.x + dx * cos_r - dy * sin_r, center.y + dx * sin_r + dy * cos_r)
+    };
+
+    if let Some(bg_spec) = background {
+        let bg = parse_hex_color_with_alpha(bg_spec.paint.primary_hex(), clip_opacity);
+        if rot_rad.abs() <= 1e-4 {
+            let r = (bg_spec.corner_radius * px_ratio * clip_scale).max(0.0) as u8;
+            painter.rect_filled(bbox, CornerRadius::same(r), bg);
+        } else {
+            let pts = vec![
+                rot_pt(bbox.left_top()),
+                rot_pt(bbox.right_top()),
+                rot_pt(bbox.right_bottom()),
+                rot_pt(bbox.left_bottom()),
+            ];
+            painter.add(egui::Shape::convex_polygon(pts, bg, Stroke::NONE));
+        }
+    }
+
+    let text_pos = egui::pos2(
+        match align {
+            rona_core::rona::TextAlign::Left | rona_core::rona::TextAlign::Justify => {
+                bbox.min.x + pad_x
+            }
+            rona_core::rona::TextAlign::Center => center.x,
+            rona_core::rona::TextAlign::Right => bbox.max.x - pad_x,
+        },
+        center.y - galley.size().y * 0.5,
+    );
+
+    let paint_galley = |pos: Pos2, g: std::sync::Arc<egui::Galley>, col: Color32| {
+        let rpos = rot_pt(pos);
+        if rot_rad.abs() <= 1e-4 {
+            painter.galley(pos, g, col);
+        } else {
+            painter.add(egui::epaint::TextShape::new(rpos, g, col).with_angle(rot_rad));
+        }
+    };
+
+    if shadow.is_some() {
+        let sh_c = Color32::from_black_alpha((160.0 * clip_opacity.clamp(0.0, 1.0)).round() as u8);
+        let sh_off = egui::vec2(2.0 * px_ratio * clip_scale, 2.0 * px_ratio * clip_scale);
+        let sh_galley = make_text_galley(
+            painter,
+            raw_text,
+            family,
+            *font_weight,
+            *italic,
+            *align,
+            font_px,
+            max_width,
+            extra_spacing,
+            line_h,
+            sh_c,
+        );
+        paint_galley(text_pos + sh_off, sh_galley, sh_c);
+    }
+
+    if let Some(sc_spec) = stroke {
+        let sc = parse_hex_color_with_alpha(sc_spec.paint.primary_hex(), clip_opacity);
+        let sw = (sc_spec.width * px_ratio * clip_scale * 0.45).clamp(0.8, 6.0);
+        let sc_galley = make_text_galley(
+            painter,
+            raw_text,
+            family,
+            *font_weight,
+            *italic,
+            *align,
+            font_px,
+            max_width,
+            extra_spacing,
+            line_h,
+            sc,
+        );
+        for (ox, oy) in [
+            (-sw, 0.0),
+            (sw, 0.0),
+            (0.0, -sw),
+            (0.0, sw),
+            (-sw * 0.7, -sw * 0.7),
+            (sw * 0.7, -sw * 0.7),
+            (-sw * 0.7, sw * 0.7),
+            (sw * 0.7, sw * 0.7),
+        ] {
+            paint_galley(text_pos + egui::vec2(ox, oy), sc_galley.clone(), sc);
+        }
+    }
+
+    // Simulasi bold ringan di egui bila font_weight >= 600
+    if *font_weight >= 600 {
+        paint_galley(
+            text_pos + egui::vec2((0.6 * px_ratio).max(0.4), 0.0),
+            galley.clone(),
+            fg,
+        );
+    }
+    paint_galley(text_pos, galley, fg);
+    bbox
+}
+
 fn resolve_clip_color_rgb(
-    el: &LoadedElement,
+    el: &RonaPackage,
     param_values: &HashMap<String, serde_json::Value>,
 ) -> [u8; 3] {
     let hex = param_values
         .get("color")
         .and_then(|v| v.as_str())
         .or_else(|| {
-            el.manifest.params.iter().find_map(|p| {
-                if p.key == "color" {
-                    if let rona_core::element::ElementParamKind::Color { default_hex } = &p.kind {
-                        Some(default_hex.as_str())
-                    } else {
-                        None
-                    }
+            el.root.params.iter().find_map(|p| {
+                if p.key == "color" && p.kind == ParamKind::Color {
+                    p.default_value.as_str()
                 } else {
                     None
                 }
@@ -358,21 +822,24 @@ fn draw_element_overlay(
     ui: &egui::Ui,
     painter: &egui::Painter,
     canvas_rect: egui::Rect,
-    el: &LoadedElement,
+    el: &RonaPackage,
     local_t: f64,
     clip_duration: f64,
     clip_scale: f32,
     clip_pos_x: f32,
     clip_pos_y: f32,
+    clip_rot_deg: f32,
     clip_opacity: f32,
     color_rgb: [u8; 3],
 ) -> egui::Rect {
-    let cw = el.definition.canvas.width.max(1) as f32;
-    let ch = el.definition.canvas.height.max(1) as f32;
+    let cw = el.manifest.canvas.width.max(1) as f32;
+    let ch = el.manifest.canvas.height.max(1) as f32;
 
-    let root_tf = eval_keyframes(&el.definition.keyframes, local_t, clip_duration);
-    let placement = &el.definition.placement;
+    let root_tf = eval_animation(&el.root.anim, local_t, clip_duration, &EvalTransform::default());
+    let placement = &el.root.placement;
     let width_ratio = placement.width_ratio.unwrap_or(0.4);
+    let x_ratio = placement.x_ratio.unwrap_or(0.5);
+    let y_ratio = placement.y_ratio.unwrap_or(0.5);
 
     let target_w = (canvas_rect.width() * width_ratio * root_tf.scale_x * clip_scale).max(4.0);
     let target_h = target_w * (ch / cw) * (root_tf.scale_y / root_tf.scale_x.max(0.001));
@@ -380,23 +847,23 @@ fn draw_element_overlay(
 
     let center = egui::pos2(
         canvas_rect.left()
-            + canvas_rect.width() * placement.x_ratio
+            + canvas_rect.width() * x_ratio
             + clip_pos_x * (canvas_rect.width() / 1080.0)
             + root_tf.x * px_per_unit,
         canvas_rect.top()
-            + canvas_rect.height() * placement.y_ratio
+            + canvas_rect.height() * y_ratio
             + clip_pos_y * (canvas_rect.height() / 1920.0)
             + root_tf.y * px_per_unit,
     );
     let base_rect = egui::Rect::from_center_size(center, Vec2::new(target_w, target_h));
 
-    for layer in &el.definition.layers {
-        if !layer.visible {
+    for layer in &el.root.children {
+        if !layer.timing.visible {
             continue;
         }
-        let layer_tf = eval_layer_keyframes(layer, local_t, clip_duration);
-        let alpha = (root_tf.opacity * layer_tf.opacity * placement.opacity * clip_opacity)
-            .clamp(0.0, 1.0);
+        let layer_tf =
+            eval_animation(&layer.anim, local_t, clip_duration, &EvalTransform::default());
+        let alpha = (root_tf.opacity * layer_tf.opacity * clip_opacity).clamp(0.0, 1.0);
         if alpha <= 0.01 {
             continue;
         }
@@ -409,15 +876,13 @@ fn draw_element_overlay(
             continue;
         }
 
-        let draw_rect = egui::Rect::from_min_size(
-            egui::pos2(
-                base_rect.min.x + u0 * target_w + layer_tf.x * px_per_unit,
-                base_rect.min.y + v0 * target_h + layer_tf.y * px_per_unit,
-            ),
-            Vec2::new(
-                (u1 - u0) * target_w * layer_tf.scale_x,
-                (v1 - v0) * target_h * layer_tf.scale_y,
-            ),
+        let seg_cx = base_rect.min.x + ((u0 + u1) * 0.5) * target_w + layer_tf.x * px_per_unit;
+        let seg_cy = base_rect.min.y + ((v0 + v1) * 0.5) * target_h + layer_tf.y * px_per_unit;
+        let seg_w = (u1 - u0) * target_w * layer_tf.scale_x;
+        let seg_h = (v1 - v0) * target_h * layer_tf.scale_y;
+        let draw_rect = egui::Rect::from_center_size(
+            egui::pos2(seg_cx, seg_cy),
+            Vec2::new(seg_w, seg_h),
         );
         let uv = egui::Rect::from_min_max(egui::pos2(u0, v0), egui::pos2(u1, v1));
         let tint = Color32::from_rgba_unmultiplied(
@@ -426,12 +891,19 @@ fn draw_element_overlay(
             color_rgb[2],
             (alpha * 255.0).round() as u8,
         );
-        let rot_rad = (root_tf.rotation_deg + layer_tf.rotation_deg).to_radians();
+        let rot_rad = (clip_rot_deg + root_tf.rotation_deg + layer_tf.rotation_deg).to_radians();
 
-        for (idx, node) in layer.nodes.iter().enumerate() {
-            if let SceneNode::Path { d, scale, .. } = node {
+        for (idx, node) in layer.children.iter().enumerate() {
+            if let RonaBody::Path { d, .. } = &node.body {
                 let key = format!("elem_tex_{}_{}_{}", el.manifest.id, layer.id, idx);
-                let tex_id = get_or_rasterize_svg_tex(ui.ctx(), &key, d, cw, ch, *scale);
+                let tex_id = get_or_rasterize_svg_tex(
+                    ui.ctx(),
+                    &key,
+                    d.fallback(),
+                    cw,
+                    ch,
+                    node.placement.scale_x,
+                );
                 if let Some(tid) = tex_id {
                     paint_rotated_uv_quad(painter, tid, draw_rect, uv, tint, rot_rad);
                 }
@@ -596,14 +1068,25 @@ fn handle_live_canvas_controller(
             }
 
             if drag_state.active_clip.is_some() {
-                if !drag_state.is_resize && pos_x.abs() < 12.0 {
-                    painter.line_segment(
-                        [
-                            Pos2::new(canvas_rect.center().x, canvas_rect.top()),
-                            Pos2::new(canvas_rect.center().x, canvas_rect.bottom()),
-                        ],
-                        Stroke::new(1.0, theme::REEL_INK.gamma_multiply(0.75)),
-                    );
+                if !drag_state.is_resize {
+                    if (bbox.center().x - canvas_rect.center().x).abs() < 2.5 {
+                        painter.line_segment(
+                            [
+                                Pos2::new(canvas_rect.center().x, canvas_rect.top()),
+                                Pos2::new(canvas_rect.center().x, canvas_rect.bottom()),
+                            ],
+                            Stroke::new(1.0, theme::REEL_INK.gamma_multiply(0.8)),
+                        );
+                    }
+                    if (bbox.center().y - canvas_rect.center().y).abs() < 2.5 {
+                        painter.line_segment(
+                            [
+                                Pos2::new(canvas_rect.left(), canvas_rect.center().y),
+                                Pos2::new(canvas_rect.right(), canvas_rect.center().y),
+                            ],
+                            Stroke::new(1.0, theme::REEL_INK.gamma_multiply(0.8)),
+                        );
+                    }
                 }
                 let hud_text = if drag_state.is_resize {
                     format!("{:.0}%", scale * 100.0)
@@ -711,9 +1194,15 @@ fn handle_live_canvas_controller(
             ) {
                 let delta = cur - origin;
                 let mut nx = drag_state.start_pos_x + delta.x * px_to_1080;
-                let ny = drag_state.start_pos_y + delta.y * py_to_1920;
+                let mut ny = drag_state.start_pos_y + delta.y * py_to_1920;
                 if nx.abs() < 12.0 {
                     nx = 0.0;
+                }
+                // Snap ke tengah vertikal kanvas (1920/2)
+                let cur_center_y_1920 =
+                    (drag_state.anchor_center.y - canvas_rect.center().y) * py_to_1920 + delta.y * py_to_1920;
+                if cur_center_y_1920.abs() < 12.0 {
+                    ny -= cur_center_y_1920;
                 }
                 actions.transform_clip = Some((t_idx, cid, drag_state.start_scale, nx, ny));
             }

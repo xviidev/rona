@@ -1,4 +1,4 @@
-use crate::components::button::icon_text_button;
+use crate::components::button::{icon_text_button, ButtonSize};
 use crate::components::icons::Icon;
 use crate::state::ReelActions;
 use crate::theme;
@@ -21,7 +21,9 @@ pub fn show(
         )
         .show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
-                if icon_text_button(ui, Icon::ArrowLeft, "Beranda", false).clicked() {
+                if icon_text_button(ui, Icon::ArrowLeft, "Beranda", false, ButtonSize::Medium)
+                    .clicked()
+                {
                     actions.go_home = true;
                 }
 
@@ -52,7 +54,9 @@ pub fn show(
                         } else {
                             "Ekspor"
                         };
-                        if icon_text_button(ui, Icon::Video, label, true).clicked() {
+                        if icon_text_button(ui, Icon::Video, label, true, ButtonSize::Medium)
+                            .clicked()
+                        {
                             actions.export_video = true;
                         }
                     });

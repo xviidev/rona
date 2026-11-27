@@ -1,0 +1,197 @@
+use rona_core::rona::{
+    Bindable, CanvasSpec, DropShadow, EasingKind, MotionPreset, MotionPresetKind, Paint, ParamDef,
+    ParamKind, Rona, RonaAnimation, RonaBody, RonaKind, RonaManifest, RonaPackage, RonaTiming,
+    StrokeSpec, TextAlign, TextBackground, VerticalAlign,
+};
+
+/// Kumpulan template teks `.rnf` bawaan (statis maupun animasi ala CapCut).
+pub fn builtin_text_templates() -> Vec<RonaPackage> {
+    vec![
+        make_text_template(
+            "Judul Besar",
+            "Bold · 64 px · Tengah",
+            "Judul Utama",
+            "Segoe UI",
+            64.0,
+            800,
+            "#ffffff",
+            None,
+            None,
+            None,
+            Some(MotionPreset {
+                kind: MotionPresetKind::PopIn,
+                duration: 0.4,
+                easing: EasingKind::EaseOutBack,
+                ..Default::default()
+            }),
+        ),
+        make_text_template(
+            "Subjudul",
+            "Medium · 40 px · Bersih",
+            "Subjudul Video",
+            "Segoe UI",
+            40.0,
+            500,
+            "#e4e4e7",
+            None,
+            None,
+            None,
+            Some(MotionPreset {
+                kind: MotionPresetKind::FadeIn,
+                duration: 0.35,
+                easing: EasingKind::EaseOut,
+                ..Default::default()
+            }),
+        ),
+        make_text_template(
+            "Teks Isi / Subtitle",
+            "32 px · Pill Gelap",
+            "Ketik teks di sini...",
+            "Segoe UI",
+            32.0,
+            500,
+            "#ffffff",
+            Some("#0c0c0f"),
+            None,
+            None,
+            None,
+        ),
+        make_text_template(
+            "Label Sorotan",
+            "Bold · 36 px · Pill Kuning",
+            "SOROTAN",
+            "Segoe UI",
+            36.0,
+            800,
+            "#0c0c0f",
+            Some("#fbbf24"),
+            None,
+            None,
+            Some(MotionPreset {
+                kind: MotionPresetKind::SlideIn,
+                duration: 0.35,
+                direction_deg: 180.0,
+                easing: EasingKind::EaseOutCubic,
+                ..Default::default()
+            }),
+        ),
+        make_text_template(
+            "Judul Outline",
+            "Black · 58 px · Garis Pinggir",
+            "TEKS TEBAL",
+            "Segoe UI",
+            58.0,
+            900,
+            "#ffffff",
+            None,
+            Some("#0c0c0f"),
+            Some(DropShadow::default()),
+            Some(MotionPreset {
+                kind: MotionPresetKind::Typewriter,
+                duration: 0.8,
+                easing: EasingKind::Linear,
+                ..Default::default()
+            }),
+        ),
+        make_text_template(
+            "Caseflip Hook Teks",
+            "Regular · 32 px · Figtree",
+            "Teks",
+            "Figtree",
+            32.0,
+            400,
+            "#ffffff",
+            None,
+            None,
+            None,
+            None,
+        ),
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_text_template(
+    name: &str,
+    description: &str,
+    default_text: &str,
+    font_family: &str,
+    font_size: f32,
+    font_weight: u16,
+    color: &str,
+    bg_color: Option<&str>,
+    stroke_color: Option<&str>,
+    shadow: Option<DropShadow>,
+    in_preset: Option<MotionPreset>,
+) -> RonaPackage {
+    let mut root = Rona::new(
+        RonaKind::Template,
+        name,
+        RonaBody::Text {
+            text: Bindable::param("text", default_text.to_string()),
+            font_family: Bindable::Static(font_family.to_string()),
+            font_size,
+            font_weight,
+            italic: false,
+            underline: false,
+            strikethrough: false,
+            uppercase: false,
+            letter_spacing: 0.0,
+            line_height: 1.2,
+            align: TextAlign::Center,
+            vertical_align: VerticalAlign::Middle,
+            wrap_width: Some(950.0),
+            ellipsis: false,
+            fill: Bindable::param("color", Paint::Solid(color.to_string())),
+            stroke: stroke_color.map(|sc| StrokeSpec {
+                paint: Paint::Solid(sc.to_string()),
+                width: 6.0,
+                ..Default::default()
+            }),
+            background: bg_color.map(|bg| TextBackground {
+                paint: Paint::Solid(bg.to_string()),
+                padding_x: 16.0,
+                padding_y: 8.0,
+                corner_radius: 10.0,
+            }),
+            shadow,
+        },
+    )
+    .with_timing(RonaTiming {
+        start: 0.0,
+        duration: Some(3.0),
+        ..Default::default()
+    })
+    .with_anim(RonaAnimation {
+        in_preset,
+        ..Default::default()
+    })
+    .with_canvas(CanvasSpec::default());
+
+    root.params.push(ParamDef {
+        key: "text".to_string(),
+        label: "Isi Teks".to_string(),
+        kind: ParamKind::Text,
+        default_value: serde_json::Value::String(default_text.to_string()),
+        group: None,
+        description: None,
+    });
+    root.params.push(ParamDef {
+        key: "color".to_string(),
+        label: "Warna Teks".to_string(),
+        kind: ParamKind::Color,
+        default_value: serde_json::Value::String(color.to_string()),
+        group: None,
+        description: None,
+    });
+
+    let mut manifest = RonaManifest::from_root(&root);
+    manifest.description = description.to_string();
+    manifest.category = "Text".to_string();
+
+    RonaPackage {
+        manifest,
+        root,
+        assets: Default::default(),
+        thumbnail_png: None,
+    }
+}

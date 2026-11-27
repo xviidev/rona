@@ -1,0 +1,504 @@
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// Nilai yang dapat diikat (bind) ke parameter eksternal agar satu `.rnf` dapat
+/// berfungsi sebagai template, elemen parametrik, maupun teks dinamis.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum Bindable<T> {
+    Static(T),
+    Param { param: String, fallback: T },
+}
+
+impl<T: Default> Default for Bindable<T> {
+    fn default() -> Self {
+        Self::Static(T::default())
+    }
+}
+
+impl<T> Bindable<T> {
+    pub fn static_val(v: T) -> Self {
+        Self::Static(v)
+    }
+
+    pub fn param(name: impl Into<String>, fallback: T) -> Self {
+        Self::Param {
+            param: name.into(),
+            fallback,
+        }
+    }
+
+    pub fn fallback(&self) -> &T {
+        match self {
+            Self::Static(v) | Self::Param { fallback: v, .. } => v,
+        }
+    }
+}
+
+impl Bindable<String> {
+    pub fn resolve(&self, params: &HashMap<String, serde_json::Value>) -> String {
+        match self {
+            Self::Static(v) => v.clone(),
+            Self::Param { param, fallback } => params
+                .get(param)
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| fallback.clone()),
+        }
+    }
+}
+
+impl Bindable<f32> {
+    pub fn resolve_f32(&self, params: &HashMap<String, serde_json::Value>) -> f32 {
+        match self {
+            Self::Static(v) => *v,
+            Self::Param { param, fallback } => params
+                .get(param)
+                .and_then(|v| v.as_f64())
+                .map(|n| n as f32)
+                .unwrap_or(*fallback),
+        }
+    }
+}
+
+impl Bindable<bool> {
+    pub fn resolve_bool(&self, params: &HashMap<String, serde_json::Value>) -> bool {
+        match self {
+            Self::Static(v) => *v,
+            Self::Param { param, fallback } => params
+                .get(param)
+                .and_then(|v| v.as_bool())
+                .unwrap_or(*fallback),
+        }
+    }
+}
+
+impl Bindable<Paint> {
+    pub fn resolve_paint(&self, params: &HashMap<String, serde_json::Value>) -> Paint {
+        match self {
+            Self::Static(p) => p.clone(),
+            Self::Param { param, fallback } => {
+                if let Some(val) = params.get(param) {
+                    if let Some(hex) = val.as_str() {
+                        return Paint::Solid(hex.to_string());
+                    }
+                    if let Ok(paint) = serde_json::from_value::<Paint>(val.clone()) {
+                        return paint;
+                    }
+                }
+                fallback.clone()
+            }
+        }
+    }
+}
+
+/// Titik henti warna pada gradien.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GradientStop {
+    pub offset: f32,
+    pub color: String,
+}
+
+/// Tipe pengisian warna (solid, linear, radial, atau conic gradient).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum Paint {
+    Solid(String),
+    LinearGradient {
+        #[serde(default)]
+        start: [f32; 2],
+        #[serde(default = "default_grad_end")]
+        end: [f32; 2],
+        #[serde(default)]
+        stops: Vec<GradientStop>,
+    },
+    RadialGradient {
+        #[serde(default = "default_half_pt")]
+        center: [f32; 2],
+        #[serde(default = "default_one")]
+        radius: f32,
+        #[serde(default)]
+        focal: Option<[f32; 2]>,
+        #[serde(default)]
+        stops: Vec<GradientStop>,
+    },
+    ConicGradient {
+        #[serde(default = "default_half_pt")]
+        center: [f32; 2],
+        #[serde(default)]
+        start_angle_deg: f32,
+        #[serde(default)]
+        stops: Vec<GradientStop>,
+    },
+}
+
+fn default_grad_end() -> [f32; 2] {
+    [1.0, 1.0]
+}
+
+fn default_half_pt() -> [f32; 2] {
+    [0.5, 0.5]
+}
+
+fn default_one() -> f32 {
+    1.0
+}
+
+impl Default for Paint {
+    fn default() -> Self {
+        Self::Solid("#FFFFFF".to_string())
+    }
+}
+
+impl Paint {
+    /// Mengambil representasi warna hex utama dari sebuah `Paint`.
+    pub fn primary_hex(&self) -> &str {
+        match self {
+            Self::Solid(c) => c.as_str(),
+            Self::LinearGradient { stops, .. }
+            | Self::RadialGradient { stops, .. }
+            | Self::ConicGradient { stops, .. } => stops
+                .first()
+                .map(|s| s.color.as_str())
+                .unwrap_or("#FFFFFF"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LineCap {
+    #[default]
+    Butt,
+    Round,
+    Square,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LineJoin {
+    #[default]
+    Miter,
+    Round,
+    Bevel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StrokeAlign {
+    #[default]
+    Center,
+    Inside,
+    Outside,
+}
+
+/// Spesifikasi garis tepi (stroke) yang lengkap.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StrokeSpec {
+    #[serde(default)]
+    pub paint: Paint,
+    #[serde(default = "default_stroke_width")]
+    pub width: f32,
+    #[serde(default)]
+    pub line_cap: LineCap,
+    #[serde(default)]
+    pub line_join: LineJoin,
+    #[serde(default = "default_miter_limit")]
+    pub miter_limit: f32,
+    #[serde(default)]
+    pub dash_array: Vec<f32>,
+    #[serde(default)]
+    pub dash_offset: f32,
+    #[serde(default)]
+    pub align: StrokeAlign,
+}
+
+fn default_stroke_width() -> f32 {
+    2.0
+}
+
+fn default_miter_limit() -> f32 {
+    4.0
+}
+
+impl Default for StrokeSpec {
+    fn default() -> Self {
+        Self {
+            paint: Paint::Solid("#000000".to_string()),
+            width: 2.0,
+            line_cap: LineCap::Butt,
+            line_join: LineJoin::Miter,
+            miter_limit: 4.0,
+            dash_array: Vec::new(),
+            dash_offset: 0.0,
+            align: StrokeAlign::Center,
+        }
+    }
+}
+
+/// Bayangan jatuh luar (drop shadow).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DropShadow {
+    #[serde(default = "default_shadow_color")]
+    pub color: String,
+    #[serde(default)]
+    pub offset_x: f32,
+    #[serde(default = "default_shadow_offset_y")]
+    pub offset_y: f32,
+    #[serde(default = "default_shadow_blur")]
+    pub blur: f32,
+    #[serde(default)]
+    pub spread: f32,
+}
+
+fn default_shadow_color() -> String {
+    "#00000080".to_string()
+}
+
+fn default_shadow_offset_y() -> f32 {
+    4.0
+}
+
+fn default_shadow_blur() -> f32 {
+    12.0
+}
+
+impl Default for DropShadow {
+    fn default() -> Self {
+        Self {
+            color: default_shadow_color(),
+            offset_x: 0.0,
+            offset_y: 4.0,
+            blur: 12.0,
+            spread: 0.0,
+        }
+    }
+}
+
+/// Bayangan dalam (inner shadow).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InnerShadow {
+    #[serde(default = "default_shadow_color")]
+    pub color: String,
+    #[serde(default)]
+    pub offset_x: f32,
+    #[serde(default = "default_shadow_offset_y")]
+    pub offset_y: f32,
+    #[serde(default = "default_shadow_blur")]
+    pub blur: f32,
+    #[serde(default)]
+    pub choke: f32,
+}
+
+/// Mode pencampuran (blend mode) antar node/layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BlendMode {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+    PlusLighter,
+}
+
+/// Efek visual & color grading yang dapat ditumpuk pada node `Rona`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FilterEffect {
+    Blur { radius: f32 },
+    MotionBlur { angle_deg: f32, distance: f32 },
+    Brightness { delta: f32 },
+    Contrast { factor: f32 },
+    Saturation { factor: f32 },
+    HueRotate { deg: f32 },
+    ColorTint { color: String, amount: f32 },
+    Vignette { intensity: f32, radius: f32 },
+    Sharpen { amount: f32 },
+    Pixelate { size: f32 },
+    ChromaticAberration { offset: f32, angle_deg: f32 },
+    Glow { color: String, radius: f32, intensity: f32 },
+    Noise { amount: f32, monochrome: bool },
+    Lut3D { asset_rel_path: String, intensity: f32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskKind {
+    #[default]
+    Alpha,
+    Luminance,
+    InvertedAlpha,
+}
+
+/// Spesifikasi masking menggunakan node lain.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MaskSpec {
+    pub mask_node_id: Option<Uuid>,
+    #[serde(default)]
+    pub kind: MaskKind,
+}
+
+/// Pemotongan tepi ternormalisasi (0.0 .. 1.0).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct CropRect {
+    pub left: f32,
+    pub right: f32,
+    pub top: f32,
+    pub bottom: f32,
+}
+
+/// Paket style visual yang dapat ditempelkan ke node `Rona` apa pun.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RonaStyle {
+    #[serde(default = "default_one")]
+    pub opacity: f32,
+    #[serde(default)]
+    pub blend_mode: BlendMode,
+    #[serde(default)]
+    pub fills: Vec<Paint>,
+    #[serde(default)]
+    pub strokes: Vec<StrokeSpec>,
+    #[serde(default)]
+    pub drop_shadows: Vec<DropShadow>,
+    #[serde(default)]
+    pub inner_shadows: Vec<InnerShadow>,
+    #[serde(default)]
+    pub filters: Vec<FilterEffect>,
+    #[serde(default)]
+    pub corner_radius: [f32; 4],
+    #[serde(default)]
+    pub clip_content: bool,
+    #[serde(default)]
+    pub crop: Option<CropRect>,
+    #[serde(default)]
+    pub mask: Option<MaskSpec>,
+}
+
+impl Default for RonaStyle {
+    fn default() -> Self {
+        Self {
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            fills: Vec::new(),
+            strokes: Vec::new(),
+            drop_shadows: Vec::new(),
+            inner_shadows: Vec::new(),
+            filters: Vec::new(),
+            corner_radius: [0.0; 4],
+            clip_content: false,
+            crop: None,
+            mask: None,
+        }
+    }
+}
+
+/// Definisi parameter yang diekspos oleh dokumen `.rnf` (template / elemen / efek).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParamDef {
+    pub key: String,
+    pub label: String,
+    pub kind: ParamKind,
+    pub default_value: serde_json::Value,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ParamKind {
+    Text,
+    RichText,
+    Color,
+    Number {
+        min: f64,
+        max: f64,
+        #[serde(default = "default_step")]
+        step: f64,
+    },
+    Boolean,
+    Select {
+        options: Vec<String>,
+    },
+    Asset,
+    Font,
+    Vec2,
+    Duration,
+}
+
+fn default_step() -> f64 {
+    0.01
+}
+
+/// Mengurai string hex `#RRGGBB`, `#RRGGBBAA`, atau `#RGB` menjadi `[r, g, b, a]`.
+pub fn parse_hex_rgba(hex: &str) -> Option<[u8; 4]> {
+    let s = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
+    match s.len() {
+        3 => {
+            let r = u8::from_str_radix(&s[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&s[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&s[2..3], 16).ok()? * 17;
+            Some([r, g, b, 255])
+        }
+        6 => {
+            let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+            Some([r, g, b, 255])
+        }
+        8 => {
+            let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+            let a = u8::from_str_radix(&s[6..8], 16).ok()?;
+            Some([r, g, b, a])
+        }
+        _ => None,
+    }
+}
+
+pub fn format_rgba_hex([r, g, b, a]: [u8; 4]) -> String {
+    if a == 255 {
+        format!("#{r:02X}{g:02X}{b:02X}")
+    } else {
+        format!("#{r:02X}{g:02X}{b:02X}{a:02X}")
+    }
+}
+
+/// Interpolasi linear dua warna hex dengan rasio `t` (`0.0..=1.0`).
+pub fn lerp_hex_color(a: &str, b: &str, t: f32) -> String {
+    let t = t.clamp(0.0, 1.0);
+    let Some(ca) = parse_hex_rgba(a) else {
+        return b.to_string();
+    };
+    let Some(cb) = parse_hex_rgba(b) else {
+        return a.to_string();
+    };
+    let lerp_ch = |x: u8, y: u8| -> u8 {
+        ((x as f32) + ((y as f32) - (x as f32)) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    format_rgba_hex([
+        lerp_ch(ca[0], cb[0]),
+        lerp_ch(ca[1], cb[1]),
+        lerp_ch(ca[2], cb[2]),
+        lerp_ch(ca[3], cb[3]),
+    ])
+}
