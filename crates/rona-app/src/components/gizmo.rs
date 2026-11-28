@@ -247,3 +247,30 @@ pub fn draw_selection_gizmo(
         bottom_resp,
     }
 }
+
+/// Menguji apakah `pos` berada di dalam `rect` yang diputar `rot_deg` derajat terhadap pusatnya.
+pub fn hit_rotated_rect(rect: Rect, rot_deg: f32, pos: Pos2) -> bool {
+    if rot_deg.abs() <= 1e-3 {
+        return rect.expand(6.0).contains(pos);
+    }
+    let rad = -rot_deg.to_radians();
+    let (sin_r, cos_r) = rad.sin_cos();
+    let c = rect.center();
+    let dx = pos.x - c.x;
+    let dy = pos.y - c.y;
+    let local = Pos2::new(c.x + dx * cos_r - dy * sin_r, c.y + dx * sin_r + dy * cos_r);
+    rect.expand(6.0).contains(local)
+}
+
+/// Menghitung jarak proyeksi `pos` terhadap `center` sepanjang sumbu lokal X (`horizontal = true`) atau Y yang sudah terotasi.
+pub fn rotated_axis_dist(pos: Pos2, center: Pos2, rot_deg: f32, horizontal: bool) -> f32 {
+    let rad = rot_deg.to_radians();
+    let (sin_r, cos_r) = rad.sin_cos();
+    let dx = pos.x - center.x;
+    let dy = pos.y - center.y;
+    if horizontal {
+        (dx * cos_r + dy * sin_r).abs()
+    } else {
+        (-dx * sin_r + dy * cos_r).abs()
+    }
+}

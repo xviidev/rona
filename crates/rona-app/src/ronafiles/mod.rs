@@ -6,7 +6,7 @@ use std::path::Path;
 
 use rona_core::{default_elements_dir, load_rnf, save_rnf, scan_rnf_dir, RonaPackage};
 
-pub const BUILTIN_RNF_VERSION: u32 = 9;
+pub const BUILTIN_RNF_VERSION: u32 = 10;
 
 /// Memastikan seluruh elemen `.rnf` bawaan tersedia di `%APPDATA%/Evetry/Rona/elements/`
 /// lalu memindai seluruh `.rnf` dari direktori tersebut.

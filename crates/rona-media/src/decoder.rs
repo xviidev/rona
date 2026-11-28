@@ -17,7 +17,10 @@ impl VideoDecoder {
             target_width, target_height, target_width, target_height
         );
         let mut child = Command::new("ffmpeg")
-            .arg("-ss").arg(format!("{:.3}", timestamp_sec))
+            .arg("-probesize").arg("32768")
+            .arg("-analyzeduration").arg("0")
+            .arg("-fflags").arg("+nobuffer")
+            .arg("-ss").arg(format!("{:.3}", timestamp_sec.max(0.0)))
             .arg("-i").arg(video_path.as_ref())
             .arg("-vframes").arg("1")
             .arg("-vf").arg(&vf)

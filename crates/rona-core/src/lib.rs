@@ -25,7 +25,10 @@ pub use package::{
     RonaManifest, RonaPackage,
 };
 pub use presets::{ColorPaletteSpec, CANVAS_PRESETS, COLOR_PALETTES, DEFAULT_FONT_FAMILIES};
-pub use render::{evaluate_rona, AudioMixItem, RenderItem, RenderPlan, ResolvedNodeBody};
+pub use render::{
+    evaluate_rona, evaluate_rona_with_duration, AudioMixItem, RenderItem, RenderPlan,
+    ResolvedNodeBody,
+};
 pub use style::{
     format_rgba_hex, lerp_hex_color, parse_hex_rgba, Bindable, BlendMode, CropRect, DropShadow,
     FilterEffect, GradientStop, InnerShadow, LineCap, LineJoin, MaskKind, MaskSpec, Paint,

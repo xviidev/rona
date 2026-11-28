@@ -279,7 +279,7 @@ pub fn show(
     let mut cache_dirty = false;
     let mut font_bufs_opt: Option<Vec<Vec<u8>>> = None;
 
-    let mut bboxes: Vec<(Uuid, egui::Rect, f32, f32, f32, f32)> = Vec::new();
+    let mut bboxes: Vec<(Uuid, egui::Rect, f32, f32, f32, f32, f32)> = Vec::new();
 
     for layer in &page.children {
         if !layer.timing.visible {
@@ -289,7 +289,54 @@ pub fn show(
         if op <= 0.005 {
             continue;
         }
-        let (bw, bh) = layer_bounds(layer);
+        let (bw, bh) = if let RonaBody::Text {
+            text,
+            font_family,
+            font_size,
+            font_weight,
+            italic,
+            line_height,
+            align,
+            wrap_width,
+            ..
+        } = &layer.body
+        {
+            let font_bufs = font_bufs_opt.get_or_insert_with(|| {
+                workspace
+                    .root
+                    .fonts
+                    .iter()
+                    .filter_map(|f| {
+                        if !f.rel_path.is_empty() {
+                            if let Ok(bytes) = std::fs::read(&f.rel_path) {
+                                return Some(bytes);
+                            }
+                        }
+                        rona_render::load_font_family_bytes(&f.family, f.weight >= 600, f.italic)
+                    })
+                    .collect()
+            });
+            let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
+            let spec = rona_render::TextStyleSpec {
+                text: text.fallback(),
+                font_family: font_family.fallback(),
+                font_size: (*font_size).max(1.0),
+                line_height: (*line_height).clamp(0.7, 2.5),
+                font_weight: *font_weight,
+                italic: *italic,
+                align: *align,
+                wrap_width: *wrap_width,
+                color_rgba: [255, 255, 255, 255],
+            };
+            let m = rona_render::measure_text_layout(&spec, &font_refs);
+            if m.width > 1.0 && m.height > 1.0 {
+                (m.width + 16.0, m.height + 12.0)
+            } else {
+                layer_bounds(layer)
+            }
+        } else {
+            layer_bounds(layer)
+        };
         let lw = bw * layer.placement.scale_x.abs() * scale_px;
         let lh = bh * layer.placement.scale_y.abs() * scale_px;
         let lcenter = Pos2::new(
@@ -403,6 +450,7 @@ pub fn show(
             layer.placement.y,
             layer.placement.scale_x,
             layer.placement.scale_y,
+            layer.placement.rotation_deg,
         ));
     }
 
@@ -416,11 +464,9 @@ pub fn show(
     let resp = ui.interact(canvas_rect, drag_id, egui::Sense::click_and_drag());
 
     if let Some(sid) = workspace.selected_layer_id {
-        if let Some(&(_, srect, px, py, sx, sy)) = bboxes.iter().find(|(id, _, _, _, _, _)| *id == sid) {
-            let cur_rot = workspace
-                .selected_layer()
-                .map(|l| l.placement.rotation_deg)
-                .unwrap_or(0.0);
+        if let Some(&(_, srect, px, py, sx, sy, cur_rot)) =
+            bboxes.iter().find(|(id, _, _, _, _, _, _)| *id == sid)
+        {
             let gz = draw_selection_gizmo(ui, &painter, srect, cur_rot, ("forma_gizmo", sid));
             if gz.delete_clicked {
                 actions.delete_layer = Some(sid);
@@ -501,11 +547,13 @@ pub fn show(
             ] {
                 if edge_resp.drag_started() {
                     if let Some(pos) = edge_resp.interact_pointer_pos() {
-                        let d = if axis == 1 {
-                            (pos.x - srect.center().x).abs().max(8.0)
-                        } else {
-                            (pos.y - srect.center().y).abs().max(8.0)
-                        };
+                        let d = crate::components::gizmo::rotated_axis_dist(
+                            pos,
+                            srect.center(),
+                            cur_rot,
+                            axis == 1,
+                        )
+                        .max(8.0);
                         drag = FormaDragState {
                             layer_id: Some(sid),
                             is_resize: true,
@@ -515,7 +563,7 @@ pub fn show(
                             start_y: py,
                             start_sx: sx,
                             start_sy: sy,
-                            start_rot: 0.0,
+                            start_rot: cur_rot,
                             start_angle: 0.0,
                             anchor_center: srect.center(),
                             start_dist: d,
@@ -524,11 +572,13 @@ pub fn show(
                 }
                 if edge_resp.dragged() && drag.is_resize && drag.resize_axis == axis {
                     if let Some(pos) = edge_resp.interact_pointer_pos() {
-                        let cur = if axis == 1 {
-                            (pos.x - drag.anchor_center.x).abs().max(4.0)
-                        } else {
-                            (pos.y - drag.anchor_center.y).abs().max(4.0)
-                        };
+                        let cur = crate::components::gizmo::rotated_axis_dist(
+                            pos,
+                            drag.anchor_center,
+                            drag.start_rot,
+                            axis == 1,
+                        )
+                        .max(4.0);
                         let ratio = (cur / drag.start_dist).clamp(0.1, 8.0);
                         if axis == 1 {
                             actions.resize_layer = Some((sid, drag.start_sx * ratio, drag.start_sy));
@@ -548,8 +598,12 @@ pub fn show(
 
     if resp.drag_started() {
         if let Some(pos) = resp.interact_pointer_pos() {
-            if let Some(&(lid, lrect, px, py, sx, sy)) =
-                bboxes.iter().rev().find(|(_, r, _, _, _, _)| r.expand(6.0).contains(pos))
+            if let Some(&(lid, lrect, px, py, sx, sy, rot_deg)) = bboxes
+                .iter()
+                .rev()
+                .find(|(_, r, _, _, _, _, rot)| {
+                    crate::components::gizmo::hit_rotated_rect(*r, *rot, pos)
+                })
             {
                 actions.select_layer = Some(lid);
                 drag = FormaDragState {
@@ -561,7 +615,7 @@ pub fn show(
                     start_y: py,
                     start_sx: sx,
                     start_sy: sy,
-                    start_rot: 0.0,
+                    start_rot: rot_deg,
                     start_angle: 0.0,
                     anchor_center: lrect.center(),
                     start_dist: 1.0,
@@ -570,9 +624,9 @@ pub fn show(
         }
     } else if resp.clicked() {
         if let Some(pos) = resp.interact_pointer_pos() {
-            if let Some(&(lid, _, _, _, _, _)) =
-                bboxes.iter().rev().find(|(_, r, _, _, _, _)| r.expand(6.0).contains(pos))
-            {
+            if let Some(&(lid, _, _, _, _, _, _)) = bboxes.iter().rev().find(|(_, r, _, _, _, _, rot)| {
+                crate::components::gizmo::hit_rotated_rect(*r, *rot, pos)
+            }) {
                 actions.select_layer = Some(lid);
             } else {
                 actions.deselect_layer = true;

@@ -80,10 +80,10 @@ enum ImportEvent {
     Finished(Vec<Result<ImportedMediaPayload, String>>),
 }
 
-const PREVIEW_CACHE_CAP: usize = 180; // ~165 MB untuk 180 frame 360x640 RGBA
+const PREVIEW_CACHE_CAP: usize = 240; // ~220 MB untuk 240 frame 360x640 RGBA
 
 struct PreviewFrameCache {
-    map: HashMap<(PathBuf, i64), Vec<u8>>,
+    map: HashMap<(PathBuf, i64), Arc<Vec<u8>>>,
     order: VecDeque<(PathBuf, i64)>,
 }
 
@@ -95,11 +95,23 @@ impl PreviewFrameCache {
         }
     }
 
-    fn get(&self, path: &PathBuf, bucket: i64) -> Option<&Vec<u8>> {
-        self.map.get(&(path.clone(), bucket))
+    fn get(&self, path: &PathBuf, bucket: i64) -> Option<(i64, Arc<Vec<u8>>)> {
+        self.map
+            .get(&(path.clone(), bucket))
+            .map(|b| (bucket, Arc::clone(b)))
     }
 
-    fn insert(&mut self, path: PathBuf, bucket: i64, bytes: Vec<u8>) {
+    fn get_nearest(&self, path: &PathBuf, bucket: i64) -> Option<(i64, Arc<Vec<u8>>)> {
+        for delta in [0i64, -1, 1, -2, 2, -3, 3] {
+            let b = bucket + delta;
+            if let Some(hit) = self.get(path, b) {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, path: PathBuf, bucket: i64, bytes: Arc<Vec<u8>>) {
         let key = (path, bucket);
         if self.map.contains_key(&key) {
             return;
@@ -114,20 +126,24 @@ impl PreviewFrameCache {
     }
 }
 
+struct PreviewStreamSlot {
+    path: PathBuf,
+    stop: Arc<AtomicBool>,
+}
+
 struct PreviewWorker {
-    latest_req: Arc<(Mutex<Option<(PathBuf, f64)>>, Condvar)>,
-    frame_tx: mpsc::Sender<(PathBuf, i64, Vec<u8>)>,
-    frame_rx: Receiver<(PathBuf, i64, Vec<u8>)>,
-    last_requested: Option<(PathBuf, i64)>,
-    stream_stop: Option<Arc<AtomicBool>>,
-    stream_clip: Option<(Uuid, f64)>,
+    req_queue: Arc<(Mutex<VecDeque<(PathBuf, i64, f64)>>, Condvar)>,
+    frame_tx: mpsc::Sender<(PathBuf, i64, Arc<Vec<u8>>)>,
+    frame_rx: Receiver<(PathBuf, i64, Arc<Vec<u8>>)>,
+    in_flight: Vec<(PathBuf, i64)>,
+    streams: HashMap<Uuid, PreviewStreamSlot>,
     cache: PreviewFrameCache,
 }
 
 impl PreviewWorker {
     fn spawn(ctx: egui::Context) -> Self {
-        let latest_req = Arc::new((Mutex::new(None::<(PathBuf, f64)>), Condvar::new()));
-        let worker_req = latest_req.clone();
+        let req_queue = Arc::new((Mutex::new(VecDeque::<(PathBuf, i64, f64)>::new()), Condvar::new()));
+        let worker_req = req_queue.clone();
         let (frame_tx, frame_rx) = mpsc::channel();
         let tx = frame_tx.clone();
 
@@ -135,64 +151,84 @@ impl PreviewWorker {
             let req = {
                 let (lock, cvar) = &*worker_req;
                 let mut guard = lock.lock().unwrap();
-                while guard.is_none() {
+                while guard.is_empty() {
                     guard = cvar.wait(guard).unwrap();
                 }
-                guard.take()
+                guard.pop_front()
             };
 
-            if let Some((path, src_time)) = req {
+            if let Some((path, bucket, src_time)) = req {
                 if let Ok(raw_bytes) = VideoDecoder::decode_frame_at(&path, src_time, 360, 640) {
-                    let bucket = (src_time * 30.0).round() as i64;
-                    let _ = tx.send((path, bucket, raw_bytes));
+                    let _ = tx.send((path, bucket, Arc::new(raw_bytes)));
                     ctx.request_repaint();
                 }
             }
         });
 
         Self {
-            latest_req,
+            req_queue,
             frame_tx,
             frame_rx,
-            last_requested: None,
-            stream_stop: None,
-            stream_clip: None,
+            in_flight: Vec::new(),
+            streams: HashMap::new(),
             cache: PreviewFrameCache::new(),
         }
     }
 
-    /// Mengembalikan `Some(bytes)` langsung jika sudah ada di RAM cache, atau menjadwalkan decode.
-    fn request(&mut self, path: &PathBuf, src_time: f64) -> Option<Vec<u8>> {
+    /// Mengambil frame dari cache (`exact` atau terdekat) dan menjadwalkan decode async tanpa menimpa klip lain.
+    fn request_for_slot(&mut self, path: &PathBuf, src_time: f64, allow_nearest: bool) -> Option<(i64, Arc<Vec<u8>>)> {
         let bucket = (src_time * 30.0).round() as i64;
-        if let Some(cached) = self.cache.get(path, bucket) {
-            self.last_requested = Some((path.clone(), bucket));
-            return Some(cached.clone());
+        if let Some(hit) = self.cache.get(path, bucket) {
+            return Some(hit);
         }
 
-        if let Some((prev_path, prev_bucket)) = &self.last_requested {
-            if prev_path == path && *prev_bucket == bucket {
-                return None;
+        if !self.in_flight.iter().any(|(p, b)| p == path && *b == bucket) {
+            if self.in_flight.len() >= 12 {
+                self.in_flight.remove(0);
+            }
+            self.in_flight.push((path.clone(), bucket));
+            let (lock, cvar) = &*self.req_queue;
+            let mut q = lock.lock().unwrap();
+            if !q.iter().any(|(p, b, _)| p == path && *b == bucket) {
+                while q.len() >= 6 {
+                    q.pop_front();
+                }
+                q.push_back((path.clone(), bucket, src_time));
+                cvar.notify_one();
             }
         }
-        self.last_requested = Some((path.clone(), bucket));
 
-        let (lock, cvar) = &*self.latest_req;
-        *lock.lock().unwrap() = Some((path.clone(), src_time));
-        cvar.notify_one();
-        None
+        if allow_nearest {
+            self.cache.get_nearest(path, bucket)
+        } else {
+            None
+        }
     }
 
-    fn start_stream(&mut self, ctx: egui::Context, clip_id: Uuid, path: PathBuf, src_time: f64) {
-        if let Some((cur_id, _)) = self.stream_clip {
-            if cur_id == clip_id {
-                return;
+    fn sync_streams(&mut self, ctx: &egui::Context, wanted: &[(Uuid, PathBuf, f64)]) {
+        self.streams.retain(|cid, slot| {
+            let keep = wanted.iter().any(|(id, p, _)| id == cid && p == &slot.path);
+            if !keep {
+                slot.stop.store(true, Ordering::Relaxed);
+            }
+            keep
+        });
+        for (clip_id, path, src_time) in wanted {
+            if !self.streams.contains_key(clip_id) {
+                self.spawn_stream_slot(ctx.clone(), *clip_id, path.clone(), *src_time);
             }
         }
-        self.stop_stream();
+    }
 
+    fn spawn_stream_slot(&mut self, ctx: egui::Context, clip_id: Uuid, path: PathBuf, src_time: f64) {
         let stop = Arc::new(AtomicBool::new(false));
-        self.stream_stop = Some(stop.clone());
-        self.stream_clip = Some((clip_id, src_time));
+        self.streams.insert(
+            clip_id,
+            PreviewStreamSlot {
+                path: path.clone(),
+                stop: stop.clone(),
+            },
+        );
 
         let tx = self.frame_tx.clone();
 
@@ -252,7 +288,7 @@ impl PreviewWorker {
                     break;
                 }
                 if tx
-                    .send((path.clone(), start_bucket + frame_idx, buf))
+                    .send((path.clone(), start_bucket + frame_idx, Arc::new(buf)))
                     .is_err()
                 {
                     break;
@@ -267,10 +303,9 @@ impl PreviewWorker {
     }
 
     fn stop_stream(&mut self) {
-        if let Some(stop) = self.stream_stop.take() {
-            stop.store(true, Ordering::Relaxed);
+        for (_, slot) in self.streams.drain() {
+            slot.stop.store(true, Ordering::Relaxed);
         }
-        self.stream_clip = None;
     }
 }
 
@@ -285,6 +320,8 @@ struct RonaApp {
     forma_ui: FormaUiState,
     preview_texture: Option<egui::TextureHandle>,
     preview_prev_texture: Option<egui::TextureHandle>,
+    preview_tex_key: Option<(PathBuf, i64)>,
+    preview_prev_tex_key: Option<(PathBuf, i64)>,
     preview_worker: PreviewWorker,
     audio_player: AudioPreviewPlayer,
     status_text: String,
@@ -310,6 +347,8 @@ impl RonaApp {
             forma_ui: FormaUiState::default(),
             preview_texture: None,
             preview_prev_texture: None,
+            preview_tex_key: None,
+            preview_prev_tex_key: None,
             preview_worker: PreviewWorker::spawn(ctx),
             audio_player: AudioPreviewPlayer::new(),
             status_text: "Siap".into(),
@@ -321,41 +360,61 @@ impl RonaApp {
         }
     }
 
-    fn set_preview_rgba(&mut self, ctx: &egui::Context, pw: u32, ph: u32, raw_bytes: &[u8]) {
-        let image = egui::ColorImage::from_rgba_unmultiplied([pw as usize, ph as usize], raw_bytes);
-        match &mut self.preview_texture {
+    fn upload_preview_slot(
+        ctx: &egui::Context,
+        slot: &mut Option<egui::TextureHandle>,
+        key_slot: &mut Option<(PathBuf, i64)>,
+        tex_name: &str,
+        key: Option<(PathBuf, i64)>,
+        raw_bytes: &[u8],
+    ) {
+        if key.is_some() && *key_slot == key && slot.is_some() {
+            return;
+        }
+        *key_slot = key;
+        let image = egui::ColorImage::from_rgba_unmultiplied([360, 640], raw_bytes);
+        match slot {
             Some(tex) => tex.set(image, egui::TextureOptions::LINEAR),
-            None => {
-                self.preview_texture =
-                    Some(ctx.load_texture("reel_preview", image, egui::TextureOptions::LINEAR));
-            }
+            None => *slot = Some(ctx.load_texture(tex_name, image, egui::TextureOptions::LINEAR)),
         }
     }
 
-    fn set_preview_prev_rgba(&mut self, ctx: &egui::Context, pw: u32, ph: u32, raw_bytes: &[u8]) {
-        let image = egui::ColorImage::from_rgba_unmultiplied([pw as usize, ph as usize], raw_bytes);
-        match &mut self.preview_prev_texture {
-            Some(tex) => tex.set(image, egui::TextureOptions::LINEAR),
-            None => {
-                self.preview_prev_texture = Some(ctx.load_texture(
-                    "reel_preview_prev",
-                    image,
-                    egui::TextureOptions::LINEAR,
-                ));
-            }
-        }
+    fn set_preview_rgba(&mut self, ctx: &egui::Context, key: Option<(PathBuf, i64)>, raw_bytes: &[u8]) {
+        Self::upload_preview_slot(
+            ctx,
+            &mut self.preview_texture,
+            &mut self.preview_tex_key,
+            "reel_preview",
+            key,
+            raw_bytes,
+        );
+    }
+
+    fn set_preview_prev_rgba(&mut self, ctx: &egui::Context, key: Option<(PathBuf, i64)>, raw_bytes: &[u8]) {
+        Self::upload_preview_slot(
+            ctx,
+            &mut self.preview_prev_texture,
+            &mut self.preview_prev_tex_key,
+            "reel_preview_prev",
+            key,
+            raw_bytes,
+        );
     }
 
     fn poll_preview(&mut self, ctx: &egui::Context) {
-        let mut latest = None;
+        let mut received_any = false;
         while let Ok((path, bucket, bytes)) = self.preview_worker.frame_rx.try_recv() {
             self.preview_worker
+                .in_flight
+                .retain(|(p, b)| !(p == &path && *b == bucket));
+            self.preview_worker
                 .cache
-                .insert(path, bucket, bytes.clone());
-            latest = Some(bytes);
+                .insert(path, bucket, bytes);
+            received_any = true;
         }
-        if let Some(raw_bytes) = latest {
-            self.set_preview_rgba(ctx, 360, 640, &raw_bytes);
+        if received_any && self.active_tool == ActiveTool::Reel {
+            let cur_t = self.workspace.current_time;
+            self.render_current_frame(ctx, cur_t);
         }
     }
 
@@ -364,16 +423,26 @@ impl RonaApp {
             return;
         }
         self.preview_prev_texture = None;
+        self.preview_prev_tex_key = None;
         if let Some((clip, src_time)) = self.workspace.find_active_video_clip(time) {
             if let Some(asset_id) = rona_reel::clip_asset_id(clip) {
-                if let Some(asset) = self.assets.get(&asset_id) {
+                if let Some(asset) = self.assets.get(&asset_id).cloned() {
                     let req_t = if asset.kind == AssetKind::Image {
                         0.0
                     } else {
                         src_time
                     };
-                    if let Some(cached) = self.preview_worker.request(&asset.source_path, req_t) {
-                        self.set_preview_rgba(ctx, 360, 640, &cached);
+                    let streaming = self.workspace.is_playing
+                        && self.preview_worker.streams.contains_key(&clip.id);
+                    let bucket = (req_t * 30.0).round() as i64;
+                    let hit = if streaming {
+                        self.preview_worker.cache.get_nearest(&asset.source_path, bucket)
+                    } else {
+                        self.preview_worker
+                            .request_for_slot(&asset.source_path, req_t, true)
+                    };
+                    if let Some((hit_b, cached)) = hit {
+                        self.set_preview_rgba(ctx, Some((asset.source_path, hit_b)), &cached);
                     }
                 }
             }
@@ -428,32 +497,65 @@ impl RonaApp {
             return false;
         }
 
-        if let Some(aid) = rona_reel::clip_asset_id(&ca) {
-            if let Some(asset_a) = self.assets.get(&aid) {
-                let a_end = ca.timing.start + rona_reel::clip_duration(&ca);
-                let a_t = time.clamp(ca.timing.start, (a_end - 0.02).max(ca.timing.start));
-                let src_a = if asset_a.kind == AssetKind::Image {
-                    0.0
-                } else {
-                    rona_reel::clip_source_timestamp(&ca, a_t)
-                };
-                if let Some(bytes) = self.preview_worker.request(&asset_a.source_path, src_a) {
-                    self.set_preview_prev_rgba(ctx, 360, 640, &bytes);
-                }
+        let resolve_slot = |clip: &rona_core::Rona| -> Option<(Uuid, PathBuf, f64, bool)> {
+            let aid = rona_reel::clip_asset_id(clip)?;
+            let asset = self.assets.get(&aid)?;
+            let end = clip.timing.start + rona_reel::clip_duration(clip);
+            let clamp_t = time.clamp(clip.timing.start, (end - 0.02).max(clip.timing.start));
+            let src_t = if asset.kind == AssetKind::Image {
+                0.0
+            } else {
+                rona_reel::clip_source_timestamp(clip, clamp_t)
+            };
+            let streamable =
+                asset.kind == AssetKind::Video && !rona_reel::clip_reversed(clip);
+            Some((clip.id, asset.source_path.clone(), src_t, streamable))
+        };
+
+        let slot_a = resolve_slot(&ca);
+        let slot_b = resolve_slot(&cb);
+
+        if self.workspace.is_playing {
+            let mut wanted = Vec::with_capacity(2);
+            if let Some((cid, ref p, st, true)) = slot_a {
+                wanted.push((cid, p.clone(), st));
+            }
+            if let Some((cid, ref p, st, true)) = slot_b {
+                wanted.push((cid, p.clone(), st));
+            }
+            self.preview_worker.sync_streams(ctx, &wanted);
+        }
+
+        if let Some((cid_a, path_a, src_a, _)) = slot_a {
+            let bucket_a = (src_a * 30.0).round() as i64;
+            let streaming_a =
+                self.workspace.is_playing && self.preview_worker.streams.contains_key(&cid_a);
+            let hit_a = if streaming_a {
+                self.preview_worker
+                    .cache
+                    .get_nearest(&path_a, bucket_a)
+            } else {
+                self.preview_worker
+                    .request_for_slot(&path_a, src_a, true)
+            };
+            if let Some((b_hit, bytes)) = hit_a {
+                self.set_preview_prev_rgba(ctx, Some((path_a, b_hit)), &bytes);
             }
         }
-        if let Some(bid) = rona_reel::clip_asset_id(&cb) {
-            if let Some(asset_b) = self.assets.get(&bid) {
-                let b_end = cb.timing.start + rona_reel::clip_duration(&cb);
-                let b_t = time.clamp(cb.timing.start, (b_end - 0.02).max(cb.timing.start));
-                let src_b = if asset_b.kind == AssetKind::Image {
-                    0.0
-                } else {
-                    rona_reel::clip_source_timestamp(&cb, b_t)
-                };
-                if let Some(bytes) = self.preview_worker.request(&asset_b.source_path, src_b) {
-                    self.set_preview_rgba(ctx, 360, 640, &bytes);
-                }
+        if let Some((cid_b, path_b, src_b, _)) = slot_b {
+            let bucket_b = (src_b * 30.0).round() as i64;
+            let streaming_b =
+                self.workspace.is_playing && self.preview_worker.streams.contains_key(&cid_b);
+            let hit_b = if streaming_b {
+                self.preview_worker
+                    .cache
+                    .get_nearest(&path_b, bucket_b)
+            } else {
+                self.preview_worker
+                    .request_for_slot(&path_b, src_b, true)
+            };
+            if let Some((b_hit, bytes)) = hit_b {
+                self.set_preview_rgba(ctx, Some((path_b, b_hit)), &bytes);
             }
         }
         true
@@ -726,33 +828,53 @@ impl RonaApp {
         );
 
         if self.workspace.is_playing {
-            if self.try_render_transition_pair(ctx, cur) {
-                self.preview_worker.stop_stream();
-            } else {
+            if !self.try_render_transition_pair(ctx, cur) {
                 self.preview_prev_texture = None;
+                self.preview_prev_tex_key = None;
                 if let Some((clip, src_time)) = self.workspace.find_active_video_clip(cur) {
                     if let Some(asset_id) = rona_reel::clip_asset_id(clip) {
-                        if let Some(asset) = self.assets.get(&asset_id) {
+                        if let Some(asset) = self.assets.get(&asset_id).cloned() {
                             if asset.kind == AssetKind::Video && !rona_reel::clip_reversed(clip) {
-                                self.preview_worker.start_stream(
-                                    ctx.clone(),
-                                    clip.id,
-                                    asset.source_path.clone(),
-                                    src_time,
-                                );
-                            } else if asset.kind == AssetKind::Video {
-                                self.preview_worker.stop_stream();
-                                if let Some(bytes) =
-                                    self.preview_worker.request(&asset.source_path, src_time)
+                                let mut wanted = vec![(clip.id, asset.source_path.clone(), src_time)];
+                                // Pre-warm stream klip berikutnya saat mendekati transisi/cut
+                                if let Some(track) = self.workspace.track(1) {
+                                    let cur_end = clip.timing.start + rona_reel::clip_duration(clip);
+                                    if cur_end - cur <= 1.0 {
+                                        if let Some(next_clip) = track.children.iter().find(|c| {
+                                            c.id != clip.id
+                                                && matches!(c.body, rona_core::RonaBody::Video { .. })
+                                                && c.timing.start >= clip.timing.start
+                                                && c.timing.start <= cur_end + 0.5
+                                                && !rona_reel::clip_reversed(c)
+                                        }) {
+                                            if let Some(naid) = rona_reel::clip_asset_id(next_clip) {
+                                                if let Some(nasset) = self.assets.get(&naid) {
+                                                    if nasset.kind == AssetKind::Video {
+                                                        wanted.push((
+                                                            next_clip.id,
+                                                            nasset.source_path.clone(),
+                                                            rona_reel::clip_in_point(next_clip).max(0.0),
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                self.preview_worker.sync_streams(ctx, &wanted);
+                                let bucket = (src_time * 30.0).round() as i64;
+                                if let Some((b_hit, cached)) =
+                                    self.preview_worker.cache.get_nearest(&asset.source_path, bucket)
                                 {
-                                    self.set_preview_rgba(ctx, 360, 640, &bytes);
+                                    self.set_preview_rgba(ctx, Some((asset.source_path, b_hit)), &cached);
                                 }
                             } else {
                                 self.preview_worker.stop_stream();
-                                if let Some(bytes) =
-                                    self.preview_worker.request(&asset.source_path, 0.0)
+                                let req_t = if asset.kind == AssetKind::Image { 0.0 } else { src_time };
+                                if let Some((b_hit, bytes)) =
+                                    self.preview_worker.request_for_slot(&asset.source_path, req_t, true)
                                 {
-                                    self.set_preview_rgba(ctx, 360, 640, &bytes);
+                                    self.set_preview_rgba(ctx, Some((asset.source_path, b_hit)), &bytes);
                                 }
                             }
                         }
@@ -804,9 +926,8 @@ impl RonaApp {
             {
                 let dur = el.manifest.duration.unwrap_or(3.0).max(0.5);
                 let mut clip =
-                    rona_reel::new_video_clip(el.manifest.name.clone(), Some(el_id), dur);
+                    rona_reel::new_element_clip(el.manifest.name.clone(), el_id, dur);
                 clip.timing.start = self.workspace.current_time;
-                clip.style.opacity = el.root.style.opacity.clamp(0.0, 1.0);
                 let clip_id = clip.id;
                 if let Some(track) = self.workspace.track_mut(0) {
                     track.children.push(clip);

@@ -19,6 +19,7 @@ pub struct TextLayoutMetrics {
     pub width: f32,
     pub height: f32,
     pub lines: Vec<TextLineMetrics>,
+    pub line_texts: Vec<String>,
 }
 
 /// Spesifikasi gaya teks untuk pengukuran, hit-testing, dan rasterisasi RGBA8.
@@ -125,6 +126,7 @@ impl TextRenderer {
 
     fn collect_metrics(buffer: &Buffer, fallback_lh: f32) -> TextLayoutMetrics {
         let mut lines = Vec::new();
+        let mut line_texts = Vec::new();
         let mut max_w = 0.0_f32;
         let mut max_h = 0.0_f32;
         for run in buffer.layout_runs() {
@@ -135,6 +137,7 @@ impl TextRenderer {
                 height: run.line_height,
                 line_top: run.line_top,
             });
+            line_texts.push(run.text.to_string());
         }
         if lines.is_empty() {
             max_h = fallback_lh;
@@ -143,6 +146,7 @@ impl TextRenderer {
             width: max_w,
             height: max_h,
             lines,
+            line_texts,
         }
     }
 

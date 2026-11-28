@@ -35,6 +35,9 @@ pub struct ReelWorkspace {
     pub is_looping: bool,
     pub selected_track: usize,
     pub selected_clip_id: Option<Uuid>,
+    /// Aset tertanam dari arsip `.rnf` (font, gambar, shader WGSL) yang dimuat di memori.
+    #[serde(skip)]
+    pub bundled_assets: HashMap<String, Vec<u8>>,
 }
 
 impl Default for ReelWorkspace {
@@ -65,6 +68,7 @@ impl Default for ReelWorkspace {
             is_looping: false,
             selected_track: 1, // Track video utama default
             selected_clip_id: None,
+            bundled_assets: HashMap::new(),
         }
     }
 }
@@ -252,11 +256,30 @@ pub fn clip_duration(clip: &Rona) -> f64 {
 }
 
 #[inline]
+/// Membuat node klip elemen `.rnf` berbasis `RonaBody::ComponentRef`.
+pub fn new_element_clip(name: impl Into<String>, element_id: Uuid, duration: f64) -> Rona {
+    Rona::new(
+        RonaKind::Clip,
+        name,
+        RonaBody::ComponentRef {
+            target_id: element_id,
+            package_rel_path: None,
+            param_overrides: HashMap::new(),
+        },
+    )
+    .with_timing(RonaTiming {
+        start: 0.0,
+        duration: Some(duration.max(0.1)),
+        ..Default::default()
+    })
+}
+
 pub fn clip_asset_id(clip: &Rona) -> Option<Uuid> {
     match &clip.body {
         RonaBody::Video { asset_id, .. }
         | RonaBody::Audio { asset_id, .. }
         | RonaBody::Image { asset_id, .. } => *asset_id,
+        RonaBody::ComponentRef { target_id, .. } => Some(*target_id),
         _ => None,
     }
 }
@@ -526,8 +549,13 @@ pub fn clip_text(clip: &Rona) -> Option<&str> {
     }
 }
 
-/// Mengambil nilai parameter dari `clip.extra["param_values"]`.
+/// Mengambil nilai parameter klip dari `ComponentRef.param_overrides` (atau fallback `clip.extra["param_values"]`).
 pub fn clip_param_values(clip: &Rona) -> HashMap<String, serde_json::Value> {
+    if let RonaBody::ComponentRef { param_overrides, .. } = &clip.body {
+        if !param_overrides.is_empty() {
+            return param_overrides.clone();
+        }
+    }
     clip.extra
         .get("param_values")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -535,6 +563,10 @@ pub fn clip_param_values(clip: &Rona) -> HashMap<String, serde_json::Value> {
 }
 
 pub fn set_clip_param_value(clip: &mut Rona, key: &str, value: serde_json::Value) {
+    if let RonaBody::ComponentRef { param_overrides, .. } = &mut clip.body {
+        param_overrides.insert(key.to_string(), value);
+        return;
+    }
     let mut map = clip_param_values(clip);
     map.insert(key.to_string(), value);
     if let Ok(v) = serde_json::to_value(map) {
@@ -1005,6 +1037,9 @@ impl ReelWorkspace {
     /// Menyimpan proyek Reel langsung ke file `.rnf`.
     pub fn save_rnf(&self, path: &Path) -> Result<(), RonaError> {
         let mut pkg = RonaPackage::new(self.root.clone());
+        for (k, v) in &self.bundled_assets {
+            pkg.assets.insert(k.clone(), v.clone());
+        }
         rona_render::bundle_used_fonts(&mut pkg);
         core_save_rnf(path, &pkg)
     }
@@ -1019,6 +1054,7 @@ impl ReelWorkspace {
             is_looping: false,
             selected_track: 1,
             selected_clip_id: None,
+            bundled_assets: pkg.assets,
         })
     }
 }

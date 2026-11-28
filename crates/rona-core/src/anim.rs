@@ -238,6 +238,8 @@ pub struct RonaAnimation {
     #[serde(default)]
     pub loop_duration: Option<f64>,
     #[serde(default)]
+    pub fit_loop_to_duration: bool,
+    #[serde(default)]
     pub in_preset: Option<MotionPreset>,
     #[serde(default)]
     pub out_preset: Option<MotionPreset>,
@@ -674,7 +676,30 @@ pub fn eval_animation(
     base: &EvalTransform,
 ) -> EvalTransform {
     let loop_dur = anim.loop_duration.unwrap_or(duration);
-    let looped_t = resolve_loop_time(local_t, loop_dur, anim.loop_mode);
+    let sample_t = if anim.fit_loop_to_duration
+        && anim.loop_mode == LoopMode::Repeat
+        && duration > 0.0
+        && loop_dur > 0.0
+    {
+        let cycles = (duration / loop_dur).round().max(1.0);
+        let scaled = local_t * (cycles * loop_dur / duration);
+        if scaled >= cycles * loop_dur - 1e-6 {
+            loop_dur - 1e-7
+        } else {
+            scaled
+        }
+    } else {
+        local_t
+    };
+    let looped_t = if anim.loop_mode == LoopMode::Repeat
+        && loop_dur > 0.0
+        && sample_t >= loop_dur - 1e-7
+        && (sample_t - loop_dur).abs() < 1e-5
+    {
+        loop_dur
+    } else {
+        resolve_loop_time(sample_t, loop_dur, anim.loop_mode)
+    };
     let mut out = eval_keyframes(&anim.keyframes, looped_t, loop_dur, base);
 
     if let Some(ref preset) = anim.in_preset {
@@ -715,12 +740,24 @@ fn apply_in_preset(preset: &MotionPreset, local_t: f64, tr: &mut EvalTransform) 
             tr.opacity *= (u * 1.5).clamp(0.0, 1.0);
         }
         MotionPresetKind::Typewriter => {
-            tr.text_reveal = u;
+            tr.text_reveal *= u;
         }
         MotionPresetKind::Bounce => {
             let b = apply_easing(&EasingKind::EaseOutBounce, raw);
             tr.y -= (1.0 - b) * 80.0 * amp;
             tr.opacity *= (u * 2.0).clamp(0.0, 1.0);
+        }
+        MotionPresetKind::Spin => {
+            tr.rotation_deg -= 360.0 * amp * inv;
+            tr.opacity *= (u * 2.0).clamp(0.0, 1.0);
+        }
+        MotionPresetKind::Glitch => {
+            if inv > 0.01 {
+                let jitter = (raw * 36.0).sin() * 14.0 * amp * inv;
+                tr.x += jitter;
+                tr.skew_x += jitter * 0.6;
+                tr.opacity *= (u * 1.8).clamp(0.0, 1.0);
+            }
         }
         _ => {}
     }
@@ -753,6 +790,26 @@ fn apply_out_preset(preset: &MotionPreset, local_t: f64, duration: f64, tr: &mut
             tr.y += rad.sin() * dist;
             tr.opacity *= 1.0 - u;
         }
+        MotionPresetKind::Typewriter => {
+            tr.text_reveal *= 1.0 - u;
+        }
+        MotionPresetKind::Spin => {
+            tr.rotation_deg += 360.0 * amp * u;
+            tr.opacity *= 1.0 - u;
+        }
+        MotionPresetKind::Bounce => {
+            let b = apply_easing(&EasingKind::EaseInBack, raw);
+            tr.y += 80.0 * amp * b;
+            tr.opacity *= 1.0 - u;
+        }
+        MotionPresetKind::Glitch => {
+            if u > 0.01 {
+                let jitter = (raw * 36.0).sin() * 14.0 * amp * u;
+                tr.x += jitter;
+                tr.skew_x += jitter * 0.6;
+                tr.opacity *= 1.0 - u;
+            }
+        }
         _ => {}
     }
 }
@@ -772,6 +829,9 @@ fn apply_loop_preset(preset: &MotionPreset, local_t: f64, tr: &mut EvalTransform
         }
         MotionPresetKind::Float => {
             tr.y += 10.0 * amp * phase.sin();
+        }
+        MotionPresetKind::Bounce => {
+            tr.y -= 18.0 * amp * phase.sin().abs();
         }
         MotionPresetKind::Shake => {
             tr.x += 6.0 * amp * (phase * 4.0).sin();

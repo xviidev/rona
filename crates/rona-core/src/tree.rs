@@ -153,6 +153,22 @@ fn default_half() -> f32 {
     0.5
 }
 
+impl RonaPlacement {
+    /// Menghitung offset pusat `(dx, dy)` dari `x_ratio`/`y_ratio` di dalam kanvas `canvas_w x canvas_h`.
+    pub fn resolve_offset_in(&self, canvas_w: f32, canvas_h: f32) -> (f32, f32) {
+        let rx = self.x_ratio.map(|xr| (xr - 0.5) * canvas_w).unwrap_or(0.0);
+        let ry = self.y_ratio.map(|yr| (yr - 0.5) * canvas_h).unwrap_or(0.0);
+        (rx, ry)
+    }
+
+    /// Menghitung skala rasio lebar dari `width_ratio` terhadap lebar alami `natural_w`.
+    pub fn resolve_scale_in(&self, natural_w: f32, canvas_w: f32) -> f32 {
+        self.width_ratio
+            .map(|wr| (canvas_w * wr) / natural_w.max(1.0))
+            .unwrap_or(1.0)
+    }
+}
+
 impl Default for RonaPlacement {
     fn default() -> Self {
         Self {
@@ -288,5 +304,53 @@ impl Rona {
     /// Menghitung jumlah seluruh node di pohon (termasuk root).
     pub fn node_count(&self) -> usize {
         1 + self.children.iter().map(Rona::node_count).sum::<usize>()
+    }
+
+    /// Menghitung durasi efektif pohon berdasarkan `timing.duration` atau rentang maksimum anak-anaknya.
+    pub fn effective_duration(&self) -> Option<f64> {
+        if let Some(d) = self.timing.duration {
+            return Some(d);
+        }
+        let mut max_end: Option<f64> = None;
+        for child in &self.children {
+            if let Some(cd) = child.effective_duration() {
+                let end = (child.timing.start + cd).max(0.0);
+                max_end = Some(max_end.map_or(end, |m| m.max(end)));
+            }
+        }
+        max_end
+    }
+
+    /// Mengumpulkan seluruh `Uuid` aset media/komponen yang dirujuk di dalam pohon.
+    pub fn collect_asset_ids(&self) -> Vec<Uuid> {
+        let mut ids = Vec::new();
+        self.collect_asset_ids_inner(&mut ids);
+        ids
+    }
+
+    fn collect_asset_ids_inner(&self, out: &mut Vec<Uuid>) {
+        let maybe_id = match &self.body {
+            RonaBody::Image { asset_id, .. }
+            | RonaBody::Video { asset_id, .. }
+            | RonaBody::Audio { asset_id, .. } => *asset_id,
+            RonaBody::ComponentRef { target_id, .. } => Some(*target_id),
+            _ => None,
+        };
+        if let Some(id) = maybe_id {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+        for child in &self.children {
+            child.collect_asset_ids_inner(out);
+        }
+    }
+
+    /// Menggandakan subtree node dengan `Uuid` baru pada setiap node (siap untuk duplikasi layer/klip).
+    pub fn clone_with_new_ids(&self) -> Rona {
+        let mut cloned = self.clone();
+        cloned.id = Uuid::new_v4();
+        cloned.children = self.children.iter().map(Rona::clone_with_new_ids).collect();
+        cloned
     }
 }

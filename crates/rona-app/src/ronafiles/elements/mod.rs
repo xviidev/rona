@@ -21,7 +21,7 @@ pub(crate) fn build_reveal_layers(
     prefix: &str,
     path_d: &str,
     view_w: f32,
-    view_h: f32,
+    _view_h: f32,
     icon_width: f32,
     wordmark_left: f32,
     center_icon_offset: f32,
@@ -44,11 +44,7 @@ pub(crate) fn build_reveal_layers(
                 fill_rule: FillRule::NonZero,
             },
         )
-        .with_placement(RonaPlacement {
-            x: view_w * 0.5,
-            y: view_h * 0.5,
-            ..Default::default()
-        })
+        .with_placement(RonaPlacement::default())
     };
 
     let kf = |time: f64,
@@ -138,6 +134,7 @@ pub(crate) fn build_reveal_layers(
         .with_anim(RonaAnimation {
             loop_mode: LoopMode::Repeat,
             loop_duration: Some(period),
+            fit_loop_to_duration: true,
             keyframes: icon_kfs,
             ..Default::default()
         })
@@ -147,6 +144,7 @@ pub(crate) fn build_reveal_layers(
         .with_anim(RonaAnimation {
             loop_mode: LoopMode::Repeat,
             loop_duration: Some(period),
+            fit_loop_to_duration: true,
             keyframes: vec![
                 kf(0.0, Some(0.0), None, None, None, Some(wm_u0), Some(wm_u0), EasingKind::Linear),
                 kf(t_open_end, Some(0.0), None, None, None, Some(wm_u0), Some(wm_u0), smoothstep.clone()),

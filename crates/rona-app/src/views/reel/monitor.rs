@@ -4,15 +4,9 @@ use crate::components::icons::Icon;
 use crate::state::{ReelActions, ReelUiState};
 use crate::theme;
 use egui::{Color32, CornerRadius, Mesh, Pos2, RichText, Stroke, Vec2};
-use rona_core::{eval_animation, EvalTransform, ParamKind, RonaBody, RonaPackage};
-use rona_reel::export::rasterize_svg_path_rgba;
+use rona_core::{ResolvedNodeBody, RonaBody};
 use rona_reel::ReelWorkspace;
 use std::collections::HashMap;
-
-#[derive(Default, Clone)]
-struct SvgTexCache {
-    textures: HashMap<String, egui::TextureHandle>,
-}
 
 #[derive(Default, Clone, Copy)]
 struct CanvasDragState {
@@ -157,13 +151,26 @@ pub fn show(
                 .any(|c| rona_reel::clip_contains_time(c, workspace.current_time))
         });
 
-        let active_tr = rona_reel::active_transition_at(workspace, workspace.current_time);
+        let active_tr_info = rona_reel::active_transition_info_at(workspace, workspace.current_time);
+        let active_tr = active_tr_info
+            .as_ref()
+            .map(|t| (t.kind, t.progress, t.direction_deg));
         let mut video_box: Option<(usize, uuid::Uuid, egui::Rect, f32, f32, f32)> = None;
         if let Some(tex) = preview_texture {
             let inner = full_canvas_rect.shrink(1.0);
+            let eval_track1_clip = |cid: Option<uuid::Uuid>| -> Option<rona_core::EvalTransform> {
+                let id = cid?;
+                let vclip = workspace.track(1)?.children.iter().find(|c| c.id == id)?;
+                Some(rona_reel::eval_clip_anim(vclip, workspace.current_time))
+            };
             let (v_sx, v_sy, v_px, v_py, v_rot_deg, v_opacity, v_info) =
                 if let Some((c_idx, vclip)) = active_video_clip {
-                    let tf = rona_reel::eval_clip_anim(vclip, workspace.current_time);
+                    let tf = if let Some(ref tr) = active_tr_info {
+                        eval_track1_clip(tr.clip_b_id)
+                            .unwrap_or_else(|| rona_reel::eval_clip_anim(vclip, workspace.current_time))
+                    } else {
+                        rona_reel::eval_clip_anim(vclip, workspace.current_time)
+                    };
                     (
                         tf.scale_x,
                         tf.scale_y,
@@ -176,6 +183,9 @@ pub fn show(
                 } else {
                     (1.0, 1.0, 0.0, 0.0, 0.0, 1.0, None)
                 };
+            let prev_tf = active_tr_info
+                .as_ref()
+                .and_then(|tr| eval_track1_clip(tr.clip_a_id));
             let mut tr_scale = 1.0_f32;
             let mut tr_dx = 0.0_f32;
             let mut tr_alpha = 1.0_f32;
@@ -263,23 +273,32 @@ pub fn show(
                 }
             }
 
+            let vid_canvas = workspace.root.canvas.as_ref();
+            let vid_doc_w = vid_canvas.map(|c| c.width.max(1) as f32).unwrap_or(1080.0);
+            let vid_doc_h = vid_canvas.map(|c| c.height.max(1) as f32).unwrap_or(1920.0);
+
             // Gambar klip sebelumnya (A) terlebih dahulu saat berada di dalam transisi
             if let Some(prev_tex) = preview_prev_texture {
                 if active_tr.is_some() && out_alpha > 0.005 {
-                    let aw = inner.width() * v_sx * out_scale;
-                    let ah = inner.height() * v_sy * out_scale;
+                    let (a_sx, a_sy, a_px, a_py, a_rot_deg, a_op) = if let Some(tf) = prev_tf {
+                        (tf.scale_x, tf.scale_y, tf.x, tf.y, tf.rotation_deg, tf.opacity)
+                    } else {
+                        (v_sx, v_sy, v_px, v_py, v_rot_deg, v_opacity)
+                    };
+                    let aw = inner.width() * a_sx * out_scale;
+                    let ah = inner.height() * a_sy * out_scale;
                     let acenter = inner.center()
                         + egui::vec2(
-                            v_px * (full_canvas_rect.width() / 1080.0) + out_dx,
-                            v_py * (full_canvas_rect.height() / 1920.0),
+                            a_px * (full_canvas_rect.width() / vid_doc_w) + out_dx,
+                            a_py * (full_canvas_rect.height() / vid_doc_h),
                         );
                     let arect = egui::Rect::from_center_size(acenter, Vec2::new(aw, ah));
                     let a_uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
                     let a_tint = Color32::from_white_alpha(
-                        (v_opacity * out_alpha).clamp(0.0, 1.0).mul_add(255.0, 0.0).round() as u8,
+                        (a_op * out_alpha).clamp(0.0, 1.0).mul_add(255.0, 0.0).round() as u8,
                     );
                     let ap = painter.with_clip_rect(inner);
-                    paint_rotated_uv_quad(&ap, prev_tex.id(), arect, a_uv, a_tint, v_rot_deg.to_radians(), arect.center());
+                    paint_rotated_uv_quad(&ap, prev_tex.id(), arect, a_uv, a_tint, a_rot_deg.to_radians(), arect.center());
                 }
             }
 
@@ -287,8 +306,8 @@ pub fn show(
             let vh = inner.height() * v_sy * tr_scale;
             let vcenter = inner.center()
                 + egui::vec2(
-                    v_px * (full_canvas_rect.width() / 1080.0) + tr_dx,
-                    v_py * (full_canvas_rect.height() / 1920.0),
+                    v_px * (full_canvas_rect.width() / vid_doc_w) + tr_dx,
+                    v_py * (full_canvas_rect.height() / vid_doc_h),
                 );
             let vrect = egui::Rect::from_center_size(vcenter, Vec2::new(vw, vh));
             let vp = painter.with_clip_rect(inner.intersect(tr_clip_rect));
@@ -332,68 +351,327 @@ pub fn show(
             interactables.push((t_idx, 0, vid, vrect, vs, vpx, vpy));
         }
 
-        // Render overlay elemen `.rnf` dan klip Teks aktif pada Track 0 + kumpulkan bounding box untuk live controller
+        // Render overlay Track 0 secara Pure Rona (evaluasi `evaluate_rona` tiap frame, rasterisasi di-cache di GPU -> 60fps)
         if let Some(overlay_track) = workspace.track(0) {
             let t = workspace.current_time;
+            let has_active_overlay = overlay_track
+                .children
+                .iter()
+                .any(|c| rona_reel::clip_contains_time(c, t));
+
+            let canvas = workspace.root.canvas.clone().unwrap_or_default();
+            let doc_w = canvas.width.max(1) as f32;
+            let doc_h = canvas.height.max(1) as f32;
+            let px_ratio = full_canvas_rect.width() / doc_w;
+
+            if has_active_overlay {
+                let plan = rona_core::evaluate_rona(overlay_track, t, &HashMap::new());
+                let mut font_bufs_opt: Option<Vec<Vec<u8>>> = None;
+
+                let has_custom_blend = plan.items.iter().any(|i| {
+                    i.opacity > 0.004 && i.blend_mode != rona_core::BlendMode::Normal
+                });
+                if has_custom_blend {
+                    let font_bufs = font_bufs_opt.get_or_insert_with(|| {
+                        workspace
+                            .root
+                            .fonts
+                            .iter()
+                            .filter_map(|f| {
+                                if !f.rel_path.is_empty() {
+                                    if let Some(bytes) = workspace.bundled_assets.get(&f.rel_path) {
+                                        return Some(bytes.clone());
+                                    }
+                                    if let Ok(bytes) = std::fs::read(&f.rel_path) {
+                                        return Some(bytes);
+                                    }
+                                }
+                                rona_render::load_font_family_bytes(
+                                    &f.family,
+                                    f.weight >= 600,
+                                    f.italic,
+                                )
+                            })
+                            .collect()
+                    });
+                    let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
+                    let out_w = (full_canvas_rect.width().round() as u32).clamp(64, 720);
+                    let out_h = ((out_w as f32 * (doc_h / doc_w)).round() as u32).max(1);
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    0xB1u8.hash(&mut h);
+                    ((t * 60.0).round() as i64).hash(&mut h);
+                    out_w.hash(&mut h);
+                    out_h.hash(&mut h);
+                    plan.items.len().hash(&mut h);
+                    let key = h.finish();
+                    if let Some((tex_id, _, _)) = get_or_insert_monitor_texture(
+                        ui.ctx(),
+                        key,
+                        || format!("reel_blend_ov_{key}"),
+                        || {
+                            let rgba = rona_render::render_plan_rgba_scaled_with_assets(
+                                &plan,
+                                doc_w as u32,
+                                doc_h as u32,
+                                out_w,
+                                out_h,
+                                None,
+                                &ui_state.elements,
+                                &HashMap::new(),
+                                &workspace.bundled_assets,
+                                &font_refs,
+                                None,
+                            )
+                            .ok()?;
+                            Some((
+                                egui::ColorImage::from_rgba_unmultiplied(
+                                    [out_w as usize, out_h as usize],
+                                    &rgba,
+                                ),
+                                doc_w,
+                                doc_h,
+                            ))
+                        },
+                    ) {
+                        painter.image(
+                            tex_id,
+                            full_canvas_rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    }
+                } else {
+                    for item in &plan.items {
+                    if item.opacity <= 0.004 || matches!(item.body, ResolvedNodeBody::Empty) {
+                        continue;
+                    }
+                    match &item.body {
+                        ResolvedNodeBody::ComponentRef {
+                            target_id,
+                            param_overrides,
+                            ..
+                        } => {
+                            let Some(el) = ui_state.elements.iter().find(|e| e.manifest.id == *target_id)
+                            else {
+                                continue;
+                            };
+                            let cw = el.manifest.canvas.width.max(1) as f32;
+                            let ch = el.manifest.canvas.height.max(1) as f32;
+                            let ratio_scale = el.root.placement.resolve_scale_in(cw, doc_w);
+                            let (rx_off, ry_off) = el.root.placement.resolve_offset_in(doc_w, doc_h);
+
+                            let target_w = (cw * ratio_scale * item.scale_x * px_ratio).max(4.0);
+                            let target_h = (ch * ratio_scale * item.scale_y * px_ratio).max(4.0);
+                            let px_per_unit_x = target_w / cw;
+                            let px_per_unit_y = target_h / ch;
+                            let base_center = egui::pos2(
+                                full_canvas_rect.center().x + (rx_off + item.world_x) * px_ratio,
+                                full_canvas_rect.center().y + (ry_off + item.world_y) * px_ratio,
+                            );
+                            let base_rect =
+                                egui::Rect::from_center_size(base_center, Vec2::new(target_w, target_h));
+
+                            let sub_plan = rona_core::evaluate_rona_with_duration(
+                                &el.root,
+                                item.local_time,
+                                Some(item.duration),
+                                param_overrides,
+                            );
+
+                            for sub_item in &sub_plan.items {
+                                let alpha = (item.opacity * sub_item.opacity).clamp(0.0, 1.0);
+                                if alpha <= 0.005 {
+                                    continue;
+                                }
+                                let ResolvedNodeBody::Path { d, fill, .. } = &sub_item.body else {
+                                    continue;
+                                };
+                                let u0 = sub_item.transform.clip_left.clamp(0.0, 1.0);
+                                let u1 = sub_item.transform.clip_right.clamp(u0, 1.0);
+                                let v0 = sub_item.transform.clip_top.clamp(0.0, 1.0);
+                                let v1 = sub_item.transform.clip_bottom.clamp(v0, 1.0);
+                                if u1 - u0 <= 0.002 || v1 - v0 <= 0.002 {
+                                    continue;
+                                }
+
+                                let hex = fill
+                                    .as_ref()
+                                    .map(|p| p.primary_hex())
+                                    .unwrap_or("#ffffff");
+                                let [cr, cg, cb, ca] =
+                                    rona_core::parse_hex_rgba(hex).unwrap_or([255, 255, 255, 255]);
+                                let tint = Color32::from_rgba_unmultiplied(
+                                    cr,
+                                    cg,
+                                    cb,
+                                    ((ca as f32) * alpha).round().clamp(0.0, 255.0) as u8,
+                                );
+
+                                let Some(tex_id) = cached_svg_path_tex(ui.ctx(), d, cw, ch) else {
+                                    continue;
+                                };
+
+                                let seg_cx = base_center.x
+                                    + (((u0 + u1) * 0.5 - 0.5) * target_w * sub_item.scale_x)
+                                    + sub_item.world_x * px_per_unit_x;
+                                let seg_cy = base_center.y
+                                    + (((v0 + v1) * 0.5 - 0.5) * target_h * sub_item.scale_y)
+                                    + sub_item.world_y * px_per_unit_y;
+                                let seg_w = ((u1 - u0) * target_w * sub_item.scale_x).abs();
+                                let seg_h = ((v1 - v0) * target_h * sub_item.scale_y).abs();
+                                let draw_rect = egui::Rect::from_center_size(
+                                    egui::pos2(seg_cx, seg_cy),
+                                    Vec2::new(seg_w, seg_h),
+                                );
+                                let uv = egui::Rect::from_min_max(
+                                    egui::pos2(u0, v0),
+                                    egui::pos2(u1, v1),
+                                );
+                                let rot_rad =
+                                    (item.rotation_deg + sub_item.rotation_deg).to_radians();
+                                paint_rotated_uv_quad(
+                                    &painter,
+                                    tex_id,
+                                    draw_rect,
+                                    uv,
+                                    tint,
+                                    rot_rad,
+                                    base_rect.center(),
+                                );
+                            }
+                        }
+                        _ => {
+                            let font_bufs = font_bufs_opt.get_or_insert_with(|| {
+                                workspace
+                                    .root
+                                    .fonts
+                                    .iter()
+                                    .filter_map(|f| {
+                                        if !f.rel_path.is_empty() {
+                                            if let Some(bytes) = workspace.bundled_assets.get(&f.rel_path) {
+                                                return Some(bytes.clone());
+                                            }
+                                            if let Ok(bytes) = std::fs::read(&f.rel_path) {
+                                                return Some(bytes);
+                                            }
+                                        }
+                                        rona_render::load_font_family_bytes(
+                                            &f.family,
+                                            f.weight >= 600,
+                                            f.italic,
+                                        )
+                                    })
+                                    .collect()
+                            });
+                            let font_refs: Vec<&[u8]> =
+                                font_bufs.iter().map(|v| v.as_slice()).collect();
+                            if let Some((tex_id, tw_doc, th_doc)) =
+                                cached_static_item_tex(ui.ctx(), item, &ui_state.elements, &font_refs)
+                            {
+                                let cl = item.transform.clip_left.clamp(0.0, 1.0);
+                                let cr = item.transform.clip_right.clamp(cl, 1.0);
+                                let ct = item.transform.clip_top.clamp(0.0, 1.0);
+                                let cb = item.transform.clip_bottom.clamp(ct, 1.0);
+                                if cr - cl > 0.002 && cb - ct > 0.002 {
+                                    let full_w = tw_doc * item.scale_x.abs() * px_ratio;
+                                    let full_h = th_doc * item.scale_y.abs() * px_ratio;
+                                    let anchor_dx = (item.anchor_x - 0.5) * full_w;
+                                    let anchor_dy = (item.anchor_y - 0.5) * full_h;
+                                    let pivot = egui::pos2(
+                                        full_canvas_rect.center().x + item.world_x * px_ratio - anchor_dx,
+                                        full_canvas_rect.center().y + item.world_y * px_ratio - anchor_dy,
+                                    );
+                                    let draw_cx = pivot.x + ((cl + cr) * 0.5 - 0.5) * full_w;
+                                    let draw_cy = pivot.y + ((ct + cb) * 0.5 - 0.5) * full_h;
+                                    let draw_rect = egui::Rect::from_center_size(
+                                        egui::pos2(draw_cx, draw_cy),
+                                        Vec2::new((cr - cl) * full_w, (cb - ct) * full_h),
+                                    );
+                                    let tint = Color32::from_white_alpha(
+                                        (item.opacity * 255.0).round().clamp(0.0, 255.0) as u8,
+                                    );
+                                    let (u0, u1) = if item.scale_x < 0.0 { (1.0 - cl, 1.0 - cr) } else { (cl, cr) };
+                                    let (v0, v1) = if item.scale_y < 0.0 { (1.0 - ct, 1.0 - cb) } else { (ct, cb) };
+                                    let uv = egui::Rect::from_min_max(
+                                        egui::pos2(u0, v0),
+                                        egui::pos2(u1, v1),
+                                    );
+                                    paint_transformed_uv_quad(
+                                        &painter,
+                                        tex_id,
+                                        draw_rect,
+                                        uv,
+                                        tint,
+                                        item.rotation_deg.to_radians(),
+                                        item.skew_x.to_radians(),
+                                        item.skew_y.to_radians(),
+                                        pivot,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            }
+
+            // Kumpulkan bounding box untuk live controller (seleksi, geser, resize)
             for (c_idx, clip) in overlay_track.children.iter().enumerate() {
                 if !rona_reel::clip_contains_time(clip, t) {
                     continue;
                 }
-                if matches!(clip.body, RonaBody::Text { .. }) {
-                    let mut body = clip.body.clone();
-                    if let Some([r, g, b]) = rona_reel::eval_clip_color(clip, t) {
-                        if let RonaBody::Text { ref mut fill, .. } = body {
-                            *fill = rona_core::Bindable::Static(
-                                rona_core::Paint::Solid(format!(
-                                    "#{:02x}{:02x}{:02x}",
-                                    r, g, b
-                                )),
-                            );
+                let tf = rona_reel::eval_clip_anim(clip, t);
+                let mut rx_off = 0.0_f32;
+                let mut ry_off = 0.0_f32;
+                let (bw, bh) = match &clip.body {
+                    RonaBody::Text { font_size, text, .. } => {
+                        let lines = text.fallback().lines().count().max(1) as f32;
+                        let max_chars = text.fallback().lines().map(|l| l.chars().count()).max().unwrap_or(4) as f32;
+                        (
+                            (max_chars * font_size * 0.62).max(120.0) * tf.scale_x.abs() * px_ratio,
+                            (lines * font_size * 1.25).max(48.0) * tf.scale_y.abs() * px_ratio,
+                        )
+                    }
+                    RonaBody::ComponentRef { target_id, .. } => {
+                        if let Some(el) = ui_state.elements.iter().find(|e| e.manifest.id == *target_id) {
+                            let cw = el.manifest.canvas.width.max(1) as f32;
+                            let ch = el.manifest.canvas.height.max(1) as f32;
+                            let (ox, oy) = el.root.placement.resolve_offset_in(doc_w, doc_h);
+                            rx_off = ox;
+                            ry_off = oy;
+                            let target_w = cw * el.root.placement.resolve_scale_in(cw, doc_w);
+                            let target_h = target_w * (ch / cw);
+                            (
+                                (target_w * tf.scale_x.abs() * px_ratio).max(24.0),
+                                (target_h * tf.scale_y.abs() * px_ratio).max(24.0),
+                            )
+                        } else {
+                            (
+                                (432.0 * tf.scale_x.abs() * px_ratio).max(24.0),
+                                (432.0 * tf.scale_y.abs() * px_ratio).max(24.0),
+                            )
                         }
                     }
-                    let tf = rona_reel::eval_clip_anim(clip, t);
-                    let bbox = draw_text_overlay(
-                        &painter,
-                        full_canvas_rect,
-                        &body,
-                        &tf,
-                    );
-                    if bbox != egui::Rect::NOTHING {
-                        interactables.push((0, c_idx, clip.id, bbox, tf.scale_x, tf.x, tf.y));
+                    _ => {
+                        let (w, h) = rona_core::node_bounds(clip);
+                        let (w, h) = if w <= 1.0 || h <= 1.0 {
+                            (432.0, 432.0)
+                        } else {
+                            (w, h)
+                        };
+                        (
+                            (w * tf.scale_x.abs() * px_ratio).max(24.0),
+                            (h * tf.scale_y.abs() * px_ratio).max(24.0),
+                        )
                     }
-                } else if let Some(el_id) = rona_reel::clip_asset_id(clip) {
-                    if let Some(el) = ui_state.elements.iter().find(|e| e.manifest.id == el_id) {
-                        let dur = rona_reel::clip_duration(clip);
-                        let local_t = (t - clip.timing.start).max(0.0);
-                        let c_tf = rona_reel::eval_clip_anim(clip, t);
-                        let pv = rona_reel::clip_param_values(clip);
-                        let color_rgb = rona_reel::eval_clip_color(clip, t)
-                            .unwrap_or_else(|| resolve_clip_color_rgb(el, &pv));
-                        let bbox = draw_element_overlay(
-                            ui,
-                            &painter,
-                            full_canvas_rect,
-                            el,
-                            local_t,
-                            dur,
-                            c_tf.scale_x,
-                            c_tf.x,
-                            c_tf.y,
-                            c_tf.rotation_deg,
-                            c_tf.opacity,
-                            color_rgb,
-                        );
-                        interactables.push((
-                            0,
-                            c_idx,
-                            clip.id,
-                            bbox,
-                            c_tf.scale_x,
-                            c_tf.x,
-                            c_tf.y,
-                        ));
-                    }
-                }
+                };
+                let center = egui::pos2(
+                    full_canvas_rect.center().x + (rx_off + tf.x) * px_ratio,
+                    full_canvas_rect.center().y + (ry_off + tf.y) * px_ratio,
+                );
+                let bbox = egui::Rect::from_center_size(center, Vec2::new(bw, bh));
+                interactables.push((0, c_idx, clip.id, bbox, tf.scale_x, tf.x, tf.y));
             }
         }
 
@@ -541,438 +819,392 @@ pub fn show(
         });
 }
 
+#[derive(Clone)]
+struct CachedMonitorTexture {
+    handle: egui::TextureHandle,
+    logical_w: f32,
+    logical_h: f32,
+    last_used: u64,
+}
+
+fn next_texture_use_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn get_or_insert_monitor_texture<F>(
+    ctx: &egui::Context,
+    cache_key: u64,
+    tex_name: impl FnOnce() -> String,
+    build: F,
+) -> Option<(egui::TextureId, f32, f32)>
+where
+    F: FnOnce() -> Option<(egui::ColorImage, f32, f32)>,
+{
+    const MAX_GPU_TEXTURES: usize = 96;
+    let cache_id = egui::Id::new("reel_texture_cache");
+    let seq = next_texture_use_seq();
+
+    let hit = ctx.data_mut(|mem| {
+        let map = mem.get_temp_mut_or_default::<HashMap<u64, CachedMonitorTexture>>(cache_id);
+        map.get_mut(&cache_key).map(|entry| {
+            entry.last_used = seq;
+            (entry.handle.id(), entry.logical_w, entry.logical_h)
+        })
+    });
+    if let Some(res) = hit {
+        return Some(res);
+    }
+
+    let (img, logical_w, logical_h) = build()?;
+    let handle = ctx.load_texture(tex_name(), img, egui::TextureOptions::LINEAR);
+    let id = handle.id();
+    let seq_ins = next_texture_use_seq();
+
+    ctx.data_mut(|mem| {
+        let map = mem.get_temp_mut_or_default::<HashMap<u64, CachedMonitorTexture>>(cache_id);
+        while map.len() >= MAX_GPU_TEXTURES {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| *k)
+            {
+                map.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+        map.insert(
+            cache_key,
+            CachedMonitorTexture {
+                handle,
+                logical_w,
+                logical_h,
+                last_used: seq_ins,
+            },
+        );
+    });
+    Some((id, logical_w, logical_h))
+}
+
+fn cached_svg_path_tex(
+    ctx: &egui::Context,
+    d: &str,
+    vb_w: f32,
+    vb_h: f32,
+) -> Option<egui::TextureId> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    0u8.hash(&mut hasher);
+    d.hash(&mut hasher);
+    vb_w.to_bits().hash(&mut hasher);
+    vb_h.to_bits().hash(&mut hasher);
+    let key = hasher.finish();
+
+    get_or_insert_monitor_texture(
+        ctx,
+        key,
+        || format!("reel_elem_path_{key}"),
+        || {
+            let px_w = 512u32;
+            let px_h = ((px_w as f32 * (vb_h / vb_w.max(1.0))).round() as u32).max(1);
+            let rgba = rona_render::rasterize_svg_path_rgba(d, vb_w, vb_h, px_w, px_h)?;
+            let img =
+                egui::ColorImage::from_rgba_unmultiplied([px_w as usize, px_h as usize], &rgba);
+            Some((img, vb_w, vb_h))
+        },
+    )
+    .map(|(id, _, _)| id)
+}
+
+fn cached_static_item_tex(
+    ctx: &egui::Context,
+    item: &rona_core::RenderItem,
+    elements: &[rona_core::RonaPackage],
+    custom_fonts: &[&[u8]],
+) -> Option<(egui::TextureId, f32, f32)> {
+    use std::hash::{Hash, Hasher};
+
+    let (tight_w, tight_h) = match &item.body {
+        ResolvedNodeBody::Text {
+            text,
+            font_size,
+            wrap_width,
+            line_height,
+            background,
+            ..
+        } => {
+            let max_w = wrap_width.unwrap_or(950.0);
+            let lines = text.lines().count().max(1) as f32;
+            let chars = text.lines().map(|l| l.chars().count()).max().unwrap_or(4) as f32;
+            let pad = if background.is_some() { 80.0 } else { 48.0 };
+            let w = (chars * font_size * 0.72 + pad).clamp(160.0, max_w + pad);
+            let h = (lines * font_size * line_height * 1.45 + pad).max(font_size * 2.2);
+            (w, h)
+        }
+        ResolvedNodeBody::Rect { width, height, .. } => (width + 64.0, height + 64.0),
+        ResolvedNodeBody::Circle { radius, .. } => (radius * 2.0 + 64.0, radius * 2.0 + 64.0),
+        ResolvedNodeBody::Ellipse { rx, ry, .. } => (rx * 2.0 + 64.0, ry * 2.0 + 64.0),
+        ResolvedNodeBody::Polygon { radius, .. } => (radius * 2.0 + 64.0, radius * 2.0 + 64.0),
+        _ => (480.0, 240.0),
+    };
+
+    let mut static_item = item.clone();
+    static_item.world_x = 0.0;
+    static_item.world_y = 0.0;
+    static_item.scale_x = 1.0;
+    static_item.scale_y = 1.0;
+    static_item.rotation_deg = 0.0;
+    static_item.skew_x = 0.0;
+    static_item.skew_y = 0.0;
+    static_item.opacity = 1.0;
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    1u8.hash(&mut hasher);
+    item.node_id.hash(&mut hasher);
+    tight_w.to_bits().hash(&mut hasher);
+    tight_h.to_bits().hash(&mut hasher);
+    custom_fonts.len().hash(&mut hasher);
+    match &static_item.body {
+        ResolvedNodeBody::Text {
+            text,
+            visible_chars,
+            font_family,
+            font_size,
+            font_weight,
+            italic,
+            underline,
+            strikethrough,
+            letter_spacing,
+            line_height,
+            align,
+            vertical_align,
+            wrap_width,
+            ellipsis,
+            fill,
+            stroke,
+            background,
+            shadow,
+        } => {
+            text.hash(&mut hasher);
+            visible_chars.hash(&mut hasher);
+            font_family.hash(&mut hasher);
+            font_size.to_bits().hash(&mut hasher);
+            font_weight.hash(&mut hasher);
+            italic.hash(&mut hasher);
+            underline.hash(&mut hasher);
+            strikethrough.hash(&mut hasher);
+            letter_spacing.to_bits().hash(&mut hasher);
+            line_height.to_bits().hash(&mut hasher);
+            (*align as u8).hash(&mut hasher);
+            (*vertical_align as u8).hash(&mut hasher);
+            wrap_width.map(f32::to_bits).hash(&mut hasher);
+            ellipsis.hash(&mut hasher);
+            fill.primary_hex().hash(&mut hasher);
+            if let Some(st) = stroke {
+                st.paint.primary_hex().hash(&mut hasher);
+                st.width.to_bits().hash(&mut hasher);
+            }
+            if let Some(bg) = background {
+                bg.paint.primary_hex().hash(&mut hasher);
+                bg.corner_radius.to_bits().hash(&mut hasher);
+                (bg.mode as u8).hash(&mut hasher);
+                bg.padding_x.to_bits().hash(&mut hasher);
+                bg.padding_y.to_bits().hash(&mut hasher);
+            }
+            if let Some(sh) = shadow {
+                sh.color.hash(&mut hasher);
+                sh.blur.to_bits().hash(&mut hasher);
+                sh.offset_x.to_bits().hash(&mut hasher);
+                sh.offset_y.to_bits().hash(&mut hasher);
+            }
+        }
+        ResolvedNodeBody::Rect {
+            width,
+            height,
+            corner_radius,
+            fill,
+            stroke,
+        } => {
+            width.to_bits().hash(&mut hasher);
+            height.to_bits().hash(&mut hasher);
+            for r in corner_radius {
+                r.to_bits().hash(&mut hasher);
+            }
+            if let Some(f) = fill {
+                f.primary_hex().hash(&mut hasher);
+            }
+            if let Some(st) = stroke {
+                st.paint.primary_hex().hash(&mut hasher);
+                st.width.to_bits().hash(&mut hasher);
+            }
+        }
+        ResolvedNodeBody::Circle {
+            radius,
+            fill,
+            stroke,
+        } => {
+            radius.to_bits().hash(&mut hasher);
+            if let Some(f) = fill {
+                f.primary_hex().hash(&mut hasher);
+            }
+            if let Some(st) = stroke {
+                st.paint.primary_hex().hash(&mut hasher);
+                st.width.to_bits().hash(&mut hasher);
+            }
+        }
+        ResolvedNodeBody::Ellipse {
+            rx,
+            ry,
+            fill,
+            stroke,
+        } => {
+            rx.to_bits().hash(&mut hasher);
+            ry.to_bits().hash(&mut hasher);
+            if let Some(f) = fill {
+                f.primary_hex().hash(&mut hasher);
+            }
+            if let Some(st) = stroke {
+                st.paint.primary_hex().hash(&mut hasher);
+                st.width.to_bits().hash(&mut hasher);
+            }
+        }
+        ResolvedNodeBody::Polygon {
+            sides,
+            radius,
+            inner_radius,
+            corner_rounding,
+            fill,
+            stroke,
+        } => {
+            sides.hash(&mut hasher);
+            radius.to_bits().hash(&mut hasher);
+            inner_radius.map(f32::to_bits).hash(&mut hasher);
+            corner_rounding.to_bits().hash(&mut hasher);
+            if let Some(f) = fill {
+                f.primary_hex().hash(&mut hasher);
+            }
+            if let Some(st) = stroke {
+                st.paint.primary_hex().hash(&mut hasher);
+                st.width.to_bits().hash(&mut hasher);
+            }
+        }
+        ResolvedNodeBody::Line {
+            x1,
+            y1,
+            x2,
+            y2,
+            stroke,
+        } => {
+            x1.to_bits().hash(&mut hasher);
+            y1.to_bits().hash(&mut hasher);
+            x2.to_bits().hash(&mut hasher);
+            y2.to_bits().hash(&mut hasher);
+            stroke.paint.primary_hex().hash(&mut hasher);
+            stroke.width.to_bits().hash(&mut hasher);
+        }
+        ResolvedNodeBody::Path {
+            d,
+            fill,
+            stroke,
+            trim_start,
+            trim_end,
+            trim_offset,
+            fill_rule,
+        } => {
+            d.hash(&mut hasher);
+            trim_start.to_bits().hash(&mut hasher);
+            trim_end.to_bits().hash(&mut hasher);
+            trim_offset.to_bits().hash(&mut hasher);
+            (*fill_rule as u8).hash(&mut hasher);
+            if let Some(f) = fill {
+                f.primary_hex().hash(&mut hasher);
+            }
+            if let Some(st) = stroke {
+                st.paint.primary_hex().hash(&mut hasher);
+                st.width.to_bits().hash(&mut hasher);
+            }
+        }
+        ResolvedNodeBody::RichText {
+            spans,
+            font_family,
+            font_size,
+            letter_spacing,
+            line_height,
+            align,
+            vertical_align,
+            wrap_width,
+        } => {
+            font_family.hash(&mut hasher);
+            font_size.to_bits().hash(&mut hasher);
+            letter_spacing.to_bits().hash(&mut hasher);
+            line_height.to_bits().hash(&mut hasher);
+            (*align as u8).hash(&mut hasher);
+            (*vertical_align as u8).hash(&mut hasher);
+            wrap_width.map(f32::to_bits).hash(&mut hasher);
+            for sp in spans {
+                sp.text.fallback().hash(&mut hasher);
+                sp.font_family.hash(&mut hasher);
+                sp.font_size.map(f32::to_bits).hash(&mut hasher);
+                sp.font_weight.hash(&mut hasher);
+                sp.italic.hash(&mut hasher);
+                if let Some(f) = &sp.fill {
+                    f.fallback().primary_hex().hash(&mut hasher);
+                }
+            }
+        }
+        _ => {
+            let svg = rona_render::render_items_to_svg(
+                tight_w.ceil() as u32,
+                tight_h.ceil() as u32,
+                None,
+                &[static_item.clone()],
+                elements,
+            );
+            svg.hash(&mut hasher);
+        }
+    }
+    let key = hasher.finish();
+
+    get_or_insert_monitor_texture(
+        ctx,
+        key,
+        || format!("reel_item_tex_{key}"),
+        || {
+            let doc_w = tight_w.ceil().max(1.0) as u32;
+            let doc_h = tight_h.ceil().max(1.0) as u32;
+            let out_w = ((doc_w as f32 * 1.5).round() as u32).clamp(128, 960);
+            let out_h = ((out_w as f32 * (doc_h as f32 / doc_w as f32)).round() as u32).max(1);
+            let plan = rona_core::RenderPlan {
+                time: 0.0,
+                items: vec![static_item],
+                audio_items: Vec::new(),
+            };
+            let rgba = rona_render::render_plan_rgba_scaled_with_frames(
+                &plan,
+                doc_w,
+                doc_h,
+                out_w,
+                out_h,
+                None,
+                elements,
+                &HashMap::new(),
+                custom_fonts,
+                None,
+            )
+            .ok()?;
+            let img =
+                egui::ColorImage::from_rgba_unmultiplied([out_w as usize, out_h as usize], &rgba);
+            Some((img, doc_w as f32, doc_h as f32))
+        },
+    )
+}
+
 fn format_timecode(secs: f64) -> String {
     let s = secs.max(0.0);
     let mins = (s / 60.0).floor() as u32;
     let rem = s - (mins as f64 * 60.0);
     format!("{:02}:{:05.2}", mins, rem)
-}
-
-fn parse_hex_color_with_alpha(hex: &str, alpha: f32) -> Color32 {
-    let s = hex.trim().trim_start_matches('#');
-    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
-    if s.len() >= 6 {
-        let r = u8::from_str_radix(&s[0..2], 16).unwrap_or(255);
-        let g = u8::from_str_radix(&s[2..4], 16).unwrap_or(255);
-        let b = u8::from_str_radix(&s[4..6], 16).unwrap_or(255);
-        Color32::from_rgba_unmultiplied(r, g, b, a)
-    } else {
-        Color32::from_white_alpha(a)
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn make_text_galley(
-    painter: &egui::Painter,
-    text: &str,
-    font_family: &str,
-    font_weight: u16,
-    italic: bool,
-    align: rona_core::TextAlign,
-    font_px: f32,
-    max_width: f32,
-    extra_spacing: f32,
-    line_h: Option<f32>,
-    color: Color32,
-) -> std::sync::Arc<egui::Galley> {
-    let is_bold = font_weight >= 600;
-    let font_id = egui::FontId::new(
-        font_px,
-        theme::resolve_text_font_family(painter.ctx(), font_family, is_bold),
-    );
-    let mut job = egui::text::LayoutJob::default();
-    job.wrap.max_width = max_width;
-    job.halign = match align {
-        rona_core::TextAlign::Left | rona_core::TextAlign::Justify => egui::Align::LEFT,
-        rona_core::TextAlign::Center => egui::Align::Center,
-        rona_core::TextAlign::Right => egui::Align::RIGHT,
-    };
-    let format = egui::text::TextFormat {
-        font_id,
-        extra_letter_spacing: extra_spacing,
-        line_height: line_h,
-        color,
-        italics: italic,
-        ..Default::default()
-    };
-    job.append(text, 0.0, format);
-    painter.layout_job(job)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_text_overlay(
-    painter: &egui::Painter,
-    canvas_rect: egui::Rect,
-    body: &rona_core::RonaBody,
-    tf: &EvalTransform,
-) -> egui::Rect {
-    let clip_scale = tf.scale_x;
-    let clip_pos_x = tf.x;
-    let clip_pos_y = tf.y;
-    let clip_opacity = tf.opacity;
-    let rot_rad = tf.rotation_deg.to_radians();
-
-    let rona_core::RonaBody::Text {
-        text,
-        font_family,
-        font_size,
-        font_weight,
-        italic,
-        letter_spacing,
-        line_height,
-        align,
-        fill,
-        stroke,
-        background,
-        shadow,
-        ..
-    } = body
-    else {
-        return egui::Rect::NOTHING;
-    };
-    let full_text = text.fallback();
-    if full_text.is_empty() {
-        return egui::Rect::NOTHING;
-    }
-    let sliced: String = if tf.text_reveal < 0.999 {
-        let count = full_text.chars().count();
-        let visible = ((count as f32) * tf.text_reveal.clamp(0.0, 1.0)).round() as usize;
-        full_text.chars().take(visible).collect()
-    } else {
-        full_text.clone()
-    };
-    let raw_text = sliced.as_str();
-    if raw_text.is_empty() {
-        return egui::Rect::NOTHING;
-    }
-
-    let px_ratio = canvas_rect.width() / 1080.0;
-    let font_px = (tf.font_size.unwrap_or(*font_size) * clip_scale * px_ratio).max(8.0);
-    let fg = parse_hex_color_with_alpha(fill.fallback().primary_hex(), clip_opacity);
-    let max_width = (canvas_rect.width() * 0.88).max(40.0);
-    let extra_spacing = (*letter_spacing + tf.letter_spacing) * px_ratio * clip_scale;
-    let line_h = Some(font_px * line_height.clamp(0.7, 2.5));
-    let family = font_family.fallback();
-
-    let galley = make_text_galley(
-        painter,
-        raw_text,
-        family,
-        *font_weight,
-        *italic,
-        *align,
-        font_px,
-        max_width,
-        extra_spacing,
-        line_h,
-        fg,
-    );
-
-    let center = egui::pos2(
-        canvas_rect.center().x + clip_pos_x * px_ratio,
-        canvas_rect.center().y + clip_pos_y * (canvas_rect.height() / 1920.0),
-    );
-    let (pad_x, pad_y) = if let Some(bg_spec) = background {
-        (
-            bg_spec.padding_x.max(4.0) * px_ratio * clip_scale,
-            bg_spec.padding_y.max(2.0) * px_ratio * clip_scale,
-        )
-    } else {
-        (4.0, 4.0)
-    };
-
-    // Posisikan galley sehingga pusat visual galley.rect tepat berada di `center`
-    let g_rect = galley.rect;
-    let text_pos = egui::pos2(
-        match align {
-            rona_core::TextAlign::Left | rona_core::TextAlign::Justify => {
-                center.x - g_rect.width() * 0.5 - g_rect.min.x
-            }
-            rona_core::TextAlign::Center => center.x - g_rect.center().x,
-            rona_core::TextAlign::Right => {
-                center.x + g_rect.width() * 0.5 - g_rect.max.x
-            }
-        },
-        center.y - g_rect.center().y,
-    );
-    let galley_world_rect = g_rect.translate(text_pos.to_vec2());
-    let bbox = galley_world_rect.expand2(Vec2::new(pad_x, pad_y));
-
-    let (sin_r, cos_r) = rot_rad.sin_cos();
-    let rot_pt = |p: Pos2| -> Pos2 {
-        if rot_rad.abs() <= 1e-4 {
-            return p;
-        }
-        let dx = p.x - center.x;
-        let dy = p.y - center.y;
-        Pos2::new(center.x + dx * cos_r - dy * sin_r, center.y + dx * sin_r + dy * cos_r)
-    };
-
-    if let Some(bg_spec) = background {
-        let bg = parse_hex_color_with_alpha(bg_spec.paint.primary_hex(), clip_opacity);
-        let r = (bg_spec.corner_radius * px_ratio * clip_scale).max(0.0) as u8;
-        let draw_bg_rect = |rect: egui::Rect| {
-            if rot_rad.abs() <= 1e-4 {
-                painter.rect_filled(rect, CornerRadius::same(r), bg);
-            } else {
-                let pts = vec![
-                    rot_pt(rect.left_top()),
-                    rot_pt(rect.right_top()),
-                    rot_pt(rect.right_bottom()),
-                    rot_pt(rect.left_bottom()),
-                ];
-                painter.add(egui::Shape::convex_polygon(pts, bg, Stroke::NONE));
-            }
-        };
-        match bg_spec.mode {
-            rona_core::TextBackgroundMode::Box => draw_bg_rect(bbox),
-            rona_core::TextBackgroundMode::PerLine => {
-                for row in &galley.rows {
-                    let row_w = row.rect.width().max(font_px * 0.4);
-                    let row_cx = text_pos.x + row.rect.center().x;
-                    let row_cy = text_pos.y + row.rect.center().y;
-                    let line_rect = egui::Rect::from_center_size(
-                        Pos2::new(row_cx, row_cy),
-                        Vec2::new(row_w + pad_x * 2.0, row.rect.height() + pad_y * 1.4),
-                    );
-                    draw_bg_rect(line_rect);
-                }
-            }
-        }
-    }
-
-    let paint_galley = |pos: Pos2, g: std::sync::Arc<egui::Galley>, col: Color32| {
-        let rpos = rot_pt(pos);
-        if rot_rad.abs() <= 1e-4 {
-            painter.galley(pos, g, col);
-        } else {
-            painter.add(egui::epaint::TextShape::new(rpos, g, col).with_angle(rot_rad));
-        }
-    };
-
-    if shadow.is_some() {
-        let sh_c = Color32::from_black_alpha((160.0 * clip_opacity.clamp(0.0, 1.0)).round() as u8);
-        let sh_off = egui::vec2(2.0 * px_ratio * clip_scale, 2.0 * px_ratio * clip_scale);
-        let sh_galley = make_text_galley(
-            painter,
-            raw_text,
-            family,
-            *font_weight,
-            *italic,
-            *align,
-            font_px,
-            max_width,
-            extra_spacing,
-            line_h,
-            sh_c,
-        );
-        paint_galley(text_pos + sh_off, sh_galley, sh_c);
-    }
-
-    if let Some(sc_spec) = stroke {
-        let sc = parse_hex_color_with_alpha(sc_spec.paint.primary_hex(), clip_opacity);
-        let sw = (sc_spec.width * px_ratio * clip_scale * 0.45).clamp(0.8, 6.0);
-        let sc_galley = make_text_galley(
-            painter,
-            raw_text,
-            family,
-            *font_weight,
-            *italic,
-            *align,
-            font_px,
-            max_width,
-            extra_spacing,
-            line_h,
-            sc,
-        );
-        for (ox, oy) in [
-            (-sw, 0.0),
-            (sw, 0.0),
-            (0.0, -sw),
-            (0.0, sw),
-            (-sw * 0.7, -sw * 0.7),
-            (sw * 0.7, -sw * 0.7),
-            (-sw * 0.7, sw * 0.7),
-            (sw * 0.7, sw * 0.7),
-        ] {
-            paint_galley(text_pos + egui::vec2(ox, oy), sc_galley.clone(), sc);
-        }
-    }
-
-    // Simulasi bold ringan di egui bila font_weight >= 600
-    if *font_weight >= 600 {
-        paint_galley(
-            text_pos + egui::vec2((0.6 * px_ratio).max(0.4), 0.0),
-            galley.clone(),
-            fg,
-        );
-    }
-    paint_galley(text_pos, galley, fg);
-    bbox
-}
-
-fn resolve_clip_color_rgb(
-    el: &RonaPackage,
-    param_values: &HashMap<String, serde_json::Value>,
-) -> [u8; 3] {
-    let hex = param_values
-        .get("color")
-        .and_then(|v| v.as_str())
-        .or_else(|| {
-            el.root.params.iter().find_map(|p| {
-                if p.key == "color" && p.kind == ParamKind::Color {
-                    p.default_value.as_str()
-                } else {
-                    None
-                }
-            })
-        })
-        .unwrap_or("#ffffff");
-    let s = hex.trim().trim_start_matches('#');
-    if s.len() >= 6 {
-        let r = u8::from_str_radix(&s[0..2], 16).unwrap_or(255);
-        let g = u8::from_str_radix(&s[2..4], 16).unwrap_or(255);
-        let b = u8::from_str_radix(&s[4..6], 16).unwrap_or(255);
-        [r, g, b]
-    } else {
-        [255, 255, 255]
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_element_overlay(
-    ui: &egui::Ui,
-    painter: &egui::Painter,
-    canvas_rect: egui::Rect,
-    el: &RonaPackage,
-    local_t: f64,
-    clip_duration: f64,
-    clip_scale: f32,
-    clip_pos_x: f32,
-    clip_pos_y: f32,
-    clip_rot_deg: f32,
-    clip_opacity: f32,
-    color_rgb: [u8; 3],
-) -> egui::Rect {
-    let cw = el.manifest.canvas.width.max(1) as f32;
-    let ch = el.manifest.canvas.height.max(1) as f32;
-
-    let root_tf = eval_animation(&el.root.anim, local_t, clip_duration, &EvalTransform::default());
-    let placement = &el.root.placement;
-    let width_ratio = placement.width_ratio.unwrap_or(0.4);
-    let x_ratio = placement.x_ratio.unwrap_or(0.5);
-    let y_ratio = placement.y_ratio.unwrap_or(0.5);
-
-    let target_w = (canvas_rect.width() * width_ratio * root_tf.scale_x * clip_scale).max(4.0);
-    let target_h = target_w * (ch / cw) * (root_tf.scale_y / root_tf.scale_x.max(0.001));
-    let px_per_unit = target_w / cw;
-
-    let center = egui::pos2(
-        canvas_rect.left()
-            + canvas_rect.width() * x_ratio
-            + clip_pos_x * (canvas_rect.width() / 1080.0)
-            + root_tf.x * px_per_unit,
-        canvas_rect.top()
-            + canvas_rect.height() * y_ratio
-            + clip_pos_y * (canvas_rect.height() / 1920.0)
-            + root_tf.y * px_per_unit,
-    );
-    let base_rect = egui::Rect::from_center_size(center, Vec2::new(target_w, target_h));
-
-    for layer in &el.root.children {
-        if !layer.timing.visible {
-            continue;
-        }
-        let layer_tf =
-            eval_animation(&layer.anim, local_t, clip_duration, &EvalTransform::default());
-        let alpha = (root_tf.opacity * layer_tf.opacity * clip_opacity).clamp(0.0, 1.0);
-        if alpha <= 0.01 {
-            continue;
-        }
-
-        let u0 = layer_tf.clip_left.clamp(0.0, 1.0);
-        let u1 = layer_tf.clip_right.clamp(u0, 1.0);
-        let v0 = layer_tf.clip_top.clamp(0.0, 1.0);
-        let v1 = layer_tf.clip_bottom.clamp(v0, 1.0);
-        if u1 - u0 <= 0.002 || v1 - v0 <= 0.002 {
-            continue;
-        }
-
-        let seg_cx = base_rect.min.x + ((u0 + u1) * 0.5) * target_w + layer_tf.x * px_per_unit;
-        let seg_cy = base_rect.min.y + ((v0 + v1) * 0.5) * target_h + layer_tf.y * px_per_unit;
-        let seg_w = (u1 - u0) * target_w * layer_tf.scale_x;
-        let seg_h = (v1 - v0) * target_h * layer_tf.scale_y;
-        let draw_rect = egui::Rect::from_center_size(
-            egui::pos2(seg_cx, seg_cy),
-            Vec2::new(seg_w, seg_h),
-        );
-        let uv = egui::Rect::from_min_max(egui::pos2(u0, v0), egui::pos2(u1, v1));
-        let tint = Color32::from_rgba_unmultiplied(
-            color_rgb[0],
-            color_rgb[1],
-            color_rgb[2],
-            (alpha * 255.0).round() as u8,
-        );
-        let rot_rad = (clip_rot_deg + root_tf.rotation_deg + layer_tf.rotation_deg).to_radians();
-
-        for (idx, node) in layer.children.iter().enumerate() {
-            if let RonaBody::Path { d, .. } = &node.body {
-                let key = format!("elem_tex_{}_{}_{}", el.manifest.id, layer.id, idx);
-                let tex_id = get_or_rasterize_svg_tex(
-                    ui.ctx(),
-                    &key,
-                    d.fallback(),
-                    cw,
-                    ch,
-                    node.placement.scale_x,
-                );
-                if let Some(tid) = tex_id {
-                    paint_rotated_uv_quad(
-                        painter,
-                        tid,
-                        draw_rect,
-                        uv,
-                        tint,
-                        rot_rad,
-                        base_rect.center(),
-                    );
-                }
-            }
-        }
-    }
-
-    base_rect
-}
-
-fn get_or_rasterize_svg_tex(
-    ctx: &egui::Context,
-    key: &str,
-    d: &str,
-    cw: f32,
-    ch: f32,
-    node_scale: f32,
-) -> Option<egui::TextureId> {
-    let existing = ctx.data(|data| {
-        data.get_temp::<SvgTexCache>(egui::Id::new("reel_svg_tex_cache"))
-            .and_then(|c| c.textures.get(key).map(|t| t.id()))
-    });
-    if existing.is_some() {
-        return existing;
-    }
-
-    let vb_w = cw / node_scale.max(0.01);
-    let vb_h = ch / node_scale.max(0.01);
-    let px_w = 1024_u32;
-    let px_h = ((px_w as f32 * (vb_h / vb_w.max(0.01))).round() as u32).max(1);
-    let rgba = rasterize_svg_path_rgba(d, vb_w, vb_h, px_w, px_h)?;
-    let img = egui::ColorImage::from_rgba_unmultiplied([px_w as usize, px_h as usize], &rgba);
-    let handle = ctx.load_texture(key, img, egui::TextureOptions::LINEAR);
-    let tid = handle.id();
-    ctx.data_mut(|data| {
-        let cache = data.get_temp_mut_or_default::<SvgTexCache>(egui::Id::new("reel_svg_tex_cache"));
-        cache.textures.insert(key.to_string(), handle);
-    });
-    Some(tid)
 }
 
 fn paint_rotated_uv_quad(
@@ -984,17 +1216,34 @@ fn paint_rotated_uv_quad(
     rot_rad: f32,
     pivot: Pos2,
 ) {
-    if rot_rad.abs() <= 1e-4 {
+    paint_transformed_uv_quad(painter, tex_id, rect, uv, tint, rot_rad, 0.0, 0.0, pivot);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_transformed_uv_quad(
+    painter: &egui::Painter,
+    tex_id: egui::TextureId,
+    rect: egui::Rect,
+    uv: egui::Rect,
+    tint: Color32,
+    rot_rad: f32,
+    skew_x_rad: f32,
+    skew_y_rad: f32,
+    pivot: Pos2,
+) {
+    if rot_rad.abs() <= 1e-4 && skew_x_rad.abs() <= 1e-4 && skew_y_rad.abs() <= 1e-4 {
         painter.image(tex_id, rect, uv, tint);
         return;
     }
     let (sin_r, cos_r) = rot_rad.sin_cos();
+    let tan_sx = skew_x_rad.tan();
+    let tan_sy = skew_y_rad.tan();
     let rot_pt = |p: Pos2| -> Pos2 {
-        let dx = p.x - pivot.x;
-        let dy = p.y - pivot.y;
+        let sx = p.x - pivot.x + (p.y - pivot.y) * tan_sx;
+        let sy = p.y - pivot.y + (p.x - pivot.x) * tan_sy;
         Pos2::new(
-            pivot.x + dx * cos_r - dy * sin_r,
-            pivot.y + dx * sin_r + dy * cos_r,
+            pivot.x + sx * cos_r - sy * sin_r,
+            pivot.y + sx * sin_r + sy * cos_r,
         )
     };
     let mut mesh = Mesh::with_texture(tex_id);
@@ -1037,8 +1286,11 @@ fn handle_live_canvas_controller(
 
     let resp = ui.interact(canvas_rect, drag_id, egui::Sense::click_and_drag());
     let hover_pos = resp.hover_pos();
-    let px_to_1080 = 1080.0 / canvas_rect.width().max(1.0);
-    let py_to_1920 = 1920.0 / canvas_rect.height().max(1.0);
+    let doc_canvas = workspace.root.canvas.as_ref();
+    let doc_w = doc_canvas.map(|c| c.width.max(1) as f32).unwrap_or(1080.0);
+    let doc_h = doc_canvas.map(|c| c.height.max(1) as f32).unwrap_or(1920.0);
+    let px_to_doc = doc_w / canvas_rect.width().max(1.0);
+    let py_to_doc = doc_h / canvas_rect.height().max(1.0);
 
     // Gambar seleksi modern (kotak putih + 4 tombol sudut ala CapCut, tetap tampil di luar kanvas)
     if let Some((t_idx, _c_idx, cid, bbox, scale, pos_x, pos_y)) = selected {
@@ -1131,11 +1383,13 @@ fn handle_live_canvas_controller(
             ] {
                 if edge_resp.drag_started() {
                     if let Some(pos) = edge_resp.interact_pointer_pos() {
-                        let d = if horiz {
-                            (pos.x - bbox.center().x).abs().max(8.0)
-                        } else {
-                            (pos.y - bbox.center().y).abs().max(8.0)
-                        };
+                        let d = crate::components::gizmo::rotated_axis_dist(
+                            pos,
+                            bbox.center(),
+                            cur_rot,
+                            horiz,
+                        )
+                        .max(8.0);
                         drag_state = CanvasDragState {
                             active_clip: Some((t_idx, cid)),
                             is_resize: true,
@@ -1143,7 +1397,7 @@ fn handle_live_canvas_controller(
                             start_scale: scale,
                             start_pos_x: pos_x,
                             start_pos_y: pos_y,
-                            start_rot: 0.0,
+                            start_rot: cur_rot,
                             start_angle: 0.0,
                             anchor_center: bbox.center(),
                             start_dist: d,
@@ -1152,11 +1406,13 @@ fn handle_live_canvas_controller(
                 }
                 if edge_resp.dragged() && drag_state.is_resize {
                     if let Some(pos) = edge_resp.interact_pointer_pos() {
-                        let cur = if horiz {
-                            (pos.x - drag_state.anchor_center.x).abs().max(4.0)
-                        } else {
-                            (pos.y - drag_state.anchor_center.y).abs().max(4.0)
-                        };
+                        let cur = crate::components::gizmo::rotated_axis_dist(
+                            pos,
+                            drag_state.anchor_center,
+                            drag_state.start_rot,
+                            horiz,
+                        )
+                        .max(4.0);
                         let new_scale =
                             (drag_state.start_scale * (cur / drag_state.start_dist)).clamp(0.1, 5.0);
                         actions.transform_clip = Some((
@@ -1239,10 +1495,14 @@ fn handle_live_canvas_controller(
 
     if resp.drag_started() {
         if let Some(pos) = resp.interact_pointer_pos() {
-            if let Some(&(t_idx, c_idx, cid, bbox, s, px, py)) = interactables
-                .iter()
-                .rev()
-                .find(|(_, _, _, b, _, _, _)| b.expand(6.0).contains(pos))
+            if let Some(&(t_idx, c_idx, cid, bbox, s, px, py)) =
+                interactables.iter().rev().find(|(_, _, cid, b, _, _, _)| {
+                    let rot = workspace
+                        .find_clip(*cid)
+                        .map(|(_, c)| c.placement.rotation_deg)
+                        .unwrap_or(0.0);
+                    crate::components::gizmo::hit_rotated_rect(*b, rot, pos)
+                })
             {
                 actions.select_clip = Some((t_idx, c_idx, cid));
                 drag_state = CanvasDragState {
@@ -1261,10 +1521,14 @@ fn handle_live_canvas_controller(
         }
     } else if resp.clicked() {
         if let Some(pos) = resp.interact_pointer_pos() {
-            if let Some(&(t_idx, c_idx, cid, _, _, _, _)) = interactables
-                .iter()
-                .rev()
-                .find(|(_, _, _, b, _, _, _)| b.expand(6.0).contains(pos))
+            if let Some(&(t_idx, c_idx, cid, _, _, _, _)) =
+                interactables.iter().rev().find(|(_, _, cid, b, _, _, _)| {
+                    let rot = workspace
+                        .find_clip(*cid)
+                        .map(|(_, c)| c.placement.rotation_deg)
+                        .unwrap_or(0.0);
+                    crate::components::gizmo::hit_rotated_rect(*b, rot, pos)
+                })
             {
                 actions.select_clip = Some((t_idx, c_idx, cid));
             } else {
@@ -1281,16 +1545,16 @@ fn handle_live_canvas_controller(
                     resp.interact_pointer_pos(),
                 ) {
                     let delta = cur - origin;
-                    let mut nx = drag_state.start_pos_x + delta.x * px_to_1080;
-                    let mut ny = drag_state.start_pos_y + delta.y * py_to_1920;
+                    let mut nx = drag_state.start_pos_x + delta.x * px_to_doc;
+                    let mut ny = drag_state.start_pos_y + delta.y * py_to_doc;
                     if nx.abs() < 12.0 {
                         nx = 0.0;
                     }
-                    // Snap ke tengah vertikal kanvas (1920/2)
-                    let cur_center_y_1920 =
-                        (drag_state.anchor_center.y - canvas_rect.center().y) * py_to_1920 + delta.y * py_to_1920;
-                    if cur_center_y_1920.abs() < 12.0 {
-                        ny -= cur_center_y_1920;
+                    // Snap ke tengah vertikal kanvas
+                    let cur_center_y_doc =
+                        (drag_state.anchor_center.y - canvas_rect.center().y) * py_to_doc + delta.y * py_to_doc;
+                    if cur_center_y_doc.abs() < 12.0 {
+                        ny -= cur_center_y_doc;
                     }
                     actions.transform_clip = Some((t_idx, cid, drag_state.start_scale, nx, ny));
                 }
