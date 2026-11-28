@@ -35,6 +35,9 @@ pub enum Icon {
     Eyedrop,
     Transition,
     TransitionFade,
+    RotateCw,
+    Maximize,
+    HandleBottomRight,
 }
 
 impl Icon {
@@ -76,6 +79,11 @@ impl Icon {
             Self::Transition => egui::include_image!("../../assets/icons/transition.svg"),
             Self::TransitionFade => {
                 egui::include_image!("../../assets/icons/transition-fade.svg")
+            }
+            Self::RotateCw => egui::include_image!("../../assets/icons/rotate-cw.svg"),
+            Self::Maximize => egui::include_image!("../../assets/icons/maximize-2.svg"),
+            Self::HandleBottomRight => {
+                egui::include_image!("../../assets/icons/handle-bottom-right.svg")
             }
         }
     }

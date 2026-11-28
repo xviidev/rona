@@ -1,10 +1,10 @@
-use crate::components::button::{symbol_button, ButtonSize};
+﻿use crate::components::button::{symbol_button, ButtonSize};
 use crate::components::panel::{panel_tab, panel_tabs, panel_title};
 use crate::state::{FormaActions, MediaItemUi};
 use crate::theme;
 use crate::views::forma::panels::section_card;
 use egui::{RichText, Stroke, Vec2};
-use rona_core::rona::RonaPackage;
+use rona_core::RonaPackage;
 
 pub fn show(
     ui: &mut egui::Ui,

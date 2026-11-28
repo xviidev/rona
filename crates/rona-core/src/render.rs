@@ -683,7 +683,7 @@ fn resolve_body(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rona::{
+    use crate::{
         apply_easing, eval_keyframes, lerp_hex_color, load_rnf, resolve_loop_time, save_rnf,
         Bindable, EasingKind, Keyframe, LoopMode, MotionPreset, MotionPresetKind, ParamDef,
         ParamKind, RonaAnimation, RonaPackage, RonaPlacement,
@@ -713,13 +713,13 @@ mod tests {
         assert!((resolve_loop_time(3.0, 2.0, LoopMode::PingPong) - 1.0).abs() < 1e-6);
 
         let k0 = Keyframe::at(0.0)
-            .with_f32(crate::rona::AnimProp::X, 0.0)
-            .with_f32(crate::rona::AnimProp::Opacity, 0.0);
+            .with_f32(crate::AnimProp::X, 0.0)
+            .with_f32(crate::AnimProp::Opacity, 0.0);
 
         let k_end = Keyframe::at(0.5)
             .with_from_end(true)
-            .with_f32(crate::rona::AnimProp::X, 100.0)
-            .with_f32(crate::rona::AnimProp::Opacity, 1.0);
+            .with_f32(crate::AnimProp::X, 100.0)
+            .with_f32(crate::AnimProp::Opacity, 1.0);
 
         let tr = eval_keyframes(&[k0, k_end], 1.5, 2.0, &EvalTransform::default());
         assert!((tr.x - 100.0).abs() < 1e-4);

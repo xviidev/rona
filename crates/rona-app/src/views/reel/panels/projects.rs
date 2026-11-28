@@ -1,9 +1,9 @@
-use crate::components::icons::Icon;
+﻿use crate::components::icons::Icon;
 use crate::components::panel::{panel_content, panel_header, panel_title};
 use crate::state::ReelActions;
 use crate::theme;
 use egui::{CornerRadius, RichText, Stroke, Vec2};
-use rona_core::rona::{default_rona_dir, scan_rnf_dir};
+use rona_core::{default_rona_dir, scan_rnf_dir};
 
 pub fn show(ui: &mut egui::Ui, actions: &mut ReelActions) {
     panel_header(ui, |ui| {

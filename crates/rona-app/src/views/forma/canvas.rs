@@ -1,21 +1,69 @@
-use crate::components::button::{icon_button, symbol_button, ButtonSize, IconButtonSize};
+﻿use crate::components::button::{icon_button, symbol_button, ButtonSize, IconButtonSize};
+use crate::components::gizmo::draw_selection_gizmo;
 use crate::components::icons::Icon;
 use crate::state::{FormaActions, FormaUiState, MediaItemUi};
 use crate::theme;
 use crate::views::forma::panels::parse_hex;
 use egui::{Color32, CornerRadius, Margin, Pos2, RichText, Stroke, Vec2};
-use rona_core::rona::{RonaBody, RonaPackage, TextAlign};
+use rona_core::{RonaBody, RonaPackage};
 use rona_forma::{layer_bounds, page_spec, FormaWorkspace};
+use std::collections::{hash_map::DefaultHasher, HashMap};
+use std::hash::{Hash, Hasher};
 use uuid::Uuid;
+
+#[derive(Default, Clone)]
+struct FormaLayerTexCache {
+    entries: HashMap<Uuid, (u64, egui::TextureHandle)>,
+}
+
+fn layer_visual_hash(
+    layer: &rona_core::Rona,
+    pw: u32,
+    ph: u32,
+    elements_len: usize,
+    fonts_len: usize,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    pw.hash(&mut hasher);
+    ph.hash(&mut hasher);
+    elements_len.hash(&mut hasher);
+    fonts_len.hash(&mut hasher);
+    layer.placement.rotation_deg.to_bits().hash(&mut hasher);
+    if let Ok(body_json) = serde_json::to_string(&layer.body) {
+        body_json.hash(&mut hasher);
+    }
+    if let Ok(style_json) = serde_json::to_string(&layer.style) {
+        style_json.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn preview_render_size(pw: u32, ph: u32) -> (u32, u32) {
+    let max_dim = 720.0_f32;
+    let longest = pw.max(ph).max(1) as f32;
+    if longest <= max_dim {
+        (pw.max(1), ph.max(1))
+    } else {
+        let s = max_dim / longest;
+        (
+            (pw as f32 * s).round().max(1.0) as u32,
+            (ph as f32 * s).round().max(1.0) as u32,
+        )
+    }
+}
 
 #[derive(Default, Clone, Copy)]
 struct FormaDragState {
     layer_id: Option<Uuid>,
     is_resize: bool,
+    resize_axis: u8,
+    is_rotate: bool,
     start_x: f32,
     start_y: f32,
     start_sx: f32,
     start_sy: f32,
+    start_rot: f32,
+    start_angle: f32,
     anchor_center: Pos2,
     start_dist: f32,
 }
@@ -215,6 +263,22 @@ pub fn show(
     );
 
     let cp = painter.with_clip_rect(canvas_rect);
+
+    let drag_id = ui.id().with("forma_canvas_drag");
+    let mut drag = ui
+        .ctx()
+        .data(|d| d.get_temp::<FormaDragState>(drag_id))
+        .unwrap_or_default();
+
+    let (rw, rh) = preview_render_size(pw, ph);
+    let cache_id = ui.id().with("forma_layer_tex_cache");
+    let mut cache = ui
+        .ctx()
+        .data(|d| d.get_temp::<FormaLayerTexCache>(cache_id))
+        .unwrap_or_default();
+    let mut cache_dirty = false;
+    let mut font_bufs_opt: Option<Vec<Vec<u8>>> = None;
+
     let mut bboxes: Vec<(Uuid, egui::Rect, f32, f32, f32, f32)> = Vec::new();
 
     for layer in &page.children {
@@ -234,152 +298,102 @@ pub fn show(
         );
         let lrect = egui::Rect::from_center_size(lcenter, Vec2::new(lw, lh));
 
-        match &layer.body {
-            RonaBody::Rect {
-                corner_radius,
-                fill,
-                stroke,
-                ..
-            } => {
-                let fc = fill
-                    .as_ref()
-                    .map(|f| with_alpha(parse_hex(f.fallback().primary_hex()), op))
-                    .unwrap_or(Color32::TRANSPARENT);
-                let sc = stroke
-                    .as_ref()
-                    .filter(|s| s.width > 0.05)
-                    .map(|s| {
-                        Stroke::new(
-                            (s.width * scale_px).max(1.0),
-                            with_alpha(parse_hex(s.paint.primary_hex()), op),
-                        )
-                    })
-                    .unwrap_or(Stroke::NONE);
-                let r = (corner_radius[0] * scale_px).clamp(0.0, 255.0) as u8;
-                cp.rect(lrect, CornerRadius::same(r), fc, sc, egui::StrokeKind::Inside);
-            }
-            RonaBody::Circle { fill, stroke, .. } => {
-                let fc = fill
-                    .as_ref()
-                    .map(|f| with_alpha(parse_hex(f.fallback().primary_hex()), op))
-                    .unwrap_or(Color32::TRANSPARENT);
-                let sc = stroke
-                    .as_ref()
-                    .filter(|s| s.width > 0.05)
-                    .map(|s| {
-                        Stroke::new(
-                            (s.width * scale_px).max(1.0),
-                            with_alpha(parse_hex(s.paint.primary_hex()), op),
-                        )
-                    })
-                    .unwrap_or(Stroke::NONE);
-                cp.circle(lcenter, lw.min(lh) * 0.5, fc, sc);
-            }
-            RonaBody::Polygon {
-                sides,
-                fill,
-                stroke,
-                ..
-            } => {
-                let fc = fill
-                    .as_ref()
-                    .map(|f| with_alpha(parse_hex(f.fallback().primary_hex()), op))
-                    .unwrap_or(Color32::TRANSPARENT);
-                let sc = stroke
-                    .as_ref()
-                    .filter(|s| s.width > 0.05)
-                    .map(|s| {
-                        Stroke::new(
-                            (s.width * scale_px).max(1.0),
-                            with_alpha(parse_hex(s.paint.primary_hex()), op),
-                        )
-                    })
-                    .unwrap_or(Stroke::NONE);
-                let rot = layer.placement.rotation_deg.to_radians();
-                let count = (*sides).max(3);
-                let rx = lw * 0.5;
-                let ry = lh * 0.5;
-                let pts: Vec<Pos2> = (0..count)
-                    .map(|i| {
-                        let a = -std::f32::consts::FRAC_PI_2
-                            + (i as f32 / count as f32) * std::f32::consts::TAU
-                            + rot;
-                        Pos2::new(lcenter.x + rx * a.cos(), lcenter.y + ry * a.sin())
-                    })
-                    .collect();
-                cp.add(egui::Shape::convex_polygon(pts, fc, sc));
-            }
-            RonaBody::Text {
-                text,
-                font_family,
-                font_size,
-                font_weight,
-                fill,
-                align,
-                ..
-            } => {
-                let fc = with_alpha(parse_hex(fill.fallback().primary_hex()), op);
-                let fpx = (font_size * layer.placement.scale_y.abs() * scale_px).max(8.0);
-                let egui_align = match align {
-                    TextAlign::Left | TextAlign::Justify => egui::Align2::LEFT_CENTER,
-                    TextAlign::Center => egui::Align2::CENTER_CENTER,
-                    TextAlign::Right => egui::Align2::RIGHT_CENTER,
-                };
-                let anchor_pos = match align {
-                    TextAlign::Left | TextAlign::Justify => Pos2::new(lrect.min.x, lcenter.y),
-                    TextAlign::Center => lcenter,
-                    TextAlign::Right => Pos2::new(lrect.max.x, lcenter.y),
-                };
-                let fam = theme::resolve_text_font_family(font_family.fallback(), *font_weight >= 600);
-                cp.text(
-                    anchor_pos,
-                    egui_align,
-                    text.fallback(),
-                    egui::FontId::new(fpx, fam),
-                    fc,
+        if let RonaBody::Image {
+            asset_id: Some(aid),
+            ..
+        } = &layer.body
+        {
+            if let Some(tex) = media_items
+                .iter()
+                .find(|m| m.id == *aid)
+                .and_then(|m| m.thumbnail.as_ref())
+            {
+                cp.image(
+                    tex.id(),
+                    lrect,
+                    egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::from_white_alpha((op * 255.0).round() as u8),
                 );
+            } else {
+                cp.rect_filled(lrect, CornerRadius::same(4), theme::CARD);
             }
-            RonaBody::Image {
-                asset_id: Some(aid),
-                ..
-            } => {
-                if let Some(tex) = media_items
-                    .iter()
-                    .find(|m| m.id == *aid)
-                    .and_then(|m| m.thumbnail.as_ref())
-                {
-                    cp.image(
-                        tex.id(),
-                        lrect,
-                        egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::from_white_alpha((op * 255.0).round() as u8),
+        } else {
+            let vhash = layer_visual_hash(
+                layer,
+                pw,
+                ph,
+                elements.len(),
+                workspace.root.fonts.len(),
+            );
+            let needs_render = cache
+                .entries
+                .get(&layer.id)
+                .map(|(h, _)| *h != vhash)
+                .unwrap_or(true);
+            if needs_render {
+                let font_bufs = font_bufs_opt.get_or_insert_with(|| {
+                    workspace
+                        .root
+                        .fonts
+                        .iter()
+                        .filter(|f| !f.rel_path.is_empty())
+                        .filter_map(|f| std::fs::read(&f.rel_path).ok())
+                        .collect()
+                });
+                let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
+
+                let mut single_layer = layer.clone();
+                single_layer.placement.x = 0.0;
+                single_layer.placement.y = 0.0;
+                single_layer.placement.scale_x = 1.0;
+                single_layer.placement.scale_y = 1.0;
+                single_layer.timing.visible = true;
+
+                let mut single_page = rona_core::Rona::new(
+                    rona_core::RonaKind::Page,
+                    "Layer",
+                    rona_core::RonaBody::Empty,
+                );
+                single_page.children.push(single_layer);
+
+                if let Ok(rgba) = rona_render::render_rona_rgba_scaled(
+                    &single_page,
+                    0.0,
+                    pw,
+                    ph,
+                    rw,
+                    rh,
+                    None,
+                    elements,
+                    &HashMap::new(),
+                    &font_refs,
+                ) {
+                    let img = egui::ColorImage::from_rgba_unmultiplied(
+                        [rw as usize, rh as usize],
+                        &rgba,
                     );
-                } else {
-                    cp.rect_filled(lrect, CornerRadius::same(4), theme::CARD);
+                    let tex = ui.ctx().load_texture(
+                        format!("forma_layer_{}", layer.id),
+                        img,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    cache.entries.insert(layer.id, (vhash, tex));
+                    cache_dirty = true;
                 }
             }
-            RonaBody::ComponentRef { target_id, .. } => {
-                let title = elements
-                    .iter()
-                    .find(|e| e.manifest.id == *target_id)
-                    .map(|e| e.manifest.name.as_str())
-                    .unwrap_or("Elemen .rnf");
-                cp.rect(
-                    lrect,
-                    CornerRadius::same(6),
-                    Color32::from_rgba_unmultiplied(129, 140, 248, 35),
-                    Stroke::new(1.0, theme::SPARK_INK),
-                    egui::StrokeKind::Inside,
+
+            if let Some((_, tex)) = cache.entries.get(&layer.id) {
+                let draw_size = Vec2::new(
+                    canvas_w * layer.placement.scale_x.abs(),
+                    canvas_h * layer.placement.scale_y.abs(),
                 );
-                cp.text(
-                    lcenter,
-                    egui::Align2::CENTER_CENTER,
-                    title,
-                    egui::FontId::proportional(11.0),
-                    theme::SPARK_INK,
+                cp.image(
+                    tex.id(),
+                    egui::Rect::from_center_size(lcenter, draw_size),
+                    egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
                 );
             }
-            _ => {}
         }
 
         bboxes.push((
@@ -392,83 +406,166 @@ pub fn show(
         ));
     }
 
-    let drag_id = ui.id().with("forma_canvas_drag");
-    let mut drag = ui
-        .ctx()
-        .data(|d| d.get_temp::<FormaDragState>(drag_id))
-        .unwrap_or_default();
+    if cache_dirty {
+        cache
+            .entries
+            .retain(|id, _| page.children.iter().any(|l| l.id == *id));
+        ui.ctx().data_mut(|d| d.insert_temp(cache_id, cache));
+    }
+
     let resp = ui.interact(canvas_rect, drag_id, egui::Sense::click_and_drag());
 
     if let Some(sid) = workspace.selected_layer_id {
-        if let Some((_, srect, _, _, _, _)) = bboxes.iter().find(|(id, _, _, _, _, _)| *id == sid) {
-            painter.rect_stroke(
-                *srect,
-                CornerRadius::same(2),
-                Stroke::new(1.5, theme::PRIMARY),
-                egui::StrokeKind::Outside,
-            );
-            for corner in [
-                srect.left_top(),
-                srect.right_top(),
-                srect.right_bottom(),
-                srect.left_bottom(),
+        if let Some(&(_, srect, px, py, sx, sy)) = bboxes.iter().find(|(id, _, _, _, _, _)| *id == sid) {
+            let cur_rot = workspace
+                .selected_layer()
+                .map(|l| l.placement.rotation_deg)
+                .unwrap_or(0.0);
+            let gz = draw_selection_gizmo(ui, &painter, srect, cur_rot, ("forma_gizmo", sid));
+            if gz.delete_clicked {
+                actions.delete_layer = Some(sid);
+            }
+            if gz.duplicate_clicked {
+                actions.duplicate_layer = Some(sid);
+            }
+            if gz.rotate_resp.drag_started() {
+                if let Some(pos) = gz.rotate_resp.interact_pointer_pos() {
+                    let cur_rot = workspace
+                        .selected_layer()
+                        .map(|l| l.placement.rotation_deg)
+                        .unwrap_or(0.0);
+                    let ang = (pos.y - srect.center().y).atan2(pos.x - srect.center().x);
+                    drag = FormaDragState {
+                        layer_id: Some(sid),
+                        is_resize: false,
+                        resize_axis: 0,
+                        is_rotate: true,
+                        start_x: px,
+                        start_y: py,
+                        start_sx: sx,
+                        start_sy: sy,
+                        start_rot: cur_rot,
+                        start_angle: ang,
+                        anchor_center: srect.center(),
+                        start_dist: 1.0,
+                    };
+                }
+            }
+            if gz.rotate_resp.dragged() && drag.is_rotate {
+                if let Some(pos) = gz.rotate_resp.interact_pointer_pos() {
+                    let ang = (pos.y - drag.anchor_center.y).atan2(pos.x - drag.anchor_center.x);
+                    let delta_deg = (ang - drag.start_angle).to_degrees();
+                    actions.update_layer_style =
+                        Some((sid, None, None, Some(drag.start_rot + delta_deg), None, None));
+                }
+            }
+            if gz.rotate_resp.drag_stopped() {
+                drag.layer_id = None;
+                drag.is_rotate = false;
+            }
+            if gz.resize_resp.drag_started() {
+                if let Some(pos) = gz.resize_resp.interact_pointer_pos() {
+                    drag = FormaDragState {
+                        layer_id: Some(sid),
+                        is_resize: true,
+                        resize_axis: 0,
+                        is_rotate: false,
+                        start_x: px,
+                        start_y: py,
+                        start_sx: sx,
+                        start_sy: sy,
+                        start_rot: 0.0,
+                        start_angle: 0.0,
+                        anchor_center: srect.center(),
+                        start_dist: pos.distance(srect.center()).max(8.0),
+                    };
+                }
+            }
+            if gz.resize_resp.dragged() && drag.is_resize && drag.resize_axis == 0 {
+                if let Some(pos) = gz.resize_resp.interact_pointer_pos() {
+                    let ratio = (pos.distance(drag.anchor_center).max(4.0) / drag.start_dist)
+                        .clamp(0.1, 8.0);
+                    actions.resize_layer = Some((sid, drag.start_sx * ratio, drag.start_sy * ratio));
+                }
+            }
+            if gz.resize_resp.drag_stopped() {
+                drag.layer_id = None;
+                drag.is_resize = false;
+            }
+
+            for (edge_resp, axis) in [
+                (&gz.left_resp, 1_u8),
+                (&gz.right_resp, 1_u8),
+                (&gz.top_resp, 2_u8),
+                (&gz.bottom_resp, 2_u8),
             ] {
-                painter.circle(
-                    corner,
-                    4.5,
-                    Color32::WHITE,
-                    Stroke::new(1.5, theme::PRIMARY),
-                );
+                if edge_resp.drag_started() {
+                    if let Some(pos) = edge_resp.interact_pointer_pos() {
+                        let d = if axis == 1 {
+                            (pos.x - srect.center().x).abs().max(8.0)
+                        } else {
+                            (pos.y - srect.center().y).abs().max(8.0)
+                        };
+                        drag = FormaDragState {
+                            layer_id: Some(sid),
+                            is_resize: true,
+                            resize_axis: axis,
+                            is_rotate: false,
+                            start_x: px,
+                            start_y: py,
+                            start_sx: sx,
+                            start_sy: sy,
+                            start_rot: 0.0,
+                            start_angle: 0.0,
+                            anchor_center: srect.center(),
+                            start_dist: d,
+                        };
+                    }
+                }
+                if edge_resp.dragged() && drag.is_resize && drag.resize_axis == axis {
+                    if let Some(pos) = edge_resp.interact_pointer_pos() {
+                        let cur = if axis == 1 {
+                            (pos.x - drag.anchor_center.x).abs().max(4.0)
+                        } else {
+                            (pos.y - drag.anchor_center.y).abs().max(4.0)
+                        };
+                        let ratio = (cur / drag.start_dist).clamp(0.1, 8.0);
+                        if axis == 1 {
+                            actions.resize_layer = Some((sid, drag.start_sx * ratio, drag.start_sy));
+                        } else {
+                            actions.resize_layer = Some((sid, drag.start_sx, drag.start_sy * ratio));
+                        }
+                    }
+                }
+                if edge_resp.drag_stopped() {
+                    drag.layer_id = None;
+                    drag.is_resize = false;
+                    drag.resize_axis = 0;
+                }
             }
         }
     }
 
     if resp.drag_started() {
         if let Some(pos) = resp.interact_pointer_pos() {
-            let mut hit_resize = false;
-            if let Some(sid) = workspace.selected_layer_id {
-                if let Some(&(_, srect, px, py, sx, sy)) =
-                    bboxes.iter().find(|(id, _, _, _, _, _)| *id == sid)
-                {
-                    let near_corner = [
-                        srect.left_top(),
-                        srect.right_top(),
-                        srect.right_bottom(),
-                        srect.left_bottom(),
-                    ]
-                    .iter()
-                    .any(|c| c.distance(pos) <= 10.0);
-                    if near_corner {
-                        drag = FormaDragState {
-                            layer_id: Some(sid),
-                            is_resize: true,
-                            start_x: px,
-                            start_y: py,
-                            start_sx: sx,
-                            start_sy: sy,
-                            anchor_center: srect.center(),
-                            start_dist: pos.distance(srect.center()).max(8.0),
-                        };
-                        hit_resize = true;
-                    }
-                }
-            }
-            if !hit_resize {
-                if let Some(&(lid, lrect, px, py, sx, sy)) =
-                    bboxes.iter().rev().find(|(_, r, _, _, _, _)| r.expand(6.0).contains(pos))
-                {
-                    actions.select_layer = Some(lid);
-                    drag = FormaDragState {
-                        layer_id: Some(lid),
-                        is_resize: false,
-                        start_x: px,
-                        start_y: py,
-                        start_sx: sx,
-                        start_sy: sy,
-                        anchor_center: lrect.center(),
-                        start_dist: 1.0,
-                    };
-                }
+            if let Some(&(lid, lrect, px, py, sx, sy)) =
+                bboxes.iter().rev().find(|(_, r, _, _, _, _)| r.expand(6.0).contains(pos))
+            {
+                actions.select_layer = Some(lid);
+                drag = FormaDragState {
+                    layer_id: Some(lid),
+                    is_resize: false,
+                    resize_axis: 0,
+                    is_rotate: false,
+                    start_x: px,
+                    start_y: py,
+                    start_sx: sx,
+                    start_sy: sy,
+                    start_rot: 0.0,
+                    start_angle: 0.0,
+                    anchor_center: lrect.center(),
+                    start_dist: 1.0,
+                };
             }
         }
     } else if resp.clicked() {
@@ -485,33 +582,31 @@ pub fn show(
 
     if resp.dragged() {
         if let Some(lid) = drag.layer_id {
-            if drag.is_resize {
-                if let Some(pos) = resp.interact_pointer_pos() {
-                    let ratio = (pos.distance(drag.anchor_center).max(4.0) / drag.start_dist)
-                        .clamp(0.1, 8.0);
-                    actions.resize_layer = Some((lid, drag.start_sx * ratio, drag.start_sy * ratio));
-                }
-            } else if let (Some(origin), Some(cur)) = (
-                ui.input(|i| i.pointer.press_origin()),
-                resp.interact_pointer_pos(),
-            ) {
-                let d = (cur - origin) / scale_px.max(0.01);
-                let mut nx = drag.start_x + d.x;
-                let mut ny = drag.start_y + d.y;
-                if workspace.snap_enabled {
-                    if nx.abs() < 12.0 {
-                        nx = 0.0;
+            if !drag.is_resize && !drag.is_rotate {
+                if let (Some(origin), Some(cur)) = (
+                    ui.input(|i| i.pointer.press_origin()),
+                    resp.interact_pointer_pos(),
+                ) {
+                    let d = (cur - origin) / scale_px.max(0.01);
+                    let mut nx = drag.start_x + d.x;
+                    let mut ny = drag.start_y + d.y;
+                    if workspace.snap_enabled {
+                        if nx.abs() < 12.0 {
+                            nx = 0.0;
+                        }
+                        if ny.abs() < 12.0 {
+                            ny = 0.0;
+                        }
                     }
-                    if ny.abs() < 12.0 {
-                        ny = 0.0;
-                    }
+                    actions.move_layer_pos = Some((lid, nx, ny));
                 }
-                actions.move_layer_pos = Some((lid, nx, ny));
             }
         }
     }
     if resp.drag_stopped() {
         drag.layer_id = None;
+        drag.is_resize = false;
+        drag.is_rotate = false;
     }
     ui.ctx().data_mut(|d| d.insert_temp(drag_id, drag));
 
@@ -558,13 +653,4 @@ pub fn show(
                 });
             });
     });
-}
-
-fn with_alpha(c: Color32, alpha: f32) -> Color32 {
-    Color32::from_rgba_unmultiplied(
-        c.r(),
-        c.g(),
-        c.b(),
-        (alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
-    )
 }

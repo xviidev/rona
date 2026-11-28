@@ -1,11 +1,11 @@
-use crate::components::button::{symbol_button, ButtonSize};
+﻿use crate::components::button::{symbol_button, ButtonSize};
 use crate::components::color_picker::color_picker_field;
 use crate::components::panel::panel_title;
 use crate::state::FormaActions;
 use crate::theme;
 use crate::views::forma::panels::{labeled_slider, section_card};
 use egui::{RichText, Stroke, Vec2};
-use rona_core::rona::{RonaBody, TextAlign, DEFAULT_FONT_FAMILIES};
+use rona_core::{RonaBody, TextAlign, DEFAULT_FONT_FAMILIES};
 use rona_forma::{layer_fill_hex, FormaWorkspace};
 
 pub fn show(
@@ -82,6 +82,13 @@ pub fn show(
                     .width((avail_w - 28.0).max(120.0))
                     .selected_text(&ff)
                     .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(ff.eq_ignore_ascii_case("Default"), "Default (Bawaan)")
+                            .clicked()
+                        {
+                            ff = "Default".to_string();
+                            ff_ch = true;
+                        }
                         for &fam in DEFAULT_FONT_FAMILIES {
                             if ui.selectable_label(ff == fam, fam).clicked() {
                                 ff = fam.to_string();
@@ -90,9 +97,19 @@ pub fn show(
                         }
                         for fs in &workspace.root.fonts {
                             if !DEFAULT_FONT_FAMILIES.contains(&fs.family.as_str())
+                                && !fs.family.eq_ignore_ascii_case("Default")
                                 && ui.selectable_label(ff == fs.family, &fs.family).clicked()
                             {
                                 ff = fs.family.clone();
+                                ff_ch = true;
+                            }
+                        }
+                        for sys_fam in rona_render::list_system_font_families() {
+                            if !DEFAULT_FONT_FAMILIES.contains(&sys_fam.as_str())
+                                && !workspace.root.fonts.iter().any(|f| f.family == *sys_fam)
+                                && ui.selectable_label(ff == *sys_fam, sys_fam).clicked()
+                            {
+                                ff = sys_fam.clone();
                                 ff_ch = true;
                             }
                         }

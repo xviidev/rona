@@ -1,17 +1,17 @@
-use crate::components::panel::{panel_content, panel_footer, panel_title};
+﻿use crate::components::panel::{panel_content, panel_footer, panel_title};
 use crate::state::ReelActions;
 use crate::theme;
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
-use rona_core::rona::{EasingKind, RonaBody, TransitionKind};
+use rona_core::{EasingKind, RonaBody, TransitionKind};
 use rona_reel::ReelWorkspace;
 
-fn cached_transitions() -> &'static [rona_core::rona::RonaPackage] {
-    static CACHE: std::sync::OnceLock<Vec<rona_core::rona::RonaPackage>> =
+fn cached_transitions() -> &'static [rona_core::RonaPackage] {
+    static CACHE: std::sync::OnceLock<Vec<rona_core::RonaPackage>> =
         std::sync::OnceLock::new();
     CACHE.get_or_init(crate::ronafiles::transitions::builtin_transitions)
 }
 
-fn transition_spec(pkg: &rona_core::rona::RonaPackage) -> (TransitionKind, f32) {
+fn transition_spec(pkg: &rona_core::RonaPackage) -> (TransitionKind, f32) {
     match &pkg.root.body {
         RonaBody::Transition {
             kind,

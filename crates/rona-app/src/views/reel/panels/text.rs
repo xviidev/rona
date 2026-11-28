@@ -1,10 +1,12 @@
-use crate::components::color_picker::color_picker_field;
+﻿use crate::components::color_picker::color_picker_field;
 use crate::components::icons::Icon;
 use crate::components::panel::{panel_content, panel_header_tabs, panel_tab};
 use crate::state::ReelActions;
 use crate::theme;
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
-use rona_core::rona::{Bindable, Paint, RonaBody, TextAlign, DEFAULT_FONT_FAMILIES as FONT_CHOICES};
+use rona_core::{
+    Bindable, Paint, RonaBody, TextAlign, TextBackgroundMode, DEFAULT_FONT_FAMILIES as FONT_CHOICES,
+};
 use rona_reel::ReelWorkspace;
 
 #[derive(Clone)]
@@ -15,6 +17,7 @@ struct TextForm {
     color: String,
     bg_color: Option<String>,
     bg_radius: f32,
+    bg_mode: TextBackgroundMode,
     stroke_color: Option<String>,
     stroke_width: f32,
     shadow: bool,
@@ -34,6 +37,7 @@ impl Default for TextForm {
             color: "#ffffff".to_string(),
             bg_color: None,
             bg_radius: 10.0,
+            bg_mode: TextBackgroundMode::Box,
             stroke_color: None,
             stroke_width: 4.0,
             shadow: false,
@@ -72,6 +76,7 @@ impl TextForm {
                     .as_ref()
                     .map(|b| b.paint.primary_hex().to_string()),
                 bg_radius: background.as_ref().map_or(10.0, |b| b.corner_radius),
+                bg_mode: background.as_ref().map_or(TextBackgroundMode::Box, |b| b.mode),
                 stroke_color: stroke.as_ref().map(|s| s.paint.primary_hex().to_string()),
                 stroke_width: stroke.as_ref().map_or(4.0, |s| s.width),
                 shadow: shadow.is_some(),
@@ -121,10 +126,11 @@ impl TextForm {
                 .stroke_color
                 .as_deref()
                 .map(|c| rona_reel::make_text_stroke(c, self.stroke_width));
-            *background = self
-                .bg_color
-                .as_deref()
-                .map(|c| rona_reel::make_text_bg(c, self.bg_radius));
+            *background = self.bg_color.as_deref().map(|c| {
+                let mut bg = rona_reel::make_text_bg(c, self.bg_radius);
+                bg.mode = self.bg_mode;
+                bg
+            });
             *shadow = if self.shadow {
                 Some(rona_reel::make_text_shadow())
             } else {
@@ -143,8 +149,8 @@ enum TextEditorTab {
     Template,
 }
 
-fn cached_text_presets() -> &'static [rona_core::rona::RonaPackage] {
-    static CACHE: std::sync::OnceLock<Vec<rona_core::rona::RonaPackage>> =
+fn cached_text_presets() -> &'static [rona_core::RonaPackage] {
+    static CACHE: std::sync::OnceLock<Vec<rona_core::RonaPackage>> =
         std::sync::OnceLock::new();
     CACHE.get_or_init(crate::ronafiles::text_presets::builtin_text_templates)
 }
@@ -347,6 +353,16 @@ pub fn show(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut ReelActi
                                                 .width(154.0)
                                                 .selected_text(&style.font_family)
                                                 .show_ui(ui, |ui| {
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut style.font_family,
+                                                            "Default".to_string(),
+                                                            "Default (Bawaan)",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        changed = true;
+                                                    }
                                                     for &f in FONT_CHOICES {
                                                         if ui
                                                             .selectable_value(
@@ -355,6 +371,19 @@ pub fn show(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut ReelActi
                                                                 f,
                                                             )
                                                             .clicked()
+                                                        {
+                                                            changed = true;
+                                                        }
+                                                    }
+                                                    for sys_fam in rona_render::list_system_font_families() {
+                                                        if !FONT_CHOICES.contains(&sys_fam.as_str())
+                                                            && ui
+                                                                .selectable_value(
+                                                                    &mut style.font_family,
+                                                                    sys_fam.clone(),
+                                                                    sys_fam,
+                                                                )
+                                                                .clicked()
                                                         {
                                                             changed = true;
                                                         }
@@ -587,6 +616,25 @@ pub fn show(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut ReelActi
                                     ) {
                                         changed = true;
                                     }
+                                    ui.add_space(4.0);
+                                    ui.columns(2, |cols| {
+                                        if toggle_pill_btn(
+                                            &mut cols[0],
+                                            "Kotak Utuh",
+                                            style.bg_mode == TextBackgroundMode::Box,
+                                        ) {
+                                            style.bg_mode = TextBackgroundMode::Box;
+                                            changed = true;
+                                        }
+                                        if toggle_pill_btn(
+                                            &mut cols[1],
+                                            "Per Baris",
+                                            style.bg_mode == TextBackgroundMode::PerLine,
+                                        ) {
+                                            style.bg_mode = TextBackgroundMode::PerLine;
+                                            changed = true;
+                                        }
+                                    });
                                 });
                             });
                         }
@@ -660,7 +708,7 @@ fn toggle_pill_btn(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
 
 fn draw_preset_card(
     ui: &mut egui::Ui,
-    pkg: &rona_core::rona::RonaPackage,
+    pkg: &rona_core::RonaPackage,
     apply_mode: bool,
 ) -> bool {
     let row_w = ui.available_width().max(180.0);
@@ -698,7 +746,7 @@ fn draw_preset_card(
     let is_bold = preset_style.bold || preset_style.font_weight >= 600;
     let font_id = egui::FontId::new(
         16.0,
-        theme::resolve_text_font_family(&preset_style.font_family, is_bold),
+        theme::resolve_text_font_family(ui.ctx(), &preset_style.font_family, is_bold),
     );
     let tp_prev = ui.painter_at(thumb_rect);
     if let Some(ref bg_hex) = preset_style.bg_color {

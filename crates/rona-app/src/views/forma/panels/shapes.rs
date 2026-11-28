@@ -1,4 +1,4 @@
-use crate::components::button::{icon_button, IconButtonSize};
+﻿use crate::components::button::{icon_button, IconButtonSize};
 use crate::components::color_picker::color_picker_field;
 use crate::components::icons::Icon;
 use crate::components::panel::panel_title;
@@ -6,7 +6,7 @@ use crate::state::FormaActions;
 use crate::theme;
 use crate::views::forma::panels::{labeled_slider, section_card};
 use egui::{RichText, Stroke, Vec2};
-use rona_core::rona::RonaBody;
+use rona_core::RonaBody;
 use rona_forma::{layer_fill_hex, layer_stroke, FormaWorkspace};
 
 pub fn show(

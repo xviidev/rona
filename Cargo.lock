@@ -3108,6 +3108,7 @@ dependencies = [
  "image",
  "resvg",
  "rona-core",
+ "rona-render",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -3177,9 +3178,13 @@ name = "rona-render"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "image",
+ "resvg",
  "rona-core",
+ "rona-text",
  "thiserror 2.0.21",
  "tracing",
+ "uuid",
  "wgpu",
 ]
 

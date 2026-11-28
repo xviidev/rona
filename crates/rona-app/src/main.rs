@@ -1,4 +1,4 @@
-mod audio_player;
+﻿mod audio_player;
 mod components;
 mod ronafiles;
 mod state;
@@ -9,12 +9,11 @@ use components::button::{icon_text_button, ButtonSize};
 use components::dock::{dock, dock_button, DockOrientation};
 use components::icons::Icon;
 use eframe::egui;
-use rona_core::{AssetKind, RonaProject};
+use rona_core::AssetKind;
 use rona_forma::FormaWorkspace;
 use rona_mcp::RonaMcpServer;
 use rona_media::{MediaManager, RealMediaAsset, VideoDecoder};
 use rona_reel::{ExportStats, ReelWorkspace, VideoExporter};
-use rona_render::RenderEngine;
 use state::{ActiveTool, FormaActions, FormaUiState, MediaItemUi, ReelActions, ReelUiState};
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
@@ -279,7 +278,6 @@ use audio_player::AudioPreviewPlayer;
 
 struct RonaApp {
     active_tool: ActiveTool,
-    project: RonaProject,
     workspace: ReelWorkspace,
     forma_workspace: FormaWorkspace,
     assets: HashMap<Uuid, RealMediaAsset>,
@@ -295,21 +293,16 @@ struct RonaApp {
     export_rx: Option<Receiver<ExportEvent>>,
     import_rx: Option<Receiver<ImportEvent>>,
     last_play_tick: Instant,
-    last_decode_tick: Instant,
 }
 
 impl RonaApp {
     fn new(ctx: egui::Context) -> Self {
-        let project = RonaProject::default();
-        let render_engine = RenderEngine::new(project.settings.width, project.settings.height);
-        let _sample_frame = render_engine.render_frame(&project, 0.0);
-
         let mut reel_ui = ReelUiState::default();
         reel_ui.elements = ronafiles::load_all_elements();
+        rona_render::warmup_fonts();
 
         Self {
             active_tool: ActiveTool::Launcher,
-            project,
             workspace: ReelWorkspace::default(),
             forma_workspace: FormaWorkspace::default(),
             assets: HashMap::new(),
@@ -325,7 +318,6 @@ impl RonaApp {
             export_rx: None,
             import_rx: None,
             last_play_tick: Instant::now(),
-            last_decode_tick: Instant::now(),
         }
     }
 
@@ -395,14 +387,14 @@ impl RonaApp {
         let Some(track) = self.workspace.track(1) else {
             return false;
         };
-        let mut videos: Vec<rona_core::rona::Rona> = track
+        let mut videos: Vec<rona_core::Rona> = track
             .children
             .iter()
             .filter(|c| {
                 matches!(
                     c.body,
-                    rona_core::rona::RonaBody::Video { .. }
-                        | rona_core::rona::RonaBody::Image { .. }
+                    rona_core::RonaBody::Video { .. }
+                        | rona_core::RonaBody::Image { .. }
                 )
             })
             .cloned()
@@ -791,7 +783,7 @@ impl RonaApp {
                 .add_filter("Rona File", &["rnf"])
                 .pick_files()
             {
-                if let Some(dir) = rona_core::rona::default_elements_dir() {
+                if let Some(dir) = rona_core::default_elements_dir() {
                     let _ = std::fs::create_dir_all(&dir);
                     for src in files {
                         if let Some(name) = src.file_name() {
@@ -1137,14 +1129,14 @@ impl RonaApp {
             let cur_t = self.workspace.current_time;
             let boundary = self.reel_ui.transition_boundary.or_else(|| {
                 let track = self.workspace.track(1)?;
-                let mut vids: Vec<&rona_core::rona::Rona> = track
+                let mut vids: Vec<&rona_core::Rona> = track
                     .children
                     .iter()
                     .filter(|c| {
                         matches!(
                             c.body,
-                            rona_core::rona::RonaBody::Video { .. }
-                                | rona_core::rona::RonaBody::Image { .. }
+                            rona_core::RonaBody::Video { .. }
+                                | rona_core::RonaBody::Image { .. }
                         )
                     })
                     .collect();
@@ -1193,15 +1185,15 @@ impl RonaApp {
         }
         if let Some((title, width, height, fps, bg_hex)) = actions.update_document_settings {
             self.workspace.root.name = title;
-            self.workspace.root.canvas = Some(rona_core::rona::CanvasSpec {
+            self.workspace.root.canvas = Some(rona_core::CanvasSpec {
                 width,
                 height,
                 fps,
-                background: bg_hex.map(rona_core::rona::Paint::Solid),
+                background: bg_hex.map(rona_core::Paint::Solid),
             });
         }
         if actions.save_project_rnf {
-            let default_dir = rona_core::rona::default_rona_dir();
+            let default_dir = rona_core::default_rona_dir();
             let _ = std::fs::create_dir_all(&default_dir);
             if let Some(path) = rfd::FileDialog::new()
                 .set_title("Simpan Proyek Rona (.rnf)")
@@ -1267,7 +1259,7 @@ impl RonaApp {
                         first_line
                     };
                     if !clip.anim.keyframes.is_empty() {
-                        if let rona_core::rona::RonaBody::Text { ref fill, .. } = body {
+                        if let rona_core::RonaBody::Text { ref fill, .. } = body {
                             let target_hex = fill.fallback().primary_hex();
                             let cur_hex = rona_reel::eval_clip_color(clip, cur_t)
                                 .map(|[r, g, b]| format!("#{:02x}{:02x}{:02x}", r, g, b));
@@ -1430,7 +1422,7 @@ impl RonaApp {
                         layer.placement.rotation_deg = r;
                     }
                     if let Some(rad) = corner_rad {
-                        if let rona_core::rona::RonaBody::Rect {
+                        if let rona_core::RonaBody::Rect {
                             ref mut corner_radius,
                             ..
                         } = layer.body
@@ -1439,8 +1431,8 @@ impl RonaApp {
                         }
                     }
                     if let Some(st) = stroke_opt {
-                        let spec = st.map(|(hex, w)| rona_core::rona::StrokeSpec {
-                            paint: rona_core::rona::Paint::Solid(hex),
+                        let spec = st.map(|(hex, w)| rona_core::StrokeSpec {
+                            paint: rona_core::Paint::Solid(hex),
                             width: w,
                             ..Default::default()
                         });
@@ -1452,7 +1444,7 @@ impl RonaApp {
         if let Some((lid, txt, ff, fsize, fw, italic, align)) = actions.update_text_layer {
             if let Some(page) = self.forma_workspace.active_page_mut() {
                 if let Some(layer) = page.children.iter_mut().find(|l| l.id == lid) {
-                    if let rona_core::rona::RonaBody::Text {
+                    if let rona_core::RonaBody::Text {
                         ref mut text,
                         ref mut font_family,
                         ref mut font_size,
@@ -1462,8 +1454,8 @@ impl RonaApp {
                         ..
                     } = layer.body
                     {
-                        *text = rona_core::rona::Bindable::Static(txt);
-                        *font_family = rona_core::rona::Bindable::Static(ff.clone());
+                        *text = rona_core::Bindable::Static(txt);
+                        *font_family = rona_core::Bindable::Static(ff.clone());
                         *font_size = fsize;
                         *font_weight = fw;
                         *it = italic;
@@ -1478,7 +1470,7 @@ impl RonaApp {
                 .iter()
                 .any(|f| f.family == ff)
             {
-                self.forma_workspace.root.fonts.push(rona_core::rona::FontSpec {
+                self.forma_workspace.root.fonts.push(rona_core::FontSpec {
                     family: ff,
                     rel_path: String::new(),
                     weight: fw,
@@ -1778,7 +1770,7 @@ impl eframe::App for RonaApp {
             let actions = views::reel::show(
                 ctx,
                 is_mobile,
-                &self.project.title,
+                &self.workspace.root.name,
                 &self.status_text,
                 &self.export_status,
                 self.is_exporting,
@@ -1890,7 +1882,7 @@ fn main() -> eframe::Result {
         "MCP Server siap dengan {} tools untuk integrasi AI",
         mcp_tools.len()
     );
-    let _ = std::any::type_name::<rona_core::rona::RonaPackage>();
+    let _ = std::any::type_name::<rona_core::RonaPackage>();
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

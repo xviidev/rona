@@ -1,10 +1,10 @@
-use crate::components::button::{icon_button, IconButtonSize};
+﻿use crate::components::button::{icon_button, IconButtonSize};
 use crate::components::color_picker::color_picker_field;
 use crate::components::icons::Icon;
 use crate::state::ReelActions;
 use crate::theme;
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
-use rona_core::rona::{ParamKind, RonaPackage};
+use rona_core::{ParamKind, RonaPackage};
 use rona_reel::ReelWorkspace;
 
 pub fn show(
@@ -25,7 +25,7 @@ pub fn show(
 
             // Header Klip melayang: ikon di dalam card kecil, judul biasa di sebelahnya
             if let Some((t_idx, clip)) = found {
-                let is_text = matches!(clip.body, rona_core::rona::RonaBody::Text { .. });
+                let is_text = matches!(clip.body, rona_core::RonaBody::Text { .. });
                 let (track_icon, track_tip) = match t_idx {
                     0 if is_text => (Icon::Type, "Teks"),
                     0 => (Icon::Shapes, "Elemen"),
@@ -497,7 +497,7 @@ pub fn show(
 
                     // Kartu 4: Keyframe (mendukung Video & Overlay; penambahan/penghapusan dari toolbar timeline)
                     if (t_idx == 0 || t_idx == 1)
-                        && !matches!(clip.body, rona_core::rona::RonaBody::Transition { .. })
+                        && !matches!(clip.body, rona_core::RonaBody::Transition { .. })
                     {
                         let in_clip = rona_reel::clip_contains_time(clip, workspace.current_time);
                         let local_t = (workspace.current_time - clip.timing.start).max(0.0);
@@ -519,7 +519,7 @@ pub fn show(
                         );
 
                         if let Some(kf) = active_kf {
-                            use rona_core::rona::EasingKind;
+                            use rona_core::EasingKind;
                             let presets = [
                                 (EasingKind::Linear, "Linear"),
                                 (EasingKind::EaseIn, "Ease In"),
@@ -625,12 +625,12 @@ pub fn show(
                                                 egui::Label::new(
                                                     RichText::new(format!(
                                                         "{:.0}% • ({:.0},{:.0})",
-                                                        kf.get_f32(&rona_core::rona::AnimProp::ScaleX)
+                                                        kf.get_f32(&rona_core::AnimProp::ScaleX)
                                                             .unwrap_or(1.0)
                                                             * 100.0,
-                                                        kf.get_f32(&rona_core::rona::AnimProp::X)
+                                                        kf.get_f32(&rona_core::AnimProp::X)
                                                             .unwrap_or(0.0),
-                                                        kf.get_f32(&rona_core::rona::AnimProp::Y)
+                                                        kf.get_f32(&rona_core::AnimProp::Y)
                                                             .unwrap_or(0.0)
                                                     ))
                                                     .size(10.0)

@@ -1,11 +1,11 @@
-use crate::components::button::{icon_button, symbol_button, ButtonSize, IconButtonSize};
+﻿use crate::components::button::{icon_button, symbol_button, ButtonSize, IconButtonSize};
 use crate::components::icons::Icon;
 use crate::components::panel::panel_title;
 use crate::state::FormaActions;
 use crate::theme;
 use crate::views::forma::panels::section_card;
 use egui::{CornerRadius, Margin, RichText, Stroke};
-use rona_core::rona::Rona;
+use rona_core::Rona;
 use rona_forma::FormaWorkspace;
 
 pub fn show(

@@ -1,10 +1,9 @@
-use rona_core::RonaProject;
-use rona_reel::VideoExporter;
+use rona_reel::{ReelWorkspace, VideoExporter};
 use std::path::PathBuf;
 
 #[test]
 fn test_hardware_video_export_benchmark() {
-    let project = RonaProject::default();
+    let ws = ReelWorkspace::default();
     let duration = 5.0; // 5 detik = 150 frames pada 30 FPS (1080x1920)
     let output_file = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("benchmark_render.mp4");
 
@@ -13,7 +12,7 @@ fn test_hardware_video_export_benchmark() {
     println!("Target: 1080x1920 (Full HD 9:16) @ 30 FPS, Durasi: 5.0 detik (150 frame)");
     println!("============================================================");
 
-    let stats = VideoExporter::export_mp4(&project, duration, &output_file, |curr, total, elapsed| {
+    let stats = VideoExporter::export_rona_mp4(&ws.root, duration, &output_file, |curr, total, elapsed| {
         if curr % 30 == 0 || curr == total {
             let progress = (curr as f64 / total as f64) * 100.0;
             let current_fps = curr as f64 / elapsed.max(0.001);

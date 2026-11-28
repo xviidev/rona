@@ -1,5 +1,4 @@
-use rona_core::rona::{eval_animation, EvalTransform, ParamKind, Rona, RonaBody, RonaPackage};
-use rona_core::RonaProject;
+﻿use rona_core::{eval_animation, EvalTransform, ParamKind, Rona, RonaBody, RonaPackage};
 use rona_media::VideoEncoderCodec;
 use rona_render::RenderEngine;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -28,22 +27,23 @@ pub struct ExportStats {
 pub struct VideoExporter;
 
 impl VideoExporter {
-    /// Mengekspor proyek video ke file MP4 dengan akselerasi hardware
-    pub fn export_mp4<P: AsRef<Path>, F: Fn(u32, u32, f64)>(
-        project: &RonaProject,
+    /// Mengekspor dokumen `Rona` ke file MP4 dengan akselerasi hardware melalui `rona-render`.
+    pub fn export_rona_mp4<P: AsRef<Path>, F: Fn(u32, u32, f64)>(
+        root: &Rona,
         duration_seconds: f64,
         output_path: P,
         progress_cb: F,
     ) -> Result<ExportStats, ExportError> {
-        let width = project.settings.width;
-        let height = project.settings.height;
-        let fps = project.settings.fps;
+        let canvas = root.canvas.clone().unwrap_or_default();
+        let width = canvas.width.max(64);
+        let height = canvas.height.max(64);
+        let fps = canvas.fps.max(1);
         let total_frames = (duration_seconds * fps as f64).ceil() as u32;
 
         let encoder = VideoEncoderCodec::detect_best();
         let encoder_name = encoder.ffmpeg_name();
         tracing::info!(
-            "Memulai ekspor video MP4: {}x{} @ {}fps, {} frame menggunakan {}",
+            "Memulai ekspor video MP4 (Rona-Native): {}x{} @ {}fps, {} frame menggunakan {}",
             width, height, fps, total_frames, encoder.display_name()
         );
 
@@ -54,11 +54,10 @@ impl VideoExporter {
             .arg("-s").arg(format!("{}x{}", width, height))
             .arg("-pix_fmt").arg("rgba")
             .arg("-r").arg(fps.to_string())
-            .arg("-i").arg("-") // baca dari pipe stdin
+            .arg("-i").arg("-")
             .arg("-c:v").arg(encoder_name)
             .arg("-pix_fmt").arg("yuv420p");
 
-        // Jika menggunakan CPU libx264, pasang preset cepat
         if encoder == VideoEncoderCodec::CpuLibx264 {
             cmd.arg("-preset").arg("veryfast");
         }
@@ -73,11 +72,13 @@ impl VideoExporter {
 
         let render_engine = RenderEngine::new(width, height);
         let start_time = Instant::now();
-        let mut frame_buffer = vec![0u8; (width * height * 4) as usize];
+        let empty_assets = std::collections::HashMap::new();
 
         for frame_idx in 0..total_frames {
             let timestamp = frame_idx as f64 / fps as f64;
-            render_engine.render_frame_into(&mut frame_buffer, project, timestamp);
+            let frame_buffer = render_engine
+                .render_rona(root, timestamp, Some("#121214"), &[], &empty_assets, &[], None)
+                .unwrap_or_else(|_| vec![0u8; (width * height * 4) as usize]);
 
             stdin.write_all(&frame_buffer).map_err(ExportError::PipeWrite)?;
 
@@ -456,7 +457,7 @@ impl VideoExporter {
                                 tr_b_reader.as_ref().map(|(_, r)| r.buf.clone())
                             };
 
-                            use rona_core::rona::TransitionKind;
+                            use rona_core::TransitionKind;
                             let p = tr.progress;
                             let dir_deg = tr.direction_deg;
                             let tri = 1.0 - (p * 2.0 - 1.0).abs();
@@ -661,7 +662,7 @@ impl VideoExporter {
                             if let Some((kind, p, dir_deg)) =
                                 crate::active_transition_at(&ws_snapshot, t)
                             {
-                                use rona_core::rona::TransitionKind;
+                                use rona_core::TransitionKind;
                                 let tri = 1.0 - (p * 2.0 - 1.0).abs();
                                 match kind {
                                     TransitionKind::Crossfade | TransitionKind::Blur => {
@@ -1576,7 +1577,7 @@ fn rasterize_svg_path(
 }
 
 struct PreparedTextClip {
-    clip: rona_core::rona::Rona,
+    clip: rona_core::Rona,
     node: RasterizedNode,
 }
 
@@ -1592,7 +1593,7 @@ fn prepare_text_clips(workspace: &crate::ReelWorkspace, frame_width: u32) -> Vec
         if crate::clip_duration(clip) <= 0.01 {
             continue;
         }
-        if let rona_core::rona::RonaBody::Text { .. } = &clip.body {
+        if let rona_core::RonaBody::Text { .. } = &clip.body {
             if let Some(node) = rasterize_text_node(&clip.body, frame_width, &fontdb) {
                 out.push(PreparedTextClip {
                     clip: clip.clone(),
@@ -1605,11 +1606,11 @@ fn prepare_text_clips(workspace: &crate::ReelWorkspace, frame_width: u32) -> Vec
 }
 
 fn rasterize_text_node(
-    body: &rona_core::rona::RonaBody,
+    body: &rona_core::RonaBody,
     frame_width: u32,
     fontdb: &resvg::usvg::fontdb::Database,
 ) -> Option<RasterizedNode> {
-    use rona_core::rona::{RonaBody, TextAlign};
+    use rona_core::{RonaBody, TextAlign};
     use resvg::usvg::{TreeParsing, TreeTextToPath};
     let RonaBody::Text {
         text,
@@ -1651,13 +1652,33 @@ fn rasterize_text_node(
 
     let bg_rect = if let Some(bg) = background {
         let rx = (bg.corner_radius * scale_ref).max(0.0);
-        format!(
-            "<rect x=\"0\" y=\"0\" width=\"{}\" height=\"{}\" rx=\"{:.1}\" fill=\"{}\"/>",
-            px_w,
-            px_h,
-            rx,
-            bg.paint.primary_hex()
-        )
+        let bg_hex = bg.paint.primary_hex();
+        match bg.mode {
+            rona_core::TextBackgroundMode::Box => format!(
+                "<rect x=\"0\" y=\"0\" width=\"{}\" height=\"{}\" rx=\"{:.1}\" fill=\"{}\"/>",
+                px_w, px_h, rx, bg_hex
+            ),
+            rona_core::TextBackgroundMode::PerLine => {
+                let mut rects = String::new();
+                for (i, line) in lines.iter().enumerate() {
+                    let lw = ((line.chars().count().max(1) as f32 * font_px * 0.65)
+                        + pad_x * 2.0)
+                        .min(px_w as f32);
+                    let lx = match align {
+                        TextAlign::Left | TextAlign::Justify => 0.0,
+                        TextAlign::Center => (px_w as f32 - lw) * 0.5,
+                        TextAlign::Right => px_w as f32 - lw,
+                    };
+                    let ly = pad_y * 0.3 + i as f32 * line_h;
+                    let lh = line_h + pad_y * 1.1;
+                    rects.push_str(&format!(
+                        "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" rx=\"{:.1}\" fill=\"{}\"/>",
+                        lx, ly, lw, lh, rx, bg_hex
+                    ));
+                }
+                rects
+            }
+        }
     } else {
         String::new()
     };

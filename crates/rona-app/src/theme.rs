@@ -143,93 +143,94 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
-/// Daftarkan font sistem untuk pratinjau teks di Reel agar pilihan `font_family` dan `bold`
-/// langsung terlihat di canvas monitor (bukan hanya saat export).
+fn egui_font_state() -> &'static std::sync::Mutex<(
+    egui::FontDefinitions,
+    std::collections::HashSet<(String, bool)>,
+)> {
+    static STATE: std::sync::OnceLock<
+        std::sync::Mutex<(
+            egui::FontDefinitions,
+            std::collections::HashSet<(String, bool)>,
+        )>,
+    > = std::sync::OnceLock::new();
+    STATE.get_or_init(|| {
+        std::sync::Mutex::new((
+            egui::FontDefinitions::default(),
+            std::collections::HashSet::new(),
+        ))
+    })
+}
+
+/// Daftarkan font default bawaan saat startup; font sistem lainnya dimuat secara lazy saat dipakai.
 pub fn register_text_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
+    if let Ok(guard) = egui_font_state().lock() {
+        ctx.set_fonts(guard.0.clone());
+    }
+}
+
+/// Memuat font sistem (Windows/Android/dll.) ke `egui` secara lazy hanya saat font tersebut dipakai.
+pub fn ensure_text_font_loaded(ctx: &egui::Context, font_family: &str, bold: bool) {
+    let trimmed = font_family.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("Default") {
+        return;
+    }
+    let key_pair = (trimmed.to_string(), bold);
+    let Ok(mut guard) = egui_font_state().lock() else {
+        return;
+    };
+    if guard.1.contains(&key_pair) {
+        return;
+    }
+    guard.1.insert(key_pair);
+
+    let (ref mut fonts, _) = *guard;
     let prop_fallbacks = fonts
         .families
         .get(&egui::FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
-    let mono_fallbacks = fonts
-        .families
-        .get(&egui::FontFamily::Monospace)
-        .cloned()
-        .unwrap_or_else(|| prop_fallbacks.clone());
 
-    let specs: &[(&str, &str, Option<&str>, bool)] = &[
-        ("Segoe UI", "segoeui.ttf", Some("segoeuib.ttf"), false),
-        ("Arial", "arial.ttf", Some("arialbd.ttf"), false),
-        ("Impact", "impact.ttf", None, false),
-        ("Georgia", "georgia.ttf", Some("georgiab.ttf"), false),
-        ("Trebuchet MS", "trebuc.ttf", Some("trebucbd.ttf"), false),
-        ("Consolas", "consola.ttf", Some("consolab.ttf"), true),
-    ];
-
-    let font_dirs = [
-        std::path::Path::new(r"C:\Windows\Fonts"),
-        std::path::Path::new("/usr/share/fonts"),
-    ];
-
-    let load_font = |file: &str| -> Option<std::sync::Arc<egui::FontData>> {
-        for dir in &font_dirs {
-            let p = dir.join(file);
-            if let Ok(bytes) = std::fs::read(&p) {
-                return Some(std::sync::Arc::new(egui::FontData::from_owned(bytes)));
-            }
-        }
-        None
+    let fam_name = if bold {
+        format!("{trimmed}:bold")
+    } else {
+        trimmed.to_string()
     };
 
-    for &(name, reg_file, bold_file, is_mono) in specs {
-        let base_fb = if is_mono {
-            &mono_fallbacks
-        } else {
-            &prop_fallbacks
-        };
-
-        let mut reg_list = Vec::new();
-        if let Some(data) = load_font(reg_file) {
-            let key = format!("rona_{name}_regular");
-            fonts.font_data.insert(key.clone(), data);
-            reg_list.push(key);
-        }
-        reg_list.extend(base_fb.iter().cloned());
+    let mut list = Vec::new();
+    if let Some(bytes) = rona_render::load_font_family_bytes(trimmed, bold, false) {
+        let data_key = format!("rona_sys_{fam_name}");
         fonts
-            .families
-            .insert(egui::FontFamily::Name(name.into()), reg_list.clone());
-
-        let mut bold_list = Vec::new();
-        if let Some(bf) = bold_file {
-            if let Some(data) = load_font(bf) {
-                let key = format!("rona_{name}_bold");
-                fonts.font_data.insert(key.clone(), data);
-                bold_list.push(key);
-            }
-        }
-        bold_list.extend(reg_list);
-        fonts.families.insert(
-            egui::FontFamily::Name(format!("{name}:bold").into()),
-            bold_list,
-        );
+            .font_data
+            .insert(data_key.clone(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+        list.push(data_key);
     }
-
-    ctx.set_fonts(fonts);
+    list.extend(prop_fallbacks);
+    fonts
+        .families
+        .insert(egui::FontFamily::Name(fam_name.into()), list);
+    ctx.set_fonts(fonts.clone());
+    ctx.request_repaint();
 }
 
-/// Mengembalikan `FontFamily` egui yang sesuai dengan nama font & ketebalan klip teks.
-pub fn resolve_text_font_family(font_family: &str, bold: bool) -> egui::FontFamily {
-    let known = matches!(
-        font_family,
-        "Segoe UI" | "Arial" | "Impact" | "Georgia" | "Trebuchet MS" | "Consolas"
-    );
-    if !known {
+/// Mengembalikan `FontFamily` egui yang aman (memastikan family sudah terikat di frame saat ini).
+pub fn resolve_text_font_family(
+    ctx: &egui::Context,
+    font_family: &str,
+    bold: bool,
+) -> egui::FontFamily {
+    let trimmed = font_family.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("Default") {
         return egui::FontFamily::Proportional;
     }
-    if bold {
-        egui::FontFamily::Name(format!("{font_family}:bold").into())
+    ensure_text_font_loaded(ctx, trimmed, bold);
+    let target = if bold {
+        egui::FontFamily::Name(format!("{trimmed}:bold").into())
     } else {
-        egui::FontFamily::Name(font_family.to_string().into())
+        egui::FontFamily::Name(trimmed.to_string().into())
+    };
+    if ctx.fonts(|f| f.families().contains(&target)) {
+        target
+    } else {
+        egui::FontFamily::Proportional
     }
 }

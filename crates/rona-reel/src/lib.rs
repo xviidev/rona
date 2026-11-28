@@ -1,10 +1,10 @@
-pub mod export;
+﻿pub mod export;
 pub use export::{ExportError, ExportStats, VideoExporter};
 
 use std::collections::HashMap;
 use std::path::Path;
 
-use rona_core::rona::{
+use rona_core::{
     apply_easing, eval_animation, evaluate_rona, load_rnf as core_load_rnf, parse_hex_rgba,
     save_rnf as core_save_rnf, AnimProp, Bindable, CanvasSpec, DropShadow, EasingKind,
     EvalTransform, Keyframe, Paint, RenderPlan, Rona, RonaBody, RonaKind, RonaPackage, RonaTiming,
@@ -997,14 +997,15 @@ impl ReelWorkspace {
         None
     }
 
-    /// Mengevaluasi seluruh proyek Reel pada waktu `time` via `rona_core::rona::evaluate_rona`.
+    /// Mengevaluasi seluruh proyek Reel pada waktu `time` via `rona_core::evaluate_rona`.
     pub fn evaluate_at(&self, time: f64) -> RenderPlan {
         evaluate_rona(&self.root, time, &HashMap::new())
     }
 
     /// Menyimpan proyek Reel langsung ke file `.rnf`.
     pub fn save_rnf(&self, path: &Path) -> Result<(), RonaError> {
-        let pkg = RonaPackage::new(self.root.clone());
+        let mut pkg = RonaPackage::new(self.root.clone());
+        rona_render::bundle_used_fonts(&mut pkg);
         core_save_rnf(path, &pkg)
     }
 
@@ -1029,6 +1030,7 @@ pub fn make_text_bg(color: &str, radius: f32) -> TextBackground {
         padding_x: 16.0,
         padding_y: 8.0,
         corner_radius: radius,
+        mode: Default::default(),
     }
 }
 
@@ -1053,7 +1055,7 @@ pub fn make_text_shadow() -> DropShadow {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rona_core::rona::MotionPresetKind;
+    use rona_core::MotionPresetKind;
 
     #[test]
     fn rona_native_workspace_clip_lifecycle_and_rnf_roundtrip() {
@@ -1076,7 +1078,7 @@ mod tests {
         assert!(ws.trim_clip(1, left_id, 0.0, 1.2, 0.2));
 
         let mut text_clip = new_text_clip("Halo Rona", default_text_body("Halo Rona"), 3.0);
-        text_clip.anim.in_preset = Some(rona_core::rona::MotionPreset {
+        text_clip.anim.in_preset = Some(rona_core::MotionPreset {
             kind: MotionPresetKind::PopIn,
             duration: 0.5,
             ..Default::default()

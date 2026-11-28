@@ -1,6 +1,38 @@
-pub mod rona;
+pub mod anim;
+pub mod helpers;
+pub mod node;
+pub mod package;
+pub mod presets;
+pub mod render;
+pub mod style;
+pub mod tree;
 
-use chrono::Utc;
+pub use anim::{
+    apply_easing, eval_animation, eval_keyframes, resolve_loop_time, AnimProp, AnimValue,
+    EasingKind, EvalTransform, Keyframe, LoopMode, MotionPreset, MotionPresetKind, RonaAnimation,
+};
+pub use helpers::{
+    new_circle_layer, new_element_layer, new_image_layer, new_page, new_polygon_layer,
+    new_rect_layer, new_text_layer, node_bounds, node_fill_hex, node_stroke, page_spec,
+    set_node_fill_hex, set_node_stroke,
+};
+pub use node::{
+    FillRule, MediaFit, RonaBody, ShaderUniform, TextAlign, TextBackground, TextBackgroundMode,
+    TextSpan, TransitionKind, VerticalAlign,
+};
+pub use package::{
+    default_elements_dir, default_rona_dir, load_rnf, load_rnf_bytes, save_rnf, scan_rnf_dir,
+    RonaManifest, RonaPackage,
+};
+pub use presets::{ColorPaletteSpec, CANVAS_PRESETS, COLOR_PALETTES, DEFAULT_FONT_FAMILIES};
+pub use render::{evaluate_rona, AudioMixItem, RenderItem, RenderPlan, ResolvedNodeBody};
+pub use style::{
+    format_rgba_hex, lerp_hex_color, parse_hex_rgba, Bindable, BlendMode, CropRect, DropShadow,
+    FilterEffect, GradientStop, InnerShadow, LineCap, LineJoin, MaskKind, MaskSpec, Paint,
+    ParamDef, ParamKind, RonaStyle, StrokeAlign, StrokeSpec,
+};
+pub use tree::{CanvasSpec, FontSpec, Rona, RonaKind, RonaPlacement, RonaTiming};
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -18,54 +50,6 @@ pub enum RonaError {
     InvalidPackage(String),
 }
 
-/// Dokumen Proyek Terpadu Rona (Sumber Kebenaran Tunggal / Single Source of Truth)
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RonaProject {
-    pub version: u32,
-    pub id: Uuid,
-    pub title: String,
-    pub created_at: i64,
-    pub updated_at: i64,
-
-    /// Pengaturan dasar render & komposisi (resolusi & framerate target)
-    pub settings: ProjectSettings,
-
-    /// Shared Central Asset Pool (Semua foto, video, audio dipakai bersama lintas tool)
-    pub assets: Vec<SharedAsset>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProjectSettings {
-    pub width: u32,
-    pub height: u32,
-    pub fps: u32,
-}
-
-impl Default for ProjectSettings {
-    fn default() -> Self {
-        Self {
-            width: 1080,
-            height: 1920, // 9:16 vertikal
-            fps: 30,
-        }
-    }
-}
-
-impl Default for RonaProject {
-    fn default() -> Self {
-        let now = Utc::now().timestamp();
-        Self {
-            version: 1,
-            id: Uuid::new_v4(),
-            title: "Proyek Rona #1".to_string(),
-            created_at: now,
-            updated_at: now,
-            settings: ProjectSettings::default(),
-            assets: Vec::new(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AssetKind {
@@ -75,42 +59,16 @@ pub enum AssetKind {
     Font,
 }
 
-/// Aset media bersama yang bisa diakses dan digunakan oleh Forma, Reel, Still, maupun Spark
+/// Aset media bersama yang bisa diakses dan digunakan oleh Forma, Reel, Still, maupun Spark.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SharedAsset {
     pub id: Uuid,
     pub name: String,
     pub kind: AssetKind,
-    /// Path relatif di dalam arsip `.rona`, misalnya `assets/8f3b2a.mp4`
+    /// Path relatif di dalam arsip `.rnf`, misalnya `assets/8f3b2a.mp4`
     pub rel_path: String,
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub duration_seconds: Option<f64>,
     pub tags: Vec<String>,
-}
-
-impl RonaProject {
-    pub fn add_asset(&mut self, name: String, kind: AssetKind, rel_path: String) -> Uuid {
-        let id = Uuid::new_v4();
-        self.assets.push(SharedAsset {
-            id,
-            name,
-            kind,
-            rel_path,
-            width: None,
-            height: None,
-            duration_seconds: None,
-            tags: Vec::new(),
-        });
-        self.touch();
-        id
-    }
-
-    pub fn find_asset(&self, id: Uuid) -> Option<&SharedAsset> {
-        self.assets.iter().find(|a| a.id == id)
-    }
-
-    pub fn touch(&mut self) {
-        self.updated_at = Utc::now().timestamp();
-    }
 }

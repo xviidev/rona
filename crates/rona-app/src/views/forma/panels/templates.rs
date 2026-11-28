@@ -1,9 +1,9 @@
-use crate::components::panel::{panel_tab, panel_tabs, panel_title};
+﻿use crate::components::panel::{panel_tab, panel_tabs, panel_title};
 use crate::state::FormaActions;
 use crate::theme;
 use crate::views::forma::panels::{parse_hex, section_card};
 use egui::{Color32, CornerRadius, RichText, Stroke, Vec2};
-use rona_core::rona::RonaPackage;
+use rona_core::RonaPackage;
 use rona_forma::{builtin_forma_templates, layer_fill_hex, page_spec, FormaWorkspace, COLOR_PALETTES};
 
 fn cached_forma_templates() -> &'static [RonaPackage] {

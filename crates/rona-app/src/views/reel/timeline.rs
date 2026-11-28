@@ -1,4 +1,4 @@
-use crate::components::button::{icon_button, symbol_button, ButtonSize, IconButtonSize};
+﻿use crate::components::button::{icon_button, symbol_button, ButtonSize, IconButtonSize};
 use crate::components::icons::Icon;
 use crate::state::{MediaItemUi, ReelActions, ReelUiState};
 use crate::theme;
@@ -133,7 +133,7 @@ pub fn show(
         .and_then(|id| workspace.find_clip(id));
     let selected_clip = selected_pair.map(|(_, c)| c);
     let is_visual_clip = selected_pair.is_some_and(|(t_idx, c)| {
-        (t_idx == 0 || t_idx == 1) && !matches!(c.body, rona_core::rona::RonaBody::Transition { .. })
+        (t_idx == 0 || t_idx == 1) && !matches!(c.body, rona_core::RonaBody::Transition { .. })
     });
     let can_split = selected_clip.is_some_and(|c| {
         let dur = rona_reel::clip_duration(c);
@@ -653,7 +653,7 @@ fn draw_track_clips(
                 && matches!(drag.kind, DragKind::Move)
                 && track.children.iter().any(|c| {
                     c.id == drag.clip_id
-                        && matches!(c.body, rona_core::rona::RonaBody::Video { .. })
+                        && matches!(c.body, rona_core::RonaBody::Video { .. })
                 });
             if is_video_drag {
                 let keep_dragging = draw_video_reorder_mode(
@@ -682,7 +682,7 @@ fn draw_track_clips(
     }
 
     for (c_idx, clip) in track.children.iter().enumerate() {
-        if t_idx == 1 && matches!(clip.body, rona_core::rona::RonaBody::Transition { .. }) {
+        if t_idx == 1 && matches!(clip.body, rona_core::RonaBody::Transition { .. }) {
             continue;
         }
         // Kumpulkan snap points dari SEMUA track (Elemen, Video, Audio), kecuali klip yang sedang di-drag
@@ -710,13 +710,13 @@ fn draw_track_clips(
         let is_selected = workspace.selected_clip_id == Some(clip.id);
         let (clip_bg, clip_ink) = match t_idx {
             0 => {
-                if matches!(clip.body, rona_core::rona::RonaBody::Text { .. }) {
+                if matches!(clip.body, rona_core::RonaBody::Text { .. }) {
                     (theme::FORMA_SURFACE, theme::FORMA_INK)
                 } else {
                     (theme::SPARK_SURFACE, theme::SPARK_INK)
                 }
             }
-            1 if matches!(clip.body, rona_core::rona::RonaBody::Transition { .. }) => {
+            1 if matches!(clip.body, rona_core::RonaBody::Transition { .. }) => {
                 (theme::RELAY_SURFACE, theme::RELAY_INK)
             }
             2 => (theme::STILL_SURFACE, theme::STILL_INK),
@@ -997,7 +997,7 @@ fn draw_track_clips(
                 actions.select_clip = Some((t_idx, c_idx, clip.id));
                 let reorder_anchor_x = if t_idx == 1
                     && matches!(kind, DragKind::Move)
-                    && matches!(clip.body, rona_core::rona::RonaBody::Video { .. })
+                    && matches!(clip.body, rona_core::RonaBody::Video { .. })
                 {
                     lane_rect.min.x + scroll_x + 8.0
                 } else {
@@ -1126,14 +1126,14 @@ fn draw_track_clips(
 
     // Tombol batas transisi `[|]` di setiap sambungan antar klip pada Track Video (Track 1)
     if t_idx == 1 {
-        let mut videos: Vec<&rona_core::rona::Rona> = track
+        let mut videos: Vec<&rona_core::Rona> = track
             .children
             .iter()
             .filter(|c| {
                 matches!(
                     c.body,
-                    rona_core::rona::RonaBody::Video { .. }
-                        | rona_core::rona::RonaBody::Image { .. }
+                    rona_core::RonaBody::Video { .. }
+                        | rona_core::RonaBody::Image { .. }
                 )
             })
             .collect();
@@ -1155,7 +1155,7 @@ fn draw_track_clips(
                 egui::Sense::click(),
             );
             let existing_tr = track.children.iter().find(|c| {
-                if let rona_core::rona::RonaBody::Transition {
+                if let rona_core::RonaBody::Transition {
                     target_a,
                     target_b,
                     ..
@@ -1266,15 +1266,15 @@ fn draw_video_reorder_mode(
     painter: &egui::Painter,
     lane_rect: egui::Rect,
     tl: &TrackLayout,
-    track: &rona_core::rona::Rona,
+    track: &rona_core::Rona,
     drag: ClipDragState,
     media_items: &[MediaItemUi],
     actions: &mut ReelActions,
 ) -> bool {
-    let mut videos: Vec<&rona_core::rona::Rona> = track
+    let mut videos: Vec<&rona_core::Rona> = track
         .children
         .iter()
-        .filter(|c| matches!(c.body, rona_core::rona::RonaBody::Video { .. }))
+        .filter(|c| matches!(c.body, rona_core::RonaBody::Video { .. }))
         .collect();
     videos.sort_by(|a, b| a.timing.start.total_cmp(&b.timing.start));
 
@@ -1387,7 +1387,7 @@ fn draw_compact_video_card(
     ui: &egui::Ui,
     painter: &egui::Painter,
     rect: egui::Rect,
-    clip: &rona_core::rona::Rona,
+    clip: &rona_core::Rona,
     media_items: &[MediaItemUi],
     is_dragged: bool,
 ) {

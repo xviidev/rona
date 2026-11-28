@@ -1,9 +1,9 @@
-use crate::components::color_picker::color_picker_field;
+﻿use crate::components::color_picker::color_picker_field;
 use crate::components::panel::{panel_content, panel_title};
 use crate::state::ReelActions;
 use crate::theme;
 use egui::{CornerRadius, Margin, RichText, Stroke};
-use rona_core::rona::CANVAS_PRESETS;
+use rona_core::CANVAS_PRESETS;
 use rona_reel::ReelWorkspace;
 
 pub fn show(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut ReelActions) {

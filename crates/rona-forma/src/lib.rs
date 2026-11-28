@@ -1,10 +1,11 @@
-pub use rona_core::rona::{
+﻿pub use rona_core::{
     new_circle_layer, new_element_layer, new_image_layer, new_page, new_polygon_layer,
     new_rect_layer, new_text_layer, node_bounds as layer_bounds, node_fill_hex as layer_fill_hex,
-    node_stroke as layer_stroke, page_spec, page_to_svg, set_node_fill_hex as set_layer_fill_hex,
+    node_stroke as layer_stroke, page_spec, set_node_fill_hex as set_layer_fill_hex,
     set_node_stroke as set_layer_stroke, ColorPaletteSpec, CANVAS_PRESETS, COLOR_PALETTES,
 };
-use rona_core::rona::{
+pub use rona_render::page_to_svg;
+use rona_core::{
     load_rnf, save_rnf, CanvasSpec, Paint, Rona, RonaBody, RonaKind, RonaManifest, RonaPackage,
 };
 use rona_core::RonaError;
@@ -373,7 +374,8 @@ impl FormaWorkspace {
     }
 
     pub fn save_rnf(&self, path: &Path) -> Result<(), RonaError> {
-        let pkg = RonaPackage::new(self.root.clone());
+        let mut pkg = RonaPackage::new(self.root.clone());
+        rona_render::bundle_used_fonts(&mut pkg);
         save_rnf(path, &pkg)
     }
 
@@ -396,90 +398,37 @@ impl FormaWorkspace {
     }
 }
 
-/// Mengekspor halaman aktif Forma ke file PNG menggunakan `page_to_svg` (`rona-core`) + `resvg` + `image`.
+/// Mengekspor halaman aktif Forma ke file PNG melalui `evaluate_rona` + `rona-render`.
 pub fn export_active_page_png(
     workspace: &FormaWorkspace,
     asset_paths: &HashMap<Uuid, PathBuf>,
     elements: &[RonaPackage],
     output_path: &Path,
 ) -> Result<(u32, u32), String> {
-    use resvg::usvg::{TreeParsing, TreeTextToPath};
-
     let page = workspace
         .active_page()
         .ok_or_else(|| "Tidak ada halaman aktif".to_string())?;
-    let (w, h, _) = page_spec(page);
-    let cx = w as f32 * 0.5;
-    let cy = h as f32 * 0.5;
+    let (w, h, bg_hex) = page_spec(page);
 
-    let full_svg = page_to_svg(page, elements);
-    let mut fontdb = resvg::usvg::fontdb::Database::new();
-    fontdb.load_system_fonts();
-    let mut utree = resvg::usvg::Tree::from_str(&full_svg, &resvg::usvg::Options::default())
-        .map_err(|e| format!("Gagal parsing SVG Forma: {e}"))?;
-    utree.convert_text(&fontdb);
-    let rtree = resvg::Tree::from_usvg(&utree);
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h)
-        .ok_or_else(|| "Gagal alokasi buffer gambar".to_string())?;
-    rtree.render(resvg::tiny_skia::Transform::default(), &mut pixmap.as_mut());
+    let font_bufs: Vec<Vec<u8>> = workspace
+        .root
+        .fonts
+        .iter()
+        .filter(|f| !f.rel_path.is_empty())
+        .filter_map(|f| std::fs::read(&f.rel_path).ok())
+        .collect();
+    let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
 
-    let mut rgba = pixmap.take();
-    for px in rgba.chunks_exact_mut(4) {
-        let a = px[3] as u32;
-        if a > 0 && a < 255 {
-            px[0] = ((px[0] as u32 * 255 + a / 2) / a).min(255) as u8;
-            px[1] = ((px[1] as u32 * 255 + a / 2) / a).min(255) as u8;
-            px[2] = ((px[2] as u32 * 255 + a / 2) / a).min(255) as u8;
-        }
-    }
-
-    for layer in &page.children {
-        if !layer.timing.visible {
-            continue;
-        }
-        if let RonaBody::Image {
-            asset_id: Some(aid),
-            ..
-        } = &layer.body
-        {
-            if let Some(path) = asset_paths.get(aid) {
-                if let Ok(img) = image::open(path) {
-                    let (bw, bh) = layer_bounds(layer);
-                    let tw = (bw * layer.placement.scale_x.abs()).round().max(1.0) as u32;
-                    let th = (bh * layer.placement.scale_y.abs()).round().max(1.0) as u32;
-                    let resized = img
-                        .resize_exact(tw, th, image::imageops::FilterType::Triangle)
-                        .to_rgba8();
-                    let x0 = (cx + layer.placement.x - tw as f32 * 0.5).round() as i32;
-                    let y0 = (cy + layer.placement.y - th as f32 * 0.5).round() as i32;
-                    let op = layer.style.opacity.clamp(0.0, 1.0);
-                    for sy in 0..th as i32 {
-                        let dy = y0 + sy;
-                        if dy < 0 || dy >= h as i32 {
-                            continue;
-                        }
-                        for sx in 0..tw as i32 {
-                            let dx = x0 + sx;
-                            if dx < 0 || dx >= w as i32 {
-                                continue;
-                            }
-                            let sp = resized.get_pixel(sx as u32, sy as u32);
-                            let sa = (sp[3] as f32 / 255.0) * op;
-                            if sa <= 0.004 {
-                                continue;
-                            }
-                            let idx = ((dy as usize) * (w as usize) + (dx as usize)) * 4;
-                            let inv = 1.0 - sa;
-                            rgba[idx] = (sp[0] as f32 * sa + rgba[idx] as f32 * inv) as u8;
-                            rgba[idx + 1] = (sp[1] as f32 * sa + rgba[idx + 1] as f32 * inv) as u8;
-                            rgba[idx + 2] = (sp[2] as f32 * sa + rgba[idx + 2] as f32 * inv) as u8;
-                            rgba[idx + 3] = 255;
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let rgba = rona_render::render_rona_rgba(
+        page,
+        0.0,
+        w,
+        h,
+        Some(bg_hex),
+        elements,
+        asset_paths,
+        &font_refs,
+    )?;
 
     image::save_buffer(output_path, &rgba, w, h, image::ColorType::Rgba8)
         .map_err(|e| format!("Gagal menyimpan PNG: {e}"))?;

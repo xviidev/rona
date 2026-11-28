@@ -1,9 +1,10 @@
-use crate::components::button::{icon_button, symbol_button, ButtonSize, IconButtonSize};
+﻿use crate::components::button::{icon_button, symbol_button, ButtonSize, IconButtonSize};
+use crate::components::gizmo::draw_selection_gizmo;
 use crate::components::icons::Icon;
 use crate::state::{ReelActions, ReelUiState};
 use crate::theme;
 use egui::{Color32, CornerRadius, Mesh, Pos2, RichText, Stroke, Vec2};
-use rona_core::rona::{eval_animation, EvalTransform, ParamKind, RonaBody, RonaPackage};
+use rona_core::{eval_animation, EvalTransform, ParamKind, RonaBody, RonaPackage};
 use rona_reel::export::rasterize_svg_path_rgba;
 use rona_reel::ReelWorkspace;
 use std::collections::HashMap;
@@ -17,9 +18,12 @@ struct SvgTexCache {
 struct CanvasDragState {
     active_clip: Option<(usize, uuid::Uuid)>,
     is_resize: bool,
+    is_rotate: bool,
     start_scale: f32,
     start_pos_x: f32,
     start_pos_y: f32,
+    start_rot: f32,
+    start_angle: f32,
     anchor_center: Pos2,
     start_dist: f32,
 }
@@ -185,7 +189,7 @@ pub fn show(
             let has_prev = preview_prev_texture.is_some();
 
             if let Some((kind, p, dir_deg)) = active_tr {
-                use rona_core::rona::TransitionKind;
+                use rona_core::TransitionKind;
                 let tri = 1.0 - (p * 2.0 - 1.0).abs();
                 match kind {
                     TransitionKind::Crossfade | TransitionKind::Blur => {
@@ -275,7 +279,7 @@ pub fn show(
                         (v_opacity * out_alpha).clamp(0.0, 1.0).mul_add(255.0, 0.0).round() as u8,
                     );
                     let ap = painter.with_clip_rect(inner);
-                    paint_rotated_uv_quad(&ap, prev_tex.id(), arect, a_uv, a_tint, v_rot_deg.to_radians());
+                    paint_rotated_uv_quad(&ap, prev_tex.id(), arect, a_uv, a_tint, v_rot_deg.to_radians(), arect.center());
                 }
             }
 
@@ -292,7 +296,7 @@ pub fn show(
                 (v_opacity * tr_alpha).clamp(0.0, 1.0).mul_add(255.0, 0.0).round() as u8,
             );
             if tr_alpha > 0.005 {
-                paint_rotated_uv_quad(&vp, tex.id(), vrect, tr_uv, v_tint, v_rot_deg.to_radians());
+                paint_rotated_uv_quad(&vp, tex.id(), vrect, tr_uv, v_tint, v_rot_deg.to_radians(), vrect.center());
             }
             if dip_white_alpha > 0.01 {
                 painter.rect_filled(
@@ -339,8 +343,8 @@ pub fn show(
                     let mut body = clip.body.clone();
                     if let Some([r, g, b]) = rona_reel::eval_clip_color(clip, t) {
                         if let RonaBody::Text { ref mut fill, .. } = body {
-                            *fill = rona_core::rona::Bindable::Static(
-                                rona_core::rona::Paint::Solid(format!(
+                            *fill = rona_core::Bindable::Static(
+                                rona_core::Paint::Solid(format!(
                                     "#{:02x}{:02x}{:02x}",
                                     r, g, b
                                 )),
@@ -393,8 +397,9 @@ pub fn show(
             }
         }
 
-        // Live controller: seleksi + geser + resize dari sudut langsung di canvas
-        handle_live_canvas_controller(ui, &painter, full_canvas_rect, workspace, &interactables, actions);
+        // Live controller: seleksi + geser + resize dari sudut langsung di canvas (pakai painter viewport agar tetap tampil di luar kanvas)
+        let gizmo_painter = ui.painter_at(viewport_rect);
+        handle_live_canvas_controller(ui, &gizmo_painter, full_canvas_rect, workspace, &interactables, actions);
 
         // Floating Controller Bar melayang tepat di tengah bawah viewport
         let bar_w = if is_mobile {
@@ -563,7 +568,7 @@ fn make_text_galley(
     font_family: &str,
     font_weight: u16,
     italic: bool,
-    align: rona_core::rona::TextAlign,
+    align: rona_core::TextAlign,
     font_px: f32,
     max_width: f32,
     extra_spacing: f32,
@@ -573,14 +578,14 @@ fn make_text_galley(
     let is_bold = font_weight >= 600;
     let font_id = egui::FontId::new(
         font_px,
-        theme::resolve_text_font_family(font_family, is_bold),
+        theme::resolve_text_font_family(painter.ctx(), font_family, is_bold),
     );
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = max_width;
     job.halign = match align {
-        rona_core::rona::TextAlign::Left | rona_core::rona::TextAlign::Justify => egui::Align::LEFT,
-        rona_core::rona::TextAlign::Center => egui::Align::Center,
-        rona_core::rona::TextAlign::Right => egui::Align::RIGHT,
+        rona_core::TextAlign::Left | rona_core::TextAlign::Justify => egui::Align::LEFT,
+        rona_core::TextAlign::Center => egui::Align::Center,
+        rona_core::TextAlign::Right => egui::Align::RIGHT,
     };
     let format = egui::text::TextFormat {
         font_id,
@@ -598,7 +603,7 @@ fn make_text_galley(
 fn draw_text_overlay(
     painter: &egui::Painter,
     canvas_rect: egui::Rect,
-    body: &rona_core::rona::RonaBody,
+    body: &rona_core::RonaBody,
     tf: &EvalTransform,
 ) -> egui::Rect {
     let clip_scale = tf.scale_x;
@@ -607,7 +612,7 @@ fn draw_text_overlay(
     let clip_opacity = tf.opacity;
     let rot_rad = tf.rotation_deg.to_radians();
 
-    let rona_core::rona::RonaBody::Text {
+    let rona_core::RonaBody::Text {
         text,
         font_family,
         font_size,
@@ -667,20 +672,31 @@ fn draw_text_overlay(
         canvas_rect.center().x + clip_pos_x * px_ratio,
         canvas_rect.center().y + clip_pos_y * (canvas_rect.height() / 1920.0),
     );
-    let pad_x = if background.is_some() {
-        16.0 * px_ratio * clip_scale
+    let (pad_x, pad_y) = if let Some(bg_spec) = background {
+        (
+            bg_spec.padding_x.max(4.0) * px_ratio * clip_scale,
+            bg_spec.padding_y.max(2.0) * px_ratio * clip_scale,
+        )
     } else {
-        4.0
+        (4.0, 4.0)
     };
-    let pad_y = if background.is_some() {
-        9.0 * px_ratio * clip_scale
-    } else {
-        4.0
-    };
-    let bbox = egui::Rect::from_center_size(
-        center,
-        galley.size() + Vec2::new(pad_x * 2.0, pad_y * 2.0),
+
+    // Posisikan galley sehingga pusat visual galley.rect tepat berada di `center`
+    let g_rect = galley.rect;
+    let text_pos = egui::pos2(
+        match align {
+            rona_core::TextAlign::Left | rona_core::TextAlign::Justify => {
+                center.x - g_rect.width() * 0.5 - g_rect.min.x
+            }
+            rona_core::TextAlign::Center => center.x - g_rect.center().x,
+            rona_core::TextAlign::Right => {
+                center.x + g_rect.width() * 0.5 - g_rect.max.x
+            }
+        },
+        center.y - g_rect.center().y,
     );
+    let galley_world_rect = g_rect.translate(text_pos.to_vec2());
+    let bbox = galley_world_rect.expand2(Vec2::new(pad_x, pad_y));
 
     let (sin_r, cos_r) = rot_rad.sin_cos();
     let rot_pt = |p: Pos2| -> Pos2 {
@@ -694,30 +710,36 @@ fn draw_text_overlay(
 
     if let Some(bg_spec) = background {
         let bg = parse_hex_color_with_alpha(bg_spec.paint.primary_hex(), clip_opacity);
-        if rot_rad.abs() <= 1e-4 {
-            let r = (bg_spec.corner_radius * px_ratio * clip_scale).max(0.0) as u8;
-            painter.rect_filled(bbox, CornerRadius::same(r), bg);
-        } else {
-            let pts = vec![
-                rot_pt(bbox.left_top()),
-                rot_pt(bbox.right_top()),
-                rot_pt(bbox.right_bottom()),
-                rot_pt(bbox.left_bottom()),
-            ];
-            painter.add(egui::Shape::convex_polygon(pts, bg, Stroke::NONE));
+        let r = (bg_spec.corner_radius * px_ratio * clip_scale).max(0.0) as u8;
+        let draw_bg_rect = |rect: egui::Rect| {
+            if rot_rad.abs() <= 1e-4 {
+                painter.rect_filled(rect, CornerRadius::same(r), bg);
+            } else {
+                let pts = vec![
+                    rot_pt(rect.left_top()),
+                    rot_pt(rect.right_top()),
+                    rot_pt(rect.right_bottom()),
+                    rot_pt(rect.left_bottom()),
+                ];
+                painter.add(egui::Shape::convex_polygon(pts, bg, Stroke::NONE));
+            }
+        };
+        match bg_spec.mode {
+            rona_core::TextBackgroundMode::Box => draw_bg_rect(bbox),
+            rona_core::TextBackgroundMode::PerLine => {
+                for row in &galley.rows {
+                    let row_w = row.rect.width().max(font_px * 0.4);
+                    let row_cx = text_pos.x + row.rect.center().x;
+                    let row_cy = text_pos.y + row.rect.center().y;
+                    let line_rect = egui::Rect::from_center_size(
+                        Pos2::new(row_cx, row_cy),
+                        Vec2::new(row_w + pad_x * 2.0, row.rect.height() + pad_y * 1.4),
+                    );
+                    draw_bg_rect(line_rect);
+                }
+            }
         }
     }
-
-    let text_pos = egui::pos2(
-        match align {
-            rona_core::rona::TextAlign::Left | rona_core::rona::TextAlign::Justify => {
-                bbox.min.x + pad_x
-            }
-            rona_core::rona::TextAlign::Center => center.x,
-            rona_core::rona::TextAlign::Right => bbox.max.x - pad_x,
-        },
-        center.y - galley.size().y * 0.5,
-    );
 
     let paint_galley = |pos: Pos2, g: std::sync::Arc<egui::Galley>, col: Color32| {
         let rpos = rot_pt(pos);
@@ -905,7 +927,15 @@ fn draw_element_overlay(
                     node.placement.scale_x,
                 );
                 if let Some(tid) = tex_id {
-                    paint_rotated_uv_quad(painter, tid, draw_rect, uv, tint, rot_rad);
+                    paint_rotated_uv_quad(
+                        painter,
+                        tid,
+                        draw_rect,
+                        uv,
+                        tint,
+                        rot_rad,
+                        base_rect.center(),
+                    );
                 }
             }
         }
@@ -952,17 +982,20 @@ fn paint_rotated_uv_quad(
     uv: egui::Rect,
     tint: Color32,
     rot_rad: f32,
+    pivot: Pos2,
 ) {
     if rot_rad.abs() <= 1e-4 {
         painter.image(tex_id, rect, uv, tint);
         return;
     }
-    let c = rect.center();
     let (sin_r, cos_r) = rot_rad.sin_cos();
     let rot_pt = |p: Pos2| -> Pos2 {
-        let dx = p.x - c.x;
-        let dy = p.y - c.y;
-        Pos2::new(c.x + dx * cos_r - dy * sin_r, c.y + dx * sin_r + dy * cos_r)
+        let dx = p.x - pivot.x;
+        let dy = p.y - pivot.y;
+        Pos2::new(
+            pivot.x + dx * cos_r - dy * sin_r,
+            pivot.y + dx * sin_r + dy * cos_r,
+        )
     };
     let mut mesh = Mesh::with_texture(tex_id);
     let push_v = |m: &mut Mesh, pos: Pos2, uv_pos: Pos2| {
@@ -1007,68 +1040,152 @@ fn handle_live_canvas_controller(
     let px_to_1080 = 1080.0 / canvas_rect.width().max(1.0);
     let py_to_1920 = 1920.0 / canvas_rect.height().max(1.0);
 
-    // Gambar seleksi modern (hairline kontras + circular pill handles + hover feedback)
-    if let Some((_t_idx, _c_idx, _cid, bbox, scale, pos_x, pos_y)) = selected {
-        let vis_box = bbox.intersect(canvas_rect.shrink(1.0));
-        if vis_box.width() > 2.0 && vis_box.height() > 2.0 {
-            painter.rect_stroke(
-                vis_box.expand(0.5),
-                CornerRadius::same(2),
-                Stroke::new(1.5, Color32::from_black_alpha(140)),
-                egui::StrokeKind::Outside,
-            );
-            painter.rect_stroke(
-                vis_box,
-                CornerRadius::same(2),
-                Stroke::new(1.0, theme::REEL_INK.gamma_multiply(0.95)),
-                egui::StrokeKind::Outside,
-            );
-
-            let corners = [
-                (vis_box.left_top(), egui::CursorIcon::ResizeNwSe),
-                (vis_box.right_top(), egui::CursorIcon::ResizeNeSw),
-                (vis_box.right_bottom(), egui::CursorIcon::ResizeNwSe),
-                (vis_box.left_bottom(), egui::CursorIcon::ResizeNeSw),
-            ];
-            let mut hovered_corner_cursor = None;
-            for (corner, cursor) in corners {
-                let is_hot = hover_pos.is_some_and(|p| p.distance(corner) <= 9.0);
-                if is_hot {
-                    hovered_corner_cursor = Some(cursor);
+    // Gambar seleksi modern (kotak putih + 4 tombol sudut ala CapCut, tetap tampil di luar kanvas)
+    if let Some((t_idx, _c_idx, cid, bbox, scale, pos_x, pos_y)) = selected {
+        if bbox.width() > 2.0 && bbox.height() > 2.0 {
+            let cur_rot = workspace
+                .find_clip(cid)
+                .map(|(_, c)| c.placement.rotation_deg)
+                .unwrap_or(0.0);
+            let gz = draw_selection_gizmo(ui, painter, bbox, cur_rot, ("reel_gizmo", cid));
+            if gz.delete_clicked {
+                actions.remove_clip = true;
+            }
+            if gz.duplicate_clicked {
+                actions.duplicate_clip = true;
+            }
+            if gz.rotate_resp.drag_started() {
+                if let Some(pos) = gz.rotate_resp.interact_pointer_pos() {
+                    let cur_rot = workspace
+                        .find_clip(cid)
+                        .map(|(_, c)| c.placement.rotation_deg)
+                        .unwrap_or(0.0);
+                    let ang = (pos.y - bbox.center().y).atan2(pos.x - bbox.center().x);
+                    drag_state = CanvasDragState {
+                        active_clip: Some((t_idx, cid)),
+                        is_resize: false,
+                        is_rotate: true,
+                        start_scale: scale,
+                        start_pos_x: pos_x,
+                        start_pos_y: pos_y,
+                        start_rot: cur_rot,
+                        start_angle: ang,
+                        anchor_center: bbox.center(),
+                        start_dist: 1.0,
+                    };
                 }
-                let r = if is_hot || (drag_state.active_clip.is_some() && drag_state.is_resize) {
-                    5.0
-                } else {
-                    4.0
-                };
-                painter.circle(
-                    corner,
-                    r + 1.0,
-                    Color32::from_black_alpha(110),
-                    Stroke::NONE,
-                );
-                painter.circle(
-                    corner,
-                    r,
-                    if is_hot { theme::REEL_INK } else { Color32::WHITE },
-                    Stroke::new(1.2, theme::REEL_INK),
-                );
+            }
+            if gz.rotate_resp.dragged() && drag_state.is_rotate {
+                if let Some(pos) = gz.rotate_resp.interact_pointer_pos() {
+                    let ang =
+                        (pos.y - drag_state.anchor_center.y).atan2(pos.x - drag_state.anchor_center.x);
+                    let delta_deg = (ang - drag_state.start_angle).to_degrees();
+                    actions.set_clip_rotation =
+                        Some((t_idx, cid, drag_state.start_rot + delta_deg));
+                }
+            }
+            if gz.rotate_resp.drag_stopped() {
+                drag_state.active_clip = None;
+                drag_state.is_rotate = false;
+            }
+            if gz.resize_resp.drag_started() {
+                if let Some(pos) = gz.resize_resp.interact_pointer_pos() {
+                    drag_state = CanvasDragState {
+                        active_clip: Some((t_idx, cid)),
+                        is_resize: true,
+                        is_rotate: false,
+                        start_scale: scale,
+                        start_pos_x: pos_x,
+                        start_pos_y: pos_y,
+                        start_rot: 0.0,
+                        start_angle: 0.0,
+                        anchor_center: bbox.center(),
+                        start_dist: pos.distance(bbox.center()).max(8.0),
+                    };
+                }
+            }
+            if gz.resize_resp.dragged() && drag_state.is_resize {
+                if let Some(pos) = gz.resize_resp.interact_pointer_pos() {
+                    let cur_dist = pos.distance(drag_state.anchor_center).max(4.0);
+                    let new_scale =
+                        (drag_state.start_scale * (cur_dist / drag_state.start_dist)).clamp(0.1, 5.0);
+                    actions.transform_clip = Some((
+                        t_idx,
+                        cid,
+                        new_scale,
+                        drag_state.start_pos_x,
+                        drag_state.start_pos_y,
+                    ));
+                }
+            }
+            if gz.resize_resp.drag_stopped() {
+                drag_state.active_clip = None;
+                drag_state.is_resize = false;
             }
 
-            if let Some(cursor) = hovered_corner_cursor {
-                ui.ctx().set_cursor_icon(cursor);
-            } else if drag_state.active_clip.is_some() {
+            for (edge_resp, horiz) in [
+                (&gz.left_resp, true),
+                (&gz.right_resp, true),
+                (&gz.top_resp, false),
+                (&gz.bottom_resp, false),
+            ] {
+                if edge_resp.drag_started() {
+                    if let Some(pos) = edge_resp.interact_pointer_pos() {
+                        let d = if horiz {
+                            (pos.x - bbox.center().x).abs().max(8.0)
+                        } else {
+                            (pos.y - bbox.center().y).abs().max(8.0)
+                        };
+                        drag_state = CanvasDragState {
+                            active_clip: Some((t_idx, cid)),
+                            is_resize: true,
+                            is_rotate: false,
+                            start_scale: scale,
+                            start_pos_x: pos_x,
+                            start_pos_y: pos_y,
+                            start_rot: 0.0,
+                            start_angle: 0.0,
+                            anchor_center: bbox.center(),
+                            start_dist: d,
+                        };
+                    }
+                }
+                if edge_resp.dragged() && drag_state.is_resize {
+                    if let Some(pos) = edge_resp.interact_pointer_pos() {
+                        let cur = if horiz {
+                            (pos.x - drag_state.anchor_center.x).abs().max(4.0)
+                        } else {
+                            (pos.y - drag_state.anchor_center.y).abs().max(4.0)
+                        };
+                        let new_scale =
+                            (drag_state.start_scale * (cur / drag_state.start_dist)).clamp(0.1, 5.0);
+                        actions.transform_clip = Some((
+                            t_idx,
+                            cid,
+                            new_scale,
+                            drag_state.start_pos_x,
+                            drag_state.start_pos_y,
+                        ));
+                    }
+                }
+                if edge_resp.drag_stopped() {
+                    drag_state.active_clip = None;
+                    drag_state.is_resize = false;
+                }
+            }
+
+            if drag_state.active_clip.is_some() {
                 ui.ctx().set_cursor_icon(if drag_state.is_resize {
                     egui::CursorIcon::ResizeNwSe
                 } else {
                     egui::CursorIcon::Grabbing
                 });
-            } else if hover_pos.is_some_and(|p| vis_box.contains(p)) {
+            } else if hover_pos.is_some_and(|p| bbox.contains(p)) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
             }
 
             if drag_state.active_clip.is_some() {
-                if !drag_state.is_resize {
+                if !drag_state.is_resize && !drag_state.is_rotate {
                     if (bbox.center().x - canvas_rect.center().x).abs() < 2.5 {
                         painter.line_segment(
                             [
@@ -1090,12 +1207,18 @@ fn handle_live_canvas_controller(
                 }
                 let hud_text = if drag_state.is_resize {
                     format!("{:.0}%", scale * 100.0)
+                } else if drag_state.is_rotate {
+                    let cur_rot = workspace
+                        .find_clip(cid)
+                        .map(|(_, c)| c.placement.rotation_deg)
+                        .unwrap_or(0.0);
+                    format!("{:.0}°", cur_rot)
                 } else {
                     format!("X {:.0}  Y {:.0}", pos_x, pos_y)
                 };
                 let hud_pos = Pos2::new(
-                    vis_box.center().x,
-                    (vis_box.bottom() + 14.0).min(canvas_rect.bottom() - 12.0),
+                    bbox.center().x,
+                    (bbox.bottom() + 18.0).min(canvas_rect.bottom() - 12.0),
                 );
                 let hud_rect = egui::Rect::from_center_size(hud_pos, Vec2::new(82.0, 18.0));
                 painter.rect_filled(
@@ -1116,47 +1239,24 @@ fn handle_live_canvas_controller(
 
     if resp.drag_started() {
         if let Some(pos) = resp.interact_pointer_pos() {
-            let mut hit_resize = false;
-            if let Some((t_idx, _c_idx, cid, bbox, s, px, py)) = selected {
-                let vis_box = bbox.intersect(canvas_rect.shrink(1.0));
-                let near_corner = [
-                    vis_box.left_top(),
-                    vis_box.right_top(),
-                    vis_box.right_bottom(),
-                    vis_box.left_bottom(),
-                ]
+            if let Some(&(t_idx, c_idx, cid, bbox, s, px, py)) = interactables
                 .iter()
-                .any(|c| c.distance(pos) <= 10.0);
-                if near_corner {
-                    drag_state = CanvasDragState {
-                        active_clip: Some((t_idx, cid)),
-                        is_resize: true,
-                        start_scale: s,
-                        start_pos_x: px,
-                        start_pos_y: py,
-                        anchor_center: bbox.center(),
-                        start_dist: pos.distance(bbox.center()).max(8.0),
-                    };
-                    hit_resize = true;
-                }
-            }
-            if !hit_resize {
-                if let Some(&(t_idx, c_idx, cid, bbox, s, px, py)) = interactables
-                    .iter()
-                    .rev()
-                    .find(|(_, _, _, b, _, _, _)| b.expand(6.0).contains(pos))
-                {
-                    actions.select_clip = Some((t_idx, c_idx, cid));
-                    drag_state = CanvasDragState {
-                        active_clip: Some((t_idx, cid)),
-                        is_resize: false,
-                        start_scale: s,
-                        start_pos_x: px,
-                        start_pos_y: py,
-                        anchor_center: bbox.center(),
-                        start_dist: 1.0,
-                    };
-                }
+                .rev()
+                .find(|(_, _, _, b, _, _, _)| b.expand(6.0).contains(pos))
+            {
+                actions.select_clip = Some((t_idx, c_idx, cid));
+                drag_state = CanvasDragState {
+                    active_clip: Some((t_idx, cid)),
+                    is_resize: false,
+                    is_rotate: false,
+                    start_scale: s,
+                    start_pos_x: px,
+                    start_pos_y: py,
+                    start_rot: 0.0,
+                    start_angle: 0.0,
+                    anchor_center: bbox.center(),
+                    start_dist: 1.0,
+                };
             }
         }
     } else if resp.clicked() {
@@ -1175,42 +1275,33 @@ fn handle_live_canvas_controller(
 
     if resp.dragged() {
         if let Some((t_idx, cid)) = drag_state.active_clip {
-            if drag_state.is_resize {
-                if let Some(pos) = resp.interact_pointer_pos() {
-                    let cur_dist = pos.distance(drag_state.anchor_center).max(4.0);
-                    let new_scale =
-                        (drag_state.start_scale * (cur_dist / drag_state.start_dist)).clamp(0.1, 5.0);
-                    actions.transform_clip = Some((
-                        t_idx,
-                        cid,
-                        new_scale,
-                        drag_state.start_pos_x,
-                        drag_state.start_pos_y,
-                    ));
+            if !drag_state.is_resize && !drag_state.is_rotate {
+                if let (Some(origin), Some(cur)) = (
+                    ui.input(|i| i.pointer.press_origin()),
+                    resp.interact_pointer_pos(),
+                ) {
+                    let delta = cur - origin;
+                    let mut nx = drag_state.start_pos_x + delta.x * px_to_1080;
+                    let mut ny = drag_state.start_pos_y + delta.y * py_to_1920;
+                    if nx.abs() < 12.0 {
+                        nx = 0.0;
+                    }
+                    // Snap ke tengah vertikal kanvas (1920/2)
+                    let cur_center_y_1920 =
+                        (drag_state.anchor_center.y - canvas_rect.center().y) * py_to_1920 + delta.y * py_to_1920;
+                    if cur_center_y_1920.abs() < 12.0 {
+                        ny -= cur_center_y_1920;
+                    }
+                    actions.transform_clip = Some((t_idx, cid, drag_state.start_scale, nx, ny));
                 }
-            } else if let (Some(origin), Some(cur)) = (
-                ui.input(|i| i.pointer.press_origin()),
-                resp.interact_pointer_pos(),
-            ) {
-                let delta = cur - origin;
-                let mut nx = drag_state.start_pos_x + delta.x * px_to_1080;
-                let mut ny = drag_state.start_pos_y + delta.y * py_to_1920;
-                if nx.abs() < 12.0 {
-                    nx = 0.0;
-                }
-                // Snap ke tengah vertikal kanvas (1920/2)
-                let cur_center_y_1920 =
-                    (drag_state.anchor_center.y - canvas_rect.center().y) * py_to_1920 + delta.y * py_to_1920;
-                if cur_center_y_1920.abs() < 12.0 {
-                    ny -= cur_center_y_1920;
-                }
-                actions.transform_clip = Some((t_idx, cid, drag_state.start_scale, nx, ny));
             }
         }
     }
 
     if resp.drag_stopped() {
         drag_state.active_clip = None;
+        drag_state.is_resize = false;
+        drag_state.is_rotate = false;
     }
 
     ui.ctx()

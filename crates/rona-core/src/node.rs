@@ -43,6 +43,17 @@ pub enum MediaFit {
     None,
 }
 
+/// Mode bentuk latar belakang teks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextBackgroundMode {
+    /// Satu kotak pembungkus utuh di belakang seluruh blok teks.
+    #[default]
+    Box,
+    /// Pill per baris yang mengikuti lebar masing-masing baris (ala CapCut).
+    PerLine,
+}
+
 /// Latar belakang pill/kotak di belakang teks (ala CapCut text background).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextBackground {
@@ -54,6 +65,8 @@ pub struct TextBackground {
     pub padding_y: f32,
     #[serde(default = "default_bg_radius")]
     pub corner_radius: f32,
+    #[serde(default)]
+    pub mode: TextBackgroundMode,
 }
 
 fn default_bg_paint() -> Paint {

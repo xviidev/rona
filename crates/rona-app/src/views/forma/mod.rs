@@ -1,4 +1,4 @@
-pub mod canvas;
+﻿pub mod canvas;
 pub mod dock;
 pub mod panels;
 
@@ -9,7 +9,7 @@ use crate::components::sheet::sheet;
 use crate::state::{FormaActions, FormaUiState, MediaItemUi};
 use crate::theme;
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke};
-use rona_core::rona::RonaPackage;
+use rona_core::RonaPackage;
 use rona_forma::{page_spec, FormaWorkspace};
 
 #[allow(clippy::too_many_arguments)]

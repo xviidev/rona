@@ -1,4 +1,4 @@
-use rona_core::rona::{
+﻿use rona_core::{
     Bindable, CanvasSpec, DropShadow, EasingKind, MotionPreset, MotionPresetKind, Paint, ParamDef,
     ParamKind, Rona, RonaAnimation, RonaBody, RonaKind, RonaManifest, RonaPackage, RonaTiming,
     StrokeSpec, TextAlign, TextBackground, VerticalAlign,
@@ -152,6 +152,7 @@ fn make_text_template(
                 padding_x: 16.0,
                 padding_y: 8.0,
                 corner_radius: 10.0,
+                mode: Default::default(),
             }),
             shadow,
         },

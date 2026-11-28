@@ -1,7 +1,7 @@
-pub mod caseflip_logo;
+﻿pub mod caseflip_logo;
 pub mod evetry_logo;
 
-use rona_core::rona::{
+use rona_core::{
     AnimProp, Bindable, CanvasSpec, EasingKind, FillRule, Keyframe, LoopMode, Paint, ParamDef,
     ParamKind, Rona, RonaAnimation, RonaBody, RonaKind, RonaManifest, RonaPackage, RonaPlacement,
     RonaStyle, RonaTiming,
