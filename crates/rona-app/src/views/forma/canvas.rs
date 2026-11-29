@@ -9,31 +9,111 @@ use rona_core::{RonaBody, RonaPackage};
 use rona_forma::{layer_bounds, page_spec, FormaWorkspace};
 use std::collections::{hash_map::DefaultHasher, HashMap};
 use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 use uuid::Uuid;
 
 #[derive(Default, Clone)]
-struct FormaLayerTexCache {
-    entries: HashMap<Uuid, (u64, egui::TextureHandle)>,
+struct FormaPageTexCache {
+    entry: Option<(u64, egui::TextureHandle)>,
 }
 
-fn layer_visual_hash(
-    layer: &rona_core::Rona,
+fn cached_forma_font_bytes(workspace: &FormaWorkspace) -> Vec<Arc<Vec<u8>>> {
+    static FONT_CACHE: OnceLock<Mutex<HashMap<String, Arc<Vec<u8>>>>> = OnceLock::new();
+    let cache = FONT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    workspace
+        .root
+        .fonts
+        .iter()
+        .filter_map(|f| {
+            if !f.rel_path.is_empty() {
+                if let Ok(guard) = cache.lock() {
+                    if let Some(bytes) = guard.get(&f.rel_path) {
+                        return Some(Arc::clone(bytes));
+                    }
+                }
+                if let Ok(bytes) = std::fs::read(&f.rel_path) {
+                    let arc = Arc::new(bytes);
+                    if let Ok(mut guard) = cache.lock() {
+                        if guard.len() >= 64 {
+                            guard.clear();
+                        }
+                        guard.insert(f.rel_path.clone(), Arc::clone(&arc));
+                    }
+                    return Some(arc);
+                }
+            }
+            let fam_key = format!("__sys:{}|{}|{}", f.family, f.weight >= 600, f.italic);
+            if let Ok(guard) = cache.lock() {
+                if let Some(bytes) = guard.get(&fam_key) {
+                    return Some(Arc::clone(bytes));
+                }
+            }
+            let bytes = rona_render::load_font_family_bytes(&f.family, f.weight >= 600, f.italic)?;
+            let arc = Arc::new(bytes);
+            if let Ok(mut guard) = cache.lock() {
+                if guard.len() >= 64 {
+                    guard.clear();
+                }
+                guard.insert(fam_key, Arc::clone(&arc));
+            }
+            Some(arc)
+        })
+        .collect()
+}
+
+fn page_visual_hash(
+    page: &rona_core::Rona,
     pw: u32,
     ph: u32,
+    rw: u32,
+    rh: u32,
+    bg_hex: &str,
     elements_len: usize,
-    fonts_len: usize,
+    fonts: &[rona_core::FontSpec],
+    asset_paths: &HashMap<Uuid, PathBuf>,
 ) -> u64 {
     let mut hasher = DefaultHasher::new();
+    page.id.hash(&mut hasher);
     pw.hash(&mut hasher);
     ph.hash(&mut hasher);
+    rw.hash(&mut hasher);
+    rh.hash(&mut hasher);
+    bg_hex.hash(&mut hasher);
     elements_len.hash(&mut hasher);
-    fonts_len.hash(&mut hasher);
-    layer.placement.rotation_deg.to_bits().hash(&mut hasher);
-    if let Ok(body_json) = serde_json::to_string(&layer.body) {
-        body_json.hash(&mut hasher);
+    fonts.len().hash(&mut hasher);
+    for f in fonts {
+        f.family.hash(&mut hasher);
+        f.rel_path.hash(&mut hasher);
+        f.weight.hash(&mut hasher);
+        f.italic.hash(&mut hasher);
     }
-    if let Ok(style_json) = serde_json::to_string(&layer.style) {
-        style_json.hash(&mut hasher);
+    page.children.len().hash(&mut hasher);
+    for layer in &page.children {
+        layer.id.hash(&mut hasher);
+        layer.timing.visible.hash(&mut hasher);
+        layer.placement.x.to_bits().hash(&mut hasher);
+        layer.placement.y.to_bits().hash(&mut hasher);
+        layer.placement.scale_x.to_bits().hash(&mut hasher);
+        layer.placement.scale_y.to_bits().hash(&mut hasher);
+        layer.placement.rotation_deg.to_bits().hash(&mut hasher);
+        layer.placement.skew_x.to_bits().hash(&mut hasher);
+        layer.placement.skew_y.to_bits().hash(&mut hasher);
+        layer.placement.anchor_x.to_bits().hash(&mut hasher);
+        layer.placement.anchor_y.to_bits().hash(&mut hasher);
+        if let Ok(body_json) = serde_json::to_string(&layer.body) {
+            body_json.hash(&mut hasher);
+        }
+        if let Ok(style_json) = serde_json::to_string(&layer.style) {
+            style_json.hash(&mut hasher);
+        }
+        if let RonaBody::Image {
+            asset_id: Some(aid),
+            ..
+        } = &layer.body
+        {
+            asset_paths.get(aid).hash(&mut hasher);
+        }
     }
     hasher.finish()
 }
@@ -273,17 +353,74 @@ pub fn show(
         .data(|d| d.get_temp::<FormaDragState>(drag_id))
         .unwrap_or_default();
 
+    let _ = media_items;
     let (rw, rh) = preview_render_size(pw, ph);
-    let cache_id = ui.id().with("forma_layer_tex_cache");
+    let asset_paths: Arc<HashMap<Uuid, PathBuf>> = ui
+        .ctx()
+        .data(|d| d.get_temp::<Arc<HashMap<Uuid, PathBuf>>>(egui::Id::new("rona_asset_paths")))
+        .unwrap_or_default();
+
+    let cache_id = ui.id().with("forma_page_tex_cache");
     let mut cache = ui
         .ctx()
-        .data(|d| d.get_temp::<FormaLayerTexCache>(cache_id))
+        .data(|d| d.get_temp::<FormaPageTexCache>(cache_id))
         .unwrap_or_default();
-    let mut cache_dirty = false;
-    let mut font_bufs_opt: Option<Vec<Vec<u8>>> = None;
+    let mut font_bufs_opt: Option<Vec<Arc<Vec<u8>>>> = None;
+
+    // Render seluruh halaman aktif sebagai satu komposit GPU terpadu via rona-render
+    // (identik 100% dengan export_active_page_png: resolusi penuh, rotasi, flip, fit, corner_radius, crop, stroke, shadow, filter, & blend mode)
+    let page_hash = page_visual_hash(
+        page,
+        pw,
+        ph,
+        rw,
+        rh,
+        bg_hex,
+        elements.len(),
+        &workspace.root.fonts,
+        &asset_paths,
+    );
+    let needs_render = cache
+        .entry
+        .as_ref()
+        .map(|(h, _)| *h != page_hash)
+        .unwrap_or(true);
+    if needs_render {
+        let font_bufs = font_bufs_opt.get_or_insert_with(|| cached_forma_font_bytes(workspace));
+        let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
+        if let Ok(rgba) = rona_render::render_rona_rgba_scaled(
+            page,
+            0.0,
+            pw,
+            ph,
+            rw,
+            rh,
+            Some(bg_hex),
+            elements,
+            &asset_paths,
+            &font_refs,
+        ) {
+            let img = egui::ColorImage::from_rgba_unmultiplied([rw as usize, rh as usize], &rgba);
+            let tex = ui.ctx().load_texture(
+                format!("forma_page_{}", page.id),
+                img,
+                egui::TextureOptions::LINEAR,
+            );
+            cache.entry = Some((page_hash, tex));
+            ui.ctx().data_mut(|d| d.insert_temp(cache_id, cache.clone()));
+        }
+    }
+
+    if let Some((_, ref tex)) = cache.entry {
+        cp.image(
+            tex.id(),
+            canvas_rect,
+            egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
 
     let mut bboxes: Vec<(Uuid, egui::Rect, f32, f32, f32, f32, f32)> = Vec::new();
-
     for layer in &page.children {
         if !layer.timing.visible {
             continue;
@@ -306,21 +443,7 @@ pub fn show(
             ..
         } = &layer.body
         {
-            let font_bufs = font_bufs_opt.get_or_insert_with(|| {
-                workspace
-                    .root
-                    .fonts
-                    .iter()
-                    .filter_map(|f| {
-                        if !f.rel_path.is_empty() {
-                            if let Ok(bytes) = std::fs::read(&f.rel_path) {
-                                return Some(bytes);
-                            }
-                        }
-                        rona_render::load_font_family_bytes(&f.family, f.weight >= 600, f.italic)
-                    })
-                    .collect()
-            });
+            let font_bufs = font_bufs_opt.get_or_insert_with(|| cached_forma_font_bytes(workspace));
             let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
             let spec = rona_render::TextStyleSpec {
                 text: text.fallback(),
@@ -355,136 +478,6 @@ pub fn show(
         );
         let lrect = egui::Rect::from_center_size(lcenter, Vec2::new(lw, lh));
 
-        if let RonaBody::Image {
-            asset_id: Some(aid),
-            ..
-        } = &layer.body
-        {
-            if let Some(tex) = media_items
-                .iter()
-                .find(|m| m.id == *aid)
-                .and_then(|m| m.thumbnail.as_ref())
-            {
-                cp.image(
-                    tex.id(),
-                    lrect,
-                    egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::from_white_alpha((op * 255.0).round() as u8),
-                );
-            } else {
-                cp.rect_filled(lrect, CornerRadius::same(4), theme::CARD);
-            }
-        } else {
-            let is_tight_eligible = layer.children.is_empty()
-                && matches!(
-                    layer.body,
-                    RonaBody::Rect { .. }
-                        | RonaBody::Circle { .. }
-                        | RonaBody::Ellipse { .. }
-                        | RonaBody::Polygon { .. }
-                        | RonaBody::Text { .. }
-                );
-            let (doc_w_u, doc_h_u, out_w_u, out_h_u, draw_w_px, draw_h_px) = if is_tight_eligible {
-                let pad = 48.0_f32;
-                let tw = (bw + pad).max(64.0);
-                let th = (bh + pad).max(64.0);
-                let dw = tw.ceil().max(1.0) as u32;
-                let dh = th.ceil().max(1.0) as u32;
-                let ow = ((tw * 3.0).round() as u32).clamp(256, 2048);
-                let oh = ((ow as f32 * (dh as f32 / dw as f32)).round() as u32).max(1);
-                (
-                    dw,
-                    dh,
-                    ow,
-                    oh,
-                    dw as f32 * layer.placement.scale_x.abs() * scale_px,
-                    dh as f32 * layer.placement.scale_y.abs() * scale_px,
-                )
-            } else {
-                (
-                    pw,
-                    ph,
-                    rw,
-                    rh,
-                    canvas_w * layer.placement.scale_x.abs(),
-                    canvas_h * layer.placement.scale_y.abs(),
-                )
-            };
-            let vhash = layer_visual_hash(
-                layer,
-                out_w_u,
-                out_h_u,
-                elements.len(),
-                workspace.root.fonts.len(),
-            );
-            let needs_render = cache
-                .entries
-                .get(&layer.id)
-                .map(|(h, _)| *h != vhash)
-                .unwrap_or(true);
-            if needs_render {
-                let font_bufs = font_bufs_opt.get_or_insert_with(|| {
-                    workspace
-                        .root
-                        .fonts
-                        .iter()
-                        .filter(|f| !f.rel_path.is_empty())
-                        .filter_map(|f| std::fs::read(&f.rel_path).ok())
-                        .collect()
-                });
-                let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
-
-                let mut single_layer = layer.clone();
-                single_layer.placement.x = 0.0;
-                single_layer.placement.y = 0.0;
-                single_layer.placement.scale_x = 1.0;
-                single_layer.placement.scale_y = 1.0;
-                single_layer.timing.visible = true;
-
-                let mut single_page = rona_core::Rona::new(
-                    rona_core::RonaKind::Page,
-                    "Layer",
-                    rona_core::RonaBody::Empty,
-                );
-                single_page.children.push(single_layer);
-
-                if let Ok(rgba) = rona_render::render_rona_rgba_scaled(
-                    &single_page,
-                    0.0,
-                    doc_w_u,
-                    doc_h_u,
-                    out_w_u,
-                    out_h_u,
-                    None,
-                    elements,
-                    &HashMap::new(),
-                    &font_refs,
-                ) {
-                    let img = egui::ColorImage::from_rgba_unmultiplied(
-                        [out_w_u as usize, out_h_u as usize],
-                        &rgba,
-                    );
-                    let tex = ui.ctx().load_texture(
-                        format!("forma_layer_{}", layer.id),
-                        img,
-                        egui::TextureOptions::LINEAR,
-                    );
-                    cache.entries.insert(layer.id, (vhash, tex));
-                    cache_dirty = true;
-                }
-            }
-
-            if let Some((_, tex)) = cache.entries.get(&layer.id) {
-                let draw_size = Vec2::new(draw_w_px, draw_h_px);
-                cp.image(
-                    tex.id(),
-                    egui::Rect::from_center_size(lcenter, draw_size),
-                    egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-            }
-        }
-
         bboxes.push((
             layer.id,
             lrect,
@@ -494,13 +487,6 @@ pub fn show(
             layer.placement.scale_y,
             layer.placement.rotation_deg,
         ));
-    }
-
-    if cache_dirty {
-        cache
-            .entries
-            .retain(|id, _| page.children.iter().any(|l| l.id == *id));
-        ui.ctx().data_mut(|d| d.insert_temp(cache_id, cache));
     }
 
     let resp = ui.interact(canvas_rect, drag_id, egui::Sense::click_and_drag());

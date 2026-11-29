@@ -571,7 +571,11 @@ fn default_step() -> f64 {
 
 /// Mengurai string hex `#RRGGBB`, `#RRGGBBAA`, atau `#RGB` menjadi `[r, g, b, a]`.
 pub fn parse_hex_rgba(hex: &str) -> Option<[u8; 4]> {
-    let s = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
+    let trimmed = hex.trim();
+    let s = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if !s.is_ascii() {
+        return None;
+    }
     match s.len() {
         3 => {
             let r = u8::from_str_radix(&s[0..1], 16).ok()? * 17;

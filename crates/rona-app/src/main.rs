@@ -65,7 +65,7 @@ const NAV_ITEMS: &[NavItem] = &[
 ];
 
 enum ExportEvent {
-    Progress(String),
+    Progress(String, f32),
     Finished(Result<ExportStats, String>),
 }
 
@@ -79,11 +79,28 @@ enum ImportEvent {
     Finished(Vec<Result<ImportedMediaPayload, String>>),
 }
 
-const PREVIEW_CACHE_CAP: usize = 240; // ~220 MB untuk 240 frame 360x640 RGBA
+const PREVIEW_CACHE_CAP: usize = 240;
+const PLAYBACK_STALE_BUCKETS: i64 = 3;
+
+/// Menghitung dimensi preview `(pw, ph, fps)` proporsional terhadap rasio aspek kanvas (sisi terpanjang <= 720px, genap).
+fn preview_dims_for_canvas(canvas: Option<&rona_core::CanvasSpec>) -> (u32, u32, u32) {
+    let (dw, dh, fps) = canvas
+        .map(|c| (c.width.max(2), c.height.max(2), c.fps.clamp(1, 120)))
+        .unwrap_or((1080, 1920, 30));
+    let longest = dw.max(dh) as f32;
+    let scale = (720.0 / longest).min(1.0);
+    let pw = (((dw as f32 * scale).round() as u32) & !1).max(2);
+    let ph = (((dh as f32 * scale).round() as u32) & !1).max(2);
+    (pw, ph, fps)
+}
+
+type FrameCacheKey = (PathBuf, i64, u32, u32);
+type DecodeReq = (PathBuf, i64, f64, u32, u32);
+type DecodeResp = (PathBuf, i64, u32, u32, Option<Arc<Vec<u8>>>);
 
 struct PreviewFrameCache {
-    map: HashMap<(PathBuf, i64), Arc<Vec<u8>>>,
-    order: VecDeque<(PathBuf, i64)>,
+    map: HashMap<FrameCacheKey, Arc<Vec<u8>>>,
+    order: VecDeque<FrameCacheKey>,
 }
 
 impl PreviewFrameCache {
@@ -94,38 +111,46 @@ impl PreviewFrameCache {
         }
     }
 
-    fn get(&self, path: &PathBuf, bucket: i64) -> Option<(i64, Arc<Vec<u8>>)> {
+    fn get(&self, path: &PathBuf, bucket: i64, pw: u32, ph: u32) -> Option<(i64, Arc<Vec<u8>>)> {
         self.map
-            .get(&(path.clone(), bucket))
+            .get(&(path.clone(), bucket, pw, ph))
             .map(|b| (bucket, Arc::clone(b)))
     }
 
-    fn get_nearest(&self, path: &PathBuf, bucket: i64) -> Option<(i64, Arc<Vec<u8>>)> {
-        self.get_nearest_within(path, bucket, 18)
+    fn get_nearest(
+        &self,
+        path: &PathBuf,
+        bucket: i64,
+        pw: u32,
+        ph: u32,
+    ) -> Option<(i64, Arc<Vec<u8>>)> {
+        self.get_nearest_within(path, bucket, pw, ph, PLAYBACK_STALE_BUCKETS)
     }
 
     fn get_nearest_within(
         &self,
         path: &PathBuf,
         bucket: i64,
+        pw: u32,
+        ph: u32,
         max_delta: i64,
     ) -> Option<(i64, Arc<Vec<u8>>)> {
-        if let Some(hit) = self.get(path, bucket) {
+        if let Some(hit) = self.get(path, bucket, pw, ph) {
             return Some(hit);
         }
         for delta in 1..=max_delta {
-            if let Some(hit) = self.get(path, bucket - delta) {
+            if let Some(hit) = self.get(path, bucket - delta, pw, ph) {
                 return Some(hit);
             }
-            if let Some(hit) = self.get(path, bucket + delta) {
+            if let Some(hit) = self.get(path, bucket + delta, pw, ph) {
                 return Some(hit);
             }
         }
         None
     }
 
-    fn insert(&mut self, path: PathBuf, bucket: i64, bytes: Arc<Vec<u8>>) {
-        let key = (path, bucket);
+    fn insert(&mut self, path: PathBuf, bucket: i64, pw: u32, ph: u32, bytes: Arc<Vec<u8>>) {
+        let key = (path, bucket, pw, ph);
         if self.map.contains_key(&key) {
             return;
         }
@@ -137,25 +162,33 @@ impl PreviewFrameCache {
         self.order.push_back(key.clone());
         self.map.insert(key, bytes);
     }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
 }
 
 struct PreviewStreamSlot {
     path: PathBuf,
+    pw: u32,
+    ph: u32,
+    fps: u32,
     stop: Arc<AtomicBool>,
 }
 
 struct PreviewWorker {
-    req_queue: Arc<(Mutex<VecDeque<(PathBuf, i64, f64)>>, Condvar)>,
-    frame_tx: mpsc::Sender<(PathBuf, i64, Arc<Vec<u8>>)>,
-    frame_rx: Receiver<(PathBuf, i64, Arc<Vec<u8>>)>,
-    in_flight: Vec<(PathBuf, i64)>,
+    req_queue: Arc<(Mutex<VecDeque<DecodeReq>>, Condvar)>,
+    frame_tx: mpsc::Sender<DecodeResp>,
+    frame_rx: Receiver<DecodeResp>,
+    in_flight: Vec<FrameCacheKey>,
     streams: HashMap<Uuid, PreviewStreamSlot>,
     cache: PreviewFrameCache,
 }
 
 impl PreviewWorker {
     fn spawn(ctx: egui::Context) -> Self {
-        let req_queue = Arc::new((Mutex::new(VecDeque::<(PathBuf, i64, f64)>::new()), Condvar::new()));
+        let req_queue = Arc::new((Mutex::new(VecDeque::<DecodeReq>::new()), Condvar::new()));
         let worker_req = req_queue.clone();
         let (frame_tx, frame_rx) = mpsc::channel();
         let tx = frame_tx.clone();
@@ -170,9 +203,14 @@ impl PreviewWorker {
                 guard.pop_front()
             };
 
-            if let Some((path, bucket, src_time)) = req {
-                if let Ok(raw_bytes) = VideoDecoder::decode_frame_at(&path, src_time, 360, 640) {
-                    let _ = tx.send((path, bucket, Arc::new(raw_bytes)));
+            if let Some((path, bucket, src_time, pw, ph)) = req {
+                let decoded = VideoDecoder::decode_frame_at(&path, src_time, pw, ph)
+                    .ok()
+                    .map(Arc::new);
+                let ok = decoded.is_some();
+                // Selalu kirim sinyal selesai agar in_flight tidak pernah bocor meski decode gagal
+                let _ = tx.send((path, bucket, pw, ph, decoded));
+                if ok {
                     ctx.request_repaint();
                 }
             }
@@ -189,38 +227,60 @@ impl PreviewWorker {
     }
 
     /// Mengambil frame dari cache (`exact` atau terdekat) dan menjadwalkan decode async tanpa menimpa klip lain.
-    fn request_for_slot(&mut self, path: &PathBuf, src_time: f64, allow_nearest: bool) -> Option<(i64, Arc<Vec<u8>>)> {
-        let bucket = (src_time * 30.0).round() as i64;
-        if let Some(hit) = self.cache.get(path, bucket) {
+    fn request_for_slot(
+        &mut self,
+        path: &PathBuf,
+        src_time: f64,
+        fps: u32,
+        pw: u32,
+        ph: u32,
+        allow_nearest: bool,
+    ) -> Option<(i64, Arc<Vec<u8>>)> {
+        let bucket = (src_time * fps.max(1) as f64).round() as i64;
+        if let Some(hit) = self.cache.get(path, bucket, pw, ph) {
             return Some(hit);
         }
 
-        if !self.in_flight.iter().any(|(p, b)| p == path && *b == bucket) {
+        let key = (path.clone(), bucket, pw, ph);
+        if !self.in_flight.iter().any(|k| k == &key) {
             if self.in_flight.len() >= 12 {
                 self.in_flight.remove(0);
             }
-            self.in_flight.push((path.clone(), bucket));
+            self.in_flight.push(key);
             let (lock, cvar) = &*self.req_queue;
             let mut q = lock.lock().unwrap();
-            if !q.iter().any(|(p, b, _)| p == path && *b == bucket) {
+            if !q
+                .iter()
+                .any(|(p, b, _, w, h)| p == path && *b == bucket && *w == pw && *h == ph)
+            {
                 while q.len() >= 6 {
                     q.pop_front();
                 }
-                q.push_back((path.clone(), bucket, src_time));
+                q.push_back((path.clone(), bucket, src_time, pw, ph));
                 cvar.notify_one();
             }
         }
 
         if allow_nearest {
-            self.cache.get_nearest(path, bucket)
+            self.cache.get_nearest(path, bucket, pw, ph)
         } else {
             None
         }
     }
 
-    fn sync_streams(&mut self, ctx: &egui::Context, wanted: &[(Uuid, PathBuf, f64, f64)]) {
+    fn sync_streams(
+        &mut self,
+        ctx: &egui::Context,
+        wanted: &[(Uuid, PathBuf, f64, f64)],
+        fps: u32,
+        pw: u32,
+        ph: u32,
+    ) {
         self.streams.retain(|cid, slot| {
-            let keep = wanted.iter().any(|(id, p, _, _)| id == cid && p == &slot.path);
+            let keep = slot.pw == pw
+                && slot.ph == ph
+                && slot.fps == fps
+                && wanted.iter().any(|(id, p, _, _)| id == cid && p == &slot.path);
             if !keep {
                 slot.stop.store(true, Ordering::Relaxed);
             }
@@ -228,11 +288,21 @@ impl PreviewWorker {
         });
         for (clip_id, path, src_time, speed) in wanted {
             if !self.streams.contains_key(clip_id) {
-                self.spawn_stream_slot(ctx.clone(), *clip_id, path.clone(), *src_time, *speed);
+                self.spawn_stream_slot(
+                    ctx.clone(),
+                    *clip_id,
+                    path.clone(),
+                    *src_time,
+                    *speed,
+                    fps,
+                    pw,
+                    ph,
+                );
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_stream_slot(
         &mut self,
         ctx: egui::Context,
@@ -240,12 +310,19 @@ impl PreviewWorker {
         path: PathBuf,
         src_time: f64,
         speed: f64,
+        fps: u32,
+        pw: u32,
+        ph: u32,
     ) {
         let stop = Arc::new(AtomicBool::new(false));
+        let fps = fps.clamp(1, 120);
         self.streams.insert(
             clip_id,
             PreviewStreamSlot {
                 path: path.clone(),
+                pw,
+                ph,
+                fps,
                 stop: stop.clone(),
             },
         );
@@ -256,10 +333,12 @@ impl PreviewWorker {
         std::thread::spawn(move || {
             let vf = if (spd - 1.0).abs() > 0.01 {
                 format!(
-                    "setpts=PTS/{spd:.4},scale=360:640:force_original_aspect_ratio=decrease,format=rgba,pad=360:640:(ow-iw)/2:(oh-ih)/2:color=0x00000000,fps=30"
+                    "setpts=(PTS-STARTPTS)/{spd:.4},scale={pw}:{ph}:force_original_aspect_ratio=decrease,format=rgba,pad={pw}:{ph}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,fps={fps}"
                 )
             } else {
-                "scale=360:640:force_original_aspect_ratio=decrease,format=rgba,pad=360:640:(ow-iw)/2:(oh-ih)/2:color=0x00000000,fps=30".to_string()
+                format!(
+                    "scale={pw}:{ph}:force_original_aspect_ratio=decrease,format=rgba,pad={pw}:{ph}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,fps={fps}"
+                )
             };
             let mut child: Child = match Command::new("ffmpeg")
                 .arg("-probesize")
@@ -293,9 +372,10 @@ impl PreviewWorker {
                 return;
             };
 
-            let frame_size = 360 * 640 * 4;
+            let frame_size = (pw as usize) * (ph as usize) * 4;
             let mut frame_idx: i64 = 0;
-            let start_bucket = (src_time * 30.0).round() as i64;
+            let fps_f = fps as f64;
+            let start_bucket = (src_time * fps_f).round() as i64;
             let mut stream_t0: Option<Instant> = None;
             while !stop.load(Ordering::Relaxed) {
                 let mut buf = vec![0u8; frame_size];
@@ -303,7 +383,7 @@ impl PreviewWorker {
                     break;
                 }
                 let t0 = *stream_t0.get_or_insert_with(Instant::now);
-                let target_t = Duration::from_secs_f64((frame_idx - 4).max(0) as f64 / 30.0);
+                let target_t = Duration::from_secs_f64((frame_idx - 4).max(0) as f64 / fps_f);
                 while !stop.load(Ordering::Relaxed) {
                     let elapsed = t0.elapsed();
                     if elapsed >= target_t {
@@ -316,7 +396,7 @@ impl PreviewWorker {
                 }
                 let out_bucket = start_bucket + (frame_idx as f64 * spd).round() as i64;
                 if tx
-                    .send((path.clone(), out_bucket, Arc::new(buf)))
+                    .send((path.clone(), out_bucket, pw, ph, Some(Arc::new(buf))))
                     .is_err()
                 {
                     break;
@@ -335,6 +415,17 @@ impl PreviewWorker {
             slot.stop.store(true, Ordering::Relaxed);
         }
     }
+
+    fn clear_all(&mut self) {
+        self.stop_stream();
+        self.cache.clear();
+        self.in_flight.clear();
+        let (lock, _) = &*self.req_queue;
+        if let Ok(mut q) = lock.lock() {
+            q.clear();
+        }
+        while self.frame_rx.try_recv().is_ok() {}
+    }
 }
 
 use audio_player::AudioPreviewPlayer;
@@ -352,6 +443,8 @@ struct RonaApp {
     preview_tex_key: Option<(PathBuf, i64)>,
     preview_prev_tex_key: Option<(PathBuf, i64)>,
     preview_bg_tex_key: Option<(PathBuf, i64)>,
+    preview_rgba: Option<(u32, u32, Arc<Vec<u8>>)>,
+    transition_gpu_rendered: bool,
     preview_worker: PreviewWorker,
     audio_player: AudioPreviewPlayer,
     status_text: String,
@@ -381,6 +474,8 @@ impl RonaApp {
             preview_tex_key: None,
             preview_prev_tex_key: None,
             preview_bg_tex_key: None,
+            preview_rgba: None,
+            transition_gpu_rendered: false,
             preview_worker: PreviewWorker::spawn(ctx),
             audio_player: AudioPreviewPlayer::new(),
             status_text: "Siap".into(),
@@ -469,18 +564,139 @@ impl RonaApp {
         );
     }
 
+    fn reset_preview_and_audio(&mut self) {
+        self.preview_texture = None;
+        self.preview_prev_texture = None;
+        self.preview_bg_texture = None;
+        self.preview_tex_key = None;
+        self.preview_prev_tex_key = None;
+        self.preview_bg_tex_key = None;
+        self.preview_rgba = None;
+        self.transition_gpu_rendered = false;
+        self.preview_worker.clear_all();
+        self.audio_player.clear_cache();
+    }
+
+    fn repopulate_assets_from_rona(&mut self, ctx: &egui::Context, root: &rona_core::Rona) {
+        fn collect_refs(node: &rona_core::Rona, out: &mut Vec<(Option<Uuid>, PathBuf)>) {
+            match &node.body {
+                rona_core::RonaBody::Video { asset_id, src, .. }
+                | rona_core::RonaBody::Image { asset_id, src, .. }
+                | rona_core::RonaBody::Audio { asset_id, src, .. } => {
+                    let s = src.fallback();
+                    if !s.trim().is_empty() {
+                        out.push((*asset_id, PathBuf::from(s)));
+                    }
+                }
+                _ => {}
+            }
+            if let Some(bg) = node.canvas.as_ref().and_then(|c| c.background.as_ref()) {
+                match bg {
+                    rona_core::CanvasBackground::Image { asset_id, src, .. }
+                    | rona_core::CanvasBackground::Video { asset_id, src, .. } => {
+                        let s = src.fallback();
+                        if !s.trim().is_empty() {
+                            out.push((*asset_id, PathBuf::from(s)));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for child in &node.children {
+                collect_refs(child, out);
+            }
+        }
+
+        let mut refs = Vec::new();
+        collect_refs(root, &mut refs);
+
+        for (aid_opt, path) in refs {
+            if let Some(aid) = aid_opt {
+                if self.assets.contains_key(&aid) {
+                    continue;
+                }
+            }
+            if !path.exists() {
+                continue;
+            }
+            let Ok(mut asset) = MediaManager::import_real_media(&path, None) else {
+                continue;
+            };
+            if let Some(aid) = aid_opt {
+                asset.id = aid;
+            }
+            let asset_id = asset.id;
+            if self.assets.contains_key(&asset_id) {
+                continue;
+            }
+            let thumb_tex = if asset.kind != AssetKind::Audio {
+                let (tw, th) = fit_thumb_dims(asset.metadata.width, asset.metadata.height, 160);
+                VideoDecoder::decode_frame_at(&path, 0.0, tw, th)
+                    .ok()
+                    .map(|raw_bytes| {
+                        let img = egui::ColorImage::from_rgba_unmultiplied(
+                            [tw as usize, th as usize],
+                            &raw_bytes,
+                        );
+                        ctx.load_texture(
+                            format!("media_thumb_{}", asset_id),
+                            img,
+                            egui::TextureOptions::LINEAR,
+                        )
+                    })
+            } else {
+                None
+            };
+            let peaks = if asset.kind != AssetKind::Image {
+                extract_audio_peaks(&path)
+            } else {
+                Vec::new()
+            };
+            let asset_name = asset.name.clone();
+            let kind = asset.kind;
+            let dur = asset.metadata.duration_seconds.max(0.1);
+            let meta = match kind {
+                AssetKind::Audio => {
+                    format!("Audio · {:.1} dtk", asset.metadata.duration_seconds)
+                }
+                AssetKind::Image => {
+                    format!("Gambar · {}×{}", asset.metadata.width, asset.metadata.height)
+                }
+                _ => format!(
+                    "Video · {:.1} dtk · {}×{}",
+                    asset.metadata.duration_seconds, asset.metadata.width, asset.metadata.height
+                ),
+            };
+            self.assets.insert(asset_id, asset);
+            if !self.reel_ui.media_items.iter().any(|m| m.id == asset_id) {
+                self.reel_ui.media_items.push(MediaItemUi {
+                    id: asset_id,
+                    title: asset_name,
+                    meta,
+                    kind,
+                    thumbnail: thumb_tex,
+                    peaks,
+                    duration_secs: dur,
+                });
+            }
+        }
+    }
+
     fn poll_preview(&mut self, ctx: &egui::Context) {
         let mut received_any = false;
-        while let Ok((path, bucket, bytes)) = self.preview_worker.frame_rx.try_recv() {
+        while let Ok((path, bucket, pw, ph, bytes_opt)) = self.preview_worker.frame_rx.try_recv() {
             self.preview_worker
                 .in_flight
-                .retain(|(p, b)| !(p == &path && *b == bucket));
-            self.preview_worker
-                .cache
-                .insert(path, bucket, bytes);
-            received_any = true;
+                .retain(|(p, b, w, h)| !(p == &path && *b == bucket && *w == pw && *h == ph));
+            if let Some(bytes) = bytes_opt {
+                self.preview_worker
+                    .cache
+                    .insert(path, bucket, pw, ph, bytes);
+                received_any = true;
+            }
         }
-        if received_any && self.active_tool == ActiveTool::Reel {
+        // Hindari render ganda per frame saat playback aktif (tick_playback akan merender frame di frame yang sama)
+        if received_any && self.active_tool == ActiveTool::Reel && !self.workspace.is_playing {
             let cur_t = self.workspace.current_time;
             self.render_current_frame(ctx, cur_t);
         }
@@ -490,8 +706,10 @@ impl RonaApp {
         if self.try_render_transition_pair(ctx, time) {
             return;
         }
+        self.transition_gpu_rendered = false;
         self.preview_prev_texture = None;
         self.preview_prev_tex_key = None;
+        let (pw, ph, fps) = preview_dims_for_canvas(self.workspace.root.canvas.as_ref());
         if let Some((clip, src_time)) = self.workspace.find_active_video_clip(time) {
             if let Some(asset_id) = rona_reel::clip_asset_id(clip) {
                 if let Some(asset) = self.assets.get(&asset_id).cloned() {
@@ -502,28 +720,38 @@ impl RonaApp {
                     };
                     let streaming = self.workspace.is_playing
                         && self.preview_worker.streams.contains_key(&clip.id);
-                    let bucket = (req_t * 30.0).round() as i64;
+                    let bucket = (req_t * fps as f64).round() as i64;
                     let hit = if streaming {
                         self.preview_worker
                             .cache
-                            .get_nearest_within(&asset.source_path, bucket, 18)
+                            .get_nearest_within(&asset.source_path, bucket, pw, ph, PLAYBACK_STALE_BUCKETS)
                     } else {
                         self.preview_worker
                             .cache
-                            .get_nearest_within(&asset.source_path, bucket, 1)
+                            .get_nearest_within(&asset.source_path, bucket, pw, ph, 1)
                             .or_else(|| {
                                 self.preview_worker
-                                    .request_for_slot(&asset.source_path, req_t, true)
+                                    .request_for_slot(&asset.source_path, req_t, fps, pw, ph, true)
                             })
                     };
                     if let Some((hit_b, cached)) = hit {
-                        self.apply_cached_frame_to_preview(ctx, &clip.clone(), &asset, time, hit_b, &cached);
+                        self.apply_cached_frame_to_preview(
+                            ctx,
+                            &clip.clone(),
+                            &asset,
+                            time,
+                            hit_b,
+                            pw,
+                            ph,
+                            &cached,
+                        );
                     }
                 }
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_cached_frame_to_preview(
         &mut self,
         ctx: &egui::Context,
@@ -531,6 +759,8 @@ impl RonaApp {
         asset: &RealMediaAsset,
         time: f64,
         hit_b: i64,
+        src_pw: u32,
+        src_ph: u32,
         cached: &Arc<Vec<u8>>,
     ) {
         let (doc_w, doc_h) = self
@@ -554,11 +784,25 @@ impl RonaApp {
             || clip.style.filters.iter().any(|f| {
                 matches!(f, rona_core::FilterEffect::Blur { radius } if *radius > 0.5)
             });
-        let has_filters = !clip.style.filters.is_empty()
-            || clip.style.adjust.as_ref().is_some_and(|a| !a.is_neutral());
+        let has_filters = !clip.style.filters.is_empty();
+        let has_adjust = clip.style.adjust.as_ref().is_some_and(|a| !a.is_neutral());
         let has_corner = clip.style.corner_radius.iter().any(|&r| r > 0.01);
+        let has_custom_blend = clip.style.blend_mode != rona_core::BlendMode::Normal;
+        let clip_fit = match &clip.body {
+            rona_core::RonaBody::Video { fit, .. } | rona_core::RonaBody::Image { fit, .. } => *fit,
+            _ => rona_core::MediaFit::Contain,
+        };
+        let has_non_contain_fit = !matches!(clip_fit, rona_core::MediaFit::Contain);
 
-        if has_mask || has_blur || has_filters || has_corner {
+        if has_mask
+            || has_blur
+            || has_filters
+            || has_adjust
+            || has_corner
+            || has_custom_blend
+            || has_blurred_bg
+            || has_non_contain_fit
+        {
             let mask_sig: Vec<(u8, u8, i32)> = clip
                 .style
                 .masks
@@ -598,7 +842,7 @@ impl RonaApp {
             let cr_sig = format!("{:?}", clip.style.corner_radius);
             let cache_key = (
                 PathBuf::from(format!(
-                    "{}|m:{:?}|mc:{:?}|b:{}|f:{}|a:{}|cr:{}|{}x{}",
+                    "{}|m:{:?}|mc:{:?}|b:{}|f:{}|a:{}|cr:{}|bm:{}|fit:{:?}|{}x{}",
                     asset.source_path.display(),
                     mask_sig,
                     m_children,
@@ -606,6 +850,8 @@ impl RonaApp {
                     filter_sig,
                     adj_sig,
                     cr_sig,
+                    clip.style.blend_mode as u8,
+                    clip_fit,
                     doc_w,
                     doc_h
                 )),
@@ -617,17 +863,40 @@ impl RonaApp {
                     asset.id,
                     doc_w,
                     doc_h,
+                    src_pw,
+                    src_ph,
+                    asset.metadata.width,
+                    asset.metadata.height,
                     time,
-                    has_blurred_bg,
+                    true,
                     cached,
                 ) {
-                    self.set_preview_rgba(ctx, Some(cache_key), [pw as usize, ph as usize], &rendered);
+                    let rendered_arc = Arc::new(rendered);
+                    self.set_preview_rgba(
+                        ctx,
+                        Some(cache_key),
+                        [pw as usize, ph as usize],
+                        &rendered_arc,
+                    );
+                    self.preview_rgba = Some((pw, ph, rendered_arc));
                 } else {
-                    self.set_preview_rgba(ctx, Some((asset.source_path.clone(), hit_b)), [360, 640], cached);
+                    self.set_preview_rgba(
+                        ctx,
+                        Some((asset.source_path.clone(), hit_b)),
+                        [src_pw as usize, src_ph as usize],
+                        cached,
+                    );
+                    self.preview_rgba = Some((src_pw, src_ph, Arc::clone(cached)));
                 }
             }
         } else {
-            self.set_preview_rgba(ctx, Some((asset.source_path.clone(), hit_b)), [360, 640], cached);
+            self.set_preview_rgba(
+                ctx,
+                Some((asset.source_path.clone(), hit_b)),
+                [src_pw as usize, src_ph as usize],
+                cached,
+            );
+            self.preview_rgba = Some((src_pw, src_ph, Arc::clone(cached)));
         }
 
         if let Some(rona_core::CanvasBackground::BlurredSource {
@@ -656,6 +925,8 @@ impl RonaApp {
                     asset.id,
                     doc_w,
                     doc_h,
+                    src_pw,
+                    src_ph,
                     asset.metadata.width,
                     asset.metadata.height,
                     *blur,
@@ -679,9 +950,11 @@ impl RonaApp {
 
     fn try_render_transition_pair(&mut self, ctx: &egui::Context, time: f64) -> bool {
         let Some(tr) = rona_reel::active_transition_info_at(&self.workspace, time) else {
+            self.transition_gpu_rendered = false;
             return false;
         };
         let Some(track) = self.workspace.track(1) else {
+            self.transition_gpu_rendered = false;
             return false;
         };
         let mut videos: Vec<rona_core::Rona> = track
@@ -719,15 +992,26 @@ impl RonaApp {
             .cloned();
 
         let (Some(ca), Some(cb)) = (clip_a, clip_b) else {
+            self.transition_gpu_rendered = false;
             return false;
         };
         if ca.id == cb.id {
+            self.transition_gpu_rendered = false;
             return false;
         }
 
-        let resolve_slot = |clip: &rona_core::Rona| -> Option<(Uuid, PathBuf, f64, bool)> {
+        let (pw, ph, fps) = preview_dims_for_canvas(self.workspace.root.canvas.as_ref());
+        let (doc_w, doc_h) = self
+            .workspace
+            .root
+            .canvas
+            .as_ref()
+            .map(|c| (c.width.max(1), c.height.max(1)))
+            .unwrap_or((1080, 1920));
+
+        let resolve_slot = |clip: &rona_core::Rona| -> Option<(Uuid, RealMediaAsset, f64, bool)> {
             let aid = rona_reel::clip_asset_id(clip)?;
-            let asset = self.assets.get(&aid)?;
+            let asset = self.assets.get(&aid)?.clone();
             let end = clip.timing.start + rona_reel::clip_duration(clip);
             let clamp_t = time.clamp(clip.timing.start, (end - 0.02).max(clip.timing.start));
             let src_t = if asset.kind == AssetKind::Image {
@@ -737,7 +1021,7 @@ impl RonaApp {
             };
             let streamable =
                 asset.kind == AssetKind::Video && !rona_reel::clip_reversed(clip);
-            Some((clip.id, asset.source_path.clone(), src_t, streamable))
+            Some((clip.id, asset, src_t, streamable))
         };
 
         let slot_a = resolve_slot(&ca);
@@ -745,46 +1029,154 @@ impl RonaApp {
 
         if self.workspace.is_playing {
             let mut wanted = Vec::with_capacity(2);
-            if let Some((cid, ref p, st, true)) = slot_a {
-                wanted.push((cid, p.clone(), st, 1.0));
+            if let Some((cid, ref asset, st, true)) = slot_a {
+                wanted.push((cid, asset.source_path.clone(), st, rona_reel::clip_speed(&ca)));
             }
-            if let Some((cid, ref p, st, true)) = slot_b {
-                wanted.push((cid, p.clone(), st, 1.0));
+            if let Some((cid, ref asset, st, true)) = slot_b {
+                wanted.push((cid, asset.source_path.clone(), st, rona_reel::clip_speed(&cb)));
             }
-            self.preview_worker.sync_streams(ctx, &wanted);
+            self.preview_worker.sync_streams(ctx, &wanted, fps, pw, ph);
         }
 
-        if let Some((cid_a, path_a, src_a, _)) = slot_a {
-            let bucket_a = (src_a * 30.0).round() as i64;
-            let streaming_a =
-                self.workspace.is_playing && self.preview_worker.streams.contains_key(&cid_a);
-            let hit_a = if streaming_a {
-                self.preview_worker
+        let fetch_slot = |worker: &mut PreviewWorker,
+                          is_playing: bool,
+                          slot: &Option<(Uuid, RealMediaAsset, f64, bool)>|
+         -> Option<(i64, Arc<Vec<u8>>)> {
+            let (cid, asset, src_t, _) = slot.as_ref()?;
+            let bucket = (*src_t * fps as f64).round() as i64;
+            let streaming = is_playing && worker.streams.contains_key(cid);
+            if streaming {
+                worker
                     .cache
-                    .get_nearest(&path_a, bucket_a)
+                    .get_nearest(&asset.source_path, bucket, pw, ph)
             } else {
-                self.preview_worker
-                    .request_for_slot(&path_a, src_a, true)
-            };
-            if let Some((b_hit, bytes)) = hit_a {
-                self.set_preview_prev_rgba(ctx, Some((path_a, b_hit)), [360, 640], &bytes);
+                worker.request_for_slot(&asset.source_path, *src_t, fps, pw, ph, true)
+            }
+        };
+
+        let hit_a = fetch_slot(&mut self.preview_worker, self.workspace.is_playing, &slot_a);
+        let hit_b = fetch_slot(&mut self.preview_worker, self.workspace.is_playing, &slot_b);
+
+        let clip_needs_fx = |c: &rona_core::Rona| -> bool {
+            !c.style.masks.is_empty()
+                || !c.style.filters.is_empty()
+                || c.style.adjust.as_ref().is_some_and(|a| !a.is_neutral())
+                || c.style.corner_radius.iter().any(|&r| r > 0.01)
+                || matches!(
+                    c.body,
+                    rona_core::RonaBody::Video { fit: rona_core::MediaFit::Cover | rona_core::MediaFit::Fill, .. }
+                        | rona_core::RonaBody::Image { fit: rona_core::MediaFit::Cover | rona_core::MediaFit::Fill, .. }
+                )
+        };
+        let norm_dir = tr.direction_deg.rem_euclid(360.0);
+        let is_angled = (norm_dir - 0.0).abs() > 1.0
+            && (norm_dir - 180.0).abs() > 1.0
+            && (norm_dir - 360.0).abs() > 1.0;
+        let use_gpu_transition = matches!(
+            tr.kind,
+            rona_core::TransitionKind::Blur
+                | rona_core::TransitionKind::CustomWgsl
+                | rona_core::TransitionKind::Glitch
+        ) || (matches!(
+            tr.kind,
+            rona_core::TransitionKind::Wipe
+                | rona_core::TransitionKind::Slide
+                | rona_core::TransitionKind::Push
+        ) && is_angled)
+            || clip_needs_fx(&ca)
+            || clip_needs_fx(&cb);
+
+        if use_gpu_transition {
+            if let (Some((ba, bytes_a)), Some((bb, bytes_b))) = (&hit_a, &hit_b) {
+                let prep_buf = |clip: &rona_core::Rona,
+                                slot: &Option<(Uuid, RealMediaAsset, f64, bool)>,
+                                raw: &Arc<Vec<u8>>|
+                 -> Vec<u8> {
+                    if clip_needs_fx(clip) {
+                        if let Some((_, asset, _, _)) = slot {
+                            if let Some((rw, rh, rendered)) = render_masked_or_blurred_preview(
+                                clip,
+                                asset.id,
+                                doc_w,
+                                doc_h,
+                                pw,
+                                ph,
+                                asset.metadata.width,
+                                asset.metadata.height,
+                                time,
+                                true,
+                                raw,
+                            ) {
+                                if rw == pw && rh == ph {
+                                    return rendered;
+                                }
+                                return resize_rgba_nearest(&rendered, rw, rh, pw, ph);
+                            }
+                        }
+                    }
+                    (**raw).clone()
+                };
+                let tr_key = (
+                    PathBuf::from(format!(
+                        "__gpu_tr|{:?}|{:.3}|{:.1}|{}|{}|{}x{}",
+                        tr.kind,
+                        (tr.progress * 100.0).round() / 100.0,
+                        tr.direction_deg,
+                        ba,
+                        bb,
+                        pw,
+                        ph
+                    )),
+                    (time * fps as f64).round() as i64,
+                );
+                if self.preview_tex_key.as_ref() != Some(&tr_key) || self.preview_texture.is_none()
+                {
+                    let buf_a = prep_buf(&ca, &slot_a, bytes_a);
+                    let buf_b = prep_buf(&cb, &slot_b, bytes_b);
+                    let blended = rona_render::apply_transition_rgba(
+                        &buf_a,
+                        &buf_b,
+                        pw,
+                        ph,
+                        tr.kind,
+                        tr.progress,
+                        tr.direction_deg,
+                    );
+                    if blended.len() == (pw as usize) * (ph as usize) * 4 {
+                        let blended_arc = Arc::new(blended);
+                        self.set_preview_rgba(
+                            ctx,
+                            Some(tr_key),
+                            [pw as usize, ph as usize],
+                            &blended_arc,
+                        );
+                        self.preview_rgba = Some((pw, ph, blended_arc));
+                    }
+                }
+                self.preview_prev_texture = None;
+                self.preview_prev_tex_key = None;
+                self.transition_gpu_rendered = true;
+                return true;
             }
         }
-        if let Some((cid_b, path_b, src_b, _)) = slot_b {
-            let bucket_b = (src_b * 30.0).round() as i64;
-            let streaming_b =
-                self.workspace.is_playing && self.preview_worker.streams.contains_key(&cid_b);
-            let hit_b = if streaming_b {
-                self.preview_worker
-                    .cache
-                    .get_nearest(&path_b, bucket_b)
-            } else {
-                self.preview_worker
-                    .request_for_slot(&path_b, src_b, true)
-            };
-            if let Some((b_hit, bytes)) = hit_b {
-                self.set_preview_rgba(ctx, Some((path_b, b_hit)), [360, 640], &bytes);
-            }
+
+        self.transition_gpu_rendered = false;
+        if let (Some((_, asset_a, _, _)), Some((b_hit, bytes))) = (&slot_a, hit_a) {
+            self.set_preview_prev_rgba(
+                ctx,
+                Some((asset_a.source_path.clone(), b_hit)),
+                [pw as usize, ph as usize],
+                &bytes,
+            );
+        }
+        if let (Some((_, asset_b, _, _)), Some((b_hit, bytes))) = (&slot_b, hit_b) {
+            self.set_preview_rgba(
+                ctx,
+                Some((asset_b.source_path.clone(), b_hit)),
+                [pw as usize, ph as usize],
+                &bytes,
+            );
+            self.preview_rgba = Some((pw, ph, bytes));
         }
         true
     }
@@ -942,9 +1334,43 @@ impl RonaApp {
     }
 
     fn start_export(&mut self, ctx: &egui::Context) {
+        if self.is_exporting {
+            return;
+        }
+        let settings = self.reel_ui.export_settings.clone();
+        let ext = settings.format.extension();
+        let fmt_label = settings.format.label();
+        let default_name = {
+            let clean: String = self
+                .workspace
+                .root
+                .name
+                .chars()
+                .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                .collect();
+            if clean.is_empty() {
+                format!("rona_export_reel.{}", ext)
+            } else {
+                format!("{}.{}", clean, ext)
+            }
+        };
+        let Some(output_path) = rfd::FileDialog::new()
+            .set_title(&format!("Simpan Ekspor {}", fmt_label))
+            .set_file_name(&default_name)
+            .add_filter(fmt_label, &[ext])
+            .save_file()
+        else {
+            self.status_text = "Ekspor dibatalkan".into();
+            return;
+        };
+
         self.is_exporting = true;
-        self.status_text = "Menyiapkan render video hardware...".into();
-        self.export_status = "Memulai render MP4...".into();
+        self.reel_ui.export_in_progress = true;
+        self.reel_ui.export_progress_pct = 0.0;
+        let init_msg = format!("Memulai render {}...", fmt_label);
+        self.status_text = init_msg.clone();
+        self.export_status = init_msg.clone();
+        self.reel_ui.export_status = init_msg;
 
         let ws_snapshot = self.workspace.clone();
         let elements_snapshot = self.reel_ui.elements.clone();
@@ -959,35 +1385,21 @@ impl RonaApp {
         let ctx_clone = ctx.clone();
 
         std::thread::spawn(move || {
-            let output_path = "rona_export_reel.mp4";
             let tx_prog = tx.clone();
             let ctx_prog = ctx_clone.clone();
-            let (exp_w, exp_h, exp_fps) = ws_snapshot
-                .root
-                .canvas
-                .as_ref()
-                .map(|c| {
-                    (
-                        c.width.max(2),
-                        c.height.max(2),
-                        c.fps.clamp(1, 120),
-                    )
-                })
-                .unwrap_or((1080, 1920, 30));
 
-            let res = VideoExporter::export_workspace_mp4(
+            let res = VideoExporter::export_workspace_with_settings(
                 &ws_snapshot,
                 &path_map,
                 &elements_snapshot,
-                exp_w,
-                exp_h,
-                exp_fps,
-                output_path,
+                &settings,
+                &output_path,
                 move |cur, tot, elapsed| {
-                    let pct = (cur as f64 / tot as f64 * 100.0) as u32;
+                    let frac = (cur as f64 / tot.max(1) as f64).clamp(0.0, 1.0) as f32;
+                    let pct = (frac * 100.0).round() as u32;
                     let fps = cur as f64 / elapsed.max(0.001);
                     let msg = format!("{}/{} frame ({}%) • {:.1} fps", cur, tot, pct, fps);
-                    let _ = tx_prog.send(ExportEvent::Progress(msg));
+                    let _ = tx_prog.send(ExportEvent::Progress(msg, frac));
                     ctx_prog.request_repaint();
                 },
             );
@@ -1002,26 +1414,32 @@ impl RonaApp {
         if let Some(rx) = &self.export_rx {
             while let Ok(ev) = rx.try_recv() {
                 match ev {
-                    ExportEvent::Progress(msg) => {
+                    ExportEvent::Progress(msg, frac) => {
                         self.status_text = msg.clone();
-                        self.export_status = msg;
+                        self.export_status = msg.clone();
+                        self.reel_ui.export_status = msg;
+                        self.reel_ui.export_progress_pct = frac;
                     }
                     ExportEvent::Finished(res) => {
                         self.is_exporting = false;
+                        self.reel_ui.export_in_progress = false;
                         finished = true;
                         match res {
                             Ok(stats) => {
                                 let summary = format!(
-                                    "Selesai! {} frame ({:.1} fps) ke {}",
+                                    "Selesai! {} frame ({:.1} fps) via {}",
                                     stats.total_frames, stats.fps, stats.encoder_used
                                 );
                                 self.status_text = summary.clone();
-                                self.export_status = summary;
+                                self.export_status = summary.clone();
+                                self.reel_ui.export_status = summary;
+                                self.reel_ui.export_progress_pct = 1.0;
                             }
                             Err(e) => {
                                 let err = format!("Gagal: {}", e);
                                 self.status_text = err.clone();
-                                self.export_status = err;
+                                self.export_status = err.clone();
+                                self.reel_ui.export_status = err;
                             }
                         }
                     }
@@ -1103,22 +1521,47 @@ impl RonaApp {
                                         }
                                     }
                                 }
-                                self.preview_worker.sync_streams(ctx, &wanted);
-                                let bucket = (src_time * 30.0).round() as i64;
-                                if let Some((b_hit, cached)) =
-                                    self.preview_worker.cache.get_nearest(&asset.source_path, bucket)
+                                let (pw, ph, fps) =
+                                    preview_dims_for_canvas(self.workspace.root.canvas.as_ref());
+                                self.preview_worker.sync_streams(ctx, &wanted, fps, pw, ph);
+                                let bucket = (src_time * fps as f64).round() as i64;
+                                if let Some((b_hit, cached)) = self
+                                    .preview_worker
+                                    .cache
+                                    .get_nearest(&asset.source_path, bucket, pw, ph)
                                 {
                                     let clip_owned = clip.clone();
-                                    self.apply_cached_frame_to_preview(ctx, &clip_owned, &asset, cur, b_hit, &cached);
+                                    self.apply_cached_frame_to_preview(
+                                        ctx,
+                                        &clip_owned,
+                                        &asset,
+                                        cur,
+                                        b_hit,
+                                        pw,
+                                        ph,
+                                        &cached,
+                                    );
                                 }
                             } else {
                                 self.preview_worker.stop_stream();
+                                let (pw, ph, fps) =
+                                    preview_dims_for_canvas(self.workspace.root.canvas.as_ref());
                                 let req_t = if asset.kind == AssetKind::Image { 0.0 } else { src_time };
-                                if let Some((b_hit, bytes)) =
-                                    self.preview_worker.request_for_slot(&asset.source_path, req_t, true)
+                                if let Some((b_hit, bytes)) = self
+                                    .preview_worker
+                                    .request_for_slot(&asset.source_path, req_t, fps, pw, ph, true)
                                 {
                                     let clip_owned = clip.clone();
-                                    self.apply_cached_frame_to_preview(ctx, &clip_owned, &asset, cur, b_hit, &bytes);
+                                    self.apply_cached_frame_to_preview(
+                                        ctx,
+                                        &clip_owned,
+                                        &asset,
+                                        cur,
+                                        b_hit,
+                                        pw,
+                                        ph,
+                                        &bytes,
+                                    );
                                 }
                             }
                         }
@@ -1259,14 +1702,25 @@ impl RonaApp {
         }
         if actions.duplicate_clip {
             let cur_time = self.workspace.current_time;
-            let track_idx = self.workspace.selected_track;
-            let target_id = self.workspace.selected_clip_id.or_else(|| {
-                self.workspace
-                    .find_active_video_clip(cur_time)
-                    .map(|(c, _)| c.id)
-            });
-            if let Some(clip_id) = target_id {
+            let target = self
+                .workspace
+                .selected_clip_id
+                .and_then(|id| {
+                    let ti = self
+                        .workspace
+                        .find_clip(id)
+                        .map(|(t, _)| t)
+                        .unwrap_or(self.workspace.selected_track);
+                    Some((ti, id))
+                })
+                .or_else(|| {
+                    self.workspace
+                        .find_active_video_clip(cur_time)
+                        .map(|(c, _)| (1usize, c.id))
+                });
+            if let Some((track_idx, clip_id)) = target {
                 if let Some(new_id) = self.workspace.duplicate_clip(track_idx, clip_id) {
+                    self.workspace.selected_track = track_idx;
                     self.workspace.selected_clip_id = Some(new_id);
                     self.status_text = "Klip berhasil digandakan".into();
                 }
@@ -1276,22 +1730,48 @@ impl RonaApp {
         }
         if actions.remove_clip {
             let cur_time = self.workspace.current_time;
-            let track_idx = self.workspace.selected_track;
-            let target_id = self.workspace.selected_clip_id.or_else(|| {
-                self.workspace
-                    .find_active_video_clip(cur_time)
-                    .map(|(c, _)| c.id)
-            });
-            if let Some(clip_id) = target_id {
+            let target = self
+                .workspace
+                .selected_clip_id
+                .and_then(|id| {
+                    let ti = self
+                        .workspace
+                        .find_clip(id)
+                        .map(|(t, _)| t)
+                        .unwrap_or(self.workspace.selected_track);
+                    Some((ti, id))
+                })
+                .or_else(|| {
+                    self.workspace
+                        .find_active_video_clip(cur_time)
+                        .map(|(c, _)| (1usize, c.id))
+                });
+            if let Some((track_idx, clip_id)) = target {
+                let was_active_at_time = self
+                    .workspace
+                    .find_clip(clip_id)
+                    .is_some_and(|(_, c)| rona_reel::clip_contains_time(c, cur_time));
                 if self.workspace.delete_clip(track_idx, clip_id) {
                     self.workspace.selected_clip_id = None;
-                    if self
-                        .workspace
-                        .track(1)
-                        .is_none_or(|t| t.children.is_empty())
+                    if was_active_at_time
+                        || self
+                            .workspace
+                            .track(1)
+                            .is_none_or(|t| t.children.is_empty())
+                        || self.workspace.find_active_video_clip(cur_time).is_none()
                     {
                         self.preview_texture = None;
+                        self.preview_prev_texture = None;
+                        self.preview_bg_texture = None;
+                        self.preview_tex_key = None;
+                        self.preview_prev_tex_key = None;
+                        self.preview_bg_tex_key = None;
+                        self.preview_rgba = None;
+                        self.transition_gpu_rendered = false;
+                        self.preview_worker.stop_stream();
+                        self.audio_player.stop_all();
                     }
+                    self.render_current_frame(ctx, cur_time);
                     self.status_text = "Klip dihapus dari timeline".into();
                 }
             } else {
@@ -1454,6 +1934,7 @@ impl RonaApp {
                         kf.time = clamped;
                         seek_target = Some(clip.timing.start + clamped);
                     }
+                    clip.anim.keyframes.sort_by(|a, b| a.time.total_cmp(&b.time));
                 }
             }
             if let Some(st) = seek_target {
@@ -1716,6 +2197,8 @@ impl RonaApp {
                             }
                         };
                         let resolved_id = if let Some(tid) = target_id {
+                            let clip_dur = rona_reel::clip_duration(clip);
+                            let local_t = (cur_t - clip.timing.start).clamp(0.0, clip_dur);
                             if let Some(node) = clip.children.iter_mut().find(|c| c.id == tid) {
                                 node.name = mask_name.to_string();
                                 node.body = body;
@@ -1724,8 +2207,23 @@ impl RonaApp {
                                 node.placement.scale_x = sx;
                                 node.placement.scale_y = sy;
                                 node.placement.rotation_deg = mp.rotation_deg;
-                                node.style.opacity = mp.opacity.clamp(0.0, 1.0);
+                                let op_clamped = mp.opacity.clamp(0.0, 1.0);
+                                node.style.opacity = op_clamped;
                                 set_mask_blur(&mut node.style, mp.feather);
+                                let mask_kf_pairs = [
+                                    (rona_core::AnimProp::X, mp.x),
+                                    (rona_core::AnimProp::Y, mp.y),
+                                    (rona_core::AnimProp::ScaleX, sx),
+                                    (rona_core::AnimProp::ScaleY, sy),
+                                    (rona_core::AnimProp::RotationDeg, mp.rotation_deg),
+                                    (rona_core::AnimProp::Blur, mp.feather.max(0.0)),
+                                    (rona_core::AnimProp::Opacity, op_clamped),
+                                ];
+                                for (prop, val) in mask_kf_pairs {
+                                    if rona_reel::has_prop_keyframes(node, &prop) {
+                                        rona_reel::upsert_prop_keyframe(node, local_t, prop, val);
+                                    }
+                                }
                                 tid
                             } else {
                                 let mut node = rona_core::Rona::new(
@@ -1793,6 +2291,19 @@ impl RonaApp {
                             });
                         }
                         self.reel_ui.selected_mask_id = Some(resolved_id);
+                    }
+                }
+            }
+            self.render_current_frame(ctx, cur_t);
+        }
+        if let Some((track_idx, clip_id, mask_id, prop, val)) = actions.toggle_mask_prop_keyframe {
+            let cur_t = self.workspace.current_time;
+            if let Some(track) = self.workspace.track_mut(track_idx) {
+                if let Some(clip) = track.children.iter_mut().find(|c| c.id == clip_id) {
+                    let dur = rona_reel::clip_duration(clip);
+                    let local_t = (cur_t - clip.timing.start).clamp(0.0, dur);
+                    if let Some(mask_node) = clip.children.iter_mut().find(|c| c.id == mask_id) {
+                        rona_reel::toggle_clip_prop_keyframe(mask_node, local_t, prop, val);
                     }
                 }
             }
@@ -1938,12 +2449,42 @@ impl RonaApp {
         }
         if let Some((title, width, height, fps, bg_hex)) = actions.update_document_settings {
             self.workspace.root.name = title;
+            let prev_bg = self
+                .workspace
+                .root
+                .canvas
+                .as_ref()
+                .and_then(|c| c.background.clone());
+            let new_bg = match (&prev_bg, bg_hex) {
+                (Some(existing), Some(ref hex))
+                    if !matches!(
+                        existing,
+                        rona_core::CanvasBackground::Paint(rona_core::Paint::Solid(_))
+                    ) && existing_bg_primary_hex(existing) == Some(hex.as_str()) =>
+                {
+                    prev_bg
+                }
+                (Some(existing), None)
+                    if !matches!(
+                        existing,
+                        rona_core::CanvasBackground::Paint(rona_core::Paint::Solid(_))
+                    ) =>
+                {
+                    prev_bg
+                }
+                (_, Some(hex)) => Some(rona_core::CanvasBackground::solid(hex)),
+                (_, None) => None,
+            };
             self.workspace.root.canvas = Some(rona_core::CanvasSpec {
                 width,
                 height,
                 fps,
-                background: bg_hex.map(rona_core::CanvasBackground::solid),
+                background: new_bg,
             });
+            self.preview_tex_key = None;
+            self.preview_bg_tex_key = None;
+            let cur_t = self.workspace.current_time;
+            self.render_current_frame(ctx, cur_t);
         }
         if actions.save_project_rnf {
             let default_dir = rona_core::default_rona_dir();
@@ -1969,8 +2510,10 @@ impl RonaApp {
         if let Some(path) = actions.open_project_rnf {
             match ReelWorkspace::load_rona(&path) {
                 Ok(ws) => {
+                    self.reset_preview_and_audio();
                     self.workspace = ws;
-                    self.preview_texture = None;
+                    let root_clone = self.workspace.root.clone();
+                    self.repopulate_assets_from_rona(ctx, &root_clone);
                     let cur_t = self.workspace.current_time;
                     self.render_current_frame(ctx, cur_t);
                     self.status_text = format!("Proyek '{}' dibuka", self.workspace.root.name);
@@ -1979,8 +2522,8 @@ impl RonaApp {
             }
         }
         if actions.new_project {
+            self.reset_preview_and_audio();
             self.workspace = ReelWorkspace::default();
-            self.preview_texture = None;
             self.status_text = "Proyek Rona baru dibuat".into();
         }
         if let Some((text, body)) = actions.add_text_preset {
@@ -2133,36 +2676,60 @@ impl RonaApp {
             self.forma_workspace.selected_layer_id = None;
         }
         if let Some((lid, x, y)) = actions.move_layer_pos {
-            if let Some(page) = self.forma_workspace.active_page_mut() {
-                if let Some(layer) = page.children.iter_mut().find(|l| l.id == lid) {
-                    layer.placement.x = x;
-                    layer.placement.y = y;
+            let changed = self
+                .forma_workspace
+                .active_page()
+                .and_then(|p| p.children.iter().find(|l| l.id == lid))
+                .is_some_and(|l| (l.placement.x - x).abs() > 1e-4 || (l.placement.y - y).abs() > 1e-4);
+            if changed {
+                self.forma_workspace.push_undo();
+                if let Some(page) = self.forma_workspace.active_page_mut() {
+                    if let Some(layer) = page.children.iter_mut().find(|l| l.id == lid) {
+                        layer.placement.x = x;
+                        layer.placement.y = y;
+                    }
                 }
             }
         }
         if let Some((lid, sx, sy)) = actions.resize_layer {
-            if let Some(page) = self.forma_workspace.active_page_mut() {
-                if let Some(layer) = page.children.iter_mut().find(|l| l.id == lid) {
-                    layer.placement.scale_x = sx;
-                    layer.placement.scale_y = sy;
+            let changed = self
+                .forma_workspace
+                .active_page()
+                .and_then(|p| p.children.iter().find(|l| l.id == lid))
+                .is_some_and(|l| {
+                    (l.placement.scale_x - sx).abs() > 1e-4
+                        || (l.placement.scale_y - sy).abs() > 1e-4
+                });
+            if changed {
+                self.forma_workspace.push_undo();
+                if let Some(page) = self.forma_workspace.active_page_mut() {
+                    if let Some(layer) = page.children.iter_mut().find(|l| l.id == lid) {
+                        layer.placement.scale_x = sx;
+                        layer.placement.scale_y = sy;
+                    }
                 }
             }
         }
         if let Some(lid) = actions.duplicate_layer {
+            self.forma_workspace.push_undo();
             self.forma_workspace.duplicate_layer(lid);
         }
         if let Some(lid) = actions.delete_layer {
+            self.forma_workspace.push_undo();
             self.forma_workspace.delete_layer(lid);
         }
         if let Some((lid, delta)) = actions.reorder_layer {
+            self.forma_workspace.push_undo();
             self.forma_workspace.move_layer_order(lid, delta);
         }
         if let Some(lid) = actions.toggle_layer_visible {
+            self.forma_workspace.push_undo();
             self.forma_workspace.toggle_layer_visible(lid);
         }
         if let Some((lid, fill_hex, opacity, rot, corner_rad, stroke_opt)) =
             actions.update_layer_style
         {
+            self.forma_workspace.push_undo();
             if let Some(page) = self.forma_workspace.active_page_mut() {
                 if let Some(layer) = page.children.iter_mut().find(|l| l.id == lid) {
                     if let Some(hex) = fill_hex {
@@ -2195,6 +2762,7 @@ impl RonaApp {
             }
         }
         if let Some((lid, txt, ff, fsize, fw, italic, align)) = actions.update_text_layer {
+            self.forma_workspace.push_undo();
             if let Some(page) = self.forma_workspace.active_page_mut() {
                 if let Some(layer) = page.children.iter_mut().find(|l| l.id == lid) {
                     if let rona_core::RonaBody::Text {
@@ -2232,6 +2800,7 @@ impl RonaApp {
             }
         }
         if let Some((w, h, bg)) = actions.set_page_spec {
+            self.forma_workspace.push_undo();
             self.forma_workspace.set_page_spec(w, h, bg);
         }
         if let Some(idx) = actions.select_page {
@@ -2241,6 +2810,7 @@ impl RonaApp {
             }
         }
         if actions.add_page {
+            self.forma_workspace.push_undo();
             let n = self.forma_workspace.pages().len() + 1;
             let (w, h, bg) = self
                 .forma_workspace
@@ -2254,9 +2824,11 @@ impl RonaApp {
                 .add_page(format!("Halaman #{}", n), w, h, bg);
         }
         if actions.duplicate_page {
+            self.forma_workspace.push_undo();
             self.forma_workspace.duplicate_active_page();
         }
         if let Some(idx) = actions.delete_page {
+            self.forma_workspace.push_undo();
             self.forma_workspace.delete_page(idx);
         }
         if actions.save_rnf {
@@ -2284,6 +2856,8 @@ impl RonaApp {
                 match FormaWorkspace::load_rona(&path) {
                     Ok(ws) => {
                         self.forma_workspace = ws;
+                        let root_clone = self.forma_workspace.root.clone();
+                        self.repopulate_assets_from_rona(ctx, &root_clone);
                         self.status_text = "Proyek Forma dibuka".into();
                     }
                     Err(e) => self.status_text = format!("Gagal membuka .rona: {e}"),
@@ -2467,7 +3041,61 @@ impl RonaApp {
                         )
                         .clicked()
                         {
-                            self.status_text = "Pilih berkas .rona untuk dibuka...".into();
+                            if let Some(path) = rfd::FileDialog::new()
+                                .set_title("Impor Proyek Rona (.rona)")
+                                .add_filter("Rona Project", &["rona"])
+                                .pick_file()
+                            {
+                                let is_forma = rona_core::load_rona(&path)
+                                    .map(|pkg| {
+                                        pkg.manifest
+                                            .targets
+                                            .contains(&rona_core::RonaTarget::Forma)
+                                            && !pkg
+                                                .manifest
+                                                .targets
+                                                .contains(&rona_core::RonaTarget::Reel)
+                                    })
+                                    .unwrap_or(false);
+                                if is_forma {
+                                    match FormaWorkspace::load_rona(&path) {
+                                        Ok(ws) => {
+                                            self.forma_workspace = ws;
+                                            let root_clone = self.forma_workspace.root.clone();
+                                            self.repopulate_assets_from_rona(ctx, &root_clone);
+                                            self.active_tool = ActiveTool::Forma;
+                                            self.status_text = format!(
+                                                "Proyek Forma '{}' dibuka",
+                                                self.forma_workspace.root.name
+                                            );
+                                        }
+                                        Err(e) => {
+                                            self.status_text =
+                                                format!("Gagal membuka .rona: {e}");
+                                        }
+                                    }
+                                } else {
+                                    match ReelWorkspace::load_rona(&path) {
+                                        Ok(ws) => {
+                                            self.reset_preview_and_audio();
+                                            self.workspace = ws;
+                                            let root_clone = self.workspace.root.clone();
+                                            self.repopulate_assets_from_rona(ctx, &root_clone);
+                                            self.active_tool = ActiveTool::Reel;
+                                            let cur_t = self.workspace.current_time;
+                                            self.render_current_frame(ctx, cur_t);
+                                            self.status_text = format!(
+                                                "Proyek '{}' dibuka",
+                                                self.workspace.root.name
+                                            );
+                                        }
+                                        Err(e) => {
+                                            self.status_text =
+                                                format!("Gagal membuka .rona: {e}");
+                                        }
+                                    }
+                                }
+                            }
                         }
 
                         if !self.status_text.is_empty() {
@@ -2495,7 +3123,29 @@ impl eframe::App for RonaApp {
         self.poll_import(ctx);
         self.poll_preview(ctx);
         self.poll_export();
-        self.tick_playback(ctx);
+        if self.active_tool == ActiveTool::Reel {
+            self.tick_playback(ctx);
+        } else if self.workspace.is_playing {
+            self.workspace.is_playing = false;
+            self.preview_worker.stop_stream();
+            self.audio_player.stop_all();
+        }
+
+        // Publikasikan peta path aset & buffer preview aktif ke egui::Context agar monitor & canvas Forma selalu sinkron
+        let asset_paths_arc: Arc<HashMap<Uuid, PathBuf>> = Arc::new(
+            self.assets
+                .iter()
+                .map(|(id, asset)| (*id, asset.source_path.clone()))
+                .collect(),
+        );
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::new("rona_asset_paths"), asset_paths_arc);
+            d.insert_temp(egui::Id::new("rona_preview_rgba"), self.preview_rgba.clone());
+            d.insert_temp(
+                egui::Id::new("rona_transition_gpu_rendered"),
+                self.transition_gpu_rendered,
+            );
+        });
 
         if self.active_tool == ActiveTool::Forma {
             self.show_desktop_sidebar(ctx);
@@ -2629,9 +3279,20 @@ fn main() -> eframe::Result {
     )
 }
 
+fn existing_bg_primary_hex(bg: &rona_core::CanvasBackground) -> Option<&str> {
+    match bg {
+        rona_core::CanvasBackground::Paint(p) => Some(p.primary_hex()),
+        _ => None,
+    }
+}
+
 struct SingleFrameProvider {
     asset_id: uuid::Uuid,
     rgba: std::sync::Arc<Vec<u8>>,
+    src_w: u32,
+    src_h: u32,
+    content_w: u32,
+    content_h: u32,
 }
 
 impl rona_render::FrameProvider for SingleFrameProvider {
@@ -2674,36 +3335,69 @@ impl rona_render::FrameProvider for SingleFrameProvider {
         if asset_id != self.asset_id {
             return None;
         }
-        if width == 360 && height == 640 {
+        let sw_u = self.src_w.max(1) as usize;
+        let sh_u = self.src_h.max(1) as usize;
+        if self.rgba.len() < sw_u * sh_u * 4 {
+            return None;
+        }
+        if width == self.src_w
+            && height == self.src_h
+            && matches!(fit, rona_core::MediaFit::Contain)
+        {
             return Some(self.rgba.clone());
         }
+
+        // Ambil sub-area aktif (tanpa letterbox padding dari decoder) agar Cover/Fill akurat
+        let (act_x, act_y, act_w, act_h) = if self.content_w > 0 && self.content_h > 0 {
+            let mw = self.content_w as f32;
+            let mh = self.content_h as f32;
+            let fit_s = (sw_u as f32 / mw).min(sh_u as f32 / mh);
+            let aw = (mw * fit_s).round().clamp(2.0, sw_u as f32) as usize;
+            let ah = (mh * fit_s).round().clamp(2.0, sh_u as f32) as usize;
+            ((sw_u - aw) / 2, (sh_u - ah) / 2, aw, ah)
+        } else {
+            (0, 0, sw_u, sh_u)
+        };
+
         let w = width.max(1) as usize;
         let h = height.max(1) as usize;
         let mut out = vec![0u8; w * h * 4];
-        let src_w = 360.0_f32;
-        let src_h = 640.0_f32;
+        let src_w = act_w as f32;
+        let src_h = act_h as f32;
         let (scale_x, scale_y, ox, oy) = match fit {
             rona_core::MediaFit::Fill => (w as f32 / src_w, h as f32 / src_h, 0.0, 0.0),
             rona_core::MediaFit::Cover => {
                 let s = (w as f32 / src_w).max(h as f32 / src_h);
-                (s, s, (w as f32 - src_w * s) * 0.5, (h as f32 - src_h * s) * 0.5)
+                (
+                    s,
+                    s,
+                    (w as f32 - src_w * s) * 0.5,
+                    (h as f32 - src_h * s) * 0.5,
+                )
             }
             _ => {
                 let s = (w as f32 / src_w).min(h as f32 / src_h);
-                (s, s, (w as f32 - src_w * s) * 0.5, (h as f32 - src_h * s) * 0.5)
+                (
+                    s,
+                    s,
+                    (w as f32 - src_w * s) * 0.5,
+                    (h as f32 - src_h * s) * 0.5,
+                )
             }
         };
         for y in 0..h {
             let sy = ((y as f32 - oy) / scale_y).round() as i32;
-            if sy < 0 || sy >= 640 {
+            if sy < 0 || sy >= act_h as i32 {
                 continue;
             }
+            let src_row = act_y + sy as usize;
             for x in 0..w {
                 let sx = ((x as f32 - ox) / scale_x).round() as i32;
-                if sx < 0 || sx >= 360 {
+                if sx < 0 || sx >= act_w as i32 {
                     continue;
                 }
-                let si = (sy as usize * 360 + sx as usize) * 4;
+                let src_col = act_x + sx as usize;
+                let si = (src_row * sw_u + src_col) * 4;
                 let di = (y * w + x) * 4;
                 out[di..di + 4].copy_from_slice(&self.rgba[si..si + 4]);
             }
@@ -2712,11 +3406,16 @@ impl rona_render::FrameProvider for SingleFrameProvider {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_masked_or_blurred_preview(
     clip: &rona_core::Rona,
     asset_id: uuid::Uuid,
     doc_w: u32,
     doc_h: u32,
+    src_w: u32,
+    src_h: u32,
+    content_w: u32,
+    content_h: u32,
     timeline_time: f64,
     force_render: bool,
     cached_rgba: &[u8],
@@ -2727,7 +3426,10 @@ fn render_masked_or_blurred_preview(
         || clip.style.filters.iter().any(|f| {
             matches!(f, rona_core::FilterEffect::Blur { radius } if *radius > 0.5)
         });
-    if !has_mask && !has_blur && !force_render {
+    let has_filters = !clip.style.filters.is_empty()
+        || clip.style.adjust.as_ref().is_some_and(|a| !a.is_neutral());
+    let has_corner = clip.style.corner_radius.iter().any(|&r| r > 0.01);
+    if !has_mask && !has_blur && !has_filters && !has_corner && !force_render {
         return None;
     }
 
@@ -2752,11 +3454,13 @@ fn render_masked_or_blurred_preview(
     let mut provider = SingleFrameProvider {
         asset_id,
         rgba: std::sync::Arc::new(cached_rgba.to_vec()),
+        src_w,
+        src_h,
+        content_w,
+        content_h,
     };
-    let max_dim = doc_w.max(doc_h).max(1) as f32;
-    let scale = (640.0 / max_dim).min(1.0);
-    let prev_w = ((doc_w as f32) * scale).round().max(1.0) as u32;
-    let prev_h = ((doc_h as f32) * scale).round().max(1.0) as u32;
+    let prev_w = src_w.max(2);
+    let prev_h = src_h.max(2);
     rona_render::render_plan_rgba_scaled_with_frames(
         &plan,
         doc_w,
@@ -2783,10 +3487,13 @@ fn preview_bg_size(doc_w: u32, doc_h: u32) -> (u32, u32) {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_blurred_bg_preview(
     asset_id: Uuid,
     doc_w: u32,
     doc_h: u32,
+    src_w: u32,
+    src_h: u32,
     src_meta_w: u32,
     src_meta_h: u32,
     blur: f32,
@@ -2794,24 +3501,30 @@ fn render_blurred_bg_preview(
     tint: Option<&str>,
     cached_rgba: &[u8],
 ) -> Option<(u32, u32, Vec<u8>)> {
-    // Potong area letterbox hitam dari buffer preview 360x640 agar Cover fill penuh tanpa bar hitam
-    let (cropped_rgba, active_w, active_h) = if src_meta_w > 0 && src_meta_h > 0 && cached_rgba.len() == 360 * 640 * 4 {
+    let sw_u = src_w.max(1) as usize;
+    let sh_u = src_h.max(1) as usize;
+    // Potong area letterbox hitam dari buffer preview agar Cover fill penuh tanpa bar hitam
+    let (cropped_rgba, active_w, active_h) = if src_meta_w > 0
+        && src_meta_h > 0
+        && cached_rgba.len() == sw_u * sh_u * 4
+    {
         let mw = src_meta_w as f32;
         let mh = src_meta_h as f32;
-        let fit_s = (360.0 / mw).min(640.0 / mh);
-        let aw = (mw * fit_s).round().clamp(16.0, 360.0) as usize;
-        let ah = (mh * fit_s).round().clamp(16.0, 640.0) as usize;
-        let ox = (360 - aw) / 2;
-        let oy = (640 - ah) / 2;
+        let fit_s = (sw_u as f32 / mw).min(sh_u as f32 / mh);
+        let aw = (mw * fit_s).round().clamp(16.0, sw_u as f32) as usize;
+        let ah = (mh * fit_s).round().clamp(16.0, sh_u as f32) as usize;
+        let ox = (sw_u - aw) / 2;
+        let oy = (sh_u - ah) / 2;
         let mut buf = vec![0u8; aw * ah * 4];
         for y in 0..ah {
-            let src_start = ((oy + y) * 360 + ox) * 4;
+            let src_start = ((oy + y) * sw_u + ox) * 4;
             let dst_start = y * aw * 4;
-            buf[dst_start..dst_start + aw * 4].copy_from_slice(&cached_rgba[src_start..src_start + aw * 4]);
+            buf[dst_start..dst_start + aw * 4]
+                .copy_from_slice(&cached_rgba[src_start..src_start + aw * 4]);
         }
         (buf, aw, ah)
     } else {
-        (cached_rgba.to_vec(), 360, 640)
+        (cached_rgba.to_vec(), sw_u, sh_u)
     };
 
     let (out_w, out_h) = preview_bg_size(doc_w, doc_h);

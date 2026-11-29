@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 rona-core.workspace = true
-rona-text.workspace = true
+cosmic-text.workspace = true
 wgpu.workspace = true
 vello.workspace = true
 bytemuck.workspace = true

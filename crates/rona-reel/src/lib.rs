@@ -1,5 +1,8 @@
 ﻿pub mod export;
-pub use export::{ExportError, ExportStats, VideoExporter};
+pub use export::{
+    ExportEncoderPreference, ExportError, ExportFormat, ExportFpsPreset, ExportQuality,
+    ExportResolutionPreset, ExportSettings, ExportStats, VideoExporter,
+};
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -945,35 +948,101 @@ impl ReelWorkspace {
         Ok((left_id, right_id))
     }
 
-    /// Merapatkan semua klip Video di Track 1 secara magnetik agar tidak ada celah kosong.
+    /// Menyelaraskan ulang posisi transisi di Track 1 mengikuti celah antar-klip yang masih bersebelahan
+    /// dan menghapus transisi yatim (orphaned) ketika klip target dihapus atau diurut ulang.
+    fn align_track_transitions(visuals: &[Rona], transitions: Vec<Rona>, total_dur: f64) -> Vec<Rona> {
+        let mut aligned = Vec::new();
+        for mut tr in transitions {
+            let (target_a, target_b, tr_dur) = match &tr.body {
+                RonaBody::Transition {
+                    target_a,
+                    target_b,
+                    duration,
+                    ..
+                } => (*target_a, *target_b, (*duration).max(0.05)),
+                _ => continue,
+            };
+            match (target_a, target_b) {
+                (Some(id_a), Some(id_b)) => {
+                    if let Some(pair) = visuals
+                        .windows(2)
+                        .find(|w| w[0].id == id_a && w[1].id == id_b)
+                    {
+                        let cut_time = pair[1].timing.start;
+                        let max_dur = (clip_duration(&pair[0]).min(clip_duration(&pair[1])) * 0.9)
+                            .max(0.15);
+                        let clamped_dur = tr_dur.min(max_dur);
+                        tr.timing.start = (cut_time - clamped_dur * 0.5).max(0.0);
+                        tr.timing.duration = Some(clamped_dur);
+                        if let RonaBody::Transition {
+                            ref mut duration, ..
+                        } = tr.body
+                        {
+                            *duration = clamped_dur;
+                        }
+                        aligned.push(tr);
+                    }
+                }
+                _ => {
+                    if visuals.len() >= 2 && tr.timing.start < total_dur {
+                        aligned.push(tr);
+                    }
+                }
+            }
+        }
+        aligned
+    }
+
+    /// Merapatkan semua klip Video & Image di Track 1 secara magnetik agar tidak ada celah kosong,
+    /// sekaligus menyelaraskan/membersihkan node Transition yang terkait.
     pub fn pack_video_track(&mut self) {
         if let Some(track) = self.root.children.get_mut(1) {
-            let mut videos: Vec<Rona> = Vec::new();
+            let mut visuals: Vec<Rona> = Vec::new();
+            let mut transitions: Vec<Rona> = Vec::new();
             let mut others: Vec<Rona> = Vec::new();
             for c in track.children.drain(..) {
-                if matches!(c.body, RonaBody::Video { .. }) {
-                    videos.push(c);
+                if matches!(c.body, RonaBody::Video { .. } | RonaBody::Image { .. }) {
+                    visuals.push(c);
+                } else if matches!(c.body, RonaBody::Transition { .. }) {
+                    transitions.push(c);
                 } else {
                     others.push(c);
                 }
             }
-            videos.sort_by(|a, b| a.timing.start.total_cmp(&b.timing.start));
+            visuals.sort_by(|a, b| a.timing.start.total_cmp(&b.timing.start));
             let mut cursor = 0.0_f64;
-            for mut v in videos {
-                let dur = clip_duration(&v);
+            for v in &mut visuals {
+                let dur = clip_duration(v);
                 v.timing.start = cursor;
                 cursor += dur;
-                track.children.push(v);
             }
+            let aligned_transitions = Self::align_track_transitions(&visuals, transitions, cursor);
+            track.children.extend(visuals);
+            track.children.extend(aligned_transitions);
             track.children.extend(others);
         }
     }
 
-    /// Menghapus klip berdasarkan ID.
+    /// Menghapus klip berdasarkan ID (termasuk membersihkan transisi yatim pada Track 1).
     pub fn delete_clip(&mut self, track_idx: usize, clip_id: Uuid) -> bool {
         if let Some(track) = self.root.children.get_mut(track_idx) {
             let initial_len = track.children.len();
-            track.children.retain(|c| c.id != clip_id);
+            track.children.retain(|c| {
+                if c.id == clip_id {
+                    return false;
+                }
+                if track_idx == 1 {
+                    if let RonaBody::Transition {
+                        target_a, target_b, ..
+                    } = &c.body
+                    {
+                        if *target_a == Some(clip_id) || *target_b == Some(clip_id) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            });
             if track.children.len() != initial_len {
                 if track_idx == 1 {
                     self.pack_video_track();
@@ -1025,39 +1094,46 @@ impl ReelWorkspace {
         moved
     }
 
-    /// Memindahkan urutan klip Video pada Track 1 ke indeks target lalu merapatkan posisi secara magnetik.
+    /// Memindahkan urutan klip Video/Image pada Track 1 ke indeks target lalu merapatkan posisi secara magnetik
+    /// dan menyelaraskan/membersihkan transisi yatim.
     pub fn reorder_video_clip(&mut self, clip_id: Uuid, target_index: usize) -> bool {
         let Some(track) = self.root.children.get_mut(1) else {
             return false;
         };
-        let mut videos: Vec<Rona> = Vec::new();
+        let mut visuals: Vec<Rona> = Vec::new();
+        let mut transitions: Vec<Rona> = Vec::new();
         let mut others: Vec<Rona> = Vec::new();
         for c in track.children.drain(..) {
-            if matches!(c.body, RonaBody::Video { .. }) {
-                videos.push(c);
+            if matches!(c.body, RonaBody::Video { .. } | RonaBody::Image { .. }) {
+                visuals.push(c);
+            } else if matches!(c.body, RonaBody::Transition { .. }) {
+                transitions.push(c);
             } else {
                 others.push(c);
             }
         }
-        videos.sort_by(|a, b| a.timing.start.total_cmp(&b.timing.start));
+        visuals.sort_by(|a, b| a.timing.start.total_cmp(&b.timing.start));
 
-        let Some(cur_idx) = videos.iter().position(|c| c.id == clip_id) else {
-            track.children.extend(videos);
+        let Some(cur_idx) = visuals.iter().position(|c| c.id == clip_id) else {
+            track.children.extend(visuals);
+            track.children.extend(transitions);
             track.children.extend(others);
             return false;
         };
 
-        let clip = videos.remove(cur_idx);
-        let insert_idx = target_index.min(videos.len());
-        videos.insert(insert_idx, clip);
+        let clip = visuals.remove(cur_idx);
+        let insert_idx = target_index.min(visuals.len());
+        visuals.insert(insert_idx, clip);
 
         let mut cursor = 0.0_f64;
-        for mut v in videos {
-            let dur = clip_duration(&v);
+        for v in &mut visuals {
+            let dur = clip_duration(v);
             v.timing.start = cursor;
             cursor += dur;
-            track.children.push(v);
         }
+        let aligned_transitions = Self::align_track_transitions(&visuals, transitions, cursor);
+        track.children.extend(visuals);
+        track.children.extend(aligned_transitions);
         track.children.extend(others);
         self.recalculate_duration();
         true

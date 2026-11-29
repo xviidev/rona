@@ -1,7 +1,11 @@
 ﻿pub mod gpu;
 pub mod svg;
 
-pub use rona_text::{GpuGlyphRun, TextLayoutMetrics, TextLineMetrics, TextRenderer, TextStyleSpec};
+pub mod text;
+pub use text::{
+    GpuGlyphRun, TextLayoutMetrics, TextLineMetrics, TextRenderer, TextStyleSpec,
+    BUNDLED_FALLBACK_FONT, MAX_LINE_HEIGHT, MIN_LINE_HEIGHT,
+};
 pub use svg::{
     page_to_svg, render_items_to_svg, render_items_to_svg_with_fonts, render_plan_to_svg,
 };
@@ -11,7 +15,7 @@ use rona_core::{
     FilterEffect, LineCap, LineJoin, MediaFit, Paint, RenderItem, RenderPlan, ResolvedNodeBody,
     Rona, RonaPackage, StrokeAlign, StrokeSpec, TextAlign, TextBackgroundMode, TransitionKind,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use uuid::Uuid;
@@ -86,14 +90,56 @@ pub fn warmup_fonts() {
     });
 }
 
+fn hash_font_bytes(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.len().hash(&mut h);
+    if bytes.len() <= 65536 {
+        bytes.hash(&mut h);
+    } else {
+        bytes[..4096].hash(&mut h);
+        bytes[bytes.len() - 4096..].hash(&mut h);
+        let step = (bytes.len() / 64).max(1);
+        for b in bytes.iter().step_by(step) {
+            b.hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+fn ensure_custom_fonts_loaded(custom_fonts: &[&[u8]]) {
+    if custom_fonts.is_empty() {
+        return;
+    }
+    static LOADED_FONTS: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+    let seen = LOADED_FONTS.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut pending: Vec<&[u8]> = Vec::new();
+    if let Ok(mut guard) = seen.lock() {
+        for &bytes in custom_fonts {
+            if bytes.is_empty() {
+                continue;
+            }
+            let h = hash_font_bytes(bytes);
+            if guard.insert(h) {
+                pending.push(bytes);
+            }
+        }
+    }
+    if !pending.is_empty() {
+        if let Ok(mut tr) = TextRenderer::shared().lock() {
+            for bytes in pending {
+                tr.load_font_bytes(bytes);
+            }
+        }
+    }
+}
+
 /// Mengukur dimensi eksak teks menggunakan `rona-text` (`cosmic-text`).
 pub fn measure_text_layout(spec: &TextStyleSpec<'_>, custom_fonts: &[&[u8]]) -> TextLayoutMetrics {
+    ensure_custom_fonts_loaded(custom_fonts);
     let Ok(mut tr) = TextRenderer::shared().lock() else {
         return TextLayoutMetrics::default();
     };
-    for bytes in custom_fonts {
-        tr.load_font_bytes(bytes);
-    }
     tr.measure_text(spec)
 }
 
@@ -104,59 +150,58 @@ pub fn render_text_rgba(
     pad_y: f32,
     custom_fonts: &[&[u8]],
 ) -> Option<(u32, u32, Vec<u8>, TextLayoutMetrics)> {
+    ensure_custom_fonts_loaded(custom_fonts);
     let mut tr = TextRenderer::shared().lock().ok()?;
-    for bytes in custom_fonts {
-        tr.load_font_bytes(bytes);
-    }
     Some(tr.render_text_rgba(spec, pad_x, pad_y))
 }
 
 /// Membundel byte font sistem yang dipakai oleh node `Text`/`RichText` ke `pkg.assets` dan `pkg.root.fonts`
 /// agar file `.rona` tetap portabel lintas-OS (Windows <-> Android).
 pub fn bundle_used_fonts(pkg: &mut RonaPackage) {
-    fn collect_families(node: &Rona, out: &mut Vec<String>) {
+    fn push_face(out: &mut Vec<(String, bool, bool)>, fam: &str, bold: bool, italic: bool) {
+        let fam = fam.trim();
+        if !fam.is_empty()
+            && !fam.eq_ignore_ascii_case("Default")
+            && !out.iter().any(|(f, b, i)| f == fam && *b == bold && *i == italic)
+        {
+            out.push((fam.to_string(), bold, italic));
+        }
+    }
+
+    fn collect_faces(node: &Rona, out: &mut Vec<(String, bool, bool)>) {
         match &node.body {
-            rona_core::RonaBody::Text { font_family, .. } => {
-                let fam = font_family.fallback().trim();
-                if !fam.is_empty()
-                    && !fam.eq_ignore_ascii_case("Default")
-                    && !out.iter().any(|f| f == fam)
-                {
-                    out.push(fam.to_string());
-                }
+            rona_core::RonaBody::Text {
+                font_family,
+                font_weight,
+                italic,
+                ..
+            } => {
+                push_face(out, font_family.fallback(), *font_weight >= 600, *italic);
             }
             rona_core::RonaBody::RichText {
                 font_family, spans, ..
             } => {
-                let fam = font_family.trim();
-                if !fam.is_empty()
-                    && !fam.eq_ignore_ascii_case("Default")
-                    && !out.iter().any(|f| f == fam)
-                {
-                    out.push(fam.to_string());
-                }
-                for sp in spans {
-                    if let Some(sf) = &sp.font_family {
-                        let s = sf.trim();
-                        if !s.is_empty()
-                            && !s.eq_ignore_ascii_case("Default")
-                            && !out.iter().any(|f| f == s)
-                        {
-                            out.push(s.to_string());
-                        }
+                let base_fam = font_family.trim();
+                if spans.is_empty() {
+                    push_face(out, base_fam, false, false);
+                } else {
+                    for sp in spans {
+                        let fam = sp.font_family.as_deref().unwrap_or(base_fam);
+                        let bold = sp.font_weight.unwrap_or(400) >= 600;
+                        push_face(out, fam, bold, sp.italic);
                     }
                 }
             }
             _ => {}
         }
         for child in &node.children {
-            collect_families(child, out);
+            collect_faces(child, out);
         }
     }
 
-    let mut families = Vec::new();
-    collect_families(&pkg.root, &mut families);
-    for fam in families {
+    let mut faces = Vec::new();
+    collect_faces(&pkg.root, &mut faces);
+    for (fam, bold, italic) in faces {
         let slug: String = fam
             .chars()
             .map(|c| {
@@ -167,13 +212,22 @@ pub fn bundle_used_fonts(pkg: &mut RonaPackage) {
                 }
             })
             .collect();
-        let rel_path = format!("fonts/{slug}.ttf");
+        let suffix = match (bold, italic) {
+            (false, false) => "",
+            (true, false) => "_bold",
+            (false, true) => "_italic",
+            (true, true) => "_bold_italic",
+        };
+        let rel_path = format!("fonts/{slug}{suffix}.ttf");
+        let weight = if bold { 700 } else { 400 };
         if pkg.assets.contains_key(&rel_path) {
             continue;
         }
-        if let Some(bytes) = load_font_family_bytes(&fam, false, false) {
+        if let Some(bytes) = load_font_family_bytes(&fam, bold, italic) {
             pkg.assets.insert(rel_path.clone(), bytes);
-            if let Some(existing) = pkg.root.fonts.iter_mut().find(|f| f.family == fam) {
+            if let Some(existing) = pkg.root.fonts.iter_mut().find(|f| {
+                f.family == fam && (f.weight >= 600) == bold && f.italic == italic
+            }) {
                 if existing.rel_path.is_empty() {
                     existing.rel_path = rel_path;
                 }
@@ -181,8 +235,8 @@ pub fn bundle_used_fonts(pkg: &mut RonaPackage) {
                 pkg.root.fonts.push(rona_core::FontSpec {
                     family: fam,
                     rel_path,
-                    weight: 400,
-                    italic: false,
+                    weight,
+                    italic,
                 });
             }
         }
@@ -413,13 +467,7 @@ pub fn render_plan_rgba_scaled_with_custom(
     let runner = gpu::WgpuShaderRunner::shared()
         .ok_or_else(|| "GPU renderer (wgpu + vello) tidak tersedia pada perangkat ini".to_string())?;
 
-    if !custom_fonts.is_empty() {
-        if let Ok(mut tr) = TextRenderer::shared().lock() {
-            for bytes in custom_fonts {
-                tr.load_font_bytes(bytes);
-            }
-        }
-    }
+    ensure_custom_fonts_loaded(custom_fonts);
 
     let dw = doc_w.max(1);
     let dh = doc_h.max(1);
@@ -436,7 +484,7 @@ pub fn render_plan_rgba_scaled_with_custom(
     let opaque_tr_idx = plan.items.iter().rposition(|it| {
         matches!(it.body, ResolvedNodeBody::Transition { .. })
             && it.opacity >= 0.996
-            && it.style.blend_mode == BlendMode::Normal
+            && effective_blend_mode(it) == BlendMode::Normal
             && it.filters.is_empty()
     });
 
@@ -500,7 +548,6 @@ pub fn render_plan_rgba_scaled_with_custom(
                     })
                 });
                 if let Some(src) = wgsl_src.as_deref() {
-                    let mut rgba = runner.render_vello_scene_rgba(&scene, w, h, base_color, &[])?;
                     let mut extra = [0.0_f32; 16];
                     let mut keys: Vec<&String> = uniforms.keys().collect();
                     keys.sort();
@@ -539,10 +586,11 @@ pub fn render_plan_rgba_scaled_with_custom(
                             _ => {}
                         }
                     }
-                    runner.run_compute_rgba_with_uniforms(
-                        &mut rgba,
+                    let rgba = runner.render_vello_scene_with_compute_rgba(
+                        &scene,
                         w,
                         h,
+                        base_color,
                         src,
                         plan.time as f32,
                         *mix * op,
@@ -567,7 +615,7 @@ pub fn render_plan_rgba_scaled_with_custom(
                     if let Some((buf_a, buf_b)) =
                         fp.sample_transition_pair_shared(*target_a, *target_b, plan.time, w, h)
                     {
-                        let tr_buf = runner.run_transition_rgba(
+                        let tr_buf = runner.run_transition_with_filters_rgba(
                             &buf_a,
                             &buf_b,
                             w,
@@ -576,15 +624,10 @@ pub fn render_plan_rgba_scaled_with_custom(
                             *progress,
                             *direction_deg,
                             custom_wgsl.as_deref(),
+                            &item.filters,
                         )?;
-                        let tr_buf = if !item.filters.is_empty() {
-                            let mut b = tr_buf;
-                            runner.run_filters_rgba(&mut b, w, h, &item.filters)?;
-                            b
-                        } else {
-                            tr_buf
-                        };
-                        if op >= 0.996 && item.style.blend_mode == BlendMode::Normal {
+                        let eff_blend = effective_blend_mode(item);
+                        if op >= 0.996 && eff_blend == BlendMode::Normal {
                             let has_following_active = plan.items[idx + 1..]
                                 .iter()
                                 .any(|next| next.opacity > 0.004 && !matches!(next.body, ResolvedNodeBody::Empty));
@@ -596,7 +639,7 @@ pub fn render_plan_rgba_scaled_with_custom(
                             draw_rgba_image_into_scene(&mut scene, tr_buf, w, h, Affine::IDENTITY, 1.0);
                         } else {
                             let clip = Rect::new(0.0, 0.0, w as f64, h as f64);
-                            let blend = map_blend_mode(item.style.blend_mode);
+                            let blend = map_blend_mode(eff_blend);
                             scene.push_layer(Fill::NonZero, blend, op, Affine::IDENTITY, &clip);
                             draw_rgba_image_into_scene(&mut scene, tr_buf, w, h, Affine::IDENTITY, 1.0);
                             scene.pop_layer();
@@ -626,18 +669,19 @@ pub fn render_plan_rgba_scaled_with_custom(
                         Some(runner),
                         1.0,
                     );
-                    let item_rgba = runner.render_vello_scene_rgba(
+                    let item_rgba = runner.render_vello_scene_with_filters_rgba(
                         &sub_scene,
                         w,
                         h,
                         Color::TRANSPARENT,
                         &item.filters,
                     )?;
-                    if item.style.blend_mode != BlendMode::Normal {
+                    let eff_blend = effective_blend_mode(item);
+                    if eff_blend != BlendMode::Normal {
                         let clip = Rect::new(0.0, 0.0, w as f64, h as f64);
                         scene.push_layer(
                             Fill::NonZero,
-                            map_blend_mode(item.style.blend_mode),
+                            map_blend_mode(eff_blend),
                             1.0,
                             Affine::IDENTITY,
                             &clip,
@@ -781,8 +825,7 @@ fn render_canvas_background(
                 Fill::NonZero,
                 Affine::IDENTITY,
                 &full_rect,
-                w as f64,
-                h as f64,
+                full_rect,
                 1.0,
             );
         }
@@ -920,8 +963,7 @@ fn render_canvas_background(
                     Fill::NonZero,
                     Affine::IDENTITY,
                     &full_rect,
-                    w as f64,
-                    h as f64,
+                    full_rect,
                     *opacity,
                 );
             }
@@ -1015,7 +1057,7 @@ fn render_media_bg_item(
             Some(runner),
             1.0,
         );
-        let rgba = runner.render_vello_scene_rgba(
+        let rgba = runner.render_vello_scene_with_filters_rgba(
             &sub_scene,
             bw,
             bh,
@@ -1053,8 +1095,7 @@ fn render_media_bg_item(
             Fill::NonZero,
             Affine::IDENTITY,
             &full_rect,
-            w as f64,
-            h as f64,
+            full_rect,
             tint_alpha,
         );
     }
@@ -1088,9 +1129,12 @@ fn draw_item_into_scene(
     if !item.masks.is_empty() {
         let active_masks = &item.masks;
         let full_clip = Rect::new(0.0, 0.0, out_w as f64, out_h as f64);
-        scene.push_layer(Fill::NonZero, Mix::Normal, op, Affine::IDENTITY, &full_clip);
+        let eff_blend = map_blend_mode(effective_blend_mode(item));
+        scene.push_layer(Fill::NonZero, eff_blend, op, Affine::IDENTITY, &full_clip);
         let mut unmasked = item.clone();
         unmasked.masks.clear();
+        unmasked.blend_mode = BlendMode::Normal;
+        unmasked.style.blend_mode = BlendMode::Normal;
         draw_item_into_scene(
             scene,
             &unmasked,
@@ -1117,9 +1161,11 @@ fn draw_item_into_scene(
             &full_clip,
         );
 
-        let first_is_sub = active_masks[0].kind == rona_core::MaskKind::InvertedAlpha
-            || active_masks[0].mode == rona_core::MaskCombineMode::Subtract;
-        if first_is_sub {
+        let first_inverted = active_masks[0].kind == rona_core::MaskKind::InvertedAlpha;
+        let first_sub_mode = active_masks[0].mode == rona_core::MaskCombineMode::Subtract;
+        // Start mask accumulator with full white when first mask subtracts from canvas or is an inverted alpha mask (unless double-inverted by Subtract).
+        let first_needs_white = first_inverted ^ first_sub_mode;
+        if first_needs_white {
             scene.fill(
                 Fill::NonZero,
                 Affine::IDENTITY,
@@ -1130,16 +1176,41 @@ fn draw_item_into_scene(
         }
 
         for (idx, resolved_mask) in active_masks.iter().enumerate() {
-            let is_sub = resolved_mask.kind == rona_core::MaskKind::InvertedAlpha
-                || resolved_mask.mode == rona_core::MaskCombineMode::Subtract;
-            let compose_opt = if is_sub {
-                Some(vello::peniko::Compose::DestOut)
-            } else if idx > 0 && resolved_mask.mode == rona_core::MaskCombineMode::Intersect {
-                Some(vello::peniko::Compose::DestIn)
+            let is_inverted = resolved_mask.kind == rona_core::MaskKind::InvertedAlpha;
+            let is_luminance = resolved_mask.kind == rona_core::MaskKind::Luminance;
+            let (outer_invert_add, compose_opt) = if idx == 0 {
+                if first_needs_white {
+                    (false, Some(vello::peniko::Compose::DestOut))
+                } else {
+                    (false, None)
+                }
+            } else if is_inverted {
+                match resolved_mask.mode {
+                    // Add (1 - mask): composite an inverted sub-layer with SrcOver
+                    rona_core::MaskCombineMode::Add => (true, Some(vello::peniko::Compose::DestOut)),
+                    // Intersect with (1 - mask): dst * (1 - mask) = DestOut
+                    rona_core::MaskCombineMode::Intersect => (false, Some(vello::peniko::Compose::DestOut)),
+                    // Subtract (1 - mask): dst * mask = DestIn
+                    rona_core::MaskCombineMode::Subtract => (false, Some(vello::peniko::Compose::DestIn)),
+                }
             } else {
-                None
+                match resolved_mask.mode {
+                    rona_core::MaskCombineMode::Add => (false, None),
+                    rona_core::MaskCombineMode::Subtract => (false, Some(vello::peniko::Compose::DestOut)),
+                    rona_core::MaskCombineMode::Intersect => (false, Some(vello::peniko::Compose::DestIn)),
+                }
             };
 
+            if outer_invert_add {
+                scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, Affine::IDENTITY, &full_clip);
+                scene.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    Color::WHITE,
+                    None,
+                    &full_clip,
+                );
+            }
             if let Some(compose) = compose_opt {
                 scene.push_layer(
                     Fill::NonZero,
@@ -1162,7 +1233,95 @@ fn draw_item_into_scene(
             let blur_scale = ((sx_scale + sy_scale) * 0.5).max(0.01);
             let scaled_feather = doc_feather * blur_scale;
 
-            if scaled_feather > 0.5 {
+            if is_luminance {
+                if let Some(r) = runner {
+                    let mw = if scaled_feather > 0.5 {
+                        (out_w / 2).max(64).min(out_w)
+                    } else {
+                        out_w.max(1)
+                    };
+                    let mh = if scaled_feather > 0.5 {
+                        (out_h / 2).max(64).min(out_h)
+                    } else {
+                        out_h.max(1)
+                    };
+                    let msx = sx_scale * (mw as f32 / out_w.max(1) as f32);
+                    let msy = sy_scale * (mh as f32 / out_h.max(1) as f32);
+                    let m_feather = (scaled_feather * (mw as f32 / out_w.max(1) as f32)).max(0.0);
+                    let m_parent_tr = parent_tr.map(|ptr| {
+                        Affine::scale_non_uniform(
+                            mw as f64 / out_w.max(1) as f64,
+                            mh as f64 / out_h.max(1) as f64,
+                        ) * ptr
+                    });
+                    let mut mask_scene = vello::Scene::new();
+                    draw_item_into_scene(
+                        &mut mask_scene,
+                        &resolved_mask.item,
+                        doc_w,
+                        doc_h,
+                        mw,
+                        mh,
+                        msx,
+                        msy,
+                        m_parent_tr,
+                        elements,
+                        asset_paths,
+                        bundled_assets,
+                        frames,
+                        custom_renderer,
+                        runner,
+                        resolved_mask.item.opacity,
+                    );
+                    let blur_filters: Vec<FilterEffect> = if m_feather > 0.5 {
+                        vec![FilterEffect::Blur { radius: m_feather }]
+                    } else {
+                        Vec::new()
+                    };
+                    if let Ok(mut lum_rgba) = r.render_vello_scene_with_filters_rgba(
+                        &mask_scene,
+                        mw,
+                        mh,
+                        Color::TRANSPARENT,
+                        &blur_filters,
+                    ) {
+                        for px in lum_rgba.chunks_exact_mut(4) {
+                            let lum = (0.2126 * px[0] as f32
+                                + 0.7152 * px[1] as f32
+                                + 0.0722 * px[2] as f32)
+                                * (px[3] as f32 / 255.0);
+                            px[0] = 255;
+                            px[1] = 255;
+                            px[2] = 255;
+                            px[3] = lum.round().clamp(0.0, 255.0) as u8;
+                        }
+                        let up_tr = Affine::scale_non_uniform(
+                            out_w as f64 / mw as f64,
+                            out_h as f64 / mh as f64,
+                        );
+                        draw_rgba_image_into_scene(scene, lum_rgba, mw, mh, up_tr, 1.0);
+                    }
+                } else {
+                    draw_item_into_scene(
+                        scene,
+                        &resolved_mask.item,
+                        doc_w,
+                        doc_h,
+                        out_w,
+                        out_h,
+                        sx_scale,
+                        sy_scale,
+                        parent_tr,
+                        elements,
+                        asset_paths,
+                        bundled_assets,
+                        frames,
+                        custom_renderer,
+                        runner,
+                        resolved_mask.item.opacity,
+                    );
+                }
+            } else if scaled_feather > 0.5 {
                 if let ResolvedNodeBody::Rect {
                     width: rw,
                     height: rh,
@@ -1172,7 +1331,7 @@ fn draw_item_into_scene(
                 {
                     // Zero-readback: gambar feathered rect mask langsung di Vello
                     let mask_tr = if let Some(ptr) = parent_tr {
-                        ptr * build_item_affine(&resolved_mask.item, 0.0, 0.0, 1.0, 1.0)
+                        ptr * build_item_affine(&resolved_mask.item, 0.0, 0.0, 1.0, 1.0, doc_w, elements)
                     } else {
                         build_item_affine(
                             &resolved_mask.item,
@@ -1180,6 +1339,8 @@ fn draw_item_into_scene(
                             out_h as f64 * 0.5,
                             sx_scale as f64,
                             sy_scale as f64,
+                            doc_w,
+                            elements,
                         )
                     };
                     let rect = Rect::new(
@@ -1229,7 +1390,7 @@ fn draw_item_into_scene(
                         runner,
                         resolved_mask.item.opacity,
                     );
-                    if let Ok(blurred_mask) = r.render_vello_scene_rgba(
+                    if let Ok(blurred_mask) = r.render_vello_scene_with_filters_rgba(
                         &mask_scene,
                         mw,
                         mh,
@@ -1274,6 +1435,9 @@ fn draw_item_into_scene(
             if compose_opt.is_some() {
                 scene.pop_layer();
             }
+            if outer_invert_add {
+                scene.pop_layer();
+            }
         }
         scene.pop_layer();
         scene.pop_layer();
@@ -1281,19 +1445,20 @@ fn draw_item_into_scene(
     }
 
     let tr = if let Some(ptr) = parent_tr {
-        ptr * build_item_affine(item, 0.0, 0.0, 1.0, 1.0)
+        ptr * build_item_affine(item, 0.0, 0.0, 1.0, 1.0, doc_w, elements)
     } else {
         let cx = out_w as f64 * 0.5;
         let cy = out_h as f64 * 0.5;
-        build_item_affine(item, cx, cy, sx_scale as f64, sy_scale as f64)
+        build_item_affine(item, cx, cy, sx_scale as f64, sy_scale as f64, doc_w, elements)
     };
 
-    let needs_layer = item.style.blend_mode != BlendMode::Normal || op < 0.996;
+    let eff_blend = effective_blend_mode(item);
+    let needs_layer = eff_blend != BlendMode::Normal || op < 0.996;
     if needs_layer {
         let clip = Rect::new(0.0, 0.0, out_w as f64, out_h as f64);
         scene.push_layer(
             Fill::NonZero,
-            map_blend_mode(item.style.blend_mode),
+            map_blend_mode(eff_blend),
             op,
             Affine::IDENTITY,
             &clip,
@@ -1312,30 +1477,39 @@ fn draw_item_into_scene(
     let draw_shape_with_style = |scene: &mut vello::Scene,
                                  shape: &kurbo::BezPath,
                                  fill_rule: Fill,
-                                 bw: f64,
-                                 bh: f64,
+                                 bounds: Rect,
+                                 shadow_radius: f64,
                                  body_fill: Option<&Paint>,
                                  body_stroke: Option<&StrokeSpec>| {
+        let bw = bounds.width().max(1.0);
+        let bh = bounds.height().max(1.0);
         if is_cropped {
             let clip_rect = Rect::new(
-                -bw * 0.5 + bw * cl,
-                -bh * 0.5 + bh * ct,
-                -bw * 0.5 + bw * cr,
-                -bh * 0.5 + bh * cb,
+                bounds.x0 + bw * cl,
+                bounds.y0 + bh * ct,
+                bounds.x0 + bw * cr,
+                bounds.y0 + bh * cb,
             );
             scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, tr, &clip_rect);
         }
-        draw_drop_shadows_for_shape(scene, shape, tr, &item.style.drop_shadows, sx_scale);
+        draw_drop_shadows_for_shape(
+            scene,
+            shape,
+            tr,
+            &item.style.drop_shadows,
+            shadow_radius,
+            sx_scale,
+        );
         for st in body_stroke.into_iter().chain(item.style.strokes.iter()) {
             if st.align == StrokeAlign::Outside && st.width > 0.001 {
-                draw_stroke_with_width(scene, st, st.width * 2.0, tr, shape, bw, bh, 1.0);
+                draw_stroke_with_width(scene, st, st.width * 2.0, tr, shape, bounds, 1.0);
             }
         }
         if let Some(p) = body_fill {
-            draw_paint_fill(scene, p, fill_rule, tr, shape, bw, bh, 1.0);
+            draw_paint_fill(scene, p, fill_rule, tr, shape, bounds, 1.0);
         }
         for p in &item.style.fills {
-            draw_paint_fill(scene, p, fill_rule, tr, shape, bw, bh, 1.0);
+            draw_paint_fill(scene, p, fill_rule, tr, shape, bounds, 1.0);
         }
         draw_inner_shadows_for_shape(scene, shape, tr, &item.style.inner_shadows, bw, bh);
         for st in body_stroke.into_iter().chain(item.style.strokes.iter()) {
@@ -1344,10 +1518,10 @@ fn draw_item_into_scene(
             }
             match st.align {
                 StrokeAlign::Outside => {}
-                StrokeAlign::Center => draw_stroke(scene, st, tr, shape, bw, bh, 1.0),
+                StrokeAlign::Center => draw_stroke(scene, st, tr, shape, bounds, 1.0),
                 StrokeAlign::Inside => {
                     scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, tr, shape);
-                    draw_stroke_with_width(scene, st, st.width * 2.0, tr, shape, bw, bh, 1.0);
+                    draw_stroke_with_width(scene, st, st.width * 2.0, tr, shape, bounds, 1.0);
                     scene.pop_layer();
                 }
             }
@@ -1367,8 +1541,23 @@ fn draw_item_into_scene(
         } => {
             let bw = *width as f64;
             let bh = *height as f64;
-            let shape = build_rounded_rect_path(bw, bh, *corner_radius);
-            draw_shape_with_style(scene, &shape, Fill::NonZero, bw, bh, fill.as_ref(), stroke.as_ref());
+            let effective_cr = if corner_radius.iter().any(|&v| v > 0.01) {
+                *corner_radius
+            } else {
+                item.style.corner_radius
+            };
+            let shape = build_rounded_rect_path(bw, bh, effective_cr);
+            let bounds = Rect::new(-bw * 0.5, -bh * 0.5, bw * 0.5, bh * 0.5);
+            let avg_r = (effective_cr[0] + effective_cr[1] + effective_cr[2] + effective_cr[3]) as f64 * 0.25;
+            draw_shape_with_style(
+                scene,
+                &shape,
+                Fill::NonZero,
+                bounds,
+                avg_r,
+                fill.as_ref(),
+                stroke.as_ref(),
+            );
         }
         ResolvedNodeBody::Circle {
             radius,
@@ -1377,7 +1566,16 @@ fn draw_item_into_scene(
         } => {
             let r = (*radius).max(0.0) as f64;
             let circle = kurbo::Circle::new(Point::ZERO, r).to_path(0.1);
-            draw_shape_with_style(scene, &circle, Fill::NonZero, r * 2.0, r * 2.0, fill.as_ref(), stroke.as_ref());
+            let bounds = Rect::new(-r, -r, r, r);
+            draw_shape_with_style(
+                scene,
+                &circle,
+                Fill::NonZero,
+                bounds,
+                r,
+                fill.as_ref(),
+                stroke.as_ref(),
+            );
         }
         ResolvedNodeBody::Ellipse {
             rx,
@@ -1388,7 +1586,16 @@ fn draw_item_into_scene(
             let erx = (*rx).max(0.0) as f64;
             let ery = (*ry).max(0.0) as f64;
             let ellipse = kurbo::Ellipse::new(Point::ZERO, (erx, ery), 0.0).to_path(0.1);
-            draw_shape_with_style(scene, &ellipse, Fill::NonZero, erx * 2.0, ery * 2.0, fill.as_ref(), stroke.as_ref());
+            let bounds = Rect::new(-erx, -ery, erx, ery);
+            draw_shape_with_style(
+                scene,
+                &ellipse,
+                Fill::NonZero,
+                bounds,
+                erx.min(ery),
+                fill.as_ref(),
+                stroke.as_ref(),
+            );
         }
         ResolvedNodeBody::Polygon {
             sides,
@@ -1420,8 +1627,17 @@ fn draw_item_into_scene(
                     .collect()
             };
             let path = build_polygon_path(&raw_pts, *corner_rounding as f64);
-            let d = (*radius as f64) * 2.0;
-            draw_shape_with_style(scene, &path, Fill::NonZero, d, d, fill.as_ref(), stroke.as_ref());
+            let r = *radius as f64;
+            let bounds = Rect::new(-r, -r, r, r);
+            draw_shape_with_style(
+                scene,
+                &path,
+                Fill::NonZero,
+                bounds,
+                0.0,
+                fill.as_ref(),
+                stroke.as_ref(),
+            );
         }
         ResolvedNodeBody::Line {
             x1,
@@ -1431,9 +1647,14 @@ fn draw_item_into_scene(
             stroke,
         } => {
             let line = kurbo::Line::new((*x1 as f64, *y1 as f64), (*x2 as f64, *y2 as f64)).to_path(0.1);
-            let bw = (x2 - x1).abs().max(1.0) as f64;
-            let bh = (y2 - y1).abs().max(1.0) as f64;
-            draw_shape_with_style(scene, &line, Fill::NonZero, bw, bh, None, Some(stroke));
+            let bb = line.bounding_box();
+            let bounds = Rect::new(
+                bb.x0,
+                bb.y0,
+                bb.x0 + bb.width().max(1.0),
+                bb.y0 + bb.height().max(1.0),
+            );
+            draw_shape_with_style(scene, &line, Fill::NonZero, bounds, 0.0, None, Some(stroke));
         }
         ResolvedNodeBody::Path {
             d,
@@ -1448,6 +1669,7 @@ fn draw_item_into_scene(
                 let bbox = path.bounding_box();
                 let bw = bbox.width().max(1.0);
                 let bh = bbox.height().max(1.0);
+                let bounds = Rect::new(bbox.x0, bbox.y0, bbox.x0 + bw, bbox.y0 + bh);
                 let vello_rule = match fill_rule {
                     FillRule::EvenOdd => Fill::EvenOdd,
                     FillRule::NonZero => Fill::NonZero,
@@ -1461,17 +1683,15 @@ fn draw_item_into_scene(
                     );
                     scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, tr, &clip_rect);
                 }
-                draw_drop_shadows_for_shape(scene, &path, tr, &item.style.drop_shadows, sx_scale);
+                draw_drop_shadows_for_shape(scene, &path, tr, &item.style.drop_shadows, 0.0, sx_scale);
                 if let Some(p) = fill.as_ref() {
-                    draw_paint_fill(scene, p, vello_rule, tr, &path, bw, bh, 1.0);
+                    draw_paint_fill(scene, p, vello_rule, tr, &path, bounds, 1.0);
                 }
                 for p in &item.style.fills {
-                    draw_paint_fill(scene, p, vello_rule, tr, &path, bw, bh, 1.0);
+                    draw_paint_fill(scene, p, vello_rule, tr, &path, bounds, 1.0);
                 }
                 if let Some(st) = stroke.as_ref() {
-                    let is_trimmed = *trim_start > 0.001
-                        || *trim_end < 0.999
-                        || trim_offset.abs() > 0.001;
+                    let is_trimmed = *trim_start > 0.001 || *trim_end < 0.999;
                     if is_trimmed {
                         let s = trim_start.clamp(0.0, 1.0) as f64;
                         let e = trim_end.clamp(s as f32, 1.0) as f64;
@@ -1480,18 +1700,21 @@ fn draw_item_into_scene(
                             let total_len = path.perimeter(0.1).max(1e-3);
                             let dash_len = span * total_len;
                             let gap_len = total_len;
-                            let dash_off = ((s + (*trim_offset as f64)) * total_len).rem_euclid(total_len);
+                            let period = dash_len + gap_len;
+                            let start_pos = ((s + (*trim_offset as f64)) * total_len).rem_euclid(total_len);
+                            // Match SVG negative dashoffset parity (non-negative modulo period).
+                            let dash_off = (-start_pos).rem_euclid(period);
                             let mut vstroke = map_stroke_spec(st);
                             vstroke.dash_pattern = vec![dash_len, gap_len].into();
                             vstroke.dash_offset = dash_off;
-                            draw_paint_stroke(scene, &st.paint, &vstroke, tr, &path, bw, bh, 1.0);
+                            draw_paint_stroke(scene, &st.paint, &vstroke, tr, &path, bounds, 1.0);
                         }
                     } else {
-                        draw_stroke(scene, st, tr, &path, bw, bh, 1.0);
+                        draw_stroke(scene, st, tr, &path, bounds, 1.0);
                     }
                 }
                 for st in &item.style.strokes {
-                    draw_stroke(scene, st, tr, &path, bw, bh, 1.0);
+                    draw_stroke(scene, st, tr, &path, bounds, 1.0);
                 }
                 if is_cropped {
                     scene.pop_layer();
@@ -1540,6 +1763,9 @@ fn draw_item_into_scene(
                 stroke.as_ref(),
                 background.as_ref(),
                 shadow.as_ref(),
+                runner,
+                sx_scale,
+                sy_scale,
             );
         }
         ResolvedNodeBody::RichText {
@@ -1564,6 +1790,9 @@ fn draw_item_into_scene(
                 *align,
                 *vertical_align,
                 *wrap_width,
+                runner,
+                sx_scale,
+                sy_scale,
             );
         }
         ResolvedNodeBody::Image {
@@ -1615,16 +1844,22 @@ fn draw_item_into_scene(
                 } else {
                     build_rounded_rect_path(lbw, lbh, effective_cr)
                 };
-                draw_drop_shadows_for_shape(scene, &clip_shape, tr, &item.style.drop_shadows, sx_scale);
+                let img_bounds = Rect::new(-lbw * 0.5, -lbh * 0.5, lbw * 0.5, lbh * 0.5);
+                let avg_r = (effective_cr[0] + effective_cr[1] + effective_cr[2] + effective_cr[3]) as f64 * 0.25;
+                draw_drop_shadows_for_shape(scene, &clip_shape, tr, &item.style.drop_shadows, avg_r, sx_scale);
                 scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, tr, &clip_shape);
                 let img_tr = tr
                     * Affine::translate((-lbw * 0.5, -lbh * 0.5))
                     * Affine::scale_non_uniform(lbw / base_w as f64, lbh / base_h as f64);
                 if !item.filters.is_empty() && can_inline_media_filters(item) {
                     if let Some(r) = runner {
-                        let mut filtered = (*resized).clone();
-                        let _ = r.run_filters_rgba(&mut filtered, base_w, base_h, &item.filters);
-                        draw_rgba_image_into_scene(scene, filtered, base_w, base_h, img_tr, 1.0);
+                        if let Ok(filtered) =
+                            r.run_filters_rgba_to_vec(&resized, base_w, base_h, &item.filters)
+                        {
+                            draw_rgba_image_into_scene(scene, filtered, base_w, base_h, img_tr, 1.0);
+                        } else {
+                            draw_rgba_arc_into_scene(scene, Arc::clone(&resized), base_w, base_h, img_tr, 1.0);
+                        }
                     } else {
                         draw_rgba_arc_into_scene(scene, Arc::clone(&resized), base_w, base_h, img_tr, 1.0);
                     }
@@ -1635,7 +1870,7 @@ fn draw_item_into_scene(
                 scene.pop_layer();
                 for st in &item.style.strokes {
                     if st.width > 0.001 {
-                        draw_stroke(scene, st, tr, &clip_shape, lbw, lbh, 1.0);
+                        draw_stroke(scene, st, tr, &clip_shape, img_bounds, 1.0);
                     }
                 }
             }
@@ -1672,8 +1907,15 @@ fn draw_item_into_scene(
                     } else {
                         build_rounded_rect_path(lbw, lbh, item.style.corner_radius)
                     };
-                    draw_drop_shadows_for_shape(scene, &clip_shape, tr, &item.style.drop_shadows, sx_scale);
-                    if is_cropped || has_cr {
+                    let vid_bounds = Rect::new(-lbw * 0.5, -lbh * 0.5, lbw * 0.5, lbh * 0.5);
+                    let avg_r = (item.style.corner_radius[0]
+                        + item.style.corner_radius[1]
+                        + item.style.corner_radius[2]
+                        + item.style.corner_radius[3]) as f64
+                        * 0.25;
+                    draw_drop_shadows_for_shape(scene, &clip_shape, tr, &item.style.drop_shadows, avg_r, sx_scale);
+                    let clip_vid = is_cropped || has_cr || item.style.clip_content;
+                    if clip_vid {
                         scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, tr, &clip_shape);
                     }
                     let vid_tr = tr
@@ -1681,16 +1923,27 @@ fn draw_item_into_scene(
                         * Affine::scale_non_uniform(lbw / base_w as f64, lbh / base_h as f64);
                     if !item.filters.is_empty() && can_inline_media_filters(item) {
                         if let Some(r) = runner {
-                            let mut filtered = (*vbuf_arc).clone();
-                            let _ = r.run_filters_rgba(&mut filtered, base_w, base_h, &item.filters);
-                            draw_rgba_image_into_scene(
-                                scene,
-                                filtered,
-                                base_w,
-                                base_h,
-                                vid_tr,
-                                1.0,
-                            );
+                            if let Ok(filtered) =
+                                r.run_filters_rgba_to_vec(&vbuf_arc, base_w, base_h, &item.filters)
+                            {
+                                draw_rgba_image_into_scene(
+                                    scene,
+                                    filtered,
+                                    base_w,
+                                    base_h,
+                                    vid_tr,
+                                    1.0,
+                                );
+                            } else {
+                                draw_rgba_arc_into_scene(
+                                    scene,
+                                    vbuf_arc,
+                                    base_w,
+                                    base_h,
+                                    vid_tr,
+                                    1.0,
+                                );
+                            }
                         } else {
                             draw_rgba_arc_into_scene(
                                 scene,
@@ -1712,12 +1965,12 @@ fn draw_item_into_scene(
                         );
                     }
                     draw_inner_shadows_for_shape(scene, &clip_shape, tr, &item.style.inner_shadows, lbw, lbh);
-                    if is_cropped || has_cr {
+                    if clip_vid {
                         scene.pop_layer();
                     }
                     for st in &item.style.strokes {
                         if st.width > 0.001 {
-                            draw_stroke(scene, st, tr, &clip_shape, lbw, lbh, 1.0);
+                            draw_stroke(scene, st, tr, &clip_shape, vid_bounds, 1.0);
                         }
                     }
                 }
@@ -1775,7 +2028,17 @@ fn draw_item_into_scene(
                     }
                     _ => false,
                 });
+                let comp_clip = item.style.clip_content || el.root.style.clip_content;
+                if comp_clip {
+                    let comp_clip_rect = Rect::new(0.0, 0.0, cw, ch);
+                    let comp_clip_shape = build_rounded_rect_path_from_rect(
+                        comp_clip_rect,
+                        item.style.corner_radius,
+                    );
+                    scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, comp_tr, &comp_clip_shape);
+                }
                 if all_paths {
+                    let sub_doc_w = el.manifest.canvas.width.max(1);
                     for sub_item in &sub_plan.items {
                         let sop = (op * sub_item.opacity).clamp(0.0, 1.0);
                         if sop <= 0.004 {
@@ -1790,66 +2053,178 @@ fn draw_item_into_scene(
                         } = &sub_item.body
                         {
                             if let Some(path) = parse_svg_path_cached(d) {
-                                let cl = sub_item.transform.clip_left.clamp(0.0, 1.0) as f64;
-                                let cr = sub_item.transform.clip_right.clamp(cl as f32, 1.0) as f64;
-                                let ct = sub_item.transform.clip_top.clamp(0.0, 1.0) as f64;
-                                let cb = sub_item.transform.clip_bottom.clamp(ct as f32, 1.0) as f64;
+                                let (cl, cr, ct, cb) = effective_crop_bounds(sub_item);
                                 if cr - cl <= 1e-4 || cb - ct <= 1e-4 {
                                     continue;
                                 }
-                                let sub_tr = comp_tr
-                                    * Affine::translate((cw * 0.5, ch * 0.5))
-                                    * Affine::rotate((sub_item.rotation_deg as f64).to_radians())
-                                    * Affine::translate((sub_item.world_x as f64, sub_item.world_y as f64))
-                                    * Affine::scale_non_uniform(sub_item.scale_x as f64, sub_item.scale_y as f64)
-                                    * Affine::translate((-cw * 0.5, -ch * 0.5));
+                                let mut sub_tr = comp_tr
+                                    * Affine::translate((
+                                        cw * 0.5 + sub_item.world_x as f64,
+                                        ch * 0.5 + sub_item.world_y as f64,
+                                    ))
+                                    * Affine::rotate((sub_item.rotation_deg as f64).to_radians());
+                                if sub_item.skew_x.abs() > 0.01 || sub_item.skew_y.abs() > 0.01 {
+                                    let kx = (sub_item.skew_x as f64).to_radians().tan();
+                                    let ky = (sub_item.skew_y as f64).to_radians().tan();
+                                    sub_tr = sub_tr * Affine::new([1.0, ky, kx, 1.0, 0.0, 0.0]);
+                                }
+                                sub_tr = sub_tr
+                                    * Affine::scale_non_uniform(
+                                        sub_item.scale_x as f64,
+                                        sub_item.scale_y as f64,
+                                    );
+                                if (sub_item.anchor_x - 0.5).abs() > 0.01
+                                    || (sub_item.anchor_y - 0.5).abs() > 0.01
+                                {
+                                    let (sbw, sbh) =
+                                        item_local_bounds_size(sub_item, sub_doc_w, elements);
+                                    sub_tr = sub_tr
+                                        * Affine::translate((
+                                            -(sub_item.anchor_x as f64 - 0.5) * sbw,
+                                            -(sub_item.anchor_y as f64 - 0.5) * sbh,
+                                        ));
+                                }
+                                sub_tr = sub_tr * Affine::translate((-cw * 0.5, -ch * 0.5));
                                 let sub_cropped = cl > 0.001 || cr < 0.999 || ct > 0.001 || cb < 0.999;
-                                if sub_cropped || sop < 0.996 {
+                                let sub_blend = effective_blend_mode(sub_item);
+                                let sub_layer =
+                                    sub_cropped || sop < 0.996 || sub_blend != BlendMode::Normal;
+                                if sub_layer {
                                     let clip_rect = Rect::new(cl * cw, ct * ch, cr * cw, cb * ch);
-                                    scene.push_layer(Fill::NonZero, Mix::Normal, sop, sub_tr, &clip_rect);
+                                    scene.push_layer(
+                                        Fill::NonZero,
+                                        map_blend_mode(sub_blend),
+                                        sop,
+                                        sub_tr,
+                                        &clip_rect,
+                                    );
                                 }
                                 let vello_rule = match fill_rule {
                                     FillRule::EvenOdd => Fill::EvenOdd,
                                     FillRule::NonZero => Fill::NonZero,
                                 };
+                                let path_bb = path.bounding_box();
+                                let path_bounds = Rect::new(
+                                    path_bb.x0,
+                                    path_bb.y0,
+                                    path_bb.x0 + path_bb.width().max(1.0),
+                                    path_bb.y0 + path_bb.height().max(1.0),
+                                );
                                 if let Some(p) = fill.as_ref() {
-                                    draw_paint_fill(scene, p, vello_rule, sub_tr, &path, cw, ch, 1.0);
+                                    draw_paint_fill(scene, p, vello_rule, sub_tr, &path, path_bounds, 1.0);
                                 }
                                 if let Some(st) = stroke.as_ref() {
-                                    draw_stroke(scene, st, sub_tr, &path, cw, ch, 1.0);
+                                    draw_stroke(scene, st, sub_tr, &path, path_bounds, 1.0);
                                 }
-                                if sub_cropped || sop < 0.996 {
+                                if sub_layer {
                                     scene.pop_layer();
                                 }
                             }
                         }
                     }
                 } else {
+                    let merged_assets_owned: Option<HashMap<String, Vec<u8>>> =
+                        if el.assets.is_empty() {
+                            None
+                        } else {
+                            let mut merged = bundled_assets.clone();
+                            for (k, v) in &el.assets {
+                                merged.insert(k.clone(), v.clone());
+                            }
+                            Some(merged)
+                        };
+                    let sub_assets = merged_assets_owned.as_ref().unwrap_or(bundled_assets);
                     let sub_center_tr = comp_tr * Affine::translate((cw * 0.5, ch * 0.5));
+                    let sub_doc_w = el.manifest.canvas.width.max(1);
+                    let sub_doc_h = el.manifest.canvas.height.max(1);
                     for sub_item in &sub_plan.items {
                         let sop = (op * sub_item.opacity).clamp(0.0, 1.0);
                         if sop <= 0.004 || matches!(sub_item.body, ResolvedNodeBody::Empty) {
                             continue;
                         }
+                        if !sub_item.filters.is_empty() && !can_inline_media_filters(sub_item) {
+                            if let Some(r) = runner {
+                                let mut sub_scene = vello::Scene::new();
+                                draw_item_into_scene(
+                                    &mut sub_scene,
+                                    sub_item,
+                                    sub_doc_w,
+                                    sub_doc_h,
+                                    out_w,
+                                    out_h,
+                                    sx_scale,
+                                    sy_scale,
+                                    Some(sub_center_tr),
+                                    elements,
+                                    asset_paths,
+                                    sub_assets,
+                                    frames,
+                                    custom_renderer,
+                                    runner,
+                                    1.0,
+                                );
+                                if let Ok(item_rgba) = r.render_vello_scene_with_filters_rgba(
+                                    &sub_scene,
+                                    out_w,
+                                    out_h,
+                                    Color::TRANSPARENT,
+                                    &sub_item.filters,
+                                ) {
+                                    let sub_blend = effective_blend_mode(sub_item);
+                                    if sub_blend != BlendMode::Normal {
+                                        let clip = Rect::new(0.0, 0.0, out_w as f64, out_h as f64);
+                                        scene.push_layer(
+                                            Fill::NonZero,
+                                            map_blend_mode(sub_blend),
+                                            1.0,
+                                            Affine::IDENTITY,
+                                            &clip,
+                                        );
+                                        draw_rgba_image_into_scene(
+                                            scene,
+                                            item_rgba,
+                                            out_w,
+                                            out_h,
+                                            Affine::IDENTITY,
+                                            sop,
+                                        );
+                                        scene.pop_layer();
+                                    } else {
+                                        draw_rgba_image_into_scene(
+                                            scene,
+                                            item_rgba,
+                                            out_w,
+                                            out_h,
+                                            Affine::IDENTITY,
+                                            sop,
+                                        );
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
                         draw_item_into_scene(
                             scene,
                             sub_item,
-                            el.manifest.canvas.width.max(1),
-                            el.manifest.canvas.height.max(1),
+                            sub_doc_w,
+                            sub_doc_h,
                             out_w,
                             out_h,
-                            1.0,
-                            1.0,
+                            sx_scale,
+                            sy_scale,
                             Some(sub_center_tr),
                             elements,
                             asset_paths,
-                            bundled_assets,
+                            sub_assets,
                             frames,
                             custom_renderer,
                             runner,
                             sop,
                         );
                     }
+                }
+                if comp_clip {
+                    scene.pop_layer();
                 }
             }
         }
@@ -1868,6 +2243,14 @@ fn draw_item_into_scene(
     }
 }
 
+fn effective_blend_mode(item: &RenderItem) -> BlendMode {
+    if item.blend_mode != BlendMode::Normal {
+        item.blend_mode
+    } else {
+        item.style.blend_mode
+    }
+}
+
 fn can_inline_media_filters(item: &RenderItem) -> bool {
     matches!(
         item.body,
@@ -1878,12 +2261,14 @@ fn can_inline_media_filters(item: &RenderItem) -> bool {
         && item.filters.iter().all(|f| {
             !matches!(
                 f,
-                FilterEffect::Blur { .. } | FilterEffect::MotionBlur { .. }
+                FilterEffect::Blur { .. }
+                    | FilterEffect::MotionBlur { .. }
+                    | FilterEffect::Glow { .. }
             )
         })
 }
 
-fn item_local_bounds_size(item: &RenderItem) -> (f64, f64) {
+fn item_local_bounds_size(item: &RenderItem, doc_w: u32, elements: &[RonaPackage]) -> (f64, f64) {
     match &item.body {
         ResolvedNodeBody::Rect { width, height, .. }
         | ResolvedNodeBody::Image { width, height, .. }
@@ -1891,29 +2276,149 @@ fn item_local_bounds_size(item: &RenderItem) -> (f64, f64) {
         ResolvedNodeBody::Circle { radius, .. } => (*radius as f64 * 2.0, *radius as f64 * 2.0),
         ResolvedNodeBody::Ellipse { rx, ry, .. } => (*rx as f64 * 2.0, *ry as f64 * 2.0),
         ResolvedNodeBody::Polygon { radius, .. } => (*radius as f64 * 2.0, *radius as f64 * 2.0),
+        ResolvedNodeBody::Line { x1, y1, x2, y2, .. } => {
+            ((x2 - x1).abs() as f64, (y2 - y1).abs() as f64)
+        }
         ResolvedNodeBody::Path { d, .. } => parse_svg_path_cached(d)
             .map(|p| {
                 let bb = p.bounding_box();
                 (bb.width(), bb.height())
             })
             .unwrap_or((0.0, 0.0)),
+        ResolvedNodeBody::Text {
+            text,
+            visible_chars,
+            font_family,
+            font_size,
+            font_weight,
+            italic,
+            letter_spacing,
+            line_height,
+            align,
+            wrap_width,
+            ellipsis,
+            ..
+        } => {
+            let mut shown: String = text.chars().take(*visible_chars).collect();
+            if *ellipsis {
+                if let Some(max_w) = wrap_width.filter(|w| *w > *font_size) {
+                    let max_chars = ((max_w / (*font_size * 0.56)).floor() as usize).max(4);
+                    if shown.chars().count() > max_chars {
+                        shown = format!(
+                            "{}...",
+                            shown
+                                .chars()
+                                .take(max_chars.saturating_sub(3))
+                                .collect::<String>()
+                        );
+                    }
+                }
+            }
+            if shown.is_empty() {
+                return (0.0, *font_size as f64);
+            }
+            let fam = if font_family.trim().is_empty() {
+                "sans-serif"
+            } else {
+                font_family.as_str()
+            };
+            if let Ok(mut tr_lock) = TextRenderer::shared().lock() {
+                let (m, _) = tr_lock.shape_for_gpu_with_spacing(
+                    &TextStyleSpec {
+                        text: &shown,
+                        font_family: fam,
+                        font_size: *font_size,
+                        line_height: *line_height,
+                        font_weight: *font_weight,
+                        italic: *italic,
+                        align: *align,
+                        wrap_width: *wrap_width,
+                        color_rgba: [255, 255, 255, 255],
+                    },
+                    *letter_spacing,
+                );
+                let bw = wrap_width.map(|w| w.max(1.0)).unwrap_or(m.width.max(1.0)) as f64;
+                let bh = m.height.max(*font_size) as f64;
+                (bw, bh)
+            } else {
+                (0.0, *font_size as f64)
+            }
+        }
+        ResolvedNodeBody::RichText {
+            spans,
+            font_family,
+            font_size,
+            letter_spacing,
+            line_height,
+            wrap_width,
+            ..
+        } => {
+            let layout = layout_richtext_lines(
+                spans,
+                font_family,
+                *font_size,
+                *letter_spacing,
+                *line_height,
+                *wrap_width,
+                item.transform.text_reveal,
+            );
+            (layout.block_w, layout.block_h)
+        }
+        ResolvedNodeBody::ComponentRef {
+            target_id,
+            package_rel_path,
+            ..
+        } => {
+            let loaded_pkg = if let Some(el) = elements.iter().find(|e| e.manifest.id == *target_id)
+            {
+                Some(std::borrow::Cow::Borrowed(el))
+            } else if let Some(rel) = package_rel_path {
+                load_rona_cached(std::path::Path::new(rel))
+                    .map(|arc| std::borrow::Cow::Owned((*arc).clone()))
+            } else {
+                None
+            };
+            if let Some(el) = loaded_pkg {
+                let cw = el.manifest.canvas.width.max(1) as f64;
+                let ch = el.manifest.canvas.height.max(1) as f64;
+                let ratio_scale = el
+                    .root
+                    .placement
+                    .resolve_scale_in(cw as f32, doc_w.max(1) as f32)
+                    as f64;
+                (cw * ratio_scale, ch * ratio_scale)
+            } else {
+                (0.0, 0.0)
+            }
+        }
         _ => (0.0, 0.0),
     }
 }
 
-fn build_item_affine(item: &RenderItem, cx: f64, cy: f64, sx_scale: f64, sy_scale: f64) -> Affine {
+fn build_item_affine(
+    item: &RenderItem,
+    cx: f64,
+    cy: f64,
+    sx_scale: f64,
+    sy_scale: f64,
+    doc_w: u32,
+    elements: &[RonaPackage],
+) -> Affine {
     let lx = cx + (item.world_x as f64) * sx_scale;
     let ly = cy + (item.world_y as f64) * sy_scale;
     let rot = (item.rotation_deg as f64).to_radians();
-    let mut tr = Affine::translate((lx, ly)) * Affine::rotate(rot);
+    // Apply output scaling outside rotation so rotated items never skew when sx_scale != sy_scale.
+    let mut tr = Affine::translate((lx, ly))
+        * Affine::scale_non_uniform(sx_scale, sy_scale)
+        * Affine::rotate(rot);
     if item.skew_x.abs() > 0.01 || item.skew_y.abs() > 0.01 {
         let kx = (item.skew_x as f64).to_radians().tan();
         let ky = (item.skew_y as f64).to_radians().tan();
         tr = tr * Affine::new([1.0, ky, kx, 1.0, 0.0, 0.0]);
     }
-    tr = tr * Affine::scale_non_uniform((item.scale_x as f64) * sx_scale, (item.scale_y as f64) * sy_scale);
+    tr = tr * Affine::scale_non_uniform(item.scale_x as f64, item.scale_y as f64);
     if (item.anchor_x - 0.5).abs() > 0.01 || (item.anchor_y - 0.5).abs() > 0.01 {
-        let (bw, bh) = item_local_bounds_size(item);
+        let (bw, bh) = item_local_bounds_size(item, doc_w, elements);
         tr = tr * Affine::translate((
             -(item.anchor_x as f64 - 0.5) * bw,
             -(item.anchor_y as f64 - 0.5) * bh,
@@ -2022,19 +2527,28 @@ fn draw_drop_shadows_for_shape(
     shape: &impl Shape,
     tr: Affine,
     shadows: &[DropShadow],
+    corner_radius: f64,
     sx_scale: f32,
 ) {
     let _ = sx_scale;
     for sh in shadows {
         if let Some([r, g, b, a]) = parse_hex_rgba(&sh.color) {
             let sh_tr = tr * Affine::translate((sh.offset_x as f64, sh.offset_y as f64));
+            let color = Color::from_rgba8(r, g, b, ((a as f32) * 0.8).round() as u8);
+            let spread = sh.spread as f64;
             if sh.blur > 0.5 {
-                let bb = shape.bounding_box();
-                let color = Color::from_rgba8(r, g, b, ((a as f32) * 0.8).round() as u8);
-                scene.draw_blurred_rounded_rect(sh_tr, bb, color, 0.0, sh.blur as f64);
+                let bb = shape.bounding_box().inflate(spread, spread);
+                if bb.width() > 0.0 && bb.height() > 0.0 {
+                    let max_r = (bb.width().min(bb.height()) * 0.5).max(0.0);
+                    let eff_r = (corner_radius + spread).clamp(0.0, max_r);
+                    scene.draw_blurred_rounded_rect(sh_tr, bb, color, eff_r, sh.blur as f64);
+                }
             } else {
-                let color = Color::from_rgba8(r, g, b, ((a as f32) * 0.8).round() as u8);
                 scene.fill(Fill::NonZero, sh_tr, color, None, shape);
+                if spread > 0.01 {
+                    let spread_stroke = Stroke::new(spread * 2.0);
+                    scene.stroke(&spread_stroke, sh_tr, color, None, shape);
+                }
             }
         }
     }
@@ -2073,7 +2587,11 @@ fn draw_inner_shadows_for_shape(
     scene.pop_layer();
 }
 
-fn paint_to_peniko_gradient(paint: &Paint, bw: f64, bh: f64, alpha_mul: f32) -> Option<Gradient> {
+fn paint_to_peniko_gradient(paint: &Paint, bounds: Rect, alpha_mul: f32) -> Option<Gradient> {
+    let x0 = bounds.x0;
+    let y0 = bounds.y0;
+    let bw = bounds.width().max(1.0);
+    let bh = bounds.height().max(1.0);
     let push_stops = |grad: &mut Gradient, stops: &[rona_core::GradientStop]| {
         for s in stops {
             if let Some([r, g, b, a]) = parse_hex_rgba(&s.color) {
@@ -2087,10 +2605,10 @@ fn paint_to_peniko_gradient(paint: &Paint, bw: f64, bh: f64, alpha_mul: f32) -> 
     };
     match paint {
         Paint::LinearGradient { start, end, stops } => {
-            let sx = (start[0] as f64 - 0.5) * bw;
-            let sy = (start[1] as f64 - 0.5) * bh;
-            let ex = (end[0] as f64 - 0.5) * bw;
-            let ey = (end[1] as f64 - 0.5) * bh;
+            let sx = x0 + (start[0] as f64) * bw;
+            let sy = y0 + (start[1] as f64) * bh;
+            let ex = x0 + (end[0] as f64) * bw;
+            let ey = y0 + (end[1] as f64) * bh;
             let mut grad = Gradient::new_linear((sx, sy), (ex, ey)).with_extend(Extend::Pad);
             push_stops(&mut grad, stops);
             Some(grad)
@@ -2098,13 +2616,19 @@ fn paint_to_peniko_gradient(paint: &Paint, bw: f64, bh: f64, alpha_mul: f32) -> 
         Paint::RadialGradient {
             center,
             radius,
+            focal,
             stops,
-            ..
         } => {
-            let cx = (center[0] as f64 - 0.5) * bw;
-            let cy = (center[1] as f64 - 0.5) * bh;
+            let cx = x0 + (center[0] as f64) * bw;
+            let cy = y0 + (center[1] as f64) * bh;
             let r = (bw.max(bh) * 0.5 * (*radius as f64)).max(1.0) as f32;
-            let mut grad = Gradient::new_radial((cx, cy), r).with_extend(Extend::Pad);
+            let mut grad = if let Some(f) = focal {
+                let fx = x0 + (f[0] as f64) * bw;
+                let fy = y0 + (f[1] as f64) * bh;
+                Gradient::new_two_point_radial((fx, fy), 0.0, (cx, cy), r).with_extend(Extend::Pad)
+            } else {
+                Gradient::new_radial((cx, cy), r).with_extend(Extend::Pad)
+            };
             push_stops(&mut grad, stops);
             Some(grad)
         }
@@ -2113,8 +2637,8 @@ fn paint_to_peniko_gradient(paint: &Paint, bw: f64, bh: f64, alpha_mul: f32) -> 
             start_angle_deg,
             stops,
         } => {
-            let cx = (center[0] as f64 - 0.5) * bw;
-            let cy = (center[1] as f64 - 0.5) * bh;
+            let cx = x0 + (center[0] as f64) * bw;
+            let cy = y0 + (center[1] as f64) * bh;
             let a0 = start_angle_deg.to_radians();
             let a1 = a0 + std::f32::consts::TAU;
             let mut grad = Gradient::new_sweep((cx, cy), a0, a1).with_extend(Extend::Pad);
@@ -2131,8 +2655,7 @@ fn draw_paint_fill(
     fill_rule: Fill,
     tr: Affine,
     shape: &impl Shape,
-    bw: f64,
-    bh: f64,
+    bounds: Rect,
     alpha_mul: f32,
 ) {
     match paint {
@@ -2143,7 +2666,7 @@ fn draw_paint_fill(
             }
         }
         _ => {
-            if let Some(grad) = paint_to_peniko_gradient(paint, bw, bh, alpha_mul) {
+            if let Some(grad) = paint_to_peniko_gradient(paint, bounds, alpha_mul) {
                 scene.fill(fill_rule, tr, &grad, None, shape);
             }
         }
@@ -2163,6 +2686,7 @@ fn map_stroke_spec_with_width(st: &StrokeSpec, width_override: f32) -> Stroke {
         LineJoin::Round => Join::Round,
         LineJoin::Bevel => Join::Bevel,
     };
+    stroke.miter_limit = st.miter_limit.max(1.0) as f64;
     if !st.dash_array.is_empty() {
         stroke.dash_pattern = st.dash_array.iter().map(|v| *v as f64).collect::<Vec<_>>().into();
         stroke.dash_offset = st.dash_offset as f64;
@@ -2180,15 +2704,14 @@ fn draw_stroke_with_width(
     width_override: f32,
     tr: Affine,
     shape: &impl Shape,
-    bw: f64,
-    bh: f64,
+    bounds: Rect,
     alpha_mul: f32,
 ) {
     if width_override <= 0.001 {
         return;
     }
     let vstroke = map_stroke_spec_with_width(st, width_override);
-    draw_paint_stroke(scene, &st.paint, &vstroke, tr, shape, bw, bh, alpha_mul);
+    draw_paint_stroke(scene, &st.paint, &vstroke, tr, shape, bounds, alpha_mul);
 }
 
 fn draw_stroke(
@@ -2196,15 +2719,14 @@ fn draw_stroke(
     st: &StrokeSpec,
     tr: Affine,
     shape: &impl Shape,
-    bw: f64,
-    bh: f64,
+    bounds: Rect,
     alpha_mul: f32,
 ) {
     if st.width <= 0.001 {
         return;
     }
     let vstroke = map_stroke_spec(st);
-    draw_paint_stroke(scene, &st.paint, &vstroke, tr, shape, bw, bh, alpha_mul);
+    draw_paint_stroke(scene, &st.paint, &vstroke, tr, shape, bounds, alpha_mul);
 }
 
 fn draw_paint_stroke(
@@ -2213,8 +2735,7 @@ fn draw_paint_stroke(
     vstroke: &Stroke,
     tr: Affine,
     shape: &impl Shape,
-    bw: f64,
-    bh: f64,
+    bounds: Rect,
     alpha_mul: f32,
 ) {
     match paint {
@@ -2225,11 +2746,58 @@ fn draw_paint_stroke(
             }
         }
         _ => {
-            if let Some(grad) = paint_to_peniko_gradient(paint, bw, bh, alpha_mul) {
+            if let Some(grad) = paint_to_peniko_gradient(paint, bounds, alpha_mul) {
                 scene.stroke(vstroke, tr, &grad, None, shape);
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_blurred_glyph_shadow(
+    scene: &mut vello::Scene,
+    runs: &[GpuGlyphRun],
+    local_bounds: Rect,
+    text_tr: Affine,
+    sh: &DropShadow,
+    sh_color: Color,
+    runner: Option<&gpu::WgpuShaderRunner>,
+    sx_scale: f32,
+    sy_scale: f32,
+) {
+    let sh_tr = text_tr * Affine::translate((sh.offset_x as f64, sh.offset_y as f64));
+    if sh.blur > 0.5 {
+        if let Some(r) = runner {
+            let scale = ((sx_scale + sy_scale) * 0.5).clamp(0.5, 4.0) as f64;
+            let pad = (sh.blur as f64 * 2.5).ceil().max(4.0);
+            let bx0 = local_bounds.x0 - pad;
+            let by0 = local_bounds.y0 - pad;
+            let bw = (local_bounds.width() + pad * 2.0).max(1.0);
+            let bh = (local_bounds.height() + pad * 2.0).max(1.0);
+            let px_w = (bw * scale).ceil().clamp(1.0, 4096.0) as u32;
+            let px_h = (bh * scale).ceil().clamp(1.0, 4096.0) as u32;
+            let eff_sx = px_w as f64 / bw;
+            let eff_sy = px_h as f64 / bh;
+            let mut sh_scene = vello::Scene::new();
+            let off_tr = Affine::scale_non_uniform(eff_sx, eff_sy) * Affine::translate((-bx0, -by0));
+            draw_gpu_glyph_runs(&mut sh_scene, runs, off_tr, sh_color);
+            let blur_r = (sh.blur * ((eff_sx + eff_sy) * 0.5) as f32).max(0.5);
+            if let Ok(blurred) = r.render_vello_scene_with_filters_rgba(
+                &sh_scene,
+                px_w,
+                px_h,
+                Color::TRANSPARENT,
+                &[FilterEffect::Blur { radius: blur_r }],
+            ) {
+                let place_tr = sh_tr
+                    * Affine::translate((bx0, by0))
+                    * Affine::scale_non_uniform(1.0 / eff_sx, 1.0 / eff_sy);
+                draw_rgba_image_into_scene(scene, blurred, px_w, px_h, place_tr, 1.0);
+                return;
+            }
+        }
+    }
+    draw_gpu_glyph_runs(scene, runs, sh_tr, sh_color);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2255,6 +2823,9 @@ fn draw_text_node_into_scene(
     stroke: Option<&StrokeSpec>,
     background: Option<&rona_core::TextBackground>,
     shadow: Option<&DropShadow>,
+    runner: Option<&gpu::WgpuShaderRunner>,
+    sx_scale: f32,
+    sy_scale: f32,
 ) {
     let mut shown: String = text.chars().take(visible_chars).collect();
     if ellipsis {
@@ -2311,22 +2882,13 @@ fn draw_text_node_into_scene(
         rona_core::VerticalAlign::Bottom => -mh,
     };
     let text_tr = tr * Affine::translate((x_off, y_off));
-    let cl = item.transform.clip_left.clamp(0.0, 1.0) as f64;
-    let cr = item.transform.clip_right.clamp(cl as f32, 1.0) as f64;
-    let ct = item.transform.clip_top.clamp(0.0, 1.0) as f64;
-    let cb = item.transform.clip_bottom.clamp(ct as f32, 1.0) as f64;
+    let (cl, cr, ct, cb) = effective_crop_bounds(item);
     let text_cropped = cl > 0.001 || cr < 0.999 || ct > 0.001 || cb < 0.999;
     if text_cropped {
         if cr - cl <= 1e-4 || cb - ct <= 1e-4 {
             return;
         }
-        let pad = 24.0;
-        let clip_rect = Rect::new(
-            -pad + (layout_w + pad * 2.0) * cl,
-            -pad + (mh + pad * 2.0) * ct,
-            -pad + (layout_w + pad * 2.0) * cr,
-            -pad + (mh + pad * 2.0) * cb,
-        );
+        let clip_rect = Rect::new(layout_w * cl, mh * ct, layout_w * cr, mh * cb);
         scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, text_tr, &clip_rect);
     }
 
@@ -2343,10 +2905,10 @@ fn draw_text_node_into_scene(
                 };
                 let rect = Rect::new(bx0 - px, -py, bx0 + mw + px, mh + py);
                 let shape = RoundedRect::from_rect(rect, rx);
-                draw_paint_fill(scene, &bg.paint, Fill::NonZero, text_tr, &shape, rect.width(), rect.height(), 1.0);
+                draw_paint_fill(scene, &bg.paint, Fill::NonZero, text_tr, &shape, rect, 1.0);
             }
             TextBackgroundMode::PerLine => {
-                let line_h = (font_size * line_height.max(0.8)) as f64;
+                let line_h = (font_size * line_height.clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT)) as f64;
                 for (li, lm) in metrics.lines.iter().enumerate() {
                     let lw = lm.width.max(1.0) as f64;
                     let lx = match align {
@@ -2357,27 +2919,37 @@ fn draw_text_node_into_scene(
                     let ly = li as f64 * line_h;
                     let rect = Rect::new(lx - px, ly - py * 0.5, lx + lw + px, ly + line_h + py * 0.5);
                     let shape = RoundedRect::from_rect(rect, rx);
-                    draw_paint_fill(scene, &bg.paint, Fill::NonZero, text_tr, &shape, rect.width(), rect.height(), 1.0);
+                    draw_paint_fill(scene, &bg.paint, Fill::NonZero, text_tr, &shape, rect, 1.0);
                 }
             }
         }
     }
 
+    let text_bounds = Rect::new(0.0, 0.0, layout_w, mh);
     for sh in shadow.into_iter().chain(item.style.drop_shadows.iter()) {
         if let Some([r, g, b, a]) = parse_hex_rgba(&sh.color) {
             let sh_color = Color::from_rgba8(r, g, b, ((a as f32) * 0.65).round() as u8);
-            let sh_tr = text_tr * Affine::translate((sh.offset_x as f64, sh.offset_y as f64));
-            draw_gpu_glyph_runs(scene, &runs, sh_tr, sh_color);
+            draw_blurred_glyph_shadow(
+                scene,
+                &runs,
+                text_bounds,
+                text_tr,
+                sh,
+                sh_color,
+                runner,
+                sx_scale,
+                sy_scale,
+            );
         }
     }
 
     if let Some(st) = stroke {
         if st.width > 0.001 && st.align == StrokeAlign::Outside {
             let vstroke = map_stroke_spec_with_width(st, st.width * 2.0);
-            draw_gpu_glyph_runs_paint(scene, &runs, text_tr, &st.paint, mw, mh, Some(&vstroke));
+            draw_gpu_glyph_runs_paint(scene, &runs, text_tr, &st.paint, text_bounds, Some(&vstroke));
         }
     }
-    draw_gpu_glyph_runs_paint(scene, &runs, text_tr, fill, mw, mh, None);
+    draw_gpu_glyph_runs_paint(scene, &runs, text_tr, fill, text_bounds, None);
     if let Some(st) = stroke {
         if st.width > 0.001 && st.align != StrokeAlign::Outside {
             let w = if st.align == StrokeAlign::Inside {
@@ -2386,7 +2958,7 @@ fn draw_text_node_into_scene(
                 st.width
             };
             let vstroke = map_stroke_spec_with_width(st, w);
-            draw_gpu_glyph_runs_paint(scene, &runs, text_tr, &st.paint, mw, mh, Some(&vstroke));
+            draw_gpu_glyph_runs_paint(scene, &runs, text_tr, &st.paint, text_bounds, Some(&vstroke));
         }
     }
 
@@ -2403,7 +2975,7 @@ fn draw_text_node_into_scene(
                 .map(|[r, g, b, a]| Color::from_rgba8(r, g, b, a))
                 .unwrap_or(Color::WHITE),
         };
-        let line_h = (font_size * line_height.max(0.8)) as f64;
+        let line_h = (font_size * line_height.clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT)) as f64;
         let thick = (font_size as f64 * 0.07).max(1.5);
         for (li, lm) in metrics.lines.iter().enumerate() {
             let lw = lm.width.max(1.0) as f64;
@@ -2429,6 +3001,181 @@ fn draw_text_node_into_scene(
     }
 }
 
+struct RichTextSegment<'a> {
+    span: &'a rona_core::TextSpan,
+    font_size: f32,
+    width: f64,
+    height: f64,
+    runs: Vec<GpuGlyphRun>,
+}
+
+struct RichTextLine<'a> {
+    segments: Vec<RichTextSegment<'a>>,
+    width: f64,
+    height: f64,
+    max_font_size: f32,
+}
+
+struct RichTextLayout<'a> {
+    lines: Vec<RichTextLine<'a>>,
+    block_w: f64,
+    block_h: f64,
+}
+
+fn layout_richtext_lines<'a>(
+    spans: &'a [rona_core::TextSpan],
+    font_family: &str,
+    font_size: f32,
+    letter_spacing: f32,
+    line_height: f32,
+    wrap_width: Option<f32>,
+    text_reveal: f32,
+) -> RichTextLayout<'a> {
+    let base_fam = if font_family.trim().is_empty() {
+        "sans-serif"
+    } else {
+        font_family
+    };
+    let lh_mul = line_height.clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT);
+    let default_line_h = (font_size * lh_mul) as f64;
+    let total_chars: usize = spans.iter().map(|s| s.text.fallback().chars().count()).sum();
+    let mut remaining_chars =
+        ((total_chars as f32) * text_reveal.clamp(0.0, 1.0)).round() as usize;
+    let max_w = wrap_width.filter(|w| *w > 1.0).map(|w| w as f64);
+
+    let mut lines: Vec<RichTextLine<'a>> = vec![RichTextLine {
+        segments: Vec::new(),
+        width: 0.0,
+        height: default_line_h,
+        max_font_size: font_size,
+    }];
+
+    if let Ok(mut tr_lock) = TextRenderer::shared().lock() {
+        let mut shape_seg = |txt: &str, s_fam: &str, s_size: f32, s_wt: u16, italic: bool| {
+            tr_lock.shape_for_gpu_with_spacing(
+                &TextStyleSpec {
+                    text: txt,
+                    font_family: s_fam,
+                    font_size: s_size,
+                    line_height,
+                    font_weight: s_wt,
+                    italic,
+                    align: TextAlign::Left,
+                    wrap_width: None,
+                    color_rgba: [255, 255, 255, 255],
+                },
+                letter_spacing,
+            )
+        };
+
+        for span in spans {
+            if remaining_chars == 0 {
+                break;
+            }
+            let full_txt = span.text.fallback();
+            if full_txt.is_empty() {
+                continue;
+            }
+            let shown_span: String = full_txt.chars().take(remaining_chars).collect();
+            remaining_chars = remaining_chars.saturating_sub(shown_span.chars().count());
+            let s_fam = span.font_family.as_deref().unwrap_or(base_fam);
+            let s_size = span.font_size.unwrap_or(font_size).max(1.0);
+            let s_wt = span.font_weight.unwrap_or(400);
+
+            for (part_idx, part) in shown_span.split('\n').enumerate() {
+                if part_idx > 0 {
+                    lines.push(RichTextLine {
+                        segments: Vec::new(),
+                        width: 0.0,
+                        height: (s_size * lh_mul) as f64,
+                        max_font_size: s_size,
+                    });
+                }
+                if part.is_empty() {
+                    continue;
+                }
+                if let Some(limit_w) = max_w {
+                    let mut buf = String::new();
+                    for word in part.split_inclusive(' ') {
+                        let candidate = if buf.is_empty() {
+                            word.to_string()
+                        } else {
+                            format!("{buf}{word}")
+                        };
+                        let (m_cand, _) = shape_seg(&candidate, s_fam, s_size, s_wt, span.italic);
+                        let cur_line_w = lines.last().unwrap().width;
+                        if cur_line_w + (m_cand.width as f64) > limit_w
+                            && (!buf.is_empty() || cur_line_w > 0.0)
+                        {
+                            if !buf.is_empty() {
+                                let (m_buf, runs_buf) =
+                                    shape_seg(&buf, s_fam, s_size, s_wt, span.italic);
+                                let line = lines.last_mut().unwrap();
+                                line.width += m_buf.width as f64;
+                                line.height = line.height.max((s_size * lh_mul) as f64);
+                                line.max_font_size = line.max_font_size.max(s_size);
+                                line.segments.push(RichTextSegment {
+                                    span,
+                                    font_size: s_size,
+                                    width: m_buf.width as f64,
+                                    height: m_buf.height.max(s_size) as f64,
+                                    runs: runs_buf,
+                                });
+                                buf.clear();
+                            }
+                            lines.push(RichTextLine {
+                                segments: Vec::new(),
+                                width: 0.0,
+                                height: (s_size * lh_mul) as f64,
+                                max_font_size: s_size,
+                            });
+                            buf.push_str(word.trim_start());
+                        } else {
+                            buf = candidate;
+                        }
+                    }
+                    if !buf.is_empty() {
+                        let (m_buf, runs_buf) = shape_seg(&buf, s_fam, s_size, s_wt, span.italic);
+                        let line = lines.last_mut().unwrap();
+                        line.width += m_buf.width as f64;
+                        line.height = line.height.max((s_size * lh_mul) as f64);
+                        line.max_font_size = line.max_font_size.max(s_size);
+                        line.segments.push(RichTextSegment {
+                            span,
+                            font_size: s_size,
+                            width: m_buf.width as f64,
+                            height: m_buf.height.max(s_size) as f64,
+                            runs: runs_buf,
+                        });
+                    }
+                } else {
+                    let (m, runs) = shape_seg(part, s_fam, s_size, s_wt, span.italic);
+                    let line = lines.last_mut().unwrap();
+                    line.width += m.width as f64;
+                    line.height = line.height.max((s_size * lh_mul) as f64);
+                    line.max_font_size = line.max_font_size.max(s_size);
+                    line.segments.push(RichTextSegment {
+                        span,
+                        font_size: s_size,
+                        width: m.width as f64,
+                        height: m.height.max(s_size) as f64,
+                        runs,
+                    });
+                }
+            }
+        }
+    }
+
+    let max_line_w = lines.iter().map(|l| l.width).fold(0.0_f64, f64::max);
+    let block_w = max_w.unwrap_or(max_line_w).max(1.0);
+    let block_h = lines.iter().map(|l| l.height).sum::<f64>().max(default_line_h);
+    RichTextLayout {
+        lines,
+        block_w,
+        block_h,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_richtext_node_into_scene(
     scene: &mut vello::Scene,
@@ -2442,112 +3189,132 @@ fn draw_richtext_node_into_scene(
     align: TextAlign,
     vertical_align: rona_core::VerticalAlign,
     wrap_width: Option<f32>,
+    runner: Option<&gpu::WgpuShaderRunner>,
+    sx_scale: f32,
+    sy_scale: f32,
 ) {
-    let base_fam = if font_family.trim().is_empty() {
-        "sans-serif"
-    } else {
-        font_family
-    };
-    let line_h = (font_size * line_height.max(0.8)) as f64;
-    let mut shaped_spans: Vec<(TextLayoutMetrics, Vec<GpuGlyphRun>, &rona_core::TextSpan, f32)> = Vec::new();
-    let mut total_w = 0.0_f64;
-    if let Ok(mut tr_lock) = TextRenderer::shared().lock() {
-        for span in spans {
-            let txt = span.text.fallback();
-            if txt.is_empty() {
-                continue;
-            }
-            let s_fam = span.font_family.as_deref().unwrap_or(base_fam);
-            let s_size = span.font_size.unwrap_or(font_size);
-            let s_wt = span.font_weight.unwrap_or(400);
-            let (m, runs) = tr_lock.shape_for_gpu_with_spacing(
-                &TextStyleSpec {
-                    text: txt,
-                    font_family: s_fam,
-                    font_size: s_size,
-                    line_height,
-                    font_weight: s_wt,
-                    italic: span.italic,
-                    align: TextAlign::Left,
-                    wrap_width,
-                    color_rgba: [255, 255, 255, 255],
-                },
-                letter_spacing,
-            );
-            total_w += m.width as f64;
-            shaped_spans.push((m, runs, span, s_size));
-        }
-    }
+    let layout = layout_richtext_lines(
+        spans,
+        font_family,
+        font_size,
+        letter_spacing,
+        line_height,
+        wrap_width,
+        item.transform.text_reveal,
+    );
+    let block_w = layout.block_w;
+    let block_h = layout.block_h;
     let x0 = match align {
         TextAlign::Left | TextAlign::Justify => 0.0,
-        TextAlign::Center => -total_w * 0.5,
-        TextAlign::Right => -total_w,
+        TextAlign::Center => -block_w * 0.5,
+        TextAlign::Right => -block_w,
     };
     let y0 = match vertical_align {
         rona_core::VerticalAlign::Top => 0.0,
-        rona_core::VerticalAlign::Middle => -line_h * 0.5,
-        rona_core::VerticalAlign::Bottom => -line_h,
+        rona_core::VerticalAlign::Middle => -block_h * 0.5,
+        rona_core::VerticalAlign::Bottom => -block_h,
     };
-    let cl = item.transform.clip_left.clamp(0.0, 1.0) as f64;
-    let cr = item.transform.clip_right.clamp(cl as f32, 1.0) as f64;
-    let ct = item.transform.clip_top.clamp(0.0, 1.0) as f64;
-    let cb = item.transform.clip_bottom.clamp(ct as f32, 1.0) as f64;
+    let (cl, cr, ct, cb) = effective_crop_bounds(item);
     let text_cropped = cl > 0.001 || cr < 0.999 || ct > 0.001 || cb < 0.999;
     if text_cropped {
         if cr - cl <= 1e-4 || cb - ct <= 1e-4 {
             return;
         }
-        let pad = 24.0;
-        let clip_w = total_w.max(1.0);
         let clip_rect = Rect::new(
-            x0 - pad + (clip_w + pad * 2.0) * cl,
-            y0 - pad + (line_h + pad * 2.0) * ct,
-            x0 - pad + (clip_w + pad * 2.0) * cr,
-            y0 - pad + (line_h + pad * 2.0) * cb,
+            x0 + block_w * cl,
+            y0 + block_h * ct,
+            x0 + block_w * cr,
+            y0 + block_h * cb,
         );
         scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, tr, &clip_rect);
     }
 
-    let mut cursor_x = x0;
-    for (m, runs, span, s_size) in shaped_spans {
-        let span_tr = tr * Affine::translate((cursor_x, y0));
-        let sw = m.width.max(1.0) as f64;
-        let sh = m.height.max(s_size) as f64;
-        if let Some(hl_hex) = span.highlight.as_deref() {
-            if let Some([r, g, b, a]) = parse_hex_rgba(hl_hex) {
-                let hl_rect = Rect::new(-2.0, 0.0, sw + 2.0, sh);
-                scene.fill(Fill::NonZero, span_tr, Color::from_rgba8(r, g, b, a), None, &hl_rect);
+    let mut cursor_y = y0;
+    for line in &layout.lines {
+        let line_x0 = match align {
+            TextAlign::Left | TextAlign::Justify => x0,
+            TextAlign::Center => x0 + (block_w - line.width) * 0.5,
+            TextAlign::Right => x0 + (block_w - line.width),
+        };
+        let mut cursor_x = line_x0;
+        for seg in &line.segments {
+            // Baseline-align spans of different font sizes on the same line
+            let baseline_off = ((line.max_font_size - seg.font_size) as f64) * 0.80;
+            let span_tr = tr * Affine::translate((cursor_x, cursor_y + baseline_off));
+            let sw = seg.width.max(1.0);
+            let sh = seg.height.max(seg.font_size as f64);
+            let seg_bounds = Rect::new(0.0, 0.0, sw, sh);
+            if let Some(hl_hex) = seg.span.highlight.as_deref() {
+                if let Some([r, g, b, a]) = parse_hex_rgba(hl_hex) {
+                    let hl_rect = Rect::new(-2.0, 0.0, sw + 2.0, sh);
+                    scene.fill(
+                        Fill::NonZero,
+                        span_tr,
+                        Color::from_rgba8(r, g, b, a),
+                        None,
+                        &hl_rect,
+                    );
+                }
             }
+            for sh_spec in &item.style.drop_shadows {
+                if let Some([r, g, b, a]) = parse_hex_rgba(&sh_spec.color) {
+                    let sh_color = Color::from_rgba8(r, g, b, ((a as f32) * 0.65).round() as u8);
+                    draw_blurred_glyph_shadow(
+                        scene,
+                        &seg.runs,
+                        seg_bounds,
+                        span_tr,
+                        sh_spec,
+                        sh_color,
+                        runner,
+                        sx_scale,
+                        sy_scale,
+                    );
+                }
+            }
+            let default_paint = Paint::Solid("#FFFFFFFF".to_string());
+            let paint = seg
+                .span
+                .fill
+                .as_ref()
+                .map(|f| f.fallback())
+                .unwrap_or(&default_paint);
+            draw_gpu_glyph_runs_paint(scene, &seg.runs, span_tr, paint, seg_bounds, None);
+            if let Some(st) = seg.span.stroke.as_ref() {
+                if st.width > 0.001 {
+                    let vstroke = map_stroke_spec(st);
+                    draw_gpu_glyph_runs_paint(
+                        scene,
+                        &seg.runs,
+                        span_tr,
+                        &st.paint,
+                        seg_bounds,
+                        Some(&vstroke),
+                    );
+                }
+            }
+            if seg.span.underline || seg.span.strikethrough {
+                let deco_color = match paint {
+                    Paint::Solid(hex) => parse_hex_rgba(hex)
+                        .map(|[r, g, b, a]| Color::from_rgba8(r, g, b, a))
+                        .unwrap_or(Color::WHITE),
+                    _ => Color::WHITE,
+                };
+                let thick = (seg.font_size as f64 * 0.07).max(1.5);
+                let base_y = seg.font_size as f64 * 0.92;
+                if seg.span.underline {
+                    let u_rect = Rect::new(0.0, base_y + thick, sw, base_y + thick * 2.0);
+                    scene.fill(Fill::NonZero, span_tr, deco_color, None, &u_rect);
+                }
+                if seg.span.strikethrough {
+                    let sy = base_y - seg.font_size as f64 * 0.32;
+                    let s_rect = Rect::new(0.0, sy, sw, sy + thick);
+                    scene.fill(Fill::NonZero, span_tr, deco_color, None, &s_rect);
+                }
+            }
+            cursor_x += seg.width;
         }
-        let default_paint = Paint::Solid("#FFFFFFFF".to_string());
-        let paint = span.fill.as_ref().map(|f| f.fallback()).unwrap_or(&default_paint);
-        draw_gpu_glyph_runs_paint(scene, &runs, span_tr, paint, sw, sh, None);
-        if let Some(st) = span.stroke.as_ref() {
-            if st.width > 0.001 {
-                let vstroke = map_stroke_spec(st);
-                draw_gpu_glyph_runs_paint(scene, &runs, span_tr, &st.paint, sw, sh, Some(&vstroke));
-            }
-        }
-        if span.underline || span.strikethrough {
-            let deco_color = match paint {
-                Paint::Solid(hex) => parse_hex_rgba(hex)
-                    .map(|[r, g, b, a]| Color::from_rgba8(r, g, b, a))
-                    .unwrap_or(Color::WHITE),
-                _ => Color::WHITE,
-            };
-            let thick = (s_size as f64 * 0.07).max(1.5);
-            let base_y = s_size as f64 * 0.92;
-            if span.underline {
-                let u_rect = Rect::new(0.0, base_y + thick, sw, base_y + thick * 2.0);
-                scene.fill(Fill::NonZero, span_tr, deco_color, None, &u_rect);
-            }
-            if span.strikethrough {
-                let sy = base_y - s_size as f64 * 0.32;
-                let s_rect = Rect::new(0.0, sy, sw, sy + thick);
-                scene.fill(Fill::NonZero, span_tr, deco_color, None, &s_rect);
-            }
-        }
-        cursor_x += m.width as f64;
+        cursor_y += line.height;
     }
 
     if text_cropped {
@@ -2556,14 +3323,16 @@ fn draw_richtext_node_into_scene(
 }
 
 fn cached_font_blob(font_bytes: &Arc<Vec<u8>>) -> Blob<u8> {
-    static BLOB_CACHE: OnceLock<Mutex<HashMap<usize, Blob<u8>>>> = OnceLock::new();
-    let cache = BLOB_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = Arc::as_ptr(font_bytes) as usize;
-    if let Ok(mut map) = cache.lock() {
-        return map
-            .entry(key)
-            .or_insert_with(|| Blob::new(font_bytes.clone()))
-            .clone();
+    static BLOB_CACHE: OnceLock<Mutex<LruCache<Blob<u8>>>> = OnceLock::new();
+    let cache = BLOB_CACHE.get_or_init(|| Mutex::new(LruCache::new(128, 0)));
+    let key = Arc::as_ptr(font_bytes) as u64;
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(hit) = guard.get(key) {
+            return hit;
+        }
+        let blob = Blob::new(font_bytes.clone());
+        guard.insert(key, font_bytes.len(), blob.clone());
+        return blob;
     }
     Blob::new(font_bytes.clone())
 }
@@ -2596,8 +3365,7 @@ fn draw_gpu_glyph_runs_paint(
     runs: &[GpuGlyphRun],
     tr: Affine,
     paint: &Paint,
-    bw: f64,
-    bh: f64,
+    bounds: Rect,
     stroke: Option<&Stroke>,
 ) {
     match paint {
@@ -2626,7 +3394,7 @@ fn draw_gpu_glyph_runs_paint(
             }
         }
         _ => {
-            if let Some(grad) = paint_to_peniko_gradient(paint, bw, bh, 1.0) {
+            if let Some(grad) = paint_to_peniko_gradient(paint, bounds, 1.0) {
                 for run in runs {
                     let blob = cached_font_blob(&run.font_bytes);
                     let font = FontData::new(blob, run.face_index);
@@ -2653,36 +3421,38 @@ fn draw_gpu_glyph_runs_paint(
 
 fn parse_svg_path_cached(d: &str) -> Option<BezPath> {
     use std::hash::{Hash, Hasher};
-    static CACHE: OnceLock<Mutex<HashMap<u64, BezPath>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<LruCache<BezPath>>> = OnceLock::new();
     let mut h = std::collections::hash_map::DefaultHasher::new();
     d.hash(&mut h);
+    d.len().hash(&mut h);
     let key = h.finish();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock() {
-        if let Some(p) = guard.get(&key) {
-            return Some(p.clone());
+    let cache = CACHE.get_or_init(|| Mutex::new(LruCache::new(512, 0)));
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(p) = guard.get(key) {
+            return Some(p);
         }
     }
     let parsed = BezPath::from_svg(d).ok()?;
     if let Ok(mut guard) = cache.lock() {
-        if guard.len() >= 512 {
-            guard.clear();
-        }
-        guard.insert(key, parsed.clone());
+        guard.insert(key, d.len(), parsed.clone());
     }
     Some(parsed)
 }
 
 fn load_rona_cached(path: &std::path::Path) -> Option<Arc<RonaPackage>> {
+    use std::hash::{Hash, Hasher};
     use std::time::SystemTime;
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Option<SystemTime>, Arc<RonaPackage>)>>> =
+    static CACHE: OnceLock<Mutex<LruCache<(Option<SystemTime>, Arc<RonaPackage>)>>> =
         OnceLock::new();
     let mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock() {
-        if let Some((cached_mtime, pkg)) = guard.get(path) {
-            if *cached_mtime == mtime {
-                return Some(Arc::clone(pkg));
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut h);
+    let key = h.finish();
+    let cache = CACHE.get_or_init(|| Mutex::new(LruCache::new(128, 0)));
+    if let Ok(mut guard) = cache.lock() {
+        if let Some((cached_mtime, pkg)) = guard.get(key) {
+            if cached_mtime == mtime {
+                return Some(pkg);
             }
         }
     }
@@ -2691,12 +3461,31 @@ fn load_rona_cached(path: &std::path::Path) -> Option<Arc<RonaPackage>> {
     }
     let pkg = Arc::new(rona_core::load_rona(path).ok()?);
     if let Ok(mut guard) = cache.lock() {
-        if guard.len() >= 128 {
-            guard.clear();
-        }
-        guard.insert(path.to_path_buf(), (mtime, Arc::clone(&pkg)));
+        guard.insert(key, 0, (mtime, Arc::clone(&pkg)));
     }
     Some(pkg)
+}
+
+fn cached_rgba_blob(rgba: Arc<Vec<u8>>) -> Blob<u8> {
+    use std::hash::{Hash, Hasher};
+    // Because Blob<u8> retains an Arc reference to `rgba` while in the LRU cache,
+    // its pointer cannot be freed/reused until evicted, preventing ABA collisions.
+    static RGBA_BLOB_CACHE: OnceLock<Mutex<LruCache<Blob<u8>>>> = OnceLock::new();
+    let cache = RGBA_BLOB_CACHE.get_or_init(|| Mutex::new(LruCache::new(64, 512 * 1024 * 1024)));
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (Arc::as_ptr(&rgba) as usize).hash(&mut h);
+    rgba.len().hash(&mut h);
+    let key = h.finish();
+    let bytes = rgba.len();
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(hit) = guard.get(key) {
+            return hit;
+        }
+        let blob = Blob::new(rgba);
+        guard.insert(key, bytes, blob.clone());
+        return blob;
+    }
+    Blob::new(rgba)
 }
 
 fn draw_rgba_arc_into_scene(
@@ -2711,7 +3500,7 @@ fn draw_rgba_arc_into_scene(
         return;
     }
     let img_data = ImageData {
-        data: Blob::new(rgba),
+        data: cached_rgba_blob(rgba),
         format: ImageFormat::Rgba8,
         alpha_type: ImageAlphaType::Alpha,
         width,
@@ -2803,9 +3592,14 @@ impl<V: Clone> LruCache<V> {
 
 fn load_image_cached(asset_id: Uuid, path: &std::path::Path) -> Option<Arc<image::DynamicImage>> {
     use std::hash::{Hash, Hasher};
+    let meta = std::fs::metadata(path).ok();
+    let file_len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let mtime = meta.and_then(|m| m.modified().ok());
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     asset_id.hash(&mut hasher);
     path.hash(&mut hasher);
+    file_len.hash(&mut hasher);
+    mtime.hash(&mut hasher);
     let key = hasher.finish();
 
     static IMG_CACHE: OnceLock<Mutex<LruCache<Arc<image::DynamicImage>>>> = OnceLock::new();
@@ -2829,6 +3623,7 @@ fn load_image_from_bytes_cached(asset_id: Uuid, raw: &[u8]) -> Option<Arc<image:
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     asset_id.hash(&mut hasher);
     raw.len().hash(&mut hasher);
+    raw.hash(&mut hasher);
     let key = hasher.finish();
 
     static BYTES_IMG_CACHE: OnceLock<Mutex<LruCache<Arc<image::DynamicImage>>>> = OnceLock::new();
@@ -2857,6 +3652,8 @@ fn fit_resize_rgba_cached(
 ) -> Arc<Vec<u8>> {
     use std::hash::{Hash, Hasher};
 
+    let sw = img.width().max(1);
+    let sh = img.height().max(1);
     let fit_tag: u8 = match fit {
         MediaFit::Contain => 0,
         MediaFit::Cover => 1,
@@ -2867,6 +3664,8 @@ fn fit_resize_rgba_cached(
     let fy = focal_point[1].clamp(0.0, 1.0);
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     asset_id.hash(&mut hasher);
+    sw.hash(&mut hasher);
+    sh.hash(&mut hasher);
     tw.hash(&mut hasher);
     th.hash(&mut hasher);
     fit_tag.hash(&mut hasher);
@@ -2875,15 +3674,13 @@ fn fit_resize_rgba_cached(
     let key = hasher.finish();
 
     static RESIZED_CACHE: OnceLock<Mutex<LruCache<Arc<Vec<u8>>>>> = OnceLock::new();
-    let cache = RESIZED_CACHE.get_or_init(|| Mutex::new(LruCache::new(32, 96 * 1024 * 1024)));
+    let cache = RESIZED_CACHE.get_or_init(|| Mutex::new(LruCache::new(48, 256 * 1024 * 1024)));
     if let Ok(mut guard) = cache.lock() {
         if let Some(hit) = guard.get(key) {
             return hit;
         }
     }
 
-    let sw = img.width().max(1);
-    let sh = img.height().max(1);
     let (rw, rh, ox, oy) = match fit {
         MediaFit::Fill => (tw, th, 0i32, 0i32),
         MediaFit::Contain => {
@@ -2908,22 +3705,29 @@ fn fit_resize_rgba_cached(
     } else {
         image::imageops::resize(img, rw, rh, image::imageops::FilterType::Triangle)
     };
-    let mut out = vec![0u8; (tw as usize) * (th as usize) * 4];
-    for y in 0..rh {
-        let dy = y as i32 + oy;
-        if dy < 0 || dy >= th as i32 {
-            continue;
-        }
-        for x in 0..rw {
-            let dx = x as i32 + ox;
-            if dx < 0 || dx >= tw as i32 {
-                continue;
+    let out = if rw == tw && rh == th && ox == 0 && oy == 0 {
+        resized.into_raw()
+    } else {
+        let mut out = vec![0u8; (tw as usize) * (th as usize) * 4];
+        let src_raw = resized.as_raw();
+        let x_start = (-ox).max(0) as u32;
+        let x_end = (tw as i32 - ox).min(rw as i32).max(0) as u32;
+        let y_start = (-oy).max(0) as u32;
+        let y_end = (th as i32 - oy).min(rh as i32).max(0) as u32;
+        if x_start < x_end && y_start < y_end {
+            let copy_bytes = (x_end - x_start) as usize * 4;
+            let dst_x = (x_start as i32 + ox) as usize;
+            let src_x = x_start as usize;
+            for y in y_start..y_end {
+                let dy = (y as i32 + oy) as usize;
+                let src_off = (y as usize * rw as usize + src_x) * 4;
+                let dst_off = (dy * tw as usize + dst_x) * 4;
+                out[dst_off..dst_off + copy_bytes]
+                    .copy_from_slice(&src_raw[src_off..src_off + copy_bytes]);
             }
-            let p = resized.get_pixel(x, y);
-            let idx = ((dy as u32 * tw + dx as u32) * 4) as usize;
-            out[idx..idx + 4].copy_from_slice(&p.0);
         }
-    }
+        out
+    };
 
     let bytes = out.len();
     let arc = Arc::new(out);

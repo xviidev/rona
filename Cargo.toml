@@ -3,7 +3,6 @@ resolver = "2"
 members = [
     "crates/rona-core",
     "crates/rona-render",
-    "crates/rona-text",
     "crates/rona-media",
     "crates/rona-mcp",
     "crates/rona-forma",
@@ -24,7 +23,6 @@ license = "MIT OR Apache-2.0"
 # Internal domain crates
 rona-core = { path = "crates/rona-core" }
 rona-render = { path = "crates/rona-render" }
-rona-text = { path = "crates/rona-text" }
 rona-media = { path = "crates/rona-media" }
 rona-mcp = { path = "crates/rona-mcp" }
 rona-forma = { path = "crates/rona-forma" }

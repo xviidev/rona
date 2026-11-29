@@ -2,6 +2,7 @@ pub mod audio;
 pub mod clip;
 pub mod document;
 pub mod elements;
+pub mod export;
 pub mod mask;
 pub mod media;
 pub mod projects;

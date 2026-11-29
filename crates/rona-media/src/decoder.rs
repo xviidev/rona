@@ -31,14 +31,28 @@ impl VideoDecoder {
             .stderr(Stdio::null())
             .spawn()?;
 
-        let mut stdout = child.stdout.take().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::Other, "Gagal membuka pipe stdout FFmpeg")
-        })?;
+        let mut stdout = match child.stdout.take() {
+            Some(s) => s,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "Gagal membuka pipe stdout FFmpeg",
+                ));
+            }
+        };
 
         let expected_size = (target_width * target_height * 4) as usize;
         let mut buffer = vec![0u8; expected_size];
-        stdout.read_exact(&mut buffer)?;
+        if let Err(e) = stdout.read_exact(&mut buffer) {
+            drop(stdout);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
 
+        drop(stdout);
         let _ = child.wait();
         Ok(buffer)
     }

@@ -32,6 +32,7 @@ pub enum DockSection {
     Audio,
     Document,
     Projects,
+    Export,
 }
 
 impl DockSection {
@@ -44,6 +45,7 @@ impl DockSection {
             Self::Audio => "Audio",
             Self::Document => "Dokumen",
             Self::Projects => "Proyek",
+            Self::Export => "Ekspor",
         }
     }
 }
@@ -83,6 +85,10 @@ pub struct ReelUiState {
     pub mask_gizmo_active: bool,
     pub selected_mask_id: Option<Uuid>,
     pub transition_boundary: Option<(Uuid, Uuid, f64)>,
+    pub export_settings: rona_reel::ExportSettings,
+    pub export_in_progress: bool,
+    pub export_progress_pct: f32,
+    pub export_status: String,
 }
 
 impl Default for ReelUiState {
@@ -104,6 +110,10 @@ impl Default for ReelUiState {
             mask_gizmo_active: false,
             selected_mask_id: None,
             transition_boundary: None,
+            export_settings: rona_reel::ExportSettings::default(),
+            export_in_progress: false,
+            export_progress_pct: 0.0,
+            export_status: String::new(),
         }
     }
 }
@@ -169,6 +179,8 @@ pub struct ReelActions {
     pub toggle_keyframe: bool,
     /// `(track_idx, clip_id, prop, value)`
     pub toggle_prop_keyframe: Option<(usize, Uuid, rona_core::AnimProp, f32)>,
+    /// `(track_idx, clip_id, mask_node_id, prop, value)`
+    pub toggle_mask_prop_keyframe: Option<(usize, Uuid, Uuid, rona_core::AnimProp, f32)>,
     /// `(track_idx, clip_id, kf_idx, new_local_time)`
     pub move_keyframe: Option<(usize, Uuid, usize, f64)>,
     /// `(track_idx, clip_id, muted, reversed)`

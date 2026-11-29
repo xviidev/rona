@@ -1,6 +1,6 @@
 use rona_media::RealMediaAsset;
 use rona_reel::ReelWorkspace;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,6 +9,63 @@ use uuid::Uuid;
 
 const SAMPLE_RATE: u32 = 44_100;
 const CHANNELS: u16 = 2;
+const CHUNK_FRAMES: usize = 1764; // 40ms @ 44100 Hz
+const BUF_COUNT: usize = 3;
+const PREBUFFER_LATENCY_SECS: f64 = (BUF_COUNT * CHUNK_FRAMES) as f64 / SAMPLE_RATE as f64;
+
+const MAX_PCM_CACHE_ENTRIES: usize = 16;
+const MAX_PCM_CACHE_BYTES: usize = 256 * 1024 * 1024; // 256 MB
+
+#[derive(Default)]
+struct PcmCache {
+    entries: HashMap<Uuid, Arc<Vec<i16>>>,
+    lru: VecDeque<Uuid>,
+    total_bytes: usize,
+}
+
+impl PcmCache {
+    fn get(&mut self, id: &Uuid) -> Option<Arc<Vec<i16>>> {
+        let samples = self.entries.get(id).cloned()?;
+        if let Some(pos) = self.lru.iter().position(|k| k == id) {
+            self.lru.remove(pos);
+        }
+        self.lru.push_back(*id);
+        Some(samples)
+    }
+
+    fn insert(&mut self, id: Uuid, samples: Arc<Vec<i16>>) {
+        let new_bytes = samples.len() * std::mem::size_of::<i16>();
+        if let Some(old) = self.entries.remove(&id) {
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(old.len() * std::mem::size_of::<i16>());
+            if let Some(pos) = self.lru.iter().position(|k| *k == id) {
+                self.lru.remove(pos);
+            }
+        }
+        while !self.lru.is_empty()
+            && (self.entries.len() >= MAX_PCM_CACHE_ENTRIES
+                || self.total_bytes + new_bytes > MAX_PCM_CACHE_BYTES)
+        {
+            if let Some(evict_id) = self.lru.pop_front() {
+                if let Some(evicted) = self.entries.remove(&evict_id) {
+                    self.total_bytes = self
+                        .total_bytes
+                        .saturating_sub(evicted.len() * std::mem::size_of::<i16>());
+                }
+            }
+        }
+        self.total_bytes += new_bytes;
+        self.entries.insert(id, samples);
+        self.lru.push_back(id);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.lru.clear();
+        self.total_bytes = 0;
+    }
+}
 
 #[derive(Clone)]
 struct AudioSegment {
@@ -17,6 +74,9 @@ struct AudioSegment {
     in_point: f64,
     speed: f64,
     volume: f32,
+    fade_in: f64,
+    fade_out: f64,
+    pan: f32,
     reversed: bool,
     samples: Arc<Vec<i16>>, // interleaved stereo s16le @ 44100 Hz
 }
@@ -30,10 +90,10 @@ struct SharedAudioState {
 
 pub struct AudioPreviewPlayer {
     state: Arc<Mutex<SharedAudioState>>,
-    pcm_cache: Arc<Mutex<HashMap<Uuid, Arc<Vec<i16>>>>>,
+    pcm_cache: Arc<Mutex<PcmCache>>,
     decoding: Arc<Mutex<HashSet<Uuid>>>,
     shutdown: Arc<AtomicBool>,
-    _worker: Option<std::thread::JoinHandle<()>>,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl AudioPreviewPlayer {
@@ -54,10 +114,10 @@ impl AudioPreviewPlayer {
 
         Self {
             state,
-            pcm_cache: Arc::new(Mutex::new(HashMap::new())),
+            pcm_cache: Arc::new(Mutex::new(PcmCache::default())),
             decoding: Arc::new(Mutex::new(HashSet::new())),
             shutdown,
-            _worker: Some(worker),
+            worker: Some(worker),
         }
     }
 
@@ -65,6 +125,16 @@ impl AudioPreviewPlayer {
         if let Ok(mut st) = self.state.lock() {
             st.is_playing = false;
             st.reset_requested = true;
+        }
+    }
+
+    pub fn clear_cache(&mut self) {
+        self.stop_all();
+        if let Ok(mut st) = self.state.lock() {
+            st.segments.clear();
+        }
+        if let Ok(mut cache) = self.pcm_cache.lock() {
+            cache.clear();
         }
     }
 
@@ -103,16 +173,20 @@ impl AudioPreviewPlayer {
                         .pcm_cache
                         .lock()
                         .ok()
-                        .and_then(|c| c.get(&aid).cloned());
+                        .and_then(|mut c| c.get(&aid));
 
                     if let Some(samples) = cached {
                         if !samples.is_empty() {
+                            let (fade_in, fade_out, pan) = rona_reel::clip_audio_params(clip);
                             segments.push(AudioSegment {
                                 start_time: clip.timing.start,
                                 end_time: clip.timing.start + dur,
                                 in_point: rona_reel::clip_in_point(clip).max(0.0),
                                 speed: rona_reel::clip_speed(clip).max(0.1),
                                 volume: vol,
+                                fade_in: fade_in.max(0.0),
+                                fade_out: fade_out.max(0.0),
+                                pan: pan.clamp(-1.0, 1.0),
                                 reversed: rona_reel::clip_reversed(clip),
                                 samples,
                             });
@@ -126,9 +200,11 @@ impl AudioPreviewPlayer {
 
         if let Ok(mut st) = self.state.lock() {
             let was_playing = st.is_playing;
-            let drift = (st.play_time - current_time).abs();
+            // `st.play_time` is the mix write-ahead cursor, ahead of audible output by queued pre-buffers.
+            let audible_time = (st.play_time - PREBUFFER_LATENCY_SECS).max(0.0);
+            let drift = (audible_time - current_time).abs();
             st.segments = segments;
-            if !was_playing || drift > 0.15 {
+            if !was_playing || drift > 0.25 {
                 st.play_time = current_time;
                 st.reset_requested = true;
             }
@@ -163,6 +239,9 @@ impl Drop for AudioPreviewPlayer {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Relaxed);
         self.stop_all();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -215,15 +294,33 @@ fn mix_chunk(state: &mut SharedAudioState, out: &mut [i16], frames: usize) {
             if t < seg.start_time || t >= seg.end_time {
                 continue;
             }
-            let src_t = if seg.reversed {
-                seg.in_point + (seg.end_time - t).max(0.0) * seg.speed
+            let local_t = t - seg.start_time;
+            let rem_t = seg.end_time - t;
+            let mut env = 1.0_f32;
+            if seg.fade_in > 0.001 && local_t < seg.fade_in {
+                env *= (local_t / seg.fade_in).clamp(0.0, 1.0) as f32;
+            }
+            if seg.fade_out > 0.001 && rem_t < seg.fade_out {
+                env *= (rem_t / seg.fade_out).clamp(0.0, 1.0) as f32;
+            }
+            let p = seg.pan.clamp(-1.0, 1.0);
+            let (pan_l, pan_r) = if p < 0.0 {
+                (1.0_f32, (1.0 + p).clamp(0.0, 1.0).sqrt())
+            } else if p > 0.0 {
+                ((1.0 - p).clamp(0.0, 1.0).sqrt(), 1.0_f32)
             } else {
-                seg.in_point + (t - seg.start_time) * seg.speed
+                (1.0_f32, 1.0_f32)
+            };
+            let src_t = if seg.reversed {
+                seg.in_point + rem_t.max(0.0) * seg.speed
+            } else {
+                seg.in_point + local_t * seg.speed
             };
             let s_idx = (src_t * SAMPLE_RATE as f64) as usize * 2;
             if s_idx + 1 < seg.samples.len() {
-                acc_l += seg.samples[s_idx] as f32 * seg.volume;
-                acc_r += seg.samples[s_idx + 1] as f32 * seg.volume;
+                let gain = seg.volume * env;
+                acc_l += seg.samples[s_idx] as f32 * gain * pan_l;
+                acc_r += seg.samples[s_idx + 1] as f32 * gain * pan_r;
             }
         }
         out[f * 2] = acc_l.round().clamp(-32767.0, 32767.0) as i16;
@@ -297,8 +394,6 @@ fn audio_thread_loop(state: Arc<Mutex<SharedAudioState>>, shutdown: Arc<AtomicBo
         return;
     }
 
-    const CHUNK_FRAMES: usize = 1764; // 40ms @ 44100 Hz
-    const BUF_COUNT: usize = 3;
     let mut bufs: Vec<Vec<i16>> = (0..BUF_COUNT)
         .map(|_| vec![0i16; CHUNK_FRAMES * 2])
         .collect();

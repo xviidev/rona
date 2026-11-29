@@ -1,7 +1,9 @@
 use rona_core::{parse_hex_rgba, FilterEffect, TransitionKind};
+use std::collections::HashMap;
 use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
@@ -32,6 +34,7 @@ struct ReusableBuffers {
     capacity: u64,
     pixel_buf: wgpu::Buffer,
     aux_buf: wgpu::Buffer,
+    src_a_buf: wgpu::Buffer,
     f32_buf_a: wgpu::Buffer,
     f32_buf_b: wgpu::Buffer,
     param_buf: wgpu::Buffer,
@@ -41,12 +44,114 @@ struct ReusableBuffers {
 
 const UNIFORM_STRIDE: u64 = 256;
 const MAX_BATCH_PASSES: usize = 64;
+const VELLO_TARGET_POOL_CAP: usize = 8;
+const PIPELINE_CACHE_CAP: usize = 64;
 
 struct VelloTarget {
-    width: u32,
-    height: u32,
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
+    last_used: u64,
+}
+
+struct VelloTargetPool {
+    targets: HashMap<(u32, u32), VelloTarget>,
+    tick: u64,
+}
+
+impl VelloTargetPool {
+    fn new() -> Self {
+        Self {
+            targets: HashMap::new(),
+            tick: 0,
+        }
+    }
+
+    fn get_or_create(&mut self, device: &wgpu::Device, w: u32, h: u32) -> &wgpu::TextureView {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let key = (w, h);
+        if !self.targets.contains_key(&key) {
+            if self.targets.len() >= VELLO_TARGET_POOL_CAP {
+                if let Some((&oldest_key, _)) =
+                    self.targets.iter().min_by_key(|(_, entry)| entry.last_used)
+                {
+                    self.targets.remove(&oldest_key);
+                }
+            }
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("rona_vello_target"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                usage: wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            self.targets.insert(
+                key,
+                VelloTarget {
+                    _texture: texture,
+                    view,
+                    last_used: tick,
+                },
+            );
+        }
+        let entry = self.targets.get_mut(&key).unwrap();
+        entry.last_used = tick;
+        &entry.view
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct PipelineKey {
+    source_hash: u64,
+    source_len: usize,
+    binding_flags: u8,
+}
+
+struct PipelineLruCache {
+    entries: HashMap<PipelineKey, (u64, Arc<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>)>,
+    tick: u64,
+}
+
+impl PipelineLruCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            tick: 0,
+        }
+    }
+
+    fn get(&mut self, key: PipelineKey) -> Option<Arc<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let entry = self.entries.get_mut(&key)?;
+        entry.0 = tick;
+        Some(Arc::clone(&entry.1))
+    }
+
+    fn insert(
+        &mut self,
+        key: PipelineKey,
+        value: Arc<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>,
+    ) {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        if !self.entries.contains_key(&key) && self.entries.len() >= PIPELINE_CACHE_CAP {
+            if let Some((&oldest_key, _)) = self.entries.iter().min_by_key(|(_, (t, _))| *t) {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(key, (tick, value));
+    }
 }
 
 const TEX_TO_STRAIGHT_WGSL: &str = r#"
@@ -64,7 +169,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var rgb = vec3<f32>(0.0);
     if (a >= 0.999) {
         rgb = c.rgb;
-    } else if (a > 0.008) {
+    } else if (a > 0.002) {
         rgb = clamp(c.rgb / a, vec3<f32>(0.0), vec3<f32>(1.0));
     }
     let r = u32(round(rgb.r * 255.0));
@@ -113,16 +218,27 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         dst_f32[idx] = vec4<f32>(c.rgb * c.a, c.a);
     } else if (op == 1u || op == 2u) {
         let sigma = max(params.w, 0.35);
-        let r = i32(clamp(ceil(sigma * 2.5), 1.0, 128.0));
-        let inv_2s2 = -0.5 / (sigma * sigma);
-        var sum = vec4<f32>(0.0);
-        var w_sum = 0.0;
-        for (var d = -r; d <= r; d = d + 1) {
-            let wg = exp(f32(d * d) * inv_2s2);
-            let sx = select(i32(gid.x), clamp(i32(gid.x) + d, 0, i32(w) - 1), op == 1u);
-            let sy = select(i32(gid.y), clamp(i32(gid.y) + d, 0, i32(h) - 1), op == 2u);
-            sum = sum + src_f32[u32(sy) * w + u32(sx)] * wg;
-            w_sum = w_sum + wg;
+        let r = i32(clamp(ceil(sigma * 2.5), 1.0, 64.0));
+        let inv_2sigma2 = 1.0 / (2.0 * sigma * sigma);
+        var sum = src_f32[idx];
+        var w_sum = 1.0;
+        let gx = i32(gid.x);
+        let gy = i32(gid.y);
+        let max_x = i32(w) - 1;
+        let max_y = i32(h) - 1;
+        for (var d = 1; d <= r; d = d + 1) {
+            let wg = exp(-f32(d * d) * inv_2sigma2);
+            if (op == 1u) {
+                let sx_pos = clamp(gx + d, 0, max_x);
+                let sx_neg = clamp(gx - d, 0, max_x);
+                let row_off = gid.y * w;
+                sum = sum + (src_f32[row_off + u32(sx_pos)] + src_f32[row_off + u32(sx_neg)]) * wg;
+            } else {
+                let sy_pos = clamp(gy + d, 0, max_y);
+                let sy_neg = clamp(gy - d, 0, max_y);
+                sum = sum + (src_f32[u32(sy_pos) * w + gid.x] + src_f32[u32(sy_neg) * w + gid.x]) * wg;
+            }
+            w_sum = w_sum + wg * 2.0;
         }
         dst_f32[idx] = sum / max(w_sum, 1e-6);
     } else if (op == 3u) {
@@ -141,8 +257,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let glow_rgb = extra[0].rgb;
         let intensity = clamp(params.w, 0.0, 2.0);
         let halo_a = clamp(halo.a, 0.0, 1.0);
-        let out_rgb = clamp(orig.rgb + glow_rgb * (halo_a * intensity), vec3<f32>(0.0), vec3<f32>(1.0));
-        let out_a = max(orig.a, halo_a * min(intensity, 1.0));
+        let glow_a = clamp(halo_a * min(intensity, 1.0), 0.0, 1.0);
+        let out_a = clamp(orig.a + glow_a * (1.0 - orig.a), 0.0, 1.0);
+        let out_pre = orig.rgb * orig.a + glow_rgb * (halo_a * intensity);
+        var out_rgb = vec3<f32>(0.0);
+        if (out_a >= 0.999) {
+            out_rgb = clamp(out_pre, vec3<f32>(0.0), vec3<f32>(1.0));
+        } else if (out_a > 0.002) {
+            out_rgb = clamp(out_pre / out_a, vec3<f32>(0.0), vec3<f32>(1.0));
+        }
         px_u32[idx] = pack_rgba(vec4<f32>(out_rgb, out_a));
     } else if (op == 5u) {
         let dist = max(params.w, 1.0);
@@ -240,17 +363,21 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             sum = sum + unpack_rgba(src_copy[u32(sy) * w + u32(sx)]);
         }
         c = sum / count;
-    } else if (kind == 10u) { // Sharpen
+    } else if (kind == 10u) { // Sharpen (alpha-weighted)
         let x0 = u32(max(i32(gid.x) - 1, 0));
         let x1 = min(gid.x + 1u, w - 1u);
         let y0 = u32(max(i32(gid.y) - 1, 0));
         let y1 = min(gid.y + 1u, h - 1u);
-        let avg = (unpack_rgba(src_copy[y0 * w + gid.x]).rgb
-            + unpack_rgba(src_copy[y1 * w + gid.x]).rgb
-            + unpack_rgba(src_copy[gid.y * w + x0]).rgb
-            + unpack_rgba(src_copy[gid.y * w + x1]).rgb) * 0.25;
-        c = vec4<f32>(c.rgb + (c.rgb - avg) * v0, c.a);
-    } else if (kind == 11u) { // ChromaticAberration
+        let n0 = unpack_rgba(src_copy[y0 * w + gid.x]);
+        let n1 = unpack_rgba(src_copy[y1 * w + gid.x]);
+        let n2 = unpack_rgba(src_copy[gid.y * w + x0]);
+        let n3 = unpack_rgba(src_copy[gid.y * w + x1]);
+        let w_sum = n0.a + n1.a + n2.a + n3.a;
+        if (w_sum > 0.002 && c.a > 0.002) {
+            let avg = (n0.rgb * n0.a + n1.rgb * n1.a + n2.rgb * n2.a + n3.rgb * n3.a) / w_sum;
+            c = vec4<f32>(c.rgb + (c.rgb - avg) * v0, c.a);
+        }
+    } else if (kind == 11u) { // ChromaticAberration (alpha-weighted)
         let rad = radians(extra[0].x);
         let dx = i32(round(cos(rad) * v0));
         let dy = i32(round(sin(rad) * v0));
@@ -258,13 +385,37 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let ry = u32(clamp(i32(gid.y) + dy, 0, i32(h) - 1));
         let bx = u32(clamp(i32(gid.x) - dx, 0, i32(w) - 1));
         let by = u32(clamp(i32(gid.y) - dy, 0, i32(h) - 1));
-        c.r = unpack_rgba(src_copy[ry * w + rx]).r;
-        c.b = unpack_rgba(src_copy[by * w + bx]).b;
-    } else if (kind == 12u) { // Noise
-        var h0 = (gid.x * 374761393u) ^ (gid.y * 668265263u) ^ 0x9e3779b9u;
+        let sr = unpack_rgba(src_copy[ry * w + rx]);
+        let sb = unpack_rgba(src_copy[by * w + bx]);
+        let out_a = max(c.a, max(sr.a, sb.a));
+        if (out_a > 0.002) {
+            let pr = sr.r * sr.a;
+            let pg = c.g * c.a;
+            let pb = sb.b * sb.a;
+            c = vec4<f32>(
+                clamp(pr / out_a, 0.0, 1.0),
+                clamp(pg / out_a, 0.0, 1.0),
+                clamp(pb / out_a, 0.0, 1.0),
+                out_a,
+            );
+        }
+    } else if (kind == 12u) { // Noise (mono & RGB with seed)
+        let mono = extra[0].x > 0.5;
+        let seed = u32(extra[0].y);
+        var h0 = (gid.x * 374761393u) ^ (gid.y * 668265263u) ^ (seed * 2246822519u) ^ 0x9e3779b9u;
         h0 = (h0 ^ (h0 >> 13u)) * 1274126177u;
         let n0 = (f32(h0 & 255u) / 255.0 - 0.5) * v0;
-        c = vec4<f32>(c.rgb + vec3<f32>(n0), c.a);
+        if (mono) {
+            c = vec4<f32>(c.rgb + vec3<f32>(n0), c.a);
+        } else {
+            var h1 = h0 ^ 0x85ebca6bu;
+            h1 = (h1 ^ (h1 >> 13u)) * 1274126177u;
+            var h2 = h1 ^ 0xc2b2ae35u;
+            h2 = (h2 ^ (h2 >> 13u)) * 1274126177u;
+            let n1 = (f32(h1 & 255u) / 255.0 - 0.5) * v0;
+            let n2 = (f32(h2 & 255u) / 255.0 - 0.5) * v0;
+            c = vec4<f32>(c.rgb + vec3<f32>(n0, n1, n2), c.a);
+        }
     } else if (kind == 13u) { // Glow
         c = vec4<f32>(c.rgb + extra[0].rgb * (v0 * 0.35), c.a);
     } else if (kind == 14u) { // ColorAdjust
@@ -320,6 +471,7 @@ const TRANSITION_COMPUTE_WGSL: &str = r#"
 @group(0) @binding(1) var<uniform> params: vec4<f32>;
 @group(0) @binding(2) var<uniform> extra: array<vec4<f32>, 4>;
 @group(0) @binding(3) var<storage, read_write> buf_b: array<u32>;
+@group(0) @binding(4) var<storage, read> buf_a: array<u32>;
 
 fn unpack_rgba(p: u32) -> vec4<f32> {
     return vec4<f32>(
@@ -339,6 +491,20 @@ fn pack_rgba(c: vec4<f32>) -> u32 {
     return r | (g << 8u) | (b << 16u) | (a << 24u);
 }
 
+fn mix_straight_rgba(a: vec4<f32>, b: vec4<f32>, t: f32) -> vec4<f32> {
+    let pa = vec4<f32>(a.rgb * a.a, a.a);
+    let pb = vec4<f32>(b.rgb * b.a, b.a);
+    let pm = mix(pa, pb, t);
+    let out_a = clamp(pm.a, 0.0, 1.0);
+    var rgb = vec3<f32>(0.0);
+    if (out_a >= 0.999) {
+        rgb = pm.rgb;
+    } else if (out_a > 0.002) {
+        rgb = clamp(pm.rgb / out_a, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    return vec4<f32>(rgb, out_a);
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = u32(params.x);
@@ -348,35 +514,45 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let kind = u32(params.z + 0.5);
     let p = clamp(params.w, 0.0, 1.0);
     let dir_deg = extra[0].x;
-    let a_px = unpack_rgba(out_pixels[idx]);
+    let a_px = unpack_rgba(buf_a[idx]);
     let b_px = unpack_rgba(buf_b[idx]);
-    var res = mix(a_px.rgb, b_px.rgb, p);
+    var res = mix_straight_rgba(a_px, b_px, p);
 
     if (kind == 1u || kind == 2u) { // DipToBlack (1) / DipToWhite (2)
         let target_val = select(0.0, 1.0, kind == 2u);
+        let dip_col = vec4<f32>(vec3<f32>(target_val), 1.0);
         if (p < 0.5) {
-            res = mix(vec3<f32>(target_val), a_px.rgb, clamp(1.0 - p * 2.0, 0.0, 1.0));
+            res = mix_straight_rgba(dip_col, a_px, clamp(1.0 - p * 2.0, 0.0, 1.0));
         } else {
-            res = mix(vec3<f32>(target_val), b_px.rgb, clamp((p - 0.5) * 2.0, 0.0, 1.0));
+            res = mix_straight_rgba(dip_col, b_px, clamp((p - 0.5) * 2.0, 0.0, 1.0));
         }
-    } else if (kind == 3u) { // Wipe
+    } else if (kind == 3u) { // Wipe (arbitrary direction_deg)
         let rad = radians(dir_deg);
+        let cd = cos(rad);
+        let sd = sin(rad);
         let nx = f32(gid.x) / max(f32(w), 1.0) - 0.5;
         let ny = f32(gid.y) / max(f32(h), 1.0) - 0.5;
-        let proj = nx * cos(rad) + ny * sin(rad) + 0.5;
-        res = select(a_px.rgb, b_px.rgb, proj <= p);
-    } else if (kind == 4u || kind == 5u) { // Slide (4) / Push (5)
-        let sign_v = select(-1.0, 1.0, dir_deg > 90.0 && dir_deg < 270.0);
-        let shift_b = i32(round(f32(w) * (1.0 - p) * sign_v));
-        let shift_a = select(0, i32(round(-f32(w) * p * sign_v)), kind == 5u);
-        let bx = i32(gid.x) - shift_b;
-        let ax = i32(gid.x) - shift_a;
-        if (bx >= 0 && bx < i32(w)) {
-            res = unpack_rgba(buf_b[gid.y * w + u32(bx)]).rgb;
-        } else if (ax >= 0 && ax < i32(w)) {
-            res = unpack_rgba(out_pixels[gid.y * w + u32(ax)]).rgb;
+        let max_proj = max(abs(cd) + abs(sd), 1e-4);
+        let proj = (nx * cd + ny * sd) / max_proj + 0.5;
+        res = select(a_px, b_px, proj <= p);
+    } else if (kind == 4u || kind == 5u) { // Slide (4) / Push (5) with arbitrary direction_deg
+        let rad = radians(dir_deg);
+        let dx = cos(rad);
+        let dy = sin(rad);
+        let shift_bx = i32(round(-f32(w) * (1.0 - p) * dx));
+        let shift_by = i32(round(-f32(h) * (1.0 - p) * dy));
+        let shift_ax = select(0, i32(round(f32(w) * p * dx)), kind == 5u);
+        let shift_ay = select(0, i32(round(f32(h) * p * dy)), kind == 5u);
+        let bx = i32(gid.x) - shift_bx;
+        let by = i32(gid.y) - shift_by;
+        let ax = i32(gid.x) - shift_ax;
+        let ay = i32(gid.y) - shift_ay;
+        if (bx >= 0 && bx < i32(w) && by >= 0 && by < i32(h)) {
+            res = unpack_rgba(buf_b[u32(by) * w + u32(bx)]);
+        } else if (ax >= 0 && ax < i32(w) && ay >= 0 && ay < i32(h)) {
+            res = unpack_rgba(buf_a[u32(ay) * w + u32(ax)]);
         } else {
-            res = vec3<f32>(0.0);
+            res = vec4<f32>(0.0);
         }
     } else if (kind == 6u || kind == 7u) { // ZoomIn (6) / ZoomOut (7)
         let scale_a = select(1.0 - 0.35 * p, 1.0 + 0.35 * p, kind == 6u);
@@ -387,22 +563,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let ay = i32(round((f32(gid.y) - cy) / max(scale_a, 0.05) + cy));
         let bx = i32(round((f32(gid.x) - cx) / max(scale_b, 0.05) + cx));
         let by = i32(round((f32(gid.y) - cy) / max(scale_b, 0.05) + cy));
-        var ca = vec3<f32>(0.0);
-        var cb = vec3<f32>(0.0);
+        var ca = vec4<f32>(0.0);
+        var cb = vec4<f32>(0.0);
         if (ax >= 0 && ax < i32(w) && ay >= 0 && ay < i32(h)) {
-            ca = unpack_rgba(out_pixels[u32(ay) * w + u32(ax)]).rgb;
+            ca = unpack_rgba(buf_a[u32(ay) * w + u32(ax)]);
         }
         if (bx >= 0 && bx < i32(w) && by >= 0 && by < i32(h)) {
-            cb = unpack_rgba(buf_b[u32(by) * w + u32(bx)]).rgb;
+            cb = unpack_rgba(buf_b[u32(by) * w + u32(bx)]);
         }
-        res = mix(ca, cb, p);
+        res = mix_straight_rgba(ca, cb, p);
     } else if (kind == 8u) { // Glitch
         let jitter = i32(round(sin(p * 28.0) * 18.0 * (1.0 - p)));
         let row_j = select(-jitter, jitter, ((gid.y / 12u) % 2u) == 0u);
         let sx = u32(clamp(i32(gid.x) + row_j, 0, i32(w) - 1));
-        res = mix(a_px.rgb, unpack_rgba(buf_b[gid.y * w + sx]).rgb, p);
+        res = mix_straight_rgba(a_px, unpack_rgba(buf_b[gid.y * w + sx]), p);
     }
-    out_pixels[idx] = pack_rgba(vec4<f32>(res, 1.0));
+    out_pixels[idx] = pack_rgba(res);
 }
 "#;
 
@@ -415,15 +591,16 @@ pub struct WgpuShaderRunner {
     device: wgpu::Device,
     queue: wgpu::Queue,
     vello_renderer: Mutex<vello::Renderer>,
-    vello_target: Mutex<Option<VelloTarget>>,
-    pipeline_cache: Mutex<Vec<(u64, Arc<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>)>>,
+    vello_targets: Mutex<VelloTargetPool>,
+    pipeline_cache: Mutex<PipelineLruCache>,
     tex_copy_pipe: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     gauss_pipe: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     scratch_buffers: Mutex<Option<ReusableBuffers>>,
     /// Menyerialkan setiap operasi publik (upload -> dispatch -> readback) karena semuanya
     /// berbagi `pixel_buf`/`aux_buf`; tanpa ini thread paralel bisa saling menimpa frame.
     op_lock: Mutex<()>,
-    readback_count: std::sync::atomic::AtomicU64,
+    readback_count: AtomicU64,
+    noise_seed: AtomicU32,
 }
 impl WgpuShaderRunner {
     pub fn shared() -> Option<&'static Self> {
@@ -468,13 +645,14 @@ impl WgpuShaderRunner {
             device,
             queue,
             vello_renderer: Mutex::new(vello_renderer),
-            vello_target: Mutex::new(None),
-            pipeline_cache: Mutex::new(Vec::new()),
+            vello_targets: Mutex::new(VelloTargetPool::new()),
+            pipeline_cache: Mutex::new(PipelineLruCache::new()),
             tex_copy_pipe,
             gauss_pipe,
             scratch_buffers: Mutex::new(None),
             op_lock: Mutex::new(()),
-            readback_count: std::sync::atomic::AtomicU64::new(0),
+            readback_count: AtomicU64::new(0),
+            noise_seed: AtomicU32::new(1),
         })
     }
 
@@ -485,8 +663,7 @@ impl WgpuShaderRunner {
 
     /// Jumlah total readback GPU->CPU sejak runner diinisialisasi.
     pub fn readback_count(&self) -> u64 {
-        self.readback_count
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.readback_count.load(Ordering::Relaxed)
     }
 
     fn lock_op(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -617,6 +794,12 @@ impl WgpuShaderRunner {
                     | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
+            let src_a_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("rona_src_a_buf"),
+                size: needed,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
             let f32_buf_a = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("rona_f32_a"),
                 size: needed * 4,
@@ -651,6 +834,7 @@ impl WgpuShaderRunner {
                 capacity: needed,
                 pixel_buf,
                 aux_buf,
+                src_a_buf,
                 f32_buf_a,
                 f32_buf_b,
                 param_buf,
@@ -666,16 +850,22 @@ impl WgpuShaderRunner {
         wgsl_source: &str,
         has_extra_binding: bool,
         has_aux_binding: bool,
+        has_src_a_binding: bool,
     ) -> Arc<(wgpu::BindGroupLayout, wgpu::ComputePipeline)> {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         wgsl_source.hash(&mut hasher);
-        has_extra_binding.hash(&mut hasher);
-        has_aux_binding.hash(&mut hasher);
-        let key = hasher.finish();
+        let binding_flags = (u8::from(has_extra_binding))
+            | (u8::from(has_aux_binding) << 1)
+            | (u8::from(has_src_a_binding) << 2);
+        let key = PipelineKey {
+            source_hash: hasher.finish(),
+            source_len: wgsl_source.len(),
+            binding_flags,
+        };
 
-        if let Ok(guard) = self.pipeline_cache.lock() {
-            if let Some((_, entry)) = guard.iter().find(|(k, _)| *k == key) {
-                return Arc::clone(entry);
+        if let Ok(mut guard) = self.pipeline_cache.lock() {
+            if let Some(entry) = guard.get(key) {
+                return entry;
             }
         }
 
@@ -732,6 +922,18 @@ impl WgpuShaderRunner {
                 count: None,
             });
         }
+        if has_src_a_binding {
+            entries.push(wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            });
+        }
 
         let bgl = self
             .device
@@ -761,18 +963,14 @@ impl WgpuShaderRunner {
 
         let entry = Arc::new((bgl, pipeline));
         if let Ok(mut guard) = self.pipeline_cache.lock() {
-            if guard.len() >= 32 {
-                guard.remove(0);
-            }
-            guard.push((key, Arc::clone(&entry)));
+            guard.insert(key, Arc::clone(&entry));
         }
         entry
     }
 
     fn readback_pixel_buf(&self, out: &mut [u8], needed: u64) -> Result<(), String> {
         THREAD_READBACK_COUNT.with(|c| c.set(c.get() + 1));
-        self.readback_count
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.readback_count.fetch_add(1, Ordering::Relaxed);
         let guard = self
             .scratch_buffers
             .lock()
@@ -808,55 +1006,18 @@ impl WgpuShaderRunner {
         Ok(())
     }
 
-    /// Merender `vello::Scene` langsung di GPU dan mengembalikan buffer straight-RGBA8 (`width × height`).
-    pub fn render_vello_scene_rgba(
+    fn render_vello_into_pixel_buf(
         &self,
         scene: &vello::Scene,
-        width: u32,
-        height: u32,
+        w: u32,
+        h: u32,
         base_color: vello::peniko::Color,
-        post_filters: &[FilterEffect],
-    ) -> Result<Vec<u8>, String> {
-        let w = width.max(1);
-        let h = height.max(1);
-        let needed = (w as u64) * (h as u64) * 4;
-        let _op = self.lock_op();
-        self.ensure_scratch_buffers(needed)?;
-
-        let mut target_guard = self
-            .vello_target
+    ) -> Result<(), String> {
+        let mut target_pool = self
+            .vello_targets
             .lock()
-            .map_err(|_| "Vello target lock poisoned".to_string())?;
-        let needs_tex = target_guard
-            .as_ref()
-            .map(|t| t.width != w || t.height != h)
-            .unwrap_or(true);
-        if needs_tex {
-            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("rona_vello_target"),
-                size: wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                usage: wgpu::TextureUsages::STORAGE_BINDING
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                view_formats: &[],
-            });
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            *target_guard = Some(VelloTarget {
-                width: w,
-                height: h,
-                _texture: texture,
-                view,
-            });
-        }
-        let target = target_guard.as_ref().unwrap();
+            .map_err(|_| "Vello target pool lock poisoned".to_string())?;
+        let target_view = target_pool.get_or_create(&self.device, w, h);
 
         {
             let mut renderer = self
@@ -868,7 +1029,7 @@ impl WgpuShaderRunner {
                     &self.device,
                     &self.queue,
                     scene,
-                    &target.view,
+                    target_view,
                     &vello::RenderParams {
                         base_color,
                         width: w,
@@ -895,7 +1056,7 @@ impl WgpuShaderRunner {
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&target.view),
+                        resource: wgpu::BindingResource::TextureView(target_view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -923,13 +1084,124 @@ impl WgpuShaderRunner {
             }
             self.queue.submit(Some(encoder.finish()));
         }
+        Ok(())
+    }
+
+    /// Merender `vello::Scene` langsung di GPU dan mengembalikan buffer straight-RGBA8 (`width × height`).
+    pub fn render_vello_scene_rgba(
+        &self,
+        scene: &vello::Scene,
+        width: u32,
+        height: u32,
+        base_color: vello::peniko::Color,
+        post_filters: &[FilterEffect],
+    ) -> Result<Vec<u8>, String> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let needed = (w as u64) * (h as u64) * 4;
+        let _op = self.lock_op();
+        self.ensure_scratch_buffers(needed)?;
+        self.render_vello_into_pixel_buf(scene, w, h, base_color)?;
         if !post_filters.is_empty() {
             self.dispatch_filters_in_place(w, h, needed, post_filters)?;
         }
 
         let mut out = vec![0u8; needed as usize];
         self.readback_pixel_buf(&mut out, needed)?;
-        drop(target_guard);
+        Ok(out)
+    }
+
+    /// Merender `vello::Scene` dan langsung menjalankan `post_filters` pada GPU tanpa readback CPU perantara.
+    pub fn render_vello_scene_with_filters_rgba(
+        &self,
+        scene: &vello::Scene,
+        width: u32,
+        height: u32,
+        base_color: vello::peniko::Color,
+        post_filters: &[FilterEffect],
+    ) -> Result<Vec<u8>, String> {
+        self.render_vello_scene_rgba(scene, width, height, base_color, post_filters)
+    }
+
+    /// Merender `vello::Scene` lalu langsung menjalankan compute shader WGSL kustom di GPU tanpa readback perantara.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_vello_scene_with_compute_rgba(
+        &self,
+        scene: &vello::Scene,
+        width: u32,
+        height: u32,
+        base_color: vello::peniko::Color,
+        wgsl_source: &str,
+        time: f32,
+        mix: f32,
+        extra_uniforms: &[f32; 16],
+    ) -> Result<Vec<u8>, String> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let needed = (w as u64) * (h as u64) * 4;
+        let has_extra = wgsl_source.contains("@binding(2)");
+        let cached = self.get_or_compile_pipeline(wgsl_source, has_extra, false, false);
+        let (bgl, pipeline) = (&cached.0, &cached.1);
+
+        let _op = self.lock_op();
+        self.ensure_scratch_buffers(needed)?;
+        self.render_vello_into_pixel_buf(scene, w, h, base_color)?;
+        {
+            let guard = self
+                .scratch_buffers
+                .lock()
+                .map_err(|_| "WGSL scratch lock poisoned".to_string())?;
+            let bufs = guard.as_ref().unwrap();
+
+            let params: [f32; 4] = [w as f32, h as f32, time, mix];
+            self.queue
+                .write_buffer(&bufs.param_buf, 0, bytemuck::cast_slice(&params));
+            if has_extra {
+                self.queue
+                    .write_buffer(&bufs.extra_buf, 0, bytemuck::cast_slice(extra_uniforms));
+            }
+
+            let mut bg_entries = vec![
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: bufs.pixel_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: bufs.param_buf.as_entire_binding(),
+                },
+            ];
+            if has_extra {
+                bg_entries.push(wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: bufs.extra_buf.as_entire_binding(),
+                });
+            }
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("rona_wgsl_chain_bg"),
+                layout: bgl,
+                entries: &bg_entries,
+            });
+
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("rona_wgsl_chain_enc"),
+                });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("rona_wgsl_chain_pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+            }
+            self.queue.submit(Some(encoder.finish()));
+        }
+
+        let mut out = vec![0u8; needed as usize];
+        self.readback_pixel_buf(&mut out, needed)?;
         Ok(out)
     }
 
@@ -1034,10 +1306,13 @@ impl WgpuShaderRunner {
                         extra: ex,
                     });
                 }
-                FilterEffect::Noise { amount, .. } if *amount > 0.005 => {
+                FilterEffect::Noise { amount, monochrome } if *amount > 0.005 => {
+                    let mut ex = [0.0_f32; 16];
+                    ex[0] = if *monochrome { 1.0 } else { 0.0 };
+                    ex[1] = (self.noise_seed.fetch_add(1, Ordering::Relaxed) & 0x00FF_FFFF) as f32;
                     all_passes.push(GpuPass::Standard {
                         params: [w as f32, h as f32, 12.0, amount.clamp(0.0, 1.0) * 0.25],
-                        extra: [0.0; 16],
+                        extra: ex,
                     });
                 }
                 FilterEffect::Glow {
@@ -1091,7 +1366,7 @@ impl WgpuShaderRunner {
             return Ok(());
         }
 
-        let cached = self.get_or_compile_pipeline(FILTER_COMPUTE_WGSL, true, true);
+        let cached = self.get_or_compile_pipeline(FILTER_COMPUTE_WGSL, true, true, false);
         let (bgl, pipeline) = (&cached.0, &cached.1);
         let (gauss_bgl, gauss_pipeline) = (&self.gauss_pipe.0, &self.gauss_pipe.1);
         let guard = self
@@ -1260,6 +1535,38 @@ impl WgpuShaderRunner {
         self.readback_pixel_buf(rgba, needed)
     }
 
+    /// Menjalankan daftar `FilterEffect` pada slice RGBA8 read-only di GPU tanpa `.clone()` CPU perantara.
+    pub fn run_filters_rgba_to_vec(
+        &self,
+        src_rgba: &[u8],
+        width: u32,
+        height: u32,
+        filters: &[FilterEffect],
+    ) -> Result<Vec<u8>, String> {
+        let needed = (width as u64) * (height as u64) * 4;
+        if width == 0 || height == 0 || src_rgba.len() < needed as usize {
+            return Err("Buffer RGBA terlalu kecil untuk filter GPU".to_string());
+        }
+        if filters.is_empty() {
+            return Ok(src_rgba[..needed as usize].to_vec());
+        }
+        let _op = self.lock_op();
+        self.ensure_scratch_buffers(needed)?;
+        {
+            let guard = self
+                .scratch_buffers
+                .lock()
+                .map_err(|_| "WGSL scratch lock poisoned".to_string())?;
+            let bufs = guard.as_ref().unwrap();
+            self.queue
+                .write_buffer(&bufs.pixel_buf, 0, &src_rgba[..needed as usize]);
+        }
+        self.dispatch_filters_in_place(width, height, needed, filters)?;
+        let mut out = vec![0u8; needed as usize];
+        self.readback_pixel_buf(&mut out, needed)?;
+        Ok(out)
+    }
+
     /// Menjalankan `TransitionKind` antara `buf_a` dan `buf_b` langsung di GPU.
     #[allow(clippy::too_many_arguments)]
     pub fn run_transition_rgba(
@@ -1272,6 +1579,33 @@ impl WgpuShaderRunner {
         progress: f32,
         direction_deg: f32,
         custom_wgsl: Option<&str>,
+    ) -> Result<Vec<u8>, String> {
+        self.run_transition_with_filters_rgba(
+            buf_a,
+            buf_b,
+            width,
+            height,
+            kind,
+            progress,
+            direction_deg,
+            custom_wgsl,
+            &[],
+        )
+    }
+
+    /// Menjalankan `TransitionKind` dan `post_filters` secara berantai di GPU tanpa readback perantara.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_transition_with_filters_rgba(
+        &self,
+        buf_a: &[u8],
+        buf_b: &[u8],
+        width: u32,
+        height: u32,
+        kind: TransitionKind,
+        progress: f32,
+        direction_deg: f32,
+        custom_wgsl: Option<&str>,
+        post_filters: &[FilterEffect],
     ) -> Result<Vec<u8>, String> {
         let needed = (width as u64) * (height as u64) * 4;
         if width == 0
@@ -1301,15 +1635,21 @@ impl WgpuShaderRunner {
         } else {
             TRANSITION_COMPUTE_WGSL
         };
-        let cached = self.get_or_compile_pipeline(shader_src, true, true);
+        let has_src_a = !custom_direct || shader_src.contains("@binding(4)");
+        let cached = self.get_or_compile_pipeline(shader_src, true, true, has_src_a);
         {
             let guard = self
                 .scratch_buffers
                 .lock()
                 .map_err(|_| "WGSL scratch lock poisoned".to_string())?;
             let bufs = guard.as_ref().unwrap();
-            self.queue
-                .write_buffer(&bufs.pixel_buf, 0, &buf_a[..needed as usize]);
+            if has_src_a {
+                self.queue
+                    .write_buffer(&bufs.src_a_buf, 0, &buf_a[..needed as usize]);
+            } else {
+                self.queue
+                    .write_buffer(&bufs.pixel_buf, 0, &buf_a[..needed as usize]);
+            }
             self.queue
                 .write_buffer(&bufs.aux_buf, 0, &buf_b[..needed as usize]);
             let params: [f32; 4] = [width as f32, height as f32, kind_id, progress.clamp(0.0, 1.0)];
@@ -1319,27 +1659,34 @@ impl WgpuShaderRunner {
                 .write_buffer(&bufs.param_buf, 0, bytemuck::cast_slice(&params));
             self.queue
                 .write_buffer(&bufs.extra_buf, 0, bytemuck::cast_slice(&extra));
+            let mut bg_entries = vec![
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: bufs.pixel_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: bufs.param_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: bufs.extra_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: bufs.aux_buf.as_entire_binding(),
+                },
+            ];
+            if has_src_a {
+                bg_entries.push(wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: bufs.src_a_buf.as_entire_binding(),
+                });
+            }
             let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("rona_tr_bg"),
                 layout: &cached.0,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: bufs.pixel_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: bufs.param_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: bufs.extra_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: bufs.aux_buf.as_entire_binding(),
-                    },
-                ],
+                entries: &bg_entries,
             });
             let mut encoder = self
                 .device
@@ -1369,6 +1716,9 @@ impl WgpuShaderRunner {
                     &[FilterEffect::Blur { radius }],
                 )?;
             }
+        }
+        if !post_filters.is_empty() {
+            self.dispatch_filters_in_place(width, height, needed, post_filters)?;
         }
 
         let mut out = vec![0u8; needed as usize];
@@ -1411,7 +1761,7 @@ impl WgpuShaderRunner {
         }
 
         let has_extra = wgsl_source.contains("@binding(2)");
-        let cached = self.get_or_compile_pipeline(wgsl_source, has_extra, false);
+        let cached = self.get_or_compile_pipeline(wgsl_source, has_extra, false, false);
         let (bgl, pipeline) = (&cached.0, &cached.1);
 
         let needed = expected_len as u64;

@@ -1,9 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::anim::{eval_animation, EvalTransform};
+use super::anim::{eval_animation, AnimProp, EvalTransform, MotionPresetKind};
 use super::node::{
     FillRule, MediaFit, RonaBody, ShaderUniform, TextAlign, TextBackground, TextSpan,
     TransitionKind, VerticalAlign,
@@ -287,32 +287,70 @@ impl Mat2D {
         }
     }
 
+    fn is_pure_translation(&self) -> bool {
+        (self.a - 1.0).abs() < 1e-9
+            && self.b.abs() < 1e-9
+            && self.c.abs() < 1e-9
+            && (self.d - 1.0).abs() < 1e-9
+    }
+
     fn decompose(&self) -> (f32, f32, f32, f32, f32, f32, f32) {
-        let sx = (self.a * self.a + self.b * self.b).sqrt();
-        let det = self.a * self.d - self.b * self.c;
-        let mut sy = (self.c * self.c + self.d * self.d).sqrt();
-        if det < 0.0 {
-            sy = -sy;
+        // Pure Y-skew (no rotation/X-skew): preserve skew_y cleanly for exact roundtrip.
+        if self.c.abs() < 1e-9 && self.b.abs() > 1e-9 && self.a.abs() > 1e-9 && self.d.abs() > 1e-9 {
+            let skew_y = (self.b / self.a).atan().to_degrees() as f32;
+            return (
+                self.tx as f32,
+                self.ty as f32,
+                self.a as f32,
+                self.d as f32,
+                0.0_f32,
+                0.0_f32,
+                skew_y,
+            );
         }
-        let rot = self.b.atan2(self.a).to_degrees();
-        // Hitung residual skew setelah rotasi & skala jika ada
-        let (sr, cr) = rot.to_radians().sin_cos();
-        let (skew_x, skew_y) = if sx.abs() > 1e-6 && sy.abs() > 1e-6 {
-            let u0 = (cr * self.c + sr * self.d) / sy;
-            let u1 = (-sr * self.c + cr * self.d) / sy;
-            let kx = u0.atan2(u1).to_degrees();
-            (kx as f32, 0.0_f32)
+
+        let mut sx = self.a.hypot(self.b);
+        if sx <= 1e-9 {
+            let sy = self.c.hypot(self.d);
+            return (
+                self.tx as f32,
+                self.ty as f32,
+                0.0_f32,
+                sy as f32,
+                0.0_f32,
+                0.0_f32,
+                0.0_f32,
+            );
+        }
+
+        let det = self.a * self.d - self.b * self.c;
+        if det < 0.0 {
+            let rot_pos = self.b.atan2(self.a);
+            let rot_neg = (-self.b).atan2(-self.a);
+            if rot_neg.abs() < rot_pos.abs() {
+                sx = -sx;
+            }
+        }
+
+        let rot_rad = (self.b / sx).atan2(self.a / sx);
+        let (sr, cr) = rot_rad.sin_cos();
+        let u0 = cr * self.c + sr * self.d;
+        let u1 = -sr * self.c + cr * self.d;
+        let sy = u1;
+        let skew_x = if u1.abs() > 1e-9 {
+            (u0 / u1).atan().to_degrees() as f32
         } else {
-            (0.0, 0.0)
+            0.0_f32
         };
+
         (
             self.tx as f32,
             self.ty as f32,
             sx as f32,
             sy as f32,
-            rot as f32,
+            rot_rad.to_degrees() as f32,
             skew_x,
-            skew_y,
+            0.0_f32,
         )
     }
 }
@@ -324,7 +362,6 @@ struct ParentCtx {
     z_base: i32,
     duration: Option<f64>,
     muted: bool,
-    color: Option<String>,
     canvas_size: Option<(f32, f32)>,
     clip_left: f32,
     clip_right: f32,
@@ -350,11 +387,7 @@ pub fn eval_node_timing(
         .or_else(|| parent_duration.map(|d| (d - timing.start).max(0.0)))
         .unwrap_or(10.0);
     if let Some(d) = timing.duration {
-        if d > 0.0 {
-            if local_t >= d {
-                return None;
-            }
-        } else if local_t > 0.0 {
+        if d <= 0.0 || local_t >= d {
             return None;
         }
     }
@@ -383,6 +416,7 @@ pub fn evaluate_rona_with_duration(
 
     let mut items = Vec::new();
     let mut audio_items = Vec::new();
+    let mut blur_animated_nodes = HashSet::new();
     let root_ctx = ParentCtx {
         matrix: Mat2D::identity(),
         opacity: 1.0,
@@ -391,7 +425,6 @@ pub fn evaluate_rona_with_duration(
             .or(root.timing.duration)
             .or_else(|| root.effective_duration()),
         muted: false,
-        color: None,
         canvas_size: None,
         clip_left: 0.0,
         clip_right: 1.0,
@@ -407,6 +440,7 @@ pub fn evaluate_rona_with_duration(
         &merged_params,
         &mut items,
         &mut audio_items,
+        &mut blur_animated_nodes,
     );
 
     items.sort_by_key(|item| item.z_index);
@@ -430,10 +464,15 @@ pub fn evaluate_rona_with_duration(
                                 _ => None,
                             })
                             .fold(0.0_f32, f32::max);
+                        let feather = if blur_animated_nodes.contains(&mask_id) {
+                            node_blur.max(0.0)
+                        } else {
+                            mask_spec.feather.max(0.0).max(node_blur)
+                        };
                         resolved_list.push(ResolvedMask {
                             kind: mask_spec.kind,
                             mode: mask_spec.mode,
-                            feather: mask_spec.feather.max(0.0).max(node_blur),
+                            feather,
                             item: Box::new(mask_item.clone()),
                         });
                         if !used_mask_ids.contains(&mask_id) {
@@ -467,6 +506,8 @@ pub fn evaluate_rona_with_duration(
 ///
 /// Menghasilkan `RenderPlan` tunggal yang siap dirender oleh backend manapun tanpa perlu
 /// evaluasi ulang `ComponentRef` di setiap kompositor.
+const MAX_COMPONENT_DEPTH: usize = 32;
+
 pub fn evaluate_rona_with_packages(
     root: &Rona,
     time: f64,
@@ -476,8 +517,34 @@ pub fn evaluate_rona_with_packages(
     doc_h: f32,
     packages: &[super::RonaPackage],
 ) -> RenderPlan {
+    let mut visited = HashSet::new();
+    evaluate_rona_with_packages_inner(
+        root,
+        time,
+        duration_override,
+        params,
+        doc_w,
+        doc_h,
+        packages,
+        &mut visited,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_rona_with_packages_inner(
+    root: &Rona,
+    time: f64,
+    duration_override: Option<f64>,
+    params: &HashMap<String, Value>,
+    doc_w: f32,
+    doc_h: f32,
+    packages: &[super::RonaPackage],
+    visited: &mut HashSet<Uuid>,
+    depth: usize,
+) -> RenderPlan {
     let mut plan = evaluate_rona_with_duration(root, time, duration_override, params);
-    if packages.is_empty() {
+    if packages.is_empty() || depth >= MAX_COMPONENT_DEPTH {
         return plan;
     }
     let mut expanded = Vec::with_capacity(plan.items.len());
@@ -490,13 +557,22 @@ pub fn evaluate_rona_with_packages(
         } = item.body
         {
             if let Some(pkg) = packages.iter().find(|p| p.manifest.id == target_id) {
+                if !visited.insert(target_id) {
+                    continue;
+                }
                 let cw = pkg.manifest.canvas.width.max(1) as f32;
                 let ch = pkg.manifest.canvas.height.max(1) as f32;
                 let dw = doc_w.max(1.0);
                 let dh = doc_h.max(1.0);
                 let ratio_scale = pkg.root.placement.resolve_scale_in(cw, dw);
-                let (rx_off, ry_off) = pkg.root.placement.resolve_offset_in(dw, dh);
-                let sub_plan = evaluate_rona_with_packages(
+                let (rx_off, ry_off) = if pkg.root.placement.x.abs() < 1e-4
+                    && pkg.root.placement.y.abs() < 1e-4
+                {
+                    pkg.root.placement.resolve_offset_in(dw, dh)
+                } else {
+                    (0.0, 0.0)
+                };
+                let sub_plan = evaluate_rona_with_packages_inner(
                     &pkg.root,
                     item.local_time,
                     Some(item.duration),
@@ -504,7 +580,10 @@ pub fn evaluate_rona_with_packages(
                     cw,
                     ch,
                     packages,
+                    visited,
+                    depth + 1,
                 );
+                visited.remove(&target_id);
                 let parent_mat = Mat2D::from_trs(
                     rx_off + item.world_x,
                     ry_off + item.world_y,
@@ -515,24 +594,29 @@ pub fn evaluate_rona_with_packages(
                     item.scale_y * ratio_scale,
                 );
                 for mut sub in sub_plan.items {
-                    let sub_mat = Mat2D::from_trs(
-                        sub.world_x,
-                        sub.world_y,
-                        sub.rotation_deg,
-                        sub.skew_x,
-                        sub.skew_y,
-                        sub.scale_x,
-                        sub.scale_y,
-                    );
-                    let comp_mat = parent_mat.mul(&sub_mat);
-                    let (wx, wy, sx, sy, rot, kx, ky) = comp_mat.decompose();
-                    sub.world_x = wx;
-                    sub.world_y = wy;
-                    sub.scale_x = sx;
-                    sub.scale_y = sy;
-                    sub.rotation_deg = rot;
-                    sub.skew_x = kx;
-                    sub.skew_y = ky;
+                    if parent_mat.is_pure_translation() {
+                        sub.world_x += parent_mat.tx as f32;
+                        sub.world_y += parent_mat.ty as f32;
+                    } else {
+                        let sub_mat = Mat2D::from_trs(
+                            sub.world_x,
+                            sub.world_y,
+                            sub.rotation_deg,
+                            sub.skew_x,
+                            sub.skew_y,
+                            sub.scale_x,
+                            sub.scale_y,
+                        );
+                        let comp_mat = parent_mat.mul(&sub_mat);
+                        let (wx, wy, sx, sy, rot, kx, ky) = comp_mat.decompose();
+                        sub.world_x = wx;
+                        sub.world_y = wy;
+                        sub.scale_x = sx;
+                        sub.scale_y = sy;
+                        sub.rotation_deg = rot;
+                        sub.skew_x = kx;
+                        sub.skew_y = ky;
+                    }
                     sub.opacity = (item.opacity * sub.opacity).clamp(0.0, 1.0);
                     sub.z_index = item.z_index.saturating_add(sub.z_index);
                     sub.transform.clip_left = sub.transform.clip_left.max(item.transform.clip_left);
@@ -547,6 +631,7 @@ pub fn evaluate_rona_with_packages(
         }
         expanded.push(item);
     }
+    expanded.sort_by_key(|item| item.z_index);
     plan.items = expanded;
     plan.audio_items.extend(extra_audio);
     plan
@@ -580,15 +665,28 @@ fn resolve_canvas_background(
             speed,
             blur,
             opacity,
-            ..
-        } => ResolvedCanvasBackground::Video {
-            asset_id: *asset_id,
-            src: src.resolve(params),
-            fit: *fit,
-            media_time: (*in_point + time * (*speed)).max(0.0),
-            blur: blur.max(0.0),
-            opacity: opacity.clamp(0.0, 1.0),
-        },
+            loop_media,
+        } => {
+            let rel = time * (*speed);
+            let wrapped = if *loop_media {
+                params
+                    .get("bg_source_duration")
+                    .or_else(|| params.get("source_duration"))
+                    .and_then(Value::as_f64)
+                    .filter(|&d| d > 0.0)
+                    .map_or(rel, |d| rel.rem_euclid(d))
+            } else {
+                rel
+            };
+            ResolvedCanvasBackground::Video {
+                asset_id: *asset_id,
+                src: src.resolve(params),
+                fit: *fit,
+                media_time: (*in_point + wrapped).max(0.0),
+                blur: blur.max(0.0),
+                opacity: opacity.clamp(0.0, 1.0),
+            }
+        }
         CanvasBackground::BlurredSource {
             blur,
             opacity,
@@ -608,10 +706,21 @@ fn eval_recursive(
     params: &HashMap<String, Value>,
     items: &mut Vec<RenderItem>,
     audio_items: &mut Vec<AudioMixItem>,
+    blur_animated_nodes: &mut HashSet<Uuid>,
 ) {
-    eval_recursive_with_dur(node, parent_local_t, None, parent, params, items, audio_items);
+    eval_recursive_with_dur(
+        node,
+        parent_local_t,
+        None,
+        parent,
+        params,
+        items,
+        audio_items,
+        blur_animated_nodes,
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_recursive_with_dur(
     node: &Rona,
     parent_local_t: f64,
@@ -620,6 +729,7 @@ fn eval_recursive_with_dur(
     params: &HashMap<String, Value>,
     items: &mut Vec<RenderItem>,
     audio_items: &mut Vec<AudioMixItem>,
+    blur_animated_nodes: &mut HashSet<Uuid>,
 ) {
     let mut timing_eff = node.timing.clone();
     if let Some(d) = duration_override {
@@ -628,6 +738,21 @@ fn eval_recursive_with_dur(
     let Some((local_t, eff_dur)) = eval_node_timing(&timing_eff, parent.duration, parent_local_t)
     else {
         return;
+    };
+
+    // Load child param defaults when not already present in params.
+    let owned_params;
+    let eff_params = if node.params.iter().any(|p| !params.contains_key(&p.key)) {
+        let mut merged = params.clone();
+        for p in &node.params {
+            merged
+                .entry(p.key.clone())
+                .or_insert_with(|| p.default_value.clone());
+        }
+        owned_params = merged;
+        &owned_params
+    } else {
+        params
     };
 
     let (ratio_x, ratio_y) = if let Some((cw, ch)) = parent.canvas_size {
@@ -668,18 +793,14 @@ fn eval_recursive_with_dur(
         text_reveal: 1.0,
         ..Default::default()
     };
-    apply_node_bindings(&node.bindings, params, &mut base_tr);
+    apply_node_bindings(&node.bindings, eff_params, &mut base_tr);
 
     let mut tr = eval_animation(&node.anim, local_t, eff_dur, &base_tr);
     tr.clip_left = tr.clip_left.max(parent.clip_left);
     tr.clip_right = tr.clip_right.min(parent.clip_right);
     tr.clip_top = tr.clip_top.max(parent.clip_top);
     tr.clip_bottom = tr.clip_bottom.min(parent.clip_bottom);
-    if tr.color.is_none() {
-        tr.color = parent.color.clone();
-    }
     let (cl, cr, ct, cb) = (tr.clip_left, tr.clip_right, tr.clip_top, tr.clip_bottom);
-    let eff_color = tr.color.clone();
 
     // Transformasi lokal ke dunia dengan komposisi matriks affine 2D parent.
     let local_mat = Mat2D::from_trs(
@@ -693,7 +814,19 @@ fn eval_recursive_with_dur(
     );
     let world_mat = parent.matrix.mul(&local_mat);
     let (world_x, world_y, world_scale_x, world_scale_y, world_rot, world_skew_x, world_skew_y) =
-        world_mat.decompose();
+        if parent.matrix.is_pure_translation() {
+            (
+                parent.matrix.tx as f32 + tr.x,
+                parent.matrix.ty as f32 + tr.y,
+                tr.scale_x,
+                tr.scale_y,
+                tr.rotation_deg,
+                tr.skew_x,
+                tr.skew_y,
+            )
+        } else {
+            world_mat.decompose()
+        };
     let world_opacity = (parent.opacity * tr.opacity).clamp(0.0, 1.0);
     let z_index = parent.z_base + node.timing.z_index;
     let muted = parent.muted || node.timing.muted;
@@ -722,8 +855,8 @@ fn eval_recursive_with_dur(
             node_id: node.id,
             name: node.name.clone(),
             asset_id: *asset_id,
-            src: src.resolve(params),
-            media_time: *in_point + local_t * (*speed),
+            src: src.resolve(eff_params),
+            media_time: (*in_point + local_t * (*speed)).max(0.0),
             speed: *speed,
             volume: gain,
             pan: tr.pan.unwrap_or(*pan),
@@ -738,9 +871,37 @@ fn eval_recursive_with_dur(
             eff_dur,
             muted,
             &node.bindings,
-            params,
+            eff_params,
         );
         let mut filters = node.style.filters.clone();
+        let has_kf = |prop: &AnimProp| {
+            node.anim
+                .keyframes
+                .iter()
+                .any(|k| k.get_f32(prop).is_some())
+        };
+        let blur_animated = has_kf(&AnimProp::Blur)
+            || node.bindings.contains_key("blur")
+            || node
+                .anim
+                .in_presets
+                .iter()
+                .any(|p| p.kind == MotionPresetKind::BlurIn && p.duration > 0.0)
+            || node
+                .anim
+                .out_presets
+                .iter()
+                .any(|p| p.kind == MotionPresetKind::BlurOut && p.duration > 0.0);
+        if blur_animated {
+            blur_animated_nodes.insert(node.id);
+        }
+        let brightness_animated =
+            has_kf(&AnimProp::Brightness) || node.bindings.contains_key("brightness");
+        let contrast_animated =
+            has_kf(&AnimProp::Contrast) || node.bindings.contains_key("contrast");
+        let saturation_animated =
+            has_kf(&AnimProp::Saturation) || node.bindings.contains_key("saturation");
+
         if tr.blur > 0.0 {
             if let Some(FilterEffect::Blur { radius }) =
                 filters.iter_mut().find(|f| matches!(f, FilterEffect::Blur { .. }))
@@ -749,7 +910,10 @@ fn eval_recursive_with_dur(
             } else {
                 filters.push(FilterEffect::Blur { radius: tr.blur });
             }
+        } else if blur_animated {
+            filters.retain(|f| !matches!(f, FilterEffect::Blur { .. }));
         }
+
         if tr.brightness.abs() > 1e-4 {
             if let Some(FilterEffect::Brightness { delta }) = filters
                 .iter_mut()
@@ -759,7 +923,10 @@ fn eval_recursive_with_dur(
             } else {
                 filters.push(FilterEffect::Brightness { delta: tr.brightness });
             }
+        } else if brightness_animated {
+            filters.retain(|f| !matches!(f, FilterEffect::Brightness { .. }));
         }
+
         if (tr.contrast - 1.0).abs() > 1e-4 {
             if let Some(FilterEffect::Contrast { factor }) = filters
                 .iter_mut()
@@ -769,7 +936,10 @@ fn eval_recursive_with_dur(
             } else {
                 filters.push(FilterEffect::Contrast { factor: tr.contrast });
             }
+        } else if contrast_animated {
+            filters.retain(|f| !matches!(f, FilterEffect::Contrast { .. }));
         }
+
         if (tr.saturation - 1.0).abs() > 1e-4 {
             if let Some(FilterEffect::Saturation { factor }) = filters
                 .iter_mut()
@@ -779,8 +949,31 @@ fn eval_recursive_with_dur(
             } else {
                 filters.push(FilterEffect::Saturation { factor: tr.saturation });
             }
+        } else if saturation_animated {
+            filters.retain(|f| !matches!(f, FilterEffect::Saturation { .. }));
         }
-        let mut eff_adjust = node.style.adjust.clone().unwrap_or_default();
+
+        let existing_adjust = filters.iter().find_map(|f| match f {
+            FilterEffect::Adjust(a) => Some(a.clone()),
+            _ => None,
+        });
+        let has_adjust_override = tr.exposure.is_some()
+            || tr.vibrance.is_some()
+            || tr.temperature.is_some()
+            || tr.tint.is_some()
+            || tr.highlights.is_some()
+            || tr.shadows.is_some()
+            || tr.whites.is_some()
+            || tr.blacks.is_some()
+            || tr.fade.is_some()
+            || tr.clarity.is_some()
+            || tr.sharpen.is_some();
+        let mut eff_adjust = node
+            .style
+            .adjust
+            .clone()
+            .or(existing_adjust)
+            .unwrap_or_default();
         if let Some(v) = tr.exposure { eff_adjust.exposure = v; }
         if let Some(v) = tr.vibrance { eff_adjust.vibrance = v; }
         if let Some(v) = tr.temperature { eff_adjust.temperature = v; }
@@ -793,7 +986,21 @@ fn eval_recursive_with_dur(
         if let Some(v) = tr.clarity { eff_adjust.clarity = v; }
         if let Some(v) = tr.sharpen { eff_adjust.sharpen = v; }
         if !eff_adjust.is_neutral() {
-            filters.push(FilterEffect::Adjust(eff_adjust));
+            if let Some(FilterEffect::Adjust(existing)) = filters
+                .iter_mut()
+                .find(|f| matches!(f, FilterEffect::Adjust(_)))
+            {
+                *existing = eff_adjust;
+            } else {
+                filters.push(FilterEffect::Adjust(eff_adjust));
+            }
+        } else if has_adjust_override {
+            filters.retain(|f| !matches!(f, FilterEffect::Adjust(_)));
+        }
+
+        let mut resolved_style = node.style.clone();
+        if let Some(r) = tr.corner_radius {
+            resolved_style.corner_radius = [r.max(0.0); 4];
         }
 
         #[allow(deprecated)]
@@ -817,7 +1024,7 @@ fn eval_recursive_with_dur(
             blend_mode: node.style.blend_mode,
             filters,
             transform: tr,
-            style: node.style.clone(),
+            style: resolved_style,
             masks: Vec::new(),
             body: resolved_body,
         });
@@ -834,7 +1041,6 @@ fn eval_recursive_with_dur(
         z_base: z_index,
         duration: Some(eff_dur),
         muted,
-        color: eff_color,
         canvas_size: child_canvas,
         clip_left: cl,
         clip_right: cr,
@@ -844,7 +1050,7 @@ fn eval_recursive_with_dur(
 
     let has_solo = node.children.iter().any(|c| c.timing.solo);
     if let Some(ref layout) = node.layout.as_ref().filter(|l| l.direction != LayoutDirection::None) {
-        let [pad_top, _pad_right, _pad_bottom, pad_left] = layout.padding;
+        let [pad_top, pad_right, pad_bottom, pad_left] = layout.padding;
         let visible_children: Vec<&Rona> = node
             .children
             .iter()
@@ -861,6 +1067,24 @@ fn eval_recursive_with_dur(
                 }
             })
             .fold(0.0_f32, f32::max);
+        let (explicit_w, explicit_h) = node_explicit_size(node);
+        let avail_cross = match layout.direction {
+            LayoutDirection::Row => {
+                if explicit_h > 0.0 {
+                    (explicit_h - pad_top - pad_bottom).max(0.0)
+                } else {
+                    max_cross
+                }
+            }
+            LayoutDirection::Column => {
+                if explicit_w > 0.0 {
+                    (explicit_w - pad_left - pad_right).max(0.0)
+                } else {
+                    max_cross
+                }
+            }
+            LayoutDirection::None => 0.0,
+        };
         let mut cursor = match layout.direction {
             LayoutDirection::Row => pad_left,
             LayoutDirection::Column => pad_top,
@@ -872,8 +1096,8 @@ fn eval_recursive_with_dur(
                 LayoutDirection::Row => {
                     let cross = match layout.align {
                         LayoutAlign::Start => pad_top,
-                        LayoutAlign::Center => pad_top + (max_cross - ch) * 0.5,
-                        LayoutAlign::End => pad_top + (max_cross - ch),
+                        LayoutAlign::Center => pad_top + (avail_cross - ch) * 0.5,
+                        LayoutAlign::End => pad_top + (avail_cross - ch),
                     };
                     let pos = (cursor, cross);
                     cursor += cw + layout.gap;
@@ -882,8 +1106,8 @@ fn eval_recursive_with_dur(
                 LayoutDirection::Column => {
                     let cross = match layout.align {
                         LayoutAlign::Start => pad_left,
-                        LayoutAlign::Center => pad_left + (max_cross - cw) * 0.5,
-                        LayoutAlign::End => pad_left + (max_cross - cw),
+                        LayoutAlign::Center => pad_left + (avail_cross - cw) * 0.5,
+                        LayoutAlign::End => pad_left + (avail_cross - cw),
                     };
                     let pos = (cross, cursor);
                     cursor += ch + layout.gap;
@@ -893,19 +1117,19 @@ fn eval_recursive_with_dur(
             };
             let mut layout_ctx = child_ctx.clone();
             layout_ctx.matrix = child_ctx.matrix.mul(&Mat2D::from_trs(dx, dy, 0.0, 0.0, 0.0, 1.0, 1.0));
-            eval_recursive(child, local_t, &layout_ctx, params, items, audio_items);
+            eval_recursive(child, local_t, &layout_ctx, eff_params, items, audio_items, blur_animated_nodes);
         }
     } else {
         for child in &node.children {
             if has_solo && !child.timing.solo {
                 continue;
             }
-            eval_recursive(child, local_t, &child_ctx, params, items, audio_items);
+            eval_recursive(child, local_t, &child_ctx, eff_params, items, audio_items, blur_animated_nodes);
         }
     }
 }
 
-fn node_layout_size(node: &Rona) -> (f32, f32) {
+fn node_explicit_size(node: &Rona) -> (f32, f32) {
     let (bw, bh) = match &node.body {
         RonaBody::Rect { width, height, .. }
         | RonaBody::Image { width, height, .. }
@@ -919,6 +1143,56 @@ fn node_layout_size(node: &Rona) -> (f32, f32) {
         node.placement.width.unwrap_or(bw) * node.placement.scale_x,
         node.placement.height.unwrap_or(bh) * node.placement.scale_y,
     )
+}
+
+fn node_layout_size(node: &Rona) -> (f32, f32) {
+    let (ew, eh) = node_explicit_size(node);
+    if ew > 0.0 || eh > 0.0 {
+        return (ew, eh);
+    }
+    if let Some(ref layout) = node.layout.as_ref().filter(|l| l.direction != LayoutDirection::None) {
+        let [pad_top, pad_right, pad_bottom, pad_left] = layout.padding;
+        let has_solo = node.children.iter().any(|c| c.timing.solo);
+        let mut count = 0usize;
+        let mut sum_main = 0.0_f32;
+        let mut max_cross = 0.0_f32;
+        for child in &node.children {
+            if has_solo && !child.timing.solo {
+                continue;
+            }
+            let (cw, ch) = node_layout_size(child);
+            match layout.direction {
+                LayoutDirection::Row => {
+                    sum_main += cw;
+                    max_cross = max_cross.max(ch);
+                }
+                LayoutDirection::Column => {
+                    sum_main += ch;
+                    max_cross = max_cross.max(cw);
+                }
+                LayoutDirection::None => {}
+            }
+            count += 1;
+        }
+        let gaps = if count > 1 {
+            layout.gap * (count - 1) as f32
+        } else {
+            0.0
+        };
+        let (w, h) = match layout.direction {
+            LayoutDirection::Row => (
+                pad_left + sum_main + gaps + pad_right,
+                pad_top + max_cross + pad_bottom,
+            ),
+            LayoutDirection::Column => (
+                pad_left + max_cross + pad_right,
+                pad_top + sum_main + gaps + pad_bottom,
+            ),
+            LayoutDirection::None => (0.0, 0.0),
+        };
+        return (w * node.placement.scale_x, h * node.placement.scale_y);
+    }
+    (0.0, 0.0)
 }
 
 fn resolve_binding_f32(
@@ -962,8 +1236,32 @@ fn apply_node_bindings(
     if let Some(v) = resolve_binding_f32(bindings, params, "skew_y") {
         tr.skew_y = v;
     }
+    if let Some(v) = resolve_binding_f32(bindings, params, "anchor_x") {
+        tr.anchor_x = v;
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "anchor_y") {
+        tr.anchor_y = v;
+    }
     if let Some(v) = resolve_binding_f32(bindings, params, "opacity") {
         tr.opacity = v.clamp(0.0, 1.0);
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "trim_start") {
+        tr.trim_start = v.clamp(0.0, 1.0);
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "trim_end") {
+        tr.trim_end = v.clamp(0.0, 1.0);
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "clip_left") {
+        tr.clip_left = v.clamp(0.0, 1.0);
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "clip_right") {
+        tr.clip_right = v.clamp(0.0, 1.0);
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "clip_top") {
+        tr.clip_top = v.clamp(0.0, 1.0);
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "clip_bottom") {
+        tr.clip_bottom = v.clamp(0.0, 1.0);
     }
     if let Some(v) = resolve_binding_f32(bindings, params, "blur") {
         tr.blur = v.max(0.0);
@@ -982,6 +1280,18 @@ fn apply_node_bindings(
     }
     if let Some(v) = resolve_binding_f32(bindings, params, "volume") {
         tr.volume = Some(v);
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "pan") {
+        tr.pan = Some(v);
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "brightness") {
+        tr.brightness = v;
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "contrast") {
+        tr.contrast = v;
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "saturation") {
+        tr.saturation = v;
     }
     if let Some(v) = resolve_binding_f32(bindings, params, "exposure") {
         tr.exposure = Some(v);
@@ -1024,10 +1334,9 @@ fn apply_node_bindings(
 }
 
 fn override_paint_color(paint: Paint, anim_color: Option<&str>) -> Paint {
-    if let Some(hex) = anim_color {
-        Paint::Solid(hex.to_string())
-    } else {
-        paint
+    match (paint, anim_color) {
+        (Paint::Solid(_), Some(hex)) => Paint::Solid(hex.to_string()),
+        (other, _) => other,
     }
 }
 
@@ -1059,7 +1368,10 @@ fn resolve_body(
         } => ResolvedNodeBody::Rect {
             width: resolve_binding_f32(bindings, params, "width").unwrap_or(*width),
             height: resolve_binding_f32(bindings, params, "height").unwrap_or(*height),
-            corner_radius: tr.corner_radius.map(|r| [r; 4]).unwrap_or(*corner_radius),
+            corner_radius: tr
+                .corner_radius
+                .map(|r| [r.max(0.0); 4])
+                .unwrap_or(*corner_radius),
             fill: fill
                 .as_ref()
                 .map(|p| override_paint_color(p.resolve_paint(params), tr.color.as_deref())),
@@ -1098,7 +1410,7 @@ fn resolve_body(
             stroke,
         } => ResolvedNodeBody::Polygon {
             sides: *sides,
-            radius: *radius,
+            radius: resolve_binding_f32(bindings, params, "radius").unwrap_or(*radius),
             inner_radius: *inner_radius,
             corner_rounding: *corner_rounding,
             fill: fill
@@ -1239,11 +1551,14 @@ fn resolve_body(
         } => ResolvedNodeBody::Image {
             asset_id: *asset_id,
             src: src.resolve(params),
-            width: *width,
-            height: *height,
+            width: resolve_binding_f32(bindings, params, "width").unwrap_or(*width),
+            height: resolve_binding_f32(bindings, params, "height").unwrap_or(*height),
             fit: *fit,
             focal_point: *focal_point,
-            corner_radius: tr.corner_radius.map(|r| [r; 4]).unwrap_or(*corner_radius),
+            corner_radius: tr
+                .corner_radius
+                .map(|r| [r.max(0.0); 4])
+                .unwrap_or(*corner_radius),
         },
         RonaBody::Video {
             asset_id,
@@ -1256,21 +1571,37 @@ fn resolve_body(
             volume,
             muted,
             reversed,
+            loop_media,
             freeze_frame,
-            ..
         } => {
+            let src_dur = resolve_binding_f32(bindings, params, "source_duration")
+                .map(|d| d as f64)
+                .or_else(|| params.get("source_duration").and_then(Value::as_f64))
+                .filter(|&d| d > 0.0);
             let media_time = if let Some(ff) = freeze_frame {
-                *ff
+                (*ff).max(0.0)
             } else if *reversed {
-                (*in_point + (eff_dur - local_t).max(0.0) * (*speed)).max(0.0)
+                let rel = (eff_dur - local_t).max(0.0) * (*speed);
+                let wrapped = if *loop_media {
+                    src_dur.map_or(rel, |d| rel.rem_euclid(d))
+                } else {
+                    rel
+                };
+                (*in_point + wrapped).max(0.0)
             } else {
-                *in_point + local_t * (*speed)
+                let rel = local_t * (*speed);
+                let wrapped = if *loop_media {
+                    src_dur.map_or(rel, |d| rel.rem_euclid(d))
+                } else {
+                    rel
+                };
+                (*in_point + wrapped).max(0.0)
             };
             ResolvedNodeBody::Video {
                 asset_id: *asset_id,
                 src: src.resolve(params),
-                width: *width,
-                height: *height,
+                width: resolve_binding_f32(bindings, params, "width").unwrap_or(*width),
+                height: resolve_binding_f32(bindings, params, "height").unwrap_or(*height),
                 fit: *fit,
                 media_time,
                 speed: *speed,
@@ -1555,15 +1886,18 @@ mod tests {
                 trim_offset: 0.0,
                 fill_rule: FillRule::NonZero,
             },
-        );
+        )
+        .with_anim(RonaAnimation {
+            keyframes: vec![Keyframe::at(0.0).with_color(AnimProp::Color, "#ff0055")],
+            ..Default::default()
+        });
         let parent_layer = Rona::new(RonaKind::Layer, "Reveal", RonaBody::Empty)
             .with_anim(RonaAnimation {
                 keyframes: vec![
                     Keyframe::at(0.0)
                         .with_f32(AnimProp::ClipLeft, 0.25)
                         .with_f32(AnimProp::ClipRight, 0.75)
-                        .with_f32(AnimProp::StrokeWidth, 6.0)
-                        .with_color(AnimProp::Color, "#ff0055"),
+                        .with_f32(AnimProp::StrokeWidth, 6.0),
                 ],
                 ..Default::default()
             })

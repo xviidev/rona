@@ -26,7 +26,7 @@ pub enum RonaKind {
 
 /// Latar belakang kanvas yang fleksibel: warna/gradien, gambar, video, atau pantulan sumber blur.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "bg_kind", rename_all = "snake_case")]
 pub enum CanvasBackground {
     Paint(Paint),
     Image {
@@ -479,6 +479,18 @@ impl Rona {
     }
 
     fn collect_asset_ids_inner(&self, out: &mut Vec<Uuid>) {
+        if let Some(bg) = self.canvas.as_ref().and_then(|c| c.background.as_ref()) {
+            let bg_id = match bg {
+                CanvasBackground::Image { asset_id, .. }
+                | CanvasBackground::Video { asset_id, .. } => *asset_id,
+                _ => None,
+            };
+            if let Some(id) = bg_id {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+        }
         let maybe_id = match &self.body {
             RonaBody::Image { asset_id, .. }
             | RonaBody::Video { asset_id, .. }
@@ -498,9 +510,57 @@ impl Rona {
 
     /// Menggandakan subtree node dengan `Uuid` baru pada setiap node (siap untuk duplikasi layer/klip).
     pub fn clone_with_new_ids(&self) -> Rona {
-        let mut cloned = self.clone();
-        cloned.id = Uuid::new_v4();
-        cloned.children = self.children.iter().map(Rona::clone_with_new_ids).collect();
+        let mut id_map = HashMap::new();
+        let mut cloned = self.clone_collecting_ids(&mut id_map);
+        cloned.remap_internal_ids(&id_map);
         cloned
+    }
+
+    fn clone_collecting_ids(&self, id_map: &mut HashMap<Uuid, Uuid>) -> Rona {
+        let mut cloned = self.clone();
+        let new_id = Uuid::new_v4();
+        id_map.insert(self.id, new_id);
+        cloned.id = new_id;
+        cloned.children = self
+            .children
+            .iter()
+            .map(|child| child.clone_collecting_ids(id_map))
+            .collect();
+        cloned
+    }
+
+    fn remap_internal_ids(&mut self, id_map: &HashMap<Uuid, Uuid>) {
+        for mask in &mut self.style.masks {
+            if let Some(ref mut mask_id) = mask.mask_node_id {
+                if let Some(&new_id) = id_map.get(mask_id) {
+                    *mask_id = new_id;
+                }
+            }
+        }
+        match &mut self.body {
+            RonaBody::Transition {
+                target_a, target_b, ..
+            } => {
+                if let Some(ref mut id) = target_a {
+                    if let Some(&new_id) = id_map.get(id) {
+                        *id = new_id;
+                    }
+                }
+                if let Some(ref mut id) = target_b {
+                    if let Some(&new_id) = id_map.get(id) {
+                        *id = new_id;
+                    }
+                }
+            }
+            RonaBody::ComponentRef { target_id, .. } => {
+                if let Some(&new_id) = id_map.get(target_id) {
+                    *target_id = new_id;
+                }
+            }
+            _ => {}
+        }
+        for child in &mut self.children {
+            child.remap_internal_ids(id_map);
+        }
     }
 }

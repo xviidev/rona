@@ -1,3 +1,10 @@
+/// Batas minimum/maksimum pengali `line_height` yang dipakai bersama oleh GPU, CPU, dan SVG.
+pub const MIN_LINE_HEIGHT: f32 = 0.7;
+pub const MAX_LINE_HEIGHT: f32 = 3.0;
+
+/// Font fallback open-source bawaan (DejaVu Sans) agar metrik teks konsisten di Windows, macOS, Linux, dan CI headless.
+pub const BUNDLED_FALLBACK_FONT: &[u8] = include_bytes!("../assets/fonts/DejaVuSans.ttf");
+
 use cosmic_text::{
     Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, Style, SwashCache, Weight,
     Wrap,
@@ -58,6 +65,7 @@ pub struct TextRenderer {
     pub font_system: FontSystem,
     pub swash_cache: SwashCache,
     font_blob_cache: HashMap<cosmic_text::fontdb::ID, (Arc<Vec<u8>>, u32)>,
+    font_blob_cache_order: VecDeque<cosmic_text::fontdb::ID>,
     /// Hash byte font kustom yang sudah terdaftar agar tidak dimuat ulang tiap frame.
     loaded_font_hashes: HashSet<u64>,
     /// Cache hasil shaping GPU per spesifikasi teks (dikosongkan saat font baru dimuat).
@@ -66,6 +74,7 @@ pub struct TextRenderer {
 }
 
 const SHAPE_CACHE_CAP: usize = 512;
+const FONT_BLOB_CACHE_CAP: usize = 128;
 
 fn spec_hash(spec: &TextStyleSpec<'_>, letter_spacing: f32) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -90,10 +99,7 @@ impl Default for TextRenderer {
 
 impl TextRenderer {
     pub fn new() -> Self {
-        #[cfg(target_os = "android")]
         let mut font_system = FontSystem::new();
-        #[cfg(not(target_os = "android"))]
-        let font_system = FontSystem::new();
         #[cfg(target_os = "android")]
         for dir in ["/system/fonts", "/product/fonts", "/data/fonts"] {
             let p = std::path::Path::new(dir);
@@ -101,10 +107,15 @@ impl TextRenderer {
                 font_system.db_mut().load_fonts_dir(p);
             }
         }
+        // Daftarkan font fallback bawaan agar render teks tetap konsisten lintas OS / headless CI.
+        font_system
+            .db_mut()
+            .load_font_data(BUNDLED_FALLBACK_FONT.to_vec());
         Self {
             font_system,
             swash_cache: SwashCache::new(),
             font_blob_cache: HashMap::new(),
+            font_blob_cache_order: VecDeque::new(),
             loaded_font_hashes: HashSet::new(),
             shape_cache: HashMap::new(),
             shape_cache_order: VecDeque::new(),
@@ -127,13 +138,7 @@ impl TextRenderer {
         }
         let mut h = std::collections::hash_map::DefaultHasher::new();
         bytes.len().hash(&mut h);
-        // Sidik jari sampel (awal, akhir, dan langkah tersebar) agar murah dipanggil tiap frame.
-        bytes[..bytes.len().min(4096)].hash(&mut h);
-        bytes[bytes.len().saturating_sub(4096)..].hash(&mut h);
-        let step = (bytes.len() / 64).max(1);
-        for b in bytes.iter().step_by(step) {
-            b.hash(&mut h);
-        }
+        bytes.hash(&mut h);
         if !self.loaded_font_hashes.insert(h.finish()) {
             return;
         }
@@ -144,7 +149,7 @@ impl TextRenderer {
 
     fn build_buffer(&mut self, spec: &TextStyleSpec<'_>) -> Buffer {
         let fs = spec.font_size.max(1.0);
-        let lh = fs * spec.line_height.clamp(0.7, 3.0);
+        let lh = fs * spec.line_height.clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT);
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(fs, lh));
 
         let wrap = if spec.wrap_width.is_some() {
@@ -162,6 +167,14 @@ impl TextRenderer {
                 || trimmed.eq_ignore_ascii_case("sans-serif")
             {
                 (Family::SansSerif, spec.font_weight.clamp(100, 900))
+            } else if trimmed.eq_ignore_ascii_case("serif") {
+                (Family::Serif, spec.font_weight.clamp(100, 900))
+            } else if trimmed.eq_ignore_ascii_case("monospace") {
+                (Family::Monospace, spec.font_weight.clamp(100, 900))
+            } else if trimmed.eq_ignore_ascii_case("cursive") {
+                (Family::Cursive, spec.font_weight.clamp(100, 900))
+            } else if trimmed.eq_ignore_ascii_case("fantasy") {
+                (Family::Fantasy, spec.font_weight.clamp(100, 900))
             } else {
                 let target_w = spec.font_weight.clamp(100, 900) as i32;
                 let target_italic = spec.italic;
@@ -300,10 +313,15 @@ impl TextRenderer {
     ) -> (TextLayoutMetrics, Vec<GpuGlyphRun>) {
         let key = spec_hash(spec, letter_spacing);
         if let Some(hit) = self.shape_cache.get(&key) {
-            return hit.clone();
+            let res = hit.clone();
+            if let Some(pos) = self.shape_cache_order.iter().position(|&k| k == key) {
+                self.shape_cache_order.remove(pos);
+                self.shape_cache_order.push_back(key);
+            }
+            return res;
         }
         let out = self.shape_for_gpu_uncached(spec, letter_spacing);
-        if self.shape_cache_order.len() >= SHAPE_CACHE_CAP {
+        if self.shape_cache.len() >= SHAPE_CACHE_CAP {
             if let Some(old) = self.shape_cache_order.pop_front() {
                 self.shape_cache.remove(&old);
             }
@@ -318,30 +336,79 @@ impl TextRenderer {
         spec: &TextStyleSpec<'_>,
         letter_spacing: f32,
     ) -> (TextLayoutMetrics, Vec<GpuGlyphRun>) {
-        let fallback_lh = spec.font_size.max(1.0) * spec.line_height.clamp(0.7, 3.0);
-        let buffer = self.build_buffer(spec);
+        let fallback_lh = spec.font_size.max(1.0) * spec.line_height.clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT);
+        let mut buffer = self.build_buffer(spec);
         let mut metrics = Self::collect_metrics(&buffer, fallback_lh);
+
+        // Pastikan alignment Center/Right/Justify bekerja ketika `wrap_width` adalah `None`.
+        if spec.wrap_width.is_none() && spec.align != TextAlign::Left {
+            let content_w = metrics.width.max(1.0);
+            buffer.set_size(&mut self.font_system, Some(content_w), None);
+            buffer.shape_until_scroll(&mut self.font_system, true);
+            metrics = Self::collect_metrics(&buffer, fallback_lh);
+        }
+
         let apply_ls = letter_spacing.abs() > 0.01;
+        let orig_box_w = spec.wrap_width.unwrap_or(metrics.width.max(1.0));
+        let mut line_extras: Vec<f32> = Vec::with_capacity(metrics.lines.len());
+        if apply_ls {
+            let mut max_w = 0.0_f32;
+            for (line_idx, run) in buffer.layout_runs().enumerate() {
+                let count = run.glyphs.len();
+                let extra_w = if count > 1 {
+                    (count.saturating_sub(1) as f32) * letter_spacing
+                } else {
+                    0.0
+                };
+                line_extras.push(extra_w);
+                if let Some(lm) = metrics.lines.get_mut(line_idx) {
+                    lm.width = (lm.width + extra_w).max(0.0);
+                    max_w = max_w.max(lm.width);
+                }
+            }
+            metrics.width = max_w;
+        }
+        let target_box_w = spec
+            .wrap_width
+            .map(|ww| ww.max(metrics.width))
+            .unwrap_or(metrics.width.max(1.0));
 
         let mut runs: Vec<GpuGlyphRun> = Vec::new();
         for (line_idx, run) in buffer.layout_runs().enumerate() {
-            let count = run.glyphs.len();
-            if apply_ls && count > 1 {
-                let extra_w = (count.saturating_sub(1) as f32) * letter_spacing;
-                if let Some(lm) = metrics.lines.get_mut(line_idx) {
-                    lm.width = (lm.width + extra_w).max(0.0);
-                    metrics.width = metrics.width.max(lm.width);
+            let extra_w = line_extras.get(line_idx).copied().unwrap_or(0.0);
+            let align_dx = if apply_ls {
+                match spec.align {
+                    TextAlign::Center => ((target_box_w - orig_box_w) - extra_w) * 0.5,
+                    TextAlign::Right => (target_box_w - orig_box_w) - extra_w,
+                    TextAlign::Left | TextAlign::Justify => 0.0,
                 }
-            }
+            } else {
+                0.0
+            };
             for (gi, glyph) in run.glyphs.iter().enumerate() {
                 let font_id = glyph.font_id;
                 let (font_bytes, face_index) = if let Some(cached) = self.font_blob_cache.get(&font_id) {
-                    (Arc::clone(&cached.0), cached.1)
+                    let pair = (Arc::clone(&cached.0), cached.1);
+                    if let Some(pos) = self
+                        .font_blob_cache_order
+                        .iter()
+                        .position(|&id| id == font_id)
+                    {
+                        self.font_blob_cache_order.remove(pos);
+                        self.font_blob_cache_order.push_back(font_id);
+                    }
+                    pair
                 } else if let Some((bytes, idx)) = self
                     .font_system
                     .db()
                     .with_face_data(font_id, |data, idx| (Arc::new(data.to_vec()), idx))
                 {
+                    if self.font_blob_cache.len() >= FONT_BLOB_CACHE_CAP {
+                        if let Some(old_id) = self.font_blob_cache_order.pop_front() {
+                            self.font_blob_cache.remove(&old_id);
+                        }
+                    }
+                    self.font_blob_cache_order.push_back(font_id);
                     self.font_blob_cache
                         .insert(font_id, (Arc::clone(&bytes), idx));
                     (bytes, idx)
@@ -350,7 +417,7 @@ impl TextRenderer {
                 };
 
                 let ls_off = if apply_ls { gi as f32 * letter_spacing } else { 0.0 };
-                let gx = glyph.x + glyph.x_offset + ls_off;
+                let gx = glyph.x + glyph.x_offset + align_dx + ls_off;
                 let gy = run.line_y + glyph.y + glyph.y_offset;
                 let g = GpuGlyph {
                     id: glyph.glyph_id as u32,
@@ -390,7 +457,7 @@ impl TextRenderer {
         pad_x: f32,
         pad_y: f32,
     ) -> (u32, u32, Vec<u8>, TextLayoutMetrics) {
-        let fallback_lh = spec.font_size.max(1.0) * spec.line_height.clamp(0.7, 3.0);
+        let fallback_lh = spec.font_size.max(1.0) * spec.line_height.clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT);
         let mut buffer = self.build_buffer(spec);
         let metrics = Self::collect_metrics(&buffer, fallback_lh);
 
@@ -432,13 +499,22 @@ impl TextRenderer {
                             continue;
                         }
                         let idx = ((py as usize) * (out_w as usize) + (px as usize)) * 4;
-                        let inv = 1.0 - a;
-                        rgba[idx] = (sr * a + rgba[idx] as f32 * inv).round() as u8;
-                        rgba[idx + 1] = (sg * a + rgba[idx + 1] as f32 * inv).round() as u8;
-                        rgba[idx + 2] = (sb * a + rgba[idx + 2] as f32 * inv).round() as u8;
-                        rgba[idx + 3] = (rgba[idx + 3] as f32 + a * 255.0 * (1.0 - rgba[idx + 3] as f32 / 255.0))
-                            .round()
-                            .clamp(0.0, 255.0) as u8;
+                        let da = rgba[idx + 3] as f32 / 255.0;
+                        let inv_a = 1.0 - a;
+                        let out_a = a + da * inv_a;
+                        if out_a > 1e-5 {
+                            let da_inv = da * inv_a;
+                            rgba[idx] = ((sr * a + rgba[idx] as f32 * da_inv) / out_a)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                            rgba[idx + 1] = ((sg * a + rgba[idx + 1] as f32 * da_inv) / out_a)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                            rgba[idx + 2] = ((sb * a + rgba[idx + 2] as f32 * da_inv) / out_a)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                            rgba[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                        }
                     }
                 }
             },

@@ -45,13 +45,26 @@ struct FfprobeOutput {
 }
 
 #[derive(Deserialize)]
+struct FfprobeTags {
+    rotate: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FfprobeSideData {
+    rotation: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
 struct FfprobeStream {
     codec_type: Option<String>,
     codec_name: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
     duration: Option<String>,
+    avg_frame_rate: Option<String>,
     r_frame_rate: Option<String>,
+    tags: Option<FfprobeTags>,
+    side_data_list: Option<Vec<FfprobeSideData>>,
 }
 
 #[derive(Deserialize)]
@@ -94,15 +107,27 @@ impl VideoProbe {
             .as_ref()
             .and_then(|streams| streams.iter().find(|s| s.codec_type.as_deref() == Some("video")));
 
-        let width = video_stream.and_then(|s| s.width).unwrap_or(1080);
-        let height = video_stream.and_then(|s| s.height).unwrap_or(1920);
+        let raw_width = video_stream.and_then(|s| s.width).unwrap_or(1080);
+        let raw_height = video_stream.and_then(|s| s.height).unwrap_or(1920);
+        let rotation_deg = video_stream.and_then(extract_rotation_deg).unwrap_or(0);
+        let norm_rot = ((rotation_deg % 360) + 360) % 360;
+        let (width, height) = if norm_rot == 90 || norm_rot == 270 {
+            (raw_height, raw_width)
+        } else {
+            (raw_width, raw_height)
+        };
+
         let codec = video_stream
             .and_then(|s| s.codec_name.clone())
             .unwrap_or_else(|| "h264".to_string());
 
         let fps = video_stream
-            .and_then(|s| s.r_frame_rate.as_deref())
-            .and_then(parse_fps)
+            .and_then(|s| {
+                s.avg_frame_rate
+                    .as_deref()
+                    .and_then(parse_fps)
+                    .or_else(|| s.r_frame_rate.as_deref().and_then(parse_fps))
+            })
             .unwrap_or(30.0);
 
         let duration_seconds = video_stream
@@ -183,16 +208,47 @@ impl VideoProbe {
     }
 }
 
+fn extract_rotation_deg(stream: &FfprobeStream) -> Option<i32> {
+    if let Some(rot_str) = stream.tags.as_ref().and_then(|t| t.rotate.as_deref()) {
+        if let Ok(deg) = rot_str.trim().parse::<f64>() {
+            return Some(deg.round() as i32);
+        }
+    }
+    if let Some(side_data) = stream.side_data_list.as_ref() {
+        for entry in side_data {
+            if let Some(val) = &entry.rotation {
+                if let Some(i) = val.as_i64() {
+                    return Some(i as i32);
+                }
+                if let Some(f) = val.as_f64() {
+                    return Some(f.round() as i32);
+                }
+                if let Some(s) = val.as_str() {
+                    if let Ok(f) = s.trim().parse::<f64>() {
+                        return Some(f.round() as i32);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn parse_fps(rate_str: &str) -> Option<f64> {
-    if let Some((num_str, den_str)) = rate_str.split_once('/') {
+    let val = if let Some((num_str, den_str)) = rate_str.split_once('/') {
         let num: f64 = num_str.parse().ok()?;
         let den: f64 = den_str.parse().ok()?;
-        if den > 0.0 {
-            Some(num / den)
+        if den > 0.0 && num > 0.0 {
+            num / den
         } else {
-            None
+            return None;
         }
     } else {
-        rate_str.parse().ok()
+        rate_str.parse::<f64>().ok()?
+    };
+    if val.is_finite() && val > 0.0 {
+        Some(val)
+    } else {
+        None
     }
 }

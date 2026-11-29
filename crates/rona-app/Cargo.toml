@@ -8,7 +8,6 @@ license.workspace = true
 [dependencies]
 rona-core.workspace = true
 rona-render.workspace = true
-rona-text.workspace = true
 rona-media.workspace = true
 rona-mcp.workspace = true
 rona-forma.workspace = true

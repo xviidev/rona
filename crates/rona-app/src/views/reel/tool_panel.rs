@@ -33,5 +33,6 @@ fn show_section_contents(
         DockSection::Audio => panels::audio::show(ui, ui_state, workspace, actions),
         DockSection::Document => panels::document::show(ui, workspace, actions),
         DockSection::Projects => panels::projects::show(ui, actions),
+        DockSection::Export => panels::export::show(ui, ui_state, workspace, actions),
     }
 }

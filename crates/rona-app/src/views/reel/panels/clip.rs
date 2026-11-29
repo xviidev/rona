@@ -241,7 +241,7 @@ pub fn show(
                             show_basic_tab(ui, avail_w, t_idx, clip, workspace, ui_state, actions);
                         }
                         InspectorTab::Mask => {
-                            super::mask::show_mask_tab(ui, t_idx, clip, ui_state, actions);
+                            super::mask::show_mask_tab(ui, t_idx, clip, workspace, ui_state, actions);
                         }
                         InspectorTab::Parameter => {
                             show_parameter_tab(ui, avail_w, t_idx, clip, &ui_state.elements, actions);

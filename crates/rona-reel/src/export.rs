@@ -1,14 +1,23 @@
-﻿use rona_core::{Rona, RonaBody, RonaPackage};
+use rona_core::{Rona, RonaBody, RonaPackage};
+use rona_media::encoder::VideoQualityPreset;
 use rona_media::VideoEncoderCodec;
 use rona_render::{FrameProvider, RenderEngine};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 struct StreamSlot {
     asset_id: uuid::Uuid,
     width: u32,
     height: u32,
     fit_tag: u8,
+    start_mt: f64,
+    frames_read: u64,
     last_mt: f64,
-    last_frame: std::sync::Arc<Vec<u8>>,
+    last_frame: Arc<Vec<u8>>,
     eof: bool,
     last_used: u64,
     reader: ClipFrameReader,
@@ -22,26 +31,204 @@ fn fit_tag_of(fit: rona_core::MediaFit) -> u8 {
     }
 }
 
+fn is_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "bmp"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn align_even_dim(dim: u32) -> u32 {
+    (dim & !1).max(2)
+}
+
+fn add_hd_color_tags(cmd: &mut Command, width: u32, height: u32) {
+    if width >= 1280 || height >= 720 {
+        cmd.args([
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+        ]);
+    }
+}
+
+/// Membangun rantai filter `atempo` FFmpeg yang mendukung kecepatan `[0.1, 10.0]`
+/// dengan memecah setiap tahap ke rentang valid `[0.5, 2.0]`.
+fn build_atempo_chain(speed: f64) -> String {
+    let sp = speed.clamp(0.1, 10.0);
+    if (sp - 1.0).abs() <= 0.01 {
+        return String::new();
+    }
+    let mut chain = String::new();
+    let mut rem = sp;
+    while rem > 2.0 {
+        chain.push_str(",atempo=2.0");
+        rem *= 0.5;
+    }
+    while rem < 0.5 {
+        chain.push_str(",atempo=0.5");
+        rem *= 2.0;
+    }
+    if (rem - 1.0).abs() > 0.001 {
+        chain.push_str(&format!(",atempo={:.4}", rem));
+    }
+    chain
+}
+
+fn load_workspace_fonts(workspace: &crate::ReelWorkspace) -> Vec<Vec<u8>> {
+    workspace
+        .root
+        .fonts
+        .iter()
+        .filter_map(|f| {
+            if !f.rel_path.is_empty() {
+                if let Some(bytes) = workspace.bundled_assets.get(&f.rel_path) {
+                    return Some(bytes.clone());
+                }
+                if let Ok(bytes) = std::fs::read(&f.rel_path) {
+                    return Some(bytes);
+                }
+            }
+            rona_render::load_font_family_bytes(&f.family, f.weight >= 600, f.italic)
+        })
+        .collect()
+}
+
+/// Downsample RGBA di memori dengan mode `Cover` (center-crop + bilinear) agar `BlurredSource`
+/// tidak perlu membuka proses dekoder FFmpeg kedua.
+fn downsample_rgba_cover(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
+    let dst_len = (dst_w as usize)
+        .saturating_mul(dst_h as usize)
+        .saturating_mul(4);
+    let mut out = vec![0u8; dst_len];
+    if src_w == 0
+        || src_h == 0
+        || dst_w == 0
+        || dst_h == 0
+        || src.len() < (src_w as usize * src_h as usize * 4)
+    {
+        return out;
+    }
+
+    let src_aspect = src_w as f32 / src_h as f32;
+    let dst_aspect = dst_w as f32 / dst_h as f32;
+    let (crop_x, crop_y, crop_w, crop_h) = if src_aspect > dst_aspect {
+        let cw = src_h as f32 * dst_aspect;
+        ((src_w as f32 - cw) * 0.5, 0.0, cw, src_h as f32)
+    } else {
+        let ch = src_w as f32 / dst_aspect;
+        (0.0, (src_h as f32 - ch) * 0.5, src_w as f32, ch)
+    };
+
+    let max_x = (src_w - 1) as f32;
+    let max_y = (src_h - 1) as f32;
+    let sw = src_w as usize;
+
+    for dy in 0..dst_h {
+        let v = (dy as f32 + 0.5) / dst_h as f32;
+        let sy = (crop_y + v * crop_h - 0.5).clamp(0.0, max_y);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(src_h as usize - 1);
+        let fy = sy - y0 as f32;
+        let inv_fy = 1.0 - fy;
+
+        for dx in 0..dst_w {
+            let u = (dx as f32 + 0.5) / dst_w as f32;
+            let sx = (crop_x + u * crop_w - 0.5).clamp(0.0, max_x);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(src_w as usize - 1);
+            let fx = sx - x0 as f32;
+            let inv_fx = 1.0 - fx;
+
+            let i00 = (y0 * sw + x0) * 4;
+            let i10 = (y0 * sw + x1) * 4;
+            let i01 = (y1 * sw + x0) * 4;
+            let i11 = (y1 * sw + x1) * 4;
+
+            let w00 = inv_fx * inv_fy;
+            let w10 = fx * inv_fy;
+            let w01 = inv_fx * fy;
+            let w11 = fx * fy;
+
+            let dst_i = (dy as usize * dst_w as usize + dx as usize) * 4;
+            for c in 0..4 {
+                let val = src[i00 + c] as f32 * w00
+                    + src[i10 + c] as f32 * w10
+                    + src[i01 + c] as f32 * w01
+                    + src[i11 + c] as f32 * w11;
+                out[dst_i + c] = val.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
+struct TempFileGuard {
+    paths: Vec<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new() -> Self {
+        Self { paths: Vec::new() }
+    }
+
+    fn push(&mut self, path: PathBuf) {
+        self.paths.push(path);
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        for p in &self.paths {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 /// Penyedia frame video untuk `RenderEngine::render_rona` dengan multi-stream `ClipFrameReader` + cache frame + fallback seek.
 pub struct ReelFrameProvider {
-    pub asset_paths: std::collections::HashMap<uuid::Uuid, PathBuf>,
-    clip_meta: std::collections::HashMap<uuid::Uuid, (uuid::Uuid, f64, f64, f64, f64, bool)>,
-    clips_by_id: std::collections::HashMap<uuid::Uuid, Rona>,
+    pub asset_paths: HashMap<uuid::Uuid, PathBuf>,
+    clip_meta: HashMap<uuid::Uuid, (uuid::Uuid, f64, f64, f64, f64, bool)>,
+    clips_by_id: HashMap<uuid::Uuid, Rona>,
     ordered_video_clips: Vec<(uuid::Uuid, f64, f64)>,
     fps: u32,
+    canvas_w: u32,
+    canvas_h: u32,
+    elements: Vec<RonaPackage>,
+    bundled_assets: HashMap<String, Vec<u8>>,
+    custom_fonts: Vec<Vec<u8>>,
     streams: Vec<StreamSlot>,
-    recent_frames: Vec<((uuid::Uuid, u32, u32, u8, i64), std::sync::Arc<Vec<u8>>)>,
+    recent_frames: Vec<((uuid::Uuid, u32, u32, u8, i64), Arc<Vec<u8>>)>,
     use_seq: u64,
 }
 
 impl ReelFrameProvider {
-    pub fn new(asset_paths: std::collections::HashMap<uuid::Uuid, PathBuf>) -> Self {
+    pub fn new(asset_paths: HashMap<uuid::Uuid, PathBuf>) -> Self {
         Self {
             asset_paths,
-            clip_meta: std::collections::HashMap::new(),
-            clips_by_id: std::collections::HashMap::new(),
+            clip_meta: HashMap::new(),
+            clips_by_id: HashMap::new(),
             ordered_video_clips: Vec::new(),
             fps: 30,
+            canvas_w: 1080,
+            canvas_h: 1920,
+            elements: Vec::new(),
+            bundled_assets: HashMap::new(),
+            custom_fonts: Vec::new(),
             streams: Vec::new(),
             recent_frames: Vec::new(),
             use_seq: 0,
@@ -50,12 +237,15 @@ impl ReelFrameProvider {
 
     /// Mendaftarkan metadata klip timeline agar streaming & `sample_transition_pair` berjalan cepat dan akurat.
     pub fn with_workspace(mut self, workspace: &crate::ReelWorkspace) -> Self {
-        self.fps = workspace
-            .root
-            .canvas
-            .as_ref()
-            .map(|c| c.fps.max(1))
-            .unwrap_or(30);
+        if let Some(canvas) = workspace.root.canvas.as_ref() {
+            self.fps = canvas.fps.max(1);
+            self.canvas_w = canvas.width.max(1);
+            self.canvas_h = canvas.height.max(1);
+        } else {
+            self.fps = 30;
+        }
+        self.bundled_assets = workspace.bundled_assets.clone();
+        self.custom_fonts = load_workspace_fonts(workspace);
         for track in &workspace.root.children {
             for clip in &track.children {
                 if let Some(aid) = crate::clip_asset_id(clip) {
@@ -84,10 +274,23 @@ impl ReelFrameProvider {
         self
     }
 
+    /// Menyediakan paket komponen, aset bundel, dan font kustom untuk rendering transisi yang akurat.
+    pub fn with_context(
+        mut self,
+        elements: Vec<RonaPackage>,
+        bundled_assets: HashMap<String, Vec<u8>>,
+        custom_fonts: Vec<Vec<u8>>,
+    ) -> Self {
+        self.elements = elements;
+        self.bundled_assets = bundled_assets;
+        self.custom_fonts = custom_fonts;
+        self
+    }
+
     fn cache_recent(
         &mut self,
         key: (uuid::Uuid, u32, u32, u8, i64),
-        buf: std::sync::Arc<Vec<u8>>,
+        buf: Arc<Vec<u8>>,
     ) {
         if let Some((_, existing)) = self.recent_frames.iter_mut().find(|(k, _)| *k == key) {
             *existing = buf;
@@ -105,15 +308,26 @@ impl ReelFrameProvider {
         timeline_time: f64,
         width: u32,
         height: u32,
-    ) -> Option<std::sync::Arc<Vec<u8>>> {
+    ) -> Option<Arc<Vec<u8>>> {
         let (aid, start, dur, in_pt, speed, reversed) = *self.clip_meta.get(&clip_id)?;
+        let (fit, is_image) = self
+            .clips_by_id
+            .get(&clip_id)
+            .map(|c| match &c.body {
+                RonaBody::Image { fit, .. } => (*fit, true),
+                RonaBody::Video { fit, .. } => (*fit, false),
+                _ => (rona_core::MediaFit::Contain, false),
+            })
+            .unwrap_or((rona_core::MediaFit::Contain, false));
         let local_t = (timeline_time - start).clamp(0.0, dur);
-        let media_t = if reversed {
+        let media_t = if is_image {
+            0.0
+        } else if reversed {
             (in_pt + (dur - local_t).max(0.0) * speed).max(0.0)
         } else {
             in_pt + local_t * speed
         };
-        self.sample_video_frame_shared(aid, media_t, width, height)
+        self.sample_shared_internal_ext(aid, media_t, width, height, fit, is_image)
     }
 
     fn sample_shared_internal(
@@ -123,8 +337,25 @@ impl ReelFrameProvider {
         width: u32,
         height: u32,
         fit: rona_core::MediaFit,
-    ) -> Option<std::sync::Arc<Vec<u8>>> {
-        let mt = media_time.max(0.0);
+    ) -> Option<Arc<Vec<u8>>> {
+        let is_img = self
+            .asset_paths
+            .get(&asset_id)
+            .map(|p| is_image_path(p))
+            .unwrap_or(false);
+        self.sample_shared_internal_ext(asset_id, media_time, width, height, fit, is_img)
+    }
+
+    fn sample_shared_internal_ext(
+        &mut self,
+        asset_id: uuid::Uuid,
+        media_time: f64,
+        width: u32,
+        height: u32,
+        fit: rona_core::MediaFit,
+        is_image_hint: bool,
+    ) -> Option<Arc<Vec<u8>>> {
+        let mt = if is_image_hint { 0.0 } else { media_time.max(0.0) };
         let fps = self.fps.max(1) as f64;
         let frame_step = 1.0 / fps;
         let bucket = (mt * fps).round() as i64;
@@ -132,7 +363,7 @@ impl ReelFrameProvider {
         let rkey = (asset_id, width, height, ftag, bucket);
 
         if let Some((_, cached)) = self.recent_frames.iter().find(|(k, _)| *k == rkey) {
-            return Some(std::sync::Arc::clone(cached));
+            return Some(Arc::clone(cached));
         }
 
         self.use_seq += 1;
@@ -143,13 +374,14 @@ impl ReelFrameProvider {
                 && s.width == width
                 && s.height == height
                 && s.fit_tag == ftag
-                && ((mt - s.last_mt).abs() <= frame_step * 0.45
+                && (s.reader.is_image
+                    || (mt - s.last_mt).abs() <= frame_step * 0.45
                     || (s.eof && mt >= s.last_mt - 0.002))
         });
         if let Some(idx) = exact_idx {
             self.streams[idx].last_used = seq;
-            let frame = std::sync::Arc::clone(&self.streams[idx].last_frame);
-            self.cache_recent(rkey, std::sync::Arc::clone(&frame));
+            let frame = Arc::clone(&self.streams[idx].last_frame);
+            self.cache_recent(rkey, Arc::clone(&frame));
             return Some(frame);
         }
 
@@ -163,6 +395,7 @@ impl ReelFrameProvider {
                     && s.height == height
                     && s.fit_tag == ftag
                     && !s.eof
+                    && !s.reader.is_image
                     && mt > s.last_mt
                     && (mt - s.last_mt) <= frame_step * 16.0
             })
@@ -181,68 +414,78 @@ impl ReelFrameProvider {
                     } else {
                         updated = Some(frame.to_vec());
                     }
-                    slot.last_mt += frame_step;
+                    slot.frames_read += 1;
+                    slot.last_mt = slot.start_mt + slot.frames_read as f64 * frame_step;
                 } else {
                     slot.eof = true;
                     break;
                 }
             }
             if let Some(buf) = updated {
-                slot.last_frame = std::sync::Arc::new(buf);
+                slot.last_frame = Arc::new(buf);
             }
-            let frame = std::sync::Arc::clone(&slot.last_frame);
-            self.cache_recent(rkey, std::sync::Arc::clone(&frame));
+            let frame = Arc::clone(&slot.last_frame);
+            self.cache_recent(rkey, Arc::clone(&frame));
             return Some(frame);
         }
 
         let path = self.asset_paths.get(&asset_id)?.clone();
-        let is_reverse_seek = self.streams.iter().any(|s| {
-            s.asset_id == asset_id
-                && s.width == width
-                && s.height == height
-                && s.fit_tag == ftag
-                && mt < s.last_mt - frame_step * 0.45
-        });
-        if is_reverse_seek {
-            let win_start = (mt - 1.0 + frame_step).max(0.0);
-            let win_dur = (mt - win_start + frame_step * 2.0).max(frame_step * 2.0);
-            if let Some(mut reader) = ClipFrameReader::open_with_fit(
-                &path,
-                win_start,
-                win_dur,
-                1.0,
-                false,
-                false,
-                width,
-                height,
-                self.fps,
-                fit,
-            ) {
-                let max_frames = ((win_dur * fps).ceil() as usize).clamp(1, 40);
-                let mut target_frame: Option<std::sync::Arc<Vec<u8>>> = None;
-                for i in 0..max_frames {
-                    let ft = win_start + i as f64 * frame_step;
-                    let Some(raw) = reader.next_frame() else {
-                        break;
-                    };
-                    let arc = std::sync::Arc::new(raw.to_vec());
-                    let f_bucket = (ft * fps).round() as i64;
-                    self.cache_recent((asset_id, width, height, ftag, f_bucket), std::sync::Arc::clone(&arc));
-                    if (ft - mt).abs() <= frame_step * 0.6 || f_bucket == bucket {
-                        target_frame = Some(arc);
+        let is_image = is_image_hint || is_image_path(&path);
+
+        if !is_image {
+            let is_reverse_seek = self.streams.iter().any(|s| {
+                s.asset_id == asset_id
+                    && s.width == width
+                    && s.height == height
+                    && s.fit_tag == ftag
+                    && mt < s.last_mt - frame_step * 0.45
+            });
+            if is_reverse_seek {
+                let win_start = (mt - 1.0 + frame_step).max(0.0);
+                let win_dur = (mt - win_start + frame_step * 2.0).max(frame_step * 2.0);
+                if let Some(mut reader) = ClipFrameReader::open_with_fit(
+                    &path,
+                    win_start,
+                    Some(win_dur),
+                    1.0,
+                    false,
+                    false,
+                    width,
+                    height,
+                    self.fps,
+                    fit,
+                ) {
+                    let max_frames = ((win_dur * fps).ceil() as usize).clamp(1, 40);
+                    let mut target_frame: Option<Arc<Vec<u8>>> = None;
+                    for i in 0..max_frames {
+                        let ft = win_start + i as f64 * frame_step;
+                        let Some(raw) = reader.next_frame() else {
+                            break;
+                        };
+                        let arc = Arc::new(raw.to_vec());
+                        let f_bucket = (ft * fps).round() as i64;
+                        self.cache_recent(
+                            (asset_id, width, height, ftag, f_bucket),
+                            Arc::clone(&arc),
+                        );
+                        if (ft - mt).abs() <= frame_step * 0.6 || f_bucket == bucket {
+                            target_frame = Some(arc);
+                        }
                     }
-                }
-                if let Some(found) = target_frame {
-                    return Some(found);
+                    if let Some(found) = target_frame {
+                        return Some(found);
+                    }
                 }
             }
         }
+
+        // Streaming terbuka tanpa batas 300 detik (`clip_dur: None`) agar klip panjang tidak pernah membeku.
         if let Some(mut reader) = ClipFrameReader::open_with_fit(
             &path,
             mt,
-            300.0,
+            None,
             1.0,
-            false,
+            is_image,
             false,
             width,
             height,
@@ -250,7 +493,7 @@ impl ReelFrameProvider {
             fit,
         ) {
             if let Some(first) = reader.next_frame() {
-                let frame = std::sync::Arc::new(first.to_vec());
+                let frame = Arc::new(first.to_vec());
                 if self.streams.len() >= 6 {
                     if let Some(lru_idx) = self
                         .streams
@@ -267,20 +510,22 @@ impl ReelFrameProvider {
                     width,
                     height,
                     fit_tag: ftag,
+                    start_mt: mt,
+                    frames_read: 0,
                     last_mt: mt,
-                    last_frame: std::sync::Arc::clone(&frame),
+                    last_frame: Arc::clone(&frame),
                     eof: false,
                     last_used: seq,
                     reader,
                 });
-                self.cache_recent(rkey, std::sync::Arc::clone(&frame));
+                self.cache_recent(rkey, Arc::clone(&frame));
                 return Some(frame);
             }
         }
 
         if let Ok(decoded) = rona_media::VideoDecoder::decode_frame_at(&path, mt, width, height) {
-            let arc = std::sync::Arc::new(decoded);
-            self.cache_recent(rkey, std::sync::Arc::clone(&arc));
+            let arc = Arc::new(decoded);
+            self.cache_recent(rkey, Arc::clone(&arc));
             return Some(arc);
         }
         None
@@ -311,7 +556,7 @@ impl FrameProvider for ReelFrameProvider {
         media_time: f64,
         width: u32,
         height: u32,
-    ) -> Option<std::sync::Arc<Vec<u8>>> {
+    ) -> Option<Arc<Vec<u8>>> {
         self.sample_shared_internal(
             asset_id,
             media_time,
@@ -328,7 +573,7 @@ impl FrameProvider for ReelFrameProvider {
         width: u32,
         height: u32,
         fit: rona_core::MediaFit,
-    ) -> Option<std::sync::Arc<Vec<u8>>> {
+    ) -> Option<Arc<Vec<u8>>> {
         self.sample_shared_internal(asset_id, media_time, width, height, fit)
     }
 
@@ -351,7 +596,7 @@ impl FrameProvider for ReelFrameProvider {
         timeline_time: f64,
         width: u32,
         height: u32,
-    ) -> Option<(std::sync::Arc<Vec<u8>>, std::sync::Arc<Vec<u8>>)> {
+    ) -> Option<(Arc<Vec<u8>>, Arc<Vec<u8>>)> {
         let cid_a = target_a.or_else(|| {
             self.ordered_video_clips
                 .iter()
@@ -368,55 +613,81 @@ impl FrameProvider for ReelFrameProvider {
         let mut buf_a = self.sample_clip_shared(cid_a, timeline_time, width, height)?;
         let mut buf_b = self.sample_clip_shared(cid_b, timeline_time, width, height)?;
 
-        let render_transformed = |fp: &mut Self, cid: uuid::Uuid, raw: std::sync::Arc<Vec<u8>>| -> std::sync::Arc<Vec<u8>> {
-            let Some(clip) = fp.clips_by_id.get(&cid).cloned() else {
-                return raw;
+        let render_transformed =
+            |fp: &mut Self, cid: uuid::Uuid, raw: Arc<Vec<u8>>| -> Arc<Vec<u8>> {
+                let Some(clip) = fp.clips_by_id.get(&cid).cloned() else {
+                    return raw;
+                };
+                let has_xform = !clip.style.filters.is_empty()
+                    || !clip.style.masks.is_empty()
+                    || clip.style.adjust.is_some()
+                    || clip.style.crop.is_some_and(|cr| {
+                        cr.left > 0.001 || cr.right > 0.001 || cr.top > 0.001 || cr.bottom > 0.001
+                    })
+                    || clip.style.corner_radius.iter().any(|&r| r > 0.01)
+                    || !clip.style.strokes.is_empty()
+                    || !clip.style.drop_shadows.is_empty()
+                    || !clip.style.inner_shadows.is_empty()
+                    || (clip.style.opacity - 1.0).abs() > 0.01
+                    || !clip.anim.is_empty()
+                    || (clip.placement.scale_x - 1.0).abs() > 1e-3
+                    || (clip.placement.scale_y - 1.0).abs() > 1e-3
+                    || clip.placement.x.abs() > 0.5
+                    || clip.placement.y.abs() > 0.5
+                    || clip.placement.rotation_deg.abs() > 0.05
+                    || clip.placement.skew_x.abs() > 0.01
+                    || clip.placement.skew_y.abs() > 0.01
+                    || (clip.placement.anchor_x - 0.5).abs() > 0.01
+                    || (clip.placement.anchor_y - 0.5).abs() > 0.01;
+                if !has_xform {
+                    return raw;
+                }
+                let dur = crate::clip_duration(&clip);
+                let clamped_t = timeline_time.clamp(
+                    clip.timing.start,
+                    (clip.timing.start + dur - 1e-4).max(clip.timing.start),
+                );
+                let mut tmp_clip = clip.clone();
+                tmp_clip.timing.start = 0.0;
+                tmp_clip.timing.duration = Some(dur);
+                let local_t = (clamped_t - clip.timing.start).clamp(0.0, (dur - 1e-4).max(0.0));
+                let doc_w = fp.canvas_w.max(1);
+                let doc_h = fp.canvas_h.max(1);
+                let elements = fp.elements.clone();
+                let assets = fp.asset_paths.clone();
+                let bundled = fp.bundled_assets.clone();
+                let font_bufs = fp.custom_fonts.clone();
+                let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
+                let plan = rona_core::evaluate_rona_with_duration(
+                    &tmp_clip,
+                    local_t,
+                    Some(dur),
+                    &HashMap::new(),
+                );
+                if let Ok(rendered) = rona_render::render_plan_rgba_scaled_with_assets(
+                    &plan,
+                    doc_w,
+                    doc_h,
+                    width,
+                    height,
+                    Some("#000000"),
+                    &elements,
+                    &assets,
+                    &bundled,
+                    &font_refs,
+                    Some(fp),
+                ) {
+                    Arc::new(rendered)
+                } else {
+                    raw
+                }
             };
-            let has_xform = !clip.style.filters.is_empty()
-                || !clip.style.masks.is_empty()
-                || !clip.anim.is_empty()
-                || (clip.placement.scale_x - 1.0).abs() > 1e-3
-                || (clip.placement.scale_y - 1.0).abs() > 1e-3
-                || clip.placement.x.abs() > 0.5
-                || clip.placement.y.abs() > 0.5
-                || clip.placement.rotation_deg.abs() > 0.05;
-            if !has_xform {
-                return raw;
-            }
-            let dur = crate::clip_duration(&clip);
-            let clamped_t = timeline_time.clamp(clip.timing.start, (clip.timing.start + dur - 1e-4).max(clip.timing.start));
-            let mut tmp_clip = clip.clone();
-            tmp_clip.timing.start = 0.0;
-            tmp_clip.timing.duration = Some(dur);
-            let local_t = (clamped_t - clip.timing.start).clamp(0.0, (dur - 1e-4).max(0.0));
-            let plan = rona_core::evaluate_rona(&tmp_clip, local_t, &std::collections::HashMap::new());
-            if let Ok(rendered) = rona_render::render_plan_rgba_scaled_with_frames(
-                &plan,
-                width,
-                height,
-                width,
-                height,
-                Some("#000000"),
-                &[],
-                &fp.asset_paths.clone(),
-                &[],
-                Some(fp),
-            ) {
-                std::sync::Arc::new(rendered)
-            } else {
-                raw
-            }
-        };
 
         buf_a = render_transformed(self, cid_a, buf_a);
         buf_b = render_transformed(self, cid_b, buf_b);
         Some((buf_a, buf_b))
     }
 }
-use std::io::{BufRead, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Instant;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExportError {
@@ -436,6 +707,372 @@ pub struct ExportStats {
     pub encoder_used: &'static str,
 }
 
+pub type ExportQuality = VideoQualityPreset;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExportFormat {
+    #[default]
+    Mp4,
+    Mov,
+    WebM,
+    Gif,
+}
+
+impl ExportFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Mov => "mov",
+            Self::WebM => "webm",
+            Self::Gif => "gif",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mp4 => "MP4",
+            Self::Mov => "MOV",
+            Self::WebM => "WebM",
+            Self::Gif => "GIF",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExportResolutionPreset {
+    #[default]
+    Canvas,
+    P720,
+    P1080,
+    P1440,
+    P4K,
+}
+
+impl ExportResolutionPreset {
+    pub fn resolve(self, canvas_w: u32, canvas_h: u32) -> (u32, u32) {
+        let cw = canvas_w.max(2);
+        let ch = canvas_h.max(2);
+        let target_short = match self {
+            Self::Canvas => return (align_even_dim(cw), align_even_dim(ch)),
+            Self::P720 => 720u32,
+            Self::P1080 => 1080u32,
+            Self::P1440 => 1440u32,
+            Self::P4K => 2160u32,
+        };
+        let (w, h) = if cw <= ch {
+            let scaled_h = ((ch as f64) * (target_short as f64) / (cw as f64)).round() as u32;
+            (target_short, scaled_h.max(2))
+        } else {
+            let scaled_w = ((cw as f64) * (target_short as f64) / (ch as f64)).round() as u32;
+            (scaled_w.max(2), target_short)
+        };
+        (align_even_dim(w), align_even_dim(h))
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Canvas => "Sesuai Kanvas",
+            Self::P720 => "720p",
+            Self::P1080 => "1080p",
+            Self::P1440 => "1440p",
+            Self::P4K => "4K",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExportFpsPreset {
+    #[default]
+    Canvas,
+    Fps24,
+    Fps30,
+    Fps60,
+}
+
+impl ExportFpsPreset {
+    pub fn resolve(self, canvas_fps: u32) -> u32 {
+        match self {
+            Self::Canvas => canvas_fps.max(1),
+            Self::Fps24 => 24,
+            Self::Fps30 => 30,
+            Self::Fps60 => 60,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Canvas => "Kanvas",
+            Self::Fps24 => "24 FPS",
+            Self::Fps30 => "30 FPS",
+            Self::Fps60 => "60 FPS",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExportEncoderPreference {
+    #[default]
+    AutoHardware,
+    CpuLibx264,
+}
+
+impl ExportEncoderPreference {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AutoHardware => "Otomatis (GPU)",
+            Self::CpuLibx264 => "CPU (x264)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportSettings {
+    pub format: ExportFormat,
+    pub resolution: ExportResolutionPreset,
+    pub fps: ExportFpsPreset,
+    pub quality: VideoQualityPreset,
+    pub encoder: ExportEncoderPreference,
+    pub include_audio: bool,
+    pub audio_bitrate_kbps: u32,
+}
+
+impl Default for ExportSettings {
+    fn default() -> Self {
+        Self {
+            format: ExportFormat::Mp4,
+            resolution: ExportResolutionPreset::Canvas,
+            fps: ExportFpsPreset::Canvas,
+            quality: VideoQualityPreset::High,
+            encoder: ExportEncoderPreference::AutoHardware,
+            include_audio: true,
+            audio_bitrate_kbps: 192,
+        }
+    }
+}
+
+impl ExportSettings {
+    pub fn estimate_size_mb(&self, duration_secs: f64, canvas_w: u32, canvas_h: u32) -> f64 {
+        let dur = duration_secs.max(0.0);
+        let (w, h) = self.resolution.resolve(canvas_w, canvas_h);
+        let pixels = (w as u64) * (h as u64);
+        let base_video_mbps = if pixels >= 3840 * 2160 {
+            38.0
+        } else if pixels >= 2560 * 1440 {
+            26.0
+        } else if pixels >= 1920 * 1080 {
+            18.0
+        } else {
+            10.0
+        };
+        let format_mult = match self.format {
+            ExportFormat::Mp4 | ExportFormat::Mov => 1.0,
+            ExportFormat::WebM => 0.75,
+            ExportFormat::Gif => 0.85,
+        };
+        let video_mbps = base_video_mbps * self.quality.bitrate_multiplier() * format_mult;
+        let audio_mbps = if self.include_audio && self.format != ExportFormat::Gif {
+            (self.audio_bitrate_kbps.max(64) as f64) / 1000.0
+        } else {
+            0.0
+        };
+        ((video_mbps + audio_mbps) * dur) / 8.0
+    }
+}
+
+fn vp9_crf_for_quality(quality: VideoQualityPreset) -> &'static str {
+    match quality {
+        VideoQualityPreset::Draft => "38",
+        VideoQualityPreset::Medium => "32",
+        VideoQualityPreset::High => "26",
+        VideoQualityPreset::Ultra => "18",
+    }
+}
+
+fn resolve_h264_encoder(pref: ExportEncoderPreference) -> VideoEncoderCodec {
+    match pref {
+        ExportEncoderPreference::AutoHardware => VideoEncoderCodec::detect_best(),
+        ExportEncoderPreference::CpuLibx264 => VideoEncoderCodec::CpuLibx264,
+    }
+}
+
+fn encoder_label_for_settings(settings: &ExportSettings) -> &'static str {
+    match settings.format {
+        ExportFormat::Mp4 | ExportFormat::Mov => resolve_h264_encoder(settings.encoder).display_name(),
+        ExportFormat::WebM => "VP9 (WebM)",
+        ExportFormat::Gif => "GIF Palette Encoder",
+    }
+}
+
+/// Mengumpulkan semua klip audio (node `Audio` dan audio bawaan `Video`) di seluruh track workspace,
+/// menghormati `visible`, `solo`, `muted`, `loop_media`, `speed`, `fade_in`, `fade_out`, `pan`, dan `reversed`.
+fn append_workspace_audio_inputs(
+    cmd: &mut Command,
+    workspace: &crate::ReelWorkspace,
+    asset_paths: &HashMap<uuid::Uuid, PathBuf>,
+    input_idx: &mut usize,
+    filter_parts: &mut Vec<String>,
+) -> bool {
+    let any_track_solo = workspace.root.children.iter().any(|t| t.timing.solo);
+    let mut audio_labels: Vec<String> = Vec::new();
+
+    for track in &workspace.root.children {
+        if !track.timing.visible || track.timing.muted {
+            continue;
+        }
+        if any_track_solo && !track.timing.solo {
+            continue;
+        }
+        let any_clip_solo = track.children.iter().any(|c| c.timing.solo);
+
+        for clip in &track.children {
+            if !clip.timing.visible || clip.timing.muted {
+                continue;
+            }
+            if any_clip_solo && !clip.timing.solo {
+                continue;
+            }
+
+            let dur = crate::clip_duration(clip);
+            if dur <= 0.01 {
+                continue;
+            }
+
+            match &clip.body {
+                RonaBody::Audio {
+                    asset_id,
+                    in_point,
+                    speed,
+                    volume,
+                    muted,
+                    fade_in,
+                    fade_out,
+                    pan,
+                    loop_media,
+                    ..
+                } => {
+                    if *muted || *volume <= 0.001 {
+                        continue;
+                    }
+                    let Some(aid) = asset_id else {
+                        continue;
+                    };
+                    let Some(path) = asset_paths.get(aid) else {
+                        continue;
+                    };
+
+                    let sp = speed.clamp(0.1, 10.0);
+                    let src_dur = dur * sp;
+                    if *loop_media {
+                        cmd.arg("-stream_loop").arg("-1");
+                    }
+                    cmd.arg("-ss")
+                        .arg(format!("{:.3}", in_point.max(0.0)))
+                        .arg("-t")
+                        .arg(format!("{:.3}", src_dur))
+                        .arg("-i")
+                        .arg(path);
+
+                    let a_label = format!("[a{}]", audio_labels.len());
+                    let delay_ms = (clip.timing.start.max(0.0) * 1000.0).round() as u64;
+                    let mut chain = format!("[{}:a]asetpts=PTS-STARTPTS", *input_idx);
+                    chain.push_str(&build_atempo_chain(sp));
+                    if *fade_in > 0.01 {
+                        chain.push_str(&format!(",afade=t=in:st=0:d={:.3}", fade_in));
+                    }
+                    if *fade_out > 0.01 && dur > *fade_out {
+                        chain.push_str(&format!(
+                            ",afade=t=out:st={:.3}:d={:.3}",
+                            (dur - fade_out).max(0.0),
+                            fade_out
+                        ));
+                    }
+                    if pan.abs() > 0.01 {
+                        let p = pan.clamp(-1.0, 1.0);
+                        let l_gain = (1.0 - p).clamp(0.0, 1.0);
+                        let r_gain = (1.0 + p).clamp(0.0, 1.0);
+                        chain.push_str(&format!(
+                            ",pan=stereo|c0={:.3}*c0|c1={:.3}*c1",
+                            l_gain, r_gain
+                        ));
+                    }
+                    chain.push_str(&format!(
+                        ",volume={:.3},adelay={}:all=1{}",
+                        volume, delay_ms, a_label
+                    ));
+                    filter_parts.push(chain);
+                    audio_labels.push(a_label);
+                    *input_idx += 1;
+                }
+                RonaBody::Video {
+                    asset_id,
+                    in_point,
+                    speed,
+                    volume,
+                    muted,
+                    reversed,
+                    loop_media,
+                    ..
+                } => {
+                    if *muted || *volume <= 0.001 {
+                        continue;
+                    }
+                    let Some(aid) = asset_id else {
+                        continue;
+                    };
+                    let Some(path) = asset_paths.get(aid) else {
+                        continue;
+                    };
+                    if is_image_path(path) || !has_audio_stream(path) {
+                        continue;
+                    }
+
+                    let sp = speed.clamp(0.1, 10.0);
+                    let src_dur = dur * sp;
+                    if *loop_media {
+                        cmd.arg("-stream_loop").arg("-1");
+                    }
+                    cmd.arg("-ss")
+                        .arg(format!("{:.3}", in_point.max(0.0)))
+                        .arg("-t")
+                        .arg(format!("{:.3}", src_dur))
+                        .arg("-i")
+                        .arg(path);
+
+                    let a_label = format!("[a{}]", audio_labels.len());
+                    let delay_ms = (clip.timing.start.max(0.0) * 1000.0).round() as u64;
+                    let mut chain = format!("[{}:a]asetpts=PTS-STARTPTS", *input_idx);
+                    if *reversed {
+                        chain.push_str(",areverse");
+                    }
+                    chain.push_str(&build_atempo_chain(sp));
+                    chain.push_str(&format!(
+                        ",volume={:.3},adelay={}:all=1{}",
+                        volume, delay_ms, a_label
+                    ));
+                    filter_parts.push(chain);
+                    audio_labels.push(a_label);
+                    *input_idx += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let has_audio = !audio_labels.is_empty();
+    if has_audio {
+        if audio_labels.len() == 1 {
+            filter_parts.push(format!("{}anull[outa]", audio_labels[0]));
+        } else {
+            filter_parts.push(format!(
+                "{}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0[outa]",
+                audio_labels.join(""),
+                audio_labels.len(),
+            ));
+        }
+    }
+    has_audio
+}
+
 pub struct VideoExporter;
 
 impl VideoExporter {
@@ -446,53 +1083,84 @@ impl VideoExporter {
         output_path: P,
         progress_cb: F,
     ) -> Result<ExportStats, ExportError> {
+        if !duration_seconds.is_finite() || duration_seconds <= 0.0 {
+            return Err(ExportError::ProcessFailed(
+                "Durasi ekspor harus lebih besar dari 0 detik".to_string(),
+            ));
+        }
+
         let canvas = root.canvas.clone().unwrap_or_default();
-        let width = canvas.width.max(64);
-        let height = canvas.height.max(64);
+        let width = align_even_dim(canvas.width.max(64));
+        let height = align_even_dim(canvas.height.max(64));
         let fps = canvas.fps.max(1);
-        let total_frames = (duration_seconds * fps as f64).ceil() as u32;
+        let total_frames = ((duration_seconds * fps as f64).ceil() as u32).max(1);
 
         let encoder = VideoEncoderCodec::detect_best();
         let encoder_name = encoder.ffmpeg_name();
         tracing::info!(
             "Memulai ekspor video MP4 (Rona-Native): {}x{} @ {}fps, {} frame menggunakan {}",
-            width, height, fps, total_frames, encoder.display_name()
+            width,
+            height,
+            fps,
+            total_frames,
+            encoder.display_name()
         );
 
         let mut cmd = Command::new("ffmpeg");
         cmd.arg("-y")
-            .arg("-f").arg("rawvideo")
-            .arg("-vcodec").arg("rawvideo")
-            .arg("-s").arg(format!("{}x{}", width, height))
-            .arg("-pix_fmt").arg("rgba")
-            .arg("-r").arg(fps.to_string())
-            .arg("-i").arg("-")
-            .arg("-c:v").arg(encoder_name)
-            .arg("-pix_fmt").arg("yuv420p");
+            .arg("-f")
+            .arg("rawvideo")
+            .arg("-vcodec")
+            .arg("rawvideo")
+            .arg("-s")
+            .arg(format!("{}x{}", width, height))
+            .arg("-pix_fmt")
+            .arg("rgba")
+            .arg("-r")
+            .arg(fps.to_string())
+            .arg("-i")
+            .arg("-")
+            .arg("-c:v")
+            .arg(encoder_name)
+            .arg("-pix_fmt")
+            .arg("yuv420p");
 
-        if encoder == VideoEncoderCodec::CpuLibx264 {
-            cmd.arg("-preset").arg("veryfast");
-        }
+        add_hd_color_tags(&mut cmd, width, height);
+
+        encoder.add_quality_args(&mut cmd, width, height);
 
         cmd.arg(output_path.as_ref())
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
 
         let mut child = cmd.spawn().map_err(ExportError::ProcessSpawn)?;
-        let mut stdin = child.stdin.take().expect("Gagal membuka stdin FFmpeg");
+        let mut stdin = child.stdin.take().ok_or_else(|| {
+            ExportError::ProcessFailed("Gagal membuka stdin FFmpeg".to_string())
+        })?;
+        let stderr_handle = child.stderr.take().map(|mut stderr| {
+            std::thread::spawn(move || {
+                let mut buf = String::new();
+                let _ = stderr.read_to_string(&mut buf);
+                buf
+            })
+        });
 
         let render_engine = RenderEngine::new(width, height);
         let start_time = Instant::now();
-        let empty_assets = std::collections::HashMap::new();
+        let empty_assets = HashMap::new();
 
         for frame_idx in 0..total_frames {
             let timestamp = frame_idx as f64 / fps as f64;
             let frame_buffer = render_engine
-                .render_rona(root, timestamp, Some("#121214"), &[], &empty_assets, &[], None)
-                .unwrap_or_else(|_| vec![0u8; (width * height * 4) as usize]);
+                .render_rona(root, timestamp, None, &[], &empty_assets, &[], None)
+                .map_err(|e| {
+                    ExportError::ProcessFailed(format!("Gagal render frame {}: {}", frame_idx, e))
+                })?;
 
-            stdin.write_all(&frame_buffer).map_err(ExportError::PipeWrite)?;
+            stdin
+                .write_all(&frame_buffer)
+                .map_err(ExportError::PipeWrite)?;
 
             let elapsed = start_time.elapsed().as_secs_f64();
             progress_cb(frame_idx + 1, total_frames, elapsed);
@@ -502,8 +1170,15 @@ impl VideoExporter {
         drop(stdin);
 
         let status = child.wait().map_err(ExportError::ProcessSpawn)?;
+        let stderr = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
         if !status.success() {
-            return Err(ExportError::ProcessFailed(status.to_string()));
+            return Err(ExportError::ProcessFailed(format!(
+                "{}: {}",
+                status,
+                stderr.lines().last().unwrap_or("")
+            )));
         }
 
         let total_elapsed = start_time.elapsed().as_secs_f64();
@@ -511,7 +1186,8 @@ impl VideoExporter {
 
         tracing::info!(
             "Ekspor video selesai dalam {:.2} detik ({:.1} fps render speed)!",
-            total_elapsed, render_fps
+            total_elapsed,
+            render_fps
         );
 
         Ok(ExportStats {
@@ -528,7 +1204,7 @@ impl VideoExporter {
     #[allow(clippy::too_many_arguments)]
     pub fn export_workspace_mp4<P: AsRef<Path>, F: Fn(u32, u32, f64)>(
         workspace: &crate::ReelWorkspace,
-        asset_paths: &std::collections::HashMap<uuid::Uuid, PathBuf>,
+        asset_paths: &HashMap<uuid::Uuid, PathBuf>,
         elements: &[RonaPackage],
         width: u32,
         height: u32,
@@ -536,19 +1212,127 @@ impl VideoExporter {
         output_path: P,
         progress_cb: F,
     ) -> Result<ExportStats, ExportError> {
-        let duration = workspace.duration().max(0.1);
-        let total_frames = (duration * fps as f64).ceil() as u32;
+        let width = align_even_dim(width);
+        let height = align_even_dim(height);
+        let fps = fps.max(1);
+        let canvas_w = workspace
+            .root
+            .canvas
+            .as_ref()
+            .map(|c| c.width.max(1))
+            .unwrap_or(width);
+        let canvas_h = workspace
+            .root
+            .canvas
+            .as_ref()
+            .map(|c| c.height.max(1))
+            .unwrap_or(height);
+        let canvas_fps = workspace
+            .root
+            .canvas
+            .as_ref()
+            .map(|c| c.fps.max(1))
+            .unwrap_or(fps);
 
-        let encoder = VideoEncoderCodec::detect_best();
-        let encoder_name = encoder.ffmpeg_name();
-        tracing::info!(
-            "Memulai ekspor MP4: {}x{} @ {}fps, {:.2}s ({} frame) via {}",
+        let settings = ExportSettings::default();
+        if (width, height) == settings.resolution.resolve(canvas_w, canvas_h)
+            && fps == settings.fps.resolve(canvas_fps)
+        {
+            return Self::export_workspace_with_settings(
+                workspace,
+                asset_paths,
+                elements,
+                &settings,
+                output_path,
+                progress_cb,
+            );
+        }
+        Self::export_workspace_resolved(
+            workspace,
+            asset_paths,
+            elements,
             width,
             height,
             fps,
+            &settings,
+            output_path.as_ref(),
+            progress_cb,
+        )
+    }
+
+    /// Mengekspor hasil editing timeline nyata dari ReelWorkspace sesuai `ExportSettings`
+    /// (format MP4/MOV/WebM/GIF, resolusi, FPS, kualitas, encoder, serta audio).
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_workspace_with_settings<P: AsRef<Path>, F: Fn(u32, u32, f64)>(
+        workspace: &crate::ReelWorkspace,
+        asset_paths: &HashMap<uuid::Uuid, PathBuf>,
+        elements: &[RonaPackage],
+        settings: &ExportSettings,
+        output_path: P,
+        progress_cb: F,
+    ) -> Result<ExportStats, ExportError> {
+        let canvas = workspace.root.canvas.clone().unwrap_or_default();
+        let canvas_w = canvas.width.max(2);
+        let canvas_h = canvas.height.max(2);
+        let canvas_fps = canvas.fps.max(1);
+        let (width, height) = settings.resolution.resolve(canvas_w, canvas_h);
+        let fps = settings.fps.resolve(canvas_fps);
+        Self::export_workspace_resolved(
+            workspace,
+            asset_paths,
+            elements,
+            width,
+            height,
+            fps,
+            settings,
+            output_path.as_ref(),
+            progress_cb,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn export_workspace_resolved<F: Fn(u32, u32, f64)>(
+        workspace: &crate::ReelWorkspace,
+        asset_paths: &HashMap<uuid::Uuid, PathBuf>,
+        elements: &[RonaPackage],
+        width: u32,
+        height: u32,
+        fps: u32,
+        settings: &ExportSettings,
+        output_path: &Path,
+        progress_cb: F,
+    ) -> Result<ExportStats, ExportError> {
+        let width = align_even_dim(width);
+        let height = align_even_dim(height);
+        let fps = fps.max(1);
+        let canvas_w = workspace
+            .root
+            .canvas
+            .as_ref()
+            .map(|c| c.width.max(1))
+            .unwrap_or(width);
+        let canvas_h = workspace
+            .root
+            .canvas
+            .as_ref()
+            .map(|c| c.height.max(1))
+            .unwrap_or(height);
+
+        let duration = workspace.duration().max(0.1);
+        let total_frames = ((duration * fps as f64).ceil() as u32).max(1);
+
+        let encoder_used = encoder_label_for_settings(settings);
+        tracing::info!(
+            "Memulai ekspor {}: {}x{} (kanvas {}x{}) @ {}fps, {:.2}s ({} frame) via {}",
+            settings.format.label(),
+            width,
+            height,
+            canvas_w,
+            canvas_h,
+            fps,
             duration,
             total_frames,
-            encoder.display_name()
+            encoder_used
         );
 
         let mut raw_clips: Vec<&Rona> = workspace
@@ -574,17 +1358,7 @@ impl VideoExporter {
             let Some(path) = asset_paths.get(&asset_id) else {
                 continue;
             };
-            let is_image = matches!(clip.body, RonaBody::Image { .. })
-                || path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|ext| {
-                        matches!(
-                            ext.to_ascii_lowercase().as_str(),
-                            "png" | "jpg" | "jpeg" | "webp" | "bmp"
-                        )
-                    })
-                    .unwrap_or(false);
+            let is_image = matches!(clip.body, RonaBody::Image { .. }) || is_image_path(path);
 
             video_clips.push(ExportVideoClip {
                 clip: clip.clone(),
@@ -606,13 +1380,15 @@ impl VideoExporter {
                 &video_clips,
                 elements,
                 asset_paths,
+                canvas_w,
+                canvas_h,
                 width,
                 height,
                 fps,
                 duration,
                 total_frames,
-                encoder,
-                output_path.as_ref(),
+                settings,
+                output_path,
                 progress_cb,
             );
         }
@@ -632,305 +1408,282 @@ impl VideoExporter {
 
         let mut input_idx = 1usize;
         let mut filter_parts = Vec::new();
-        let mut audio_labels = Vec::new();
+        let has_audio = if settings.include_audio && settings.format != ExportFormat::Gif {
+            append_workspace_audio_inputs(
+                &mut cmd,
+                workspace,
+                asset_paths,
+                &mut input_idx,
+                &mut filter_parts,
+            )
+        } else {
+            false
+        };
 
-        // Audio dari Track 2 (Audio)
-        if let Some(audio_track) = workspace.track(2) {
-            for clip in &audio_track.children {
-                let dur = crate::clip_duration(clip);
-                let vol = crate::clip_volume(clip);
-                if crate::clip_muted(clip) || dur <= 0.01 || vol <= 0.001 {
-                    continue;
-                }
-                let Some(asset_id) = crate::clip_asset_id(clip) else {
-                    continue;
-                };
-                let Some(path) = asset_paths.get(&asset_id) else {
-                    continue;
-                };
-                let src_dur = dur * crate::clip_speed(clip).max(0.05);
-                cmd.arg("-ss")
-                    .arg(format!("{:.3}", crate::clip_in_point(clip).max(0.0)))
-                    .arg("-t")
-                    .arg(format!("{:.3}", src_dur))
-                    .arg("-i")
-                    .arg(path);
-
-                let a_label = format!("[a{}]", audio_labels.len());
-                let delay_ms = (clip.timing.start.max(0.0) * 1000.0).round() as u64;
-                let mut chain = format!("[{}:a]asetpts=PTS-STARTPTS", input_idx);
-                if let RonaBody::Audio {
-                    speed,
-                    fade_in,
-                    fade_out,
-                    pan,
-                    ..
-                } = &clip.body
-                {
-                    let sp = speed.clamp(0.25, 4.0);
-                    if (sp - 1.0).abs() > 0.01 {
-                        let mut rem = sp;
-                        while rem > 2.0 {
-                            chain.push_str(",atempo=2.0");
-                            rem *= 0.5;
-                        }
-                        while rem < 0.5 {
-                            chain.push_str(",atempo=0.5");
-                            rem *= 2.0;
-                        }
-                        chain.push_str(&format!(",atempo={:.4}", rem));
-                    }
-                    if *fade_in > 0.01 {
-                        chain.push_str(&format!(",afade=t=in:st=0:d={:.3}", fade_in));
-                    }
-                    if *fade_out > 0.01 && dur > *fade_out {
-                        chain.push_str(&format!(
-                            ",afade=t=out:st={:.3}:d={:.3}",
-                            (dur - fade_out).max(0.0),
-                            fade_out
-                        ));
-                    }
-                    if pan.abs() > 0.01 {
-                        let p = pan.clamp(-1.0, 1.0);
-                        let l_gain = (1.0 - p).clamp(0.0, 1.0);
-                        let r_gain = (1.0 + p).clamp(0.0, 1.0);
-                        chain.push_str(&format!(
-                            ",pan=stereo|c0={:.3}*c0|c1={:.3}*c1",
-                            l_gain, r_gain
-                        ));
-                    }
-                }
-                chain.push_str(&format!(
-                    ",volume={:.3},adelay={}|{}{}",
-                    vol, delay_ms, delay_ms, a_label
-                ));
-                filter_parts.push(chain);
-                audio_labels.push(a_label);
-                input_idx += 1;
-            }
-        }
-
-        // Audio bawaan dari klip Video di Track 1
-        for vc in &video_clips {
-            if vc.is_image || !has_audio_stream(&vc.path) {
-                continue;
-            }
-            let is_muted = crate::clip_muted(&vc.clip);
-            let vol = crate::clip_volume(&vc.clip);
-            if is_muted || vol <= 0.001 {
-                continue;
-            }
-            let src_dur = vc.duration * vc.speed;
-            cmd.arg("-ss")
-                .arg(format!("{:.3}", vc.in_point))
+        if settings.format == ExportFormat::Gif {
+            filter_parts.push(
+                "[0:v]split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3[gifout]"
+                    .to_string(),
+            );
+            cmd.arg("-filter_complex")
+                .arg(filter_parts.join(";"))
+                .arg("-map")
+                .arg("[gifout]")
                 .arg("-t")
-                .arg(format!("{:.3}", src_dur))
-                .arg("-i")
-                .arg(&vc.path);
-
-            let a_label = format!("[a{}]", audio_labels.len());
-            let delay_ms = (vc.start.max(0.0) * 1000.0).round() as u64;
-            let arev = if vc.reversed { ",areverse" } else { "" };
-            filter_parts.push(format!(
-                "[{}:a]asetpts=PTS-STARTPTS{},volume={:.3},adelay={}|{}{}",
-                input_idx, arev, vol, delay_ms, delay_ms, a_label
-            ));
-            audio_labels.push(a_label);
-            input_idx += 1;
-        }
-
-        let has_audio = !audio_labels.is_empty();
-        if has_audio {
-            if audio_labels.len() == 1 {
-                filter_parts.push(format!("{}anull[outa]", audio_labels[0]));
-            } else {
-                filter_parts.push(format!(
-                    "{}amix=inputs={}:duration=longest:dropout_transition=0,volume={}[outa]",
-                    audio_labels.join(""),
-                    audio_labels.len(),
-                    audio_labels.len()
-                ));
+                .arg(format!("{:.3}", duration))
+                .arg("-loop")
+                .arg("0");
+        } else {
+            if has_audio {
+                cmd.arg("-filter_complex").arg(filter_parts.join(";"));
             }
-            cmd.arg("-filter_complex").arg(filter_parts.join(";"));
-        }
 
-        cmd.arg("-map").arg("0:v");
-        if has_audio {
-            cmd.arg("-map")
-                .arg("[outa]")
-                .arg("-c:a")
-                .arg("aac")
-                .arg("-b:a")
-                .arg("192k");
-        }
+            cmd.arg("-map").arg("0:v");
+            if has_audio {
+                let audio_codec = match settings.format {
+                    ExportFormat::WebM => "libopus",
+                    _ => "aac",
+                };
+                let audio_bitrate = format!("{}k", settings.audio_bitrate_kbps.max(64));
+                cmd.arg("-map")
+                    .arg("[outa]")
+                    .arg("-c:a")
+                    .arg(audio_codec)
+                    .arg("-b:a")
+                    .arg(audio_bitrate);
+            }
 
-        cmd.arg("-t")
-            .arg(format!("{:.3}", duration))
-            .arg("-c:v")
-            .arg(encoder_name)
-            .arg("-pix_fmt")
-            .arg("yuv420p");
-
-        if encoder == VideoEncoderCodec::CpuLibx264 {
-            cmd.arg("-preset").arg("veryfast");
+            cmd.arg("-t").arg(format!("{:.3}", duration));
+            match settings.format {
+                ExportFormat::Mp4 | ExportFormat::Mov => {
+                    let encoder = resolve_h264_encoder(settings.encoder);
+                    cmd.arg("-c:v")
+                        .arg(encoder.ffmpeg_name())
+                        .arg("-pix_fmt")
+                        .arg("yuv420p");
+                    add_hd_color_tags(&mut cmd, width, height);
+                    encoder.add_quality_args_with_preset(&mut cmd, width, height, settings.quality);
+                }
+                ExportFormat::WebM => {
+                    cmd.arg("-c:v")
+                        .arg("libvpx-vp9")
+                        .arg("-crf")
+                        .arg(vp9_crf_for_quality(settings.quality))
+                        .arg("-b:v")
+                        .arg("0")
+                        .arg("-deadline")
+                        .arg("good")
+                        .arg("-cpu-used")
+                        .arg("4")
+                        .arg("-pix_fmt")
+                        .arg("yuv420p");
+                    add_hd_color_tags(&mut cmd, width, height);
+                }
+                ExportFormat::Gif => unreachable!(),
+            }
         }
 
         cmd.arg("-progress")
             .arg("pipe:1")
             .arg("-nostats")
-            .arg(output_path.as_ref())
+            .arg(output_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let ws_snapshot = workspace.clone();
-        let elements_snapshot = elements.to_vec();
-        let assets_snapshot = asset_paths.clone();
         let start_time = Instant::now();
         let mut child = cmd.spawn().map_err(ExportError::ProcessSpawn)?;
 
-        let mut stdin = child.stdin.take();
-        let writer_handle = std::thread::spawn(move || {
-            let Some(ref mut pipe) = stdin else {
-                return;
-            };
-            let frame_bytes = (width * height * 4) as usize;
-            let render_engine = RenderEngine::new(width, height);
-            let mut frame_provider =
-                ReelFrameProvider::new(assets_snapshot.clone()).with_workspace(&ws_snapshot);
-            let font_bufs: Vec<Vec<u8>> = ws_snapshot
-                .root
-                .fonts
-                .iter()
-                .filter_map(|f| {
-                    if !f.rel_path.is_empty() {
-                        if let Some(bytes) = ws_snapshot.bundled_assets.get(&f.rel_path) {
-                            return Some(bytes.clone());
-                        }
-                        if let Ok(bytes) = std::fs::read(&f.rel_path) {
-                            return Some(bytes);
-                        }
-                    }
-                    rona_render::load_font_family_bytes(&f.family, f.weight >= 600, f.italic)
-                })
-                .collect();
-            let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
+        // Drain stderr di thread terpisah agar tidak pernah terjadi deadlock 3-arah pada pipe.
+        let stderr_handle = child.stderr.take().map(|mut stderr| {
+            std::thread::spawn(move || {
+                let mut buf = String::new();
+                let _ = stderr.read_to_string(&mut buf);
+                buf
+            })
+        });
 
-            struct PreSampledFrames {
-                fps: f64,
-                videos: std::collections::HashMap<(uuid::Uuid, i64, u32, u32, u8), std::sync::Arc<Vec<u8>>>,
-                transitions: std::collections::HashMap<(Option<uuid::Uuid>, Option<uuid::Uuid>, i64), (std::sync::Arc<Vec<u8>>, std::sync::Arc<Vec<u8>>)>,
+        struct PreSampledFrames {
+            fps: f64,
+            videos: HashMap<(uuid::Uuid, i64, u32, u32, u8), Arc<Vec<u8>>>,
+            transitions: HashMap<(Option<uuid::Uuid>, Option<uuid::Uuid>, i64), (Arc<Vec<u8>>, Arc<Vec<u8>>)>,
+        }
+        impl FrameProvider for PreSampledFrames {
+            fn sample_video_frame(
+                &mut self,
+                asset_id: uuid::Uuid,
+                media_time: f64,
+                width: u32,
+                height: u32,
+            ) -> Option<Vec<u8>> {
+                self.sample_video_frame_shared(asset_id, media_time, width, height)
+                    .map(|a| (*a).clone())
             }
-            impl FrameProvider for PreSampledFrames {
-                fn sample_video_frame(
-                    &mut self,
-                    asset_id: uuid::Uuid,
-                    media_time: f64,
-                    width: u32,
-                    height: u32,
-                ) -> Option<Vec<u8>> {
-                    self.sample_video_frame_shared(asset_id, media_time, width, height)
-                        .map(|a| (*a).clone())
-                }
-                fn sample_video_frame_shared(
-                    &mut self,
-                    asset_id: uuid::Uuid,
-                    media_time: f64,
-                    width: u32,
-                    height: u32,
-                ) -> Option<std::sync::Arc<Vec<u8>>> {
-                    self.sample_video_frame_fit(
-                        asset_id,
-                        media_time,
-                        width,
-                        height,
-                        rona_core::MediaFit::Contain,
-                    )
-                }
-                fn sample_video_frame_fit(
-                    &mut self,
-                    asset_id: uuid::Uuid,
-                    media_time: f64,
-                    width: u32,
-                    height: u32,
-                    fit: rona_core::MediaFit,
-                ) -> Option<std::sync::Arc<Vec<u8>>> {
-                    let b = (media_time.max(0.0) * self.fps).round() as i64;
-                    self.videos.get(&(asset_id, b, width, height, fit_tag_of(fit))).cloned()
-                }
-                fn sample_transition_pair(
-                    &mut self,
-                    target_a: Option<uuid::Uuid>,
-                    target_b: Option<uuid::Uuid>,
-                    timeline_time: f64,
-                    _width: u32,
-                    _height: u32,
-                ) -> Option<(Vec<u8>, Vec<u8>)> {
-                    self.sample_transition_pair_shared(target_a, target_b, timeline_time, _width, _height)
-                        .map(|(a, b)| ((*a).clone(), (*b).clone()))
-                }
-                fn sample_transition_pair_shared(
-                    &mut self,
-                    target_a: Option<uuid::Uuid>,
-                    target_b: Option<uuid::Uuid>,
-                    timeline_time: f64,
-                    _width: u32,
-                    _height: u32,
-                ) -> Option<(std::sync::Arc<Vec<u8>>, std::sync::Arc<Vec<u8>>)> {
-                    let b = (timeline_time.max(0.0) * self.fps).round() as i64;
-                    self.transitions.get(&(target_a, target_b, b)).cloned()
-                }
+            fn sample_video_frame_shared(
+                &mut self,
+                asset_id: uuid::Uuid,
+                media_time: f64,
+                width: u32,
+                height: u32,
+            ) -> Option<Arc<Vec<u8>>> {
+                self.sample_video_frame_fit(
+                    asset_id,
+                    media_time,
+                    width,
+                    height,
+                    rona_core::MediaFit::Contain,
+                )
             }
+            fn sample_video_frame_fit(
+                &mut self,
+                asset_id: uuid::Uuid,
+                media_time: f64,
+                width: u32,
+                height: u32,
+                fit: rona_core::MediaFit,
+            ) -> Option<Arc<Vec<u8>>> {
+                let b = (media_time.max(0.0) * self.fps).round() as i64;
+                self.videos
+                    .get(&(asset_id, b, width, height, fit_tag_of(fit)))
+                    .cloned()
+            }
+            fn sample_transition_pair(
+                &mut self,
+                target_a: Option<uuid::Uuid>,
+                target_b: Option<uuid::Uuid>,
+                timeline_time: f64,
+                _width: u32,
+                _height: u32,
+            ) -> Option<(Vec<u8>, Vec<u8>)> {
+                self.sample_transition_pair_shared(
+                    target_a,
+                    target_b,
+                    timeline_time,
+                    _width,
+                    _height,
+                )
+                .map(|(a, b)| ((*a).clone(), (*b).clone()))
+            }
+            fn sample_transition_pair_shared(
+                &mut self,
+                target_a: Option<uuid::Uuid>,
+                target_b: Option<uuid::Uuid>,
+                timeline_time: f64,
+                _width: u32,
+                _height: u32,
+            ) -> Option<(Arc<Vec<u8>>, Arc<Vec<u8>>)> {
+                let b = (timeline_time.max(0.0) * self.fps).round() as i64;
+                self.transitions.get(&(target_a, target_b, b)).cloned()
+            }
+        }
 
-            let batch_size = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .clamp(2, 4) as u32;
-            let empty_params = std::collections::HashMap::new();
-            let mut f = 0u32;
-            while f < total_frames {
-                let end_f = (f + batch_size).min(total_frames);
-                let mut jobs: Vec<(rona_core::RenderPlan, PreSampledFrames)> =
-                    Vec::with_capacity((end_f - f) as usize);
-                for fi in f..end_f {
-                    let t = fi as f64 / fps as f64;
-                    let plan = rona_core::evaluate_rona(&ws_snapshot.root, t, &empty_params);
-                    let mut pre = PreSampledFrames {
-                        fps: fps as f64,
-                        videos: std::collections::HashMap::new(),
-                        transitions: std::collections::HashMap::new(),
+        // Pipeline 3-tahap konkuren (Decode -> Render -> Writer) via bounded sync_channel(4).
+        let (render_tx, render_rx) =
+            std::sync::mpsc::sync_channel::<(u32, rona_core::RenderPlan, PreSampledFrames)>(4);
+        let (encode_tx, encode_rx) =
+            std::sync::mpsc::sync_channel::<Result<Vec<u8>, ExportError>>(4);
+
+        let font_bufs_shared = Arc::new(load_workspace_fonts(workspace));
+        let ws_decode = workspace.clone();
+        let elements_decode = elements.to_vec();
+        let assets_decode = asset_paths.clone();
+        let fonts_decode = (*font_bufs_shared).clone();
+
+        // Tahap 1: Thread Decode (evaluasi timeline + pre-sampling frame video/transisi/background)
+        let decode_handle = std::thread::spawn(move || {
+            let mut frame_provider = ReelFrameProvider::new(assets_decode)
+                .with_workspace(&ws_decode)
+                .with_context(
+                    elements_decode.clone(),
+                    ws_decode.bundled_assets.clone(),
+                    fonts_decode,
+                );
+            let empty_params = HashMap::new();
+            let sx_scale = width as f32 / canvas_w.max(1) as f32;
+            let sy_scale = height as f32 / canvas_h.max(1) as f32;
+
+            for fi in 0..total_frames {
+                let t = fi as f64 / fps as f64;
+                // Evaluasi persis seperti Live Preview (`evaluate_rona`) agar `ComponentRef` tetap
+                // dirender dengan centering `(-cw/2, -ch/2)`, clip/wipe ruang komponen, dan durasi aslinya.
+                let plan = rona_core::evaluate_rona(&ws_decode.root, t, &empty_params);
+                let mut pre = PreSampledFrames {
+                    fps: fps as f64,
+                    videos: HashMap::new(),
+                    transitions: HashMap::new(),
+                };
+
+                // Pre-sample background video bila kanvas memakai ResolvedCanvasBackground::Video
+                if let Some(rona_core::ResolvedCanvasBackground::Video {
+                    asset_id: Some(aid),
+                    fit,
+                    media_time,
+                    blur,
+                    ..
+                }) = &plan.background
+                {
+                    let (bg_w, bg_h) = if *blur > 0.5 {
+                        rona_render::blurred_bg_dims(width, height)
+                    } else {
+                        (width, height)
                     };
-                    for item in &plan.items {
-                        match &item.body {
-                            rona_core::ResolvedNodeBody::Video {
-                                asset_id: Some(aid),
-                                width: bw,
-                                height: bh,
-                                fit,
-                                media_time,
-                                ..
-                            } => {
-                                let base_w = bw.round().max(1.0) as u32;
-                                let base_h = bh.round().max(1.0) as u32;
-                                if let Some(buf) = frame_provider
-                                    .sample_video_frame_fit(*aid, *media_time, base_w, base_h, *fit)
-                                {
-                                    let b = (media_time.max(0.0) * fps as f64).round() as i64;
-                                    pre.videos.insert((*aid, b, base_w, base_h, fit_tag_of(*fit)), buf);
-                                }
-                                if matches!(
-                                    plan.background,
-                                    Some(rona_core::ResolvedCanvasBackground::BlurredSource { .. })
-                                ) {
-                                    let (bg_w, bg_h) = rona_render::blurred_bg_dims(width, height);
-                                    if let Some(bg_buf) = frame_provider.sample_video_frame_fit(
-                                        *aid,
-                                        *media_time,
-                                        bg_w,
-                                        bg_h,
-                                        rona_core::MediaFit::Cover,
-                                    ) {
-                                        let b = (media_time.max(0.0) * fps as f64).round() as i64;
+                    if let Some(bg_buf) =
+                        frame_provider.sample_video_frame_fit(*aid, *media_time, bg_w, bg_h, *fit)
+                    {
+                        let b = (media_time.max(0.0) * fps as f64).round() as i64;
+                        pre.videos
+                            .insert((*aid, b, bg_w, bg_h, fit_tag_of(*fit)), bg_buf);
+                    }
+                }
+
+                let blurred_bg_blur = match &plan.background {
+                    Some(rona_core::ResolvedCanvasBackground::BlurredSource { blur, .. }) => {
+                        Some(*blur)
+                    }
+                    _ => None,
+                };
+                let mut blurred_bg_populated = false;
+
+                for item in &plan.items {
+                    match &item.body {
+                        rona_core::ResolvedNodeBody::Video {
+                            asset_id: Some(aid),
+                            width: bw,
+                            height: bh,
+                            fit,
+                            media_time,
+                            ..
+                        } => {
+                            let base_w = (bw * sx_scale).round().max(1.0) as u32;
+                            let base_h = (bh * sy_scale).round().max(1.0) as u32;
+                            if let Some(buf) = frame_provider
+                                .sample_video_frame_fit(*aid, *media_time, base_w, base_h, *fit)
+                            {
+                                let b = (media_time.max(0.0) * fps as f64).round() as i64;
+                                pre.videos.insert(
+                                    (*aid, b, base_w, base_h, fit_tag_of(*fit)),
+                                    Arc::clone(&buf),
+                                );
+
+                                // Untuk BlurredSource, lakukan downsample di memori dari frame yang sudah didekode
+                                // tanpa membuka proses dekoder FFmpeg kedua.
+                                if let Some(blur_amt) = blurred_bg_blur {
+                                    if !blurred_bg_populated {
+                                        let (bg_w, bg_h) = if blur_amt > 0.5 {
+                                            rona_render::blurred_bg_dims(width, height)
+                                        } else {
+                                            (width, height)
+                                        };
+                                        let bg_buf = if base_w == bg_w
+                                            && base_h == bg_h
+                                            && *fit == rona_core::MediaFit::Cover
+                                        {
+                                            Arc::clone(&buf)
+                                        } else {
+                                            Arc::new(downsample_rgba_cover(
+                                                &buf, base_w, base_h, bg_w, bg_h,
+                                            ))
+                                        };
                                         pre.videos.insert(
                                             (
                                                 *aid,
@@ -941,83 +1694,83 @@ impl VideoExporter {
                                             ),
                                             bg_buf,
                                         );
+                                        blurred_bg_populated = true;
                                     }
                                 }
                             }
-                            rona_core::ResolvedNodeBody::Transition {
-                                target_a,
-                                target_b,
-                                ..
-                            } => {
-                                if let Some(pair) = frame_provider.sample_transition_pair_shared(
-                                    *target_a,
-                                    *target_b,
-                                    plan.time,
-                                    width,
-                                    height,
-                                ) {
-                                    let b = (plan.time.max(0.0) * fps as f64).round() as i64;
-                                    pre.transitions.insert((*target_a, *target_b, b), pair);
-                                }
-                            }
-                            _ => {}
                         }
-                    }
-                    jobs.push((plan, pre));
-                }
-
-                let rendered_batch: Vec<Vec<u8>> = std::thread::scope(|s| {
-                    let handles: Vec<_> = jobs
-                        .into_iter()
-                        .map(|(plan, mut pre)| {
-                            let elems = &elements_snapshot;
-                            let assets = &assets_snapshot;
-                            let bundled = &ws_snapshot.bundled_assets;
-                            let frefs = &font_refs;
-                            let _ = &render_engine;
-                            let bg_override = if plan.background.is_some() {
-                                None
-                            } else {
-                                Some("#000000")
-                            };
-                            s.spawn(move || {
-                                rona_render::render_plan_rgba_scaled_with_assets(
-                                    &plan,
-                                    width,
-                                    height,
-                                    width,
-                                    height,
-                                    bg_override,
-                                    elems,
-                                    assets,
-                                    bundled,
-                                    frefs,
-                                    Some(&mut pre),
-                                )
-                                .unwrap_or_else(|_| vec![0u8; frame_bytes])
-                            })
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().unwrap_or_else(|_| vec![0u8; frame_bytes]))
-                        .collect()
-                });
-
-                let mut broken = false;
-                for rgba in rendered_batch {
-                    if pipe.write_all(&rgba).is_err() {
-                        broken = true;
-                        break;
+                        rona_core::ResolvedNodeBody::Transition {
+                            target_a, target_b, ..
+                        } => {
+                            if let Some(pair) = frame_provider.sample_transition_pair_shared(
+                                *target_a, *target_b, plan.time, width, height,
+                            ) {
+                                let b = (plan.time.max(0.0) * fps as f64).round() as i64;
+                                pre.transitions.insert((*target_a, *target_b, b), pair);
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                if broken {
+
+                if render_tx.send((fi, plan, pre)).is_err() {
                     break;
                 }
-                f = end_f;
             }
-            let _ = pipe.flush();
+        });
+
+        // Tahap 2: Thread Render (GPU compositing via render_plan_rgba_scaled_with_custom)
+        let elements_render = elements.to_vec();
+        let assets_render = asset_paths.clone();
+        let bundled_render = workspace.bundled_assets.clone();
+        let fonts_render = Arc::clone(&font_bufs_shared);
+        let render_handle = std::thread::spawn(move || {
+            let font_refs: Vec<&[u8]> = fonts_render.iter().map(|v| v.as_slice()).collect();
+            for (fi, plan, mut pre) in render_rx {
+                let bg_override = if plan.background.is_some() {
+                    None
+                } else {
+                    Some("#000000")
+                };
+                let res = rona_render::render_plan_rgba_scaled_with_custom(
+                    &plan,
+                    canvas_w,
+                    canvas_h,
+                    width,
+                    height,
+                    bg_override,
+                    &elements_render,
+                    &assets_render,
+                    &bundled_render,
+                    &font_refs,
+                    Some(&mut pre),
+                    None,
+                )
+                .map_err(|e| {
+                    ExportError::ProcessFailed(format!("Gagal render frame {}: {}", fi, e))
+                });
+                let is_err = res.is_err();
+                if encode_tx.send(res).is_err() || is_err {
+                    break;
+                }
+            }
+        });
+
+        // Tahap 3: Thread Writer (menulis RGBA hasil render ke stdin FFmpeg)
+        let mut stdin = child.stdin.take();
+        let writer_handle = std::thread::spawn(move || -> Result<(), ExportError> {
+            let Some(ref mut pipe) = stdin else {
+                return Err(ExportError::ProcessFailed(
+                    "Gagal membuka stdin FFmpeg".to_string(),
+                ));
+            };
+            for frame_res in encode_rx {
+                let rgba = frame_res?;
+                pipe.write_all(&rgba).map_err(ExportError::PipeWrite)?;
+            }
+            pipe.flush().map_err(ExportError::PipeWrite)?;
             drop(stdin);
+            Ok(())
         });
 
         if let Some(stdout) = child.stdout.take() {
@@ -1032,17 +1785,27 @@ impl VideoExporter {
             }
         }
 
-        let _ = writer_handle.join();
+        let writer_res = writer_handle.join().unwrap_or_else(|_| {
+            Err(ExportError::ProcessFailed(
+                "Thread penulis frame FFmpeg panic".to_string(),
+            ))
+        });
+        let _ = render_handle.join();
+        let _ = decode_handle.join();
 
-        let output = child.wait_with_output().map_err(ExportError::ProcessSpawn)?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+        let status = child.wait().map_err(ExportError::ProcessSpawn)?;
+        let stderr = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+
+        if !status.success() {
             return Err(ExportError::ProcessFailed(format!(
                 "{}: {}",
-                output.status,
+                status,
                 stderr.lines().last().unwrap_or("")
             )));
         }
+        writer_res?;
 
         let total_elapsed = start_time.elapsed().as_secs_f64();
         let render_fps = total_frames as f64 / total_elapsed.max(0.001);
@@ -1052,14 +1815,14 @@ impl VideoExporter {
             "Ekspor cepat selesai dalam {:.2} detik ({:.1} fps) via {}!",
             total_elapsed,
             render_fps,
-            encoder.display_name()
+            encoder_used
         );
 
         Ok(ExportStats {
             total_frames,
             elapsed_seconds: total_elapsed,
             fps: render_fps,
-            encoder_used: encoder.display_name(),
+            encoder_used,
         })
     }
 }
@@ -1080,25 +1843,30 @@ fn export_workspace_ffmpeg_fast<F: Fn(u32, u32, f64)>(
     workspace: &crate::ReelWorkspace,
     video_clips: &[ExportVideoClip],
     elements: &[RonaPackage],
-    asset_paths: &std::collections::HashMap<uuid::Uuid, PathBuf>,
+    asset_paths: &HashMap<uuid::Uuid, PathBuf>,
+    canvas_w: u32,
+    canvas_h: u32,
     width: u32,
     height: u32,
     fps: u32,
     duration: f64,
     total_frames: u32,
-    encoder: VideoEncoderCodec,
+    settings: &ExportSettings,
     output_path: &Path,
     progress_cb: F,
 ) -> Result<ExportStats, ExportError> {
-    let encoder_name = encoder.ffmpeg_name();
+    let encoder_used = encoder_label_for_settings(settings);
     tracing::info!(
-        "Memulai ekspor cepat FFmpeg native: {}x{} @ {}fps, {:.2}s ({} frame) via {}",
+        "Memulai ekspor cepat FFmpeg native ({}): {}x{} (kanvas {}x{}) @ {}fps, {:.2}s ({} frame) via {}",
+        settings.format.label(),
         width,
         height,
+        canvas_w,
+        canvas_h,
         fps,
         duration,
         total_frames,
-        encoder.display_name()
+        encoder_used
     );
 
     let mut cmd = Command::new("ffmpeg");
@@ -1157,9 +1925,8 @@ fn export_workspace_ffmpeg_fast<F: Fn(u32, u32, f64)>(
 
         let sx = tf.scale_x.abs();
         let sy = tf.scale_y.abs();
-        let doc_canvas = workspace.root.canvas.as_ref();
-        let doc_w = doc_canvas.map(|c| c.width.max(1) as f32).unwrap_or(1080.0);
-        let doc_h = doc_canvas.map(|c| c.height.max(1) as f32).unwrap_or(1920.0);
+        let doc_w = canvas_w.max(1) as f32;
+        let doc_h = canvas_h.max(1) as f32;
         let dx = tf.x * (width as f32 / doc_w);
         let dy = tf.y * (height as f32 / doc_h);
         let has_xform = (sx - 1.0).abs() > 0.01
@@ -1256,7 +2023,7 @@ fn export_workspace_ffmpeg_fast<F: Fn(u32, u32, f64)>(
             true
         });
 
-    let mut temp_pngs: Vec<PathBuf> = Vec::new();
+    let mut temp_pngs = TempFileGuard::new();
     let mut use_pipe_overlay = false;
 
     if all_overlays_static {
@@ -1265,50 +2032,52 @@ fn export_workspace_ffmpeg_fast<F: Fn(u32, u32, f64)>(
             concat_labels.join(""),
             concat_labels.len()
         ));
-        let render_engine = RenderEngine::new(width, height);
-        let font_bufs: Vec<Vec<u8>> = workspace
-            .root
-            .fonts
-            .iter()
-            .filter(|f| !f.rel_path.is_empty())
-            .filter_map(|f| std::fs::read(&f.rel_path).ok())
-            .collect();
+        let font_bufs = load_workspace_fonts(workspace);
         let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
+        let empty_params = HashMap::new();
         let mut cur_label = "[basev]".to_string();
         for (idx, clip) in overlay_clips.iter().enumerate() {
             let mut single_track = workspace.track(0).unwrap().clone();
             single_track.children = vec![(*clip).clone()];
             let mid_t = clip.timing.start + crate::clip_duration(clip) * 0.5;
-            if let Ok(rgba) = render_engine.render_rona(
-                &single_track,
-                mid_t,
+            let plan = rona_core::evaluate_rona(&single_track, mid_t, &empty_params);
+            let rgba = rona_render::render_plan_rgba_scaled_with_assets(
+                &plan,
+                canvas_w,
+                canvas_h,
+                width,
+                height,
                 None,
                 elements,
                 asset_paths,
+                &workspace.bundled_assets,
                 &font_refs,
                 None,
-            ) {
-                let png_path = std::env::temp_dir()
-                    .join(format!("rona_ov_{}_{}.png", uuid::Uuid::new_v4(), idx));
-                if rona_render::save_rgba_png(&png_path, &rgba, width, height).is_ok() {
-                    cmd.arg("-i").arg(&png_path);
-                    let ov_idx = input_idx;
-                    input_idx += 1;
-                    let start_t = clip.timing.start.max(0.0);
-                    let end_t = start_t + crate::clip_duration(clip);
-                    let next_label = if idx + 1 == overlay_clips.len() {
-                        "[outv]".to_string()
-                    } else {
-                        format!("[ov_step_{idx}]")
-                    };
-                    filter_parts.push(format!(
-                        "{}[{}:v]overlay=0:0:eof_action=repeat:enable='between(t,{:.3},{:.3})'{}",
-                        cur_label, ov_idx, start_t, end_t, next_label
-                    ));
-                    cur_label = next_label;
-                    temp_pngs.push(png_path);
-                }
-            }
+            )
+            .map_err(|e| {
+                ExportError::ProcessFailed(format!("Gagal render overlay statis #{}: {}", idx, e))
+            })?;
+            let png_path = std::env::temp_dir()
+                .join(format!("rona_ov_{}_{}.png", uuid::Uuid::new_v4(), idx));
+            rona_render::save_rgba_png(&png_path, &rgba, width, height).map_err(|e| {
+                ExportError::ProcessFailed(format!("Gagal menyimpan PNG overlay #{}: {}", idx, e))
+            })?;
+            temp_pngs.push(png_path.clone());
+            cmd.arg("-i").arg(&png_path);
+            let ov_idx = input_idx;
+            input_idx += 1;
+            let start_t = clip.timing.start.max(0.0);
+            let end_t = start_t + crate::clip_duration(clip);
+            let next_label = if idx + 1 == overlay_clips.len() {
+                "[outv]".to_string()
+            } else {
+                format!("[ov_step_{idx}]")
+            };
+            filter_parts.push(format!(
+                "{}[{}:v]overlay=0:0:eof_action=repeat:enable='between(t,{:.3},{:.3})'{}",
+                cur_label, ov_idx, start_t, end_t, next_label
+            ));
+            cur_label = next_label;
         }
         if cur_label == "[basev]" {
             filter_parts.push("[basev]null[outv]".to_string());
@@ -1343,103 +2112,79 @@ fn export_workspace_ffmpeg_fast<F: Fn(u32, u32, f64)>(
         ));
     }
 
-    let mut audio_labels = Vec::new();
-    if let Some(audio_track) = workspace.track(2) {
-        for clip in &audio_track.children {
-            let dur = crate::clip_duration(clip);
-            let vol = crate::clip_volume(clip);
-            if crate::clip_muted(clip) || dur <= 0.01 || vol <= 0.001 {
-                continue;
-            }
-            let Some(asset_id) = crate::clip_asset_id(clip) else {
-                continue;
-            };
-            let Some(path) = asset_paths.get(&asset_id) else {
-                continue;
-            };
-            let src_dur = dur * crate::clip_speed(clip).max(0.05);
-            cmd.arg("-ss")
-                .arg(format!("{:.3}", crate::clip_in_point(clip).max(0.0)))
-                .arg("-t")
-                .arg(format!("{:.3}", src_dur))
-                .arg("-i")
-                .arg(path);
+    let has_audio = if settings.include_audio && settings.format != ExportFormat::Gif {
+        append_workspace_audio_inputs(
+            &mut cmd,
+            workspace,
+            asset_paths,
+            &mut input_idx,
+            &mut filter_parts,
+        )
+    } else {
+        false
+    };
 
-            let a_label = format!("[a{}]", audio_labels.len());
-            let delay_ms = (clip.timing.start.max(0.0) * 1000.0).round() as u64;
-            filter_parts.push(format!(
-                "[{}:a]asetpts=PTS-STARTPTS,volume={:.3},adelay={}|{}{}",
-                input_idx, vol, delay_ms, delay_ms, a_label
-            ));
-            audio_labels.push(a_label);
-            input_idx += 1;
-        }
-    }
-
-    for vc in video_clips {
-        if vc.is_image || !has_audio_stream(&vc.path) {
-            continue;
-        }
-        let vol = crate::clip_volume(&vc.clip);
-        if crate::clip_muted(&vc.clip) || vol <= 0.001 {
-            continue;
-        }
-        let src_dur = vc.duration * vc.speed;
-        cmd.arg("-ss")
-            .arg(format!("{:.3}", vc.in_point))
+    if settings.format == ExportFormat::Gif {
+        filter_parts.push(
+            "[outv]split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3[gifout]"
+                .to_string(),
+        );
+        cmd.arg("-filter_complex")
+            .arg(filter_parts.join(";"))
+            .arg("-map")
+            .arg("[gifout]")
             .arg("-t")
-            .arg(format!("{:.3}", src_dur))
-            .arg("-i")
-            .arg(&vc.path);
+            .arg(format!("{:.3}", duration))
+            .arg("-loop")
+            .arg("0");
+    } else {
+        cmd.arg("-filter_complex")
+            .arg(filter_parts.join(";"))
+            .arg("-map")
+            .arg("[outv]");
 
-        let a_label = format!("[a{}]", audio_labels.len());
-        let delay_ms = (vc.start.max(0.0) * 1000.0).round() as u64;
-        let arev = if vc.reversed { ",areverse" } else { "" };
-        filter_parts.push(format!(
-            "[{}:a]asetpts=PTS-STARTPTS{},volume={:.3},adelay={}|{}{}",
-            input_idx, arev, vol, delay_ms, delay_ms, a_label
-        ));
-        audio_labels.push(a_label);
-        input_idx += 1;
-    }
-
-    let has_audio = !audio_labels.is_empty();
-    if has_audio {
-        if audio_labels.len() == 1 {
-            filter_parts.push(format!("{}anull[outa]", audio_labels[0]));
-        } else {
-            filter_parts.push(format!(
-                "{}amix=inputs={}:duration=longest:dropout_transition=0,volume={}[outa]",
-                audio_labels.join(""),
-                audio_labels.len(),
-                audio_labels.len()
-            ));
+        if has_audio {
+            let audio_codec = match settings.format {
+                ExportFormat::WebM => "libopus",
+                _ => "aac",
+            };
+            let audio_bitrate = format!("{}k", settings.audio_bitrate_kbps.max(64));
+            cmd.arg("-map")
+                .arg("[outa]")
+                .arg("-c:a")
+                .arg(audio_codec)
+                .arg("-b:a")
+                .arg(audio_bitrate);
         }
-    }
 
-    cmd.arg("-filter_complex")
-        .arg(filter_parts.join(";"))
-        .arg("-map")
-        .arg("[outv]");
-
-    if has_audio {
-        cmd.arg("-map")
-            .arg("[outa]")
-            .arg("-c:a")
-            .arg("aac")
-            .arg("-b:a")
-            .arg("192k");
-    }
-
-    cmd.arg("-t")
-        .arg(format!("{:.3}", duration))
-        .arg("-c:v")
-        .arg(encoder_name)
-        .arg("-pix_fmt")
-        .arg("yuv420p");
-
-    if encoder == VideoEncoderCodec::CpuLibx264 {
-        cmd.arg("-preset").arg("veryfast");
+        cmd.arg("-t").arg(format!("{:.3}", duration));
+        match settings.format {
+            ExportFormat::Mp4 | ExportFormat::Mov => {
+                let encoder = resolve_h264_encoder(settings.encoder);
+                cmd.arg("-c:v")
+                    .arg(encoder.ffmpeg_name())
+                    .arg("-pix_fmt")
+                    .arg("yuv420p");
+                add_hd_color_tags(&mut cmd, width, height);
+                encoder.add_quality_args_with_preset(&mut cmd, width, height, settings.quality);
+            }
+            ExportFormat::WebM => {
+                cmd.arg("-c:v")
+                    .arg("libvpx-vp9")
+                    .arg("-crf")
+                    .arg(vp9_crf_for_quality(settings.quality))
+                    .arg("-b:v")
+                    .arg("0")
+                    .arg("-deadline")
+                    .arg("good")
+                    .arg("-cpu-used")
+                    .arg("4")
+                    .arg("-pix_fmt")
+                    .arg("yuv420p");
+                add_hd_color_tags(&mut cmd, width, height);
+            }
+            ExportFormat::Gif => unreachable!(),
+        }
     }
 
     cmd.arg("-progress")
@@ -1457,39 +2202,36 @@ fn export_workspace_ffmpeg_fast<F: Fn(u32, u32, f64)>(
     let start_time = Instant::now();
     let mut child = cmd.spawn().map_err(ExportError::ProcessSpawn)?;
 
+    // Drain stderr di thread terpisah agar tidak pernah terjadi deadlock 3-arah pada pipe.
+    let stderr_handle = child.stderr.take().map(|mut stderr| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = stderr.read_to_string(&mut buf);
+            buf
+        })
+    });
+
     let writer_handle = if use_pipe_overlay {
         let overlay_track = workspace.track(0).cloned();
-        let fonts = workspace.root.fonts.clone();
+        let font_bufs = load_workspace_fonts(workspace);
         let bundled_snap = workspace.bundled_assets.clone();
         let elements_snap = elements.to_vec();
         let assets_snap = asset_paths.clone();
         let mut stdin = child.stdin.take();
-        Some(std::thread::spawn(move || {
+        Some(std::thread::spawn(move || -> Result<(), ExportError> {
             let (Some(ref mut pipe), Some(track)) = (stdin.as_mut(), overlay_track.as_ref()) else {
-                return;
+                return Err(ExportError::ProcessFailed(
+                    "Gagal membuka stdin overlay FFmpeg".to_string(),
+                ));
             };
             let frame_bytes = (width * height * 4) as usize;
             let empty_frame = vec![0u8; frame_bytes];
-            let font_bufs: Vec<Vec<u8>> = fonts
-                .iter()
-                .filter_map(|f| {
-                    if !f.rel_path.is_empty() {
-                        if let Some(bytes) = bundled_snap.get(&f.rel_path) {
-                            return Some(bytes.clone());
-                        }
-                        if let Ok(bytes) = std::fs::read(&f.rel_path) {
-                            return Some(bytes);
-                        }
-                    }
-                    rona_render::load_font_family_bytes(&f.family, f.weight >= 600, f.italic)
-                })
-                .collect();
             let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
             let batch_size = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(4)
                 .clamp(2, 4) as u32;
-            let empty_params = std::collections::HashMap::new();
+            let empty_params = HashMap::new();
             let mut f = 0u32;
             while f < total_frames {
                 let end_f = (f + batch_size).min(total_frames);
@@ -1500,67 +2242,72 @@ fn export_workspace_ffmpeg_fast<F: Fn(u32, u32, f64)>(
                     })
                     .collect();
                 if active_flags.iter().all(|&a| !a) {
-                    let mut broken = false;
                     for _ in f..end_f {
-                        if pipe.write_all(&empty_frame).is_err() {
-                            broken = true;
-                            break;
-                        }
-                    }
-                    if broken {
-                        break;
+                        pipe.write_all(&empty_frame)
+                            .map_err(ExportError::PipeWrite)?;
                     }
                     f = end_f;
                     continue;
                 }
-                let rendered_batch: Vec<Option<Vec<u8>>> = std::thread::scope(|s| {
-                    let handles: Vec<_> = (f..end_f)
-                        .zip(active_flags.iter())
-                        .map(|(fi, &active)| {
-                            let elems = &elements_snap;
-                            let assets = &assets_snap;
-                            let bundled = &bundled_snap;
-                            let frefs = &font_refs;
-                            let params = &empty_params;
-                            s.spawn(move || {
-                                if !active {
-                                    return None;
-                                }
-                                let t = fi as f64 / fps as f64;
-                                let plan = rona_core::evaluate_rona(track, t, params);
-                                rona_render::render_plan_rgba_scaled_with_assets(
-                                    &plan,
-                                    width,
-                                    height,
-                                    width,
-                                    height,
-                                    None,
-                                    elems,
-                                    assets,
-                                    bundled,
-                                    frefs,
-                                    None,
-                                )
-                                .ok()
+                let rendered_batch: Vec<Result<Option<Vec<u8>>, ExportError>> =
+                    std::thread::scope(|s| {
+                        let handles: Vec<_> = (f..end_f)
+                            .zip(active_flags.iter())
+                            .map(|(fi, &active)| {
+                                let elems = &elements_snap;
+                                let assets = &assets_snap;
+                                let bundled = &bundled_snap;
+                                let frefs = &font_refs;
+                                let params = &empty_params;
+                                s.spawn(move || {
+                                    if !active {
+                                        return Ok(None);
+                                    }
+                                    let t = fi as f64 / fps as f64;
+                                    let plan = rona_core::evaluate_rona(track, t, params);
+                                    rona_render::render_plan_rgba_scaled_with_assets(
+                                        &plan,
+                                        canvas_w,
+                                        canvas_h,
+                                        width,
+                                        height,
+                                        None,
+                                        elems,
+                                        assets,
+                                        bundled,
+                                        frefs,
+                                        None,
+                                    )
+                                    .map(Some)
+                                    .map_err(|e| {
+                                        ExportError::ProcessFailed(format!(
+                                            "Gagal render overlay frame {}: {}",
+                                            fi, e
+                                        ))
+                                    })
+                                })
                             })
-                        })
-                        .collect();
-                    handles.into_iter().map(|h| h.join().ok().flatten()).collect()
-                });
-                let mut broken = false;
-                for opt_buf in rendered_batch {
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| {
+                                h.join().unwrap_or_else(|_| {
+                                    Err(ExportError::ProcessFailed(
+                                        "Thread render overlay panic".to_string(),
+                                    ))
+                                })
+                            })
+                            .collect()
+                    });
+                for opt_res in rendered_batch {
+                    let opt_buf = opt_res?;
                     let slice = opt_buf.as_deref().unwrap_or(&empty_frame);
-                    if pipe.write_all(slice).is_err() {
-                        broken = true;
-                        break;
-                    }
-                }
-                if broken {
-                    break;
+                    pipe.write_all(slice).map_err(ExportError::PipeWrite)?;
                 }
                 f = end_f;
             }
-            let _ = pipe.flush();
+            pipe.flush().map_err(ExportError::PipeWrite)?;
+            Ok(())
         }))
     } else {
         None
@@ -1578,22 +2325,30 @@ fn export_workspace_ffmpeg_fast<F: Fn(u32, u32, f64)>(
         }
     }
 
-    if let Some(handle) = writer_handle {
-        let _ = handle.join();
-    }
+    let writer_res = if let Some(handle) = writer_handle {
+        handle.join().unwrap_or_else(|_| {
+            Err(ExportError::ProcessFailed(
+                "Thread penulis overlay FFmpeg panic".to_string(),
+            ))
+        })
+    } else {
+        Ok(())
+    };
 
-    let output = child.wait_with_output().map_err(ExportError::ProcessSpawn)?;
-    for p in temp_pngs {
-        let _ = std::fs::remove_file(p);
-    }
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let status = child.wait().map_err(ExportError::ProcessSpawn)?;
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    drop(temp_pngs);
+
+    if !status.success() {
         return Err(ExportError::ProcessFailed(format!(
             "{}: {}",
-            output.status,
+            status,
             stderr.lines().last().unwrap_or("")
         )));
     }
+    writer_res?;
 
     let total_elapsed = start_time.elapsed().as_secs_f64();
     let render_fps = total_frames as f64 / total_elapsed.max(0.001);
@@ -1603,13 +2358,21 @@ fn export_workspace_ffmpeg_fast<F: Fn(u32, u32, f64)>(
         total_frames,
         elapsed_seconds: total_elapsed,
         fps: render_fps,
-        encoder_used: encoder.display_name(),
+        encoder_used,
     })
 }
 
+static AUDIO_STREAM_CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
 
 fn has_audio_stream(path: &Path) -> bool {
-    Command::new("ffprobe")
+    let key = path.to_string_lossy().into_owned();
+    let cache = AUDIO_STREAM_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(&cached) = guard.get(&key) {
+            return cached;
+        }
+    }
+    let result = Command::new("ffprobe")
         .arg("-v")
         .arg("error")
         .arg("-select_streams")
@@ -1621,7 +2384,11 @@ fn has_audio_stream(path: &Path) -> bool {
         .arg(path)
         .output()
         .map(|out| out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty())
-        .unwrap_or(false)
+        .unwrap_or(false);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, result);
+    }
+    result
 }
 
 struct ClipFrameReader {
@@ -1636,7 +2403,7 @@ impl ClipFrameReader {
     fn open_with_fit(
         path: &Path,
         in_point: f64,
-        clip_dur: f64,
+        clip_dur: Option<f64>,
         speed: f64,
         is_image: bool,
         reversed: bool,
@@ -1678,8 +2445,15 @@ impl ClipFrameReader {
                 .spawn()
                 .ok()?;
             let mut buf = vec![0u8; frame_bytes];
-            if let Some(mut out) = child.stdout.take() {
-                let _ = out.read_exact(&mut buf);
+            let read_ok = if let Some(mut out) = child.stdout.take() {
+                out.read_exact(&mut buf).is_ok()
+            } else {
+                false
+            };
+            if !read_ok {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
             }
             let _ = child.wait();
             return Some(Self {
@@ -1690,7 +2464,6 @@ impl ClipFrameReader {
             });
         }
 
-        let src_dur = (clip_dur * speed).max(0.05);
         let pts_expr = if (speed - 1.0).abs() > 0.01 {
             format!("setpts=(PTS-STARTPTS)/{:.4}", speed)
         } else {
@@ -1699,17 +2472,20 @@ impl ClipFrameReader {
         let rev_filter = if reversed { ",reverse" } else { "" };
         let vf = format!("{}{},{},fps={}", pts_expr, rev_filter, scale_pad, fps);
 
-        let mut child = Command::new("ffmpeg")
-            .arg("-probesize")
+        let mut cmd = Command::new("ffmpeg");
+        cmd.arg("-probesize")
             .arg("32768")
             .arg("-analyzeduration")
             .arg("0")
             .arg("-fflags")
             .arg("+nobuffer")
             .arg("-ss")
-            .arg(format!("{:.3}", in_point))
-            .arg("-t")
-            .arg(format!("{:.3}", src_dur))
+            .arg(format!("{:.3}", in_point.max(0.0)));
+        if let Some(dur) = clip_dur {
+            let src_dur = (dur * speed).max(0.05);
+            cmd.arg("-t").arg(format!("{:.3}", src_dur));
+        }
+        let mut child = cmd
             .arg("-i")
             .arg(path)
             .arg("-vf")
@@ -1765,31 +2541,68 @@ pub fn needs_full_compositor(workspace: &crate::ReelWorkspace) -> bool {
         Some(rona_core::CanvasBackground::Paint(p)) => p.primary_hex() != "#000000",
         None => false,
     });
+    let has_extra_tracks = workspace
+        .root
+        .children
+        .iter()
+        .skip(3)
+        .any(|t| !t.children.is_empty());
+    let has_track_visibility_override = workspace
+        .root
+        .children
+        .iter()
+        .any(|t| (!t.timing.visible || t.timing.solo) && !t.children.is_empty());
+
     has_custom_canvas_bg
-        || workspace.root.children.iter().flat_map(|t| &t.children).any(|c| {
-            matches!(c.body, RonaBody::ShaderEffect { .. })
-                || c.style.blend_mode != rona_core::BlendMode::Normal
-                || !c.style.masks.is_empty()
-                || c.style.crop.is_some_and(|cr| {
-                    cr.left > 0.001 || cr.right > 0.001 || cr.top > 0.001 || cr.bottom > 0.001
-                })
-                || c.style.corner_radius.iter().any(|&r| r > 0.01)
-                || !c.style.strokes.is_empty()
-                || !c.style.drop_shadows.is_empty()
-                || !c.style.inner_shadows.is_empty()
-                || matches!(
-                    &c.body,
-                    RonaBody::Video { fit, .. } if *fit != rona_core::MediaFit::Contain
-                )
-        })
+        || has_extra_tracks
+        || has_track_visibility_override
         || workspace
-            .track(1)
-            .is_some_and(|t| t.children.iter().any(|c| {
+            .root
+            .children
+            .iter()
+            .flat_map(|t| &t.children)
+            .any(|c| {
+                matches!(c.body, RonaBody::ShaderEffect { .. })
+                    || c.style.blend_mode != rona_core::BlendMode::Normal
+                    || !c.style.masks.is_empty()
+                    || c.style.adjust.is_some()
+                    || c.style.crop.is_some_and(|cr| {
+                        cr.left > 0.001 || cr.right > 0.001 || cr.top > 0.001 || cr.bottom > 0.001
+                    })
+                    || c.style.corner_radius.iter().any(|&r| r > 0.01)
+                    || !c.style.strokes.is_empty()
+                    || !c.style.drop_shadows.is_empty()
+                    || !c.style.inner_shadows.is_empty()
+                    || c.placement.skew_x.abs() > 0.01
+                    || c.placement.skew_y.abs() > 0.01
+                    || (c.placement.anchor_x - 0.5).abs() > 0.01
+                    || (c.placement.anchor_y - 0.5).abs() > 0.01
+                    || !c.timing.visible
+                    || c.timing.solo
+                    || matches!(
+                        &c.body,
+                        RonaBody::Video {
+                            fit,
+                            freeze_frame,
+                            loop_media,
+                            ..
+                        } if *fit != rona_core::MediaFit::Contain
+                            || freeze_frame.is_some()
+                            || *loop_media
+                    )
+                    || matches!(
+                        &c.body,
+                        RonaBody::Image { fit, .. } if *fit != rona_core::MediaFit::Contain
+                    )
+            })
+        || workspace.track(1).is_some_and(|t| {
+            t.children.iter().any(|c| {
                 !c.style.filters.is_empty()
                     || !c.anim.is_empty()
                     || (c.style.opacity - 1.0).abs() > 0.01
                     || matches!(c.body, RonaBody::Transition { .. })
-            }))
+            })
+        })
 }
 
 #[cfg(test)]
@@ -1836,5 +2649,43 @@ mod tests {
             "Non-zero corner radius must route to full compositor"
         );
     }
-}
 
+    #[test]
+    fn atempo_chain_covers_wide_speed_range() {
+        assert_eq!(build_atempo_chain(1.0), "");
+        assert_eq!(build_atempo_chain(2.0), ",atempo=2.0000");
+        assert_eq!(build_atempo_chain(4.0), ",atempo=2.0,atempo=2.0000");
+        assert_eq!(build_atempo_chain(0.25), ",atempo=0.5,atempo=0.5000");
+    }
+
+    #[test]
+    fn export_settings_presets_and_estimates_work() {
+        assert_eq!(ExportFormat::default(), ExportFormat::Mp4);
+        assert_eq!(ExportFormat::Mp4.extension(), "mp4");
+        assert_eq!(ExportFormat::Mov.extension(), "mov");
+        assert_eq!(ExportFormat::WebM.extension(), "webm");
+        assert_eq!(ExportFormat::Gif.extension(), "gif");
+
+        // Portrait 9:16
+        assert_eq!(ExportResolutionPreset::P720.resolve(1080, 1920), (720, 1280));
+        assert_eq!(ExportResolutionPreset::P1080.resolve(1080, 1920), (1080, 1920));
+        assert_eq!(ExportResolutionPreset::P4K.resolve(1080, 1920), (2160, 3840));
+        // Landscape 16:9
+        assert_eq!(ExportResolutionPreset::P720.resolve(1920, 1080), (1280, 720));
+        assert_eq!(ExportResolutionPreset::P1440.resolve(1920, 1080), (2560, 1440));
+        // Odd canvas aligned to even
+        assert_eq!(ExportResolutionPreset::Canvas.resolve(1081, 1919), (1080, 1918));
+
+        assert_eq!(ExportFpsPreset::Canvas.resolve(25), 25);
+        assert_eq!(ExportFpsPreset::Fps60.resolve(30), 60);
+
+        let mut settings = ExportSettings::default();
+        assert_eq!(settings.audio_bitrate_kbps, 192);
+        let high_mb = settings.estimate_size_mb(10.0, 1080, 1920);
+        settings.quality = VideoQualityPreset::Draft;
+        let draft_mb = settings.estimate_size_mb(10.0, 1080, 1920);
+        settings.quality = VideoQualityPreset::Ultra;
+        let ultra_mb = settings.estimate_size_mb(10.0, 1080, 1920);
+        assert!(draft_mb < high_mb && high_mb < ultra_mb);
+    }
+}

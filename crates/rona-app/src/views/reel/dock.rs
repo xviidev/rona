@@ -44,6 +44,11 @@ const SECTIONS: &[SectionItem] = &[
         label: "Proyek",
         icon: Icon::Folder,
     },
+    SectionItem {
+        id: DockSection::Export,
+        label: "Ekspor",
+        icon: Icon::Upload,
+    },
 ];
 
 pub fn show(ctx: &egui::Context, ui_state: &mut ReelUiState) {

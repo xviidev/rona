@@ -223,7 +223,7 @@ pub struct MotionPreset {
     pub duration: f64,
     #[serde(default)]
     pub delay: f64,
-    #[serde(default)]
+    #[serde(default = "default_preset_easing")]
     pub easing: EasingKind,
     #[serde(default = "default_one")]
     pub intensity: f32,
@@ -233,6 +233,10 @@ pub struct MotionPreset {
 
 fn default_preset_duration() -> f64 {
     0.4
+}
+
+fn default_preset_easing() -> EasingKind {
+    EasingKind::EaseOutCubic
 }
 
 fn default_one() -> f32 {
@@ -582,10 +586,18 @@ fn eval_spring(t: f32, stiffness: f32, damping: f32, mass: f32) -> f32 {
     let zeta = c / (2.0 * (k * m).sqrt());
     // Skala waktu simulasi pegas agar selesai mendekati t = 1.0
     let sim_t = t * 1.2;
-    let disp = if zeta < 1.0 {
+    let disp = if zeta < 1.0 - 1e-4 {
         let wd = omega0 * (1.0 - zeta * zeta).sqrt();
         let envelope = (-zeta * omega0 * sim_t).exp();
         1.0 - envelope * ((wd * sim_t).cos() + (zeta * omega0 / wd) * (wd * sim_t).sin())
+    } else if zeta > 1.0 + 1e-4 {
+        let sq = (zeta * zeta - 1.0).sqrt();
+        let r1 = -omega0 * (zeta - sq);
+        let r2 = -omega0 * (zeta + sq);
+        let denom = r1 - r2;
+        let c1 = -r2 / denom;
+        let c2 = r1 / denom;
+        1.0 - (c1 * (r1 * sim_t).exp() + c2 * (r2 * sim_t).exp())
     } else {
         let envelope = (-omega0 * sim_t).exp();
         1.0 - envelope * (1.0 + omega0 * sim_t)
@@ -594,6 +606,12 @@ fn eval_spring(t: f32, stiffness: f32, damping: f32, mass: f32) -> f32 {
 }
 
 fn eval_cubic_bezier(x: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
     let sample_x = |u: f32| -> f32 {
         let inv = 1.0 - u;
         3.0 * inv * inv * u * x1 + 3.0 * inv * u * u * x2 + u * u * u
@@ -840,21 +858,30 @@ pub fn eval_animation(
     base: &EvalTransform,
 ) -> EvalTransform {
     let loop_dur = anim.loop_duration.unwrap_or(duration);
-    let sample_t = if anim.fit_loop_to_duration
-        && anim.loop_mode == LoopMode::Repeat
-        && duration > 0.0
-        && loop_dur > 0.0
-    {
-        let cycles = (duration / loop_dur).round().max(1.0);
-        let scaled = local_t * (cycles * loop_dur / duration);
-        if scaled >= cycles * loop_dur - 1e-6 {
-            loop_dur - 1e-7
-        } else {
-            scaled
+    let clamped_t = local_t.max(0.0);
+    let sample_t = if anim.fit_loop_to_duration && duration > 0.0 && loop_dur > 0.0 {
+        match anim.loop_mode {
+            LoopMode::Repeat => {
+                let cycles = (duration / loop_dur).round().max(1.0);
+                clamped_t * (cycles * loop_dur / duration)
+            }
+            LoopMode::PingPong => {
+                let period = loop_dur * 2.0;
+                let cycles = (duration / period).round().max(1.0);
+                clamped_t * (cycles * period / duration)
+            }
+            LoopMode::Clamp => clamped_t,
         }
     } else {
-        local_t
+        clamped_t
     };
+    let is_repeat_cycle_end = anim.loop_mode == LoopMode::Repeat
+        && loop_dur > 0.0
+        && sample_t > 0.0
+        && {
+            let k = (sample_t / loop_dur).round();
+            k >= 1.0 && (sample_t - k * loop_dur).abs() < 1e-5
+        };
     let looped_t = if let Some(max_loops) = anim.loop_count {
         if max_loops == 0 || loop_dur <= 0.0 {
             0.0
@@ -865,20 +892,18 @@ pub fn eval_animation(
                 LoopMode::PingPong => loop_dur * 2.0,
             };
             let max_t = period * max_loops as f64;
-            if sample_t >= max_t {
+            if sample_t >= max_t - 1e-6 {
                 match anim.loop_mode {
                     LoopMode::PingPong => 0.0,
                     LoopMode::Clamp | LoopMode::Repeat => loop_dur,
                 }
+            } else if is_repeat_cycle_end {
+                loop_dur
             } else {
                 resolve_loop_time(sample_t, loop_dur, anim.loop_mode)
             }
         }
-    } else if anim.loop_mode == LoopMode::Repeat
-        && loop_dur > 0.0
-        && sample_t >= loop_dur - 1e-7
-        && (sample_t - loop_dur).abs() < 1e-5
-    {
+    } else if is_repeat_cycle_end {
         loop_dur
     } else {
         resolve_loop_time(sample_t, loop_dur, anim.loop_mode)
@@ -892,7 +917,7 @@ pub fn eval_animation(
         apply_out_preset(preset, local_t, duration, &mut out);
     }
     for preset in &anim.loop_presets {
-        apply_loop_preset(preset, local_t, anim.loop_count, &mut out);
+        apply_loop_preset(preset, local_t, anim.loop_mode, anim.loop_count, &mut out);
     }
     out
 }
@@ -943,10 +968,10 @@ fn apply_in_preset(preset: &MotionPreset, local_t: f64, tr: &mut EvalTransform) 
     let amp = preset.intensity;
 
     match preset.kind {
-        MotionPresetKind::FadeIn => tr.opacity *= u,
+        MotionPresetKind::FadeIn => tr.opacity = (tr.opacity * u.clamp(0.0, 1.0)).clamp(0.0, 1.0),
         MotionPresetKind::PopIn => {
-            tr.opacity *= (u * 2.0).clamp(0.0, 1.0);
-            let s = 0.25 + 0.75 * u;
+            tr.opacity = (tr.opacity * (u * 2.0).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            let s = (0.25 + 0.75 * u).max(0.0);
             tr.scale_x *= s;
             tr.scale_y *= s;
         }
@@ -1011,12 +1036,13 @@ fn apply_out_preset(preset: &MotionPreset, local_t: f64, duration: f64, tr: &mut
     let raw = ((local_t - start) / preset.duration).clamp(0.0, 1.0) as f32;
     let u = apply_easing(&preset.easing, raw);
     let amp = preset.intensity;
+    let out_alpha = (1.0 - u).clamp(0.0, 1.0);
 
     match preset.kind {
-        MotionPresetKind::FadeOut => tr.opacity *= 1.0 - u,
+        MotionPresetKind::FadeOut => tr.opacity = (tr.opacity * out_alpha).clamp(0.0, 1.0),
         MotionPresetKind::PopOut => {
-            tr.opacity *= 1.0 - u;
-            let s = 1.0 - 0.75 * u;
+            tr.opacity = (tr.opacity * out_alpha).clamp(0.0, 1.0);
+            let s = (1.0 - 0.75 * u).max(0.0);
             tr.scale_x *= s;
             tr.scale_y *= s;
         }
@@ -1025,45 +1051,45 @@ fn apply_out_preset(preset: &MotionPreset, local_t: f64, duration: f64, tr: &mut
             let dist = 160.0 * amp * u;
             tr.x += rad.cos() * dist;
             tr.y += rad.sin() * dist;
-            tr.opacity *= 1.0 - u;
+            tr.opacity = (tr.opacity * out_alpha).clamp(0.0, 1.0);
         }
         MotionPresetKind::ZoomOut => {
-            let s = 1.0 + 0.65 * amp * u;
+            let s = (1.0 + 0.65 * amp * u).max(0.0);
             tr.scale_x *= s;
             tr.scale_y *= s;
-            tr.opacity *= 1.0 - u;
+            tr.opacity = (tr.opacity * out_alpha).clamp(0.0, 1.0);
         }
         MotionPresetKind::BlurOut => {
-            tr.blur += 18.0 * amp * u;
-            tr.opacity *= 1.0 - u;
+            tr.blur += (18.0 * amp * u).max(0.0);
+            tr.opacity = (tr.opacity * out_alpha).clamp(0.0, 1.0);
         }
         MotionPresetKind::WipeOut => {
             apply_wipe_clip(preset.direction_deg, u, tr);
         }
         MotionPresetKind::FlipOut => {
-            apply_flip_scale(preset.direction_deg, (1.0 - u).max(0.0), tr);
-            tr.opacity *= 1.0 - u;
+            apply_flip_scale(preset.direction_deg, out_alpha, tr);
+            tr.opacity = (tr.opacity * out_alpha).clamp(0.0, 1.0);
         }
         MotionPresetKind::TrackingOut => {
             tr.letter_spacing += 24.0 * amp * u;
-            tr.opacity *= 1.0 - u;
+            tr.opacity = (tr.opacity * out_alpha).clamp(0.0, 1.0);
         }
         MotionPresetKind::Typewriter => {
-            tr.text_reveal *= 1.0 - u;
+            tr.text_reveal = (tr.text_reveal * out_alpha).clamp(0.0, 1.0);
         }
         MotionPresetKind::Spin => {
             tr.rotation_deg += 360.0 * amp * u;
-            tr.opacity *= 1.0 - u;
+            tr.opacity = (tr.opacity * out_alpha).clamp(0.0, 1.0);
         }
         MotionPresetKind::Bounce => {
             let b = apply_easing(&EasingKind::EaseInBack, raw);
             tr.y += 80.0 * amp * b;
-            tr.opacity *= 1.0 - u;
+            tr.opacity = (tr.opacity * out_alpha).clamp(0.0, 1.0);
         }
         MotionPresetKind::Glitch => {
             apply_glitch_offset(raw, u, amp, tr);
             if u > 0.01 {
-                tr.opacity *= 1.0 - u;
+                tr.opacity = (tr.opacity * out_alpha).clamp(0.0, 1.0);
             }
         }
         _ => {}
@@ -1073,6 +1099,7 @@ fn apply_out_preset(preset: &MotionPreset, local_t: f64, duration: f64, tr: &mut
 fn apply_loop_preset(
     preset: &MotionPreset,
     local_t: f64,
+    loop_mode: LoopMode,
     loop_count: Option<u32>,
     tr: &mut EvalTransform,
 ) {
@@ -1083,54 +1110,82 @@ fn apply_loop_preset(
     if active_t < 0.0 {
         return;
     }
+    let cycle_period = match loop_mode {
+        LoopMode::PingPong => preset.duration * 2.0,
+        LoopMode::Clamp | LoopMode::Repeat => preset.duration,
+    };
     if let Some(max_loops) = loop_count {
-        if max_loops == 0 || active_t >= max_loops as f64 * preset.duration {
+        if max_loops == 0 || active_t >= max_loops as f64 * cycle_period {
             return;
         }
     }
-    let phase = ((active_t / preset.duration) * std::f64::consts::TAU) as f32;
+    let cycle_t = match loop_mode {
+        LoopMode::PingPong => resolve_loop_time(active_t, preset.duration, LoopMode::PingPong),
+        LoopMode::Clamp | LoopMode::Repeat => active_t.rem_euclid(preset.duration),
+    };
+    let raw_u = (cycle_t / preset.duration).clamp(0.0, 1.0) as f32;
+    let eased_u = apply_easing(&preset.easing, raw_u);
+    let phase = eased_u * std::f32::consts::TAU;
     let amp = preset.intensity;
+    let dir_rad = preset.direction_deg.to_radians();
+    let (dir_sin, dir_cos) = dir_rad.sin_cos();
 
     match preset.kind {
         MotionPresetKind::Pulse => {
-            let s = 1.0 + 0.08 * amp * phase.sin();
+            let s = (1.0 + 0.08 * amp * phase.sin()).max(0.0);
             tr.scale_x *= s;
             tr.scale_y *= s;
         }
         MotionPresetKind::Float => {
-            tr.y += 10.0 * amp * phase.sin();
+            let disp = 10.0 * amp * phase.sin();
+            tr.x -= dir_sin * disp;
+            tr.y += dir_cos * disp;
         }
         MotionPresetKind::Bounce => {
-            tr.y -= 18.0 * amp * phase.sin().abs();
+            let disp = 18.0 * amp * phase.sin().abs();
+            tr.x += dir_sin * disp;
+            tr.y -= dir_cos * disp;
         }
         MotionPresetKind::Shake => {
-            tr.x += 6.0 * amp * (phase * 4.0).sin();
-            tr.y += 3.0 * amp * (phase * 5.0).cos();
+            let sx = 6.0 * amp * (phase * 4.0).sin();
+            let sy = 3.0 * amp * (phase * 5.0).cos();
+            tr.x += sx * dir_cos - sy * dir_sin;
+            tr.y += sx * dir_sin + sy * dir_cos;
         }
         MotionPresetKind::Spin => {
-            tr.rotation_deg += ((active_t / preset.duration) * 360.0) as f32 * amp;
+            let dir_sign = if dir_cos < 0.0 { -1.0 } else { 1.0 };
+            let turns = match loop_mode {
+                LoopMode::PingPong => eased_u,
+                LoopMode::Clamp | LoopMode::Repeat => {
+                    (active_t / preset.duration).floor() as f32 + eased_u
+                }
+            };
+            tr.rotation_deg += turns * 360.0 * amp * dir_sign;
         }
         MotionPresetKind::Wiggle => {
-            tr.rotation_deg += 5.0 * amp * phase.sin();
+            let dir_sign = if dir_cos < 0.0 { -1.0 } else { 1.0 };
+            tr.rotation_deg += 5.0 * amp * phase.sin() * dir_sign;
         }
         MotionPresetKind::Glitch => {
             let step = (phase * 6.0).sin();
             if step > 0.75 {
-                tr.x += 8.0 * amp;
+                tr.x += 8.0 * amp * dir_cos;
+                tr.y += 8.0 * amp * dir_sin;
                 tr.skew_x += 6.0 * amp;
             }
         }
         MotionPresetKind::Blink => {
             let depth = (0.8 * amp).clamp(0.0, 1.0);
             let wave = 0.5 + 0.5 * phase.cos();
-            tr.opacity *= 1.0 - depth * (1.0 - wave);
+            tr.opacity = (tr.opacity * (1.0 - depth * (1.0 - wave))).clamp(0.0, 1.0);
         }
         MotionPresetKind::Swing => {
-            tr.rotation_deg += 12.0 * amp * phase.sin();
+            let dir_sign = if dir_cos < 0.0 { -1.0 } else { 1.0 };
+            tr.rotation_deg += 12.0 * amp * phase.sin() * dir_sign;
         }
         MotionPresetKind::Jello => {
             let squash = 0.12 * amp * phase.sin();
-            tr.scale_x *= 1.0 + squash;
+            tr.scale_x *= (1.0 + squash).max(0.2);
             tr.scale_y *= (1.0 - squash).max(0.2);
             tr.skew_x += 4.0 * amp * (phase * 2.0).cos();
         }
@@ -1200,7 +1255,8 @@ mod tests {
             .with_loop_preset(
                 MotionPreset::new(MotionPresetKind::Swing)
                     .with_duration(1.0)
-                    .with_delay(0.5),
+                    .with_delay(0.5)
+                    .with_easing(EasingKind::Linear),
             );
 
         // Before delay (0.5s): no rotation applied
@@ -1211,12 +1267,18 @@ mod tests {
         assert_eq!(eval_animation(&anim, 2.75, 4.0, &base).rotation_deg, 0.0);
 
         // Also verify Blink & Jello produce expected modulation
-        let blink = RonaAnimation::new()
-            .with_loop_preset(MotionPreset::new(MotionPresetKind::Blink).with_duration(1.0));
+        let blink = RonaAnimation::new().with_loop_preset(
+            MotionPreset::new(MotionPresetKind::Blink)
+                .with_duration(1.0)
+                .with_easing(EasingKind::Linear),
+        );
         assert!(eval_animation(&blink, 0.5, 2.0, &base).opacity < 0.3);
 
-        let jello = RonaAnimation::new()
-            .with_loop_preset(MotionPreset::new(MotionPresetKind::Jello).with_duration(1.0));
+        let jello = RonaAnimation::new().with_loop_preset(
+            MotionPreset::new(MotionPresetKind::Jello)
+                .with_duration(1.0)
+                .with_easing(EasingKind::Linear),
+        );
         let j = eval_animation(&jello, 0.25, 2.0, &base);
         assert!(j.scale_x > 1.0 && j.scale_y < 1.0);
     }

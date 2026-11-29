@@ -416,8 +416,14 @@ pub fn export_active_page_png(
         .root
         .fonts
         .iter()
-        .filter(|f| !f.rel_path.is_empty())
-        .filter_map(|f| std::fs::read(&f.rel_path).ok())
+        .filter_map(|f| {
+            if !f.rel_path.is_empty() {
+                if let Ok(bytes) = std::fs::read(&f.rel_path) {
+                    return Some(bytes);
+                }
+            }
+            rona_render::load_font_family_bytes(&f.family, f.weight >= 600, f.italic)
+        })
         .collect();
     let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
 

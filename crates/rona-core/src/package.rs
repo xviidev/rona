@@ -16,6 +16,9 @@ use super::{CanvasSpec, Rona, RonaKind};
 /// Ekstensi file standar paket Rona.
 pub const RONA_EXTENSION: &str = "rona";
 
+/// Versi skema dokumen `.rona` saat ini untuk migrasi kompatibilitas mundur.
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
 /// Aplikasi / tool tujuan yang dapat menggunakan paket `.rona`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -33,6 +36,8 @@ pub struct RonaManifest {
     pub format_version: u32,
     #[serde(default = "default_manifest_version")]
     pub version: u32,
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     pub id: Uuid,
     #[serde(default)]
     pub kind: RonaKind,
@@ -60,12 +65,17 @@ fn default_manifest_version() -> u32 {
     1
 }
 
+fn default_schema_version() -> u32 {
+    CURRENT_SCHEMA_VERSION
+}
+
 impl RonaManifest {
     pub fn from_root(root: &Rona) -> Self {
         let now = Utc::now().timestamp();
         Self {
             format_version: 1,
             version: 1,
+            schema_version: CURRENT_SCHEMA_VERSION,
             id: root.id,
             kind: root.kind.clone(),
             name: root.name.clone(),
@@ -75,7 +85,7 @@ impl RonaManifest {
             category: String::new(),
             targets: Vec::new(),
             canvas: root.canvas.clone().unwrap_or_default(),
-            duration: root.timing.duration,
+            duration: root.timing.duration.or_else(|| root.effective_duration()),
             created_at: now,
             updated_at: now,
         }
@@ -130,44 +140,114 @@ pub fn default_elements_dir() -> Option<PathBuf> {
         .map(|b| PathBuf::from(b).join("Evetry").join("Rona").join("elements"))
 }
 
-/// Menyimpan `RonaPackage` ke file `.rona` berbasis arsip ZIP.
+fn is_safe_rel_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.contains('\0')
+        && !path.split('/').any(|seg| seg == "..")
+}
+
+/// Menyimpan `RonaPackage` ke file `.rona` berbasis arsip ZIP secara atomik.
 pub fn save_rona(path: &Path, pkg: &RonaPackage) -> Result<(), RonaError> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    let file = File::create(path)?;
-    let mut zip = ZipWriter::new(file);
-    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-
-    let manifest_json = serde_json::to_vec_pretty(&pkg.manifest)?;
-    zip.start_file("manifest.json", opts)?;
-    zip.write_all(&manifest_json)?;
-
-    let rona_json = serde_json::to_vec_pretty(&pkg.root)?;
-    zip.start_file("rona.json", opts)?;
-    zip.write_all(&rona_json)?;
-
-    if let Some(ref thumb) = pkg.thumbnail_png {
-        zip.start_file("thumbnail.png", opts)?;
-        zip.write_all(thumb)?;
-    }
-
-    for (rel_path, bytes) in &pkg.assets {
-        let clean = rel_path.trim_start_matches('/').replace('\\', "/");
-        if clean.is_empty() || clean.contains("..") {
-            continue;
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
         }
-        let archive_path = if clean.starts_with("assets/") {
-            clean
-        } else {
-            format!("assets/{clean}")
-        };
-        zip.start_file(&archive_path, opts)?;
-        zip.write_all(bytes)?;
     }
 
-    zip.finish()?;
+    let tmp_name = format!(
+        ".{}.{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("rona"),
+        Uuid::new_v4()
+    );
+    let tmp_path = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
+
+    let write_res = (|| -> Result<(), RonaError> {
+        let file = File::create(&tmp_path)?;
+        let mut zip = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+        let manifest_json = serde_json::to_vec_pretty(&pkg.manifest)?;
+        zip.start_file("manifest.json", opts)?;
+        zip.write_all(&manifest_json)?;
+
+        let rona_json = serde_json::to_vec_pretty(&pkg.root)?;
+        zip.start_file("rona.json", opts)?;
+        zip.write_all(&rona_json)?;
+
+        if let Some(ref thumb) = pkg.thumbnail_png {
+            zip.start_file("thumbnail.png", opts)?;
+            zip.write_all(thumb)?;
+        }
+
+        for (rel_path, bytes) in &pkg.assets {
+            let normalized = rel_path.replace('\\', "/");
+            let clean = normalized.trim_start_matches('/');
+            if !is_safe_rel_path(clean) {
+                continue;
+            }
+            let archive_path = format!("assets/{clean}");
+            zip.start_file(&archive_path, opts)?;
+            zip.write_all(bytes)?;
+        }
+
+        let file = zip.finish()?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+            if let Err(err2) = std::fs::rename(&tmp_path, path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err2.into());
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+    }
+    Ok(())
+}
+
+
+/// Migrasi bertahap JSON pohon `Rona` dari versi skema lama ke `CURRENT_SCHEMA_VERSION`.
+pub fn migrate_rona_value(
+    from_version: u32,
+    root_val: &mut serde_json::Value,
+) -> Result<(), RonaError> {
+    if from_version > CURRENT_SCHEMA_VERSION {
+        return Err(RonaError::InvalidPackage(format!(
+            "Versi skema .rona ({}) tidak didukung (maks {})",
+            from_version, CURRENT_SCHEMA_VERSION
+        )));
+    }
+    let mut v = from_version;
+    while v < CURRENT_SCHEMA_VERSION {
+        match v {
+            0 => {
+                // Normalisasi paket v0: pastikan node root berupa objek JSON valid.
+                if !root_val.is_object() {
+                    return Err(RonaError::InvalidPackage(
+                        "rona.json tidak berbentuk objek JSON".into(),
+                    ));
+                }
+                v = 1;
+            }
+            _ => break,
+        }
+    }
     Ok(())
 }
 
@@ -186,13 +266,22 @@ pub fn load_rona_bytes(bytes: &[u8]) -> Result<RonaPackage, RonaError> {
     zip.by_name("manifest.json")
         .map_err(|_| RonaError::InvalidPackage("manifest.json tidak ditemukan di .rona".into()))?
         .read_to_end(&mut manifest_bytes)?;
-    let manifest: RonaManifest = serde_json::from_slice(&manifest_bytes)?;
+    let mut manifest: RonaManifest = serde_json::from_slice(&manifest_bytes)?;
+    if manifest.schema_version > CURRENT_SCHEMA_VERSION {
+        return Err(RonaError::InvalidPackage(format!(
+            "Versi skema .rona ({}) lebih baru dari versi yang didukung ({})",
+            manifest.schema_version, CURRENT_SCHEMA_VERSION
+        )));
+    }
 
     let mut rona_bytes = Vec::new();
     zip.by_name("rona.json")
         .map_err(|_| RonaError::InvalidPackage("rona.json tidak ditemukan di .rona".into()))?
         .read_to_end(&mut rona_bytes)?;
-    let root: Rona = serde_json::from_slice(&rona_bytes)?;
+    let mut root_val: serde_json::Value = serde_json::from_slice(&rona_bytes)?;
+    migrate_rona_value(manifest.schema_version, &mut root_val)?;
+    manifest.schema_version = CURRENT_SCHEMA_VERSION;
+    let root: Rona = serde_json::from_value(root_val)?;
 
     let mut thumbnail_png = None;
     let mut assets = HashMap::new();
@@ -208,7 +297,8 @@ pub fn load_rona_bytes(bytes: &[u8]) -> Result<RonaPackage, RonaError> {
             entry.read_to_end(&mut buf)?;
             thumbnail_png = Some(buf);
         } else if let Some(rel) = name.strip_prefix("assets/") {
-            if !rel.is_empty() {
+            let rel = rel.trim_start_matches('/');
+            if is_safe_rel_path(rel) {
                 let mut buf = Vec::new();
                 entry.read_to_end(&mut buf)?;
                 assets.insert(rel.to_string(), buf);
@@ -224,6 +314,16 @@ pub fn load_rona_bytes(bytes: &[u8]) -> Result<RonaPackage, RonaError> {
     })
 }
 
+fn load_rona_manifest(path: &Path) -> Result<RonaManifest, RonaError> {
+    let file = File::open(path)?;
+    let mut zip = ZipArchive::new(file)?;
+    let mut manifest_bytes = Vec::new();
+    zip.by_name("manifest.json")
+        .map_err(|_| RonaError::InvalidPackage("manifest.json tidak ditemukan di .rona".into()))?
+        .read_to_end(&mut manifest_bytes)?;
+    Ok(serde_json::from_slice(&manifest_bytes)?)
+}
+
 /// Memindai seluruh file `.rona` di sebuah direktori dan mengembalikan `(PathBuf, RonaManifest)`.
 pub fn scan_rona_dir(dir: &Path) -> Vec<(PathBuf, RonaManifest)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -237,8 +337,8 @@ pub fn scan_rona_dir(dir: &Path) -> Vec<(PathBuf, RonaManifest)> {
             .and_then(|s| s.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case(RONA_EXTENSION))
         {
-            if let Ok(pkg) = load_rona(&path) {
-                out.push((path, pkg.manifest));
+            if let Ok(manifest) = load_rona_manifest(&path) {
+                out.push((path, manifest));
             }
         }
     }

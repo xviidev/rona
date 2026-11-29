@@ -850,7 +850,10 @@ fn draw_track_clips(
                 && matches!(drag.kind, DragKind::Move)
                 && track.children.iter().any(|c| {
                     c.id == drag.clip_id
-                        && matches!(c.body, rona_core::RonaBody::Video { .. })
+                        && matches!(
+                            c.body,
+                            rona_core::RonaBody::Video { .. } | rona_core::RonaBody::Image { .. }
+                        )
                 });
             if is_video_drag {
                 let keep_dragging = draw_video_reorder_mode(
@@ -909,20 +912,26 @@ fn draw_track_clips(
         }
     }
 
+    // Kumpulkan snap points SEKALI di luar loop klip dan hanya saat ada klip pada track ini yang sedang di-drag
+    let snap_points: Vec<f64> = if let Some(drag) = active_drag.filter(|d| d.track_idx == t_idx) {
+        let mut pts = vec![0.0_f64, workspace.current_time];
+        for t in workspace.tracks() {
+            for c in &t.children {
+                if c.id != drag.clip_id {
+                    pts.push(c.timing.start);
+                    pts.push(c.timing.start + rona_reel::clip_duration(c));
+                }
+            }
+        }
+        pts
+    } else {
+        Vec::new()
+    };
+
     for c_idx in draw_order {
         let clip = &track.children[c_idx];
         if t_idx == 1 && matches!(clip.body, rona_core::RonaBody::Transition { .. }) {
             continue;
-        }
-        // Kumpulkan snap points dari SEMUA track (Elemen, Video, Audio), kecuali klip yang sedang di-drag
-        let mut snap_points = vec![0.0_f64, workspace.current_time];
-        for t in workspace.tracks() {
-            for c in &t.children {
-                if c.id != clip.id {
-                    snap_points.push(c.timing.start);
-                    snap_points.push(c.timing.start + rona_reel::clip_duration(c));
-                }
-            }
         }
         let lane_idx = tl.clip_lanes.get(&clip.id).copied().unwrap_or(0);
         let lane_top = lane_rect.min.y + lane_idx as f32 * tl.lane_h;
@@ -1024,7 +1033,8 @@ fn draw_track_clips(
                         clip_rect.max,
                     )
                 };
-                let muted = rona_reel::clip_volume(clip) <= 0.01;
+                let muted = rona_reel::clip_muted(clip) || rona_reel::clip_volume(clip) <= 0.01;
+                let reversed = rona_reel::clip_reversed(clip);
                 let wp = ui.painter_at(wave_rect);
                 if !is_audio_track {
                     wp.rect_filled(
@@ -1043,13 +1053,20 @@ fn draw_track_clips(
 
                 let total_peaks = info.peaks.len();
                 let dur = info.duration_secs.max(0.1);
+                let in_pt = rona_reel::clip_in_point(clip);
+                let spd = rona_reel::clip_speed(clip);
+                let vol = if muted { 0.35 } else { rona_reel::clip_volume(clip) };
                 let mut x = 0.0_f32;
                 while x < wave_rect.width() {
-                    let src_t = rona_reel::clip_in_point(clip)
-                        + (x as f64 / zoom as f64) * rona_reel::clip_speed(clip);
+                    let local_t = x as f64 / zoom as f64;
+                    let src_t = if reversed {
+                        in_pt + (clip_dur - local_t).max(0.0) * spd
+                    } else {
+                        in_pt + local_t * spd
+                    };
                     let norm = (src_t / dur).clamp(0.0, 0.999);
                     let idx = ((norm * total_peaks as f64) as usize).min(total_peaks - 1);
-                    let amp = (info.peaks[idx] * rona_reel::clip_volume(clip))
+                    let amp = (info.peaks[idx] * vol)
                         .sqrt()
                         .clamp(0.08, 1.0);
                     let bar_h = amp * (wave_h - 2.0);
@@ -1230,7 +1247,10 @@ fn draw_track_clips(
                 *mask_gizmo_active = false;
                 let reorder_anchor_x = if t_idx == 1
                     && matches!(kind, DragKind::Move)
-                    && matches!(clip.body, rona_core::RonaBody::Video { .. })
+                    && matches!(
+                        clip.body,
+                        rona_core::RonaBody::Video { .. } | rona_core::RonaBody::Image { .. }
+                    )
                 {
                     lane_rect.min.x + scroll_x + 8.0
                 } else {
@@ -1532,7 +1552,12 @@ fn draw_video_reorder_mode(
     let mut videos: Vec<&rona_core::Rona> = track
         .children
         .iter()
-        .filter(|c| matches!(c.body, rona_core::RonaBody::Video { .. }))
+        .filter(|c| {
+            matches!(
+                c.body,
+                rona_core::RonaBody::Video { .. } | rona_core::RonaBody::Image { .. }
+            )
+        })
         .collect();
     videos.sort_by(|a, b| a.timing.start.total_cmp(&b.timing.start));
 

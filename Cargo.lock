@@ -3338,7 +3338,6 @@ dependencies = [
  "rona-render",
  "rona-spark",
  "rona-still",
- "rona-text",
  "serde_json",
  "tracing",
  "tracing-subscriber",
@@ -3435,9 +3434,9 @@ name = "rona-render"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "cosmic-text",
  "image",
  "rona-core",
- "rona-text",
  "thiserror 2.0.21",
  "tracing",
  "uuid",
@@ -3467,16 +3466,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "uuid",
-]
-
-[[package]]
-name = "rona-text"
-version = "0.1.0"
-dependencies = [
- "cosmic-text",
- "rona-core",
- "thiserror 2.0.21",
- "tracing",
 ]
 
 [[package]]

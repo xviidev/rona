@@ -1,10 +1,13 @@
 use crate::components::button::{icon_button, pill_toggle, ButtonSize};
 use crate::components::icons::Icon;
-use crate::components::input::{compact_number_row, labeled_row, UnitPlacement};
+use crate::components::input::{
+    keyframed_number_row, labeled_row, KeyframeRowAction, KeyframeRowState, UnitPlacement,
+};
 use crate::state::{ClipMaskParams, MaskShapeKind, ReelActions, ReelUiState};
 use crate::theme;
 use egui::{CornerRadius, Margin, Pos2, RichText, Stroke, Vec2};
-use rona_core::{MaskCombineMode, MaskKind, Rona};
+use rona_core::{AnimProp, MaskCombineMode, MaskKind, Rona};
+use rona_reel::ReelWorkspace;
 use uuid::Uuid;
 
 pub struct MaskEntry<'a> {
@@ -203,6 +206,7 @@ pub fn show_mask_tab(
     ui: &mut egui::Ui,
     t_idx: usize,
     clip: &Rona,
+    workspace: &ReelWorkspace,
     ui_state: &mut ReelUiState,
     actions: &mut ReelActions,
 ) {
@@ -328,6 +332,13 @@ pub fn show_mask_tab(
                                 .size(10.5)
                                 .color(theme::MUTED_FOREGROUND),
                         );
+                        if !entry.node.anim.keyframes.is_empty() {
+                            ui.label(
+                                RichText::new(format!("◈ {}", entry.node.anim.keyframes.len()))
+                                    .size(10.0)
+                                    .color(egui::Color32::from_rgb(0xfb, 0xbf, 0x24)),
+                            );
+                        }
                     });
                 });
             });
@@ -344,16 +355,23 @@ pub fn show_mask_tab(
         return;
     };
 
+    let local_t = (workspace.current_time - clip.timing.start)
+        .clamp(0.0, rona_reel::clip_duration(clip));
+    let mask_tf = rona_reel::eval_clip_anim(sel_entry.node, local_t);
     let cur_shape = sel_entry.shape;
     let mut cur_mode = sel_entry.mode;
     let mut mask_inverted = sel_entry.inverted;
-    let mut mask_feather = sel_entry.feather;
-    let mut mask_x = sel_entry.node.placement.x;
-    let mut mask_y = sel_entry.node.placement.y;
-    let mut mask_width_pct = sel_entry.node.placement.scale_x * 100.0;
-    let mut mask_height_pct = sel_entry.node.placement.scale_y * 100.0;
-    let mut mask_rotation_deg = sel_entry.node.placement.rotation_deg;
-    let mut mask_opacity_pct = sel_entry.node.style.opacity * 100.0;
+    let mut mask_feather = if rona_reel::has_prop_keyframes(sel_entry.node, &AnimProp::Blur) {
+        mask_tf.blur.max(0.0)
+    } else {
+        sel_entry.feather
+    };
+    let mut mask_x = mask_tf.x;
+    let mut mask_y = mask_tf.y;
+    let mut mask_width_pct = mask_tf.scale_x * 100.0;
+    let mut mask_height_pct = mask_tf.scale_y * 100.0;
+    let mut mask_rotation_deg = mask_tf.rotation_deg;
+    let mut mask_opacity_pct = mask_tf.opacity * 100.0;
     let mut mask_changed = false;
 
     ui.add_space(6.0);
@@ -386,90 +404,67 @@ pub fn show_mask_tab(
         }
     });
 
-    if compact_number_row(
-        ui,
-        "Posisi X",
-        &mut mask_x,
-        -1080.0..=1080.0,
-        1.0,
-        "px",
-        UnitPlacement::End,
-        0,
-    ) {
-        mask_changed = true;
-    }
-    if compact_number_row(
-        ui,
-        "Posisi Y",
-        &mut mask_y,
-        -1920.0..=1920.0,
-        1.0,
-        "px",
-        UnitPlacement::End,
-        0,
-    ) {
-        mask_changed = true;
-    }
-    if compact_number_row(
-        ui,
-        "Lebar",
-        &mut mask_width_pct,
-        10.0..=300.0,
-        1.0,
-        "%",
-        UnitPlacement::End,
-        0,
-    ) {
-        mask_changed = true;
-    }
-    if compact_number_row(
-        ui,
-        "Tinggi",
-        &mut mask_height_pct,
-        10.0..=300.0,
-        1.0,
-        "%",
-        UnitPlacement::End,
-        0,
-    ) {
-        mask_changed = true;
-    }
-    if compact_number_row(
-        ui,
-        "Rotasi",
-        &mut mask_rotation_deg,
-        -180.0..=180.0,
-        0.5,
-        "°",
-        UnitPlacement::End,
-        1,
-    ) {
-        mask_changed = true;
-    }
-    if compact_number_row(
-        ui,
-        "Feather",
-        &mut mask_feather,
-        0.0..=200.0,
-        0.5,
-        "px",
-        UnitPlacement::End,
-        0,
-    ) {
-        mask_changed = true;
-    }
-    if compact_number_row(
-        ui,
-        "Opasitas",
-        &mut mask_opacity_pct,
-        0.0..=100.0,
-        1.0,
-        "%",
-        UnitPlacement::End,
-        0,
-    ) {
-        mask_changed = true;
-    }
+    let mut kf_row = |ui: &mut egui::Ui,
+                      label: &str,
+                      val: &mut f32,
+                      kf_val: f32,
+                      range: std::ops::RangeInclusive<f32>,
+                      speed: f64,
+                      unit: &str,
+                      dec: usize,
+                      prop: AnimProp| {
+        let (prev_t, active, next_t) = rona_reel::prop_keyframe_nav(sel_entry.node, local_t, &prop);
+        let (ch, act) = keyframed_number_row(
+            ui,
+            label,
+            val,
+            range,
+            speed,
+            unit,
+            UnitPlacement::End,
+            dec,
+            KeyframeRowState {
+                has_prev: prev_t.is_some(),
+                has_active: active,
+                has_next: next_t.is_some(),
+            },
+        );
+        if ch {
+            mask_changed = true;
+        }
+        match act {
+            KeyframeRowAction::Prev => {
+                if let Some(pt) = prev_t {
+                    actions.seek_to = Some(clip.timing.start + pt);
+                }
+            }
+            KeyframeRowAction::Next => {
+                if let Some(nt) = next_t {
+                    actions.seek_to = Some(clip.timing.start + nt);
+                }
+            }
+            KeyframeRowAction::Toggle => {
+                actions.toggle_mask_prop_keyframe =
+                    Some((t_idx, clip.id, sel_entry.node.id, prop, kf_val));
+            }
+            KeyframeRowAction::None => {}
+        }
+    };
+
+    let cur_x = mask_x;
+    kf_row(ui, "Posisi X", &mut mask_x, cur_x, -1080.0..=1080.0, 1.0, "px", 0, AnimProp::X);
+    let cur_y = mask_y;
+    kf_row(ui, "Posisi Y", &mut mask_y, cur_y, -1920.0..=1920.0, 1.0, "px", 0, AnimProp::Y);
+    let cur_w = mask_width_pct / 100.0;
+    kf_row(ui, "Lebar", &mut mask_width_pct, cur_w, 10.0..=300.0, 1.0, "%", 0, AnimProp::ScaleX);
+    let cur_h = mask_height_pct / 100.0;
+    kf_row(ui, "Tinggi", &mut mask_height_pct, cur_h, 10.0..=300.0, 1.0, "%", 0, AnimProp::ScaleY);
+    let cur_rot = mask_rotation_deg;
+    kf_row(ui, "Rotasi", &mut mask_rotation_deg, cur_rot, -180.0..=180.0, 0.5, "°", 1, AnimProp::RotationDeg);
+    let cur_feather = mask_feather;
+    kf_row(ui, "Feather", &mut mask_feather, cur_feather, 0.0..=200.0, 0.5, "px", 0, AnimProp::Blur);
+    let cur_opacity = (mask_opacity_pct / 100.0).clamp(0.0, 1.0);
+    kf_row(ui, "Opasitas", &mut mask_opacity_pct, cur_opacity, 0.0..=100.0, 1.0, "%", 0, AnimProp::Opacity);
 
     if mask_changed {
         ui_state.mask_gizmo_active = true;
