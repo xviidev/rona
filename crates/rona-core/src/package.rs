@@ -13,7 +13,21 @@ use crate::RonaError;
 
 use super::{CanvasSpec, Rona, RonaKind};
 
-/// Metadata tingkat paket untuk file `.rnf` (Rona File).
+/// Ekstensi file standar paket Rona.
+pub const RONA_EXTENSION: &str = "rona";
+
+/// Aplikasi / tool tujuan yang dapat menggunakan paket `.rona`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RonaTarget {
+    Reel,
+    Forma,
+    Still,
+    Spark,
+    Relay,
+}
+
+/// Metadata tingkat paket untuk file `.rona` (Rona File).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RonaManifest {
     pub format_version: u32,
@@ -31,6 +45,9 @@ pub struct RonaManifest {
     pub tags: Vec<String>,
     #[serde(default)]
     pub category: String,
+    /// Daftar tujuan aplikasi yang mendukung paket ini (kosong = universal / semua aplikasi).
+    #[serde(default)]
+    pub targets: Vec<RonaTarget>,
     #[serde(default)]
     pub canvas: CanvasSpec,
     #[serde(default)]
@@ -56,15 +73,27 @@ impl RonaManifest {
             author: String::new(),
             tags: Vec::new(),
             category: String::new(),
+            targets: Vec::new(),
             canvas: root.canvas.clone().unwrap_or_default(),
             duration: root.timing.duration,
             created_at: now,
             updated_at: now,
         }
     }
+
+    /// Memeriksa apakah paket ini ditujukan untuk `target`.
+    /// Jika `targets` kosong, paket dianggap universal (berlaku untuk semua tujuan).
+    pub fn supports_target(&self, target: RonaTarget) -> bool {
+        self.targets.is_empty() || self.targets.contains(&target)
+    }
+
+    pub fn with_targets(mut self, targets: impl IntoIterator<Item = RonaTarget>) -> Self {
+        self.targets = targets.into_iter().collect();
+        self
+    }
 }
 
-/// Bundel arsip `.rnf` terpadu yang menyimpan satu pohon `Rona` beserta aset & thumbnail.
+/// Bundel arsip `.rona` terpadu yang menyimpan satu pohon `Rona` beserta aset & thumbnail.
 #[derive(Debug, Clone)]
 pub struct RonaPackage {
     pub manifest: RonaManifest,
@@ -85,7 +114,7 @@ impl RonaPackage {
     }
 }
 
-/// Direktori default pengguna untuk menyimpan paket `.rnf` (`Documents/Rona/Library`).
+/// Direktori default pengguna untuk menyimpan paket `.rona` (`Documents/Rona/Library`).
 pub fn default_rona_dir() -> PathBuf {
     let base = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
@@ -94,15 +123,15 @@ pub fn default_rona_dir() -> PathBuf {
     base.join("Documents").join("Rona").join("Library")
 }
 
-/// Direktori default elemen `.rnf` (`%APPDATA%/Evetry/Rona/elements`).
+/// Direktori default elemen `.rona` (`%APPDATA%/Evetry/Rona/elements`).
 pub fn default_elements_dir() -> Option<PathBuf> {
     std::env::var_os("APPDATA")
         .or_else(|| std::env::var_os("HOME"))
         .map(|b| PathBuf::from(b).join("Evetry").join("Rona").join("elements"))
 }
 
-/// Menyimpan `RonaPackage` ke file `.rnf` berbasis arsip ZIP.
-pub fn save_rnf(path: &Path, pkg: &RonaPackage) -> Result<(), RonaError> {
+/// Menyimpan `RonaPackage` ke file `.rona` berbasis arsip ZIP.
+pub fn save_rona(path: &Path, pkg: &RonaPackage) -> Result<(), RonaError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -142,26 +171,26 @@ pub fn save_rnf(path: &Path, pkg: &RonaPackage) -> Result<(), RonaError> {
     Ok(())
 }
 
-/// Membaca `RonaPackage` dari file `.rnf` di disk.
-pub fn load_rnf(path: &Path) -> Result<RonaPackage, RonaError> {
+/// Membaca `RonaPackage` dari file `.rona` di disk.
+pub fn load_rona(path: &Path) -> Result<RonaPackage, RonaError> {
     let bytes = std::fs::read(path)?;
-    load_rnf_bytes(&bytes)
+    load_rona_bytes(&bytes)
 }
 
-/// Membaca `RonaPackage` dari buffer byte `.rnf` (berguna untuk aset bawaan/embedded).
-pub fn load_rnf_bytes(bytes: &[u8]) -> Result<RonaPackage, RonaError> {
+/// Membaca `RonaPackage` dari buffer byte `.rona` (berguna untuk aset bawaan/embedded).
+pub fn load_rona_bytes(bytes: &[u8]) -> Result<RonaPackage, RonaError> {
     let cursor = Cursor::new(bytes);
     let mut zip = ZipArchive::new(cursor)?;
 
     let mut manifest_bytes = Vec::new();
     zip.by_name("manifest.json")
-        .map_err(|_| RonaError::InvalidPackage("manifest.json tidak ditemukan di .rnf".into()))?
+        .map_err(|_| RonaError::InvalidPackage("manifest.json tidak ditemukan di .rona".into()))?
         .read_to_end(&mut manifest_bytes)?;
     let manifest: RonaManifest = serde_json::from_slice(&manifest_bytes)?;
 
     let mut rona_bytes = Vec::new();
     zip.by_name("rona.json")
-        .map_err(|_| RonaError::InvalidPackage("rona.json tidak ditemukan di .rnf".into()))?
+        .map_err(|_| RonaError::InvalidPackage("rona.json tidak ditemukan di .rona".into()))?
         .read_to_end(&mut rona_bytes)?;
     let root: Rona = serde_json::from_slice(&rona_bytes)?;
 
@@ -195,8 +224,8 @@ pub fn load_rnf_bytes(bytes: &[u8]) -> Result<RonaPackage, RonaError> {
     })
 }
 
-/// Memindai seluruh file `.rnf` di sebuah direktori dan mengembalikan `(PathBuf, RonaManifest)`.
-pub fn scan_rnf_dir(dir: &Path) -> Vec<(PathBuf, RonaManifest)> {
+/// Memindai seluruh file `.rona` di sebuah direktori dan mengembalikan `(PathBuf, RonaManifest)`.
+pub fn scan_rona_dir(dir: &Path) -> Vec<(PathBuf, RonaManifest)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -206,9 +235,9 @@ pub fn scan_rnf_dir(dir: &Path) -> Vec<(PathBuf, RonaManifest)> {
         if path
             .extension()
             .and_then(|s| s.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("rnf"))
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(RONA_EXTENSION))
         {
-            if let Ok(pkg) = load_rnf(&path) {
+            if let Ok(pkg) = load_rona(&path) {
                 out.push((path, pkg.manifest));
             }
         }

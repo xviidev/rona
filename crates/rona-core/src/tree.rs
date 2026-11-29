@@ -1,9 +1,9 @@
 ﻿use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use crate::anim::RonaAnimation;
-use crate::node::RonaBody;
-use crate::style::{Paint, ParamDef, RonaStyle};
+use crate::anim::{MotionPreset, RonaAnimation};
+use crate::node::{MediaFit, RonaBody};
+use crate::style::{Bindable, Paint, ParamDef, RonaStyle};
 
 /// Peran semantik sebuah node `Rona` di dalam ekosistem "Everything is Rona".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -24,6 +24,82 @@ pub enum RonaKind {
     Custom(String),
 }
 
+/// Latar belakang kanvas yang fleksibel: warna/gradien, gambar, video, atau pantulan sumber blur.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CanvasBackground {
+    Paint(Paint),
+    Image {
+        #[serde(default)]
+        asset_id: Option<Uuid>,
+        src: Bindable<String>,
+        #[serde(default = "default_bg_fit")]
+        fit: MediaFit,
+        #[serde(default)]
+        blur: f32,
+        #[serde(default = "default_one")]
+        opacity: f32,
+    },
+    Video {
+        #[serde(default)]
+        asset_id: Option<Uuid>,
+        src: Bindable<String>,
+        #[serde(default = "default_bg_fit")]
+        fit: MediaFit,
+        #[serde(default)]
+        in_point: f64,
+        #[serde(default = "default_bg_speed")]
+        speed: f64,
+        #[serde(default)]
+        blur: f32,
+        #[serde(default = "default_one")]
+        opacity: f32,
+        #[serde(default = "default_true")]
+        loop_media: bool,
+    },
+    /// Memantulkan sumber media utama di kanvas sebagai background blur (ala video vertikal).
+    BlurredSource {
+        #[serde(default = "default_bg_blur")]
+        blur: f32,
+        #[serde(default = "default_one")]
+        opacity: f32,
+        #[serde(default)]
+        tint: Option<String>,
+    },
+}
+
+fn default_bg_fit() -> MediaFit {
+    MediaFit::Cover
+}
+
+fn default_bg_speed() -> f64 {
+    1.0
+}
+
+fn default_bg_blur() -> f32 {
+    24.0
+}
+
+impl From<Paint> for CanvasBackground {
+    fn from(paint: Paint) -> Self {
+        Self::Paint(paint)
+    }
+}
+
+impl CanvasBackground {
+    pub fn solid(hex: impl Into<String>) -> Self {
+        Self::Paint(Paint::Solid(hex.into()))
+    }
+
+    pub fn primary_hex(&self) -> &str {
+        match self {
+            Self::Paint(p) => p.primary_hex(),
+            Self::BlurredSource { tint: Some(t), .. } => t.as_str(),
+            _ => "#18181c",
+        }
+    }
+}
+
 /// Spesifikasi kanvas untuk node root (Project / Page / Template / Element).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CanvasSpec {
@@ -34,7 +110,7 @@ pub struct CanvasSpec {
     #[serde(default = "default_fps")]
     pub fps: u32,
     #[serde(default)]
-    pub background: Option<Paint>,
+    pub background: Option<CanvasBackground>,
 }
 
 fn default_canvas_w() -> u32 {
@@ -60,7 +136,7 @@ impl Default for CanvasSpec {
     }
 }
 
-/// Deklarasi font kustom yang dibundel di dalam paket `.rnf`.
+/// Deklarasi font kustom yang dibundel di dalam paket `.rona`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FontSpec {
     pub family: String,
@@ -190,6 +266,40 @@ impl Default for RonaPlacement {
     }
 }
 
+/// Arah susunan anak pada kontainer auto-layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutDirection {
+    #[default]
+    None,
+    Row,
+    Column,
+}
+
+/// Perataan anak di sumbu silang pada kontainer auto-layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutAlign {
+    #[default]
+    Start,
+    Center,
+    End,
+}
+
+/// Spesifikasi tata letak otomatis (flex/stack) untuk kontainer `Rona` lintas aplikasi.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct LayoutSpec {
+    #[serde(default)]
+    pub direction: LayoutDirection,
+    #[serde(default)]
+    pub align: LayoutAlign,
+    #[serde(default)]
+    pub gap: f32,
+    /// Padding `[top, right, bottom, left]` dalam piksel.
+    #[serde(default)]
+    pub padding: [f32; 4],
+}
+
 /// Unit inti universal di ekosistem Rona ("Everything is Rona").
 /// Project, Page, Layer, Clip, Text, Element, Template, Transition, dan Effect
 /// semuanya direpresentasikan sebagai pohon `Rona` yang komposabel.
@@ -204,6 +314,8 @@ pub struct Rona {
     #[serde(default)]
     pub placement: RonaPlacement,
     #[serde(default)]
+    pub layout: Option<LayoutSpec>,
+    #[serde(default)]
     pub style: RonaStyle,
     #[serde(default)]
     pub anim: RonaAnimation,
@@ -211,6 +323,8 @@ pub struct Rona {
     pub body: RonaBody,
     #[serde(default)]
     pub params: Vec<ParamDef>,
+    #[serde(default)]
+    pub bindings: HashMap<String, String>,
     #[serde(default)]
     pub fonts: Vec<FontSpec>,
     #[serde(default)]
@@ -229,10 +343,12 @@ impl Rona {
             name: name.into(),
             timing: RonaTiming::default(),
             placement: RonaPlacement::default(),
+            layout: None,
             style: RonaStyle::default(),
             anim: RonaAnimation::default(),
             body,
             params: Vec::new(),
+            bindings: HashMap::new(),
             fonts: Vec::new(),
             canvas: None,
             children: Vec::new(),
@@ -257,6 +373,40 @@ impl Rona {
 
     pub fn with_anim(mut self, anim: RonaAnimation) -> Self {
         self.anim = anim;
+        self
+    }
+
+    pub fn with_in_preset(mut self, preset: MotionPreset) -> Self {
+        self.anim.in_presets.push(preset);
+        self
+    }
+
+    pub fn with_out_preset(mut self, preset: MotionPreset) -> Self {
+        self.anim.out_presets.push(preset);
+        self
+    }
+
+    pub fn with_loop_preset(mut self, preset: MotionPreset) -> Self {
+        self.anim.loop_presets.push(preset);
+        self
+    }
+
+    pub fn with_layout(mut self, layout: LayoutSpec) -> Self {
+        self.layout = Some(layout);
+        self
+    }
+
+    /// Mengikat properti node (mis. `"width"`, `"font_size"`, `"x"`, `"opacity"`) ke nama parameter.
+    pub fn with_binding(mut self, property: impl Into<String>, param_name: impl Into<String>) -> Self {
+        self.bindings.insert(property.into(), param_name.into());
+        self
+    }
+
+    pub fn with_bindings(
+        mut self,
+        bindings: impl IntoIterator<Item = (String, String)>,
+    ) -> Self {
+        self.bindings.extend(bindings);
         self
     }
 

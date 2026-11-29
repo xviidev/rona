@@ -8,12 +8,12 @@ use rona_core::{
 };
 use uuid::Uuid;
 
-use super::BUILTIN_RNF_VERSION;
+use super::BUILTIN_RONA_VERSION;
 
 pub fn all_builtin() -> Vec<(&'static str, fn() -> RonaPackage)> {
     vec![
-        ("evetry-logo.rnf", evetry_logo::build),
-        ("caseflip-animated.rnf", caseflip_logo::build),
+        ("evetry-logo.rona", evetry_logo::build),
+        ("caseflip-animated.rona", caseflip_logo::build),
     ]
 }
 
@@ -221,7 +221,7 @@ pub(crate) fn build_element_package(
     });
 
     let mut manifest = RonaManifest::from_root(&root);
-    manifest.version = BUILTIN_RNF_VERSION;
+    manifest.version = BUILTIN_RONA_VERSION;
     manifest.description = description.to_string();
     manifest.category = "Logo".to_string();
 

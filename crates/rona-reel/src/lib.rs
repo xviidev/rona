@@ -5,10 +5,10 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use rona_core::{
-    apply_easing, eval_animation, evaluate_rona, load_rnf as core_load_rnf, parse_hex_rgba,
-    save_rnf as core_save_rnf, AnimProp, Bindable, CanvasSpec, DropShadow, EasingKind,
-    EvalTransform, Keyframe, Paint, RenderPlan, Rona, RonaBody, RonaKind, RonaPackage, RonaTiming,
-    StrokeSpec, TextAlign, TextBackground, TransitionKind, VerticalAlign,
+    apply_easing, eval_animation, evaluate_rona, load_rona as core_load_rona, parse_hex_rgba,
+    save_rona as core_save_rona, AnimProp, Bindable, CanvasSpec, DropShadow, EasingKind,
+    EvalTransform, Keyframe, Paint, RenderPlan, Rona, RonaBody, RonaKind, RonaPackage, RonaTarget,
+    RonaTiming, StrokeSpec, TextAlign, TextBackground, TransitionKind, VerticalAlign,
 };
 use rona_core::RonaError;
 use serde::{Deserialize, Serialize};
@@ -35,7 +35,7 @@ pub struct ReelWorkspace {
     pub is_looping: bool,
     pub selected_track: usize,
     pub selected_clip_id: Option<Uuid>,
-    /// Aset tertanam dari arsip `.rnf` (font, gambar, shader WGSL) yang dimuat di memori.
+    /// Aset tertanam dari arsip `.rona` (font, gambar, shader WGSL) yang dimuat di memori.
     #[serde(skip)]
     pub bundled_assets: HashMap<String, Vec<u8>>,
 }
@@ -256,7 +256,7 @@ pub fn clip_duration(clip: &Rona) -> f64 {
 }
 
 #[inline]
-/// Membuat node klip elemen `.rnf` berbasis `RonaBody::ComponentRef`.
+/// Membuat node klip elemen `.rona` berbasis `RonaBody::ComponentRef`.
 pub fn new_element_clip(name: impl Into<String>, element_id: Uuid, duration: f64) -> Rona {
     Rona::new(
         RonaKind::Clip,
@@ -719,6 +719,85 @@ pub fn remove_clip_keyframe_near(clip: &mut Rona, local_t: f64) -> bool {
     clip.anim.keyframes.len() != before
 }
 
+/// Memeriksa apakah klip memiliki minimal satu keyframe untuk properti `prop`.
+pub fn has_prop_keyframes(clip: &Rona, prop: &AnimProp) -> bool {
+    clip.anim.keyframes.iter().any(|k| k.values.contains_key(prop))
+}
+
+/// Memperbarui atau menyisipkan keyframe hanya untuk satu `AnimProp` pada `local_t`
+/// tanpa memicu auto-keyframe pada properti lain.
+pub fn upsert_prop_keyframe(clip: &mut Rona, local_t: f64, prop: AnimProp, val: f32) {
+    let dur = clip_duration(clip);
+    let clamped_t = local_t.clamp(0.0, dur);
+    if let Some(existing) = clip
+        .anim
+        .keyframes
+        .iter_mut()
+        .find(|k| (k.time - clamped_t).abs() <= 0.05)
+    {
+        existing.set_f32(prop, val);
+        return;
+    }
+    let kf = Keyframe::at(clamped_t)
+        .with_f32(prop, val)
+        .with_easing(EasingKind::EaseInOut);
+    clip.anim.keyframes.push(kf);
+    clip.anim.keyframes.sort_by(|a, b| a.time.total_cmp(&b.time));
+}
+
+/// Mengembalikan `(prev_local_t, is_active_here, next_local_t)` untuk satu properti `AnimProp`.
+pub fn prop_keyframe_nav(
+    clip: &Rona,
+    local_t: f64,
+    prop: &AnimProp,
+) -> (Option<f64>, bool, Option<f64>) {
+    let mut prev = None;
+    let mut active = false;
+    let mut next = None;
+    for k in &clip.anim.keyframes {
+        if !k.values.contains_key(prop) {
+            continue;
+        }
+        if (k.time - local_t).abs() <= 0.05 {
+            active = true;
+        } else if k.time < local_t - 0.05 {
+            if prev.is_none_or(|p| k.time > p) {
+                prev = Some(k.time);
+            }
+        } else if k.time > local_t + 0.05 && next.is_none_or(|n| k.time < n) {
+            next = Some(k.time);
+        }
+    }
+    (prev, active, next)
+}
+
+/// Toggle keyframe untuk satu properti `AnimProp` pada waktu lokal `local_t`.
+pub fn toggle_clip_prop_keyframe(clip: &mut Rona, local_t: f64, prop: AnimProp, val: f32) {
+    let dur = clip_duration(clip);
+    let clamped_t = local_t.clamp(0.0, dur);
+    if let Some(idx) = clip
+        .anim
+        .keyframes
+        .iter()
+        .position(|k| (k.time - clamped_t).abs() <= 0.05)
+    {
+        if clip.anim.keyframes[idx].values.contains_key(&prop) {
+            clip.anim.keyframes[idx].values.remove(&prop);
+            if clip.anim.keyframes[idx].values.is_empty() {
+                clip.anim.keyframes.remove(idx);
+            }
+        } else {
+            clip.anim.keyframes[idx].set_f32(prop, val);
+        }
+        return;
+    }
+    let kf = Keyframe::at(clamped_t)
+        .with_f32(prop, val)
+        .with_easing(EasingKind::EaseInOut);
+    clip.anim.keyframes.push(kf);
+    clip.anim.keyframes.sort_by(|a, b| a.time.total_cmp(&b.time));
+}
+
 pub fn clip_source_timestamp(clip: &Rona, timeline_time: f64) -> f64 {
     let dur = clip_duration(clip);
     let offset = (timeline_time - clip.timing.start).clamp(0.0, dur);
@@ -1034,19 +1113,20 @@ impl ReelWorkspace {
         evaluate_rona(&self.root, time, &HashMap::new())
     }
 
-    /// Menyimpan proyek Reel langsung ke file `.rnf`.
-    pub fn save_rnf(&self, path: &Path) -> Result<(), RonaError> {
+    /// Menyimpan proyek Reel langsung ke file `.rona`.
+    pub fn save_rona(&self, path: &Path) -> Result<(), RonaError> {
         let mut pkg = RonaPackage::new(self.root.clone());
+        pkg.manifest.targets = vec![RonaTarget::Reel];
         for (k, v) in &self.bundled_assets {
             pkg.assets.insert(k.clone(), v.clone());
         }
         rona_render::bundle_used_fonts(&mut pkg);
-        core_save_rnf(path, &pkg)
+        core_save_rona(path, &pkg)
     }
 
-    /// Memuat proyek Reel dari file `.rnf`.
-    pub fn load_rnf(path: &Path) -> Result<Self, RonaError> {
-        let pkg = core_load_rnf(path)?;
+    /// Memuat proyek Reel dari file `.rona`.
+    pub fn load_rona(path: &Path) -> Result<Self, RonaError> {
+        let pkg = core_load_rona(path)?;
         Ok(Self {
             root: pkg.root,
             current_time: 0.0,
@@ -1114,7 +1194,7 @@ mod tests {
         assert!(ws.trim_clip(1, left_id, 0.0, 1.2, 0.2));
 
         let mut text_clip = new_text_clip("Halo Rona", default_text_body("Halo Rona"), 3.0);
-        text_clip.anim.in_preset = Some(rona_core::MotionPreset {
+        text_clip.anim.in_presets.push(rona_core::MotionPreset {
             kind: MotionPresetKind::PopIn,
             duration: 0.5,
             ..Default::default()
@@ -1132,9 +1212,9 @@ mod tests {
         let plan = ws.evaluate_at(0.5);
         assert!(!plan.items.is_empty());
 
-        let tmp = std::env::temp_dir().join(format!("reel_ws_{}.rnf", Uuid::new_v4()));
-        ws.save_rnf(&tmp).expect("save_rnf should succeed");
-        let loaded = ReelWorkspace::load_rnf(&tmp).expect("load_rnf should succeed");
+        let tmp = std::env::temp_dir().join(format!("reel_ws_{}.rona", Uuid::new_v4()));
+        ws.save_rona(&tmp).expect("save_rona should succeed");
+        let loaded = ReelWorkspace::load_rona(&tmp).expect("load_rona should succeed");
         let _ = std::fs::remove_file(&tmp);
 
         assert_eq!(loaded.tracks().len(), 3);

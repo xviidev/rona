@@ -1,29 +1,16 @@
-use crate::components::button::{icon_button, IconButtonSize};
+use crate::components::button::{full_width_button, icon_button, IconButtonSize};
+use crate::components::card::list_row_card;
 use crate::components::icons::Icon;
-use crate::components::panel::{panel_content, panel_header};
+use crate::components::panel::{empty_state, panel_content, panel_header};
 use crate::state::{ReelActions, ReelUiState};
 use crate::theme;
-use egui::{Color32, CornerRadius, RichText, Stroke, Vec2};
+use rona_core::RonaTarget;
 
 pub fn show(ui: &mut egui::Ui, ui_state: &ReelUiState, actions: &mut ReelActions) {
     panel_header(ui, |ui| {
         ui.horizontal(|ui| {
             let btn_w = (ui.available_width() - 40.0).max(100.0);
-            if ui
-                .add(
-                    egui::Button::image_and_text(
-                        Icon::Upload.image(14.0, theme::PRIMARY_FOREGROUND),
-                        RichText::new("Impor .rnf")
-                            .color(theme::PRIMARY_FOREGROUND)
-                            .size(12.5)
-                            .strong(),
-                    )
-                    .fill(theme::PRIMARY)
-                    .stroke(Stroke::new(1.0, theme::PRIMARY_HOVER))
-                    .min_size(Vec2::new(btn_w, 32.0))
-                    .corner_radius(CornerRadius::same(theme::RADIUS_MD)),
-                )
-                .clicked()
+            if full_width_button(ui, Some(Icon::Upload), "Impor .rona", true, btn_w, 32.0).clicked()
             {
                 actions.import_element_rnef = true;
             }
@@ -42,106 +29,50 @@ pub fn show(ui: &mut egui::Ui, ui_state: &ReelUiState, actions: &mut ReelActions
         });
     });
 
-    panel_content(ui, "elements_list_scroll", |ui, _| {
-        if ui_state.elements.is_empty() {
-                        ui.add_space(20.0);
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new("Belum ada file .rnf di folder elemen.")
-                                    .size(12.0)
-                                    .color(theme::MUTED_FOREGROUND),
-                            );
-                        });
-                        return;
-                    }
+    panel_content(ui, "elements_list_scroll", |ui, avail_w| {
+        let reel_elements: Vec<_> = ui_state
+            .elements
+            .iter()
+            .filter(|el| el.manifest.supports_target(RonaTarget::Reel))
+            .collect();
+        if reel_elements.is_empty() {
+            empty_state(
+                ui,
+                avail_w,
+                "Belum Ada Elemen",
+                Some("Belum ada file .rona untuk Reel di folder elemen."),
+            );
+            return;
+        }
 
-                    ui.spacing_mut().item_spacing.y = 6.0;
-                    for el in &ui_state.elements {
-                        let m = &el.manifest;
-                        let (cat_label, tint, surface) = match m.category.to_ascii_lowercase().as_str() {
-                            "logo" => ("Logo", theme::REEL_INK, theme::REEL_SURFACE),
-                            "text" | "teks" => ("Teks", theme::FORMA_INK, theme::FORMA_SURFACE),
-                            "effect" | "efek" => ("Efek", theme::SPARK_INK, theme::SPARK_SURFACE),
-                            "audio" => ("Audio", theme::STILL_INK, theme::STILL_SURFACE),
-                            _ => ("Elemen", theme::RELAY_INK, theme::RELAY_SURFACE),
-                        };
+        ui.spacing_mut().item_spacing.y = 6.0;
+        let row_w = (avail_w - 4.0).max(160.0);
+        for el in reel_elements {
+            let m = &el.manifest;
+            let (cat_label, tint, surface) = match m.category.to_ascii_lowercase().as_str() {
+                "logo" => ("Logo", theme::REEL_INK, theme::REEL_SURFACE),
+                "text" | "teks" => ("Teks", theme::FORMA_INK, theme::FORMA_SURFACE),
+                "effect" | "efek" => ("Efek", theme::SPARK_INK, theme::SPARK_SURFACE),
+                "audio" => ("Audio", theme::STILL_INK, theme::STILL_SURFACE),
+                _ => ("Elemen", theme::RELAY_INK, theme::RELAY_SURFACE),
+            };
+            let dur = m.duration.unwrap_or(3.0);
+            let meta = format!("{} · {:.1} dtk · .rona", cat_label, dur);
 
-                        let row_w = (ui.available_width() - 4.0).max(160.0);
-                        let (row_rect, row_resp) =
-                            ui.allocate_exact_size(Vec2::new(row_w, 60.0), egui::Sense::click());
-                        let hover_t = ui.ctx().animate_bool(row_resp.id, row_resp.hovered());
-                        let bg = theme::lerp_color(theme::CARD, theme::CARD_HOVER, hover_t);
-                        let border = theme::lerp_color(theme::BORDER, theme::BORDER_HOVER, hover_t);
-
-                        let p = ui.painter_at(row_rect);
-                        p.rect(
-                            row_rect,
-                            CornerRadius::same(theme::RADIUS_MD),
-                            bg,
-                            Stroke::new(1.0, border),
-                            egui::StrokeKind::Inside,
-                        );
-
-                        // Pill ikon kategori
-                        let pill_rect = egui::Rect::from_min_size(
-                            egui::pos2(row_rect.min.x + 10.0, row_rect.center().y - 18.0),
-                            Vec2::splat(36.0),
-                        );
-                        p.rect_filled(pill_rect, CornerRadius::same(theme::RADIUS_SM), surface);
-                        Icon::Sparkles.image(16.0, tint).paint_at(
-                            ui,
-                            egui::Rect::from_center_size(pill_rect.center(), Vec2::splat(16.0)),
-                        );
-
-                        // Tombol Add (+) di kanan
-                        let add_rect = egui::Rect::from_center_size(
-                            egui::pos2(row_rect.max.x - 20.0, row_rect.center().y),
-                            Vec2::splat(26.0),
-                        );
-                        let add_bg = theme::lerp_color(theme::INPUT, theme::PRIMARY, hover_t);
-                        let add_tint =
-                            theme::lerp_color(theme::FOREGROUND, Color32::WHITE, hover_t);
-                        p.rect(
-                            add_rect,
-                            CornerRadius::same(theme::RADIUS_MD),
-                            add_bg,
-                            Stroke::new(1.0, theme::BORDER),
-                            egui::StrokeKind::Inside,
-                        );
-                        Icon::Plus.image(14.0, add_tint).paint_at(
-                            ui,
-                            egui::Rect::from_center_size(add_rect.center(), Vec2::splat(14.0)),
-                        );
-
-                        // Judul + Meta
-                        let text_left = pill_rect.max.x + 10.0;
-                        let text_right = add_rect.min.x - 8.0;
-                        let tp = ui.painter_at(egui::Rect::from_min_max(
-                            egui::pos2(text_left, row_rect.min.y),
-                            egui::pos2(text_right.max(text_left), row_rect.max.y),
-                        ));
-                        tp.text(
-                            egui::pos2(text_left, row_rect.center().y - 8.0),
-                            egui::Align2::LEFT_CENTER,
-                            &m.name,
-                            egui::FontId::proportional(12.5),
-                            theme::FOREGROUND,
-                        );
-                        let dur = m.duration.unwrap_or(3.0);
-                        tp.text(
-                            egui::pos2(text_left, row_rect.center().y + 9.0),
-                            egui::Align2::LEFT_CENTER,
-                            format!("{} · {:.1} dtk · .rnf", cat_label, dur),
-                            egui::FontId::proportional(11.0),
-                            theme::MUTED_FOREGROUND,
-                        );
-
-                        if row_resp.hovered() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        if row_resp.on_hover_text(&m.description).clicked() {
-                            actions.add_element_id = Some(m.id);
-                        }
-                    }
+            if list_row_card(
+                ui,
+                row_w,
+                60.0,
+                Icon::Sparkles,
+                tint,
+                surface,
+                &m.name,
+                &meta,
+                Some(Icon::Plus),
+                Some(&m.description),
+            ) {
+                actions.add_element_id = Some(m.id);
+            }
+        }
     });
 }

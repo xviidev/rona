@@ -39,17 +39,13 @@ fn layer_visual_hash(
 }
 
 fn preview_render_size(pw: u32, ph: u32) -> (u32, u32) {
-    let max_dim = 720.0_f32;
     let longest = pw.max(ph).max(1) as f32;
-    if longest <= max_dim {
-        (pw.max(1), ph.max(1))
-    } else {
-        let s = max_dim / longest;
-        (
-            (pw as f32 * s).round().max(1.0) as u32,
-            (ph as f32 * s).round().max(1.0) as u32,
-        )
-    }
+    let max_dim = (longest * 1.5).clamp(1920.0, 2560.0);
+    let s = (max_dim / longest).min(2.0);
+    (
+        (pw as f32 * s).round().max(1.0) as u32,
+        (ph as f32 * s).round().max(1.0) as u32,
+    )
 }
 
 #[derive(Default, Clone, Copy)]
@@ -200,8 +196,8 @@ pub fn show(
         }
     }
     if let Some((factor, anchor)) = zoom_req {
-        let old_zoom = ui_state.canvas_zoom.clamp(0.25, 4.0);
-        let new_zoom = (old_zoom * factor).clamp(0.25, 4.0);
+        let old_zoom = ui_state.canvas_zoom.clamp(0.25, 5.0);
+        let new_zoom = (old_zoom * factor).clamp(0.25, 5.0);
         if (new_zoom - old_zoom).abs() > 0.001 {
             let ratio = new_zoom / old_zoom;
             let offset = anchor - viewport_rect.center();
@@ -224,13 +220,11 @@ pub fn show(
     {
         ui_state.canvas_pan += ui.input(|i| i.pointer.delta());
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    } else if pan_resp.hovered() && ui_state.canvas_zoom > 1.0 {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
 
-    let zoom = ui_state.canvas_zoom.clamp(0.25, 4.0);
-    if zoom <= 1.0 {
-        ui_state.canvas_pan = Vec2::ZERO;
-    }
-
+    let zoom = ui_state.canvas_zoom.clamp(0.25, 5.0);
     let aspect = pw as f32 / ph.max(1) as f32;
     let max_w = (viewport_rect.width() - 48.0).max(120.0);
     let max_h = (viewport_rect.height() - 64.0).max(120.0);
@@ -242,6 +236,15 @@ pub fn show(
     let canvas_w = fit_w * zoom;
     let canvas_h = fit_h * zoom;
     let scale_px = canvas_w / pw as f32;
+
+    if zoom <= 1.0 {
+        ui_state.canvas_pan = Vec2::ZERO;
+    } else {
+        let max_x = (canvas_w - viewport_rect.width()).max(0.0) * 0.5 + viewport_rect.width() * 0.25;
+        let max_y = (canvas_h - viewport_rect.height()).max(0.0) * 0.5 + viewport_rect.height() * 0.25;
+        ui_state.canvas_pan.x = ui_state.canvas_pan.x.clamp(-max_x, max_x);
+        ui_state.canvas_pan.y = ui_state.canvas_pan.y.clamp(-max_y, max_y);
+    }
 
     let canvas_rect = egui::Rect::from_center_size(
         viewport_rect.center() + ui_state.canvas_pan,
@@ -298,6 +301,8 @@ pub fn show(
             line_height,
             align,
             wrap_width,
+            background,
+            stroke,
             ..
         } = &layer.body
         {
@@ -330,7 +335,12 @@ pub fn show(
             };
             let m = rona_render::measure_text_layout(&spec, &font_refs);
             if m.width > 1.0 && m.height > 1.0 {
-                (m.width + 16.0, m.height + 12.0)
+                let (bg_px, bg_py) = background
+                    .as_ref()
+                    .map(|bg| (bg.padding_x * 2.0, bg.padding_y * 2.0))
+                    .unwrap_or((16.0, 12.0));
+                let st_pad = stroke.as_ref().map(|s| s.width * 2.0).unwrap_or(0.0);
+                (m.width + bg_px + st_pad, m.height + bg_py + st_pad)
             } else {
                 layer_bounds(layer)
             }
@@ -365,10 +375,45 @@ pub fn show(
                 cp.rect_filled(lrect, CornerRadius::same(4), theme::CARD);
             }
         } else {
+            let is_tight_eligible = layer.children.is_empty()
+                && matches!(
+                    layer.body,
+                    RonaBody::Rect { .. }
+                        | RonaBody::Circle { .. }
+                        | RonaBody::Ellipse { .. }
+                        | RonaBody::Polygon { .. }
+                        | RonaBody::Text { .. }
+                );
+            let (doc_w_u, doc_h_u, out_w_u, out_h_u, draw_w_px, draw_h_px) = if is_tight_eligible {
+                let pad = 48.0_f32;
+                let tw = (bw + pad).max(64.0);
+                let th = (bh + pad).max(64.0);
+                let dw = tw.ceil().max(1.0) as u32;
+                let dh = th.ceil().max(1.0) as u32;
+                let ow = ((tw * 3.0).round() as u32).clamp(256, 2048);
+                let oh = ((ow as f32 * (dh as f32 / dw as f32)).round() as u32).max(1);
+                (
+                    dw,
+                    dh,
+                    ow,
+                    oh,
+                    dw as f32 * layer.placement.scale_x.abs() * scale_px,
+                    dh as f32 * layer.placement.scale_y.abs() * scale_px,
+                )
+            } else {
+                (
+                    pw,
+                    ph,
+                    rw,
+                    rh,
+                    canvas_w * layer.placement.scale_x.abs(),
+                    canvas_h * layer.placement.scale_y.abs(),
+                )
+            };
             let vhash = layer_visual_hash(
                 layer,
-                pw,
-                ph,
+                out_w_u,
+                out_h_u,
                 elements.len(),
                 workspace.root.fonts.len(),
             );
@@ -406,17 +451,17 @@ pub fn show(
                 if let Ok(rgba) = rona_render::render_rona_rgba_scaled(
                     &single_page,
                     0.0,
-                    pw,
-                    ph,
-                    rw,
-                    rh,
+                    doc_w_u,
+                    doc_h_u,
+                    out_w_u,
+                    out_h_u,
                     None,
                     elements,
                     &HashMap::new(),
                     &font_refs,
                 ) {
                     let img = egui::ColorImage::from_rgba_unmultiplied(
-                        [rw as usize, rh as usize],
+                        [out_w_u as usize, out_h_u as usize],
                         &rgba,
                     );
                     let tex = ui.ctx().load_texture(
@@ -430,10 +475,7 @@ pub fn show(
             }
 
             if let Some((_, tex)) = cache.entries.get(&layer.id) {
-                let draw_size = Vec2::new(
-                    canvas_w * layer.placement.scale_x.abs(),
-                    canvas_h * layer.placement.scale_y.abs(),
-                );
+                let draw_size = Vec2::new(draw_w_px, draw_h_px);
                 cp.image(
                     tex.id(),
                     egui::Rect::from_center_size(lcenter, draw_size),

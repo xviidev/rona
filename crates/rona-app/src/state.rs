@@ -26,7 +26,6 @@ impl ActiveTool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DockSection {
     Media,
-    Clip,
     Transition,
     Elements,
     Text,
@@ -39,7 +38,6 @@ impl DockSection {
     pub fn label(self) -> &'static str {
         match self {
             Self::Media => "Media",
-            Self::Clip => "Klip",
             Self::Transition => "Transisi",
             Self::Elements => "Elemen",
             Self::Text => "Teks",
@@ -77,9 +75,13 @@ pub struct ReelUiState {
     pub media_filter: MediaFilter,
     pub elements: Vec<rona_core::RonaPackage>,
     pub timeline_px_per_sec: f32,
+    pub timeline_clip_lanes: std::collections::HashMap<Uuid, usize>,
     pub preview_zoom: f32,
     pub preview_pan: egui::Vec2,
     pub preview_fullscreen: bool,
+    pub monitor_gizmo_active: bool,
+    pub mask_gizmo_active: bool,
+    pub selected_mask_id: Option<Uuid>,
     pub transition_boundary: Option<(Uuid, Uuid, f64)>,
 }
 
@@ -94,12 +96,46 @@ impl Default for ReelUiState {
             media_filter: MediaFilter::All,
             elements: Vec::new(),
             timeline_px_per_sec: 56.0,
+            timeline_clip_lanes: std::collections::HashMap::new(),
             preview_zoom: 1.0,
             preview_pan: egui::Vec2::ZERO,
             preview_fullscreen: false,
+            monitor_gizmo_active: false,
+            mask_gizmo_active: false,
+            selected_mask_id: None,
             transition_boundary: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaskShapeKind {
+    None,
+    Linear,
+    Mirror,
+    Circle,
+    Rect,
+    Capsule,
+    Triangle,
+    Star,
+    Heart,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ClipMaskParams {
+    pub track_idx: usize,
+    pub clip_id: Uuid,
+    pub mask_id: Option<Uuid>,
+    pub shape: MaskShapeKind,
+    pub mode: rona_core::MaskCombineMode,
+    pub inverted: bool,
+    pub feather: f32,
+    pub x: f32,
+    pub y: f32,
+    pub width_pct: f32,
+    pub height_pct: f32,
+    pub rotation_deg: f32,
+    pub opacity: f32,
 }
 
 #[derive(Default)]
@@ -131,15 +167,42 @@ pub struct ReelActions {
     pub update_clip_props: Option<(usize, Uuid, f32, f32, f32, f32, f32, f64)>,
     pub set_clip_param: Option<(usize, Uuid, String, serde_json::Value)>,
     pub toggle_keyframe: bool,
+    /// `(track_idx, clip_id, prop, value)`
+    pub toggle_prop_keyframe: Option<(usize, Uuid, rona_core::AnimProp, f32)>,
     /// `(track_idx, clip_id, kf_idx, new_local_time)`
     pub move_keyframe: Option<(usize, Uuid, usize, f64)>,
     /// `(track_idx, clip_id, muted, reversed)`
     pub toggle_clip_flags: Option<(usize, Uuid, bool, bool)>,
     pub set_clip_rotation: Option<(usize, Uuid, f32)>,
+    pub set_clip_placement: Option<(usize, Uuid, rona_core::RonaPlacement)>,
+    pub set_clip_style_props: Option<(
+        usize,
+        Uuid,
+        f32,
+        rona_core::BlendMode,
+        [f32; 4],
+        Option<rona_core::CropRect>,
+    )>,
+    pub set_clip_color_adjust: Option<(usize, Uuid, rona_core::ColorAdjust)>,
+    pub set_clip_blur: Option<(usize, Uuid, f32)>,
+    pub set_clip_mask: Option<ClipMaskParams>,
+    pub add_clip_mask: Option<(usize, Uuid, MaskShapeKind)>,
+    pub remove_clip_mask: Option<(usize, Uuid, Uuid)>,
+    pub set_canvas_background: Option<Option<rona_core::CanvasBackground>>,
+    pub set_clip_meta: Option<(
+        usize,
+        Uuid,
+        String,
+        bool,
+        bool,
+        Option<rona_core::MediaFit>,
+        Option<bool>,
+    )>,
     pub set_keyframe_easing: Option<(usize, Uuid, f64, rona_core::EasingKind)>,
     pub set_clip_motion: Option<(
         usize,
         Uuid,
+        Option<rona_core::MotionPreset>,
         Option<rona_core::MotionPreset>,
         Option<rona_core::MotionPreset>,
     )>,

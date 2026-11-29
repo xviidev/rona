@@ -1,11 +1,12 @@
-﻿use crate::components::button::{symbol_button, ButtonSize};
+﻿use crate::components::button::{full_width_button, symbol_button, ButtonSize};
 use crate::components::color_picker::color_picker_field;
-use crate::components::panel::panel_title;
+use crate::components::panel::{panel_title, section_card};
+use crate::components::slider::stacked_slider_row;
+use crate::components::typography::font_family_picker;
 use crate::state::FormaActions;
 use crate::theme;
-use crate::views::forma::panels::{labeled_slider, section_card};
-use egui::{RichText, Stroke, Vec2};
-use rona_core::{RonaBody, TextAlign, DEFAULT_FONT_FAMILIES};
+use egui::RichText;
+use rona_core::{RonaBody, TextAlign};
 use rona_forma::{layer_fill_hex, FormaWorkspace};
 
 pub fn show(
@@ -29,15 +30,7 @@ pub fn show(
             ("Promo Tag", "DISKON 50%", 40.0_f32, "#fbbf24", 700_u16),
         ];
         for (name, txt, sz, col, wt) in presets {
-            if ui
-                .add(
-                    egui::Button::new(RichText::new(name).size(12.0).color(theme::FOREGROUND))
-                        .fill(theme::INPUT)
-                        .stroke(Stroke::new(1.0, theme::BORDER))
-                        .min_size(Vec2::new(avail_w - 28.0, 32.0)),
-                )
-                .clicked()
-            {
+            if full_width_button(ui, None, name, false, avail_w - 28.0, 32.0).clicked() {
                 actions.add_text = Some((name.to_string(), txt.to_string(), sz, col, wt));
             }
         }
@@ -77,45 +70,15 @@ pub fn show(
                     )
                     .changed();
 
-                let mut ff_ch = false;
-                egui::ComboBox::from_id_salt(("forma_font_family", lid))
-                    .width((avail_w - 28.0).max(120.0))
-                    .selected_text(&ff)
-                    .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_label(ff.eq_ignore_ascii_case("Default"), "Default (Bawaan)")
-                            .clicked()
-                        {
-                            ff = "Default".to_string();
-                            ff_ch = true;
-                        }
-                        for &fam in DEFAULT_FONT_FAMILIES {
-                            if ui.selectable_label(ff == fam, fam).clicked() {
-                                ff = fam.to_string();
-                                ff_ch = true;
-                            }
-                        }
-                        for fs in &workspace.root.fonts {
-                            if !DEFAULT_FONT_FAMILIES.contains(&fs.family.as_str())
-                                && !fs.family.eq_ignore_ascii_case("Default")
-                                && ui.selectable_label(ff == fs.family, &fs.family).clicked()
-                            {
-                                ff = fs.family.clone();
-                                ff_ch = true;
-                            }
-                        }
-                        for sys_fam in rona_render::list_system_font_families() {
-                            if !DEFAULT_FONT_FAMILIES.contains(&sys_fam.as_str())
-                                && !workspace.root.fonts.iter().any(|f| f.family == *sys_fam)
-                                && ui.selectable_label(ff == *sys_fam, sys_fam).clicked()
-                            {
-                                ff = sys_fam.clone();
-                                ff_ch = true;
-                            }
-                        }
-                    });
+                let ff_ch = font_family_picker(
+                    ui,
+                    ("forma_font_family", lid),
+                    avail_w - 28.0,
+                    &mut ff,
+                    &workspace.root.fonts,
+                );
 
-                let s_ch = labeled_slider(ui, "Ukuran Font", &mut fsize, 12.0..=220.0, "px");
+                let s_ch = stacked_slider_row(ui, "Ukuran Font", &mut fsize, 12.0..=220.0, " px", 0);
 
                 if let Some(cur_hex) = layer_fill_hex(layer) {
                     if let Some(picked) =

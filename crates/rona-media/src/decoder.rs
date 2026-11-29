@@ -13,7 +13,7 @@ impl VideoDecoder {
         target_height: u32,
     ) -> Result<Vec<u8>, std::io::Error> {
         let vf = format!(
-            "scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2:color=#000000",
+            "scale={}:{}:force_original_aspect_ratio=decrease,format=rgba,pad={}:{}:(ow-iw)/2:(oh-ih)/2:color=0x00000000",
             target_width, target_height, target_width, target_height
         );
         let mut child = Command::new("ffmpeg")

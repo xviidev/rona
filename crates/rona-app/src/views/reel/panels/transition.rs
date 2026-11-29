@@ -1,7 +1,9 @@
-﻿use crate::components::panel::{panel_content, panel_footer, panel_title};
+﻿use crate::components::card::preview_grid_card;
+use crate::components::panel::{panel_content, panel_footer, panel_title, section_card};
+use crate::components::slider::stacked_slider_row;
 use crate::state::ReelActions;
 use crate::theme;
-use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
+use egui::{Color32, CornerRadius, RichText, Stroke, Vec2};
 use rona_core::{EasingKind, RonaBody, TransitionKind};
 use rona_reel::ReelWorkspace;
 
@@ -131,7 +133,6 @@ pub fn show(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut ReelActi
                     let gap = 8.0;
                     let card_w = ((avail_w - 6.0 - gap) * 0.5).max(80.0);
                     let preview_h = (card_w - 10.0) * 9.0 / 16.0;
-                    let card_h = preview_h + 30.0;
                     let now_sec = ui.input(|i| i.time);
 
                     for pair in transitions.chunks(2) {
@@ -144,66 +145,28 @@ pub fn show(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut ReelActi
                                     .position(|t| t.manifest.id == item.manifest.id)
                                     .unwrap_or(offset);
                                 let is_sel = sel_idx == idx;
-                                let (card_rect, resp) = ui.allocate_exact_size(
-                                    Vec2::new(card_w, card_h),
-                                    egui::Sense::click(),
-                                );
-                                let hovered = resp.hovered();
-                                if hovered || is_sel {
-                                    ui.ctx().request_repaint();
-                                }
-                                if hovered {
-                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                }
-
-                                let bg = if is_sel {
-                                    theme::ACCENT_ACTIVE
-                                } else if hovered {
-                                    theme::CARD_HOVER
-                                } else {
-                                    theme::CARD
-                                };
-                                let border = if is_sel {
-                                    theme::PRIMARY
-                                } else if hovered {
-                                    theme::BORDER_HOVER
-                                } else {
-                                    theme::BORDER
-                                };
-                                ui.painter().rect(
-                                    card_rect,
-                                    CornerRadius::same(theme::RADIUS_MD),
-                                    bg,
-                                    Stroke::new(if is_sel { 1.5 } else { 1.0 }, border),
-                                    egui::StrokeKind::Inside,
-                                );
-
-                                let thumb_rect = egui::Rect::from_min_size(
-                                    egui::pos2(card_rect.min.x + 5.0, card_rect.min.y + 5.0),
-                                    Vec2::new(card_w - 10.0, preview_h),
-                                );
-                                let progress = if hovered || is_sel {
-                                    ((now_sec % 1.4) / 1.4) as f32
-                                } else {
-                                    0.35
-                                };
-                                draw_transition_preview(
-                                    ui.painter(),
-                                    thumb_rect,
-                                    item_kind,
-                                    item_dir,
-                                    progress,
-                                );
-
-                                ui.painter().text(
-                                    egui::pos2(card_rect.min.x + 8.0, thumb_rect.max.y + 12.0),
-                                    egui::Align2::LEFT_CENTER,
+                                let resp = preview_grid_card(
+                                    ui,
+                                    card_w,
+                                    preview_h,
                                     &item.manifest.name,
-                                    egui::FontId::proportional(11.0),
-                                    if is_sel {
-                                        theme::FOREGROUND
-                                    } else {
-                                        theme::MUTED_FOREGROUND
+                                    is_sel,
+                                    |painter, thumb_rect, animate| {
+                                        if animate {
+                                            painter.ctx().request_repaint();
+                                        }
+                                        let progress = if animate {
+                                            ((now_sec % 1.4) / 1.4) as f32
+                                        } else {
+                                            0.35
+                                        };
+                                        draw_transition_preview(
+                                            painter,
+                                            thumb_rect,
+                                            item_kind,
+                                            item_dir,
+                                            progress,
+                                        );
                                     },
                                 );
 
@@ -224,35 +187,8 @@ pub fn show(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut ReelActi
                     }
 
                     section_card(ui, avail_w, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Durasi Transisi")
-                                    .size(11.0)
-                                    .color(theme::MUTED_FOREGROUND),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.add(
-                                        egui::DragValue::new(&mut dur)
-                                            .range(0.15..=3.0)
-                                            .speed(0.05)
-                                            .suffix(" dtk")
-                                            .max_decimals(2),
-                                    );
-                                },
-                            );
-                        });
                         let mut dur_f32 = dur as f32;
-                        ui.spacing_mut().slider_width = (avail_w - 28.0).max(80.0);
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut dur_f32, 0.15..=3.0)
-                                    .show_value(false)
-                                    .trailing_fill(true),
-                            )
-                            .changed()
-                        {
+                        if stacked_slider_row(ui, "Durasi Transisi", &mut dur_f32, 0.15..=3.0, " dtk", 2) {
                             dur = dur_f32 as f64;
                         }
 
@@ -417,17 +353,4 @@ fn draw_transition_preview(
             draw_scene_a(&p, rect, 1.0);
         }
     }
-}
-
-fn section_card(ui: &mut egui::Ui, width: f32, add_contents: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::NONE
-        .fill(theme::CARD)
-        .stroke(Stroke::new(1.0, theme::BORDER))
-        .corner_radius(CornerRadius::same(theme::RADIUS_MD))
-        .inner_margin(Margin::symmetric(10, 10))
-        .show(ui, |ui| {
-            ui.set_width((width - 22.0).max(150.0));
-            ui.spacing_mut().item_spacing.y = 7.0;
-            add_contents(ui);
-        });
 }

@@ -1,12 +1,13 @@
-﻿use crate::components::color_picker::color_picker_field;
+﻿use crate::components::button::pill_toggle;
+use crate::components::color_picker::{color_picker_field, parse_hex_color32};
 use crate::components::icons::Icon;
-use crate::components::panel::{panel_content, panel_header_tabs, panel_tab};
+use crate::components::panel::{panel_content, panel_header_tabs, panel_tab, section_card};
+use crate::components::slider::stacked_slider_row;
+use crate::components::typography::font_family_picker;
 use crate::state::ReelActions;
 use crate::theme;
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
-use rona_core::{
-    Bindable, Paint, RonaBody, TextAlign, TextBackgroundMode, DEFAULT_FONT_FAMILIES as FONT_CHOICES,
-};
+use rona_core::{Bindable, Paint, RonaBody, TextAlign, TextBackgroundMode};
 use rona_reel::ReelWorkspace;
 
 #[derive(Clone)]
@@ -349,46 +350,15 @@ pub fn show(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut ReelActi
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            egui::ComboBox::from_id_salt((scope_id, "font_family"))
-                                                .width(154.0)
-                                                .selected_text(&style.font_family)
-                                                .show_ui(ui, |ui| {
-                                                    if ui
-                                                        .selectable_value(
-                                                            &mut style.font_family,
-                                                            "Default".to_string(),
-                                                            "Default (Bawaan)",
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        changed = true;
-                                                    }
-                                                    for &f in FONT_CHOICES {
-                                                        if ui
-                                                            .selectable_value(
-                                                                &mut style.font_family,
-                                                                f.to_string(),
-                                                                f,
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            changed = true;
-                                                        }
-                                                    }
-                                                    for sys_fam in rona_render::list_system_font_families() {
-                                                        if !FONT_CHOICES.contains(&sys_fam.as_str())
-                                                            && ui
-                                                                .selectable_value(
-                                                                    &mut style.font_family,
-                                                                    sys_fam.clone(),
-                                                                    sys_fam,
-                                                                )
-                                                                .clicked()
-                                                        {
-                                                            changed = true;
-                                                        }
-                                                    }
-                                                });
+                                            if font_family_picker(
+                                                ui,
+                                                (scope_id, "font_family"),
+                                                154.0,
+                                                &mut style.font_family,
+                                                &workspace.root.fonts,
+                                            ) {
+                                                changed = true;
+                                            }
                                         },
                                     );
                                 });
@@ -429,7 +399,7 @@ pub fn show(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut ReelActi
                                     );
                                 });
 
-                                if text_slider_row(
+                                if stacked_slider_row(
                                     ui,
                                     "Ukuran Font",
                                     &mut style.font_size,
@@ -441,7 +411,7 @@ pub fn show(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut ReelActi
                                 }
 
                                 ui.columns(2, |cols| {
-                                    if toggle_pill_btn(
+                                    if pill_toggle(
                                         &mut cols[0],
                                         "B  Tebal",
                                         style.bold,
@@ -450,7 +420,7 @@ pub fn show(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut ReelActi
                                         style.font_weight = if style.bold { 700 } else { 400 };
                                         changed = true;
                                     }
-                                    if toggle_pill_btn(
+                                    if pill_toggle(
                                         &mut cols[1],
                                         "I  Miring",
                                         style.italic,
@@ -472,14 +442,14 @@ pub fn show(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut ReelActi
                                         (TextAlign::Right, "Kanan"),
                                     ];
                                     for (i, (al, lbl)) in align_opts.iter().enumerate() {
-                                        if toggle_pill_btn(&mut cols[i], lbl, style.align == *al) {
+                                        if pill_toggle(&mut cols[i], lbl, style.align == *al) {
                                             style.align = *al;
                                             changed = true;
                                         }
                                     }
                                 });
 
-                                if text_slider_row(
+                                if stacked_slider_row(
                                     ui,
                                     "Jarak Huruf",
                                     &mut style.letter_spacing,
@@ -489,7 +459,7 @@ pub fn show(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut ReelActi
                                 ) {
                                     changed = true;
                                 }
-                                if text_slider_row(
+                                if stacked_slider_row(
                                     ui,
                                     "Tinggi Baris",
                                     &mut style.line_height,
@@ -555,7 +525,7 @@ pub fn show(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut ReelActi
                                         style.stroke_color = Some(new_sc);
                                         changed = true;
                                     }
-                                    if text_slider_row(
+                                    if stacked_slider_row(
                                         ui,
                                         "Tebal Outline",
                                         &mut style.stroke_width,
@@ -606,7 +576,7 @@ pub fn show(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut ReelActi
                                         style.bg_color = Some(new_bg);
                                         changed = true;
                                     }
-                                    if text_slider_row(
+                                    if stacked_slider_row(
                                         ui,
                                         "Radius Sudut",
                                         &mut style.bg_radius,
@@ -618,7 +588,7 @@ pub fn show(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut ReelActi
                                     }
                                     ui.add_space(4.0);
                                     ui.columns(2, |cols| {
-                                        if toggle_pill_btn(
+                                        if pill_toggle(
                                             &mut cols[0],
                                             "Kotak Utuh",
                                             style.bg_mode == TextBackgroundMode::Box,
@@ -626,7 +596,7 @@ pub fn show(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut ReelActi
                                             style.bg_mode = TextBackgroundMode::Box;
                                             changed = true;
                                         }
-                                        if toggle_pill_btn(
+                                        if pill_toggle(
                                             &mut cols[1],
                                             "Per Baris",
                                             style.bg_mode == TextBackgroundMode::PerLine,
@@ -678,34 +648,6 @@ pub fn show(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut ReelActi
     }
 }
 
-fn toggle_pill_btn(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
-    let btn = egui::Button::new(
-        RichText::new(label)
-            .size(11.0)
-            .color(if active {
-                theme::FOREGROUND
-            } else {
-                theme::MUTED_FOREGROUND
-            }),
-    )
-    .fill(if active {
-        theme::ACCENT_ACTIVE
-    } else {
-        theme::INPUT
-    })
-    .stroke(Stroke::new(
-        1.0,
-        if active { theme::PRIMARY } else { theme::BORDER },
-    ))
-    .corner_radius(CornerRadius::same(theme::RADIUS_SM));
-
-    let resp = ui.add_sized(Vec2::new(ui.available_width(), 26.0), btn);
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp.clicked()
-}
-
 fn draw_preset_card(
     ui: &mut egui::Ui,
     pkg: &rona_core::RonaPackage,
@@ -742,7 +684,7 @@ fn draw_preset_card(
     );
 
     let preset_style = TextForm::from_body(&pkg.root.body);
-    let fg = parse_hex_color(&preset_style.color);
+    let fg = parse_hex_color32(&preset_style.color);
     let is_bold = preset_style.bold || preset_style.font_weight >= 600;
     let font_id = egui::FontId::new(
         16.0,
@@ -750,7 +692,7 @@ fn draw_preset_card(
     );
     let tp_prev = ui.painter_at(thumb_rect);
     if let Some(ref bg_hex) = preset_style.bg_color {
-        let bg_c = parse_hex_color(bg_hex);
+        let bg_c = parse_hex_color32(bg_hex);
         let pill = egui::Rect::from_center_size(thumb_rect.center(), Vec2::new(36.0, 22.0));
         tp_prev.rect_filled(pill, CornerRadius::same(4), bg_c);
     }
@@ -764,7 +706,7 @@ fn draw_preset_card(
         );
     }
     if let Some(ref sc_hex) = preset_style.stroke_color {
-        let sc = parse_hex_color(sc_hex);
+        let sc = parse_hex_color32(sc_hex);
         for (ox, oy) in [(-1.2, 0.0), (1.2, 0.0), (0.0, -1.2), (0.0, 1.2)] {
             tp_prev.text(
                 thumb_rect.center() + egui::vec2(ox, oy),
@@ -838,78 +780,4 @@ fn draw_preset_card(
         "Tambahkan teks dengan gaya ini"
     };
     row_resp.on_hover_text(tip).clicked()
-}
-
-fn section_card(ui: &mut egui::Ui, width: f32, add_contents: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::NONE
-        .fill(theme::CARD)
-        .stroke(Stroke::new(1.0, theme::BORDER))
-        .corner_radius(CornerRadius::same(theme::RADIUS_MD))
-        .inner_margin(Margin::same(12))
-        .show(ui, |ui| {
-            ui.set_width((width - 26.0).max(140.0));
-            ui.spacing_mut().item_spacing.y = 8.0;
-            add_contents(ui);
-        });
-}
-
-fn text_slider_row<Num: egui::emath::Numeric>(
-    ui: &mut egui::Ui,
-    label: &str,
-    value: &mut Num,
-    range: std::ops::RangeInclusive<Num>,
-    suffix: &str,
-    max_decimals: usize,
-) -> bool {
-    let mut changed = false;
-    let w = ui.available_width().max(120.0);
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 3.0;
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(label)
-                    .size(10.5)
-                    .color(theme::MUTED_FOREGROUND),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let mut v = *value;
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut v)
-                            .range(range.clone())
-                            .suffix(suffix)
-                            .max_decimals(max_decimals),
-                    )
-                    .changed()
-                {
-                    *value = v;
-                    changed = true;
-                }
-            });
-        });
-        ui.spacing_mut().slider_width = (w - 4.0).max(80.0);
-        if ui
-            .add(
-                egui::Slider::new(value, range)
-                    .show_value(false)
-                    .trailing_fill(true),
-            )
-            .changed()
-        {
-            changed = true;
-        }
-    });
-    changed
-}
-
-fn parse_hex_color(hex: &str) -> Color32 {
-    let s = hex.trim().trim_start_matches('#');
-    if s.len() >= 6 {
-        let r = u8::from_str_radix(&s[0..2], 16).unwrap_or(255);
-        let g = u8::from_str_radix(&s[2..4], 16).unwrap_or(255);
-        let b = u8::from_str_radix(&s[4..6], 16).unwrap_or(255);
-        Color32::from_rgb(r, g, b)
-    } else {
-        Color32::WHITE
-    }
 }

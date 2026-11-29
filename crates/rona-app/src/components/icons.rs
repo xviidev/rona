@@ -38,6 +38,11 @@ pub enum Icon {
     RotateCw,
     Maximize,
     HandleBottomRight,
+    Search,
+    Spline,
+    Diamond,
+    DiamondFilled,
+    ChevronDown,
 }
 
 impl Icon {
@@ -85,6 +90,11 @@ impl Icon {
             Self::HandleBottomRight => {
                 egui::include_image!("../../assets/icons/handle-bottom-right.svg")
             }
+            Self::Search => egui::include_image!("../../assets/icons/search.svg"),
+            Self::Spline => egui::include_image!("../../assets/icons/spline.svg"),
+            Self::Diamond => egui::include_image!("../../assets/icons/diamond.svg"),
+            Self::DiamondFilled => egui::include_image!("../../assets/icons/diamond-filled.svg"),
+            Self::ChevronDown => egui::include_image!("../../assets/icons/chevron-down.svg"),
         }
     }
 

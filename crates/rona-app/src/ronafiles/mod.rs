@@ -4,12 +4,12 @@ pub mod transitions;
 
 use std::path::Path;
 
-use rona_core::{default_elements_dir, load_rnf, save_rnf, scan_rnf_dir, RonaPackage};
+use rona_core::{default_elements_dir, load_rona, save_rona, scan_rona_dir, RonaPackage};
 
-pub const BUILTIN_RNF_VERSION: u32 = 10;
+pub const BUILTIN_RONA_VERSION: u32 = 1;
 
-/// Memastikan seluruh elemen `.rnf` bawaan tersedia di `%APPDATA%/Evetry/Rona/elements/`
-/// lalu memindai seluruh `.rnf` dari direktori tersebut.
+/// Memastikan seluruh elemen `.rona` bawaan tersedia di `%APPDATA%/Evetry/Rona/elements/`
+/// lalu memindai seluruh `.rona` dari direktori tersebut.
 pub fn load_all_elements() -> Vec<RonaPackage> {
     let Some(dir) = default_elements_dir() else {
         return Vec::new();
@@ -19,12 +19,12 @@ pub fn load_all_elements() -> Vec<RonaPackage> {
     }
 
     for (filename, builder) in elements::all_builtin() {
-        ensure_builtin_rnf(&dir.join(filename), builder);
+        ensure_builtin_rona(&dir.join(filename), builder);
     }
 
     let mut list = Vec::new();
-    for (path, _) in scan_rnf_dir(&dir) {
-        if let Ok(pkg) = load_rnf(&path) {
+    for (path, _) in scan_rona_dir(&dir) {
+        if let Ok(pkg) = load_rona(&path) {
             list.push(pkg);
         }
     }
@@ -32,16 +32,16 @@ pub fn load_all_elements() -> Vec<RonaPackage> {
     list
 }
 
-fn ensure_builtin_rnf(path: &Path, builder: fn() -> RonaPackage) {
+fn ensure_builtin_rona(path: &Path, builder: fn() -> RonaPackage) {
     let needs_write = if path.exists() {
-        load_rnf(path)
-            .map(|el| el.manifest.version < BUILTIN_RNF_VERSION)
+        load_rona(path)
+            .map(|el| el.manifest.version < BUILTIN_RONA_VERSION)
             .unwrap_or(true)
     } else {
         true
     };
     if needs_write {
         let pkg = builder();
-        let _ = save_rnf(path, &pkg);
+        let _ = save_rona(path, &pkg);
     }
 }

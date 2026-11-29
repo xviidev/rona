@@ -51,7 +51,8 @@ egui = "0.31"
 egui_extras = { version = "0.31", features = ["svg"] }
 
 # Graphics, Render & Tipografi
-wgpu = "24.0"
+wgpu = "30.0"
+vello = "0.12"
 bytemuck = { version = "1.18", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 cosmic-text = "0.12"
@@ -66,4 +67,16 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.rona-media]
+opt-level = 2
+
+[profile.dev.package.vello]
+opt-level = 2
+
+[profile.dev.package.vello_encoding]
+opt-level = 2
+
+[profile.dev.package.wgpu-core]
+opt-level = 2
+
+[profile.dev.package.wgpu-hal]
 opt-level = 2

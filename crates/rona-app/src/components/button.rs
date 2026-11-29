@@ -242,3 +242,78 @@ pub fn symbol_button(
 
     resp.on_hover_text(tooltip)
 }
+
+/// Tombol lebar penuh (opsional ikon) untuk aksi utama atau daftar di dalam panel.
+pub fn full_width_button(
+    ui: &mut egui::Ui,
+    icon: Option<Icon>,
+    label: &str,
+    primary: bool,
+    width: f32,
+    height: f32,
+) -> egui::Response {
+    let (fill, hover_fill, stroke_col, text_col) = if primary {
+        (
+            theme::PRIMARY,
+            theme::PRIMARY_HOVER,
+            theme::PRIMARY_HOVER,
+            theme::PRIMARY_FOREGROUND,
+        )
+    } else {
+        (
+            theme::INPUT,
+            theme::CARD_HOVER,
+            theme::BORDER,
+            theme::FOREGROUND,
+        )
+    };
+
+    ui.scope(|ui| {
+        apply_clean_visuals(ui, fill, hover_fill, hover_fill);
+        let text = if primary {
+            RichText::new(label).color(text_col).size(12.5).strong()
+        } else {
+            RichText::new(label).color(text_col).size(12.0)
+        };
+        let btn = if let Some(ic) = icon {
+            egui::Button::image_and_text(ic.image(14.0, text_col), text)
+        } else {
+            egui::Button::new(text)
+        }
+        .fill(fill)
+        .stroke(Stroke::new(1.0, stroke_col))
+        .min_size(Vec2::new(width, height))
+        .corner_radius(CornerRadius::same(theme::RADIUS_MD));
+        ui.add(btn)
+    })
+    .inner
+}
+
+/// Tombol pil toggle selebar kolom (mis. Bold/Italic, Perataan, FPS, atau tab opsi).
+pub fn pill_toggle(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
+    let btn = egui::Button::new(
+        RichText::new(label)
+            .size(11.0)
+            .color(if active {
+                theme::PRIMARY_FOREGROUND
+            } else {
+                theme::FOREGROUND
+            }),
+    )
+    .fill(if active {
+        theme::PRIMARY
+    } else {
+        theme::INPUT
+    })
+    .stroke(Stroke::new(
+        1.0,
+        if active {
+            theme::PRIMARY_HOVER
+        } else {
+            theme::BORDER
+        },
+    ))
+    .corner_radius(CornerRadius::same(theme::RADIUS_SM));
+    ui.add_sized(Vec2::new(ui.available_width(), 26.0), btn)
+        .clicked()
+}

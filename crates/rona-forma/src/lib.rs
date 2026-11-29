@@ -6,7 +6,8 @@
 };
 pub use rona_render::page_to_svg;
 use rona_core::{
-    load_rnf, save_rnf, CanvasSpec, Paint, Rona, RonaBody, RonaKind, RonaManifest, RonaPackage,
+    load_rona, save_rona, CanvasSpec, Rona, RonaBody, RonaKind, RonaManifest, RonaPackage,
+    RonaTarget,
 };
 use rona_core::RonaError;
 use std::collections::HashMap;
@@ -36,7 +37,7 @@ fn build_forma_template_package(
         width,
         height,
         fps: 30,
-        background: Some(Paint::Solid(background.to_string())),
+        background: Some(rona_core::CanvasBackground::solid(background)),
     });
 
     let mut badge = new_rect_layer("Badge Aksen", 280.0, 56.0, accent, 28.0);
@@ -84,7 +85,7 @@ fn build_forma_template_package(
     }
 }
 
-/// Kumpulan template desain Forma bawaan sebagai paket `.rnf` (`RonaPackage`).
+/// Kumpulan template desain Forma bawaan sebagai paket `.rona` (`RonaPackage`).
 pub fn builtin_forma_templates() -> Vec<RonaPackage> {
     vec![
         build_forma_template_package("Editorial Look", "Konten", 1080, 1350, "#161616", "#f5b33d"),
@@ -180,7 +181,7 @@ impl FormaWorkspace {
     }
 
     pub fn set_page_spec(&mut self, width: u32, height: u32, bg_hex: impl Into<String>) {
-        let bg = Paint::Solid(bg_hex.into());
+        let bg = rona_core::CanvasBackground::solid(bg_hex);
         if let Some(page) = self.active_page_mut() {
             page.canvas = Some(CanvasSpec {
                 width: width.max(64),
@@ -373,14 +374,15 @@ impl FormaWorkspace {
         self.apply_template_package(pkg)
     }
 
-    pub fn save_rnf(&self, path: &Path) -> Result<(), RonaError> {
+    pub fn save_rona(&self, path: &Path) -> Result<(), RonaError> {
         let mut pkg = RonaPackage::new(self.root.clone());
+        pkg.manifest.targets = vec![RonaTarget::Forma];
         rona_render::bundle_used_fonts(&mut pkg);
-        save_rnf(path, &pkg)
+        save_rona(path, &pkg)
     }
 
-    pub fn load_rnf(path: &Path) -> Result<Self, RonaError> {
-        let pkg = load_rnf(path)?;
+    pub fn load_rona(path: &Path) -> Result<Self, RonaError> {
+        let pkg = load_rona(path)?;
         let mut root = pkg.root;
         if root.children.is_empty() {
             let (w, h, bg) = page_spec(&root);
@@ -460,10 +462,10 @@ mod tests {
         assert_eq!(ws.active_page().unwrap().children.len(), 3);
         assert!(ws.delete_layer(dup_id));
 
-        let rnf_path = std::env::temp_dir().join(format!("forma_test_{}.rnf", Uuid::new_v4()));
-        ws.save_rnf(&rnf_path).expect("save_rnf should succeed");
-        let loaded = FormaWorkspace::load_rnf(&rnf_path).expect("load_rnf should succeed");
-        let _ = std::fs::remove_file(&rnf_path);
+        let rona_path = std::env::temp_dir().join(format!("forma_test_{}.rona", Uuid::new_v4()));
+        ws.save_rona(&rona_path).expect("save_rona should succeed");
+        let loaded = FormaWorkspace::load_rona(&rona_path).expect("load_rona should succeed");
+        let _ = std::fs::remove_file(&rona_path);
         assert_eq!(loaded.active_page().unwrap().children.len(), 2);
 
         let png_path = std::env::temp_dir().join(format!("forma_test_{}.png", Uuid::new_v4()));

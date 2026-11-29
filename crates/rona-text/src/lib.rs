@@ -3,7 +3,25 @@ use cosmic_text::{
     Wrap,
 };
 use rona_core::TextAlign;
-use std::sync::{Mutex, OnceLock};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// Satu glyph ter-shaping siap dikirim ke GPU renderer (`vello`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GpuGlyph {
+    pub id: u32,
+    pub x: f32,
+    pub y: f32,
+}
+
+/// Satu run glyph yang berbagi font face yang sama untuk rendering GPU.
+#[derive(Debug, Clone)]
+pub struct GpuGlyphRun {
+    pub font_bytes: Arc<Vec<u8>>,
+    pub face_index: u32,
+    pub font_size: f32,
+    pub glyphs: Vec<GpuGlyph>,
+}
 
 /// Metrik satu baris teks hasil shaping `cosmic-text`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -39,6 +57,29 @@ pub struct TextStyleSpec<'a> {
 pub struct TextRenderer {
     pub font_system: FontSystem,
     pub swash_cache: SwashCache,
+    font_blob_cache: HashMap<cosmic_text::fontdb::ID, (Arc<Vec<u8>>, u32)>,
+    /// Hash byte font kustom yang sudah terdaftar agar tidak dimuat ulang tiap frame.
+    loaded_font_hashes: HashSet<u64>,
+    /// Cache hasil shaping GPU per spesifikasi teks (dikosongkan saat font baru dimuat).
+    shape_cache: HashMap<u64, (TextLayoutMetrics, Vec<GpuGlyphRun>)>,
+    shape_cache_order: VecDeque<u64>,
+}
+
+const SHAPE_CACHE_CAP: usize = 512;
+
+fn spec_hash(spec: &TextStyleSpec<'_>, letter_spacing: f32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    spec.text.hash(&mut h);
+    spec.font_family.hash(&mut h);
+    spec.font_size.to_bits().hash(&mut h);
+    spec.line_height.to_bits().hash(&mut h);
+    spec.font_weight.hash(&mut h);
+    spec.italic.hash(&mut h);
+    (spec.align as u8).hash(&mut h);
+    spec.wrap_width.map(f32::to_bits).hash(&mut h);
+    letter_spacing.to_bits().hash(&mut h);
+    h.finish()
 }
 
 impl Default for TextRenderer {
@@ -49,7 +90,10 @@ impl Default for TextRenderer {
 
 impl TextRenderer {
     pub fn new() -> Self {
+        #[cfg(target_os = "android")]
         let mut font_system = FontSystem::new();
+        #[cfg(not(target_os = "android"))]
+        let font_system = FontSystem::new();
         #[cfg(target_os = "android")]
         for dir in ["/system/fonts", "/product/fonts", "/data/fonts"] {
             let p = std::path::Path::new(dir);
@@ -60,6 +104,10 @@ impl TextRenderer {
         Self {
             font_system,
             swash_cache: SwashCache::new(),
+            font_blob_cache: HashMap::new(),
+            loaded_font_hashes: HashSet::new(),
+            shape_cache: HashMap::new(),
+            shape_cache_order: VecDeque::new(),
         }
     }
 
@@ -70,8 +118,28 @@ impl TextRenderer {
     }
 
     /// Memuat byte file font kustom (`.ttf` / `.otf`) ke `FontSystem`.
+    ///
+    /// Idempoten: byte yang sama (berdasarkan hash) hanya didaftarkan sekali.
     pub fn load_font_bytes(&mut self, bytes: &[u8]) {
+        use std::hash::{Hash, Hasher};
+        if bytes.is_empty() {
+            return;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        bytes.len().hash(&mut h);
+        // Sidik jari sampel (awal, akhir, dan langkah tersebar) agar murah dipanggil tiap frame.
+        bytes[..bytes.len().min(4096)].hash(&mut h);
+        bytes[bytes.len().saturating_sub(4096)..].hash(&mut h);
+        let step = (bytes.len() / 64).max(1);
+        for b in bytes.iter().step_by(step) {
+            b.hash(&mut h);
+        }
+        if !self.loaded_font_hashes.insert(h.finish()) {
+            return;
+        }
         self.font_system.db_mut().load_font_data(bytes.to_vec());
+        self.shape_cache.clear();
+        self.shape_cache_order.clear();
     }
 
     fn build_buffer(&mut self, spec: &TextStyleSpec<'_>) -> Buffer {
@@ -87,17 +155,41 @@ impl TextRenderer {
         buffer.set_wrap(&mut self.font_system, wrap);
         buffer.set_size(&mut self.font_system, spec.wrap_width, None);
 
-        let family = {
+        let (family, resolved_weight) = {
             let trimmed = spec.font_family.trim();
-            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("Default") {
-                Family::SansSerif
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("Default")
+                || trimmed.eq_ignore_ascii_case("sans-serif")
+            {
+                (Family::SansSerif, spec.font_weight.clamp(100, 900))
             } else {
-                Family::Name(trimmed)
+                let target_w = spec.font_weight.clamp(100, 900) as i32;
+                let target_italic = spec.italic;
+                let mut best: Option<(i32, u16)> = None;
+                for face in self.font_system.db().faces() {
+                    let matches_fam = face
+                        .families
+                        .iter()
+                        .any(|(f, _)| f.eq_ignore_ascii_case(trimmed));
+                    if !matches_fam {
+                        continue;
+                    }
+                    let face_italic = face.style != cosmic_text::fontdb::Style::Normal;
+                    let style_pen = if face_italic == target_italic { 0 } else { 10000 };
+                    let diff = (face.weight.0 as i32 - target_w).abs() + style_pen;
+                    if best.is_none_or(|(bd, _)| diff < bd) {
+                        best = Some((diff, face.weight.0));
+                    }
+                }
+                (
+                    Family::Name(trimmed),
+                    best.map(|(_, w)| w).unwrap_or(spec.font_weight.clamp(100, 900)),
+                )
             }
         };
         let attrs = Attrs::new()
             .family(family)
-            .weight(Weight(spec.font_weight.clamp(100, 900)))
+            .weight(Weight(resolved_weight))
             .style(if spec.italic {
                 Style::Italic
             } else {
@@ -150,11 +242,139 @@ impl TextRenderer {
         }
     }
 
-    /// Mengukur dimensi blok teks dan lebar/tinggi tiap baris secara eksak.
+    /// Mengukur dimensi blok teks dan lebar/tinggi tiap baris secara eksak (memakai cache shaping).
     pub fn measure_text(&mut self, spec: &TextStyleSpec<'_>) -> TextLayoutMetrics {
+        self.shape_for_gpu_with_spacing(spec, 0.0).0
+    }
+
+    /// Mengembalikan daftar unik nama keluarga font sistem.
+    pub fn system_font_families(&self) -> Vec<String> {
+        let mut set = BTreeMap::<String, String>::new();
+        for face in self.font_system.db().faces() {
+            if let Some((fam, _)) = face.families.first() {
+                if !fam.trim().is_empty() && !fam.starts_with('.') {
+                    set.entry(fam.to_ascii_lowercase())
+                        .or_insert_with(|| fam.clone());
+                }
+            }
+        }
+        set.into_values().collect()
+    }
+
+    /// Mengambil byte file font dari database `fontdb` untuk `family` tertentu.
+    pub fn load_font_family_bytes(&self, family: &str, bold: bool, italic: bool) -> Option<Vec<u8>> {
+        use cosmic_text::fontdb::{Family as DbFamily, Query as DbQuery, Style as DbStyle, Weight as DbWeight};
+        let db = self.font_system.db();
+        let query_weight = if bold { DbWeight::BOLD } else { DbWeight::NORMAL };
+        let query_style = if italic { DbStyle::Italic } else { DbStyle::Normal };
+        let id = db
+            .query(&DbQuery {
+                families: &[DbFamily::Name(family)],
+                weight: query_weight,
+                style: query_style,
+                ..Default::default()
+            })
+            .or_else(|| {
+                db.query(&DbQuery {
+                    families: &[DbFamily::Name(family)],
+                    weight: DbWeight::NORMAL,
+                    style: DbStyle::Normal,
+                    ..Default::default()
+                })
+            })?;
+        db.with_face_data(id, |data, _| data.to_vec())
+    }
+
+    /// Men-shape teks dan mengembalikan glyph terposisi beserta font blob untuk rendering GPU (`vello`).
+    pub fn shape_for_gpu(&mut self, spec: &TextStyleSpec<'_>) -> (TextLayoutMetrics, Vec<GpuGlyphRun>) {
+        self.shape_for_gpu_with_spacing(spec, 0.0)
+    }
+
+    /// Men-shape teks dengan `letter_spacing` tambahan antar-glyph untuk rendering GPU (`vello`).
+    ///
+    /// Hasil di-cache per spesifikasi sehingga teks statis tidak di-shape ulang tiap frame.
+    pub fn shape_for_gpu_with_spacing(
+        &mut self,
+        spec: &TextStyleSpec<'_>,
+        letter_spacing: f32,
+    ) -> (TextLayoutMetrics, Vec<GpuGlyphRun>) {
+        let key = spec_hash(spec, letter_spacing);
+        if let Some(hit) = self.shape_cache.get(&key) {
+            return hit.clone();
+        }
+        let out = self.shape_for_gpu_uncached(spec, letter_spacing);
+        if self.shape_cache_order.len() >= SHAPE_CACHE_CAP {
+            if let Some(old) = self.shape_cache_order.pop_front() {
+                self.shape_cache.remove(&old);
+            }
+        }
+        self.shape_cache_order.push_back(key);
+        self.shape_cache.insert(key, out.clone());
+        out
+    }
+
+    fn shape_for_gpu_uncached(
+        &mut self,
+        spec: &TextStyleSpec<'_>,
+        letter_spacing: f32,
+    ) -> (TextLayoutMetrics, Vec<GpuGlyphRun>) {
         let fallback_lh = spec.font_size.max(1.0) * spec.line_height.clamp(0.7, 3.0);
         let buffer = self.build_buffer(spec);
-        Self::collect_metrics(&buffer, fallback_lh)
+        let mut metrics = Self::collect_metrics(&buffer, fallback_lh);
+        let apply_ls = letter_spacing.abs() > 0.01;
+
+        let mut runs: Vec<GpuGlyphRun> = Vec::new();
+        for (line_idx, run) in buffer.layout_runs().enumerate() {
+            let count = run.glyphs.len();
+            if apply_ls && count > 1 {
+                let extra_w = (count.saturating_sub(1) as f32) * letter_spacing;
+                if let Some(lm) = metrics.lines.get_mut(line_idx) {
+                    lm.width = (lm.width + extra_w).max(0.0);
+                    metrics.width = metrics.width.max(lm.width);
+                }
+            }
+            for (gi, glyph) in run.glyphs.iter().enumerate() {
+                let font_id = glyph.font_id;
+                let (font_bytes, face_index) = if let Some(cached) = self.font_blob_cache.get(&font_id) {
+                    (Arc::clone(&cached.0), cached.1)
+                } else if let Some((bytes, idx)) = self
+                    .font_system
+                    .db()
+                    .with_face_data(font_id, |data, idx| (Arc::new(data.to_vec()), idx))
+                {
+                    self.font_blob_cache
+                        .insert(font_id, (Arc::clone(&bytes), idx));
+                    (bytes, idx)
+                } else {
+                    continue;
+                };
+
+                let ls_off = if apply_ls { gi as f32 * letter_spacing } else { 0.0 };
+                let gx = glyph.x + glyph.x_offset + ls_off;
+                let gy = run.line_y + glyph.y + glyph.y_offset;
+                let g = GpuGlyph {
+                    id: glyph.glyph_id as u32,
+                    x: gx,
+                    y: gy,
+                };
+                if let Some(last) = runs.last_mut() {
+                    if Arc::ptr_eq(&last.font_bytes, &font_bytes)
+                        && last.face_index == face_index
+                        && (last.font_size - glyph.font_size).abs() < 0.01
+                    {
+                        last.glyphs.push(g);
+                        continue;
+                    }
+                }
+                runs.push(GpuGlyphRun {
+                    font_bytes,
+                    face_index,
+                    font_size: glyph.font_size,
+                    glyphs: vec![g],
+                });
+            }
+        }
+        (metrics, runs)
     }
 
     /// Memetakan posisi lokal `(x, y)` ke byte index karakter untuk inline text editing.
@@ -251,5 +471,66 @@ mod tests {
         assert!(metrics.lines[1].width >= metrics.lines[0].width);
         assert!(w > 16 && h > 8);
         assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
+    }
+
+    #[test]
+    fn shape_for_gpu_switches_font_families() {
+        let mut tr = TextRenderer::shared().lock().unwrap();
+        let spec_a = TextStyleSpec {
+            text: "Hello",
+            font_family: "Consolas",
+            font_size: 40.0,
+            line_height: 1.2,
+            font_weight: 400,
+            italic: false,
+            align: TextAlign::Left,
+            wrap_width: None,
+            color_rgba: [255, 255, 255, 255],
+        };
+        let spec_b = TextStyleSpec {
+            font_family: "Times New Roman",
+            ..spec_a
+        };
+        let (_, runs_a) = tr.shape_for_gpu(&spec_a);
+        let (_, runs_b) = tr.shape_for_gpu(&spec_b);
+        assert!(!runs_a.is_empty() && !runs_b.is_empty());
+        assert!(
+            !Arc::ptr_eq(&runs_a[0].font_bytes, &runs_b[0].font_bytes),
+            "Expected different font blobs for Consolas vs Times New Roman"
+        );
+    }
+
+    #[test]
+    fn font_bytes_are_registered_once_and_shaping_is_cached() {
+        let mut tr = TextRenderer::new();
+        let bytes = tr
+            .load_font_family_bytes("Arial", false, false)
+            .or_else(|| tr.load_font_family_bytes("DejaVu Sans", false, false));
+        if let Some(bytes) = bytes {
+            let faces_before = tr.font_system.db().len();
+            tr.load_font_bytes(&bytes);
+            let faces_once = tr.font_system.db().len();
+            tr.load_font_bytes(&bytes);
+            tr.load_font_bytes(&bytes);
+            assert_eq!(tr.font_system.db().len(), faces_once);
+            assert!(faces_once >= faces_before);
+        }
+        let spec = TextStyleSpec {
+            text: "Cache",
+            font_family: "Default",
+            font_size: 24.0,
+            line_height: 1.2,
+            font_weight: 400,
+            italic: false,
+            align: TextAlign::Left,
+            wrap_width: None,
+            color_rgba: [255, 255, 255, 255],
+        };
+        let (m1, r1) = tr.shape_for_gpu(&spec);
+        let (m2, r2) = tr.shape_for_gpu(&spec);
+        assert_eq!(m1, m2);
+        assert_eq!(r1.len(), r2.len());
+        assert_eq!(tr.shape_cache.len(), 1);
+        assert_eq!(tr.measure_text(&spec), m1);
     }
 }

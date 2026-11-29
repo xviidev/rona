@@ -35,6 +35,19 @@ pub fn render_items_to_svg_with_fonts(
     elements: &[RonaPackage],
     custom_fonts: &[&[u8]],
 ) -> String {
+    render_items_to_svg_with_custom(width, height, bg_hex, items, elements, custom_fonts, None)
+}
+
+/// Sama seperti `render_items_to_svg_with_fonts`, dengan dukungan `CustomNodeRenderer` untuk `ResolvedNodeBody::Custom`.
+pub fn render_items_to_svg_with_custom(
+    width: u32,
+    height: u32,
+    bg_hex: Option<&str>,
+    items: &[RenderItem],
+    elements: &[RonaPackage],
+    custom_fonts: &[&[u8]],
+    custom_renderer: Option<&dyn crate::CustomNodeRenderer>,
+) -> String {
     let w = width.max(1);
     let h = height.max(1);
     let mut defs = String::new();
@@ -46,6 +59,7 @@ pub fn render_items_to_svg_with_fonts(
         items,
         elements,
         custom_fonts,
+        custom_renderer,
         &mut defs,
         &mut grad_idx,
     );
@@ -68,6 +82,7 @@ fn render_items_to_svg_inner(
     items: &[RenderItem],
     elements: &[RonaPackage],
     custom_fonts: &[&[u8]],
+    custom_renderer: Option<&dyn crate::CustomNodeRenderer>,
     mut defs: &mut String,
     mut grad_idx: &mut usize,
 ) -> String {
@@ -671,6 +686,7 @@ fn render_items_to_svg_inner(
                             &sub_plan.items,
                             elements,
                             custom_fonts,
+                            custom_renderer,
                             &mut defs,
                             &mut grad_idx,
                         );
@@ -688,6 +704,16 @@ fn render_items_to_svg_inner(
                         filter_attr,
                         sub_svg
                     ));
+                }
+            }
+            ResolvedNodeBody::Custom { kind, data } => {
+                if let Some(cr) = custom_renderer {
+                    if let Some(frag) = cr.render_svg(item, kind, data) {
+                        body_svg.push_str(&format!(
+                            "<g transform=\"{}\" opacity=\"{:.3}\"{}>{}</g>",
+                            transform, op, filter_attr, frag
+                        ));
+                    }
                 }
             }
             _ => {}
@@ -949,7 +975,7 @@ fn paint_to_svg_fill(paint: Option<&Paint>, defs: &mut String, grad_idx: &mut us
     }
 }
 
-/// Mengekspor node `Page` (vektor, teks, & elemen `.rnf`) menjadi string SVG standar melalui `evaluate_rona`.
+/// Mengekspor node `Page` (vektor, teks, & elemen `.rona`) menjadi string SVG standar melalui `evaluate_rona`.
 pub fn page_to_svg(page: &Rona, elements: &[RonaPackage]) -> String {
     let (w, h, bg_hex) = page_spec(page);
     let plan = evaluate_rona(page, 0.0, &std::collections::HashMap::new());

@@ -1,11 +1,11 @@
-﻿use crate::components::button::{icon_button, IconButtonSize};
+﻿use crate::components::button::{full_width_button, icon_button, IconButtonSize};
 use crate::components::color_picker::color_picker_field;
 use crate::components::icons::Icon;
-use crate::components::panel::panel_title;
+use crate::components::panel::{panel_title, section_card};
+use crate::components::slider::stacked_slider_row;
 use crate::state::FormaActions;
 use crate::theme;
-use crate::views::forma::panels::{labeled_slider, section_card};
-use egui::{RichText, Stroke, Vec2};
+use egui::RichText;
 use rona_core::RonaBody;
 use rona_forma::{layer_fill_hex, layer_stroke, FormaWorkspace};
 
@@ -25,15 +25,7 @@ pub fn show(
             ("Segi Enam", "poly6", "#06b6d4", 0.0_f32),
         ];
         for (label, kind, hex, rad) in shapes {
-            if ui
-                .add(
-                    egui::Button::new(RichText::new(label).size(12.0).color(theme::FOREGROUND))
-                        .fill(theme::INPUT)
-                        .stroke(Stroke::new(1.0, theme::BORDER))
-                        .min_size(Vec2::new(avail_w - 28.0, 32.0)),
-                )
-                .clicked()
-            {
+            if full_width_button(ui, None, label, false, avail_w - 28.0, 32.0).clicked() {
                 match kind {
                     "rect" => {
                         actions.add_rect = Some((label.to_string(), 320.0, 220.0, hex, rad))
@@ -74,14 +66,14 @@ pub fn show(
             let mut rot = layer.placement.rotation_deg;
             let mut op = layer.style.opacity * 100.0;
 
-            let c1 = labeled_slider(ui, "Posisi X", &mut px, -1200.0..=1200.0, "px");
-            let c2 = labeled_slider(ui, "Posisi Y", &mut py, -1200.0..=1200.0, "px");
+            let c1 = stacked_slider_row(ui, "Posisi X", &mut px, -1200.0..=1200.0, " px", 0);
+            let c2 = stacked_slider_row(ui, "Posisi Y", &mut py, -1200.0..=1200.0, " px", 0);
             if c1 || c2 {
                 actions.move_layer_pos = Some((lid, px, py));
             }
 
-            let c_rot = labeled_slider(ui, "Rotasi", &mut rot, -180.0..=180.0, "°");
-            let c_op = labeled_slider(ui, "Opasitas", &mut op, 0.0..=100.0, "%");
+            let c_rot = stacked_slider_row(ui, "Rotasi", &mut rot, -180.0..=180.0, "°", 0);
+            let c_op = stacked_slider_row(ui, "Opasitas", &mut op, 0.0..=100.0, "%", 0);
 
             let mut new_fill: Option<String> = None;
             if let Some(cur_hex) = layer_fill_hex(layer) {
@@ -95,7 +87,7 @@ pub fn show(
             let mut new_rad: Option<f32> = None;
             if let RonaBody::Rect { corner_radius, .. } = &layer.body {
                 let mut r = corner_radius[0];
-                if labeled_slider(ui, "Radius Sudut", &mut r, 0.0..=200.0, "px") {
+                if stacked_slider_row(ui, "Radius Sudut", &mut r, 0.0..=200.0, " px", 0) {
                     new_rad = Some(r);
                 }
             }
@@ -112,7 +104,8 @@ pub fn show(
                     .unwrap_or("#ffffff");
                 let picked_stroke =
                     color_picker_field(ui, ("forma_stroke", lid), "Garis Tepi", cur_stroke_hex);
-                let sw_changed = labeled_slider(ui, "Tebal Garis", &mut sw, 0.0..=32.0, "px");
+                let sw_changed =
+                    stacked_slider_row(ui, "Tebal Garis", &mut sw, 0.0..=32.0, " px", 0);
                 if picked_stroke.is_some() || sw_changed {
                     if sw <= 0.05 && picked_stroke.is_none() {
                         new_stroke = Some(None);

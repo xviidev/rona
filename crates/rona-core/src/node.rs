@@ -277,7 +277,7 @@ pub enum RonaBody {
         wrap_width: Option<f32>,
     },
 
-    /// Gambar raster atau SVG eksternal yang dibundel di `.rnf` atau proyek.
+    /// Gambar raster atau SVG eksternal yang dibundel di `.rona` atau proyek.
     Image {
         #[serde(default)]
         asset_id: Option<Uuid>,
@@ -373,13 +373,20 @@ pub enum RonaBody {
         mix: f32,
     },
 
-    /// Referensi ke node atau file `.rnf` lain untuk komposisi ulang (reusable component).
+    /// Referensi ke node atau file `.rona` lain untuk komposisi ulang (reusable component).
     ComponentRef {
         target_id: Uuid,
         #[serde(default)]
         package_rel_path: Option<String>,
         #[serde(default)]
         param_overrides: HashMap<String, serde_json::Value>,
+    },
+
+    /// Muatan kustom yang dapat diperluas oleh aplikasi mana pun (chart, widget, tabel, 3D, dll.).
+    Custom {
+        kind: String,
+        #[serde(default)]
+        data: HashMap<String, serde_json::Value>,
     },
 }
 

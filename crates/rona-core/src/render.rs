@@ -8,13 +8,52 @@ use super::node::{
     FillRule, MediaFit, RonaBody, ShaderUniform, TextAlign, TextBackground, TextSpan,
     TransitionKind, VerticalAlign,
 };
-use super::style::{Bindable, BlendMode, DropShadow, FilterEffect, Paint, RonaStyle, StrokeSpec};
-use super::{Rona, RonaKind, RonaTiming};
+use super::style::{
+    Bindable, BlendMode, DropShadow, FilterEffect, MaskCombineMode, MaskKind, Paint, RonaStyle,
+    StrokeSpec,
+};
+use super::{CanvasBackground, LayoutAlign, LayoutDirection, Rona, RonaKind, RonaTiming};
+
+/// Latar belakang kanvas yang sudah dievaluasi untuk `RenderPlan`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ResolvedCanvasBackground {
+    Paint(Paint),
+    Image {
+        asset_id: Option<Uuid>,
+        src: String,
+        fit: MediaFit,
+        blur: f32,
+        opacity: f32,
+    },
+    Video {
+        asset_id: Option<Uuid>,
+        src: String,
+        fit: MediaFit,
+        media_time: f64,
+        blur: f32,
+        opacity: f32,
+    },
+    BlurredSource {
+        blur: f32,
+        opacity: f32,
+        tint: Option<String>,
+    },
+}
+
+/// Hasil evaluasi masking yang sudah terhubung ke item masker-nya.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedMask {
+    pub kind: MaskKind,
+    pub mode: MaskCombineMode,
+    pub feather: f32,
+    pub item: Box<RenderItem>,
+}
 
 /// Hasil evaluasi akhir yang siap dirender oleh backend (egui canvas, resvg, wgpu, ffmpeg).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderPlan {
     pub time: f64,
+    pub background: Option<ResolvedCanvasBackground>,
     pub items: Vec<RenderItem>,
     pub audio_items: Vec<AudioMixItem>,
 }
@@ -42,6 +81,7 @@ pub struct RenderItem {
     pub filters: Vec<FilterEffect>,
     pub transform: EvalTransform,
     pub style: RonaStyle,
+    pub masks: Vec<ResolvedMask>,
     pub body: ResolvedNodeBody,
 }
 
@@ -177,17 +217,109 @@ pub enum ResolvedNodeBody {
         package_rel_path: Option<String>,
         param_overrides: HashMap<String, Value>,
     },
+    Custom {
+        kind: String,
+        data: HashMap<String, Value>,
+    },
+}
+
+/// Matriks affine 2D `[a, b, c, d, tx, ty]` (`x' = a*x + c*y + tx`, `y' = b*x + d*y + ty`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Mat2D {
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64,
+    tx: f64,
+    ty: f64,
+}
+
+impl Mat2D {
+    fn identity() -> Self {
+        Self {
+            a: 1.0,
+            b: 0.0,
+            c: 0.0,
+            d: 1.0,
+            tx: 0.0,
+            ty: 0.0,
+        }
+    }
+
+    fn from_trs(
+        x: f32,
+        y: f32,
+        rot_deg: f32,
+        skew_x_deg: f32,
+        skew_y_deg: f32,
+        scale_x: f32,
+        scale_y: f32,
+    ) -> Self {
+        let r = (rot_deg as f64).to_radians();
+        let (sr, cr) = r.sin_cos();
+        let kx = (skew_x_deg as f64).to_radians().tan();
+        let ky = (skew_y_deg as f64).to_radians().tan();
+        let sx = scale_x as f64;
+        let sy = scale_y as f64;
+        // R * Skew * S
+        let m00 = (cr - sr * ky) * sx;
+        let m10 = (sr + cr * ky) * sx;
+        let m01 = (cr * kx - sr) * sy;
+        let m11 = (sr * kx + cr) * sy;
+        Self {
+            a: m00,
+            b: m10,
+            c: m01,
+            d: m11,
+            tx: x as f64,
+            ty: y as f64,
+        }
+    }
+
+    fn mul(&self, rhs: &Self) -> Self {
+        Self {
+            a: self.a * rhs.a + self.c * rhs.b,
+            b: self.b * rhs.a + self.d * rhs.b,
+            c: self.a * rhs.c + self.c * rhs.d,
+            d: self.b * rhs.c + self.d * rhs.d,
+            tx: self.a * rhs.tx + self.c * rhs.ty + self.tx,
+            ty: self.b * rhs.tx + self.d * rhs.ty + self.ty,
+        }
+    }
+
+    fn decompose(&self) -> (f32, f32, f32, f32, f32, f32, f32) {
+        let sx = (self.a * self.a + self.b * self.b).sqrt();
+        let det = self.a * self.d - self.b * self.c;
+        let mut sy = (self.c * self.c + self.d * self.d).sqrt();
+        if det < 0.0 {
+            sy = -sy;
+        }
+        let rot = self.b.atan2(self.a).to_degrees();
+        // Hitung residual skew setelah rotasi & skala jika ada
+        let (sr, cr) = rot.to_radians().sin_cos();
+        let (skew_x, skew_y) = if sx.abs() > 1e-6 && sy.abs() > 1e-6 {
+            let u0 = (cr * self.c + sr * self.d) / sy;
+            let u1 = (-sr * self.c + cr * self.d) / sy;
+            let kx = u0.atan2(u1).to_degrees();
+            (kx as f32, 0.0_f32)
+        } else {
+            (0.0, 0.0)
+        };
+        (
+            self.tx as f32,
+            self.ty as f32,
+            sx as f32,
+            sy as f32,
+            rot as f32,
+            skew_x,
+            skew_y,
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
 struct ParentCtx {
-    x: f32,
-    y: f32,
-    scale_x: f32,
-    scale_y: f32,
-    rotation_deg: f32,
-    skew_x: f32,
-    skew_y: f32,
+    matrix: Mat2D,
     opacity: f32,
     z_base: i32,
     duration: Option<f64>,
@@ -252,13 +384,7 @@ pub fn evaluate_rona_with_duration(
     let mut items = Vec::new();
     let mut audio_items = Vec::new();
     let root_ctx = ParentCtx {
-        x: 0.0,
-        y: 0.0,
-        scale_x: 1.0,
-        scale_y: 1.0,
-        rotation_deg: 0.0,
-        skew_x: 0.0,
-        skew_y: 0.0,
+        matrix: Mat2D::identity(),
         opacity: 1.0,
         z_base: 0,
         duration: duration_override
@@ -285,10 +411,193 @@ pub fn evaluate_rona_with_duration(
 
     items.sort_by_key(|item| item.z_index);
 
+    // Hubungkan `style.masks` ke `RenderItem` masker-nya, lalu sembunyikan node masker dari render utama.
+    let by_id: HashMap<Uuid, RenderItem> = items.iter().map(|it| (it.node_id, it.clone())).collect();
+    let mut used_mask_ids = Vec::new();
+    for item in &mut items {
+        let mut resolved_list = Vec::new();
+        let mut seen_mask_ids = Vec::new();
+        for mask_spec in &item.style.masks {
+            if let Some(mask_id) = mask_spec.mask_node_id {
+                if mask_id != item.node_id && !seen_mask_ids.contains(&mask_id) {
+                    if let Some(mask_item) = by_id.get(&mask_id) {
+                        seen_mask_ids.push(mask_id);
+                        let node_blur = mask_item
+                            .filters
+                            .iter()
+                            .filter_map(|f| match f {
+                                FilterEffect::Blur { radius } => Some(radius.max(0.0)),
+                                _ => None,
+                            })
+                            .fold(0.0_f32, f32::max);
+                        resolved_list.push(ResolvedMask {
+                            kind: mask_spec.kind,
+                            mode: mask_spec.mode,
+                            feather: mask_spec.feather.max(0.0).max(node_blur),
+                            item: Box::new(mask_item.clone()),
+                        });
+                        if !used_mask_ids.contains(&mask_id) {
+                            used_mask_ids.push(mask_id);
+                        }
+                    }
+                }
+            }
+        }
+        item.masks = resolved_list;
+    }
+    if !used_mask_ids.is_empty() {
+        items.retain(|it| !used_mask_ids.contains(&it.node_id));
+    }
+
+    let background = root
+        .canvas
+        .as_ref()
+        .and_then(|c| c.background.as_ref())
+        .map(|bg| resolve_canvas_background(bg, time, &merged_params));
+
     RenderPlan {
         time,
+        background,
         items,
         audio_items,
+    }
+}
+
+/// Mengevaluasi pohon `Rona` sekaligus me-resolve `ComponentRef` menggunakan daftar `RonaPackage`.
+///
+/// Menghasilkan `RenderPlan` tunggal yang siap dirender oleh backend manapun tanpa perlu
+/// evaluasi ulang `ComponentRef` di setiap kompositor.
+pub fn evaluate_rona_with_packages(
+    root: &Rona,
+    time: f64,
+    duration_override: Option<f64>,
+    params: &HashMap<String, Value>,
+    doc_w: f32,
+    doc_h: f32,
+    packages: &[super::RonaPackage],
+) -> RenderPlan {
+    let mut plan = evaluate_rona_with_duration(root, time, duration_override, params);
+    if packages.is_empty() {
+        return plan;
+    }
+    let mut expanded = Vec::with_capacity(plan.items.len());
+    let mut extra_audio = Vec::new();
+    for item in plan.items {
+        if let ResolvedNodeBody::ComponentRef {
+            target_id,
+            ref param_overrides,
+            ..
+        } = item.body
+        {
+            if let Some(pkg) = packages.iter().find(|p| p.manifest.id == target_id) {
+                let cw = pkg.manifest.canvas.width.max(1) as f32;
+                let ch = pkg.manifest.canvas.height.max(1) as f32;
+                let dw = doc_w.max(1.0);
+                let dh = doc_h.max(1.0);
+                let ratio_scale = pkg.root.placement.resolve_scale_in(cw, dw);
+                let (rx_off, ry_off) = pkg.root.placement.resolve_offset_in(dw, dh);
+                let sub_plan = evaluate_rona_with_packages(
+                    &pkg.root,
+                    item.local_time,
+                    Some(item.duration),
+                    param_overrides,
+                    cw,
+                    ch,
+                    packages,
+                );
+                let parent_mat = Mat2D::from_trs(
+                    rx_off + item.world_x,
+                    ry_off + item.world_y,
+                    item.rotation_deg,
+                    item.skew_x,
+                    item.skew_y,
+                    item.scale_x * ratio_scale,
+                    item.scale_y * ratio_scale,
+                );
+                for mut sub in sub_plan.items {
+                    let sub_mat = Mat2D::from_trs(
+                        sub.world_x,
+                        sub.world_y,
+                        sub.rotation_deg,
+                        sub.skew_x,
+                        sub.skew_y,
+                        sub.scale_x,
+                        sub.scale_y,
+                    );
+                    let comp_mat = parent_mat.mul(&sub_mat);
+                    let (wx, wy, sx, sy, rot, kx, ky) = comp_mat.decompose();
+                    sub.world_x = wx;
+                    sub.world_y = wy;
+                    sub.scale_x = sx;
+                    sub.scale_y = sy;
+                    sub.rotation_deg = rot;
+                    sub.skew_x = kx;
+                    sub.skew_y = ky;
+                    sub.opacity = (item.opacity * sub.opacity).clamp(0.0, 1.0);
+                    sub.z_index = item.z_index.saturating_add(sub.z_index);
+                    sub.transform.clip_left = sub.transform.clip_left.max(item.transform.clip_left);
+                    sub.transform.clip_right = sub.transform.clip_right.min(item.transform.clip_right);
+                    sub.transform.clip_top = sub.transform.clip_top.max(item.transform.clip_top);
+                    sub.transform.clip_bottom = sub.transform.clip_bottom.min(item.transform.clip_bottom);
+                    expanded.push(sub);
+                }
+                extra_audio.extend(sub_plan.audio_items);
+                continue;
+            }
+        }
+        expanded.push(item);
+    }
+    plan.items = expanded;
+    plan.audio_items.extend(extra_audio);
+    plan
+}
+
+fn resolve_canvas_background(
+    bg: &CanvasBackground,
+    time: f64,
+    params: &HashMap<String, Value>,
+) -> ResolvedCanvasBackground {
+    match bg {
+        CanvasBackground::Paint(p) => ResolvedCanvasBackground::Paint(p.clone()),
+        CanvasBackground::Image {
+            asset_id,
+            src,
+            fit,
+            blur,
+            opacity,
+        } => ResolvedCanvasBackground::Image {
+            asset_id: *asset_id,
+            src: src.resolve(params),
+            fit: *fit,
+            blur: blur.max(0.0),
+            opacity: opacity.clamp(0.0, 1.0),
+        },
+        CanvasBackground::Video {
+            asset_id,
+            src,
+            fit,
+            in_point,
+            speed,
+            blur,
+            opacity,
+            ..
+        } => ResolvedCanvasBackground::Video {
+            asset_id: *asset_id,
+            src: src.resolve(params),
+            fit: *fit,
+            media_time: (*in_point + time * (*speed)).max(0.0),
+            blur: blur.max(0.0),
+            opacity: opacity.clamp(0.0, 1.0),
+        },
+        CanvasBackground::BlurredSource {
+            blur,
+            opacity,
+            tint,
+        } => ResolvedCanvasBackground::BlurredSource {
+            blur: blur.max(0.0),
+            opacity: opacity.clamp(0.0, 1.0),
+            tint: tint.clone(),
+        },
     }
 }
 
@@ -336,7 +645,7 @@ fn eval_recursive_with_dur(
         _ => (0.0, 1.0),
     };
 
-    let base_tr = EvalTransform {
+    let mut base_tr = EvalTransform {
         x: node.placement.x + ratio_x,
         y: node.placement.y + ratio_y,
         scale_x: node.placement.scale_x,
@@ -359,6 +668,7 @@ fn eval_recursive_with_dur(
         text_reveal: 1.0,
         ..Default::default()
     };
+    apply_node_bindings(&node.bindings, params, &mut base_tr);
 
     let mut tr = eval_animation(&node.anim, local_t, eff_dur, &base_tr);
     tr.clip_left = tr.clip_left.max(parent.clip_left);
@@ -371,17 +681,19 @@ fn eval_recursive_with_dur(
     let (cl, cr, ct, cb) = (tr.clip_left, tr.clip_right, tr.clip_top, tr.clip_bottom);
     let eff_color = tr.color.clone();
 
-    // Transformasi lokal ke dunia dengan skala & rotasi parent.
-    let rad = parent.rotation_deg.to_radians();
-    let sx = tr.x * parent.scale_x;
-    let sy = tr.y * parent.scale_y;
-    let world_x = parent.x + sx * rad.cos() - sy * rad.sin();
-    let world_y = parent.y + sx * rad.sin() + sy * rad.cos();
-    let world_scale_x = parent.scale_x * tr.scale_x;
-    let world_scale_y = parent.scale_y * tr.scale_y;
-    let world_rot = parent.rotation_deg + tr.rotation_deg;
-    let world_skew_x = parent.skew_x + tr.skew_x;
-    let world_skew_y = parent.skew_y + tr.skew_y;
+    // Transformasi lokal ke dunia dengan komposisi matriks affine 2D parent.
+    let local_mat = Mat2D::from_trs(
+        tr.x,
+        tr.y,
+        tr.rotation_deg,
+        tr.skew_x,
+        tr.skew_y,
+        tr.scale_x,
+        tr.scale_y,
+    );
+    let world_mat = parent.matrix.mul(&local_mat);
+    let (world_x, world_y, world_scale_x, world_scale_y, world_rot, world_skew_x, world_skew_y) =
+        world_mat.decompose();
     let world_opacity = (parent.opacity * tr.opacity).clamp(0.0, 1.0);
     let z_index = parent.z_base + node.timing.z_index;
     let muted = parent.muted || node.timing.muted;
@@ -419,7 +731,15 @@ fn eval_recursive_with_dur(
             loop_media: *loop_media,
         });
     } else {
-        let resolved_body = resolve_body(&node.body, &tr, local_t, eff_dur, muted, params);
+        let resolved_body = resolve_body(
+            &node.body,
+            &tr,
+            local_t,
+            eff_dur,
+            muted,
+            &node.bindings,
+            params,
+        );
         let mut filters = node.style.filters.clone();
         if tr.blur > 0.0 {
             if let Some(FilterEffect::Blur { radius }) =
@@ -460,7 +780,23 @@ fn eval_recursive_with_dur(
                 filters.push(FilterEffect::Saturation { factor: tr.saturation });
             }
         }
+        let mut eff_adjust = node.style.adjust.clone().unwrap_or_default();
+        if let Some(v) = tr.exposure { eff_adjust.exposure = v; }
+        if let Some(v) = tr.vibrance { eff_adjust.vibrance = v; }
+        if let Some(v) = tr.temperature { eff_adjust.temperature = v; }
+        if let Some(v) = tr.tint { eff_adjust.tint = v; }
+        if let Some(v) = tr.highlights { eff_adjust.highlights = v; }
+        if let Some(v) = tr.shadows { eff_adjust.shadows = v; }
+        if let Some(v) = tr.whites { eff_adjust.whites = v; }
+        if let Some(v) = tr.blacks { eff_adjust.blacks = v; }
+        if let Some(v) = tr.fade { eff_adjust.fade = v; }
+        if let Some(v) = tr.clarity { eff_adjust.clarity = v; }
+        if let Some(v) = tr.sharpen { eff_adjust.sharpen = v; }
+        if !eff_adjust.is_neutral() {
+            filters.push(FilterEffect::Adjust(eff_adjust));
+        }
 
+        #[allow(deprecated)]
         items.push(RenderItem {
             node_id: node.id,
             kind: node.kind.clone(),
@@ -482,6 +818,7 @@ fn eval_recursive_with_dur(
             filters,
             transform: tr,
             style: node.style.clone(),
+            masks: Vec::new(),
             body: resolved_body,
         });
     }
@@ -492,13 +829,7 @@ fn eval_recursive_with_dur(
         .map(|c| (c.width.max(1) as f32, c.height.max(1) as f32))
         .or(parent.canvas_size);
     let child_ctx = ParentCtx {
-        x: world_x,
-        y: world_y,
-        scale_x: world_scale_x,
-        scale_y: world_scale_y,
-        rotation_deg: world_rot,
-        skew_x: world_skew_x,
-        skew_y: world_skew_y,
+        matrix: world_mat,
         opacity: world_opacity,
         z_base: z_index,
         duration: Some(eff_dur),
@@ -512,11 +843,183 @@ fn eval_recursive_with_dur(
     };
 
     let has_solo = node.children.iter().any(|c| c.timing.solo);
-    for child in &node.children {
-        if has_solo && !child.timing.solo {
-            continue;
+    if let Some(ref layout) = node.layout.as_ref().filter(|l| l.direction != LayoutDirection::None) {
+        let [pad_top, _pad_right, _pad_bottom, pad_left] = layout.padding;
+        let visible_children: Vec<&Rona> = node
+            .children
+            .iter()
+            .filter(|c| !has_solo || c.timing.solo)
+            .collect();
+        let max_cross = visible_children
+            .iter()
+            .map(|c| {
+                let (cw, ch) = node_layout_size(c);
+                match layout.direction {
+                    LayoutDirection::Row => ch,
+                    LayoutDirection::Column => cw,
+                    LayoutDirection::None => 0.0,
+                }
+            })
+            .fold(0.0_f32, f32::max);
+        let mut cursor = match layout.direction {
+            LayoutDirection::Row => pad_left,
+            LayoutDirection::Column => pad_top,
+            LayoutDirection::None => 0.0,
+        };
+        for child in visible_children {
+            let (cw, ch) = node_layout_size(child);
+            let (dx, dy) = match layout.direction {
+                LayoutDirection::Row => {
+                    let cross = match layout.align {
+                        LayoutAlign::Start => pad_top,
+                        LayoutAlign::Center => pad_top + (max_cross - ch) * 0.5,
+                        LayoutAlign::End => pad_top + (max_cross - ch),
+                    };
+                    let pos = (cursor, cross);
+                    cursor += cw + layout.gap;
+                    pos
+                }
+                LayoutDirection::Column => {
+                    let cross = match layout.align {
+                        LayoutAlign::Start => pad_left,
+                        LayoutAlign::Center => pad_left + (max_cross - cw) * 0.5,
+                        LayoutAlign::End => pad_left + (max_cross - cw),
+                    };
+                    let pos = (cross, cursor);
+                    cursor += ch + layout.gap;
+                    pos
+                }
+                LayoutDirection::None => (0.0, 0.0),
+            };
+            let mut layout_ctx = child_ctx.clone();
+            layout_ctx.matrix = child_ctx.matrix.mul(&Mat2D::from_trs(dx, dy, 0.0, 0.0, 0.0, 1.0, 1.0));
+            eval_recursive(child, local_t, &layout_ctx, params, items, audio_items);
         }
-        eval_recursive(child, local_t, &child_ctx, params, items, audio_items);
+    } else {
+        for child in &node.children {
+            if has_solo && !child.timing.solo {
+                continue;
+            }
+            eval_recursive(child, local_t, &child_ctx, params, items, audio_items);
+        }
+    }
+}
+
+fn node_layout_size(node: &Rona) -> (f32, f32) {
+    let (bw, bh) = match &node.body {
+        RonaBody::Rect { width, height, .. }
+        | RonaBody::Image { width, height, .. }
+        | RonaBody::Video { width, height, .. } => (*width, *height),
+        RonaBody::Circle { radius, .. } => (radius * 2.0, radius * 2.0),
+        RonaBody::Ellipse { rx, ry, .. } => (rx * 2.0, ry * 2.0),
+        RonaBody::Polygon { radius, .. } => (radius * 2.0, radius * 2.0),
+        _ => (0.0, 0.0),
+    };
+    (
+        node.placement.width.unwrap_or(bw) * node.placement.scale_x,
+        node.placement.height.unwrap_or(bh) * node.placement.scale_y,
+    )
+}
+
+fn resolve_binding_f32(
+    bindings: &HashMap<String, String>,
+    params: &HashMap<String, Value>,
+    prop: &str,
+) -> Option<f32> {
+    let param_name = bindings.get(prop)?;
+    params
+        .get(param_name)
+        .and_then(Value::as_f64)
+        .map(|n| n as f32)
+}
+
+fn apply_node_bindings(
+    bindings: &HashMap<String, String>,
+    params: &HashMap<String, Value>,
+    tr: &mut EvalTransform,
+) {
+    if bindings.is_empty() {
+        return;
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "x") {
+        tr.x = v;
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "y") {
+        tr.y = v;
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "scale_x") {
+        tr.scale_x = v;
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "scale_y") {
+        tr.scale_y = v;
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "rotation_deg") {
+        tr.rotation_deg = v;
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "skew_x") {
+        tr.skew_x = v;
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "skew_y") {
+        tr.skew_y = v;
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "opacity") {
+        tr.opacity = v.clamp(0.0, 1.0);
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "blur") {
+        tr.blur = v.max(0.0);
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "letter_spacing") {
+        tr.letter_spacing = v;
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "font_size") {
+        tr.font_size = Some(v);
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "stroke_width") {
+        tr.stroke_width = Some(v);
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "corner_radius") {
+        tr.corner_radius = Some(v);
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "volume") {
+        tr.volume = Some(v);
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "exposure") {
+        tr.exposure = Some(v);
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "vibrance") {
+        tr.vibrance = Some(v);
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "temperature") {
+        tr.temperature = Some(v);
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "tint") {
+        tr.tint = Some(v);
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "highlights") {
+        tr.highlights = Some(v);
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "shadows") {
+        tr.shadows = Some(v);
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "whites") {
+        tr.whites = Some(v);
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "blacks") {
+        tr.blacks = Some(v);
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "fade") {
+        tr.fade = Some(v);
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "clarity") {
+        tr.clarity = Some(v);
+    }
+    if let Some(v) = resolve_binding_f32(bindings, params, "sharpen") {
+        tr.sharpen = Some(v);
+    }
+    if let Some(param_name) = bindings.get("color") {
+        if let Some(hex) = params.get(param_name).and_then(Value::as_str) {
+            tr.color = Some(hex.to_string());
+        }
     }
 }
 
@@ -542,6 +1045,7 @@ fn resolve_body(
     local_t: f64,
     eff_dur: f64,
     parent_muted: bool,
+    bindings: &HashMap<String, String>,
     params: &HashMap<String, Value>,
 ) -> ResolvedNodeBody {
     match body {
@@ -553,8 +1057,8 @@ fn resolve_body(
             fill,
             stroke,
         } => ResolvedNodeBody::Rect {
-            width: *width,
-            height: *height,
+            width: resolve_binding_f32(bindings, params, "width").unwrap_or(*width),
+            height: resolve_binding_f32(bindings, params, "height").unwrap_or(*height),
             corner_radius: tr.corner_radius.map(|r| [r; 4]).unwrap_or(*corner_radius),
             fill: fill
                 .as_ref()
@@ -566,7 +1070,7 @@ fn resolve_body(
             fill,
             stroke,
         } => ResolvedNodeBody::Circle {
-            radius: *radius,
+            radius: resolve_binding_f32(bindings, params, "radius").unwrap_or(*radius),
             fill: fill
                 .as_ref()
                 .map(|p| override_paint_color(p.resolve_paint(params), tr.color.as_deref())),
@@ -578,8 +1082,8 @@ fn resolve_body(
             fill,
             stroke,
         } => ResolvedNodeBody::Ellipse {
-            rx: *rx,
-            ry: *ry,
+            rx: resolve_binding_f32(bindings, params, "rx").unwrap_or(*rx),
+            ry: resolve_binding_f32(bindings, params, "ry").unwrap_or(*ry),
             fill: fill
                 .as_ref()
                 .map(|p| override_paint_color(p.resolve_paint(params), tr.color.as_deref())),
@@ -670,7 +1174,8 @@ fn resolve_body(
                 underline: *underline,
                 strikethrough: *strikethrough,
                 letter_spacing: *letter_spacing + tr.letter_spacing,
-                line_height: *line_height,
+                line_height: resolve_binding_f32(bindings, params, "line_height")
+                    .unwrap_or(*line_height),
                 align: *align,
                 vertical_align: *vertical_align,
                 wrap_width: *wrap_width,
@@ -716,7 +1221,8 @@ fn resolve_body(
                 font_family: font_family.clone(),
                 font_size: tr.font_size.unwrap_or(*font_size).max(1.0),
                 letter_spacing: *letter_spacing + tr.letter_spacing,
-                line_height: *line_height,
+                line_height: resolve_binding_f32(bindings, params, "line_height")
+                    .unwrap_or(*line_height),
                 align: *align,
                 vertical_align: *vertical_align,
                 wrap_width: *wrap_width,
@@ -785,6 +1291,10 @@ fn resolve_body(
             let span = (*duration).max(1e-6);
             let raw = (local_t / span).clamp(0.0, 1.0) as f32;
             let progress = super::anim::apply_easing(easing, raw);
+            let mut merged_uniforms = uniforms.clone();
+            for (k, v) in &tr.scalars {
+                merged_uniforms.insert(k.clone(), *v);
+            }
             ResolvedNodeBody::Transition {
                 kind: *kind,
                 progress,
@@ -792,7 +1302,7 @@ fn resolve_body(
                 target_a: *target_a,
                 target_b: *target_b,
                 custom_wgsl: custom_wgsl.clone(),
-                uniforms: uniforms.clone(),
+                uniforms: merged_uniforms,
             }
         }
         RonaBody::ShaderEffect {
@@ -801,13 +1311,29 @@ fn resolve_body(
             wgsl_inline,
             uniforms,
             mix,
-        } => ResolvedNodeBody::ShaderEffect {
-            name: name.clone(),
-            wgsl_rel_path: wgsl_rel_path.clone(),
-            wgsl_inline: wgsl_inline.clone(),
-            uniforms: uniforms.clone(),
-            mix: *mix,
-        },
+        } => {
+            let mut merged_uniforms = uniforms.clone();
+            for (k, v) in &tr.scalars {
+                merged_uniforms.insert(k.clone(), ShaderUniform::Float(*v));
+            }
+            for (k, c) in &tr.colors {
+                merged_uniforms.insert(k.clone(), ShaderUniform::Color(c.clone()));
+            }
+            let eff_mix = tr
+                .scalars
+                .get("mix")
+                .copied()
+                .or_else(|| resolve_binding_f32(bindings, params, "mix"))
+                .unwrap_or(*mix)
+                .clamp(0.0, 1.0);
+            ResolvedNodeBody::ShaderEffect {
+                name: name.clone(),
+                wgsl_rel_path: wgsl_rel_path.clone(),
+                wgsl_inline: wgsl_inline.clone(),
+                uniforms: merged_uniforms,
+                mix: eff_mix,
+            }
+        }
         RonaBody::ComponentRef {
             target_id,
             package_rel_path,
@@ -826,6 +1352,24 @@ fn resolve_body(
                 param_overrides: merged_overrides,
             }
         }
+        RonaBody::Custom { kind, data } => {
+            let mut resolved_data = data.clone();
+            for (prop, param_name) in bindings {
+                if let Some(val) = params.get(param_name) {
+                    resolved_data.insert(prop.clone(), val.clone());
+                }
+            }
+            for (k, v) in &tr.scalars {
+                resolved_data.insert(k.clone(), serde_json::json!(v));
+            }
+            for (k, c) in &tr.colors {
+                resolved_data.insert(k.clone(), Value::String(c.clone()));
+            }
+            ResolvedNodeBody::Custom {
+                kind: kind.clone(),
+                data: resolved_data,
+            }
+        }
     }
 }
 
@@ -833,9 +1377,9 @@ fn resolve_body(
 mod tests {
     use super::*;
     use crate::{
-        apply_easing, eval_keyframes, lerp_hex_color, load_rnf, resolve_loop_time, save_rnf,
+        apply_easing, eval_keyframes, lerp_hex_color, load_rona, resolve_loop_time, save_rona,
         Bindable, EasingKind, Keyframe, LoopMode, MotionPreset, MotionPresetKind, ParamDef,
-        ParamKind, RonaAnimation, RonaPackage, RonaPlacement,
+        ParamKind, RonaAnimation, RonaPackage, RonaPlacement, RonaTarget,
     };
 
     #[test]
@@ -906,15 +1450,12 @@ mod tests {
             y: 30.0,
             ..Default::default()
         })
-        .with_anim(RonaAnimation {
-            in_preset: Some(MotionPreset {
-                kind: MotionPresetKind::Typewriter,
-                duration: 1.0,
-                easing: EasingKind::Linear,
-                ..Default::default()
-            }),
+        .with_anim(RonaAnimation::new().with_in_preset(MotionPreset {
+            kind: MotionPresetKind::Typewriter,
+            duration: 1.0,
+            easing: EasingKind::Linear,
             ..Default::default()
-        });
+        }));
 
         let audio_node = Rona::new(
             RonaKind::Audio,
@@ -980,15 +1521,18 @@ mod tests {
         }
 
         let mut pkg = RonaPackage::new(root);
+        pkg.manifest.targets = vec![RonaTarget::Reel];
         pkg.assets
             .insert("bgm.mp3".into(), b"fake-mp3-data".to_vec());
-        let tmp_path = std::env::temp_dir().join(format!("rona_test_{}.rnf", Uuid::new_v4()));
-        save_rnf(&tmp_path, &pkg).expect("save_rnf should succeed");
-        let loaded = load_rnf(&tmp_path).expect("load_rnf should succeed");
+        let tmp_path = std::env::temp_dir().join(format!("rona_test_{}.rona", Uuid::new_v4()));
+        save_rona(&tmp_path, &pkg).expect("save_rona should succeed");
+        let loaded = load_rona(&tmp_path).expect("load_rona should succeed");
         let _ = std::fs::remove_file(&tmp_path);
 
         assert_eq!(loaded.root.name, "Template Teks");
         assert_eq!(loaded.root.node_count(), 3);
+        assert!(loaded.manifest.supports_target(RonaTarget::Reel));
+        assert!(!loaded.manifest.supports_target(RonaTarget::Forma));
         assert_eq!(
             loaded.assets.get("bgm.mp3").map(Vec::as_slice),
             Some(b"fake-mp3-data".as_slice())
@@ -1146,5 +1690,349 @@ mod tests {
         } else {
             panic!("expected RichText");
         }
+    }
+
+    #[test]
+    fn custom_body_bindings_shader_uniforms_stacked_presets_and_layout_work() {
+        use crate::{AnimProp, LayoutSpec, ShaderUniform};
+
+        let mut custom_data = HashMap::new();
+        custom_data.insert("rows".into(), serde_json::json!(3));
+        let custom_node = Rona::new(
+            RonaKind::Custom("chart".into()),
+            "Chart",
+            RonaBody::Custom {
+                kind: "bar_chart".into(),
+                data: custom_data,
+            },
+        )
+        .with_binding("title", "chart_title")
+        .with_anim(
+            RonaAnimation::new()
+                .with_in_preset(
+                    MotionPreset::new(MotionPresetKind::FadeIn)
+                        .with_duration(0.5)
+                        .with_easing(EasingKind::Linear),
+                )
+                .with_in_presets([MotionPreset::new(MotionPresetKind::SlideIn)
+                    .with_duration(0.5)
+                    .with_easing(EasingKind::Linear)])
+                .with_keyframe(Keyframe::at(0.0).with_f32(AnimProp::Custom("progress".into()), 0.5)),
+        );
+
+        let rect_bound = Rona::new(
+            RonaKind::Element,
+            "BoundRect",
+            RonaBody::Rect {
+                width: 50.0,
+                height: 20.0,
+                corner_radius: [0.0; 4],
+                fill: None,
+                stroke: None,
+            },
+        )
+        .with_binding("width", "box_w")
+        .with_binding("height", "box_h");
+
+        let box_b = Rona::new(
+            RonaKind::Element,
+            "BoxB",
+            RonaBody::Rect {
+                width: 80.0,
+                height: 40.0,
+                corner_radius: [0.0; 4],
+                fill: None,
+                stroke: None,
+            },
+        );
+
+        let shader = Rona::new(
+            RonaKind::Effect,
+            "Glow",
+            RonaBody::ShaderEffect {
+                name: "glow".into(),
+                wgsl_rel_path: None,
+                wgsl_inline: None,
+                uniforms: HashMap::new(),
+                mix: 0.5,
+            },
+        )
+        .with_anim(
+            RonaAnimation::new().with_keyframe(
+                Keyframe::at(0.0)
+                    .with_f32(AnimProp::Custom("radius".into()), 12.0)
+                    .with_f32(AnimProp::Custom("mix".into()), 0.8),
+            ),
+        );
+
+        let row_container = Rona::new(RonaKind::Group, "Row", RonaBody::Empty)
+            .with_layout(LayoutSpec {
+                direction: LayoutDirection::Row,
+                align: LayoutAlign::Center,
+                gap: 10.0,
+                padding: [5.0, 0.0, 0.0, 10.0],
+            })
+            .with_child(rect_bound)
+            .with_child(box_b);
+
+        let root = Rona::new(RonaKind::Project, "Root", RonaBody::Empty)
+            .with_timing(RonaTiming {
+                duration: Some(2.0),
+                ..Default::default()
+            })
+            .with_child(custom_node)
+            .with_child(row_container)
+            .with_child(shader);
+
+        let mut params = HashMap::new();
+        params.insert("chart_title".into(), Value::String("Sales".into()));
+        params.insert("box_w".into(), serde_json::json!(100.0));
+        params.insert("box_h".into(), serde_json::json!(20.0));
+
+        // Check Bindable<i32>, Bindable<[f32; 2]>, Bindable<Value>
+        assert_eq!(Bindable::param("missing", 7).resolve_i32(&params), 7);
+        params.insert("pos".into(), serde_json::json!([12.5, 24.0]));
+        assert_eq!(
+            Bindable::param("pos", [0.0, 0.0]).resolve_vec2(&params),
+            [12.5, 24.0]
+        );
+
+        let plan = evaluate_rona(&root, 0.25, &params);
+
+        // Stacked in_presets: FadeIn (0.5) * SlideIn (0.75) = 0.375, and SlideIn shifts x > 0
+        let chart = plan.items.iter().find(|i| i.name == "Chart").unwrap();
+        assert!((chart.opacity - 0.375).abs() < 1e-4);
+        assert!(chart.world_x > 10.0);
+        if let ResolvedNodeBody::Custom { kind, data } = &chart.body {
+            assert_eq!(kind, "bar_chart");
+            assert_eq!(data.get("title").and_then(|v| v.as_str()), Some("Sales"));
+            assert!((data.get("progress").and_then(|v| v.as_f64()).unwrap() - 0.5).abs() < 1e-4);
+        } else {
+            panic!("expected Custom");
+        }
+
+        // BoundRect resolved width=100, height=20, placed at padding_left=10
+        let br = plan.items.iter().find(|i| i.name == "BoundRect").unwrap();
+        assert!((br.world_x - 10.0).abs() < 1e-4);
+        if let ResolvedNodeBody::Rect { width, height, .. } = &br.body {
+            assert_eq!(*width, 100.0);
+            assert_eq!(*height, 20.0);
+        } else {
+            panic!("expected Rect");
+        }
+
+        // BoxB placed after BoundRect's base width (50.0) + gap (10.0) + padding_left (10.0) = 70.0
+        let bb = plan.items.iter().find(|i| i.name == "BoxB").unwrap();
+        assert!((bb.world_x - 70.0).abs() < 1e-4);
+
+        // ShaderEffect picks up animated uniforms & mix
+        let sh = plan.items.iter().find(|i| i.name == "Glow").unwrap();
+        if let ResolvedNodeBody::ShaderEffect { uniforms, mix, .. } = &sh.body {
+            assert_eq!(uniforms.get("radius"), Some(&ShaderUniform::Float(12.0)));
+            assert!((*mix - 0.8).abs() < 1e-4);
+        } else {
+            panic!("expected ShaderEffect");
+        }
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn canvas_background_and_mask_evaluation_work() {
+        use crate::{CanvasSpec, MaskKind, MaskSpec};
+
+        let mask_circle = Rona::new(
+            RonaKind::Element,
+            "MaskShape",
+            RonaBody::Circle {
+                radius: 80.0,
+                fill: Some(Bindable::Static(Paint::Solid("#ffffffff".into()))),
+                stroke: None,
+            },
+        );
+        let mask_id = mask_circle.id;
+
+        let mut target_style = RonaStyle::default();
+        target_style.masks.push(MaskSpec {
+            mask_node_id: Some(mask_id),
+            kind: MaskKind::Alpha,
+            mode: MaskCombineMode::Add,
+            feather: 8.0,
+        });
+        let mask_rect2 = Rona::new(
+            RonaKind::Element,
+            "MaskShape2",
+            RonaBody::Rect {
+                width: 60.0,
+                height: 60.0,
+                corner_radius: [0.0; 4],
+                fill: Some(Bindable::Static(Paint::Solid("#ffffffff".into()))),
+                stroke: None,
+            },
+        );
+        let mask_id2 = mask_rect2.id;
+        target_style.masks.push(MaskSpec {
+            mask_node_id: Some(mask_id2),
+            kind: MaskKind::Alpha,
+            mode: MaskCombineMode::Subtract,
+            feather: 2.0,
+        });
+        let target_rect = Rona::new(
+            RonaKind::Element,
+            "MaskedContent",
+            RonaBody::Rect {
+                width: 200.0,
+                height: 200.0,
+                corner_radius: [0.0; 4],
+                fill: Some(Bindable::Static(Paint::Solid("#ff0055ff".into()))),
+                stroke: None,
+            },
+        )
+        .with_style(target_style);
+
+        let root = Rona::new(RonaKind::Project, "MaskProject", RonaBody::Empty)
+            .with_canvas(CanvasSpec {
+                width: 1080,
+                height: 1920,
+                fps: 30,
+                background: Some(CanvasBackground::BlurredSource {
+                    blur: 32.0,
+                    opacity: 0.85,
+                    tint: Some("#00000044".into()),
+                }),
+            })
+            .with_child(mask_circle)
+            .with_child(mask_rect2)
+            .with_child(target_rect);
+
+        let plan = evaluate_rona(&root, 0.0, &HashMap::new());
+        assert_eq!(
+            plan.background,
+            Some(ResolvedCanvasBackground::BlurredSource {
+                blur: 32.0,
+                opacity: 0.85,
+                tint: Some("#00000044".into()),
+            })
+        );
+        // Standalone mask node is hidden from top-level items and attached to MaskedContent.mask
+        assert!(!plan.items.iter().any(|i| i.name == "MaskShape"));
+        assert!(!plan.items.iter().any(|i| i.name == "MaskShape2"));
+        let masked = plan
+            .items
+            .iter()
+            .find(|i| i.name == "MaskedContent")
+            .expect("MaskedContent should be present");
+        assert_eq!(masked.masks.len(), 2);
+        assert_eq!(masked.masks[0].kind, MaskKind::Alpha);
+        assert!((masked.masks[0].feather - 8.0).abs() < 1e-4);
+        assert_eq!(masked.masks[0].item.name, "MaskShape");
+        assert_eq!(masked.masks[1].mode, MaskCombineMode::Subtract);
+        assert_eq!(masked.masks[1].item.name, "MaskShape2");
+    }
+
+    #[test]
+    fn color_adjust_static_and_keyframed_work() {
+        use crate::{AnimProp, ColorAdjust};
+
+        let mut style = RonaStyle::default();
+        style.adjust = Some(ColorAdjust {
+            exposure: 0.5,
+            temperature: 0.25,
+            fade: 0.1,
+            ..Default::default()
+        });
+
+        let node = Rona::new(RonaKind::Clip, "GradedVideo", RonaBody::Empty)
+            .with_timing(RonaTiming {
+                start: 0.0,
+                duration: Some(2.0),
+                ..Default::default()
+            })
+            .with_style(style)
+            .with_anim(
+                RonaAnimation::new().with_keyframes([
+                    Keyframe::at(0.0).with_f32(AnimProp::Vibrance, 0.0),
+                    Keyframe::at(2.0).with_f32(AnimProp::Vibrance, 0.8),
+                ]),
+            );
+
+        let plan = evaluate_rona(&node, 1.0, &HashMap::new());
+        let item = &plan.items[0];
+        let adj = item
+            .filters
+            .iter()
+            .find_map(|f| match f {
+                FilterEffect::Adjust(a) => Some(a),
+                _ => None,
+            })
+            .expect("FilterEffect::Adjust should be emitted");
+        assert!((adj.exposure - 0.5).abs() < 1e-4);
+        assert!((adj.temperature - 0.25).abs() < 1e-4);
+        assert!((adj.fade - 0.1).abs() < 1e-4);
+        assert!((adj.vibrance - 0.4).abs() < 1e-4);
+    }
+
+    #[test]
+    fn matrix_2d_transform_and_component_ref_resolver_work() {
+        let mut parent = Rona::new(RonaKind::Group, "RotScaledGroup", RonaBody::Empty);
+        parent.placement.rotation_deg = 90.0;
+        parent.placement.scale_x = 2.0;
+        parent.placement.scale_y = 1.0;
+
+        let mut child = Rona::new(
+            RonaKind::Layer,
+            "ChildRect",
+            RonaBody::Rect {
+                width: 40.0,
+                height: 20.0,
+                fill: None,
+                stroke: None,
+                corner_radius: [0.0; 4],
+            },
+        );
+        child.placement.x = 10.0;
+        child.placement.y = 0.0;
+        parent.children.push(child);
+
+        let plan = evaluate_rona(&parent, 0.0, &HashMap::new());
+        let child_item = plan
+            .items
+            .iter()
+            .find(|it| it.name == "ChildRect")
+            .expect("child should exist");
+        // Rotasi 90° lalu scale_x=2 pada offset lokal (10, 0) -> (0, 20)
+        assert!(child_item.world_x.abs() < 1e-3, "world_x={}", child_item.world_x);
+        assert!((child_item.world_y - 20.0).abs() < 1e-3, "world_y={}", child_item.world_y);
+
+        // Uji evaluate_rona_with_packages untuk ComponentRef
+        let mut pkg_root = Rona::new(RonaKind::Project, "Badge", RonaBody::Empty);
+        pkg_root.children.push(Rona::new(
+            RonaKind::Layer,
+            "InnerText",
+            RonaBody::Rect {
+                width: 100.0,
+                height: 50.0,
+                fill: None,
+                stroke: None,
+                corner_radius: [0.0; 4],
+            },
+        ));
+        let pkg = crate::RonaPackage::new(pkg_root);
+        let pkg_id = pkg.manifest.id;
+        let host = Rona::new(
+            RonaKind::Layer,
+            "HostRef",
+            RonaBody::ComponentRef {
+                target_id: pkg_id,
+                package_rel_path: None,
+                param_overrides: HashMap::new(),
+            },
+        );
+        let resolved_plan =
+            evaluate_rona_with_packages(&host, 0.0, None, &HashMap::new(), 1080.0, 1920.0, &[pkg]);
+        assert!(resolved_plan.items.iter().any(|it| it.name == "InnerText"));
+        assert!(!resolved_plan
+            .items
+            .iter()
+            .any(|it| matches!(it.body, ResolvedNodeBody::ComponentRef { .. })));
     }
 }

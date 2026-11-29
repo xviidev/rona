@@ -1,4 +1,4 @@
-use crate::components::dock::{dock, dock_button, DockOrientation};
+use crate::components::dock::{dock, dock_button, toggle_dock_section};
 use crate::components::icons::Icon;
 use crate::state::{FormaSection, FormaUiState};
 
@@ -46,23 +46,12 @@ const SECTIONS: &[SectionItem] = &[
     },
 ];
 
-pub fn show(ctx: &egui::Context, is_mobile: bool, ui_state: &mut FormaUiState) {
-    let orientation = if is_mobile {
-        DockOrientation::Horizontal
-    } else {
-        DockOrientation::Vertical
-    };
-
-    dock(ctx, "forma_dock", orientation, SECTIONS.len(), |ui| {
+pub fn show(ctx: &egui::Context, ui_state: &mut FormaUiState) {
+    dock(ctx, "forma_dock", |ui| {
         for sec in SECTIONS {
             let active = ui_state.panel_open && ui_state.active_section == sec.id;
-            if dock_button(ui, sec.icon, sec.label, active, orientation) {
-                if ui_state.panel_open && ui_state.active_section == sec.id {
-                    ui_state.panel_open = false;
-                } else {
-                    ui_state.active_section = sec.id;
-                    ui_state.panel_open = true;
-                }
+            if dock_button(ui, sec.icon, sec.label, active) {
+                toggle_dock_section(&mut ui_state.panel_open, &mut ui_state.active_section, sec.id);
             }
         }
     });

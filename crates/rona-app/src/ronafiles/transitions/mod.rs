@@ -1,8 +1,9 @@
 ﻿use rona_core::{
-    EasingKind, Rona, RonaBody, RonaKind, RonaManifest, RonaPackage, RonaTiming, TransitionKind,
+    EasingKind, Rona, RonaBody, RonaKind, RonaManifest, RonaPackage, RonaTarget, RonaTiming,
+    TransitionKind,
 };
 
-/// Kumpulan preset transisi `.rnf` bawaan untuk dipakai di antar-klip timeline.
+/// Kumpulan preset transisi `.rona` bawaan untuk dipakai di antar-klip timeline.
 pub fn builtin_transitions() -> Vec<RonaPackage> {
     vec![
         make_transition("Crossfade", "Transisi pudar silang halus", TransitionKind::Crossfade, 0.5, 0.0),
@@ -47,6 +48,7 @@ fn make_transition(
     let mut manifest = RonaManifest::from_root(&root);
     manifest.description = description.to_string();
     manifest.category = "Transition".to_string();
+    manifest.targets = vec![RonaTarget::Reel];
 
     RonaPackage {
         manifest,

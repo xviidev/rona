@@ -21,20 +21,25 @@ pub use node::{
     TextSpan, TransitionKind, VerticalAlign,
 };
 pub use package::{
-    default_elements_dir, default_rona_dir, load_rnf, load_rnf_bytes, save_rnf, scan_rnf_dir,
-    RonaManifest, RonaPackage,
+    default_elements_dir, default_rona_dir, load_rona, load_rona_bytes, save_rona, scan_rona_dir,
+    RonaManifest, RonaPackage, RonaTarget, RONA_EXTENSION,
 };
 pub use presets::{ColorPaletteSpec, CANVAS_PRESETS, COLOR_PALETTES, DEFAULT_FONT_FAMILIES};
 pub use render::{
-    evaluate_rona, evaluate_rona_with_duration, AudioMixItem, RenderItem, RenderPlan,
-    ResolvedNodeBody,
+    evaluate_rona, evaluate_rona_with_duration, evaluate_rona_with_packages, AudioMixItem,
+    RenderItem, RenderPlan, ResolvedCanvasBackground, ResolvedMask, ResolvedNodeBody,
 };
+pub use serde_json;
 pub use style::{
-    format_rgba_hex, lerp_hex_color, parse_hex_rgba, Bindable, BlendMode, CropRect, DropShadow,
-    FilterEffect, GradientStop, InnerShadow, LineCap, LineJoin, MaskKind, MaskSpec, Paint,
-    ParamDef, ParamKind, RonaStyle, StrokeAlign, StrokeSpec,
+    format_rgba_hex, lerp_hex_color, parse_hex_rgba, Bindable, BlendMode, ColorAdjust, CropRect,
+    DropShadow, FilterEffect, GradientStop, InnerShadow, LineCap, LineJoin, MaskCombineMode,
+    MaskKind, MaskSpec,
+    Paint, ParamDef, ParamKind, RonaStyle, StrokeAlign, StrokeSpec,
 };
-pub use tree::{CanvasSpec, FontSpec, Rona, RonaKind, RonaPlacement, RonaTiming};
+pub use tree::{
+    CanvasBackground, CanvasSpec, FontSpec, LayoutAlign, LayoutDirection, LayoutSpec, Rona,
+    RonaKind, RonaPlacement, RonaTiming,
+};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -68,7 +73,7 @@ pub struct SharedAsset {
     pub id: Uuid,
     pub name: String,
     pub kind: AssetKind,
-    /// Path relatif di dalam arsip `.rnf`, misalnya `assets/8f3b2a.mp4`
+    /// Path relatif di dalam arsip `.rona`, misalnya `assets/8f3b2a.mp4`
     pub rel_path: String,
     pub width: Option<u32>,
     pub height: Option<u32>,

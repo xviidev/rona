@@ -9,9 +9,9 @@ license.workspace = true
 rona-core.workspace = true
 rona-text.workspace = true
 wgpu.workspace = true
+vello.workspace = true
 bytemuck.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 image.workspace = true
-resvg = "0.37.0"
 uuid = { workspace = true }

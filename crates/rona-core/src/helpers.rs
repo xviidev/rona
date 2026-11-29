@@ -1,7 +1,7 @@
 ﻿use std::collections::HashMap;
 use crate::node::{MediaFit, RonaBody, TextAlign, VerticalAlign};
 use crate::style::{Bindable, Paint, StrokeSpec};
-use crate::tree::{CanvasSpec, Rona, RonaKind, RonaPlacement};
+use crate::tree::{CanvasBackground, CanvasSpec, Rona, RonaKind, RonaPlacement};
 use uuid::Uuid;
 
 pub fn new_page(
@@ -15,7 +15,7 @@ pub fn new_page(
         width: width.max(64),
         height: height.max(64),
         fps: 30,
-        background: Some(Paint::Solid(bg_hex.into())),
+        background: Some(CanvasBackground::solid(bg_hex)),
     });
     page
 }
@@ -25,7 +25,7 @@ pub fn page_spec(page: &Rona) -> (u32, u32, &str) {
         let bg = c
             .background
             .as_ref()
-            .map(Paint::primary_hex)
+            .map(CanvasBackground::primary_hex)
             .unwrap_or("#18181c");
         (c.width.max(64), c.height.max(64), bg)
     } else {

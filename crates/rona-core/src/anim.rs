@@ -77,6 +77,17 @@ pub enum AnimProp {
     Brightness,
     Contrast,
     Saturation,
+    Exposure,
+    Vibrance,
+    Temperature,
+    Tint,
+    Highlights,
+    Shadows,
+    Whites,
+    Blacks,
+    Fade,
+    Clarity,
+    Sharpen,
     Custom(String),
 }
 
@@ -182,6 +193,16 @@ pub enum MotionPresetKind {
     PopOut,
     SlideIn,
     SlideOut,
+    ZoomIn,
+    ZoomOut,
+    BlurIn,
+    BlurOut,
+    WipeIn,
+    WipeOut,
+    FlipIn,
+    FlipOut,
+    TrackingIn,
+    TrackingOut,
     Typewriter,
     Pulse,
     Float,
@@ -190,6 +211,9 @@ pub enum MotionPresetKind {
     Glitch,
     Wiggle,
     Bounce,
+    Blink,
+    Swing,
+    Jello,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -228,6 +252,41 @@ impl Default for MotionPreset {
     }
 }
 
+impl MotionPreset {
+    /// Membuat `MotionPreset` baru dengan nilai default yang siap dikustomisasi.
+    pub fn new(kind: MotionPresetKind) -> Self {
+        Self {
+            kind,
+            ..Self::default()
+        }
+    }
+
+    pub fn with_duration(mut self, duration: f64) -> Self {
+        self.duration = duration.max(0.0);
+        self
+    }
+
+    pub fn with_delay(mut self, delay: f64) -> Self {
+        self.delay = delay.max(0.0);
+        self
+    }
+
+    pub fn with_easing(mut self, easing: EasingKind) -> Self {
+        self.easing = easing;
+        self
+    }
+
+    pub fn with_intensity(mut self, intensity: f32) -> Self {
+        self.intensity = intensity;
+        self
+    }
+
+    pub fn with_direction(mut self, direction_deg: f32) -> Self {
+        self.direction_deg = direction_deg;
+        self
+    }
+}
+
 /// Gabungan animasi keyframe dan preset (In / Out / Loop) pada sebuah node `Rona`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct RonaAnimation {
@@ -238,13 +297,85 @@ pub struct RonaAnimation {
     #[serde(default)]
     pub loop_duration: Option<f64>,
     #[serde(default)]
+    pub loop_count: Option<u32>,
+    #[serde(default)]
     pub fit_loop_to_duration: bool,
     #[serde(default)]
-    pub in_preset: Option<MotionPreset>,
+    pub in_presets: Vec<MotionPreset>,
     #[serde(default)]
-    pub out_preset: Option<MotionPreset>,
+    pub out_presets: Vec<MotionPreset>,
     #[serde(default)]
-    pub loop_preset: Option<MotionPreset>,
+    pub loop_presets: Vec<MotionPreset>,
+}
+
+impl RonaAnimation {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_keyframe(mut self, keyframe: Keyframe) -> Self {
+        self.keyframes.push(keyframe);
+        self
+    }
+
+    pub fn with_keyframes(mut self, keyframes: impl IntoIterator<Item = Keyframe>) -> Self {
+        self.keyframes.extend(keyframes);
+        self
+    }
+
+    pub fn with_loop_mode(mut self, loop_mode: LoopMode) -> Self {
+        self.loop_mode = loop_mode;
+        self
+    }
+
+    pub fn with_loop_duration(mut self, loop_duration: f64) -> Self {
+        self.loop_duration = Some(loop_duration.max(0.0));
+        self
+    }
+
+    pub fn with_loop_count(mut self, loop_count: u32) -> Self {
+        self.loop_count = Some(loop_count);
+        self
+    }
+
+    pub fn with_in_preset(mut self, preset: MotionPreset) -> Self {
+        self.in_presets.push(preset);
+        self
+    }
+
+    pub fn with_out_preset(mut self, preset: MotionPreset) -> Self {
+        self.out_presets.push(preset);
+        self
+    }
+
+    pub fn with_loop_preset(mut self, preset: MotionPreset) -> Self {
+        self.loop_presets.push(preset);
+        self
+    }
+
+    pub fn with_in_presets(mut self, presets: impl IntoIterator<Item = MotionPreset>) -> Self {
+        self.in_presets.extend(presets);
+        self
+    }
+
+    pub fn with_out_presets(mut self, presets: impl IntoIterator<Item = MotionPreset>) -> Self {
+        self.out_presets.extend(presets);
+        self
+    }
+
+    pub fn with_loop_presets(mut self, presets: impl IntoIterator<Item = MotionPreset>) -> Self {
+        self.loop_presets.extend(presets);
+        self
+    }
+
+    /// Mengembalikan `true` jika tidak ada keyframe maupun preset aktif.
+    pub fn is_empty(&self) -> bool {
+        let is_active = |p: &MotionPreset| p.kind != MotionPresetKind::None;
+        let has_in = self.in_presets.iter().any(is_active);
+        let has_out = self.out_presets.iter().any(is_active);
+        let has_loop = self.loop_presets.iter().any(is_active);
+        self.keyframes.is_empty() && !has_in && !has_out && !has_loop
+    }
 }
 
 /// Hasil evaluasi transformasi & properti animasi pada satu titik waktu.
@@ -277,6 +408,17 @@ pub struct EvalTransform {
     pub brightness: f32,
     pub contrast: f32,
     pub saturation: f32,
+    pub exposure: Option<f32>,
+    pub vibrance: Option<f32>,
+    pub temperature: Option<f32>,
+    pub tint: Option<f32>,
+    pub highlights: Option<f32>,
+    pub shadows: Option<f32>,
+    pub whites: Option<f32>,
+    pub blacks: Option<f32>,
+    pub fade: Option<f32>,
+    pub clarity: Option<f32>,
+    pub sharpen: Option<f32>,
     pub scalars: HashMap<String, f32>,
     pub colors: HashMap<String, String>,
     /// Rasio visibilitas teks (0.0..=1.0) untuk preset seperti Typewriter.
@@ -313,6 +455,17 @@ impl Default for EvalTransform {
             brightness: 0.0,
             contrast: 1.0,
             saturation: 1.0,
+            exposure: None,
+            vibrance: None,
+            temperature: None,
+            tint: None,
+            highlights: None,
+            shadows: None,
+            whites: None,
+            blacks: None,
+            fade: None,
+            clarity: None,
+            sharpen: None,
             scalars: HashMap::new(),
             colors: HashMap::new(),
             text_reveal: 1.0,
@@ -621,6 +774,17 @@ pub fn eval_keyframes(
         brightness: eval_prop_f32(&sorted, local_t, &AnimProp::Brightness, base.brightness),
         contrast: eval_prop_f32(&sorted, local_t, &AnimProp::Contrast, base.contrast),
         saturation: eval_prop_f32(&sorted, local_t, &AnimProp::Saturation, base.saturation),
+        exposure: eval_opt_prop_f32(&sorted, local_t, &AnimProp::Exposure, base.exposure),
+        vibrance: eval_opt_prop_f32(&sorted, local_t, &AnimProp::Vibrance, base.vibrance),
+        temperature: eval_opt_prop_f32(&sorted, local_t, &AnimProp::Temperature, base.temperature),
+        tint: eval_opt_prop_f32(&sorted, local_t, &AnimProp::Tint, base.tint),
+        highlights: eval_opt_prop_f32(&sorted, local_t, &AnimProp::Highlights, base.highlights),
+        shadows: eval_opt_prop_f32(&sorted, local_t, &AnimProp::Shadows, base.shadows),
+        whites: eval_opt_prop_f32(&sorted, local_t, &AnimProp::Whites, base.whites),
+        blacks: eval_opt_prop_f32(&sorted, local_t, &AnimProp::Blacks, base.blacks),
+        fade: eval_opt_prop_f32(&sorted, local_t, &AnimProp::Fade, base.fade),
+        clarity: eval_opt_prop_f32(&sorted, local_t, &AnimProp::Clarity, base.clarity),
+        sharpen: eval_opt_prop_f32(&sorted, local_t, &AnimProp::Sharpen, base.sharpen),
         scalars,
         colors,
         text_reveal: base.text_reveal,
@@ -691,7 +855,26 @@ pub fn eval_animation(
     } else {
         local_t
     };
-    let looped_t = if anim.loop_mode == LoopMode::Repeat
+    let looped_t = if let Some(max_loops) = anim.loop_count {
+        if max_loops == 0 || loop_dur <= 0.0 {
+            0.0
+        } else {
+            let period = match anim.loop_mode {
+                LoopMode::Clamp => loop_dur,
+                LoopMode::Repeat => loop_dur,
+                LoopMode::PingPong => loop_dur * 2.0,
+            };
+            let max_t = period * max_loops as f64;
+            if sample_t >= max_t {
+                match anim.loop_mode {
+                    LoopMode::PingPong => 0.0,
+                    LoopMode::Clamp | LoopMode::Repeat => loop_dur,
+                }
+            } else {
+                resolve_loop_time(sample_t, loop_dur, anim.loop_mode)
+            }
+        }
+    } else if anim.loop_mode == LoopMode::Repeat
         && loop_dur > 0.0
         && sample_t >= loop_dur - 1e-7
         && (sample_t - loop_dur).abs() < 1e-5
@@ -702,16 +885,51 @@ pub fn eval_animation(
     };
     let mut out = eval_keyframes(&anim.keyframes, looped_t, loop_dur, base);
 
-    if let Some(ref preset) = anim.in_preset {
+    for preset in &anim.in_presets {
         apply_in_preset(preset, local_t, &mut out);
     }
-    if let Some(ref preset) = anim.out_preset {
+    for preset in &anim.out_presets {
         apply_out_preset(preset, local_t, duration, &mut out);
     }
-    if let Some(ref preset) = anim.loop_preset {
-        apply_loop_preset(preset, local_t, &mut out);
+    for preset in &anim.loop_presets {
+        apply_loop_preset(preset, local_t, anim.loop_count, &mut out);
     }
     out
+}
+
+fn apply_wipe_clip(direction_deg: f32, hidden_fraction: f32, tr: &mut EvalTransform) {
+    let f = hidden_fraction.clamp(0.0, 1.0);
+    let rad = direction_deg.to_radians();
+    let cos = rad.cos();
+    let sin = rad.sin();
+    if cos.abs() >= sin.abs() {
+        if cos >= 0.0 {
+            tr.clip_right = tr.clip_right.min(1.0 - f);
+        } else {
+            tr.clip_left = tr.clip_left.max(f);
+        }
+    } else if sin >= 0.0 {
+        tr.clip_bottom = tr.clip_bottom.min(1.0 - f);
+    } else {
+        tr.clip_top = tr.clip_top.max(f);
+    }
+}
+
+fn apply_flip_scale(direction_deg: f32, scale_factor: f32, tr: &mut EvalTransform) {
+    let rad = direction_deg.to_radians();
+    if rad.cos().abs() >= rad.sin().abs() {
+        tr.scale_x *= scale_factor;
+    } else {
+        tr.scale_y *= scale_factor;
+    }
+}
+
+fn apply_glitch_offset(raw: f32, strength: f32, amp: f32, tr: &mut EvalTransform) {
+    if strength > 0.01 {
+        let jitter = (raw * 36.0).sin() * 14.0 * amp * strength;
+        tr.x += jitter;
+        tr.skew_x += jitter * 0.6;
+    }
 }
 
 fn apply_in_preset(preset: &MotionPreset, local_t: f64, tr: &mut EvalTransform) {
@@ -739,6 +957,27 @@ fn apply_in_preset(preset: &MotionPreset, local_t: f64, tr: &mut EvalTransform) 
             tr.y += rad.sin() * dist;
             tr.opacity *= (u * 1.5).clamp(0.0, 1.0);
         }
+        MotionPresetKind::ZoomIn => {
+            let s = 1.0 + 0.65 * amp * inv;
+            tr.scale_x *= s;
+            tr.scale_y *= s;
+            tr.opacity *= (u * 1.6).clamp(0.0, 1.0);
+        }
+        MotionPresetKind::BlurIn => {
+            tr.blur += 18.0 * amp * inv;
+            tr.opacity *= (u * 1.5).clamp(0.0, 1.0);
+        }
+        MotionPresetKind::WipeIn => {
+            apply_wipe_clip(preset.direction_deg, inv, tr);
+        }
+        MotionPresetKind::FlipIn => {
+            apply_flip_scale(preset.direction_deg, u.max(0.001), tr);
+            tr.opacity *= (u * 2.0).clamp(0.0, 1.0);
+        }
+        MotionPresetKind::TrackingIn => {
+            tr.letter_spacing += 24.0 * amp * inv;
+            tr.opacity *= (u * 1.5).clamp(0.0, 1.0);
+        }
         MotionPresetKind::Typewriter => {
             tr.text_reveal *= u;
         }
@@ -752,10 +991,8 @@ fn apply_in_preset(preset: &MotionPreset, local_t: f64, tr: &mut EvalTransform) 
             tr.opacity *= (u * 2.0).clamp(0.0, 1.0);
         }
         MotionPresetKind::Glitch => {
+            apply_glitch_offset(raw, inv, amp, tr);
             if inv > 0.01 {
-                let jitter = (raw * 36.0).sin() * 14.0 * amp * inv;
-                tr.x += jitter;
-                tr.skew_x += jitter * 0.6;
                 tr.opacity *= (u * 1.8).clamp(0.0, 1.0);
             }
         }
@@ -790,6 +1027,27 @@ fn apply_out_preset(preset: &MotionPreset, local_t: f64, duration: f64, tr: &mut
             tr.y += rad.sin() * dist;
             tr.opacity *= 1.0 - u;
         }
+        MotionPresetKind::ZoomOut => {
+            let s = 1.0 + 0.65 * amp * u;
+            tr.scale_x *= s;
+            tr.scale_y *= s;
+            tr.opacity *= 1.0 - u;
+        }
+        MotionPresetKind::BlurOut => {
+            tr.blur += 18.0 * amp * u;
+            tr.opacity *= 1.0 - u;
+        }
+        MotionPresetKind::WipeOut => {
+            apply_wipe_clip(preset.direction_deg, u, tr);
+        }
+        MotionPresetKind::FlipOut => {
+            apply_flip_scale(preset.direction_deg, (1.0 - u).max(0.0), tr);
+            tr.opacity *= 1.0 - u;
+        }
+        MotionPresetKind::TrackingOut => {
+            tr.letter_spacing += 24.0 * amp * u;
+            tr.opacity *= 1.0 - u;
+        }
         MotionPresetKind::Typewriter => {
             tr.text_reveal *= 1.0 - u;
         }
@@ -803,10 +1061,8 @@ fn apply_out_preset(preset: &MotionPreset, local_t: f64, duration: f64, tr: &mut
             tr.opacity *= 1.0 - u;
         }
         MotionPresetKind::Glitch => {
+            apply_glitch_offset(raw, u, amp, tr);
             if u > 0.01 {
-                let jitter = (raw * 36.0).sin() * 14.0 * amp * u;
-                tr.x += jitter;
-                tr.skew_x += jitter * 0.6;
                 tr.opacity *= 1.0 - u;
             }
         }
@@ -814,11 +1070,25 @@ fn apply_out_preset(preset: &MotionPreset, local_t: f64, duration: f64, tr: &mut
     }
 }
 
-fn apply_loop_preset(preset: &MotionPreset, local_t: f64, tr: &mut EvalTransform) {
+fn apply_loop_preset(
+    preset: &MotionPreset,
+    local_t: f64,
+    loop_count: Option<u32>,
+    tr: &mut EvalTransform,
+) {
     if preset.kind == MotionPresetKind::None || preset.duration <= 0.0 {
         return;
     }
-    let phase = ((local_t / preset.duration) * std::f64::consts::TAU) as f32;
+    let active_t = local_t - preset.delay;
+    if active_t < 0.0 {
+        return;
+    }
+    if let Some(max_loops) = loop_count {
+        if max_loops == 0 || active_t >= max_loops as f64 * preset.duration {
+            return;
+        }
+    }
+    let phase = ((active_t / preset.duration) * std::f64::consts::TAU) as f32;
     let amp = preset.intensity;
 
     match preset.kind {
@@ -838,7 +1108,7 @@ fn apply_loop_preset(preset: &MotionPreset, local_t: f64, tr: &mut EvalTransform
             tr.y += 3.0 * amp * (phase * 5.0).cos();
         }
         MotionPresetKind::Spin => {
-            tr.rotation_deg += ((local_t / preset.duration) * 360.0) as f32 * amp;
+            tr.rotation_deg += ((active_t / preset.duration) * 360.0) as f32 * amp;
         }
         MotionPresetKind::Wiggle => {
             tr.rotation_deg += 5.0 * amp * phase.sin();
@@ -850,6 +1120,124 @@ fn apply_loop_preset(preset: &MotionPreset, local_t: f64, tr: &mut EvalTransform
                 tr.skew_x += 6.0 * amp;
             }
         }
+        MotionPresetKind::Blink => {
+            let depth = (0.8 * amp).clamp(0.0, 1.0);
+            let wave = 0.5 + 0.5 * phase.cos();
+            tr.opacity *= 1.0 - depth * (1.0 - wave);
+        }
+        MotionPresetKind::Swing => {
+            tr.rotation_deg += 12.0 * amp * phase.sin();
+        }
+        MotionPresetKind::Jello => {
+            let squash = 0.12 * amp * phase.sin();
+            tr.scale_x *= 1.0 + squash;
+            tr.scale_y *= (1.0 - squash).max(0.2);
+            tr.skew_x += 4.0 * amp * (phase * 2.0).cos();
+        }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_in_out_presets_modify_expected_properties() {
+        let base = EvalTransform::default();
+
+        let anim_zoom = RonaAnimation::new()
+            .with_in_preset(
+                MotionPreset::new(MotionPresetKind::ZoomIn)
+                    .with_duration(0.5)
+                    .with_easing(EasingKind::Linear),
+            )
+            .with_out_preset(
+                MotionPreset::new(MotionPresetKind::ZoomOut)
+                    .with_duration(0.5)
+                    .with_easing(EasingKind::Linear),
+            );
+        let at_start = eval_animation(&anim_zoom, 0.0, 2.0, &base);
+        assert!(at_start.scale_x > 1.5);
+        assert_eq!(at_start.opacity, 0.0);
+        let at_mid = eval_animation(&anim_zoom, 1.0, 2.0, &base);
+        assert!((at_mid.scale_x - 1.0).abs() < 1e-4);
+        assert!((at_mid.opacity - 1.0).abs() < 1e-4);
+        let at_end = eval_animation(&anim_zoom, 2.0, 2.0, &base);
+        assert!(at_end.scale_x > 1.5);
+        assert_eq!(at_end.opacity, 0.0);
+
+        let anim_blur = RonaAnimation::new()
+            .with_in_preset(MotionPreset::new(MotionPresetKind::BlurIn).with_duration(0.5))
+            .with_out_preset(MotionPreset::new(MotionPresetKind::BlurOut).with_duration(0.5));
+        assert!(eval_animation(&anim_blur, 0.0, 2.0, &base).blur > 10.0);
+        assert!((eval_animation(&anim_blur, 1.0, 2.0, &base).blur - 0.0).abs() < 1e-4);
+        assert!(eval_animation(&anim_blur, 2.0, 2.0, &base).blur > 10.0);
+
+        let anim_wipe = RonaAnimation::new()
+            .with_in_preset(MotionPreset::new(MotionPresetKind::WipeIn).with_duration(0.5))
+            .with_out_preset(
+                MotionPreset::new(MotionPresetKind::WipeOut)
+                    .with_duration(0.5)
+                    .with_direction(180.0),
+            );
+        assert!((eval_animation(&anim_wipe, 0.0, 2.0, &base).clip_right - 0.0).abs() < 1e-4);
+        assert!((eval_animation(&anim_wipe, 1.0, 2.0, &base).clip_right - 1.0).abs() < 1e-4);
+        assert!((eval_animation(&anim_wipe, 2.0, 2.0, &base).clip_left - 1.0).abs() < 1e-4);
+
+        let anim_flip_track = RonaAnimation::new()
+            .with_in_preset(MotionPreset::new(MotionPresetKind::FlipIn).with_duration(0.5))
+            .with_out_preset(MotionPreset::new(MotionPresetKind::TrackingOut).with_duration(0.5));
+        assert!(eval_animation(&anim_flip_track, 0.0, 2.0, &base).scale_x < 0.01);
+        assert!(eval_animation(&anim_flip_track, 2.0, 2.0, &base).letter_spacing > 20.0);
+    }
+
+    #[test]
+    fn loop_preset_respects_delay_and_loop_count() {
+        let base = EvalTransform::default();
+        let anim = RonaAnimation::new()
+            .with_loop_count(2)
+            .with_loop_preset(
+                MotionPreset::new(MotionPresetKind::Swing)
+                    .with_duration(1.0)
+                    .with_delay(0.5),
+            );
+
+        // Before delay (0.5s): no rotation applied
+        assert_eq!(eval_animation(&anim, 0.25, 4.0, &base).rotation_deg, 0.0);
+        // Active during cycle 1 (0.5 + 0.25 = 0.75s -> phase pi/2 -> sin = 1)
+        assert!((eval_animation(&anim, 0.75, 4.0, &base).rotation_deg - 12.0).abs() < 1e-3);
+        // After 2 cycles (0.5 + 2.0 = 2.5s): loop stops
+        assert_eq!(eval_animation(&anim, 2.75, 4.0, &base).rotation_deg, 0.0);
+
+        // Also verify Blink & Jello produce expected modulation
+        let blink = RonaAnimation::new()
+            .with_loop_preset(MotionPreset::new(MotionPresetKind::Blink).with_duration(1.0));
+        assert!(eval_animation(&blink, 0.5, 2.0, &base).opacity < 0.3);
+
+        let jello = RonaAnimation::new()
+            .with_loop_preset(MotionPreset::new(MotionPresetKind::Jello).with_duration(1.0));
+        let j = eval_animation(&jello, 0.25, 2.0, &base);
+        assert!(j.scale_x > 1.0 && j.scale_y < 1.0);
+    }
+
+    #[test]
+    fn keyframe_loop_count_clamps_after_max_cycles() {
+        let base = EvalTransform::default();
+        let anim = RonaAnimation::new()
+            .with_loop_mode(LoopMode::Repeat)
+            .with_loop_duration(1.0)
+            .with_loop_count(2)
+            .with_keyframes([
+                Keyframe::at(0.0).with_f32(AnimProp::X, 0.0),
+                Keyframe::at(1.0).with_f32(AnimProp::X, 100.0),
+            ]);
+
+        assert!((eval_animation(&anim, 0.5, 5.0, &base).x - 50.0).abs() < 1e-3);
+        assert!((eval_animation(&anim, 1.5, 5.0, &base).x - 50.0).abs() < 1e-3);
+        // Past 2 cycles (t >= 2.0), it stays clamped at 100.0
+        assert!((eval_animation(&anim, 3.5, 5.0, &base).x - 100.0).abs() < 1e-3);
+        assert!(!anim.is_empty());
+        assert!(RonaAnimation::new().is_empty());
     }
 }

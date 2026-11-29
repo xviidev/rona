@@ -373,10 +373,8 @@ impl FrameProvider for ReelFrameProvider {
                 return raw;
             };
             let has_xform = !clip.style.filters.is_empty()
-                || !clip.anim.keyframes.is_empty()
-                || clip.anim.in_preset.is_some()
-                || clip.anim.out_preset.is_some()
-                || clip.anim.loop_preset.is_some()
+                || !clip.style.masks.is_empty()
+                || !clip.anim.is_empty()
                 || (clip.placement.scale_x - 1.0).abs() > 1e-3
                 || (clip.placement.scale_y - 1.0).abs() > 1e-3
                 || clip.placement.x.abs() > 0.5
@@ -600,22 +598,7 @@ impl VideoExporter {
             });
         }
 
-        let needs_cpu_video_compositor = workspace.root.children.iter().flat_map(|t| &t.children).any(|c| {
-            matches!(c.body, RonaBody::ShaderEffect { .. })
-                || c.style.blend_mode != rona_core::BlendMode::Normal
-        }) || workspace.track(1).is_some_and(|t| {
-            t.children.iter().any(|c| !c.style.filters.is_empty())
-        }) || video_clips.iter().any(|vc| {
-            !vc.clip.anim.keyframes.is_empty()
-                || vc.clip.anim.in_preset.is_some()
-                || vc.clip.anim.out_preset.is_some()
-                || vc.clip.anim.loop_preset.is_some()
-                || (vc.clip.style.opacity - 1.0).abs() > 0.01
-        }) || workspace.track(1).is_some_and(|t| {
-            t.children
-                .iter()
-                .any(|c| matches!(c.body, RonaBody::Transition { .. }))
-        });
+        let needs_cpu_video_compositor = needs_full_compositor(workspace);
 
         if !needs_cpu_video_compositor {
             return export_workspace_ffmpeg_fast(
@@ -675,10 +658,53 @@ impl VideoExporter {
 
                 let a_label = format!("[a{}]", audio_labels.len());
                 let delay_ms = (clip.timing.start.max(0.0) * 1000.0).round() as u64;
-                filter_parts.push(format!(
-                    "[{}:a]asetpts=PTS-STARTPTS,volume={:.3},adelay={}|{}{}",
-                    input_idx, vol, delay_ms, delay_ms, a_label
+                let mut chain = format!("[{}:a]asetpts=PTS-STARTPTS", input_idx);
+                if let RonaBody::Audio {
+                    speed,
+                    fade_in,
+                    fade_out,
+                    pan,
+                    ..
+                } = &clip.body
+                {
+                    let sp = speed.clamp(0.25, 4.0);
+                    if (sp - 1.0).abs() > 0.01 {
+                        let mut rem = sp;
+                        while rem > 2.0 {
+                            chain.push_str(",atempo=2.0");
+                            rem *= 0.5;
+                        }
+                        while rem < 0.5 {
+                            chain.push_str(",atempo=0.5");
+                            rem *= 2.0;
+                        }
+                        chain.push_str(&format!(",atempo={:.4}", rem));
+                    }
+                    if *fade_in > 0.01 {
+                        chain.push_str(&format!(",afade=t=in:st=0:d={:.3}", fade_in));
+                    }
+                    if *fade_out > 0.01 && dur > *fade_out {
+                        chain.push_str(&format!(
+                            ",afade=t=out:st={:.3}:d={:.3}",
+                            (dur - fade_out).max(0.0),
+                            fade_out
+                        ));
+                    }
+                    if pan.abs() > 0.01 {
+                        let p = pan.clamp(-1.0, 1.0);
+                        let l_gain = (1.0 - p).clamp(0.0, 1.0);
+                        let r_gain = (1.0 + p).clamp(0.0, 1.0);
+                        chain.push_str(&format!(
+                            ",pan=stereo|c0={:.3}*c0|c1={:.3}*c1",
+                            l_gain, r_gain
+                        ));
+                    }
+                }
+                chain.push_str(&format!(
+                    ",volume={:.3},adelay={}|{}{}",
+                    vol, delay_ms, delay_ms, a_label
                 ));
+                filter_parts.push(chain);
                 audio_labels.push(a_label);
                 input_idx += 1;
             }
@@ -892,6 +918,31 @@ impl VideoExporter {
                                     let b = (media_time.max(0.0) * fps as f64).round() as i64;
                                     pre.videos.insert((*aid, b, base_w, base_h, fit_tag_of(*fit)), buf);
                                 }
+                                if matches!(
+                                    plan.background,
+                                    Some(rona_core::ResolvedCanvasBackground::BlurredSource { .. })
+                                ) {
+                                    let (bg_w, bg_h) = rona_render::blurred_bg_dims(width, height);
+                                    if let Some(bg_buf) = frame_provider.sample_video_frame_fit(
+                                        *aid,
+                                        *media_time,
+                                        bg_w,
+                                        bg_h,
+                                        rona_core::MediaFit::Cover,
+                                    ) {
+                                        let b = (media_time.max(0.0) * fps as f64).round() as i64;
+                                        pre.videos.insert(
+                                            (
+                                                *aid,
+                                                b,
+                                                bg_w,
+                                                bg_h,
+                                                fit_tag_of(rona_core::MediaFit::Cover),
+                                            ),
+                                            bg_buf,
+                                        );
+                                    }
+                                }
                             }
                             rona_core::ResolvedNodeBody::Transition {
                                 target_a,
@@ -924,6 +975,11 @@ impl VideoExporter {
                             let bundled = &ws_snapshot.bundled_assets;
                             let frefs = &font_refs;
                             let _ = &render_engine;
+                            let bg_override = if plan.background.is_some() {
+                                None
+                            } else {
+                                Some("#000000")
+                            };
                             s.spawn(move || {
                                 rona_render::render_plan_rgba_scaled_with_assets(
                                     &plan,
@@ -931,7 +987,7 @@ impl VideoExporter {
                                     height,
                                     width,
                                     height,
-                                    Some("#000000"),
+                                    bg_override,
                                     elems,
                                     assets,
                                     bundled,
@@ -1184,11 +1240,7 @@ fn export_workspace_ffmpeg_fast<F: Fn(u32, u32, f64)>(
 
     let has_overlay = !overlay_clips.is_empty();
     fn has_any_anim(node: &Rona) -> bool {
-        !node.anim.keyframes.is_empty()
-            || node.anim.in_preset.is_some()
-            || node.anim.out_preset.is_some()
-            || node.anim.loop_preset.is_some()
-            || node.children.iter().any(has_any_anim)
+        !node.anim.is_empty() || node.children.iter().any(has_any_anim)
     }
     let all_overlays_static = has_overlay
         && overlay_clips.iter().all(|c| {
@@ -1603,7 +1655,7 @@ impl ClipFrameReader {
                 format!("scale={}:{}", width, height)
             }
             rona_core::MediaFit::Contain => format!(
-                "scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2:color=#000000",
+                "scale={}:{}:force_original_aspect_ratio=decrease,format=rgba,pad={}:{}:(ow-iw)/2:(oh-ih)/2:color=0x00000000",
                 width, height, width, height
             ),
         };
@@ -1701,6 +1753,88 @@ impl Drop for ClipFrameReader {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+}
+
+/// Menentukan apakah workspace wajib memakai kompositor penuh `rona-render` (vs jalur cepat FFmpeg).
+pub fn needs_full_compositor(workspace: &crate::ReelWorkspace) -> bool {
+    let has_custom_canvas_bg = workspace.root.canvas.as_ref().is_some_and(|c| match &c.background {
+        Some(rona_core::CanvasBackground::BlurredSource { .. })
+        | Some(rona_core::CanvasBackground::Image { .. })
+        | Some(rona_core::CanvasBackground::Video { .. }) => true,
+        Some(rona_core::CanvasBackground::Paint(p)) => p.primary_hex() != "#000000",
+        None => false,
+    });
+    has_custom_canvas_bg
+        || workspace.root.children.iter().flat_map(|t| &t.children).any(|c| {
+            matches!(c.body, RonaBody::ShaderEffect { .. })
+                || c.style.blend_mode != rona_core::BlendMode::Normal
+                || !c.style.masks.is_empty()
+                || c.style.crop.is_some_and(|cr| {
+                    cr.left > 0.001 || cr.right > 0.001 || cr.top > 0.001 || cr.bottom > 0.001
+                })
+                || c.style.corner_radius.iter().any(|&r| r > 0.01)
+                || !c.style.strokes.is_empty()
+                || !c.style.drop_shadows.is_empty()
+                || !c.style.inner_shadows.is_empty()
+                || matches!(
+                    &c.body,
+                    RonaBody::Video { fit, .. } if *fit != rona_core::MediaFit::Contain
+                )
+        })
+        || workspace
+            .track(1)
+            .is_some_and(|t| t.children.iter().any(|c| {
+                !c.style.filters.is_empty()
+                    || !c.anim.is_empty()
+                    || (c.style.opacity - 1.0).abs() > 0.01
+                    || matches!(c.body, RonaBody::Transition { .. })
+            }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rona_core::{CropRect, MediaFit, Rona, RonaBody, RonaKind};
+
+    #[test]
+    fn fast_export_guard_allows_default_contain_and_zero_crop() {
+        let mut ws = crate::ReelWorkspace::default();
+        let mut clip = Rona::new(
+            RonaKind::Clip,
+            "PlainVideo",
+            RonaBody::Video {
+                asset_id: Some(uuid::Uuid::new_v4()),
+                src: rona_core::Bindable::Static("clip.mp4".to_string()),
+                width: 1080.0,
+                height: 1920.0,
+                fit: MediaFit::Contain,
+                in_point: 0.0,
+                speed: 1.0,
+                volume: 1.0,
+                muted: false,
+                loop_media: false,
+                reversed: false,
+                freeze_frame: None,
+            },
+        );
+        clip.style.crop = Some(CropRect {
+            left: 0.0,
+            right: 0.0,
+            top: 0.0,
+            bottom: 0.0,
+        });
+        ws.track_mut(1).unwrap().children.push(clip);
+        assert!(
+            !needs_full_compositor(&ws),
+            "Default Contain + zero crop video should stay on fast export"
+        );
+
+        ws.track_mut(1).unwrap().children[0].style.corner_radius = [16.0; 4];
+        assert!(
+            needs_full_compositor(&ws),
+            "Non-zero corner radius must route to full compositor"
+        );
     }
 }
 

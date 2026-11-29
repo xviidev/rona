@@ -4,7 +4,7 @@
     StrokeSpec, TextAlign, TextBackground, VerticalAlign,
 };
 
-/// Kumpulan template teks `.rnf` bawaan (statis maupun animasi ala CapCut).
+/// Kumpulan template teks `.rona` bawaan (statis maupun animasi ala CapCut).
 pub fn builtin_text_templates() -> Vec<RonaPackage> {
     vec![
         make_text_template(
@@ -163,7 +163,7 @@ fn make_text_template(
         ..Default::default()
     })
     .with_anim(RonaAnimation {
-        in_preset,
+        in_presets: in_preset.into_iter().collect(),
         ..Default::default()
     })
     .with_canvas(CanvasSpec::default());

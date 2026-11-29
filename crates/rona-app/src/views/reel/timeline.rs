@@ -10,6 +10,8 @@ use uuid::Uuid;
 const TRACK_HEADER_W: f32 = 80.0;
 const RULER_H: f32 = 24.0;
 const TOOLBAR_H: f32 = 38.0;
+const ACTIVE_DRAG_ID: &str = "reel_timeline_active_clip_drag";
+const PRIORITY_CLIP_ID: &str = "reel_timeline_priority_clip";
 
 #[derive(Clone, Copy)]
 enum DragKind {
@@ -29,6 +31,7 @@ struct ClipDragState {
     orig_in_point: f64,
     speed: f64,
     reorder_anchor_x: f32,
+    target_lane: usize,
 }
 
 struct TrackLayout {
@@ -46,7 +49,130 @@ impl TrackLayout {
     }
 }
 
-fn compute_track_layouts(workspace: &ReelWorkspace) -> [TrackLayout; 3] {
+fn intervals_overlap(intervals: &[(f64, f64)], start: f64, end: f64) -> bool {
+    intervals
+        .iter()
+        .any(|&(s, e)| start < e - 1e-6 && end > s + 1e-6)
+}
+
+fn assign_stackable_lanes(
+    track_idx: usize,
+    track: &rona_core::Rona,
+    clip_lanes_state: &mut HashMap<Uuid, usize>,
+    active_drag: Option<ClipDragState>,
+    priority_clip: Option<(usize, Uuid)>,
+) -> (HashMap<Uuid, usize>, usize) {
+    let mut clip_lanes = HashMap::new();
+    let active_for_track = active_drag.filter(|d| d.track_idx == track_idx);
+
+    if let Some(drag) = active_for_track {
+        // Saat drag berlangsung, gunakan target_lane untuk klip yang di-drag dan kunci lane klip lain
+        let mut lane_intervals: Vec<Vec<(f64, f64)>> = Vec::new();
+        for clip in &track.children {
+            let s = clip.timing.start;
+            let e = s + rona_reel::clip_duration(clip);
+            let lane = if clip.id == drag.clip_id && matches!(drag.kind, DragKind::Move) {
+                drag.target_lane
+            } else {
+                clip_lanes_state.get(&clip.id).copied().unwrap_or_else(|| {
+                    lane_intervals
+                        .iter()
+                        .position(|iv| !intervals_overlap(iv, s, e))
+                        .unwrap_or(lane_intervals.len())
+                })
+            };
+            if lane_intervals.len() <= lane {
+                lane_intervals.resize_with(lane + 1, Vec::new);
+            }
+            lane_intervals[lane].push((s, e));
+            clip_lanes.insert(clip.id, lane);
+            if clip.id != drag.clip_id {
+                clip_lanes_state.insert(clip.id, lane);
+            }
+        }
+        let lane_count = clip_lanes.values().copied().max().map_or(1, |m| m + 1);
+        return (clip_lanes, lane_count);
+    }
+
+    let prio_id = priority_clip
+        .filter(|&(t, _)| t == track_idx)
+        .map(|(_, id)| id);
+
+    // Urutkan: klip yang baru saja dijatuhkan mendapat prioritas lane, lalu berdasarkan lane sebelumnya & urutan child
+    let mut ordered: Vec<(usize, &rona_core::Rona, Option<usize>)> = track
+        .children
+        .iter()
+        .enumerate()
+        .map(|(idx, clip)| (idx, clip, clip_lanes_state.get(&clip.id).copied()))
+        .collect();
+    ordered.sort_by_key(|(idx, clip, prev)| {
+        let is_not_prio = usize::from(prio_id != Some(clip.id));
+        (is_not_prio, prev.unwrap_or(usize::MAX), *idx)
+    });
+
+    let mut lane_intervals: Vec<Vec<(f64, f64)>> = Vec::new();
+    for (_, clip, prev_lane) in ordered {
+        let s = clip.timing.start;
+        let e = s + rona_reel::clip_duration(clip);
+
+        let lane = if let Some(pref) = prev_lane {
+            if pref < lane_intervals.len() && intervals_overlap(&lane_intervals[pref], s, e) {
+                lane_intervals
+                    .iter()
+                    .position(|iv| !intervals_overlap(iv, s, e))
+                    .unwrap_or(lane_intervals.len())
+            } else {
+                pref
+            }
+        } else {
+            lane_intervals
+                .iter()
+                .position(|iv| !intervals_overlap(iv, s, e))
+                .unwrap_or(lane_intervals.len())
+        };
+
+        if lane_intervals.len() <= lane {
+            lane_intervals.resize_with(lane + 1, Vec::new);
+        }
+        lane_intervals[lane].push((s, e));
+        clip_lanes.insert(clip.id, lane);
+    }
+
+    // Rapatkan lane yang benar-benar kosong (mis. setelah klip di lane atas dihapus)
+    let mut used_lanes: Vec<usize> = clip_lanes.values().copied().collect();
+    used_lanes.sort_unstable();
+    used_lanes.dedup();
+    let remap: HashMap<usize, usize> = used_lanes
+        .iter()
+        .enumerate()
+        .map(|(new_idx, &old_idx)| (old_idx, new_idx))
+        .collect();
+
+    for lane in clip_lanes.values_mut() {
+        *lane = remap[lane];
+    }
+    for (id, &lane) in &clip_lanes {
+        clip_lanes_state.insert(*id, lane);
+    }
+
+    let lane_count = used_lanes.len().max(1);
+    (clip_lanes, lane_count)
+}
+
+fn compute_track_layouts(
+    ctx: &egui::Context,
+    ui_state: &mut ReelUiState,
+    workspace: &ReelWorkspace,
+) -> [TrackLayout; 3] {
+    let active_drag = ctx.data_mut(|d| d.get_temp::<ClipDragState>(egui::Id::new(ACTIVE_DRAG_ID)));
+    let priority_clip =
+        ctx.data_mut(|d| d.get_temp::<(usize, Uuid)>(egui::Id::new(PRIORITY_CLIP_ID)));
+
+    // Bersihkan entri lane dari klip yang sudah dihapus
+    ui_state
+        .timeline_clip_lanes
+        .retain(|id, _| workspace.find_clip(*id).is_some());
+
     let specs = [
         ("Overlay", Icon::Layers, 0usize, 34.0_f32, true),
         ("Video", Icon::Film, 1usize, 48.0_f32, false),
@@ -59,32 +185,13 @@ fn compute_track_layouts(workspace: &ReelWorkspace) -> [TrackLayout; 3] {
 
         if let Some(track) = workspace.track(track_idx) {
             if stackable {
-                let mut sorted: Vec<_> = track.children.iter().collect();
-                sorted.sort_by(|a, b| {
-                    a.timing
-                        .start
-                        .partial_cmp(&b.timing.start)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-                let mut lane_ends: Vec<f64> = Vec::new();
-                for clip in sorted {
-                    let dur = rona_reel::clip_duration(clip);
-                    let avail_lane = lane_ends
-                        .iter()
-                        .position(|&end| end <= clip.timing.start + 1e-6);
-                    let lane = match avail_lane {
-                        Some(idx) => {
-                            lane_ends[idx] = clip.timing.start + dur;
-                            idx
-                        }
-                        None => {
-                            lane_ends.push(clip.timing.start + dur);
-                            lane_ends.len() - 1
-                        }
-                    };
-                    clip_lanes.insert(clip.id, lane);
-                }
-                lane_count = lane_ends.len().max(1);
+                (clip_lanes, lane_count) = assign_stackable_lanes(
+                    track_idx,
+                    track,
+                    &mut ui_state.timeline_clip_lanes,
+                    active_drag,
+                    priority_clip,
+                );
             } else {
                 for clip in &track.children {
                     clip_lanes.insert(clip.id, 0);
@@ -104,15 +211,18 @@ fn compute_track_layouts(workspace: &ReelWorkspace) -> [TrackLayout; 3] {
 }
 
 /// Menghitung tinggi konten timeline sebenarnya agar batas atas resize mentok di tinggi konten.
-pub fn content_height(workspace: &ReelWorkspace) -> f32 {
-    let layouts = compute_track_layouts(workspace);
+pub fn content_height(
+    ctx: &egui::Context,
+    ui_state: &mut ReelUiState,
+    workspace: &ReelWorkspace,
+) -> f32 {
+    let layouts = compute_track_layouts(ctx, ui_state, workspace);
     let tracks_h: f32 = layouts.iter().map(TrackLayout::total_height).sum();
     TOOLBAR_H + RULER_H + tracks_h + 14.0
 }
 
 pub fn show(
     ui: &mut egui::Ui,
-    is_mobile: bool,
     ui_state: &mut ReelUiState,
     workspace: &ReelWorkspace,
     actions: &mut ReelActions,
@@ -150,6 +260,35 @@ pub fn show(
                 (workspace.current_time - c.timing.start).max(0.0),
             )
         });
+    let ease_target = if can_keyframe {
+        selected_pair.and_then(|(t_idx, c)| {
+            if c.anim.keyframes.is_empty() {
+                return None;
+            }
+            let local_t = (workspace.current_time - c.timing.start).max(0.0);
+            if let Some(kf) = c
+                .anim
+                .keyframes
+                .iter()
+                .find(|k| (k.time - local_t).abs() <= 0.05)
+            {
+                return Some((t_idx, c.id, kf.time, kf.easing.clone()));
+            }
+            let prev = c
+                .anim
+                .keyframes
+                .iter()
+                .filter(|k| k.time < local_t)
+                .max_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(std::cmp::Ordering::Equal));
+            let has_next = c.anim.keyframes.iter().any(|k| k.time > local_t);
+            if let (Some(kf), true) = (prev, has_next) {
+                return Some((t_idx, c.id, kf.time, kf.easing.clone()));
+            }
+            None
+        })
+    } else {
+        None
+    };
 
     let total_clips: usize = workspace.tracks().iter().map(|t| t.children.len()).sum();
     let duration = workspace.duration().max(10.0);
@@ -217,6 +356,58 @@ pub fn show(
                     }
                 });
 
+                let ease_popup_id = ui.make_persistent_id("timeline_ease_popup");
+                let can_ease = ease_target.is_some();
+                let ease_popup_open = ui.memory(|m| m.is_popup_open(ease_popup_id));
+                let ease_resp = ui
+                    .add_enabled_ui(can_ease, |ui| {
+                        let tip = if can_ease {
+                            "Atur easing keyframe"
+                        } else {
+                            "Arahkan playhead ke keyframe atau segmen animasi untuk mengatur easing"
+                        };
+                        icon_button(
+                            ui,
+                            Icon::Spline,
+                            ease_popup_open,
+                            IconButtonSize::Medium,
+                            tip,
+                        )
+                    })
+                    .inner;
+                if can_ease && ease_resp.clicked() {
+                    ui.memory_mut(|m| m.toggle_popup(ease_popup_id));
+                }
+                if let Some((t_idx, clip_id, kf_time, cur_easing)) = ease_target {
+                    egui::popup_above_or_below_widget(
+                        ui,
+                        ease_popup_id,
+                        &ease_resp,
+                        egui::AboveOrBelow::Above,
+                        egui::PopupCloseBehavior::CloseOnClick,
+                        |ui| {
+                            use rona_core::EasingKind;
+                            ui.set_min_width(140.0);
+                            let presets = [
+                                (EasingKind::Linear, "Linear"),
+                                (EasingKind::EaseIn, "Ease In"),
+                                (EasingKind::EaseOut, "Ease Out"),
+                                (EasingKind::EaseInOut, "Ease In Out"),
+                                (EasingKind::EaseOutCubic, "Smooth Out"),
+                                (EasingKind::EaseOutBack, "Overshoot"),
+                                (EasingKind::Spring, "Spring"),
+                                (EasingKind::Hold, "Hold (Step)"),
+                            ];
+                            for (ek, lbl) in presets {
+                                if ui.selectable_label(cur_easing == ek, lbl).clicked() {
+                                    actions.set_keyframe_easing =
+                                        Some((t_idx, clip_id, kf_time, ek));
+                                }
+                            }
+                        },
+                    );
+                }
+
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if symbol_button(ui, "+", false, ButtonSize::Small, "Perbesar timeline")
                         .clicked()
@@ -249,14 +440,12 @@ pub fn show(
                             (ui_state.timeline_px_per_sec / 1.25).max(16.0);
                     }
 
-                    if !is_mobile {
-                        ui.add_space(10.0);
-                        ui.label(
-                            RichText::new(format!("{} klip", total_clips))
-                                .size(11.5)
-                                .color(theme::MUTED_FOREGROUND),
-                        );
-                    }
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(format!("{} klip", total_clips))
+                            .size(11.5)
+                            .color(theme::MUTED_FOREGROUND),
+                    );
                 });
             });
         });
@@ -275,25 +464,25 @@ pub fn show(
     let mut scroll_x = ui.ctx().data_mut(|d| d.get_temp::<f32>(scroll_x_id).unwrap_or(0.0));
     let mut pending_scroll_x: Option<f32> = None;
 
-    // Zoom dengan cubitan layar (Android/touch) atau scroll mouse langsung di area timeline
-    let timeline_area_rect = egui::Rect::from_min_max(
+    // Zoom dengan cubitan layar (Android/touch) atau scroll mouse hanya saat posisi pointer di mistar waktu
+    let ruler_zoom_rect = egui::Rect::from_min_max(
         egui::pos2(sep_rect.min.x + TRACK_HEADER_W, sep_rect.min.y),
-        sep_rect.max,
+        egui::pos2(sep_rect.max.x, sep_rect.min.y + RULER_H),
     );
     let mut zoom_event: Option<(f32, f32)> = None;
     if let Some(mt) = ui.input(|i| i.multi_touch()) {
-        if timeline_area_rect.contains(mt.center_pos) && (mt.zoom_delta - 1.0).abs() > 0.001 {
+        if ruler_zoom_rect.contains(mt.center_pos) && (mt.zoom_delta - 1.0).abs() > 0.001 {
             zoom_event = Some((mt.zoom_delta, mt.center_pos.x));
         }
     }
-    if zoom_event.is_none() && ui.rect_contains_pointer(timeline_area_rect) {
+    if zoom_event.is_none() && ui.rect_contains_pointer(ruler_zoom_rect) {
         let z_delta = ui.input(|i| i.zoom_delta());
         if (z_delta - 1.0).abs() > 0.001 {
             let anchor_x = ui
                 .ctx()
                 .pointer_latest_pos()
                 .map(|p| p.x)
-                .unwrap_or(timeline_area_rect.min.x);
+                .unwrap_or(ruler_zoom_rect.min.x);
             zoom_event = Some((z_delta, anchor_x));
         } else {
             let wheel_y = ui.input(|i| {
@@ -309,7 +498,7 @@ pub fn show(
                     .ctx()
                     .pointer_latest_pos()
                     .map(|p| p.x)
-                    .unwrap_or(timeline_area_rect.min.x);
+                    .unwrap_or(ruler_zoom_rect.min.x);
                 zoom_event = Some((factor, anchor_x));
                 ui.input_mut(|i| {
                     i.smooth_scroll_delta.y = 0.0;
@@ -322,7 +511,7 @@ pub fn show(
         let old_zoom = ui_state.timeline_px_per_sec;
         let new_zoom = (old_zoom * factor).clamp(16.0, 400.0);
         if (new_zoom - old_zoom).abs() > 0.01 {
-            let rel_x = anchor_x - timeline_area_rect.min.x;
+            let rel_x = anchor_x - ruler_zoom_rect.min.x;
             let time_at_anchor = ((rel_x + scroll_x) / old_zoom).max(0.0);
             let new_scroll_x = (time_at_anchor * new_zoom - rel_x).max(0.0);
             ui_state.timeline_px_per_sec = new_zoom;
@@ -337,7 +526,9 @@ pub fn show(
     let minor_step = major_step / sub_divs as f32;
     let show_minor = minor_step * zoom >= 9.0;
 
-    let track_layouts = compute_track_layouts(workspace);
+    let track_layouts = compute_track_layouts(ui.ctx(), ui_state, workspace);
+    ui.ctx()
+        .data_mut(|d| d.remove::<(usize, Uuid)>(egui::Id::new(PRIORITY_CLIP_ID)));
 
     // 2. Baris Ruler Waktu (pinned di atas)
     let (ruler_row_rect, _) =
@@ -553,6 +744,9 @@ pub fn show(
                                     zoom,
                                     scroll_x,
                                     &ui_state.media_items,
+                                    &mut ui_state.timeline_clip_lanes,
+                                    &mut ui_state.monitor_gizmo_active,
+                                    &mut ui_state.mask_gizmo_active,
                                     workspace,
                                     actions,
                                     &mut snap_guide_time,
@@ -621,6 +815,9 @@ fn draw_track_clips(
     zoom: f32,
     scroll_x: f32,
     media_items: &[MediaItemUi],
+    timeline_clip_lanes: &mut HashMap<Uuid, usize>,
+    monitor_gizmo_active: &mut bool,
+    mask_gizmo_active: &mut bool,
     workspace: &ReelWorkspace,
     actions: &mut ReelActions,
     snap_guide_time: &mut Option<f64>,
@@ -630,7 +827,7 @@ fn draw_track_clips(
         return;
     };
 
-    let drag_id = ui.id().with("active_clip_drag");
+    let drag_id = egui::Id::new(ACTIVE_DRAG_ID);
     let mut active_drag = ui.ctx().data_mut(|d| d.get_temp::<ClipDragState>(drag_id));
 
     let snap_threshold_sec = (10.0 / zoom) as f64;
@@ -681,7 +878,39 @@ fn draw_track_clips(
         }
     }
 
-    for (c_idx, clip) in track.children.iter().enumerate() {
+    // Highlight lane target saat klip Overlay/Audio digeser vertikal
+    if t_idx == 0 || t_idx == 2 {
+        if let Some(drag) = active_drag {
+            if drag.track_idx == t_idx && matches!(drag.kind, DragKind::Move) {
+                let target_y = lane_rect.min.y + drag.target_lane as f32 * tl.lane_h;
+                let target_band = egui::Rect::from_min_size(
+                    egui::pos2(lane_rect.min.x, target_y),
+                    Vec2::new(lane_rect.width(), tl.lane_h),
+                );
+                painter.rect_filled(
+                    target_band,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(0x28, 0x28, 0x32, 36),
+                );
+            }
+        }
+    }
+
+    let mut draw_order: Vec<usize> = (0..track.children.len()).collect();
+    if let Some(drag) = active_drag {
+        if drag.track_idx == t_idx {
+            if let Some(pos) = draw_order
+                .iter()
+                .position(|&i| track.children[i].id == drag.clip_id)
+            {
+                let idx = draw_order.remove(pos);
+                draw_order.push(idx);
+            }
+        }
+    }
+
+    for c_idx in draw_order {
+        let clip = &track.children[c_idx];
         if t_idx == 1 && matches!(clip.body, rona_core::RonaBody::Transition { .. }) {
             continue;
         }
@@ -980,6 +1209,8 @@ fn draw_track_clips(
 
         if body_resp.clicked() {
             actions.select_clip = Some((t_idx, c_idx, clip.id));
+            *monitor_gizmo_active = false;
+            *mask_gizmo_active = false;
         }
 
         let started_kind = if left_resp.drag_started() {
@@ -995,6 +1226,8 @@ fn draw_track_clips(
         if let Some(kind) = started_kind {
             if let Some(pos) = ui.ctx().pointer_interact_pos() {
                 actions.select_clip = Some((t_idx, c_idx, clip.id));
+                *monitor_gizmo_active = false;
+                *mask_gizmo_active = false;
                 let reorder_anchor_x = if t_idx == 1
                     && matches!(kind, DragKind::Move)
                     && matches!(clip.body, rona_core::RonaBody::Video { .. })
@@ -1013,6 +1246,7 @@ fn draw_track_clips(
                     orig_in_point: rona_reel::clip_in_point(clip),
                     speed: rona_reel::clip_speed(clip),
                     reorder_anchor_x,
+                    target_lane: lane_idx,
                 });
             }
         }
@@ -1046,6 +1280,24 @@ fn draw_track_clips(
                                 );
                                 *snap_guide_time = guide;
                                 actions.move_clip = Some((t_idx, clip.id, snapped));
+
+                                if t_idx == 0 || t_idx == 2 {
+                                    let other_max_lane = tl
+                                        .clip_lanes
+                                        .iter()
+                                        .filter(|(&id, _)| id != clip.id)
+                                        .map(|(_, &l)| l)
+                                        .max();
+                                    let max_allowed_lane = other_max_lane.map_or(0, |m| m + 1);
+                                    let rel_y = pos.y - lane_rect.min.y;
+                                    let target_lane = ((rel_y / tl.lane_h).floor().max(0.0) as usize)
+                                        .min(max_allowed_lane);
+                                    if target_lane != drag.target_lane {
+                                        let mut updated = drag;
+                                        updated.target_lane = target_lane;
+                                        active_drag = Some(updated);
+                                    }
+                                }
                             }
                             DragKind::TrimLeft => {
                                 let min_dt_by_start = -drag.orig_start_time;
@@ -1105,6 +1357,12 @@ fn draw_track_clips(
                     || right_resp.drag_stopped()
                     || body_resp.drag_stopped()
                 {
+                    if (t_idx == 0 || t_idx == 2) && matches!(drag.kind, DragKind::Move) {
+                        timeline_clip_lanes.insert(clip.id, drag.target_lane);
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(egui::Id::new(PRIORITY_CLIP_ID), (t_idx, clip.id));
+                        });
+                    }
                     active_drag = None;
                 }
             }

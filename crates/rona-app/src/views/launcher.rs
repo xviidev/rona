@@ -47,9 +47,9 @@ const APPS: &[AppCardSpec<ActiveTool>] = &[
     },
 ];
 
-pub fn show(ui: &mut egui::Ui, is_mobile: bool) -> Option<ActiveTool> {
+pub fn show(ui: &mut egui::Ui) -> Option<ActiveTool> {
     let mut selected = None;
-    let pad_x = if is_mobile { 20 } else { 36 };
+    let pad_x = 36;
 
     egui::ScrollArea::vertical().show(ui, |ui| {
         egui::Frame::NONE
@@ -63,7 +63,7 @@ pub fn show(ui: &mut egui::Ui, is_mobile: bool) -> Option<ActiveTool> {
                 ui.spacing_mut().item_spacing.y = 8.0;
                 ui.label(
                     RichText::new("Evetry Rona")
-                        .size(if is_mobile { 24.0 } else { 28.0 })
+                        .size(28.0)
                         .strong()
                         .color(theme::FOREGROUND),
                 );
@@ -94,7 +94,7 @@ pub fn show(ui: &mut egui::Ui, is_mobile: bool) -> Option<ActiveTool> {
                 ui.add_space(10.0);
 
                 let avail_w = ui.available_width();
-                let cols = if !is_mobile && avail_w >= 620.0 { 2 } else { 1 };
+                let cols = if avail_w >= 620.0 { 2 } else { 1 };
                 let gap = 20.0;
                 let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(220.0);
 

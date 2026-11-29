@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Nilai yang dapat diikat (bind) ke parameter eksternal agar satu `.rnf` dapat
+/// Nilai yang dapat diikat (bind) ke parameter eksternal agar satu `.rona` dapat
 /// berfungsi sebagai template, elemen parametrik, maupun teks dinamis.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
@@ -33,6 +33,21 @@ impl<T> Bindable<T> {
     pub fn fallback(&self) -> &T {
         match self {
             Self::Static(v) | Self::Param { fallback: v, .. } => v,
+        }
+    }
+
+    /// Resolver generik untuk tipe kustom apa pun menggunakan fungsi konversi dari `serde_json::Value`.
+    pub fn resolve_with<F>(&self, params: &HashMap<String, serde_json::Value>, convert: F) -> T
+    where
+        T: Clone,
+        F: FnOnce(&serde_json::Value) -> Option<T>,
+    {
+        match self {
+            Self::Static(v) => v.clone(),
+            Self::Param { param, fallback } => params
+                .get(param)
+                .and_then(convert)
+                .unwrap_or_else(|| fallback.clone()),
         }
     }
 }
@@ -91,6 +106,31 @@ impl Bindable<Paint> {
                 fallback.clone()
             }
         }
+    }
+}
+
+impl Bindable<i32> {
+    pub fn resolve_i32(&self, params: &HashMap<String, serde_json::Value>) -> i32 {
+        self.resolve_with(params, |v| v.as_i64().map(|n| n as i32))
+    }
+}
+
+impl Bindable<[f32; 2]> {
+    pub fn resolve_vec2(&self, params: &HashMap<String, serde_json::Value>) -> [f32; 2] {
+        self.resolve_with(params, |v| {
+            let arr = v.as_array()?;
+            if arr.len() >= 2 {
+                Some([arr[0].as_f64()? as f32, arr[1].as_f64()? as f32])
+            } else {
+                None
+            }
+        })
+    }
+}
+
+impl Bindable<serde_json::Value> {
+    pub fn resolve_json(&self, params: &HashMap<String, serde_json::Value>) -> serde_json::Value {
+        self.resolve_with(params, |v| Some(v.clone()))
     }
 }
 
@@ -334,6 +374,73 @@ pub enum FilterEffect {
     Glow { color: String, radius: f32, intensity: f32 },
     Noise { amount: f32, monochrome: bool },
     Lut3D { asset_rel_path: String, intensity: f32 },
+    Adjust(ColorAdjust),
+}
+
+/// Penyesuaian warna dan pencahayaan dasar (Color Adjust) untuk video, gambar, teks, maupun elemen.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ColorAdjust {
+    /// Exposure dalam EV (-2.0 .. 2.0, default 0.0).
+    #[serde(default)]
+    pub exposure: f32,
+    /// Brightness (-1.0 .. 1.0, default 0.0).
+    #[serde(default)]
+    pub brightness: f32,
+    /// Contrast (-1.0 .. 1.0, default 0.0).
+    #[serde(default)]
+    pub contrast: f32,
+    /// Saturation (-1.0 .. 1.0, default 0.0).
+    #[serde(default)]
+    pub saturation: f32,
+    /// Vibrance (-1.0 .. 1.0, default 0.0).
+    #[serde(default)]
+    pub vibrance: f32,
+    /// Temperature hangat/dingin (-1.0 .. 1.0, default 0.0).
+    #[serde(default)]
+    pub temperature: f32,
+    /// Tint hijau/magenta (-1.0 .. 1.0, default 0.0).
+    #[serde(default)]
+    pub tint: f32,
+    /// Highlights (-1.0 .. 1.0, default 0.0).
+    #[serde(default)]
+    pub highlights: f32,
+    /// Shadows (-1.0 .. 1.0, default 0.0).
+    #[serde(default)]
+    pub shadows: f32,
+    /// Whites (-1.0 .. 1.0, default 0.0).
+    #[serde(default)]
+    pub whites: f32,
+    /// Blacks (-1.0 .. 1.0, default 0.0).
+    #[serde(default)]
+    pub blacks: f32,
+    /// Fade / angkat titik hitam (0.0 .. 1.0, default 0.0).
+    #[serde(default)]
+    pub fade: f32,
+    /// Clarity / kontras lokal (-1.0 .. 1.0, default 0.0).
+    #[serde(default)]
+    pub clarity: f32,
+    /// Sharpen (0.0 .. 1.0, default 0.0).
+    #[serde(default)]
+    pub sharpen: f32,
+}
+
+impl ColorAdjust {
+    pub fn is_neutral(&self) -> bool {
+        self.exposure.abs() < 1e-4
+            && self.brightness.abs() < 1e-4
+            && self.contrast.abs() < 1e-4
+            && self.saturation.abs() < 1e-4
+            && self.vibrance.abs() < 1e-4
+            && self.temperature.abs() < 1e-4
+            && self.tint.abs() < 1e-4
+            && self.highlights.abs() < 1e-4
+            && self.shadows.abs() < 1e-4
+            && self.whites.abs() < 1e-4
+            && self.blacks.abs() < 1e-4
+            && self.fade.abs() < 1e-4
+            && self.clarity.abs() < 1e-4
+            && self.sharpen.abs() < 1e-4
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -345,12 +452,25 @@ pub enum MaskKind {
     InvertedAlpha,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskCombineMode {
+    #[default]
+    Add,
+    Subtract,
+    Intersect,
+}
+
 /// Spesifikasi masking menggunakan node lain.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MaskSpec {
     pub mask_node_id: Option<Uuid>,
     #[serde(default)]
     pub kind: MaskKind,
+    #[serde(default)]
+    pub mode: MaskCombineMode,
+    #[serde(default)]
+    pub feather: f32,
 }
 
 /// Pemotongan tepi ternormalisasi (0.0 .. 1.0).
@@ -380,13 +500,15 @@ pub struct RonaStyle {
     #[serde(default)]
     pub filters: Vec<FilterEffect>,
     #[serde(default)]
+    pub adjust: Option<ColorAdjust>,
+    #[serde(default)]
     pub corner_radius: [f32; 4],
     #[serde(default)]
     pub clip_content: bool,
     #[serde(default)]
     pub crop: Option<CropRect>,
     #[serde(default)]
-    pub mask: Option<MaskSpec>,
+    pub masks: Vec<MaskSpec>,
 }
 
 impl Default for RonaStyle {
@@ -399,15 +521,16 @@ impl Default for RonaStyle {
             drop_shadows: Vec::new(),
             inner_shadows: Vec::new(),
             filters: Vec::new(),
+            adjust: None,
             corner_radius: [0.0; 4],
             clip_content: false,
             crop: None,
-            mask: None,
+            masks: Vec::new(),
         }
     }
 }
 
-/// Definisi parameter yang diekspos oleh dokumen `.rnf` (template / elemen / efek).
+/// Definisi parameter yang diekspos oleh dokumen `.rona` (template / elemen / efek).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParamDef {
     pub key: String,

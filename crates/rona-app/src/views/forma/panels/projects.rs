@@ -1,7 +1,9 @@
+use crate::components::button::full_width_button;
+use crate::components::icons::Icon;
+use crate::components::panel::section_card;
 use crate::state::FormaActions;
 use crate::theme;
-use crate::views::forma::panels::section_card;
-use egui::{CornerRadius, RichText, Stroke, Vec2};
+use egui::RichText;
 use rona_forma::FormaWorkspace;
 
 pub fn show(
@@ -22,66 +24,30 @@ pub fn show(
                 .size(11.5)
                 .color(theme::MUTED_FOREGROUND),
         );
-        if ui
-            .add(
-                egui::Button::new(
-                    RichText::new("Simpan Proyek (.rnf)")
-                        .size(12.0)
-                        .color(theme::FOREGROUND),
-                )
-                .fill(theme::INPUT)
-                .stroke(Stroke::new(1.0, theme::BORDER))
-                .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-                .min_size(Vec2::new(avail_w - 28.0, 32.0)),
-            )
+        let btn_w = avail_w - 28.0;
+        if full_width_button(ui, Some(Icon::Folder), "Simpan Proyek (.rona)", false, btn_w, 32.0)
             .clicked()
         {
             actions.save_rnf = true;
         }
-        if ui
-            .add(
-                egui::Button::new(
-                    RichText::new("Buka Proyek (.rnf)")
-                        .size(12.0)
-                        .color(theme::FOREGROUND),
-                )
-                .fill(theme::INPUT)
-                .stroke(Stroke::new(1.0, theme::BORDER))
-                .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-                .min_size(Vec2::new(avail_w - 28.0, 32.0)),
-            )
+        if full_width_button(ui, Some(Icon::Upload), "Buka Proyek (.rona)", false, btn_w, 32.0)
             .clicked()
         {
             actions.open_rnf = true;
         }
-        if ui
-            .add(
-                egui::Button::new(
-                    RichText::new("Ekspor Halaman ke PNG")
-                        .size(12.0)
-                        .strong()
-                        .color(theme::PRIMARY_FOREGROUND),
-                )
-                .fill(theme::PRIMARY)
-                .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-                .min_size(Vec2::new(avail_w - 28.0, 32.0)),
-            )
-            .clicked()
+        if full_width_button(
+            ui,
+            Some(Icon::Upload),
+            "Ekspor Halaman ke PNG",
+            true,
+            btn_w,
+            32.0,
+        )
+        .clicked()
         {
             actions.export_png = true;
         }
-        if ui
-            .add(
-                egui::Button::new(
-                    RichText::new("Buat Proyek Baru")
-                        .size(12.0)
-                        .color(theme::MUTED_FOREGROUND),
-                )
-                .fill(theme::INPUT)
-                .stroke(Stroke::new(1.0, theme::BORDER))
-                .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-                .min_size(Vec2::new(avail_w - 28.0, 30.0)),
-            )
+        if full_width_button(ui, Some(Icon::Plus), "Buat Proyek Baru", false, btn_w, 30.0)
             .clicked()
         {
             actions.new_project = true;
