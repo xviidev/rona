@@ -1,0 +1,78 @@
+diff --git a/crates/rona-render/src/gpu.rs b/crates/rona-render/src/gpu.rs
+index 2cc3a67..4bdc8af 100644
+--- a/crates/rona-render/src/gpu.rs
++++ b/crates/rona-render/src/gpu.rs
+@@ -2037,7 +2037,7 @@ impl WgpuShaderRunner {
+             return Err("Transition buffer too small".to_string());
+         }
+         let custom_direct = kind == TransitionKind::CustomWgsl
+-            && custom_wgsl.is_some_and(|s| !s.trim().is_empty());
++            && custom_wgsl.is_some_and(|s| s.contains("@binding(3)"));
+         let wgsl = if custom_direct {
+             custom_wgsl.unwrap()
+         } else {
+@@ -2133,6 +2133,64 @@ impl WgpuShaderRunner {
+             }
+             self.queue.submit(Some(encoder.finish()));
+         }
++        if kind == TransitionKind::CustomWgsl && !custom_direct {
++            if let Some(custom_src) = custom_wgsl.filter(|s| !s.trim().is_empty()) {
++                let has_extra = custom_src.contains("@binding(2)");
++                let custom_pipe = self.get_or_compile_pipeline(custom_src, has_extra, false, false);
++                let guard = self
++                    .scratch_buffers
++                    .lock()
++                    .map_err(|_| "WGSL scratch lock poisoned".to_string())?;
++                let bufs = guard.as_ref().ok_or("Scratch buffers missing")?;
++                let params: [f32; 4] = [w as f32, h as f32, 0.0, progress.clamp(0.0, 1.0)];
++                self.queue
++                    .write_buffer(&bufs.param_buf, 0, bytemuck::cast_slice(&params));
++                let mut bg_entries = vec![
++                    wgpu::BindGroupEntry {
++                        binding: 0,
++                        resource: bufs.pixel_buf.as_entire_binding(),
++                    },
++                    wgpu::BindGroupEntry {
++                        binding: 1,
++                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
++                            buffer: &bufs.param_buf,
++                            offset: 0,
++                            size: std::num::NonZeroU64::new(16),
++                        }),
++                    },
++                ];
++                if has_extra {
++                    bg_entries.push(wgpu::BindGroupEntry {
++                        binding: 2,
++                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
++                            buffer: &bufs.extra_buf,
++                            offset: 0,
++                            size: std::num::NonZeroU64::new(64),
++                        }),
++                    });
++                }
++                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
++                    label: Some("rona_accum_tr_custom_1buf_bg"),
++                    layout: &custom_pipe.0,
++                    entries: &bg_entries,
++                });
++                let mut encoder =
++                    self.device
++                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
++                            label: Some("rona_accum_tr_custom_1buf_enc"),
++                        });
++                {
++                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
++                        label: Some("rona_accum_tr_custom_1buf_pass"),
++                        timestamp_writes: None,
++                    });
++                    pass.set_pipeline(&custom_pipe.1);
++                    pass.set_bind_group(0, &bg, &[]);
++                    pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
++                }
++                self.queue.submit(Some(encoder.finish()));
++            }
++        }
+         if !post_filters.is_empty() {
+             self.dispatch_filters_in_place(w, h, needed, post_filters)?;
+         }

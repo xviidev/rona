@@ -1,0 +1,13 @@
+diff --git a/crates/rona-app/src/main.rs b/crates/rona-app/src/main.rs
+index 539625b..7803a86 100644
+--- a/crates/rona-app/src/main.rs
++++ b/crates/rona-app/src/main.rs
+@@ -1134,7 +1134,7 @@ impl RonaApp {
+             || clip_needs_fx(&ca)
+             || clip_needs_fx(&cb);
+ 
+-        if use_gpu_transition {
++        if use_gpu_transition || self.gpu_preview.is_some() {
+             if let (Some((ba, bytes_a)), Some((bb, bytes_b))) = (&hit_a, &hit_b) {
+                 let prep_buf = |clip: &rona_core::Rona,
+                                 slot: &Option<(Uuid, RealMediaAsset, f64, bool)>,
