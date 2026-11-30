@@ -27,6 +27,26 @@ pub fn color_picker_field(
     label: &str,
     current_hex: &str,
 ) -> Option<String> {
+    color_picker_field_inner(ui, id_salt, label, current_hex, false)
+}
+
+/// Varian pemilih warna dengan dukungan kanal Alpha (`#RRGGBBAA`) dan slider opasitas.
+pub fn color_picker_field_rgba(
+    ui: &mut egui::Ui,
+    id_salt: impl Hash + std::fmt::Debug,
+    label: &str,
+    current_hex: &str,
+) -> Option<String> {
+    color_picker_field_inner(ui, id_salt, label, current_hex, true)
+}
+
+fn color_picker_field_inner(
+    ui: &mut egui::Ui,
+    id_salt: impl Hash + std::fmt::Debug,
+    label: &str,
+    current_hex: &str,
+    allow_alpha: bool,
+) -> Option<String> {
     let mut result: Option<String> = None;
     let base_id = ui.scope_id().with(id_salt);
     let open_id = base_id.with("open");
@@ -41,8 +61,12 @@ pub fn color_picker_field(
         .ctx()
         .data(|d| d.get_temp::<EyedropperState>(drop_id).unwrap_or_default());
 
-    let rgba = parse_hex_color32(current_hex);
-    let cur_rgb = [rgba.r(), rgba.g(), rgba.b()];
+    let [cr, cg, cb, mut cur_alpha] = parse_hex_rgba(current_hex);
+    if !allow_alpha {
+        cur_alpha = 255;
+    }
+    let rgba = Color32::from_rgba_unmultiplied(cr, cg, cb, cur_alpha);
+    let cur_rgb = [cr, cg, cb];
     let mut hsv = ui
         .ctx()
         .data(|d| d.get_temp::<HsvState>(hsv_id))
@@ -99,6 +123,9 @@ pub fn color_picker_field(
                         // Swatch (klik untuk buka/tutup picker)
                         let (sw_rect, sw_resp) =
                             ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::click());
+                        if allow_alpha && cur_alpha < 255 {
+                            paint_checkerboard(ui.painter(), sw_rect, 4.5);
+                        }
                         ui.painter().rect(
                             sw_rect,
                             CornerRadius::same(4),
@@ -118,27 +145,28 @@ pub fn color_picker_field(
                         }
 
                         // Input Hex aktif langsung di baris utama
+                        let hex_w = if allow_alpha { 78.0 } else { 66.0 };
                         let hex_edit = ui.add_sized(
-                            Vec2::new(66.0, 20.0),
+                            Vec2::new(hex_w, 20.0),
                             egui::TextEdit::singleline(&mut hex_buf)
                                 .frame(egui::Frame::NONE)
                                 .font(egui::TextStyle::Monospace)
                                 .align(egui::Align2::LEFT_CENTER),
                         );
                         if !hex_edit.has_focus() {
-                            hex_buf = current_hex.to_ascii_uppercase();
+                            hex_buf = format_hex_color(cur_rgb, cur_alpha, allow_alpha).to_ascii_uppercase();
                         }
                         if hex_edit.changed() {
-                            if let Some(valid) = normalize_hex_input(&hex_buf) {
+                            if let Some(valid) = normalize_hex_input(&hex_buf, allow_alpha) {
                                 result = Some(valid);
                             }
                         }
                         if hex_edit.lost_focus() {
-                            if let Some(valid) = normalize_hex_input(&hex_buf) {
+                            if let Some(valid) = normalize_hex_input(&hex_buf, allow_alpha) {
                                 hex_buf = valid.to_ascii_uppercase();
                                 result = Some(valid);
                             } else {
-                                hex_buf = current_hex.to_ascii_uppercase();
+                                hex_buf = format_hex_color(cur_rgb, cur_alpha, allow_alpha).to_ascii_uppercase();
                             }
                         }
                     });
@@ -162,7 +190,7 @@ pub fn color_picker_field(
             drop_state.active = false;
             drop_state.armed = false;
         } else if let Some(sampled) = sample_screen_pixel_under_cursor() {
-            let sampled_hex = format!("#{:02x}{:02x}{:02x}", sampled.r(), sampled.g(), sampled.b());
+            let sampled_hex = format_hex_color([sampled.r(), sampled.g(), sampled.b()], cur_alpha, allow_alpha);
 
             if let Some(p) = ui.ctx().pointer_latest_pos() {
                 let hud_center = Pos2::new(p.x + 50.0, p.y - 26.0);
@@ -234,10 +262,7 @@ pub fn color_picker_field(
                         hsv.v = (1.0 - (pos.y - sv_rect.min.y) / sv_rect.height()).clamp(0.0, 1.0);
                         let new_rgb = hsv_to_rgb(hsv.h, hsv.s, hsv.v);
                         hsv.last_rgb = new_rgb;
-                        result = Some(format!(
-                            "#{:02x}{:02x}{:02x}",
-                            new_rgb[0], new_rgb[1], new_rgb[2]
-                        ));
+                        result = Some(format_hex_color(new_rgb, cur_alpha, allow_alpha));
                     }
                 }
 
@@ -318,6 +343,63 @@ pub fn color_picker_field(
                 },
                 );
 
+                // 2b. Bar Opasitas (Alpha) khusus mode RGBA
+                if allow_alpha {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(inner_w, 20.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let alpha_h = 12.0_f32;
+                            let alpha_r = alpha_h * 0.5;
+                            let alpha_w = (inner_w - 42.0).max(60.0);
+                            let (a_rect, a_resp) = ui.allocate_exact_size(
+                                Vec2::new(alpha_w, alpha_h),
+                                egui::Sense::click_and_drag(),
+                            );
+                            paint_checkerboard(ui.painter(), a_rect, 4.0);
+                            paint_alpha_bar(ui.painter(), a_rect, hsv.last_rgb);
+                            paint_rounded_corner_mask(ui.painter(), a_rect, alpha_r, theme::SIDEBAR);
+                            ui.painter().rect_stroke(
+                                a_rect,
+                                CornerRadius::same(alpha_r as u8),
+                                Stroke::new(1.0, theme::BORDER),
+                                egui::StrokeKind::Inside,
+                            );
+
+                            if a_resp.dragged() || a_resp.clicked() {
+                                if let Some(pos) = a_resp.interact_pointer_pos() {
+                                    let t = ((pos.x - a_rect.min.x) / a_rect.width()).clamp(0.0, 1.0);
+                                    cur_alpha = (t * 255.0).round().clamp(0.0, 255.0) as u8;
+                                    result = Some(format_hex_color(hsv.last_rgb, cur_alpha, true));
+                                }
+                            }
+
+                            let a_t = cur_alpha as f32 / 255.0;
+                            let a_x = a_rect.min.x + a_t * a_rect.width();
+                            ui.painter().circle(
+                                Pos2::new(a_x, a_rect.center().y),
+                                6.5,
+                                Color32::from_rgba_unmultiplied(
+                                    hsv.last_rgb[0],
+                                    hsv.last_rgb[1],
+                                    hsv.last_rgb[2],
+                                    cur_alpha,
+                                ),
+                                Stroke::new(2.0, Color32::WHITE),
+                            );
+
+                            let pct = (a_t * 100.0).round() as u32;
+                            ui.label(
+                                RichText::new(format!("{pct}%"))
+                                    .size(10.5)
+                                    .monospace()
+                                    .color(theme::MUTED_FOREGROUND),
+                            );
+                        },
+                    );
+                }
+
                 // 3. Preset Warna Cepat
                 let presets = [
                     "#ffffff", "#0c0c0f", "#3b82f6", "#fbbf24", "#ef4444", "#10b981", "#a855f7",
@@ -348,7 +430,8 @@ pub fn color_picker_field(
                             egui::StrokeKind::Inside,
                         );
                         if presp.clicked() {
-                            result = Some(preset.to_string());
+                            let [pr, pg, pb, _] = parse_hex_rgba(preset);
+                            result = Some(format_hex_color([pr, pg, pb], cur_alpha, allow_alpha));
                         }
                     }
                 });
@@ -359,10 +442,24 @@ pub fn color_picker_field(
     result
 }
 
-fn normalize_hex_input(raw: &str) -> Option<String> {
+fn format_hex_color(rgb: [u8; 3], alpha: u8, allow_alpha: bool) -> String {
+    if allow_alpha {
+        format!("#{:02x}{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2], alpha)
+    } else {
+        format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
+    }
+}
+
+fn normalize_hex_input(raw: &str, allow_alpha: bool) -> Option<String> {
     let s = raw.trim().trim_start_matches('#');
-    if s.len() == 6 && s.chars().all(|c| c.is_ascii_hexdigit()) {
+    if allow_alpha && s.len() == 8 && s.chars().all(|c| c.is_ascii_hexdigit()) {
         Some(format!("#{}", s.to_ascii_lowercase()))
+    } else if s.len() == 6 && s.chars().all(|c| c.is_ascii_hexdigit()) {
+        if allow_alpha {
+            Some(format!("#{}ff", s.to_ascii_lowercase()))
+        } else {
+            Some(format!("#{}", s.to_ascii_lowercase()))
+        }
     } else if s.len() == 3 && s.chars().all(|c| c.is_ascii_hexdigit()) {
         let mut out = String::from("#");
         for c in s.chars() {
@@ -370,10 +467,47 @@ fn normalize_hex_input(raw: &str) -> Option<String> {
             out.push(lc);
             out.push(lc);
         }
+        if allow_alpha {
+            out.push_str("ff");
+        }
         Some(out)
     } else {
         None
     }
+}
+
+fn paint_checkerboard(painter: &egui::Painter, rect: egui::Rect, cell: f32) {
+    let cols = (rect.width() / cell).ceil().max(1.0) as i32;
+    let rows = (rect.height() / cell).ceil().max(1.0) as i32;
+    let light = Color32::from_rgb(0x4a, 0x4a, 0x56);
+    let dark = Color32::from_rgb(0x28, 0x28, 0x30);
+    for r in 0..rows {
+        for c in 0..cols {
+            let x0 = rect.min.x + c as f32 * cell;
+            let y0 = rect.min.y + r as f32 * cell;
+            let x1 = (x0 + cell).min(rect.max.x);
+            let y1 = (y0 + cell).min(rect.max.y);
+            let col = if (r + c) % 2 == 0 { light } else { dark };
+            painter.rect_filled(
+                egui::Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1)),
+                0.0,
+                col,
+            );
+        }
+    }
+}
+
+fn paint_alpha_bar(painter: &egui::Painter, rect: egui::Rect, rgb: [u8; 3]) {
+    let mut mesh = Mesh::default();
+    let left_col = Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], 0);
+    let right_col = Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], 255);
+    mesh.colored_vertex(rect.left_top(), left_col);
+    mesh.colored_vertex(rect.right_top(), right_col);
+    mesh.colored_vertex(rect.right_bottom(), right_col);
+    mesh.colored_vertex(rect.left_bottom(), left_col);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 fn paint_rounded_corner_mask(
@@ -526,16 +660,27 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
     ]
 }
 
-pub fn parse_hex_color32(hex: &str) -> Color32 {
+pub fn parse_hex_rgba(hex: &str) -> [u8; 4] {
     let s = hex.trim().trim_start_matches('#');
-    if s.len() >= 6 {
+    if s.len() >= 8 {
         let r = u8::from_str_radix(&s[0..2], 16).unwrap_or(255);
         let g = u8::from_str_radix(&s[2..4], 16).unwrap_or(255);
         let b = u8::from_str_radix(&s[4..6], 16).unwrap_or(255);
-        Color32::from_rgb(r, g, b)
+        let a = u8::from_str_radix(&s[6..8], 16).unwrap_or(255);
+        [r, g, b, a]
+    } else if s.len() >= 6 {
+        let r = u8::from_str_radix(&s[0..2], 16).unwrap_or(255);
+        let g = u8::from_str_radix(&s[2..4], 16).unwrap_or(255);
+        let b = u8::from_str_radix(&s[4..6], 16).unwrap_or(255);
+        [r, g, b, 255]
     } else {
-        Color32::WHITE
+        [255, 255, 255, 255]
     }
+}
+
+pub fn parse_hex_color32(hex: &str) -> Color32 {
+    let [r, g, b, a] = parse_hex_rgba(hex);
+    Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 
 #[allow(dead_code)]

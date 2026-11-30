@@ -34,6 +34,24 @@ impl ZeroCopyGpuPreview {
         })
     }
 
+    /// Mengembalikan tekstur slot yang sudah ter-cache tanpa perlu mengevaluasi `RenderPlan` ulang.
+    pub fn get_cached_slot(
+        &self,
+        slot_name: &str,
+        cache_key: u64,
+        out_w: u32,
+        out_h: u32,
+    ) -> Option<(egui::TextureId, u32, u32)> {
+        let w = out_w.max(1);
+        let h = out_h.max(1);
+        let slot = self.slots.get(slot_name)?;
+        if slot.width == w && slot.height == h && slot.key == cache_key {
+            Some((slot.tex_id, w, h))
+        } else {
+            None
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn render_plan_slot(
         &mut self,

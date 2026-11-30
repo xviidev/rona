@@ -1,0 +1,313 @@
+mod adjust;
+mod animate;
+mod audio;
+mod basic;
+mod curve;
+mod input;
+mod properties;
+mod transition;
+
+use crate::components::panel::{empty_state, panel_content, panel_tab, panel_tabs};
+use crate::state::{ReelActions, ReelUiState};
+use egui::Margin;
+use rona_core::{Rona, RonaBody};
+use rona_reel::ReelWorkspace;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InspectorTab {
+    Dasar,
+    Mask,
+    Input,
+    Adjust,
+    Suara,
+    Animasi,
+    Properti,
+}
+
+impl InspectorTab {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Dasar => "Dasar",
+            Self::Mask => "Mask",
+            Self::Input => "Input",
+            Self::Adjust => "Sesuaikan",
+            Self::Suara => "Suara",
+            Self::Animasi => "Animasi",
+            Self::Properti => "Properti",
+        }
+    }
+}
+
+pub fn panel_title_for_selection(
+    workspace: &ReelWorkspace,
+    ui_state: &ReelUiState,
+) -> &'static str {
+    if ui_state.keyframe_curve_mode && curve::active_keyframe_ease_target(workspace).is_some() {
+        return "Kurva Keyframe";
+    }
+    let Some((t_idx, clip)) = workspace
+        .selected_clip_id
+        .and_then(|id| workspace.find_clip(id))
+    else {
+        return "Properti";
+    };
+
+    match &clip.body {
+        RonaBody::Transition { .. } => "Transisi",
+        RonaBody::Text(_) => "Teks",
+        RonaBody::Image { .. } => "Foto",
+        RonaBody::Audio { .. } => "Audio",
+        RonaBody::Video { .. } => "Video",
+        _ => match t_idx {
+            0 => "Elemen",
+            1 => "Video",
+            _ => "Audio",
+        },
+    }
+}
+
+fn tabs_for_clip(t_idx: usize, clip: &Rona) -> &'static [InspectorTab] {
+    match &clip.body {
+        RonaBody::Video { .. } => &[
+            InspectorTab::Dasar,
+            InspectorTab::Mask,
+            InspectorTab::Adjust,
+            InspectorTab::Suara,
+            InspectorTab::Animasi,
+            InspectorTab::Properti,
+        ],
+        RonaBody::Image { .. } => &[
+            InspectorTab::Dasar,
+            InspectorTab::Mask,
+            InspectorTab::Adjust,
+            InspectorTab::Animasi,
+            InspectorTab::Properti,
+        ],
+        RonaBody::Audio { .. } => &[InspectorTab::Suara, InspectorTab::Properti],
+        RonaBody::Transition { .. } => &[],
+        RonaBody::ComponentRef { .. } => &[
+            InspectorTab::Dasar,
+            InspectorTab::Mask,
+            InspectorTab::Input,
+            InspectorTab::Animasi,
+            InspectorTab::Properti,
+        ],
+        _ => match t_idx {
+            1 => &[
+                InspectorTab::Dasar,
+                InspectorTab::Mask,
+                InspectorTab::Adjust,
+                InspectorTab::Suara,
+                InspectorTab::Animasi,
+                InspectorTab::Properti,
+            ],
+            2 => &[InspectorTab::Suara, InspectorTab::Properti],
+            _ => &[
+                InspectorTab::Dasar,
+                InspectorTab::Mask,
+                InspectorTab::Animasi,
+                InspectorTab::Properti,
+            ],
+        },
+    }
+}
+
+pub fn show(
+    ui: &mut egui::Ui,
+    ui_state: &mut ReelUiState,
+    workspace: &ReelWorkspace,
+    actions: &mut ReelActions,
+) {
+    let found = workspace
+        .selected_clip_id
+        .and_then(|id| workspace.find_clip(id));
+
+    if ui_state.keyframe_curve_mode {
+        if let Some((t_idx, clip_id, kf_time, cur_easing)) =
+            curve::active_keyframe_ease_target(workspace)
+        {
+            if let Some((_, clip)) = workspace.find_clip(clip_id) {
+                curve::show(ui, ui_state, t_idx, clip, kf_time, &cur_easing, actions);
+                return;
+            }
+        }
+        ui_state.keyframe_curve_mode = false;
+    }
+
+    let Some((t_idx, clip)) = found else {
+        egui::Frame::NONE
+            .inner_margin(Margin::symmetric(14, 12))
+            .show(ui, |ui| {
+                let avail_w = ui.available_width().max(180.0);
+                empty_state(
+                    ui,
+                    avail_w,
+                    "Belum Ada Klip Terpilih",
+                    Some("Klik bar klip di timeline atau klik elemen/video di canvas untuk mengedit properti."),
+                );
+            });
+        return;
+    };
+
+    let tabs = tabs_for_clip(t_idx, clip);
+    if tabs.is_empty() {
+        // Transisi: langsung tampilkan kartu transisi tanpa tab memakai panel_content standar
+        panel_content(ui, ("transition_inspector_scroll", clip.id), |ui, _avail_w| {
+            transition::show(ui, t_idx, clip, actions);
+        });
+        return;
+    }
+
+    let tab_state_id = ui.scope_id().with(("inspector_tab", clip.id));
+    let mut active_tab = ui
+        .ctx()
+        .data(|d| d.get_temp::<InspectorTab>(tab_state_id))
+        .unwrap_or(tabs[0]);
+    if !tabs.contains(&active_tab) {
+        active_tab = tabs[0];
+    }
+
+    panel_tabs(ui, ("inspector_tabs", clip.id), |ui| {
+        for &tab in tabs {
+            if panel_tab(ui, None, tab.label(), active_tab == tab) {
+                active_tab = tab;
+                if tab == InspectorTab::Mask {
+                    ui_state.mask_gizmo_active = true;
+                    ui_state.monitor_gizmo_active = false;
+                } else {
+                    ui_state.mask_gizmo_active = false;
+                }
+            }
+        }
+    });
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(tab_state_id, active_tab));
+
+    panel_content(ui, ("inspector_scroll", clip.id, active_tab as u8), |ui, avail_w| {
+        match active_tab {
+            InspectorTab::Dasar => {
+                basic::show(ui, avail_w, t_idx, clip, workspace, ui_state, actions);
+            }
+            InspectorTab::Mask => {
+                super::mask::show_mask_tab(ui, t_idx, clip, workspace, ui_state, actions);
+            }
+            InspectorTab::Input => {
+                input::show(ui, avail_w, t_idx, clip, &ui_state.elements, actions);
+            }
+            InspectorTab::Adjust => {
+                adjust::show(ui, avail_w, t_idx, clip, actions);
+            }
+            InspectorTab::Suara => {
+                audio::show(ui, avail_w, t_idx, clip, workspace, actions);
+            }
+            InspectorTab::Animasi => {
+                animate::show(ui, avail_w, t_idx, clip, workspace, actions);
+            }
+            InspectorTab::Properti => {
+                properties::show(ui, avail_w, t_idx, clip, ui_state);
+            }
+        }
+    });
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::components::panel::panel_right;
+
+    #[test]
+    fn right_panel_width_stays_fixed_across_all_tabs_and_curve_mode() {
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+
+        let mut ws = ReelWorkspace::default();
+        let mut clip = rona_core::Rona::new(
+            rona_core::RonaKind::Clip,
+            "Video Klip Dengan Nama Yang Cukup Panjang Sekali.mp4",
+            rona_core::RonaBody::Video {
+                asset_id: None,
+                src: rona_core::Bindable::Static("test.mp4".to_string()),
+                width: 1920.0,
+                height: 1080.0,
+                fit: rona_core::MediaFit::Contain,
+                in_point: 0.0,
+                speed: 1.0,
+                volume: 1.0,
+                muted: false,
+                freeze_frame: None,
+                loop_media: false,
+                reversed: false,
+            },
+        );
+        clip.timing.duration = Some(10.0);
+        clip.anim.keyframes.push(rona_core::Keyframe::at(0.0));
+        clip.anim.keyframes.push(rona_core::Keyframe::at(2.0));
+        let clip_id = clip.id;
+        ws.root.children[1].children.push(clip);
+        ws.selected_clip_id = Some(clip_id);
+
+        let all_tabs = [
+            InspectorTab::Dasar,
+            InspectorTab::Mask,
+            InspectorTab::Adjust,
+            InspectorTab::Suara,
+            InspectorTab::Animasi,
+            InspectorTab::Properti,
+        ];
+
+        let mut ui_state = ReelUiState::default();
+        for tab in all_tabs {
+            for frame in 0..3 {
+                let mut actions = ReelActions::default();
+                let mut panel_w = 0.0_f32;
+                let mut out = ctx.run_ui(raw_input.clone(), |ui| {
+                    panel_right(ui, "reel_inspector_panel", "Video", 300.0, |ui| {
+                        let tab_state_id = ui.scope_id().with(("inspector_tab", clip_id));
+                        ui.ctx().data_mut(|d| d.insert_temp(tab_state_id, tab));
+                        show(ui, &mut ui_state, &ws, &mut actions);
+                        panel_w = ui.max_rect().width();
+                    });
+                });
+                out.textures_delta.clear();
+                if frame == 2 {
+                    assert!(
+                        (panel_w - 300.0).abs() < 0.5,
+                        "tab {:?} mengubah lebar panel kanan menjadi {}",
+                        tab,
+                        panel_w
+                    );
+                }
+            }
+        }
+
+        // Verifikasi mode Kurva Keyframe juga tetap tepat 300px
+        ui_state.keyframe_curve_mode = true;
+        for frame in 0..3 {
+            let mut actions = ReelActions::default();
+            let mut panel_w = 0.0_f32;
+            let mut out = ctx.run_ui(raw_input.clone(), |ui| {
+                let title = panel_title_for_selection(&ws, &ui_state);
+                assert_eq!(title, "Kurva Keyframe");
+                panel_right(ui, "reel_inspector_panel", title, 300.0, |ui| {
+                    show(ui, &mut ui_state, &ws, &mut actions);
+                    panel_w = ui.max_rect().width();
+                });
+            });
+            out.textures_delta.clear();
+            if frame == 2 {
+                assert!(
+                    (panel_w - 300.0).abs() < 0.5,
+                    "mode Kurva Keyframe mengubah lebar panel kanan menjadi {}",
+                    panel_w
+                );
+            }
+        }
+    }
+}

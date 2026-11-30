@@ -17,12 +17,12 @@ pub fn panel(
         .show_separator_line(false)
         .frame(egui::Frame::NONE.fill(theme::SIDEBAR).inner_margin(Margin::same(0)))
         .show(ui, |ui| {
-            panel_body(ui, title, on_close, add_contents);
+            panel_body(ui, title, Some(on_close), add_contents);
         });
     theme::draw_panel_border(ui.ctx(), &resp.response, theme::EdgeSide::Right);
 }
 
-/// Kontainer Panel kanan standar (Inspector / Properti).
+/// Kontainer Panel kanan standar (Inspector / Properti), memakai `panel_body` yang sama dengan panel kiri.
 pub fn panel_right(
     ui: &mut egui::Ui,
     id: &'static str,
@@ -36,36 +36,29 @@ pub fn panel_right(
         .show_separator_line(false)
         .frame(egui::Frame::NONE.fill(theme::SIDEBAR).inner_margin(Margin::same(0)))
         .show(ui, |ui| {
-            ui.set_clip_rect(ui.max_rect());
-            ui.set_max_width(width);
-            ui.allocate_ui_with_layout(
+            let fixed_rect = egui::Rect::from_min_size(
+                ui.max_rect().min,
                 Vec2::new(width, ui.available_height()),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.set_max_width(width);
-                    let (header_rect, _) = ui.allocate_exact_size(
-                        Vec2::new(width, 48.0),
-                        egui::Sense::hover(),
-                    );
-                    ui.painter_at(header_rect).text(
-                        egui::pos2(header_rect.min.x + 16.0, header_rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        title,
-                        egui::FontId::proportional(14.0),
-                        theme::FOREGROUND,
-                    );
-                    add_contents(ui);
-                },
             );
+            let mut child_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(fixed_rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            child_ui.set_clip_rect(fixed_rect);
+            child_ui.set_min_width(width);
+            child_ui.set_max_width(width);
+            panel_body(&mut child_ui, title, None, add_contents);
+            ui.allocate_rect(fixed_rect, egui::Sense::hover());
         });
     theme::draw_panel_border(ui.ctx(), &resp.response, theme::EdgeSide::Left);
 }
 
-/// Isi Panel dengan header 48px dan tombol tutup `x`.
+/// Isi Panel standar dengan header 48px dan tombol tutup `x` opsional.
 pub fn panel_body(
     ui: &mut egui::Ui,
     title: &str,
-    on_close: &mut bool,
+    on_close: Option<&mut bool>,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
     let (header_rect, _) =
@@ -80,26 +73,29 @@ pub fn panel_body(
         theme::FOREGROUND,
     );
 
-    let close_rect = egui::Rect::from_center_size(
-        egui::pos2(header_rect.max.x - 26.0, header_rect.center().y),
-        Vec2::splat(28.0),
-    );
-    let close_resp = ui.interact(close_rect, ui.scope_id().with("panel_close"), egui::Sense::click());
-    let hover_t = ui.ctx().animate_bool(close_resp.id, close_resp.hovered());
-    let bg = theme::lerp_color(Color32::TRANSPARENT, theme::HOVER_SURFACE, hover_t);
-    let tint = theme::lerp_color(theme::MUTED_FOREGROUND, Color32::WHITE, hover_t);
+    if let Some(close_flag) = on_close {
+        let close_rect = egui::Rect::from_center_size(
+            egui::pos2(header_rect.max.x - 26.0, header_rect.center().y),
+            Vec2::splat(28.0),
+        );
+        let close_resp =
+            ui.interact(close_rect, ui.scope_id().with("panel_close"), egui::Sense::click());
+        let hover_t = ui.ctx().animate_bool(close_resp.id, close_resp.hovered());
+        let bg = theme::lerp_color(Color32::TRANSPARENT, theme::HOVER_SURFACE, hover_t);
+        let tint = theme::lerp_color(theme::MUTED_FOREGROUND, Color32::WHITE, hover_t);
 
-    ui.painter()
-        .rect_filled(close_rect, CornerRadius::same(theme::RADIUS_SM), bg);
-    Icon::Close
-        .image(14.0, tint)
-        .paint_at(ui, egui::Rect::from_center_size(close_rect.center(), Vec2::splat(14.0)));
+        ui.painter()
+            .rect_filled(close_rect, CornerRadius::same(theme::RADIUS_SM), bg);
+        Icon::Close
+            .image(14.0, tint)
+            .paint_at(ui, egui::Rect::from_center_size(close_rect.center(), Vec2::splat(14.0)));
 
-    if close_resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    if close_resp.clicked() {
-        *on_close = true;
+        if close_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if close_resp.clicked() {
+            *close_flag = true;
+        }
     }
 
     add_contents(ui);
@@ -180,26 +176,28 @@ pub fn panel_footer(
 }
 
 /// Area isi panel yang dapat di-scroll secara vertikal tanpa pergeseran horizontal.
+/// `ScrollArea` membungkus `Frame` bermargin sehingga scrollbar tetap berada di tepi luar panel
+/// dan tidak menimpa kontrol di sisi kanan maupun mendorong margin kiri saat konten bertambah.
 pub fn panel_content(
     ui: &mut egui::Ui,
     id_salt: impl Hash + std::fmt::Debug,
     add_contents: impl FnOnce(&mut egui::Ui, f32),
 ) {
-    egui::Frame::NONE
-        .inner_margin(Margin::symmetric(14, 10))
+    let viewport_w = ui.available_width();
+    let content_w = (viewport_w - 28.0).max(160.0);
+    ui.spacing_mut().scroll = egui::style::ScrollStyle::floating();
+    egui::ScrollArea::vertical()
+        .id_salt(id_salt)
+        .max_width(viewport_w)
+        .auto_shrink([false, false])
+        .horizontal_scroll_offset(0.0)
         .show(ui, |ui| {
-            ui.spacing_mut().scroll = egui::style::ScrollStyle::floating();
-            let content_w = ui.available_width().max(160.0);
-            ui.set_width(content_w);
-            ui.set_max_width(content_w);
-            egui::ScrollArea::vertical()
-                .id_salt(id_salt)
-                .max_width(content_w)
-                .auto_shrink([false, false])
-                .horizontal_scroll_offset(0.0)
+            egui::Frame::NONE
+                .inner_margin(Margin::symmetric(14, 10))
                 .show(ui, |ui| {
-                    ui.set_width(content_w);
+                    ui.set_min_width(content_w);
                     ui.set_max_width(content_w);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                     ui.spacing_mut().item_spacing.y = 10.0;
                     add_contents(ui, content_w);
                 });
@@ -252,9 +250,11 @@ pub fn panel_tabs(
         })
         .show(ui, |ui| {
             viewport_w = (full_w - 28.0).max(100.0);
-            ui.set_width(viewport_w);
+            ui.set_min_width(viewport_w);
+            ui.set_max_width(viewport_w);
             let sa_out = egui::ScrollArea::horizontal()
                 .id_salt(id_salt)
+                .max_width(viewport_w)
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .horizontal_scroll_offset(scroll_x)
                 .show(ui, |ui| {
@@ -487,6 +487,7 @@ pub fn panel_section(
         .data(|d| d.get_temp::<bool>(state_id))
         .unwrap_or(default_open);
 
+    let sec_w = ui.available_width().max(140.0);
     egui::Frame::NONE
         .inner_margin(Margin {
             left: 0,
@@ -495,8 +496,7 @@ pub fn panel_section(
             bottom: 8,
         })
         .show(ui, |ui| {
-            let sec_w = ui.available_width().max(140.0);
-            ui.set_width(sec_w);
+            ui.set_min_width(sec_w);
             ui.set_max_width(sec_w);
             ui.spacing_mut().item_spacing.y = 6.0;
 
@@ -569,7 +569,10 @@ pub fn panel_section(
 
     let sep_rect = ui.available_rect_before_wrap();
     ui.painter().line_segment(
-        [sep_rect.left_top(), sep_rect.right_top()],
+        [
+            sep_rect.left_top(),
+            egui::pos2(sep_rect.min.x + sec_w, sep_rect.min.y),
+        ],
         Stroke::new(1.0, theme::BORDER),
     );
     ui.add_space(2.0);
@@ -635,4 +638,91 @@ pub fn empty_state(ui: &mut egui::Ui, avail_w: f32, title: &str, subtitle: Optio
             );
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::components::input::{compact_number_row, UnitPlacement};
+
+    #[test]
+    fn right_panel_compact_number_rows_never_drift_or_clip_left_margin() {
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let mut vals = [0.0_f32; 24];
+
+        for frame in 0..4 {
+            let mut panel_rect = egui::Rect::NOTHING;
+            let mut content_rect = egui::Rect::NOTHING;
+            let mut scroll_min_rect = egui::Rect::NOTHING;
+            let mut row_widths = Vec::new();
+
+            let mut out = ctx.run_ui(raw_input.clone(), |ui| {
+                panel_right(ui, "test_right_inspector", "Video", 300.0, |ui| {
+                    panel_rect = ui.max_rect();
+                    panel_content(ui, "test_right_scroll", |ui, _avail_w| {
+                        content_rect = ui.max_rect();
+                        for sec in 0..6 {
+                            panel_section(
+                                ui,
+                                ("sec", sec),
+                                "Crop",
+                                true,
+                                |_| {},
+                                |ui| {
+                                    for i in 0..4 {
+                                        compact_number_row(
+                                            ui,
+                                            "Kiri",
+                                            &mut vals[sec * 4 + i],
+                                            0.0..=45.0,
+                                            0.5,
+                                            "%",
+                                            UnitPlacement::End,
+                                            0,
+                                        );
+                                        row_widths.push(ui.min_rect().width());
+                                    }
+                                },
+                            );
+                        }
+                        scroll_min_rect = ui.min_rect();
+                    });
+                });
+            });
+            out.textures_delta.clear();
+
+            if frame == 3 {
+                assert!(
+                    (panel_rect.width() - 300.0).abs() < 0.5,
+                    "panel_right harus tetap 300px, got {}",
+                    panel_rect.width()
+                );
+                assert!(
+                    (content_rect.min.x - (panel_rect.min.x + 14.0)).abs() < 0.5,
+                    "margin kiri 14px harus terjaga: panel_min_x={}, content_min_x={}",
+                    panel_rect.min.x,
+                    content_rect.min.x
+                );
+                assert!(
+                    (scroll_min_rect.width() - 272.0).abs() < 0.5,
+                    "lebar konten tidak boleh melebar melebihi 272px, got {}",
+                    scroll_min_rect.width()
+                );
+                for w in row_widths {
+                    assert!(
+                        (w - 272.0).abs() < 0.5,
+                        "tiap baris compact_number_row harus tetap 272px tanpa drift, got {}",
+                        w
+                    );
+                }
+            }
+        }
+    }
 }

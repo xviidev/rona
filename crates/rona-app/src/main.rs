@@ -448,6 +448,10 @@ struct RonaApp {
     preview_prev_tex_key: Option<(PathBuf, i64)>,
     preview_bg_tex_key: Option<(PathBuf, i64)>,
     preview_rgba: Option<(u32, u32, Arc<Vec<u8>>)>,
+    /// Frame video mentah (belum di-mask/filter) + dimensi konten asli untuk `MonitorPreviewFrameProvider` jalur Unified.
+    raw_preview_frame: Option<(uuid::Uuid, u32, u32, u32, u32, Arc<Vec<u8>>)>,
+    /// Pasangan frame mentah `(clip_a_id, clip_b_id, pw, ph, rgba_a, rgba_b)` untuk transisi jalur Unified.
+    raw_transition_pair: Option<(Uuid, Uuid, u32, u32, Arc<Vec<u8>>, Arc<Vec<u8>>)>,
     gpu_preview: Option<Arc<Mutex<gpu_preview::ZeroCopyGpuPreview>>>,
     transition_gpu_rendered: bool,
     preview_worker: PreviewWorker,
@@ -486,6 +490,8 @@ impl RonaApp {
             preview_prev_tex_key: None,
             preview_bg_tex_key: None,
             preview_rgba: None,
+            raw_preview_frame: None,
+            raw_transition_pair: None,
             gpu_preview,
             transition_gpu_rendered: false,
             preview_worker: PreviewWorker::spawn(cc.egui_ctx.clone()),
@@ -520,6 +526,12 @@ impl RonaApp {
             Some(tex) => tex.set(image, egui::TextureOptions::LINEAR),
             None => *slot = Some(ctx.load_texture(tex_name, image, egui::TextureOptions::LINEAR)),
         }
+    }
+
+    /// Mengembalikan `true` jika monitor saat ini merender via jalur Unified GPU (`gpu_preview`),
+    /// sehingga upload tekstur fallback `egui::TextureHandle` tidak perlu dilakukan ganda.
+    fn is_unified_preview_active(&self) -> bool {
+        self.gpu_preview.is_some() && !self.transition_gpu_rendered
     }
 
     fn set_preview_rgba(
@@ -584,6 +596,8 @@ impl RonaApp {
         self.preview_prev_tex_key = None;
         self.preview_bg_tex_key = None;
         self.preview_rgba = None;
+        self.raw_preview_frame = None;
+        self.raw_transition_pair = None;
         if let Some(ref gpu) = self.gpu_preview {
             if let Ok(mut guard) = gpu.lock() {
                 guard.clear_slots();
@@ -780,6 +794,15 @@ impl RonaApp {
         src_ph: u32,
         cached: &Arc<Vec<u8>>,
     ) {
+        self.raw_preview_frame = Some((
+            asset.id,
+            src_pw,
+            src_ph,
+            asset.metadata.width,
+            asset.metadata.height,
+            Arc::clone(cached),
+        ));
+
         let (doc_w, doc_h) = self
             .workspace
             .root
@@ -811,14 +834,15 @@ impl RonaApp {
         };
         let has_non_contain_fit = !matches!(clip_fit, rona_core::MediaFit::Contain);
 
-        if has_mask
-            || has_blur
-            || has_filters
-            || has_adjust
-            || has_corner
-            || has_custom_blend
-            || has_blurred_bg
-            || has_non_contain_fit
+        if self.gpu_preview.is_none()
+            && (has_mask
+                || has_blur
+                || has_filters
+                || has_adjust
+                || has_corner
+                || has_custom_blend
+                || has_blurred_bg
+                || has_non_contain_fit)
         {
             let mask_sig: Vec<(u8, u8, i32)> = clip
                 .style
@@ -907,7 +931,7 @@ impl RonaApp {
                     self.preview_rgba = Some((src_pw, src_ph, Arc::clone(cached)));
                 }
             }
-        } else {
+        } else if !self.is_unified_preview_active() {
             self.set_preview_rgba(
                 ctx,
                 Some((asset.source_path.clone(), hit_b)),
@@ -917,6 +941,7 @@ impl RonaApp {
             self.preview_rgba = Some((src_pw, src_ph, Arc::clone(cached)));
         }
 
+        if self.gpu_preview.is_none() {
         if let Some(rona_core::CanvasBackground::BlurredSource {
             blur,
             opacity,
@@ -964,11 +989,16 @@ impl RonaApp {
             self.preview_bg_texture = None;
             self.preview_bg_tex_key = None;
         }
+        } else {
+            self.preview_bg_texture = None;
+            self.preview_bg_tex_key = None;
+        }
     }
 
     fn try_render_transition_pair(&mut self, ctx: &egui::Context, time: f64) -> bool {
         let Some(tr) = rona_reel::active_transition_info_at(&self.workspace, time) else {
             self.transition_gpu_rendered = false;
+            self.raw_transition_pair = None;
             return false;
         };
         let Some(track) = self.workspace.track(1) else {
@@ -1148,6 +1178,15 @@ impl RonaApp {
                     )),
                     (time * fps as f64).round() as i64,
                 );
+                if self.gpu_preview.is_some() {
+                    let buf_a = Arc::new(prep_buf(&ca, &slot_a, bytes_a));
+                    let buf_b = Arc::new(prep_buf(&cb, &slot_b, bytes_b));
+                    self.raw_transition_pair = Some((ca.id, cb.id, pw, ph, buf_a, buf_b));
+                    self.preview_prev_texture = None;
+                    self.preview_prev_tex_key = None;
+                    self.transition_gpu_rendered = false;
+                    return true;
+                }
                 if self.preview_tex_key.as_ref() != Some(&tr_key) || self.preview_texture.is_none()
                 {
                     let buf_a = prep_buf(&ca, &slot_a, bytes_a);
@@ -3328,6 +3367,8 @@ impl eframe::App for RonaApp {
         ctx.data_mut(|d| {
             d.insert_temp(egui::Id::new("rona_asset_paths"), asset_paths_arc);
             d.insert_temp(egui::Id::new("rona_preview_rgba"), self.preview_rgba.clone());
+            d.insert_temp(egui::Id::new("rona_raw_preview_frame"), self.raw_preview_frame.clone());
+            d.insert_temp(egui::Id::new("rona_raw_transition_pair"), self.raw_transition_pair.clone());
             d.insert_temp(
                 egui::Id::new("rona_transition_gpu_rendered"),
                 self.transition_gpu_rendered,
@@ -3479,6 +3520,8 @@ fn existing_bg_primary_hex(bg: &rona_core::CanvasBackground) -> Option<&str> {
 struct SingleFrameProvider {
     asset_id: uuid::Uuid,
     rgba: std::sync::Arc<Vec<u8>>,
+    doc_w: u32,
+    doc_h: u32,
     src_w: u32,
     src_h: u32,
     content_w: u32,
@@ -3565,7 +3608,29 @@ impl rona_render::FrameProvider for SingleFrameProvider {
                     (h as f32 - src_h * s) * 0.5,
                 )
             }
-            _ => {
+            rona_core::MediaFit::None => {
+                let nat_w = if self.content_w > 0 {
+                    self.content_w as f32
+                } else {
+                    src_w
+                };
+                let nat_h = if self.content_h > 0 {
+                    self.content_h as f32
+                } else {
+                    src_h
+                };
+                let dw = self.doc_w.max(1) as f32;
+                let dh = self.doc_h.max(1) as f32;
+                let target_w = nat_w * (w as f32 / dw);
+                let target_h = nat_h * (h as f32 / dh);
+                (
+                    target_w / src_w,
+                    target_h / src_h,
+                    (w as f32 - target_w) * 0.5,
+                    (h as f32 - target_h) * 0.5,
+                )
+            }
+            rona_core::MediaFit::Contain => {
                 let s = (w as f32 / src_w).min(h as f32 / src_h);
                 (
                     s,
@@ -3644,6 +3709,8 @@ fn render_masked_or_blurred_preview(
     let mut provider = SingleFrameProvider {
         asset_id,
         rgba: std::sync::Arc::new(cached_rgba.to_vec()),
+        doc_w,
+        doc_h,
         src_w,
         src_h,
         content_w,

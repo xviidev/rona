@@ -27,7 +27,8 @@ fn fit_tag_of(fit: rona_core::MediaFit) -> u8 {
     match fit {
         rona_core::MediaFit::Contain => 0,
         rona_core::MediaFit::Cover => 1,
-        rona_core::MediaFit::Fill | rona_core::MediaFit::None => 2,
+        rona_core::MediaFit::Fill => 2,
+        rona_core::MediaFit::None => 3,
     }
 }
 
@@ -2639,9 +2640,13 @@ impl ClipFrameReader {
                 "scale={}:{}:force_original_aspect_ratio=increase,crop={}:{}",
                 width, height, width, height
             ),
-            rona_core::MediaFit::Fill | rona_core::MediaFit::None => {
+            rona_core::MediaFit::Fill => {
                 format!("scale={}:{}", width, height)
             }
+            rona_core::MediaFit::None => format!(
+                "format=rgba,pad=max(iw\\,{0}):max(ih\\,{1}):(ow-iw)/2:(oh-ih)/2:color=0x00000000,crop={0}:{1}:(iw-{0})/2:(ih-{1})/2",
+                width, height
+            ),
             rona_core::MediaFit::Contain => format!(
                 "scale={}:{}:force_original_aspect_ratio=decrease,format=rgba,pad={}:{}:(ow-iw)/2:(oh-ih)/2:color=0x00000000",
                 width, height, width, height

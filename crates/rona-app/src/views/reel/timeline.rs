@@ -365,54 +365,28 @@ pub fn show(
                     }
                 });
 
-                let ease_popup_id = ui.make_persistent_id("timeline_ease_popup");
                 let can_ease = ease_target.is_some();
-                let ease_popup_open = egui::Popup::is_id_open(ui.ctx(), ease_popup_id);
+                if !can_ease {
+                    ui_state.keyframe_curve_mode = false;
+                }
                 let ease_resp = ui
                     .add_enabled_ui(can_ease, |ui| {
                         let tip = if can_ease {
-                            "Atur easing keyframe"
+                            "Pilih kurva easing keyframe di panel kanan"
                         } else {
-                            "Arahkan playhead ke keyframe atau segmen animasi untuk mengatur easing"
+                            "Arahkan playhead ke keyframe atau segmen animasi untuk mengatur kurva"
                         };
                         icon_button(
                             ui,
                             Icon::Spline,
-                            ease_popup_open,
+                            can_ease && ui_state.keyframe_curve_mode,
                             IconButtonSize::Medium,
                             tip,
                         )
                     })
                     .inner;
                 if can_ease && ease_resp.clicked() {
-                    egui::Popup::toggle_id(ui.ctx(), ease_popup_id);
-                }
-                if let Some((t_idx, clip_id, kf_time, cur_easing)) = ease_target {
-                    egui::Popup::from_response(&ease_resp)
-                        .id(ease_popup_id)
-                        .align(egui::RectAlign::TOP_START)
-                        .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
-                        .show(|ui| {
-                            use rona_core::EasingKind;
-                            ui.set_min_width(140.0);
-                            let presets = [
-                                (EasingKind::Linear, "Linear"),
-                                (EasingKind::EaseIn, "Ease In"),
-                                (EasingKind::EaseOut, "Ease Out"),
-                                (EasingKind::EaseInOut, "Ease In Out"),
-                                (EasingKind::EaseOutCubic, "Smooth Out"),
-                                (EasingKind::EaseOutBack, "Overshoot"),
-                                (EasingKind::Spring, "Spring"),
-                                (EasingKind::Hold, "Hold (Step)"),
-                            ];
-                            for (ek, lbl) in presets {
-                                if ui.selectable_label(cur_easing == ek, lbl).clicked() {
-                                    actions.set_keyframe_easing =
-                                        Some((t_idx, clip_id, kf_time, ek));
-                                }
-                            }
-                        },
-                    );
+                    ui_state.keyframe_curve_mode = !ui_state.keyframe_curve_mode;
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

@@ -73,7 +73,7 @@ pub fn show(
     theme::draw_panel_border(ui.ctx(), &tl_resp.response, theme::EdgeSide::Top);
 
     // 4. Right Inspector Panel (berhenti tepat di atas bar timeline, judul sesuai tipe bar aktif)
-    let inspector_title = panels::clip::panel_title_for_selection(workspace);
+    let inspector_title = panels::clip::panel_title_for_selection(workspace, ui_state);
     panel_right(ui, "reel_inspector_panel", inspector_title, 300.0, |ui| {
         panels::clip::show(ui, ui_state, workspace, &mut actions);
     });

@@ -29,10 +29,13 @@ pub enum KeyframeRowAction {
 
 /// Baris properti standar yang terpusat secara vertikal (label di kiri, kontrol di kanan).
 pub fn labeled_row(ui: &mut egui::Ui, label: &str, add_right: impl FnOnce(&mut egui::Ui)) {
+    let row_w = ui.available_width();
     ui.allocate_ui_with_layout(
-        Vec2::new(ui.available_width(), 26.0),
+        Vec2::new(row_w, 26.0),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
+            ui.set_min_width(row_w);
+            ui.set_max_width(row_w);
             ui.add(
                 egui::Label::new(
                     RichText::new(label)
@@ -148,56 +151,67 @@ fn number_row_inner<Num: egui::emath::Numeric>(
             86.0
         };
         let pill_w = num_w + if has_unit { 22.0 } else { 0.0 };
+        let pill_size = Vec2::new(pill_w, 24.0);
+        let bg_idx = ui.painter().add(egui::Shape::Noop);
 
-        ui.allocate_ui_with_layout(
-            Vec2::new(pill_w, 24.0),
+        let resp = ui.allocate_ui_with_layout(
+            pill_size,
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-                egui::Frame::NONE
-                    .fill(theme::INPUT)
-                    .stroke(Stroke::new(1.0, theme::BORDER))
-                    .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-                    .inner_margin(Margin::same(0))
-                    .show(ui, |ui| {
-                        ui.set_width(pill_w);
-                        ui.set_height(24.0);
-                        ui.spacing_mut().item_spacing.x = 0.0;
+                ui.set_min_size(pill_size);
+                ui.set_max_size(pill_size);
+                ui.spacing_mut().item_spacing.x = 0.0;
 
-                        if has_unit && unit_placement == UnitPlacement::Start {
-                            draw_unit_badge(ui, unit, UnitPlacement::Start);
-                        }
+                if has_unit && unit_placement == UnitPlacement::Start {
+                    draw_unit_badge(ui, unit, UnitPlacement::Start);
+                }
 
-                        ui.scope(|ui| {
-                            let visuals = &mut ui.visuals_mut().widgets;
-                            visuals.inactive.bg_fill = Color32::TRANSPARENT;
-                            visuals.inactive.weak_bg_fill = Color32::TRANSPARENT;
-                            visuals.inactive.bg_stroke = Stroke::NONE;
-                            visuals.hovered.bg_fill = theme::CARD_HOVER;
-                            visuals.hovered.weak_bg_fill = theme::CARD_HOVER;
-                            visuals.hovered.bg_stroke = Stroke::NONE;
-                            visuals.active.bg_fill = theme::ACCENT_ACTIVE;
-                            visuals.active.weak_bg_fill = theme::ACCENT_ACTIVE;
-                            visuals.active.bg_stroke = Stroke::NONE;
+                ui.scope(|ui| {
+                    let visuals = &mut ui.visuals_mut().widgets;
+                    visuals.inactive.bg_fill = Color32::TRANSPARENT;
+                    visuals.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                    visuals.inactive.bg_stroke = Stroke::NONE;
+                    visuals.hovered.bg_fill = theme::CARD_HOVER;
+                    visuals.hovered.weak_bg_fill = theme::CARD_HOVER;
+                    visuals.hovered.bg_stroke = Stroke::NONE;
+                    visuals.active.bg_fill = theme::ACCENT_ACTIVE;
+                    visuals.active.weak_bg_fill = theme::ACCENT_ACTIVE;
+                    visuals.active.bg_stroke = Stroke::NONE;
 
-                            if ui
-                                .add_sized(
-                                    Vec2::new(num_w, 24.0),
-                                    egui::DragValue::new(value)
-                                        .range(range)
-                                        .speed(speed)
-                                        .max_decimals(max_decimals),
-                                )
-                                .changed()
-                            {
-                                changed = true;
-                            }
-                        });
+                    if ui
+                        .add_sized(
+                            Vec2::new(num_w, 24.0),
+                            egui::DragValue::new(value)
+                                .range(range)
+                                .speed(speed)
+                                .max_decimals(max_decimals),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
 
-                        if has_unit && unit_placement == UnitPlacement::End {
-                            draw_unit_badge(ui, unit, UnitPlacement::End);
-                        }
-                    });
+                if has_unit && unit_placement == UnitPlacement::End {
+                    draw_unit_badge(ui, unit, UnitPlacement::End);
+                }
             },
+        );
+
+        let pill_rect = resp.response.rect;
+        ui.painter().set(
+            bg_idx,
+            egui::Shape::rect_filled(
+                pill_rect,
+                CornerRadius::same(theme::RADIUS_SM),
+                theme::INPUT,
+            ),
+        );
+        ui.painter().rect_stroke(
+            pill_rect,
+            CornerRadius::same(theme::RADIUS_SM),
+            Stroke::new(1.0, theme::BORDER),
+            egui::StrokeKind::Inside,
         );
     });
 
@@ -393,7 +407,7 @@ pub fn select_row(
     });
 }
 
-/// Kontainer segmented control tunggal (`INPUT` + `BORDER` + indikator aktif) dengan opsi ikon + label.
+/// Kontainer segmented control tunggal (`INPUT` + `BORDER` + pill aktif simetris) dengan opsi ikon + label.
 pub fn segmented_group(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash + std::fmt::Debug,
@@ -405,85 +419,109 @@ pub fn segmented_group(
     let mut clicked_idx = None;
     let avail_w = ui.available_width().max(100.0);
     let seg_id = ui.scope_id().with(("rona_seg", id_salt));
-    egui::Frame::NONE
-        .fill(theme::INPUT)
-        .stroke(Stroke::new(1.0, theme::BORDER))
-        .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-        .inner_margin(Margin::same(2))
-        .show(ui, |ui| {
-            let inner_w = (avail_w - 4.0).max(80.0);
-            let item_w = (inner_w - (items.len().saturating_sub(1) as f32) * 2.0) / items.len() as f32;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                for (idx, &(icon, label, active)) in items.iter().enumerate() {
-                    let (rect, resp) =
-                        ui.allocate_exact_size(Vec2::new(item_w.max(24.0), 22.0), egui::Sense::click());
-                    let act_t = ui
-                        .ctx()
-                        .animate_bool_with_time(seg_id.with(("act", idx)), active, 0.14);
-                    let hov_t = ui
-                        .ctx()
-                        .animate_bool_with_time(seg_id.with(("hov", idx)), resp.hovered() && !active, 0.10);
-                    let bg = theme::lerp_color(
-                        theme::lerp_color(Color32::TRANSPARENT, theme::HOVER_SURFACE, hov_t),
-                        theme::CONTROL_BG,
-                        act_t,
-                    );
-                    let stroke_col = theme::lerp_color(Color32::TRANSPARENT, theme::PRIMARY, act_t);
-                    let fg = theme::lerp_color(
-                        theme::lerp_color(theme::MUTED_FOREGROUND, theme::HOVER_TEXT, hov_t),
-                        theme::FOREGROUND,
-                        act_t,
-                    );
-                    if act_t > 0.01 || hov_t > 0.01 {
-                        ui.painter().rect(
-                            rect,
-                            CornerRadius::same(theme::RADIUS_SM.saturating_sub(1)),
-                            bg,
-                            Stroke::new(1.0, stroke_col),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                    let font = egui::FontId::proportional(11.0);
-                    if let Some(ic) = icon {
-                        if label.is_empty() {
-                            let ir = egui::Rect::from_center_size(rect.center(), Vec2::splat(13.0));
-                            ic.image(13.0, fg).paint_at(ui, ir);
-                        } else {
-                            let g = ui.painter().layout_no_wrap(label.to_string(), font.clone(), fg);
-                            let total_w = 13.0 + 5.0 + g.size().x;
-                            let start_x = rect.center().x - total_w * 0.5;
-                            let ir = egui::Rect::from_center_size(
-                                egui::pos2(start_x + 6.5, rect.center().y),
-                                Vec2::splat(12.0),
-                            );
-                            ic.image(12.0, fg).paint_at(ui, ir);
-                            ui.painter().text(
-                                egui::pos2(start_x + 17.0, rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                label,
-                                font,
-                                fg,
-                            );
-                        }
-                    } else {
-                        ui.painter().text(
-                            rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            label,
-                            font,
-                            fg,
-                        );
-                    }
-                    if resp.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if resp.clicked() {
-                        clicked_idx = Some(idx);
-                    }
-                }
-            });
-        });
+    let outer_h = 28.0;
+    let (outer_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, outer_h), egui::Sense::hover());
+
+    // Track luar: background INPUT + garis tepi halus
+    ui.painter().rect(
+        outer_rect,
+        CornerRadius::same(theme::RADIUS_SM),
+        theme::INPUT,
+        Stroke::new(1.0, theme::BORDER),
+        egui::StrokeKind::Inside,
+    );
+
+    // Hitung rect tiap segmen secara geometris persis (padding 3px simetris di semua sisi)
+    let pad = 3.0;
+    let gap = 2.0;
+    let inner_rect = outer_rect.shrink(pad);
+    let count = items.len() as f32;
+    let total_gap = (items.len().saturating_sub(1) as f32) * gap;
+    let item_w = ((inner_rect.width() - total_gap) / count).max(20.0);
+
+    for (idx, &(icon, label, active)) in items.iter().enumerate() {
+        let x0 = inner_rect.min.x + idx as f32 * (item_w + gap);
+        let x1 = if idx + 1 == items.len() {
+            inner_rect.max.x
+        } else {
+            x0 + item_w
+        };
+        let rect = egui::Rect::from_min_max(
+            egui::pos2(x0, inner_rect.min.y),
+            egui::pos2(x1, inner_rect.max.y),
+        );
+        let resp = ui.interact(rect, seg_id.with(("btn", idx)), egui::Sense::click());
+        let act_t = ui
+            .ctx()
+            .animate_bool_with_time(seg_id.with(("act", idx)), active, 0.14);
+        let hov_t = ui.ctx().animate_bool_with_time(
+            seg_id.with(("hov", idx)),
+            resp.hovered() && !active,
+            0.10,
+        );
+
+        let bg = theme::lerp_color(
+            theme::lerp_color(Color32::TRANSPARENT, theme::HOVER_SURFACE, hov_t),
+            theme::CONTROL_BG,
+            act_t,
+        );
+        let stroke_col = theme::lerp_color(Color32::TRANSPARENT, theme::BORDER_HOVER, act_t);
+        let fg = theme::lerp_color(
+            theme::lerp_color(theme::MUTED_FOREGROUND, theme::HOVER_TEXT, hov_t),
+            theme::FOREGROUND,
+            act_t,
+        );
+        if act_t > 0.01 || hov_t > 0.01 {
+            ui.painter().rect(
+                rect,
+                CornerRadius::same(theme::RADIUS_SM.saturating_sub(2).max(3)),
+                bg,
+                Stroke::new(1.0, stroke_col),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        let font = egui::FontId::proportional(11.0);
+        if let Some(ic) = icon {
+            if label.is_empty() {
+                let ir = egui::Rect::from_center_size(rect.center(), Vec2::splat(13.0));
+                ic.image(13.0, fg).paint_at(ui, ir);
+            } else {
+                let g = ui
+                    .painter()
+                    .layout_no_wrap(label.to_string(), font.clone(), fg);
+                let total_w = 12.0 + 5.0 + g.size().x;
+                let start_x = rect.center().x - total_w * 0.5;
+                let ir = egui::Rect::from_center_size(
+                    egui::pos2(start_x + 6.0, rect.center().y),
+                    Vec2::splat(12.0),
+                );
+                ic.image(12.0, fg).paint_at(ui, ir);
+                ui.painter().text(
+                    egui::pos2(start_x + 17.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    label,
+                    font,
+                    fg,
+                );
+            }
+        } else {
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                font,
+                fg,
+            );
+        }
+
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            clicked_idx = Some(idx);
+        }
+    }
     clicked_idx
 }
 

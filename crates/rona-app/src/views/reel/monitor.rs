@@ -75,8 +75,13 @@ fn cached_workspace_font_bytes(workspace: &ReelWorkspace) -> Vec<Arc<Vec<u8>>> {
 struct MonitorPreviewFrameProvider {
     asset_id: uuid::Uuid,
     rgba: Arc<Vec<u8>>,
+    doc_w: u32,
+    doc_h: u32,
     w: u32,
     h: u32,
+    content_w: u32,
+    content_h: u32,
+    transition_pair: Option<(uuid::Uuid, uuid::Uuid, u32, u32, Arc<Vec<u8>>, Arc<Vec<u8>>)>,
 }
 
 impl rona_render::FrameProvider for MonitorPreviewFrameProvider {
@@ -106,32 +111,159 @@ impl rona_render::FrameProvider for MonitorPreviewFrameProvider {
         _media_time: f64,
         width: u32,
         height: u32,
-        _fit: rona_core::MediaFit,
+        fit: rona_core::MediaFit,
     ) -> Option<Arc<Vec<u8>>> {
         if asset_id != self.asset_id {
             return None;
         }
-        if width == self.w && height == self.h {
-            return Some(Arc::clone(&self.rgba));
-        }
-        let dw = width.max(1) as usize;
-        let dh = height.max(1) as usize;
-        let sw = self.w.max(1) as usize;
-        let sh = self.h.max(1) as usize;
-        if self.rgba.len() < sw * sh * 4 {
+        let sw_u = self.w.max(1) as usize;
+        let sh_u = self.h.max(1) as usize;
+        if self.rgba.len() < sw_u * sh_u * 4 {
             return None;
         }
+        if width == self.w
+            && height == self.h
+            && matches!(fit, rona_core::MediaFit::Contain)
+        {
+            return Some(Arc::clone(&self.rgba));
+        }
+
+        // Ambil sub-area aktif (tanpa letterbox padding dari decoder) agar Cover/Fill/None akurat
+        let (act_x, act_y, act_w, act_h) = if self.content_w > 0 && self.content_h > 0 {
+            let mw = self.content_w as f32;
+            let mh = self.content_h as f32;
+            let fit_s = (sw_u as f32 / mw).min(sh_u as f32 / mh);
+            let aw = (mw * fit_s).round().clamp(2.0, sw_u as f32) as usize;
+            let ah = (mh * fit_s).round().clamp(2.0, sh_u as f32) as usize;
+            ((sw_u - aw) / 2, (sh_u - ah) / 2, aw, ah)
+        } else {
+            (0, 0, sw_u, sh_u)
+        };
+
+        let dw = width.max(1) as usize;
+        let dh = height.max(1) as usize;
+        let src_w = act_w as f32;
+        let src_h = act_h as f32;
+        let (scale_x, scale_y, ox, oy) = match fit {
+            rona_core::MediaFit::Fill => (dw as f32 / src_w, dh as f32 / src_h, 0.0, 0.0),
+            rona_core::MediaFit::Cover => {
+                let s = (dw as f32 / src_w).max(dh as f32 / src_h);
+                (
+                    s,
+                    s,
+                    (dw as f32 - src_w * s) * 0.5,
+                    (dh as f32 - src_h * s) * 0.5,
+                )
+            }
+            rona_core::MediaFit::None => {
+                let nat_w = if self.content_w > 0 {
+                    self.content_w as f32
+                } else {
+                    src_w
+                };
+                let nat_h = if self.content_h > 0 {
+                    self.content_h as f32
+                } else {
+                    src_h
+                };
+                let doc_w = self.doc_w.max(1) as f32;
+                let doc_h = self.doc_h.max(1) as f32;
+                let target_w = nat_w * (dw as f32 / doc_w);
+                let target_h = nat_h * (dh as f32 / doc_h);
+                (
+                    target_w / src_w,
+                    target_h / src_h,
+                    (dw as f32 - target_w) * 0.5,
+                    (dh as f32 - target_h) * 0.5,
+                )
+            }
+            rona_core::MediaFit::Contain => {
+                let s = (dw as f32 / src_w).min(dh as f32 / src_h);
+                (
+                    s,
+                    s,
+                    (dw as f32 - src_w * s) * 0.5,
+                    (dh as f32 - src_h * s) * 0.5,
+                )
+            }
+        };
+
         let mut out = vec![0u8; dw * dh * 4];
         for y in 0..dh {
-            let sy = (y * sh / dh).min(sh - 1);
+            let sy = ((y as f32 - oy) / scale_y).round() as i32;
+            if sy < 0 || sy >= act_h as i32 {
+                continue;
+            }
+            let src_row = act_y + sy as usize;
             for x in 0..dw {
-                let sx = (x * sw / dw).min(sw - 1);
-                let si = (sy * sw + sx) * 4;
+                let sx = ((x as f32 - ox) / scale_x).round() as i32;
+                if sx < 0 || sx >= act_w as i32 {
+                    continue;
+                }
+                let src_col = act_x + sx as usize;
+                let si = (src_row * sw_u + src_col) * 4;
                 let di = (y * dw + x) * 4;
                 out[di..di + 4].copy_from_slice(&self.rgba[si..si + 4]);
             }
         }
         Some(Arc::new(out))
+    }
+
+    fn sample_transition_pair(
+        &mut self,
+        target_a: Option<uuid::Uuid>,
+        target_b: Option<uuid::Uuid>,
+        timeline_time: f64,
+        width: u32,
+        height: u32,
+    ) -> Option<(Vec<u8>, Vec<u8>)> {
+        self.sample_transition_pair_shared(target_a, target_b, timeline_time, width, height)
+            .map(|(a, b)| ((*a).clone(), (*b).clone()))
+    }
+
+    fn sample_transition_pair_shared(
+        &mut self,
+        target_a: Option<uuid::Uuid>,
+        target_b: Option<uuid::Uuid>,
+        _timeline_time: f64,
+        width: u32,
+        height: u32,
+    ) -> Option<(Arc<Vec<u8>>, Arc<Vec<u8>>)> {
+        let (ca_id, cb_id, pw, ph, buf_a, buf_b) = self.transition_pair.as_ref()?;
+        if let Some(ta) = target_a {
+            if ta != *ca_id {
+                return None;
+            }
+        }
+        if let Some(tb) = target_b {
+            if tb != *cb_id {
+                return None;
+            }
+        }
+        let dw = width.max(1) as usize;
+        let dh = height.max(1) as usize;
+        let sw = (*pw).max(1) as usize;
+        let sh = (*ph).max(1) as usize;
+        if dw == sw && dh == sh {
+            return Some((Arc::clone(buf_a), Arc::clone(buf_b)));
+        }
+        let scale_nearest = |src: &[u8]| -> Arc<Vec<u8>> {
+            if src.len() < sw * sh * 4 {
+                return Arc::new(vec![0u8; dw * dh * 4]);
+            }
+            let mut out = vec![0u8; dw * dh * 4];
+            for y in 0..dh {
+                let sy = (y * sh / dh).min(sh - 1);
+                for x in 0..dw {
+                    let sx = (x * sw / dw).min(sw - 1);
+                    let si = (sy * sw + sx) * 4;
+                    let di = (y * dw + x) * 4;
+                    out[di..di + 4].copy_from_slice(&src[si..si + 4]);
+                }
+            }
+            Arc::new(out)
+        };
+        Some((scale_nearest(buf_a), scale_nearest(buf_b)))
     }
 }
 
@@ -282,6 +414,34 @@ pub fn show(
             d.get_temp::<Option<(u32, u32, Arc<Vec<u8>>)>>(egui::Id::new("rona_preview_rgba"))
         })
         .flatten();
+    let raw_preview_opt: Option<(uuid::Uuid, u32, u32, u32, u32, Arc<Vec<u8>>)> = ui
+        .ctx()
+        .data(|d| {
+            d.get_temp::<Option<(uuid::Uuid, u32, u32, u32, u32, Arc<Vec<u8>>)>>(egui::Id::new(
+                "rona_raw_preview_frame",
+            ))
+        })
+        .flatten();
+    let raw_transition_pair_opt: Option<(
+        uuid::Uuid,
+        uuid::Uuid,
+        u32,
+        u32,
+        Arc<Vec<u8>>,
+        Arc<Vec<u8>>,
+    )> = ui
+        .ctx()
+        .data(|d| {
+            d.get_temp::<Option<(
+                uuid::Uuid,
+                uuid::Uuid,
+                u32,
+                u32,
+                Arc<Vec<u8>>,
+                Arc<Vec<u8>>,
+            )>>(egui::Id::new("rona_raw_transition_pair"))
+        })
+        .flatten();
     let transition_gpu_rendered: bool = ui
         .ctx()
         .data(|d| d.get_temp::<bool>(egui::Id::new("rona_transition_gpu_rendered")))
@@ -319,29 +479,9 @@ pub fn show(
 
     // Jalur Unified Single-Pass Zero-Copy WYSIWYG: otomatis aktif saat proyek memakai fitur lintas-track
     // (Track 1 BlendMode != Normal, Track >= 4, atau ShaderEffect) sehingga preview 100% identik dengan Export.
-    let use_unified_zero_copy = gpu_preview_opt.is_some()
-        && (workspace.root.children.iter().skip(3).any(|t| !t.children.is_empty())
-            || workspace.track(1).is_some_and(|t| {
-                t.children.iter().any(|c| {
-                    c.style.blend_mode != rona_core::BlendMode::Normal
-                        || !c.style.filters.is_empty()
-                        || !c.style.masks.is_empty()
-                        || !c.style.strokes.is_empty()
-                        || !c.style.drop_shadows.is_empty()
-                        || !c.style.inner_shadows.is_empty()
-                        || c.placement.skew_x.abs() > 0.01
-                        || c.placement.skew_y.abs() > 0.01
-                        || (c.placement.anchor_x - 0.5).abs() > 0.01
-                        || (c.placement.anchor_y - 0.5).abs() > 0.01
-                        || matches!(c.body, rona_core::RonaBody::ShaderEffect { .. })
-                })
-            })
-            || workspace
-                .root
-                .children
-                .iter()
-                .flat_map(|t| &t.children)
-                .any(|c| matches!(c.body, rona_core::RonaBody::ShaderEffect { .. })));
+    // Jalur Unified Single-Pass Zero-Copy WYSIWYG: aktif untuk semua klip, Track 0, background, dan transisi
+    // selama GPU preview tersedia sehingga monitor 100% satu pintu dengan Export.
+    let use_unified_zero_copy = gpu_preview_opt.is_some() && !transition_gpu_rendered;
 
     let mut interactables: Vec<(usize, usize, uuid::Uuid, egui::Rect, f32, f32, f32)> = Vec::new();
     let mut unified_rendered = false;
@@ -360,12 +500,22 @@ pub fn show(
             out_w.hash(&mut uh);
             out_h.hash(&mut uh);
             workspace.root.children.len().hash(&mut uh);
-            if let Some((pw, ph, ref prgba)) = preview_rgba_opt {
+            if let Some((aid, pw, ph, cw, ch, ref prgba)) = raw_preview_opt {
+                aid.hash(&mut uh);
                 pw.hash(&mut uh);
                 ph.hash(&mut uh);
+                cw.hash(&mut uh);
+                ch.hash(&mut uh);
                 (Arc::as_ptr(prgba) as usize).hash(&mut uh);
             }
-            let plan = workspace.evaluate_at(workspace.current_time);
+            if let Some((ca_id, cb_id, tpw, tph, ref ba, ref bb)) = raw_transition_pair_opt {
+                ca_id.hash(&mut uh);
+                cb_id.hash(&mut uh);
+                tpw.hash(&mut uh);
+                tph.hash(&mut uh);
+                (Arc::as_ptr(ba) as usize).hash(&mut uh);
+                (Arc::as_ptr(bb) as usize).hash(&mut uh);
+            }
             if let Ok(canvas_bytes) = serde_json::to_vec(&workspace.root.canvas) {
                 canvas_bytes.hash(&mut uh);
             }
@@ -389,46 +539,70 @@ pub fn show(
                     if let Ok(b) = serde_json::to_vec(&c.body) {
                         b.hash(&mut uh);
                     }
+                    if let Ok(b) = serde_json::to_vec(&c.anim) {
+                        b.hash(&mut uh);
+                    }
+                    if let Ok(b) = serde_json::to_vec(&c.children) {
+                        b.hash(&mut uh);
+                    }
                 }
             }
             let unified_key = uh.finish();
-            let font_bufs = cached_workspace_font_bytes(workspace);
-            let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
-            let active_vid_aid = workspace
-                .find_active_video_clip(workspace.current_time)
-                .and_then(|(c, _)| rona_reel::clip_asset_id(c));
-            let mut frame_prov = preview_rgba_opt
-                .as_ref()
-                .zip(active_vid_aid)
-                .map(|((pw, ph, rgba), aid)| MonitorPreviewFrameProvider {
-                    asset_id: aid,
-                    w: *pw,
-                    h: *ph,
-                    rgba: Arc::clone(rgba),
-                });
-            let bg_override = if plan.background.is_some() {
-                None
-            } else {
-                Some("#000000")
-            };
             if let Ok(mut guard) = gpu.lock() {
-                if let Some((tex_id, _, _)) = guard.render_plan_slot(
-                    "reel_unified_frame",
-                    unified_key,
-                    &plan,
-                    doc_w_f as u32,
-                    doc_h_f as u32,
-                    out_w,
-                    out_h,
-                    bg_override,
-                    &ui_state.elements,
-                    &asset_paths,
-                    &workspace.bundled_assets,
-                    &font_refs,
-                    frame_prov
-                        .as_mut()
-                        .map(|p| p as &mut dyn rona_render::FrameProvider),
-                ) {
+                let cached_tex = guard
+                    .get_cached_slot("reel_unified_frame", unified_key, out_w, out_h)
+                    .map(|(id, _, _)| id);
+                let tex_id_opt = if let Some(tid) = cached_tex {
+                    Some(tid)
+                } else {
+                    let plan = workspace.evaluate_at(workspace.current_time);
+                    let font_bufs = cached_workspace_font_bytes(workspace);
+                    let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
+                    let mut frame_prov = if raw_preview_opt.is_some() || raw_transition_pair_opt.is_some() {
+                        let (aid, pw, ph, cw, ch, rgba) = raw_preview_opt
+                            .as_ref()
+                            .map(|(a, w, h, cw, ch, buf)| (*a, *w, *h, *cw, *ch, Arc::clone(buf)))
+                            .unwrap_or_else(|| (uuid::Uuid::nil(), 1, 1, 1, 1, Arc::new(Vec::new())));
+                        Some(MonitorPreviewFrameProvider {
+                            asset_id: aid,
+                            doc_w: doc_w_f as u32,
+                            doc_h: doc_h_f as u32,
+                            w: pw,
+                            h: ph,
+                            content_w: cw,
+                            content_h: ch,
+                            rgba,
+                            transition_pair: raw_transition_pair_opt.clone(),
+                        })
+                    } else {
+                        None
+                    };
+                    let bg_override = if plan.background.is_some() {
+                        None
+                    } else {
+                        Some("#000000")
+                    };
+                    guard
+                        .render_plan_slot(
+                            "reel_unified_frame",
+                            unified_key,
+                            &plan,
+                            doc_w_f as u32,
+                            doc_h_f as u32,
+                            out_w,
+                            out_h,
+                            bg_override,
+                            &ui_state.elements,
+                            &asset_paths,
+                            &workspace.bundled_assets,
+                            &font_refs,
+                            frame_prov
+                                .as_mut()
+                                .map(|p| p as &mut dyn rona_render::FrameProvider),
+                        )
+                        .map(|(id, _, _)| id)
+                };
+                if let Some(tex_id) = tex_id_opt {
                     let inner = full_canvas_rect.shrink(1.0);
                     let up = painter.with_clip_rect(inner);
                     up.image(
@@ -992,8 +1166,13 @@ pub fn show(
                                 provider_opt = Some(MonitorPreviewFrameProvider {
                                     asset_id: synth_asset_id,
                                     rgba: Arc::clone(prgba),
+                                    doc_w: doc_w_f as u32,
+                                    doc_h: doc_h_f as u32,
                                     w: pw,
                                     h: ph,
+                                    content_w: pw,
+                                    content_h: ph,
+                                    transition_pair: None,
                                 });
                             }
                         }
@@ -1397,6 +1576,15 @@ pub fn show(
             }
         }
 
+    } else {
+        collect_unified_interactables(
+            workspace,
+            ui_state,
+            full_canvas_rect,
+            doc_w_f,
+            doc_h_f,
+            &mut interactables,
+        );
     } // end if !unified_rendered
 
         // Live controller: seleksi + geser + resize dari sudut langsung di canvas (sembunyikan saat play)
@@ -2522,6 +2710,7 @@ fn handle_mask_gizmo(
 
     // Gambar outline samar untuk mask lain & izinkan klik untuk pindah seleksi mask
     let muted_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(251, 191, 36, 95));
+    let mut other_mask_hit = false;
     for entry in &entries {
         if entry.node.id == active_mask_id {
             continue;
@@ -2535,6 +2724,9 @@ fn handle_mask_gizmo(
             ui.id().with(("mask_pick", cid, entry.node.id)),
             egui::Sense::click(),
         );
+        if pick_resp.hovered() || pick_resp.clicked() || pick_resp.is_pointer_button_down_on() {
+            other_mask_hit = true;
+        }
         if pick_resp.clicked() {
             ui_state.selected_mask_id = Some(entry.node.id);
         }
@@ -2740,5 +2932,239 @@ fn handle_mask_gizmo(
         });
     }
 
+    let any_mask_interact = other_mask_hit
+        || move_resp.hovered()
+        || move_resp.dragged()
+        || move_resp.is_pointer_button_down_on()
+        || feather_resp.hovered()
+        || feather_resp.dragged()
+        || feather_resp.is_pointer_button_down_on()
+        || rotate_resp.hovered()
+        || rotate_resp.dragged()
+        || rotate_resp.is_pointer_button_down_on()
+        || resize_resp.as_ref().is_some_and(|r| {
+            r.hovered() || r.dragged() || r.is_pointer_button_down_on()
+        });
+
+    // Jika pengguna mengklik di area monitor di luar gizmo mask, nonaktifkan gizmo mask
+    // agar klik diteruskan ke gizmo seleksi klip biasa.
+    if !changed && !any_mask_interact {
+        let clicked_outside_mask = ui.input(|i| {
+            i.pointer.primary_pressed()
+                && i.pointer
+                    .interact_pos()
+                    .is_some_and(|pos| canvas_rect.contains(pos))
+        });
+        if clicked_outside_mask {
+            ui_state.mask_gizmo_active = false;
+            return false;
+        }
+    }
+
     true
+}
+
+/// Mengumpulkan bounding box klip aktif untuk gizmo seleksi saat jalur unified zero-copy aktif
+/// (misalnya ketika klip memiliki mask, filter, bayangan, stroke, blend mode, atau track tambahan).
+fn collect_unified_interactables(
+    workspace: &ReelWorkspace,
+    ui_state: &ReelUiState,
+    full_canvas_rect: egui::Rect,
+    doc_w: f32,
+    doc_h: f32,
+    interactables: &mut Vec<(usize, usize, uuid::Uuid, egui::Rect, f32, f32, f32)>,
+) {
+    let t = workspace.current_time;
+    let px_ratio = full_canvas_rect.width() / doc_w.max(1.0);
+    let py_ratio = full_canvas_rect.height() / doc_h.max(1.0);
+    let any_track_solo = workspace.root.children.iter().any(|tr| tr.timing.solo);
+    let mut font_bufs_opt: Option<Vec<Arc<Vec<u8>>>> = None;
+
+    // Urutan dari bawah ke atas (Track 1 video/media, track tambahan >= 3, lalu Track 0 overlay)
+    // agar hit-test `iter().rev()` memprioritaskan overlay di atas video.
+    let mut track_order: Vec<usize> = Vec::with_capacity(workspace.root.children.len());
+    if workspace.root.children.len() > 1 {
+        track_order.push(1);
+    }
+    for idx in 3..workspace.root.children.len() {
+        track_order.push(idx);
+    }
+    if !workspace.root.children.is_empty() {
+        track_order.push(0);
+    }
+
+    for t_idx in track_order {
+        let Some(track) = workspace.track(t_idx) else {
+            continue;
+        };
+        if !track.timing.visible || (any_track_solo && !track.timing.solo) {
+            continue;
+        }
+        let any_clip_solo = track.children.iter().any(|c| c.timing.solo);
+
+        for (c_idx, clip) in track.children.iter().enumerate() {
+            if !clip.timing.visible || (any_clip_solo && !clip.timing.solo) {
+                continue;
+            }
+            if matches!(
+                clip.body,
+                RonaBody::Audio { .. } | RonaBody::Transition { .. } | RonaBody::ShaderEffect { .. }
+            ) {
+                continue;
+            }
+            let dur = rona_reel::clip_duration(clip);
+            if t < clip.timing.start || t > clip.timing.start + dur {
+                continue;
+            }
+
+            let tf = rona_reel::eval_clip_anim(clip, t);
+            let mut rx_off = 0.0_f32;
+            let mut ry_off = 0.0_f32;
+
+            let (bw, bh) = match &clip.body {
+                RonaBody::Video { .. } | RonaBody::Image { .. } => {
+                    let full_w = (doc_w * tf.scale_x.abs() * px_ratio).max(24.0);
+                    let full_h = (doc_h * tf.scale_y.abs() * py_ratio).max(24.0);
+                    (full_w, full_h)
+                }
+                RonaBody::Text(doc) => {
+                    let shown = doc.plain_text();
+                    let fam = doc.font_family.as_str();
+                    let font_bufs = font_bufs_opt
+                        .get_or_insert_with(|| cached_workspace_font_bytes(workspace));
+                    let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
+                    let m = rona_render::measure_text_layout(
+                        &rona_render::TextStyleSpec {
+                            text: &shown,
+                            font_family: if fam.trim().is_empty() { "Default" } else { fam },
+                            font_size: doc.font_size,
+                            line_height: doc.line_height,
+                            font_weight: doc.font_weight,
+                            italic: doc.italic,
+                            align: doc.align,
+                            wrap_width: doc.wrap_width,
+                            color_rgba: [255, 255, 255, 255],
+                        },
+                        &font_refs,
+                    );
+                    let (bg_px, bg_py) = doc
+                        .background
+                        .as_ref()
+                        .map(|bg| (bg.padding_x * 2.0, bg.padding_y * 2.0))
+                        .unwrap_or((16.0, 12.0));
+                    let st_pad = doc.stroke.as_ref().map(|s| s.width * 2.0).unwrap_or(0.0);
+                    let w = (m.width.max(doc.font_size * 0.6) + bg_px + st_pad).max(64.0);
+                    let h = (m.height.max(doc.font_size) + bg_py + st_pad).max(32.0);
+                    (
+                        w * tf.scale_x.abs() * px_ratio,
+                        h * tf.scale_y.abs() * px_ratio,
+                    )
+                }
+                RonaBody::ComponentRef { target_id, .. } => {
+                    if let Some(el) = ui_state.elements.iter().find(|e| e.manifest.id == *target_id)
+                    {
+                        let cw = el.manifest.canvas.width.max(1) as f32;
+                        let ch = el.manifest.canvas.height.max(1) as f32;
+                        let (ox, oy) = el.root.placement.resolve_offset_in(doc_w, doc_h);
+                        rx_off = ox;
+                        ry_off = oy;
+                        let target_w = cw * el.root.placement.resolve_scale_in(cw, doc_w);
+                        let target_h = target_w * (ch / cw);
+                        (
+                            (target_w * tf.scale_x.abs() * px_ratio).max(24.0),
+                            (target_h * tf.scale_y.abs() * px_ratio).max(24.0),
+                        )
+                    } else {
+                        (
+                            (432.0 * tf.scale_x.abs() * px_ratio).max(24.0),
+                            (432.0 * tf.scale_y.abs() * px_ratio).max(24.0),
+                        )
+                    }
+                }
+                _ => {
+                    let (w, h) = rona_core::node_bounds(clip);
+                    let (w, h) = if w <= 1.0 || h <= 1.0 {
+                        (432.0, 432.0)
+                    } else {
+                        (w, h)
+                    };
+                    (
+                        (w * tf.scale_x.abs() * px_ratio).max(24.0),
+                        (h * tf.scale_y.abs() * px_ratio).max(24.0),
+                    )
+                }
+            };
+
+            let anchor_dx = -(clip.placement.anchor_x - 0.5) * bw;
+            let anchor_dy = -(clip.placement.anchor_y - 0.5) * bh;
+            let center = egui::pos2(
+                full_canvas_rect.center().x + (rx_off + tf.x) * px_ratio + anchor_dx,
+                full_canvas_rect.center().y + (ry_off + tf.y) * py_ratio + anchor_dy,
+            );
+            let mut bbox = egui::Rect::from_center_size(center, Vec2::new(bw, bh));
+            if matches!(clip.body, RonaBody::Video { .. } | RonaBody::Image { .. }) {
+                if let Some(crop) = clip.style.crop {
+                    let cl = crop.left.clamp(0.0, 0.45);
+                    let cr = crop.right.clamp(0.0, 0.45);
+                    let ct = crop.top.clamp(0.0, 0.45);
+                    let cb = crop.bottom.clamp(0.0, 0.45);
+                    let w0 = bbox.width();
+                    let h0 = bbox.height();
+                    bbox = egui::Rect::from_min_max(
+                        egui::pos2(bbox.min.x + w0 * cl, bbox.min.y + h0 * ct),
+                        egui::pos2(bbox.max.x - w0 * cr, bbox.max.y - h0 * cb),
+                    );
+                }
+            }
+            interactables.push((t_idx, c_idx, clip.id, bbox, tf.scale_x, tf.x, tf.y));
+        }
+    }
+}
+
+#[cfg(test)]
+mod unified_gizmo_tests {
+    use super::*;
+
+    #[test]
+    fn unified_path_populates_interactables_for_masked_video_clip() {
+        let mut ws = ReelWorkspace::default();
+        let mut clip = rona_core::Rona::new(
+            rona_core::RonaKind::Clip,
+            "Masked Video.mp4",
+            RonaBody::Video {
+                asset_id: None,
+                src: rona_core::Bindable::Static("test.mp4".to_string()),
+                width: 1080.0,
+                height: 1920.0,
+                fit: rona_core::MediaFit::Contain,
+                in_point: 0.0,
+                speed: 1.0,
+                volume: 1.0,
+                muted: false,
+                freeze_frame: None,
+                loop_media: false,
+                reversed: false,
+            },
+        );
+        clip.timing.duration = Some(5.0);
+        clip.style.masks.push(rona_core::MaskSpec {
+            mask_node_id: Some(uuid::Uuid::new_v4()),
+            kind: rona_core::MaskKind::Alpha,
+            mode: rona_core::MaskCombineMode::default(),
+            feather: 0.0,
+        });
+        let cid = clip.id;
+        ws.root.children[1].children.push(clip);
+        ws.current_time = 1.0;
+
+        let ui_state = ReelUiState::default();
+        let canvas_rect = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), Vec2::new(270.0, 480.0));
+        let mut interactables = Vec::new();
+        collect_unified_interactables(&ws, &ui_state, canvas_rect, 1080.0, 1920.0, &mut interactables);
+
+        assert_eq!(interactables.len(), 1);
+        assert_eq!(interactables[0].2, cid);
+        assert!(interactables[0].3.width() > 200.0);
+        assert!(interactables[0].3.height() > 400.0);
+    }
 }
