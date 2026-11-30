@@ -1,4 +1,7 @@
-﻿#[cfg(feature = "ffmpeg-cli")]
+pub mod captions;
+pub use captions::*;
+
+#[cfg(feature = "ffmpeg-cli")]
 pub mod export;
 #[cfg(feature = "ffmpeg-cli")]
 pub use export::{
@@ -525,7 +528,7 @@ pub fn clip_text(clip: &Rona) -> Option<String> {
 }
 
 /// Mengambil nilai input klip dari `ComponentRef.input_overrides` (atau fallback `clip.extra["input_values"]` / `clip.extra["param_values"]`).
-pub fn clip_param_values(clip: &Rona) -> HashMap<String, serde_json::Value> {
+pub fn clip_input_values(clip: &Rona) -> HashMap<String, serde_json::Value> {
     if let RonaBody::ComponentRef {
         input_overrides, ..
     } = &clip.body
@@ -541,7 +544,7 @@ pub fn clip_param_values(clip: &Rona) -> HashMap<String, serde_json::Value> {
         .unwrap_or_default()
 }
 
-pub fn set_clip_param_value(clip: &mut Rona, key: &str, value: serde_json::Value) {
+pub fn set_clip_input_value(clip: &mut Rona, key: &str, value: serde_json::Value) {
     if let RonaBody::ComponentRef {
         input_overrides, ..
     } = &mut clip.body
@@ -549,7 +552,7 @@ pub fn set_clip_param_value(clip: &mut Rona, key: &str, value: serde_json::Value
         input_overrides.insert(key.to_string(), value);
         return;
     }
-    let mut map = clip_param_values(clip);
+    let mut map = clip_input_values(clip);
     map.insert(key.to_string(), value);
     if let Ok(v) = serde_json::to_value(map) {
         clip.extra.insert("input_values".to_string(), v);
@@ -647,7 +650,7 @@ pub fn upsert_clip_keyframe(
     }
     let default_color = match &clip.body {
         RonaBody::Text(doc) => Some(doc.fill.primary_hex().to_string()),
-        _ => clip_param_values(clip)
+        _ => clip_input_values(clip)
             .get("color")
             .and_then(|v| v.as_str())
             .map(ToOwned::to_owned),

@@ -36,16 +36,27 @@ pub fn panel_right(
         .show_separator_line(false)
         .frame(egui::Frame::NONE.fill(theme::SIDEBAR).inner_margin(Margin::same(0)))
         .show(ui, |ui| {
-            let (header_rect, _) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 48.0), egui::Sense::hover());
-            ui.painter_at(header_rect).text(
-                egui::pos2(header_rect.min.x + 16.0, header_rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                title,
-                egui::FontId::proportional(14.0),
-                theme::FOREGROUND,
+            ui.set_clip_rect(ui.max_rect());
+            ui.set_max_width(width);
+            ui.allocate_ui_with_layout(
+                Vec2::new(width, ui.available_height()),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_max_width(width);
+                    let (header_rect, _) = ui.allocate_exact_size(
+                        Vec2::new(width, 48.0),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter_at(header_rect).text(
+                        egui::pos2(header_rect.min.x + 16.0, header_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        title,
+                        egui::FontId::proportional(14.0),
+                        theme::FOREGROUND,
+                    );
+                    add_contents(ui);
+                },
             );
-            add_contents(ui);
         });
     theme::draw_panel_border(ui.ctx(), &resp.response, theme::EdgeSide::Left);
 }
@@ -73,9 +84,9 @@ pub fn panel_body(
         egui::pos2(header_rect.max.x - 26.0, header_rect.center().y),
         Vec2::splat(28.0),
     );
-    let close_resp = ui.interact(close_rect, ui.id().with("panel_close"), egui::Sense::click());
+    let close_resp = ui.interact(close_rect, ui.scope_id().with("panel_close"), egui::Sense::click());
     let hover_t = ui.ctx().animate_bool(close_resp.id, close_resp.hovered());
-    let bg = theme::lerp_color(Color32::TRANSPARENT, Color32::from_rgb(0x22, 0x22, 0x2a), hover_t);
+    let bg = theme::lerp_color(Color32::TRANSPARENT, theme::HOVER_SURFACE, hover_t);
     let tint = theme::lerp_color(theme::MUTED_FOREGROUND, Color32::WHITE, hover_t);
 
     ui.painter()
@@ -150,7 +161,7 @@ pub fn panel_footer(
     id: impl Hash + std::fmt::Debug,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
-    let resp = egui::Panel::bottom(ui.id().with(id))
+    let resp = egui::Panel::bottom(ui.scope_id().with(id))
         .show_separator_line(false)
         .frame(
             egui::Frame::NONE
@@ -168,34 +179,69 @@ pub fn panel_footer(
     );
 }
 
-/// Area isi panel yang dapat di-scroll secara vertikal.
+/// Area isi panel yang dapat di-scroll secara vertikal tanpa pergeseran horizontal.
 pub fn panel_content(
     ui: &mut egui::Ui,
     id_salt: impl Hash + std::fmt::Debug,
     add_contents: impl FnOnce(&mut egui::Ui, f32),
 ) {
     egui::Frame::NONE
-        .inner_margin(Margin::symmetric(14, 12))
+        .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
+            ui.spacing_mut().scroll = egui::style::ScrollStyle::floating();
+            let content_w = ui.available_width().max(160.0);
+            ui.set_width(content_w);
+            ui.set_max_width(content_w);
             egui::ScrollArea::vertical()
                 .id_salt(id_salt)
+                .max_width(content_w)
                 .auto_shrink([false, false])
+                .horizontal_scroll_offset(0.0)
                 .show(ui, |ui| {
-                    let avail_w = ui.available_width().max(180.0);
-                    ui.set_width(avail_w);
+                    ui.set_width(content_w);
+                    ui.set_max_width(content_w);
                     ui.spacing_mut().item_spacing.y = 10.0;
-                    add_contents(ui, avail_w);
+                    add_contents(ui, content_w);
                 });
         });
 }
 
-/// Kontainer tab sederhana khusus panel dengan scroll horizontal tak terlihat & garis batas bawah tunggal.
+#[derive(Clone, Copy)]
+struct ActiveTabBarCtx {
+    active_rect: Option<egui::Rect>,
+}
+
+const ACTIVE_TAB_CTX_KEY: &str = "rona_active_tab_bar_ctx";
+
+/// Kontainer tab panel dengan:
+/// - Scroll horizontal menggunakan mouse wheel biasa (tanpa perlu Shift) & drag
+/// - Indikator fade halus saat tab meluber ke kiri/kanan
+/// - Garis indikator aktif yang berjalan (sliding underline) mengikuti tab aktif
 pub fn panel_tabs(
     ui: &mut egui::Ui,
     id_salt: impl Hash + std::fmt::Debug,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
     let full_w = ui.available_width();
+    let bar_id = ui.scope_id().with(("panel_tabs_bar", &id_salt));
+    let scroll_id = bar_id.with("scroll_x");
+
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            bar_id.with("ctx_active_rect"),
+            ActiveTabBarCtx { active_rect: None },
+        );
+        d.insert_temp(
+            egui::Id::unique(ACTIVE_TAB_CTX_KEY),
+            bar_id,
+        );
+    });
+
+    let mut scroll_x = ui.ctx().data(|d| d.get_temp::<f32>(scroll_id)).unwrap_or(0.0);
+    let mut content_w = 0.0_f32;
+    let mut viewport_w = (full_w - 28.0).max(100.0);
+    let mut inner_rect = egui::Rect::NOTHING;
+
     let resp = egui::Frame::NONE
         .fill(theme::SIDEBAR)
         .inner_margin(Margin {
@@ -205,48 +251,174 @@ pub fn panel_tabs(
             bottom: 0,
         })
         .show(ui, |ui| {
-            ui.set_width((full_w - 28.0).max(100.0));
-            egui::ScrollArea::horizontal()
+            viewport_w = (full_w - 28.0).max(100.0);
+            ui.set_width(viewport_w);
+            let sa_out = egui::ScrollArea::horizontal()
                 .id_salt(id_salt)
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .horizontal_scroll_offset(scroll_x)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 14.0;
                         add_contents(ui);
                     });
                 });
+            scroll_x = sa_out.state.clamped_offset().x;
+            content_w = sa_out.content_size.x;
+            inner_rect = sa_out.inner_rect;
         });
+
     let r = resp.response.rect;
+    let max_scroll = (content_w - viewport_w).max(0.0);
+    let drag_active_id = bar_id.with("drag_active");
+    let drag_dist_id = bar_id.with("drag_dist");
+    let drag_suppress_id = bar_id.with("drag_suppress");
+
+    let mut drag_active = ui.ctx().data(|d| d.get_temp::<bool>(drag_active_id).unwrap_or(false));
+    let mut drag_dist = ui.ctx().data(|d| d.get_temp::<f32>(drag_dist_id).unwrap_or(0.0));
+    let mut drag_suppress = false;
+
+    if max_scroll > 1.0 {
+        let (pressed, down, released, delta, smooth) = ui.ctx().input(|i| {
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.pointer.primary_released(),
+                i.pointer.delta(),
+                i.smooth_scroll_delta,
+            )
+        });
+
+        if pressed && ui.rect_contains_pointer(r) {
+            drag_active = true;
+            drag_dist = 0.0;
+        }
+        if drag_active && down {
+            drag_dist += delta.x.abs();
+            if drag_dist > 3.5 && delta.x.abs() > 0.05 {
+                scroll_x = (scroll_x - delta.x).clamp(0.0, max_scroll);
+                drag_suppress = true;
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                ui.ctx().request_repaint();
+            }
+        }
+        if released || !down {
+            if drag_active && drag_dist > 3.5 {
+                drag_suppress = true;
+            }
+            drag_active = false;
+            drag_dist = 0.0;
+        }
+
+        // Konversi mouse wheel vertikal menjadi scroll horizontal saat pointer berada di atas tab bar
+        if ui.rect_contains_pointer(r) {
+            let wheel_delta = if smooth.x.abs() > 0.1 { smooth.x } else { smooth.y };
+            if wheel_delta.abs() > 0.1 {
+                scroll_x = (scroll_x - wheel_delta).clamp(0.0, max_scroll);
+                ui.ctx().request_repaint();
+            }
+        }
+    } else {
+        drag_active = false;
+        drag_dist = 0.0;
+    }
+
+    scroll_x = scroll_x.clamp(0.0, max_scroll);
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(scroll_id, scroll_x);
+        d.insert_temp(drag_active_id, drag_active);
+        d.insert_temp(drag_dist_id, drag_dist);
+        d.insert_temp(drag_suppress_id, drag_suppress);
+    });
+
+    // Garis batas bawah kontainer (digambar sebelum sliding indicator agar tidak menimpanya)
     ui.painter().line_segment(
-        [r.left_bottom(), r.right_bottom()],
+        [
+            egui::pos2(r.min.x, r.max.y - 0.5),
+            egui::pos2(r.max.x, r.max.y - 0.5),
+        ],
         Stroke::new(1.0, theme::BORDER),
     );
+
+    // Gambar sliding active underline dengan animasi posisi & lebar halus
+    let active_rect_opt = ui
+        .ctx()
+        .data(|d| d.get_temp::<ActiveTabBarCtx>(bar_id.with("ctx_active_rect")))
+        .and_then(|c| c.active_rect);
+    if let Some(ar) = active_rect_opt {
+        let rel_l = ar.min.x - inner_rect.min.x + scroll_x;
+        let rel_r = ar.max.x - inner_rect.min.x + scroll_x;
+        let anim_l = ui
+            .ctx()
+            .animate_value_with_time(bar_id.with("ind_l"), rel_l, 0.16);
+        let anim_r = ui
+            .ctx()
+            .animate_value_with_time(bar_id.with("ind_r"), rel_r, 0.16);
+        let x0 = inner_rect.min.x + anim_l - scroll_x;
+        let x1 = inner_rect.min.x + anim_r - scroll_x;
+        let clipped_painter = ui.painter().with_clip_rect(inner_rect.expand2(Vec2::new(0.0, 2.0)));
+        let y = r.max.y - 1.5;
+        clipped_painter.line_segment(
+            [egui::pos2(x0, y), egui::pos2(x1, y)],
+            Stroke::new(2.0, theme::PRIMARY),
+        );
+    }
+
+    // Petunjuk overflow halus di tepi kiri / kanan ketika masih ada tab tersembunyi
+    if max_scroll > 2.0 {
+        let p = ui.painter();
+        if scroll_x > 2.0 {
+            let fade_l = egui::Rect::from_min_max(
+                egui::pos2(inner_rect.min.x, r.min.y),
+                egui::pos2((inner_rect.min.x + 14.0).min(inner_rect.max.x), r.max.y - 1.0),
+            );
+            p.rect_filled(fade_l, 0.0, theme::SIDEBAR.gamma_multiply(0.78));
+            p.text(
+                egui::pos2(inner_rect.min.x + 3.0, r.center().y),
+                egui::Align2::LEFT_CENTER,
+                "‹",
+                egui::FontId::proportional(12.0),
+                theme::MUTED_FOREGROUND,
+            );
+        }
+        if scroll_x < max_scroll - 2.0 {
+            let fade_r = egui::Rect::from_min_max(
+                egui::pos2((inner_rect.max.x - 14.0).max(inner_rect.min.x), r.min.y),
+                egui::pos2(inner_rect.max.x, r.max.y - 1.0),
+            );
+            p.rect_filled(fade_r, 0.0, theme::SIDEBAR.gamma_multiply(0.78));
+            p.text(
+                egui::pos2(inner_rect.max.x - 3.0, r.center().y),
+                egui::Align2::RIGHT_CENTER,
+                "›",
+                egui::FontId::proportional(12.0),
+                theme::MUTED_FOREGROUND,
+            );
+        }
+    }
 }
 
-/// Item tab panel sederhana (opsional ikon); tab aktif ditandai dengan garis bawah tepat di batas panel.
+/// Item tab panel dengan transisi warna halus (`animate_bool` + `lerp_color`) dan dukungan sliding underline.
 pub fn panel_tab(ui: &mut egui::Ui, icon: Option<Icon>, label: &str, active: bool) -> bool {
     let font_id = egui::FontId::proportional(12.0);
-    let galley = ui.painter().layout_no_wrap(
-        label.to_string(),
-        font_id.clone(),
-        if active {
-            theme::FOREGROUND
-        } else {
-            theme::MUTED_FOREGROUND
-        },
-    );
+    let galley_measure = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font_id.clone(), theme::FOREGROUND);
     let icon_space = if icon.is_some() { 18.0 } else { 0.0 };
-    let desired = Vec2::new(galley.size().x + icon_space + 8.0, 30.0);
+    let desired = Vec2::new(galley_measure.size().x + icon_space + 8.0, 30.0);
     let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
     let hovered = resp.hovered();
 
-    let text_col = if active {
-        theme::FOREGROUND
-    } else if hovered {
-        Color32::from_rgb(0xd4, 0xd4, 0xd8)
-    } else {
-        theme::MUTED_FOREGROUND
-    };
+    let tab_id = ui.scope_id().with(("panel_tab_anim", label));
+    let active_t = ui
+        .ctx()
+        .animate_bool_with_time(tab_id.with("act"), active, 0.14);
+    let hover_t = ui
+        .ctx()
+        .animate_bool_with_time(tab_id.with("hov"), hovered && !active, 0.10);
+
+    let idle_or_hover = theme::lerp_color(theme::MUTED_FOREGROUND, theme::HOVER_TEXT, hover_t);
+    let text_col = theme::lerp_color(idle_or_hover, theme::FOREGROUND, active_t);
 
     let mut text_x = rect.min.x + 4.0;
     if let Some(ic) = icon {
@@ -267,19 +439,36 @@ pub fn panel_tab(ui: &mut egui::Ui, icon: Option<Icon>, label: &str, active: boo
     );
 
     if active {
-        ui.painter().line_segment(
-            [
-                egui::pos2(rect.min.x, rect.max.y - 1.0),
-                egui::pos2(rect.max.x, rect.max.y - 1.0),
-            ],
-            Stroke::new(2.0, theme::PRIMARY),
-        );
+        let bar_id_opt = ui
+            .ctx()
+            .data(|d| d.get_temp::<egui::Id>(egui::Id::unique(ACTIVE_TAB_CTX_KEY)));
+        if let Some(bar_id) = bar_id_opt {
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    bar_id.with("ctx_active_rect"),
+                    ActiveTabBarCtx {
+                        active_rect: Some(rect),
+                    },
+                );
+            });
+        }
     }
 
+    let bar_dragged = ui
+        .ctx()
+        .data(|d| d.get_temp::<egui::Id>(egui::Id::unique(ACTIVE_TAB_CTX_KEY)))
+        .is_some_and(|bid| {
+            ui.ctx()
+                .data(|d| d.get_temp::<bool>(bid.with("drag_suppress")).unwrap_or(false))
+        });
+    let clicked = resp.clicked() && !bar_dragged;
+    if clicked {
+        ui.scroll_to_rect(rect, None);
+    }
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    resp.clicked()
+    clicked
 }
 
 /// Section yang dapat dilipat (collapsible) di dalam Panel tanpa kotak card (flat dengan garis pemisah).
@@ -292,16 +481,23 @@ pub fn panel_section(
     add_header_right: impl FnOnce(&mut egui::Ui),
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
-    let state_id = ui.id().with(("panel_section_open", id_salt));
+    let state_id = ui.scope_id().with(("panel_section_open", id_salt));
     let mut is_open = ui
         .ctx()
         .data(|d| d.get_temp::<bool>(state_id))
         .unwrap_or(default_open);
 
     egui::Frame::NONE
-        .inner_margin(Margin::symmetric(0, 4))
+        .inner_margin(Margin {
+            left: 0,
+            right: 0,
+            top: 4,
+            bottom: 8,
+        })
         .show(ui, |ui| {
-            ui.set_width(ui.available_width().max(140.0));
+            let sec_w = ui.available_width().max(140.0);
+            ui.set_width(sec_w);
+            ui.set_max_width(sec_w);
             ui.spacing_mut().item_spacing.y = 6.0;
 
             ui.allocate_ui_with_layout(
@@ -340,10 +536,15 @@ pub fn panel_section(
                     } else {
                         theme::MUTED_FOREGROUND
                     };
-                    let mut img = Icon::ChevronDown.image(13.0, chev_col);
-                    if !is_open {
-                        img = img.rotate(-std::f32::consts::FRAC_PI_2, Vec2::splat(0.5));
-                    }
+                    let open_t = ui.ctx().animate_bool_with_time(
+                        state_id.with("chev"),
+                        is_open,
+                        0.12,
+                    );
+                    let angle = (1.0 - open_t) * -std::f32::consts::FRAC_PI_2;
+                    let img = Icon::ChevronDown
+                        .image(13.0, chev_col)
+                        .rotate(angle, Vec2::splat(0.5));
                     img.paint_at(ui, chev_rect);
 
                     if hdr_resp.hovered() {
@@ -371,7 +572,7 @@ pub fn panel_section(
         [sep_rect.left_top(), sep_rect.right_top()],
         Stroke::new(1.0, theme::BORDER),
     );
-    ui.add_space(4.0);
+    ui.add_space(2.0);
 
     ui.ctx().data_mut(|d| d.insert_temp(state_id, is_open));
 }

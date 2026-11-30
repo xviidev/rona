@@ -1,0 +1,368 @@
+diff --git a/crates/rona-app/src/components/input.rs b/crates/rona-app/src/components/input.rs
+index 02ce723..05372ac 100644
+--- a/crates/rona-app/src/components/input.rs
++++ b/crates/rona-app/src/components/input.rs
+@@ -1,6 +1,6 @@
+ use crate::components::icons::Icon;
+ use crate::theme;
+-use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
++use egui::{Color32, CornerRadius, RichText, Stroke, Vec2};
+ 
+ /// Posisi badge satuan pada baris input numerik.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+@@ -29,10 +29,13 @@ pub enum KeyframeRowAction {
+ 
+ /// Baris properti standar yang terpusat secara vertikal (label di kiri, kontrol di kanan).
+ pub fn labeled_row(ui: &mut egui::Ui, label: &str, add_right: impl FnOnce(&mut egui::Ui)) {
++    let row_w = ui.available_width();
+     ui.allocate_ui_with_layout(
+-        Vec2::new(ui.available_width(), 26.0),
++        Vec2::new(row_w, 26.0),
+         egui::Layout::left_to_right(egui::Align::Center),
+         |ui| {
++            ui.set_min_width(row_w);
++            ui.set_max_width(row_w);
+             ui.label(
+                 RichText::new(label)
+                     .size(11.5)
+@@ -145,57 +148,68 @@ fn number_row_inner<Num: egui::emath::Numeric>(
+             86.0
+         };
+         let pill_w = num_w + if has_unit { 22.0 } else { 0.0 };
++        let pill_size = Vec2::new(pill_w, 24.0);
++        let bg_idx = ui.painter().add(egui::Shape::Noop);
+ 
+-        ui.allocate_ui_with_layout(
+-            Vec2::new(pill_w, 24.0),
++        let resp = ui.allocate_ui_with_layout(
++            pill_size,
+             egui::Layout::left_to_right(egui::Align::Center),
+             |ui| {
+-                egui::Frame::NONE
+-                    .fill(theme::INPUT)
+-                    .stroke(Stroke::new(1.0, theme::BORDER))
+-                    .corner_radius(CornerRadius::same(theme::RADIUS_SM))
+-                    .inner_margin(Margin::same(0))
+-                    .show(ui, |ui| {
+-                        ui.set_width(pill_w);
+-                        ui.set_height(24.0);
+-                        ui.spacing_mut().item_spacing.x = 0.0;
++                ui.set_min_size(pill_size);
++                ui.set_max_size(pill_size);
++                ui.spacing_mut().item_spacing.x = 0.0;
+ 
+-                        if has_unit && unit_placement == UnitPlacement::Start {
+-                            draw_unit_badge(ui, unit, UnitPlacement::Start);
+-                        }
++                if has_unit && unit_placement == UnitPlacement::Start {
++                    draw_unit_badge(ui, unit, UnitPlacement::Start);
++                }
+ 
+-                        ui.scope(|ui| {
+-                            let visuals = &mut ui.visuals_mut().widgets;
+-                            visuals.inactive.bg_fill = Color32::TRANSPARENT;
+-                            visuals.inactive.weak_bg_fill = Color32::TRANSPARENT;
+-                            visuals.inactive.bg_stroke = Stroke::NONE;
+-                            visuals.hovered.bg_fill = theme::CARD_HOVER;
+-                            visuals.hovered.weak_bg_fill = theme::CARD_HOVER;
+-                            visuals.hovered.bg_stroke = Stroke::NONE;
+-                            visuals.active.bg_fill = theme::ACCENT_ACTIVE;
+-                            visuals.active.weak_bg_fill = theme::ACCENT_ACTIVE;
+-                            visuals.active.bg_stroke = Stroke::NONE;
++                ui.scope(|ui| {
++                    let visuals = &mut ui.visuals_mut().widgets;
++                    visuals.inactive.bg_fill = Color32::TRANSPARENT;
++                    visuals.inactive.weak_bg_fill = Color32::TRANSPARENT;
++                    visuals.inactive.bg_stroke = Stroke::NONE;
++                    visuals.hovered.bg_fill = theme::CARD_HOVER;
++                    visuals.hovered.weak_bg_fill = theme::CARD_HOVER;
++                    visuals.hovered.bg_stroke = Stroke::NONE;
++                    visuals.active.bg_fill = theme::ACCENT_ACTIVE;
++                    visuals.active.weak_bg_fill = theme::ACCENT_ACTIVE;
++                    visuals.active.bg_stroke = Stroke::NONE;
+ 
+-                            if ui
+-                                .add_sized(
+-                                    Vec2::new(num_w, 24.0),
+-                                    egui::DragValue::new(value)
+-                                        .range(range)
+-                                        .speed(speed)
+-                                        .max_decimals(max_decimals),
+-                                )
+-                                .changed()
+-                            {
+-                                changed = true;
+-                            }
+-                        });
++                    if ui
++                        .add_sized(
++                            Vec2::new(num_w, 24.0),
++                            egui::DragValue::new(value)
++                                .range(range)
++                                .speed(speed)
++                                .max_decimals(max_decimals),
++                        )
++                        .changed()
++                    {
++                        changed = true;
++                    }
++                });
+ 
+-                        if has_unit && unit_placement == UnitPlacement::End {
+-                            draw_unit_badge(ui, unit, UnitPlacement::End);
+-                        }
+-                    });
++                if has_unit && unit_placement == UnitPlacement::End {
++                    draw_unit_badge(ui, unit, UnitPlacement::End);
++                }
+             },
+         );
++
++        let pill_rect = resp.response.rect;
++        ui.painter().set(
++            bg_idx,
++            egui::Shape::rect_filled(
++                pill_rect,
++                CornerRadius::same(theme::RADIUS_SM),
++                theme::INPUT,
++            ),
++        );
++        ui.painter().rect_stroke(
++            pill_rect,
++            CornerRadius::same(theme::RADIUS_SM),
++            Stroke::new(1.0, theme::BORDER),
++            egui::StrokeKind::Inside,
++        );
+     });
+ 
+     (changed, kf_action)
+diff --git a/crates/rona-app/src/components/panel.rs b/crates/rona-app/src/components/panel.rs
+index 1184ce4..067a49f 100644
+--- a/crates/rona-app/src/components/panel.rs
++++ b/crates/rona-app/src/components/panel.rs
+@@ -17,7 +17,7 @@ pub fn panel(
+         .show_separator_line(false)
+         .frame(egui::Frame::NONE.fill(theme::SIDEBAR).inner_margin(Margin::same(0)))
+         .show(ui, |ui| {
+-            panel_body(ui, title, on_close, add_contents);
++            panel_body(ui, title, Some(on_close), add_contents);
+         });
+     theme::draw_panel_border(ui.ctx(), &resp.response, theme::EdgeSide::Right);
+ }
+@@ -36,25 +36,16 @@ pub fn panel_right(
+         .show_separator_line(false)
+         .frame(egui::Frame::NONE.fill(theme::SIDEBAR).inner_margin(Margin::same(0)))
+         .show(ui, |ui| {
+-            let (header_rect, _) =
+-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 48.0), egui::Sense::hover());
+-            ui.painter_at(header_rect).text(
+-                egui::pos2(header_rect.min.x + 16.0, header_rect.center().y),
+-                egui::Align2::LEFT_CENTER,
+-                title,
+-                egui::FontId::proportional(14.0),
+-                theme::FOREGROUND,
+-            );
+-            add_contents(ui);
++            panel_body(ui, title, None, add_contents);
+         });
+     theme::draw_panel_border(ui.ctx(), &resp.response, theme::EdgeSide::Left);
+ }
+ 
+-/// Isi Panel dengan header 48px dan tombol tutup `x`.
++/// Isi Panel standar dengan header 48px dan tombol tutup `x` opsional.
+ pub fn panel_body(
+     ui: &mut egui::Ui,
+     title: &str,
+-    on_close: &mut bool,
++    on_close: Option<&mut bool>,
+     add_contents: impl FnOnce(&mut egui::Ui),
+ ) {
+     let (header_rect, _) =
+@@ -69,26 +60,28 @@ pub fn panel_body(
+         theme::FOREGROUND,
+     );
+ 
+-    let close_rect = egui::Rect::from_center_size(
+-        egui::pos2(header_rect.max.x - 26.0, header_rect.center().y),
+-        Vec2::splat(28.0),
+-    );
+-    let close_resp = ui.interact(close_rect, ui.id().with("panel_close"), egui::Sense::click());
+-    let hover_t = ui.ctx().animate_bool(close_resp.id, close_resp.hovered());
+-    let bg = theme::lerp_color(Color32::TRANSPARENT, Color32::from_rgb(0x22, 0x22, 0x2a), hover_t);
+-    let tint = theme::lerp_color(theme::MUTED_FOREGROUND, Color32::WHITE, hover_t);
+-
+-    ui.painter()
+-        .rect_filled(close_rect, CornerRadius::same(theme::RADIUS_SM), bg);
+-    Icon::Close
+-        .image(14.0, tint)
+-        .paint_at(ui, egui::Rect::from_center_size(close_rect.center(), Vec2::splat(14.0)));
+-
+-    if close_resp.hovered() {
+-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+-    }
+-    if close_resp.clicked() {
+-        *on_close = true;
++    if let Some(close_flag) = on_close {
++        let close_rect = egui::Rect::from_center_size(
++            egui::pos2(header_rect.max.x - 26.0, header_rect.center().y),
++            Vec2::splat(28.0),
++        );
++        let close_resp = ui.interact(close_rect, ui.id().with("panel_close"), egui::Sense::click());
++        let hover_t = ui.ctx().animate_bool(close_resp.id, close_resp.hovered());
++        let bg = theme::lerp_color(Color32::TRANSPARENT, Color32::from_rgb(0x22, 0x22, 0x2a), hover_t);
++        let tint = theme::lerp_color(theme::MUTED_FOREGROUND, Color32::WHITE, hover_t);
++
++        ui.painter()
++            .rect_filled(close_rect, CornerRadius::same(theme::RADIUS_SM), bg);
++        Icon::Close
++            .image(14.0, tint)
++            .paint_at(ui, egui::Rect::from_center_size(close_rect.center(), Vec2::splat(14.0)));
++
++        if close_resp.hovered() {
++            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
++        }
++        if close_resp.clicked() {
++            *close_flag = true;
++        }
+     }
+ 
+     add_contents(ui);
+@@ -174,17 +167,20 @@ pub fn panel_content(
+     id_salt: impl Hash + std::fmt::Debug,
+     add_contents: impl FnOnce(&mut egui::Ui, f32),
+ ) {
+-    egui::Frame::NONE
+-        .inner_margin(Margin::symmetric(14, 12))
++    let viewport_w = ui.available_width();
++    egui::ScrollArea::vertical()
++        .id_salt(id_salt)
++        .auto_shrink([false, false])
+         .show(ui, |ui| {
+-            egui::ScrollArea::vertical()
+-                .id_salt(id_salt)
+-                .auto_shrink([false, false])
++            let content_w = (viewport_w - 28.0).max(160.0);
++            egui::Frame::NONE
++                .inner_margin(Margin::symmetric(14, 12))
+                 .show(ui, |ui| {
+-                    let avail_w = ui.available_width().max(180.0);
+-                    ui.set_width(avail_w);
++                    ui.set_min_width(content_w);
++                    ui.set_max_width(content_w);
++                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                     ui.spacing_mut().item_spacing.y = 10.0;
+-                    add_contents(ui, avail_w);
++                    add_contents(ui, content_w);
+                 });
+         });
+ }
+@@ -298,10 +294,12 @@ pub fn panel_section(
+         .data(|d| d.get_temp::<bool>(state_id))
+         .unwrap_or(default_open);
+ 
++    let sec_w = ui.available_width().max(140.0);
+     egui::Frame::NONE
+         .inner_margin(Margin::symmetric(0, 4))
+         .show(ui, |ui| {
+-            ui.set_width(ui.available_width().max(140.0));
++            ui.set_min_width(sec_w);
++            ui.set_max_width(sec_w);
+             ui.spacing_mut().item_spacing.y = 6.0;
+ 
+             ui.allocate_ui_with_layout(
+@@ -368,7 +366,10 @@ pub fn panel_section(
+ 
+     let sep_rect = ui.available_rect_before_wrap();
+     ui.painter().line_segment(
+-        [sep_rect.left_top(), sep_rect.right_top()],
++        [
++            sep_rect.left_top(),
++            egui::pos2(sep_rect.min.x + sec_w, sep_rect.min.y),
++        ],
+         Stroke::new(1.0, theme::BORDER),
+     );
+     ui.add_space(4.0);
+diff --git a/crates/rona-app/src/views/reel/panels/clip.rs b/crates/rona-app/src/views/reel/panels/clip.rs
+index fb39b8f..e2c3cf1 100644
+--- a/crates/rona-app/src/views/reel/panels/clip.rs
++++ b/crates/rona-app/src/views/reel/panels/clip.rs
+@@ -5,7 +5,7 @@ use crate::components::input::{
+     compact_number_row, keyframed_number_row, labeled_row, KeyframeRowAction, KeyframeRowState,
+     UnitPlacement,
+ };
+-use crate::components::panel::{empty_state, panel_section, panel_tab, panel_tabs, section_card};
++use crate::components::panel::{empty_state, panel_content, panel_section, panel_tab, panel_tabs, section_card};
+ use crate::components::slider::stacked_slider_row;
+ use crate::state::{ReelActions, ReelUiState};
+ use crate::theme;
+@@ -222,45 +222,31 @@ pub fn show(
+     ui.ctx()
+         .data_mut(|d| d.insert_temp(tab_state_id, active_tab));
+ 
+-    egui::Frame::NONE
+-        .inner_margin(Margin::symmetric(12, 10))
+-        .show(ui, |ui| {
+-            ui.set_width(ui.available_width());
+-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+-
+-            egui::ScrollArea::vertical()
+-                .id_salt(("inspector_scroll", clip.id, active_tab as u8))
+-                .auto_shrink([false, false])
+-                .show(ui, |ui| {
+-                    let avail_w = ui.available_width().max(180.0);
+-                    ui.set_width(avail_w);
+-                    ui.spacing_mut().item_spacing.y = 10.0;
+-
+-                    match active_tab {
+-                        InspectorTab::Dasar => {
+-                            show_basic_tab(ui, avail_w, t_idx, clip, workspace, ui_state, actions);
+-                        }
+-                        InspectorTab::Mask => {
+-                            super::mask::show_mask_tab(ui, t_idx, clip, workspace, ui_state, actions);
+-                        }
+-                        InspectorTab::Parameter => {
+-                            show_parameter_tab(ui, avail_w, t_idx, clip, &ui_state.elements, actions);
+-                        }
+-                        InspectorTab::Adjust => {
+-                            show_adjust_tab(ui, avail_w, t_idx, clip, actions);
+-                        }
+-                        InspectorTab::Suara => {
+-                            show_audio_tab(ui, avail_w, t_idx, clip, workspace, actions);
+-                        }
+-                        InspectorTab::Animasi => {
+-                            show_animate_tab(ui, avail_w, t_idx, clip, workspace, actions);
+-                        }
+-                        InspectorTab::Properti => {
+-                            show_properties_tab(ui, avail_w, t_idx, clip, actions);
+-                        }
+-                    }
+-                });
+-        });
++    panel_content(ui, ("inspector_scroll", clip.id, active_tab as u8), |ui, avail_w| {
++        match active_tab {
++            InspectorTab::Dasar => {
++                show_basic_tab(ui, avail_w, t_idx, clip, workspace, ui_state, actions);
++            }
++            InspectorTab::Mask => {
++                super::mask::show_mask_tab(ui, t_idx, clip, workspace, ui_state, actions);
++            }
++            InspectorTab::Parameter => {
++                show_parameter_tab(ui, avail_w, t_idx, clip, &ui_state.elements, actions);
++            }
++            InspectorTab::Adjust => {
++                show_adjust_tab(ui, avail_w, t_idx, clip, actions);
++            }
++            InspectorTab::Suara => {
++                show_audio_tab(ui, avail_w, t_idx, clip, workspace, actions);
++            }
++            InspectorTab::Animasi => {
++                show_animate_tab(ui, avail_w, t_idx, clip, workspace, actions);
++            }
++            InspectorTab::Properti => {
++                show_properties_tab(ui, avail_w, t_idx, clip, actions);
++            }
++        }
++    });
+ }
+ 
+ fn show_basic_tab(

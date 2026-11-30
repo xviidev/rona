@@ -1,7 +1,6 @@
 ﻿mod audio_player;
 mod components;
 mod gpu_preview;
-mod ronafiles;
 mod state;
 mod theme;
 mod views;
@@ -464,7 +463,7 @@ struct RonaApp {
 impl RonaApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let mut reel_ui = ReelUiState::default();
-        reel_ui.elements = ronafiles::load_all_elements();
+        reel_ui.elements = rona_files::load_all_elements();
         rona_render::warmup_fonts();
 
         let gpu_preview = cc
@@ -1604,7 +1603,7 @@ impl RonaApp {
             self.import_media(ctx);
         }
         if actions.refresh_elements {
-            self.reel_ui.elements = ronafiles::load_all_elements();
+            self.reel_ui.elements = rona_files::load_all_elements();
             self.status_text = format!("{} elemen .rona dimuat", self.reel_ui.elements.len());
         }
         if actions.import_element_rnef {
@@ -1621,7 +1620,7 @@ impl RonaApp {
                         }
                     }
                 }
-                self.reel_ui.elements = ronafiles::load_all_elements();
+                self.reel_ui.elements = rona_files::load_all_elements();
                 self.status_text = format!("{} elemen .rona tersedia", self.reel_ui.elements.len());
             }
         }
@@ -1869,25 +1868,38 @@ impl RonaApp {
             let cur_t = self.workspace.current_time;
             if let Some(track) = self.workspace.track_mut(track_idx) {
                 if let Some(clip) = track.children.iter_mut().find(|c| c.id == clip_id) {
+                    let old_tf = rona_reel::eval_clip_anim(clip, cur_t);
                     let s = scale.clamp(0.1, 5.0);
                     let sx = if clip.placement.scale_x < 0.0 { -s } else { s };
                     let sy = if clip.placement.scale_y < 0.0 { -s } else { s };
-                    clip.placement.scale_x = sx;
-                    clip.placement.scale_y = sy;
-                    clip.placement.x = pos_x;
-                    clip.placement.y = pos_y;
+                    let dx = (pos_x - old_tf.x).abs() > 1e-3;
+                    let dy = (pos_y - old_tf.y).abs() > 1e-3;
+                    let dsx = (sx - old_tf.scale_x).abs() > 1e-4;
+                    let dsy = (sy - old_tf.scale_y).abs() > 1e-4;
+                    if dsx {
+                        clip.placement.scale_x = sx;
+                    }
+                    if dsy {
+                        clip.placement.scale_y = sy;
+                    }
+                    if dx {
+                        clip.placement.x = pos_x;
+                    }
+                    if dy {
+                        clip.placement.y = pos_y;
+                    }
                     let dur = rona_reel::clip_duration(clip);
                     let local_t = (cur_t - clip.timing.start).clamp(0.0, dur);
-                    if rona_reel::has_prop_keyframes(clip, &rona_core::AnimProp::X) {
+                    if dx && rona_reel::has_prop_keyframes(clip, &rona_core::AnimProp::X) {
                         rona_reel::upsert_prop_keyframe(clip, local_t, rona_core::AnimProp::X, pos_x);
                     }
-                    if rona_reel::has_prop_keyframes(clip, &rona_core::AnimProp::Y) {
+                    if dy && rona_reel::has_prop_keyframes(clip, &rona_core::AnimProp::Y) {
                         rona_reel::upsert_prop_keyframe(clip, local_t, rona_core::AnimProp::Y, pos_y);
                     }
-                    if rona_reel::has_prop_keyframes(clip, &rona_core::AnimProp::ScaleX) {
+                    if dsx && rona_reel::has_prop_keyframes(clip, &rona_core::AnimProp::ScaleX) {
                         rona_reel::upsert_prop_keyframe(clip, local_t, rona_core::AnimProp::ScaleX, sx);
                     }
-                    if rona_reel::has_prop_keyframes(clip, &rona_core::AnimProp::ScaleY) {
+                    if dsy && rona_reel::has_prop_keyframes(clip, &rona_core::AnimProp::ScaleY) {
                         rona_reel::upsert_prop_keyframe(clip, local_t, rona_core::AnimProp::ScaleY, sy);
                     }
                 }
@@ -1930,7 +1942,7 @@ impl RonaApp {
                 }
             }
         }
-        if let Some((track_idx, clip_id, key, val)) = actions.set_clip_param {
+        if let Some((track_idx, clip_id, key, val)) = actions.set_clip_input {
             let cur_t = self.workspace.current_time;
             if let Some(track) = self.workspace.track_mut(track_idx) {
                 if let Some(clip) = track.children.iter_mut().find(|c| c.id == clip_id) {
@@ -1941,9 +1953,10 @@ impl RonaApp {
                             rona_reel::upsert_clip_color_keyframe(clip, local_t, hex);
                         }
                     }
-                    rona_reel::set_clip_param_value(clip, &key, val);
+                    rona_reel::set_clip_input_value(clip, &key, val);
                 }
             }
+            self.render_current_frame(ctx, cur_t);
         }
         if let Some((track_idx, clip_id, kf_idx, new_t)) = actions.move_keyframe {
             let mut seek_target = None;
@@ -2004,18 +2017,14 @@ impl RonaApp {
                 if let Some(clip) = track.children.iter_mut().find(|c| c.id == clip_id) {
                     let local_t = (cur_t - clip.timing.start).max(0.0);
                     let is_scale_x = prop == rona_core::AnimProp::ScaleX;
+                    let tf_now = rona_reel::eval_clip_anim(clip, cur_t);
                     rona_reel::toggle_clip_prop_keyframe(clip, local_t, prop, val);
                     if is_scale_x {
-                        let sy_val = if (clip.placement.scale_y < 0.0) != (val < 0.0) {
-                            -val
-                        } else {
-                            val
-                        };
                         rona_reel::toggle_clip_prop_keyframe(
                             clip,
                             local_t,
                             rona_core::AnimProp::ScaleY,
-                            sy_val,
+                            tf_now.scale_y,
                         );
                     }
                 }
@@ -2026,38 +2035,55 @@ impl RonaApp {
             let cur_t = self.workspace.current_time;
             if let Some(track) = self.workspace.track_mut(track_idx) {
                 if let Some(clip) = track.children.iter_mut().find(|c| c.id == clip_id) {
-                    clip.placement = placement.clone();
+                    let old_tf = rona_reel::eval_clip_anim(clip, cur_t);
+                    let dx = (placement.x - old_tf.x).abs() > 1e-3;
+                    let dy = (placement.y - old_tf.y).abs() > 1e-3;
+                    let dsx = (placement.scale_x - old_tf.scale_x).abs() > 1e-4;
+                    let dsy = (placement.scale_y - old_tf.scale_y).abs() > 1e-4;
+                    let drot = (placement.rotation_deg - old_tf.rotation_deg).abs() > 1e-3;
+                    let dskx = (placement.skew_x - old_tf.skew_x).abs() > 1e-3;
+                    let dsky = (placement.skew_y - old_tf.skew_y).abs() > 1e-3;
+                    let dax = (placement.anchor_x - old_tf.anchor_x).abs() > 1e-4;
+                    let day = (placement.anchor_y - old_tf.anchor_y).abs() > 1e-4;
+
+                    if dx { clip.placement.x = placement.x; }
+                    if dy { clip.placement.y = placement.y; }
+                    if dsx { clip.placement.scale_x = placement.scale_x; }
+                    if dsy { clip.placement.scale_y = placement.scale_y; }
+                    if drot { clip.placement.rotation_deg = placement.rotation_deg; }
+                    if dskx { clip.placement.skew_x = placement.skew_x; }
+                    if dsky { clip.placement.skew_y = placement.skew_y; }
+                    if dax { clip.placement.anchor_x = placement.anchor_x; }
+                    if day { clip.placement.anchor_y = placement.anchor_y; }
+
                     let dur = rona_reel::clip_duration(clip);
                     let local_t = (cur_t - clip.timing.start).clamp(0.0, dur);
-                    if rona_reel::has_prop_keyframes(clip, &rona_core::AnimProp::X) {
+                    if dx && rona_reel::has_prop_keyframes(clip, &rona_core::AnimProp::X) {
                         rona_reel::upsert_prop_keyframe(clip, local_t, rona_core::AnimProp::X, placement.x);
                     }
-                    if rona_reel::has_prop_keyframes(clip, &rona_core::AnimProp::Y) {
+                    if dy && rona_reel::has_prop_keyframes(clip, &rona_core::AnimProp::Y) {
                         rona_reel::upsert_prop_keyframe(clip, local_t, rona_core::AnimProp::Y, placement.y);
                     }
-                    if rona_reel::has_prop_keyframes(clip, &rona_core::AnimProp::ScaleX) {
-                        rona_reel::upsert_prop_keyframe(
-                            clip,
-                            local_t,
-                            rona_core::AnimProp::ScaleX,
-                            placement.scale_x,
-                        );
+                    if dsx && rona_reel::has_prop_keyframes(clip, &rona_core::AnimProp::ScaleX) {
+                        rona_reel::upsert_prop_keyframe(clip, local_t, rona_core::AnimProp::ScaleX, placement.scale_x);
                     }
-                    if rona_reel::has_prop_keyframes(clip, &rona_core::AnimProp::ScaleY) {
-                        rona_reel::upsert_prop_keyframe(
-                            clip,
-                            local_t,
-                            rona_core::AnimProp::ScaleY,
-                            placement.scale_y,
-                        );
+                    if dsy && rona_reel::has_prop_keyframes(clip, &rona_core::AnimProp::ScaleY) {
+                        rona_reel::upsert_prop_keyframe(clip, local_t, rona_core::AnimProp::ScaleY, placement.scale_y);
                     }
-                    if rona_reel::has_prop_keyframes(clip, &rona_core::AnimProp::RotationDeg) {
-                        rona_reel::upsert_prop_keyframe(
-                            clip,
-                            local_t,
-                            rona_core::AnimProp::RotationDeg,
-                            placement.rotation_deg,
-                        );
+                    if drot && rona_reel::has_prop_keyframes(clip, &rona_core::AnimProp::RotationDeg) {
+                        rona_reel::upsert_prop_keyframe(clip, local_t, rona_core::AnimProp::RotationDeg, placement.rotation_deg);
+                    }
+                    if dskx && rona_reel::has_prop_keyframes(clip, &rona_core::AnimProp::SkewX) {
+                        rona_reel::upsert_prop_keyframe(clip, local_t, rona_core::AnimProp::SkewX, placement.skew_x);
+                    }
+                    if dsky && rona_reel::has_prop_keyframes(clip, &rona_core::AnimProp::SkewY) {
+                        rona_reel::upsert_prop_keyframe(clip, local_t, rona_core::AnimProp::SkewY, placement.skew_y);
+                    }
+                    if dax && rona_reel::has_prop_keyframes(clip, &rona_core::AnimProp::AnchorX) {
+                        rona_reel::upsert_prop_keyframe(clip, local_t, rona_core::AnimProp::AnchorX, placement.anchor_x);
+                    }
+                    if day && rona_reel::has_prop_keyframes(clip, &rona_core::AnimProp::AnchorY) {
+                        rona_reel::upsert_prop_keyframe(clip, local_t, rona_core::AnimProp::AnchorY, placement.anchor_y);
                     }
                 }
             }
@@ -2201,11 +2227,7 @@ impl RonaApp {
                         let (mask_name, body) = build_mask_shape_body(mp.shape, cw, ch);
                         let sx = (mp.width_pct / 100.0).clamp(0.05, 4.0);
                         let sy = (mp.height_pct / 100.0).clamp(0.05, 4.0);
-                        let kind = if mp.inverted {
-                            rona_core::MaskKind::InvertedAlpha
-                        } else {
-                            rona_core::MaskKind::Alpha
-                        };
+                        let kind = mp.kind;
                         let set_mask_blur = |style: &mut rona_core::RonaStyle, feather: f32| {
                             style
                                 .filters
@@ -2343,6 +2365,23 @@ impl RonaApp {
             let cur_t = self.workspace.current_time;
             self.render_current_frame(ctx, cur_t);
         }
+        if let Some((track_idx, clip_id, fx_list)) = actions.set_clip_fx_filters {
+            if let Some(track) = self.workspace.track_mut(track_idx) {
+                if let Some(clip) = track.children.iter_mut().find(|c| c.id == clip_id) {
+                    // Pertahankan Blur (Tab Dasar) & ChromaKey, ganti filter FX GPU kreatif
+                    clip.style.filters.retain(|f| {
+                        matches!(
+                            f,
+                            rona_core::FilterEffect::Blur { .. }
+                                | rona_core::FilterEffect::ChromaKey { .. }
+                        )
+                    });
+                    clip.style.filters.extend(fx_list);
+                }
+            }
+            let cur_t = self.workspace.current_time;
+            self.render_current_frame(ctx, cur_t);
+        }
         if let Some((track_idx, clip_id, ck_opt)) = actions.set_clip_chroma_key {
             if let Some(track) = self.workspace.track_mut(track_idx) {
                 if let Some(clip) = track.children.iter_mut().find(|c| c.id == clip_id) {
@@ -2372,6 +2411,19 @@ impl RonaApp {
                 }
             }
         }
+        if let Some((track_idx, clip_id, drop_sh, inner_sh, stroke_sp)) =
+            actions.set_clip_shadows_stroke
+        {
+            if let Some(track) = self.workspace.track_mut(track_idx) {
+                if let Some(clip) = track.children.iter_mut().find(|c| c.id == clip_id) {
+                    clip.style.drop_shadows = drop_sh.into_iter().collect();
+                    clip.style.inner_shadows = inner_sh.into_iter().collect();
+                    clip.style.strokes = stroke_sp.into_iter().collect();
+                }
+            }
+            let cur_t = self.workspace.current_time;
+            self.render_current_frame(ctx, cur_t);
+        }
         if let Some(bg) = actions.set_canvas_background {
             let mut canvas = self.workspace.root.canvas.clone().unwrap_or_default();
             canvas.background = bg;
@@ -2379,7 +2431,7 @@ impl RonaApp {
             let cur_t = self.workspace.current_time;
             self.render_current_frame(ctx, cur_t);
         }
-        if let Some((track_idx, clip_id, name, visible, locked, fit_opt, loop_opt)) =
+        if let Some((track_idx, clip_id, name, visible, locked, solo, fit_opt, loop_opt)) =
             actions.set_clip_meta
         {
             if let Some(track) = self.workspace.track_mut(track_idx) {
@@ -2387,6 +2439,7 @@ impl RonaApp {
                     clip.name = name;
                     clip.timing.visible = visible;
                     clip.timing.locked = locked;
+                    clip.timing.solo = solo;
                     match &mut clip.body {
                         rona_core::RonaBody::Video {
                             fit, loop_media, ..
@@ -2435,6 +2488,93 @@ impl RonaApp {
                 self.workspace.selected_clip_id = Some(tid);
             }
             self.render_current_frame(ctx, cut_time);
+        }
+        if let Some((raw_input, start_sec, dur_sec, max_words, cap_style, replace_existing)) =
+            actions.generate_subtitles
+        {
+            let words = rona_reel::parse_input_to_words(&raw_input, start_sec, dur_sec);
+            let added = rona_reel::apply_caption_clips(
+                &mut self.workspace,
+                &words,
+                &cap_style,
+                max_words,
+                replace_existing,
+            );
+            if added > 0 {
+                let cur_t = self.workspace.current_time;
+                self.render_current_frame(ctx, cur_t);
+            }
+        }
+        if let Some((max_words, cap_style, replace_existing)) = actions.import_srt_file {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("Subtitle (SRT / VTT)", &["srt", "vtt"])
+                .pick_file()
+            {
+                if let Ok(raw) = std::fs::read_to_string(&path) {
+                    let entries = rona_reel::parse_srt_or_vtt(&raw);
+                    let words = rona_reel::entries_to_word_timestamps(&entries);
+                    let added = rona_reel::apply_caption_clips(
+                        &mut self.workspace,
+                        &words,
+                        &cap_style,
+                        max_words,
+                        replace_existing,
+                    );
+                    if added > 0 {
+                        let cur_t = self.workspace.current_time;
+                        self.render_current_frame(ctx, cur_t);
+                    }
+                }
+            }
+        }
+        if actions.export_srt_file {
+            let srt_text = rona_reel::export_captions_to_srt(&self.workspace);
+            if !srt_text.is_empty() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("SubRip Subtitle", &["srt"])
+                    .set_file_name("subtitle.srt")
+                    .save_file()
+                {
+                    let _ = std::fs::write(&path, srt_text);
+                }
+            }
+        }
+        if let Some(cap_style) = actions.restyle_all_subtitles {
+            let updated = rona_reel::restyle_caption_clips(&mut self.workspace, &cap_style);
+            if updated > 0 {
+                let cur_t = self.workspace.current_time;
+                self.render_current_frame(ctx, cur_t);
+            }
+        }
+        if let Some((track_idx, clip_id, kind, dur, dir_deg, easing, custom_wgsl)) =
+            actions.update_transition_clip
+        {
+            let dur = dur.clamp(0.1, 5.0);
+            if let Some(track) = self.workspace.track_mut(track_idx) {
+                if let Some(clip) = track.children.iter_mut().find(|c| c.id == clip_id) {
+                    let old_dur = clip.timing.duration.unwrap_or(dur);
+                    let mid = clip.timing.start + old_dur * 0.5;
+                    clip.timing.start = (mid - dur * 0.5).max(0.0);
+                    clip.timing.duration = Some(dur);
+                    if let rona_core::RonaBody::Transition {
+                        kind: k,
+                        duration: d,
+                        direction_deg: dd,
+                        easing: e,
+                        custom_wgsl: cw,
+                        ..
+                    } = &mut clip.body
+                    {
+                        *k = kind;
+                        *d = dur;
+                        *dd = dir_deg;
+                        *e = easing;
+                        *cw = custom_wgsl;
+                    }
+                }
+            }
+            let cur_t = self.workspace.current_time;
+            self.render_current_frame(ctx, cur_t);
         }
         if let Some((name, kind, dur, dir_deg, easing)) = actions.add_transition_clip {
             let cur_t = self.workspace.current_time;

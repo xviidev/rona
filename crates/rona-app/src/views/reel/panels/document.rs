@@ -1,6 +1,8 @@
-﻿use crate::components::button::pill_toggle;
 use crate::components::color_picker::color_picker_field;
-use crate::components::panel::{panel_content, panel_title, section_card};
+use crate::components::input::{
+    compact_number_row, segmented_group, select_row, UnitPlacement,
+};
+use crate::components::panel::{panel_content, panel_section};
 use crate::state::ReelActions;
 use crate::theme;
 use egui::RichText;
@@ -20,11 +22,10 @@ pub fn show(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut ReelActi
         .unwrap_or_else(|| "#000000".to_string());
     let mut changed = false;
 
-    panel_content(ui, "document_panel_scroll", |ui, avail_w| {
+    panel_content(ui, "document_panel_scroll", |ui, _avail_w| {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
 
-        section_card(ui, avail_w, |ui| {
-            panel_title(ui, "Identitas Dokumen (.rona)");
+        panel_section(ui, "doc_sec_identity", "Identitas Dokumen (.rona)", true, |_| {}, |ui| {
             ui.label(
                 RichText::new("Nama Proyek")
                     .size(11.0)
@@ -50,69 +51,69 @@ pub fn show(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut ReelActi
             );
         });
 
-        section_card(ui, avail_w, |ui| {
-            panel_title(ui, "Ukuran Kanvas & Rasio");
+        panel_section(ui, "doc_sec_canvas", "Ukuran Kanvas & Rasio", true, |_| {}, |ui| {
             let cur_preset = CANVAS_PRESETS
                 .iter()
                 .find(|(_, w, h)| *w == width && *h == height)
                 .map(|(l, _, _)| *l)
                 .unwrap_or("Kustom");
-            egui::ComboBox::from_id_salt("doc_aspect_preset")
-                .width((avail_w - 28.0).max(120.0))
-                .selected_text(cur_preset)
-                .show_ui(ui, |ui| {
-                    for &(lbl, pw, ph) in CANVAS_PRESETS {
-                        if ui
-                            .selectable_label(width == pw && height == ph, lbl)
-                            .clicked()
-                        {
-                            width = pw;
-                            height = ph;
-                            changed = true;
-                        }
-                    }
-                });
-
-            ui.columns(2, |cols| {
-                cols[0].horizontal(|ui| {
-                    ui.label(RichText::new("W").size(11.0).color(theme::MUTED_FOREGROUND));
+            select_row(ui, "doc_aspect_preset", "Preset Rasio", cur_preset, |ui| {
+                for &(lbl, pw, ph) in CANVAS_PRESETS {
                     if ui
-                        .add(
-                            egui::DragValue::new(&mut width)
-                                .range(360..=3840)
-                                .suffix(" px"),
-                        )
-                        .changed()
+                        .selectable_label(width == pw && height == ph, lbl)
+                        .clicked()
                     {
-                        changed = true;
-                    }
-                });
-                cols[1].horizontal(|ui| {
-                    ui.label(RichText::new("H").size(11.0).color(theme::MUTED_FOREGROUND));
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut height)
-                                .range(360..=3840)
-                                .suffix(" px"),
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                });
-            });
-        });
-
-        section_card(ui, avail_w, |ui| {
-            panel_title(ui, "Frame Rate & Latar");
-            ui.columns(3, |cols| {
-                for (i, target_fps) in [24u32, 30, 60].iter().enumerate() {
-                    if pill_toggle(&mut cols[i], &format!("{target_fps} FPS"), fps == *target_fps) {
-                        fps = *target_fps;
+                        width = pw;
+                        height = ph;
                         changed = true;
                     }
                 }
             });
+
+            let mut w_f = width as f32;
+            if compact_number_row(
+                ui,
+                "Lebar",
+                &mut w_f,
+                360.0..=3840.0,
+                2.0,
+                "px",
+                UnitPlacement::End,
+                0,
+            ) {
+                width = (w_f.round() as u32).clamp(360, 3840);
+                changed = true;
+            }
+            let mut h_f = height as f32;
+            if compact_number_row(
+                ui,
+                "Tinggi",
+                &mut h_f,
+                360.0..=3840.0,
+                2.0,
+                "px",
+                UnitPlacement::End,
+                0,
+            ) {
+                height = (h_f.round() as u32).clamp(360, 3840);
+                changed = true;
+            }
+        });
+
+        panel_section(ui, "doc_sec_fps", "Frame Rate & Latar", true, |_| {}, |ui| {
+            let fps_vals = [24u32, 30, 60];
+            if let Some(sel) = segmented_group(
+                ui,
+                "Frame Rate",
+                &[
+                    (None, "24", fps == 24),
+                    (None, "30", fps == 30),
+                    (None, "60", fps == 60),
+                ],
+            ) {
+                fps = fps_vals[sel];
+                changed = true;
+            }
 
             if let Some(new_bg) = color_picker_field(ui, "doc_canvas_bg", "Warna Latar", &bg_hex) {
                 bg_hex = new_bg;

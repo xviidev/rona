@@ -7,6 +7,7 @@ pub enum ButtonSize {
     Small,
     #[default]
     Medium,
+    #[allow(dead_code)]
     Large,
 }
 
@@ -164,6 +165,7 @@ fn render_icon_button(
     resp.on_hover_text(tooltip)
 }
 
+#[allow(dead_code)]
 pub fn custom_icon_button(
     ui: &mut egui::Ui,
     active: bool,
@@ -316,4 +318,39 @@ pub fn pill_toggle(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
     .corner_radius(CornerRadius::same(theme::RADIUS_SM));
     ui.add_sized(Vec2::new(ui.available_width(), 26.0), btn)
         .clicked()
+}
+
+/// Tombol aksi kompak / subtle (mis. Reset, Pakai, Hapus kecil) yang seragam di header section.
+pub fn subtle_button(ui: &mut egui::Ui, label: &str) -> bool {
+    let font = egui::FontId::proportional(10.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), theme::MUTED_FOREGROUND);
+    let desired = Vec2::new((galley.size().x + 14.0).max(40.0), 20.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+    let hov_t = ui.ctx().animate_bool_with_time(
+        ui.scope_id().with(("subtle_btn", label)),
+        resp.hovered(),
+        0.10,
+    );
+    let bg = theme::lerp_color(theme::INPUT, theme::CONTROL_BG, hov_t);
+    let fg = theme::lerp_color(theme::MUTED_FOREGROUND, theme::FOREGROUND, hov_t);
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(theme::RADIUS_SM),
+        bg,
+        Stroke::new(1.0, theme::BORDER),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        font,
+        fg,
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
 }

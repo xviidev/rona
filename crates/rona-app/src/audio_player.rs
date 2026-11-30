@@ -667,6 +667,8 @@ mod tests {
                 fade_out: 0.0,
                 pan: -1.0, // full left
                 reversed: false,
+                loop_media: false,
+                volume_keyframes: Vec::new(),
                 samples,
             }],
         };

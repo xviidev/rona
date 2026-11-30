@@ -128,8 +128,8 @@ fn make_text_template(
         name,
         RonaBody::Text(TextDoc {
             spans: vec![TextSpan {
-                text: Bindable::param("text", default_text.to_string()),
-                fill: Some(Bindable::param("color", Paint::Solid(color.to_string()))),
+                text: Bindable::input("text", default_text.to_string()),
+                fill: Some(Bindable::input("color", Paint::Solid(color.to_string()))),
                 ..Default::default()
             }],
             font_family: font_family.to_string(),

@@ -499,3 +499,220 @@ fn default_font_weight() -> u16 {
 fn default_line_height() -> f32 {
     1.2
 }
+
+
+/// Mengurai markup rich text standar (`**bold**`, `*italic*`, `__underline__`, `~~strike~~`,
+/// `==highlight==`, list `- ` / `* ` / `1. `, serta gaya XML `<span style="color:#HEX; background:#HEX">...</span>`)
+/// menjadi `Vec<TextSpan>` dengan hanya mengaktifkan fitur yang diizinkan di `features`.
+pub fn parse_rich_text_markup(
+    markup: &str,
+    base: &TextSpan,
+    features: &crate::style::RichTextFeatures,
+) -> Vec<TextSpan> {
+    #[derive(Clone)]
+    struct StyleCtx {
+        bold: bool,
+        italic: bool,
+        underline: bool,
+        strike: bool,
+        color: Option<String>,
+        bg: Option<String>,
+    }
+
+    // Normalisasi baris list (`- item`, `* item`, `1. item`) bila fitur `list` aktif
+    let normalized: String = if features.list {
+        markup
+            .lines()
+            .map(|line| {
+                let trimmed = line.trim_start();
+                let indent_len = line.len() - trimmed.len();
+                let indent = &line[..indent_len];
+                if let Some(rest) = trimmed.strip_prefix("- ") {
+                    format!("{indent}• {rest}")
+                } else if let Some(rest) = trimmed.strip_prefix("* ") {
+                    format!("{indent}• {rest}")
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        markup.to_string()
+    };
+
+    let mut ctx = StyleCtx {
+        bold: base.font_weight.is_some_and(|w| w >= 600),
+        italic: base.italic,
+        underline: base.underline,
+        strike: base.strikethrough,
+        color: None,
+        bg: base.highlight.clone(),
+    };
+    let mut color_stack: Vec<Option<String>> = Vec::new();
+    let mut bg_stack: Vec<Option<String>> = Vec::new();
+    let mut span_stack: Vec<(Option<String>, Option<String>)> = Vec::new();
+    let mut spans: Vec<TextSpan> = Vec::new();
+    let mut buf = String::new();
+
+    let flush = |buf: &mut String, ctx: &StyleCtx, spans: &mut Vec<TextSpan>| {
+        if buf.is_empty() {
+            return;
+        }
+        let mut sp = base.clone();
+        sp.text = Bindable::Static(std::mem::take(buf));
+        sp.font_weight = if ctx.bold {
+            Some(base.font_weight.unwrap_or(700).max(700))
+        } else {
+            base.font_weight
+        };
+        sp.italic = ctx.italic;
+        sp.underline = ctx.underline;
+        sp.strikethrough = ctx.strike;
+        if let Some(ref hex) = ctx.color {
+            sp.fill = Some(Bindable::Static(Paint::Solid(hex.clone())));
+        }
+        sp.highlight = ctx.bg.clone();
+        spans.push(sp);
+    };
+
+    let parse_xml_span_attrs = |attrs: &str| -> (Option<String>, Option<String>) {
+        let mut col = None;
+        let mut bg = None;
+        let lower = attrs.to_ascii_lowercase();
+        if let Some(s_pos) = lower.find("style=") {
+            let after = &attrs[s_pos + 6..];
+            let quote = after.chars().next().filter(|&c| c == '"' || c == '\'');
+            let inner = if let Some(q) = quote {
+                after[1..].split(q).next().unwrap_or("")
+            } else {
+                after
+            };
+            for decl in inner.split(';') {
+                let mut kv = decl.splitn(2, ':');
+                let k = kv.next().unwrap_or("").trim().to_ascii_lowercase();
+                let v = kv.next().unwrap_or("").trim();
+                if k == "color" && !v.is_empty() {
+                    col = Some(v.to_string());
+                } else if (k == "background" || k == "background-color" || k == "bg") && !v.is_empty() {
+                    bg = Some(v.to_string());
+                }
+            }
+        }
+        for (attr_name, target) in [("color=", &mut col), ("bg=", &mut bg)] {
+            if target.is_none() {
+                if let Some(pos) = lower.find(attr_name) {
+                    let after = &attrs[pos + attr_name.len()..];
+                    let val = after
+                        .trim_start_matches(['"', '\''])
+                        .split(['"', '\'', ' ', '>'])
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    if !val.is_empty() {
+                        *target = Some(val.to_string());
+                    }
+                }
+            }
+        }
+        (col, bg)
+    };
+
+    let bytes = normalized.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &normalized[i..];
+        if features.bold && rest.starts_with("**") {
+            flush(&mut buf, &ctx, &mut spans);
+            ctx.bold = !ctx.bold;
+            i += 2;
+        } else if features.underline && rest.starts_with("__") {
+            flush(&mut buf, &ctx, &mut spans);
+            ctx.underline = !ctx.underline;
+            i += 2;
+        } else if features.strikethrough && rest.starts_with("~~") {
+            flush(&mut buf, &ctx, &mut spans);
+            ctx.strike = !ctx.strike;
+            i += 2;
+        } else if features.highlight && rest.starts_with("==") {
+            flush(&mut buf, &ctx, &mut spans);
+            if ctx.bg.is_some() && bg_stack.last().is_some() {
+                ctx.bg = bg_stack.pop().flatten();
+            } else {
+                bg_stack.push(ctx.bg.clone());
+                ctx.bg = Some("#FFE60055".to_string());
+            }
+            i += 2;
+        } else if features.italic && rest.starts_with('*') {
+            flush(&mut buf, &ctx, &mut spans);
+            ctx.italic = !ctx.italic;
+            i += 1;
+        } else if features.color && rest.starts_with("<span") {
+            if let Some(end) = rest.find('>') {
+                let attrs = &rest[5..end];
+                let (new_col, new_bg) = parse_xml_span_attrs(attrs);
+                flush(&mut buf, &ctx, &mut spans);
+                span_stack.push((ctx.color.clone(), ctx.bg.clone()));
+                if new_col.is_some() {
+                    ctx.color = new_col;
+                }
+                if new_bg.is_some() {
+                    ctx.bg = new_bg;
+                }
+                i += end + 1;
+                continue;
+            }
+            buf.push('<');
+            i += 1;
+        } else if features.color && rest.starts_with("</span>") {
+            flush(&mut buf, &ctx, &mut spans);
+            if let Some((prev_col, prev_bg)) = span_stack.pop() {
+                ctx.color = prev_col;
+                ctx.bg = prev_bg;
+            }
+            i += 7;
+        } else if features.color && rest.starts_with("[color=") {
+            if let Some(end) = rest.find(']') {
+                let hex = rest[7..end].trim().to_string();
+                flush(&mut buf, &ctx, &mut spans);
+                color_stack.push(ctx.color.clone());
+                ctx.color = Some(hex);
+                i += end + 1;
+                continue;
+            }
+            buf.push('[');
+            i += 1;
+        } else if features.color && rest.starts_with("[/color]") {
+            flush(&mut buf, &ctx, &mut spans);
+            ctx.color = color_stack.pop().flatten();
+            i += 8;
+        } else if features.color && rest.starts_with("[bg=") {
+            if let Some(end) = rest.find(']') {
+                let hex = rest[4..end].trim().to_string();
+                flush(&mut buf, &ctx, &mut spans);
+                bg_stack.push(ctx.bg.clone());
+                ctx.bg = Some(hex);
+                i += end + 1;
+                continue;
+            }
+            buf.push('[');
+            i += 1;
+        } else if features.color && rest.starts_with("[/bg]") {
+            flush(&mut buf, &ctx, &mut spans);
+            ctx.bg = bg_stack.pop().flatten();
+            i += 5;
+        } else if let Some(ch) = rest.chars().next() {
+            buf.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    flush(&mut buf, &ctx, &mut spans);
+    if spans.is_empty() {
+        let mut empty_sp = base.clone();
+        empty_sp.text = Bindable::Static(String::new());
+        spans.push(empty_sp);
+    }
+    spans
+}

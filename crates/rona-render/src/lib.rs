@@ -2989,9 +2989,47 @@ fn draw_inner_shadows_for_shape(
     scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, tr, shape);
     for sh in shadows {
         if let Some([r, g, b, a]) = parse_hex_rgba(&sh.color) {
-            let color = Color::from_rgba8(r, g, b, ((a as f32) * 0.75).round() as u8);
             let sh_tr = tr * Affine::translate((sh.offset_x as f64, sh.offset_y as f64));
-            scene.fill(Fill::EvenOdd, sh_tr, color, None, &ring);
+            let blur = sh.blur.max(0.0);
+            let choke = sh.choke.clamp(0.0, 1.0);
+            if blur <= 0.5 {
+                let color = Color::from_rgba8(r, g, b, ((a as f32) * 0.85).round() as u8);
+                scene.fill(Fill::EvenOdd, sh_tr, color, None, &ring);
+            } else {
+                // Soft inner shadow: base ring (dipertebal sesuai choke) + beberapa lapisan stroke halus
+                // di dalam clip shape untuk menghasilkan falloff blur tanpa mid-frame readback.
+                let steps: usize = (blur.ceil() as usize).clamp(3, 10);
+                let base_alpha = (a as f32 / 255.0) * 0.85;
+                if choke > 0.01 {
+                    let choke_w = (blur * choke * 2.0).max(1.0) as f64;
+                    let choke_col = Color::from_rgba8(r, g, b, (base_alpha * 255.0).round() as u8);
+                    scene.fill(Fill::EvenOdd, sh_tr, choke_col, None, &ring);
+                    scene.stroke(
+                        &Stroke::new(choke_w),
+                        sh_tr,
+                        choke_col,
+                        None,
+                        shape,
+                    );
+                } else {
+                    let core_col = Color::from_rgba8(r, g, b, (base_alpha * 0.45 * 255.0).round() as u8);
+                    scene.fill(Fill::EvenOdd, sh_tr, core_col, None, &ring);
+                }
+                let per_step_a = (base_alpha / steps as f32).clamp(0.01, 0.5);
+                for s in 1..=steps {
+                    let frac = s as f32 / steps as f32;
+                    let w = (blur * (choke + (1.0 - choke) * frac) * 2.0).max(1.0) as f64;
+                    let falloff = (1.0 - frac * 0.65).max(0.15);
+                    let ca = (per_step_a * falloff * 255.0).round().clamp(1.0, 255.0) as u8;
+                    scene.stroke(
+                        &Stroke::new(w),
+                        sh_tr,
+                        Color::from_rgba8(r, g, b, ca),
+                        None,
+                        shape,
+                    );
+                }
+            }
         }
     }
     scene.pop_layer();

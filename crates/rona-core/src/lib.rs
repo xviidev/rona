@@ -33,7 +33,7 @@ pub use render::{
 pub use serde_json;
 pub use style::{
     format_rgba_hex, lerp_hex_color, parse_hex_rgba, Bindable, BlendMode, ColorAdjust, CropRect,
-    DropShadow, FilterEffect, GradientStop, InnerShadow, InputDef, InputKind, LineCap, LineJoin,
+    DropShadow, FilterEffect, GradientStop, InnerShadow, InputDef, InputKind, RichTextFeatures, LineCap, LineJoin,
     MaskCombineMode, MaskKind, MaskSpec, Paint, RonaStyle, StrokeAlign, StrokeSpec,
 };
 pub use tree::{

@@ -1,5 +1,6 @@
 ﻿use crate::components::card::preview_grid_card;
-use crate::components::panel::{panel_content, panel_footer, panel_title, section_card};
+use crate::components::input::select_row;
+use crate::components::panel::{panel_content, panel_footer, panel_section, panel_title, section_card};
 use crate::components::slider::stacked_slider_row;
 use crate::state::ReelActions;
 use crate::theme;
@@ -10,7 +11,7 @@ use rona_reel::ReelWorkspace;
 fn cached_transitions() -> &'static [rona_core::RonaPackage] {
     static CACHE: std::sync::OnceLock<Vec<rona_core::RonaPackage>> =
         std::sync::OnceLock::new();
-    CACHE.get_or_init(crate::ronafiles::transitions::builtin_transitions)
+    CACHE.get_or_init(rona_files::transitions::builtin_transitions)
 }
 
 fn transition_spec(pkg: &rona_core::RonaPackage) -> (TransitionKind, f32) {
@@ -25,9 +26,9 @@ fn transition_spec(pkg: &rona_core::RonaPackage) -> (TransitionKind, f32) {
 }
 
 pub fn show(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut ReelActions) {
-    let dur_id = ui.id().with("transition_default_dur");
-    let easing_idx_id = ui.id().with("transition_default_easing");
-    let sel_idx_id = ui.id().with("transition_selected_idx");
+    let dur_id = ui.scope_id().with("transition_default_dur");
+    let easing_idx_id = ui.scope_id().with("transition_default_easing");
+    let sel_idx_id = ui.scope_id().with("transition_selected_idx");
 
     let mut dur = ui
         .ctx()
@@ -186,31 +187,16 @@ pub fn show(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut ReelActi
                         });
                     }
 
-                    section_card(ui, avail_w, |ui| {
+                    panel_section(ui, "trans_sec_settings", "Pengaturan Default", true, |_| {}, |ui| {
                         let mut dur_f32 = dur as f32;
                         if stacked_slider_row(ui, "Durasi Transisi", &mut dur_f32, 0.15..=3.0, " dtk", 2) {
                             dur = dur_f32 as f64;
                         }
 
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Kurva")
-                                    .size(11.0)
-                                    .color(theme::MUTED_FOREGROUND),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    egui::ComboBox::from_id_salt("trans_easing_cb")
-                                        .width(148.0)
-                                        .selected_text(easing_opts[easing_idx].1)
-                                        .show_ui(ui, |ui| {
-                                            for (idx, (_, lbl)) in easing_opts.iter().enumerate() {
-                                                ui.selectable_value(&mut easing_idx, idx, *lbl);
-                                            }
-                                        });
-                                },
-                            );
+                        select_row(ui, "trans_easing_cb", "Kurva", easing_opts[easing_idx].1, |ui| {
+                            for (idx, (_, lbl)) in easing_opts.iter().enumerate() {
+                                ui.selectable_value(&mut easing_idx, idx, *lbl);
+                            }
                         });
                     });
     });

@@ -234,6 +234,43 @@ fn blend_channel_soft_light(cb: f32, cs: f32) -> f32 {
     return cb + (2.0 * cs - 1.0) * (d - cb);
 }
 
+fn hsl_lum(c: vec3<f32>) -> f32 {
+    return 0.3 * c.r + 0.59 * c.g + 0.11 * c.b;
+}
+
+fn hsl_clip_color(c_in: vec3<f32>) -> vec3<f32> {
+    var c = c_in;
+    let l = hsl_lum(c);
+    let n = min(c.r, min(c.g, c.b));
+    let x = max(c.r, max(c.g, c.b));
+    if (n < 0.0) {
+        c = vec3<f32>(l) + (c - vec3<f32>(l)) * (l / max(l - n, 1e-5));
+    }
+    if (x > 1.0) {
+        c = vec3<f32>(l) + (c - vec3<f32>(l)) * ((1.0 - l) / max(x - l, 1e-5));
+    }
+    return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn hsl_set_lum(c: vec3<f32>, l: f32) -> vec3<f32> {
+    let d = l - hsl_lum(c);
+    return hsl_clip_color(c + vec3<f32>(d));
+}
+
+fn hsl_sat(c: vec3<f32>) -> f32 {
+    return max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+}
+
+fn hsl_set_sat(c: vec3<f32>, s: f32) -> vec3<f32> {
+    let cmin = min(c.r, min(c.g, c.b));
+    let cmax = max(c.r, max(c.g, c.b));
+    let span = cmax - cmin;
+    if (span <= 1e-5) {
+        return vec3<f32>(0.0);
+    }
+    return ((c - vec3<f32>(cmin)) / span) * s;
+}
+
 fn blend_rgb(cb: vec3<f32>, cs: vec3<f32>, mode: u32) -> vec3<f32> {
     if (mode == 1u) { return cb * cs; }
     if (mode == 2u) { return 1.0 - (1.0 - cb) * (1.0 - cs); }
@@ -268,6 +305,10 @@ fn blend_rgb(cb: vec3<f32>, cs: vec3<f32>, mode: u32) -> vec3<f32> {
     }
     if (mode == 10u) { return abs(cb - cs); }
     if (mode == 11u) { return cb + cs - 2.0 * cb * cs; }
+    if (mode == 12u) { return hsl_set_lum(hsl_set_sat(cs, hsl_sat(cb)), hsl_lum(cb)); }
+    if (mode == 13u) { return hsl_set_lum(hsl_set_sat(cb, hsl_sat(cs)), hsl_lum(cb)); }
+    if (mode == 14u) { return hsl_set_lum(cs, hsl_lum(cb)); }
+    if (mode == 15u) { return hsl_set_lum(cb, hsl_lum(cs)); }
     return cs;
 }
 

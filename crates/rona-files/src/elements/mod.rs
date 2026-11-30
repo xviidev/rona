@@ -36,7 +36,7 @@ pub(crate) fn build_reveal_layers(
             node_name,
             RonaBody::Path {
                 d: Bindable::Static(path_d.to_string()),
-                fill: Some(Bindable::param("color", Paint::Solid("#ffffff".to_string()))),
+                fill: Some(Bindable::input("color", Paint::Solid("#ffffff".to_string()))),
                 stroke: None,
                 trim_start: 0.0,
                 trim_end: 1.0,

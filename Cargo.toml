@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/rona-core",
+    "crates/rona-files",
     "crates/rona-render",
     "crates/rona-media",
     "crates/rona-ai",
@@ -23,6 +24,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 # Internal domain crates
 rona-core = { path = "crates/rona-core" }
+rona-files = { path = "crates/rona-files" }
 rona-render = { path = "crates/rona-render" }
 rona-media = { path = "crates/rona-media" }
 rona-ai = { path = "crates/rona-ai" }

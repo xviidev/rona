@@ -138,7 +138,7 @@ pub struct ClipMaskParams {
     pub mask_id: Option<Uuid>,
     pub shape: MaskShapeKind,
     pub mode: rona_core::MaskCombineMode,
-    pub inverted: bool,
+    pub kind: rona_core::MaskKind,
     pub feather: f32,
     pub x: f32,
     pub y: f32,
@@ -175,7 +175,7 @@ pub struct ReelActions {
     pub transform_clip: Option<(usize, Uuid, f32, f32, f32)>,
     /// `(track_idx, clip_id, scale, pos_x, pos_y, opacity, volume, speed)`
     pub update_clip_props: Option<(usize, Uuid, f32, f32, f32, f32, f32, f64)>,
-    pub set_clip_param: Option<(usize, Uuid, String, serde_json::Value)>,
+    pub set_clip_input: Option<(usize, Uuid, String, serde_json::Value)>,
     pub toggle_keyframe: bool,
     /// `(track_idx, clip_id, prop, value)`
     pub toggle_prop_keyframe: Option<(usize, Uuid, rona_core::AnimProp, f32)>,
@@ -197,7 +197,17 @@ pub struct ReelActions {
     )>,
     pub set_clip_color_adjust: Option<(usize, Uuid, rona_core::ColorAdjust)>,
     pub set_clip_chroma_key: Option<(usize, Uuid, Option<(String, f32, f32, f32)>)>,
+    /// Mengganti daftar FilterEffect GPU kreatif (Vignette, Glow, ChromaticAberration, MotionBlur, HueRotate, Pixelate, Noise, ColorTint).
+    pub set_clip_fx_filters: Option<(usize, Uuid, Vec<rona_core::FilterEffect>)>,
     pub set_clip_drop_shadow: Option<(usize, Uuid, bool)>,
+    /// Mengatur DropShadow, InnerShadow, dan StrokeSpec pada klip secara lengkap.
+    pub set_clip_shadows_stroke: Option<(
+        usize,
+        Uuid,
+        Option<rona_core::DropShadow>,
+        Option<rona_core::InnerShadow>,
+        Option<rona_core::StrokeSpec>,
+    )>,
     pub set_clip_blur: Option<(usize, Uuid, f32)>,
     pub set_clip_mask: Option<ClipMaskParams>,
     pub add_clip_mask: Option<(usize, Uuid, MaskShapeKind)>,
@@ -207,6 +217,7 @@ pub struct ReelActions {
         usize,
         Uuid,
         String,
+        bool,
         bool,
         bool,
         Option<rona_core::MediaFit>,
@@ -222,12 +233,30 @@ pub struct ReelActions {
     )>,
     pub add_text_preset: Option<(String, rona_core::RonaBody)>,
     pub update_text_clip: Option<(usize, Uuid, String, rona_core::RonaBody)>,
+    /// Membuat klip subtitle karaoke dari teks/SRT: (input, start_sec, dur_sec, max_words, style, replace_existing)
+    pub generate_subtitles: Option<(String, f64, f64, usize, rona_core::CaptionStyle, bool)>,
+    /// Membuka dialog impor berkas .srt / .vtt: (max_words, style, replace_existing)
+    pub import_srt_file: Option<(usize, rona_core::CaptionStyle, bool)>,
+    /// Mengekspor subtitle aktif di Track 0 ke berkas .srt
+    pub export_srt_file: bool,
+    /// Menerapkan gaya karaoke baru ke seluruh klip subtitle yang ada di Track 0
+    pub restyle_all_subtitles: Option<rona_core::CaptionStyle>,
     pub add_transition_clip: Option<(
         String,
         rona_core::TransitionKind,
         f64,
         f32,
         rona_core::EasingKind,
+    )>,
+    /// Memperbarui parameter klip transisi terpilih (kind, duration, direction_deg, easing, custom_wgsl).
+    pub update_transition_clip: Option<(
+        usize,
+        Uuid,
+        rona_core::TransitionKind,
+        f64,
+        f32,
+        rona_core::EasingKind,
+        Option<String>,
     )>,
     pub open_transition_boundary: Option<(Uuid, Uuid, f64, Option<Uuid>)>,
     pub set_audio_fade_pan: Option<(usize, Uuid, f64, f64, f32)>,

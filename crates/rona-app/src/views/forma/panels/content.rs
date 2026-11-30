@@ -1,4 +1,5 @@
 use crate::components::color_picker::color_picker_field;
+use crate::components::input::rich_text_input_editor;
 use crate::components::panel::panel_title;
 use crate::components::typography::font_family_picker;
 use crate::state::{FormaActions, MediaItemUi};
@@ -183,6 +184,13 @@ fn render_input_control(
     };
 
     match &inp.kind {
+        InputKind::RichText { features } => {
+            let mut s = cur_val.as_str().unwrap_or("").to_string();
+            if rich_text_input_editor(ui, ("forma_inp_rich", &inp.key), &inp.label, &mut s, features, field_w) {
+                actions.set_forma_input =
+                    Some((inp.key.clone(), serde_json::Value::String(s)));
+            }
+        }
         InputKind::Text => {
             show_label(ui);
             let mut s = cur_val.as_str().unwrap_or("").to_string();

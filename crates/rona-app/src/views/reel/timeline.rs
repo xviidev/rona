@@ -234,7 +234,16 @@ pub fn show(
         if workspace.selected_clip_id.is_some()
             && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
         {
-            actions.remove_clip = true;
+            if ui_state.mask_gizmo_active {
+                if let (Some(cid), Some(mid)) = (workspace.selected_clip_id, ui_state.selected_mask_id) {
+                    if let Some((t_idx, _)) = workspace.find_clip(cid) {
+                        actions.remove_clip_mask = Some((t_idx, cid, mid));
+                        ui_state.selected_mask_id = None;
+                    }
+                }
+            } else {
+                actions.remove_clip = true;
+            }
         }
     }
 
@@ -565,7 +574,7 @@ pub fn show(
             continue;
         }
         let t = tick_idx as f32 * minor_step;
-        let x = ruler_view_rect.min.x + t * zoom - scroll_x;
+        let x = (ruler_view_rect.min.x + t * zoom - scroll_x).round() + 0.5;
         if x >= ruler_view_rect.min.x - 48.0 && x <= ruler_view_rect.max.x + 48.0 {
             if is_major {
                 rp.line_segment(
@@ -594,21 +603,7 @@ pub fn show(
         }
     }
 
-    let ruler_ph_x = ruler_view_rect.min.x + workspace.current_time as f32 * zoom - scroll_x;
-    if ruler_ph_x >= ruler_view_rect.min.x && ruler_ph_x <= ruler_view_rect.max.x {
-        rp.line_segment(
-            [
-                egui::pos2(ruler_ph_x, ruler_view_rect.min.y),
-                egui::pos2(ruler_ph_x, ruler_view_rect.max.y),
-            ],
-            Stroke::new(1.5, theme::PRIMARY),
-        );
-        rp.circle_filled(
-            egui::pos2(ruler_ph_x, ruler_view_rect.min.y + 5.0),
-            4.0,
-            theme::REEL_INK,
-        );
-    }
+    // Playhead di ruler digambar setelah ScrollArea memakai ph_x yang sama persis dengan track.
 
     let ruler_resp = ui.interact(
         ruler_view_rect,
@@ -626,6 +621,7 @@ pub fn show(
     }
 
     let mut snap_guide_time: Option<f64> = None;
+    let mut track_ph_x: Option<f32> = None;
 
     // 3. Area 3 Track (Elemen, Video, Audio) dengan lane bersusun untuk Elemen & Audio
     egui::ScrollArea::vertical()
@@ -713,7 +709,7 @@ pub fn show(
                                     if !is_major && !show_minor {
                                         continue;
                                     }
-                                    let gx = lane_rect.min.x + tick_idx as f32 * minor_step * zoom;
+                                    let gx = (lane_rect.min.x + tick_idx as f32 * minor_step * zoom).round() + 0.5;
                                     let grid_color = if is_major {
                                         Color32::from_rgb(0x1b, 0x1b, 0x24)
                                     } else {
@@ -788,7 +784,8 @@ pub fn show(
                             }
 
                             if let Some(top_y) = lanes_top {
-                                let ph_x = lanes_left + workspace.current_time as f32 * zoom;
+                                let ph_x = (lanes_left + workspace.current_time as f32 * zoom).round() + 0.5;
+                                track_ph_x = Some(ph_x);
                                 ui.painter().line_segment(
                                     [egui::pos2(ph_x, top_y), egui::pos2(ph_x, lanes_bottom)],
                                     Stroke::new(1.5, theme::PRIMARY),
@@ -797,10 +794,32 @@ pub fn show(
                         });
                     });
 
+                let new_sx = h_scroll_out.state.offset().x;
+                if (new_sx - scroll_x).abs() > 0.25 {
+                    ui.ctx().request_repaint();
+                }
                 ui.ctx()
-                    .data_mut(|d| d.insert_temp(scroll_x_id, h_scroll_out.state.offset().x));
+                    .data_mut(|d| d.insert_temp(scroll_x_id, new_sx));
             });
         });
+
+    let ruler_ph_x = track_ph_x
+        .unwrap_or_else(|| (ruler_view_rect.min.x + workspace.current_time as f32 * zoom - scroll_x).round() + 0.5);
+    if ruler_ph_x >= ruler_view_rect.min.x && ruler_ph_x <= ruler_view_rect.max.x {
+        let rp_top = ui.painter_at(ruler_view_rect);
+        rp_top.line_segment(
+            [
+                egui::pos2(ruler_ph_x, ruler_view_rect.min.y),
+                egui::pos2(ruler_ph_x, ruler_view_rect.max.y),
+            ],
+            Stroke::new(1.5, theme::PRIMARY),
+        );
+        rp_top.circle_filled(
+            egui::pos2(ruler_ph_x, ruler_view_rect.min.y + 5.0),
+            4.0,
+            theme::REEL_INK,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

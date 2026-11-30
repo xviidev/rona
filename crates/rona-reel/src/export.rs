@@ -2791,7 +2791,7 @@ pub fn needs_full_compositor(workspace: &crate::ReelWorkspace) -> bool {
                 matches!(c.body, RonaBody::ShaderEffect { .. })
                     || c.style.blend_mode != rona_core::BlendMode::Normal
                     || !c.style.masks.is_empty()
-                    || c.style.color_adjust().is_some()
+                    || !c.style.filters.is_empty()
                     || c.style.crop.is_some_and(|cr| {
                         cr.left > 0.001 || cr.right > 0.001 || cr.top > 0.001 || cr.bottom > 0.001
                     })
@@ -2835,6 +2835,37 @@ pub fn needs_full_compositor(workspace: &crate::ReelWorkspace) -> bool {
 mod tests {
     use super::*;
     use rona_core::{CropRect, MediaFit, Rona, RonaBody, RonaKind};
+
+    #[test]
+    fn chroma_key_filter_triggers_full_compositor() {
+        let mut ws = crate::ReelWorkspace::default();
+        let mut clip = rona_core::Rona::new(
+            rona_core::RonaKind::Clip,
+            "GreenScreen",
+            rona_core::RonaBody::Video {
+                src: rona_core::Bindable::Static(String::new()),
+                asset_id: Some(uuid::Uuid::new_v4()),
+                width: 1080.0,
+                height: 1920.0,
+                in_point: 0.0,
+                speed: 1.0,
+                volume: 1.0,
+                muted: false,
+                reversed: false,
+                fit: rona_core::MediaFit::Contain,
+                freeze_frame: None,
+                loop_media: false,
+            },
+        );
+        clip.style.filters.push(rona_core::FilterEffect::ChromaKey {
+            color: "#00B140".to_string(),
+            similarity: 0.35,
+            smoothness: 0.12,
+            spill: 0.25,
+        });
+        ws.track_mut(1).unwrap().children.push(clip);
+        assert!(needs_full_compositor(&ws));
+    }
 
     #[test]
     fn fast_export_guard_allows_default_contain_and_zero_crop() {

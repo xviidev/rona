@@ -506,6 +506,14 @@ pub fn evaluate_batch(
 }
 
 /// Mengevaluasi pohon `Rona` pada waktu global `time` dengan opsi override durasi root (berguna untuk `ComponentRef`).
+fn collect_rich_features_into(node: &Rona, map: &mut HashMap<String, crate::style::RichTextFeatures>) {
+    for inp in &node.inputs {
+        if let crate::style::InputKind::RichText { features } = &inp.kind {
+            map.insert(inp.key.clone(), features.clone());
+        }
+    }
+}
+
 pub fn evaluate_rona_with_duration(
     root: &Rona,
     time: f64,
@@ -538,12 +546,15 @@ pub fn evaluate_rona_with_duration(
         clip_bottom: 1.0,
     };
 
+    let mut root_rich_features = HashMap::new();
+    collect_rich_features_into(root, &mut root_rich_features);
     eval_recursive_with_dur(
         root,
         time,
         duration_override,
         &root_ctx,
         &merged_inputs,
+        &root_rich_features,
         &mut items,
         &mut audio_items,
         &mut blur_animated_nodes,
@@ -818,6 +829,7 @@ fn eval_recursive(
     parent_local_t: f64,
     parent: &ParentCtx,
     inputs: &HashMap<String, Value>,
+    rich_features: &HashMap<String, crate::style::RichTextFeatures>,
     items: &mut Vec<RenderItem>,
     audio_items: &mut Vec<AudioMixItem>,
     blur_animated_nodes: &mut HashSet<Uuid>,
@@ -828,6 +840,7 @@ fn eval_recursive(
         None,
         parent,
         inputs,
+        rich_features,
         items,
         audio_items,
         blur_animated_nodes,
@@ -841,6 +854,7 @@ fn eval_recursive_with_dur(
     duration_override: Option<f64>,
     parent: &ParentCtx,
     inputs: &HashMap<String, Value>,
+    rich_features: &HashMap<String, crate::style::RichTextFeatures>,
     items: &mut Vec<RenderItem>,
     audio_items: &mut Vec<AudioMixItem>,
     blur_animated_nodes: &mut HashSet<Uuid>,
@@ -984,6 +998,14 @@ fn eval_recursive_with_dur(
             loop_media: *loop_media,
         });
     } else {
+        let mut local_rich;
+        let eff_rich_body: &HashMap<String, crate::style::RichTextFeatures> = if node.inputs.is_empty() {
+            rich_features
+        } else {
+            local_rich = rich_features.clone();
+            collect_rich_features_into(node, &mut local_rich);
+            &local_rich
+        };
         let resolved_body = resolve_body(
             &node.body,
             &tr,
@@ -992,6 +1014,7 @@ fn eval_recursive_with_dur(
             muted,
             &node.bindings,
             eff_inputs,
+            eff_rich_body,
         );
         let mut filters = node.style.filters.clone();
         let has_kf = |prop: &AnimProp| {
@@ -1217,14 +1240,22 @@ fn eval_recursive_with_dur(
             let dy = origin_y + child_top + ch * 0.5;
             let mut layout_ctx = child_ctx.clone();
             layout_ctx.matrix = child_ctx.matrix.mul(&Mat2D::from_trs(dx, dy, 0.0, 0.0, 0.0, 1.0, 1.0));
-            eval_recursive(child, local_t, &layout_ctx, eff_inputs, items, audio_items, blur_animated_nodes);
+            eval_recursive(child, local_t, &layout_ctx, eff_inputs, rich_features, items, audio_items, blur_animated_nodes);
         }
     } else {
+        let mut local_rich_children;
+        let eff_rich: &HashMap<String, crate::style::RichTextFeatures> = if node.inputs.is_empty() {
+            rich_features
+        } else {
+            local_rich_children = rich_features.clone();
+            collect_rich_features_into(node, &mut local_rich_children);
+            &local_rich_children
+        };
         for child in &node.children {
             if has_solo && !child.timing.solo {
                 continue;
             }
-            eval_recursive(child, local_t, &child_ctx, eff_inputs, items, audio_items, blur_animated_nodes);
+            eval_recursive(child, local_t, &child_ctx, eff_inputs, eff_rich, items, audio_items, blur_animated_nodes);
         }
     }
 }
@@ -1615,6 +1646,7 @@ fn resolve_body(
     parent_muted: bool,
     bindings: &HashMap<String, String>,
     inputs: &HashMap<String, Value>,
+    rich_features: &HashMap<String, crate::style::RichTextFeatures>,
 ) -> ResolvedNodeBody {
     match body {
         RonaBody::Empty | RonaBody::Audio { .. } => ResolvedNodeBody::Empty,
@@ -1716,8 +1748,32 @@ fn resolve_body(
                 .unwrap_or(doc.line_height);
             let doc_stroke = apply_stroke_anim(doc.stroke.as_ref(), tr.stroke_width);
 
-            let resolved_spans = doc
+            let expanded_spans: Vec<crate::TextSpan> = doc
                 .spans
+                .iter()
+                .flat_map(|sp| {
+                    if let crate::Bindable::Input { key, .. } = &sp.text {
+                        if let Some(val) = inputs.get(key) {
+                            if let Some(arr) = val.as_array() {
+                                if let Ok(custom_spans) =
+                                    serde_json::from_value::<Vec<crate::TextSpan>>(Value::Array(arr.clone()))
+                                {
+                                    if !custom_spans.is_empty() {
+                                        return custom_spans;
+                                    }
+                                }
+                            } else if let Some(markup) = val.as_str() {
+                                if let Some(feats) = rich_features.get(key) {
+                                    return crate::node::parse_rich_text_markup(markup, sp, feats);
+                                }
+                            }
+                        }
+                    }
+                    vec![sp.clone()]
+                })
+                .collect();
+
+            let resolved_spans = expanded_spans
                 .iter()
                 .map(|sp| {
                     let raw_text = sp.text.resolve(inputs);
@@ -2122,7 +2178,7 @@ mod tests {
             "Path",
             RonaBody::Path {
                 d: Bindable::Static("M0 0 L10 10".into()),
-                fill: Some(Bindable::param("color", Paint::Solid("#ffffff".into()))),
+                fill: Some(Bindable::input("color", Paint::Solid("#ffffff".into()))),
                 stroke: Some(StrokeSpec::default()),
                 trim_start: 0.0,
                 trim_end: 1.0,
@@ -2185,8 +2241,8 @@ mod tests {
             "Rich",
             RonaBody::Text(TextDoc {
                 spans: vec![TextSpan {
-                    text: Bindable::param("label", "Default".into()),
-                    fill: Some(Bindable::param("accent", Paint::Solid("#111111".into()))),
+                    text: Bindable::input("label", "Default".into()),
+                    fill: Some(Bindable::input("accent", Paint::Solid("#111111".into()))),
                     ..Default::default()
                 }],
                 font_family: "Inter".into(),
@@ -2353,10 +2409,10 @@ mod tests {
         params.insert("box_h".into(), serde_json::json!(20.0));
 
         // Check Bindable<i32>, Bindable<[f32; 2]>, Bindable<Value>
-        assert_eq!(Bindable::param("missing", 7).resolve_i32(&params), 7);
+        assert_eq!(Bindable::input("missing", 7).resolve_i32(&params), 7);
         params.insert("pos".into(), serde_json::json!([12.5, 24.0]));
         assert_eq!(
-            Bindable::param("pos", [0.0, 0.0]).resolve_vec2(&params),
+            Bindable::input("pos", [0.0, 0.0]).resolve_vec2(&params),
             [12.5, 24.0]
         );
 
@@ -3068,6 +3124,55 @@ mod tests {
             interpolate_template("Tetap {{tidak_ada}} utuh", &inputs),
             "Tetap {{tidak_ada}} utuh"
         );
+    }
+
+    #[test]
+    fn test_rich_text_input_markup_expansion() {
+        let mut root = Rona::new(
+            RonaKind::Element,
+            "RichCard",
+            RonaBody::Text(TextDoc {
+                spans: vec![TextSpan {
+                    text: crate::Bindable::input("headline", "Default".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        );
+        root.inputs.push(InputDef {
+            key: "headline".to_string(),
+            label: "Judul".to_string(),
+            kind: InputKind::RichText {
+                features: crate::style::RichTextFeatures {
+                    bold: true,
+                    italic: true,
+                    underline: false,
+                    strikethrough: false,
+                    highlight: true,
+                    list: true,
+                    color: true,
+                },
+            },
+            default_value: serde_json::json!("Promo **Besar**"),
+            group: None,
+            description: None,
+        });
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            "headline".to_string(),
+            serde_json::json!(
+                "- Diskon **50%** ==hari ini== __tetap__\n1. <span style=\"color:#FF0000\">Gratis</span>"
+            ),
+        );
+        let plan = evaluate_rona(&root, 0.0, &overrides);
+        let ResolvedNodeBody::Text(doc) = &plan.items[0].body else {
+            panic!("Expected Text body");
+        };
+        assert!(doc.spans.iter().any(|s| s.text.contains("• Diskon ")));
+        assert!(doc.spans.iter().any(|s| s.text == "50%" && s.font_weight >= 700));
+        assert!(doc.spans.iter().any(|s| s.text == "hari ini" && s.highlight.is_some()));
+        assert!(doc.spans.iter().any(|s| s.text.contains("__tetap__") && !s.underline));
+        assert!(doc.spans.iter().any(|s| s.text == "Gratis" && s.fill == Paint::Solid("#FF0000".to_string())));
     }
 
     #[test]

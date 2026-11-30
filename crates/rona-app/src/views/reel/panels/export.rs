@@ -1,5 +1,6 @@
-use crate::components::button::{pill_toggle, primary_button, ButtonSize};
-use crate::components::panel::{panel_content, panel_title, section_card};
+use crate::components::button::{primary_button, ButtonSize};
+use crate::components::input::{segmented_group, select_row, switch_row};
+use crate::components::panel::{panel_content, panel_section};
 use crate::state::{ReelActions, ReelUiState};
 use crate::theme;
 use egui::RichText;
@@ -24,7 +25,7 @@ const RESOLUTION_OPTIONS: [ExportResolutionPreset; 5] = [
 ];
 
 const FPS_OPTIONS: [(ExportFpsPreset, &str); 4] = [
-    (ExportFpsPreset::Canvas, "Kanvas"),
+    (ExportFpsPreset::Canvas, "Asli"),
     (ExportFpsPreset::Fps24, "24"),
     (ExportFpsPreset::Fps30, "30"),
     (ExportFpsPreset::Fps60, "60"),
@@ -51,51 +52,40 @@ pub fn show(
     let canvas_fps = canvas.fps.max(1);
     let duration = workspace.duration().max(0.0);
 
-    panel_content(ui, "export_panel_scroll", |ui, avail_w| {
+    panel_content(ui, "export_panel_scroll", |ui, _avail_w| {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
 
-        // Card 1: Format & Encoder
-        section_card(ui, avail_w, |ui| {
-            panel_title(ui, "Format & Encoder");
-            ui.label(
-                RichText::new("Format Berkas")
-                    .size(11.0)
-                    .color(theme::MUTED_FOREGROUND),
-            );
-            ui.columns(4, |cols| {
-                for (i, fmt) in FORMAT_OPTIONS.iter().enumerate() {
-                    if pill_toggle(
-                        &mut cols[i],
-                        fmt.label(),
-                        ui_state.export_settings.format == *fmt,
-                    ) {
-                        ui_state.export_settings.format = *fmt;
-                    }
-                }
-            });
+        // 1. Format & Encoder
+        panel_section(ui, "exp_sec_format", "Format & Encoder", true, |_| {}, |ui| {
+            if let Some(sel) = segmented_group(
+                ui,
+                "Format",
+                &[
+                    (None, "MP4", ui_state.export_settings.format == ExportFormat::Mp4),
+                    (None, "MOV", ui_state.export_settings.format == ExportFormat::Mov),
+                    (None, "WebM", ui_state.export_settings.format == ExportFormat::WebM),
+                    (None, "GIF", ui_state.export_settings.format == ExportFormat::Gif),
+                ],
+            ) {
+                ui_state.export_settings.format = FORMAT_OPTIONS[sel];
+            }
 
             match ui_state.export_settings.format {
                 ExportFormat::Mp4 | ExportFormat::Mov => {
-                    ui.label(
-                        RichText::new("Encoder")
-                            .size(11.0)
-                            .color(theme::MUTED_FOREGROUND),
-                    );
-                    ui.columns(2, |cols| {
-                        let prefs = [
-                            ExportEncoderPreference::AutoHardware,
-                            ExportEncoderPreference::CpuLibx264,
-                        ];
-                        for (i, pref) in prefs.iter().enumerate() {
-                            if pill_toggle(
-                                &mut cols[i],
-                                pref.label(),
-                                ui_state.export_settings.encoder == *pref,
-                            ) {
-                                ui_state.export_settings.encoder = *pref;
-                            }
-                        }
-                    });
+                    let prefs = [
+                        ExportEncoderPreference::AutoHardware,
+                        ExportEncoderPreference::CpuLibx264,
+                    ];
+                    if let Some(sel) = segmented_group(
+                        ui,
+                        "Encoder",
+                        &[
+                            (None, "Auto GPU", ui_state.export_settings.encoder == ExportEncoderPreference::AutoHardware),
+                            (None, "CPU", ui_state.export_settings.encoder == ExportEncoderPreference::CpuLibx264),
+                        ],
+                    ) {
+                        ui_state.export_settings.encoder = prefs[sel];
+                    }
                 }
                 ExportFormat::WebM => {
                     ui.label(
@@ -114,21 +104,17 @@ pub fn show(
             }
         });
 
-        // Card 2: Resolusi & Frame Rate
-        section_card(ui, avail_w, |ui| {
-            panel_title(ui, "Resolusi & Frame Rate");
-            ui.label(
-                RichText::new("Resolusi Output")
-                    .size(11.0)
-                    .color(theme::MUTED_FOREGROUND),
-            );
+        // 2. Resolusi & Frame Rate
+        panel_section(ui, "exp_sec_res", "Resolusi & Frame Rate", true, |_| {}, |ui| {
             let cur_res = ui_state.export_settings.resolution;
             let (cur_w, cur_h) = cur_res.resolve(canvas_w, canvas_h);
             let selected_res_text = format!("{} ({}×{})", cur_res.label(), cur_w, cur_h);
-            egui::ComboBox::from_id_salt("export_resolution_preset")
-                .width((avail_w - 28.0).max(120.0))
-                .selected_text(selected_res_text)
-                .show_ui(ui, |ui| {
+            select_row(
+                ui,
+                "export_resolution_preset",
+                "Resolusi",
+                &selected_res_text,
+                |ui| {
                     for preset in RESOLUTION_OPTIONS {
                         let (rw, rh) = preset.resolve(canvas_w, canvas_h);
                         let opt_label = format!("{} ({}×{})", preset.label(), rw, rh);
@@ -136,73 +122,64 @@ pub fn show(
                             ui_state.export_settings.resolution = preset;
                         }
                     }
-                });
-
-            ui.label(
-                RichText::new("Frame Rate (FPS)")
-                    .size(11.0)
-                    .color(theme::MUTED_FOREGROUND),
+                },
             );
-            ui.columns(4, |cols| {
-                for (i, (preset, short_label)) in FPS_OPTIONS.iter().enumerate() {
-                    if pill_toggle(
-                        &mut cols[i],
-                        short_label,
-                        ui_state.export_settings.fps == *preset,
-                    ) {
-                        ui_state.export_settings.fps = *preset;
-                    }
-                }
-            });
+
+            if let Some(sel) = segmented_group(
+                ui,
+                "FPS",
+                &[
+                    (None, "Asli", ui_state.export_settings.fps == ExportFpsPreset::Canvas),
+                    (None, "24", ui_state.export_settings.fps == ExportFpsPreset::Fps24),
+                    (None, "30", ui_state.export_settings.fps == ExportFpsPreset::Fps30),
+                    (None, "60", ui_state.export_settings.fps == ExportFpsPreset::Fps60),
+                ],
+            ) {
+                ui_state.export_settings.fps = FPS_OPTIONS[sel].0;
+            }
         });
 
-        // Card 3: Kualitas & Audio
-        section_card(ui, avail_w, |ui| {
-            panel_title(ui, "Kualitas & Audio");
-            ui.label(
-                RichText::new("Kualitas Video")
-                    .size(11.0)
-                    .color(theme::MUTED_FOREGROUND),
-            );
-            ui.columns(4, |cols| {
-                for (i, quality) in QUALITY_OPTIONS.iter().enumerate() {
-                    if pill_toggle(
-                        &mut cols[i],
-                        quality.label(),
-                        ui_state.export_settings.quality == *quality,
-                    ) {
-                        ui_state.export_settings.quality = *quality;
-                    }
-                }
-            });
+        // 3. Kualitas & Audio
+        panel_section(ui, "exp_sec_quality", "Kualitas & Audio", true, |_| {}, |ui| {
+            if let Some(sel) = segmented_group(
+                ui,
+                "Kualitas",
+                &[
+                    (None, "Draf", ui_state.export_settings.quality == ExportQuality::Draft),
+                    (None, "Sedang", ui_state.export_settings.quality == ExportQuality::Medium),
+                    (None, "Tinggi", ui_state.export_settings.quality == ExportQuality::High),
+                    (None, "Ultra", ui_state.export_settings.quality == ExportQuality::Ultra),
+                ],
+            ) {
+                ui_state.export_settings.quality = QUALITY_OPTIONS[sel];
+            }
 
             if ui_state.export_settings.format != ExportFormat::Gif {
-                ui.checkbox(&mut ui_state.export_settings.include_audio, "Sertakan Audio");
+                switch_row(
+                    ui,
+                    "export_include_audio_sw",
+                    "Sertakan Audio",
+                    &mut ui_state.export_settings.include_audio,
+                );
 
                 if ui_state.export_settings.include_audio {
-                    ui.label(
-                        RichText::new("Bitrate Audio")
-                            .size(11.0)
-                            .color(theme::MUTED_FOREGROUND),
-                    );
-                    ui.columns(3, |cols| {
-                        for (i, bitrate) in AUDIO_BITRATE_OPTIONS.iter().enumerate() {
-                            if pill_toggle(
-                                &mut cols[i],
-                                &format!("{bitrate}k"),
-                                ui_state.export_settings.audio_bitrate_kbps == *bitrate,
-                            ) {
-                                ui_state.export_settings.audio_bitrate_kbps = *bitrate;
-                            }
-                        }
-                    });
+                    if let Some(sel) = segmented_group(
+                        ui,
+                        "Bitrate",
+                        &[
+                            (None, "128k", ui_state.export_settings.audio_bitrate_kbps == 128),
+                            (None, "192k", ui_state.export_settings.audio_bitrate_kbps == 192),
+                            (None, "320k", ui_state.export_settings.audio_bitrate_kbps == 320),
+                        ],
+                    ) {
+                        ui_state.export_settings.audio_bitrate_kbps = AUDIO_BITRATE_OPTIONS[sel];
+                    }
                 }
             }
         });
 
-        // Card 4: Ringkasan & Ekspor
-        section_card(ui, avail_w, |ui| {
-            panel_title(ui, "Ringkasan & Ekspor");
+        // 4. Ringkasan & Ekspor
+        panel_section(ui, "exp_sec_summary", "Ringkasan & Ekspor", true, |_| {}, |ui| {
             let (out_w, out_h) = ui_state.export_settings.resolution.resolve(canvas_w, canvas_h);
             let out_fps = ui_state.export_settings.fps.resolve(canvas_fps);
             let est_mb = ui_state

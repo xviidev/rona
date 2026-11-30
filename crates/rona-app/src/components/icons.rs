@@ -36,6 +36,7 @@ pub enum Icon {
     Transition,
     TransitionFade,
     RotateCw,
+    #[allow(dead_code)]
     Maximize,
     HandleBottomRight,
     Search,
@@ -43,6 +44,22 @@ pub enum Icon {
     Diamond,
     DiamondFilled,
     ChevronDown,
+    Bold,
+    Italic,
+    Underline,
+    Strikethrough,
+    Highlighter,
+    List,
+    ListOrdered,
+    AlignLeft,
+    AlignCenter,
+    AlignRight,
+    Palette,
+    Captions,
+    Download,
+    RotateCcw,
+    FlipHorizontal,
+    FlipVertical,
 }
 
 impl Icon {
@@ -95,6 +112,22 @@ impl Icon {
             Self::Diamond => egui::include_image!("../../assets/icons/diamond.svg"),
             Self::DiamondFilled => egui::include_image!("../../assets/icons/diamond-filled.svg"),
             Self::ChevronDown => egui::include_image!("../../assets/icons/chevron-down.svg"),
+            Self::Bold => egui::include_image!("../../assets/icons/bold.svg"),
+            Self::Italic => egui::include_image!("../../assets/icons/italic.svg"),
+            Self::Underline => egui::include_image!("../../assets/icons/underline.svg"),
+            Self::Strikethrough => egui::include_image!("../../assets/icons/strikethrough.svg"),
+            Self::Highlighter => egui::include_image!("../../assets/icons/highlighter.svg"),
+            Self::List => egui::include_image!("../../assets/icons/list.svg"),
+            Self::ListOrdered => egui::include_image!("../../assets/icons/list-ordered.svg"),
+            Self::AlignLeft => egui::include_image!("../../assets/icons/align-left.svg"),
+            Self::AlignCenter => egui::include_image!("../../assets/icons/align-center.svg"),
+            Self::AlignRight => egui::include_image!("../../assets/icons/align-right.svg"),
+            Self::Palette => egui::include_image!("../../assets/icons/palette.svg"),
+            Self::Captions => egui::include_image!("../../assets/icons/captions.svg"),
+            Self::Download => egui::include_image!("../../assets/icons/download.svg"),
+            Self::RotateCcw => egui::include_image!("../../assets/icons/rotate-ccw.svg"),
+            Self::FlipHorizontal => egui::include_image!("../../assets/icons/flip-horizontal-2.svg"),
+            Self::FlipVertical => egui::include_image!("../../assets/icons/flip-vertical-2.svg"),
         }
     }
 

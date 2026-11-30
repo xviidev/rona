@@ -9,7 +9,7 @@ use uuid::Uuid;
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum Bindable<T> {
     Static(T),
-    Param { param: String, fallback: T },
+    Input { key: String, fallback: T },
 }
 
 impl<T: Default> Default for Bindable<T> {
@@ -23,16 +23,16 @@ impl<T> Bindable<T> {
         Self::Static(v)
     }
 
-    pub fn param(name: impl Into<String>, fallback: T) -> Self {
-        Self::Param {
-            param: name.into(),
+    pub fn input(key: impl Into<String>, fallback: T) -> Self {
+        Self::Input {
+            key: key.into(),
             fallback,
         }
     }
 
     pub fn fallback(&self) -> &T {
         match self {
-            Self::Static(v) | Self::Param { fallback: v, .. } => v,
+            Self::Static(v) | Self::Input { fallback: v, .. } => v,
         }
     }
 
@@ -44,8 +44,8 @@ impl<T> Bindable<T> {
     {
         match self {
             Self::Static(v) => v.clone(),
-            Self::Param { param, fallback } => inputs
-                .get(param)
+            Self::Input { key, fallback } => inputs
+                .get(key)
                 .and_then(convert)
                 .unwrap_or_else(|| fallback.clone()),
         }
@@ -56,8 +56,8 @@ impl Bindable<String> {
     pub fn resolve(&self, inputs: &HashMap<String, serde_json::Value>) -> String {
         match self {
             Self::Static(v) => v.clone(),
-            Self::Param { param, fallback } => inputs
-                .get(param)
+            Self::Input { key, fallback } => inputs
+                .get(key)
                 .and_then(|v| v.as_str())
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| fallback.clone()),
@@ -69,8 +69,8 @@ impl Bindable<f32> {
     pub fn resolve_f32(&self, inputs: &HashMap<String, serde_json::Value>) -> f32 {
         match self {
             Self::Static(v) => *v,
-            Self::Param { param, fallback } => inputs
-                .get(param)
+            Self::Input { key, fallback } => inputs
+                .get(key)
                 .and_then(|v| v.as_f64())
                 .map(|n| n as f32)
                 .unwrap_or(*fallback),
@@ -82,8 +82,8 @@ impl Bindable<bool> {
     pub fn resolve_bool(&self, inputs: &HashMap<String, serde_json::Value>) -> bool {
         match self {
             Self::Static(v) => *v,
-            Self::Param { param, fallback } => inputs
-                .get(param)
+            Self::Input { key, fallback } => inputs
+                .get(key)
                 .and_then(|v| v.as_bool())
                 .unwrap_or(*fallback),
         }
@@ -94,8 +94,8 @@ impl Bindable<Paint> {
     pub fn resolve_paint(&self, inputs: &HashMap<String, serde_json::Value>) -> Paint {
         match self {
             Self::Static(p) => p.clone(),
-            Self::Param { param, fallback } => {
-                if let Some(val) = inputs.get(param) {
+            Self::Input { key, fallback } => {
+                if let Some(val) = inputs.get(key) {
                     if let Some(hex) = val.as_str() {
                         return Paint::Solid(hex.to_string());
                     }
@@ -577,10 +577,51 @@ pub struct InputDef {
     pub description: Option<String>,
 }
 
+/// Fitur pemformatan yang diaktifkan untuk `InputKind::RichText`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RichTextFeatures {
+    #[serde(default = "default_true")]
+    pub bold: bool,
+    #[serde(default = "default_true")]
+    pub italic: bool,
+    #[serde(default = "default_true")]
+    pub underline: bool,
+    #[serde(default = "default_true")]
+    pub strikethrough: bool,
+    #[serde(default = "default_true")]
+    pub highlight: bool,
+    #[serde(default = "default_true")]
+    pub list: bool,
+    #[serde(default = "default_true")]
+    pub color: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for RichTextFeatures {
+    fn default() -> Self {
+        Self {
+            bold: true,
+            italic: true,
+            underline: true,
+            strikethrough: true,
+            highlight: true,
+            list: true,
+            color: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InputKind {
     Text,
+    RichText {
+        #[serde(default)]
+        features: RichTextFeatures,
+    },
     Color,
     Number {
         min: f64,

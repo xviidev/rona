@@ -9,11 +9,18 @@ pub const SIDEBAR: Color32 = Color32::from_rgb(0x14, 0x14, 0x17);
 pub const CARD: Color32 = Color32::from_rgb(0x18, 0x18, 0x1c);
 pub const CARD_HOVER: Color32 = Color32::from_rgb(0x1e, 0x1e, 0x24);
 pub const INPUT: Color32 = Color32::from_rgb(0x16, 0x16, 0x1a);
+#[allow(dead_code)]
 pub const POPOVER: Color32 = Color32::from_rgb(0x1c, 0x1c, 0x22);
 pub const CANVAS: Color32 = Color32::from_rgb(0x0c, 0x0c, 0x0f);
 
 pub const BORDER: Color32 = Color32::from_rgb(0x20, 0x20, 0x26);
+#[allow(dead_code)]
 pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x1c, 0x1c, 0x22);
+pub const CONTROL_BG: Color32 = Color32::from_rgb(0x2a, 0x2a, 0x34);
+pub const HOVER_SURFACE: Color32 = Color32::from_rgb(0x22, 0x22, 0x2a);
+pub const HOVER_TEXT: Color32 = Color32::from_rgb(0xd4, 0xd4, 0xd8);
+pub const KEYFRAME_ACTIVE: Color32 = Color32::from_rgb(0xfb, 0xbf, 0x24);
+pub const INSPECTOR_CONTROL_W: f32 = 128.0;
 pub const BORDER_HOVER: Color32 = Color32::from_rgb(0x38, 0x38, 0x45);
 
 pub const FOREGROUND: Color32 = Color32::from_rgb(0xfa, 0xfa, 0xfa);
@@ -68,7 +75,7 @@ pub fn apply_theme(ctx: &egui::Context) {
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, MUTED_FOREGROUND);
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(RADIUS_SM);
 
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(0x2a, 0x2a, 0x34);
+    visuals.widgets.inactive.bg_fill = CONTROL_BG;
     visuals.widgets.inactive.weak_bg_fill = CARD;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, FOREGROUND);

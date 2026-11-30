@@ -147,7 +147,7 @@ pub fn draw_selection_gizmo(
         painter.line_segment([pair[0], pair[1]], Stroke::new(1.5, Color32::WHITE));
     }
 
-    let base_id = ui.id().with(id_salt);
+    let base_id = ui.scope_id().with(id_salt);
     let show_lr = gizmo_rect.height() >= 48.0;
     let show_tb = gizmo_rect.width() >= 48.0;
     let left_resp = edge_handle(

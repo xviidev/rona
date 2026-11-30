@@ -17,7 +17,7 @@ pub fn stacked_slider_row<Num: egui::emath::Numeric>(
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(label)
-                    .size(10.5)
+                    .size(11.5)
                     .color(theme::MUTED_FOREGROUND),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

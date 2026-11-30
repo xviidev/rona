@@ -1757,9 +1757,9 @@ fn serialize_ai_output(output: AiOutput) -> Result<Value, String> {
 fn extract_template_placeholders(doc: &TextDoc) -> Vec<String> {
     let mut keys = Vec::new();
     for span in &doc.spans {
-        if let Bindable::Param { param, .. } = &span.text {
-            if !keys.contains(param) {
-                keys.push(param.clone());
+        if let Bindable::Input { key, .. } = &span.text {
+            if !keys.contains(key) {
+                keys.push(key.clone());
             }
         }
         let text = span.text.fallback();

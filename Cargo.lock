@@ -3517,6 +3517,7 @@ dependencies = [
  "egui_extras",
  "rfd",
  "rona-core",
+ "rona-files",
  "rona-forma",
  "rona-mcp",
  "rona-media",
@@ -3543,6 +3544,15 @@ dependencies = [
  "tracing",
  "uuid",
  "zip",
+]
+
+[[package]]
+name = "rona-files"
+version = "0.1.0"
+dependencies = [
+ "rona-core",
+ "serde_json",
+ "uuid",
 ]
 
 [[package]]

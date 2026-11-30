@@ -1,7 +1,7 @@
-use crate::components::button::{icon_button, pill_toggle, ButtonSize};
+use crate::components::button::{icon_button, ButtonSize};
 use crate::components::icons::Icon;
 use crate::components::input::{
-    keyframed_number_row, labeled_row, KeyframeRowAction, KeyframeRowState, UnitPlacement,
+    keyframed_number_row, select_row, KeyframeRowAction, KeyframeRowState, UnitPlacement,
 };
 use crate::state::{ClipMaskParams, MaskShapeKind, ReelActions, ReelUiState};
 use crate::theme;
@@ -14,7 +14,7 @@ pub struct MaskEntry<'a> {
     pub node: &'a Rona,
     pub shape: MaskShapeKind,
     pub mode: MaskCombineMode,
-    pub inverted: bool,
+    pub kind: MaskKind,
     pub feather: f32,
 }
 
@@ -65,6 +65,14 @@ pub fn mode_label(mode: MaskCombineMode) -> &'static str {
     }
 }
 
+pub fn kind_label(kind: MaskKind) -> &'static str {
+    match kind {
+        MaskKind::Alpha => "Alpha",
+        MaskKind::InvertedAlpha => "Invert Alpha",
+        MaskKind::Luminance => "Luminance (Luma)",
+    }
+}
+
 pub fn collect_clip_masks(clip: &Rona) -> Vec<MaskEntry<'_>> {
     let mut out = Vec::new();
     for child in &clip.children {
@@ -95,7 +103,7 @@ pub fn collect_clip_masks(clip: &Rona) -> Vec<MaskEntry<'_>> {
             node: child,
             shape,
             mode: spec.map_or(MaskCombineMode::Add, |s| s.mode),
-            inverted: spec.is_some_and(|s| s.kind == MaskKind::InvertedAlpha),
+            kind: spec.map_or(MaskKind::Alpha, |s| s.kind),
             feather,
         });
     }
@@ -274,79 +282,79 @@ pub fn show_mask_tab(
             theme::CARD
         };
         let row_border = if is_sel { theme::PRIMARY } else { theme::BORDER };
-        let frame_resp = egui::Frame::NONE
+        let row_resp = egui::Frame::NONE
             .fill(row_bg)
             .stroke(Stroke::new(1.0, row_border))
-            .corner_radius(CornerRadius::same(6))
+            .corner_radius(CornerRadius::same(theme::RADIUS_SM))
             .inner_margin(Margin::symmetric(8, 4))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let (icon_r, _) =
-                        ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
-                    paint_mask_shape_icon(
-                        ui.painter(),
-                        icon_r.center(),
-                        entry.shape,
-                        if is_sel {
-                            theme::PRIMARY
-                        } else {
-                            theme::FOREGROUND
-                        },
-                    );
-                    let lbl = ui.add(
-                        egui::Label::new(
-                            RichText::new(format!(
-                                "Mask {} · {}",
-                                idx + 1,
-                                shape_label(entry.shape)
-                            ))
-                            .size(11.5)
-                            .color(theme::FOREGROUND),
-                        )
-                        .sense(egui::Sense::click()),
-                    );
-                    if lbl.clicked() {
-                        ui_state.selected_mask_id = Some(entry.node.id);
-                        ui_state.mask_gizmo_active = true;
-                        ui_state.monitor_gizmo_active = false;
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icon_button(
-                            ui,
-                            Icon::Trash,
-                            false,
-                            ButtonSize::Small,
-                            "Hapus mask ini",
-                        )
-                        .clicked()
-                        {
-                            actions.remove_clip_mask = Some((t_idx, clip.id, entry.node.id));
-                            if ui_state.selected_mask_id == Some(entry.node.id) {
-                                ui_state.selected_mask_id = None;
-                            }
-                        }
-                        ui.label(
-                            RichText::new(mode_label(entry.mode))
-                                .size(10.5)
-                                .color(theme::MUTED_FOREGROUND),
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 22.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (icon_r, icon_resp) =
+                            ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::click());
+                        paint_mask_shape_icon(
+                            ui.painter(),
+                            icon_r.center(),
+                            entry.shape,
+                            if is_sel {
+                                theme::PRIMARY
+                            } else {
+                                theme::FOREGROUND
+                            },
                         );
-                        if !entry.node.anim.keyframes.is_empty() {
-                            ui.label(
-                                RichText::new(format!("◈ {}", entry.node.anim.keyframes.len()))
-                                    .size(10.0)
-                                    .color(egui::Color32::from_rgb(0xfb, 0xbf, 0x24)),
-                            );
+                        let lbl = ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "Mask {} · {}",
+                                    idx + 1,
+                                    shape_label(entry.shape)
+                                ))
+                                .size(11.5)
+                                .color(theme::FOREGROUND),
+                            )
+                            .sense(egui::Sense::click()),
+                        );
+                        if icon_resp.clicked() || lbl.clicked() {
+                            ui_state.selected_mask_id = Some(entry.node.id);
+                            ui_state.mask_gizmo_active = true;
+                            ui_state.monitor_gizmo_active = false;
                         }
-                    });
-                });
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icon_button(
+                                ui,
+                                Icon::Trash,
+                                false,
+                                ButtonSize::Small,
+                                "Hapus mask ini",
+                            )
+                            .clicked()
+                            {
+                                actions.remove_clip_mask = Some((t_idx, clip.id, entry.node.id));
+                                if ui_state.selected_mask_id == Some(entry.node.id) {
+                                    ui_state.selected_mask_id = None;
+                                }
+                            }
+                            ui.label(
+                                RichText::new(mode_label(entry.mode))
+                                    .size(10.5)
+                                    .color(theme::MUTED_FOREGROUND),
+                            );
+                            if !entry.node.anim.keyframes.is_empty() {
+                                ui.label(
+                                    RichText::new(format!("◈ {}", entry.node.anim.keyframes.len()))
+                                        .size(10.0)
+                                        .color(crate::theme::KEYFRAME_ACTIVE),
+                                );
+                            }
+                        });
+                    },
+                );
             });
-        if frame_resp.response.interact(egui::Sense::click()).clicked() {
-            ui_state.selected_mask_id = Some(entry.node.id);
-            ui_state.mask_gizmo_active = true;
-            ui_state.monitor_gizmo_active = false;
-        }
+        let _ = row_resp;
     }
 
     // 3. Pengaturan Mask Terpilih
@@ -360,7 +368,7 @@ pub fn show_mask_tab(
     let mask_tf = rona_reel::eval_clip_anim(sel_entry.node, local_t);
     let cur_shape = sel_entry.shape;
     let mut cur_mode = sel_entry.mode;
-    let mut mask_inverted = sel_entry.inverted;
+    let mut mask_kind = sel_entry.kind;
     let mut mask_feather = if rona_reel::has_prop_keyframes(sel_entry.node, &AnimProp::Blur) {
         mask_tf.blur.max(0.0)
     } else {
@@ -375,34 +383,43 @@ pub fn show_mask_tab(
     let mut mask_changed = false;
 
     ui.add_space(6.0);
-    labeled_row(ui, "Mode", |ui| {
-        egui::ComboBox::from_id_salt((clip.id, sel_entry.node.id, "mask_mode_select"))
-            .width(126.0)
-            .selected_text(mode_label(cur_mode))
-            .show_ui(ui, |ui| {
-                for m in [
-                    MaskCombineMode::Add,
-                    MaskCombineMode::Subtract,
-                    MaskCombineMode::Intersect,
-                ] {
-                    if ui.selectable_label(cur_mode == m, mode_label(m)).clicked() {
-                        cur_mode = m;
-                        mask_changed = true;
-                    }
+    select_row(
+        ui,
+        (clip.id, sel_entry.node.id, "mask_mode_select"),
+        "Mode Gabung",
+        mode_label(cur_mode),
+        |ui| {
+            for m in [
+                MaskCombineMode::Add,
+                MaskCombineMode::Subtract,
+                MaskCombineMode::Intersect,
+            ] {
+                if ui.selectable_label(cur_mode == m, mode_label(m)).clicked() {
+                    cur_mode = m;
+                    mask_changed = true;
                 }
-            });
-    });
+            }
+        },
+    );
 
-    labeled_row(ui, "Invert", |ui| {
-        if pill_toggle(
-            ui,
-            if mask_inverted { "Aktif" } else { "Mati" },
-            mask_inverted,
-        ) {
-            mask_inverted = !mask_inverted;
-            mask_changed = true;
-        }
-    });
+    select_row(
+        ui,
+        (clip.id, sel_entry.node.id, "mask_kind_select"),
+        "Tipe Mask",
+        kind_label(mask_kind),
+        |ui| {
+            for k in [
+                MaskKind::Alpha,
+                MaskKind::InvertedAlpha,
+                MaskKind::Luminance,
+            ] {
+                if ui.selectable_label(mask_kind == k, kind_label(k)).clicked() {
+                    mask_kind = k;
+                    mask_changed = true;
+                }
+            }
+        },
+    );
 
     let mut kf_row = |ui: &mut egui::Ui,
                       label: &str,
@@ -475,7 +492,7 @@ pub fn show_mask_tab(
             mask_id: Some(sel_entry.node.id),
             shape: cur_shape,
             mode: cur_mode,
-            inverted: mask_inverted,
+            kind: mask_kind,
             feather: mask_feather,
             x: mask_x,
             y: mask_y,

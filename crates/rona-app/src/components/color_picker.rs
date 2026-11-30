@@ -28,7 +28,7 @@ pub fn color_picker_field(
     current_hex: &str,
 ) -> Option<String> {
     let mut result: Option<String> = None;
-    let base_id = ui.id().with(id_salt);
+    let base_id = ui.scope_id().with(id_salt);
     let open_id = base_id.with("open");
     let drop_id = base_id.with("eyedropper");
     let hsv_id = base_id.with("hsv");
@@ -123,7 +123,7 @@ pub fn color_picker_field(
                             egui::TextEdit::singleline(&mut hex_buf)
                                 .frame(egui::Frame::NONE)
                                 .font(egui::TextStyle::Monospace)
-                                .vertical_align(egui::Align::Center),
+                                .align(egui::Align2::LEFT_CENTER),
                         );
                         if !hex_edit.has_focus() {
                             hex_buf = current_hex.to_ascii_uppercase();
@@ -538,6 +538,7 @@ pub fn parse_hex_color32(hex: &str) -> Color32 {
     }
 }
 
+#[allow(dead_code)]
 fn paint_eyedropper_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
     let s = Stroke::new(1.3, color);
     painter.line_segment(

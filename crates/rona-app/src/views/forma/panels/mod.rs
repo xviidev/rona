@@ -21,7 +21,7 @@ pub fn show(
     elements: &[RonaPackage],
     actions: &mut FormaActions,
 ) {
-    panel_content(ui, "forma_panel_scroll", |ui, avail_w| {
+    panel_content(ui, ("forma_panel_scroll", ui_state.active_section as u8), |ui, avail_w| {
         match ui_state.active_section {
             FormaSection::Templates => templates::show(ui, avail_w, workspace, actions),
             FormaSection::Content => content::show(ui, avail_w, workspace, media_items, actions),

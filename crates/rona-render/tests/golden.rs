@@ -995,7 +995,7 @@ fn golden_10_component_ref_reveal_wipe() {
         "BadgeLabel",
         RonaBody::Text(TextDoc {
             spans: vec![TextSpan {
-                text: Bindable::param("title", "RONA".to_string()),
+                text: Bindable::input("title", "RONA".to_string()),
                 ..Default::default()
             }],
             font_family: "Default".to_string(),
