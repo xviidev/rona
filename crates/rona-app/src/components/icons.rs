@@ -60,6 +60,11 @@ pub enum Icon {
     RotateCcw,
     FlipHorizontal,
     FlipVertical,
+    SlidersHorizontal,
+    CircleDashed,
+    LayoutTemplate,
+    Volume2,
+    Info,
 }
 
 impl Icon {
@@ -128,6 +133,11 @@ impl Icon {
             Self::RotateCcw => egui::include_image!("../../assets/icons/rotate-ccw.svg"),
             Self::FlipHorizontal => egui::include_image!("../../assets/icons/flip-horizontal-2.svg"),
             Self::FlipVertical => egui::include_image!("../../assets/icons/flip-vertical-2.svg"),
+            Self::SlidersHorizontal => egui::include_image!("../../assets/icons/sliders-horizontal.svg"),
+            Self::CircleDashed => egui::include_image!("../../assets/icons/circle-dashed.svg"),
+            Self::LayoutTemplate => egui::include_image!("../../assets/icons/layout-template.svg"),
+            Self::Volume2 => egui::include_image!("../../assets/icons/volume-2.svg"),
+            Self::Info => egui::include_image!("../../assets/icons/info.svg"),
         }
     }
 

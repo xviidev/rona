@@ -2317,6 +2317,11 @@ fn draw_item_into_scene(
                 let img_bounds = Rect::new(-lbw * 0.5, -lbh * 0.5, lbw * 0.5, lbh * 0.5);
                 let avg_r = (effective_cr[0] + effective_cr[1] + effective_cr[2] + effective_cr[3]) as f64 * 0.25;
                 draw_drop_shadows_for_shape(scene, &clip_shape, tr, &item.style.drop_shadows, avg_r, sx_scale);
+                for st in &item.style.strokes {
+                    if st.align == StrokeAlign::Outside && st.width > 0.001 {
+                        draw_stroke_with_width(scene, st, st.width * 2.0, tr, &clip_shape, img_bounds, 1.0);
+                    }
+                }
                 let clip_img = is_cropped
                     || effective_cr.iter().any(|&r| r > 0.01)
                     || !item.style.inner_shadows.is_empty();
@@ -2348,8 +2353,17 @@ fn draw_item_into_scene(
                     scene.pop_layer();
                 }
                 for st in &item.style.strokes {
-                    if st.width > 0.001 {
-                        draw_stroke(scene, st, tr, &clip_shape, img_bounds, 1.0);
+                    if st.width <= 0.001 {
+                        continue;
+                    }
+                    match st.align {
+                        StrokeAlign::Outside => {}
+                        StrokeAlign::Center => draw_stroke(scene, st, tr, &clip_shape, img_bounds, 1.0),
+                        StrokeAlign::Inside => {
+                            scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, tr, &clip_shape);
+                            draw_stroke_with_width(scene, st, st.width * 2.0, tr, &clip_shape, img_bounds, 1.0);
+                            scene.pop_layer();
+                        }
                     }
                 }
             }
@@ -2393,6 +2407,11 @@ fn draw_item_into_scene(
                         + item.style.corner_radius[3]) as f64
                         * 0.25;
                     draw_drop_shadows_for_shape(scene, &clip_shape, tr, &item.style.drop_shadows, avg_r, sx_scale);
+                    for st in &item.style.strokes {
+                        if st.align == StrokeAlign::Outside && st.width > 0.001 {
+                            draw_stroke_with_width(scene, st, st.width * 2.0, tr, &clip_shape, vid_bounds, 1.0);
+                        }
+                    }
                     let clip_vid = is_cropped || has_cr || item.style.clip_content;
                     if clip_vid {
                         scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, tr, &clip_shape);
@@ -2448,8 +2467,17 @@ fn draw_item_into_scene(
                         scene.pop_layer();
                     }
                     for st in &item.style.strokes {
-                        if st.width > 0.001 {
-                            draw_stroke(scene, st, tr, &clip_shape, vid_bounds, 1.0);
+                        if st.width <= 0.001 {
+                            continue;
+                        }
+                        match st.align {
+                            StrokeAlign::Outside => {}
+                            StrokeAlign::Center => draw_stroke(scene, st, tr, &clip_shape, vid_bounds, 1.0),
+                            StrokeAlign::Inside => {
+                                scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, tr, &clip_shape);
+                                draw_stroke_with_width(scene, st, st.width * 2.0, tr, &clip_shape, vid_bounds, 1.0);
+                                scene.pop_layer();
+                            }
                         }
                     }
                 }
@@ -3655,7 +3683,7 @@ fn draw_text_doc_into_scene(
                 }
             }
 
-            let eff_stroke = seg.span.stroke.as_ref().or(doc.stroke.as_ref());
+            let eff_stroke = seg.span.stroke.as_ref().or(doc.stroke.as_ref()).or(item.style.strokes.first());
             if let Some(st) = eff_stroke {
                 if st.width > 0.001 && st.align == StrokeAlign::Outside {
                     let vstroke = map_stroke_spec_with_width(st, st.width * 2.0);

@@ -5,8 +5,13 @@ mod basic;
 mod curve;
 mod input;
 mod properties;
+mod template;
+mod text;
 mod transition;
 
+pub use curve::{active_curve_target, CurveTarget};
+
+use crate::components::icons::Icon;
 use crate::components::panel::{empty_state, panel_content, panel_tab, panel_tabs};
 use crate::state::{ReelActions, ReelUiState};
 use egui::Margin;
@@ -15,6 +20,8 @@ use rona_reel::ReelWorkspace;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InspectorTab {
+    Teks,
+    Template,
     Dasar,
     Mask,
     Input,
@@ -27,6 +34,8 @@ enum InspectorTab {
 impl InspectorTab {
     fn label(self) -> &'static str {
         match self {
+            Self::Teks => "Teks",
+            Self::Template => "Template",
             Self::Dasar => "Dasar",
             Self::Mask => "Mask",
             Self::Input => "Input",
@@ -36,14 +45,36 @@ impl InspectorTab {
             Self::Properti => "Properti",
         }
     }
+
+    fn icon(self, is_subtitle: bool) -> Icon {
+        match self {
+            Self::Teks => {
+                if is_subtitle {
+                    Icon::Captions
+                } else {
+                    Icon::Type
+                }
+            }
+            Self::Template => Icon::LayoutTemplate,
+            Self::Dasar => Icon::SlidersHorizontal,
+            Self::Mask => Icon::CircleDashed,
+            Self::Input => Icon::Settings,
+            Self::Adjust => Icon::Palette,
+            Self::Suara => Icon::Volume2,
+            Self::Animasi => Icon::Sparkles,
+            Self::Properti => Icon::Info,
+        }
+    }
 }
 
 pub fn panel_title_for_selection(
     workspace: &ReelWorkspace,
     ui_state: &ReelUiState,
 ) -> &'static str {
-    if ui_state.keyframe_curve_mode && curve::active_keyframe_ease_target(workspace).is_some() {
-        return "Kurva Keyframe";
+    if ui_state.keyframe_curve_mode {
+        if let Some(target) = curve::active_curve_target(workspace) {
+            return target.panel_title();
+        }
     }
     let Some((t_idx, clip)) = workspace
         .selected_clip_id
@@ -54,7 +85,13 @@ pub fn panel_title_for_selection(
 
     match &clip.body {
         RonaBody::Transition { .. } => "Transisi",
-        RonaBody::Text(_) => "Teks",
+        RonaBody::Text(_) => {
+            if rona_reel::is_caption_clip(clip) {
+                "Subtitle"
+            } else {
+                "Teks"
+            }
+        }
         RonaBody::Image { .. } => "Foto",
         RonaBody::Audio { .. } => "Audio",
         RonaBody::Video { .. } => "Video",
@@ -68,6 +105,13 @@ pub fn panel_title_for_selection(
 
 fn tabs_for_clip(t_idx: usize, clip: &Rona) -> &'static [InspectorTab] {
     match &clip.body {
+        RonaBody::Text(_) => &[
+            InspectorTab::Teks,
+            InspectorTab::Template,
+            InspectorTab::Dasar,
+            InspectorTab::Animasi,
+            InspectorTab::Properti,
+        ],
         RonaBody::Video { .. } => &[
             InspectorTab::Dasar,
             InspectorTab::Mask,
@@ -123,13 +167,9 @@ pub fn show(
         .and_then(|id| workspace.find_clip(id));
 
     if ui_state.keyframe_curve_mode {
-        if let Some((t_idx, clip_id, kf_time, cur_easing)) =
-            curve::active_keyframe_ease_target(workspace)
-        {
-            if let Some((_, clip)) = workspace.find_clip(clip_id) {
-                curve::show(ui, ui_state, t_idx, clip, kf_time, &cur_easing, actions);
-                return;
-            }
+        if let Some(target) = curve::active_curve_target(workspace) {
+            curve::show(ui, ui_state, &target, actions);
+            return;
         }
         ui_state.keyframe_curve_mode = false;
     }
@@ -151,7 +191,7 @@ pub fn show(
 
     let tabs = tabs_for_clip(t_idx, clip);
     if tabs.is_empty() {
-        // Transisi: langsung tampilkan kartu transisi tanpa tab memakai panel_content standar
+        // Transisi: langsung tampilkan slider transisi datar memakai panel_content standar
         panel_content(ui, ("transition_inspector_scroll", clip.id), |ui, _avail_w| {
             transition::show(ui, t_idx, clip, actions);
         });
@@ -167,9 +207,10 @@ pub fn show(
         active_tab = tabs[0];
     }
 
+    let is_subtitle = rona_reel::is_caption_clip(clip);
     panel_tabs(ui, ("inspector_tabs", clip.id), |ui| {
         for &tab in tabs {
-            if panel_tab(ui, None, tab.label(), active_tab == tab) {
+            if panel_tab(ui, Some(tab.icon(is_subtitle)), tab.label(), active_tab == tab) {
                 active_tab = tab;
                 if tab == InspectorTab::Mask {
                     ui_state.mask_gizmo_active = true;
@@ -185,6 +226,12 @@ pub fn show(
 
     panel_content(ui, ("inspector_scroll", clip.id, active_tab as u8), |ui, avail_w| {
         match active_tab {
+            InspectorTab::Teks => {
+                text::show(ui, avail_w, t_idx, clip, workspace, actions);
+            }
+            InspectorTab::Template => {
+                template::show(ui, avail_w, t_idx, clip, workspace, actions);
+            }
             InspectorTab::Dasar => {
                 basic::show(ui, avail_w, t_idx, clip, workspace, ui_state, actions);
             }
@@ -201,7 +248,7 @@ pub fn show(
                 audio::show(ui, avail_w, t_idx, clip, workspace, actions);
             }
             InspectorTab::Animasi => {
-                animate::show(ui, avail_w, t_idx, clip, workspace, actions);
+                animate::show(ui, avail_w, t_idx, clip, actions);
             }
             InspectorTab::Properti => {
                 properties::show(ui, avail_w, t_idx, clip, ui_state);
@@ -209,7 +256,6 @@ pub fn show(
         }
     });
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -287,7 +333,45 @@ mod tests {
             }
         }
 
+        // Verifikasi klip Teks (tanpa tab Mask, memakai tab Teks + Template)
+        let text_clip = rona_core::Rona::new(
+            rona_core::RonaKind::Element,
+            "Judul",
+            rona_core::RonaBody::Text(rona_core::TextDoc::plain("Halo Dunia")),
+        );
+        let text_id = text_clip.id;
+        assert!(!tabs_for_clip(0, &text_clip).contains(&InspectorTab::Mask));
+        assert!(tabs_for_clip(0, &text_clip).contains(&InspectorTab::Teks));
+        assert!(tabs_for_clip(0, &text_clip).contains(&InspectorTab::Template));
+        ws.root.children[0].children.push(text_clip);
+        ws.selected_clip_id = Some(text_id);
+
+        for tab in [InspectorTab::Teks, InspectorTab::Template, InspectorTab::Dasar] {
+            for frame in 0..3 {
+                let mut actions = ReelActions::default();
+                let mut panel_w = 0.0_f32;
+                let mut out = ctx.run_ui(raw_input.clone(), |ui| {
+                    panel_right(ui, "reel_inspector_panel", "Teks", 300.0, |ui| {
+                        let tab_state_id = ui.scope_id().with(("inspector_tab", text_id));
+                        ui.ctx().data_mut(|d| d.insert_temp(tab_state_id, tab));
+                        show(ui, &mut ui_state, &ws, &mut actions);
+                        panel_w = ui.max_rect().width();
+                    });
+                });
+                out.textures_delta.clear();
+                if frame == 2 {
+                    assert!(
+                        (panel_w - 300.0).abs() < 0.5,
+                        "tab teks {:?} mengubah lebar panel kanan menjadi {}",
+                        tab,
+                        panel_w
+                    );
+                }
+            }
+        }
+
         // Verifikasi mode Kurva Keyframe juga tetap tepat 300px
+        ws.selected_clip_id = Some(clip_id);
         ui_state.keyframe_curve_mode = true;
         for frame in 0..3 {
             let mut actions = ReelActions::default();

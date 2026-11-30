@@ -269,35 +269,7 @@ pub fn show(
                 (workspace.current_time - c.timing.start).max(0.0),
             )
         });
-    let ease_target = if can_keyframe {
-        selected_pair.and_then(|(t_idx, c)| {
-            if c.anim.keyframes.is_empty() {
-                return None;
-            }
-            let local_t = (workspace.current_time - c.timing.start).max(0.0);
-            if let Some(kf) = c
-                .anim
-                .keyframes
-                .iter()
-                .find(|k| (k.time - local_t).abs() <= 0.05)
-            {
-                return Some((t_idx, c.id, kf.time, kf.easing.clone()));
-            }
-            let prev = c
-                .anim
-                .keyframes
-                .iter()
-                .filter(|k| k.time < local_t)
-                .max_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(std::cmp::Ordering::Equal));
-            let has_next = c.anim.keyframes.iter().any(|k| k.time > local_t);
-            if let (Some(kf), true) = (prev, has_next) {
-                return Some((t_idx, c.id, kf.time, kf.easing.clone()));
-            }
-            None
-        })
-    } else {
-        None
-    };
+    let curve_target = crate::views::reel::panels::clip::active_curve_target(workspace);
 
     let total_clips: usize = workspace.tracks().iter().map(|t| t.children.len()).sum();
     let duration = workspace.duration().max(10.0);
@@ -365,16 +337,22 @@ pub fn show(
                     }
                 });
 
-                let can_ease = ease_target.is_some();
+                let can_ease = curve_target.is_some();
                 if !can_ease {
                     ui_state.keyframe_curve_mode = false;
                 }
                 let ease_resp = ui
                     .add_enabled_ui(can_ease, |ui| {
-                        let tip = if can_ease {
-                            "Pilih kurva easing keyframe di panel kanan"
-                        } else {
-                            "Arahkan playhead ke keyframe atau segmen animasi untuk mengatur kurva"
+                        let tip = match &curve_target {
+                            Some(crate::views::reel::panels::clip::CurveTarget::Transition { .. }) => {
+                                "Pilih kurva easing transisi di panel kanan"
+                            }
+                            Some(crate::views::reel::panels::clip::CurveTarget::Keyframe { .. }) => {
+                                "Pilih kurva easing keyframe di panel kanan"
+                            }
+                            None => {
+                                "Arahkan playhead ke keyframe, segmen animasi, atau transisi untuk mengatur kurva"
+                            }
                         };
                         icon_button(
                             ui,

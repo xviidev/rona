@@ -1,4 +1,5 @@
 pub mod elements;
+pub mod subtitle_presets;
 pub mod text_presets;
 pub mod transitions;
 

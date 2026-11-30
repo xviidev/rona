@@ -1,10 +1,8 @@
-﻿use crate::components::card::preview_grid_card;
-use crate::components::input::select_row;
-use crate::components::panel::{panel_content, panel_footer, panel_section, panel_title, section_card};
-use crate::components::slider::stacked_slider_row;
+use crate::components::card::preview_grid_card;
+use crate::components::panel::panel_content;
 use crate::state::ReelActions;
 use crate::theme;
-use egui::{Color32, CornerRadius, RichText, Stroke, Vec2};
+use egui::{Color32, CornerRadius, Pos2, Stroke, Vec2};
 use rona_core::{EasingKind, RonaBody, TransitionKind};
 use rona_reel::ReelWorkspace;
 
@@ -25,229 +23,218 @@ fn transition_spec(pkg: &rona_core::RonaPackage) -> (TransitionKind, f32) {
     }
 }
 
+/// Panel kiri Transisi: murni daftar grid transisi saja, dengan kartu pertama "Tidak Ada".
 pub fn show(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut ReelActions) {
-    let dur_id = ui.scope_id().with("transition_default_dur");
-    let easing_idx_id = ui.scope_id().with("transition_default_easing");
-    let sel_idx_id = ui.scope_id().with("transition_selected_idx");
-
-    let mut dur = ui
-        .ctx()
-        .data(|d| d.get_temp::<f64>(dur_id).unwrap_or(0.5));
-    let mut easing_idx = ui
-        .ctx()
-        .data(|d| d.get_temp::<usize>(easing_idx_id).unwrap_or(0));
-    let mut sel_idx = ui
-        .ctx()
-        .data(|d| d.get_temp::<usize>(sel_idx_id).unwrap_or(0));
-
-    let easing_opts = [
-        (EasingKind::EaseInOutCubic, "Smooth (EaseInOutCubic)"),
-        (EasingKind::Linear, "Linear"),
-        (EasingKind::EaseOutCubic, "Ease Out"),
-        (EasingKind::EaseInCubic, "Ease In"),
-    ];
     let transitions = cached_transitions();
-    if easing_idx >= easing_opts.len() {
-        easing_idx = 0;
-    }
-    if sel_idx >= transitions.len() {
-        sel_idx = 0;
-    }
-
     let has_active_video = workspace
         .find_active_video_clip(workspace.current_time)
         .is_some();
 
-    let selected_trans = workspace
+    let active_tr = workspace
         .selected_clip_id
         .and_then(|id| workspace.find_clip(id))
-        .and_then(|(_, c)| {
-            if let RonaBody::Transition { kind, duration, .. } = &c.body {
-                Some((c.name.clone(), *kind, *duration))
-            } else {
-                None
-            }
+        .and_then(|(t_idx, c)| match &c.body {
+            RonaBody::Transition {
+                kind,
+                direction_deg,
+                ..
+            } => Some((t_idx, c.id, *kind, *direction_deg)),
+            _ => None,
+        })
+        .or_else(|| {
+            let t = workspace.current_time;
+            workspace.track(1).and_then(|track| {
+                track.children.iter().find_map(|c| {
+                    if let RonaBody::Transition {
+                        kind,
+                        duration,
+                        direction_deg,
+                        ..
+                    } = &c.body
+                    {
+                        let dur = c.timing.duration.unwrap_or(*duration).max(0.01);
+                        if t >= c.timing.start && t <= c.timing.start + dur {
+                            return Some((1usize, c.id, *kind, *direction_deg));
+                        }
+                    }
+                    None
+                })
+            })
         });
 
-    panel_footer(ui, "transition_panel_footer", |ui| {
-        ui.add_enabled_ui(has_active_video, |ui| {
-            let chosen = &transitions[sel_idx];
-            let (chosen_kind, chosen_dir) = transition_spec(chosen);
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new(format!("Terapkan {}", chosen.manifest.name))
-                            .size(12.0)
-                            .strong()
-                            .color(theme::PRIMARY_FOREGROUND),
-                    )
-                    .fill(theme::PRIMARY)
-                    .stroke(Stroke::new(1.0, theme::PRIMARY_HOVER))
-                    .min_size(Vec2::new(ui.available_width(), 32.0))
-                    .corner_radius(CornerRadius::same(theme::RADIUS_MD)),
-                )
-                .clicked()
-            {
-                actions.add_transition_clip = Some((
-                    chosen.manifest.name.clone(),
-                    chosen_kind,
-                    dur,
-                    chosen_dir,
-                    easing_opts[easing_idx].0.clone(),
-                ));
-            }
-        });
-        if !has_active_video {
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(
-                    "Arahkan playhead ke klip Video di Track Video untuk menerapkan transisi.",
-                )
-                .size(10.5)
-                .color(theme::SUBTLE_FOREGROUND),
-            );
-        }
-    });
+    enum GridEntry<'a> {
+        None,
+        Preset(&'a rona_core::RonaPackage),
+    }
 
+    let mut entries = Vec::with_capacity(transitions.len() + 1);
+    entries.push(GridEntry::None);
+    for pkg in transitions {
+        entries.push(GridEntry::Preset(pkg));
+    }
+
+    let now_sec = ui.ctx().input(|i| i.time);
     panel_content(ui, "transition_panel_scroll", |ui, avail_w| {
-        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+        let gap = 8.0;
+        let card_w = ((avail_w - gap) * 0.5).floor().max(90.0);
+        let preview_h = 54.0;
 
-        if let Some((name, kind, cur_dur)) = selected_trans {
-            section_card(ui, avail_w, |ui| {
-                ui.label(
-                    RichText::new(format!("Transisi Terpilih: {name}"))
-                        .size(11.5)
-                        .strong()
-                        .color(theme::SPARK_INK),
-                );
-                ui.label(
-                    RichText::new(format!("Tipe: {:?} · Durasi: {:.2}s", kind, cur_dur))
-                        .size(10.5)
-                        .color(theme::MUTED_FOREGROUND),
-                );
-            });
-        }
-
-        // Grid 2 kolom card transisi ala ../lab dengan pratinjau animasi 16:9
-        panel_title(ui, "Jenis Transisi");
-
-                    let gap = 8.0;
-                    let card_w = ((avail_w - 6.0 - gap) * 0.5).max(80.0);
-                    let preview_h = (card_w - 10.0) * 9.0 / 16.0;
-                    let now_sec = ui.input(|i| i.time);
-
-                    for pair in transitions.chunks(2) {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            for (offset, item) in pair.iter().enumerate() {
-                                let (item_kind, item_dir) = transition_spec(item);
-                                let idx = transitions
-                                    .iter()
-                                    .position(|t| t.manifest.id == item.manifest.id)
-                                    .unwrap_or(offset);
-                                let is_sel = sel_idx == idx;
-                                let resp = preview_grid_card(
-                                    ui,
-                                    card_w,
-                                    preview_h,
-                                    &item.manifest.name,
-                                    is_sel,
-                                    |painter, thumb_rect, animate| {
-                                        if animate {
-                                            painter.ctx().request_repaint();
-                                        }
-                                        let progress = if animate {
-                                            ((now_sec % 1.4) / 1.4) as f32
-                                        } else {
-                                            0.35
-                                        };
-                                        draw_transition_preview(
-                                            painter,
-                                            thumb_rect,
-                                            item_kind,
-                                            item_dir,
-                                            progress,
-                                        );
-                                    },
-                                );
-
-                                if resp.clicked() {
-                                    sel_idx = idx;
-                                    if has_active_video {
-                                        actions.add_transition_clip = Some((
-                                            item.manifest.name.clone(),
-                                            item_kind,
-                                            dur,
-                                            item_dir,
-                                            easing_opts[easing_idx].0.clone(),
-                                        ));
-                                    }
+        for pair in entries.chunks(2) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for entry in pair {
+                    match entry {
+                        GridEntry::None => {
+                            let is_sel = active_tr.is_none();
+                            let resp = preview_grid_card(
+                                ui,
+                                card_w,
+                                preview_h,
+                                "Tidak Ada",
+                                is_sel,
+                                |painter, thumb_rect, _animate| {
+                                    draw_none_transition_preview(painter, thumb_rect);
+                                },
+                            );
+                            if resp.clicked() {
+                                if let Some((t_idx, cid, _, _)) = active_tr {
+                                    actions.select_clip = Some((t_idx, 0, cid));
+                                    actions.remove_clip = true;
                                 }
                             }
-                        });
-                    }
-
-                    panel_section(ui, "trans_sec_settings", "Pengaturan Default", true, |_| {}, |ui| {
-                        let mut dur_f32 = dur as f32;
-                        if stacked_slider_row(ui, "Durasi Transisi", &mut dur_f32, 0.15..=3.0, " dtk", 2) {
-                            dur = dur_f32 as f64;
                         }
-
-                        select_row(ui, "trans_easing_cb", "Kurva", easing_opts[easing_idx].1, |ui| {
-                            for (idx, (_, lbl)) in easing_opts.iter().enumerate() {
-                                ui.selectable_value(&mut easing_idx, idx, *lbl);
+                        GridEntry::Preset(item) => {
+                            let (item_kind, item_dir) = transition_spec(item);
+                            let is_sel = active_tr.is_some_and(|(_, _, k, d)| {
+                                k == item_kind && (d - item_dir).abs() < 1.0
+                            });
+                            let resp = preview_grid_card(
+                                ui,
+                                card_w,
+                                preview_h,
+                                &item.manifest.name,
+                                is_sel,
+                                |painter, thumb_rect, animate| {
+                                    if animate {
+                                        painter.ctx().request_repaint();
+                                    }
+                                    let progress = if animate {
+                                        ((now_sec % 1.4) / 1.4) as f32
+                                    } else {
+                                        0.35
+                                    };
+                                    draw_transition_preview(
+                                        painter,
+                                        thumb_rect,
+                                        item_kind,
+                                        item_dir,
+                                        progress,
+                                    );
+                                },
+                            );
+                            if resp.clicked() && has_active_video {
+                                actions.add_transition_clip = Some((
+                                    item.manifest.name.clone(),
+                                    item_kind,
+                                    0.5,
+                                    item_dir,
+                                    EasingKind::EaseInOutCubic,
+                                ));
                             }
-                        });
-                    });
+                        }
+                    }
+                }
+            });
+        }
     });
+}
 
-    ui.ctx().data_mut(|d| {
-        d.insert_temp(dur_id, dur);
-        d.insert_temp(easing_idx_id, easing_idx);
-        d.insert_temp(sel_idx_id, sel_idx);
-    });
+fn draw_none_transition_preview(painter: &egui::Painter, rect: egui::Rect) {
+    let p = painter.with_clip_rect(rect);
+    p.rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(18, 18, 28));
+    let c = rect.center();
+    let box_sz = Vec2::new(rect.width() * 0.48, rect.height() * 0.64);
+    p.rect(
+        egui::Rect::from_center_size(c, box_sz),
+        CornerRadius::same(5),
+        theme::CARD,
+        Stroke::new(1.0, theme::BORDER),
+        egui::StrokeKind::Inside,
+    );
+    p.line_segment(
+        [Pos2::new(c.x - 10.0, c.y + 8.0), Pos2::new(c.x + 10.0, c.y - 8.0)],
+        Stroke::new(1.5, theme::MUTED_FOREGROUND),
+    );
+}
+
+fn draw_landscape_scene(
+    p: &egui::Painter,
+    rect: egui::Rect,
+    alpha: f32,
+    bg_rgb: [u8; 3],
+    hill_rgb: [u8; 3],
+    sun_rgb: [u8; 3],
+    sun_x_ratio: f32,
+    badge: &str,
+) {
+    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+    if a == 0 {
+        return;
+    }
+    let fill = Color32::from_rgba_unmultiplied(bg_rgb[0], bg_rgb[1], bg_rgb[2], a);
+    let border = Color32::from_rgba_unmultiplied(199, 210, 254, (a as f32 * 0.45) as u8);
+    let hill_col =
+        Color32::from_rgba_unmultiplied(hill_rgb[0], hill_rgb[1], hill_rgb[2], (a as f32 * 0.85) as u8);
+    let sun_col = Color32::from_rgba_unmultiplied(sun_rgb[0], sun_rgb[1], sun_rgb[2], a);
+
+    p.rect(
+        rect,
+        CornerRadius::same(4),
+        fill,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+
+    let base_y = rect.max.y - 2.0;
+    let hill = vec![
+        egui::pos2(rect.min.x + 2.0, base_y),
+        egui::pos2(rect.min.x + rect.width() * 0.34, rect.center().y + rect.height() * 0.04),
+        egui::pos2(rect.min.x + rect.width() * 0.60, base_y - rect.height() * 0.16),
+        egui::pos2(rect.min.x + rect.width() * 0.80, rect.center().y + rect.height() * 0.08),
+        egui::pos2(rect.max.x - 2.0, base_y),
+    ];
+    p.add(egui::Shape::convex_polygon(hill, hill_col, Stroke::NONE));
+
+    p.circle_filled(
+        egui::pos2(rect.min.x + rect.width() * sun_x_ratio, rect.min.y + rect.height() * 0.34),
+        (rect.height() * 0.13).max(2.5),
+        sun_col,
+    );
+
+    let badge_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.max.x - 18.0, rect.min.y + 4.0),
+        Vec2::new(14.0, 13.0),
+    );
+    p.rect_filled(
+        badge_rect,
+        CornerRadius::same(3),
+        Color32::from_rgba_unmultiplied(15, 15, 24, (a as f32 * 0.65) as u8),
+    );
+    p.text(
+        badge_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        badge,
+        egui::FontId::proportional(9.5),
+        Color32::from_rgba_unmultiplied(255, 255, 255, a),
+    );
 }
 
 fn draw_scene_a(p: &egui::Painter, rect: egui::Rect, alpha: f32) {
-    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
-    p.rect_filled(
-        rect,
-        CornerRadius::same(4),
-        Color32::from_rgba_unmultiplied(49, 46, 129, a),
-    );
-    p.circle_filled(
-        egui::pos2(rect.min.x + rect.width() * 0.3, rect.min.y + rect.height() * 0.38),
-        rect.height() * 0.14,
-        Color32::from_rgba_unmultiplied(251, 191, 36, a),
-    );
-    p.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        "A",
-        egui::FontId::proportional(13.0),
-        Color32::from_rgba_unmultiplied(255, 255, 255, a),
-    );
+    draw_landscape_scene(p, rect, alpha, [49, 46, 129], [56, 189, 248], [251, 191, 36], 0.28, "A");
 }
 
 fn draw_scene_b(p: &egui::Painter, rect: egui::Rect, alpha: f32) {
-    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
-    p.rect_filled(
-        rect,
-        CornerRadius::same(4),
-        Color32::from_rgba_unmultiplied(15, 118, 110, a),
-    );
-    p.circle_filled(
-        egui::pos2(rect.min.x + rect.width() * 0.72, rect.min.y + rect.height() * 0.38),
-        rect.height() * 0.14,
-        Color32::from_rgba_unmultiplied(56, 189, 248, a),
-    );
-    p.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        "B",
-        egui::FontId::proportional(13.0),
-        Color32::from_rgba_unmultiplied(255, 255, 255, a),
-    );
+    draw_landscape_scene(p, rect, alpha, [15, 118, 110], [94, 234, 212], [244, 114, 182], 0.70, "B");
 }
 
 fn draw_transition_preview(
@@ -258,6 +245,7 @@ fn draw_transition_preview(
     t: f32,
 ) {
     let p = painter.with_clip_rect(rect);
+    p.rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(18, 18, 28));
     let t = t.clamp(0.0, 1.0);
     match kind {
         TransitionKind::Crossfade | TransitionKind::Blur => {
@@ -302,10 +290,7 @@ fn draw_transition_preview(
             draw_scene_a(&p, rect, 1.0);
             let w = rect.width() * t;
             let clip_b = if dir_deg > 90.0 && dir_deg < 270.0 {
-                egui::Rect::from_min_max(
-                    egui::pos2(rect.max.x - w, rect.min.y),
-                    rect.max,
-                )
+                egui::Rect::from_min_max(egui::pos2(rect.max.x - w, rect.min.y), rect.max)
             } else {
                 egui::Rect::from_min_size(rect.min, Vec2::new(w, rect.height()))
             };
@@ -332,7 +317,7 @@ fn draw_transition_preview(
         }
         TransitionKind::Glitch => {
             draw_scene_a(&p, rect, 1.0 - t);
-            let shift = ((t * 18.0).sin() * 6.0) as f32;
+            let shift = (t * 18.0).sin() * 6.0;
             draw_scene_b(&p, rect.translate(egui::vec2(shift, 0.0)), t);
         }
         TransitionKind::CustomWgsl => {
