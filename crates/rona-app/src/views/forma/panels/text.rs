@@ -1,4 +1,4 @@
-﻿use crate::components::button::{full_width_button, symbol_button, ButtonSize};
+use crate::components::button::{full_width_button, symbol_button, ButtonSize};
 use crate::components::color_picker::color_picker_field;
 use crate::components::panel::{panel_title, section_card};
 use crate::components::slider::stacked_slider_row;
@@ -38,16 +38,7 @@ pub fn show(
 
     if let Some(layer) = workspace.selected_layer() {
         let lid = layer.id;
-        if let RonaBody::Text {
-            text,
-            font_family,
-            font_size,
-            font_weight,
-            italic,
-            align,
-            ..
-        } = &layer.body
-        {
+        if let RonaBody::Text(doc) = &layer.body {
             section_card(ui, avail_w, |ui| {
                 ui.label(
                     RichText::new("Edit Teks Terpilih")
@@ -55,12 +46,12 @@ pub fn show(
                         .strong()
                         .color(theme::FOREGROUND),
                 );
-                let mut txt = text.fallback().clone();
-                let mut ff = font_family.fallback().clone();
-                let mut fsize = *font_size;
-                let mut fw = *font_weight;
-                let mut it = *italic;
-                let mut al = *align;
+                let mut txt = doc.plain_text();
+                let mut ff = doc.font_family.clone();
+                let mut fsize = doc.font_size;
+                let mut fw = doc.font_weight;
+                let mut it = doc.italic;
+                let mut al = doc.align;
 
                 let t_ch = ui
                     .add(

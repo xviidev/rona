@@ -209,7 +209,7 @@ pub struct MediaCardResult {
 #[allow(clippy::too_many_arguments)]
 pub fn media_list_card(
     ui: &mut egui::Ui,
-    id_salt: impl std::hash::Hash,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
     width: f32,
     selected: bool,
     thumbnail: Option<&egui::TextureHandle>,

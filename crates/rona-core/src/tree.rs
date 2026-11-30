@@ -1,9 +1,9 @@
-﻿use std::collections::HashMap;
+use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use crate::anim::{MotionPreset, RonaAnimation};
 use crate::node::{MediaFit, RonaBody};
-use crate::style::{Bindable, Paint, ParamDef, RonaStyle};
+use crate::style::{Bindable, InputDef, Paint, RonaStyle};
 
 /// Peran semantik sebuah node `Rona` di dalam ekosistem "Everything is Rona".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -26,7 +26,7 @@ pub enum RonaKind {
 
 /// Latar belakang kanvas yang fleksibel: warna/gradien, gambar, video, atau pantulan sumber blur.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "bg_kind", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum CanvasBackground {
     Paint(Paint),
     Image {
@@ -322,7 +322,7 @@ pub struct Rona {
     #[serde(default)]
     pub body: RonaBody,
     #[serde(default)]
-    pub params: Vec<ParamDef>,
+    pub inputs: Vec<InputDef>,
     #[serde(default)]
     pub bindings: HashMap<String, String>,
     #[serde(default)]
@@ -347,7 +347,7 @@ impl Rona {
             style: RonaStyle::default(),
             anim: RonaAnimation::default(),
             body,
-            params: Vec::new(),
+            inputs: Vec::new(),
             bindings: HashMap::new(),
             fonts: Vec::new(),
             canvas: None,
@@ -396,9 +396,23 @@ impl Rona {
         self
     }
 
-    /// Mengikat properti node (mis. `"width"`, `"font_size"`, `"x"`, `"opacity"`) ke nama parameter.
-    pub fn with_binding(mut self, property: impl Into<String>, param_name: impl Into<String>) -> Self {
-        self.bindings.insert(property.into(), param_name.into());
+    pub fn with_input(mut self, input: InputDef) -> Self {
+        self.inputs.push(input);
+        self
+    }
+
+    pub fn with_inputs(mut self, inputs: impl IntoIterator<Item = InputDef>) -> Self {
+        self.inputs.extend(inputs);
+        self
+    }
+
+    /// Mengikat properti node (mis. `"width"`, `"font_size"`, `"x"`, `"opacity"`, `"visible"`) ke nama input.
+    pub fn with_binding(
+        mut self,
+        property: impl Into<String>,
+        input_name: impl Into<String>,
+    ) -> Self {
+        self.bindings.insert(property.into(), input_name.into());
         self
     }
 

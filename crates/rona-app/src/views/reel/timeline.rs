@@ -227,7 +227,7 @@ pub fn show(
     workspace: &ReelWorkspace,
     actions: &mut ReelActions,
 ) {
-    if !ui.ctx().wants_keyboard_input() {
+    if !ui.ctx().egui_wants_keyboard_input() {
         if ui.input(|i| i.key_pressed(egui::Key::Space)) {
             actions.toggle_play = true;
         }
@@ -358,7 +358,7 @@ pub fn show(
 
                 let ease_popup_id = ui.make_persistent_id("timeline_ease_popup");
                 let can_ease = ease_target.is_some();
-                let ease_popup_open = ui.memory(|m| m.is_popup_open(ease_popup_id));
+                let ease_popup_open = egui::Popup::is_id_open(ui.ctx(), ease_popup_id);
                 let ease_resp = ui
                     .add_enabled_ui(can_ease, |ui| {
                         let tip = if can_ease {
@@ -376,16 +376,14 @@ pub fn show(
                     })
                     .inner;
                 if can_ease && ease_resp.clicked() {
-                    ui.memory_mut(|m| m.toggle_popup(ease_popup_id));
+                    egui::Popup::toggle_id(ui.ctx(), ease_popup_id);
                 }
                 if let Some((t_idx, clip_id, kf_time, cur_easing)) = ease_target {
-                    egui::popup_above_or_below_widget(
-                        ui,
-                        ease_popup_id,
-                        &ease_resp,
-                        egui::AboveOrBelow::Above,
-                        egui::PopupCloseBehavior::CloseOnClick,
-                        |ui| {
+                    egui::Popup::from_response(&ease_resp)
+                        .id(ease_popup_id)
+                        .align(egui::RectAlign::TOP_START)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+                        .show(|ui| {
                             use rona_core::EasingKind;
                             ui.set_min_width(140.0);
                             let presets = [
@@ -502,7 +500,6 @@ pub fn show(
                 zoom_event = Some((factor, anchor_x));
                 ui.input_mut(|i| {
                     i.smooth_scroll_delta.y = 0.0;
-                    i.raw_scroll_delta.y = 0.0;
                 });
             }
         }
@@ -801,7 +798,7 @@ pub fn show(
                     });
 
                 ui.ctx()
-                    .data_mut(|d| d.insert_temp(scroll_x_id, h_scroll_out.state.offset.x));
+                    .data_mut(|d| d.insert_temp(scroll_x_id, h_scroll_out.state.offset().x));
             });
         });
 }
@@ -948,7 +945,7 @@ fn draw_track_clips(
         let is_selected = workspace.selected_clip_id == Some(clip.id);
         let (clip_bg, clip_ink) = match t_idx {
             0 => {
-                if matches!(clip.body, rona_core::RonaBody::Text { .. }) {
+                if matches!(clip.body, rona_core::RonaBody::Text(_)) {
                     (theme::FORMA_SURFACE, theme::FORMA_INK)
                 } else {
                     (theme::SPARK_SURFACE, theme::SPARK_INK)

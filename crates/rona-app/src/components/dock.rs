@@ -53,9 +53,9 @@ pub fn dock_button(ui: &mut egui::Ui, icon: Icon, label: &str, is_active: bool) 
 }
 
 /// Kontainer Dock vertikal di sisi kiri lengkap dengan scroll otomatis.
-pub fn dock(ctx: &egui::Context, id: &'static str, add_contents: impl FnOnce(&mut egui::Ui)) {
-    let resp = egui::SidePanel::left(id)
-        .exact_width(68.0)
+pub fn dock(ui: &mut egui::Ui, id: &'static str, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let resp = egui::Panel::left(id)
+        .exact_size(68.0)
         .resizable(false)
         .show_separator_line(false)
         .frame(
@@ -63,7 +63,7 @@ pub fn dock(ctx: &egui::Context, id: &'static str, add_contents: impl FnOnce(&mu
                 .fill(theme::SIDEBAR)
                 .inner_margin(Margin::symmetric(5, 8)),
         )
-        .show(ctx, |ui| {
+        .show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .show(ui, |ui| {
@@ -73,5 +73,5 @@ pub fn dock(ctx: &egui::Context, id: &'static str, add_contents: impl FnOnce(&mu
                     });
                 });
         });
-    theme::draw_panel_border(ctx, &resp.response, theme::EdgeSide::Right);
+    theme::draw_panel_border(ui.ctx(), &resp.response, theme::EdgeSide::Right);
 }

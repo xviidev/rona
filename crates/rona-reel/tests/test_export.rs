@@ -1,3 +1,5 @@
+#![cfg(feature = "ffmpeg-cli")]
+
 use rona_reel::{ReelWorkspace, VideoExporter};
 use std::path::PathBuf;
 

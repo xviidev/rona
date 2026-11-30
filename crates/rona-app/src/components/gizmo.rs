@@ -120,7 +120,7 @@ pub fn draw_selection_gizmo(
     painter: &egui::Painter,
     rect: Rect,
     rotation_deg: f32,
-    id_salt: impl std::hash::Hash,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
 ) -> GizmoResult {
     let center = rect.center();
     let rot_rad = rotation_deg.to_radians();

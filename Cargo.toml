@@ -4,6 +4,7 @@ members = [
     "crates/rona-core",
     "crates/rona-render",
     "crates/rona-media",
+    "crates/rona-ai",
     "crates/rona-mcp",
     "crates/rona-forma",
     "crates/rona-reel",
@@ -24,6 +25,7 @@ license = "MIT OR Apache-2.0"
 rona-core = { path = "crates/rona-core" }
 rona-render = { path = "crates/rona-render" }
 rona-media = { path = "crates/rona-media" }
+rona-ai = { path = "crates/rona-ai" }
 rona-mcp = { path = "crates/rona-mcp" }
 rona-forma = { path = "crates/rona-forma" }
 rona-reel = { path = "crates/rona-reel" }
@@ -44,9 +46,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # GUI Desktop
-eframe = "0.31"
-egui = "0.31"
-egui_extras = { version = "0.31", features = ["svg"] }
+eframe = "0.37.0"
+egui = "0.37.0"
+egui_extras = { version = "0.37.0", features = ["svg"] }
 
 # Graphics, Render & Tipografi
 wgpu = "30.0"
@@ -54,6 +56,10 @@ vello = "0.12"
 bytemuck = { version = "1.18", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 cosmic-text = "0.12"
+
+# Audio
+cpal = "0.18"
+symphonia = { version = "0.6", features = ["all"] }
 
 [profile.dev.package.rona-core]
 opt-level = 2

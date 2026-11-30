@@ -23,7 +23,7 @@ struct HsvState {
 /// - Kartu picker: SV Square 2D halus, baris Pipet + Hue Bar, dan 8 preset warna
 pub fn color_picker_field(
     ui: &mut egui::Ui,
-    id_salt: impl Hash,
+    id_salt: impl Hash + std::fmt::Debug,
     label: &str,
     current_hex: &str,
 ) -> Option<String> {
@@ -121,7 +121,7 @@ pub fn color_picker_field(
                         let hex_edit = ui.add_sized(
                             Vec2::new(66.0, 20.0),
                             egui::TextEdit::singleline(&mut hex_buf)
-                                .frame(false)
+                                .frame(egui::Frame::NONE)
                                 .font(egui::TextStyle::Monospace)
                                 .vertical_align(egui::Align::Center),
                         );

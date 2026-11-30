@@ -207,7 +207,6 @@ pub fn show(
                 zoom_req = Some((factor, anchor));
                 ui.input_mut(|i| {
                     i.smooth_scroll_delta.y = 0.0;
-                    i.raw_scroll_delta.y = 0.0;
                 });
             }
         }
@@ -277,6 +276,13 @@ pub fn show(
         .ctx()
         .data(|d| d.get_temp::<bool>(egui::Id::new("rona_transition_gpu_rendered")))
         .unwrap_or(false);
+    let gpu_preview_opt: Option<Arc<Mutex<crate::gpu_preview::ZeroCopyGpuPreview>>> = ui
+        .ctx()
+        .data(|d| {
+            d.get_temp::<Arc<Mutex<crate::gpu_preview::ZeroCopyGpuPreview>>>(egui::Id::new(
+                "rona_zero_copy_gpu",
+            ))
+        });
 
     let painter = ui.painter_at(rect);
     let canvas_bg_opt = workspace
@@ -332,48 +338,77 @@ pub fn show(
             bg_out_h.hash(&mut bh);
             asset_paths.len().hash(&mut bh);
             let bg_key = bh.finish();
-            if let Some((bg_tex_id, _, _)) = get_or_insert_monitor_texture(
-                ui.ctx(),
-                bg_key,
-                || format!("reel_canvas_bg_{bg_key}"),
-                || {
-                    let bg_root = rona_core::Rona::new(
-                        rona_core::RonaKind::Project,
-                        "__canvas_bg",
-                        rona_core::RonaBody::Empty,
+            let make_bg_plan = || {
+                let bg_root = rona_core::Rona::new(
+                    rona_core::RonaKind::Project,
+                    "__canvas_bg",
+                    rona_core::RonaBody::Empty,
+                )
+                .with_canvas(rona_core::CanvasSpec {
+                    width: doc_w_f as u32,
+                    height: doc_h_f as u32,
+                    fps: workspace.fps(),
+                    background: Some(bg.clone()),
+                });
+                rona_core::evaluate_rona(&bg_root, workspace.current_time, &HashMap::new())
+            };
+            let bg_tex_id_opt = gpu_preview_opt
+                .as_ref()
+                .and_then(|gpu| {
+                    let bg_plan = make_bg_plan();
+                    let mut guard = gpu.lock().ok()?;
+                    guard
+                        .render_plan_slot(
+                            "reel_canvas_bg",
+                            bg_key,
+                            &bg_plan,
+                            doc_w_f as u32,
+                            doc_h_f as u32,
+                            bg_out_w,
+                            bg_out_h,
+                            None,
+                            &ui_state.elements,
+                            &asset_paths,
+                            &workspace.bundled_assets,
+                            &[],
+                            None,
+                        )
+                        .map(|(id, _, _)| id)
+                })
+                .or_else(|| {
+                    get_or_insert_monitor_texture(
+                        ui.ctx(),
+                        bg_key,
+                        || format!("reel_canvas_bg_{bg_key}"),
+                        || {
+                            let bg_plan = make_bg_plan();
+                            let rgba = rona_render::render_plan_rgba_scaled_with_assets(
+                                &bg_plan,
+                                doc_w_f as u32,
+                                doc_h_f as u32,
+                                bg_out_w,
+                                bg_out_h,
+                                None,
+                                &ui_state.elements,
+                                &asset_paths,
+                                &workspace.bundled_assets,
+                                &[],
+                                None,
+                            )
+                            .ok()?;
+                            Some((
+                                egui::ColorImage::from_rgba_unmultiplied(
+                                    [bg_out_w as usize, bg_out_h as usize],
+                                    &rgba,
+                                ),
+                                doc_w_f,
+                                doc_h_f,
+                            ))
+                        },
                     )
-                    .with_canvas(rona_core::CanvasSpec {
-                        width: doc_w_f as u32,
-                        height: doc_h_f as u32,
-                        fps: workspace.fps(),
-                        background: Some(bg.clone()),
-                    });
-                    let bg_plan =
-                        rona_core::evaluate_rona(&bg_root, workspace.current_time, &HashMap::new());
-                    let rgba = rona_render::render_plan_rgba_scaled_with_assets(
-                        &bg_plan,
-                        doc_w_f as u32,
-                        doc_h_f as u32,
-                        bg_out_w,
-                        bg_out_h,
-                        None,
-                        &ui_state.elements,
-                        &asset_paths,
-                        &workspace.bundled_assets,
-                        &[],
-                        None,
-                    )
-                    .ok()?;
-                    Some((
-                        egui::ColorImage::from_rgba_unmultiplied(
-                            [bg_out_w as usize, bg_out_h as usize],
-                            &rgba,
-                        ),
-                        doc_w_f,
-                        doc_h_f,
-                    ))
-                },
-            ) {
+                    .map(|(id, _, _)| id)
+                });
+            if let Some(bg_tex_id) = bg_tex_id_opt {
                 let inner = full_canvas_rect.shrink(1.0);
                 let bg_p = painter.with_clip_rect(inner);
                 bg_p.image(
@@ -730,7 +765,7 @@ pub fn show(
 
                 let has_custom_blend = plan.items.iter().any(|i| {
                     i.opacity > 0.004
-                        && (i.blend_mode != rona_core::BlendMode::Normal
+                        && (i.style.blend_mode != rona_core::BlendMode::Normal
                             || matches!(i.body, ResolvedNodeBody::Transition { .. }))
                 });
                 if has_custom_blend {
@@ -738,7 +773,9 @@ pub fn show(
                         cached_workspace_font_bytes(workspace)
                     });
                     let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
-                    let out_w = (full_canvas_rect.width().round() as u32).clamp(64, 720);
+                    let ppp = ui.ctx().pixels_per_point().max(1.0);
+                    let max_w = (doc_w as u32).min(1440).max(64);
+                    let out_w = ((full_canvas_rect.width() * ppp).round() as u32).clamp(64, max_w);
                     let out_h = ((out_w as f32 * (doc_h / doc_w)).round() as u32).max(1);
                     use std::hash::{Hash, Hasher};
                     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -761,93 +798,128 @@ pub fn show(
                         it.scale_y.to_bits().hash(&mut h);
                         it.rotation_deg.to_bits().hash(&mut h);
                         it.opacity.to_bits().hash(&mut h);
-                        (it.blend_mode as u8).hash(&mut h);
+                        (it.style.blend_mode as u8).hash(&mut h);
                         if let Ok(style_json) = serde_json::to_string(&it.style) {
                             style_json.hash(&mut h);
                         }
                         format!("{:?}", &it.body).hash(&mut h);
                     }
                     let key = h.finish();
-                    if let Some((tex_id, _, _)) = get_or_insert_monitor_texture(
-                        ui.ctx(),
-                        key,
-                        || format!("reel_blend_ov_{key}"),
-                        || {
-                            // Komposit Track 1 (video frame aktif) di bawah Track 0 agar Multiply/Screen/Overlay menyatu akurat
-                            let mut composite_plan = plan.clone();
-                            let mut provider_opt: Option<MonitorPreviewFrameProvider> = None;
-                            if let Some((pw, ph, ref prgba)) = preview_rgba_opt {
-                                let synth_asset_id = uuid::Uuid::from_u128(0x524F_4E41_5052_4556);
-                                let mut base_node = rona_core::Rona::new(
-                                    rona_core::RonaKind::Element,
-                                    "__track1_base",
-                                    rona_core::RonaBody::Video {
-                                        asset_id: Some(synth_asset_id),
-                                        src: rona_core::Bindable::Static(String::new()),
-                                        width: doc_w,
-                                        height: doc_h,
-                                        fit: rona_core::MediaFit::Fill,
-                                        in_point: 0.0,
-                                        freeze_frame: None,
-                                        speed: 1.0,
-                                        volume: 0.0,
-                                        muted: true,
-                                        loop_media: false,
-                                        reversed: false,
-                                    },
-                                );
-                                if let Some((_, vclip)) = active_video_clip {
-                                    if !transition_gpu_rendered {
-                                        let vtf = rona_reel::eval_clip_anim(vclip, t);
-                                        base_node.placement.x = vtf.x;
-                                        base_node.placement.y = vtf.y;
-                                        base_node.placement.scale_x = vtf.scale_x;
-                                        base_node.placement.scale_y = vtf.scale_y;
-                                        base_node.placement.rotation_deg = vtf.rotation_deg;
-                                        base_node.style.opacity = vtf.opacity;
-                                        base_node.style.crop = vclip.style.crop;
-                                    }
-                                }
-                                let base_plan =
-                                    rona_core::evaluate_rona(&base_node, 0.0, &HashMap::new());
-                                if let Some(mut base_item) = base_plan.items.into_iter().next() {
-                                    base_item.z_index = -1000;
-                                    composite_plan.items.insert(0, base_item);
-                                    provider_opt = Some(MonitorPreviewFrameProvider {
-                                        asset_id: synth_asset_id,
-                                        rgba: Arc::clone(prgba),
-                                        w: pw,
-                                        h: ph,
-                                    });
+                    let build_blend_composite = || {
+                        // Komposit Track 1 (video frame aktif) di bawah Track 0 agar Multiply/Screen/Overlay menyatu akurat
+                        let mut composite_plan = plan.clone();
+                        let mut provider_opt: Option<MonitorPreviewFrameProvider> = None;
+                        if let Some((pw, ph, ref prgba)) = preview_rgba_opt {
+                            let synth_asset_id = uuid::Uuid::from_u128(0x524F_4E41_5052_4556);
+                            let mut base_node = rona_core::Rona::new(
+                                rona_core::RonaKind::Element,
+                                "__track1_base",
+                                rona_core::RonaBody::Video {
+                                    asset_id: Some(synth_asset_id),
+                                    src: rona_core::Bindable::Static(String::new()),
+                                    width: doc_w,
+                                    height: doc_h,
+                                    fit: rona_core::MediaFit::Fill,
+                                    in_point: 0.0,
+                                    freeze_frame: None,
+                                    speed: 1.0,
+                                    volume: 0.0,
+                                    muted: true,
+                                    loop_media: false,
+                                    reversed: false,
+                                },
+                            );
+                            if let Some((_, vclip)) = active_video_clip {
+                                if !transition_gpu_rendered {
+                                    let vtf = rona_reel::eval_clip_anim(vclip, t);
+                                    base_node.placement.x = vtf.x;
+                                    base_node.placement.y = vtf.y;
+                                    base_node.placement.scale_x = vtf.scale_x;
+                                    base_node.placement.scale_y = vtf.scale_y;
+                                    base_node.placement.rotation_deg = vtf.rotation_deg;
+                                    base_node.style.opacity = vtf.opacity;
+                                    base_node.style.crop = vclip.style.crop;
                                 }
                             }
+                            let base_plan =
+                                rona_core::evaluate_rona(&base_node, 0.0, &HashMap::new());
+                            if let Some(mut base_item) = base_plan.items.into_iter().next() {
+                                base_item.z_index = -1000;
+                                composite_plan.items.insert(0, base_item);
+                                provider_opt = Some(MonitorPreviewFrameProvider {
+                                    asset_id: synth_asset_id,
+                                    rgba: Arc::clone(prgba),
+                                    w: pw,
+                                    h: ph,
+                                });
+                            }
+                        }
+                        (composite_plan, provider_opt)
+                    };
+                    let blend_tex_id_opt = gpu_preview_opt
+                        .as_ref()
+                        .and_then(|gpu| {
+                            let (composite_plan, mut provider_opt) = build_blend_composite();
                             let frames_arg = provider_opt
                                 .as_mut()
                                 .map(|p| p as &mut dyn rona_render::FrameProvider);
-                            let rgba = rona_render::render_plan_rgba_scaled_with_assets(
-                                &composite_plan,
-                                doc_w as u32,
-                                doc_h as u32,
-                                out_w,
-                                out_h,
-                                None,
-                                &ui_state.elements,
-                                &asset_paths,
-                                &workspace.bundled_assets,
-                                &font_refs,
-                                frames_arg,
+                            let mut guard = gpu.lock().ok()?;
+                            guard
+                                .render_plan_slot(
+                                    "reel_blend_ov",
+                                    key,
+                                    &composite_plan,
+                                    doc_w as u32,
+                                    doc_h as u32,
+                                    out_w,
+                                    out_h,
+                                    None,
+                                    &ui_state.elements,
+                                    &asset_paths,
+                                    &workspace.bundled_assets,
+                                    &font_refs,
+                                    frames_arg,
+                                )
+                                .map(|(id, _, _)| id)
+                        })
+                        .or_else(|| {
+                            get_or_insert_monitor_texture(
+                                ui.ctx(),
+                                key,
+                                || format!("reel_blend_ov_{key}"),
+                                || {
+                                    let (composite_plan, mut provider_opt) =
+                                        build_blend_composite();
+                                    let frames_arg = provider_opt
+                                        .as_mut()
+                                        .map(|p| p as &mut dyn rona_render::FrameProvider);
+                                    let rgba = rona_render::render_plan_rgba_scaled_with_assets(
+                                        &composite_plan,
+                                        doc_w as u32,
+                                        doc_h as u32,
+                                        out_w,
+                                        out_h,
+                                        None,
+                                        &ui_state.elements,
+                                        &asset_paths,
+                                        &workspace.bundled_assets,
+                                        &font_refs,
+                                        frames_arg,
+                                    )
+                                    .ok()?;
+                                    Some((
+                                        egui::ColorImage::from_rgba_unmultiplied(
+                                            [out_w as usize, out_h as usize],
+                                            &rgba,
+                                        ),
+                                        doc_w,
+                                        doc_h,
+                                    ))
+                                },
                             )
-                            .ok()?;
-                            Some((
-                                egui::ColorImage::from_rgba_unmultiplied(
-                                    [out_w as usize, out_h as usize],
-                                    &rgba,
-                                ),
-                                doc_w,
-                                doc_h,
-                            ))
-                        },
-                    ) {
+                            .map(|(id, _, _)| id)
+                        });
+                    if let Some(tex_id) = blend_tex_id_opt {
                         painter.image(
                             tex_id,
                             full_canvas_rect,
@@ -874,7 +946,9 @@ pub fn show(
                             });
                             let font_refs: Vec<&[u8]> =
                                 font_bufs.iter().map(|v| v.as_slice()).collect();
-                            let out_w = (full_canvas_rect.width().round() as u32).clamp(64, 720);
+                            let ppp = ui.ctx().pixels_per_point().max(1.0);
+                            let max_w = (doc_w as u32).min(1440).max(64);
+                            let out_w = ((full_canvas_rect.width() * ppp).round() as u32).clamp(64, max_w);
                             let out_h = ((out_w as f32 * (doc_h / doc_w)).round() as u32).max(1);
                             use std::hash::{Hash, Hasher};
                             let mut ch = std::collections::hash_map::DefaultHasher::new();
@@ -896,41 +970,71 @@ pub fn show(
                             }
                             format!("{:?}", &item.body).hash(&mut ch);
                             let ckey = ch.finish();
-                            if let Some((tex_id, _, _)) = get_or_insert_monitor_texture(
-                                ui.ctx(),
-                                ckey,
-                                || format!("reel_comp_{ckey}"),
-                                || {
-                                    let single_plan = rona_core::RenderPlan {
-                                        time: item.local_time,
-                                        background: None,
-                                        items: vec![item.clone()],
-                                        audio_items: Vec::new(),
-                                    };
-                                    let rgba = rona_render::render_plan_rgba_scaled_with_assets(
-                                        &single_plan,
-                                        doc_w as u32,
-                                        doc_h as u32,
-                                        out_w,
-                                        out_h,
-                                        None,
-                                        &ui_state.elements,
-                                        &asset_paths,
-                                        &workspace.bundled_assets,
-                                        &font_refs,
-                                        None,
+                            let make_single_plan = || rona_core::RenderPlan {
+                                time: item.local_time,
+                                background: None,
+                                items: vec![item.clone()],
+                                audio_items: Vec::new(),
+                            };
+                            let comp_slot_name = format!("reel_comp_{}", item.node_id);
+                            let comp_tex_id_opt = gpu_preview_opt
+                                .as_ref()
+                                .and_then(|gpu| {
+                                    let single_plan = make_single_plan();
+                                    let mut guard = gpu.lock().ok()?;
+                                    guard
+                                        .render_plan_slot(
+                                            &comp_slot_name,
+                                            ckey,
+                                            &single_plan,
+                                            doc_w as u32,
+                                            doc_h as u32,
+                                            out_w,
+                                            out_h,
+                                            None,
+                                            &ui_state.elements,
+                                            &asset_paths,
+                                            &workspace.bundled_assets,
+                                            &font_refs,
+                                            None,
+                                        )
+                                        .map(|(id, _, _)| id)
+                                })
+                                .or_else(|| {
+                                    get_or_insert_monitor_texture(
+                                        ui.ctx(),
+                                        ckey,
+                                        || format!("reel_comp_{ckey}"),
+                                        || {
+                                            let single_plan = make_single_plan();
+                                            let rgba =
+                                                rona_render::render_plan_rgba_scaled_with_assets(
+                                                    &single_plan,
+                                                    doc_w as u32,
+                                                    doc_h as u32,
+                                                    out_w,
+                                                    out_h,
+                                                    None,
+                                                    &ui_state.elements,
+                                                    &asset_paths,
+                                                    &workspace.bundled_assets,
+                                                    &font_refs,
+                                                    None,
+                                                )
+                                                .ok()?;
+                                            Some((
+                                                egui::ColorImage::from_rgba_unmultiplied(
+                                                    [out_w as usize, out_h as usize],
+                                                    &rgba,
+                                                ),
+                                                doc_w,
+                                                doc_h,
+                                            ))
+                                        },
                                     )
-                                    .ok()?;
-                                    Some((
-                                        egui::ColorImage::from_rgba_unmultiplied(
-                                            [out_w as usize, out_h as usize],
-                                            &rgba,
-                                        ),
-                                        doc_w,
-                                        doc_h,
-                                    ))
-                                },
-                            ) {
+                                    .map(|(id, _, _)| id)
+                                });
+                            if let Some(tex_id) = comp_tex_id_opt {
                                 painter.image(
                                     tex_id,
                                     full_canvas_rect,
@@ -1012,21 +1116,9 @@ pub fn show(
                 let mut rx_off = 0.0_f32;
                 let mut ry_off = 0.0_f32;
                 let (bw, bh) = match &clip.body {
-                    RonaBody::Text {
-                        font_family,
-                        font_size,
-                        font_weight,
-                        italic,
-                        line_height,
-                        align,
-                        wrap_width,
-                        text,
-                        background,
-                        stroke,
-                        ..
-                    } => {
-                        let shown = text.fallback();
-                        let fam = font_family.fallback();
+                    RonaBody::Text(doc) => {
+                        let shown = doc.plain_text();
+                        let fam = doc.font_family.as_str();
                         let font_bufs = font_bufs_opt.get_or_insert_with(|| {
                             cached_workspace_font_bytes(workspace)
                         });
@@ -1034,25 +1126,26 @@ pub fn show(
                             font_bufs.iter().map(|v| v.as_slice()).collect();
                         let m = rona_render::measure_text_layout(
                             &rona_render::TextStyleSpec {
-                                text: shown,
+                                text: &shown,
                                 font_family: if fam.trim().is_empty() { "Default" } else { fam },
-                                font_size: *font_size,
-                                line_height: *line_height,
-                                font_weight: *font_weight,
-                                italic: *italic,
-                                align: *align,
-                                wrap_width: *wrap_width,
+                                font_size: doc.font_size,
+                                line_height: doc.line_height,
+                                font_weight: doc.font_weight,
+                                italic: doc.italic,
+                                align: doc.align,
+                                wrap_width: doc.wrap_width,
                                 color_rgba: [255, 255, 255, 255],
                             },
                             &font_refs,
                         );
-                        let (bg_px, bg_py) = background
+                        let (bg_px, bg_py) = doc
+                            .background
                             .as_ref()
                             .map(|bg| (bg.padding_x * 2.0, bg.padding_y * 2.0))
                             .unwrap_or((16.0, 12.0));
-                        let st_pad = stroke.as_ref().map(|s| s.width * 2.0).unwrap_or(0.0);
-                        let w = (m.width.max(font_size * 0.6) + bg_px + st_pad).max(64.0);
-                        let h = (m.height.max(*font_size) + bg_py + st_pad).max(32.0);
+                        let st_pad = doc.stroke.as_ref().map(|s| s.width * 2.0).unwrap_or(0.0);
+                        let w = (m.width.max(doc.font_size * 0.6) + bg_px + st_pad).max(64.0);
+                        let h = (m.height.max(doc.font_size) + bg_py + st_pad).max(32.0);
                         (
                             w * tf.scale_x.abs() * px_ratio,
                             h * tf.scale_y.abs() * px_ratio,
@@ -1359,38 +1452,28 @@ fn cached_static_item_tex(
     use std::hash::{Hash, Hasher};
 
     let (tight_w, tight_h) = match &item.body {
-        ResolvedNodeBody::Text {
-            text,
-            font_family,
-            font_size,
-            font_weight,
-            italic,
-            align,
-            wrap_width,
-            line_height,
-            background,
-            stroke,
-            ..
-        } => {
+        ResolvedNodeBody::Text(doc) => {
+            let plain = doc.plain_text();
+            let fam = doc.font_family.as_str();
             let m = rona_render::measure_text_layout(
                 &rona_render::TextStyleSpec {
-                    text,
-                    font_family: if font_family.trim().is_empty() { "Default" } else { font_family },
-                    font_size: *font_size,
-                    line_height: *line_height,
-                    font_weight: *font_weight,
-                    italic: *italic,
-                    align: *align,
-                    wrap_width: *wrap_width,
+                    text: &plain,
+                    font_family: if fam.trim().is_empty() { "Default" } else { fam },
+                    font_size: doc.font_size,
+                    line_height: doc.line_height,
+                    font_weight: doc.font_weight,
+                    italic: doc.italic,
+                    align: doc.align,
+                    wrap_width: doc.wrap_width,
                     color_rgba: [255, 255, 255, 255],
                 },
                 custom_fonts,
             );
-            let pad_x = background.as_ref().map(|bg| bg.padding_x * 2.0).unwrap_or(24.0);
-            let pad_y = background.as_ref().map(|bg| bg.padding_y * 2.0).unwrap_or(20.0);
-            let st_pad = stroke.as_ref().map(|s| s.width * 4.0).unwrap_or(0.0);
-            let w = (m.width.max(*font_size * 0.6) + pad_x + st_pad + 24.0).max(120.0);
-            let h = (m.height.max(*font_size) + pad_y + st_pad + 24.0).max(*font_size * 1.6);
+            let pad_x = doc.background.as_ref().map(|bg| bg.padding_x * 2.0).unwrap_or(24.0);
+            let pad_y = doc.background.as_ref().map(|bg| bg.padding_y * 2.0).unwrap_or(20.0);
+            let st_pad = doc.stroke.as_ref().map(|s| s.width * 4.0).unwrap_or(0.0);
+            let w = (m.width.max(doc.font_size * 0.6) + pad_x + st_pad + 24.0).max(120.0);
+            let h = (m.height.max(doc.font_size) + pad_y + st_pad + 24.0).max(doc.font_size * 1.6);
             (w, h)
         }
         ResolvedNodeBody::Rect { width, height, .. } => (width + 64.0, height + 64.0),
@@ -1431,57 +1514,48 @@ fn cached_static_item_tex(
     }
     format!("{:?}", &static_item.body).hash(&mut hasher);
     match &static_item.body {
-        ResolvedNodeBody::Text {
-            text,
-            visible_chars,
-            font_family,
-            font_size,
-            font_weight,
-            italic,
-            underline,
-            strikethrough,
-            letter_spacing,
-            line_height,
-            align,
-            vertical_align,
-            wrap_width,
-            ellipsis,
-            fill,
-            stroke,
-            background,
-            shadow,
-        } => {
-            text.hash(&mut hasher);
-            visible_chars.hash(&mut hasher);
-            font_family.hash(&mut hasher);
-            font_size.to_bits().hash(&mut hasher);
-            font_weight.hash(&mut hasher);
-            italic.hash(&mut hasher);
-            underline.hash(&mut hasher);
-            strikethrough.hash(&mut hasher);
-            letter_spacing.to_bits().hash(&mut hasher);
-            line_height.to_bits().hash(&mut hasher);
-            (*align as u8).hash(&mut hasher);
-            (*vertical_align as u8).hash(&mut hasher);
-            wrap_width.map(f32::to_bits).hash(&mut hasher);
-            ellipsis.hash(&mut hasher);
-            fill.primary_hex().hash(&mut hasher);
-            if let Some(st) = stroke {
+        ResolvedNodeBody::Text(doc) => {
+            doc.font_family.hash(&mut hasher);
+            doc.font_size.to_bits().hash(&mut hasher);
+            doc.font_weight.hash(&mut hasher);
+            doc.italic.hash(&mut hasher);
+            doc.letter_spacing.to_bits().hash(&mut hasher);
+            doc.line_height.to_bits().hash(&mut hasher);
+            (doc.align as u8).hash(&mut hasher);
+            doc.wrap_width.map(f32::to_bits).hash(&mut hasher);
+            doc.ellipsis.hash(&mut hasher);
+            doc.text_reveal.to_bits().hash(&mut hasher);
+            doc.fill.primary_hex().hash(&mut hasher);
+            if let Some(st) = &doc.stroke {
                 st.paint.primary_hex().hash(&mut hasher);
                 st.width.to_bits().hash(&mut hasher);
             }
-            if let Some(bg) = background {
+            if let Some(bg) = &doc.background {
                 bg.paint.primary_hex().hash(&mut hasher);
                 bg.corner_radius.to_bits().hash(&mut hasher);
                 (bg.mode as u8).hash(&mut hasher);
                 bg.padding_x.to_bits().hash(&mut hasher);
                 bg.padding_y.to_bits().hash(&mut hasher);
             }
-            if let Some(sh) = shadow {
-                sh.color.hash(&mut hasher);
-                sh.blur.to_bits().hash(&mut hasher);
-                sh.offset_x.to_bits().hash(&mut hasher);
-                sh.offset_y.to_bits().hash(&mut hasher);
+            doc.spans.len().hash(&mut hasher);
+            for sp in &doc.spans {
+                sp.text.hash(&mut hasher);
+                sp.fill.primary_hex().hash(&mut hasher);
+                sp.font_family.hash(&mut hasher);
+                sp.font_size.to_bits().hash(&mut hasher);
+                sp.font_weight.hash(&mut hasher);
+                sp.italic.hash(&mut hasher);
+                sp.underline.hash(&mut hasher);
+                sp.strikethrough.hash(&mut hasher);
+                sp.scale.to_bits().hash(&mut hasher);
+                sp.active_progress.to_bits().hash(&mut hasher);
+                if let Some(hl) = &sp.highlight {
+                    hl.primary_hex().hash(&mut hasher);
+                }
+                if let Some(st) = &sp.stroke {
+                    st.paint.primary_hex().hash(&mut hasher);
+                    st.width.to_bits().hash(&mut hasher);
+                }
             }
         }
         ResolvedNodeBody::Rect {
@@ -1588,34 +1662,6 @@ fn cached_static_item_tex(
             if let Some(st) = stroke {
                 st.paint.primary_hex().hash(&mut hasher);
                 st.width.to_bits().hash(&mut hasher);
-            }
-        }
-        ResolvedNodeBody::RichText {
-            spans,
-            font_family,
-            font_size,
-            letter_spacing,
-            line_height,
-            align,
-            vertical_align,
-            wrap_width,
-        } => {
-            font_family.hash(&mut hasher);
-            font_size.to_bits().hash(&mut hasher);
-            letter_spacing.to_bits().hash(&mut hasher);
-            line_height.to_bits().hash(&mut hasher);
-            (*align as u8).hash(&mut hasher);
-            (*vertical_align as u8).hash(&mut hasher);
-            wrap_width.map(f32::to_bits).hash(&mut hasher);
-            for sp in spans {
-                sp.text.fallback().hash(&mut hasher);
-                sp.font_family.hash(&mut hasher);
-                sp.font_size.map(f32::to_bits).hash(&mut hasher);
-                sp.font_weight.hash(&mut hasher);
-                sp.italic.hash(&mut hasher);
-                if let Some(f) = &sp.fill {
-                    f.fallback().primary_hex().hash(&mut hasher);
-                }
             }
         }
         _ => {

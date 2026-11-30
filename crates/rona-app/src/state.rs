@@ -196,6 +196,8 @@ pub struct ReelActions {
         Option<rona_core::CropRect>,
     )>,
     pub set_clip_color_adjust: Option<(usize, Uuid, rona_core::ColorAdjust)>,
+    pub set_clip_chroma_key: Option<(usize, Uuid, Option<(String, f32, f32, f32)>)>,
+    pub set_clip_drop_shadow: Option<(usize, Uuid, bool)>,
     pub set_clip_blur: Option<(usize, Uuid, f32)>,
     pub set_clip_mask: Option<ClipMaskParams>,
     pub add_clip_mask: Option<(usize, Uuid, MaskShapeKind)>,
@@ -320,4 +322,5 @@ pub struct FormaActions {
     pub add_page: bool,
     pub duplicate_page: bool,
     pub delete_page: Option<usize>,
+    pub set_forma_input: Option<(String, serde_json::Value)>,
 }

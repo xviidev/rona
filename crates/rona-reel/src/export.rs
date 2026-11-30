@@ -620,7 +620,7 @@ impl FrameProvider for ReelFrameProvider {
                 };
                 let has_xform = !clip.style.filters.is_empty()
                     || !clip.style.masks.is_empty()
-                    || clip.style.adjust.is_some()
+                    || clip.style.color_adjust().is_some()
                     || clip.style.crop.is_some_and(|cr| {
                         cr.left > 0.001 || cr.right > 0.001 || cr.top > 0.001 || cr.bottom > 0.001
                     })
@@ -1146,17 +1146,44 @@ impl VideoExporter {
             })
         });
 
+        let mut render_ctx = rona_render::RenderContext::new_headless().ok();
         let render_engine = RenderEngine::new(width, height);
         let start_time = Instant::now();
         let empty_assets = HashMap::new();
+        let empty_bundled = HashMap::new();
+        let empty_props = HashMap::new();
 
         for frame_idx in 0..total_frames {
             let timestamp = frame_idx as f64 / fps as f64;
-            let frame_buffer = render_engine
-                .render_rona(root, timestamp, None, &[], &empty_assets, &[], None)
+            let frame_buffer = if let Some(ctx) = render_ctx.as_mut() {
+                let plan = rona_core::evaluate_rona(root, timestamp, &empty_props);
+                ctx.render_plan_rgba_scaled_with_custom(
+                    &plan,
+                    width,
+                    height,
+                    width,
+                    height,
+                    None,
+                    &[],
+                    &empty_assets,
+                    &empty_bundled,
+                    &[],
+                    None,
+                    None,
+                )
                 .map_err(|e| {
                     ExportError::ProcessFailed(format!("Gagal render frame {}: {}", frame_idx, e))
-                })?;
+                })?
+            } else {
+                render_engine
+                    .render_rona(root, timestamp, None, &[], &empty_assets, &[], None)
+                    .map_err(|e| {
+                        ExportError::ProcessFailed(format!(
+                            "Gagal render frame {}: {}",
+                            frame_idx, e
+                        ))
+                    })?
+            };
 
             stdin
                 .write_all(&frame_buffer)
@@ -1726,29 +1753,50 @@ impl VideoExporter {
         let fonts_render = Arc::clone(&font_bufs_shared);
         let render_handle = std::thread::spawn(move || {
             let font_refs: Vec<&[u8]> = fonts_render.iter().map(|v| v.as_slice()).collect();
+            let mut render_ctx = rona_render::RenderContext::new_headless().ok();
             for (fi, plan, mut pre) in render_rx {
                 let bg_override = if plan.background.is_some() {
                     None
                 } else {
                     Some("#000000")
                 };
-                let res = rona_render::render_plan_rgba_scaled_with_custom(
-                    &plan,
-                    canvas_w,
-                    canvas_h,
-                    width,
-                    height,
-                    bg_override,
-                    &elements_render,
-                    &assets_render,
-                    &bundled_render,
-                    &font_refs,
-                    Some(&mut pre),
-                    None,
-                )
-                .map_err(|e| {
-                    ExportError::ProcessFailed(format!("Gagal render frame {}: {}", fi, e))
-                });
+                let res = if let Some(ctx) = render_ctx.as_mut() {
+                    ctx.render_plan_rgba_scaled_with_custom(
+                        &plan,
+                        canvas_w,
+                        canvas_h,
+                        width,
+                        height,
+                        bg_override,
+                        &elements_render,
+                        &assets_render,
+                        &bundled_render,
+                        &font_refs,
+                        Some(&mut pre),
+                        None,
+                    )
+                    .map_err(|e| {
+                        ExportError::ProcessFailed(format!("Gagal render frame {}: {}", fi, e))
+                    })
+                } else {
+                    rona_render::render_plan_rgba_scaled_with_custom(
+                        &plan,
+                        canvas_w,
+                        canvas_h,
+                        width,
+                        height,
+                        bg_override,
+                        &elements_render,
+                        &assets_render,
+                        &bundled_render,
+                        &font_refs,
+                        Some(&mut pre),
+                        None,
+                    )
+                    .map_err(|e| {
+                        ExportError::ProcessFailed(format!("Gagal render frame {}: {}", fi, e))
+                    })
+                };
                 let is_err = res.is_err();
                 if encode_tx.send(res).is_err() || is_err {
                     break;
@@ -2565,7 +2613,7 @@ pub fn needs_full_compositor(workspace: &crate::ReelWorkspace) -> bool {
                 matches!(c.body, RonaBody::ShaderEffect { .. })
                     || c.style.blend_mode != rona_core::BlendMode::Normal
                     || !c.style.masks.is_empty()
-                    || c.style.adjust.is_some()
+                    || c.style.color_adjust().is_some()
                     || c.style.crop.is_some_and(|cr| {
                         cr.left > 0.001 || cr.right > 0.001 || cr.top > 0.001 || cr.bottom > 0.001
                     })

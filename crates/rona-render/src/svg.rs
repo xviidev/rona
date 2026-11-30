@@ -75,14 +75,6 @@ pub fn render_items_to_svg_with_custom(
     )
 }
 
-fn effective_blend_mode(item: &RenderItem) -> BlendMode {
-    if item.blend_mode != BlendMode::Normal {
-        item.blend_mode
-    } else {
-        item.style.blend_mode
-    }
-}
-
 fn svg_blend_mode_attr(mode: BlendMode) -> &'static str {
     match mode {
         BlendMode::Normal => "",
@@ -126,64 +118,39 @@ fn svg_item_bounds_size(
                 (bb.width() as f32, bb.height() as f32)
             })
             .unwrap_or((0.0, 0.0)),
-        ResolvedNodeBody::Text {
-            text,
-            visible_chars,
-            font_family,
-            font_size,
-            font_weight,
-            italic,
-            line_height,
-            align,
-            wrap_width,
-            ..
-        } => {
-            let shown: String = text.chars().take(*visible_chars).collect();
+        ResolvedNodeBody::Text(doc) => {
+            let full = doc.plain_text();
+            let total_chars = full.chars().count();
+            let take_n = ((total_chars as f32) * doc.text_reveal.clamp(0.0, 1.0)).round() as usize;
+            let shown: String = full.chars().take(take_n).collect();
             if shown.is_empty() {
-                return (0.0, *font_size);
+                return (0.0, doc.font_size.max(1.0));
             }
-            let fam = if font_family.trim().is_empty() {
+            let fam = if doc.font_family.trim().is_empty() {
                 "sans-serif"
             } else {
-                font_family.as_str()
+                doc.font_family.as_str()
             };
             let m = crate::measure_text_layout(
                 &crate::TextStyleSpec {
                     text: &shown,
                     font_family: fam,
-                    font_size: *font_size,
-                    line_height: *line_height,
-                    font_weight: *font_weight,
-                    italic: *italic,
-                    align: *align,
-                    wrap_width: *wrap_width,
+                    font_size: doc.font_size,
+                    line_height: doc.line_height,
+                    font_weight: doc.font_weight,
+                    italic: doc.italic,
+                    align: doc.align,
+                    wrap_width: doc.wrap_width,
                     color_rgba: [255, 255, 255, 255],
                 },
                 custom_fonts,
             );
             (
-                wrap_width.map(|w| w.max(1.0)).unwrap_or(m.width.max(1.0)),
-                m.height.max(*font_size),
+                doc.wrap_width
+                    .map(|w| w.max(1.0))
+                    .unwrap_or(m.width.max(1.0)),
+                m.height.max(doc.font_size),
             )
-        }
-        ResolvedNodeBody::RichText {
-            spans,
-            font_size,
-            line_height,
-            wrap_width,
-            ..
-        } => {
-            let total_chars: usize = spans.iter().map(|s| s.text.fallback().chars().count()).sum();
-            let est_w = wrap_width
-                .filter(|w| *w > *font_size)
-                .unwrap_or((total_chars as f32 * font_size * 0.56).max(1.0));
-            let line_count = spans
-                .iter()
-                .map(|s| s.text.fallback().matches('\n').count())
-                .sum::<usize>()
-                + 1;
-            let est_h = line_count as f32 * font_size * line_height.clamp(crate::MIN_LINE_HEIGHT, crate::MAX_LINE_HEIGHT);
-            (est_w, est_h)
         }
         ResolvedNodeBody::ComponentRef { target_id, .. } => {
             if let Some(el) = elements.iter().find(|e| e.manifest.id == *target_id) {
@@ -260,7 +227,7 @@ fn render_items_to_svg_inner(
             &mut defs,
             &mut grad_idx,
         );
-        let blend_attr = svg_blend_mode_attr(effective_blend_mode(item));
+        let blend_attr = svg_blend_mode_attr(item.style.blend_mode);
 
         match &item.body {
             ResolvedNodeBody::Rect {
@@ -425,235 +392,63 @@ fn render_items_to_svg_inner(
                     transform, op, filter_attr, blend_attr, xml_escape(d), fill_attr, rule, st_attr, trim_attr
                 ));
             }
-            ResolvedNodeBody::Text {
-                text,
-                visible_chars,
-                font_family,
-                font_size,
-                font_weight,
-                italic,
-                underline,
-                strikethrough,
-                letter_spacing,
-                line_height,
-                align,
-                vertical_align,
-                wrap_width,
-                ellipsis,
-                fill,
-                stroke,
-                background,
-                shadow,
-            } => {
-                let anchor = match align {
-                    TextAlign::Left | TextAlign::Justify => "start",
-                    TextAlign::Center => "middle",
-                    TextAlign::Right => "end",
-                };
-                let style = if *italic { "italic" } else { "normal" };
-                let deco = match (*underline, *strikethrough) {
-                    (true, true) => " text-decoration=\"underline line-through\"",
-                    (true, false) => " text-decoration=\"underline\"",
-                    (false, true) => " text-decoration=\"line-through\"",
-                    (false, false) => "",
-                };
-                let st_attr = format_stroke_spec(stroke.as_ref(), &mut defs, &mut grad_idx);
-                let fill_attr = format_fill_attr(Some(fill), &mut defs, &mut grad_idx);
-                let shown: String = text.chars().take(*visible_chars).collect();
-                let fam = if font_family.trim().is_empty() {
+            ResolvedNodeBody::Text(doc) => {
+                let base_fam = if doc.font_family.trim().is_empty() {
                     "sans-serif"
                 } else {
-                    font_family.as_str()
+                    doc.font_family.as_str()
                 };
-                let metrics = if background.is_some() || wrap_width.is_some() {
-                    Some(crate::measure_text_layout(
-                        &crate::TextStyleSpec {
-                            text: &shown,
-                            font_family: fam,
-                            font_size: *font_size,
-                            line_height: *line_height,
-                            font_weight: *font_weight,
-                            italic: *italic,
-                            align: *align,
-                            wrap_width: *wrap_width,
-                            color_rgba: [255, 255, 255, 255],
-                        },
-                        custom_fonts,
-                    ))
-                } else {
-                    None
-                };
-                let mut lines = if let Some(ref m) = metrics {
-                    if !m.line_texts.is_empty() {
-                        m.line_texts.clone()
-                    } else {
-                        wrap_text_lines(&shown, *font_size, *wrap_width)
-                    }
-                } else {
-                    wrap_text_lines(&shown, *font_size, *wrap_width)
-                };
-                if *ellipsis {
-                    if let Some(max_w) = wrap_width.filter(|w| *w > *font_size) {
-                        let max_chars = ((max_w / (*font_size * 0.56)).floor() as usize).max(4);
-                        for line in &mut lines {
-                            if line.chars().count() > max_chars {
-                                let truncated: String =
-                                    line.chars().take(max_chars.saturating_sub(3)).collect();
-                                *line = format!("{truncated}...");
-                            }
-                        }
-                    }
-                }
-                let line_h = font_size * line_height.clamp(crate::MIN_LINE_HEIGHT, crate::MAX_LINE_HEIGHT);
-                let block_span = (lines.len().saturating_sub(1) as f32) * line_h;
-                let y0 = match vertical_align {
-                    rona_core::VerticalAlign::Top => font_size * 0.85,
-                    rona_core::VerticalAlign::Middle => -block_span * 0.5 + font_size * 0.35,
-                    rona_core::VerticalAlign::Bottom => -block_span - font_size * 0.15,
-                };
-                body_svg.push_str(&format!(
-                    "<g transform=\"{}\" opacity=\"{:.3}\"{}{}>",
-                    transform, op, filter_attr, blend_attr
-                ));
-                if let Some(bg) = background {
-                    let bg_fill_attr = format_fill_attr(Some(&bg.paint), &mut defs, &mut grad_idx);
-                    let rx = bg.corner_radius.max(0.0);
-                    let metrics_ref = metrics.as_ref().unwrap();
-                    let max_chars = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1);
-                    let measured_w = if metrics_ref.width > 1.0 {
-                        metrics_ref.width
-                    } else {
-                        max_chars as f32 * font_size * 0.62
-                    };
-                    let est_block_w = measured_w + bg.padding_x * 2.0;
-                    let total_h = (lines.len().max(1) as f32 * line_h) + bg.padding_y * 2.0;
-                    match bg.mode {
-                        TextBackgroundMode::Box => {
-                            let bx = match align {
-                                TextAlign::Left | TextAlign::Justify => -bg.padding_x,
-                                TextAlign::Center => -est_block_w * 0.5,
-                                TextAlign::Right => -est_block_w + bg.padding_x,
-                            };
-                            let by = y0 - font_size * 0.78 - bg.padding_y;
-                            body_svg.push_str(&format!(
-                                "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" rx=\"{:.2}\" {}/>",
-                                bx, by, est_block_w, total_h, rx, bg_fill_attr
-                            ));
-                        }
-                        TextBackgroundMode::PerLine => {
-                            for (li, line) in lines.iter().enumerate() {
-                                let line_w = metrics_ref
-                                    .lines
-                                    .get(li)
-                                    .map(|m| m.width)
-                                    .filter(|w| *w > 0.5)
-                                    .unwrap_or_else(|| {
-                                        line.chars().count().max(1) as f32 * font_size * 0.62
-                                    });
-                                let lw = line_w + bg.padding_x * 2.0;
-                                let lh = line_h + bg.padding_y * 1.1;
-                                let lx = match align {
-                                    TextAlign::Left | TextAlign::Justify => -bg.padding_x,
-                                    TextAlign::Center => -lw * 0.5,
-                                    TextAlign::Right => -lw + bg.padding_x,
-                                };
-                                let ly =
-                                    y0 + li as f32 * line_h - font_size * 0.78 - bg.padding_y * 0.55;
-                                body_svg.push_str(&format!(
-                                    "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" rx=\"{:.2}\" {}/>",
-                                    lx, ly, lw, lh, rx, bg_fill_attr
-                                ));
-                            }
-                        }
-                    }
-                }
-                if let Some(sh) = shadow {
-                    let (sh_rgb, sh_alpha) = split_hex_color_opacity(&sh.color);
-                    let sh_op = sh_alpha.unwrap_or(1.0) * 0.65;
-                    let sh_flt = if sh.blur > 0.2 {
-                        let fid = format!("rona_sh_blur_{}", *grad_idx);
-                        *grad_idx += 1;
-                        defs.push_str(&format!(
-                            "<filter id=\"{}\" x=\"-40%\" y=\"-40%\" width=\"180%\" height=\"180%\"><feGaussianBlur stdDeviation=\"{:.2}\"/></filter>",
-                            fid,
-                            sh.blur * 0.5
-                        ));
-                        format!(" filter=\"url(#{})\"", fid)
-                    } else {
-                        String::new()
-                    };
-                    for (li, line) in lines.iter().enumerate() {
-                        body_svg.push_str(&format!(
-                            "<text x=\"{:.2}\" y=\"{:.2}\" text-anchor=\"{}\" font-family=\"{}, sans-serif\" font-size=\"{:.2}\" font-weight=\"{}\" font-style=\"{}\" letter-spacing=\"{:.2}\" fill=\"{}\" opacity=\"{:.3}\"{}>{}</text>",
-                            sh.offset_x,
-                            y0 + li as f32 * line_h + sh.offset_y,
-                            anchor,
-                            xml_escape(fam),
-                            font_size,
-                            font_weight,
-                            style,
-                            letter_spacing,
-                            sh_rgb,
-                            sh_op,
-                            sh_flt,
-                            xml_escape(line)
-                        ));
-                    }
-                }
-                for (li, line) in lines.iter().enumerate() {
-                    body_svg.push_str(&format!(
-                        "<text x=\"0\" y=\"{:.2}\" text-anchor=\"{}\" font-family=\"{}, sans-serif\" font-size=\"{:.2}\" font-weight=\"{}\" font-style=\"{}\" letter-spacing=\"{:.2}\" {} {}{}>{}</text>",
-                        y0 + li as f32 * line_h,
-                        anchor,
-                        xml_escape(fam),
-                        font_size,
-                        font_weight,
-                        style,
-                        letter_spacing,
-                        fill_attr,
-                        st_attr,
-                        deco,
-                        xml_escape(line)
-                    ));
-                }
-                body_svg.push_str("</g>");
-            }
-            ResolvedNodeBody::RichText {
-                spans,
-                font_family,
-                font_size,
-                letter_spacing,
-                line_height,
-                align,
-                vertical_align,
-                wrap_width,
-            } => {
-                let anchor = match align {
-                    TextAlign::Left | TextAlign::Justify => "start",
-                    TextAlign::Center => "middle",
-                    TextAlign::Right => "end",
-                };
-                let base_fam = if font_family.trim().is_empty() {
-                    "sans-serif"
-                } else {
-                    font_family.as_str()
-                };
-                let line_h = font_size * line_height.clamp(crate::MIN_LINE_HEIGHT, crate::MAX_LINE_HEIGHT);
-                let max_chars = wrap_width
-                    .filter(|w| *w > *font_size)
-                    .map(|w| ((w / (*font_size * 0.56)).floor() as usize).max(1));
+                let base_size = doc.font_size.max(1.0);
+                let lh_mul = doc
+                    .line_height
+                    .clamp(crate::MIN_LINE_HEIGHT, crate::MAX_LINE_HEIGHT);
+                let line_h = base_size * lh_mul;
+                let total_chars: usize = doc.spans.iter().map(|s| s.text.chars().count()).sum();
+                let mut remaining_chars =
+                    ((total_chars as f32) * doc.text_reveal.clamp(0.0, 1.0)).round() as usize;
+                let max_chars = doc
+                    .wrap_width
+                    .filter(|w| *w > base_size)
+                    .map(|w| ((w / (base_size * 0.56)).floor() as usize).max(1));
 
-                // Split spans into wrapped lines
+                // Split revealed spans into lines respecting \n, wrap_width, and ellipsis
                 let mut wrapped_lines: Vec<Vec<(usize, String)>> = vec![Vec::new()];
                 let mut cur_line_chars = 0usize;
-                for (si, span) in spans.iter().enumerate() {
-                    let raw = span.text.fallback();
-                    for (part_i, part) in raw.split('\n').enumerate() {
+                for (si, span) in doc.spans.iter().enumerate() {
+                    if remaining_chars == 0 {
+                        break;
+                    }
+                    let shown_span: String = span.text.chars().take(remaining_chars).collect();
+                    remaining_chars = remaining_chars.saturating_sub(shown_span.chars().count());
+                    for (part_i, part) in shown_span.split('\n').enumerate() {
                         if part_i > 0 {
                             wrapped_lines.push(Vec::new());
                             cur_line_chars = 0;
                         }
+                        if part.is_empty() {
+                            continue;
+                        }
                         if let Some(limit) = max_chars {
+                            if doc.ellipsis {
+                                let pc = part.chars().count();
+                                if cur_line_chars + pc > limit {
+                                    let avail = limit.saturating_sub(cur_line_chars);
+                                    let trunc: String =
+                                        part.chars().take(avail.saturating_sub(3)).collect();
+                                    wrapped_lines
+                                        .last_mut()
+                                        .unwrap()
+                                        .push((si, format!("{trunc}...")));
+                                    remaining_chars = 0;
+                                    break;
+                                }
+                                wrapped_lines
+                                    .last_mut()
+                                    .unwrap()
+                                    .push((si, part.to_string()));
+                                cur_line_chars += pc;
+                                continue;
+                            }
                             let mut buf = String::new();
                             for word in part.split_inclusive(' ') {
                                 let wc = word.chars().count();
@@ -673,69 +468,202 @@ fn render_items_to_svg_inner(
                             if !buf.is_empty() {
                                 wrapped_lines.last_mut().unwrap().push((si, buf));
                             }
-                        } else if !part.is_empty() {
-                            wrapped_lines.last_mut().unwrap().push((si, part.to_string()));
+                        } else {
+                            wrapped_lines
+                                .last_mut()
+                                .unwrap()
+                                .push((si, part.to_string()));
                         }
                     }
                 }
 
+                let has_text = wrapped_lines.iter().any(|l| !l.is_empty());
+                if !has_text {
+                    continue;
+                }
+
+                // Compute per-segment and per-line widths using cosmic-text measurement
+                let mut line_seg_widths: Vec<Vec<f32>> = Vec::with_capacity(wrapped_lines.len());
+                let mut line_widths: Vec<f32> = Vec::with_capacity(wrapped_lines.len());
+                for line_parts in &wrapped_lines {
+                    let mut seg_ws = Vec::with_capacity(line_parts.len());
+                    let mut lw = 0.0_f32;
+                    for (si, seg_text) in line_parts {
+                        let span = &doc.spans[*si];
+                        let s_fam = if span.font_family.trim().is_empty() {
+                            base_fam
+                        } else {
+                            span.font_family.as_str()
+                        };
+                        let s_size = span.font_size.max(1.0);
+                        let m = crate::measure_text_layout(
+                            &crate::TextStyleSpec {
+                                text: seg_text,
+                                font_family: s_fam,
+                                font_size: s_size,
+                                line_height: doc.line_height,
+                                font_weight: span.font_weight,
+                                italic: span.italic,
+                                align: TextAlign::Left,
+                                wrap_width: None,
+                                color_rgba: [255, 255, 255, 255],
+                            },
+                            custom_fonts,
+                        );
+                        let sw = if m.width > 0.5 {
+                            m.width + (seg_text.chars().count().saturating_sub(1) as f32) * doc.letter_spacing
+                        } else {
+                            seg_text.chars().count() as f32 * s_size * 0.56
+                        };
+                        seg_ws.push(sw.max(0.0));
+                        lw += sw.max(0.0);
+                    }
+                    line_widths.push(lw);
+                    line_seg_widths.push(seg_ws);
+                }
+
+                let max_line_w = line_widths.iter().copied().fold(0.0_f32, f32::max).max(1.0);
+                let block_w = doc.wrap_width.map(|w| w.max(1.0)).unwrap_or(max_line_w);
+                let total_h = (wrapped_lines.len().max(1) as f32) * line_h;
                 let block_span = (wrapped_lines.len().saturating_sub(1) as f32) * line_h;
-                let y0 = match vertical_align {
-                    rona_core::VerticalAlign::Top => font_size * 0.85,
-                    rona_core::VerticalAlign::Middle => -block_span * 0.5 + font_size * 0.35,
-                    rona_core::VerticalAlign::Bottom => -block_span - font_size * 0.15,
-                };
+                let y0 = -block_span * 0.5 + base_size * 0.35;
+
                 body_svg.push_str(&format!(
                     "<g transform=\"{}\" opacity=\"{:.3}\"{}{}>",
                     transform, op, filter_attr, blend_attr
                 ));
+
+                // Optional rounded text background (Box or PerLine)
+                if let Some(bg) = doc.background.as_ref() {
+                    let bg_fill_attr = format_fill_attr(Some(&bg.paint), &mut defs, &mut grad_idx);
+                    let rx = bg.corner_radius.max(0.0);
+                    match bg.mode {
+                        TextBackgroundMode::Box => {
+                            let est_block_w = max_line_w + bg.padding_x * 2.0;
+                            let bx = match doc.align {
+                                TextAlign::Left | TextAlign::Justify => -bg.padding_x,
+                                TextAlign::Center => -est_block_w * 0.5,
+                                TextAlign::Right => -est_block_w + bg.padding_x,
+                            };
+                            let by = y0 - base_size * 0.78 - bg.padding_y;
+                            body_svg.push_str(&format!(
+                                "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" rx=\"{:.2}\" {}/>",
+                                bx,
+                                by,
+                                est_block_w,
+                                total_h + bg.padding_y * 2.0,
+                                rx,
+                                bg_fill_attr
+                            ));
+                        }
+                        TextBackgroundMode::PerLine => {
+                            for (li, &raw_lw) in line_widths.iter().enumerate() {
+                                if wrapped_lines[li].is_empty() {
+                                    continue;
+                                }
+                                let lw = raw_lw.max(1.0) + bg.padding_x * 2.0;
+                                let lh = line_h + bg.padding_y * 1.1;
+                                let lx = match doc.align {
+                                    TextAlign::Left | TextAlign::Justify => -bg.padding_x,
+                                    TextAlign::Center => -lw * 0.5,
+                                    TextAlign::Right => -lw + bg.padding_x,
+                                };
+                                let ly =
+                                    y0 + li as f32 * line_h - base_size * 0.78 - bg.padding_y * 0.55;
+                                body_svg.push_str(&format!(
+                                    "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" rx=\"{:.2}\" {}/>",
+                                    lx, ly, lw, lh, rx, bg_fill_attr
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                // Render each line's spans with per-span highlight pill, stroke, and karaoke scale pop
                 for (li, line_parts) in wrapped_lines.iter().enumerate() {
-                    body_svg.push_str(&format!(
-                        "<text x=\"0\" y=\"{:.2}\" text-anchor=\"{}\" font-family=\"{}, sans-serif\" font-size=\"{:.2}\" letter-spacing=\"{:.2}\">",
-                        y0 + li as f32 * line_h,
-                        anchor,
-                        xml_escape(base_fam),
-                        font_size,
-                        letter_spacing
-                    ));
-                    for (si, seg_text) in line_parts {
-                        let span = &spans[*si];
-                        let s_fam = span.font_family.as_deref().unwrap_or(base_fam);
-                        let s_size = span.font_size.unwrap_or(*font_size);
-                        let s_wt = span.font_weight.unwrap_or(400);
+                    if line_parts.is_empty() {
+                        continue;
+                    }
+                    let lw = line_widths[li];
+                    let line_x0 = match doc.align {
+                        TextAlign::Left | TextAlign::Justify => 0.0,
+                        TextAlign::Center => -lw * 0.5,
+                        TextAlign::Right => -lw,
+                    };
+                    let base_y = y0 + li as f32 * line_h;
+                    let mut cursor_x = line_x0;
+                    for (seg_idx, (si, seg_text)) in line_parts.iter().enumerate() {
+                        let span = &doc.spans[*si];
+                        let sw = line_seg_widths[li][seg_idx].max(1.0);
+                        let s_fam = if span.font_family.trim().is_empty() {
+                            base_fam
+                        } else {
+                            span.font_family.as_str()
+                        };
+                        let s_size = span.font_size.max(1.0);
                         let s_style = if span.italic { "italic" } else { "normal" };
-                        let s_fill_attr = span
-                            .fill
-                            .as_ref()
-                            .map(|f| format_fill_attr(Some(f.fallback()), &mut defs, &mut grad_idx))
-                            .unwrap_or_else(|| "fill=\"#ffffff\"".to_string());
+                        let s_fill_attr =
+                            format_fill_attr(Some(&span.fill), &mut defs, &mut grad_idx);
+                        let eff_stroke = span.stroke.as_ref().or(doc.stroke.as_ref());
+                        let s_st = format_stroke_spec(eff_stroke, &mut defs, &mut grad_idx);
                         let s_deco = match (span.underline, span.strikethrough) {
                             (true, true) => " text-decoration=\"underline line-through\"",
                             (true, false) => " text-decoration=\"underline\"",
                             (false, true) => " text-decoration=\"line-through\"",
                             (false, false) => "",
                         };
-                        let s_st =
-                            format_stroke_spec(span.stroke.as_ref(), &mut defs, &mut grad_idx);
+                        let pop_scale = span.scale.max(0.1);
+                        let has_pop = (pop_scale - 1.0).abs() > 0.001;
+                        if has_pop {
+                            let scx = cursor_x + sw * 0.5;
+                            let scy = base_y - s_size * 0.30;
+                            body_svg.push_str(&format!(
+                                "<g transform=\"translate({:.2},{:.2}) scale({:.4}) translate({:.2},{:.2})\">",
+                                scx, scy, pop_scale, -scx, -scy
+                            ));
+                        }
+                        if let Some(hl_paint) = span.highlight.as_ref() {
+                            let hl_fill =
+                                format_fill_attr(Some(hl_paint), &mut defs, &mut grad_idx);
+                            let pad_x = (s_size * 0.16).clamp(3.0, 10.0);
+                            let pad_y = (s_size * 0.10).clamp(2.0, 6.0);
+                            let pill_r = (s_size * 0.28).clamp(4.0, 14.0);
+                            body_svg.push_str(&format!(
+                                "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" rx=\"{:.2}\" {}/>",
+                                cursor_x - pad_x,
+                                base_y - s_size * 0.82 - pad_y,
+                                sw + pad_x * 2.0,
+                                s_size * 1.10 + pad_y * 2.0,
+                                pill_r,
+                                hl_fill
+                            ));
+                        }
                         body_svg.push_str(&format!(
-                            "<tspan font-family=\"{}, sans-serif\" font-size=\"{:.2}\" font-weight=\"{}\" font-style=\"{}\" {} {}{}>{}</tspan>",
+                            "<text x=\"{:.2}\" y=\"{:.2}\" text-anchor=\"start\" font-family=\"{}, sans-serif\" font-size=\"{:.2}\" font-weight=\"{}\" font-style=\"{}\" letter-spacing=\"{:.2}\" {} {}{}>{}</text>",
+                            cursor_x,
+                            base_y,
                             xml_escape(s_fam),
                             s_size,
-                            s_wt,
+                            span.font_weight,
                             s_style,
+                            doc.letter_spacing,
                             s_fill_attr,
                             s_st,
                             s_deco,
                             xml_escape(seg_text)
                         ));
+                        if has_pop {
+                            body_svg.push_str("</g>");
+                        }
+                        cursor_x += sw;
                     }
-                    body_svg.push_str("</text>");
                 }
+                let _ = block_w;
                 body_svg.push_str("</g>");
             }
             ResolvedNodeBody::ComponentRef {
                 target_id,
-                param_overrides,
+                input_overrides,
                 ..
             } => {
                 if let Some(el) = elements.iter().find(|e| e.manifest.id == *target_id) {
@@ -747,7 +675,7 @@ fn render_items_to_svg_inner(
                         &el.root,
                         item.local_time,
                         Some(item.duration),
-                        param_overrides,
+                        input_overrides,
                     );
                     let mut sub_svg = String::new();
                     let all_paths = sub_plan.items.iter().all(|s| {
@@ -831,7 +759,7 @@ fn render_items_to_svg_inner(
                                     -cw * 0.5,
                                     -ch * 0.5
                                 ));
-                                let sub_blend = svg_blend_mode_attr(effective_blend_mode(sub_item));
+                                let sub_blend = svg_blend_mode_attr(sub_item.style.blend_mode);
                                 sub_svg.push_str(&format!(
                                     "<g transform=\"{}\" opacity=\"{:.3}\"{}{}><path d=\"{}\" {} fill-rule=\"{}\" {}/></g>",
                                     sub_tr,
@@ -953,32 +881,6 @@ fn rounded_rect_path(w: f32, h: f32, radii: [f32; 4]) -> String {
         -hw, -hh + tl,
         -hw, -hh, -hw + tl, -hh
     )
-}
-
-fn wrap_text_lines(text: &str, font_size: f32, wrap_width: Option<f32>) -> Vec<String> {
-    let Some(max_w) = wrap_width.filter(|w| *w > font_size) else {
-        return text.lines().map(|l| l.to_string()).collect();
-    };
-    let max_chars = ((max_w / (font_size * 0.56)).floor() as usize).max(1);
-    let mut out = Vec::new();
-    for raw_line in text.lines() {
-        let mut cur = String::new();
-        for word in raw_line.split_whitespace() {
-            if cur.is_empty() {
-                cur.push_str(word);
-            } else if cur.chars().count() + 1 + word.chars().count() <= max_chars {
-                cur.push(' ');
-                cur.push_str(word);
-            } else {
-                out.push(std::mem::take(&mut cur));
-                cur.push_str(word);
-            }
-        }
-        if !cur.is_empty() || out.is_empty() {
-            out.push(cur);
-        }
-    }
-    out
 }
 
 fn format_stroke_spec(

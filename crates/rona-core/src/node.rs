@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::anim::EasingKind;
-use super::style::{Bindable, DropShadow, Paint, StrokeSpec};
+use super::style::{Bindable, Paint, StrokeSpec};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -85,7 +85,25 @@ fn default_bg_radius() -> f32 {
     12.0
 }
 
-/// Satu rentang teks dengan gaya terpisah untuk `RichText`.
+/// Rentang waktu aktif sebuah `TextSpan` relatif terhadap `local_t` node teks (untuk karaoke/caption).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SpanTiming {
+    pub start_sec: f64,
+    pub end_sec: f64,
+}
+
+/// Gaya visual saat sebuah `TextSpan` sedang aktif berdasarkan `SpanTiming`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SpanActiveStyle {
+    #[serde(default)]
+    pub fill: Option<Paint>,
+    #[serde(default)]
+    pub highlight: Option<Paint>,
+    #[serde(default)]
+    pub scale: Option<f32>,
+}
+
+/// Satu rentang teks di dalam `TextDoc` (mendukung gaya per-span dan timing karaoke).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextSpan {
     pub text: Bindable<String>,
@@ -107,6 +125,115 @@ pub struct TextSpan {
     pub highlight: Option<String>,
     #[serde(default)]
     pub stroke: Option<StrokeSpec>,
+    #[serde(default)]
+    pub timing: Option<SpanTiming>,
+    #[serde(default)]
+    pub active_style: Option<SpanActiveStyle>,
+}
+
+impl Default for TextSpan {
+    fn default() -> Self {
+        Self {
+            text: Bindable::Static(String::new()),
+            fill: None,
+            font_family: None,
+            font_size: None,
+            font_weight: None,
+            italic: false,
+            underline: false,
+            strikethrough: false,
+            highlight: None,
+            stroke: None,
+            timing: None,
+            active_style: None,
+        }
+    }
+}
+
+impl TextSpan {
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self {
+            text: Bindable::Static(text.into()),
+            ..Default::default()
+        }
+    }
+}
+
+/// Dokumen teks terpadu (menggantikan `Text` dan `RichText`) dengan dukungan multi-span & karaoke.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextDoc {
+    pub spans: Vec<TextSpan>,
+    #[serde(default = "default_font_family_raw")]
+    pub font_family: String,
+    #[serde(default = "default_font_size")]
+    pub font_size: f32,
+    #[serde(default = "default_font_weight")]
+    pub font_weight: u16,
+    #[serde(default)]
+    pub italic: bool,
+    #[serde(default)]
+    pub fill: Paint,
+    #[serde(default)]
+    pub stroke: Option<StrokeSpec>,
+    #[serde(default)]
+    pub align: TextAlign,
+    #[serde(default = "default_line_height")]
+    pub line_height: f32,
+    #[serde(default)]
+    pub letter_spacing: f32,
+    #[serde(default)]
+    pub wrap_width: Option<f32>,
+    #[serde(default)]
+    pub ellipsis: bool,
+    #[serde(default)]
+    pub background: Option<TextBackground>,
+}
+
+impl Default for TextDoc {
+    fn default() -> Self {
+        Self {
+            spans: Vec::new(),
+            font_family: default_font_family_raw(),
+            font_size: default_font_size(),
+            font_weight: default_font_weight(),
+            italic: false,
+            fill: Paint::default(),
+            stroke: None,
+            align: TextAlign::default(),
+            line_height: default_line_height(),
+            letter_spacing: 0.0,
+            wrap_width: None,
+            ellipsis: false,
+            background: None,
+        }
+    }
+}
+
+impl TextDoc {
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self {
+            spans: vec![TextSpan::plain(text)],
+            ..Default::default()
+        }
+    }
+
+    pub fn from_spans(spans: Vec<TextSpan>) -> Self {
+        Self {
+            spans,
+            ..Default::default()
+        }
+    }
+
+    pub fn plain_text(&self) -> String {
+        self.spans
+            .iter()
+            .map(|s| s.text.fallback().as_str())
+            .collect()
+    }
+
+    pub fn set_plain_text(&mut self, text: impl Into<String>) {
+        self.spans = vec![TextSpan::plain(text)];
+    }
 }
 
 /// Tipe transisi antar klip/halaman.
@@ -129,7 +256,7 @@ pub enum TransitionKind {
 
 /// Nilai uniform untuk node `ShaderEffect`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum ShaderUniform {
     Float(f32),
     Vec2([f32; 2]),
@@ -219,63 +346,8 @@ pub enum RonaBody {
         fill_rule: FillRule,
     },
 
-    /// Node teks tunggal dengan pengaturan tipografi lengkap ala CapCut.
-    Text {
-        text: Bindable<String>,
-        #[serde(default = "default_font_family")]
-        font_family: Bindable<String>,
-        #[serde(default = "default_font_size")]
-        font_size: f32,
-        #[serde(default = "default_font_weight")]
-        font_weight: u16,
-        #[serde(default)]
-        italic: bool,
-        #[serde(default)]
-        underline: bool,
-        #[serde(default)]
-        strikethrough: bool,
-        #[serde(default)]
-        uppercase: bool,
-        #[serde(default)]
-        letter_spacing: f32,
-        #[serde(default = "default_line_height")]
-        line_height: f32,
-        #[serde(default)]
-        align: TextAlign,
-        #[serde(default)]
-        vertical_align: VerticalAlign,
-        #[serde(default)]
-        wrap_width: Option<f32>,
-        #[serde(default)]
-        ellipsis: bool,
-        #[serde(default)]
-        fill: Bindable<Paint>,
-        #[serde(default)]
-        stroke: Option<StrokeSpec>,
-        #[serde(default)]
-        background: Option<TextBackground>,
-        #[serde(default)]
-        shadow: Option<DropShadow>,
-    },
-
-    /// Teks multi-gaya (span campuran warna, ukuran, bold, highlight).
-    RichText {
-        spans: Vec<TextSpan>,
-        #[serde(default = "default_font_family_raw")]
-        font_family: String,
-        #[serde(default = "default_font_size")]
-        font_size: f32,
-        #[serde(default)]
-        letter_spacing: f32,
-        #[serde(default = "default_line_height")]
-        line_height: f32,
-        #[serde(default)]
-        align: TextAlign,
-        #[serde(default)]
-        vertical_align: VerticalAlign,
-        #[serde(default)]
-        wrap_width: Option<f32>,
-    },
+    /// Dokumen teks terpadu (polos, multi-gaya, template `{{key}}`, maupun karaoke caption).
+    Text(TextDoc),
 
     /// Gambar raster atau SVG eksternal yang dibundel di `.rona` atau proyek.
     Image {
@@ -379,7 +451,7 @@ pub enum RonaBody {
         #[serde(default)]
         package_rel_path: Option<String>,
         #[serde(default)]
-        param_overrides: HashMap<String, serde_json::Value>,
+        input_overrides: HashMap<String, serde_json::Value>,
     },
 
     /// Muatan kustom yang dapat diperluas oleh aplikasi mana pun (chart, widget, tabel, 3D, dll.).
@@ -416,16 +488,12 @@ fn default_font_family_raw() -> String {
     "Inter".to_string()
 }
 
-fn default_font_family() -> Bindable<String> {
-    Bindable::Static(default_font_family_raw())
-}
-
 fn default_font_size() -> f32 {
-    64.0
+    48.0
 }
 
 fn default_font_weight() -> u16 {
-    600
+    400
 }
 
 fn default_line_height() -> f32 {

@@ -1,7 +1,7 @@
-﻿use rona_core::{
-    Bindable, CanvasSpec, DropShadow, EasingKind, MotionPreset, MotionPresetKind, Paint, ParamDef,
-    ParamKind, Rona, RonaAnimation, RonaBody, RonaKind, RonaManifest, RonaPackage, RonaTiming,
-    StrokeSpec, TextAlign, TextBackground, VerticalAlign,
+use rona_core::{
+    Bindable, CanvasSpec, DropShadow, EasingKind, InputDef, InputKind, MotionPreset,
+    MotionPresetKind, Paint, Rona, RonaAnimation, RonaBody, RonaKind, RonaManifest, RonaPackage,
+    RonaStyle, RonaTiming, StrokeSpec, TextAlign, TextBackground, TextDoc, TextSpan,
 };
 
 /// Kumpulan template teks `.rona` bawaan (statis maupun animasi ala CapCut).
@@ -126,27 +126,27 @@ fn make_text_template(
     let mut root = Rona::new(
         RonaKind::Template,
         name,
-        RonaBody::Text {
-            text: Bindable::param("text", default_text.to_string()),
-            font_family: Bindable::Static(font_family.to_string()),
+        RonaBody::Text(TextDoc {
+            spans: vec![TextSpan {
+                text: Bindable::param("text", default_text.to_string()),
+                fill: Some(Bindable::param("color", Paint::Solid(color.to_string()))),
+                ..Default::default()
+            }],
+            font_family: font_family.to_string(),
             font_size,
             font_weight,
             italic: false,
-            underline: false,
-            strikethrough: false,
-            uppercase: false,
-            letter_spacing: 0.0,
-            line_height: 1.2,
-            align: TextAlign::Center,
-            vertical_align: VerticalAlign::Middle,
-            wrap_width: Some(950.0),
-            ellipsis: false,
-            fill: Bindable::param("color", Paint::Solid(color.to_string())),
+            fill: Paint::Solid(color.to_string()),
             stroke: stroke_color.map(|sc| StrokeSpec {
                 paint: Paint::Solid(sc.to_string()),
                 width: 6.0,
                 ..Default::default()
             }),
+            align: TextAlign::Center,
+            line_height: 1.2,
+            letter_spacing: 0.0,
+            wrap_width: Some(950.0),
+            ellipsis: false,
             background: bg_color.map(|bg| TextBackground {
                 paint: Paint::Solid(bg.to_string()),
                 padding_x: 16.0,
@@ -154,12 +154,15 @@ fn make_text_template(
                 corner_radius: 10.0,
                 mode: Default::default(),
             }),
-            shadow,
-        },
+        }),
     )
     .with_timing(RonaTiming {
         start: 0.0,
         duration: Some(3.0),
+        ..Default::default()
+    })
+    .with_style(RonaStyle {
+        drop_shadows: shadow.into_iter().collect(),
         ..Default::default()
     })
     .with_anim(RonaAnimation {
@@ -168,18 +171,18 @@ fn make_text_template(
     })
     .with_canvas(CanvasSpec::default());
 
-    root.params.push(ParamDef {
+    root.inputs.push(InputDef {
         key: "text".to_string(),
         label: "Isi Teks".to_string(),
-        kind: ParamKind::Text,
+        kind: InputKind::Text,
         default_value: serde_json::Value::String(default_text.to_string()),
         group: None,
         description: None,
     });
-    root.params.push(ParamDef {
+    root.inputs.push(InputDef {
         key: "color".to_string(),
         label: "Warna Teks".to_string(),
-        kind: ParamKind::Color,
+        kind: InputKind::Color,
         default_value: serde_json::Value::String(color.to_string()),
         group: None,
         description: None,

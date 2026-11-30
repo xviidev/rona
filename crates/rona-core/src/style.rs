@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Nilai yang dapat diikat (bind) ke parameter eksternal agar satu `.rona` dapat
+/// Nilai yang dapat diikat (bind) ke input eksternal agar satu `.rona` dapat
 /// berfungsi sebagai template, elemen parametrik, maupun teks dinamis.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
@@ -37,14 +37,14 @@ impl<T> Bindable<T> {
     }
 
     /// Resolver generik untuk tipe kustom apa pun menggunakan fungsi konversi dari `serde_json::Value`.
-    pub fn resolve_with<F>(&self, params: &HashMap<String, serde_json::Value>, convert: F) -> T
+    pub fn resolve_with<F>(&self, inputs: &HashMap<String, serde_json::Value>, convert: F) -> T
     where
         T: Clone,
         F: FnOnce(&serde_json::Value) -> Option<T>,
     {
         match self {
             Self::Static(v) => v.clone(),
-            Self::Param { param, fallback } => params
+            Self::Param { param, fallback } => inputs
                 .get(param)
                 .and_then(convert)
                 .unwrap_or_else(|| fallback.clone()),
@@ -53,10 +53,10 @@ impl<T> Bindable<T> {
 }
 
 impl Bindable<String> {
-    pub fn resolve(&self, params: &HashMap<String, serde_json::Value>) -> String {
+    pub fn resolve(&self, inputs: &HashMap<String, serde_json::Value>) -> String {
         match self {
             Self::Static(v) => v.clone(),
-            Self::Param { param, fallback } => params
+            Self::Param { param, fallback } => inputs
                 .get(param)
                 .and_then(|v| v.as_str())
                 .map(ToOwned::to_owned)
@@ -66,10 +66,10 @@ impl Bindable<String> {
 }
 
 impl Bindable<f32> {
-    pub fn resolve_f32(&self, params: &HashMap<String, serde_json::Value>) -> f32 {
+    pub fn resolve_f32(&self, inputs: &HashMap<String, serde_json::Value>) -> f32 {
         match self {
             Self::Static(v) => *v,
-            Self::Param { param, fallback } => params
+            Self::Param { param, fallback } => inputs
                 .get(param)
                 .and_then(|v| v.as_f64())
                 .map(|n| n as f32)
@@ -79,10 +79,10 @@ impl Bindable<f32> {
 }
 
 impl Bindable<bool> {
-    pub fn resolve_bool(&self, params: &HashMap<String, serde_json::Value>) -> bool {
+    pub fn resolve_bool(&self, inputs: &HashMap<String, serde_json::Value>) -> bool {
         match self {
             Self::Static(v) => *v,
-            Self::Param { param, fallback } => params
+            Self::Param { param, fallback } => inputs
                 .get(param)
                 .and_then(|v| v.as_bool())
                 .unwrap_or(*fallback),
@@ -91,11 +91,11 @@ impl Bindable<bool> {
 }
 
 impl Bindable<Paint> {
-    pub fn resolve_paint(&self, params: &HashMap<String, serde_json::Value>) -> Paint {
+    pub fn resolve_paint(&self, inputs: &HashMap<String, serde_json::Value>) -> Paint {
         match self {
             Self::Static(p) => p.clone(),
             Self::Param { param, fallback } => {
-                if let Some(val) = params.get(param) {
+                if let Some(val) = inputs.get(param) {
                     if let Some(hex) = val.as_str() {
                         return Paint::Solid(hex.to_string());
                     }
@@ -110,14 +110,14 @@ impl Bindable<Paint> {
 }
 
 impl Bindable<i32> {
-    pub fn resolve_i32(&self, params: &HashMap<String, serde_json::Value>) -> i32 {
-        self.resolve_with(params, |v| v.as_i64().map(|n| n as i32))
+    pub fn resolve_i32(&self, inputs: &HashMap<String, serde_json::Value>) -> i32 {
+        self.resolve_with(inputs, |v| v.as_i64().map(|n| n as i32))
     }
 }
 
 impl Bindable<[f32; 2]> {
-    pub fn resolve_vec2(&self, params: &HashMap<String, serde_json::Value>) -> [f32; 2] {
-        self.resolve_with(params, |v| {
+    pub fn resolve_vec2(&self, inputs: &HashMap<String, serde_json::Value>) -> [f32; 2] {
+        self.resolve_with(inputs, |v| {
             let arr = v.as_array()?;
             if arr.len() >= 2 {
                 Some([arr[0].as_f64()? as f32, arr[1].as_f64()? as f32])
@@ -129,8 +129,8 @@ impl Bindable<[f32; 2]> {
 }
 
 impl Bindable<serde_json::Value> {
-    pub fn resolve_json(&self, params: &HashMap<String, serde_json::Value>) -> serde_json::Value {
-        self.resolve_with(params, |v| Some(v.clone()))
+    pub fn resolve_json(&self, inputs: &HashMap<String, serde_json::Value>) -> serde_json::Value {
+        self.resolve_with(inputs, |v| Some(v.clone()))
     }
 }
 
@@ -375,6 +375,12 @@ pub enum FilterEffect {
     Noise { amount: f32, monochrome: bool },
     Lut3D { asset_rel_path: String, intensity: f32 },
     Adjust(ColorAdjust),
+    ChromaKey {
+        color: String,
+        similarity: f32,
+        smoothness: f32,
+        spill: f32,
+    },
 }
 
 /// Penyesuaian warna dan pencahayaan dasar (Color Adjust) untuk video, gambar, teks, maupun elemen.
@@ -500,8 +506,6 @@ pub struct RonaStyle {
     #[serde(default)]
     pub filters: Vec<FilterEffect>,
     #[serde(default)]
-    pub adjust: Option<ColorAdjust>,
-    #[serde(default)]
     pub corner_radius: [f32; 4],
     #[serde(default)]
     pub clip_content: bool,
@@ -521,7 +525,6 @@ impl Default for RonaStyle {
             drop_shadows: Vec::new(),
             inner_shadows: Vec::new(),
             filters: Vec::new(),
-            adjust: None,
             corner_radius: [0.0; 4],
             clip_content: false,
             crop: None,
@@ -530,12 +533,43 @@ impl Default for RonaStyle {
     }
 }
 
-/// Definisi parameter yang diekspos oleh dokumen `.rona` (template / elemen / efek).
+impl RonaStyle {
+    /// Mengambil `ColorAdjust` dari `FilterEffect::Adjust` di dalam `self.filters`.
+    pub fn color_adjust(&self) -> Option<ColorAdjust> {
+        self.filters.iter().find_map(|f| match f {
+            FilterEffect::Adjust(a) => Some(a.clone()),
+            _ => None,
+        })
+    }
+
+    /// Mengatur atau menghapus `FilterEffect::Adjust` di dalam `self.filters`.
+    pub fn set_color_adjust(&mut self, adj: Option<ColorAdjust>) {
+        match adj {
+            Some(a) => {
+                if let Some(FilterEffect::Adjust(existing)) = self
+                    .filters
+                    .iter_mut()
+                    .find(|f| matches!(f, FilterEffect::Adjust(_)))
+                {
+                    *existing = a;
+                } else {
+                    self.filters.push(FilterEffect::Adjust(a));
+                }
+            }
+            None => {
+                self.filters
+                    .retain(|f| !matches!(f, FilterEffect::Adjust(_)));
+            }
+        }
+    }
+}
+
+/// Definisi input yang diekspos oleh dokumen `.rona` (template / elemen / efek).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ParamDef {
+pub struct InputDef {
     pub key: String,
     pub label: String,
-    pub kind: ParamKind,
+    pub kind: InputKind,
     pub default_value: serde_json::Value,
     #[serde(default)]
     pub group: Option<String>,
@@ -545,9 +579,8 @@ pub struct ParamDef {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum ParamKind {
+pub enum InputKind {
     Text,
-    RichText,
     Color,
     Number {
         min: f64,
@@ -628,4 +661,50 @@ pub fn lerp_hex_color(a: &str, b: &str, t: f32) -> String {
         lerp_ch(ca[2], cb[2]),
         lerp_ch(ca[3], cb[3]),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_chroma_key_filter_serialization() {
+        let effect = FilterEffect::ChromaKey {
+            color: "#00FF00".to_string(),
+            similarity: 0.35,
+            smoothness: 0.12,
+            spill: 0.25,
+        };
+        let json = serde_json::to_string(&effect).expect("serialize ChromaKey");
+        assert!(json.contains("\"kind\":\"chroma_key\""));
+        let decoded: FilterEffect = serde_json::from_str(&json).expect("deserialize ChromaKey");
+        assert_eq!(decoded, effect);
+    }
+
+    #[test]
+    fn test_style_color_adjust_helpers() {
+        let mut style = RonaStyle::default();
+        assert!(style.color_adjust().is_none());
+
+        let adj = ColorAdjust {
+            exposure: 0.4,
+            contrast: 0.2,
+            ..Default::default()
+        };
+        style.set_color_adjust(Some(adj.clone()));
+        assert_eq!(style.color_adjust(), Some(adj));
+        assert_eq!(style.filters.len(), 1);
+
+        let updated = ColorAdjust {
+            exposure: -0.3,
+            ..Default::default()
+        };
+        style.set_color_adjust(Some(updated.clone()));
+        assert_eq!(style.color_adjust(), Some(updated));
+        assert_eq!(style.filters.len(), 1);
+
+        style.set_color_adjust(None);
+        assert!(style.color_adjust().is_none());
+        assert!(style.filters.is_empty());
+    }
 }

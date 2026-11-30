@@ -5,37 +5,37 @@ use std::hash::Hash;
 
 /// Kontainer Panel kiri standar (lebar 310px, background `SIDEBAR`, header 48px dengan tombol tutup `x`).
 pub fn panel(
-    ctx: &egui::Context,
+    ui: &mut egui::Ui,
     id: &'static str,
     title: &str,
     on_close: &mut bool,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
-    let resp = egui::SidePanel::left(id)
-        .exact_width(310.0)
+    let resp = egui::Panel::left(id)
+        .exact_size(310.0)
         .resizable(false)
         .show_separator_line(false)
         .frame(egui::Frame::NONE.fill(theme::SIDEBAR).inner_margin(Margin::same(0)))
-        .show(ctx, |ui| {
+        .show(ui, |ui| {
             panel_body(ui, title, on_close, add_contents);
         });
-    theme::draw_panel_border(ctx, &resp.response, theme::EdgeSide::Right);
+    theme::draw_panel_border(ui.ctx(), &resp.response, theme::EdgeSide::Right);
 }
 
 /// Kontainer Panel kanan standar (Inspector / Properti).
 pub fn panel_right(
-    ctx: &egui::Context,
+    ui: &mut egui::Ui,
     id: &'static str,
     title: &str,
     width: f32,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
-    let resp = egui::SidePanel::right(id)
-        .exact_width(width)
+    let resp = egui::Panel::right(id)
+        .exact_size(width)
         .resizable(false)
         .show_separator_line(false)
         .frame(egui::Frame::NONE.fill(theme::SIDEBAR).inner_margin(Margin::same(0)))
-        .show(ctx, |ui| {
+        .show(ui, |ui| {
             let (header_rect, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 48.0), egui::Sense::hover());
             ui.painter_at(header_rect).text(
@@ -47,7 +47,7 @@ pub fn panel_right(
             );
             add_contents(ui);
         });
-    theme::draw_panel_border(ctx, &resp.response, theme::EdgeSide::Left);
+    theme::draw_panel_border(ui.ctx(), &resp.response, theme::EdgeSide::Left);
 }
 
 /// Isi Panel dengan header 48px dan tombol tutup `x`.
@@ -123,7 +123,7 @@ pub fn panel_header(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui))
 /// Header melayang dengan tab menempel tepat di garis batas bawah (tanpa garis berlapis).
 pub fn panel_header_tabs(
     ui: &mut egui::Ui,
-    tabs_id: impl Hash,
+    tabs_id: impl Hash + std::fmt::Debug,
     add_header: impl FnOnce(&mut egui::Ui),
     add_tabs: impl FnOnce(&mut egui::Ui),
 ) {
@@ -147,17 +147,17 @@ pub fn panel_header_tabs(
 /// Panggil sebelum `panel_content` agar ruang bawah otomatis dipesan.
 pub fn panel_footer(
     ui: &mut egui::Ui,
-    id: impl Hash,
+    id: impl Hash + std::fmt::Debug,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
-    let resp = egui::TopBottomPanel::bottom(ui.id().with(id))
+    let resp = egui::Panel::bottom(ui.id().with(id))
         .show_separator_line(false)
         .frame(
             egui::Frame::NONE
                 .fill(theme::SIDEBAR)
                 .inner_margin(Margin::symmetric(14, 10)),
         )
-        .show_inside(ui, |ui| {
+        .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add_contents(ui);
         });
@@ -171,7 +171,7 @@ pub fn panel_footer(
 /// Area isi panel yang dapat di-scroll secara vertikal.
 pub fn panel_content(
     ui: &mut egui::Ui,
-    id_salt: impl Hash,
+    id_salt: impl Hash + std::fmt::Debug,
     add_contents: impl FnOnce(&mut egui::Ui, f32),
 ) {
     egui::Frame::NONE
@@ -192,7 +192,7 @@ pub fn panel_content(
 /// Kontainer tab sederhana khusus panel dengan scroll horizontal tak terlihat & garis batas bawah tunggal.
 pub fn panel_tabs(
     ui: &mut egui::Ui,
-    id_salt: impl Hash,
+    id_salt: impl Hash + std::fmt::Debug,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
     let full_w = ui.available_width();
@@ -286,7 +286,7 @@ pub fn panel_tab(ui: &mut egui::Ui, icon: Option<Icon>, label: &str, active: boo
 /// Header menampilkan judul + chevron (`v` / `›`) dan slot aksi opsional di kanan (mis. tombol Reset).
 pub fn panel_section(
     ui: &mut egui::Ui,
-    id_salt: impl Hash,
+    id_salt: impl Hash + std::fmt::Debug,
     title: &str,
     default_open: bool,
     add_header_right: impl FnOnce(&mut egui::Ui),
@@ -405,7 +405,7 @@ pub fn search_input(ui: &mut egui::Ui, query: &mut String, hint: &str) -> bool {
                     .add(
                         egui::TextEdit::singleline(query)
                             .hint_text(hint)
-                            .frame(false)
+                            .frame(egui::Frame::NONE)
                             .desired_width(ui.available_width()),
                     )
                     .changed()

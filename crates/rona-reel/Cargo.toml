@@ -5,9 +5,13 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
+[features]
+default = ["ffmpeg-cli"]
+ffmpeg-cli = ["rona-media/ffmpeg-cli"]
+
 [dependencies]
 rona-core.workspace = true
-rona-media.workspace = true
+rona-media = { workspace = true, default-features = false }
 rona-render.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -2,14 +2,14 @@
     new_circle_layer, new_element_layer, new_image_layer, new_page, new_polygon_layer,
     new_rect_layer, new_text_layer, node_bounds as layer_bounds, node_fill_hex as layer_fill_hex,
     node_stroke as layer_stroke, page_spec, set_node_fill_hex as set_layer_fill_hex,
-    set_node_stroke as set_layer_stroke, ColorPaletteSpec, CANVAS_PRESETS, COLOR_PALETTES,
+    set_node_stroke as set_layer_stroke, ColorPaletteSpec, InputDef, InputKind, TextDoc, TextSpan,
+    CANVAS_PRESETS, COLOR_PALETTES,
 };
 pub use rona_render::page_to_svg;
 use rona_core::{
-    load_rona, save_rona, CanvasSpec, Rona, RonaBody, RonaKind, RonaManifest, RonaPackage,
-    RonaTarget,
+    evaluate_batch, evaluate_rona, load_rona, save_rona, CanvasSpec, Rona, RonaBody, RonaError,
+    RonaKind, RonaManifest, RonaPackage, RonaTarget,
 };
-use rona_core::RonaError;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -97,12 +97,45 @@ pub fn builtin_forma_templates() -> Vec<RonaPackage> {
     ]
 }
 
+fn collect_default_inputs(
+    root: &Rona,
+    active_page_idx: usize,
+) -> HashMap<String, serde_json::Value> {
+    let mut map = HashMap::new();
+    for inp in &root.inputs {
+        map.insert(inp.key.clone(), inp.default_value.clone());
+    }
+    if let Some(page) = root.children.get(active_page_idx) {
+        for inp in &page.inputs {
+            map.insert(inp.key.clone(), inp.default_value.clone());
+        }
+    }
+    map
+}
+
+fn load_workspace_fonts(workspace: &FormaWorkspace) -> Vec<Vec<u8>> {
+    workspace
+        .root
+        .fonts
+        .iter()
+        .filter_map(|f| {
+            if !f.rel_path.is_empty() {
+                if let Ok(bytes) = std::fs::read(&f.rel_path) {
+                    return Some(bytes);
+                }
+            }
+            rona_render::load_font_family_bytes(&f.family, f.weight >= 600, f.italic)
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone)]
 pub struct FormaWorkspace {
     pub root: Rona,
     pub active_page_idx: usize,
     pub selected_layer_id: Option<Uuid>,
     pub snap_enabled: bool,
+    pub input_values: HashMap<String, serde_json::Value>,
     pub undo_stack: Vec<Rona>,
     pub redo_stack: Vec<Rona>,
 }
@@ -113,11 +146,13 @@ impl Default for FormaWorkspace {
         let page = new_page("Halaman #1", 1080, 1080, "#18181c");
         root.canvas = page.canvas.clone();
         root.children.push(page);
+        let input_values = collect_default_inputs(&root, 0);
         Self {
             root,
             active_page_idx: 0,
             selected_layer_id: None,
             snap_enabled: true,
+            input_values,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -332,7 +367,7 @@ impl FormaWorkspace {
         if let Some(page) = self.active_page_mut() {
             for layer in &mut page.children {
                 match &layer.body {
-                    RonaBody::Text { .. } => set_layer_fill_hex(layer, pal.text),
+                    RonaBody::Text(_) => set_layer_fill_hex(layer, pal.text),
                     RonaBody::Rect { .. } | RonaBody::Circle { .. } | RonaBody::Polygon { .. } => {
                         set_layer_fill_hex(layer, pal.accent)
                     }
@@ -353,7 +388,13 @@ impl FormaWorkspace {
         self.set_page_spec(w, h, bg);
         if let Some(page) = self.active_page_mut() {
             page.name = pkg.root.name.clone();
+            page.inputs = pkg.root.inputs.clone();
             page.children = layers;
+        }
+        for inp in &pkg.root.inputs {
+            self.input_values
+                .entry(inp.key.clone())
+                .or_insert_with(|| inp.default_value.clone());
         }
         for font in &pkg.root.fonts {
             if !self.root.fonts.iter().any(|f| f.family == font.family) {
@@ -389,14 +430,100 @@ impl FormaWorkspace {
             let page = new_page("Halaman #1", w, h, bg);
             root.children.push(page);
         }
+        let input_values = collect_default_inputs(&root, 0);
         Ok(Self {
             root,
             active_page_idx: 0,
             selected_layer_id: None,
             snap_enabled: true,
+            input_values,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         })
+    }
+
+    /// Menetapkan nilai input template (mis. `nama`, `tanggal`, `warna_aksen`) pada workspace Forma.
+    pub fn set_input_value(&mut self, key: impl Into<String>, value: serde_json::Value) {
+        self.input_values.insert(key.into(), value);
+    }
+
+    /// Menggabungkan nilai default `InputDef` dari `root.inputs` dan halaman aktif dengan override `self.input_values`.
+    pub fn effective_inputs(&self) -> HashMap<String, serde_json::Value> {
+        let mut merged = collect_default_inputs(&self.root, self.active_page_idx);
+        for (k, v) in &self.input_values {
+            merged.insert(k.clone(), v.clone());
+        }
+        merged
+    }
+
+    /// Merender halaman aktif secara massal (mis. template sertifikat/kartu dari baris CSV/JSON)
+    /// menjadi `N` file PNG menggunakan `rona_core::evaluate_batch` dan `RenderContext::new_headless()`.
+    pub fn export_batch_png(
+        &self,
+        rows: &[HashMap<String, serde_json::Value>],
+        out_dir: &Path,
+        prefix: &str,
+    ) -> Result<Vec<PathBuf>, String> {
+        let page = self
+            .active_page()
+            .ok_or_else(|| "Tidak ada halaman aktif".to_string())?;
+        let (w, h, bg_hex) = page_spec(page);
+
+        std::fs::create_dir_all(out_dir)
+            .map_err(|e| format!("Gagal membuat direktori output: {e}"))?;
+
+        let base_inputs = self.effective_inputs();
+        let merged_rows: Vec<HashMap<String, serde_json::Value>> = rows
+            .iter()
+            .map(|row| {
+                let mut merged = base_inputs.clone();
+                for (k, v) in row {
+                    merged.insert(k.clone(), v.clone());
+                }
+                merged
+            })
+            .collect();
+
+        let plans = evaluate_batch(page, 0.0, &merged_rows);
+        let font_bufs = load_workspace_fonts(self);
+        let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
+
+        let mut render_ctx = rona_render::RenderContext::new_headless()
+            .map_err(|e| format!("Gagal inisialisasi RenderContext headless: {e}"))?;
+        let empty_assets: HashMap<Uuid, PathBuf> = HashMap::new();
+        let empty_bundled: HashMap<String, Vec<u8>> = HashMap::new();
+        let safe_prefix = if prefix.trim().is_empty() {
+            "page"
+        } else {
+            prefix.trim()
+        };
+
+        let mut outputs = Vec::with_capacity(plans.len());
+        for (idx, plan) in plans.iter().enumerate() {
+            let rgba = render_ctx
+                .render_plan_rgba_scaled_with_custom(
+                    plan,
+                    w,
+                    h,
+                    w,
+                    h,
+                    Some(bg_hex),
+                    &[],
+                    &empty_assets,
+                    &empty_bundled,
+                    &font_refs,
+                    None,
+                    None,
+                )
+                .map_err(|e| format!("Gagal render batch item #{}: {e}", idx + 1))?;
+
+            let out_path = out_dir.join(format!("{safe_prefix}_{:04}.png", idx + 1));
+            image::save_buffer(&out_path, &rgba, w, h, image::ColorType::Rgba8)
+                .map_err(|e| format!("Gagal menyimpan PNG batch #{}: {e}", idx + 1))?;
+            outputs.push(out_path);
+        }
+
+        Ok(outputs)
     }
 }
 
@@ -412,24 +539,13 @@ pub fn export_active_page_png(
         .ok_or_else(|| "Tidak ada halaman aktif".to_string())?;
     let (w, h, bg_hex) = page_spec(page);
 
-    let font_bufs: Vec<Vec<u8>> = workspace
-        .root
-        .fonts
-        .iter()
-        .filter_map(|f| {
-            if !f.rel_path.is_empty() {
-                if let Ok(bytes) = std::fs::read(&f.rel_path) {
-                    return Some(bytes);
-                }
-            }
-            rona_render::load_font_family_bytes(&f.family, f.weight >= 600, f.italic)
-        })
-        .collect();
+    let font_bufs = load_workspace_fonts(workspace);
     let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
 
-    let rgba = rona_render::render_rona_rgba(
-        page,
-        0.0,
+    let inputs = workspace.effective_inputs();
+    let plan = evaluate_rona(page, 0.0, &inputs);
+    let rgba = rona_render::render_plan_rgba(
+        &plan,
         w,
         h,
         Some(bg_hex),
@@ -480,5 +596,62 @@ mod tests {
         assert_eq!((w, h), (1080, 1080));
         assert!(std::fs::metadata(&png_path).unwrap().len() > 1000);
         let _ = std::fs::remove_file(&png_path);
+    }
+
+    #[test]
+    fn forma_effective_inputs_and_batch_evaluation() {
+        let mut ws = FormaWorkspace::default();
+        ws.root.inputs.push(InputDef {
+            key: "org".to_string(),
+            label: "Organisasi".to_string(),
+            kind: InputKind::Text,
+            default_value: serde_json::json!("Rona Studio"),
+            group: None,
+            description: None,
+        });
+        ws.active_page_mut().unwrap().inputs.push(InputDef {
+            key: "recipient".to_string(),
+            label: "Penerima".to_string(),
+            kind: InputKind::Text,
+            default_value: serde_json::json!("Peserta"),
+            group: None,
+            description: None,
+        });
+        ws.add_layer(new_text_layer(
+            "Sertifikat",
+            "{{recipient}} - {{org}}",
+            48.0,
+            "#ffffff",
+            700,
+        ));
+
+        ws.set_input_value("org", serde_json::json!("Rona Academy"));
+        let eff = ws.effective_inputs();
+        assert_eq!(eff.get("org").and_then(|v| v.as_str()), Some("Rona Academy"));
+        assert_eq!(eff.get("recipient").and_then(|v| v.as_str()), Some("Peserta"));
+
+        let page = ws.active_page().unwrap();
+        let rows = vec![
+            HashMap::from([
+                ("recipient".to_string(), serde_json::json!("Alya")),
+                ("org".to_string(), serde_json::json!("Rona Academy")),
+            ]),
+            HashMap::from([
+                ("recipient".to_string(), serde_json::json!("Budi")),
+                ("org".to_string(), serde_json::json!("Rona Academy")),
+            ]),
+        ];
+        let plans = evaluate_batch(page, 0.0, &rows);
+        assert_eq!(plans.len(), 2);
+        fn first_text(plan: &rona_core::RenderPlan) -> Option<&rona_core::ResolvedTextDoc> {
+            plan.items.iter().find_map(|item| match &item.body {
+                rona_core::ResolvedNodeBody::Text(doc) => Some(doc),
+                _ => None,
+            })
+        }
+        let doc0 = first_text(&plans[0]).expect("Expected ResolvedNodeBody::Text");
+        assert_eq!(doc0.plain_text(), "Alya - Rona Academy");
+        let doc1 = first_text(&plans[1]).expect("Expected ResolvedNodeBody::Text");
+        assert_eq!(doc1.plain_text(), "Budi - Rona Academy");
     }
 }

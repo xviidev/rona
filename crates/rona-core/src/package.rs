@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
@@ -33,9 +33,6 @@ pub enum RonaTarget {
 /// Metadata tingkat paket untuk file `.rona` (Rona File).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RonaManifest {
-    pub format_version: u32,
-    #[serde(default = "default_manifest_version")]
-    pub version: u32,
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     pub id: Uuid,
@@ -61,10 +58,6 @@ pub struct RonaManifest {
     pub updated_at: i64,
 }
 
-fn default_manifest_version() -> u32 {
-    1
-}
-
 fn default_schema_version() -> u32 {
     CURRENT_SCHEMA_VERSION
 }
@@ -73,8 +66,6 @@ impl RonaManifest {
     pub fn from_root(root: &Rona) -> Self {
         let now = Utc::now().timestamp();
         Self {
-            format_version: 1,
-            version: 1,
             schema_version: CURRENT_SCHEMA_VERSION,
             id: root.id,
             kind: root.kind.clone(),
@@ -147,6 +138,44 @@ fn is_safe_rel_path(path: &str) -> bool {
         && !path.split('/').any(|seg| seg == "..")
 }
 
+fn write_rona_zip<W: Write + Seek>(writer: W, pkg: &RonaPackage) -> Result<W, RonaError> {
+    let mut zip = ZipWriter::new(writer);
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    let manifest_json = serde_json::to_vec_pretty(&pkg.manifest)?;
+    zip.start_file("manifest.json", opts)?;
+    zip.write_all(&manifest_json)?;
+
+    let rona_json = serde_json::to_vec_pretty(&pkg.root)?;
+    zip.start_file("rona.json", opts)?;
+    zip.write_all(&rona_json)?;
+
+    if let Some(ref thumb) = pkg.thumbnail_png {
+        zip.start_file("thumbnail.png", opts)?;
+        zip.write_all(thumb)?;
+    }
+
+    for (rel_path, bytes) in &pkg.assets {
+        let normalized = rel_path.replace('\\', "/");
+        let clean = normalized.trim_start_matches('/');
+        if !is_safe_rel_path(clean) {
+            continue;
+        }
+        let archive_path = format!("assets/{clean}");
+        zip.start_file(&archive_path, opts)?;
+        zip.write_all(bytes)?;
+    }
+
+    let inner = zip.finish()?;
+    Ok(inner)
+}
+
+/// Menserialisasi `RonaPackage` menjadi buffer byte arsip ZIP `.rona` di memori.
+pub fn save_rona_bytes(pkg: &RonaPackage) -> Result<Vec<u8>, RonaError> {
+    let cursor = write_rona_zip(Cursor::new(Vec::new()), pkg)?;
+    Ok(cursor.into_inner())
+}
+
 /// Menyimpan `RonaPackage` ke file `.rona` berbasis arsip ZIP secara atomik.
 pub fn save_rona(path: &Path, pkg: &RonaPackage) -> Result<(), RonaError> {
     if let Some(parent) = path.parent() {
@@ -169,34 +198,7 @@ pub fn save_rona(path: &Path, pkg: &RonaPackage) -> Result<(), RonaError> {
 
     let write_res = (|| -> Result<(), RonaError> {
         let file = File::create(&tmp_path)?;
-        let mut zip = ZipWriter::new(file);
-        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-
-        let manifest_json = serde_json::to_vec_pretty(&pkg.manifest)?;
-        zip.start_file("manifest.json", opts)?;
-        zip.write_all(&manifest_json)?;
-
-        let rona_json = serde_json::to_vec_pretty(&pkg.root)?;
-        zip.start_file("rona.json", opts)?;
-        zip.write_all(&rona_json)?;
-
-        if let Some(ref thumb) = pkg.thumbnail_png {
-            zip.start_file("thumbnail.png", opts)?;
-            zip.write_all(thumb)?;
-        }
-
-        for (rel_path, bytes) in &pkg.assets {
-            let normalized = rel_path.replace('\\', "/");
-            let clean = normalized.trim_start_matches('/');
-            if !is_safe_rel_path(clean) {
-                continue;
-            }
-            let archive_path = format!("assets/{clean}");
-            zip.start_file(&archive_path, opts)?;
-            zip.write_all(bytes)?;
-        }
-
-        let file = zip.finish()?;
+        let file = write_rona_zip(file, pkg)?;
         file.sync_all()?;
         Ok(())
     })();
@@ -220,7 +222,6 @@ pub fn save_rona(path: &Path, pkg: &RonaPackage) -> Result<(), RonaError> {
     }
     Ok(())
 }
-
 
 /// Migrasi bertahap JSON pohon `Rona` dari versi skema lama ke `CURRENT_SCHEMA_VERSION`.
 pub fn migrate_rona_value(
@@ -344,4 +345,82 @@ pub fn scan_rona_dir(dir: &Path) -> Vec<(PathBuf, RonaManifest)> {
     }
     out.sort_by(|a, b| a.1.name.cmp(&b.1.name));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RonaBody;
+
+    fn build_rona_zip(manifest_val: &serde_json::Value, root: &Rona) -> Vec<u8> {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zip.start_file("manifest.json", opts).unwrap();
+            zip.write_all(&serde_json::to_vec(manifest_val).unwrap())
+                .unwrap();
+            zip.start_file("rona.json", opts).unwrap();
+            zip.write_all(&serde_json::to_vec(root).unwrap()).unwrap();
+            zip.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn test_schema_version_migration_and_future_rejection() {
+        let root = Rona::new(RonaKind::Project, "SchemaTest", RonaBody::Empty);
+
+        // 1. migrate_rona_value(0, &mut val) succeeds on valid JSON object
+        let mut val = serde_json::to_value(&root).unwrap();
+        assert!(migrate_rona_value(0, &mut val).is_ok());
+
+        // 2. load_rona_bytes rejects schema_version = CURRENT_SCHEMA_VERSION + 1
+        let manifest = RonaManifest::from_root(&root);
+        let mut future_manifest = serde_json::to_value(&manifest).unwrap();
+        future_manifest["schema_version"] = serde_json::json!(CURRENT_SCHEMA_VERSION + 1);
+        let future_bytes = build_rona_zip(&future_manifest, &root);
+        let future_res = load_rona_bytes(&future_bytes);
+        assert!(
+            matches!(future_res, Err(RonaError::InvalidPackage(_))),
+            "expected InvalidPackage error for future schema_version, got {future_res:?}"
+        );
+
+        // 3. Omitted schema_version defaults to CURRENT_SCHEMA_VERSION
+        let mut legacy_manifest = serde_json::to_value(&manifest).unwrap();
+        legacy_manifest
+            .as_object_mut()
+            .unwrap()
+            .remove("schema_version");
+        let legacy_bytes = build_rona_zip(&legacy_manifest, &root);
+        let loaded = load_rona_bytes(&legacy_bytes)
+            .expect("package without schema_version should default to CURRENT_SCHEMA_VERSION");
+        assert_eq!(loaded.manifest.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(loaded.root.name, "SchemaTest");
+    }
+
+    #[test]
+    fn test_save_rona_bytes_roundtrip() {
+        let root = Rona::new(
+            RonaKind::Template,
+            "BytesRoundtrip",
+            RonaBody::Text(crate::TextDoc::plain("Halo {{nama}}")),
+        );
+        let mut pkg = RonaPackage::new(root);
+        pkg.manifest.targets = vec![RonaTarget::Forma, RonaTarget::Reel];
+        pkg.assets
+            .insert("fonts/inter.ttf".to_string(), b"font-bytes".to_vec());
+        pkg.thumbnail_png = Some(vec![0x89, b'P', b'N', b'G']);
+
+        let bytes = save_rona_bytes(&pkg).expect("save_rona_bytes should succeed");
+        let loaded = load_rona_bytes(&bytes).expect("load_rona_bytes should succeed");
+
+        assert_eq!(loaded.manifest.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(loaded.root.name, "BytesRoundtrip");
+        assert_eq!(
+            loaded.assets.get("fonts/inter.ttf").map(Vec::as_slice),
+            Some(b"font-bytes".as_slice())
+        );
+        assert_eq!(loaded.thumbnail_png.as_deref(), Some(&[0x89, b'P', b'N', b'G'][..]));
+    }
 }

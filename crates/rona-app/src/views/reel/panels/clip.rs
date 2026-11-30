@@ -12,7 +12,7 @@ use crate::theme;
 use egui::{CornerRadius, Margin, RichText, Stroke, Vec2};
 use rona_core::{
     AnimProp, BlendMode, CanvasBackground, ColorAdjust, CropRect, FilterEffect, MediaFit,
-    MotionPreset, MotionPresetKind, Paint, ParamKind, Rona, RonaBody, RonaPackage, RonaPlacement,
+    InputKind, MotionPreset, MotionPresetKind, Paint, Rona, RonaBody, RonaPackage, RonaPlacement,
 };
 use rona_reel::ReelWorkspace;
 
@@ -51,7 +51,7 @@ pub fn panel_title_for_selection(workspace: &ReelWorkspace) -> &'static str {
 
     match &clip.body {
         RonaBody::Transition { .. } => "Transisi",
-        RonaBody::Text { .. } | RonaBody::RichText { .. } => "Teks",
+        RonaBody::Text(_) => "Teks",
         RonaBody::Image { .. } => "Foto",
         RonaBody::Audio { .. } => "Audio",
         RonaBody::Video { .. } => "Video",
@@ -146,7 +146,7 @@ pub fn show(
             ui.set_width(ui.available_width());
             let (track_icon, track_tip) = match &clip.body {
                 RonaBody::Transition { .. } => (Icon::Blend, "Transisi"),
-                RonaBody::Text { .. } | RonaBody::RichText { .. } => (Icon::Type, "Teks"),
+                RonaBody::Text(_) => (Icon::Type, "Teks"),
                 RonaBody::Image { .. } => (Icon::Scan, "Foto"),
                 RonaBody::Audio { .. } => (Icon::Music, "Audio"),
                 RonaBody::Video { .. } => (Icon::Video, "Video"),
@@ -733,7 +733,7 @@ fn show_parameter_tab(
 ) {
     let RonaBody::ComponentRef {
         target_id,
-        param_overrides,
+        input_overrides,
         ..
     } = &clip.body
     else {
@@ -750,7 +750,7 @@ fn show_parameter_tab(
         return;
     };
 
-    if pkg.root.params.is_empty() {
+    if pkg.root.inputs.is_empty() {
         empty_state(
             ui,
             avail_w,
@@ -767,12 +767,12 @@ fn show_parameter_tab(
                 .strong()
                 .color(theme::FOREGROUND),
         );
-        for param in &pkg.root.params {
-            let cur_val = param_overrides
+        for param in &pkg.root.inputs {
+            let cur_val = input_overrides
                 .get(&param.key)
                 .unwrap_or(&param.default_value);
             match &param.kind {
-                ParamKind::Color => {
+                InputKind::Color => {
                     let hex = cur_val.as_str().unwrap_or("#ffffff");
                     if let Some(new_hex) =
                         color_picker_field(ui, (clip.id, &param.key), &param.label, hex)
@@ -785,7 +785,7 @@ fn show_parameter_tab(
                         ));
                     }
                 }
-                ParamKind::Number { min, max, .. } => {
+                InputKind::Number { min, max, .. } => {
                     let mut v = cur_val.as_f64().unwrap_or(1.0) as f32;
                     if stacked_slider_row(
                         ui,
@@ -803,7 +803,7 @@ fn show_parameter_tab(
                         ));
                     }
                 }
-                ParamKind::Duration => {
+                InputKind::Duration => {
                     let mut v = cur_val.as_f64().unwrap_or(1.0) as f32;
                     if stacked_slider_row(ui, &param.label, &mut v, 0.1..=30.0, " dtk", 2) {
                         actions.set_clip_param = Some((
@@ -814,7 +814,7 @@ fn show_parameter_tab(
                         ));
                     }
                 }
-                ParamKind::Text | ParamKind::RichText => {
+                InputKind::Text => {
                     let mut s = cur_val.as_str().unwrap_or("").to_string();
                     ui.label(
                         RichText::new(&param.label)
@@ -830,7 +830,7 @@ fn show_parameter_tab(
                         ));
                     }
                 }
-                ParamKind::Boolean => {
+                InputKind::Boolean => {
                     let mut b = cur_val.as_bool().unwrap_or(false);
                     if ui.checkbox(&mut b, &param.label).changed() {
                         actions.set_clip_param = Some((
@@ -841,7 +841,7 @@ fn show_parameter_tab(
                         ));
                     }
                 }
-                ParamKind::Select { options } => {
+                InputKind::Select { options } => {
                     let cur_s = cur_val
                         .as_str()
                         .unwrap_or_else(|| options.first().map(|s| s.as_str()).unwrap_or(""));
@@ -883,15 +883,7 @@ fn show_adjust_tab(
     clip: &Rona,
     actions: &mut ReelActions,
 ) {
-    let mut adj = clip
-        .style
-        .filters
-        .iter()
-        .find_map(|f| match f {
-            FilterEffect::Adjust(a) => Some(a.clone()),
-            _ => None,
-        })
-        .unwrap_or_default();
+    let mut adj = clip.style.color_adjust().unwrap_or_default();
     let mut changed = false;
 
     section_card(ui, avail_w, |ui| {
@@ -978,6 +970,69 @@ fn show_adjust_tab(
 
     if changed {
         actions.set_clip_color_adjust = Some((t_idx, clip.id, adj));
+    }
+
+    // Chroma Key (Green Screen)
+    let existing_ck = clip.style.filters.iter().find_map(|f| match f {
+        FilterEffect::ChromaKey {
+            color,
+            similarity,
+            smoothness,
+            spill,
+        } => Some((color.clone(), *similarity, *smoothness, *spill)),
+        _ => None,
+    });
+    let mut ck_enabled = existing_ck.is_some();
+    let (mut ck_color, mut ck_sim, mut ck_smooth, mut ck_spill) = existing_ck
+        .unwrap_or_else(|| ("#00B140".to_string(), 0.30_f32, 0.10_f32, 0.20_f32));
+    let mut ck_changed = false;
+
+    section_card(ui, avail_w, |ui| {
+        egui::CollapsingHeader::new(
+            RichText::new("Chroma Key (Green Screen)")
+                .size(11.5)
+                .strong()
+                .color(theme::FOREGROUND),
+        )
+        .id_salt((clip.id, "chroma_key_section"))
+        .default_open(ck_enabled)
+        .show(ui, |ui| {
+            if ui
+                .checkbox(&mut ck_enabled, "Aktifkan Chroma Key")
+                .changed()
+            {
+                ck_changed = true;
+            }
+            ui.add_enabled_ui(ck_enabled, |ui| {
+                if let Some(new_hex) = color_picker_field(
+                    ui,
+                    (clip.id, "chroma_key_color"),
+                    "Warna Kunci",
+                    &ck_color,
+                ) {
+                    ck_color = new_hex;
+                    ck_changed = true;
+                }
+                if stacked_slider_row(ui, "Similarity", &mut ck_sim, 0.0..=1.0, "", 2) {
+                    ck_changed = true;
+                }
+                if stacked_slider_row(ui, "Smoothness", &mut ck_smooth, 0.0..=1.0, "", 2) {
+                    ck_changed = true;
+                }
+                if stacked_slider_row(ui, "Spill", &mut ck_spill, 0.0..=1.0, "", 2) {
+                    ck_changed = true;
+                }
+            });
+        });
+    });
+
+    if ck_changed {
+        let payload = if ck_enabled {
+            Some((ck_color, ck_sim, ck_smooth, ck_spill))
+        } else {
+            None
+        };
+        actions.set_clip_chroma_key = Some((t_idx, clip.id, payload));
     }
 }
 
@@ -1202,7 +1257,7 @@ fn show_animate_tab(
 
 fn motion_preset_row(
     ui: &mut egui::Ui,
-    id_salt: impl std::hash::Hash,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
     label: &str,
     preset: &mut Option<MotionPreset>,
     options: &[(MotionPresetKind, &'static str)],

@@ -12,7 +12,7 @@ use egui::Margin;
 use rona_reel::ReelWorkspace;
 
 pub fn show(
-    ctx: &egui::Context,
+    ui: &mut egui::Ui,
     _project_title: &str,
     status_text: &str,
     export_status: &str,
@@ -26,7 +26,7 @@ pub fn show(
     let mut actions = ReelActions::default();
 
     if ui_state.preview_fullscreen {
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
             ui_state.preview_fullscreen = false;
         }
         egui::CentralPanel::default()
@@ -35,7 +35,7 @@ pub fn show(
                     .fill(theme::CANVAS)
                     .inner_margin(Margin::same(0)),
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 monitor::show(
                     ui,
                     ui_state,
@@ -50,31 +50,31 @@ pub fn show(
     }
 
     // 1. Header Commandbar
-    header::show(ctx, status_text, export_status, is_exporting, &mut actions);
+    header::show(ui, status_text, export_status, is_exporting, &mut actions);
 
     // 2. Dock Rail & Left Tool Panel mentok sampai bawah
-    dock::show(ctx, ui_state);
+    dock::show(ui, ui_state);
     if ui_state.tool_panel_open {
-        tool_panel::show(ctx, ui_state, workspace, &mut actions);
+        tool_panel::show(ui, ui_state, workspace, &mut actions);
     }
 
     // 3. Timeline penuh di bagian bawah (sebelum Right Panel agar Right Panel berhenti di atas Timeline)
-    let max_tl_h = timeline::content_height(ctx, ui_state, workspace).max(160.0);
+    let max_tl_h = timeline::content_height(ui.ctx(), ui_state, workspace).max(160.0);
     let default_tl_h = max_tl_h.min(220.0);
-    let tl_resp = egui::TopBottomPanel::bottom("reel_timeline")
-        .default_height(default_tl_h)
-        .height_range(130.0..=max_tl_h)
+    let tl_resp = egui::Panel::bottom("reel_timeline")
+        .default_size(default_tl_h)
+        .size_range(130.0..=max_tl_h)
         .resizable(true)
         .show_separator_line(false)
         .frame(egui::Frame::NONE.fill(theme::SIDEBAR).inner_margin(Margin::same(0)))
-        .show(ctx, |ui| {
+        .show(ui, |ui| {
             timeline::show(ui, ui_state, workspace, &mut actions);
         });
-    theme::draw_panel_border(ctx, &tl_resp.response, theme::EdgeSide::Top);
+    theme::draw_panel_border(ui.ctx(), &tl_resp.response, theme::EdgeSide::Top);
 
     // 4. Right Inspector Panel (berhenti tepat di atas bar timeline, judul sesuai tipe bar aktif)
     let inspector_title = panels::clip::panel_title_for_selection(workspace);
-    panel_right(ctx, "reel_inspector_panel", inspector_title, 300.0, |ui| {
+    panel_right(ui, "reel_inspector_panel", inspector_title, 300.0, |ui| {
         panels::clip::show(ui, ui_state, workspace, &mut actions);
     });
 
@@ -85,7 +85,7 @@ pub fn show(
                 .fill(theme::CANVAS)
                 .inner_margin(Margin::same(0)),
         )
-        .show(ctx, |ui| {
+        .show(ui, |ui| {
             monitor::show(
                 ui,
                 ui_state,

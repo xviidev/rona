@@ -1,4 +1,4 @@
-﻿pub mod elements;
+pub mod elements;
 pub mod text_presets;
 pub mod transitions;
 
@@ -35,7 +35,7 @@ pub fn load_all_elements() -> Vec<RonaPackage> {
 fn ensure_builtin_rona(path: &Path, builder: fn() -> RonaPackage) {
     let needs_write = if path.exists() {
         load_rona(path)
-            .map(|el| el.manifest.version < BUILTIN_RONA_VERSION)
+            .map(|el| el.manifest.schema_version < BUILTIN_RONA_VERSION)
             .unwrap_or(true)
     } else {
         true

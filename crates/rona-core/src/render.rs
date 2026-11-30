@@ -5,12 +5,12 @@ use uuid::Uuid;
 
 use super::anim::{eval_animation, AnimProp, EvalTransform, MotionPresetKind};
 use super::node::{
-    FillRule, MediaFit, RonaBody, ShaderUniform, TextAlign, TextBackground, TextSpan,
-    TransitionKind, VerticalAlign,
+    FillRule, MediaFit, RonaBody, ShaderUniform, SpanTiming, TextAlign, TextBackground,
+    TransitionKind,
 };
 use super::style::{
-    Bindable, BlendMode, DropShadow, FilterEffect, MaskCombineMode, MaskKind, Paint, RonaStyle,
-    StrokeSpec,
+    format_rgba_hex, lerp_hex_color, parse_hex_rgba, FilterEffect, MaskCombineMode, MaskKind,
+    Paint, RonaStyle, StrokeSpec,
 };
 use super::{CanvasBackground, LayoutAlign, LayoutDirection, Rona, RonaKind, RonaTiming};
 
@@ -77,7 +77,6 @@ pub struct RenderItem {
     pub anchor_x: f32,
     pub anchor_y: f32,
     pub opacity: f32,
-    pub blend_mode: BlendMode,
     pub filters: Vec<FilterEffect>,
     pub transform: EvalTransform,
     pub style: RonaStyle,
@@ -98,6 +97,48 @@ pub struct AudioMixItem {
     pub pan: f32,
     pub muted: bool,
     pub loop_media: bool,
+}
+
+/// Satu span teks hasil evaluasi (termasuk template interpolation dan karaoke timing).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedTextSpan {
+    pub text: String,
+    pub fill: Paint,
+    pub font_family: String,
+    pub font_size: f32,
+    pub font_weight: u16,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikethrough: bool,
+    pub highlight: Option<Paint>,
+    pub stroke: Option<StrokeSpec>,
+    pub scale: f32,
+    pub active_progress: f32,
+}
+
+/// Dokumen teks terpadu yang sudah dievaluasi untuk rendering.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedTextDoc {
+    pub spans: Vec<ResolvedTextSpan>,
+    pub font_family: String,
+    pub font_size: f32,
+    pub font_weight: u16,
+    pub italic: bool,
+    pub fill: Paint,
+    pub stroke: Option<StrokeSpec>,
+    pub align: TextAlign,
+    pub line_height: f32,
+    pub letter_spacing: f32,
+    pub wrap_width: Option<f32>,
+    pub ellipsis: bool,
+    pub background: Option<TextBackground>,
+    pub text_reveal: f32,
+}
+
+impl ResolvedTextDoc {
+    pub fn plain_text(&self) -> String {
+        self.spans.iter().map(|s| s.text.as_str()).collect()
+    }
 }
 
 /// Varian body yang sudah menyelesaikan seluruh `Bindable<T>` dan animasi properti.
@@ -146,36 +187,7 @@ pub enum ResolvedNodeBody {
         trim_offset: f32,
         fill_rule: FillRule,
     },
-    Text {
-        text: String,
-        visible_chars: usize,
-        font_family: String,
-        font_size: f32,
-        font_weight: u16,
-        italic: bool,
-        underline: bool,
-        strikethrough: bool,
-        letter_spacing: f32,
-        line_height: f32,
-        align: TextAlign,
-        vertical_align: VerticalAlign,
-        wrap_width: Option<f32>,
-        ellipsis: bool,
-        fill: Paint,
-        stroke: Option<StrokeSpec>,
-        background: Option<TextBackground>,
-        shadow: Option<DropShadow>,
-    },
-    RichText {
-        spans: Vec<TextSpan>,
-        font_family: String,
-        font_size: f32,
-        letter_spacing: f32,
-        line_height: f32,
-        align: TextAlign,
-        vertical_align: VerticalAlign,
-        wrap_width: Option<f32>,
-    },
+    Text(ResolvedTextDoc),
     Image {
         asset_id: Option<Uuid>,
         src: String,
@@ -215,7 +227,7 @@ pub enum ResolvedNodeBody {
     ComponentRef {
         target_id: Uuid,
         package_rel_path: Option<String>,
-        param_overrides: HashMap<String, Value>,
+        input_overrides: HashMap<String, Value>,
     },
     Custom {
         kind: String,
@@ -394,9 +406,103 @@ pub fn eval_node_timing(
     Some((local_t, eff_dur))
 }
 
-/// Mengevaluasi seluruh pohon `Rona` pada waktu global `time` (detik) dengan parameter override.
-pub fn evaluate_rona(root: &Rona, time: f64, params: &HashMap<String, Value>) -> RenderPlan {
-    evaluate_rona_with_duration(root, time, None, params)
+fn format_input_value(val: &Value) -> String {
+    match val {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn to_title_case(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut new_word = true;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            new_word = true;
+            out.push(ch);
+        } else if new_word {
+            for upper in ch.to_uppercase() {
+                out.push(upper);
+            }
+            new_word = false;
+        } else {
+            for lower in ch.to_lowercase() {
+                out.push(lower);
+            }
+        }
+    }
+    out
+}
+
+/// Menginterpolasi placeholder template `{{key}}`, `{{upper(key)}}`, `{{lower(key)}}`,
+/// dan `{{title(key)}}` dari peta `inputs`. Placeholder yang tidak dikenal dibiarkan utuh.
+pub fn interpolate_template(text: &str, inputs: &HashMap<String, Value>) -> String {
+    if !text.contains("{{") {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + 2..];
+        let Some(end) = after_open.find("}}") else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let expr = after_open[..end].trim();
+        let replaced = if let Some(inner) = expr
+            .strip_prefix("upper(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            inputs
+                .get(inner.trim())
+                .map(|v| format_input_value(v).to_uppercase())
+        } else if let Some(inner) = expr
+            .strip_prefix("lower(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            inputs
+                .get(inner.trim())
+                .map(|v| format_input_value(v).to_lowercase())
+        } else if let Some(inner) = expr
+            .strip_prefix("title(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            inputs
+                .get(inner.trim())
+                .map(|v| to_title_case(&format_input_value(v)))
+        } else {
+            inputs.get(expr).map(format_input_value)
+        };
+
+        if let Some(val) = replaced {
+            out.push_str(&val);
+        } else {
+            out.push_str(&rest[start..start + 2 + end + 2]);
+        }
+        rest = &after_open[end + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Mengevaluasi seluruh pohon `Rona` pada waktu global `time` (detik) dengan input override.
+pub fn evaluate_rona(root: &Rona, time: f64, inputs: &HashMap<String, Value>) -> RenderPlan {
+    evaluate_rona_with_duration(root, time, None, inputs)
+}
+
+/// Mengevaluasi pohon `Rona` secara batch untuk setiap baris data input (mis. sertifikat massal).
+pub fn evaluate_batch(
+    root: &Rona,
+    time: f64,
+    rows: &[HashMap<String, Value>],
+) -> Vec<RenderPlan> {
+    rows.iter()
+        .map(|row| evaluate_rona(root, time, row))
+        .collect()
 }
 
 /// Mengevaluasi pohon `Rona` pada waktu global `time` dengan opsi override durasi root (berguna untuk `ComponentRef`).
@@ -404,14 +510,14 @@ pub fn evaluate_rona_with_duration(
     root: &Rona,
     time: f64,
     duration_override: Option<f64>,
-    params: &HashMap<String, Value>,
+    inputs: &HashMap<String, Value>,
 ) -> RenderPlan {
-    let mut merged_params = HashMap::new();
-    for p in &root.params {
-        merged_params.insert(p.key.clone(), p.default_value.clone());
+    let mut merged_inputs = HashMap::new();
+    for inp in &root.inputs {
+        merged_inputs.insert(inp.key.clone(), inp.default_value.clone());
     }
-    for (k, v) in params {
-        merged_params.insert(k.clone(), v.clone());
+    for (k, v) in inputs {
+        merged_inputs.insert(k.clone(), v.clone());
     }
 
     let mut items = Vec::new();
@@ -437,7 +543,7 @@ pub fn evaluate_rona_with_duration(
         time,
         duration_override,
         &root_ctx,
-        &merged_params,
+        &merged_inputs,
         &mut items,
         &mut audio_items,
         &mut blur_animated_nodes,
@@ -492,7 +598,7 @@ pub fn evaluate_rona_with_duration(
         .canvas
         .as_ref()
         .and_then(|c| c.background.as_ref())
-        .map(|bg| resolve_canvas_background(bg, time, &merged_params));
+        .map(|bg| resolve_canvas_background(bg, time, &merged_inputs));
 
     RenderPlan {
         time,
@@ -512,7 +618,7 @@ pub fn evaluate_rona_with_packages(
     root: &Rona,
     time: f64,
     duration_override: Option<f64>,
-    params: &HashMap<String, Value>,
+    inputs: &HashMap<String, Value>,
     doc_w: f32,
     doc_h: f32,
     packages: &[super::RonaPackage],
@@ -522,7 +628,7 @@ pub fn evaluate_rona_with_packages(
         root,
         time,
         duration_override,
-        params,
+        inputs,
         doc_w,
         doc_h,
         packages,
@@ -536,14 +642,14 @@ fn evaluate_rona_with_packages_inner(
     root: &Rona,
     time: f64,
     duration_override: Option<f64>,
-    params: &HashMap<String, Value>,
+    inputs: &HashMap<String, Value>,
     doc_w: f32,
     doc_h: f32,
     packages: &[super::RonaPackage],
     visited: &mut HashSet<Uuid>,
     depth: usize,
 ) -> RenderPlan {
-    let mut plan = evaluate_rona_with_duration(root, time, duration_override, params);
+    let mut plan = evaluate_rona_with_duration(root, time, duration_override, inputs);
     if packages.is_empty() || depth >= MAX_COMPONENT_DEPTH {
         return plan;
     }
@@ -552,7 +658,7 @@ fn evaluate_rona_with_packages_inner(
     for item in plan.items {
         if let ResolvedNodeBody::ComponentRef {
             target_id,
-            ref param_overrides,
+            ref input_overrides,
             ..
         } = item.body
         {
@@ -576,7 +682,7 @@ fn evaluate_rona_with_packages_inner(
                     &pkg.root,
                     item.local_time,
                     Some(item.duration),
-                    param_overrides,
+                    input_overrides,
                     cw,
                     ch,
                     packages,
@@ -640,7 +746,7 @@ fn evaluate_rona_with_packages_inner(
 fn resolve_canvas_background(
     bg: &CanvasBackground,
     time: f64,
-    params: &HashMap<String, Value>,
+    inputs: &HashMap<String, Value>,
 ) -> ResolvedCanvasBackground {
     match bg {
         CanvasBackground::Paint(p) => ResolvedCanvasBackground::Paint(p.clone()),
@@ -652,7 +758,7 @@ fn resolve_canvas_background(
             opacity,
         } => ResolvedCanvasBackground::Image {
             asset_id: *asset_id,
-            src: src.resolve(params),
+            src: src.resolve(inputs),
             fit: *fit,
             blur: blur.max(0.0),
             opacity: opacity.clamp(0.0, 1.0),
@@ -669,9 +775,9 @@ fn resolve_canvas_background(
         } => {
             let rel = time * (*speed);
             let wrapped = if *loop_media {
-                params
+                inputs
                     .get("bg_source_duration")
-                    .or_else(|| params.get("source_duration"))
+                    .or_else(|| inputs.get("source_duration"))
                     .and_then(Value::as_f64)
                     .filter(|&d| d > 0.0)
                     .map_or(rel, |d| rel.rem_euclid(d))
@@ -680,7 +786,7 @@ fn resolve_canvas_background(
             };
             ResolvedCanvasBackground::Video {
                 asset_id: *asset_id,
-                src: src.resolve(params),
+                src: src.resolve(inputs),
                 fit: *fit,
                 media_time: (*in_point + wrapped).max(0.0),
                 blur: blur.max(0.0),
@@ -703,7 +809,7 @@ fn eval_recursive(
     node: &Rona,
     parent_local_t: f64,
     parent: &ParentCtx,
-    params: &HashMap<String, Value>,
+    inputs: &HashMap<String, Value>,
     items: &mut Vec<RenderItem>,
     audio_items: &mut Vec<AudioMixItem>,
     blur_animated_nodes: &mut HashSet<Uuid>,
@@ -713,7 +819,7 @@ fn eval_recursive(
         parent_local_t,
         None,
         parent,
-        params,
+        inputs,
         items,
         audio_items,
         blur_animated_nodes,
@@ -726,33 +832,36 @@ fn eval_recursive_with_dur(
     parent_local_t: f64,
     duration_override: Option<f64>,
     parent: &ParentCtx,
-    params: &HashMap<String, Value>,
+    inputs: &HashMap<String, Value>,
     items: &mut Vec<RenderItem>,
     audio_items: &mut Vec<AudioMixItem>,
     blur_animated_nodes: &mut HashSet<Uuid>,
 ) {
-    let mut timing_eff = node.timing.clone();
-    if let Some(d) = duration_override {
-        timing_eff.duration = Some(d);
-    }
-    let Some((local_t, eff_dur)) = eval_node_timing(&timing_eff, parent.duration, parent_local_t)
-    else {
-        return;
-    };
-
-    // Load child param defaults when not already present in params.
-    let owned_params;
-    let eff_params = if node.params.iter().any(|p| !params.contains_key(&p.key)) {
-        let mut merged = params.clone();
-        for p in &node.params {
+    // Load child input defaults when not already present in inputs.
+    let owned_inputs;
+    let eff_inputs = if node.inputs.iter().any(|p| !inputs.contains_key(&p.key)) {
+        let mut merged = inputs.clone();
+        for p in &node.inputs {
             merged
                 .entry(p.key.clone())
                 .or_insert_with(|| p.default_value.clone());
         }
-        owned_params = merged;
-        &owned_params
+        owned_inputs = merged;
+        &owned_inputs
     } else {
-        params
+        inputs
+    };
+
+    let mut timing_eff = node.timing.clone();
+    if let Some(d) = duration_override {
+        timing_eff.duration = Some(d);
+    }
+    if let Some(vis) = resolve_binding_bool(&node.bindings, eff_inputs, "visible") {
+        timing_eff.visible = vis;
+    }
+    let Some((local_t, eff_dur)) = eval_node_timing(&timing_eff, parent.duration, parent_local_t)
+    else {
+        return;
     };
 
     let (ratio_x, ratio_y) = if let Some((cw, ch)) = parent.canvas_size {
@@ -793,7 +902,10 @@ fn eval_recursive_with_dur(
         text_reveal: 1.0,
         ..Default::default()
     };
-    apply_node_bindings(&node.bindings, eff_params, &mut base_tr);
+    apply_node_bindings(&node.bindings, eff_inputs, &mut base_tr, &mut timing_eff.visible);
+    if !timing_eff.visible {
+        return;
+    }
 
     let mut tr = eval_animation(&node.anim, local_t, eff_dur, &base_tr);
     tr.clip_left = tr.clip_left.max(parent.clip_left);
@@ -855,7 +967,7 @@ fn eval_recursive_with_dur(
             node_id: node.id,
             name: node.name.clone(),
             asset_id: *asset_id,
-            src: src.resolve(eff_params),
+            src: src.resolve(eff_inputs),
             media_time: (*in_point + local_t * (*speed)).max(0.0),
             speed: *speed,
             volume: gain,
@@ -871,7 +983,7 @@ fn eval_recursive_with_dur(
             eff_dur,
             muted,
             &node.bindings,
-            eff_params,
+            eff_inputs,
         );
         let mut filters = node.style.filters.clone();
         let has_kf = |prop: &AnimProp| {
@@ -968,12 +1080,7 @@ fn eval_recursive_with_dur(
             || tr.fade.is_some()
             || tr.clarity.is_some()
             || tr.sharpen.is_some();
-        let mut eff_adjust = node
-            .style
-            .adjust
-            .clone()
-            .or(existing_adjust)
-            .unwrap_or_default();
+        let mut eff_adjust = existing_adjust.unwrap_or_default();
         if let Some(v) = tr.exposure { eff_adjust.exposure = v; }
         if let Some(v) = tr.vibrance { eff_adjust.vibrance = v; }
         if let Some(v) = tr.temperature { eff_adjust.temperature = v; }
@@ -1003,7 +1110,6 @@ fn eval_recursive_with_dur(
             resolved_style.corner_radius = [r.max(0.0); 4];
         }
 
-        #[allow(deprecated)]
         items.push(RenderItem {
             node_id: node.id,
             kind: node.kind.clone(),
@@ -1021,7 +1127,6 @@ fn eval_recursive_with_dur(
             anchor_x: tr.anchor_x,
             anchor_y: tr.anchor_y,
             opacity: world_opacity,
-            blend_mode: node.style.blend_mode,
             filters,
             transform: tr,
             style: resolved_style,
@@ -1054,35 +1159,18 @@ fn eval_recursive_with_dur(
         let visible_children: Vec<&Rona> = node
             .children
             .iter()
-            .filter(|c| !has_solo || c.timing.solo)
-            .collect();
-        let max_cross = visible_children
-            .iter()
-            .map(|c| {
-                let (cw, ch) = node_layout_size(c);
-                match layout.direction {
-                    LayoutDirection::Row => ch,
-                    LayoutDirection::Column => cw,
-                    LayoutDirection::None => 0.0,
-                }
+            .filter(|c| {
+                let vis = resolve_binding_bool(&c.bindings, eff_inputs, "visible")
+                    .unwrap_or(c.timing.visible);
+                vis && (!has_solo || c.timing.solo)
             })
-            .fold(0.0_f32, f32::max);
-        let (explicit_w, explicit_h) = node_explicit_size(node);
+            .collect();
+        let (container_w, container_h) = node_local_layout_size(node);
+        let origin_x = -container_w * 0.5;
+        let origin_y = -container_h * 0.5;
         let avail_cross = match layout.direction {
-            LayoutDirection::Row => {
-                if explicit_h > 0.0 {
-                    (explicit_h - pad_top - pad_bottom).max(0.0)
-                } else {
-                    max_cross
-                }
-            }
-            LayoutDirection::Column => {
-                if explicit_w > 0.0 {
-                    (explicit_w - pad_left - pad_right).max(0.0)
-                } else {
-                    max_cross
-                }
-            }
+            LayoutDirection::Row => (container_h - pad_top - pad_bottom).max(0.0),
+            LayoutDirection::Column => (container_w - pad_left - pad_right).max(0.0),
             LayoutDirection::None => 0.0,
         };
         let mut cursor = match layout.direction {
@@ -1092,7 +1180,7 @@ fn eval_recursive_with_dur(
         };
         for child in visible_children {
             let (cw, ch) = node_layout_size(child);
-            let (dx, dy) = match layout.direction {
+            let (child_left, child_top) = match layout.direction {
                 LayoutDirection::Row => {
                     let cross = match layout.align {
                         LayoutAlign::Start => pad_top,
@@ -1115,21 +1203,58 @@ fn eval_recursive_with_dur(
                 }
                 LayoutDirection::None => (0.0, 0.0),
             };
+            // Align child center relative to container's centered origin (-container_w/2, -container_h/2)
+            let dx = origin_x + child_left + cw * 0.5;
+            let dy = origin_y + child_top + ch * 0.5;
             let mut layout_ctx = child_ctx.clone();
             layout_ctx.matrix = child_ctx.matrix.mul(&Mat2D::from_trs(dx, dy, 0.0, 0.0, 0.0, 1.0, 1.0));
-            eval_recursive(child, local_t, &layout_ctx, eff_params, items, audio_items, blur_animated_nodes);
+            eval_recursive(child, local_t, &layout_ctx, eff_inputs, items, audio_items, blur_animated_nodes);
         }
     } else {
         for child in &node.children {
             if has_solo && !child.timing.solo {
                 continue;
             }
-            eval_recursive(child, local_t, &child_ctx, eff_params, items, audio_items, blur_animated_nodes);
+            eval_recursive(child, local_t, &child_ctx, eff_inputs, items, audio_items, blur_animated_nodes);
         }
     }
 }
 
-fn node_explicit_size(node: &Rona) -> (f32, f32) {
+fn estimate_text_size(
+    raw: &str,
+    font_size: f32,
+    letter_spacing: f32,
+    line_height: f32,
+    wrap_width: Option<f32>,
+) -> (f32, f32) {
+    let fs = font_size.max(1.0);
+    let lh = if line_height > 0.0 { line_height } else { 1.2 };
+    let char_w = (fs * 0.58 + letter_spacing.max(0.0)).max(1.0);
+    let mut total_lines = 0usize;
+    let mut max_line_w = 0.0_f32;
+    let wrap = wrap_width.filter(|&w| w > 0.0);
+
+    for line in raw.split('\n') {
+        let line_w = line.chars().count() as f32 * char_w;
+        if let Some(ww) = wrap {
+            let wrapped = ((line_w / ww).ceil() as usize).max(1);
+            total_lines += wrapped;
+            max_line_w = max_line_w.max(line_w.min(ww));
+        } else {
+            total_lines += 1;
+            max_line_w = max_line_w.max(line_w);
+        }
+    }
+
+    let width = match wrap {
+        Some(ww) => ww,
+        None => max_line_w,
+    };
+    let height = total_lines.max(1) as f32 * fs * lh;
+    (width, height)
+}
+
+fn node_local_explicit_size(node: &Rona) -> (f32, f32) {
     let (bw, bh) = match &node.body {
         RonaBody::Rect { width, height, .. }
         | RonaBody::Image { width, height, .. }
@@ -1137,27 +1262,47 @@ fn node_explicit_size(node: &Rona) -> (f32, f32) {
         RonaBody::Circle { radius, .. } => (radius * 2.0, radius * 2.0),
         RonaBody::Ellipse { rx, ry, .. } => (rx * 2.0, ry * 2.0),
         RonaBody::Polygon { radius, .. } => (radius * 2.0, radius * 2.0),
+        RonaBody::Line { x1, y1, x2, y2, .. } => ((x2 - x1).abs(), (y2 - y1).abs()),
+        RonaBody::Text(doc) => {
+            let combined = doc.plain_text();
+            let max_fs = doc
+                .spans
+                .iter()
+                .filter_map(|s| s.font_size)
+                .fold(doc.font_size, f32::max);
+            estimate_text_size(
+                &combined,
+                max_fs,
+                doc.letter_spacing,
+                doc.line_height,
+                doc.wrap_width,
+            )
+        }
         _ => (0.0, 0.0),
     };
     (
-        node.placement.width.unwrap_or(bw) * node.placement.scale_x,
-        node.placement.height.unwrap_or(bh) * node.placement.scale_y,
+        node.placement.width.unwrap_or(bw).max(0.0),
+        node.placement.height.unwrap_or(bh).max(0.0),
     )
 }
 
-fn node_layout_size(node: &Rona) -> (f32, f32) {
-    let (ew, eh) = node_explicit_size(node);
-    if ew > 0.0 || eh > 0.0 {
+fn node_local_layout_size(node: &Rona) -> (f32, f32) {
+    let (ew, eh) = node_local_explicit_size(node);
+    if ew > 0.0 && eh > 0.0 {
         return (ew, eh);
     }
-    if let Some(ref layout) = node.layout.as_ref().filter(|l| l.direction != LayoutDirection::None) {
+    if let Some(ref layout) = node
+        .layout
+        .as_ref()
+        .filter(|l| l.direction != LayoutDirection::None)
+    {
         let [pad_top, pad_right, pad_bottom, pad_left] = layout.padding;
         let has_solo = node.children.iter().any(|c| c.timing.solo);
         let mut count = 0usize;
         let mut sum_main = 0.0_f32;
         let mut max_cross = 0.0_f32;
         for child in &node.children {
-            if has_solo && !child.timing.solo {
+            if !child.timing.visible || (has_solo && !child.timing.solo) {
                 continue;
             }
             let (cw, ch) = node_layout_size(child);
@@ -1179,7 +1324,7 @@ fn node_layout_size(node: &Rona) -> (f32, f32) {
         } else {
             0.0
         };
-        let (w, h) = match layout.direction {
+        let (content_w, content_h) = match layout.direction {
             LayoutDirection::Row => (
                 pad_left + sum_main + gaps + pad_right,
                 pad_top + max_cross + pad_bottom,
@@ -1190,144 +1335,168 @@ fn node_layout_size(node: &Rona) -> (f32, f32) {
             ),
             LayoutDirection::None => (0.0, 0.0),
         };
-        return (w * node.placement.scale_x, h * node.placement.scale_y);
+        return (
+            if ew > 0.0 { ew } else { content_w },
+            if eh > 0.0 { eh } else { content_h },
+        );
     }
-    (0.0, 0.0)
+    (ew, eh)
+}
+
+fn node_layout_size(node: &Rona) -> (f32, f32) {
+    let (w, h) = node_local_layout_size(node);
+    (
+        w * node.placement.scale_x.abs(),
+        h * node.placement.scale_y.abs(),
+    )
 }
 
 fn resolve_binding_f32(
     bindings: &HashMap<String, String>,
-    params: &HashMap<String, Value>,
+    inputs: &HashMap<String, Value>,
     prop: &str,
 ) -> Option<f32> {
-    let param_name = bindings.get(prop)?;
-    params
-        .get(param_name)
+    let input_name = bindings.get(prop)?;
+    inputs
+        .get(input_name)
         .and_then(Value::as_f64)
         .map(|n| n as f32)
 }
 
+fn resolve_binding_bool(
+    bindings: &HashMap<String, String>,
+    inputs: &HashMap<String, Value>,
+    prop: &str,
+) -> Option<bool> {
+    let input_name = bindings.get(prop)?;
+    inputs.get(input_name).and_then(Value::as_bool)
+}
+
 fn apply_node_bindings(
     bindings: &HashMap<String, String>,
-    params: &HashMap<String, Value>,
+    inputs: &HashMap<String, Value>,
     tr: &mut EvalTransform,
+    visible: &mut bool,
 ) {
     if bindings.is_empty() {
         return;
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "x") {
+    if let Some(v) = resolve_binding_bool(bindings, inputs, "visible") {
+        *visible = v;
+    }
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "x") {
         tr.x = v;
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "y") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "y") {
         tr.y = v;
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "scale_x") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "scale_x") {
         tr.scale_x = v;
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "scale_y") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "scale_y") {
         tr.scale_y = v;
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "rotation_deg") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "rotation_deg") {
         tr.rotation_deg = v;
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "skew_x") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "skew_x") {
         tr.skew_x = v;
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "skew_y") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "skew_y") {
         tr.skew_y = v;
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "anchor_x") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "anchor_x") {
         tr.anchor_x = v;
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "anchor_y") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "anchor_y") {
         tr.anchor_y = v;
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "opacity") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "opacity") {
         tr.opacity = v.clamp(0.0, 1.0);
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "trim_start") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "trim_start") {
         tr.trim_start = v.clamp(0.0, 1.0);
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "trim_end") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "trim_end") {
         tr.trim_end = v.clamp(0.0, 1.0);
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "clip_left") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "clip_left") {
         tr.clip_left = v.clamp(0.0, 1.0);
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "clip_right") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "clip_right") {
         tr.clip_right = v.clamp(0.0, 1.0);
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "clip_top") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "clip_top") {
         tr.clip_top = v.clamp(0.0, 1.0);
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "clip_bottom") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "clip_bottom") {
         tr.clip_bottom = v.clamp(0.0, 1.0);
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "blur") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "blur") {
         tr.blur = v.max(0.0);
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "letter_spacing") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "letter_spacing") {
         tr.letter_spacing = v;
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "font_size") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "font_size") {
         tr.font_size = Some(v);
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "stroke_width") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "stroke_width") {
         tr.stroke_width = Some(v);
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "corner_radius") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "corner_radius") {
         tr.corner_radius = Some(v);
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "volume") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "volume") {
         tr.volume = Some(v);
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "pan") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "pan") {
         tr.pan = Some(v);
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "brightness") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "brightness") {
         tr.brightness = v;
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "contrast") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "contrast") {
         tr.contrast = v;
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "saturation") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "saturation") {
         tr.saturation = v;
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "exposure") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "exposure") {
         tr.exposure = Some(v);
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "vibrance") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "vibrance") {
         tr.vibrance = Some(v);
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "temperature") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "temperature") {
         tr.temperature = Some(v);
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "tint") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "tint") {
         tr.tint = Some(v);
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "highlights") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "highlights") {
         tr.highlights = Some(v);
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "shadows") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "shadows") {
         tr.shadows = Some(v);
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "whites") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "whites") {
         tr.whites = Some(v);
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "blacks") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "blacks") {
         tr.blacks = Some(v);
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "fade") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "fade") {
         tr.fade = Some(v);
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "clarity") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "clarity") {
         tr.clarity = Some(v);
     }
-    if let Some(v) = resolve_binding_f32(bindings, params, "sharpen") {
+    if let Some(v) = resolve_binding_f32(bindings, inputs, "sharpen") {
         tr.sharpen = Some(v);
     }
-    if let Some(param_name) = bindings.get("color") {
-        if let Some(hex) = params.get(param_name).and_then(Value::as_str) {
+    if let Some(input_name) = bindings.get("color") {
+        if let Some(hex) = inputs.get(input_name).and_then(Value::as_str) {
             tr.color = Some(hex.to_string());
         }
     }
@@ -1348,6 +1517,69 @@ fn apply_stroke_anim(stroke: Option<&StrokeSpec>, stroke_width: Option<f32>) -> 
     Some(s)
 }
 
+fn compute_span_active_progress(timing: Option<SpanTiming>, local_t: f64) -> f32 {
+    let Some(SpanTiming { start_sec, end_sec }) = timing else {
+        return 0.0;
+    };
+    if end_sec <= start_sec || local_t < start_sec || local_t > end_sec {
+        return 0.0;
+    }
+    let dur = end_sec - start_sec;
+    let ramp = 0.08_f64.min(dur * 0.5);
+    if ramp <= 1e-6 {
+        return 1.0;
+    }
+    let smoothstep = |x: f64| -> f32 {
+        let t = x.clamp(0.0, 1.0) as f32;
+        t * t * (3.0 - 2.0 * t)
+    };
+    if local_t < start_sec + ramp {
+        smoothstep((local_t - start_sec) / ramp)
+    } else if local_t > end_sec - ramp {
+        smoothstep((end_sec - local_t) / ramp)
+    } else {
+        1.0
+    }
+}
+
+fn blend_paint(base: &Paint, active: &Paint, t: f32) -> Paint {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return base.clone();
+    }
+    if t >= 1.0 {
+        return active.clone();
+    }
+    match (base, active) {
+        (Paint::Solid(a), Paint::Solid(b)) => Paint::Solid(lerp_hex_color(a, b, t)),
+        _ => {
+            if t >= 0.5 {
+                active.clone()
+            } else {
+                base.clone()
+            }
+        }
+    }
+}
+
+fn fade_paint_alpha(paint: &Paint, alpha_scale: f32) -> Paint {
+    let s = alpha_scale.clamp(0.0, 1.0);
+    if s >= 1.0 {
+        return paint.clone();
+    }
+    match paint {
+        Paint::Solid(hex) => {
+            if let Some([r, g, b, a]) = parse_hex_rgba(hex) {
+                let new_a = ((a as f32) * s).round().clamp(0.0, 255.0) as u8;
+                Paint::Solid(format_rgba_hex([r, g, b, new_a]))
+            } else {
+                paint.clone()
+            }
+        }
+        other => other.clone(),
+    }
+}
+
 fn resolve_body(
     body: &RonaBody,
     tr: &EvalTransform,
@@ -1355,7 +1587,7 @@ fn resolve_body(
     eff_dur: f64,
     parent_muted: bool,
     bindings: &HashMap<String, String>,
-    params: &HashMap<String, Value>,
+    inputs: &HashMap<String, Value>,
 ) -> ResolvedNodeBody {
     match body {
         RonaBody::Empty | RonaBody::Audio { .. } => ResolvedNodeBody::Empty,
@@ -1366,15 +1598,15 @@ fn resolve_body(
             fill,
             stroke,
         } => ResolvedNodeBody::Rect {
-            width: resolve_binding_f32(bindings, params, "width").unwrap_or(*width),
-            height: resolve_binding_f32(bindings, params, "height").unwrap_or(*height),
+            width: resolve_binding_f32(bindings, inputs, "width").unwrap_or(*width),
+            height: resolve_binding_f32(bindings, inputs, "height").unwrap_or(*height),
             corner_radius: tr
                 .corner_radius
                 .map(|r| [r.max(0.0); 4])
                 .unwrap_or(*corner_radius),
             fill: fill
                 .as_ref()
-                .map(|p| override_paint_color(p.resolve_paint(params), tr.color.as_deref())),
+                .map(|p| override_paint_color(p.resolve_paint(inputs), tr.color.as_deref())),
             stroke: apply_stroke_anim(stroke.as_ref(), tr.stroke_width),
         },
         RonaBody::Circle {
@@ -1382,10 +1614,10 @@ fn resolve_body(
             fill,
             stroke,
         } => ResolvedNodeBody::Circle {
-            radius: resolve_binding_f32(bindings, params, "radius").unwrap_or(*radius),
+            radius: resolve_binding_f32(bindings, inputs, "radius").unwrap_or(*radius),
             fill: fill
                 .as_ref()
-                .map(|p| override_paint_color(p.resolve_paint(params), tr.color.as_deref())),
+                .map(|p| override_paint_color(p.resolve_paint(inputs), tr.color.as_deref())),
             stroke: apply_stroke_anim(stroke.as_ref(), tr.stroke_width),
         },
         RonaBody::Ellipse {
@@ -1394,11 +1626,11 @@ fn resolve_body(
             fill,
             stroke,
         } => ResolvedNodeBody::Ellipse {
-            rx: resolve_binding_f32(bindings, params, "rx").unwrap_or(*rx),
-            ry: resolve_binding_f32(bindings, params, "ry").unwrap_or(*ry),
+            rx: resolve_binding_f32(bindings, inputs, "rx").unwrap_or(*rx),
+            ry: resolve_binding_f32(bindings, inputs, "ry").unwrap_or(*ry),
             fill: fill
                 .as_ref()
-                .map(|p| override_paint_color(p.resolve_paint(params), tr.color.as_deref())),
+                .map(|p| override_paint_color(p.resolve_paint(inputs), tr.color.as_deref())),
             stroke: apply_stroke_anim(stroke.as_ref(), tr.stroke_width),
         },
         RonaBody::Polygon {
@@ -1410,12 +1642,12 @@ fn resolve_body(
             stroke,
         } => ResolvedNodeBody::Polygon {
             sides: *sides,
-            radius: resolve_binding_f32(bindings, params, "radius").unwrap_or(*radius),
+            radius: resolve_binding_f32(bindings, inputs, "radius").unwrap_or(*radius),
             inner_radius: *inner_radius,
             corner_rounding: *corner_rounding,
             fill: fill
                 .as_ref()
-                .map(|p| override_paint_color(p.resolve_paint(params), tr.color.as_deref())),
+                .map(|p| override_paint_color(p.resolve_paint(inputs), tr.color.as_deref())),
             stroke: apply_stroke_anim(stroke.as_ref(), tr.stroke_width),
         },
         RonaBody::Line {
@@ -1439,106 +1671,98 @@ fn resolve_body(
             fill_rule,
             ..
         } => ResolvedNodeBody::Path {
-            d: d.resolve(params),
+            d: d.resolve(inputs),
             fill: fill
                 .as_ref()
-                .map(|p| override_paint_color(p.resolve_paint(params), tr.color.as_deref())),
+                .map(|p| override_paint_color(p.resolve_paint(inputs), tr.color.as_deref())),
             stroke: apply_stroke_anim(stroke.as_ref(), tr.stroke_width),
             trim_start: tr.trim_start.clamp(0.0, 1.0),
             trim_end: tr.trim_end.clamp(0.0, 1.0),
             trim_offset: *trim_offset,
             fill_rule: *fill_rule,
         },
-        RonaBody::Text {
-            text,
-            font_family,
-            font_size,
-            font_weight,
-            italic,
-            underline,
-            strikethrough,
-            uppercase,
-            letter_spacing,
-            line_height,
-            align,
-            vertical_align,
-            wrap_width,
-            ellipsis,
-            fill,
-            stroke,
-            background,
-            shadow,
-        } => {
-            let mut resolved_text = text.resolve(params);
-            if *uppercase {
-                resolved_text = resolved_text.to_uppercase();
-            }
-            let total_chars = resolved_text.chars().count();
-            let visible_chars = ((total_chars as f32) * tr.text_reveal.clamp(0.0, 1.0)).round()
-                as usize;
-            ResolvedNodeBody::Text {
-                text: resolved_text,
-                visible_chars,
-                font_family: font_family.resolve(params),
-                font_size: tr.font_size.unwrap_or(*font_size).max(1.0),
-                font_weight: *font_weight,
-                italic: *italic,
-                underline: *underline,
-                strikethrough: *strikethrough,
-                letter_spacing: *letter_spacing + tr.letter_spacing,
-                line_height: resolve_binding_f32(bindings, params, "line_height")
-                    .unwrap_or(*line_height),
-                align: *align,
-                vertical_align: *vertical_align,
-                wrap_width: *wrap_width,
-                ellipsis: *ellipsis,
-                fill: override_paint_color(fill.resolve_paint(params), tr.color.as_deref()),
-                stroke: apply_stroke_anim(stroke.as_ref(), tr.stroke_width),
-                background: background.clone(),
-                shadow: shadow.clone(),
-            }
-        }
-        RonaBody::RichText {
-            spans,
-            font_family,
-            font_size,
-            letter_spacing,
-            line_height,
-            align,
-            vertical_align,
-            wrap_width,
-        } => {
-            let resolved_spans = spans
+        RonaBody::Text(doc) => {
+            let doc_fill = override_paint_color(doc.fill.clone(), tr.color.as_deref());
+            let doc_font_size = tr.font_size.unwrap_or(doc.font_size).max(1.0);
+            let doc_letter_spacing = doc.letter_spacing + tr.letter_spacing;
+            let doc_line_height = resolve_binding_f32(bindings, inputs, "line_height")
+                .unwrap_or(doc.line_height);
+            let doc_stroke = apply_stroke_anim(doc.stroke.as_ref(), tr.stroke_width);
+
+            let resolved_spans = doc
+                .spans
                 .iter()
-                .map(|sp| TextSpan {
-                    text: Bindable::Static(sp.text.resolve(params)),
-                    fill: sp.fill.as_ref().map(|f| {
-                        Bindable::Static(override_paint_color(
-                            f.resolve_paint(params),
-                            tr.color.as_deref(),
-                        ))
-                    }),
-                    font_family: sp.font_family.clone(),
-                    font_size: sp.font_size,
-                    font_weight: sp.font_weight,
-                    italic: sp.italic,
-                    underline: sp.underline,
-                    strikethrough: sp.strikethrough,
-                    highlight: sp.highlight.clone(),
-                    stroke: apply_stroke_anim(sp.stroke.as_ref(), tr.stroke_width),
+                .map(|sp| {
+                    let raw_text = sp.text.resolve(inputs);
+                    let text = interpolate_template(&raw_text, inputs);
+                    let active_progress = compute_span_active_progress(sp.timing, local_t);
+
+                    let base_fill = sp
+                        .fill
+                        .as_ref()
+                        .map(|f| override_paint_color(f.resolve_paint(inputs), tr.color.as_deref()))
+                        .unwrap_or_else(|| doc_fill.clone());
+                    let base_highlight = sp.highlight.as_ref().map(|h| Paint::Solid(h.clone()));
+
+                    let (fill, highlight, scale) = if active_progress > 0.0 {
+                        if let Some(ref act) = sp.active_style {
+                            let f = match &act.fill {
+                                Some(af) => blend_paint(&base_fill, af, active_progress),
+                                None => base_fill,
+                            };
+                            let hl = match (&base_highlight, &act.highlight) {
+                                (Some(bh), Some(ah)) => Some(blend_paint(bh, ah, active_progress)),
+                                (None, Some(ah)) => Some(fade_paint_alpha(ah, active_progress)),
+                                (bh, None) => bh.clone(),
+                            };
+                            let sc = 1.0 + (act.scale.unwrap_or(1.0) - 1.0) * active_progress;
+                            (f, hl, sc)
+                        } else {
+                            (base_fill, base_highlight, 1.0)
+                        }
+                    } else {
+                        (base_fill, base_highlight, 1.0)
+                    };
+
+                    ResolvedTextSpan {
+                        text,
+                        fill,
+                        font_family: sp
+                            .font_family
+                            .clone()
+                            .unwrap_or_else(|| doc.font_family.clone()),
+                        font_size: sp.font_size.unwrap_or(doc_font_size).max(1.0),
+                        font_weight: sp.font_weight.unwrap_or(doc.font_weight),
+                        italic: sp.italic || doc.italic,
+                        underline: sp.underline,
+                        strikethrough: sp.strikethrough,
+                        highlight,
+                        stroke: apply_stroke_anim(
+                            sp.stroke.as_ref().or(doc.stroke.as_ref()),
+                            tr.stroke_width,
+                        ),
+                        scale,
+                        active_progress,
+                    }
                 })
                 .collect();
-            ResolvedNodeBody::RichText {
+
+            ResolvedNodeBody::Text(ResolvedTextDoc {
                 spans: resolved_spans,
-                font_family: font_family.clone(),
-                font_size: tr.font_size.unwrap_or(*font_size).max(1.0),
-                letter_spacing: *letter_spacing + tr.letter_spacing,
-                line_height: resolve_binding_f32(bindings, params, "line_height")
-                    .unwrap_or(*line_height),
-                align: *align,
-                vertical_align: *vertical_align,
-                wrap_width: *wrap_width,
-            }
+                font_family: doc.font_family.clone(),
+                font_size: doc_font_size,
+                font_weight: doc.font_weight,
+                italic: doc.italic,
+                fill: doc_fill,
+                stroke: doc_stroke,
+                align: doc.align,
+                line_height: doc_line_height,
+                letter_spacing: doc_letter_spacing,
+                wrap_width: doc.wrap_width,
+                ellipsis: doc.ellipsis,
+                background: doc.background.clone(),
+                text_reveal: tr.text_reveal.clamp(0.0, 1.0),
+            })
         }
         RonaBody::Image {
             asset_id,
@@ -1550,9 +1774,9 @@ fn resolve_body(
             corner_radius,
         } => ResolvedNodeBody::Image {
             asset_id: *asset_id,
-            src: src.resolve(params),
-            width: resolve_binding_f32(bindings, params, "width").unwrap_or(*width),
-            height: resolve_binding_f32(bindings, params, "height").unwrap_or(*height),
+            src: src.resolve(inputs),
+            width: resolve_binding_f32(bindings, inputs, "width").unwrap_or(*width),
+            height: resolve_binding_f32(bindings, inputs, "height").unwrap_or(*height),
             fit: *fit,
             focal_point: *focal_point,
             corner_radius: tr
@@ -1574,9 +1798,9 @@ fn resolve_body(
             loop_media,
             freeze_frame,
         } => {
-            let src_dur = resolve_binding_f32(bindings, params, "source_duration")
+            let src_dur = resolve_binding_f32(bindings, inputs, "source_duration")
                 .map(|d| d as f64)
-                .or_else(|| params.get("source_duration").and_then(Value::as_f64))
+                .or_else(|| inputs.get("source_duration").and_then(Value::as_f64))
                 .filter(|&d| d > 0.0);
             let media_time = if let Some(ff) = freeze_frame {
                 (*ff).max(0.0)
@@ -1599,9 +1823,9 @@ fn resolve_body(
             };
             ResolvedNodeBody::Video {
                 asset_id: *asset_id,
-                src: src.resolve(params),
-                width: resolve_binding_f32(bindings, params, "width").unwrap_or(*width),
-                height: resolve_binding_f32(bindings, params, "height").unwrap_or(*height),
+                src: src.resolve(inputs),
+                width: resolve_binding_f32(bindings, inputs, "width").unwrap_or(*width),
+                height: resolve_binding_f32(bindings, inputs, "height").unwrap_or(*height),
                 fit: *fit,
                 media_time,
                 speed: *speed,
@@ -1654,7 +1878,7 @@ fn resolve_body(
                 .scalars
                 .get("mix")
                 .copied()
-                .or_else(|| resolve_binding_f32(bindings, params, "mix"))
+                .or_else(|| resolve_binding_f32(bindings, inputs, "mix"))
                 .unwrap_or(*mix)
                 .clamp(0.0, 1.0);
             ResolvedNodeBody::ShaderEffect {
@@ -1668,10 +1892,10 @@ fn resolve_body(
         RonaBody::ComponentRef {
             target_id,
             package_rel_path,
-            param_overrides,
+            input_overrides,
         } => {
-            let mut merged_overrides = params.clone();
-            for (k, v) in param_overrides {
+            let mut merged_overrides = inputs.clone();
+            for (k, v) in input_overrides {
                 merged_overrides.insert(k.clone(), v.clone());
             }
             if let Some(ref hex) = tr.color {
@@ -1680,13 +1904,13 @@ fn resolve_body(
             ResolvedNodeBody::ComponentRef {
                 target_id: *target_id,
                 package_rel_path: package_rel_path.clone(),
-                param_overrides: merged_overrides,
+                input_overrides: merged_overrides,
             }
         }
         RonaBody::Custom { kind, data } => {
             let mut resolved_data = data.clone();
-            for (prop, param_name) in bindings {
-                if let Some(val) = params.get(param_name) {
+            for (prop, input_name) in bindings {
+                if let Some(val) = inputs.get(input_name) {
                     resolved_data.insert(prop.clone(), val.clone());
                 }
             }
@@ -1709,8 +1933,9 @@ mod tests {
     use super::*;
     use crate::{
         apply_easing, eval_keyframes, lerp_hex_color, load_rona, resolve_loop_time, save_rona,
-        Bindable, EasingKind, Keyframe, LoopMode, MotionPreset, MotionPresetKind, ParamDef,
-        ParamKind, RonaAnimation, RonaPackage, RonaPlacement, RonaTarget,
+        Bindable, EasingKind, InputDef, InputKind, Keyframe, LoopMode, MotionPreset,
+        MotionPresetKind, RonaAnimation, RonaPackage, RonaPlacement, RonaTarget, SpanActiveStyle,
+        SpanTiming, TextDoc, TextSpan,
     };
 
     #[test]
@@ -1755,26 +1980,21 @@ mod tests {
         let text_node = Rona::new(
             RonaKind::Text,
             "Judul Utama",
-            RonaBody::Text {
-                text: Bindable::param("title", "Default Title".to_string()),
-                font_family: Bindable::Static("Inter".into()),
+            RonaBody::Text(TextDoc {
+                spans: vec![TextSpan::plain("{{upper(title)}}")],
+                font_family: "Inter".into(),
                 font_size: 72.0,
                 font_weight: 700,
                 italic: false,
-                underline: false,
-                strikethrough: false,
-                uppercase: true,
-                letter_spacing: 2.0,
-                line_height: 1.2,
+                fill: Paint::Solid("#FFFFFF".into()),
+                stroke: None,
                 align: TextAlign::Center,
-                vertical_align: VerticalAlign::Middle,
+                line_height: 1.2,
+                letter_spacing: 2.0,
                 wrap_width: None,
                 ellipsis: false,
-                fill: Bindable::Static(Paint::Solid("#FFFFFF".into())),
-                stroke: None,
                 background: None,
-                shadow: None,
-            },
+            }),
         )
         .with_placement(RonaPlacement {
             x: 20.0,
@@ -1819,10 +2039,10 @@ mod tests {
             .with_child(text_node)
             .with_child(audio_node);
 
-        root.params.push(ParamDef {
+        root.inputs.push(InputDef {
             key: "title".into(),
             label: "Judul".into(),
-            kind: ParamKind::Text,
+            kind: InputKind::Text,
             default_value: Value::String("Halo".into()),
             group: None,
             description: None,
@@ -1840,13 +2060,9 @@ mod tests {
         assert!((text_item.world_x - 120.0).abs() < 1e-4);
         assert!((text_item.world_y - 230.0).abs() < 1e-4);
         match &text_item.body {
-            ResolvedNodeBody::Text {
-                text,
-                visible_chars,
-                ..
-            } => {
-                assert_eq!(text, "RONA");
-                assert_eq!(*visible_chars, 2);
+            ResolvedNodeBody::Text(doc) => {
+                assert_eq!(doc.plain_text(), "RONA");
+                assert!((doc.text_reveal - 0.5).abs() < 1e-4);
             }
             other => panic!("unexpected body: {other:?}"),
         }
@@ -1872,7 +2088,7 @@ mod tests {
 
     #[test]
     fn parent_clip_color_solo_and_component_overrides_work() {
-        use crate::{AnimProp, FillRule, TextSpan};
+        use crate::{AnimProp, FillRule};
 
         let path_child = Rona::new(
             RonaKind::Element,
@@ -1921,7 +2137,7 @@ mod tests {
             RonaBody::ComponentRef {
                 target_id: Uuid::new_v4(),
                 package_rel_path: None,
-                param_overrides: HashMap::new(),
+                input_overrides: HashMap::new(),
             },
         )
         .with_timing(RonaTiming {
@@ -1940,27 +2156,16 @@ mod tests {
         let rich = Rona::new(
             RonaKind::Text,
             "Rich",
-            RonaBody::RichText {
+            RonaBody::Text(TextDoc {
                 spans: vec![TextSpan {
                     text: Bindable::param("label", "Default".into()),
                     fill: Some(Bindable::param("accent", Paint::Solid("#111111".into()))),
-                    font_family: None,
-                    font_size: None,
-                    font_weight: None,
-                    italic: false,
-                    underline: false,
-                    strikethrough: false,
-                    highlight: None,
-                    stroke: None,
+                    ..Default::default()
                 }],
                 font_family: "Inter".into(),
                 font_size: 24.0,
-                letter_spacing: 0.0,
-                line_height: 1.2,
-                align: TextAlign::Center,
-                vertical_align: VerticalAlign::Middle,
-                wrap_width: None,
-            },
+                ..Default::default()
+            }),
         )
         .with_timing(RonaTiming {
             solo: true,
@@ -2000,13 +2205,13 @@ mod tests {
         }
 
         let comp_item = plan.items.iter().find(|i| i.name == "Solo").unwrap();
-        if let ResolvedNodeBody::ComponentRef { param_overrides, .. } = &comp_item.body {
+        if let ResolvedNodeBody::ComponentRef { input_overrides, .. } = &comp_item.body {
             assert_eq!(
-                param_overrides.get("color").and_then(|v| v.as_str()),
+                input_overrides.get("color").and_then(|v| v.as_str()),
                 Some("#00ff88")
             );
             assert_eq!(
-                param_overrides.get("label").and_then(|v| v.as_str()),
+                input_overrides.get("label").and_then(|v| v.as_str()),
                 Some("Rona")
             );
         } else {
@@ -2014,15 +2219,12 @@ mod tests {
         }
 
         let rich_item = plan.items.iter().find(|i| i.name == "Rich").unwrap();
-        if let ResolvedNodeBody::RichText { spans, font_size, .. } = &rich_item.body {
-            assert_eq!(*font_size, 42.0);
-            assert_eq!(spans[0].text.fallback(), "Rona");
-            assert_eq!(
-                spans[0].fill.as_ref().unwrap().fallback().primary_hex(),
-                "#2244ff"
-            );
+        if let ResolvedNodeBody::Text(doc) = &rich_item.body {
+            assert_eq!(doc.font_size, 42.0);
+            assert_eq!(doc.spans[0].text, "Rona");
+            assert_eq!(doc.spans[0].fill.primary_hex(), "#2244ff");
         } else {
-            panic!("expected RichText");
+            panic!("expected Text");
         }
     }
 
@@ -2145,9 +2347,10 @@ mod tests {
             panic!("expected Custom");
         }
 
-        // BoundRect resolved width=100, height=20, placed at padding_left=10
+        // Row container width = pad_left(10) + BoundRect(50) + gap(10) + BoxB(80) + pad_right(0) = 150
+        // Centered origin_x = -75.0 -> BoundRect center = -75 + 10 + 25 = -40.0
         let br = plan.items.iter().find(|i| i.name == "BoundRect").unwrap();
-        assert!((br.world_x - 10.0).abs() < 1e-4);
+        assert!((br.world_x - (-40.0)).abs() < 1e-4);
         if let ResolvedNodeBody::Rect { width, height, .. } = &br.body {
             assert_eq!(*width, 100.0);
             assert_eq!(*height, 20.0);
@@ -2155,9 +2358,9 @@ mod tests {
             panic!("expected Rect");
         }
 
-        // BoxB placed after BoundRect's base width (50.0) + gap (10.0) + padding_left (10.0) = 70.0
+        // BoxB center = -75 + 10 + 50 + 10 + 40 = 35.0
         let bb = plan.items.iter().find(|i| i.name == "BoxB").unwrap();
-        assert!((bb.world_x - 70.0).abs() < 1e-4);
+        assert!((bb.world_x - 35.0).abs() < 1e-4);
 
         // ShaderEffect picks up animated uniforms & mix
         let sh = plan.items.iter().find(|i| i.name == "Glow").unwrap();
@@ -2268,12 +2471,12 @@ mod tests {
         use crate::{AnimProp, ColorAdjust};
 
         let mut style = RonaStyle::default();
-        style.adjust = Some(ColorAdjust {
+        style.set_color_adjust(Some(ColorAdjust {
             exposure: 0.5,
             temperature: 0.25,
             fade: 0.1,
             ..Default::default()
-        });
+        }));
 
         let node = Rona::new(RonaKind::Clip, "GradedVideo", RonaBody::Empty)
             .with_timing(RonaTiming {
@@ -2358,7 +2561,7 @@ mod tests {
             RonaBody::ComponentRef {
                 target_id: pkg_id,
                 package_rel_path: None,
-                param_overrides: HashMap::new(),
+                input_overrides: HashMap::new(),
             },
         );
         let resolved_plan =
@@ -2368,5 +2571,558 @@ mod tests {
             .items
             .iter()
             .any(|it| matches!(it.body, ResolvedNodeBody::ComponentRef { .. })));
+    }
+
+    #[test]
+    fn test_nested_layout_row_in_column() {
+        use crate::LayoutSpec;
+
+        let row_a = Rona::new(
+            RonaKind::Element,
+            "RowA",
+            RonaBody::Rect {
+                width: 40.0,
+                height: 20.0,
+                corner_radius: [0.0; 4],
+                fill: None,
+                stroke: None,
+            },
+        );
+        let row_b = Rona::new(
+            RonaKind::Element,
+            "RowB",
+            RonaBody::Rect {
+                width: 60.0,
+                height: 30.0,
+                corner_radius: [0.0; 4],
+                fill: None,
+                stroke: None,
+            },
+        );
+        // Row content size: w = 10 + 40 + 10 + 60 + 15 = 135, h = 5 + 30 + 5 = 40
+        let row = Rona::new(RonaKind::Group, "InnerRow", RonaBody::Empty)
+            .with_layout(LayoutSpec {
+                direction: LayoutDirection::Row,
+                align: LayoutAlign::Center,
+                gap: 10.0,
+                padding: [5.0, 15.0, 5.0, 10.0],
+            })
+            .with_child(row_a)
+            .with_child(row_b);
+
+        let footer = Rona::new(
+            RonaKind::Element,
+            "ColFooter",
+            RonaBody::Rect {
+                width: 100.0,
+                height: 50.0,
+                corner_radius: [0.0; 4],
+                fill: None,
+                stroke: None,
+            },
+        );
+        // Column content size: w = 8 + max(135, 100) + 12 = 155, h = 10 + 40 + 20 + 50 + 14 = 134
+        let col = Rona::new(RonaKind::Group, "OuterCol", RonaBody::Empty)
+            .with_layout(LayoutSpec {
+                direction: LayoutDirection::Column,
+                align: LayoutAlign::Center,
+                gap: 20.0,
+                padding: [10.0, 12.0, 14.0, 8.0],
+            })
+            .with_child(row)
+            .with_child(footer);
+
+        let (col_w, col_h) = node_layout_size(&col);
+        assert!((col_w - 155.0).abs() < 1e-4, "col_w={col_w}");
+        assert!((col_h - 134.0).abs() < 1e-4, "col_h={col_h}");
+
+        let plan = evaluate_rona(&col, 0.0, &HashMap::new());
+        let a = plan.items.iter().find(|i| i.name == "RowA").unwrap();
+        let b = plan.items.iter().find(|i| i.name == "RowB").unwrap();
+        let f = plan.items.iter().find(|i| i.name == "ColFooter").unwrap();
+
+        // OuterCol origin = (-77.5, -67.0); InnerRow center = (-2.0, -37.0)
+        // RowA center = (-2.0 - 37.5, -37.0) = (-39.5, -37.0)
+        // RowB center = (-2.0 + 22.5, -37.0) = (20.5, -37.0)
+        // ColFooter center = (-2.0, 28.0)
+        assert!((a.world_x - (-39.5)).abs() < 1e-4, "a.world_x={}", a.world_x);
+        assert!((a.world_y - (-37.0)).abs() < 1e-4, "a.world_y={}", a.world_y);
+        assert!((b.world_x - 20.5).abs() < 1e-4, "b.world_x={}", b.world_x);
+        assert!((b.world_y - (-37.0)).abs() < 1e-4, "b.world_y={}", b.world_y);
+        assert!((f.world_x - (-2.0)).abs() < 1e-4, "f.world_x={}", f.world_x);
+        assert!((f.world_y - 28.0).abs() < 1e-4, "f.world_y={}", f.world_y);
+
+        // Verify non-overlapping horizontal gap (10px) and vertical gap (20px)
+        let a_right = a.world_x + 20.0;
+        let b_left = b.world_x - 30.0;
+        assert!((b_left - a_right - 10.0).abs() < 1e-4);
+
+        let row_bottom = (-37.0) + 20.0;
+        let footer_top = f.world_y - 25.0;
+        assert!((footer_top - row_bottom - 20.0).abs() < 1e-4);
+
+        // Verify estimated bounds for Text, RichText, and Line
+        let line_node = Rona::new(
+            RonaKind::Element,
+            "Divider",
+            RonaBody::Line {
+                x1: -60.0,
+                y1: 5.0,
+                x2: 60.0,
+                y2: 15.0,
+                stroke: StrokeSpec::default(),
+            },
+        );
+        let (lw, lh) = node_layout_size(&line_node);
+        assert!((lw - 120.0).abs() < 1e-4);
+        assert!((lh - 10.0).abs() < 1e-4);
+
+        let text_node = Rona::new(
+            RonaKind::Text,
+            "Label",
+            RonaBody::Text(TextDoc {
+                spans: vec![TextSpan::plain("Hello\nWorld")],
+                font_size: 20.0,
+                font_weight: 600,
+                line_height: 1.2,
+                ..Default::default()
+            }),
+        );
+        let (tw, th) = node_layout_size(&text_node);
+        assert!(tw > 0.0, "text width should be positive: {tw}");
+        assert!((th - 48.0).abs() < 1e-4, "two lines at 20*1.2 = 48.0, got {th}");
+
+        let rich_node = Rona::new(
+            RonaKind::Text,
+            "RichLabel",
+            RonaBody::Text(TextDoc {
+                spans: vec![TextSpan {
+                    text: Bindable::Static("Rona Engine".into()),
+                    font_size: Some(24.0),
+                    ..Default::default()
+                }],
+                font_size: 16.0,
+                line_height: 1.25,
+                align: TextAlign::Left,
+                wrap_width: Some(120.0),
+                ..Default::default()
+            }),
+        );
+        let (rw, rh) = node_layout_size(&rich_node);
+        assert!((rw - 120.0).abs() < 1e-4, "wrapped TextDoc width={rw}");
+        assert!(rh >= 30.0, "wrapped TextDoc height={rh}");
+    }
+
+    #[test]
+    fn test_mat2d_decompose_preserves_skew_y_and_x_flip() {
+        // Pure skew_y roundtrip
+        let m_skew = Mat2D::from_trs(12.0, -8.0, 0.0, 0.0, 15.0, 1.5, 2.0);
+        let (tx, ty, sx, sy, rot, skx, sky) = m_skew.decompose();
+        assert!((tx - 12.0).abs() < 1e-4);
+        assert!((ty - (-8.0)).abs() < 1e-4);
+        assert!((sx - 1.5).abs() < 1e-4);
+        assert!((sy - 2.0).abs() < 1e-4);
+        assert!(rot.abs() < 1e-4, "expected rot=0, got {rot}");
+        assert!(skx.abs() < 1e-4, "expected skew_x=0, got {skx}");
+        assert!((sky - 15.0).abs() < 1e-3, "expected skew_y=15, got {sky}");
+
+        // Horizontal flip (scale_x = -1.0) without spurious 180-degree rotation
+        let m_flip = Mat2D::from_trs(5.0, 7.0, 0.0, 0.0, 0.0, -1.0, 1.0);
+        let (tx, ty, sx, sy, rot, skx, sky) = m_flip.decompose();
+        assert!((tx - 5.0).abs() < 1e-4);
+        assert!((ty - 7.0).abs() < 1e-4);
+        assert!((sx - (-1.0)).abs() < 1e-4, "expected scale_x=-1, got {sx}");
+        assert!((sy - 1.0).abs() < 1e-4, "expected scale_y=1, got {sy}");
+        assert!(rot.abs() < 1e-4, "expected no 180° rotation, got {rot}");
+        assert!(skx.abs() < 1e-4);
+        assert!(sky.abs() < 1e-4);
+
+        // Combined x-flip and skew_y
+        let m_both = Mat2D::from_trs(0.0, 0.0, 0.0, 0.0, 20.0, -1.0, 1.0);
+        let (_, _, sx, sy, rot, skx, sky) = m_both.decompose();
+        assert!((sx - (-1.0)).abs() < 1e-4, "expected scale_x=-1, got {sx}");
+        assert!((sy - 1.0).abs() < 1e-4);
+        assert!(rot.abs() < 1e-4, "expected rot=0, got {rot}");
+        assert!(skx.abs() < 1e-4);
+        assert!((sky - 20.0).abs() < 1e-3, "expected skew_y=20, got {sky}");
+    }
+
+    #[test]
+    fn test_mask_blur_keyframe_animates_to_zero() {
+        use crate::{AnimProp, MaskKind, MaskSpec};
+
+        let mask_node = Rona::new(
+            RonaKind::Element,
+            "AnimatedMask",
+            RonaBody::Circle {
+                radius: 50.0,
+                fill: Some(Bindable::Static(Paint::Solid("#ffffffff".into()))),
+                stroke: None,
+            },
+        )
+        .with_timing(RonaTiming {
+            start: 0.0,
+            duration: Some(2.0),
+            ..Default::default()
+        })
+        .with_anim(
+            RonaAnimation::new().with_keyframes([
+                Keyframe::at(0.0).with_f32(AnimProp::Blur, 20.0),
+                Keyframe::at(1.0).with_f32(AnimProp::Blur, 0.0),
+            ]),
+        );
+        let mask_id = mask_node.id;
+
+        let mut target_style = RonaStyle::default();
+        target_style.masks.push(MaskSpec {
+            mask_node_id: Some(mask_id),
+            kind: MaskKind::Alpha,
+            mode: MaskCombineMode::Add,
+            feather: 12.0,
+        });
+
+        let target = Rona::new(
+            RonaKind::Element,
+            "MaskedTarget",
+            RonaBody::Rect {
+                width: 200.0,
+                height: 200.0,
+                corner_radius: [0.0; 4],
+                fill: Some(Bindable::Static(Paint::Solid("#ff0055ff".into()))),
+                stroke: None,
+            },
+        )
+        .with_timing(RonaTiming {
+            start: 0.0,
+            duration: Some(2.0),
+            ..Default::default()
+        })
+        .with_style(target_style);
+
+        let root = Rona::new(RonaKind::Project, "MaskBlurProject", RonaBody::Empty)
+            .with_timing(RonaTiming {
+                start: 0.0,
+                duration: Some(2.0),
+                ..Default::default()
+            })
+            .with_child(mask_node)
+            .with_child(target);
+
+        let plan_start = evaluate_rona(&root, 0.0, &HashMap::new());
+        let item_start = plan_start
+            .items
+            .iter()
+            .find(|i| i.name == "MaskedTarget")
+            .unwrap();
+        assert_eq!(item_start.masks.len(), 1);
+        assert!((item_start.masks[0].feather - 20.0).abs() < 1e-4);
+
+        let plan_end = evaluate_rona(&root, 1.0, &HashMap::new());
+        let item_end = plan_end
+            .items
+            .iter()
+            .find(|i| i.name == "MaskedTarget")
+            .unwrap();
+        assert_eq!(item_end.masks.len(), 1);
+        assert!(
+            item_end.masks[0].feather.abs() < 1e-4,
+            "expected animated blur feather=0.0, got {}",
+            item_end.masks[0].feather
+        );
+    }
+
+    #[test]
+    fn test_clone_with_new_ids_remaps_masks_and_transitions() {
+        use crate::{MaskKind, MaskSpec};
+
+        let clip_a = Rona::new(
+            RonaKind::Clip,
+            "ClipA",
+            RonaBody::Rect {
+                width: 100.0,
+                height: 100.0,
+                corner_radius: [0.0; 4],
+                fill: None,
+                stroke: None,
+            },
+        );
+        let clip_b = Rona::new(
+            RonaKind::Clip,
+            "ClipB",
+            RonaBody::Rect {
+                width: 100.0,
+                height: 100.0,
+                corner_radius: [0.0; 4],
+                fill: None,
+                stroke: None,
+            },
+        );
+        let mask_node = Rona::new(
+            RonaKind::Element,
+            "MaskNode",
+            RonaBody::Circle {
+                radius: 40.0,
+                fill: None,
+                stroke: None,
+            },
+        );
+
+        let orig_a_id = clip_a.id;
+        let orig_b_id = clip_b.id;
+        let orig_mask_id = mask_node.id;
+
+        let mut masked_style = RonaStyle::default();
+        masked_style.masks.push(MaskSpec {
+            mask_node_id: Some(orig_mask_id),
+            kind: MaskKind::Alpha,
+            mode: MaskCombineMode::Add,
+            feather: 4.0,
+        });
+        let masked_layer = Rona::new(RonaKind::Layer, "MaskedLayer", RonaBody::Empty)
+            .with_style(masked_style);
+
+        let transition = Rona::new(
+            RonaKind::Transition,
+            "Crossfade",
+            RonaBody::Transition {
+                kind: TransitionKind::Crossfade,
+                duration: 0.5,
+                direction_deg: 0.0,
+                easing: EasingKind::Linear,
+                target_a: Some(orig_a_id),
+                target_b: Some(orig_b_id),
+                custom_wgsl: None,
+                uniforms: HashMap::new(),
+            },
+        );
+
+        let root = Rona::new(RonaKind::Project, "Timeline", RonaBody::Empty)
+            .with_child(clip_a)
+            .with_child(clip_b)
+            .with_child(mask_node)
+            .with_child(masked_layer)
+            .with_child(transition);
+
+        let cloned = root.clone_with_new_ids();
+        assert_ne!(cloned.id, root.id);
+
+        let cloned_a = cloned.children.iter().find(|c| c.name == "ClipA").unwrap();
+        let cloned_b = cloned.children.iter().find(|c| c.name == "ClipB").unwrap();
+        let cloned_mask = cloned.children.iter().find(|c| c.name == "MaskNode").unwrap();
+        let cloned_masked = cloned
+            .children
+            .iter()
+            .find(|c| c.name == "MaskedLayer")
+            .unwrap();
+        let cloned_tr = cloned
+            .children
+            .iter()
+            .find(|c| c.name == "Crossfade")
+            .unwrap();
+
+        assert_ne!(cloned_a.id, orig_a_id);
+        assert_ne!(cloned_b.id, orig_b_id);
+        assert_ne!(cloned_mask.id, orig_mask_id);
+
+        assert_eq!(cloned_masked.style.masks[0].mask_node_id, Some(cloned_mask.id));
+
+        match &cloned_tr.body {
+            RonaBody::Transition {
+                target_a, target_b, ..
+            } => {
+                assert_eq!(*target_a, Some(cloned_a.id));
+                assert_eq!(*target_b, Some(cloned_b.id));
+            }
+            other => panic!("expected Transition, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_text_doc_karaoke_span_timing_and_active_progress() {
+        let doc = TextDoc {
+            spans: vec![
+                TextSpan {
+                    text: Bindable::Static("Halo ".into()),
+                    timing: Some(SpanTiming {
+                        start_sec: 0.0,
+                        end_sec: 1.0,
+                    }),
+                    active_style: Some(SpanActiveStyle {
+                        fill: Some(Paint::Solid("#FFE600".into())),
+                        highlight: Some(Paint::Solid("#FF0055FF".into())),
+                        scale: Some(1.2),
+                    }),
+                    ..Default::default()
+                },
+                TextSpan {
+                    text: Bindable::Static("Rona".into()),
+                    timing: Some(SpanTiming {
+                        start_sec: 1.0,
+                        end_sec: 2.0,
+                    }),
+                    active_style: Some(SpanActiveStyle {
+                        fill: Some(Paint::Solid("#00FFAA".into())),
+                        highlight: None,
+                        scale: Some(1.15),
+                    }),
+                    ..Default::default()
+                },
+            ],
+            fill: Paint::Solid("#FFFFFF".into()),
+            ..Default::default()
+        };
+
+        let node = Rona::new(RonaKind::Clip, "Karaoke", RonaBody::Text(doc)).with_timing(
+            RonaTiming {
+                start: 0.0,
+                duration: Some(3.0),
+                ..Default::default()
+            },
+        );
+
+        // At t = 0.04 (halfway through 0.08s ease-in ramp): active_progress = 0.5
+        let plan_ramp = evaluate_rona(&node, 0.04, &HashMap::new());
+        if let ResolvedNodeBody::Text(ref resolved) = plan_ramp.items[0].body {
+            assert!((resolved.spans[0].active_progress - 0.5).abs() < 1e-4);
+            assert!((resolved.spans[0].scale - 1.1).abs() < 1e-4);
+            assert!(resolved.spans[0].highlight.is_some());
+            assert_eq!(resolved.spans[1].active_progress, 0.0);
+            assert_eq!(resolved.spans[1].scale, 1.0);
+        } else {
+            panic!("expected Text");
+        }
+
+        // At t = 0.5 (peak of span 0): active_progress = 1.0, full active fill & scale
+        let plan_peak = evaluate_rona(&node, 0.5, &HashMap::new());
+        if let ResolvedNodeBody::Text(ref resolved) = plan_peak.items[0].body {
+            assert!((resolved.spans[0].active_progress - 1.0).abs() < 1e-4);
+            assert_eq!(resolved.spans[0].fill, Paint::Solid("#FFE600".into()));
+            assert_eq!(
+                resolved.spans[0].highlight,
+                Some(Paint::Solid("#FF0055FF".into()))
+            );
+            assert!((resolved.spans[0].scale - 1.2).abs() < 1e-4);
+        } else {
+            panic!("expected Text");
+        }
+
+        // At t = 1.5 (peak of span 1): span 0 inactive, span 1 active
+        let plan_second = evaluate_rona(&node, 1.5, &HashMap::new());
+        if let ResolvedNodeBody::Text(ref resolved) = plan_second.items[0].body {
+            assert_eq!(resolved.spans[0].active_progress, 0.0);
+            assert_eq!(resolved.spans[0].fill, Paint::Solid("#FFFFFF".into()));
+            assert_eq!(resolved.spans[0].highlight, None);
+            assert!((resolved.spans[1].active_progress - 1.0).abs() < 1e-4);
+            assert_eq!(resolved.spans[1].fill, Paint::Solid("#00FFAA".into()));
+            assert!((resolved.spans[1].scale - 1.15).abs() < 1e-4);
+        } else {
+            panic!("expected Text");
+        }
+    }
+
+    #[test]
+    fn test_interpolate_template_expressions() {
+        let mut inputs = HashMap::new();
+        inputs.insert("nama".into(), Value::String("Budi Santoso".into()));
+        inputs.insert("peran".into(), Value::String("pembicara utama".into()));
+        inputs.insert("kode".into(), Value::String("RONA-2026".into()));
+        inputs.insert("tahun".into(), serde_json::json!(2026));
+        inputs.insert("aktif".into(), serde_json::json!(true));
+
+        assert_eq!(
+            interpolate_template("Halo {{nama}}, {{upper(peran)}}!", &inputs),
+            "Halo Budi Santoso, PEMBICARA UTAMA!"
+        );
+        assert_eq!(
+            interpolate_template("{{lower(kode)}} - {{title(peran)}} ({{tahun}}/{{aktif}})", &inputs),
+            "rona-2026 - Pembicara Utama (2026/true)"
+        );
+        assert_eq!(
+            interpolate_template("Tetap {{tidak_ada}} utuh", &inputs),
+            "Tetap {{tidak_ada}} utuh"
+        );
+    }
+
+    #[test]
+    fn test_visible_boolean_binding() {
+        let badge = Rona::new(
+            RonaKind::Element,
+            "Badge",
+            RonaBody::Rect {
+                width: 120.0,
+                height: 40.0,
+                corner_radius: [8.0; 4],
+                fill: Some(Bindable::Static(Paint::Solid("#FFAA00".into()))),
+                stroke: None,
+            },
+        )
+        .with_binding("visible", "show_badge");
+
+        let root = Rona::new(RonaKind::Template, "Card", RonaBody::Empty)
+            .with_input(InputDef {
+                key: "show_badge".into(),
+                label: "Tampilkan Badge".into(),
+                kind: InputKind::Boolean,
+                default_value: Value::Bool(true),
+                group: None,
+                description: None,
+            })
+            .with_child(badge);
+
+        // Default true -> badge rendered
+        let plan_shown = evaluate_rona(&root, 0.0, &HashMap::new());
+        assert!(plan_shown.items.iter().any(|i| i.name == "Badge"));
+
+        // Override false -> badge hidden
+        let mut hide_inputs = HashMap::new();
+        hide_inputs.insert("show_badge".into(), Value::Bool(false));
+        let plan_hidden = evaluate_rona(&root, 0.0, &hide_inputs);
+        assert!(!plan_hidden.items.iter().any(|i| i.name == "Badge"));
+    }
+
+    #[test]
+    fn test_evaluate_batch_templates() {
+        let name_node = Rona::new(
+            RonaKind::Text,
+            "RecipientName",
+            RonaBody::Text(TextDoc::plain("{{title(nama)}} - {{upper(peran)}}")),
+        );
+        let root = Rona::new(RonaKind::Template, "Sertifikat", RonaBody::Empty)
+            .with_child(name_node);
+
+        let rows: Vec<HashMap<String, Value>> = vec![
+            HashMap::from([
+                ("nama".into(), Value::String("ani wijaya".into())),
+                ("peran".into(), Value::String("peserta".into())),
+            ]),
+            HashMap::from([
+                ("nama".into(), Value::String("budi hartono".into())),
+                ("peran".into(), Value::String("narasumber".into())),
+            ]),
+            HashMap::from([
+                ("nama".into(), Value::String("citra dewi".into())),
+                ("peran".into(), Value::String("panitia".into())),
+            ]),
+        ];
+
+        let plans = evaluate_batch(&root, 0.0, &rows);
+        assert_eq!(plans.len(), 3);
+
+        let expected = [
+            "Ani Wijaya - PESERTA",
+            "Budi Hartono - NARASUMBER",
+            "Citra Dewi - PANITIA",
+        ];
+        for (plan, exp) in plans.iter().zip(expected.iter()) {
+            let item = plan
+                .items
+                .iter()
+                .find(|i| i.name == "RecipientName")
+                .expect("RecipientName should exist");
+            match &item.body {
+                ResolvedNodeBody::Text(doc) => assert_eq!(doc.plain_text(), *exp),
+                other => panic!("expected Text, got {other:?}"),
+            }
+        }
     }
 }

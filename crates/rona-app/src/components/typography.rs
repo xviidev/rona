@@ -4,7 +4,7 @@ use std::hash::Hash;
 /// Pemilih keluarga font (Default, bawaan Rona, font proyek, dan font sistem).
 pub fn font_family_picker(
     ui: &mut egui::Ui,
-    id_salt: impl Hash,
+    id_salt: impl Hash + std::fmt::Debug,
     width: f32,
     current_family: &mut String,
     project_fonts: &[FontSpec],

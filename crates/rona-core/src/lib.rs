@@ -12,29 +12,29 @@ pub use anim::{
     EasingKind, EvalTransform, Keyframe, LoopMode, MotionPreset, MotionPresetKind, RonaAnimation,
 };
 pub use helpers::{
-    new_circle_layer, new_element_layer, new_image_layer, new_page, new_polygon_layer,
-    new_rect_layer, new_text_layer, node_bounds, node_fill_hex, node_stroke, page_spec,
-    set_node_fill_hex, set_node_stroke,
+    build_caption_clips_from_words, new_circle_layer, new_element_layer, new_image_layer, new_page,
+    new_polygon_layer, new_rect_layer, new_text_layer, node_bounds, node_fill_hex, node_stroke,
+    page_spec, set_node_fill_hex, set_node_stroke, CaptionStyle, WordTimestamp,
 };
 pub use node::{
-    FillRule, MediaFit, RonaBody, ShaderUniform, TextAlign, TextBackground, TextBackgroundMode,
-    TextSpan, TransitionKind, VerticalAlign,
+    FillRule, MediaFit, RonaBody, ShaderUniform, SpanActiveStyle, SpanTiming, TextAlign,
+    TextBackground, TextBackgroundMode, TextDoc, TextSpan, TransitionKind, VerticalAlign,
 };
 pub use package::{
-    default_elements_dir, default_rona_dir, load_rona, load_rona_bytes, save_rona, scan_rona_dir,
-    RonaManifest, RonaPackage, RonaTarget, RONA_EXTENSION,
+    default_elements_dir, default_rona_dir, load_rona, load_rona_bytes, save_rona, save_rona_bytes,
+    scan_rona_dir, RonaManifest, RonaPackage, RonaTarget, CURRENT_SCHEMA_VERSION, RONA_EXTENSION,
 };
 pub use presets::{ColorPaletteSpec, CANVAS_PRESETS, COLOR_PALETTES, DEFAULT_FONT_FAMILIES};
 pub use render::{
-    evaluate_rona, evaluate_rona_with_duration, evaluate_rona_with_packages, AudioMixItem,
-    RenderItem, RenderPlan, ResolvedCanvasBackground, ResolvedMask, ResolvedNodeBody,
+    evaluate_batch, evaluate_rona, evaluate_rona_with_duration, evaluate_rona_with_packages,
+    interpolate_template, AudioMixItem, RenderItem, RenderPlan, ResolvedCanvasBackground,
+    ResolvedMask, ResolvedNodeBody, ResolvedTextDoc, ResolvedTextSpan,
 };
 pub use serde_json;
 pub use style::{
     format_rgba_hex, lerp_hex_color, parse_hex_rgba, Bindable, BlendMode, ColorAdjust, CropRect,
-    DropShadow, FilterEffect, GradientStop, InnerShadow, LineCap, LineJoin, MaskCombineMode,
-    MaskKind, MaskSpec,
-    Paint, ParamDef, ParamKind, RonaStyle, StrokeAlign, StrokeSpec,
+    DropShadow, FilterEffect, GradientStop, InnerShadow, InputDef, InputKind, LineCap, LineJoin,
+    MaskCombineMode, MaskKind, MaskSpec, Paint, RonaStyle, StrokeAlign, StrokeSpec,
 };
 pub use tree::{
     CanvasBackground, CanvasSpec, FontSpec, LayoutAlign, LayoutDirection, LayoutSpec, Rona,

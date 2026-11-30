@@ -7,10 +7,9 @@ license.workspace = true
 
 [dependencies]
 rona-core.workspace = true
-rona-forma.workspace = true
-rona-reel.workspace = true
-rona-still.workspace = true
-rona-spark.workspace = true
+rona-render.workspace = true
+rona-ai.workspace = true
+image.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

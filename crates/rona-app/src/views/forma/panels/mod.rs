@@ -1,4 +1,4 @@
-﻿pub mod assets;
+pub mod assets;
 pub mod content;
 pub mod layers;
 pub mod projects;
@@ -24,7 +24,7 @@ pub fn show(
     panel_content(ui, "forma_panel_scroll", |ui, avail_w| {
         match ui_state.active_section {
             FormaSection::Templates => templates::show(ui, avail_w, workspace, actions),
-            FormaSection::Content => content::show(ui, avail_w, workspace, actions),
+            FormaSection::Content => content::show(ui, avail_w, workspace, media_items, actions),
             FormaSection::Assets => assets::show(ui, avail_w, media_items, elements, actions),
             FormaSection::Text => text::show(ui, avail_w, workspace, actions),
             FormaSection::Shapes => shapes::show(ui, avail_w, workspace, actions),

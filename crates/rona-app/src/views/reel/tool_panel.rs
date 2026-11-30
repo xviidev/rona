@@ -4,14 +4,14 @@ use crate::views::reel::panels;
 use rona_reel::ReelWorkspace;
 
 pub fn show(
-    ctx: &egui::Context,
+    ui: &mut egui::Ui,
     ui_state: &mut ReelUiState,
     workspace: &ReelWorkspace,
     actions: &mut ReelActions,
 ) {
     let mut close = false;
     let title = ui_state.active_section.label();
-    panel(ctx, "reel_tool_panel", title, &mut close, |ui| {
+    panel(ui, "reel_tool_panel", title, &mut close, |ui| {
         show_section_contents(ui, ui_state, workspace, actions);
     });
     if close {

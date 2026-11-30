@@ -14,7 +14,7 @@ use rona_forma::{page_spec, FormaWorkspace};
 
 #[allow(clippy::too_many_arguments)]
 pub fn show(
-    ctx: &egui::Context,
+    ui: &mut egui::Ui,
     status_text: &str,
     ui_state: &mut FormaUiState,
     workspace: &FormaWorkspace,
@@ -23,11 +23,11 @@ pub fn show(
 ) -> FormaActions {
     let mut actions = FormaActions::default();
 
-    if !ctx.wants_keyboard_input() {
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z) && !i.modifiers.shift) {
+    if !ui.ctx().egui_wants_keyboard_input() {
+        if ui.ctx().input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z) && !i.modifiers.shift) {
             actions.undo = true;
         }
-        if ctx.input(|i| {
+        if ui.ctx().input(|i| {
             i.modifiers.command
                 && (i.key_pressed(egui::Key::Y) || (i.modifiers.shift && i.key_pressed(egui::Key::Z)))
         }) {
@@ -41,7 +41,7 @@ pub fn show(
         format!("{}×{}", pw, ph)
     });
     editor_header(
-        ctx,
+        ui,
         "forma_header",
         "Forma",
         size_badge.as_deref(),
@@ -88,12 +88,12 @@ pub fn show(
     );
 
     // 2. Dock + Panel (memakai components::dock & components::panel seperti Reel)
-    dock::show(ctx, ui_state);
+    dock::show(ui, ui_state);
 
     let title = ui_state.active_section.label();
     if ui_state.panel_open {
         let mut close = false;
-        panel(ctx, "forma_tool_panel", title, &mut close, |ui| {
+        panel(ui, "forma_tool_panel", title, &mut close, |ui| {
             panels::show(ui, ui_state, workspace, media_items, elements, &mut actions);
         });
         if close {
@@ -101,7 +101,7 @@ pub fn show(
         }
     }
 
-    canvas::show_page_strip(ctx, workspace, &mut actions);
+    canvas::show_page_strip(ui, workspace, &mut actions);
 
     // 3. Center Interactive Canvas
     egui::CentralPanel::default()
@@ -110,7 +110,7 @@ pub fn show(
                 .fill(theme::CANVAS)
                 .inner_margin(Margin::same(0)),
         )
-        .show(ctx, |ui| {
+        .show(ui, |ui| {
             canvas::show(ui, ui_state, workspace, media_items, elements, &mut actions);
         });
 

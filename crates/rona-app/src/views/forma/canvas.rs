@@ -72,6 +72,7 @@ fn page_visual_hash(
     elements_len: usize,
     fonts: &[rona_core::FontSpec],
     asset_paths: &HashMap<Uuid, PathBuf>,
+    inputs: &HashMap<String, serde_json::Value>,
 ) -> u64 {
     let mut hasher = DefaultHasher::new();
     page.id.hash(&mut hasher);
@@ -115,6 +116,15 @@ fn page_visual_hash(
             asset_paths.get(aid).hash(&mut hasher);
         }
     }
+    let mut sorted_inputs: Vec<(&String, &serde_json::Value)> = inputs.iter().collect();
+    sorted_inputs.sort_by(|a, b| a.0.cmp(b.0));
+    sorted_inputs.len().hash(&mut hasher);
+    for (k, v) in sorted_inputs {
+        k.hash(&mut hasher);
+        if let Ok(vj) = serde_json::to_string(v) {
+            vj.hash(&mut hasher);
+        }
+    }
     hasher.finish()
 }
 
@@ -145,19 +155,19 @@ struct FormaDragState {
 }
 
 pub fn show_page_strip(
-    ctx: &egui::Context,
+    ui: &mut egui::Ui,
     workspace: &FormaWorkspace,
     actions: &mut FormaActions,
 ) {
-    let page_bar = egui::TopBottomPanel::bottom("forma_pages_bar")
-        .exact_height(44.0)
+    let page_bar = egui::Panel::bottom("forma_pages_bar")
+        .exact_size(44.0)
         .show_separator_line(false)
         .frame(
             egui::Frame::NONE
                 .fill(theme::SIDEBAR)
                 .inner_margin(Margin::symmetric(12, 6)),
         )
-        .show(ctx, |ui| {
+        .show(ui, |ui| {
             ui.horizontal(|ui| {
                 for (idx, p) in workspace.pages().iter().enumerate() {
                     let active = idx == workspace.active_page_idx;
@@ -220,7 +230,7 @@ pub fn show_page_strip(
                 }
             });
         });
-    theme::draw_panel_border(ctx, &page_bar.response, theme::EdgeSide::Top);
+    theme::draw_panel_border(ui.ctx(), &page_bar.response, theme::EdgeSide::Top);
 }
 
 pub fn show(
@@ -270,7 +280,6 @@ pub fn show(
                 zoom_req = Some((factor, anchor));
                 ui.input_mut(|i| {
                     i.smooth_scroll_delta.y = 0.0;
-                    i.raw_scroll_delta.y = 0.0;
                 });
             }
         }
@@ -369,6 +378,7 @@ pub fn show(
 
     // Render seluruh halaman aktif sebagai satu komposit GPU terpadu via rona-render
     // (identik 100% dengan export_active_page_png: resolusi penuh, rotasi, flip, fit, corner_radius, crop, stroke, shadow, filter, & blend mode)
+    let eff_inputs = workspace.effective_inputs();
     let page_hash = page_visual_hash(
         page,
         pw,
@@ -379,45 +389,92 @@ pub fn show(
         elements.len(),
         &workspace.root.fonts,
         &asset_paths,
+        &eff_inputs,
     );
-    let needs_render = cache
-        .entry
-        .as_ref()
-        .map(|(h, _)| *h != page_hash)
-        .unwrap_or(true);
-    if needs_render {
+    let gpu_preview_opt: Option<Arc<Mutex<crate::gpu_preview::ZeroCopyGpuPreview>>> = ui
+        .ctx()
+        .data(|d| {
+            d.get_temp::<Arc<Mutex<crate::gpu_preview::ZeroCopyGpuPreview>>>(egui::Id::new(
+                "rona_zero_copy_gpu",
+            ))
+        });
+
+    let zero_copy_tex_id = gpu_preview_opt.and_then(|gpu| {
         let font_bufs = font_bufs_opt.get_or_insert_with(|| cached_forma_font_bytes(workspace));
         let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
-        if let Ok(rgba) = rona_render::render_rona_rgba_scaled(
-            page,
-            0.0,
-            pw,
-            ph,
-            rw,
-            rh,
-            Some(bg_hex),
-            elements,
-            &asset_paths,
-            &font_refs,
-        ) {
-            let img = egui::ColorImage::from_rgba_unmultiplied([rw as usize, rh as usize], &rgba);
-            let tex = ui.ctx().load_texture(
-                format!("forma_page_{}", page.id),
-                img,
-                egui::TextureOptions::LINEAR,
-            );
-            cache.entry = Some((page_hash, tex));
-            ui.ctx().data_mut(|d| d.insert_temp(cache_id, cache.clone()));
-        }
-    }
+        let plan = rona_core::evaluate_rona(page, 0.0, &eff_inputs);
+        let empty_bundled = HashMap::new();
+        let mut guard = gpu.lock().ok()?;
+        guard
+            .render_plan_slot(
+                "forma_page",
+                page_hash,
+                &plan,
+                pw,
+                ph,
+                rw,
+                rh,
+                Some(bg_hex),
+                elements,
+                &asset_paths,
+                &empty_bundled,
+                &font_refs,
+                None,
+            )
+            .map(|(tex_id, _, _)| tex_id)
+    });
 
-    if let Some((_, ref tex)) = cache.entry {
+    if let Some(tex_id) = zero_copy_tex_id {
         cp.image(
-            tex.id(),
+            tex_id,
             canvas_rect,
             egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
             Color32::WHITE,
         );
+    } else {
+        let needs_render = cache
+            .entry
+            .as_ref()
+            .map(|(h, _)| *h != page_hash)
+            .unwrap_or(true);
+        if needs_render {
+            let font_bufs = font_bufs_opt.get_or_insert_with(|| cached_forma_font_bytes(workspace));
+            let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
+            let plan = rona_core::evaluate_rona(page, 0.0, &eff_inputs);
+            let empty_bundled = HashMap::new();
+            if let Ok(rgba) = rona_render::render_plan_rgba_scaled_with_assets(
+                &plan,
+                pw,
+                ph,
+                rw,
+                rh,
+                Some(bg_hex),
+                elements,
+                &asset_paths,
+                &empty_bundled,
+                &font_refs,
+                None,
+            ) {
+                let img =
+                    egui::ColorImage::from_rgba_unmultiplied([rw as usize, rh as usize], &rgba);
+                let tex = ui.ctx().load_texture(
+                    format!("forma_page_{}", page.id),
+                    img,
+                    egui::TextureOptions::LINEAR,
+                );
+                cache.entry = Some((page_hash, tex));
+                ui.ctx().data_mut(|d| d.insert_temp(cache_id, cache.clone()));
+            }
+        }
+
+        if let Some((_, ref tex)) = cache.entry {
+            cp.image(
+                tex.id(),
+                canvas_rect,
+                egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
     }
 
     let mut bboxes: Vec<(Uuid, egui::Rect, f32, f32, f32, f32, f32)> = Vec::new();
@@ -429,40 +486,29 @@ pub fn show(
         if op <= 0.005 {
             continue;
         }
-        let (bw, bh) = if let RonaBody::Text {
-            text,
-            font_family,
-            font_size,
-            font_weight,
-            italic,
-            line_height,
-            align,
-            wrap_width,
-            background,
-            stroke,
-            ..
-        } = &layer.body
-        {
+        let (bw, bh) = if let RonaBody::Text(doc) = &layer.body {
             let font_bufs = font_bufs_opt.get_or_insert_with(|| cached_forma_font_bytes(workspace));
             let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
+            let shown = rona_core::interpolate_template(&doc.plain_text(), &eff_inputs);
             let spec = rona_render::TextStyleSpec {
-                text: text.fallback(),
-                font_family: font_family.fallback(),
-                font_size: (*font_size).max(1.0),
-                line_height: (*line_height).clamp(0.7, 2.5),
-                font_weight: *font_weight,
-                italic: *italic,
-                align: *align,
-                wrap_width: *wrap_width,
+                text: &shown,
+                font_family: &doc.font_family,
+                font_size: doc.font_size.max(1.0),
+                line_height: doc.line_height.clamp(0.7, 2.5),
+                font_weight: doc.font_weight,
+                italic: doc.italic,
+                align: doc.align,
+                wrap_width: doc.wrap_width,
                 color_rgba: [255, 255, 255, 255],
             };
             let m = rona_render::measure_text_layout(&spec, &font_refs);
             if m.width > 1.0 && m.height > 1.0 {
-                let (bg_px, bg_py) = background
+                let (bg_px, bg_py) = doc
+                    .background
                     .as_ref()
                     .map(|bg| (bg.padding_x * 2.0, bg.padding_y * 2.0))
                     .unwrap_or((16.0, 12.0));
-                let st_pad = stroke.as_ref().map(|s| s.width * 2.0).unwrap_or(0.0);
+                let st_pad = doc.stroke.as_ref().map(|s| s.width * 2.0).unwrap_or(0.0);
                 (m.width + bg_px + st_pad, m.height + bg_py + st_pad)
             } else {
                 layer_bounds(layer)

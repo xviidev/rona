@@ -6,14 +6,14 @@ use crate::theme;
 use egui::RichText;
 
 pub fn show(
-    ctx: &egui::Context,
+    ui: &mut egui::Ui,
     status_text: &str,
     export_status: &str,
     is_exporting: bool,
     actions: &mut ReelActions,
 ) {
     editor_header(
-        ctx,
+        ui,
         "reel_header",
         "Reel",
         Some("1080×1920 30 fps"),

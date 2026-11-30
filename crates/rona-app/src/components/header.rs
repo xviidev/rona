@@ -7,7 +7,7 @@ use egui::{CornerRadius, Margin, RichText, Stroke};
 /// Menampilkan tombol Beranda, judul aplikasi, badge spesifikasi kanvas,
 /// serta slot opsional di kiri (setelah badge) dan di kanan (rata kanan).
 pub fn editor_header(
-    ctx: &egui::Context,
+    ui: &mut egui::Ui,
     id: &'static str,
     title: &str,
     badge_text: Option<&str>,
@@ -15,15 +15,15 @@ pub fn editor_header(
     add_left: impl FnOnce(&mut egui::Ui),
     add_right: impl FnOnce(&mut egui::Ui),
 ) {
-    let resp = egui::TopBottomPanel::top(id)
-        .exact_height(52.0)
+    let resp = egui::Panel::top(id)
+        .exact_size(52.0)
         .show_separator_line(false)
         .frame(
             egui::Frame::NONE
                 .fill(theme::SIDEBAR)
                 .inner_margin(Margin::symmetric(16, 8)),
         )
-        .show(ctx, |ui| {
+        .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 if icon_text_button(ui, Icon::ArrowLeft, "Beranda", false, ButtonSize::Medium)
                     .clicked()
@@ -61,5 +61,5 @@ pub fn editor_header(
                 });
             });
         });
-    theme::draw_panel_border(ctx, &resp.response, theme::EdgeSide::Bottom);
+    theme::draw_panel_border(ui.ctx(), &resp.response, theme::EdgeSide::Bottom);
 }

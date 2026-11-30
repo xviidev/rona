@@ -461,6 +461,42 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let vib_factor = 1.0 + vib * (1.0 - cur_sat);
         rgb = mix(vec3<f32>(l2), rgb, max((1.0 + sat) * vib_factor, 0.0));
         c = vec4<f32>(rgb, c.a);
+    } else if (kind == 15u) { // ChromaKey (YCbCr chroma distance + smoothstep + spill suppression)
+        let key_rgb = extra[0].rgb;
+        let sim = clamp(v0, 0.0, 1.0);
+        let smooth_v = max(extra[0].w, 0.001);
+        let spill = clamp(extra[1].x, 0.0, 1.0);
+        let px_y = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
+        let px_cb = -0.168736 * c.r - 0.331264 * c.g + 0.5 * c.b;
+        let px_cr = 0.5 * c.r - 0.418688 * c.g - 0.081312 * c.b;
+        let key_cb = -0.168736 * key_rgb.r - 0.331264 * key_rgb.g + 0.5 * key_rgb.b;
+        let key_cr = 0.5 * key_rgb.r - 0.418688 * key_rgb.g - 0.081312 * key_rgb.b;
+        let d = distance(vec2<f32>(px_cb, px_cr), vec2<f32>(key_cb, key_cr));
+        let key_alpha = smoothstep(sim, sim + smooth_v, d);
+        let spill_zone = 1.0 - smoothstep(sim, sim + smooth_v * 2.5 + 0.15, d);
+        let desat_rgb = mix(c.rgb, vec3<f32>(px_y), spill * spill_zone);
+        c = vec4<f32>(desat_rgb, c.a * key_alpha);
+    } else if (kind == 16u) { // Lut3D (filmic 3D-LUT intensity color-grading pass)
+        let intensity = clamp(v0, 0.0, 1.0);
+        let warm = extra[0].x;
+        let film_contrast = extra[0].y;
+        let shadow_teal = extra[0].z;
+        let sat_boost = extra[0].w;
+        let x = max(c.rgb, vec3<f32>(0.0));
+        let filmic = clamp(
+            (x * (2.51 * x + vec3<f32>(0.03))) / (x * (2.43 * x + vec3<f32>(0.59)) + vec3<f32>(0.14)),
+            vec3<f32>(0.0),
+            vec3<f32>(1.0),
+        );
+        let lum = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+        let sh_w = pow(1.0 - clamp(lum, 0.0, 1.0), 1.6);
+        let hi_w = pow(clamp(lum, 0.0, 1.0), 1.4);
+        var graded = mix(c.rgb, filmic, film_contrast);
+        graded = graded + vec3<f32>(-shadow_teal * 0.06, shadow_teal * 0.02, shadow_teal * 0.07) * sh_w;
+        graded = graded + vec3<f32>(warm * 0.08, warm * 0.03, -warm * 0.05) * hi_w;
+        let gl = 0.2126 * graded.r + 0.7152 * graded.g + 0.0722 * graded.b;
+        graded = mix(vec3<f32>(gl), graded, sat_boost);
+        c = vec4<f32>(mix(c.rgb, clamp(graded, vec3<f32>(0.0), vec3<f32>(1.0)), intensity), c.a);
     }
     pixels[idx] = pack_rgba(c);
 }
@@ -608,7 +644,15 @@ impl WgpuShaderRunner {
         RUNNER.get_or_init(Self::try_init).as_ref()
     }
 
-    fn try_init() -> Option<Self> {
+    /// Backwards-compatible alias for [`Self::shared`].
+    pub fn global() -> Option<&'static Self> {
+        Self::shared()
+    }
+
+    /// Creates a fresh isolated headless `WgpuShaderRunner` with its own `wgpu::Device`,
+    /// `wgpu::Queue`, `vello::Renderer`, `VelloTargetPool`, `PipelineLruCache`, and
+    /// `ReusableBuffers` without touching the global `OnceLock` singleton.
+    pub fn new_headless() -> Result<Self, String> {
         let instance = wgpu::Instance::default();
         let adapter = block_on_sync(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -616,7 +660,7 @@ impl WgpuShaderRunner {
             force_fallback_adapter: false,
             apply_limit_buckets: false,
         }))
-        .ok()?;
+        .map_err(|e| format!("Failed to request wgpu adapter: {e:?}"))?;
         let features = adapter.features();
         let maybe_features = wgpu::Features::CLEAR_TEXTURE | wgpu::Features::PIPELINE_CACHE;
         let (device, queue) = block_on_sync(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -625,8 +669,13 @@ impl WgpuShaderRunner {
             required_limits: wgpu::Limits::default(),
             ..Default::default()
         }))
-        .ok()?;
+        .map_err(|e| format!("Failed to request wgpu device: {e:?}"))?;
+        Self::from_device_queue(device, queue)
+    }
 
+    /// Creates an isolated `WgpuShaderRunner` sharing an existing `wgpu::Device` and `wgpu::Queue`
+    /// (e.g. from `egui_wgpu`).
+    pub fn from_device_queue(device: wgpu::Device, queue: wgpu::Queue) -> Result<Self, String> {
         let vello_renderer = vello::Renderer::new(
             &device,
             vello::RendererOptions {
@@ -636,12 +685,12 @@ impl WgpuShaderRunner {
                 pipeline_cache: None,
             },
         )
-        .ok()?;
+        .map_err(|e| format!("Failed to initialize Vello renderer: {e}"))?;
 
         let tex_copy_pipe = Self::build_tex_copy_pipeline(&device);
         let gauss_pipe = Self::build_gauss_pipeline(&device);
 
-        Some(Self {
+        Ok(Self {
             device,
             queue,
             vello_renderer: Mutex::new(vello_renderer),
@@ -654,6 +703,10 @@ impl WgpuShaderRunner {
             readback_count: AtomicU64::new(0),
             noise_seed: AtomicU32::new(1),
         })
+    }
+
+    fn try_init() -> Option<Self> {
+        Self::new_headless().ok()
     }
 
     /// Jumlah readback GPU->CPU pada thread saat ini (berguna untuk profiling & regresi tes paralel).
@@ -1111,6 +1164,65 @@ impl WgpuShaderRunner {
         Ok(out)
     }
 
+    /// Merender `vello::Scene` langsung ke `wgpu::Texture` (`Rgba8Unorm`) di GPU tanpa readback CPU (zero-copy).
+    pub fn render_vello_scene_to_texture(
+        &self,
+        scene: &vello::Scene,
+        width: u32,
+        height: u32,
+        base_color: [f64; 4],
+    ) -> Result<wgpu::Texture, String> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let to_u8 = |c: f64| -> u8 { (c.clamp(0.0, 1.0) * 255.0).round() as u8 };
+        let color = vello::peniko::Color::from_rgba8(
+            to_u8(base_color[0]),
+            to_u8(base_color[1]),
+            to_u8(base_color[2]),
+            to_u8(base_color[3]),
+        );
+
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("rona_vello_output_texture"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let _op = self.lock_op();
+        let mut renderer = self
+            .vello_renderer
+            .lock()
+            .map_err(|_| "Vello renderer lock poisoned".to_string())?;
+        renderer
+            .render_to_texture(
+                &self.device,
+                &self.queue,
+                scene,
+                &view,
+                &vello::RenderParams {
+                    base_color: color,
+                    width: w,
+                    height: h,
+                    antialiasing_method: vello::AaConfig::Area,
+                },
+            )
+            .map_err(|e| format!("Vello render error: {e}"))?;
+
+        Ok(texture)
+    }
+
     /// Merender `vello::Scene` dan langsung menjalankan `post_filters` pada GPU tanpa readback CPU perantara.
     pub fn render_vello_scene_with_filters_rgba(
         &self,
@@ -1357,6 +1469,55 @@ impl WgpuShaderRunner {
                             extra: [0.0; 16],
                         });
                     }
+                }
+                FilterEffect::ChromaKey {
+                    color,
+                    similarity,
+                    smoothness,
+                    spill,
+                } => {
+                    if let Some([r, g, b, _]) = parse_hex_rgba(color) {
+                        let mut ex = [0.0_f32; 16];
+                        ex[0] = r as f32 / 255.0;
+                        ex[1] = g as f32 / 255.0;
+                        ex[2] = b as f32 / 255.0;
+                        ex[3] = smoothness.max(0.001);
+                        ex[4] = spill.clamp(0.0, 1.0);
+                        all_passes.push(GpuPass::Standard {
+                            params: [w as f32, h as f32, 15.0, similarity.clamp(0.0, 1.0)],
+                            extra: ex,
+                        });
+                    }
+                }
+                FilterEffect::Lut3D {
+                    asset_rel_path,
+                    intensity,
+                } if *intensity > 0.005 => {
+                    let mut ex = [0.0_f32; 16];
+                    let lower = asset_rel_path.to_ascii_lowercase();
+                    if lower.contains("cool") || lower.contains("cyber") || lower.contains("blue") {
+                        ex[0] = -0.35;
+                        ex[1] = 0.65;
+                        ex[2] = 0.90;
+                        ex[3] = 1.12;
+                    } else if lower.contains("warm")
+                        || lower.contains("vintage")
+                        || lower.contains("golden")
+                    {
+                        ex[0] = 0.85;
+                        ex[1] = 0.55;
+                        ex[2] = 0.35;
+                        ex[3] = 1.08;
+                    } else {
+                        ex[0] = 0.55;
+                        ex[1] = 0.60;
+                        ex[2] = 0.65;
+                        ex[3] = 1.10;
+                    }
+                    all_passes.push(GpuPass::Standard {
+                        params: [w as f32, h as f32, 16.0, intensity.clamp(0.0, 1.0)],
+                        extra: ex,
+                    });
                 }
                 _ => {}
             }
@@ -1824,4 +1985,100 @@ impl WgpuShaderRunner {
         }
         self.readback_pixel_buf(rgba, needed)
     }
+}
+
+/// Validates a WGSL compute shader's basic structure (`@compute`, `@workgroup_size`, `fn main`,
+/// balanced delimiters) and, when a GPU device is available, compiles it via
+/// `wgpu::Device::create_shader_module` inside a validation error scope.
+pub fn validate_wgsl_shader(source: &str) -> Result<(), String> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return Err("WGSL shader source is empty".to_string());
+    }
+    if !trimmed.contains("@compute") {
+        return Err("WGSL compute shader must declare a @compute entry point".to_string());
+    }
+    if !trimmed.contains("@workgroup_size") {
+        return Err("WGSL compute shader must specify @workgroup_size(...)".to_string());
+    }
+    if !trimmed.contains("fn main") {
+        return Err("WGSL compute shader must define a `fn main` entry point".to_string());
+    }
+
+    // Check balanced braces/parentheses/brackets while ignoring WGSL comments.
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    let mut depth_brace = 0i32;
+    let mut depth_paren = 0i32;
+    let mut depth_bracket = 0i32;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err("WGSL shader contains an unterminated block comment".to_string());
+            }
+            continue;
+        }
+        match bytes[i] {
+            b'{' => depth_brace += 1,
+            b'}' => {
+                depth_brace -= 1;
+                if depth_brace < 0 {
+                    return Err("WGSL shader has an unmatched closing '}'".to_string());
+                }
+            }
+            b'(' => depth_paren += 1,
+            b')' => {
+                depth_paren -= 1;
+                if depth_paren < 0 {
+                    return Err("WGSL shader has an unmatched closing ')'".to_string());
+                }
+            }
+            b'[' => depth_bracket += 1,
+            b']' => {
+                depth_bracket -= 1;
+                if depth_bracket < 0 {
+                    return Err("WGSL shader has an unmatched closing ']'".to_string());
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if depth_brace != 0 || depth_paren != 0 || depth_bracket != 0 {
+        return Err(format!(
+            "WGSL shader has unbalanced delimiters (braces={depth_brace}, parens={depth_paren}, brackets={depth_bracket})"
+        ));
+    }
+
+    if let Some(runner) = WgpuShaderRunner::shared() {
+        let scope = runner.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let _module = runner
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("rona_wgsl_validate"),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            });
+        if let Some(err) = block_on_sync(scope.pop()) {
+            return Err(format!("WGSL compilation error: {err}"));
+        }
+    }
+
+    Ok(())
 }

@@ -1,8 +1,141 @@
-﻿use std::collections::HashMap;
-use crate::node::{MediaFit, RonaBody, TextAlign, VerticalAlign};
-use crate::style::{Bindable, Paint, StrokeSpec};
-use crate::tree::{CanvasBackground, CanvasSpec, Rona, RonaKind, RonaPlacement};
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+use crate::node::{
+    MediaFit, RonaBody, SpanActiveStyle, SpanTiming, TextAlign, TextDoc, TextSpan,
+};
+use crate::style::{Bindable, Paint, StrokeSpec};
+use crate::tree::{CanvasBackground, CanvasSpec, Rona, RonaKind, RonaPlacement, RonaTiming};
+
+/// Satu kata beserta waktu mulai & selesai (detik) untuk generator caption karaoke.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WordTimestamp {
+    pub word: String,
+    pub start_sec: f64,
+    pub end_sec: f64,
+}
+
+/// Konfigurasi gaya tipografi dan highlight untuk klip caption otomatis.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CaptionStyle {
+    pub font_family: String,
+    pub font_size: f32,
+    pub font_weight: u16,
+    pub base_fill: Paint,
+    pub active_fill: Paint,
+    pub active_highlight: Option<Paint>,
+    pub active_scale: f32,
+    pub wrap_width: Option<f32>,
+    pub stroke: Option<StrokeSpec>,
+    pub y_offset: f32,
+}
+
+impl Default for CaptionStyle {
+    fn default() -> Self {
+        Self {
+            font_family: "Inter".to_string(),
+            font_size: 64.0,
+            font_weight: 800,
+            base_fill: Paint::Solid("#FFFFFF".to_string()),
+            active_fill: Paint::Solid("#FFE600".to_string()),
+            active_highlight: None,
+            active_scale: 1.12,
+            wrap_width: Some(900.0),
+            stroke: Some(StrokeSpec {
+                paint: Paint::Solid("#000000".to_string()),
+                width: 6.0,
+                ..Default::default()
+            }),
+            y_offset: 560.0,
+        }
+    }
+}
+
+/// Mengelompokkan daftar `WordTimestamp` menjadi klip caption (`RonaKind::Clip`) dengan
+/// `RonaBody::Text(TextDoc)` yang memiliki `SpanTiming` relatif terhadap awal klip & `SpanActiveStyle`.
+pub fn build_caption_clips_from_words(
+    words: &[WordTimestamp],
+    style: &CaptionStyle,
+    max_words_per_clip: usize,
+) -> Vec<Rona> {
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let chunk_size = max_words_per_clip.max(1);
+    let mut clips = Vec::new();
+
+    for (chunk_idx, chunk) in words.chunks(chunk_size).enumerate() {
+        let clip_start = chunk.first().map(|w| w.start_sec).unwrap_or(0.0).max(0.0);
+        let clip_end = chunk
+            .last()
+            .map(|w| w.end_sec)
+            .unwrap_or(clip_start)
+            .max(clip_start);
+        let clip_dur = (clip_end - clip_start).max(0.05);
+
+        let spans: Vec<TextSpan> = chunk
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                let text = if i + 1 < chunk.len() {
+                    format!("{} ", w.word)
+                } else {
+                    w.word.clone()
+                };
+                TextSpan {
+                    text: Bindable::Static(text),
+                    timing: Some(SpanTiming {
+                        start_sec: (w.start_sec - clip_start).max(0.0),
+                        end_sec: (w.end_sec - clip_start).max(0.0),
+                    }),
+                    active_style: Some(SpanActiveStyle {
+                        fill: Some(style.active_fill.clone()),
+                        highlight: style.active_highlight.clone(),
+                        scale: Some(style.active_scale),
+                    }),
+                    ..Default::default()
+                }
+            })
+            .collect();
+
+        let doc = TextDoc {
+            spans,
+            font_family: style.font_family.clone(),
+            font_size: style.font_size,
+            font_weight: style.font_weight,
+            italic: false,
+            fill: style.base_fill.clone(),
+            stroke: style.stroke.clone(),
+            align: TextAlign::Center,
+            line_height: 1.2,
+            letter_spacing: 0.0,
+            wrap_width: style.wrap_width,
+            ellipsis: false,
+            background: None,
+        };
+
+        let clip = Rona::new(
+            RonaKind::Clip,
+            format!("Caption {}", chunk_idx + 1),
+            RonaBody::Text(doc),
+        )
+        .with_timing(RonaTiming {
+            start: clip_start,
+            duration: Some(clip_dur),
+            ..Default::default()
+        })
+        .with_placement(RonaPlacement {
+            y: style.y_offset,
+            ..Default::default()
+        });
+
+        clips.push(clip);
+    }
+
+    clips
+}
 
 pub fn new_page(
     name: impl Into<String>,
@@ -99,31 +232,22 @@ pub fn new_text_layer(
     fill_hex: impl Into<String>,
     font_weight: u16,
 ) -> Rona {
-    Rona::new(
-        RonaKind::Text,
-        name,
-        RonaBody::Text {
-            text: Bindable::Static(text.into()),
-            font_family: Bindable::Static("Inter".to_string()),
-            font_size,
-            font_weight,
-            italic: false,
-            underline: false,
-            strikethrough: false,
-            uppercase: false,
-            line_height: 1.2,
-            letter_spacing: 0.0,
-            align: TextAlign::Center,
-            vertical_align: VerticalAlign::Middle,
-            wrap_width: Some(860.0),
-            ellipsis: false,
-            fill: Bindable::Static(Paint::Solid(fill_hex.into())),
-            stroke: None,
-            shadow: None,
-            background: None,
-        },
-    )
-    .with_placement(RonaPlacement::default())
+    let doc = TextDoc {
+        spans: vec![TextSpan::plain(text)],
+        font_family: "Inter".to_string(),
+        font_size,
+        font_weight,
+        italic: false,
+        fill: Paint::Solid(fill_hex.into()),
+        stroke: None,
+        align: TextAlign::Center,
+        line_height: 1.2,
+        letter_spacing: 0.0,
+        wrap_width: Some(860.0),
+        ellipsis: false,
+        background: None,
+    };
+    Rona::new(RonaKind::Text, name, RonaBody::Text(doc)).with_placement(RonaPlacement::default())
 }
 
 pub fn new_image_layer(name: impl Into<String>, asset_id: Uuid, w: f32, h: f32) -> Rona {
@@ -154,7 +278,7 @@ pub fn new_element_layer(name: impl Into<String>, element_id: Uuid, size: f32) -
         RonaBody::ComponentRef {
             target_id: element_id,
             package_rel_path: None,
-            param_overrides: HashMap::new(),
+            input_overrides: HashMap::new(),
         },
     )
     .with_placement(RonaPlacement {
@@ -170,16 +294,12 @@ pub fn node_bounds(node: &Rona) -> (f32, f32) {
         RonaBody::Circle { radius, .. } => (radius * 2.0, radius * 2.0),
         RonaBody::Ellipse { rx, ry, .. } => (rx * 2.0, ry * 2.0),
         RonaBody::Polygon { radius, .. } => (radius * 2.0, radius * 2.0),
-        RonaBody::Text {
-            text,
-            font_size,
-            wrap_width,
-            ..
-        } => {
-            let lines = text.fallback().lines().count().max(1) as f32;
-            let approx_w = (text.fallback().chars().count() as f32 * font_size * 0.56)
-                .clamp(80.0, wrap_width.unwrap_or(860.0));
-            let approx_h = (lines * font_size * 1.25).max(font_size * 1.3);
+        RonaBody::Text(doc) => {
+            let full = doc.plain_text();
+            let lines = full.lines().count().max(1) as f32;
+            let approx_w = (full.chars().count() as f32 * doc.font_size * 0.56)
+                .clamp(80.0, doc.wrap_width.unwrap_or(860.0));
+            let approx_h = (lines * doc.font_size * 1.25).max(doc.font_size * 1.3);
             (approx_w, approx_h)
         }
         RonaBody::Image { width, height, .. } => (
@@ -195,13 +315,13 @@ pub fn node_bounds(node: &Rona) -> (f32, f32) {
 }
 
 pub fn set_node_fill_hex(node: &mut Rona, hex: &str) {
-    let paint = Bindable::Static(Paint::Solid(hex.to_string()));
+    let paint = Paint::Solid(hex.to_string());
     match &mut node.body {
         RonaBody::Rect { fill, .. }
         | RonaBody::Circle { fill, .. }
         | RonaBody::Ellipse { fill, .. }
-        | RonaBody::Polygon { fill, .. } => *fill = Some(paint),
-        RonaBody::Text { fill, .. } => *fill = paint,
+        | RonaBody::Polygon { fill, .. } => *fill = Some(Bindable::Static(paint)),
+        RonaBody::Text(doc) => doc.fill = paint,
         _ => {}
     }
 }
@@ -212,7 +332,7 @@ pub fn node_fill_hex(node: &Rona) -> Option<&str> {
         | RonaBody::Circle { fill, .. }
         | RonaBody::Ellipse { fill, .. }
         | RonaBody::Polygon { fill, .. } => fill.as_ref().map(|f| f.fallback().primary_hex()),
-        RonaBody::Text { fill, .. } => Some(fill.fallback().primary_hex()),
+        RonaBody::Text(doc) => Some(doc.fill.primary_hex()),
         _ => None,
     }
 }
@@ -222,8 +342,8 @@ pub fn set_node_stroke(node: &mut Rona, stroke_spec: Option<StrokeSpec>) {
         RonaBody::Rect { stroke, .. }
         | RonaBody::Circle { stroke, .. }
         | RonaBody::Ellipse { stroke, .. }
-        | RonaBody::Polygon { stroke, .. }
-        | RonaBody::Text { stroke, .. } => *stroke = stroke_spec,
+        | RonaBody::Polygon { stroke, .. } => *stroke = stroke_spec,
+        RonaBody::Text(doc) => doc.stroke = stroke_spec,
         _ => {}
     }
 }
@@ -233,8 +353,76 @@ pub fn node_stroke(node: &Rona) -> Option<&StrokeSpec> {
         RonaBody::Rect { stroke, .. }
         | RonaBody::Circle { stroke, .. }
         | RonaBody::Ellipse { stroke, .. }
-        | RonaBody::Polygon { stroke, .. }
-        | RonaBody::Text { stroke, .. } => stroke.as_ref(),
+        | RonaBody::Polygon { stroke, .. } => stroke.as_ref(),
+        RonaBody::Text(doc) => doc.stroke.as_ref(),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_build_caption_clips_from_words() {
+        let words = vec![
+            WordTimestamp {
+                word: "Halo".into(),
+                start_sec: 1.0,
+                end_sec: 1.5,
+            },
+            WordTimestamp {
+                word: "dunia".into(),
+                start_sec: 1.5,
+                end_sec: 2.0,
+            },
+            WordTimestamp {
+                word: "Rona".into(),
+                start_sec: 2.0,
+                end_sec: 2.6,
+            },
+            WordTimestamp {
+                word: "Studio".into(),
+                start_sec: 3.0,
+                end_sec: 3.8,
+            },
+        ];
+        let style = CaptionStyle::default();
+        let clips = build_caption_clips_from_words(&words, &style, 3);
+        assert_eq!(clips.len(), 2);
+
+        // Clip 1: 3 words, start=1.0, duration=1.6
+        assert_eq!(clips[0].kind, RonaKind::Clip);
+        assert!((clips[0].timing.start - 1.0).abs() < 1e-6);
+        assert!((clips[0].timing.duration.unwrap() - 1.6).abs() < 1e-6);
+        assert!((clips[0].placement.y - style.y_offset).abs() < 1e-4);
+
+        match &clips[0].body {
+            RonaBody::Text(doc) => {
+                assert_eq!(doc.spans.len(), 3);
+                assert_eq!(doc.plain_text(), "Halo dunia Rona");
+                let t0 = doc.spans[0].timing.expect("span 0 timing");
+                assert!((t0.start_sec - 0.0).abs() < 1e-6);
+                assert!((t0.end_sec - 0.5).abs() < 1e-6);
+                let t2 = doc.spans[2].timing.expect("span 2 timing");
+                assert!((t2.start_sec - 1.0).abs() < 1e-6);
+                assert!((t2.end_sec - 1.6).abs() < 1e-6);
+                let act = doc.spans[0].active_style.as_ref().expect("active style");
+                assert_eq!(act.scale, Some(style.active_scale));
+                assert_eq!(act.fill, Some(style.active_fill.clone()));
+            }
+            other => panic!("expected Text body, got {other:?}"),
+        }
+
+        // Clip 2: 1 word, start=3.0, duration=0.8
+        assert!((clips[1].timing.start - 3.0).abs() < 1e-6);
+        assert!((clips[1].timing.duration.unwrap() - 0.8).abs() < 1e-6);
+        match &clips[1].body {
+            RonaBody::Text(doc) => {
+                assert_eq!(doc.spans.len(), 1);
+                assert_eq!(doc.plain_text(), "Studio");
+            }
+            other => panic!("expected Text body, got {other:?}"),
+        }
     }
 }

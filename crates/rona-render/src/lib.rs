@@ -1,5 +1,7 @@
 ﻿pub mod gpu;
 pub mod svg;
+pub use gpu::validate_wgsl_shader;
+pub use wgpu;
 
 pub mod text;
 pub use text::{
@@ -13,7 +15,8 @@ pub use svg::{
 use rona_core::{
     evaluate_rona, evaluate_rona_with_duration, parse_hex_rgba, BlendMode, DropShadow, FillRule,
     FilterEffect, LineCap, LineJoin, MediaFit, Paint, RenderItem, RenderPlan, ResolvedNodeBody,
-    Rona, RonaPackage, StrokeAlign, StrokeSpec, TextAlign, TextBackgroundMode, TransitionKind,
+    ResolvedTextDoc, ResolvedTextSpan, Rona, RonaPackage, StrokeAlign, StrokeSpec, TextAlign,
+    TextBackgroundMode, TransitionKind,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -155,7 +158,7 @@ pub fn render_text_rgba(
     Some(tr.render_text_rgba(spec, pad_x, pad_y))
 }
 
-/// Membundel byte font sistem yang dipakai oleh node `Text`/`RichText` ke `pkg.assets` dan `pkg.root.fonts`
+/// Membundel byte font sistem yang dipakai oleh node `Text` (`TextDoc`) ke `pkg.assets` dan `pkg.root.fonts`
 /// agar file `.rona` tetap portabel lintas-OS (Windows <-> Android).
 pub fn bundle_used_fonts(pkg: &mut RonaPackage) {
     fn push_face(out: &mut Vec<(String, bool, bool)>, fam: &str, bold: bool, italic: bool) {
@@ -169,30 +172,15 @@ pub fn bundle_used_fonts(pkg: &mut RonaPackage) {
     }
 
     fn collect_faces(node: &Rona, out: &mut Vec<(String, bool, bool)>) {
-        match &node.body {
-            rona_core::RonaBody::Text {
-                font_family,
-                font_weight,
-                italic,
-                ..
-            } => {
-                push_face(out, font_family.fallback(), *font_weight >= 600, *italic);
+        if let rona_core::RonaBody::Text(doc) = &node.body {
+            let base_fam = doc.font_family.trim();
+            push_face(out, base_fam, doc.font_weight >= 600, doc.italic);
+            for sp in &doc.spans {
+                let fam = sp.font_family.as_deref().unwrap_or(base_fam);
+                let bold = sp.font_weight.unwrap_or(doc.font_weight) >= 600;
+                let italic = sp.italic || doc.italic;
+                push_face(out, fam, bold, italic);
             }
-            rona_core::RonaBody::RichText {
-                font_family, spans, ..
-            } => {
-                let base_fam = font_family.trim();
-                if spans.is_empty() {
-                    push_face(out, base_fam, false, false);
-                } else {
-                    for sp in spans {
-                        let fam = sp.font_family.as_deref().unwrap_or(base_fam);
-                        let bold = sp.font_weight.unwrap_or(400) >= 600;
-                        push_face(out, fam, bold, sp.italic);
-                    }
-                }
-            }
-            _ => {}
         }
         for child in &node.children {
             collect_faces(child, out);
@@ -448,9 +436,201 @@ pub fn render_plan_rgba_scaled_with_assets(
     )
 }
 
-/// Sama seperti `render_plan_rgba_scaled_with_assets`, dengan dukungan `CustomNodeRenderer` untuk `ResolvedNodeBody::Custom`.
+/// Kesalahan yang dihasilkan oleh [`RenderContext`].
+#[derive(Debug, thiserror::Error)]
+pub enum RenderError {
+    #[error("GPU renderer unavailable: {0}")]
+    GpuUnavailable(String),
+    #[error("GPU render error: {0}")]
+    Gpu(String),
+}
+
+impl From<String> for RenderError {
+    fn from(msg: String) -> Self {
+        Self::Gpu(msg)
+    }
+}
+
+/// Konteks render per-sesi yang memiliki `WgpuShaderRunner` dan `TextRenderer` terisolasi
+/// sehingga sesi paralel (misalnya Live Preview dan background Export) tidak saling berebut lock global.
+pub struct RenderContext {
+    runner: Option<gpu::WgpuShaderRunner>,
+    text: text::TextRenderer,
+}
+
+impl RenderContext {
+    /// Membuat sesi render headless baru dengan `wgpu::Device`, `wgpu::Queue`, `vello::Renderer`,
+    /// dan `TextRenderer` terisolasi tanpa menyentuh singleton global.
+    pub fn new_headless() -> Result<Self, RenderError> {
+        let runner =
+            gpu::WgpuShaderRunner::new_headless().map_err(RenderError::GpuUnavailable)?;
+        Ok(Self {
+            runner: Some(runner),
+            text: text::TextRenderer::new(),
+        })
+    }
+
+    /// Membuat sesi render terisolasi yang berbagi `wgpu::Device` dan `wgpu::Queue` eksternal
+    /// (misalnya dari `egui_wgpu`).
+    pub fn from_wgpu(device: wgpu::Device, queue: wgpu::Queue) -> Result<Self, RenderError> {
+        let runner = gpu::WgpuShaderRunner::from_device_queue(device, queue)
+            .map_err(RenderError::GpuUnavailable)?;
+        Ok(Self {
+            runner: Some(runner),
+            text: text::TextRenderer::new(),
+        })
+    }
+
+    fn ensure_session_fonts(&mut self, custom_fonts: &[&[u8]]) {
+        for &bytes in custom_fonts {
+            if !bytes.is_empty() {
+                self.text.load_font_bytes(bytes);
+            }
+        }
+    }
+
+    /// Merender `RenderPlan` ke buffer piksel RGBA8 menggunakan runner dan text renderer terisolasi milik sesi ini.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_plan_rgba_scaled_with_custom(
+        &mut self,
+        plan: &RenderPlan,
+        doc_w: u32,
+        doc_h: u32,
+        out_w: u32,
+        out_h: u32,
+        bg_hex: Option<&str>,
+        elements: &[RonaPackage],
+        asset_paths: &HashMap<Uuid, PathBuf>,
+        bundled_assets: &HashMap<String, Vec<u8>>,
+        custom_fonts: &[&[u8]],
+        frames: Option<&mut dyn FrameProvider>,
+        custom: Option<&dyn CustomNodeRenderer>,
+    ) -> Result<Vec<u8>, RenderError> {
+        self.ensure_session_fonts(custom_fonts);
+        let runner = self
+            .runner
+            .as_ref()
+            .ok_or_else(|| RenderError::GpuUnavailable("GPU runner not initialized".to_string()))?;
+        let mut text_opt = Some(&mut self.text);
+        let w = out_w.max(1);
+        let h = out_h.max(1);
+        match build_plan_scene(
+            plan,
+            doc_w,
+            doc_h,
+            out_w,
+            out_h,
+            bg_hex,
+            elements,
+            asset_paths,
+            bundled_assets,
+            frames,
+            custom,
+            runner,
+            &mut text_opt,
+            true,
+        )? {
+            BuiltScene::PreRenderedRgba(rgba) => Ok(rgba),
+            BuiltScene::Scene {
+                scene,
+                base_color_rgba,
+            } => {
+                let base_color = Color::from_rgba8(
+                    base_color_rgba[0],
+                    base_color_rgba[1],
+                    base_color_rgba[2],
+                    base_color_rgba[3],
+                );
+                runner
+                    .render_vello_scene_rgba(&scene, w, h, base_color, &[])
+                    .map_err(RenderError::Gpu)
+            }
+        }
+    }
+
+    /// Merender `RenderPlan` langsung ke `wgpu::Texture` (`Rgba8Unorm`) di GPU tanpa readback CPU (zero-copy).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_plan_to_texture(
+        &mut self,
+        plan: &RenderPlan,
+        doc_w: u32,
+        doc_h: u32,
+        out_w: u32,
+        out_h: u32,
+        bg_hex: Option<&str>,
+        elements: &[RonaPackage],
+        asset_paths: &HashMap<Uuid, PathBuf>,
+        bundled_assets: &HashMap<String, Vec<u8>>,
+        custom_fonts: &[&[u8]],
+        frames: Option<&mut dyn FrameProvider>,
+        custom: Option<&dyn CustomNodeRenderer>,
+    ) -> Result<wgpu::Texture, RenderError> {
+        self.ensure_session_fonts(custom_fonts);
+        let runner = self
+            .runner
+            .as_ref()
+            .ok_or_else(|| RenderError::GpuUnavailable("GPU runner not initialized".to_string()))?;
+        let mut text_opt = Some(&mut self.text);
+        let w = out_w.max(1);
+        let h = out_h.max(1);
+        match build_plan_scene(
+            plan,
+            doc_w,
+            doc_h,
+            out_w,
+            out_h,
+            bg_hex,
+            elements,
+            asset_paths,
+            bundled_assets,
+            frames,
+            custom,
+            runner,
+            &mut text_opt,
+            false,
+        )? {
+            BuiltScene::Scene {
+                scene,
+                base_color_rgba,
+            } => {
+                let base_color = [
+                    base_color_rgba[0] as f64 / 255.0,
+                    base_color_rgba[1] as f64 / 255.0,
+                    base_color_rgba[2] as f64 / 255.0,
+                    base_color_rgba[3] as f64 / 255.0,
+                ];
+                runner
+                    .render_vello_scene_to_texture(&scene, w, h, base_color)
+                    .map_err(RenderError::Gpu)
+            }
+            BuiltScene::PreRenderedRgba(_) => {
+                Err(RenderError::Gpu("Unexpected RGBA shortcut in texture render".to_string()))
+            }
+        }
+    }
+}
+
+fn with_text_renderer<R>(
+    text_renderer: &mut Option<&mut text::TextRenderer>,
+    f: impl FnOnce(&mut text::TextRenderer) -> R,
+) -> Option<R> {
+    if let Some(tr) = text_renderer.as_deref_mut() {
+        Some(f(tr))
+    } else {
+        TextRenderer::shared().lock().ok().map(|mut tr| f(&mut tr))
+    }
+}
+
+enum BuiltScene {
+    Scene {
+        scene: vello::Scene,
+        base_color_rgba: [u8; 4],
+    },
+    PreRenderedRgba(Vec<u8>),
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn render_plan_rgba_scaled_with_custom(
+fn build_plan_scene(
     plan: &RenderPlan,
     doc_w: u32,
     doc_h: u32,
@@ -460,15 +640,12 @@ pub fn render_plan_rgba_scaled_with_custom(
     elements: &[RonaPackage],
     asset_paths: &HashMap<Uuid, PathBuf>,
     bundled_assets: &HashMap<String, Vec<u8>>,
-    custom_fonts: &[&[u8]],
     mut frames: Option<&mut dyn FrameProvider>,
     custom_renderer: Option<&dyn CustomNodeRenderer>,
-) -> Result<Vec<u8>, String> {
-    let runner = gpu::WgpuShaderRunner::shared()
-        .ok_or_else(|| "GPU renderer (wgpu + vello) tidak tersedia pada perangkat ini".to_string())?;
-
-    ensure_custom_fonts_loaded(custom_fonts);
-
+    runner: &gpu::WgpuShaderRunner,
+    text_renderer: &mut Option<&mut text::TextRenderer>,
+    allow_rgba_shortcut: bool,
+) -> Result<BuiltScene, String> {
     let dw = doc_w.max(1);
     let dh = doc_h.max(1);
     let w = out_w.max(1);
@@ -476,15 +653,12 @@ pub fn render_plan_rgba_scaled_with_custom(
     let sx_scale = w as f32 / dw as f32;
     let sy_scale = h as f32 / dh as f32;
 
-    let mut base_color = bg_hex
-        .and_then(parse_hex_rgba)
-        .map(|[r, g, b, a]| Color::from_rgba8(r, g, b, a))
-        .unwrap_or(Color::TRANSPARENT);
+    let mut base_color_rgba = bg_hex.and_then(parse_hex_rgba).unwrap_or([0, 0, 0, 0]);
 
     let opaque_tr_idx = plan.items.iter().rposition(|it| {
         matches!(it.body, ResolvedNodeBody::Transition { .. })
             && it.opacity >= 0.996
-            && effective_blend_mode(it) == BlendMode::Normal
+            && it.style.blend_mode == BlendMode::Normal
             && it.filters.is_empty()
     });
 
@@ -509,6 +683,7 @@ pub fn render_plan_rgba_scaled_with_custom(
                 bundled_assets,
                 &mut frames,
                 custom_renderer,
+                text_renderer,
             )?;
             scene_has_content = true;
         }
@@ -586,6 +761,12 @@ pub fn render_plan_rgba_scaled_with_custom(
                             _ => {}
                         }
                     }
+                    let base_color = Color::from_rgba8(
+                        base_color_rgba[0],
+                        base_color_rgba[1],
+                        base_color_rgba[2],
+                        base_color_rgba[3],
+                    );
                     let rgba = runner.render_vello_scene_with_compute_rgba(
                         &scene,
                         w,
@@ -597,7 +778,7 @@ pub fn render_plan_rgba_scaled_with_custom(
                         &extra,
                     )?;
                     scene.reset();
-                    base_color = Color::TRANSPARENT;
+                    base_color_rgba = [0, 0, 0, 0];
                     draw_rgba_image_into_scene(&mut scene, rgba, w, h, Affine::IDENTITY, 1.0);
                     scene_has_content = true;
                 }
@@ -626,16 +807,16 @@ pub fn render_plan_rgba_scaled_with_custom(
                             custom_wgsl.as_deref(),
                             &item.filters,
                         )?;
-                        let eff_blend = effective_blend_mode(item);
+                        let eff_blend = item.style.blend_mode;
                         if op >= 0.996 && eff_blend == BlendMode::Normal {
                             let has_following_active = plan.items[idx + 1..]
                                 .iter()
                                 .any(|next| next.opacity > 0.004 && !matches!(next.body, ResolvedNodeBody::Empty));
-                            if !has_following_active {
-                                return Ok(tr_buf);
+                            if allow_rgba_shortcut && !has_following_active {
+                                return Ok(BuiltScene::PreRenderedRgba(tr_buf));
                             }
                             scene.reset();
-                            base_color = Color::TRANSPARENT;
+                            base_color_rgba = [0, 0, 0, 0];
                             draw_rgba_image_into_scene(&mut scene, tr_buf, w, h, Affine::IDENTITY, 1.0);
                         } else {
                             let clip = Rect::new(0.0, 0.0, w as f64, h as f64);
@@ -667,6 +848,7 @@ pub fn render_plan_rgba_scaled_with_custom(
                         &mut frames,
                         custom_renderer,
                         Some(runner),
+                        text_renderer,
                         1.0,
                     );
                     let item_rgba = runner.render_vello_scene_with_filters_rgba(
@@ -676,7 +858,7 @@ pub fn render_plan_rgba_scaled_with_custom(
                         Color::TRANSPARENT,
                         &item.filters,
                     )?;
-                    let eff_blend = effective_blend_mode(item);
+                    let eff_blend = item.style.blend_mode;
                     if eff_blend != BlendMode::Normal {
                         let clip = Rect::new(0.0, 0.0, w as f64, h as f64);
                         scene.push_layer(
@@ -709,6 +891,7 @@ pub fn render_plan_rgba_scaled_with_custom(
                         &mut frames,
                         custom_renderer,
                         Some(runner),
+                        text_renderer,
                         op,
                     );
                     scene_has_content = true;
@@ -718,7 +901,66 @@ pub fn render_plan_rgba_scaled_with_custom(
     }
 
     let _ = scene_has_content;
-    runner.render_vello_scene_rgba(&scene, w, h, base_color, &[])
+    Ok(BuiltScene::Scene {
+        scene,
+        base_color_rgba,
+    })
+}
+
+/// Sama seperti `render_plan_rgba_scaled_with_assets`, dengan dukungan `CustomNodeRenderer` untuk `ResolvedNodeBody::Custom`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_plan_rgba_scaled_with_custom(
+    plan: &RenderPlan,
+    doc_w: u32,
+    doc_h: u32,
+    out_w: u32,
+    out_h: u32,
+    bg_hex: Option<&str>,
+    elements: &[RonaPackage],
+    asset_paths: &HashMap<Uuid, PathBuf>,
+    bundled_assets: &HashMap<String, Vec<u8>>,
+    custom_fonts: &[&[u8]],
+    frames: Option<&mut dyn FrameProvider>,
+    custom_renderer: Option<&dyn CustomNodeRenderer>,
+) -> Result<Vec<u8>, String> {
+    let runner = gpu::WgpuShaderRunner::shared()
+        .ok_or_else(|| "GPU renderer (wgpu + vello) tidak tersedia pada perangkat ini".to_string())?;
+
+    ensure_custom_fonts_loaded(custom_fonts);
+
+    let mut text_opt: Option<&mut text::TextRenderer> = None;
+    let w = out_w.max(1);
+    let h = out_h.max(1);
+    match build_plan_scene(
+        plan,
+        doc_w,
+        doc_h,
+        out_w,
+        out_h,
+        bg_hex,
+        elements,
+        asset_paths,
+        bundled_assets,
+        frames,
+        custom_renderer,
+        runner,
+        &mut text_opt,
+        true,
+    )? {
+        BuiltScene::PreRenderedRgba(rgba) => Ok(rgba),
+        BuiltScene::Scene {
+            scene,
+            base_color_rgba,
+        } => {
+            let base_color = Color::from_rgba8(
+                base_color_rgba[0],
+                base_color_rgba[1],
+                base_color_rgba[2],
+                base_color_rgba[3],
+            );
+            runner.render_vello_scene_rgba(&scene, w, h, base_color, &[])
+        }
+    }
 }
 
 /// Menyimpan buffer straight-RGBA8 ke file PNG.
@@ -815,6 +1057,7 @@ fn render_canvas_background(
     bundled_assets: &HashMap<String, Vec<u8>>,
     frames: &mut Option<&mut dyn FrameProvider>,
     custom_renderer: Option<&dyn CustomNodeRenderer>,
+    text_renderer: &mut Option<&mut text::TextRenderer>,
 ) -> Result<(), String> {
     let full_rect = Rect::new(0.0, 0.0, w as f64, h as f64);
     match bg {
@@ -862,6 +1105,7 @@ fn render_canvas_background(
                 bundled_assets,
                 frames,
                 custom_renderer,
+                text_renderer,
             )?;
         }
         rona_core::ResolvedCanvasBackground::Video {
@@ -900,6 +1144,7 @@ fn render_canvas_background(
                 bundled_assets,
                 frames,
                 custom_renderer,
+                text_renderer,
             )?;
         }
         rona_core::ResolvedCanvasBackground::BlurredSource {
@@ -955,6 +1200,7 @@ fn render_canvas_background(
                     bundled_assets,
                     frames,
                     custom_renderer,
+                    text_renderer,
                 )?;
             } else if let Some(hex) = tint.as_deref() {
                 draw_paint_fill(
@@ -1002,6 +1248,7 @@ fn render_media_bg_item(
     bundled_assets: &HashMap<String, Vec<u8>>,
     frames: &mut Option<&mut dyn FrameProvider>,
     custom_renderer: Option<&dyn CustomNodeRenderer>,
+    text_renderer: &mut Option<&mut text::TextRenderer>,
 ) -> Result<(), String> {
     let op = opacity.clamp(0.0, 1.0);
     if op <= 0.004 {
@@ -1025,7 +1272,6 @@ fn render_media_bg_item(
         anchor_x: 0.5,
         anchor_y: 0.5,
         opacity: op,
-        blend_mode: BlendMode::Normal,
         filters: Vec::new(),
         transform: rona_core::EvalTransform::default(),
         style: rona_core::RonaStyle::default(),
@@ -1055,6 +1301,7 @@ fn render_media_bg_item(
             frames,
             custom_renderer,
             Some(runner),
+            text_renderer,
             1.0,
         );
         let rgba = runner.render_vello_scene_with_filters_rgba(
@@ -1083,6 +1330,7 @@ fn render_media_bg_item(
             frames,
             custom_renderer,
             Some(runner),
+            text_renderer,
             op,
         );
     }
@@ -1119,6 +1367,7 @@ fn draw_item_into_scene(
     frames: &mut Option<&mut dyn FrameProvider>,
     custom_renderer: Option<&dyn CustomNodeRenderer>,
     runner: Option<&gpu::WgpuShaderRunner>,
+    text_renderer: &mut Option<&mut text::TextRenderer>,
     opacity: f32,
 ) {
     let op = opacity.clamp(0.0, 1.0);
@@ -1129,11 +1378,10 @@ fn draw_item_into_scene(
     if !item.masks.is_empty() {
         let active_masks = &item.masks;
         let full_clip = Rect::new(0.0, 0.0, out_w as f64, out_h as f64);
-        let eff_blend = map_blend_mode(effective_blend_mode(item));
+        let eff_blend = map_blend_mode(item.style.blend_mode);
         scene.push_layer(Fill::NonZero, eff_blend, op, Affine::IDENTITY, &full_clip);
         let mut unmasked = item.clone();
         unmasked.masks.clear();
-        unmasked.blend_mode = BlendMode::Normal;
         unmasked.style.blend_mode = BlendMode::Normal;
         draw_item_into_scene(
             scene,
@@ -1151,6 +1399,7 @@ fn draw_item_into_scene(
             frames,
             custom_renderer,
             runner,
+            text_renderer,
             1.0,
         );
         scene.push_layer(
@@ -1271,6 +1520,7 @@ fn draw_item_into_scene(
                         frames,
                         custom_renderer,
                         runner,
+                        text_renderer,
                         resolved_mask.item.opacity,
                     );
                     let blur_filters: Vec<FilterEffect> = if m_feather > 0.5 {
@@ -1318,6 +1568,7 @@ fn draw_item_into_scene(
                         frames,
                         custom_renderer,
                         runner,
+                        text_renderer,
                         resolved_mask.item.opacity,
                     );
                 }
@@ -1331,7 +1582,16 @@ fn draw_item_into_scene(
                 {
                     // Zero-readback: gambar feathered rect mask langsung di Vello
                     let mask_tr = if let Some(ptr) = parent_tr {
-                        ptr * build_item_affine(&resolved_mask.item, 0.0, 0.0, 1.0, 1.0, doc_w, elements)
+                        ptr * build_item_affine(
+                            &resolved_mask.item,
+                            0.0,
+                            0.0,
+                            1.0,
+                            1.0,
+                            doc_w,
+                            elements,
+                            text_renderer,
+                        )
                     } else {
                         build_item_affine(
                             &resolved_mask.item,
@@ -1341,6 +1601,7 @@ fn draw_item_into_scene(
                             sy_scale as f64,
                             doc_w,
                             elements,
+                            text_renderer,
                         )
                     };
                     let rect = Rect::new(
@@ -1388,6 +1649,7 @@ fn draw_item_into_scene(
                         frames,
                         custom_renderer,
                         runner,
+                        text_renderer,
                         resolved_mask.item.opacity,
                     );
                     if let Ok(blurred_mask) = r.render_vello_scene_with_filters_rgba(
@@ -1428,6 +1690,7 @@ fn draw_item_into_scene(
                     frames,
                     custom_renderer,
                     runner,
+                    text_renderer,
                     resolved_mask.item.opacity,
                 );
             }
@@ -1445,14 +1708,23 @@ fn draw_item_into_scene(
     }
 
     let tr = if let Some(ptr) = parent_tr {
-        ptr * build_item_affine(item, 0.0, 0.0, 1.0, 1.0, doc_w, elements)
+        ptr * build_item_affine(item, 0.0, 0.0, 1.0, 1.0, doc_w, elements, text_renderer)
     } else {
         let cx = out_w as f64 * 0.5;
         let cy = out_h as f64 * 0.5;
-        build_item_affine(item, cx, cy, sx_scale as f64, sy_scale as f64, doc_w, elements)
+        build_item_affine(
+            item,
+            cx,
+            cy,
+            sx_scale as f64,
+            sy_scale as f64,
+            doc_w,
+            elements,
+            text_renderer,
+        )
     };
 
-    let eff_blend = effective_blend_mode(item);
+    let eff_blend = item.style.blend_mode;
     let needs_layer = eff_blend != BlendMode::Normal || op < 0.996;
     if needs_layer {
         let clip = Rect::new(0.0, 0.0, out_w as f64, out_h as f64);
@@ -1721,76 +1993,14 @@ fn draw_item_into_scene(
                 }
             }
         }
-        ResolvedNodeBody::Text {
-            text,
-            visible_chars,
-            font_family,
-            font_size,
-            font_weight,
-            italic,
-            underline,
-            strikethrough,
-            letter_spacing,
-            line_height,
-            align,
-            vertical_align,
-            wrap_width,
-            ellipsis,
-            fill,
-            stroke,
-            background,
-            shadow,
-        } => {
-            draw_text_node_into_scene(
+        ResolvedNodeBody::Text(doc) => {
+            draw_text_doc_into_scene(
                 scene,
                 tr,
                 item,
-                text,
-                *visible_chars,
-                font_family,
-                *font_size,
-                *font_weight,
-                *italic,
-                *underline,
-                *strikethrough,
-                *letter_spacing,
-                *line_height,
-                *align,
-                *vertical_align,
-                *wrap_width,
-                *ellipsis,
-                fill,
-                stroke.as_ref(),
-                background.as_ref(),
-                shadow.as_ref(),
+                doc,
                 runner,
-                sx_scale,
-                sy_scale,
-            );
-        }
-        ResolvedNodeBody::RichText {
-            spans,
-            font_family,
-            font_size,
-            letter_spacing,
-            line_height,
-            align,
-            vertical_align,
-            wrap_width,
-        } => {
-            draw_richtext_node_into_scene(
-                scene,
-                tr,
-                item,
-                spans,
-                font_family,
-                *font_size,
-                *letter_spacing,
-                *line_height,
-                *align,
-                *vertical_align,
-                *wrap_width,
-                runner,
+                text_renderer,
                 sx_scale,
                 sy_scale,
             );
@@ -1979,7 +2189,7 @@ fn draw_item_into_scene(
         ResolvedNodeBody::ComponentRef {
             target_id,
             package_rel_path,
-            param_overrides,
+            input_overrides,
         } => {
             let loaded_pkg = if let Some(el) = elements.iter().find(|e| e.manifest.id == *target_id) {
                 Some(std::borrow::Cow::Borrowed(el))
@@ -2000,7 +2210,7 @@ fn draw_item_into_scene(
                     &el.root,
                     item.local_time,
                     Some(item.duration),
-                    param_overrides,
+                    input_overrides,
                 );
                 let comp_tr = Affine::translate((
                     (rx_off as f64) * (sx_scale as f64),
@@ -2077,7 +2287,7 @@ fn draw_item_into_scene(
                                     || (sub_item.anchor_y - 0.5).abs() > 0.01
                                 {
                                     let (sbw, sbh) =
-                                        item_local_bounds_size(sub_item, sub_doc_w, elements);
+                                        item_local_bounds_size(sub_item, sub_doc_w, elements, text_renderer);
                                     sub_tr = sub_tr
                                         * Affine::translate((
                                             -(sub_item.anchor_x as f64 - 0.5) * sbw,
@@ -2086,7 +2296,7 @@ fn draw_item_into_scene(
                                 }
                                 sub_tr = sub_tr * Affine::translate((-cw * 0.5, -ch * 0.5));
                                 let sub_cropped = cl > 0.001 || cr < 0.999 || ct > 0.001 || cb < 0.999;
-                                let sub_blend = effective_blend_mode(sub_item);
+                                let sub_blend = sub_item.style.blend_mode;
                                 let sub_layer =
                                     sub_cropped || sop < 0.996 || sub_blend != BlendMode::Normal;
                                 if sub_layer {
@@ -2161,6 +2371,7 @@ fn draw_item_into_scene(
                                     frames,
                                     custom_renderer,
                                     runner,
+                                    text_renderer,
                                     1.0,
                                 );
                                 if let Ok(item_rgba) = r.render_vello_scene_with_filters_rgba(
@@ -2170,7 +2381,7 @@ fn draw_item_into_scene(
                                     Color::TRANSPARENT,
                                     &sub_item.filters,
                                 ) {
-                                    let sub_blend = effective_blend_mode(sub_item);
+                                    let sub_blend = sub_item.style.blend_mode;
                                     if sub_blend != BlendMode::Normal {
                                         let clip = Rect::new(0.0, 0.0, out_w as f64, out_h as f64);
                                         scene.push_layer(
@@ -2219,6 +2430,7 @@ fn draw_item_into_scene(
                             frames,
                             custom_renderer,
                             runner,
+                            text_renderer,
                             sop,
                         );
                     }
@@ -2243,14 +2455,6 @@ fn draw_item_into_scene(
     }
 }
 
-fn effective_blend_mode(item: &RenderItem) -> BlendMode {
-    if item.blend_mode != BlendMode::Normal {
-        item.blend_mode
-    } else {
-        item.style.blend_mode
-    }
-}
-
 fn can_inline_media_filters(item: &RenderItem) -> bool {
     matches!(
         item.body,
@@ -2268,7 +2472,12 @@ fn can_inline_media_filters(item: &RenderItem) -> bool {
         })
 }
 
-fn item_local_bounds_size(item: &RenderItem, doc_w: u32, elements: &[RonaPackage]) -> (f64, f64) {
+fn item_local_bounds_size(
+    item: &RenderItem,
+    doc_w: u32,
+    elements: &[RonaPackage],
+    text_renderer: &mut Option<&mut text::TextRenderer>,
+) -> (f64, f64) {
     match &item.body {
         ResolvedNodeBody::Rect { width, height, .. }
         | ResolvedNodeBody::Image { width, height, .. }
@@ -2285,83 +2494,8 @@ fn item_local_bounds_size(item: &RenderItem, doc_w: u32, elements: &[RonaPackage
                 (bb.width(), bb.height())
             })
             .unwrap_or((0.0, 0.0)),
-        ResolvedNodeBody::Text {
-            text,
-            visible_chars,
-            font_family,
-            font_size,
-            font_weight,
-            italic,
-            letter_spacing,
-            line_height,
-            align,
-            wrap_width,
-            ellipsis,
-            ..
-        } => {
-            let mut shown: String = text.chars().take(*visible_chars).collect();
-            if *ellipsis {
-                if let Some(max_w) = wrap_width.filter(|w| *w > *font_size) {
-                    let max_chars = ((max_w / (*font_size * 0.56)).floor() as usize).max(4);
-                    if shown.chars().count() > max_chars {
-                        shown = format!(
-                            "{}...",
-                            shown
-                                .chars()
-                                .take(max_chars.saturating_sub(3))
-                                .collect::<String>()
-                        );
-                    }
-                }
-            }
-            if shown.is_empty() {
-                return (0.0, *font_size as f64);
-            }
-            let fam = if font_family.trim().is_empty() {
-                "sans-serif"
-            } else {
-                font_family.as_str()
-            };
-            if let Ok(mut tr_lock) = TextRenderer::shared().lock() {
-                let (m, _) = tr_lock.shape_for_gpu_with_spacing(
-                    &TextStyleSpec {
-                        text: &shown,
-                        font_family: fam,
-                        font_size: *font_size,
-                        line_height: *line_height,
-                        font_weight: *font_weight,
-                        italic: *italic,
-                        align: *align,
-                        wrap_width: *wrap_width,
-                        color_rgba: [255, 255, 255, 255],
-                    },
-                    *letter_spacing,
-                );
-                let bw = wrap_width.map(|w| w.max(1.0)).unwrap_or(m.width.max(1.0)) as f64;
-                let bh = m.height.max(*font_size) as f64;
-                (bw, bh)
-            } else {
-                (0.0, *font_size as f64)
-            }
-        }
-        ResolvedNodeBody::RichText {
-            spans,
-            font_family,
-            font_size,
-            letter_spacing,
-            line_height,
-            wrap_width,
-            ..
-        } => {
-            let layout = layout_richtext_lines(
-                spans,
-                font_family,
-                *font_size,
-                *letter_spacing,
-                *line_height,
-                *wrap_width,
-                item.transform.text_reveal,
-            );
+        ResolvedNodeBody::Text(doc) => {
+            let layout = layout_text_doc_lines(doc, text_renderer);
             (layout.block_w, layout.block_h)
         }
         ResolvedNodeBody::ComponentRef {
@@ -2395,6 +2529,7 @@ fn item_local_bounds_size(item: &RenderItem, doc_w: u32, elements: &[RonaPackage
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_item_affine(
     item: &RenderItem,
     cx: f64,
@@ -2403,6 +2538,7 @@ fn build_item_affine(
     sy_scale: f64,
     doc_w: u32,
     elements: &[RonaPackage],
+    text_renderer: &mut Option<&mut text::TextRenderer>,
 ) -> Affine {
     let lx = cx + (item.world_x as f64) * sx_scale;
     let ly = cy + (item.world_y as f64) * sy_scale;
@@ -2418,7 +2554,7 @@ fn build_item_affine(
     }
     tr = tr * Affine::scale_non_uniform(item.scale_x as f64, item.scale_y as f64);
     if (item.anchor_x - 0.5).abs() > 0.01 || (item.anchor_y - 0.5).abs() > 0.01 {
-        let (bw, bh) = item_local_bounds_size(item, doc_w, elements);
+        let (bw, bh) = item_local_bounds_size(item, doc_w, elements, text_renderer);
         tr = tr * Affine::translate((
             -(item.anchor_x as f64 - 0.5) * bw,
             -(item.anchor_y as f64 - 0.5) * bh,
@@ -2800,291 +2936,90 @@ fn draw_blurred_glyph_shadow(
     draw_gpu_glyph_runs(scene, runs, sh_tr, sh_color);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_text_node_into_scene(
-    scene: &mut vello::Scene,
-    tr: Affine,
-    item: &RenderItem,
-    text: &str,
-    visible_chars: usize,
-    font_family: &str,
-    font_size: f32,
-    font_weight: u16,
-    italic: bool,
-    underline: bool,
-    strikethrough: bool,
-    letter_spacing: f32,
-    line_height: f32,
-    align: TextAlign,
-    vertical_align: rona_core::VerticalAlign,
-    wrap_width: Option<f32>,
-    ellipsis: bool,
-    fill: &Paint,
-    stroke: Option<&StrokeSpec>,
-    background: Option<&rona_core::TextBackground>,
-    shadow: Option<&DropShadow>,
-    runner: Option<&gpu::WgpuShaderRunner>,
-    sx_scale: f32,
-    sy_scale: f32,
-) {
-    let mut shown: String = text.chars().take(visible_chars).collect();
-    if ellipsis {
-        if let Some(max_w) = wrap_width.filter(|w| *w > font_size) {
-            let max_chars = ((max_w / (font_size * 0.56)).floor() as usize).max(4);
-            if shown.chars().count() > max_chars {
-                shown = format!(
-                    "{}...",
-                    shown.chars().take(max_chars.saturating_sub(3)).collect::<String>()
-                );
-            }
-        }
-    }
-    if shown.is_empty() {
-        return;
-    }
-
-    let fam = if font_family.trim().is_empty() {
-        "sans-serif"
-    } else {
-        font_family
-    };
-
-    let (metrics, runs) = if let Ok(mut tr_lock) = TextRenderer::shared().lock() {
-        tr_lock.shape_for_gpu_with_spacing(
-            &TextStyleSpec {
-                text: &shown,
-                font_family: fam,
-                font_size,
-                line_height,
-                font_weight,
-                italic,
-                align,
-                wrap_width,
-                color_rgba: [255, 255, 255, 255],
-            },
-            letter_spacing,
-        )
-    } else {
-        return;
-    };
-
-    let mw = metrics.width.max(1.0) as f64;
-    let mh = metrics.height.max(font_size) as f64;
-    let layout_w = wrap_width.map(|w| w.max(1.0) as f64).unwrap_or(mw);
-    let x_off = match align {
-        TextAlign::Left | TextAlign::Justify => 0.0,
-        TextAlign::Center => -layout_w * 0.5,
-        TextAlign::Right => -layout_w,
-    };
-    let y_off = match vertical_align {
-        rona_core::VerticalAlign::Top => 0.0,
-        rona_core::VerticalAlign::Middle => -mh * 0.5,
-        rona_core::VerticalAlign::Bottom => -mh,
-    };
-    let text_tr = tr * Affine::translate((x_off, y_off));
-    let (cl, cr, ct, cb) = effective_crop_bounds(item);
-    let text_cropped = cl > 0.001 || cr < 0.999 || ct > 0.001 || cb < 0.999;
-    if text_cropped {
-        if cr - cl <= 1e-4 || cb - ct <= 1e-4 {
-            return;
-        }
-        let clip_rect = Rect::new(layout_w * cl, mh * ct, layout_w * cr, mh * cb);
-        scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, text_tr, &clip_rect);
-    }
-
-    if let Some(bg) = background {
-        let rx = bg.corner_radius.max(0.0) as f64;
-        let px = bg.padding_x as f64;
-        let py = bg.padding_y as f64;
-        match bg.mode {
-            TextBackgroundMode::Box => {
-                let bx0 = match align {
-                    TextAlign::Left | TextAlign::Justify => 0.0,
-                    TextAlign::Center => (layout_w - mw) * 0.5,
-                    TextAlign::Right => layout_w - mw,
-                };
-                let rect = Rect::new(bx0 - px, -py, bx0 + mw + px, mh + py);
-                let shape = RoundedRect::from_rect(rect, rx);
-                draw_paint_fill(scene, &bg.paint, Fill::NonZero, text_tr, &shape, rect, 1.0);
-            }
-            TextBackgroundMode::PerLine => {
-                let line_h = (font_size * line_height.clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT)) as f64;
-                for (li, lm) in metrics.lines.iter().enumerate() {
-                    let lw = lm.width.max(1.0) as f64;
-                    let lx = match align {
-                        TextAlign::Left | TextAlign::Justify => 0.0,
-                        TextAlign::Center => (layout_w - lw) * 0.5,
-                        TextAlign::Right => layout_w - lw,
-                    };
-                    let ly = li as f64 * line_h;
-                    let rect = Rect::new(lx - px, ly - py * 0.5, lx + lw + px, ly + line_h + py * 0.5);
-                    let shape = RoundedRect::from_rect(rect, rx);
-                    draw_paint_fill(scene, &bg.paint, Fill::NonZero, text_tr, &shape, rect, 1.0);
-                }
-            }
-        }
-    }
-
-    let text_bounds = Rect::new(0.0, 0.0, layout_w, mh);
-    for sh in shadow.into_iter().chain(item.style.drop_shadows.iter()) {
-        if let Some([r, g, b, a]) = parse_hex_rgba(&sh.color) {
-            let sh_color = Color::from_rgba8(r, g, b, ((a as f32) * 0.65).round() as u8);
-            draw_blurred_glyph_shadow(
-                scene,
-                &runs,
-                text_bounds,
-                text_tr,
-                sh,
-                sh_color,
-                runner,
-                sx_scale,
-                sy_scale,
-            );
-        }
-    }
-
-    if let Some(st) = stroke {
-        if st.width > 0.001 && st.align == StrokeAlign::Outside {
-            let vstroke = map_stroke_spec_with_width(st, st.width * 2.0);
-            draw_gpu_glyph_runs_paint(scene, &runs, text_tr, &st.paint, text_bounds, Some(&vstroke));
-        }
-    }
-    draw_gpu_glyph_runs_paint(scene, &runs, text_tr, fill, text_bounds, None);
-    if let Some(st) = stroke {
-        if st.width > 0.001 && st.align != StrokeAlign::Outside {
-            let w = if st.align == StrokeAlign::Inside {
-                st.width * 0.65
-            } else {
-                st.width
-            };
-            let vstroke = map_stroke_spec_with_width(st, w);
-            draw_gpu_glyph_runs_paint(scene, &runs, text_tr, &st.paint, text_bounds, Some(&vstroke));
-        }
-    }
-
-    if underline || strikethrough {
-        let deco_color = match fill {
-            Paint::Solid(hex) => parse_hex_rgba(hex)
-                .map(|[r, g, b, a]| Color::from_rgba8(r, g, b, a))
-                .unwrap_or(Color::WHITE),
-            Paint::LinearGradient { stops, .. }
-            | Paint::RadialGradient { stops, .. }
-            | Paint::ConicGradient { stops, .. } => stops
-                .first()
-                .and_then(|s| parse_hex_rgba(&s.color))
-                .map(|[r, g, b, a]| Color::from_rgba8(r, g, b, a))
-                .unwrap_or(Color::WHITE),
-        };
-        let line_h = (font_size * line_height.clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT)) as f64;
-        let thick = (font_size as f64 * 0.07).max(1.5);
-        for (li, lm) in metrics.lines.iter().enumerate() {
-            let lw = lm.width.max(1.0) as f64;
-            let lx0 = match align {
-                TextAlign::Left | TextAlign::Justify => 0.0,
-                TextAlign::Center => (layout_w - lw) * 0.5,
-                TextAlign::Right => layout_w - lw,
-            };
-            let base_y = li as f64 * line_h + font_size as f64 * 0.92;
-            if underline {
-                let u_rect = Rect::new(lx0, base_y + thick, lx0 + lw, base_y + thick * 2.0);
-                scene.fill(Fill::NonZero, text_tr, deco_color, None, &u_rect);
-            }
-            if strikethrough {
-                let sy = base_y - font_size as f64 * 0.32;
-                let s_rect = Rect::new(lx0, sy, lx0 + lw, sy + thick);
-                scene.fill(Fill::NonZero, text_tr, deco_color, None, &s_rect);
-            }
-        }
-    }
-    if text_cropped {
-        scene.pop_layer();
-    }
-}
-
-struct RichTextSegment<'a> {
-    span: &'a rona_core::TextSpan,
+struct TextDocSegment<'a> {
+    span: &'a ResolvedTextSpan,
     font_size: f32,
     width: f64,
     height: f64,
     runs: Vec<GpuGlyphRun>,
 }
 
-struct RichTextLine<'a> {
-    segments: Vec<RichTextSegment<'a>>,
+struct TextDocLine<'a> {
+    segments: Vec<TextDocSegment<'a>>,
     width: f64,
     height: f64,
     max_font_size: f32,
 }
 
-struct RichTextLayout<'a> {
-    lines: Vec<RichTextLine<'a>>,
+struct TextDocLayout<'a> {
+    lines: Vec<TextDocLine<'a>>,
+    max_line_w: f64,
     block_w: f64,
     block_h: f64,
 }
 
-fn layout_richtext_lines<'a>(
-    spans: &'a [rona_core::TextSpan],
-    font_family: &str,
-    font_size: f32,
-    letter_spacing: f32,
-    line_height: f32,
-    wrap_width: Option<f32>,
-    text_reveal: f32,
-) -> RichTextLayout<'a> {
-    let base_fam = if font_family.trim().is_empty() {
+fn layout_text_doc_lines<'a>(
+    doc: &'a ResolvedTextDoc,
+    text_renderer: &mut Option<&mut text::TextRenderer>,
+) -> TextDocLayout<'a> {
+    let base_fam = if doc.font_family.trim().is_empty() {
         "sans-serif"
     } else {
-        font_family
+        doc.font_family.as_str()
     };
-    let lh_mul = line_height.clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT);
-    let default_line_h = (font_size * lh_mul) as f64;
-    let total_chars: usize = spans.iter().map(|s| s.text.fallback().chars().count()).sum();
+    let base_size = doc.font_size.max(1.0);
+    let lh_mul = doc.line_height.clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT);
+    let default_line_h = (base_size * lh_mul) as f64;
+    let total_chars: usize = doc.spans.iter().map(|s| s.text.chars().count()).sum();
     let mut remaining_chars =
-        ((total_chars as f32) * text_reveal.clamp(0.0, 1.0)).round() as usize;
-    let max_w = wrap_width.filter(|w| *w > 1.0).map(|w| w as f64);
+        ((total_chars as f32) * doc.text_reveal.clamp(0.0, 1.0)).round() as usize;
+    let max_w = doc.wrap_width.filter(|w| *w > 1.0).map(|w| w as f64);
 
-    let mut lines: Vec<RichTextLine<'a>> = vec![RichTextLine {
+    let mut lines: Vec<TextDocLine<'a>> = vec![TextDocLine {
         segments: Vec::new(),
         width: 0.0,
         height: default_line_h,
-        max_font_size: font_size,
+        max_font_size: base_size,
     }];
 
-    if let Ok(mut tr_lock) = TextRenderer::shared().lock() {
+    let _ = with_text_renderer(text_renderer, |tr_lock| {
         let mut shape_seg = |txt: &str, s_fam: &str, s_size: f32, s_wt: u16, italic: bool| {
             tr_lock.shape_for_gpu_with_spacing(
                 &TextStyleSpec {
                     text: txt,
                     font_family: s_fam,
                     font_size: s_size,
-                    line_height,
+                    line_height: doc.line_height,
                     font_weight: s_wt,
                     italic,
                     align: TextAlign::Left,
                     wrap_width: None,
                     color_rgba: [255, 255, 255, 255],
                 },
-                letter_spacing,
+                doc.letter_spacing,
             )
         };
 
-        for span in spans {
+        for span in &doc.spans {
             if remaining_chars == 0 {
                 break;
             }
-            let full_txt = span.text.fallback();
-            if full_txt.is_empty() {
+            if span.text.is_empty() {
                 continue;
             }
-            let shown_span: String = full_txt.chars().take(remaining_chars).collect();
+            let shown_span: String = span.text.chars().take(remaining_chars).collect();
             remaining_chars = remaining_chars.saturating_sub(shown_span.chars().count());
-            let s_fam = span.font_family.as_deref().unwrap_or(base_fam);
-            let s_size = span.font_size.unwrap_or(font_size).max(1.0);
-            let s_wt = span.font_weight.unwrap_or(400);
+            let s_fam = if span.font_family.trim().is_empty() {
+                base_fam
+            } else {
+                span.font_family.as_str()
+            };
+            let s_size = span.font_size.max(1.0);
+            let s_wt = span.font_weight;
 
             for (part_idx, part) in shown_span.split('\n').enumerate() {
                 if part_idx > 0 {
-                    lines.push(RichTextLine {
+                    lines.push(TextDocLine {
                         segments: Vec::new(),
                         width: 0.0,
                         height: (s_size * lh_mul) as f64,
@@ -3095,6 +3030,58 @@ fn layout_richtext_lines<'a>(
                     continue;
                 }
                 if let Some(limit_w) = max_w {
+                    if doc.ellipsis {
+                        // Single-line ellipsis truncation when text exceeds wrap_width
+                        let cur_line_w = lines.last().unwrap().width;
+                        let (m_full, runs_full) =
+                            shape_seg(part, s_fam, s_size, s_wt, span.italic);
+                        if cur_line_w + (m_full.width as f64) > limit_w {
+                            let avail = (limit_w - cur_line_w).max(0.0);
+                            let mut truncated = String::new();
+                            for ch in part.chars() {
+                                let test = format!("{truncated}{ch}...");
+                                let (mt, _) = shape_seg(&test, s_fam, s_size, s_wt, span.italic);
+                                if (mt.width as f64) > avail {
+                                    break;
+                                }
+                                truncated.push(ch);
+                            }
+                            let final_txt = if truncated.is_empty() {
+                                "...".to_string()
+                            } else {
+                                format!("{truncated}...")
+                            };
+                            let (m_tr, runs_tr) =
+                                shape_seg(&final_txt, s_fam, s_size, s_wt, span.italic);
+                            let line = lines.last_mut().unwrap();
+                            line.width += m_tr.width as f64;
+                            line.height = line.height.max((s_size * lh_mul) as f64);
+                            line.max_font_size = line.max_font_size.max(s_size);
+                            line.segments.push(TextDocSegment {
+                                span,
+                                font_size: s_size,
+                                width: m_tr.width as f64,
+                                height: m_tr.height.max(s_size) as f64,
+                                runs: runs_tr,
+                            });
+                            remaining_chars = 0;
+                            break;
+                        } else {
+                            let line = lines.last_mut().unwrap();
+                            line.width += m_full.width as f64;
+                            line.height = line.height.max((s_size * lh_mul) as f64);
+                            line.max_font_size = line.max_font_size.max(s_size);
+                            line.segments.push(TextDocSegment {
+                                span,
+                                font_size: s_size,
+                                width: m_full.width as f64,
+                                height: m_full.height.max(s_size) as f64,
+                                runs: runs_full,
+                            });
+                            continue;
+                        }
+                    }
+
                     let mut buf = String::new();
                     for word in part.split_inclusive(' ') {
                         let candidate = if buf.is_empty() {
@@ -3114,7 +3101,7 @@ fn layout_richtext_lines<'a>(
                                 line.width += m_buf.width as f64;
                                 line.height = line.height.max((s_size * lh_mul) as f64);
                                 line.max_font_size = line.max_font_size.max(s_size);
-                                line.segments.push(RichTextSegment {
+                                line.segments.push(TextDocSegment {
                                     span,
                                     font_size: s_size,
                                     width: m_buf.width as f64,
@@ -3123,7 +3110,7 @@ fn layout_richtext_lines<'a>(
                                 });
                                 buf.clear();
                             }
-                            lines.push(RichTextLine {
+                            lines.push(TextDocLine {
                                 segments: Vec::new(),
                                 width: 0.0,
                                 height: (s_size * lh_mul) as f64,
@@ -3140,7 +3127,7 @@ fn layout_richtext_lines<'a>(
                         line.width += m_buf.width as f64;
                         line.height = line.height.max((s_size * lh_mul) as f64);
                         line.max_font_size = line.max_font_size.max(s_size);
-                        line.segments.push(RichTextSegment {
+                        line.segments.push(TextDocSegment {
                             span,
                             font_size: s_size,
                             width: m_buf.width as f64,
@@ -3154,7 +3141,7 @@ fn layout_richtext_lines<'a>(
                     line.width += m.width as f64;
                     line.height = line.height.max((s_size * lh_mul) as f64);
                     line.max_font_size = line.max_font_size.max(s_size);
-                    line.segments.push(RichTextSegment {
+                    line.segments.push(TextDocSegment {
                         span,
                         font_size: s_size,
                         width: m.width as f64,
@@ -3164,56 +3151,49 @@ fn layout_richtext_lines<'a>(
                 }
             }
         }
-    }
+    });
 
     let max_line_w = lines.iter().map(|l| l.width).fold(0.0_f64, f64::max);
     let block_w = max_w.unwrap_or(max_line_w).max(1.0);
-    let block_h = lines.iter().map(|l| l.height).sum::<f64>().max(default_line_h);
-    RichTextLayout {
+    let block_h = lines
+        .iter()
+        .map(|l| l.height)
+        .sum::<f64>()
+        .max(default_line_h);
+    TextDocLayout {
         lines,
+        max_line_w,
         block_w,
         block_h,
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_richtext_node_into_scene(
+fn draw_text_doc_into_scene(
     scene: &mut vello::Scene,
     tr: Affine,
     item: &RenderItem,
-    spans: &[rona_core::TextSpan],
-    font_family: &str,
-    font_size: f32,
-    letter_spacing: f32,
-    line_height: f32,
-    align: TextAlign,
-    vertical_align: rona_core::VerticalAlign,
-    wrap_width: Option<f32>,
+    doc: &ResolvedTextDoc,
     runner: Option<&gpu::WgpuShaderRunner>,
+    text_renderer: &mut Option<&mut text::TextRenderer>,
     sx_scale: f32,
     sy_scale: f32,
 ) {
-    let layout = layout_richtext_lines(
-        spans,
-        font_family,
-        font_size,
-        letter_spacing,
-        line_height,
-        wrap_width,
-        item.transform.text_reveal,
-    );
+    let layout = layout_text_doc_lines(doc, text_renderer);
+    let has_any_segment = layout.lines.iter().any(|l| !l.segments.is_empty());
+    if !has_any_segment {
+        return;
+    }
+
     let block_w = layout.block_w;
     let block_h = layout.block_h;
-    let x0 = match align {
+    let x0 = match doc.align {
         TextAlign::Left | TextAlign::Justify => 0.0,
         TextAlign::Center => -block_w * 0.5,
         TextAlign::Right => -block_w,
     };
-    let y0 = match vertical_align {
-        rona_core::VerticalAlign::Top => 0.0,
-        rona_core::VerticalAlign::Middle => -block_h * 0.5,
-        rona_core::VerticalAlign::Bottom => -block_h,
-    };
+    let y0 = -block_h * 0.5;
+
     let (cl, cr, ct, cb) = effective_crop_bounds(item);
     let text_cropped = cl > 0.001 || cr < 0.999 || ct > 0.001 || cb < 0.999;
     if text_cropped {
@@ -3229,33 +3209,86 @@ fn draw_richtext_node_into_scene(
         scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, tr, &clip_rect);
     }
 
+    // Text background (Box or PerLine rounded box behind text)
+    if let Some(bg) = doc.background.as_ref() {
+        let rx = bg.corner_radius.max(0.0) as f64;
+        let px = bg.padding_x as f64;
+        let py = bg.padding_y as f64;
+        match bg.mode {
+            TextBackgroundMode::Box => {
+                let mw = layout.max_line_w.max(1.0);
+                let bx0 = match doc.align {
+                    TextAlign::Left | TextAlign::Justify => x0,
+                    TextAlign::Center => x0 + (block_w - mw) * 0.5,
+                    TextAlign::Right => x0 + (block_w - mw),
+                };
+                let rect = Rect::new(bx0 - px, y0 - py, bx0 + mw + px, y0 + block_h + py);
+                let shape = RoundedRect::from_rect(rect, rx);
+                draw_paint_fill(scene, &bg.paint, Fill::NonZero, tr, &shape, rect, 1.0);
+            }
+            TextBackgroundMode::PerLine => {
+                let mut bg_y = y0;
+                for line in &layout.lines {
+                    if !line.segments.is_empty() {
+                        let lw = line.width.max(1.0);
+                        let lx = match doc.align {
+                            TextAlign::Left | TextAlign::Justify => x0,
+                            TextAlign::Center => x0 + (block_w - lw) * 0.5,
+                            TextAlign::Right => x0 + (block_w - lw),
+                        };
+                        let rect = Rect::new(
+                            lx - px,
+                            bg_y - py * 0.5,
+                            lx + lw + px,
+                            bg_y + line.height + py * 0.5,
+                        );
+                        let shape = RoundedRect::from_rect(rect, rx);
+                        draw_paint_fill(scene, &bg.paint, Fill::NonZero, tr, &shape, rect, 1.0);
+                    }
+                    bg_y += line.height;
+                }
+            }
+        }
+    }
+
     let mut cursor_y = y0;
     for line in &layout.lines {
-        let line_x0 = match align {
+        let line_x0 = match doc.align {
             TextAlign::Left | TextAlign::Justify => x0,
             TextAlign::Center => x0 + (block_w - line.width) * 0.5,
             TextAlign::Right => x0 + (block_w - line.width),
         };
         let mut cursor_x = line_x0;
         for seg in &line.segments {
-            // Baseline-align spans of different font sizes on the same line
             let baseline_off = ((line.max_font_size - seg.font_size) as f64) * 0.80;
-            let span_tr = tr * Affine::translate((cursor_x, cursor_y + baseline_off));
             let sw = seg.width.max(1.0);
             let sh = seg.height.max(seg.font_size as f64);
+            let base_span_tr = tr * Affine::translate((cursor_x, cursor_y + baseline_off));
+            // Per-span karaoke/narrator scale pop around span center
+            let pop_scale = seg.span.scale.max(0.1) as f64;
+            let span_tr = if (pop_scale - 1.0).abs() > 0.001 {
+                let cx = sw * 0.5;
+                let cy = sh * 0.5;
+                base_span_tr
+                    * Affine::translate((cx, cy))
+                    * Affine::scale(pop_scale)
+                    * Affine::translate((-cx, -cy))
+            } else {
+                base_span_tr
+            };
             let seg_bounds = Rect::new(0.0, 0.0, sw, sh);
-            if let Some(hl_hex) = seg.span.highlight.as_deref() {
-                if let Some([r, g, b, a]) = parse_hex_rgba(hl_hex) {
-                    let hl_rect = Rect::new(-2.0, 0.0, sw + 2.0, sh);
-                    scene.fill(
-                        Fill::NonZero,
-                        span_tr,
-                        Color::from_rgba8(r, g, b, a),
-                        None,
-                        &hl_rect,
-                    );
-                }
+
+            // Per-span rounded highlight pill
+            if let Some(hl_paint) = seg.span.highlight.as_ref() {
+                let pad_x = (seg.font_size as f64 * 0.16).clamp(3.0, 10.0);
+                let pad_y = (seg.font_size as f64 * 0.08).clamp(1.5, 6.0);
+                let pill_r = (seg.font_size as f64 * 0.28).clamp(4.0, 14.0);
+                let hl_rect = Rect::new(-pad_x, -pad_y, sw + pad_x, sh + pad_y);
+                let hl_shape = RoundedRect::from_rect(hl_rect, pill_r);
+                draw_paint_fill(scene, hl_paint, Fill::NonZero, span_tr, &hl_shape, hl_rect, 1.0);
             }
+
+            // Drop shadows
             for sh_spec in &item.style.drop_shadows {
                 if let Some([r, g, b, a]) = parse_hex_rgba(&sh_spec.color) {
                     let sh_color = Color::from_rgba8(r, g, b, ((a as f32) * 0.65).round() as u8);
@@ -3272,17 +3305,11 @@ fn draw_richtext_node_into_scene(
                     );
                 }
             }
-            let default_paint = Paint::Solid("#FFFFFFFF".to_string());
-            let paint = seg
-                .span
-                .fill
-                .as_ref()
-                .map(|f| f.fallback())
-                .unwrap_or(&default_paint);
-            draw_gpu_glyph_runs_paint(scene, &seg.runs, span_tr, paint, seg_bounds, None);
-            if let Some(st) = seg.span.stroke.as_ref() {
-                if st.width > 0.001 {
-                    let vstroke = map_stroke_spec(st);
+
+            let eff_stroke = seg.span.stroke.as_ref().or(doc.stroke.as_ref());
+            if let Some(st) = eff_stroke {
+                if st.width > 0.001 && st.align == StrokeAlign::Outside {
+                    let vstroke = map_stroke_spec_with_width(st, st.width * 2.0);
                     draw_gpu_glyph_runs_paint(
                         scene,
                         &seg.runs,
@@ -3293,12 +3320,40 @@ fn draw_richtext_node_into_scene(
                     );
                 }
             }
+
+            draw_gpu_glyph_runs_paint(scene, &seg.runs, span_tr, &seg.span.fill, seg_bounds, None);
+
+            if let Some(st) = eff_stroke {
+                if st.width > 0.001 && st.align != StrokeAlign::Outside {
+                    let w = if st.align == StrokeAlign::Inside {
+                        st.width * 0.65
+                    } else {
+                        st.width
+                    };
+                    let vstroke = map_stroke_spec_with_width(st, w);
+                    draw_gpu_glyph_runs_paint(
+                        scene,
+                        &seg.runs,
+                        span_tr,
+                        &st.paint,
+                        seg_bounds,
+                        Some(&vstroke),
+                    );
+                }
+            }
+
             if seg.span.underline || seg.span.strikethrough {
-                let deco_color = match paint {
+                let deco_color = match &seg.span.fill {
                     Paint::Solid(hex) => parse_hex_rgba(hex)
                         .map(|[r, g, b, a]| Color::from_rgba8(r, g, b, a))
                         .unwrap_or(Color::WHITE),
-                    _ => Color::WHITE,
+                    Paint::LinearGradient { stops, .. }
+                    | Paint::RadialGradient { stops, .. }
+                    | Paint::ConicGradient { stops, .. } => stops
+                        .first()
+                        .and_then(|s| parse_hex_rgba(&s.color))
+                        .map(|[r, g, b, a]| Color::from_rgba8(r, g, b, a))
+                        .unwrap_or(Color::WHITE),
                 };
                 let thick = (seg.font_size as f64 * 0.07).max(1.5);
                 let base_y = seg.font_size as f64 * 0.92;
@@ -3876,31 +3931,39 @@ mod tests {
             anchor_x: 0.5,
             anchor_y: 0.5,
             opacity: 1.0,
-            blend_mode: BlendMode::Normal,
             filters: Vec::new(),
             transform: rona_core::EvalTransform::default(),
             style: rona_core::RonaStyle::default(),
             masks: Vec::new(),
-            body: ResolvedNodeBody::Text {
-                text: "HELLO GPU".to_string(),
-                visible_chars: 9,
+            body: ResolvedNodeBody::Text(ResolvedTextDoc {
+                spans: vec![ResolvedTextSpan {
+                    text: "HELLO GPU".to_string(),
+                    fill: Paint::Solid("#FFFFFFFF".to_string()),
+                    font_family: "Segoe UI".to_string(),
+                    font_size: 64.0,
+                    font_weight: 700,
+                    italic: false,
+                    underline: false,
+                    strikethrough: false,
+                    highlight: None,
+                    stroke: None,
+                    scale: 1.0,
+                    active_progress: 0.0,
+                }],
                 font_family: "Segoe UI".to_string(),
                 font_size: 64.0,
                 font_weight: 700,
                 italic: false,
-                underline: false,
-                strikethrough: false,
-                letter_spacing: 0.0,
-                line_height: 1.2,
-                align: TextAlign::Center,
-                vertical_align: rona_core::VerticalAlign::Middle,
-                wrap_width: None,
-                ellipsis: false,
                 fill: Paint::Solid("#FFFFFFFF".to_string()),
                 stroke: None,
+                align: TextAlign::Center,
+                line_height: 1.2,
+                letter_spacing: 0.0,
+                wrap_width: None,
+                ellipsis: false,
                 background: None,
-                shadow: None,
-            },
+                text_reveal: 1.0,
+            }),
         };
         let plan = RenderPlan {
             time: 1.0,
@@ -3945,31 +4008,39 @@ mod tests {
             anchor_x: 0.5,
             anchor_y: 0.5,
             opacity: 1.0,
-            blend_mode: BlendMode::Normal,
             filters: Vec::new(),
             transform: rona_core::EvalTransform::default(),
             style: rona_core::RonaStyle::default(),
             masks: Vec::new(),
-            body: ResolvedNodeBody::Text {
-                text: "HELLO PREVIEW".to_string(),
-                visible_chars: 13,
+            body: ResolvedNodeBody::Text(ResolvedTextDoc {
+                spans: vec![ResolvedTextSpan {
+                    text: "HELLO PREVIEW".to_string(),
+                    fill: Paint::Solid("#FFFFFFFF".to_string()),
+                    font_family: "Default".to_string(),
+                    font_size: 48.0,
+                    font_weight: 700,
+                    italic: false,
+                    underline: false,
+                    strikethrough: false,
+                    highlight: None,
+                    stroke: None,
+                    scale: 1.0,
+                    active_progress: 0.0,
+                }],
                 font_family: "Default".to_string(),
                 font_size: 48.0,
                 font_weight: 700,
                 italic: false,
-                underline: false,
-                strikethrough: false,
-                letter_spacing: 0.0,
-                line_height: 1.2,
-                align: TextAlign::Center,
-                vertical_align: rona_core::VerticalAlign::Middle,
-                wrap_width: None,
-                ellipsis: false,
                 fill: Paint::Solid("#FFFFFFFF".to_string()),
                 stroke: None,
+                align: TextAlign::Center,
+                line_height: 1.2,
+                letter_spacing: 0.0,
+                wrap_width: None,
+                ellipsis: false,
                 background: None,
-                shadow: None,
-            },
+                text_reveal: 1.0,
+            }),
         };
         let plan = RenderPlan {
             time: 0.0,

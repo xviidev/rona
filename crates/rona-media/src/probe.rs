@@ -1,4 +1,5 @@
 use std::path::Path;
+#[cfg(feature = "ffmpeg-cli")]
 use std::process::Command;
 use serde::Deserialize;
 
@@ -38,22 +39,26 @@ impl VideoMetadata {
     }
 }
 
+#[cfg(feature = "ffmpeg-cli")]
 #[derive(Deserialize)]
 struct FfprobeOutput {
     streams: Option<Vec<FfprobeStream>>,
     format: Option<FfprobeFormat>,
 }
 
+#[cfg(feature = "ffmpeg-cli")]
 #[derive(Deserialize)]
 struct FfprobeTags {
     rotate: Option<String>,
 }
 
+#[cfg(feature = "ffmpeg-cli")]
 #[derive(Deserialize)]
 struct FfprobeSideData {
     rotation: Option<serde_json::Value>,
 }
 
+#[cfg(feature = "ffmpeg-cli")]
 #[derive(Deserialize)]
 struct FfprobeStream {
     codec_type: Option<String>,
@@ -67,6 +72,7 @@ struct FfprobeStream {
     side_data_list: Option<Vec<FfprobeSideData>>,
 }
 
+#[cfg(feature = "ffmpeg-cli")]
 #[derive(Deserialize)]
 #[allow(dead_code)]
 struct FfprobeFormat {
@@ -78,6 +84,7 @@ pub struct VideoProbe;
 
 impl VideoProbe {
     /// Mengekstrak metadata lengkap video menggunakan ffprobe
+    #[cfg(feature = "ffmpeg-cli")]
     pub fn probe_video<P: AsRef<Path>>(path: P) -> Result<VideoMetadata, std::io::Error> {
         let path_ref = path.as_ref();
         let file_size_bytes = std::fs::metadata(path_ref)
@@ -179,6 +186,7 @@ impl VideoProbe {
     }
 
     /// Mengekstrak frame tunggal dari video pada detik tertentu ke berkas gambar PNG
+    #[cfg(feature = "ffmpeg-cli")]
     pub fn extract_frame<P1: AsRef<Path>, P2: AsRef<Path>>(
         video_path: P1,
         timestamp_sec: f64,
@@ -208,6 +216,7 @@ impl VideoProbe {
     }
 }
 
+#[cfg(feature = "ffmpeg-cli")]
 fn extract_rotation_deg(stream: &FfprobeStream) -> Option<i32> {
     if let Some(rot_str) = stream.tags.as_ref().and_then(|t| t.rotate.as_deref()) {
         if let Ok(deg) = rot_str.trim().parse::<f64>() {
@@ -234,6 +243,7 @@ fn extract_rotation_deg(stream: &FfprobeStream) -> Option<i32> {
     None
 }
 
+#[cfg(feature = "ffmpeg-cli")]
 fn parse_fps(rate_str: &str) -> Option<f64> {
     let val = if let Some((num_str, den_str)) = rate_str.split_once('/') {
         let num: f64 = num_str.parse().ok()?;

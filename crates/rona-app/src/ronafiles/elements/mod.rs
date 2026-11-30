@@ -1,9 +1,9 @@
-﻿pub mod caseflip_logo;
+pub mod caseflip_logo;
 pub mod evetry_logo;
 
 use rona_core::{
-    AnimProp, Bindable, CanvasSpec, EasingKind, FillRule, Keyframe, LoopMode, Paint, ParamDef,
-    ParamKind, Rona, RonaAnimation, RonaBody, RonaKind, RonaManifest, RonaPackage, RonaPlacement,
+    AnimProp, Bindable, CanvasSpec, EasingKind, FillRule, InputDef, InputKind, Keyframe, LoopMode,
+    Paint, Rona, RonaAnimation, RonaBody, RonaKind, RonaManifest, RonaPackage, RonaPlacement,
     RonaStyle, RonaTiming,
 };
 use uuid::Uuid;
@@ -211,17 +211,17 @@ pub(crate) fn build_element_package(
         })
         .with_children(layers);
     root.id = id;
-    root.params.push(ParamDef {
+    root.inputs.push(InputDef {
         key: "color".to_string(),
         label: "Warna Logo".to_string(),
-        kind: ParamKind::Color,
+        kind: InputKind::Color,
         default_value: serde_json::Value::String("#ffffff".to_string()),
         group: None,
         description: None,
     });
 
     let mut manifest = RonaManifest::from_root(&root);
-    manifest.version = BUILTIN_RONA_VERSION;
+    manifest.schema_version = BUILTIN_RONA_VERSION;
     manifest.description = description.to_string();
     manifest.category = "Logo".to_string();
 

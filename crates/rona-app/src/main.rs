@@ -1,5 +1,6 @@
 ﻿mod audio_player;
 mod components;
+mod gpu_preview;
 mod ronafiles;
 mod state;
 mod theme;
@@ -444,6 +445,7 @@ struct RonaApp {
     preview_prev_tex_key: Option<(PathBuf, i64)>,
     preview_bg_tex_key: Option<(PathBuf, i64)>,
     preview_rgba: Option<(u32, u32, Arc<Vec<u8>>)>,
+    gpu_preview: Option<Arc<Mutex<gpu_preview::ZeroCopyGpuPreview>>>,
     transition_gpu_rendered: bool,
     preview_worker: PreviewWorker,
     audio_player: AudioPreviewPlayer,
@@ -456,10 +458,16 @@ struct RonaApp {
 }
 
 impl RonaApp {
-    fn new(ctx: egui::Context) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let mut reel_ui = ReelUiState::default();
         reel_ui.elements = ronafiles::load_all_elements();
         rona_render::warmup_fonts();
+
+        let gpu_preview = cc
+            .wgpu_render_state
+            .clone()
+            .and_then(gpu_preview::ZeroCopyGpuPreview::new)
+            .map(|p| Arc::new(Mutex::new(p)));
 
         Self {
             active_tool: ActiveTool::Launcher,
@@ -475,8 +483,9 @@ impl RonaApp {
             preview_prev_tex_key: None,
             preview_bg_tex_key: None,
             preview_rgba: None,
+            gpu_preview,
             transition_gpu_rendered: false,
-            preview_worker: PreviewWorker::spawn(ctx),
+            preview_worker: PreviewWorker::spawn(cc.egui_ctx.clone()),
             audio_player: AudioPreviewPlayer::new(),
             status_text: "Siap".into(),
             export_status: String::new(),
@@ -572,6 +581,11 @@ impl RonaApp {
         self.preview_prev_tex_key = None;
         self.preview_bg_tex_key = None;
         self.preview_rgba = None;
+        if let Some(ref gpu) = self.gpu_preview {
+            if let Ok(mut guard) = gpu.lock() {
+                guard.clear_slots();
+            }
+        }
         self.transition_gpu_rendered = false;
         self.preview_worker.clear_all();
         self.audio_player.clear_cache();
@@ -785,7 +799,7 @@ impl RonaApp {
                 matches!(f, rona_core::FilterEffect::Blur { radius } if *radius > 0.5)
             });
         let has_filters = !clip.style.filters.is_empty();
-        let has_adjust = clip.style.adjust.as_ref().is_some_and(|a| !a.is_neutral());
+        let has_adjust = clip.style.color_adjust().as_ref().is_some_and(|a| !a.is_neutral());
         let has_corner = clip.style.corner_radius.iter().any(|&r| r > 0.01);
         let has_custom_blend = clip.style.blend_mode != rona_core::BlendMode::Normal;
         let clip_fit = match &clip.body {
@@ -838,7 +852,7 @@ impl RonaApp {
                 .collect();
             let blur_i = (tf.blur * 10.0) as i32;
             let filter_sig = serde_json::to_string(&clip.style.filters).unwrap_or_default();
-            let adj_sig = serde_json::to_string(&clip.style.adjust).unwrap_or_default();
+            let adj_sig = serde_json::to_string(&clip.style.color_adjust()).unwrap_or_default();
             let cr_sig = format!("{:?}", clip.style.corner_radius);
             let cache_key = (
                 PathBuf::from(format!(
@@ -1060,7 +1074,7 @@ impl RonaApp {
         let clip_needs_fx = |c: &rona_core::Rona| -> bool {
             !c.style.masks.is_empty()
                 || !c.style.filters.is_empty()
-                || c.style.adjust.as_ref().is_some_and(|a| !a.is_neutral())
+                || c.style.color_adjust().as_ref().is_some_and(|a| !a.is_neutral())
                 || c.style.corner_radius.iter().any(|&r| r > 0.01)
                 || matches!(
                     c.body,
@@ -2312,18 +2326,44 @@ impl RonaApp {
         if let Some((track_idx, clip_id, adjust)) = actions.set_clip_color_adjust {
             if let Some(track) = self.workspace.track_mut(track_idx) {
                 if let Some(clip) = track.children.iter_mut().find(|c| c.id == clip_id) {
+                    clip.style.set_color_adjust(if adjust.is_neutral() {
+                        None
+                    } else {
+                        Some(adjust)
+                    });
+                }
+            }
+            let cur_t = self.workspace.current_time;
+            self.render_current_frame(ctx, cur_t);
+        }
+        if let Some((track_idx, clip_id, ck_opt)) = actions.set_clip_chroma_key {
+            if let Some(track) = self.workspace.track_mut(track_idx) {
+                if let Some(clip) = track.children.iter_mut().find(|c| c.id == clip_id) {
                     clip.style
                         .filters
-                        .retain(|f| !matches!(f, rona_core::FilterEffect::Adjust(_)));
-                    if !adjust.is_neutral() {
-                        clip.style
-                            .filters
-                            .push(rona_core::FilterEffect::Adjust(adjust));
+                        .retain(|f| !matches!(f, rona_core::FilterEffect::ChromaKey { .. }));
+                    if let Some((color, similarity, smoothness, spill)) = ck_opt {
+                        clip.style.filters.push(rona_core::FilterEffect::ChromaKey {
+                            color,
+                            similarity,
+                            smoothness,
+                            spill,
+                        });
                     }
                 }
             }
             let cur_t = self.workspace.current_time;
             self.render_current_frame(ctx, cur_t);
+        }
+        if let Some((track_idx, clip_id, enabled)) = actions.set_clip_drop_shadow {
+            if let Some(track) = self.workspace.track_mut(track_idx) {
+                if let Some(clip) = track.children.iter_mut().find(|c| c.id == clip_id) {
+                    clip.style.drop_shadows.clear();
+                    if enabled {
+                        clip.style.drop_shadows.push(rona_core::DropShadow::default());
+                    }
+                }
+            }
         }
         if let Some(bg) = actions.set_canvas_background {
             let mut canvas = self.workspace.root.canvas.clone().unwrap_or_default();
@@ -2555,8 +2595,12 @@ impl RonaApp {
                         first_line
                     };
                     if !clip.anim.keyframes.is_empty() {
-                        if let rona_core::RonaBody::Text { ref fill, .. } = body {
-                            let target_hex = fill.fallback().primary_hex();
+                        if let rona_core::RonaBody::Text(ref doc) = body {
+                            let target_hex = doc
+                                .spans
+                                .first()
+                                .and_then(|s| s.fill.as_ref().map(|f| f.fallback().primary_hex()))
+                                .unwrap_or_else(|| doc.fill.primary_hex());
                             let cur_hex = rona_reel::eval_clip_color(clip, cur_t)
                                 .map(|[r, g, b]| format!("#{:02x}{:02x}{:02x}", r, g, b));
                             if cur_hex.as_deref() != Some(target_hex) {
@@ -2765,22 +2809,13 @@ impl RonaApp {
             self.forma_workspace.push_undo();
             if let Some(page) = self.forma_workspace.active_page_mut() {
                 if let Some(layer) = page.children.iter_mut().find(|l| l.id == lid) {
-                    if let rona_core::RonaBody::Text {
-                        ref mut text,
-                        ref mut font_family,
-                        ref mut font_size,
-                        ref mut font_weight,
-                        italic: ref mut it,
-                        align: ref mut al,
-                        ..
-                    } = layer.body
-                    {
-                        *text = rona_core::Bindable::Static(txt);
-                        *font_family = rona_core::Bindable::Static(ff.clone());
-                        *font_size = fsize;
-                        *font_weight = fw;
-                        *it = italic;
-                        *al = align;
+                    if let rona_core::RonaBody::Text(ref mut doc) = layer.body {
+                        doc.set_plain_text(txt);
+                        doc.font_family = ff.clone();
+                        doc.font_size = fsize;
+                        doc.font_weight = fw;
+                        doc.italic = italic;
+                        doc.align = align;
                     }
                 }
             }
@@ -2798,6 +2833,9 @@ impl RonaApp {
                     italic,
                 });
             }
+        }
+        if let Some((key, val)) = actions.set_forma_input {
+            self.forma_workspace.set_input_value(key, val);
         }
         if let Some((w, h, bg)) = actions.set_page_spec {
             self.forma_workspace.push_undo();
@@ -2892,9 +2930,9 @@ impl RonaApp {
         }
     }
 
-    fn show_desktop_sidebar(&mut self, ctx: &egui::Context) {
-        let resp = egui::SidePanel::left("main_sidebar")
-            .exact_width(232.0)
+    fn show_desktop_sidebar(&mut self, ui: &mut egui::Ui) {
+        let resp = egui::Panel::left("main_sidebar")
+            .exact_size(232.0)
             .resizable(false)
             .show_separator_line(false)
             .frame(
@@ -2902,7 +2940,7 @@ impl RonaApp {
                     .fill(theme::SIDEBAR)
                     .inner_margin(egui::Margin::symmetric(16, 22)),
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let (badge_rect, _) =
                         ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
@@ -2992,19 +3030,20 @@ impl RonaApp {
                     ui.separator();
                 });
             });
-        theme::draw_panel_border(ctx, &resp.response, theme::EdgeSide::Right);
+        theme::draw_panel_border(ui.ctx(), &resp.response, theme::EdgeSide::Right);
     }
 
-    fn show_global_topbar(&mut self, ctx: &egui::Context) {
-        let resp = egui::TopBottomPanel::top("global_topbar")
-            .exact_height(56.0)
+    fn show_global_topbar(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let resp = egui::Panel::top("global_topbar")
+            .exact_size(56.0)
             .show_separator_line(false)
             .frame(
                 egui::Frame::NONE
                     .fill(theme::SIDEBAR)
                     .inner_margin(egui::Margin::symmetric(24, 10)),
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     if ui
                         .add(
@@ -3062,7 +3101,7 @@ impl RonaApp {
                                         Ok(ws) => {
                                             self.forma_workspace = ws;
                                             let root_clone = self.forma_workspace.root.clone();
-                                            self.repopulate_assets_from_rona(ctx, &root_clone);
+                                            self.repopulate_assets_from_rona(&ctx, &root_clone);
                                             self.active_tool = ActiveTool::Forma;
                                             self.status_text = format!(
                                                 "Proyek Forma '{}' dibuka",
@@ -3080,10 +3119,10 @@ impl RonaApp {
                                             self.reset_preview_and_audio();
                                             self.workspace = ws;
                                             let root_clone = self.workspace.root.clone();
-                                            self.repopulate_assets_from_rona(ctx, &root_clone);
+                                            self.repopulate_assets_from_rona(&ctx, &root_clone);
                                             self.active_tool = ActiveTool::Reel;
                                             let cur_t = self.workspace.current_time;
-                                            self.render_current_frame(ctx, cur_t);
+                                            self.render_current_frame(&ctx, cur_t);
                                             self.status_text = format!(
                                                 "Proyek '{}' dibuka",
                                                 self.workspace.root.name
@@ -3114,17 +3153,18 @@ impl RonaApp {
                     });
                 });
             });
-        theme::draw_panel_border(ctx, &resp.response, theme::EdgeSide::Bottom);
+        theme::draw_panel_border(&ctx, &resp.response, theme::EdgeSide::Bottom);
     }
 }
 
 impl eframe::App for RonaApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_import(ctx);
-        self.poll_preview(ctx);
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll_import(&ctx);
+        self.poll_preview(&ctx);
         self.poll_export();
         if self.active_tool == ActiveTool::Reel {
-            self.tick_playback(ctx);
+            self.tick_playback(&ctx);
         } else if self.workspace.is_playing {
             self.workspace.is_playing = false;
             self.preview_worker.stop_stream();
@@ -3145,28 +3185,31 @@ impl eframe::App for RonaApp {
                 egui::Id::new("rona_transition_gpu_rendered"),
                 self.transition_gpu_rendered,
             );
+            if let Some(ref gpu) = self.gpu_preview {
+                d.insert_temp(egui::Id::new("rona_zero_copy_gpu"), Arc::clone(gpu));
+            }
         });
 
         if self.active_tool == ActiveTool::Forma {
-            self.show_desktop_sidebar(ctx);
+            self.show_desktop_sidebar(ui);
             let actions = views::forma::show(
-                ctx,
+                ui,
                 &self.status_text,
                 &mut self.forma_ui,
                 &self.forma_workspace,
                 &self.reel_ui.media_items,
                 &self.reel_ui.elements,
             );
-            self.handle_forma_actions(ctx, actions);
+            self.handle_forma_actions(&ctx, actions);
             return;
         }
 
         if self.active_tool == ActiveTool::Reel {
             if !self.reel_ui.preview_fullscreen {
-                self.show_desktop_sidebar(ctx);
+                self.show_desktop_sidebar(ui);
             }
             let actions = views::reel::show(
-                ctx,
+                ui,
                 &self.workspace.root.name,
                 &self.status_text,
                 &self.export_status,
@@ -3177,16 +3220,16 @@ impl eframe::App for RonaApp {
                 self.preview_prev_texture.as_ref(),
                 self.preview_bg_texture.as_ref(),
             );
-            self.handle_reel_actions(ctx, actions);
+            self.handle_reel_actions(&ctx, actions);
             return;
         }
 
-        self.show_desktop_sidebar(ctx);
-        self.show_global_topbar(ctx);
+        self.show_desktop_sidebar(ui);
+        self.show_global_topbar(ui);
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme::BG))
-            .show(ctx, |ui| match self.active_tool {
+            .show(ui, |ui| match self.active_tool {
                 ActiveTool::Launcher => {
                     if let Some(tool) = views::launcher::show(ui) {
                         self.active_tool = tool;
@@ -3274,7 +3317,7 @@ fn main() -> eframe::Result {
             egui_extras::install_image_loaders(&cc.egui_ctx);
             theme::apply_theme(&cc.egui_ctx);
             theme::register_text_fonts(&cc.egui_ctx);
-            Ok(Box::new(RonaApp::new(cc.egui_ctx.clone())))
+            Ok(Box::new(RonaApp::new(cc)))
         }),
     )
 }
@@ -3427,7 +3470,7 @@ fn render_masked_or_blurred_preview(
             matches!(f, rona_core::FilterEffect::Blur { radius } if *radius > 0.5)
         });
     let has_filters = !clip.style.filters.is_empty()
-        || clip.style.adjust.as_ref().is_some_and(|a| !a.is_neutral());
+        || clip.style.color_adjust().as_ref().is_some_and(|a| !a.is_neutral());
     let has_corner = clip.style.corner_radius.iter().any(|&r| r > 0.01);
     if !has_mask && !has_blur && !has_filters && !has_corner && !force_render {
         return None;

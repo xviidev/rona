@@ -7,7 +7,7 @@ use crate::components::typography::font_family_picker;
 use crate::state::ReelActions;
 use crate::theme;
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
-use rona_core::{Bindable, Paint, RonaBody, TextAlign, TextBackgroundMode};
+use rona_core::{Paint, Rona, RonaBody, TextAlign, TextBackgroundMode, TextDoc, TextSpan};
 use rona_reel::ReelWorkspace;
 
 #[derive(Clone)]
@@ -52,40 +52,39 @@ impl Default for TextForm {
 }
 
 impl TextForm {
-    fn from_body(body: &RonaBody) -> Self {
-        if let RonaBody::Text {
-            font_family,
-            font_size,
-            font_weight,
-            italic,
-            letter_spacing,
-            line_height,
-            align,
-            fill,
-            stroke,
-            background,
-            shadow,
-            ..
-        } = body
-        {
+    fn from_node(node: &Rona) -> Self {
+        if let RonaBody::Text(doc) = &node.body {
+            let primary_col = doc
+                .spans
+                .first()
+                .and_then(|s| s.fill.as_ref().map(|f| f.fallback().primary_hex()))
+                .unwrap_or_else(|| doc.fill.primary_hex())
+                .to_string();
             Self {
-                font_family: font_family.fallback().clone(),
-                font_size: *font_size,
-                font_weight: *font_weight,
-                color: fill.fallback().primary_hex().to_string(),
-                bg_color: background
+                font_family: doc.font_family.clone(),
+                font_size: doc.font_size,
+                font_weight: doc.font_weight,
+                color: primary_col,
+                bg_color: doc
+                    .background
                     .as_ref()
                     .map(|b| b.paint.primary_hex().to_string()),
-                bg_radius: background.as_ref().map_or(10.0, |b| b.corner_radius),
-                bg_mode: background.as_ref().map_or(TextBackgroundMode::Box, |b| b.mode),
-                stroke_color: stroke.as_ref().map(|s| s.paint.primary_hex().to_string()),
-                stroke_width: stroke.as_ref().map_or(4.0, |s| s.width),
-                shadow: shadow.is_some(),
-                align: *align,
-                letter_spacing: *letter_spacing,
-                line_height: *line_height,
-                bold: *font_weight >= 600,
-                italic: *italic,
+                bg_radius: doc.background.as_ref().map_or(10.0, |b| b.corner_radius),
+                bg_mode: doc
+                    .background
+                    .as_ref()
+                    .map_or(TextBackgroundMode::Box, |b| b.mode),
+                stroke_color: doc
+                    .stroke
+                    .as_ref()
+                    .map(|s| s.paint.primary_hex().to_string()),
+                stroke_width: doc.stroke.as_ref().map_or(4.0, |s| s.width),
+                shadow: !node.style.drop_shadows.is_empty(),
+                align: doc.align,
+                letter_spacing: doc.letter_spacing,
+                line_height: doc.line_height,
+                bold: doc.font_weight >= 600,
+                italic: doc.italic,
             }
         } else {
             Self::default()
@@ -93,52 +92,35 @@ impl TextForm {
     }
 
     fn into_body(&self, text: &str) -> RonaBody {
-        let mut body = rona_reel::default_text_body(text);
-        if let RonaBody::Text {
-            ref mut font_family,
-            ref mut font_size,
-            ref mut font_weight,
-            ref mut italic,
-            ref mut letter_spacing,
-            ref mut line_height,
-            ref mut align,
-            ref mut fill,
-            ref mut stroke,
-            ref mut background,
-            ref mut shadow,
-            ..
-        } = body
-        {
-            *font_family = Bindable::Static(self.font_family.clone());
-            *font_size = self.font_size;
-            *font_weight = if self.font_weight > 0 {
-                self.font_weight
-            } else if self.bold {
-                700
-            } else {
-                400
-            };
-            *italic = self.italic;
-            *letter_spacing = self.letter_spacing;
-            *line_height = self.line_height;
-            *align = self.align;
-            *fill = Bindable::Static(Paint::Solid(self.color.clone()));
-            *stroke = self
+        let weight = if self.font_weight > 0 {
+            self.font_weight
+        } else if self.bold {
+            700
+        } else {
+            400
+        };
+        RonaBody::Text(TextDoc {
+            spans: vec![TextSpan::plain(text)],
+            font_family: self.font_family.clone(),
+            font_size: self.font_size,
+            font_weight: weight,
+            italic: self.italic,
+            fill: Paint::Solid(self.color.clone()),
+            stroke: self
                 .stroke_color
                 .as_deref()
-                .map(|c| rona_reel::make_text_stroke(c, self.stroke_width));
-            *background = self.bg_color.as_deref().map(|c| {
+                .map(|c| rona_reel::make_text_stroke(c, self.stroke_width)),
+            align: self.align,
+            line_height: self.line_height,
+            letter_spacing: self.letter_spacing,
+            wrap_width: Some(950.0),
+            ellipsis: false,
+            background: self.bg_color.as_deref().map(|c| {
                 let mut bg = rona_reel::make_text_bg(c, self.bg_radius);
                 bg.mode = self.bg_mode;
                 bg
-            });
-            *shadow = if self.shadow {
-                Some(rona_reel::make_text_shadow())
-            } else {
-                None
-            };
-        }
-        body
+            }),
+        })
     }
 }
 
@@ -169,7 +151,7 @@ pub fn show(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut ReelActi
         workspace.track(0).and_then(|t| {
             t.children
                 .iter()
-                .find(|c| c.id == id && matches!(c.body, RonaBody::Text { .. }))
+                .find(|c| c.id == id && matches!(c.body, RonaBody::Text(_)))
         })
     });
 
@@ -182,12 +164,15 @@ pub fn show(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut ReelActi
         .data(|d| d.get_temp::<TextEditorTab>(tab_id).unwrap_or_default());
 
     let (mut text_val, mut style, editing_clip_id) = if let Some(clip) = selected_text {
-        let mut st = TextForm::from_body(&clip.body);
+        let mut st = TextForm::from_node(clip);
         if let Some([r, g, b]) = rona_reel::eval_clip_color(clip, workspace.current_time) {
             st.color = format!("#{:02x}{:02x}{:02x}", r, g, b);
         }
         (
-            rona_reel::clip_text(clip).unwrap_or_default().to_string(),
+            match &clip.body {
+                RonaBody::Text(doc) => doc.plain_text(),
+                _ => String::new(),
+            },
             st,
             Some(clip.id),
         )
@@ -285,7 +270,7 @@ pub fn show(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut ReelActi
                         let edit_resp = ui.add(
                             egui::TextEdit::multiline(&mut text_val)
                                 .hint_text("Ketik teks...")
-                                .frame(false)
+                                .frame(egui::Frame::NONE)
                                 .desired_rows(2)
                                 .desired_width(ui.available_width()),
                         );
@@ -612,17 +597,17 @@ pub fn show(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut ReelActi
                             ui.spacing_mut().item_spacing.y = 4.0;
                             for pkg in cached_text_presets() {
                                 if draw_preset_card(ui, pkg, editing_clip_id.is_some()) {
-                                    let preset_style = TextForm::from_body(&pkg.root.body);
+                                    let preset_style = TextForm::from_node(&pkg.root);
                                     if editing_clip_id.is_some() {
                                         style = preset_style;
                                         changed = true;
                                     } else {
                                         let default_txt = match &pkg.root.body {
-                                            RonaBody::Text { text, .. } => text.fallback().as_str(),
-                                            _ => pkg.manifest.name.as_str(),
+                                            RonaBody::Text(doc) => doc.plain_text(),
+                                            _ => pkg.manifest.name.clone(),
                                         };
                                         let final_text = if text_val.trim().is_empty() {
-                                            default_txt.to_string()
+                                            default_txt
                                         } else {
                                             text_val.clone()
                                         };
@@ -639,6 +624,7 @@ pub fn show(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut ReelActi
         if changed {
             let body = style.into_body(&text_val);
             actions.update_text_clip = Some((0, clip_id, text_val, body));
+            actions.set_clip_drop_shadow = Some((0, clip_id, style.shadow));
         }
     } else {
         ui.ctx().data_mut(|d| {
@@ -683,7 +669,7 @@ fn draw_preset_card(
         egui::StrokeKind::Inside,
     );
 
-    let preset_style = TextForm::from_body(&pkg.root.body);
+    let preset_style = TextForm::from_node(&pkg.root);
     let fg = parse_hex_color32(&preset_style.color);
     let is_bold = preset_style.bold || preset_style.font_weight >= 600;
     let font_id = egui::FontId::new(

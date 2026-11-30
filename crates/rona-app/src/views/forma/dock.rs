@@ -46,8 +46,8 @@ const SECTIONS: &[SectionItem] = &[
     },
 ];
 
-pub fn show(ctx: &egui::Context, ui_state: &mut FormaUiState) {
-    dock(ctx, "forma_dock", |ui| {
+pub fn show(ui: &mut egui::Ui, ui_state: &mut FormaUiState) {
+    dock(ui, "forma_dock", |ui| {
         for sec in SECTIONS {
             let active = ui_state.panel_open && ui_state.active_section == sec.id;
             if dock_button(ui, sec.icon, sec.label, active) {

@@ -1,3 +1,5 @@
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig, I24};
 use rona_media::RealMediaAsset;
 use rona_reel::ReelWorkspace;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -5,13 +7,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use symphonia::core::codecs::audio::AudioDecoderOptions;
+use symphonia::core::codecs::CodecParameters;
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::{FormatOptions, TrackType};
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::MetadataOptions;
 use uuid::Uuid;
 
 const SAMPLE_RATE: u32 = 44_100;
-const CHANNELS: u16 = 2;
-const CHUNK_FRAMES: usize = 1764; // 40ms @ 44100 Hz
-const BUF_COUNT: usize = 3;
-const PREBUFFER_LATENCY_SECS: f64 = (BUF_COUNT * CHUNK_FRAMES) as f64 / SAMPLE_RATE as f64;
+const PREBUFFER_LATENCY_SECS: f64 = 0.02;
 
 const MAX_PCM_CACHE_ENTRIES: usize = 16;
 const MAX_PCM_CACHE_BYTES: usize = 256 * 1024 * 1024; // 256 MB
@@ -85,7 +91,6 @@ struct SharedAudioState {
     is_playing: bool,
     play_time: f64,
     segments: Vec<AudioSegment>,
-    reset_requested: bool,
 }
 
 pub struct AudioPreviewPlayer {
@@ -102,7 +107,6 @@ impl AudioPreviewPlayer {
             is_playing: false,
             play_time: 0.0,
             segments: Vec::new(),
-            reset_requested: false,
         }));
         let shutdown = Arc::new(AtomicBool::new(false));
         let st_clone = Arc::clone(&state);
@@ -124,7 +128,6 @@ impl AudioPreviewPlayer {
     pub fn stop_all(&mut self) {
         if let Ok(mut st) = self.state.lock() {
             st.is_playing = false;
-            st.reset_requested = true;
         }
     }
 
@@ -200,13 +203,11 @@ impl AudioPreviewPlayer {
 
         if let Ok(mut st) = self.state.lock() {
             let was_playing = st.is_playing;
-            // `st.play_time` is the mix write-ahead cursor, ahead of audible output by queued pre-buffers.
             let audible_time = (st.play_time - PREBUFFER_LATENCY_SECS).max(0.0);
             let drift = (audible_time - current_time).abs();
             st.segments = segments;
             if !was_playing || drift > 0.25 {
                 st.play_time = current_time;
-                st.reset_requested = true;
             }
             st.is_playing = true;
         }
@@ -246,6 +247,127 @@ impl Drop for AudioPreviewPlayer {
 }
 
 fn decode_pcm_44100_stereo(path: &Path) -> Vec<i16> {
+    if let Some(samples) = decode_with_symphonia(path) {
+        if !samples.is_empty() {
+            return samples;
+        }
+    }
+    decode_with_ffmpeg_fallback(path)
+}
+
+fn decode_with_symphonia(path: &Path) -> Option<Vec<i16>> {
+    let file = std::fs::File::open(path).ok()?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+
+    let mut format = symphonia::default::get_probe()
+        .probe(
+            &hint,
+            mss,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+        .ok()?;
+
+    let track = format.default_track(TrackType::Audio)?;
+    let track_id = track.id;
+    let Some(CodecParameters::Audio(audio_params)) = &track.codec_params else {
+        return None;
+    };
+
+    let mut decoder = symphonia::default::get_codecs()
+        .make_audio_decoder(audio_params, &AudioDecoderOptions::default())
+        .ok()?;
+
+    let mut stereo_src: Vec<i16> = Vec::new();
+    let mut raw_buf: Vec<i16> = Vec::new();
+    let mut src_sample_rate: Option<u32> = None;
+
+    while let Ok(Some(packet)) = format.next_packet() {
+        if packet.track_id != track_id {
+            continue;
+        }
+        match decoder.decode(&packet) {
+            Ok(decoded) => {
+                let channels = decoded.spec().channels().count();
+                let rate = decoded.spec().rate();
+                if channels == 0 || decoded.is_empty() {
+                    continue;
+                }
+                if src_sample_rate.is_none() {
+                    src_sample_rate = Some(rate);
+                }
+
+                raw_buf.clear();
+                decoded.copy_to_vec_interleaved(&mut raw_buf);
+
+                if channels == 1 {
+                    stereo_src.reserve(raw_buf.len() * 2);
+                    for &s in &raw_buf {
+                        stereo_src.push(s);
+                        stereo_src.push(s);
+                    }
+                } else if channels == 2 {
+                    stereo_src.extend_from_slice(&raw_buf);
+                } else {
+                    let frames = raw_buf.len() / channels;
+                    stereo_src.reserve(frames * 2);
+                    for frame in raw_buf.chunks_exact(channels) {
+                        stereo_src.push(frame[0]);
+                        stereo_src.push(frame[1]);
+                    }
+                }
+            }
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(_) => break,
+        }
+    }
+
+    let src_rate = src_sample_rate?;
+    if stereo_src.is_empty() {
+        return None;
+    }
+
+    if src_rate == SAMPLE_RATE {
+        Some(stereo_src)
+    } else {
+        Some(resample_stereo_i16(&stereo_src, src_rate, SAMPLE_RATE))
+    }
+}
+
+fn resample_stereo_i16(src: &[i16], src_rate: u32, dst_rate: u32) -> Vec<i16> {
+    let src_frames = src.len() / 2;
+    if src_frames == 0 || src_rate == 0 || dst_rate == 0 {
+        return Vec::new();
+    }
+    let dst_frames = ((src_frames as f64) * (dst_rate as f64) / (src_rate as f64)).round() as usize;
+    let mut out = Vec::with_capacity(dst_frames * 2);
+    let ratio = src_rate as f64 / dst_rate as f64;
+
+    for i in 0..dst_frames {
+        let pos = i as f64 * ratio;
+        let idx0 = (pos.floor() as usize).min(src_frames - 1);
+        let idx1 = (idx0 + 1).min(src_frames - 1);
+        let frac = (pos - idx0 as f64) as f32;
+
+        let l0 = src[idx0 * 2] as f32;
+        let r0 = src[idx0 * 2 + 1] as f32;
+        let l1 = src[idx1 * 2] as f32;
+        let r1 = src[idx1 * 2 + 1] as f32;
+
+        let l = (l0 + (l1 - l0) * frac).round().clamp(-32768.0, 32767.0) as i16;
+        let r = (r0 + (r1 - r0) * frac).round().clamp(-32768.0, 32767.0) as i16;
+        out.push(l);
+        out.push(r);
+    }
+    out
+}
+
+fn decode_with_ffmpeg_fallback(path: &Path) -> Vec<i16> {
     let mut cmd = std::process::Command::new("ffmpeg");
     cmd.arg("-v")
         .arg("error")
@@ -280,196 +402,233 @@ fn decode_pcm_44100_stereo(path: &Path) -> Vec<i16> {
         .collect()
 }
 
-fn mix_chunk(state: &mut SharedAudioState, out: &mut [i16], frames: usize) {
-    out.fill(0);
-    if !state.is_playing {
-        return;
-    }
-    let dt_per_frame = 1.0 / SAMPLE_RATE as f64;
-    for f in 0..frames {
-        let t = state.play_time + f as f64 * dt_per_frame;
-        let mut acc_l = 0.0_f32;
-        let mut acc_r = 0.0_f32;
-        for seg in &state.segments {
-            if t < seg.start_time || t >= seg.end_time {
-                continue;
-            }
-            let local_t = t - seg.start_time;
-            let rem_t = seg.end_time - t;
-            let mut env = 1.0_f32;
-            if seg.fade_in > 0.001 && local_t < seg.fade_in {
-                env *= (local_t / seg.fade_in).clamp(0.0, 1.0) as f32;
-            }
-            if seg.fade_out > 0.001 && rem_t < seg.fade_out {
-                env *= (rem_t / seg.fade_out).clamp(0.0, 1.0) as f32;
-            }
-            let p = seg.pan.clamp(-1.0, 1.0);
-            let (pan_l, pan_r) = if p < 0.0 {
-                (1.0_f32, (1.0 + p).clamp(0.0, 1.0).sqrt())
-            } else if p > 0.0 {
-                ((1.0 - p).clamp(0.0, 1.0).sqrt(), 1.0_f32)
-            } else {
-                (1.0_f32, 1.0_f32)
-            };
-            let src_t = if seg.reversed {
-                seg.in_point + rem_t.max(0.0) * seg.speed
-            } else {
-                seg.in_point + local_t * seg.speed
-            };
-            let s_idx = (src_t * SAMPLE_RATE as f64) as usize * 2;
-            if s_idx + 1 < seg.samples.len() {
-                let gain = seg.volume * env;
-                acc_l += seg.samples[s_idx] as f32 * gain * pan_l;
-                acc_r += seg.samples[s_idx + 1] as f32 * gain * pan_r;
-            }
-        }
-        out[f * 2] = acc_l.round().clamp(-32767.0, 32767.0) as i16;
-        out[f * 2 + 1] = acc_r.round().clamp(-32767.0, 32767.0) as i16;
-    }
-    state.play_time += frames as f64 * dt_per_frame;
-}
-
-#[cfg(windows)]
-fn audio_thread_loop(state: Arc<Mutex<SharedAudioState>>, shutdown: Arc<AtomicBool>) {
-    use std::ffi::c_void;
-    use std::ptr::null_mut;
-
-    #[repr(C)]
-    struct WaveFormatEx {
-        w_format_tag: u16,
-        n_channels: u16,
-        n_samples_per_sec: u32,
-        n_avg_bytes_per_sec: u32,
-        n_block_align: u16,
-        w_bits_per_sample: u16,
-        cb_size: u16,
-    }
-
-    #[repr(C)]
-    struct WaveHdr {
-        lp_data: *mut u8,
-        dw_buffer_length: u32,
-        dw_bytes_recorded: u32,
-        dw_user: usize,
-        dw_flags: u32,
-        dw_loops: u32,
-        lp_next: *mut WaveHdr,
-        reserved: usize,
-    }
-
-    const WAVE_FORMAT_PCM: u16 = 1;
-    const WAVE_MAPPER: u32 = u32::MAX;
-    const WHDR_DONE: u32 = 0x0000_0001;
-
-    #[link(name = "winmm")]
-    extern "system" {
-        fn waveOutOpen(
-            phwo: *mut *mut c_void,
-            u_device_id: u32,
-            pwfx: *const WaveFormatEx,
-            dw_callback: usize,
-            dw_instance: usize,
-            fdw_open: u32,
-        ) -> u32;
-        fn waveOutPrepareHeader(hwo: *mut c_void, pwh: *mut WaveHdr, cbwh: u32) -> u32;
-        fn waveOutUnprepareHeader(hwo: *mut c_void, pwh: *mut WaveHdr, cbwh: u32) -> u32;
-        fn waveOutWrite(hwo: *mut c_void, pwh: *mut WaveHdr, cbwh: u32) -> u32;
-        fn waveOutReset(hwo: *mut c_void) -> u32;
-        fn waveOutClose(hwo: *mut c_void) -> u32;
-    }
-
-    let wfx = WaveFormatEx {
-        w_format_tag: WAVE_FORMAT_PCM,
-        n_channels: CHANNELS,
-        n_samples_per_sec: SAMPLE_RATE,
-        n_avg_bytes_per_sec: SAMPLE_RATE * CHANNELS as u32 * 2,
-        n_block_align: CHANNELS * 2,
-        w_bits_per_sample: 16,
-        cb_size: 0,
-    };
-
-    let mut hwo: *mut c_void = null_mut();
-    let res = unsafe { waveOutOpen(&mut hwo, WAVE_MAPPER, &wfx, 0, 0, 0) };
-    if res != 0 || hwo.is_null() {
-        return;
-    }
-
-    let mut bufs: Vec<Vec<i16>> = (0..BUF_COUNT)
-        .map(|_| vec![0i16; CHUNK_FRAMES * 2])
-        .collect();
-    let mut hdrs: Vec<WaveHdr> = bufs
-        .iter_mut()
-        .map(|b| WaveHdr {
-            lp_data: b.as_mut_ptr() as *mut u8,
-            dw_buffer_length: (b.len() * 2) as u32,
-            dw_bytes_recorded: 0,
-            dw_user: 0,
-            dw_flags: WHDR_DONE,
-            dw_loops: 0,
-            lp_next: null_mut(),
-            reserved: 0,
-        })
-        .collect();
-
-    let hdr_size = std::mem::size_of::<WaveHdr>() as u32;
-    let mut was_playing = false;
-
-    while !shutdown.load(Ordering::Relaxed) {
-        let (is_playing, need_reset) = {
-            let mut st = state.lock().unwrap();
-            let r = st.reset_requested;
-            st.reset_requested = false;
-            (st.is_playing, r)
-        };
-
-        if need_reset || (was_playing && !is_playing) {
-            unsafe {
-                waveOutReset(hwo);
-            }
-            for h in &mut hdrs {
-                h.dw_flags |= WHDR_DONE;
-            }
-        }
-        was_playing = is_playing;
-
-        if !is_playing {
-            std::thread::sleep(Duration::from_millis(12));
+fn mix_frame(state: &SharedAudioState, t: f64) -> (f32, f32) {
+    let mut acc_l = 0.0_f32;
+    let mut acc_r = 0.0_f32;
+    for seg in &state.segments {
+        if t < seg.start_time || t >= seg.end_time {
             continue;
         }
-
-        let mut submitted = false;
-        for i in 0..BUF_COUNT {
-            if (hdrs[i].dw_flags & WHDR_DONE) != 0 {
-                unsafe {
-                    waveOutUnprepareHeader(hwo, &mut hdrs[i], hdr_size);
-                }
-                {
-                    let mut st = state.lock().unwrap();
-                    mix_chunk(&mut st, &mut bufs[i], CHUNK_FRAMES);
-                }
-                hdrs[i].dw_flags = 0;
-                unsafe {
-                    if waveOutPrepareHeader(hwo, &mut hdrs[i], hdr_size) == 0 {
-                        waveOutWrite(hwo, &mut hdrs[i], hdr_size);
-                    }
-                }
-                submitted = true;
-            }
+        let local_t = t - seg.start_time;
+        let rem_t = seg.end_time - t;
+        let mut env = 1.0_f32;
+        if seg.fade_in > 0.001 && local_t < seg.fade_in {
+            env *= (local_t / seg.fade_in).clamp(0.0, 1.0) as f32;
         }
-
-        if !submitted {
-            std::thread::sleep(Duration::from_millis(8));
+        if seg.fade_out > 0.001 && rem_t < seg.fade_out {
+            env *= (rem_t / seg.fade_out).clamp(0.0, 1.0) as f32;
+        }
+        let p = seg.pan.clamp(-1.0, 1.0);
+        let (pan_l, pan_r) = if p < 0.0 {
+            (1.0_f32, (1.0 + p).clamp(0.0, 1.0).sqrt())
+        } else if p > 0.0 {
+            ((1.0 - p).clamp(0.0, 1.0).sqrt(), 1.0_f32)
+        } else {
+            (1.0_f32, 1.0_f32)
+        };
+        let src_t = if seg.reversed {
+            seg.in_point + rem_t.max(0.0) * seg.speed
+        } else {
+            seg.in_point + local_t * seg.speed
+        };
+        let s_idx = (src_t * SAMPLE_RATE as f64) as usize * 2;
+        if s_idx + 1 < seg.samples.len() {
+            let gain = seg.volume * env / 32768.0;
+            acc_l += seg.samples[s_idx] as f32 * gain * pan_l;
+            acc_r += seg.samples[s_idx + 1] as f32 * gain * pan_r;
         }
     }
+    (acc_l.clamp(-1.0, 1.0), acc_r.clamp(-1.0, 1.0))
+}
 
-    unsafe {
-        waveOutReset(hwo);
-        for h in &mut hdrs {
-            waveOutUnprepareHeader(hwo, h, hdr_size);
+fn write_output<T>(
+    output: &mut [T],
+    channels: usize,
+    sample_rate: u32,
+    state: &Arc<Mutex<SharedAudioState>>,
+) where
+    T: SizedSample + FromSample<f32>,
+{
+    let zero = T::from_sample(0.0_f32);
+    if channels == 0 || sample_rate == 0 {
+        output.fill(zero);
+        return;
+    }
+
+    let Ok(mut st) = state.try_lock() else {
+        output.fill(zero);
+        return;
+    };
+
+    if !st.is_playing {
+        output.fill(zero);
+        return;
+    }
+
+    let dt_per_frame = 1.0 / sample_rate as f64;
+    let frames = output.len() / channels;
+    for (f, frame) in output.chunks_exact_mut(channels).enumerate() {
+        let t = st.play_time + f as f64 * dt_per_frame;
+        let (l, r) = mix_frame(&st, t);
+        if channels == 1 {
+            frame[0] = T::from_sample((l + r) * 0.5);
+        } else {
+            frame[0] = T::from_sample(l);
+            frame[1] = T::from_sample(r);
+            for extra in &mut frame[2..] {
+                *extra = zero;
+            }
         }
-        waveOutClose(hwo);
+    }
+    st.play_time += frames as f64 * dt_per_frame;
+}
+
+fn build_and_run_stream<T>(
+    device: &cpal::Device,
+    config: StreamConfig,
+    state: Arc<Mutex<SharedAudioState>>,
+) -> Result<cpal::Stream, cpal::Error>
+where
+    T: SizedSample + FromSample<f32>,
+{
+    let channels = config.channels as usize;
+    let sample_rate = config.sample_rate;
+    let stream = device.build_output_stream(
+        config,
+        move |data: &mut [T], _| write_output(data, channels, sample_rate, &state),
+        |err| {
+            tracing::warn!("Audio output stream error: {err}");
+        },
+        None,
+    )?;
+    if let Err(err) = stream.play() {
+        tracing::warn!("Failed to start audio output stream: {err}");
+    }
+    Ok(stream)
+}
+
+fn audio_thread_loop(state: Arc<Mutex<SharedAudioState>>, shutdown: Arc<AtomicBool>) {
+    let host = cpal::default_host();
+    let Some(device) = host.default_output_device() else {
+        tracing::warn!("No default audio output device available; audio preview disabled");
+        return;
+    };
+
+    let supported_config = match device.default_output_config() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            tracing::warn!("Failed to query default audio output config: {err}");
+            return;
+        }
+    };
+
+    let sample_format = supported_config.sample_format();
+    let config: StreamConfig = supported_config.into();
+
+    let stream_res = match sample_format {
+        SampleFormat::F32 => build_and_run_stream::<f32>(&device, config, state),
+        SampleFormat::I16 => build_and_run_stream::<i16>(&device, config, state),
+        SampleFormat::U16 => build_and_run_stream::<u16>(&device, config, state),
+        SampleFormat::I32 => build_and_run_stream::<i32>(&device, config, state),
+        SampleFormat::U32 => build_and_run_stream::<u32>(&device, config, state),
+        SampleFormat::F64 => build_and_run_stream::<f64>(&device, config, state),
+        SampleFormat::I8 => build_and_run_stream::<i8>(&device, config, state),
+        SampleFormat::U8 => build_and_run_stream::<u8>(&device, config, state),
+        SampleFormat::I24 => build_and_run_stream::<I24>(&device, config, state),
+        SampleFormat::I64 => build_and_run_stream::<i64>(&device, config, state),
+        SampleFormat::U64 => build_and_run_stream::<u64>(&device, config, state),
+        other => {
+            tracing::warn!("Unsupported audio sample format: {other:?}");
+            return;
+        }
+    };
+
+    let _stream = match stream_res {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::warn!("Failed to build audio output stream: {err}");
+            return;
+        }
+    };
+
+    while !shutdown.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(25));
     }
 }
 
-#[cfg(not(windows))]
-fn audio_thread_loop(_state: Arc<Mutex<SharedAudioState>>, _shutdown: Arc<AtomicBool>) {}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resample_stereo_preserves_duration_and_bounds() {
+        let src: Vec<i16> = (0..480)
+            .flat_map(|i| {
+                let v = ((i as f32 / 48.0).sin() * 16000.0) as i16;
+                [v, -v]
+            })
+            .collect();
+        let dst = resample_stereo_i16(&src, 48_000, 44_100);
+        // 480 frames @ 48kHz = 10ms -> ~441 frames @ 44.1kHz = 882 samples
+        assert_eq!(dst.len(), 441 * 2);
+        assert!(resample_stereo_i16(&[], 48_000, 44_100).is_empty());
+    }
+
+    #[test]
+    fn mix_frame_applies_volume_and_pan() {
+        let samples = Arc::new(vec![16384i16; 44_100 * 2]);
+        let state = SharedAudioState {
+            is_playing: true,
+            play_time: 0.5,
+            segments: vec![AudioSegment {
+                start_time: 0.0,
+                end_time: 1.0,
+                in_point: 0.0,
+                speed: 1.0,
+                volume: 1.0,
+                fade_in: 0.0,
+                fade_out: 0.0,
+                pan: -1.0, // full left
+                reversed: false,
+                samples,
+            }],
+        };
+        let (l, r) = mix_frame(&state, 0.5);
+        assert!((l - 0.5).abs() < 1e-4);
+        assert!(r.abs() < 1e-6);
+    }
+
+    #[test]
+    fn symphonia_decodes_pcm_wav_file() {
+        let mut wav = Vec::new();
+        let sample_rate: u32 = 22_050;
+        let num_frames: u32 = 2205; // 100ms mono 16-bit PCM
+        let data_size = num_frames * 2;
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_size).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_size.to_le_bytes());
+        for i in 0..num_frames {
+            let s = ((i as f32 * 0.1).sin() * 12000.0) as i16;
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+
+        let tmp = std::env::temp_dir().join(format!("rona_audio_test_{}.wav", Uuid::new_v4()));
+        std::fs::write(&tmp, &wav).expect("write temp wav");
+        let decoded = decode_with_symphonia(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+
+        let samples = decoded.expect("symphonia should decode PCM WAV");
+        // Resampled from 22050Hz mono to 44100Hz stereo -> ~4410 frames = 8820 samples
+        assert!(samples.len() >= 8800 && samples.len() <= 8840);
+    }
+}

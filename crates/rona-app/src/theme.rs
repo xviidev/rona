@@ -95,7 +95,7 @@ pub fn apply_theme(ctx: &egui::Context) {
     style.spacing.icon_spacing = 6.0;
     style.spacing.window_margin = Margin::same(0);
 
-    ctx.set_style(style);
+    ctx.set_global_style(style);
 }
 
 /// Menggambar garis batas 1px tepat di tepi dalam panel (`resp.rect` dengan inset 0.5px)

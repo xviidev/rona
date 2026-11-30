@@ -1,4 +1,6 @@
-﻿pub mod export;
+﻿#[cfg(feature = "ffmpeg-cli")]
+pub mod export;
+#[cfg(feature = "ffmpeg-cli")]
 pub use export::{
     ExportEncoderPreference, ExportError, ExportFormat, ExportFpsPreset, ExportQuality,
     ExportResolutionPreset, ExportSettings, ExportStats, VideoExporter,
@@ -11,7 +13,7 @@ use rona_core::{
     apply_easing, eval_animation, evaluate_rona, load_rona as core_load_rona, parse_hex_rgba,
     save_rona as core_save_rona, AnimProp, Bindable, CanvasSpec, DropShadow, EasingKind,
     EvalTransform, Keyframe, Paint, RenderPlan, Rona, RonaBody, RonaKind, RonaPackage, RonaTarget,
-    RonaTiming, StrokeSpec, TextAlign, TextBackground, TransitionKind, VerticalAlign,
+    RonaTiming, StrokeSpec, TextAlign, TextBackground, TextDoc, TextSpan, TransitionKind,
 };
 use rona_core::RonaError;
 use serde::{Deserialize, Serialize};
@@ -106,28 +108,23 @@ pub fn track_kind(track: &Rona) -> TrackKind {
     }
 }
 
-/// Membuat `RonaBody::Text` standar dengan parameter tipografi siap pakai.
+/// Membuat `RonaBody::Text(TextDoc)` standar dengan parameter tipografi siap pakai.
 pub fn default_text_body(text: impl Into<String>) -> RonaBody {
-    RonaBody::Text {
-        text: Bindable::Static(text.into()),
-        font_family: Bindable::Static("Segoe UI".to_string()),
+    RonaBody::Text(TextDoc {
+        spans: vec![TextSpan::plain(text)],
+        font_family: "Segoe UI".to_string(),
         font_size: 48.0,
         font_weight: 700,
         italic: false,
-        underline: false,
-        strikethrough: false,
-        uppercase: false,
-        letter_spacing: 0.0,
-        line_height: 1.2,
+        fill: Paint::Solid("#ffffff".to_string()),
+        stroke: None,
         align: TextAlign::Center,
-        vertical_align: VerticalAlign::Middle,
+        line_height: 1.2,
+        letter_spacing: 0.0,
         wrap_width: Some(950.0),
         ellipsis: false,
-        fill: Bindable::Static(Paint::Solid("#ffffff".to_string())),
-        stroke: None,
         background: None,
-        shadow: None,
-    }
+    })
 }
 
 /// Membuat node klip video/elemen berbasis `Rona`.
@@ -188,45 +185,10 @@ pub fn new_text_clip(text: impl Into<String>, body: RonaBody, duration: f64) -> 
     let text_s = text.into();
     let label: String = text_s.lines().next().unwrap_or("Teks").chars().take(24).collect();
     let final_body = match body {
-        RonaBody::Text {
-            font_family,
-            font_size,
-            font_weight,
-            italic,
-            underline,
-            strikethrough,
-            uppercase,
-            letter_spacing,
-            line_height,
-            align,
-            vertical_align,
-            wrap_width,
-            ellipsis,
-            fill,
-            stroke,
-            background,
-            shadow,
-            ..
-        } => RonaBody::Text {
-            text: Bindable::Static(text_s),
-            font_family,
-            font_size,
-            font_weight,
-            italic,
-            underline,
-            strikethrough,
-            uppercase,
-            letter_spacing,
-            line_height,
-            align,
-            vertical_align,
-            wrap_width,
-            ellipsis,
-            fill,
-            stroke,
-            background,
-            shadow,
-        },
+        RonaBody::Text(mut doc) => {
+            doc.set_plain_text(text_s);
+            RonaBody::Text(doc)
+        }
         other => other,
     };
 
@@ -267,7 +229,7 @@ pub fn new_element_clip(name: impl Into<String>, element_id: Uuid, duration: f64
         RonaBody::ComponentRef {
             target_id: element_id,
             package_rel_path: None,
-            param_overrides: HashMap::new(),
+            input_overrides: HashMap::new(),
         },
     )
     .with_timing(RonaTiming {
@@ -544,36 +506,43 @@ pub fn set_boundary_transition(
 }
 
 /// Membaca nilai teks jika klip bertipe `RonaBody::Text`.
-pub fn clip_text(clip: &Rona) -> Option<&str> {
-    if let RonaBody::Text { text, .. } = &clip.body {
-        Some(text.fallback().as_str())
+pub fn clip_text(clip: &Rona) -> Option<String> {
+    if let RonaBody::Text(doc) = &clip.body {
+        Some(doc.plain_text())
     } else {
         None
     }
 }
 
-/// Mengambil nilai parameter klip dari `ComponentRef.param_overrides` (atau fallback `clip.extra["param_values"]`).
+/// Mengambil nilai input klip dari `ComponentRef.input_overrides` (atau fallback `clip.extra["input_values"]` / `clip.extra["param_values"]`).
 pub fn clip_param_values(clip: &Rona) -> HashMap<String, serde_json::Value> {
-    if let RonaBody::ComponentRef { param_overrides, .. } = &clip.body {
-        if !param_overrides.is_empty() {
-            return param_overrides.clone();
+    if let RonaBody::ComponentRef {
+        input_overrides, ..
+    } = &clip.body
+    {
+        if !input_overrides.is_empty() {
+            return input_overrides.clone();
         }
     }
     clip.extra
-        .get("param_values")
+        .get("input_values")
+        .or_else(|| clip.extra.get("param_values"))
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default()
 }
 
 pub fn set_clip_param_value(clip: &mut Rona, key: &str, value: serde_json::Value) {
-    if let RonaBody::ComponentRef { param_overrides, .. } = &mut clip.body {
-        param_overrides.insert(key.to_string(), value);
+    if let RonaBody::ComponentRef {
+        input_overrides, ..
+    } = &mut clip.body
+    {
+        input_overrides.insert(key.to_string(), value);
         return;
     }
     let mut map = clip_param_values(clip);
     map.insert(key.to_string(), value);
     if let Ok(v) = serde_json::to_value(map) {
-        clip.extra.insert("param_values".to_string(), v);
+        clip.extra.insert("input_values".to_string(), v);
     }
 }
 
@@ -667,7 +636,7 @@ pub fn upsert_clip_keyframe(
         return;
     }
     let default_color = match &clip.body {
-        RonaBody::Text { fill, .. } => Some(fill.fallback().primary_hex().to_string()),
+        RonaBody::Text(doc) => Some(doc.fill.primary_hex().to_string()),
         _ => clip_param_values(clip)
             .get("color")
             .and_then(|v| v.as_str())
