@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 struct GpuTextureSlot {
     _texture: wgpu::Texture,
+    view: wgpu::TextureView,
     tex_id: egui::TextureId,
     width: u32,
     height: u32,
@@ -53,8 +54,30 @@ impl ZeroCopyGpuPreview {
         let w = out_w.max(1);
         let h = out_h.max(1);
 
-        if let Some(slot) = self.slots.get(slot_name) {
-            if slot.key == cache_key && slot.width == w && slot.height == h {
+        if let Some(slot) = self.slots.get_mut(slot_name) {
+            if slot.width == w && slot.height == h {
+                if slot.key == cache_key {
+                    return Some((slot.tex_id, w, h));
+                }
+                // Reuse existing wgpu::Texture + TextureView + egui::TextureId (zero texture allocation!)
+                self.render_ctx
+                    .render_plan_into_texture_view(
+                        plan,
+                        doc_w,
+                        doc_h,
+                        w,
+                        h,
+                        &slot.view,
+                        bg_hex,
+                        elements,
+                        asset_paths,
+                        bundled_assets,
+                        custom_fonts,
+                        frames,
+                        None,
+                    )
+                    .ok()?;
+                slot.key = cache_key;
                 return Some((slot.tex_id, w, h));
             }
         }
@@ -105,6 +128,7 @@ impl ZeroCopyGpuPreview {
             slot_name.to_string(),
             GpuTextureSlot {
                 _texture: texture,
+                view,
                 tex_id,
                 width: w,
                 height: h,

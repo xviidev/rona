@@ -80,10 +80,12 @@ struct AudioSegment {
     in_point: f64,
     speed: f64,
     volume: f32,
+    volume_keyframes: Vec<(f64, f32)>,
     fade_in: f64,
     fade_out: f64,
     pan: f32,
     reversed: bool,
+    loop_media: bool,
     samples: Arc<Vec<i16>>, // interleaved stereo s16le @ 44100 Hz
 }
 
@@ -153,50 +155,79 @@ impl AudioPreviewPlayer {
             return;
         }
 
+        let any_track_solo = workspace.root.children.iter().any(|t| t.timing.solo);
         let mut segments = Vec::new();
-        for track_idx in [1usize, 2usize] {
-            if let Some(track) = workspace.track(track_idx) {
-                for clip in &track.children {
-                    let dur = rona_reel::clip_duration(clip);
-                    let vol = rona_reel::clip_volume(clip);
-                    if rona_reel::clip_muted(clip) || vol <= 0.01 || dur <= 0.01 {
-                        continue;
-                    }
-                    let Some(aid) = rona_reel::clip_asset_id(clip) else {
-                        continue;
-                    };
-                    let Some(asset) = assets.get(&aid) else {
-                        continue;
-                    };
-                    if matches!(asset.kind, rona_core::AssetKind::Image) {
-                        continue;
-                    }
+        for track in &workspace.root.children {
+            if !track.timing.visible || track.timing.muted {
+                continue;
+            }
+            if any_track_solo && !track.timing.solo {
+                continue;
+            }
+            let any_clip_solo = track.children.iter().any(|c| c.timing.solo);
+            for clip in &track.children {
+                if !clip.timing.visible || clip.timing.muted {
+                    continue;
+                }
+                if any_clip_solo && !clip.timing.solo {
+                    continue;
+                }
+                let dur = rona_reel::clip_duration(clip);
+                let vol = rona_reel::clip_volume(clip);
+                let mut vol_kfs: Vec<(f64, f32)> = clip
+                    .anim
+                    .keyframes
+                    .iter()
+                    .filter_map(|kf| {
+                        kf.get_f32(&rona_core::AnimProp::Volume)
+                            .map(|v| (kf.resolved_time(dur).clamp(0.0, dur.max(0.0)), v.clamp(0.0, 2.0)))
+                    })
+                    .collect();
+                vol_kfs.sort_by(|x, y| x.0.total_cmp(&y.0));
+                if rona_reel::clip_muted(clip) || (vol <= 0.01 && vol_kfs.is_empty()) || dur <= 0.01 {
+                    continue;
+                }
+                let Some(aid) = rona_reel::clip_asset_id(clip) else {
+                    continue;
+                };
+                let Some(asset) = assets.get(&aid) else {
+                    continue;
+                };
+                if matches!(asset.kind, rona_core::AssetKind::Image) {
+                    continue;
+                }
 
-                    let cached = self
-                        .pcm_cache
-                        .lock()
-                        .ok()
-                        .and_then(|mut c| c.get(&aid));
+                let cached = self
+                    .pcm_cache
+                    .lock()
+                    .ok()
+                    .and_then(|mut c| c.get(&aid));
 
-                    if let Some(samples) = cached {
-                        if !samples.is_empty() {
-                            let (fade_in, fade_out, pan) = rona_reel::clip_audio_params(clip);
-                            segments.push(AudioSegment {
-                                start_time: clip.timing.start,
-                                end_time: clip.timing.start + dur,
-                                in_point: rona_reel::clip_in_point(clip).max(0.0),
-                                speed: rona_reel::clip_speed(clip).max(0.1),
-                                volume: vol,
-                                fade_in: fade_in.max(0.0),
-                                fade_out: fade_out.max(0.0),
-                                pan: pan.clamp(-1.0, 1.0),
-                                reversed: rona_reel::clip_reversed(clip),
-                                samples,
-                            });
-                        }
-                    } else {
-                        self.ensure_decoded(aid, asset.source_path.clone());
+                if let Some(samples) = cached {
+                    if !samples.is_empty() {
+                        let (fade_in, fade_out, pan) = rona_reel::clip_audio_params(clip);
+                        let loop_media = match &clip.body {
+                            rona_core::RonaBody::Audio { loop_media, .. }
+                            | rona_core::RonaBody::Video { loop_media, .. } => *loop_media,
+                            _ => false,
+                        };
+                        segments.push(AudioSegment {
+                            start_time: clip.timing.start,
+                            end_time: clip.timing.start + dur,
+                            in_point: rona_reel::clip_in_point(clip).max(0.0),
+                            speed: rona_reel::clip_speed(clip).max(0.1),
+                            volume: vol,
+                            volume_keyframes: vol_kfs,
+                            fade_in: fade_in.max(0.0),
+                            fade_out: fade_out.max(0.0),
+                            pan: pan.clamp(-1.0, 1.0),
+                            reversed: rona_reel::clip_reversed(clip),
+                            loop_media,
+                            samples,
+                        });
                     }
+                } else {
+                    self.ensure_decoded(aid, asset.source_path.clone());
                 }
             }
         }
@@ -206,7 +237,7 @@ impl AudioPreviewPlayer {
             let audible_time = (st.play_time - PREBUFFER_LATENCY_SECS).max(0.0);
             let drift = (audible_time - current_time).abs();
             st.segments = segments;
-            if !was_playing || drift > 0.25 {
+            if !was_playing || drift > 0.045 {
                 st.play_time = current_time;
             }
             st.is_playing = true;
@@ -426,16 +457,54 @@ fn mix_frame(state: &SharedAudioState, t: f64) -> (f32, f32) {
         } else {
             (1.0_f32, 1.0_f32)
         };
-        let src_t = if seg.reversed {
+        let dyn_vol = if seg.volume_keyframes.is_empty() {
+            seg.volume
+        } else if seg.volume_keyframes.len() == 1 {
+            seg.volume_keyframes[0].1
+        } else if local_t <= seg.volume_keyframes[0].0 {
+            seg.volume_keyframes[0].1
+        } else if let Some(last) = seg.volume_keyframes.last().filter(|(kt, _)| local_t >= *kt) {
+            last.1
+        } else {
+            let mut v = seg.volume;
+            for w in seg.volume_keyframes.windows(2) {
+                if local_t >= w[0].0 && local_t <= w[1].0 {
+                    let frac = ((local_t - w[0].0) / (w[1].0 - w[0].0).max(1e-6)) as f32;
+                    v = w[0].1 + (w[1].1 - w[0].1) * frac;
+                    break;
+                }
+            }
+            v
+        };
+        let total_frames = seg.samples.len() / 2;
+        if total_frames == 0 {
+            continue;
+        }
+        let mut src_t = if seg.reversed {
             seg.in_point + rem_t.max(0.0) * seg.speed
         } else {
             seg.in_point + local_t * seg.speed
         };
-        let s_idx = (src_t * SAMPLE_RATE as f64) as usize * 2;
-        if s_idx + 1 < seg.samples.len() {
-            let gain = seg.volume * env / 32768.0;
-            acc_l += seg.samples[s_idx] as f32 * gain * pan_l;
-            acc_r += seg.samples[s_idx + 1] as f32 * gain * pan_r;
+        let media_dur = total_frames as f64 / SAMPLE_RATE as f64;
+        if seg.loop_media && media_dur > 1e-4 {
+            src_t = src_t.rem_euclid(media_dur);
+        }
+        let f_pos = src_t * SAMPLE_RATE as f64;
+        if f_pos >= 0.0 {
+            let i0 = f_pos.floor() as usize;
+            if i0 < total_frames {
+                let i1 = (i0 + 1).min(total_frames - 1);
+                let frac = (f_pos - i0 as f64) as f32;
+                let l0 = seg.samples[i0 * 2] as f32;
+                let r0 = seg.samples[i0 * 2 + 1] as f32;
+                let l1 = seg.samples[i1 * 2] as f32;
+                let r1 = seg.samples[i1 * 2 + 1] as f32;
+                let sl = l0 + (l1 - l0) * frac;
+                let sr = r0 + (r1 - r0) * frac;
+                let gain = dyn_vol * env / 32768.0;
+                acc_l += sl * gain * pan_l;
+                acc_r += sr * gain * pan_r;
+            }
         }
     }
     (acc_l.clamp(-1.0, 1.0), acc_r.clamp(-1.0, 1.0))
@@ -455,7 +524,15 @@ fn write_output<T>(
         return;
     }
 
-    let Ok(mut st) = state.try_lock() else {
+    let mut guard = None;
+    for _ in 0..4 {
+        if let Ok(st) = state.try_lock() {
+            guard = Some(st);
+            break;
+        }
+        std::hint::spin_loop();
+    }
+    let Some(mut st) = guard else {
         output.fill(zero);
         return;
     };

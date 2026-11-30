@@ -307,6 +307,99 @@ pub fn show(
         egui::StrokeKind::Inside,
     );
 
+    // Jalur Unified Single-Pass Zero-Copy WYSIWYG: otomatis aktif saat proyek memakai fitur lintas-track
+    // (Track 1 BlendMode != Normal, Track >= 4, atau ShaderEffect) sehingga preview 100% identik dengan Export.
+    let use_unified_zero_copy = gpu_preview_opt.is_some()
+        && (workspace.root.children.iter().skip(3).any(|t| !t.children.is_empty())
+            || workspace.track(1).is_some_and(|t| {
+                t.children.iter().any(|c| {
+                    c.style.blend_mode != rona_core::BlendMode::Normal
+                        || matches!(c.body, rona_core::RonaBody::ShaderEffect { .. })
+                })
+            })
+            || workspace
+                .root
+                .children
+                .iter()
+                .flat_map(|t| &t.children)
+                .any(|c| matches!(c.body, rona_core::RonaBody::ShaderEffect { .. })));
+
+    let mut interactables: Vec<(usize, usize, uuid::Uuid, egui::Rect, f32, f32, f32)> = Vec::new();
+    let mut unified_rendered = false;
+    if use_unified_zero_copy {
+        if let Some(gpu) = gpu_preview_opt.as_ref() {
+            use std::hash::{Hash, Hasher};
+            let ppp = ui.ctx().pixels_per_point();
+            let out_w = (full_canvas_rect.width() * ppp)
+                .round()
+                .clamp(64.0, (doc_w_f as u32).min(1280) as f32) as u32;
+            let out_h = ((out_w as f32 * (doc_h_f / doc_w_f)).round() as u32).max(2);
+            let t_bucket = (workspace.current_time * workspace.fps().max(1) as f64).round() as i64;
+            let mut uh = std::collections::hash_map::DefaultHasher::new();
+            0x55u8.hash(&mut uh);
+            t_bucket.hash(&mut uh);
+            out_w.hash(&mut uh);
+            out_h.hash(&mut uh);
+            workspace.root.children.len().hash(&mut uh);
+            if let Some((pw, ph, ref prgba)) = preview_rgba_opt {
+                pw.hash(&mut uh);
+                ph.hash(&mut uh);
+                (Arc::as_ptr(prgba) as usize).hash(&mut uh);
+            }
+            let unified_key = uh.finish();
+            let plan = workspace.evaluate_at(workspace.current_time);
+            let font_bufs = cached_workspace_font_bytes(workspace);
+            let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
+            let active_vid_aid = workspace
+                .find_active_video_clip(workspace.current_time)
+                .and_then(|(c, _)| rona_reel::clip_asset_id(c));
+            let mut frame_prov = preview_rgba_opt
+                .as_ref()
+                .zip(active_vid_aid)
+                .map(|((pw, ph, rgba), aid)| MonitorPreviewFrameProvider {
+                    asset_id: aid,
+                    w: *pw,
+                    h: *ph,
+                    rgba: Arc::clone(rgba),
+                });
+            let bg_override = if plan.background.is_some() {
+                None
+            } else {
+                Some("#000000")
+            };
+            if let Ok(mut guard) = gpu.lock() {
+                if let Some((tex_id, _, _)) = guard.render_plan_slot(
+                    "reel_unified_frame",
+                    unified_key,
+                    &plan,
+                    doc_w_f as u32,
+                    doc_h_f as u32,
+                    out_w,
+                    out_h,
+                    bg_override,
+                    &ui_state.elements,
+                    &asset_paths,
+                    &workspace.bundled_assets,
+                    &font_refs,
+                    frame_prov
+                        .as_mut()
+                        .map(|p| p as &mut dyn rona_render::FrameProvider),
+                ) {
+                    let inner = full_canvas_rect.shrink(1.0);
+                    let up = painter.with_clip_rect(inner);
+                    up.image(
+                        tex_id,
+                        inner,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    unified_rendered = true;
+                }
+            }
+        }
+    }
+
+    if !unified_rendered {
     match canvas_bg_opt {
         Some(rona_core::CanvasBackground::BlurredSource { .. }) => {
             if let Some(bg_tex) = preview_bg_texture {
@@ -337,6 +430,10 @@ pub fn show(
             bg_out_w.hash(&mut bh);
             bg_out_h.hash(&mut bh);
             asset_paths.len().hash(&mut bh);
+            if matches!(bg, rona_core::CanvasBackground::Video { .. }) {
+                let bg_bucket = (workspace.current_time * workspace.fps().max(1) as f64).round() as i64;
+                bg_bucket.hash(&mut bh);
+            }
             let bg_key = bh.finish();
             let make_bg_plan = || {
                 let bg_root = rona_core::Rona::new(
@@ -732,21 +829,23 @@ pub fn show(
             painter.text(
                 rect.center() + egui::vec2(0.0, 16.0),
                 egui::Align2::CENTER_CENTER,
-                "1080×1920 (9:16)",
+                format!("{}×{}", doc_w_f.round() as u32, doc_h_f.round() as u32),
                 egui::FontId::proportional(11.0),
                 Color32::from_rgb(0xa1, 0xa1, 0xaa),
             );
         }
 
-        // Render overlay elemen `.rnef` aktif pada track 0 + kumpulkan bounding box untuk live controller
-        let mut interactables: Vec<(usize, usize, uuid::Uuid, egui::Rect, f32, f32, f32)> =
-            Vec::new();
+        // Kumpulkan bounding box untuk live controller
         if let Some((t_idx, vid, vrect, vs, vpx, vpy)) = video_box {
             interactables.push((t_idx, 0, vid, vrect, vs, vpx, vpy));
         }
 
         // Render overlay Track 0 secara Pure Rona (evaluasi `evaluate_rona` tiap frame, rasterisasi di-cache di GPU)
-        if let Some(overlay_track) = workspace.track(0) {
+        let any_track_solo_ov = workspace.root.children.iter().any(|tr| tr.timing.solo);
+        if let Some(overlay_track) = workspace
+            .track(0)
+            .filter(|tr| tr.timing.visible && (!any_track_solo_ov || tr.timing.solo))
+        {
             let t = workspace.current_time;
             let has_active_overlay = overlay_track
                 .children
@@ -1184,14 +1283,18 @@ pub fn show(
                         )
                     }
                 };
+                let anchor_dx = -(clip.placement.anchor_x - 0.5) * bw;
+                let anchor_dy = -(clip.placement.anchor_y - 0.5) * bh;
                 let center = egui::pos2(
-                    full_canvas_rect.center().x + (rx_off + tf.x) * px_ratio,
-                    full_canvas_rect.center().y + (ry_off + tf.y) * px_ratio,
+                    full_canvas_rect.center().x + (rx_off + tf.x) * px_ratio + anchor_dx,
+                    full_canvas_rect.center().y + (ry_off + tf.y) * px_ratio + anchor_dy,
                 );
                 let bbox = egui::Rect::from_center_size(center, Vec2::new(bw, bh));
                 interactables.push((0, c_idx, clip.id, bbox, tf.scale_x, tf.x, tf.y));
             }
         }
+
+    } // end if !unified_rendered
 
         // Live controller: seleksi + geser + resize dari sudut langsung di canvas (sembunyikan saat play)
         if !workspace.is_playing {
@@ -1480,7 +1583,13 @@ fn cached_static_item_tex(
         ResolvedNodeBody::Circle { radius, .. } => (radius * 2.0 + 64.0, radius * 2.0 + 64.0),
         ResolvedNodeBody::Ellipse { rx, ry, .. } => (rx * 2.0 + 64.0, ry * 2.0 + 64.0),
         ResolvedNodeBody::Polygon { radius, .. } => (radius * 2.0 + 64.0, radius * 2.0 + 64.0),
-        _ => (480.0, 240.0),
+        ResolvedNodeBody::Image { width, height, .. }
+        | ResolvedNodeBody::Video { width, height, .. } => (width + 64.0, height + 64.0),
+        ResolvedNodeBody::Line { x1, y1, x2, y2, .. } => (
+            (x2 - x1).abs().max(64.0) + 64.0,
+            (y2 - y1).abs().max(64.0) + 64.0,
+        ),
+        _ => (1024.0, 1024.0),
     };
 
     let mut static_item = item.clone();

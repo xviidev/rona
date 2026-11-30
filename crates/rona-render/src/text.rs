@@ -68,12 +68,15 @@ pub struct TextRenderer {
     font_blob_cache_order: VecDeque<cosmic_text::fontdb::ID>,
     /// Hash byte font kustom yang sudah terdaftar agar tidak dimuat ulang tiap frame.
     loaded_font_hashes: HashSet<u64>,
+    /// Indeks cepat `(family_lowercase -> Vec<(weight, is_italic)>)` agar `build_buffer` tidak memindai
+    /// seluruh `fontdb::faces()` secara linier pada setiap cache miss.
+    font_family_index: HashMap<String, Vec<(u16, bool)>>,
     /// Cache hasil shaping GPU per spesifikasi teks (dikosongkan saat font baru dimuat).
     shape_cache: HashMap<u64, (TextLayoutMetrics, Vec<GpuGlyphRun>)>,
     shape_cache_order: VecDeque<u64>,
 }
 
-const SHAPE_CACHE_CAP: usize = 512;
+const SHAPE_CACHE_CAP: usize = 1024;
 const FONT_BLOB_CACHE_CAP: usize = 128;
 
 fn spec_hash(spec: &TextStyleSpec<'_>, letter_spacing: f32) -> u64 {
@@ -107,16 +110,25 @@ impl TextRenderer {
                 font_system.db_mut().load_fonts_dir(p);
             }
         }
+        #[cfg(target_os = "ios")]
+        for dir in ["/System/Library/Fonts", "/System/Library/Fonts/Core"] {
+            let p = std::path::Path::new(dir);
+            if p.is_dir() {
+                font_system.db_mut().load_fonts_dir(p);
+            }
+        }
         // Daftarkan font fallback bawaan agar render teks tetap konsisten lintas OS / headless CI.
         font_system
             .db_mut()
             .load_font_data(BUNDLED_FALLBACK_FONT.to_vec());
+        let font_family_index = Self::build_font_family_index(&font_system);
         Self {
             font_system,
             swash_cache: SwashCache::new(),
             font_blob_cache: HashMap::new(),
             font_blob_cache_order: VecDeque::new(),
             loaded_font_hashes: HashSet::new(),
+            font_family_index,
             shape_cache: HashMap::new(),
             shape_cache_order: VecDeque::new(),
         }
@@ -143,8 +155,22 @@ impl TextRenderer {
             return;
         }
         self.font_system.db_mut().load_font_data(bytes.to_vec());
+        self.font_family_index = Self::build_font_family_index(&self.font_system);
         self.shape_cache.clear();
         self.shape_cache_order.clear();
+    }
+
+    fn build_font_family_index(font_system: &FontSystem) -> HashMap<String, Vec<(u16, bool)>> {
+        let mut idx: HashMap<String, Vec<(u16, bool)>> = HashMap::new();
+        for face in font_system.db().faces() {
+            let is_italic = face.style != cosmic_text::fontdb::Style::Normal;
+            for (fam, _) in &face.families {
+                idx.entry(fam.to_ascii_lowercase())
+                    .or_default()
+                    .push((face.weight.0, is_italic));
+            }
+        }
+        idx
     }
 
     fn build_buffer(&mut self, spec: &TextStyleSpec<'_>) -> Buffer {
@@ -179,19 +205,13 @@ impl TextRenderer {
                 let target_w = spec.font_weight.clamp(100, 900) as i32;
                 let target_italic = spec.italic;
                 let mut best: Option<(i32, u16)> = None;
-                for face in self.font_system.db().faces() {
-                    let matches_fam = face
-                        .families
-                        .iter()
-                        .any(|(f, _)| f.eq_ignore_ascii_case(trimmed));
-                    if !matches_fam {
-                        continue;
-                    }
-                    let face_italic = face.style != cosmic_text::fontdb::Style::Normal;
-                    let style_pen = if face_italic == target_italic { 0 } else { 10000 };
-                    let diff = (face.weight.0 as i32 - target_w).abs() + style_pen;
-                    if best.is_none_or(|(bd, _)| diff < bd) {
-                        best = Some((diff, face.weight.0));
+                if let Some(entries) = self.font_family_index.get(&trimmed.to_ascii_lowercase()) {
+                    for &(face_weight, face_italic) in entries {
+                        let style_pen = if face_italic == target_italic { 0 } else { 10000 };
+                        let diff = (face_weight as i32 - target_w).abs() + style_pen;
+                        if best.is_none_or(|(bd, _)| diff < bd) {
+                            best = Some((diff, face_weight));
+                        }
                     }
                 }
                 (

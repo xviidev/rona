@@ -47,8 +47,12 @@ fn align_even_dim(dim: u32) -> u32 {
     (dim & !1).max(2)
 }
 
+fn is_hd_resolution(width: u32, height: u32) -> bool {
+    width >= 1280 || height >= 720
+}
+
 fn add_hd_color_tags(cmd: &mut Command, width: u32, height: u32) {
-    if width >= 1280 || height >= 720 {
+    if is_hd_resolution(width, height) {
         cmd.args([
             "-colorspace",
             "bt709",
@@ -56,8 +60,64 @@ fn add_hd_color_tags(cmd: &mut Command, width: u32, height: u32) {
             "bt709",
             "-color_trc",
             "bt709",
+            "-color_range",
+            "tv",
         ]);
+    } else {
+        cmd.args(["-color_range", "tv"]);
     }
+}
+
+fn color_matrix_scale_filter(width: u32, height: u32) -> &'static str {
+    if is_hd_resolution(width, height) {
+        "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"
+    } else {
+        "scale=out_color_matrix=bt601:out_range=tv,format=yuv420p"
+    }
+}
+
+/// Membangun filter `volume` FFmpeg yang mendukung keyframe `AnimProp::Volume` secara dinamis.
+fn build_volume_filter_expr(clip: &rona_core::Rona, base_vol: f32, dur: f64) -> String {
+    let mut kfs: Vec<(f64, f32)> = clip
+        .anim
+        .keyframes
+        .iter()
+        .filter_map(|kf| {
+            kf.get_f32(&rona_core::AnimProp::Volume)
+                .map(|v| (kf.resolved_time(dur).clamp(0.0, dur.max(0.0)), v.clamp(0.0, 2.0)))
+        })
+        .collect();
+    if kfs.is_empty() {
+        return format!(",volume={:.3}", base_vol.clamp(0.0, 2.0));
+    }
+    kfs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    kfs.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-4);
+    if kfs.len() == 1 {
+        return format!(",volume={:.3}", kfs[0].1);
+    }
+    // Bangun ekspresi piecewise-linear bersarang `if(lt(t,t1), ..., ...)` yang valid di FFmpeg.
+    let mut expr = format!("{:.4}", kfs.last().unwrap().1);
+    for w in kfs.windows(2).rev() {
+        let (t0, v0) = w[0];
+        let (t1, v1) = w[1];
+        let dt = (t1 - t0).max(1e-4);
+        let seg_expr = if (v1 - v0).abs() < 1e-4 {
+            format!("{:.4}", v0)
+        } else {
+            format!(
+                "({:.4}+({:.4})*(t-{:.4})/{:.4})",
+                v0,
+                v1 - v0,
+                t0,
+                dt
+            )
+        };
+        expr = format!("if(lt(t,{:.4}),{},{})", t1, seg_expr, expr);
+    }
+    if kfs[0].0 > 1e-4 {
+        expr = format!("if(lt(t,{:.4}),{:.4},{})", kfs[0].0, kfs[0].1, expr);
+    }
+    format!(",volume='{}':eval=frame", expr)
 }
 
 /// Membangun rantai filter `atempo` FFmpeg yang mendukung kecepatan `[0.1, 10.0]`
@@ -271,6 +331,12 @@ impl ReelFrameProvider {
         }
         self.ordered_video_clips
             .sort_by(|a, b| a.1.total_cmp(&b.1));
+        self
+    }
+
+    /// Menyelaraskan FPS decoding `ReelFrameProvider` dengan target FPS export (bukan hanya `canvas.fps`).
+    pub fn with_fps(mut self, fps: u32) -> Self {
+        self.fps = fps.max(1);
         self
     }
 
@@ -670,7 +736,7 @@ impl FrameProvider for ReelFrameProvider {
                     doc_h,
                     width,
                     height,
-                    Some("#000000"),
+                    None,
                     &elements,
                     &assets,
                     &bundled,
@@ -950,7 +1016,12 @@ fn append_workspace_audio_inputs(
                     loop_media,
                     ..
                 } => {
-                    if *muted || *volume <= 0.001 {
+                    let has_vol_kf = clip
+                        .anim
+                        .keyframes
+                        .iter()
+                        .any(|kf| kf.get_f32(&rona_core::AnimProp::Volume).is_some());
+                    if *muted || (*volume <= 0.001 && !has_vol_kf) {
                         continue;
                     }
                     let Some(aid) = asset_id else {
@@ -995,10 +1066,8 @@ fn append_workspace_audio_inputs(
                             l_gain, r_gain
                         ));
                     }
-                    chain.push_str(&format!(
-                        ",volume={:.3},adelay={}:all=1{}",
-                        volume, delay_ms, a_label
-                    ));
+                    chain.push_str(&build_volume_filter_expr(clip, *volume, dur));
+                    chain.push_str(&format!(",adelay={}:all=1{}", delay_ms, a_label));
                     filter_parts.push(chain);
                     audio_labels.push(a_label);
                     *input_idx += 1;
@@ -1013,7 +1082,12 @@ fn append_workspace_audio_inputs(
                     loop_media,
                     ..
                 } => {
-                    if *muted || *volume <= 0.001 {
+                    let has_vol_kf = clip
+                        .anim
+                        .keyframes
+                        .iter()
+                        .any(|kf| kf.get_f32(&rona_core::AnimProp::Volume).is_some());
+                    if *muted || (*volume <= 0.001 && !has_vol_kf) {
                         continue;
                     }
                     let Some(aid) = asset_id else {
@@ -1045,10 +1119,8 @@ fn append_workspace_audio_inputs(
                         chain.push_str(",areverse");
                     }
                     chain.push_str(&build_atempo_chain(sp));
-                    chain.push_str(&format!(
-                        ",volume={:.3},adelay={}:all=1{}",
-                        volume, delay_ms, a_label
-                    ));
+                    chain.push_str(&build_volume_filter_expr(clip, *volume, dur));
+                    chain.push_str(&format!(",adelay={}:all=1{}", delay_ms, a_label));
                     filter_parts.push(chain);
                     audio_labels.push(a_label);
                     *input_idx += 1;
@@ -1064,7 +1136,7 @@ fn append_workspace_audio_inputs(
             filter_parts.push(format!("{}anull[outa]", audio_labels[0]));
         } else {
             filter_parts.push(format!(
-                "{}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0[outa]",
+                "{}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.98:attack=5:release=50[outa]",
                 audio_labels.join(""),
                 audio_labels.len(),
             ));
@@ -1120,6 +1192,8 @@ impl VideoExporter {
             .arg(fps.to_string())
             .arg("-i")
             .arg("-")
+            .arg("-vf")
+            .arg(color_matrix_scale_filter(width, height))
             .arg("-c:v")
             .arg(encoder_name)
             .arg("-pix_fmt")
@@ -1420,13 +1494,23 @@ impl VideoExporter {
             );
         }
 
+        let render_ctx_opt = rona_render::RenderContext::new_headless().ok();
+        let use_gpu_nv12 = settings.format != ExportFormat::Gif
+            && render_ctx_opt.is_some()
+            && width % 4 == 0
+            && height % 2 == 0;
+        let bt709_matrix = is_hd_resolution(width, height);
+
         let mut cmd = Command::new("ffmpeg");
         cmd.arg("-y")
             .arg("-f")
             .arg("rawvideo")
             .arg("-pix_fmt")
-            .arg("rgba")
-            .arg("-s")
+            .arg(if use_gpu_nv12 { "nv12" } else { "rgba" });
+        if use_gpu_nv12 {
+            cmd.arg("-color_range").arg("tv");
+        }
+        cmd.arg("-s")
             .arg(format!("{}x{}", width, height))
             .arg("-r")
             .arg(fps.to_string())
@@ -1461,11 +1545,24 @@ impl VideoExporter {
                 .arg("-loop")
                 .arg("0");
         } else {
-            if has_audio {
-                cmd.arg("-filter_complex").arg(filter_parts.join(";"));
+            if use_gpu_nv12 {
+                // Input sudah dalam format NV12 BT.709/BT.601 TV-range langsung dari GPU compute shader
+                if has_audio {
+                    cmd.arg("-filter_complex").arg(filter_parts.join(";"));
+                }
+                cmd.arg("-map").arg("0:v");
+            } else {
+                let color_vf = color_matrix_scale_filter(width, height);
+                if has_audio {
+                    filter_parts.push(format!("[0:v]{}[outv]", color_vf));
+                    cmd.arg("-filter_complex")
+                        .arg(filter_parts.join(";"))
+                        .arg("-map")
+                        .arg("[outv]");
+                } else {
+                    cmd.arg("-vf").arg(color_vf).arg("-map").arg("0:v");
+                }
             }
-
-            cmd.arg("-map").arg("0:v");
             if has_audio {
                 let audio_codec = match settings.format {
                     ExportFormat::WebM => "libopus",
@@ -1476,6 +1573,10 @@ impl VideoExporter {
                     .arg("[outa]")
                     .arg("-c:a")
                     .arg(audio_codec)
+                    .arg("-ar")
+                    .arg("48000")
+                    .arg("-ac")
+                    .arg("2")
                     .arg("-b:a")
                     .arg(audio_bitrate);
             }
@@ -1620,6 +1721,7 @@ impl VideoExporter {
         let decode_handle = std::thread::spawn(move || {
             let mut frame_provider = ReelFrameProvider::new(assets_decode)
                 .with_workspace(&ws_decode)
+                .with_fps(fps)
                 .with_context(
                     elements_decode.clone(),
                     ws_decode.bundled_assets.clone(),
@@ -1751,15 +1853,66 @@ impl VideoExporter {
         let assets_render = asset_paths.clone();
         let bundled_render = workspace.bundled_assets.clone();
         let fonts_render = Arc::clone(&font_bufs_shared);
+        let mut render_ctx = render_ctx_opt;
         let render_handle = std::thread::spawn(move || {
             let font_refs: Vec<&[u8]> = fonts_render.iter().map(|v| v.as_slice()).collect();
-            let mut render_ctx = rona_render::RenderContext::new_headless().ok();
+            let mut pending_nv12: Option<(u32, rona_render::AsyncNv12Ticket)> = None;
             for (fi, plan, mut pre) in render_rx {
                 let bg_override = if plan.background.is_some() {
                     None
                 } else {
                     Some("#000000")
                 };
+                if use_gpu_nv12 {
+                    if let Some(ctx) = render_ctx.as_mut() {
+                        // Double-buffered async NV12 ring: submit frame N ke slot (fi & 1),
+                        // lalu collect frame N-1 dari slot sebelumnya agar GPU & CPU overlap.
+                        let slot = (fi as usize) & 1;
+                        let ticket_res = ctx
+                            .submit_plan_nv12_async(
+                                slot,
+                                &plan,
+                                canvas_w,
+                                canvas_h,
+                                width,
+                                height,
+                                bg_override,
+                                &elements_render,
+                                &assets_render,
+                                &bundled_render,
+                                &font_refs,
+                                Some(&mut pre),
+                                None,
+                                bt709_matrix,
+                            )
+                            .map_err(|err| {
+                                ExportError::ProcessFailed(format!(
+                                    "Gagal submit async NV12 frame {}: {}",
+                                    fi, err
+                                ))
+                            });
+                        if let Some((prev_fi, prev_ticket)) = pending_nv12.take() {
+                            let prev_res = ctx.collect_nv12_async(prev_ticket).map_err(|err| {
+                                ExportError::ProcessFailed(format!(
+                                    "Gagal collect async NV12 frame {}: {}",
+                                    prev_fi, err
+                                ))
+                            });
+                            let prev_err = prev_res.is_err();
+                            if encode_tx.send(prev_res).is_err() || prev_err {
+                                break;
+                            }
+                        }
+                        match ticket_res {
+                            Ok(ticket) => pending_nv12 = Some((fi, ticket)),
+                            Err(err) => {
+                                let _ = encode_tx.send(Err(err));
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                }
                 let res = if let Some(ctx) = render_ctx.as_mut() {
                     ctx.render_plan_rgba_scaled_with_custom(
                         &plan,
@@ -1801,6 +1954,16 @@ impl VideoExporter {
                 if encode_tx.send(res).is_err() || is_err {
                     break;
                 }
+            }
+            // Drain tiket NV12 terakhir di akhir stream
+            if let (Some(ctx), Some((last_fi, last_ticket))) = (render_ctx.as_ref(), pending_nv12.take()) {
+                let last_res = ctx.collect_nv12_async(last_ticket).map_err(|err| {
+                    ExportError::ProcessFailed(format!(
+                        "Gagal collect async NV12 frame terakhir {}: {}",
+                        last_fi, err
+                    ))
+                });
+                let _ = encode_tx.send(last_res);
             }
         });
 
@@ -2083,8 +2246,10 @@ fn export_workspace_ffmpeg_fast<F: Fn(u32, u32, f64)>(
         let font_bufs = load_workspace_fonts(workspace);
         let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
         let empty_params = HashMap::new();
+        let mut sorted_overlays = overlay_clips.clone();
+        sorted_overlays.sort_by_key(|c| c.timing.z_index);
         let mut cur_label = "[basev]".to_string();
-        for (idx, clip) in overlay_clips.iter().enumerate() {
+        for (idx, clip) in sorted_overlays.iter().enumerate() {
             let mut single_track = workspace.track(0).unwrap().clone();
             single_track.children = vec![(*clip).clone()];
             let mid_t = clip.timing.start + crate::clip_duration(clip) * 0.5;
@@ -2186,10 +2351,14 @@ fn export_workspace_ffmpeg_fast<F: Fn(u32, u32, f64)>(
             .arg("-loop")
             .arg("0");
     } else {
+        filter_parts.push(format!(
+            "[outv]{}[outv_color]",
+            color_matrix_scale_filter(width, height)
+        ));
         cmd.arg("-filter_complex")
             .arg(filter_parts.join(";"))
             .arg("-map")
-            .arg("[outv]");
+            .arg("[outv_color]");
 
         if has_audio {
             let audio_codec = match settings.format {
@@ -2201,6 +2370,10 @@ fn export_workspace_ffmpeg_fast<F: Fn(u32, u32, f64)>(
                 .arg("[outa]")
                 .arg("-c:a")
                 .arg(audio_codec)
+                .arg("-ar")
+                .arg("48000")
+                .arg("-ac")
+                .arg("2")
                 .arg("-b:a")
                 .arg(audio_bitrate);
         }
@@ -2522,9 +2695,9 @@ impl ClipFrameReader {
 
         let mut cmd = Command::new("ffmpeg");
         cmd.arg("-probesize")
-            .arg("32768")
+            .arg("5000000")
             .arg("-analyzeduration")
-            .arg("0")
+            .arg("2000000")
             .arg("-fflags")
             .arg("+nobuffer")
             .arg("-ss")
@@ -2594,7 +2767,12 @@ pub fn needs_full_compositor(workspace: &crate::ReelWorkspace) -> bool {
         .children
         .iter()
         .skip(3)
-        .any(|t| !t.children.is_empty());
+        .any(|t| !t.children.is_empty())
+        || workspace.track(2).is_some_and(|t| {
+            t.children
+                .iter()
+                .any(|c| !matches!(c.body, RonaBody::Audio { .. }))
+        });
     let has_track_visibility_override = workspace
         .root
         .children

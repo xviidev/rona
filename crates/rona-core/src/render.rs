@@ -552,46 +552,54 @@ pub fn evaluate_rona_with_duration(
     items.sort_by_key(|item| item.z_index);
 
     // Hubungkan `style.masks` ke `RenderItem` masker-nya, lalu sembunyikan node masker dari render utama.
-    let by_id: HashMap<Uuid, RenderItem> = items.iter().map(|it| (it.node_id, it.clone())).collect();
-    let mut used_mask_ids = Vec::new();
-    for item in &mut items {
-        let mut resolved_list = Vec::new();
-        let mut seen_mask_ids = Vec::new();
-        for mask_spec in &item.style.masks {
-            if let Some(mask_id) = mask_spec.mask_node_id {
-                if mask_id != item.node_id && !seen_mask_ids.contains(&mask_id) {
-                    if let Some(mask_item) = by_id.get(&mask_id) {
-                        seen_mask_ids.push(mask_id);
-                        let node_blur = mask_item
-                            .filters
-                            .iter()
-                            .filter_map(|f| match f {
-                                FilterEffect::Blur { radius } => Some(radius.max(0.0)),
-                                _ => None,
-                            })
-                            .fold(0.0_f32, f32::max);
-                        let feather = if blur_animated_nodes.contains(&mask_id) {
-                            node_blur.max(0.0)
-                        } else {
-                            mask_spec.feather.max(0.0).max(node_blur)
-                        };
-                        resolved_list.push(ResolvedMask {
-                            kind: mask_spec.kind,
-                            mode: mask_spec.mode,
-                            feather,
-                            item: Box::new(mask_item.clone()),
-                        });
-                        if !used_mask_ids.contains(&mask_id) {
-                            used_mask_ids.push(mask_id);
+    // Hanya bangun peta `by_id` apabila ada minimal satu item yang memakai mask agar tidak meng-clone
+    // seluruh `RenderItem` pada setiap frame.
+    let has_any_mask = items.iter().any(|it| !it.style.masks.is_empty());
+    if has_any_mask {
+        let by_id: HashMap<Uuid, RenderItem> = items
+            .iter()
+            .map(|it| (it.node_id, it.clone()))
+            .collect();
+        let mut used_mask_ids: HashSet<Uuid> = HashSet::new();
+        for item in &mut items {
+            if item.style.masks.is_empty() {
+                continue;
+            }
+            let mut resolved_list = Vec::with_capacity(item.style.masks.len());
+            let mut seen_mask_ids: HashSet<Uuid> = HashSet::with_capacity(item.style.masks.len());
+            for mask_spec in &item.style.masks {
+                if let Some(mask_id) = mask_spec.mask_node_id {
+                    if mask_id != item.node_id && seen_mask_ids.insert(mask_id) {
+                        if let Some(mask_item) = by_id.get(&mask_id) {
+                            let node_blur = mask_item
+                                .filters
+                                .iter()
+                                .filter_map(|f| match f {
+                                    FilterEffect::Blur { radius } => Some(radius.max(0.0)),
+                                    _ => None,
+                                })
+                                .fold(0.0_f32, f32::max);
+                            let feather = if blur_animated_nodes.contains(&mask_id) {
+                                node_blur.max(0.0)
+                            } else {
+                                mask_spec.feather.max(0.0).max(node_blur)
+                            };
+                            resolved_list.push(ResolvedMask {
+                                kind: mask_spec.kind,
+                                mode: mask_spec.mode,
+                                feather,
+                                item: Box::new(mask_item.clone()),
+                            });
+                            used_mask_ids.insert(mask_id);
                         }
                     }
                 }
             }
+            item.masks = resolved_list;
         }
-        item.masks = resolved_list;
-    }
-    if !used_mask_ids.is_empty() {
-        items.retain(|it| !used_mask_ids.contains(&it.node_id));
+        if !used_mask_ids.is_empty() {
+            items.retain(|it| !used_mask_ids.contains(&it.node_id));
+        }
     }
 
     let background = root
@@ -1165,7 +1173,8 @@ fn eval_recursive_with_dur(
                 vis && (!has_solo || c.timing.solo)
             })
             .collect();
-        let (container_w, container_h) = node_local_layout_size(node);
+        let mut layout_memo: HashMap<Uuid, (f32, f32)> = HashMap::new();
+        let (container_w, container_h) = node_local_layout_size_memo(node, &mut layout_memo);
         let origin_x = -container_w * 0.5;
         let origin_y = -container_h * 0.5;
         let avail_cross = match layout.direction {
@@ -1179,7 +1188,7 @@ fn eval_recursive_with_dur(
             LayoutDirection::None => 0.0,
         };
         for child in visible_children {
-            let (cw, ch) = node_layout_size(child);
+            let (cw, ch) = node_layout_size_memo(child, &mut layout_memo);
             let (child_left, child_top) = match layout.direction {
                 LayoutDirection::Row => {
                     let cross = match layout.align {
@@ -1286,12 +1295,19 @@ fn node_local_explicit_size(node: &Rona) -> (f32, f32) {
     )
 }
 
-fn node_local_layout_size(node: &Rona) -> (f32, f32) {
+fn node_local_layout_size_memo(
+    node: &Rona,
+    memo: &mut HashMap<Uuid, (f32, f32)>,
+) -> (f32, f32) {
+    if let Some(&cached) = memo.get(&node.id) {
+        return cached;
+    }
     let (ew, eh) = node_local_explicit_size(node);
     if ew > 0.0 && eh > 0.0 {
+        memo.insert(node.id, (ew, eh));
         return (ew, eh);
     }
-    if let Some(ref layout) = node
+    let result = if let Some(ref layout) = node
         .layout
         .as_ref()
         .filter(|l| l.direction != LayoutDirection::None)
@@ -1305,7 +1321,7 @@ fn node_local_layout_size(node: &Rona) -> (f32, f32) {
             if !child.timing.visible || (has_solo && !child.timing.solo) {
                 continue;
             }
-            let (cw, ch) = node_layout_size(child);
+            let (cw, ch) = node_layout_size_memo(child, memo);
             match layout.direction {
                 LayoutDirection::Row => {
                     sum_main += cw;
@@ -1335,20 +1351,31 @@ fn node_local_layout_size(node: &Rona) -> (f32, f32) {
             ),
             LayoutDirection::None => (0.0, 0.0),
         };
-        return (
+        (
             if ew > 0.0 { ew } else { content_w },
             if eh > 0.0 { eh } else { content_h },
-        );
-    }
-    (ew, eh)
+        )
+    } else {
+        (ew, eh)
+    };
+    memo.insert(node.id, result);
+    result
 }
 
-fn node_layout_size(node: &Rona) -> (f32, f32) {
-    let (w, h) = node_local_layout_size(node);
+fn node_layout_size_memo(
+    node: &Rona,
+    memo: &mut HashMap<Uuid, (f32, f32)>,
+) -> (f32, f32) {
+    let (w, h) = node_local_layout_size_memo(node, memo);
     (
         w * node.placement.scale_x.abs(),
         h * node.placement.scale_y.abs(),
     )
+}
+
+#[cfg(test)]
+fn node_layout_size(node: &Rona) -> (f32, f32) {
+    node_layout_size_memo(node, &mut HashMap::new())
 }
 
 fn resolve_binding_f32(

@@ -393,7 +393,7 @@ pub fn new_transition_clip(
     })
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ActiveTransitionInfo {
     pub kind: TransitionKind,
     pub progress: f32,
@@ -402,6 +402,7 @@ pub struct ActiveTransitionInfo {
     pub clip_b_id: Option<Uuid>,
     pub start: f64,
     pub end: f64,
+    pub custom_wgsl: Option<String>,
 }
 
 /// Mengecek transisi aktif pada Track Video (Track 1) di waktu `time` beserta ID klip sebelum (`target_a`) dan sesudah (`target_b`).
@@ -409,8 +410,15 @@ pub fn active_transition_info_at(
     workspace: &ReelWorkspace,
     time: f64,
 ) -> Option<ActiveTransitionInfo> {
+    let any_track_solo = workspace.root.children.iter().any(|t| t.timing.solo);
     let video_track = workspace.track(1)?;
+    if !video_track.timing.visible || (any_track_solo && !video_track.timing.solo) {
+        return None;
+    }
     for clip in &video_track.children {
+        if !clip.timing.visible {
+            continue;
+        }
         if let RonaBody::Transition {
             kind,
             duration,
@@ -418,6 +426,7 @@ pub fn active_transition_info_at(
             easing,
             target_a,
             target_b,
+            custom_wgsl,
             ..
         } = &clip.body
         {
@@ -433,6 +442,7 @@ pub fn active_transition_info_at(
                     clip_b_id: *target_b,
                     start: clip.timing.start,
                     end: clip.timing.start + dur,
+                    custom_wgsl: custom_wgsl.clone(),
                 });
             }
         }
@@ -1135,14 +1145,22 @@ impl ReelWorkspace {
         trimmed
     }
 
-    /// Mencari klip video aktif pada titik waktu tertentu.
+    /// Mencari klip video aktif pada titik waktu tertentu (menghormati `visible` dan `solo`).
     pub fn find_active_video_clip(&self, time: f64) -> Option<(&Rona, f64)> {
+        let any_track_solo = self.root.children.iter().any(|t| t.timing.solo);
         let video_track = self
             .root
             .children
             .iter()
             .find(|t| track_kind(t) == TrackKind::Video)?;
+        if !video_track.timing.visible || (any_track_solo && !video_track.timing.solo) {
+            return None;
+        }
+        let any_clip_solo = video_track.children.iter().any(|c| c.timing.solo);
         for clip in &video_track.children {
+            if !clip.timing.visible || (any_clip_solo && !clip.timing.solo) {
+                continue;
+            }
             if matches!(clip.body, RonaBody::Video { .. } | RonaBody::Image { .. })
                 && clip_contains_time(clip, time)
             {

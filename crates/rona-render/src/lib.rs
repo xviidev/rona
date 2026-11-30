@@ -1,6 +1,7 @@
 ﻿pub mod gpu;
 pub mod svg;
 pub use gpu::validate_wgsl_shader;
+pub use gpu::AsyncNv12Ticket;
 pub use wgpu;
 
 pub mod text;
@@ -531,6 +532,7 @@ impl RenderContext {
             true,
         )? {
             BuiltScene::PreRenderedRgba(rgba) => Ok(rgba),
+            BuiltScene::GpuAccumulated { width, height } => runner.gpu_accum_finish_rgba(width, height).map_err(RenderError::Gpu),
             BuiltScene::Scene {
                 scene,
                 base_color_rgba,
@@ -544,6 +546,140 @@ impl RenderContext {
                 runner
                     .render_vello_scene_rgba(&scene, w, h, base_color, &[])
                     .map_err(RenderError::Gpu)
+            }
+        }
+    }
+
+    /// Merender `RenderPlan` langsung ke buffer NV12 (BT.709 / BT.601 TV-range) di GPU
+    /// untuk export video ber-bandwidth rendah (-62.5% vs RGBA8).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_plan_nv12_scaled_with_custom(
+        &mut self,
+        plan: &RenderPlan,
+        doc_w: u32,
+        doc_h: u32,
+        out_w: u32,
+        out_h: u32,
+        bg_hex: Option<&str>,
+        elements: &[RonaPackage],
+        asset_paths: &HashMap<Uuid, PathBuf>,
+        bundled_assets: &HashMap<String, Vec<u8>>,
+        custom_fonts: &[&[u8]],
+        frames: Option<&mut dyn FrameProvider>,
+        custom: Option<&dyn CustomNodeRenderer>,
+        bt709: bool,
+    ) -> Result<Vec<u8>, RenderError> {
+        self.ensure_session_fonts(custom_fonts);
+        let runner = self
+            .runner
+            .as_ref()
+            .ok_or_else(|| RenderError::GpuUnavailable("GPU runner not initialized".to_string()))?;
+        let mut text_opt = Some(&mut self.text);
+        let w = out_w.max(4);
+        let h = out_h.max(2);
+        match build_plan_scene(
+            plan,
+            doc_w,
+            doc_h,
+            w,
+            h,
+            bg_hex,
+            elements,
+            asset_paths,
+            bundled_assets,
+            frames,
+            custom,
+            runner,
+            &mut text_opt,
+            false,
+        )? {
+            BuiltScene::Scene {
+                scene,
+                base_color_rgba,
+            } => {
+                let base_color = Color::from_rgba8(
+                    base_color_rgba[0],
+                    base_color_rgba[1],
+                    base_color_rgba[2],
+                    base_color_rgba[3],
+                );
+                runner
+                    .render_vello_scene_nv12(&scene, w, h, base_color, &[], bt709)
+                    .map_err(RenderError::Gpu)
+            }
+            BuiltScene::GpuAccumulated { width, height } => {
+                let ticket = runner
+                    .submit_nv12_async(0, true, None, width, height, bt709)
+                    .map_err(RenderError::Gpu)?;
+                runner.collect_nv12_async(ticket).map_err(RenderError::Gpu)
+            }
+            BuiltScene::PreRenderedRgba(_) => {
+                Err(RenderError::Gpu("Unexpected RGBA shortcut in NV12 render".to_string()))
+            }
+        }
+    }
+
+    /// Merender `RenderPlan` langsung ke `wgpu::TextureView` yang sudah ada (zero-alloc & zero-copy).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_plan_into_texture_view(
+        &mut self,
+        plan: &RenderPlan,
+        doc_w: u32,
+        doc_h: u32,
+        out_w: u32,
+        out_h: u32,
+        target_view: &wgpu::TextureView,
+        bg_hex: Option<&str>,
+        elements: &[RonaPackage],
+        asset_paths: &HashMap<Uuid, PathBuf>,
+        bundled_assets: &HashMap<String, Vec<u8>>,
+        custom_fonts: &[&[u8]],
+        frames: Option<&mut dyn FrameProvider>,
+        custom: Option<&dyn CustomNodeRenderer>,
+    ) -> Result<(), RenderError> {
+        self.ensure_session_fonts(custom_fonts);
+        let runner = self
+            .runner
+            .as_ref()
+            .ok_or_else(|| RenderError::GpuUnavailable("GPU runner not initialized".to_string()))?;
+        let mut text_opt = Some(&mut self.text);
+        let w = out_w.max(1);
+        let h = out_h.max(1);
+        match build_plan_scene(
+            plan,
+            doc_w,
+            doc_h,
+            out_w,
+            out_h,
+            bg_hex,
+            elements,
+            asset_paths,
+            bundled_assets,
+            frames,
+            custom,
+            runner,
+            &mut text_opt,
+            false,
+        )? {
+            BuiltScene::Scene {
+                scene,
+                base_color_rgba,
+            } => {
+                let base_color = [
+                    base_color_rgba[0] as f64 / 255.0,
+                    base_color_rgba[1] as f64 / 255.0,
+                    base_color_rgba[2] as f64 / 255.0,
+                    base_color_rgba[3] as f64 / 255.0,
+                ];
+                runner
+                    .render_vello_scene_into_texture_view(&scene, target_view, w, h, base_color)
+                    .map_err(RenderError::Gpu)
+            }
+            BuiltScene::GpuAccumulated { width, height } => runner
+                .gpu_accum_copy_to_texture_view(target_view, width, height)
+                .map_err(RenderError::Gpu),
+            BuiltScene::PreRenderedRgba(_) => {
+                Err(RenderError::Gpu("Unexpected RGBA shortcut in texture render".to_string()))
             }
         }
     }
@@ -603,10 +739,97 @@ impl RenderContext {
                     .render_vello_scene_to_texture(&scene, w, h, base_color)
                     .map_err(RenderError::Gpu)
             }
+            BuiltScene::GpuAccumulated { width, height } => {
+                let empty = vello::Scene::new();
+                let tex = runner
+                    .render_vello_scene_to_texture(&empty, width, height, [0.0; 4])
+                    .map_err(RenderError::Gpu)?;
+                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                runner
+                    .gpu_accum_copy_to_texture_view(&view, width, height)
+                    .map_err(RenderError::Gpu)?;
+                Ok(tex)
+            }
             BuiltScene::PreRenderedRgba(_) => {
                 Err(RenderError::Gpu("Unexpected RGBA shortcut in texture render".to_string()))
             }
         }
+    }
+
+    /// Menjadwalkan render `RenderPlan` ke NV12 secara async pada slot ring buffer `0` atau `1`
+    /// untuk double-buffered pipelining export 4K60 tanpa stall per-frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_plan_nv12_async(
+        &mut self,
+        slot: usize,
+        plan: &RenderPlan,
+        doc_w: u32,
+        doc_h: u32,
+        out_w: u32,
+        out_h: u32,
+        bg_hex: Option<&str>,
+        elements: &[RonaPackage],
+        asset_paths: &HashMap<Uuid, PathBuf>,
+        bundled_assets: &HashMap<String, Vec<u8>>,
+        custom_fonts: &[&[u8]],
+        frames: Option<&mut dyn FrameProvider>,
+        custom: Option<&dyn CustomNodeRenderer>,
+        bt709: bool,
+    ) -> Result<AsyncNv12Ticket, RenderError> {
+        self.ensure_session_fonts(custom_fonts);
+        let runner = self
+            .runner
+            .as_ref()
+            .ok_or_else(|| RenderError::GpuUnavailable("GPU runner not initialized".to_string()))?;
+        let mut text_opt = Some(&mut self.text);
+        let w = out_w.max(4);
+        let h = out_h.max(2);
+        match build_plan_scene(
+            plan,
+            doc_w,
+            doc_h,
+            w,
+            h,
+            bg_hex,
+            elements,
+            asset_paths,
+            bundled_assets,
+            frames,
+            custom,
+            runner,
+            &mut text_opt,
+            false,
+        )? {
+            BuiltScene::Scene {
+                scene,
+                base_color_rgba,
+            } => {
+                let base_color = Color::from_rgba8(
+                    base_color_rgba[0],
+                    base_color_rgba[1],
+                    base_color_rgba[2],
+                    base_color_rgba[3],
+                );
+                runner
+                    .submit_nv12_async(slot, false, Some((&scene, base_color)), w, h, bt709)
+                    .map_err(RenderError::Gpu)
+            }
+            BuiltScene::GpuAccumulated { width, height } => runner
+                .submit_nv12_async(slot, true, None, width, height, bt709)
+                .map_err(RenderError::Gpu),
+            BuiltScene::PreRenderedRgba(_) => {
+                Err(RenderError::Gpu("Unexpected RGBA shortcut in async NV12 render".to_string()))
+            }
+        }
+    }
+
+    /// Mengambil byte NV12 dari tiket async yang sebelumnya disubmit lewat `submit_plan_nv12_async`.
+    pub fn collect_nv12_async(&self, ticket: AsyncNv12Ticket) -> Result<Vec<u8>, RenderError> {
+        let runner = self
+            .runner
+            .as_ref()
+            .ok_or_else(|| RenderError::GpuUnavailable("GPU runner not initialized".to_string()))?;
+        runner.collect_nv12_async(ticket).map_err(RenderError::Gpu)
     }
 }
 
@@ -621,10 +844,16 @@ fn with_text_renderer<R>(
     }
 }
 
+#[allow(dead_code)]
 enum BuiltScene {
     Scene {
         scene: vello::Scene,
         base_color_rgba: [u8; 4],
+    },
+    /// Hasil komposisi GPU-resident di `accum_buf` VRAM (0 mid-frame CPU readback).
+    GpuAccumulated {
+        width: u32,
+        height: u32,
     },
     PreRenderedRgba(Vec<u8>),
 }
@@ -661,6 +890,17 @@ fn build_plan_scene(
             && it.style.blend_mode == BlendMode::Normal
             && it.filters.is_empty()
     });
+
+    let use_gpu_graph = plan.items.iter().any(|it| {
+        it.opacity > 0.004
+            && (matches!(it.body, ResolvedNodeBody::ShaderEffect { mix, .. } if mix > 0.004)
+                || matches!(it.body, ResolvedNodeBody::Transition { .. })
+                || (!it.filters.is_empty() && !can_inline_media_filters(it)))
+    });
+    if use_gpu_graph {
+        runner.gpu_accum_begin(w, h, base_color_rgba)?;
+        base_color_rgba = [0, 0, 0, 0];
+    }
 
     let mut scene = vello::Scene::new();
     let mut scene_has_content = false;
@@ -761,26 +1001,26 @@ fn build_plan_scene(
                             _ => {}
                         }
                     }
-                    let base_color = Color::from_rgba8(
-                        base_color_rgba[0],
-                        base_color_rgba[1],
-                        base_color_rgba[2],
-                        base_color_rgba[3],
-                    );
-                    let rgba = runner.render_vello_scene_with_compute_rgba(
-                        &scene,
+                    if scene_has_content {
+                        runner.gpu_accum_composite_vello_scene(
+                            &scene,
+                            w,
+                            h,
+                            &[],
+                            BlendMode::Normal,
+                            1.0,
+                        )?;
+                        scene.reset();
+                        scene_has_content = false;
+                    }
+                    runner.gpu_accum_apply_shader_effect(
                         w,
                         h,
-                        base_color,
                         src,
                         plan.time as f32,
                         *mix * op,
                         &extra,
                     )?;
-                    scene.reset();
-                    base_color_rgba = [0, 0, 0, 0];
-                    draw_rgba_image_into_scene(&mut scene, rgba, w, h, Affine::IDENTITY, 1.0);
-                    scene_has_content = true;
                 }
             }
             ResolvedNodeBody::Transition {
@@ -796,7 +1036,19 @@ fn build_plan_scene(
                     if let Some((buf_a, buf_b)) =
                         fp.sample_transition_pair_shared(*target_a, *target_b, plan.time, w, h)
                     {
-                        let tr_buf = runner.run_transition_with_filters_rgba(
+                        if scene_has_content {
+                            runner.gpu_accum_composite_vello_scene(
+                                &scene,
+                                w,
+                                h,
+                                &[],
+                                BlendMode::Normal,
+                                1.0,
+                            )?;
+                            scene.reset();
+                            scene_has_content = false;
+                        }
+                        runner.gpu_accum_composite_transition(
                             &buf_a,
                             &buf_b,
                             w,
@@ -806,26 +1058,9 @@ fn build_plan_scene(
                             *direction_deg,
                             custom_wgsl.as_deref(),
                             &item.filters,
+                            item.style.blend_mode,
+                            op,
                         )?;
-                        let eff_blend = item.style.blend_mode;
-                        if op >= 0.996 && eff_blend == BlendMode::Normal {
-                            let has_following_active = plan.items[idx + 1..]
-                                .iter()
-                                .any(|next| next.opacity > 0.004 && !matches!(next.body, ResolvedNodeBody::Empty));
-                            if allow_rgba_shortcut && !has_following_active {
-                                return Ok(BuiltScene::PreRenderedRgba(tr_buf));
-                            }
-                            scene.reset();
-                            base_color_rgba = [0, 0, 0, 0];
-                            draw_rgba_image_into_scene(&mut scene, tr_buf, w, h, Affine::IDENTITY, 1.0);
-                        } else {
-                            let clip = Rect::new(0.0, 0.0, w as f64, h as f64);
-                            let blend = map_blend_mode(eff_blend);
-                            scene.push_layer(Fill::NonZero, blend, op, Affine::IDENTITY, &clip);
-                            draw_rgba_image_into_scene(&mut scene, tr_buf, w, h, Affine::IDENTITY, 1.0);
-                            scene.pop_layer();
-                        }
-                        scene_has_content = true;
                     }
                 }
             }
@@ -851,29 +1086,26 @@ fn build_plan_scene(
                         text_renderer,
                         1.0,
                     );
-                    let item_rgba = runner.render_vello_scene_with_filters_rgba(
+                    if scene_has_content {
+                        runner.gpu_accum_composite_vello_scene(
+                            &scene,
+                            w,
+                            h,
+                            &[],
+                            BlendMode::Normal,
+                            1.0,
+                        )?;
+                        scene.reset();
+                        scene_has_content = false;
+                    }
+                    runner.gpu_accum_composite_vello_scene(
                         &sub_scene,
                         w,
                         h,
-                        Color::TRANSPARENT,
                         &item.filters,
+                        item.style.blend_mode,
+                        op,
                     )?;
-                    let eff_blend = item.style.blend_mode;
-                    if eff_blend != BlendMode::Normal {
-                        let clip = Rect::new(0.0, 0.0, w as f64, h as f64);
-                        scene.push_layer(
-                            Fill::NonZero,
-                            map_blend_mode(eff_blend),
-                            1.0,
-                            Affine::IDENTITY,
-                            &clip,
-                        );
-                        draw_rgba_image_into_scene(&mut scene, item_rgba, w, h, Affine::IDENTITY, op);
-                        scene.pop_layer();
-                    } else {
-                        draw_rgba_image_into_scene(&mut scene, item_rgba, w, h, Affine::IDENTITY, op);
-                    }
-                    scene_has_content = true;
                 } else {
                     draw_item_into_scene(
                         &mut scene,
@@ -900,7 +1132,20 @@ fn build_plan_scene(
         }
     }
 
-    let _ = scene_has_content;
+    let _ = allow_rgba_shortcut;
+    if use_gpu_graph {
+        if scene_has_content {
+            runner.gpu_accum_composite_vello_scene(
+                &scene,
+                w,
+                h,
+                &[],
+                BlendMode::Normal,
+                1.0,
+            )?;
+        }
+        return Ok(BuiltScene::GpuAccumulated { width: w, height: h });
+    }
     Ok(BuiltScene::Scene {
         scene,
         base_color_rgba,
@@ -948,6 +1193,7 @@ pub fn render_plan_rgba_scaled_with_custom(
         true,
     )? {
         BuiltScene::PreRenderedRgba(rgba) => Ok(rgba),
+        BuiltScene::GpuAccumulated { width, height } => runner.gpu_accum_finish_rgba(width, height),
         BuiltScene::Scene {
             scene,
             base_color_rgba,
@@ -988,7 +1234,7 @@ pub fn rasterize_svg_path_rgba(
         Affine::scale_non_uniform(sx, sy),
         Color::WHITE,
         None,
-        &path,
+        path.as_ref(),
     );
     let runner = gpu::WgpuShaderRunner::shared()?;
     runner
@@ -1016,6 +1262,30 @@ pub fn apply_transition_rgba(
     progress: f32,
     direction_deg: f32,
 ) -> Vec<u8> {
+    apply_transition_rgba_with_custom(
+        buf_a,
+        buf_b,
+        width,
+        height,
+        kind,
+        progress,
+        direction_deg,
+        None,
+    )
+}
+
+/// Menggabungkan dua buffer frame RGBA8 (`buf_a` -> `buf_b`) sesuai `TransitionKind` dan opsional `custom_wgsl`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_transition_rgba_with_custom(
+    buf_a: &[u8],
+    buf_b: &[u8],
+    width: u32,
+    height: u32,
+    kind: TransitionKind,
+    progress: f32,
+    direction_deg: f32,
+    custom_wgsl: Option<&str>,
+) -> Vec<u8> {
     if width == 0 || height == 0 {
         return Vec::new();
     }
@@ -1028,7 +1298,7 @@ pub fn apply_transition_rgba(
             kind,
             progress,
             direction_deg,
-            None,
+            custom_wgsl,
         ) {
             return out;
         }
@@ -1528,23 +1798,13 @@ fn draw_item_into_scene(
                     } else {
                         Vec::new()
                     };
-                    if let Ok(mut lum_rgba) = r.render_vello_scene_with_filters_rgba(
+                    if let Ok(lum_rgba) = r.render_vello_scene_luminance_mask_rgba(
                         &mask_scene,
                         mw,
                         mh,
                         Color::TRANSPARENT,
                         &blur_filters,
                     ) {
-                        for px in lum_rgba.chunks_exact_mut(4) {
-                            let lum = (0.2126 * px[0] as f32
-                                + 0.7152 * px[1] as f32
-                                + 0.0722 * px[2] as f32)
-                                * (px[3] as f32 / 255.0);
-                            px[0] = 255;
-                            px[1] = 255;
-                            px[2] = 255;
-                            px[3] = lum.round().clamp(0.0, 255.0) as u8;
-                        }
                         let up_tr = Affine::scale_non_uniform(
                             out_w as f64 / mw as f64,
                             out_h as f64 / mh as f64,
@@ -1955,12 +2215,12 @@ fn draw_item_into_scene(
                     );
                     scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, tr, &clip_rect);
                 }
-                draw_drop_shadows_for_shape(scene, &path, tr, &item.style.drop_shadows, 0.0, sx_scale);
+                draw_drop_shadows_for_shape(scene, path.as_ref(), tr, &item.style.drop_shadows, 0.0, sx_scale);
                 if let Some(p) = fill.as_ref() {
-                    draw_paint_fill(scene, p, vello_rule, tr, &path, bounds, 1.0);
+                    draw_paint_fill(scene, p, vello_rule, tr, path.as_ref(), bounds, 1.0);
                 }
                 for p in &item.style.fills {
-                    draw_paint_fill(scene, p, vello_rule, tr, &path, bounds, 1.0);
+                    draw_paint_fill(scene, p, vello_rule, tr, path.as_ref(), bounds, 1.0);
                 }
                 if let Some(st) = stroke.as_ref() {
                     let is_trimmed = *trim_start > 0.001 || *trim_end < 0.999;
@@ -1979,14 +2239,14 @@ fn draw_item_into_scene(
                             let mut vstroke = map_stroke_spec(st);
                             vstroke.dash_pattern = vec![dash_len, gap_len].into();
                             vstroke.dash_offset = dash_off;
-                            draw_paint_stroke(scene, &st.paint, &vstroke, tr, &path, bounds, 1.0);
+                            draw_paint_stroke(scene, &st.paint, &vstroke, tr, path.as_ref(), bounds, 1.0);
                         }
                     } else {
-                        draw_stroke(scene, st, tr, &path, bounds, 1.0);
+                        draw_stroke(scene, st, tr, path.as_ref(), bounds, 1.0);
                     }
                 }
                 for st in &item.style.strokes {
-                    draw_stroke(scene, st, tr, &path, bounds, 1.0);
+                    draw_stroke(scene, st, tr, path.as_ref(), bounds, 1.0);
                 }
                 if is_cropped {
                     scene.pop_layer();
@@ -2057,7 +2317,12 @@ fn draw_item_into_scene(
                 let img_bounds = Rect::new(-lbw * 0.5, -lbh * 0.5, lbw * 0.5, lbh * 0.5);
                 let avg_r = (effective_cr[0] + effective_cr[1] + effective_cr[2] + effective_cr[3]) as f64 * 0.25;
                 draw_drop_shadows_for_shape(scene, &clip_shape, tr, &item.style.drop_shadows, avg_r, sx_scale);
-                scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, tr, &clip_shape);
+                let clip_img = is_cropped
+                    || effective_cr.iter().any(|&r| r > 0.01)
+                    || !item.style.inner_shadows.is_empty();
+                if clip_img {
+                    scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, tr, &clip_shape);
+                }
                 let img_tr = tr
                     * Affine::translate((-lbw * 0.5, -lbh * 0.5))
                     * Affine::scale_non_uniform(lbw / base_w as f64, lbh / base_h as f64);
@@ -2076,8 +2341,12 @@ fn draw_item_into_scene(
                 } else {
                     draw_rgba_arc_into_scene(scene, Arc::clone(&resized), base_w, base_h, img_tr, 1.0);
                 }
-                draw_inner_shadows_for_shape(scene, &clip_shape, tr, &item.style.inner_shadows, lbw, lbh);
-                scene.pop_layer();
+                if !item.style.inner_shadows.is_empty() {
+                    draw_inner_shadows_for_shape(scene, &clip_shape, tr, &item.style.inner_shadows, lbw, lbh);
+                }
+                if clip_img {
+                    scene.pop_layer();
+                }
                 for st in &item.style.strokes {
                     if st.width > 0.001 {
                         draw_stroke(scene, st, tr, &clip_shape, img_bounds, 1.0);
@@ -2191,14 +2460,17 @@ fn draw_item_into_scene(
             package_rel_path,
             input_overrides,
         } => {
-            let loaded_pkg = if let Some(el) = elements.iter().find(|e| e.manifest.id == *target_id) {
-                Some(std::borrow::Cow::Borrowed(el))
+            let loaded_arc: Option<Arc<RonaPackage>> = if elements.iter().any(|e| e.manifest.id == *target_id) {
+                None
             } else if let Some(rel) = package_rel_path {
-                let p = std::path::Path::new(rel);
-                load_rona_cached(p).map(|arc| std::borrow::Cow::Owned((*arc).clone()))
+                load_rona_cached(std::path::Path::new(rel))
             } else {
                 None
             };
+            let loaded_pkg: Option<&RonaPackage> = elements
+                .iter()
+                .find(|e| e.manifest.id == *target_id)
+                .or(loaded_arc.as_deref());
             if let Some(el) = loaded_pkg {
                 let cw = el.manifest.canvas.width.max(1) as f64;
                 let ch = el.manifest.canvas.height.max(1) as f64;
@@ -2321,10 +2593,10 @@ fn draw_item_into_scene(
                                     path_bb.y0 + path_bb.height().max(1.0),
                                 );
                                 if let Some(p) = fill.as_ref() {
-                                    draw_paint_fill(scene, p, vello_rule, sub_tr, &path, path_bounds, 1.0);
+                                    draw_paint_fill(scene, p, vello_rule, sub_tr, path.as_ref(), path_bounds, 1.0);
                                 }
                                 if let Some(st) = stroke.as_ref() {
-                                    draw_stroke(scene, st, sub_tr, &path, path_bounds, 1.0);
+                                    draw_stroke(scene, st, sub_tr, path.as_ref(), path_bounds, 1.0);
                                 }
                                 if sub_layer {
                                     scene.pop_layer();
@@ -2503,15 +2775,17 @@ fn item_local_bounds_size(
             package_rel_path,
             ..
         } => {
-            let loaded_pkg = if let Some(el) = elements.iter().find(|e| e.manifest.id == *target_id)
-            {
-                Some(std::borrow::Cow::Borrowed(el))
+            let loaded_arc: Option<Arc<RonaPackage>> = if elements.iter().any(|e| e.manifest.id == *target_id) {
+                None
             } else if let Some(rel) = package_rel_path {
                 load_rona_cached(std::path::Path::new(rel))
-                    .map(|arc| std::borrow::Cow::Owned((*arc).clone()))
             } else {
                 None
             };
+            let loaded_pkg: Option<&RonaPackage> = elements
+                .iter()
+                .find(|e| e.manifest.id == *target_id)
+                .or(loaded_arc.as_deref());
             if let Some(el) = loaded_pkg {
                 let cw = el.manifest.canvas.width.max(1) as f64;
                 let ch = el.manifest.canvas.height.max(1) as f64;
@@ -2914,10 +3188,45 @@ fn draw_blurred_glyph_shadow(
             let px_h = (bh * scale).ceil().clamp(1.0, 4096.0) as u32;
             let eff_sx = px_w as f64 / bw;
             let eff_sy = px_h as f64 / bh;
+            use std::hash::{Hash, Hasher};
+            static SHADOW_CACHE: OnceLock<Mutex<LruCache<Arc<Vec<u8>>>>> = OnceLock::new();
+            let blur_r = (sh.blur * ((eff_sx + eff_sy) * 0.5) as f32).max(0.5);
+            let place_tr = sh_tr
+                * Affine::translate((bx0, by0))
+                * Affine::scale_non_uniform(1.0 / eff_sx, 1.0 / eff_sy);
+
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            px_w.hash(&mut h);
+            px_h.hash(&mut h);
+            blur_r.to_bits().hash(&mut h);
+            bx0.to_bits().hash(&mut h);
+            by0.to_bits().hash(&mut h);
+            for c in sh_color.components {
+                c.to_bits().hash(&mut h);
+            }
+            for run in runs {
+                (Arc::as_ptr(&run.font_bytes) as usize).hash(&mut h);
+                run.face_index.hash(&mut h);
+                run.font_size.to_bits().hash(&mut h);
+                run.glyphs.len().hash(&mut h);
+                for g in &run.glyphs {
+                    g.id.hash(&mut h);
+                    g.x.to_bits().hash(&mut h);
+                    g.y.to_bits().hash(&mut h);
+                }
+            }
+            let key = h.finish();
+            let cache = SHADOW_CACHE.get_or_init(|| Mutex::new(LruCache::new(128, 64 * 1024 * 1024)));
+            if let Ok(mut guard) = cache.lock() {
+                if let Some(hit) = guard.get(key) {
+                    draw_rgba_arc_into_scene(scene, hit, px_w, px_h, place_tr, 1.0);
+                    return;
+                }
+            }
+
             let mut sh_scene = vello::Scene::new();
             let off_tr = Affine::scale_non_uniform(eff_sx, eff_sy) * Affine::translate((-bx0, -by0));
             draw_gpu_glyph_runs(&mut sh_scene, runs, off_tr, sh_color);
-            let blur_r = (sh.blur * ((eff_sx + eff_sy) * 0.5) as f32).max(0.5);
             if let Ok(blurred) = r.render_vello_scene_with_filters_rgba(
                 &sh_scene,
                 px_w,
@@ -2925,10 +3234,12 @@ fn draw_blurred_glyph_shadow(
                 Color::TRANSPARENT,
                 &[FilterEffect::Blur { radius: blur_r }],
             ) {
-                let place_tr = sh_tr
-                    * Affine::translate((bx0, by0))
-                    * Affine::scale_non_uniform(1.0 / eff_sx, 1.0 / eff_sy);
-                draw_rgba_image_into_scene(scene, blurred, px_w, px_h, place_tr, 1.0);
+                let bytes = blurred.len();
+                let arc = Arc::new(blurred);
+                if let Ok(mut guard) = cache.lock() {
+                    guard.insert(key, bytes, Arc::clone(&arc));
+                }
+                draw_rgba_arc_into_scene(scene, arc, px_w, px_h, place_tr, 1.0);
                 return;
             }
         }
@@ -3379,7 +3690,7 @@ fn draw_text_doc_into_scene(
 
 fn cached_font_blob(font_bytes: &Arc<Vec<u8>>) -> Blob<u8> {
     static BLOB_CACHE: OnceLock<Mutex<LruCache<Blob<u8>>>> = OnceLock::new();
-    let cache = BLOB_CACHE.get_or_init(|| Mutex::new(LruCache::new(128, 0)));
+    let cache = BLOB_CACHE.get_or_init(|| Mutex::new(LruCache::new(128, 128 * 1024 * 1024)));
     let key = Arc::as_ptr(font_bytes) as u64;
     if let Ok(mut guard) = cache.lock() {
         if let Some(hit) = guard.get(key) {
@@ -3474,49 +3785,57 @@ fn draw_gpu_glyph_runs_paint(
     }
 }
 
-fn parse_svg_path_cached(d: &str) -> Option<BezPath> {
+pub(crate) fn parse_svg_path_cached(d: &str) -> Option<Arc<BezPath>> {
     use std::hash::{Hash, Hasher};
-    static CACHE: OnceLock<Mutex<LruCache<BezPath>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<LruCache<Arc<BezPath>>>> = OnceLock::new();
     let mut h = std::collections::hash_map::DefaultHasher::new();
     d.hash(&mut h);
     d.len().hash(&mut h);
     let key = h.finish();
-    let cache = CACHE.get_or_init(|| Mutex::new(LruCache::new(512, 0)));
+    let cache = CACHE.get_or_init(|| Mutex::new(LruCache::new(512, 16 * 1024 * 1024)));
     if let Ok(mut guard) = cache.lock() {
         if let Some(p) = guard.get(key) {
             return Some(p);
         }
     }
-    let parsed = BezPath::from_svg(d).ok()?;
+    let parsed = Arc::new(BezPath::from_svg(d).ok()?);
     if let Ok(mut guard) = cache.lock() {
-        guard.insert(key, d.len(), parsed.clone());
+        guard.insert(key, d.len().max(64), Arc::clone(&parsed));
     }
     Some(parsed)
 }
 
 fn load_rona_cached(path: &std::path::Path) -> Option<Arc<RonaPackage>> {
     use std::hash::{Hash, Hasher};
-    use std::time::SystemTime;
-    static CACHE: OnceLock<Mutex<LruCache<(Option<SystemTime>, Arc<RonaPackage>)>>> =
+    use std::time::{Duration, Instant, SystemTime};
+    static CACHE: OnceLock<Mutex<LruCache<(Instant, Option<SystemTime>, Arc<RonaPackage>)>>> =
         OnceLock::new();
-    let mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
     let mut h = std::collections::hash_map::DefaultHasher::new();
     path.hash(&mut h);
     let key = h.finish();
-    let cache = CACHE.get_or_init(|| Mutex::new(LruCache::new(128, 0)));
+    let now = Instant::now();
+    let cache = CACHE.get_or_init(|| Mutex::new(LruCache::new(64, 256 * 1024 * 1024)));
     if let Ok(mut guard) = cache.lock() {
-        if let Some((cached_mtime, pkg)) = guard.get(key) {
+        if let Some((checked_at, cached_mtime, pkg)) = guard.get(key) {
+            if now.duration_since(checked_at) < Duration::from_secs(2) {
+                return Some(pkg);
+            }
+            let mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
             if cached_mtime == mtime {
+                let bytes = pkg.assets.values().map(|v| v.len()).sum::<usize>().saturating_add(4096);
+                guard.insert(key, bytes, (now, cached_mtime, Arc::clone(&pkg)));
                 return Some(pkg);
             }
         }
     }
+    let mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
     if !path.exists() {
         return None;
     }
     let pkg = Arc::new(rona_core::load_rona(path).ok()?);
+    let bytes = pkg.assets.values().map(|v| v.len()).sum::<usize>().saturating_add(4096);
     if let Ok(mut guard) = cache.lock() {
-        guard.insert(key, 0, (mtime, Arc::clone(&pkg)));
+        guard.insert(key, bytes, (now, mtime, Arc::clone(&pkg)));
     }
     Some(pkg)
 }
@@ -3573,7 +3892,20 @@ fn draw_rgba_image_into_scene(
     tr: Affine,
     alpha: f32,
 ) {
-    draw_rgba_arc_into_scene(scene, Arc::new(rgba), width, height, tr, alpha);
+    if width == 0 || height == 0 || rgba.len() < (width as usize) * (height as usize) * 4 {
+        return;
+    }
+    // Buffer `Vec<u8>` bersifat transien (hasil readback filter/transisi/mask/shadow),
+    // sehingga tidak dimasukkan ke `RGBA_BLOB_CACHE` agar tidak menggusur aset statis.
+    let img_data = ImageData {
+        data: Blob::new(Arc::new(rgba)),
+        format: ImageFormat::Rgba8,
+        alpha_type: ImageAlphaType::Alpha,
+        width,
+        height,
+    };
+    let brush = ImageBrush::new(img_data).with_alpha(alpha.clamp(0.0, 1.0));
+    scene.draw_image(&brush, tr);
 }
 
 fn map_blend_mode(mode: BlendMode) -> vello::peniko::BlendMode {
@@ -3647,28 +3979,39 @@ impl<V: Clone> LruCache<V> {
 
 fn load_image_cached(asset_id: Uuid, path: &std::path::Path) -> Option<Arc<image::DynamicImage>> {
     use std::hash::{Hash, Hasher};
-    let meta = std::fs::metadata(path).ok();
-    let file_len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-    let mtime = meta.and_then(|m| m.modified().ok());
+    use std::time::{Duration, Instant, SystemTime};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     asset_id.hash(&mut hasher);
     path.hash(&mut hasher);
-    file_len.hash(&mut hasher);
-    mtime.hash(&mut hasher);
     let key = hasher.finish();
+    let now = Instant::now();
 
-    static IMG_CACHE: OnceLock<Mutex<LruCache<Arc<image::DynamicImage>>>> = OnceLock::new();
+    static IMG_CACHE: OnceLock<Mutex<LruCache<(Instant, u64, Option<SystemTime>, Arc<image::DynamicImage>)>>> =
+        OnceLock::new();
     let cache = IMG_CACHE.get_or_init(|| Mutex::new(LruCache::new(32, 128 * 1024 * 1024)));
     if let Ok(mut guard) = cache.lock() {
-        if let Some(hit) = guard.get(key) {
-            return Some(hit);
+        if let Some((checked_at, cached_len, cached_mtime, hit)) = guard.get(key) {
+            if now.duration_since(checked_at) < Duration::from_secs(2) {
+                return Some(hit);
+            }
+            let meta = std::fs::metadata(path).ok();
+            let file_len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let mtime = meta.and_then(|m| m.modified().ok());
+            if cached_len == file_len && cached_mtime == mtime {
+                let bytes = (hit.width() as usize) * (hit.height() as usize) * 4;
+                guard.insert(key, bytes, (now, cached_len, cached_mtime, Arc::clone(&hit)));
+                return Some(hit);
+            }
         }
     }
+    let meta = std::fs::metadata(path).ok();
+    let file_len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let mtime = meta.and_then(|m| m.modified().ok());
     let img = image::open(path).ok()?;
     let bytes = (img.width() as usize) * (img.height() as usize) * 4;
     let arc = Arc::new(img);
     if let Ok(mut guard) = cache.lock() {
-        guard.insert(key, bytes, arc.clone());
+        guard.insert(key, bytes, (now, file_len, mtime, arc.clone()));
     }
     Some(arc)
 }
@@ -3678,7 +4021,16 @@ fn load_image_from_bytes_cached(asset_id: Uuid, raw: &[u8]) -> Option<Arc<image:
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     asset_id.hash(&mut hasher);
     raw.len().hash(&mut hasher);
-    raw.hash(&mut hasher);
+    // O(1) content fingerprint (head/mid/tail 64 bytes) alih-alih hash seluruh megabyte tiap frame.
+    let n = raw.len();
+    raw[..n.min(64)].hash(&mut hasher);
+    if n > 128 {
+        let mid = n / 2;
+        raw[mid..n.min(mid + 64)].hash(&mut hasher);
+    }
+    if n > 64 {
+        raw[n - 64..].hash(&mut hasher);
+    }
     let key = hasher.finish();
 
     static BYTES_IMG_CACHE: OnceLock<Mutex<LruCache<Arc<image::DynamicImage>>>> = OnceLock::new();

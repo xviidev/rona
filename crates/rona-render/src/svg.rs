@@ -111,8 +111,7 @@ fn svg_item_bounds_size(
         ResolvedNodeBody::Ellipse { rx, ry, .. } => (*rx * 2.0, *ry * 2.0),
         ResolvedNodeBody::Polygon { radius, .. } => (*radius * 2.0, *radius * 2.0),
         ResolvedNodeBody::Line { x1, y1, x2, y2, .. } => ((x2 - x1).abs(), (y2 - y1).abs()),
-        ResolvedNodeBody::Path { d, .. } => vello::kurbo::BezPath::from_svg(d)
-            .ok()
+        ResolvedNodeBody::Path { d, .. } => crate::parse_svg_path_cached(d)
             .map(|p| {
                 let bb = p.bounding_box();
                 (bb.width() as f32, bb.height() as f32)

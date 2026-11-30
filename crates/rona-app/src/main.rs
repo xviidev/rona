@@ -175,6 +175,7 @@ struct PreviewStreamSlot {
     pw: u32,
     ph: u32,
     fps: u32,
+    speed: f64,
     stop: Arc<AtomicBool>,
 }
 
@@ -281,7 +282,9 @@ impl PreviewWorker {
             let keep = slot.pw == pw
                 && slot.ph == ph
                 && slot.fps == fps
-                && wanted.iter().any(|(id, p, _, _)| id == cid && p == &slot.path);
+                && wanted
+                    .iter()
+                    .any(|(id, p, _, spd)| id == cid && p == &slot.path && (slot.speed - *spd).abs() < 0.005);
             if !keep {
                 slot.stop.store(true, Ordering::Relaxed);
             }
@@ -324,6 +327,7 @@ impl PreviewWorker {
                 pw,
                 ph,
                 fps,
+                speed: speed.clamp(0.1, 8.0),
                 stop: stop.clone(),
             },
         );
@@ -847,6 +851,7 @@ impl RonaApp {
                         (c.placement.rotation_deg * 10.0) as i32,
                         (c.style.opacity * 100.0) as i32,
                         (blur_r * 10.0) as i32,
+                        if c.anim.is_empty() { 0i64 } else { (time * 60.0).round() as i64 },
                     )
                 })
                 .collect();
@@ -1132,14 +1137,15 @@ impl RonaApp {
                 };
                 let tr_key = (
                     PathBuf::from(format!(
-                        "__gpu_tr|{:?}|{:.3}|{:.1}|{}|{}|{}x{}",
+                        "__gpu_tr|{:?}|{:.3}|{:.1}|{}|{}|{}x{}|{}",
                         tr.kind,
                         (tr.progress * 100.0).round() / 100.0,
                         tr.direction_deg,
                         ba,
                         bb,
                         pw,
-                        ph
+                        ph,
+                        tr.custom_wgsl.as_deref().unwrap_or("")
                     )),
                     (time * fps as f64).round() as i64,
                 );
@@ -1147,7 +1153,7 @@ impl RonaApp {
                 {
                     let buf_a = prep_buf(&ca, &slot_a, bytes_a);
                     let buf_b = prep_buf(&cb, &slot_b, bytes_b);
-                    let blended = rona_render::apply_transition_rgba(
+                    let blended = rona_render::apply_transition_rgba_with_custom(
                         &buf_a,
                         &buf_b,
                         pw,
@@ -1155,6 +1161,7 @@ impl RonaApp {
                         tr.kind,
                         tr.progress,
                         tr.direction_deg,
+                        tr.custom_wgsl.as_deref(),
                     );
                     if blended.len() == (pw as usize) * (ph as usize) * 4 {
                         let blended_arc = Arc::new(blended);
