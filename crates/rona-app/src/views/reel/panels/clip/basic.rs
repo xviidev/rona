@@ -487,58 +487,63 @@ pub(super) fn show(
                     },
                 );
 
-                match cur_bg {
-                    Some(CanvasBackground::BlurredSource {
-                        mut blur,
-                        mut opacity,
-                        tint,
-                    }) => {
-                        let mut bg_changed = false;
-                        if compact_number_row(
-                            ui,
-                            "Feather",
-                            &mut blur,
-                            0.0..=64.0,
-                            0.5,
-                            "px",
-                            UnitPlacement::End,
-                            0,
-                        ) {
-                            bg_changed = true;
-                        }
-                        let mut op_pct = opacity * 100.0;
-                        if compact_number_row(
-                            ui,
-                            "Opasitas",
-                            &mut op_pct,
-                            0.0..=100.0,
-                            1.0,
-                            "%",
-                            UnitPlacement::End,
-                            0,
-                        ) {
-                            opacity = op_pct / 100.0;
-                            bg_changed = true;
-                        }
-                        if bg_changed {
-                            actions.set_canvas_background =
-                                Some(Some(CanvasBackground::BlurredSource {
-                                    blur,
-                                    opacity,
-                                    tint,
-                                }));
-                        }
+                let is_paint_bg = matches!(cur_bg, Some(CanvasBackground::Paint(_)));
+                let is_blur_bg = matches!(cur_bg, Some(CanvasBackground::BlurredSource { .. }));
+                let cur_hex = match &cur_bg {
+                    Some(CanvasBackground::Paint(p)) => p.primary_hex().to_string(),
+                    _ => "#000000".to_string(),
+                };
+                ui.add_enabled_ui(is_paint_bg, |ui| {
+                    if let Some(new_hex) =
+                        color_picker_field(ui, "inspector_canvas_bg", "Warna Latar", &cur_hex)
+                    {
+                        actions.set_canvas_background =
+                            Some(Some(CanvasBackground::Paint(Paint::Solid(new_hex))));
                     }
-                    Some(CanvasBackground::Paint(p)) => {
-                        let cur_hex = p.primary_hex().to_string();
-                        if let Some(new_hex) =
-                            color_picker_field(ui, "inspector_canvas_bg", "Warna Latar", &cur_hex)
-                        {
-                            actions.set_canvas_background =
-                                Some(Some(CanvasBackground::Paint(Paint::Solid(new_hex))));
-                        }
+                });
+
+                let (mut blur, mut opacity, tint) = match cur_bg {
+                    Some(CanvasBackground::BlurredSource { blur, opacity, tint }) => {
+                        (blur, opacity, tint)
                     }
-                    _ => {}
+                    _ => (24.0, 1.0, None),
+                };
+                let mut bg_changed = false;
+                ui.add_enabled_ui(is_blur_bg, |ui| {
+                    if compact_number_row(
+                        ui,
+                        "Feather",
+                        &mut blur,
+                        0.0..=64.0,
+                        0.5,
+                        "px",
+                        UnitPlacement::End,
+                        0,
+                    ) {
+                        bg_changed = true;
+                    }
+                    let mut op_pct = opacity * 100.0;
+                    if compact_number_row(
+                        ui,
+                        "Opasitas",
+                        &mut op_pct,
+                        0.0..=100.0,
+                        1.0,
+                        "%",
+                        UnitPlacement::End,
+                        0,
+                    ) {
+                        opacity = op_pct / 100.0;
+                        bg_changed = true;
+                    }
+                });
+                if bg_changed && is_blur_bg {
+                    actions.set_canvas_background =
+                        Some(Some(CanvasBackground::BlurredSource {
+                            blur,
+                            opacity,
+                            tint,
+                        }));
                 }
             },
         );
@@ -552,9 +557,11 @@ pub(super) fn show(
             "Crop",
             has_crop,
             |ui| {
-                if has_crop && subtle_button(ui, "Reset") {
-                    reset_crop = true;
-                }
+                ui.add_enabled_ui(has_crop, |ui| {
+                    if subtle_button(ui, "Reset") {
+                        reset_crop = true;
+                    }
+                });
             },
             |ui| {
                 let mut cl = crop.left * 100.0;
@@ -585,128 +592,132 @@ pub(super) fn show(
         }
     }
 
-    // 5. Section Bayangan & Garis Tepi (DropShadow, InnerShadow, StrokeSpec)
-    let mut ds_enabled = !clip.style.drop_shadows.is_empty();
-    let mut ds = clip.style.drop_shadows.first().cloned().unwrap_or_default();
-    let mut is_enabled = !clip.style.inner_shadows.is_empty();
-    let mut inner_sh = clip.style.inner_shadows.first().cloned().unwrap_or(InnerShadow {
-        color: "#00000080".to_string(),
-        offset_x: 0.0,
-        offset_y: 4.0,
-        blur: 10.0,
-        choke: 0.0,
-    });
-    let mut st_enabled = !clip.style.strokes.is_empty();
-    let mut st = clip.style.strokes.first().cloned().unwrap_or(StrokeSpec {
-        paint: Paint::Solid("#FFFFFF".to_string()),
-        width: 8.0,
-        align: StrokeAlign::Inside,
-        ..Default::default()
-    });
-    let mut ss_changed = false;
-    let mut reset_ss = false;
-    let has_ss = ds_enabled || is_enabled || st_enabled;
+    // 5. Section Bayangan & Garis Tepi (khusus non-Teks/Subtitle; Teks & Subtitle mengaturnya di tab Teks)
+    if !matches!(clip.body, RonaBody::Text(_)) {
+        let mut ds_enabled = !clip.style.drop_shadows.is_empty();
+        let mut ds = clip.style.drop_shadows.first().cloned().unwrap_or_default();
+        let mut is_enabled = !clip.style.inner_shadows.is_empty();
+        let mut inner_sh = clip.style.inner_shadows.first().cloned().unwrap_or(InnerShadow {
+            color: "#00000080".to_string(),
+            offset_x: 0.0,
+            offset_y: 4.0,
+            blur: 10.0,
+            choke: 0.0,
+        });
+        let mut st_enabled = !clip.style.strokes.is_empty();
+        let mut st = clip.style.strokes.first().cloned().unwrap_or(StrokeSpec {
+            paint: Paint::Solid("#FFFFFF".to_string()),
+            width: 8.0,
+            align: StrokeAlign::Inside,
+            ..Default::default()
+        });
+        let mut ss_changed = false;
+        let mut reset_ss = false;
+        let has_ss = ds_enabled || is_enabled || st_enabled;
 
-    panel_section(
-        ui,
-        (clip.id, "sec_shadows_stroke"),
-        "Bayangan & Garis Tepi",
-        has_ss,
-        |ui| {
-            if has_ss && subtle_button(ui, "Reset") {
-                reset_ss = true;
-            }
-        },
-        |ui| {
-            if switch_row(ui, (clip.id, "ds_sw"), "Bayangan Luar (Drop Shadow)", &mut ds_enabled) {
-                ss_changed = true;
-            }
-            if ds_enabled {
-                if let Some(nh) = color_picker_field_rgba(ui, (clip.id, "ds_col"), "Warna Bayangan", &ds.color) {
-                    ds.color = nh;
+        panel_section(
+            ui,
+            (clip.id, "sec_shadows_stroke"),
+            "Bayangan & Garis Tepi",
+            has_ss,
+            |ui| {
+                ui.add_enabled_ui(has_ss, |ui| {
+                    if subtle_button(ui, "Reset") {
+                        reset_ss = true;
+                    }
+                });
+            },
+            |ui| {
+                if switch_row(ui, (clip.id, "ds_sw"), "Bayangan Luar (Drop Shadow)", &mut ds_enabled) {
                     ss_changed = true;
                 }
-                if compact_number_row(ui, "Offset X", &mut ds.offset_x, -200.0..=200.0, 1.0, "px", UnitPlacement::End, 0) {
-                    ss_changed = true;
-                }
-                if compact_number_row(ui, "Offset Y", &mut ds.offset_y, -200.0..=200.0, 1.0, "px", UnitPlacement::End, 0) {
-                    ss_changed = true;
-                }
-                if compact_number_row(ui, "Blur", &mut ds.blur, 0.0..=120.0, 1.0, "px", UnitPlacement::End, 0) {
-                    ss_changed = true;
-                }
-                if compact_number_row(ui, "Spread", &mut ds.spread, -40.0..=80.0, 1.0, "px", UnitPlacement::End, 0) {
-                    ss_changed = true;
-                }
-            }
+                ui.add_enabled_ui(ds_enabled, |ui| {
+                    if let Some(nh) = color_picker_field_rgba(ui, (clip.id, "ds_col"), "Warna Bayangan", &ds.color) {
+                        ds.color = nh;
+                        ss_changed = true;
+                    }
+                    if compact_number_row(ui, "Offset X", &mut ds.offset_x, -200.0..=200.0, 1.0, "px", UnitPlacement::End, 0) {
+                        ss_changed = true;
+                    }
+                    if compact_number_row(ui, "Offset Y", &mut ds.offset_y, -200.0..=200.0, 1.0, "px", UnitPlacement::End, 0) {
+                        ss_changed = true;
+                    }
+                    if compact_number_row(ui, "Blur", &mut ds.blur, 0.0..=120.0, 1.0, "px", UnitPlacement::End, 0) {
+                        ss_changed = true;
+                    }
+                    if compact_number_row(ui, "Spread", &mut ds.spread, -40.0..=80.0, 1.0, "px", UnitPlacement::End, 0) {
+                        ss_changed = true;
+                    }
+                });
 
-            ui.add_space(4.0);
-            if switch_row(ui, (clip.id, "is_sw"), "Bayangan Dalam (Inner Shadow)", &mut is_enabled) {
-                ss_changed = true;
-            }
-            if is_enabled {
-                if let Some(nh) = color_picker_field_rgba(ui, (clip.id, "is_col"), "Warna Inner", &inner_sh.color) {
-                    inner_sh.color = nh;
+                ui.add_space(4.0);
+                if switch_row(ui, (clip.id, "is_sw"), "Bayangan Dalam (Inner Shadow)", &mut is_enabled) {
                     ss_changed = true;
                 }
-                if compact_number_row(ui, "Inner X", &mut inner_sh.offset_x, -120.0..=120.0, 1.0, "px", UnitPlacement::End, 0) {
-                    ss_changed = true;
-                }
-                if compact_number_row(ui, "Inner Y", &mut inner_sh.offset_y, -120.0..=120.0, 1.0, "px", UnitPlacement::End, 0) {
-                    ss_changed = true;
-                }
-                if compact_number_row(ui, "Inner Blur", &mut inner_sh.blur, 0.0..=80.0, 1.0, "px", UnitPlacement::End, 0) {
-                    ss_changed = true;
-                }
-                if compact_number_row(ui, "Choke", &mut inner_sh.choke, 0.0..=40.0, 0.5, "px", UnitPlacement::End, 1) {
-                    ss_changed = true;
-                }
-            }
+                ui.add_enabled_ui(is_enabled, |ui| {
+                    if let Some(nh) = color_picker_field_rgba(ui, (clip.id, "is_col"), "Warna Inner", &inner_sh.color) {
+                        inner_sh.color = nh;
+                        ss_changed = true;
+                    }
+                    if compact_number_row(ui, "Inner X", &mut inner_sh.offset_x, -120.0..=120.0, 1.0, "px", UnitPlacement::End, 0) {
+                        ss_changed = true;
+                    }
+                    if compact_number_row(ui, "Inner Y", &mut inner_sh.offset_y, -120.0..=120.0, 1.0, "px", UnitPlacement::End, 0) {
+                        ss_changed = true;
+                    }
+                    if compact_number_row(ui, "Inner Blur", &mut inner_sh.blur, 0.0..=80.0, 1.0, "px", UnitPlacement::End, 0) {
+                        ss_changed = true;
+                    }
+                    if compact_number_row(ui, "Choke", &mut inner_sh.choke, 0.0..=40.0, 0.5, "px", UnitPlacement::End, 1) {
+                        ss_changed = true;
+                    }
+                });
 
-            ui.add_space(4.0);
-            if switch_row(ui, (clip.id, "st_sw"), "Garis Tepi (Border)", &mut st_enabled) {
-                ss_changed = true;
-            }
-            if st_enabled {
-                let st_hex = st.paint.primary_hex().to_string();
-                if let Some(nh) = color_picker_field(ui, (clip.id, "st_col"), "Warna Border", &st_hex) {
-                    st.paint = Paint::Solid(nh);
+                ui.add_space(4.0);
+                if switch_row(ui, (clip.id, "st_sw"), "Garis Tepi (Border)", &mut st_enabled) {
                     ss_changed = true;
                 }
-                if compact_number_row(ui, "Tebal", &mut st.width, 0.5..=64.0, 0.5, "px", UnitPlacement::End, 1) {
-                    ss_changed = true;
-                }
-                let aligns = [StrokeAlign::Center, StrokeAlign::Inside, StrokeAlign::Outside];
-                if let Some(sel) = segmented_group(
-                    ui,
-                    "Posisi",
-                    &[
-                        (None, "Tengah", st.align == StrokeAlign::Center),
-                        (None, "Dalam", st.align == StrokeAlign::Inside),
-                        (None, "Luar", st.align == StrokeAlign::Outside),
-                    ],
-                ) {
-                    st.align = aligns[sel];
-                    ss_changed = true;
-                }
-            }
-        },
-    );
+                ui.add_enabled_ui(st_enabled, |ui| {
+                    let st_hex = st.paint.primary_hex().to_string();
+                    if let Some(nh) = color_picker_field(ui, (clip.id, "st_col"), "Warna Border", &st_hex) {
+                        st.paint = Paint::Solid(nh);
+                        ss_changed = true;
+                    }
+                    if compact_number_row(ui, "Tebal", &mut st.width, 0.5..=64.0, 0.5, "px", UnitPlacement::End, 1) {
+                        ss_changed = true;
+                    }
+                    let aligns = [StrokeAlign::Center, StrokeAlign::Inside, StrokeAlign::Outside];
+                    if let Some(sel) = segmented_group(
+                        ui,
+                        "Posisi",
+                        &[
+                            (None, "Tengah", st.align == StrokeAlign::Center),
+                            (None, "Dalam", st.align == StrokeAlign::Inside),
+                            (None, "Luar", st.align == StrokeAlign::Outside),
+                        ],
+                    ) {
+                        st.align = aligns[sel];
+                        ss_changed = true;
+                    }
+                });
+            },
+        );
 
-    if reset_ss {
-        ds_enabled = false;
-        is_enabled = false;
-        st_enabled = false;
-        ss_changed = true;
-    }
-    if ss_changed {
-        actions.set_clip_shadows_stroke = Some((
-            t_idx,
-            clip.id,
-            if ds_enabled { Some(ds) } else { None },
-            if is_enabled { Some(inner_sh) } else { None },
-            if st_enabled { Some(st) } else { None },
-        ));
+        if reset_ss {
+            ds_enabled = false;
+            is_enabled = false;
+            st_enabled = false;
+            ss_changed = true;
+        }
+        if ss_changed {
+            actions.set_clip_shadows_stroke = Some((
+                t_idx,
+                clip.id,
+                if ds_enabled { Some(ds) } else { None },
+                if is_enabled { Some(inner_sh) } else { None },
+                if st_enabled { Some(st) } else { None },
+            ));
+        }
     }
 
     if style_changed {

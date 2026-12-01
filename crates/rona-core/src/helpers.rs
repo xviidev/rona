@@ -75,30 +75,27 @@ pub fn build_caption_clips_from_words(
             .max(clip_start);
         let clip_dur = (clip_end - clip_start).max(0.05);
 
-        let spans: Vec<TextSpan> = chunk
-            .iter()
-            .enumerate()
-            .map(|(i, w)| {
-                let text = if i + 1 < chunk.len() {
-                    format!("{} ", w.word)
-                } else {
-                    w.word.clone()
-                };
-                TextSpan {
-                    text: Bindable::Static(text),
-                    timing: Some(SpanTiming {
-                        start_sec: (w.start_sec - clip_start).max(0.0),
-                        end_sec: (w.end_sec - clip_start).max(0.0),
-                    }),
-                    active_style: Some(SpanActiveStyle {
-                        fill: Some(style.active_fill.clone()),
-                        highlight: style.active_highlight.clone(),
-                        scale: Some(style.active_scale),
-                    }),
+        let mut spans: Vec<TextSpan> = Vec::with_capacity(chunk.len() * 2);
+        for (i, w) in chunk.iter().enumerate() {
+            spans.push(TextSpan {
+                text: Bindable::Static(w.word.clone()),
+                timing: Some(SpanTiming {
+                    start_sec: (w.start_sec - clip_start).max(0.0),
+                    end_sec: (w.end_sec - clip_start).max(0.0),
+                }),
+                active_style: Some(SpanActiveStyle {
+                    fill: Some(style.active_fill.clone()),
+                    highlight: style.active_highlight.clone(),
+                    scale: Some(style.active_scale),
                     ..Default::default()
-                }
-            })
-            .collect();
+                }),
+                ..Default::default()
+            });
+            if i + 1 < chunk.len() {
+                // Spasi pemisah disimpan di span terpisah tanpa timing/active_style agar pill & pop tidak ikut melebar ke spasi
+                spans.push(TextSpan::plain(" "));
+            }
+        }
 
         let doc = TextDoc {
             spans,
@@ -399,12 +396,14 @@ mod tests {
 
         match &clips[0].body {
             RonaBody::Text(doc) => {
-                assert_eq!(doc.spans.len(), 3);
+                assert_eq!(doc.spans.len(), 5);
                 assert_eq!(doc.plain_text(), "Halo dunia Rona");
+                assert_eq!(doc.spans[1].timing, None);
+                assert_eq!(doc.spans[1].active_style, None);
                 let t0 = doc.spans[0].timing.expect("span 0 timing");
                 assert!((t0.start_sec - 0.0).abs() < 1e-6);
                 assert!((t0.end_sec - 0.5).abs() < 1e-6);
-                let t2 = doc.spans[2].timing.expect("span 2 timing");
+                let t2 = doc.spans[4].timing.expect("span 4 timing");
                 assert!((t2.start_sec - 1.0).abs() < 1e-6);
                 assert!((t2.end_sec - 1.6).abs() < 1e-6);
                 let act = doc.spans[0].active_style.as_ref().expect("active style");

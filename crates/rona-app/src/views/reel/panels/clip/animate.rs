@@ -105,12 +105,14 @@ pub(super) fn show(
         |ui| {
             ui.set_min_width(avail_w);
             ui.set_max_width(avail_w);
-            if has_any && subtle_button(ui, "Reset Semua") {
-                in_p = None;
-                out_p = None;
-                loop_p = None;
-                motion_changed = true;
-            }
+            ui.add_enabled_ui(has_any, |ui| {
+                if subtle_button(ui, "Reset Semua") {
+                    in_p = None;
+                    out_p = None;
+                    loop_p = None;
+                    motion_changed = true;
+                }
+            });
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 panel_title(ui, &format!("Preset {cat_label}"));
             });
@@ -180,9 +182,11 @@ pub(super) fn show(
         &format!("Pengaturan {cat_label}"),
         true,
         |ui| {
-            if is_active && subtle_button(ui, "Hapus") {
-                reset_cur = true;
-            }
+            ui.add_enabled_ui(is_active, |ui| {
+                if subtle_button(ui, "Hapus") {
+                    reset_cur = true;
+                }
+            });
         },
         |ui| {
             let mut dur = target_preset.as_ref().map(|p| p.duration as f32).unwrap_or(0.45);
@@ -218,12 +222,14 @@ pub(super) fn show(
                         motion_changed = true;
                     }
                 }
-                if show_dir && stacked_slider_row(ui, "Arah", &mut direction, -180.0..=180.0, "°", 0) {
-                    if let Some(p) = target_preset.as_mut() {
-                        p.direction_deg = direction;
-                        motion_changed = true;
+                ui.add_enabled_ui(show_dir, |ui| {
+                    if stacked_slider_row(ui, "Arah", &mut direction, -180.0..=180.0, "°", 0) {
+                        if let Some(p) = target_preset.as_mut() {
+                            p.direction_deg = direction;
+                            motion_changed = true;
+                        }
                     }
-                }
+                });
             });
         },
     );

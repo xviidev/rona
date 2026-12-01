@@ -101,6 +101,8 @@ pub struct SpanActiveStyle {
     pub highlight: Option<Paint>,
     #[serde(default)]
     pub scale: Option<f32>,
+    #[serde(default)]
+    pub stroke: Option<StrokeSpec>,
 }
 
 /// Satu rentang teks di dalam `TextDoc` (mendukung gaya per-span dan timing karaoke).

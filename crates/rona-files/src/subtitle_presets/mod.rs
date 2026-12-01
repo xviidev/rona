@@ -175,20 +175,21 @@ fn make_subtitle_template(
         ..Default::default()
     };
 
-    let sample_spans = vec![
-        TextSpan {
-            text: Bindable::Static("Kata ".to_string()),
-            timing: Some(SpanTiming { start_sec: 0.0, end_sec: 0.5 }),
+    let sample_words = ["Lazy", "fox", "jumps", "over", "the", "brown", "dog"];
+    let mut sample_spans = Vec::with_capacity(sample_words.len() * 2);
+    for (i, w) in sample_words.iter().enumerate() {
+        let start_sec = i as f64 * 0.4;
+        let end_sec = (i + 1) as f64 * 0.4;
+        sample_spans.push(TextSpan {
+            text: Bindable::Static((*w).to_string()),
+            timing: Some(SpanTiming { start_sec, end_sec }),
             active_style: Some(active_style.clone()),
             ..Default::default()
-        },
-        TextSpan {
-            text: Bindable::Static("Aktif".to_string()),
-            timing: Some(SpanTiming { start_sec: 0.5, end_sec: 1.0 }),
-            active_style: Some(active_style),
-            ..Default::default()
-        },
-    ];
+        });
+        if i + 1 < sample_words.len() {
+            sample_spans.push(TextSpan::plain(" "));
+        }
+    }
 
     let doc = TextDoc {
         spans: sample_spans,

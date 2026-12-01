@@ -1,26 +1,129 @@
 use crate::components::card::preview_grid_card;
 use crate::components::color_picker::parse_hex_color32;
 use crate::state::ReelActions;
-use crate::theme;
 use crate::views::reel::panels::text::draw_text_template_thumb;
-use egui::{Color32, CornerRadius, Vec2};
-use rona_core::{Rona, RonaBody};
+use egui::{Color32, ColorImage, CornerRadius, Rect, TextureHandle, TextureOptions, Vec2};
+use rona_core::{
+    Bindable, Rona, RonaBody, RonaPackage, RonaPlacement, SpanTiming, TextAlign, TextSpan,
+};
 use rona_reel::ReelWorkspace;
+use std::collections::HashMap;
+use uuid::Uuid;
 
-fn cached_text_templates() -> &'static [rona_core::RonaPackage] {
-    static CACHE: std::sync::OnceLock<Vec<rona_core::RonaPackage>> =
-        std::sync::OnceLock::new();
+const SUBTITLE_SAMPLE_WORDS: &[&str] = &["Lazy", "fox", "jumps", "over", "the", "brown", "dog"];
+const SUBTITLE_WORD_STEP_SEC: f64 = 0.4;
+
+fn cached_text_templates() -> &'static [RonaPackage] {
+    static CACHE: std::sync::OnceLock<Vec<RonaPackage>> = std::sync::OnceLock::new();
     CACHE.get_or_init(rona_files::text_presets::builtin_text_templates)
 }
 
-fn cached_subtitle_templates() -> &'static [rona_core::RonaPackage] {
-    static CACHE: std::sync::OnceLock<Vec<rona_core::RonaPackage>> =
-        std::sync::OnceLock::new();
+fn cached_subtitle_templates() -> &'static [RonaPackage] {
+    static CACHE: std::sync::OnceLock<Vec<RonaPackage>> = std::sync::OnceLock::new();
     CACHE.get_or_init(rona_files::subtitle_presets::builtin_subtitle_templates)
 }
 
+/// Bangun pohon `Rona` pratinjau untuk template subtitle dengan teks standar
+/// `"Lazy fox jumps over the brown dog"` dan span spasi terpisah agar sorotan kata aktif tidak membawa spasi.
+fn build_subtitle_preview_rona(pkg: &RonaPackage) -> Rona {
+    let mut root = pkg.root.clone();
+    root.placement = RonaPlacement::default();
+    root.timing.start = 0.0;
+    root.timing.duration = Some(SUBTITLE_SAMPLE_WORDS.len() as f64 * SUBTITLE_WORD_STEP_SEC + 0.5);
+
+    if let RonaBody::Text(doc) = &mut root.body {
+        let tpl_active = doc
+            .spans
+            .iter()
+            .find_map(|s| s.active_style.clone());
+        let mut spans = Vec::with_capacity(SUBTITLE_SAMPLE_WORDS.len() * 2);
+        for (i, w) in SUBTITLE_SAMPLE_WORDS.iter().enumerate() {
+            let start = i as f64 * SUBTITLE_WORD_STEP_SEC;
+            let end = (i + 1) as f64 * SUBTITLE_WORD_STEP_SEC;
+            spans.push(TextSpan {
+                text: Bindable::Static((*w).to_string()),
+                timing: Some(SpanTiming {
+                    start_sec: start,
+                    end_sec: end,
+                }),
+                active_style: tpl_active.clone(),
+                ..Default::default()
+            });
+            if i + 1 < SUBTITLE_SAMPLE_WORDS.len() {
+                spans.push(TextSpan::plain(" "));
+            }
+        }
+        doc.spans = spans;
+        // Skala ukuran font & wrap agar 7 kata tampil rapi 2 baris di kanvas pratinjau 520x236
+        let ratio = (doc.font_size / 64.0).clamp(0.75, 1.12);
+        doc.font_size = (34.0 * ratio).clamp(26.0, 38.0);
+        if let Some(st) = doc.stroke.as_mut() {
+            st.width = (st.width * (doc.font_size / 60.0)).clamp(1.5, 5.5);
+        }
+        doc.align = TextAlign::Center;
+        doc.line_height = 1.24;
+        doc.wrap_width = Some(460.0);
+    }
+    root
+}
+
+/// Mengambil (atau merender secara malas 1x via `rona-render`) tekstur pratinjau nyata untuk
+/// `(template_id, active_word_idx)`. Mengembalikan `None` bila berjalan tanpa GPU (mis. unit test headless).
+fn get_or_render_subtitle_preview_tex(
+    ctx: &egui::Context,
+    pkg: &RonaPackage,
+    word_idx: usize,
+) -> Option<TextureHandle> {
+    let cache_id = egui::Id::unique("rona_subtitle_tpl_real_preview_cache");
+    let key = (pkg.manifest.id, word_idx);
+    if let Some(existing) = ctx.data(|d| {
+        d.get_temp::<HashMap<(Uuid, usize), Option<TextureHandle>>>(cache_id)
+            .and_then(|m| m.get(&key).cloned())
+    }) {
+        return existing;
+    }
+
+    let preview_root = build_subtitle_preview_rona(pkg);
+    let sample_t = word_idx as f64 * SUBTITLE_WORD_STEP_SEC + SUBTITLE_WORD_STEP_SEC * 0.5;
+    let out_w: u32 = 260;
+    let out_h: u32 = 118;
+    let rendered = rona_render::render_rona_rgba_scaled(
+        &preview_root,
+        sample_t,
+        520,
+        236,
+        out_w,
+        out_h,
+        Some("#14151B"),
+        &[],
+        &HashMap::new(),
+        &[],
+    );
+
+    let handle_opt = match rendered {
+        Ok(rgba) if rgba.len() == (out_w * out_h * 4) as usize => {
+            let img = ColorImage::from_rgba_unmultiplied([out_w as usize, out_h as usize], &rgba);
+            Some(ctx.load_texture(
+                format!("sub_tpl_prev_{}_{}", pkg.manifest.id, word_idx),
+                img,
+                TextureOptions::LINEAR,
+            ))
+        }
+        _ => None,
+    };
+
+    ctx.data_mut(|d| {
+        let mut map = d
+            .get_temp::<HashMap<(Uuid, usize), Option<TextureHandle>>>(cache_id)
+            .unwrap_or_default();
+        map.insert(key, handle_opt.clone());
+        d.insert_temp(cache_id, map);
+    });
+    handle_opt
+}
+
 /// Tab Template di panel kanan: menampilkan daftar grid template `.rona` (dari `rona-files`)
-/// khusus Teks maupun khusus Subtitle (dengan pratinjau animasi karaoke per-kata).
+/// khusus Teks maupun khusus Subtitle (dengan pratinjau real `rona-render` yang beranimasi saat hover).
 pub(super) fn show(
     ui: &mut egui::Ui,
     avail_w: f32,
@@ -32,7 +135,7 @@ pub(super) fn show(
     let is_subtitle = rona_reel::is_caption_clip(clip);
     let gap = 8.0;
     let card_w = ((avail_w - gap) * 0.5).floor().max(80.0);
-    let preview_h = 54.0;
+    let preview_h = 58.0;
     let now_sec = ui.ctx().input(|i| i.time);
 
     if is_subtitle {
@@ -57,12 +160,31 @@ pub(super) fn show(
                             if animate {
                                 painter.ctx().request_repaint();
                             }
-                            let phase = if animate {
-                                ((now_sec % 1.8) / 1.8) as f32
+                            let active_idx = if animate {
+                                ((now_sec / 0.38) as usize) % SUBTITLE_SAMPLE_WORDS.len()
                             } else {
-                                0.45
+                                2 // "jumps" aktif saat diam
                             };
-                            draw_subtitle_template_thumb(painter, thumb_rect, pkg, phase);
+                            if let Some(tex) =
+                                get_or_render_subtitle_preview_tex(painter.ctx(), pkg, active_idx)
+                            {
+                                painter.image(
+                                    tex.id(),
+                                    thumb_rect,
+                                    Rect::from_min_max(
+                                        egui::pos2(0.0, 0.0),
+                                        egui::pos2(1.0, 1.0),
+                                    ),
+                                    Color32::WHITE,
+                                );
+                            } else {
+                                draw_subtitle_template_thumb_fallback(
+                                    painter,
+                                    thumb_rect,
+                                    pkg,
+                                    active_idx,
+                                );
+                            }
                         },
                     );
                     if resp.clicked() {
@@ -98,77 +220,60 @@ pub(super) fn show(
     }
 }
 
-fn draw_subtitle_template_thumb(
+/// Fallback prosedural apabila GPU/adapter tidak tersedia (mis. lingkungan test headless).
+fn draw_subtitle_template_thumb_fallback(
     painter: &egui::Painter,
-    rect: egui::Rect,
-    pkg: &rona_core::RonaPackage,
-    phase: f32,
+    rect: Rect,
+    pkg: &RonaPackage,
+    active_idx: usize,
 ) {
-    let p = painter.with_clip_rect(rect);
-    p.rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(18, 18, 28));
+    let RonaBody::Text(doc) = &pkg.root.body else {
+        return;
+    };
+    let base_col = parse_hex_color32(doc.fill.primary_hex());
+    let act_col = doc
+        .spans
+        .iter()
+        .find_map(|s| s.active_style.as_ref()?.fill.as_ref())
+        .map(|p| parse_hex_color32(p.primary_hex()))
+        .unwrap_or(Color32::from_rgb(255, 230, 0));
+    let pill_col = doc
+        .spans
+        .iter()
+        .find_map(|s| s.active_style.as_ref()?.highlight.as_ref())
+        .map(|p| parse_hex_color32(p.primary_hex()));
 
-    if let RonaBody::Text(doc) = &pkg.root.body {
-        let base_col = parse_hex_color32(doc.fill.primary_hex());
-        let active = doc.spans.iter().find_map(|s| s.active_style.as_ref());
-        let act_col = active
-            .and_then(|a| a.fill.as_ref())
-            .map(|c| parse_hex_color32(c.primary_hex()))
-            .unwrap_or(Color32::from_rgb(255, 230, 0));
-        let pill_col = active
-            .and_then(|a| a.highlight.as_ref())
-            .map(|c| parse_hex_color32(c.primary_hex()));
-        let act_scale = active.and_then(|a| a.scale).unwrap_or(1.12).clamp(1.0, 1.28);
-
-        let words = ["Halo", "Rona", "Pro"];
-        let active_idx = ((phase * words.len() as f32).floor() as usize).min(words.len() - 1);
-        let word_local_t = (phase * words.len() as f32).fract();
-        let pop_curve = 1.0 + (act_scale - 1.0) * (1.0 - (word_local_t * 2.0 - 1.0).powi(2)).max(0.0);
-
-        let fam = theme::resolve_text_font_family(p.ctx(), &doc.font_family, doc.font_weight >= 600);
-        let base_sz = 11.5_f32;
-        let step_x = (rect.width() - 16.0) / words.len() as f32;
-        let cy = rect.center().y;
-
-        for (i, word) in words.iter().enumerate() {
-            let is_act = i == active_idx;
-            let cx = rect.min.x + 8.0 + step_x * (i as f32 + 0.5);
-            let pos = egui::pos2(cx, cy);
-            let sz = if is_act { base_sz * pop_curve } else { base_sz };
-            let font_id = egui::FontId::new(sz, fam.clone());
-            let fg = if is_act { act_col } else { base_col };
-
-            if is_act {
+    painter.rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(20, 21, 27));
+    let lines: &[&[(usize, &str)]] = &[
+        &[(0, "Lazy"), (1, "fox"), (2, "jumps"), (3, "over")],
+        &[(4, "the"), (5, "brown"), (6, "dog")],
+    ];
+    let font = egui::FontId::proportional(9.5);
+    let row_ys = [rect.center().y - 8.0, rect.center().y + 8.0];
+    for (row_i, row) in lines.iter().enumerate() {
+        let mut galleys = Vec::new();
+        let mut total_w = 0.0_f32;
+        for &(idx, w) in *row {
+            let col = if idx == active_idx { act_col } else { base_col };
+            let g = painter.layout_no_wrap(w.to_string(), font.clone(), col);
+            total_w += g.size().x + 4.0;
+            galleys.push((idx, g));
+        }
+        let mut x = rect.center().x - (total_w - 4.0) * 0.5;
+        for (idx, g) in galleys {
+            let sz = g.size();
+            let pos = egui::pos2(x, row_ys[row_i] - sz.y * 0.5);
+            if idx == active_idx {
                 if let Some(pc) = pill_col {
-                    let pill = egui::Rect::from_center_size(
-                        pos,
-                        Vec2::new((step_x - 2.0).max(24.0), 19.0 * pop_curve.min(1.15)),
-                    );
-                    p.rect_filled(pill, CornerRadius::same(5), pc);
-                }
-            }
-
-            if !pkg.root.style.drop_shadows.is_empty() {
-                p.text(
-                    pos + egui::vec2(1.0, 1.5),
-                    egui::Align2::CENTER_CENTER,
-                    *word,
-                    font_id.clone(),
-                    Color32::from_black_alpha(170),
-                );
-            }
-            if let Some(ref st) = doc.stroke {
-                let sc = parse_hex_color32(st.paint.primary_hex());
-                for (ox, oy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
-                    p.text(
-                        pos + egui::vec2(ox, oy),
-                        egui::Align2::CENTER_CENTER,
-                        *word,
-                        font_id.clone(),
-                        sc,
+                    painter.rect_filled(
+                        Rect::from_min_size(pos - Vec2::new(2.5, 1.0), sz + Vec2::new(5.0, 2.0)),
+                        CornerRadius::same(3),
+                        pc,
                     );
                 }
             }
-            p.text(pos, egui::Align2::CENTER_CENTER, *word, font_id, fg);
+            painter.galley(pos, g, Color32::WHITE);
+            x += sz.x + 4.0;
         }
     }
 }

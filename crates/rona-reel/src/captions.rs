@@ -714,12 +714,16 @@ pub fn restyle_caption_clips(workspace: &mut ReelWorkspace, style: &CaptionStyle
                 doc.wrap_width = style.wrap_width;
                 for span in &mut doc.spans {
                     span.fill = Some(Bindable::Static(style.base_fill.clone()));
-                    span.active_style = Some(SpanActiveStyle {
-                        fill: Some(style.active_fill.clone()),
-                        highlight: style.active_highlight.clone(),
-                        scale: Some(style.active_scale),
-                        ..Default::default()
-                    });
+                    if span.timing.is_some() {
+                        span.active_style = Some(SpanActiveStyle {
+                            fill: Some(style.active_fill.clone()),
+                            highlight: style.active_highlight.clone(),
+                            scale: Some(style.active_scale),
+                            ..Default::default()
+                        });
+                    } else {
+                        span.active_style = None;
+                    }
                 }
                 updated += 1;
             }

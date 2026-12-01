@@ -1,0 +1,1524 @@
+diff --git a/crates/rona-app/src/views/reel/panels/clip/template.rs b/crates/rona-app/src/views/reel/panels/clip/template.rs
+index f1c3634..5d6c6af 100644
+--- a/crates/rona-app/src/views/reel/panels/clip/template.rs
++++ b/crates/rona-app/src/views/reel/panels/clip/template.rs
+@@ -1,26 +1,129 @@
+ use crate::components::card::preview_grid_card;
+ use crate::components::color_picker::parse_hex_color32;
+ use crate::state::ReelActions;
+-use crate::theme;
+ use crate::views::reel::panels::text::draw_text_template_thumb;
+-use egui::{Color32, CornerRadius, Vec2};
+-use rona_core::{Rona, RonaBody};
++use egui::{Color32, ColorImage, CornerRadius, Rect, TextureHandle, TextureOptions, Vec2};
++use rona_core::{
++    Bindable, Rona, RonaBody, RonaPackage, RonaPlacement, SpanTiming, TextAlign, TextSpan,
++};
+ use rona_reel::ReelWorkspace;
++use std::collections::HashMap;
++use uuid::Uuid;
+ 
+-fn cached_text_templates() -> &'static [rona_core::RonaPackage] {
+-    static CACHE: std::sync::OnceLock<Vec<rona_core::RonaPackage>> =
+-        std::sync::OnceLock::new();
++const SUBTITLE_SAMPLE_WORDS: &[&str] = &["Lazy", "fox", "jumps", "over", "the", "brown", "dog"];
++const SUBTITLE_WORD_STEP_SEC: f64 = 0.4;
++
++fn cached_text_templates() -> &'static [RonaPackage] {
++    static CACHE: std::sync::OnceLock<Vec<RonaPackage>> = std::sync::OnceLock::new();
+     CACHE.get_or_init(rona_files::text_presets::builtin_text_templates)
+ }
+ 
+-fn cached_subtitle_templates() -> &'static [rona_core::RonaPackage] {
+-    static CACHE: std::sync::OnceLock<Vec<rona_core::RonaPackage>> =
+-        std::sync::OnceLock::new();
++fn cached_subtitle_templates() -> &'static [RonaPackage] {
++    static CACHE: std::sync::OnceLock<Vec<RonaPackage>> = std::sync::OnceLock::new();
+     CACHE.get_or_init(rona_files::subtitle_presets::builtin_subtitle_templates)
+ }
+ 
++/// Bangun pohon `Rona` pratinjau untuk template subtitle dengan teks standar
++/// `"Lazy fox jumps over the brown dog"` dan span spasi terpisah agar sorotan kata aktif tidak membawa spasi.
++fn build_subtitle_preview_rona(pkg: &RonaPackage) -> Rona {
++    let mut root = pkg.root.clone();
++    root.placement = RonaPlacement::default();
++    root.timing.start = 0.0;
++    root.timing.duration = Some(SUBTITLE_SAMPLE_WORDS.len() as f64 * SUBTITLE_WORD_STEP_SEC + 0.5);
++
++    if let RonaBody::Text(doc) = &mut root.body {
++        let tpl_active = doc
++            .spans
++            .iter()
++            .find_map(|s| s.active_style.clone());
++        let mut spans = Vec::with_capacity(SUBTITLE_SAMPLE_WORDS.len() * 2);
++        for (i, w) in SUBTITLE_SAMPLE_WORDS.iter().enumerate() {
++            let start = i as f64 * SUBTITLE_WORD_STEP_SEC;
++            let end = (i + 1) as f64 * SUBTITLE_WORD_STEP_SEC;
++            spans.push(TextSpan {
++                text: Bindable::Static((*w).to_string()),
++                timing: Some(SpanTiming {
++                    start_sec: start,
++                    end_sec: end,
++                }),
++                active_style: tpl_active.clone(),
++                ..Default::default()
++            });
++            if i + 1 < SUBTITLE_SAMPLE_WORDS.len() {
++                spans.push(TextSpan::plain(" "));
++            }
++        }
++        doc.spans = spans;
++        // Skala ukuran font & wrap agar 7 kata tampil rapi 2 baris di kanvas pratinjau 520x236
++        let ratio = (doc.font_size / 64.0).clamp(0.75, 1.12);
++        doc.font_size = (34.0 * ratio).clamp(26.0, 38.0);
++        if let Some(st) = doc.stroke.as_mut() {
++            st.width = (st.width * (doc.font_size / 60.0)).clamp(1.5, 5.5);
++        }
++        doc.align = TextAlign::Center;
++        doc.line_height = 1.24;
++        doc.wrap_width = Some(460.0);
++    }
++    root
++}
++
++/// Mengambil (atau merender secara malas 1x via `rona-render`) tekstur pratinjau nyata untuk
++/// `(template_id, active_word_idx)`. Mengembalikan `None` bila berjalan tanpa GPU (mis. unit test headless).
++fn get_or_render_subtitle_preview_tex(
++    ctx: &egui::Context,
++    pkg: &RonaPackage,
++    word_idx: usize,
++) -> Option<TextureHandle> {
++    let cache_id = egui::Id::unique("rona_subtitle_tpl_real_preview_cache");
++    let key = (pkg.manifest.id, word_idx);
++    if let Some(existing) = ctx.data(|d| {
++        d.get_temp::<HashMap<(Uuid, usize), Option<TextureHandle>>>(cache_id)
++            .and_then(|m| m.get(&key).cloned())
++    }) {
++        return existing;
++    }
++
++    let preview_root = build_subtitle_preview_rona(pkg);
++    let sample_t = word_idx as f64 * SUBTITLE_WORD_STEP_SEC + SUBTITLE_WORD_STEP_SEC * 0.5;
++    let out_w: u32 = 260;
++    let out_h: u32 = 118;
++    let rendered = rona_render::render_rona_rgba_scaled(
++        &preview_root,
++        sample_t,
++        520,
++        236,
++        out_w,
++        out_h,
++        Some("#14151B"),
++        &[],
++        &HashMap::new(),
++        &[],
++    );
++
++    let handle_opt = match rendered {
++        Ok(rgba) if rgba.len() == (out_w * out_h * 4) as usize => {
++            let img = ColorImage::from_rgba_unmultiplied([out_w as usize, out_h as usize], &rgba);
++            Some(ctx.load_texture(
++                format!("sub_tpl_prev_{}_{}", pkg.manifest.id, word_idx),
++                img,
++                TextureOptions::LINEAR,
++            ))
++        }
++        _ => None,
++    };
++
++    ctx.data_mut(|d| {
++        let mut map = d
++            .get_temp::<HashMap<(Uuid, usize), Option<TextureHandle>>>(cache_id)
++            .unwrap_or_default();
++        map.insert(key, handle_opt.clone());
++        d.insert_temp(cache_id, map);
++    });
++    handle_opt
++}
++
+ /// Tab Template di panel kanan: menampilkan daftar grid template `.rona` (dari `rona-files`)
+-/// khusus Teks maupun khusus Subtitle (dengan pratinjau animasi karaoke per-kata).
++/// khusus Teks maupun khusus Subtitle (dengan pratinjau real `rona-render` yang beranimasi saat hover).
+ pub(super) fn show(
+     ui: &mut egui::Ui,
+     avail_w: f32,
+@@ -32,7 +135,7 @@ pub(super) fn show(
+     let is_subtitle = rona_reel::is_caption_clip(clip);
+     let gap = 8.0;
+     let card_w = ((avail_w - gap) * 0.5).floor().max(80.0);
+-    let preview_h = 54.0;
++    let preview_h = 58.0;
+     let now_sec = ui.ctx().input(|i| i.time);
+ 
+     if is_subtitle {
+@@ -57,12 +160,31 @@ pub(super) fn show(
+                             if animate {
+                                 painter.ctx().request_repaint();
+                             }
+-                            let phase = if animate {
+-                                ((now_sec % 1.8) / 1.8) as f32
++                            let active_idx = if animate {
++                                ((now_sec / 0.38) as usize) % SUBTITLE_SAMPLE_WORDS.len()
+                             } else {
+-                                0.45
++                                2 // "jumps" aktif saat diam
+                             };
+-                            draw_subtitle_template_thumb(painter, thumb_rect, pkg, phase);
++                            if let Some(tex) =
++                                get_or_render_subtitle_preview_tex(painter.ctx(), pkg, active_idx)
++                            {
++                                painter.image(
++                                    tex.id(),
++                                    thumb_rect,
++                                    Rect::from_min_max(
++                                        egui::pos2(0.0, 0.0),
++                                        egui::pos2(1.0, 1.0),
++                                    ),
++                                    Color32::WHITE,
++                                );
++                            } else {
++                                draw_subtitle_template_thumb_fallback(
++                                    painter,
++                                    thumb_rect,
++                                    pkg,
++                                    active_idx,
++                                );
++                            }
+                         },
+                     );
+                     if resp.clicked() {
+@@ -98,77 +220,60 @@ pub(super) fn show(
+     }
+ }
+ 
+-fn draw_subtitle_template_thumb(
++/// Fallback prosedural apabila GPU/adapter tidak tersedia (mis. lingkungan test headless).
++fn draw_subtitle_template_thumb_fallback(
+     painter: &egui::Painter,
+-    rect: egui::Rect,
+-    pkg: &rona_core::RonaPackage,
+-    phase: f32,
++    rect: Rect,
++    pkg: &RonaPackage,
++    active_idx: usize,
+ ) {
+-    let p = painter.with_clip_rect(rect);
+-    p.rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(18, 18, 28));
+-
+-    if let RonaBody::Text(doc) = &pkg.root.body {
+-        let base_col = parse_hex_color32(doc.fill.primary_hex());
+-        let active = doc.spans.iter().find_map(|s| s.active_style.as_ref());
+-        let act_col = active
+-            .and_then(|a| a.fill.as_ref())
+-            .map(|c| parse_hex_color32(c.primary_hex()))
+-            .unwrap_or(Color32::from_rgb(255, 230, 0));
+-        let pill_col = active
+-            .and_then(|a| a.highlight.as_ref())
+-            .map(|c| parse_hex_color32(c.primary_hex()));
+-        let act_scale = active.and_then(|a| a.scale).unwrap_or(1.12).clamp(1.0, 1.28);
+-
+-        let words = ["Halo", "Rona", "Pro"];
+-        let active_idx = ((phase * words.len() as f32).floor() as usize).min(words.len() - 1);
+-        let word_local_t = (phase * words.len() as f32).fract();
+-        let pop_curve = 1.0 + (act_scale - 1.0) * (1.0 - (word_local_t * 2.0 - 1.0).powi(2)).max(0.0);
+-
+-        let fam = theme::resolve_text_font_family(p.ctx(), &doc.font_family, doc.font_weight >= 600);
+-        let base_sz = 11.5_f32;
+-        let step_x = (rect.width() - 16.0) / words.len() as f32;
+-        let cy = rect.center().y;
++    let RonaBody::Text(doc) = &pkg.root.body else {
++        return;
++    };
++    let base_col = parse_hex_color32(doc.fill.primary_hex());
++    let act_col = doc
++        .spans
++        .iter()
++        .find_map(|s| s.active_style.as_ref()?.fill.as_ref())
++        .map(|p| parse_hex_color32(p.primary_hex()))
++        .unwrap_or(Color32::from_rgb(255, 230, 0));
++    let pill_col = doc
++        .spans
++        .iter()
++        .find_map(|s| s.active_style.as_ref()?.highlight.as_ref())
++        .map(|p| parse_hex_color32(p.primary_hex()));
+ 
+-        for (i, word) in words.iter().enumerate() {
+-            let is_act = i == active_idx;
+-            let cx = rect.min.x + 8.0 + step_x * (i as f32 + 0.5);
+-            let pos = egui::pos2(cx, cy);
+-            let sz = if is_act { base_sz * pop_curve } else { base_sz };
+-            let font_id = egui::FontId::new(sz, fam.clone());
+-            let fg = if is_act { act_col } else { base_col };
+-
+-            if is_act {
++    painter.rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(20, 21, 27));
++    let lines: &[&[(usize, &str)]] = &[
++        &[(0, "Lazy"), (1, "fox"), (2, "jumps"), (3, "over")],
++        &[(4, "the"), (5, "brown"), (6, "dog")],
++    ];
++    let font = egui::FontId::proportional(9.5);
++    let row_ys = [rect.center().y - 8.0, rect.center().y + 8.0];
++    for (row_i, row) in lines.iter().enumerate() {
++        let mut galleys = Vec::new();
++        let mut total_w = 0.0_f32;
++        for &(idx, w) in *row {
++            let col = if idx == active_idx { act_col } else { base_col };
++            let g = painter.layout_no_wrap(w.to_string(), font.clone(), col);
++            total_w += g.size().x + 4.0;
++            galleys.push((idx, g));
++        }
++        let mut x = rect.center().x - (total_w - 4.0) * 0.5;
++        for (idx, g) in galleys {
++            let sz = g.size();
++            let pos = egui::pos2(x, row_ys[row_i] - sz.y * 0.5);
++            if idx == active_idx {
+                 if let Some(pc) = pill_col {
+-                    let pill = egui::Rect::from_center_size(
+-                        pos,
+-                        Vec2::new((step_x - 2.0).max(24.0), 19.0 * pop_curve.min(1.15)),
+-                    );
+-                    p.rect_filled(pill, CornerRadius::same(5), pc);
+-                }
+-            }
+-
+-            if !pkg.root.style.drop_shadows.is_empty() {
+-                p.text(
+-                    pos + egui::vec2(1.0, 1.5),
+-                    egui::Align2::CENTER_CENTER,
+-                    *word,
+-                    font_id.clone(),
+-                    Color32::from_black_alpha(170),
+-                );
+-            }
+-            if let Some(ref st) = doc.stroke {
+-                let sc = parse_hex_color32(st.paint.primary_hex());
+-                for (ox, oy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
+-                    p.text(
+-                        pos + egui::vec2(ox, oy),
+-                        egui::Align2::CENTER_CENTER,
+-                        *word,
+-                        font_id.clone(),
+-                        sc,
++                    painter.rect_filled(
++                        Rect::from_min_size(pos - Vec2::new(2.5, 1.0), sz + Vec2::new(5.0, 2.0)),
++                        CornerRadius::same(3),
++                        pc,
+                     );
+                 }
+             }
+-            p.text(pos, egui::Align2::CENTER_CENTER, *word, font_id, fg);
++            painter.galley(pos, g, Color32::WHITE);
++            x += sz.x + 4.0;
+         }
+     }
+ }
+diff --git a/crates/rona-app/src/views/reel/panels/clip/text.rs b/crates/rona-app/src/views/reel/panels/clip/text.rs
+index 53ae7a3..5820dc3 100644
+--- a/crates/rona-app/src/views/reel/panels/clip/text.rs
++++ b/crates/rona-app/src/views/reel/panels/clip/text.rs
+@@ -24,6 +24,13 @@ const WEIGHT_CHOICES: &[(u16, &str)] = &[
+     (900, "Black (900)"),
+ ];
+ 
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
++enum SubtitleStyleTarget {
++    #[default]
++    Passive,
++    Active,
++}
++
+ /// Bangun `CaptionStyle` dari klip Subtitle aktif untuk diterapkan ke semua klip subtitle di proyek.
+ pub(super) fn caption_style_from_clip(clip: &Rona, workspace: &ReelWorkspace) -> Option<CaptionStyle> {
+     let RonaBody::Text(doc) = &clip.body else {
+@@ -64,8 +71,9 @@ pub(super) fn caption_style_from_clip(clip: &Rona, workspace: &ReelWorkspace) ->
+     })
+ }
+ 
+-/// Tab Teks di panel kanan: khusus mengedit isi teks, Tipografi, Warna (termasuk karaoke & border Tengah/Dalam/Luar),
+-/// Latar Belakang, dan Bayangan untuk klip Teks maupun Subtitle.
++/// Tab Teks di panel kanan: khusus mengedit isi teks, Tipografi, Warna, Latar Belakang, dan Bayangan.
++/// Untuk klip Subtitle, tersedia pemilih **Teks Pasif** dan **Teks Aktif** agar gaya kata pasif dan
++/// kata aktif (warna, pill sorotan, skala pop, dan border khusus) bisa diatur terpisah dengan fleksibel.
+ pub(super) fn show(
+     ui: &mut egui::Ui,
+     _avail_w: f32,
+@@ -83,7 +91,7 @@ pub(super) fn show(
+     let mut text_val = doc.plain_text();
+     let mut changed = false;
+ 
+-    // 1. Input Teks (dipindahkan dari header panel kiri ke panel kanan)
++    // 1. Input Teks
+     ui.label(
+         RichText::new(if is_subtitle { "Isi Subtitle" } else { "Isi Teks" })
+             .size(11.0)
+@@ -99,31 +107,33 @@ pub(super) fn show(
+         .changed()
+     {
+         if is_subtitle && doc.spans.iter().any(|s| s.timing.is_some()) {
+-            // Perbarui teks kata per kata sambil mempertahankan timing & active_style span karaoke
++            // Perbarui kata per kata dengan span spasi terpisah agar sorotan kata aktif tidak membawa spasi
+             let new_words: Vec<&str> = text_val.split_whitespace().collect();
+             let template_active = doc.spans.iter().find_map(|s| s.active_style.clone());
++            let old_timings: Vec<rona_core::SpanTiming> =
++                doc.spans.iter().filter_map(|s| s.timing).collect();
+             let dur = rona_reel::clip_duration(clip).max(0.1);
+             if new_words.is_empty() {
+                 doc.spans = vec![TextSpan::plain("")];
+             } else {
+                 let step = dur / new_words.len() as f64;
+-                doc.spans = new_words
+-                    .iter()
+-                    .enumerate()
+-                    .map(|(i, w)| {
+-                        let suffix = if i + 1 < new_words.len() { " " } else { "" };
+-                        let old_timing = doc.spans.get(i).and_then(|s| s.timing);
+-                        TextSpan {
+-                            text: Bindable::Static(format!("{w}{suffix}")),
+-                            timing: old_timing.or(Some(rona_core::SpanTiming {
+-                                start_sec: i as f64 * step,
+-                                end_sec: (i + 1) as f64 * step,
+-                            })),
+-                            active_style: template_active.clone(),
+-                            ..Default::default()
+-                        }
+-                    })
+-                    .collect();
++                let mut rebuilt = Vec::with_capacity(new_words.len() * 2);
++                for (i, w) in new_words.iter().enumerate() {
++                    let old_timing = old_timings.get(i).copied();
++                    rebuilt.push(TextSpan {
++                        text: Bindable::Static((*w).to_string()),
++                        timing: old_timing.or(Some(rona_core::SpanTiming {
++                            start_sec: i as f64 * step,
++                            end_sec: (i + 1) as f64 * step,
++                        })),
++                        active_style: template_active.clone(),
++                        ..Default::default()
++                    });
++                    if i + 1 < new_words.len() {
++                        rebuilt.push(TextSpan::plain(" "));
++                    }
++                }
++                doc.spans = rebuilt;
+             }
+         } else {
+             let old_first = doc.spans.first().cloned().unwrap_or_default();
+@@ -134,175 +144,97 @@ pub(super) fn show(
+         changed = true;
+     }
+ 
+-    // 2. Section Tipografi
+-    panel_section(
+-        ui,
+-        (clip.id, "sec_text_typo"),
+-        "Tipografi",
+-        true,
+-        |_| {},
+-        |ui| {
+-            labeled_row(ui, "Font", |ui| {
+-                if font_family_picker(
+-                    ui,
+-                    (clip.id, "right_text_font"),
+-                    theme::INSPECTOR_CONTROL_W,
+-                    &mut doc.font_family,
+-                    &workspace.root.fonts,
+-                ) {
+-                    changed = true;
+-                }
+-            });
++    // Pemilih mode Teks Pasif / Teks Aktif khusus Subtitle
++    let mut sub_target = SubtitleStyleTarget::Passive;
++    if is_subtitle {
++        ui.add_space(4.0);
++        let mode_id = ui.scope_id().with(("sub_style_target", clip.id));
++        sub_target = ui
++            .ctx()
++            .data(|d| d.get_temp::<SubtitleStyleTarget>(mode_id))
++            .unwrap_or(SubtitleStyleTarget::Passive);
++        if let Some(sel) = segmented_group(
++            ui,
++            (clip.id, "sub_target_seg"),
++            &[
++                (None, "Teks Pasif", sub_target == SubtitleStyleTarget::Passive),
++                (None, "Teks Aktif", sub_target == SubtitleStyleTarget::Active),
++            ],
++        ) {
++            sub_target = if sel == 0 {
++                SubtitleStyleTarget::Passive
++            } else {
++                SubtitleStyleTarget::Active
++            };
++            ui.ctx().data_mut(|d| d.insert_temp(mode_id, sub_target));
++        }
++    }
+ 
+-            if stacked_slider_row(ui, "Ukuran Font", &mut doc.font_size, 12.0..=180.0, " px", 0) {
+-                changed = true;
+-            }
++    let mut drop_shadow = clip.style.drop_shadows.first().cloned();
++    let mut shadow_changed = false;
+ 
+-            let cur_w_lbl = WEIGHT_CHOICES
+-                .iter()
+-                .min_by_key(|(w, _)| (*w as i32 - doc.font_weight as i32).abs())
+-                .map(|(_, l)| *l)
+-                .unwrap_or("Bold (700)");
+-            select_row(ui, (clip.id, "right_text_weight"), "Ketebalan", cur_w_lbl, |ui| {
+-                for &(w, lbl) in WEIGHT_CHOICES {
+-                    if ui.selectable_label(doc.font_weight == w, lbl).clicked() {
+-                        doc.font_weight = w;
+-                        changed = true;
+-                    }
+-                }
+-            });
++    if is_subtitle && sub_target == SubtitleStyleTarget::Active {
++        // === MODE TEKS AKTIF (KHUSUS KATA KARAOKE YANG SEDANG DIUCAPKAN) ===
++        let cur_active = doc
++            .spans
++            .iter()
++            .find_map(|s| s.active_style.clone())
++            .unwrap_or_default();
++        let mut use_active_fill = cur_active.fill.is_some();
++        let mut active_hex = cur_active
++            .fill
++            .as_ref()
++            .map(|p| p.primary_hex().to_string())
++            .unwrap_or_else(|| "#FFE600".to_string());
++        let mut use_active_pill = cur_active.highlight.is_some();
++        let mut pill_hex = cur_active
++            .highlight
++            .as_ref()
++            .map(|p| p.primary_hex().to_string())
++            .unwrap_or_else(|| "#6366F1".to_string());
++        let mut active_scale = cur_active.scale.unwrap_or(1.1);
++        let mut use_active_stroke = cur_active.stroke.is_some();
++        let mut active_stroke = cur_active.stroke.clone().unwrap_or(StrokeSpec {
++            paint: Paint::Solid("#000000".to_string()),
++            width: 5.0,
++            align: StrokeAlign::Outside,
++            ..Default::default()
++        });
++        let mut karaoke_changed = false;
+ 
+-            // Gaya Miring / Garis Bawah / Coret
+-            let mut underline = doc.spans.first().is_some_and(|s| s.underline);
+-            let mut strike = doc.spans.first().is_some_and(|s| s.strikethrough);
+-            if let Some(sel) = segmented_group(
+-                ui,
+-                (clip.id, "right_text_deco"),
+-                &[
+-                    (Some(Icon::Italic), "Miring", doc.italic),
+-                    (Some(Icon::Underline), "Garis", underline),
+-                    (Some(Icon::Strikethrough), "Coret", strike),
+-                ],
+-            ) {
+-                match sel {
+-                    0 => doc.italic = !doc.italic,
+-                    1 => {
+-                        underline = !underline;
+-                        for sp in &mut doc.spans {
+-                            sp.underline = underline;
+-                        }
+-                    }
+-                    _ => {
+-                        strike = !strike;
+-                        for sp in &mut doc.spans {
+-                            sp.strikethrough = strike;
+-                        }
+-                    }
++        panel_section(
++            ui,
++            (clip.id, "sec_sub_active_color"),
++            "Warna & Sorotan Aktif",
++            true,
++            |_| {},
++            |ui| {
++                if switch_row(
++                    ui,
++                    (clip.id, "sub_act_fill_sw"),
++                    "Ubah Warna Kata",
++                    &mut use_active_fill,
++                ) {
++                    karaoke_changed = true;
+                 }
+-                changed = true;
+-            }
+-
+-            // Perataan Teks
+-            if let Some(sel) = segmented_group(
+-                ui,
+-                (clip.id, "right_text_align"),
+-                &[
+-                    (Some(Icon::AlignLeft), "Kiri", doc.align == TextAlign::Left),
+-                    (Some(Icon::AlignCenter), "Tengah", doc.align == TextAlign::Center),
+-                    (Some(Icon::AlignRight), "Kanan", doc.align == TextAlign::Right),
+-                ],
+-            ) {
+-                doc.align = match sel {
+-                    0 => TextAlign::Left,
+-                    1 => TextAlign::Center,
+-                    _ => TextAlign::Right,
+-                };
+-                changed = true;
+-            }
+-
+-            if compact_number_row(
+-                ui,
+-                "Jarak Huruf",
+-                &mut doc.letter_spacing,
+-                -10.0..=40.0,
+-                0.2,
+-                "px",
+-                UnitPlacement::End,
+-                1,
+-            ) {
+-                changed = true;
+-            }
+-            if compact_number_row(
+-                ui,
+-                "Tinggi Baris",
+-                &mut doc.line_height,
+-                0.7..=2.5,
+-                0.02,
+-                "x",
+-                UnitPlacement::End,
+-                2,
+-            ) {
+-                changed = true;
+-            }
+-        },
+-    );
+-
+-    // 3. Section Warna (Warna Teks, Sorotan Karaoke untuk Subtitle, & Garis Tepi Tengah/Dalam/Luar)
+-    let mut active_hex = doc
+-        .spans
+-        .iter()
+-        .find_map(|s| s.active_style.as_ref()?.fill.as_ref())
+-        .map(|p| p.primary_hex().to_string())
+-        .unwrap_or_else(|| "#FFE600".to_string());
+-    let mut use_active_pill = doc
+-        .spans
+-        .iter()
+-        .any(|s| s.active_style.as_ref().and_then(|a| a.highlight.as_ref()).is_some());
+-    let mut pill_hex = doc
+-        .spans
+-        .iter()
+-        .find_map(|s| s.active_style.as_ref()?.highlight.as_ref())
+-        .map(|p| p.primary_hex().to_string())
+-        .unwrap_or_else(|| "#6366F1".to_string());
+-    let mut active_scale = doc
+-        .spans
+-        .iter()
+-        .find_map(|s| s.active_style.as_ref()?.scale)
+-        .unwrap_or(1.1);
+-
+-    panel_section(
+-        ui,
+-        (clip.id, "sec_text_color"),
+-        "Warna",
+-        true,
+-        |_| {},
+-        |ui| {
+-            let cur_fill_hex = doc.fill.primary_hex().to_string();
+-            if let Some(nh) =
+-                color_picker_field_rgba(ui, (clip.id, "right_text_fill"), "Warna Teks", &cur_fill_hex)
+-            {
+-                doc.fill = Paint::Solid(nh.clone());
+-                for sp in &mut doc.spans {
+-                    if sp.fill.is_some() {
+-                        sp.fill = Some(Bindable::Static(Paint::Solid(nh.clone())));
++                ui.add_enabled_ui(use_active_fill, |ui| {
++                    if let Some(nh) = color_picker_field_rgba(
++                        ui,
++                        (clip.id, "sub_right_act_col"),
++                        "Warna Kata Aktif",
++                        &active_hex,
++                    ) {
++                        active_hex = nh;
++                        karaoke_changed = true;
+                     }
+-                }
+-                changed = true;
+-            }
++                });
+ 
+-            // Kontrol warna karaoke khusus klip Subtitle
+-            if is_subtitle {
+-                let mut karaoke_changed = false;
+-                if let Some(nh) = color_picker_field_rgba(
++                if switch_row(
+                     ui,
+-                    (clip.id, "sub_right_act_col"),
+-                    "Warna Kata Aktif",
+-                    &active_hex,
++                    (clip.id, "sub_right_pill_sw"),
++                    "Latar Pill Aktif",
++                    &mut use_active_pill,
+                 ) {
+-                    active_hex = nh;
+-                    karaoke_changed = true;
+-                }
+-                if switch_row(ui, (clip.id, "sub_right_pill_sw"), "Pill Kata Aktif", &mut use_active_pill) {
+                     karaoke_changed = true;
+                 }
+                 ui.add_enabled_ui(use_active_pill, |ui| {
+@@ -316,229 +248,473 @@ pub(super) fn show(
+                         karaoke_changed = true;
+                     }
+                 });
+-                if stacked_slider_row(ui, "Pop Kata Aktif", &mut active_scale, 1.0..=1.35, "x", 2) {
++
++                if stacked_slider_row(ui, "Skala Pop", &mut active_scale, 1.0..=1.5, "x", 2) {
+                     karaoke_changed = true;
+                 }
+-                if karaoke_changed {
+-                    let act = SpanActiveStyle {
+-                        fill: Some(Paint::Solid(active_hex.clone())),
+-                        highlight: if use_active_pill {
+-                            Some(Paint::Solid(pill_hex.clone()))
+-                        } else {
+-                            None
+-                        },
+-                        scale: Some(active_scale),
+-                        ..Default::default()
+-                    };
+-                    for sp in &mut doc.spans {
+-                        sp.active_style = Some(act.clone());
++            },
++        );
++
++        panel_section(
++            ui,
++            (clip.id, "sec_sub_active_stroke"),
++            "Garis Tepi Kata Aktif",
++            true,
++            |_| {},
++            |ui| {
++                if switch_row(
++                    ui,
++                    (clip.id, "sub_act_stroke_sw"),
++                    "Border Khusus Aktif",
++                    &mut use_active_stroke,
++                ) {
++                    karaoke_changed = true;
++                }
++                ui.add_enabled_ui(use_active_stroke, |ui| {
++                    let st_hex = active_stroke.paint.primary_hex().to_string();
++                    if let Some(nh) = color_picker_field_rgba(
++                        ui,
++                        (clip.id, "sub_act_stroke_col"),
++                        "Warna Border",
++                        &st_hex,
++                    ) {
++                        active_stroke.paint = Paint::Solid(nh);
++                        karaoke_changed = true;
+                     }
+-                    changed = true;
++                    if stacked_slider_row(
++                        ui,
++                        "Ketebalan",
++                        &mut active_stroke.width,
++                        0.5..=24.0,
++                        " px",
++                        1,
++                    ) {
++                        karaoke_changed = true;
++                    }
++                    if let Some(sel) = segmented_group(
++                        ui,
++                        (clip.id, "sub_act_stroke_align"),
++                        &[
++                            (None, "Tengah", active_stroke.align == StrokeAlign::Center),
++                            (None, "Dalam", active_stroke.align == StrokeAlign::Inside),
++                            (None, "Luar", active_stroke.align == StrokeAlign::Outside),
++                        ],
++                    ) {
++                        active_stroke.align = match sel {
++                            0 => StrokeAlign::Center,
++                            1 => StrokeAlign::Inside,
++                            _ => StrokeAlign::Outside,
++                        };
++                        karaoke_changed = true;
++                    }
++                });
++            },
++        );
++
++        if karaoke_changed {
++            let act = SpanActiveStyle {
++                fill: if use_active_fill {
++                    Some(Paint::Solid(active_hex))
++                } else {
++                    None
++                },
++                highlight: if use_active_pill {
++                    Some(Paint::Solid(pill_hex))
++                } else {
++                    None
++                },
++                scale: Some(active_scale),
++                stroke: if use_active_stroke {
++                    Some(active_stroke)
++                } else {
++                    None
++                },
++            };
++            for sp in &mut doc.spans {
++                if sp.timing.is_some() {
++                    sp.active_style = Some(act.clone());
++                } else {
++                    sp.active_style = None;
+                 }
+             }
++            changed = true;
++        }
++    } else {
++        // === MODE TEKS PASIF (ATAU TEKS BIASA) ===
++        // 2. Section Tipografi
++        panel_section(
++            ui,
++            (clip.id, "sec_text_typo"),
++            "Tipografi",
++            true,
++            |_| {},
++            |ui| {
++                labeled_row(ui, "Font", |ui| {
++                    if font_family_picker(
++                        ui,
++                        (clip.id, "right_text_font"),
++                        theme::INSPECTOR_CONTROL_W,
++                        &mut doc.font_family,
++                        &workspace.root.fonts,
++                    ) {
++                        changed = true;
++                    }
++                });
+ 
+-            // Garis Tepi (Border) Teks dengan posisi Tengah / Dalam / Luar (selalu tampil, disabled jika nonaktif)
+-            ui.add_space(4.0);
+-            let mut has_stroke = doc.stroke.is_some();
+-            let mut st_edit = doc.stroke.clone().unwrap_or(StrokeSpec {
+-                paint: Paint::Solid("#000000".to_string()),
+-                width: 4.0,
+-                align: StrokeAlign::Outside,
+-                ..Default::default()
+-            });
+-            let mut stroke_changed = false;
+-            if switch_row(ui, (clip.id, "right_text_stroke_sw"), "Garis Tepi (Border)", &mut has_stroke) {
+-                stroke_changed = true;
+-            }
+-            ui.add_enabled_ui(has_stroke, |ui| {
+-                let st_hex = st_edit.paint.primary_hex().to_string();
+-                if let Some(nh) =
+-                    color_picker_field_rgba(ui, (clip.id, "right_text_stroke_col"), "Warna Border", &st_hex)
++                if stacked_slider_row(ui, "Ukuran Font", &mut doc.font_size, 12.0..=180.0, " px", 0)
+                 {
+-                    st_edit.paint = Paint::Solid(nh);
+-                    stroke_changed = true;
+-                }
+-                if stacked_slider_row(ui, "Ketebalan", &mut st_edit.width, 0.5..=24.0, " px", 1) {
+-                    stroke_changed = true;
++                    changed = true;
+                 }
++
++                let cur_w_lbl = WEIGHT_CHOICES
++                    .iter()
++                    .min_by_key(|(w, _)| (*w as i32 - doc.font_weight as i32).abs())
++                    .map(|(_, l)| *l)
++                    .unwrap_or("Bold (700)");
++                select_row(
++                    ui,
++                    (clip.id, "right_text_weight"),
++                    "Ketebalan",
++                    cur_w_lbl,
++                    |ui| {
++                        for &(w, lbl) in WEIGHT_CHOICES {
++                            if ui.selectable_label(doc.font_weight == w, lbl).clicked() {
++                                doc.font_weight = w;
++                                changed = true;
++                            }
++                        }
++                    },
++                );
++
++                // Gaya Miring / Garis Bawah / Coret
++                let mut underline = doc.spans.first().is_some_and(|s| s.underline);
++                let mut strike = doc.spans.first().is_some_and(|s| s.strikethrough);
+                 if let Some(sel) = segmented_group(
+                     ui,
+-                    (clip.id, "right_text_stroke_align"),
++                    (clip.id, "right_text_deco"),
+                     &[
+-                        (None, "Tengah", st_edit.align == StrokeAlign::Center),
+-                        (None, "Dalam", st_edit.align == StrokeAlign::Inside),
+-                        (None, "Luar", st_edit.align == StrokeAlign::Outside),
++                        (Some(Icon::Italic), "Miring", doc.italic),
++                        (Some(Icon::Underline), "Garis", underline),
++                        (Some(Icon::Strikethrough), "Coret", strike),
+                     ],
+                 ) {
+-                    st_edit.align = match sel {
+-                        0 => StrokeAlign::Center,
+-                        1 => StrokeAlign::Inside,
+-                        _ => StrokeAlign::Outside,
+-                    };
+-                    stroke_changed = true;
++                    match sel {
++                        0 => doc.italic = !doc.italic,
++                        1 => {
++                            underline = !underline;
++                            for sp in &mut doc.spans {
++                                sp.underline = underline;
++                            }
++                        }
++                        _ => {
++                            strike = !strike;
++                            for sp in &mut doc.spans {
++                                sp.strikethrough = strike;
++                            }
++                        }
++                    }
++                    changed = true;
+                 }
+-            });
+-            if stroke_changed {
+-                doc.stroke = if has_stroke { Some(st_edit) } else { None };
+-                changed = true;
+-            }
+-        },
+-    );
+ 
+-    // 4. Section Latar Belakang
+-    panel_section(
+-        ui,
+-        (clip.id, "sec_text_bg"),
+-        "Latar Belakang",
+-        doc.background.is_some(),
+-        |_| {},
+-        |ui| {
+-            let mut has_bg = doc.background.is_some();
+-            let mut bg_edit = doc.background.clone().unwrap_or(TextBackground {
+-                paint: Paint::Solid("#000000B0".to_string()),
+-                padding_x: 10.0,
+-                padding_y: 5.0,
+-                corner_radius: 10.0,
+-                mode: TextBackgroundMode::Box,
+-            });
+-            let mut bg_changed = false;
+-            if switch_row(ui, (clip.id, "right_text_bg_sw"), "Aktifkan Latar", &mut has_bg) {
+-                bg_changed = true;
+-            }
+-            ui.add_enabled_ui(has_bg, |ui| {
+-                let bg_hex = bg_edit.paint.primary_hex().to_string();
+-                if let Some(nh) =
+-                    color_picker_field_rgba(ui, (clip.id, "right_text_bg_col"), "Warna Latar", &bg_hex)
+-                {
+-                    bg_edit.paint = Paint::Solid(nh);
+-                    bg_changed = true;
+-                }
++                // Perataan Teks
+                 if let Some(sel) = segmented_group(
+                     ui,
+-                    (clip.id, "right_text_bg_mode"),
++                    (clip.id, "right_text_align"),
+                     &[
+-                        (None, "Kotak", bg_edit.mode == TextBackgroundMode::Box),
+-                        (None, "Per Baris", bg_edit.mode == TextBackgroundMode::PerLine),
++                        (Some(Icon::AlignLeft), "Kiri", doc.align == TextAlign::Left),
++                        (Some(Icon::AlignCenter), "Tengah", doc.align == TextAlign::Center),
++                        (Some(Icon::AlignRight), "Kanan", doc.align == TextAlign::Right),
+                     ],
+                 ) {
+-                    bg_edit.mode = if sel == 0 {
+-                        TextBackgroundMode::Box
+-                    } else {
+-                        TextBackgroundMode::PerLine
++                    doc.align = match sel {
++                        0 => TextAlign::Left,
++                        1 => TextAlign::Center,
++                        _ => TextAlign::Right,
+                     };
+-                    bg_changed = true;
+-                }
+-                if stacked_slider_row(ui, "Radius Sudut", &mut bg_edit.corner_radius, 0.0..=40.0, " px", 0) {
+-                    bg_changed = true;
++                    changed = true;
+                 }
++
+                 if compact_number_row(
+                     ui,
+-                    "Padding X",
+-                    &mut bg_edit.padding_x,
+-                    0.0..=64.0,
+-                    1.0,
++                    "Jarak Huruf",
++                    &mut doc.letter_spacing,
++                    -10.0..=40.0,
++                    0.2,
+                     "px",
+                     UnitPlacement::End,
+-                    0,
++                    1,
+                 ) {
+-                    bg_changed = true;
++                    changed = true;
+                 }
+                 if compact_number_row(
+                     ui,
+-                    "Padding Y",
+-                    &mut bg_edit.padding_y,
+-                    0.0..=48.0,
+-                    1.0,
+-                    "px",
++                    "Tinggi Baris",
++                    &mut doc.line_height,
++                    0.7..=2.5,
++                    0.02,
++                    "x",
+                     UnitPlacement::End,
+-                    0,
++                    2,
+                 ) {
+-                    bg_changed = true;
++                    changed = true;
+                 }
+-            });
+-            if bg_changed {
+-                doc.background = if has_bg { Some(bg_edit) } else { None };
+-                changed = true;
+-            }
+-        },
+-    );
++            },
++        );
+ 
+-    // 5. Section Bayangan (Drop Shadow)
+-    let mut drop_shadow = clip.style.drop_shadows.first().cloned();
+-    let mut shadow_changed = false;
+-    panel_section(
+-        ui,
+-        (clip.id, "sec_text_shadow"),
+-        "Bayangan",
+-        drop_shadow.is_some(),
+-        |_| {},
+-        |ui| {
+-            let mut has_shadow = drop_shadow.is_some();
+-            let mut sh_edit = drop_shadow.clone().unwrap_or(DropShadow {
+-                color: "#000000B0".to_string(),
+-                offset_x: 0.0,
+-                offset_y: 6.0,
+-                blur: 12.0,
+-                spread: 0.0,
+-            });
+-            if switch_row(ui, (clip.id, "right_text_sh_sw"), "Aktifkan Bayangan", &mut has_shadow) {
+-                shadow_changed = true;
+-            }
+-            ui.add_enabled_ui(has_shadow, |ui| {
++        // 3. Section Warna (Warna Teks Pasif & Garis Tepi Tengah/Dalam/Luar)
++        panel_section(
++            ui,
++            (clip.id, "sec_text_color"),
++            "Warna",
++            true,
++            |_| {},
++            |ui| {
++                let cur_fill_hex = doc.fill.primary_hex().to_string();
+                 if let Some(nh) = color_picker_field_rgba(
+                     ui,
+-                    (clip.id, "right_text_sh_col"),
+-                    "Warna Bayangan",
+-                    &sh_edit.color,
++                    (clip.id, "right_text_fill"),
++                    "Warna Teks",
++                    &cur_fill_hex,
+                 ) {
+-                    sh_edit.color = nh;
+-                    shadow_changed = true;
++                    doc.fill = Paint::Solid(nh.clone());
++                    for sp in &mut doc.spans {
++                        if sp.fill.is_some() {
++                            sp.fill = Some(Bindable::Static(Paint::Solid(nh.clone())));
++                        }
++                    }
++                    changed = true;
+                 }
+-                if compact_number_row(
++
++                // Garis Tepi (Border) Teks dengan posisi Tengah / Dalam / Luar (selalu tampil, disabled jika nonaktif)
++                ui.add_space(4.0);
++                let mut has_stroke = doc.stroke.is_some();
++                let mut st_edit = doc.stroke.clone().unwrap_or(StrokeSpec {
++                    paint: Paint::Solid("#000000".to_string()),
++                    width: 4.0,
++                    align: StrokeAlign::Outside,
++                    ..Default::default()
++                });
++                let mut stroke_changed = false;
++                if switch_row(
+                     ui,
+-                    "Offset X",
+-                    &mut sh_edit.offset_x,
+-                    -120.0..=120.0,
+-                    1.0,
+-                    "px",
+-                    UnitPlacement::End,
+-                    0,
++                    (clip.id, "right_text_stroke_sw"),
++                    "Garis Tepi (Border)",
++                    &mut has_stroke,
+                 ) {
+-                    shadow_changed = true;
++                    stroke_changed = true;
+                 }
+-                if compact_number_row(
++                ui.add_enabled_ui(has_stroke, |ui| {
++                    let st_hex = st_edit.paint.primary_hex().to_string();
++                    if let Some(nh) = color_picker_field_rgba(
++                        ui,
++                        (clip.id, "right_text_stroke_col"),
++                        "Warna Border",
++                        &st_hex,
++                    ) {
++                        st_edit.paint = Paint::Solid(nh);
++                        stroke_changed = true;
++                    }
++                    if stacked_slider_row(ui, "Ketebalan", &mut st_edit.width, 0.5..=24.0, " px", 1)
++                    {
++                        stroke_changed = true;
++                    }
++                    if let Some(sel) = segmented_group(
++                        ui,
++                        (clip.id, "right_text_stroke_align"),
++                        &[
++                            (None, "Tengah", st_edit.align == StrokeAlign::Center),
++                            (None, "Dalam", st_edit.align == StrokeAlign::Inside),
++                            (None, "Luar", st_edit.align == StrokeAlign::Outside),
++                        ],
++                    ) {
++                        st_edit.align = match sel {
++                            0 => StrokeAlign::Center,
++                            1 => StrokeAlign::Inside,
++                            _ => StrokeAlign::Outside,
++                        };
++                        stroke_changed = true;
++                    }
++                });
++                if stroke_changed {
++                    doc.stroke = if has_stroke { Some(st_edit) } else { None };
++                    changed = true;
++                }
++            },
++        );
++
++        // 4. Section Latar Belakang
++        panel_section(
++            ui,
++            (clip.id, "sec_text_bg"),
++            "Latar Belakang",
++            doc.background.is_some(),
++            |_| {},
++            |ui| {
++                let mut has_bg = doc.background.is_some();
++                let mut bg_edit = doc.background.clone().unwrap_or(TextBackground {
++                    paint: Paint::Solid("#000000B0".to_string()),
++                    padding_x: 10.0,
++                    padding_y: 5.0,
++                    corner_radius: 10.0,
++                    mode: TextBackgroundMode::Box,
++                });
++                let mut bg_changed = false;
++                if switch_row(
+                     ui,
+-                    "Offset Y",
+-                    &mut sh_edit.offset_y,
+-                    -120.0..=120.0,
+-                    1.0,
+-                    "px",
+-                    UnitPlacement::End,
+-                    0,
++                    (clip.id, "right_text_bg_sw"),
++                    "Aktifkan Latar",
++                    &mut has_bg,
+                 ) {
+-                    shadow_changed = true;
++                    bg_changed = true;
+                 }
+-                if stacked_slider_row(ui, "Blur", &mut sh_edit.blur, 0.0..=64.0, " px", 0) {
+-                    shadow_changed = true;
++                ui.add_enabled_ui(has_bg, |ui| {
++                    let bg_hex = bg_edit.paint.primary_hex().to_string();
++                    if let Some(nh) = color_picker_field_rgba(
++                        ui,
++                        (clip.id, "right_text_bg_col"),
++                        "Warna Latar",
++                        &bg_hex,
++                    ) {
++                        bg_edit.paint = Paint::Solid(nh);
++                        bg_changed = true;
++                    }
++                    if let Some(sel) = segmented_group(
++                        ui,
++                        (clip.id, "right_text_bg_mode"),
++                        &[
++                            (None, "Kotak", bg_edit.mode == TextBackgroundMode::Box),
++                            (None, "Per Baris", bg_edit.mode == TextBackgroundMode::PerLine),
++                        ],
++                    ) {
++                        bg_edit.mode = if sel == 0 {
++                            TextBackgroundMode::Box
++                        } else {
++                            TextBackgroundMode::PerLine
++                        };
++                        bg_changed = true;
++                    }
++                    if stacked_slider_row(
++                        ui,
++                        "Radius Sudut",
++                        &mut bg_edit.corner_radius,
++                        0.0..=40.0,
++                        " px",
++                        0,
++                    ) {
++                        bg_changed = true;
++                    }
++                    if compact_number_row(
++                        ui,
++                        "Padding X",
++                        &mut bg_edit.padding_x,
++                        0.0..=64.0,
++                        1.0,
++                        "px",
++                        UnitPlacement::End,
++                        0,
++                    ) {
++                        bg_changed = true;
++                    }
++                    if compact_number_row(
++                        ui,
++                        "Padding Y",
++                        &mut bg_edit.padding_y,
++                        0.0..=48.0,
++                        1.0,
++                        "px",
++                        UnitPlacement::End,
++                        0,
++                    ) {
++                        bg_changed = true;
++                    }
++                });
++                if bg_changed {
++                    doc.background = if has_bg { Some(bg_edit) } else { None };
++                    changed = true;
+                 }
+-                if compact_number_row(
++            },
++        );
++
++        // 5. Section Bayangan (Drop Shadow)
++        panel_section(
++            ui,
++            (clip.id, "sec_text_shadow"),
++            "Bayangan",
++            drop_shadow.is_some(),
++            |_| {},
++            |ui| {
++                let mut has_shadow = drop_shadow.is_some();
++                let mut sh_edit = drop_shadow.clone().unwrap_or(DropShadow {
++                    color: "#000000B0".to_string(),
++                    offset_x: 0.0,
++                    offset_y: 6.0,
++                    blur: 12.0,
++                    spread: 0.0,
++                });
++                if switch_row(
+                     ui,
+-                    "Sebaran",
+-                    &mut sh_edit.spread,
+-                    -24.0..=48.0,
+-                    0.5,
+-                    "px",
+-                    UnitPlacement::End,
+-                    1,
++                    (clip.id, "right_text_sh_sw"),
++                    "Aktifkan Bayangan",
++                    &mut has_shadow,
+                 ) {
+                     shadow_changed = true;
+                 }
+-            });
+-            if shadow_changed {
+-                drop_shadow = if has_shadow { Some(sh_edit) } else { None };
+-            }
+-        },
+-    );
++                ui.add_enabled_ui(has_shadow, |ui| {
++                    if let Some(nh) = color_picker_field_rgba(
++                        ui,
++                        (clip.id, "right_text_sh_col"),
++                        "Warna Bayangan",
++                        &sh_edit.color,
++                    ) {
++                        sh_edit.color = nh;
++                        shadow_changed = true;
++                    }
++                    if compact_number_row(
++                        ui,
++                        "Offset X",
++                        &mut sh_edit.offset_x,
++                        -120.0..=120.0,
++                        1.0,
++                        "px",
++                        UnitPlacement::End,
++                        0,
++                    ) {
++                        shadow_changed = true;
++                    }
++                    if compact_number_row(
++                        ui,
++                        "Offset Y",
++                        &mut sh_edit.offset_y,
++                        -120.0..=120.0,
++                        1.0,
++                        "px",
++                        UnitPlacement::End,
++                        0,
++                    ) {
++                        shadow_changed = true;
++                    }
++                    if stacked_slider_row(ui, "Blur", &mut sh_edit.blur, 0.0..=64.0, " px", 0) {
++                        shadow_changed = true;
++                    }
++                    if compact_number_row(
++                        ui,
++                        "Sebaran",
++                        &mut sh_edit.spread,
++                        -24.0..=48.0,
++                        0.5,
++                        "px",
++                        UnitPlacement::End,
++                        1,
++                    ) {
++                        shadow_changed = true;
++                    }
++                });
++                if shadow_changed {
++                    drop_shadow = if has_shadow { Some(sh_edit) } else { None };
++                }
++            },
++        );
++    }
+ 
+     if changed {
+         actions.update_text_clip = Some((t_idx, clip.id, text_val, RonaBody::Text(doc)));
+diff --git a/crates/rona-core/src/helpers.rs b/crates/rona-core/src/helpers.rs
+index 7dff867..60920c0 100644
+--- a/crates/rona-core/src/helpers.rs
++++ b/crates/rona-core/src/helpers.rs
+@@ -75,30 +75,27 @@ pub fn build_caption_clips_from_words(
+             .max(clip_start);
+         let clip_dur = (clip_end - clip_start).max(0.05);
+ 
+-        let spans: Vec<TextSpan> = chunk
+-            .iter()
+-            .enumerate()
+-            .map(|(i, w)| {
+-                let text = if i + 1 < chunk.len() {
+-                    format!("{} ", w.word)
+-                } else {
+-                    w.word.clone()
+-                };
+-                TextSpan {
+-                    text: Bindable::Static(text),
+-                    timing: Some(SpanTiming {
+-                        start_sec: (w.start_sec - clip_start).max(0.0),
+-                        end_sec: (w.end_sec - clip_start).max(0.0),
+-                    }),
+-                    active_style: Some(SpanActiveStyle {
+-                        fill: Some(style.active_fill.clone()),
+-                        highlight: style.active_highlight.clone(),
+-                        scale: Some(style.active_scale),
+-                    }),
++        let mut spans: Vec<TextSpan> = Vec::with_capacity(chunk.len() * 2);
++        for (i, w) in chunk.iter().enumerate() {
++            spans.push(TextSpan {
++                text: Bindable::Static(w.word.clone()),
++                timing: Some(SpanTiming {
++                    start_sec: (w.start_sec - clip_start).max(0.0),
++                    end_sec: (w.end_sec - clip_start).max(0.0),
++                }),
++                active_style: Some(SpanActiveStyle {
++                    fill: Some(style.active_fill.clone()),
++                    highlight: style.active_highlight.clone(),
++                    scale: Some(style.active_scale),
+                     ..Default::default()
+-                }
+-            })
+-            .collect();
++                }),
++                ..Default::default()
++            });
++            if i + 1 < chunk.len() {
++                // Spasi pemisah disimpan di span terpisah tanpa timing/active_style agar pill & pop tidak ikut melebar ke spasi
++                spans.push(TextSpan::plain(" "));
++            }
++        }
+ 
+         let doc = TextDoc {
+             spans,
+@@ -399,12 +396,14 @@ mod tests {
+ 
+         match &clips[0].body {
+             RonaBody::Text(doc) => {
+-                assert_eq!(doc.spans.len(), 3);
++                assert_eq!(doc.spans.len(), 5);
+                 assert_eq!(doc.plain_text(), "Halo dunia Rona");
++                assert_eq!(doc.spans[1].timing, None);
++                assert_eq!(doc.spans[1].active_style, None);
+                 let t0 = doc.spans[0].timing.expect("span 0 timing");
+                 assert!((t0.start_sec - 0.0).abs() < 1e-6);
+                 assert!((t0.end_sec - 0.5).abs() < 1e-6);
+-                let t2 = doc.spans[2].timing.expect("span 2 timing");
++                let t2 = doc.spans[4].timing.expect("span 4 timing");
+                 assert!((t2.start_sec - 1.0).abs() < 1e-6);
+                 assert!((t2.end_sec - 1.6).abs() < 1e-6);
+                 let act = doc.spans[0].active_style.as_ref().expect("active style");
+diff --git a/crates/rona-core/src/node.rs b/crates/rona-core/src/node.rs
+index e3310f7..3a3406f 100644
+--- a/crates/rona-core/src/node.rs
++++ b/crates/rona-core/src/node.rs
+@@ -101,6 +101,8 @@ pub struct SpanActiveStyle {
+     pub highlight: Option<Paint>,
+     #[serde(default)]
+     pub scale: Option<f32>,
++    #[serde(default)]
++    pub stroke: Option<StrokeSpec>,
+ }
+ 
+ /// Satu rentang teks di dalam `TextDoc` (mendukung gaya per-span dan timing karaoke).
+diff --git a/crates/rona-core/src/render.rs b/crates/rona-core/src/render.rs
+index fea05ff..a6167a7 100644
+--- a/crates/rona-core/src/render.rs
++++ b/crates/rona-core/src/render.rs
+@@ -1787,7 +1787,7 @@ fn resolve_body(
+                         .unwrap_or_else(|| doc_fill.clone());
+                     let base_highlight = sp.highlight.as_ref().map(|h| Paint::Solid(h.clone()));
+ 
+-                    let (fill, highlight, scale) = if active_progress > 0.0 {
++                    let (fill, highlight, scale, active_stroke) = if active_progress > 0.0 {
+                         if let Some(ref act) = sp.active_style {
+                             let f = match &act.fill {
+                                 Some(af) => blend_paint(&base_fill, af, active_progress),
+@@ -1799,12 +1799,17 @@ fn resolve_body(
+                                 (bh, None) => bh.clone(),
+                             };
+                             let sc = 1.0 + (act.scale.unwrap_or(1.0) - 1.0) * active_progress;
+-                            (f, hl, sc)
++                            let ast = if active_progress >= 0.5 {
++                                act.stroke.clone()
++                            } else {
++                                None
++                            };
++                            (f, hl, sc, ast)
+                         } else {
+-                            (base_fill, base_highlight, 1.0)
++                            (base_fill, base_highlight, 1.0, None)
+                         }
+                     } else {
+-                        (base_fill, base_highlight, 1.0)
++                        (base_fill, base_highlight, 1.0, None)
+                     };
+ 
+                     ResolvedTextSpan {
+@@ -1821,7 +1826,10 @@ fn resolve_body(
+                         strikethrough: sp.strikethrough,
+                         highlight,
+                         stroke: apply_stroke_anim(
+-                            sp.stroke.as_ref().or(doc.stroke.as_ref()),
++                            active_stroke
++                                .as_ref()
++                                .or(sp.stroke.as_ref())
++                                .or(doc.stroke.as_ref()),
+                             tr.stroke_width,
+                         ),
+                         scale,
+@@ -3034,6 +3042,7 @@ mod tests {
+                         fill: Some(Paint::Solid("#FFE600".into())),
+                         highlight: Some(Paint::Solid("#FF0055FF".into())),
+                         scale: Some(1.2),
++                        ..Default::default()
+                     }),
+                     ..Default::default()
+                 },
+@@ -3047,6 +3056,7 @@ mod tests {
+                         fill: Some(Paint::Solid("#00FFAA".into())),
+                         highlight: None,
+                         scale: Some(1.15),
++                        ..Default::default()
+                     }),
+                     ..Default::default()
+                 },
+diff --git a/crates/rona-files/src/subtitle_presets/mod.rs b/crates/rona-files/src/subtitle_presets/mod.rs
+index 1185f47..b180fe6 100644
+--- a/crates/rona-files/src/subtitle_presets/mod.rs
++++ b/crates/rona-files/src/subtitle_presets/mod.rs
+@@ -175,20 +175,21 @@ fn make_subtitle_template(
+         ..Default::default()
+     };
+ 
+-    let sample_spans = vec![
+-        TextSpan {
+-            text: Bindable::Static("Kata ".to_string()),
+-            timing: Some(SpanTiming { start_sec: 0.0, end_sec: 0.5 }),
++    let sample_words = ["Lazy", "fox", "jumps", "over", "the", "brown", "dog"];
++    let mut sample_spans = Vec::with_capacity(sample_words.len() * 2);
++    for (i, w) in sample_words.iter().enumerate() {
++        let start_sec = i as f64 * 0.4;
++        let end_sec = (i + 1) as f64 * 0.4;
++        sample_spans.push(TextSpan {
++            text: Bindable::Static((*w).to_string()),
++            timing: Some(SpanTiming { start_sec, end_sec }),
+             active_style: Some(active_style.clone()),
+             ..Default::default()
+-        },
+-        TextSpan {
+-            text: Bindable::Static("Aktif".to_string()),
+-            timing: Some(SpanTiming { start_sec: 0.5, end_sec: 1.0 }),
+-            active_style: Some(active_style),
+-            ..Default::default()
+-        },
+-    ];
++        });
++        if i + 1 < sample_words.len() {
++            sample_spans.push(TextSpan::plain(" "));
++        }
++    }
+ 
+     let doc = TextDoc {
+         spans: sample_spans,
+diff --git a/crates/rona-reel/src/captions.rs b/crates/rona-reel/src/captions.rs
+index 2bf6184..2c3571f 100644
+--- a/crates/rona-reel/src/captions.rs
++++ b/crates/rona-reel/src/captions.rs
+@@ -714,12 +714,16 @@ pub fn restyle_caption_clips(workspace: &mut ReelWorkspace, style: &CaptionStyle
+                 doc.wrap_width = style.wrap_width;
+                 for span in &mut doc.spans {
+                     span.fill = Some(Bindable::Static(style.base_fill.clone()));
+-                    span.active_style = Some(SpanActiveStyle {
+-                        fill: Some(style.active_fill.clone()),
+-                        highlight: style.active_highlight.clone(),
+-                        scale: Some(style.active_scale),
+-                        ..Default::default()
+-                    });
++                    if span.timing.is_some() {
++                        span.active_style = Some(SpanActiveStyle {
++                            fill: Some(style.active_fill.clone()),
++                            highlight: style.active_highlight.clone(),
++                            scale: Some(style.active_scale),
++                            ..Default::default()
++                        });
++                    } else {
++                        span.active_style = None;
++                    }
+                 }
+                 updated += 1;
+             }

@@ -1787,7 +1787,7 @@ fn resolve_body(
                         .unwrap_or_else(|| doc_fill.clone());
                     let base_highlight = sp.highlight.as_ref().map(|h| Paint::Solid(h.clone()));
 
-                    let (fill, highlight, scale) = if active_progress > 0.0 {
+                    let (fill, highlight, scale, active_stroke) = if active_progress > 0.0 {
                         if let Some(ref act) = sp.active_style {
                             let f = match &act.fill {
                                 Some(af) => blend_paint(&base_fill, af, active_progress),
@@ -1799,12 +1799,17 @@ fn resolve_body(
                                 (bh, None) => bh.clone(),
                             };
                             let sc = 1.0 + (act.scale.unwrap_or(1.0) - 1.0) * active_progress;
-                            (f, hl, sc)
+                            let ast = if active_progress >= 0.5 {
+                                act.stroke.clone()
+                            } else {
+                                None
+                            };
+                            (f, hl, sc, ast)
                         } else {
-                            (base_fill, base_highlight, 1.0)
+                            (base_fill, base_highlight, 1.0, None)
                         }
                     } else {
-                        (base_fill, base_highlight, 1.0)
+                        (base_fill, base_highlight, 1.0, None)
                     };
 
                     ResolvedTextSpan {
@@ -1821,7 +1826,10 @@ fn resolve_body(
                         strikethrough: sp.strikethrough,
                         highlight,
                         stroke: apply_stroke_anim(
-                            sp.stroke.as_ref().or(doc.stroke.as_ref()),
+                            active_stroke
+                                .as_ref()
+                                .or(sp.stroke.as_ref())
+                                .or(doc.stroke.as_ref()),
                             tr.stroke_width,
                         ),
                         scale,
@@ -3034,6 +3042,7 @@ mod tests {
                         fill: Some(Paint::Solid("#FFE600".into())),
                         highlight: Some(Paint::Solid("#FF0055FF".into())),
                         scale: Some(1.2),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 },
@@ -3047,6 +3056,7 @@ mod tests {
                         fill: Some(Paint::Solid("#00FFAA".into())),
                         highlight: None,
                         scale: Some(1.15),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 },

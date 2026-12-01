@@ -271,7 +271,7 @@ fn show_subtitle_tab(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut
         let has_timestamps = draft.input_text.contains("-->")
             || draft.input_text.contains("Dialogue:")
             || draft.input_text.contains("[Events]");
-        if !has_timestamps {
+        ui.add_enabled_ui(!has_timestamps, |ui| {
             stacked_slider_row(ui, "Mulai", &mut draft.start_sec, 0.0..=120.0, " dtk", 1);
             stacked_slider_row(
                 ui,
@@ -281,7 +281,7 @@ fn show_subtitle_tab(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut
                 " dtk",
                 1,
             );
-        }
+        });
         let mut mw = draft.max_words as f32;
         if stacked_slider_row(ui, "Maks Kata / Baris", &mut mw, 1.0..=8.0, " kata", 0) {
             draft.max_words = (mw.round() as usize).clamp(1, 8);
