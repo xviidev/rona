@@ -193,61 +193,106 @@ impl RonaApp {
             }
             ReelCommand::DuplicateClip => {
                 let cur_time = self.workspace.current_time;
-                let target = self
-                    .workspace
-                    .selected_clip_id
-                    .and_then(|id| {
-                        let ti = self
-                            .workspace
-                            .find_clip(id)
-                            .map(|(t, _)| t)
-                            .unwrap_or(self.workspace.selected_track);
-                        Some((ti, id))
-                    })
-                    .or_else(|| {
-                        self.workspace
-                            .find_active_video_clip(cur_time)
-                            .map(|(c, _)| (1usize, c.id))
-                    });
-                if let Some((track_idx, clip_id)) = target {
-                    if let Some(new_id) = self.workspace.duplicate_clip(track_idx, clip_id) {
-                        self.workspace.selected_track = track_idx;
-                        self.workspace.selected_clip_id = Some(new_id);
-                        self.status_text = "Klip berhasil digandakan".into();
+                let multi_ids: Vec<Uuid> = self
+                    .reel_ui
+                    .selected_clip_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| self.workspace.find_clip(*id).is_some())
+                    .collect();
+                if multi_ids.len() > 1 {
+                    let mut new_ids = Vec::new();
+                    let mut last_track = self.workspace.selected_track;
+                    for id in multi_ids {
+                        if let Some((ti, _)) = self.workspace.find_clip(id) {
+                            if let Some(nid) = self.workspace.duplicate_clip(ti, id) {
+                                new_ids.push(nid);
+                                last_track = ti;
+                            }
+                        }
+                    }
+                    if let Some(&first_new) = new_ids.first() {
+                        self.workspace.selected_track = last_track;
+                        self.workspace.selected_clip_id = Some(first_new);
+                        self.reel_ui.selected_clip_ids = new_ids.clone();
+                        self.status_text = format!("{} klip berhasil digandakan", new_ids.len());
                     }
                 } else {
-                    self.status_text = "Pilih klip yang ingin digandakan".into();
+                    let target = self
+                        .workspace
+                        .selected_clip_id
+                        .and_then(|id| {
+                            let ti = self
+                                .workspace
+                                .find_clip(id)
+                                .map(|(t, _)| t)
+                                .unwrap_or(self.workspace.selected_track);
+                            Some((ti, id))
+                        })
+                        .or_else(|| {
+                            self.workspace
+                                .find_active_video_clip(cur_time)
+                                .map(|(c, _)| (1usize, c.id))
+                        });
+                    if let Some((track_idx, clip_id)) = target {
+                        if let Some(new_id) = self.workspace.duplicate_clip(track_idx, clip_id) {
+                            self.workspace.selected_track = track_idx;
+                            self.workspace.selected_clip_id = Some(new_id);
+                            self.reel_ui.selected_clip_ids = vec![new_id];
+                            self.status_text = "Klip berhasil digandakan".into();
+                        }
+                    } else {
+                        self.status_text = "Pilih klip yang ingin digandakan".into();
+                    }
                 }
             }
             ReelCommand::RemoveClip => {
                 let cur_time = self.workspace.current_time;
-                let target = self
-                    .workspace
-                    .selected_clip_id
-                    .and_then(|id| {
+                let mut targets: Vec<(usize, Uuid)> = self
+                    .reel_ui
+                    .selected_clip_ids
+                    .iter()
+                    .copied()
+                    .filter_map(|id| self.workspace.find_clip(id).map(|(ti, _)| (ti, id)))
+                    .collect();
+                if targets.is_empty() {
+                    if let Some(id) = self.workspace.selected_clip_id {
                         let ti = self
                             .workspace
                             .find_clip(id)
                             .map(|(t, _)| t)
                             .unwrap_or(self.workspace.selected_track);
-                        Some((ti, id))
-                    })
-                    .or_else(|| {
-                        self.workspace
-                            .find_active_video_clip(cur_time)
-                            .map(|(c, _)| (1usize, c.id))
-                    });
-                if let Some((track_idx, clip_id)) = target {
-                    let was_active_at_time = self
-                        .workspace
-                        .find_clip(clip_id)
-                        .is_some_and(|(_, c)| rona_reel::clip_contains_time(c, cur_time));
-                    if self.workspace.delete_clip(track_idx, clip_id) {
-                        self.workspace.selected_clip_id = None;
-                        if was_active_at_time
+                        targets.push((ti, id));
+                    } else if let Some((c, _)) = self.workspace.find_active_video_clip(cur_time) {
+                        targets.push((self.workspace.primary_video_track_idx().unwrap_or(1), c.id));
+                    }
+                }
+                if !targets.is_empty() {
+                    let mut removed_count = 0usize;
+                    let mut reset_video = false;
+                    for (track_idx, clip_id) in targets {
+                        let was_active = self
+                            .workspace
+                            .find_clip(clip_id)
+                            .is_some_and(|(_, c)| rona_reel::clip_contains_time(c, cur_time));
+                        if self.reel_ui.active_compound_id == Some(clip_id) {
+                            self.reel_ui.active_compound_id = None;
+                        }
+                        if self.workspace.delete_clip(track_idx, clip_id) {
+                            removed_count += 1;
+                            if was_active {
+                                reset_video = true;
+                            }
+                        }
+                    }
+                    self.workspace.selected_clip_id = None;
+                    self.reel_ui.selected_clip_ids.clear();
+                    if removed_count > 0 {
+                        if reset_video
                             || self
                                 .workspace
-                                .primary_video_track_idx().and_then(|i| self.workspace.track(i))
+                                .primary_video_track_idx()
+                                .and_then(|i| self.workspace.track(i))
                                 .is_none_or(|t| t.children.is_empty())
                             || self.workspace.find_active_video_clip(cur_time).is_none()
                         {
@@ -263,14 +308,42 @@ impl RonaApp {
                             self.audio_player.stop_all();
                         }
                         self.render_current_frame(ctx, cur_time);
-                        self.status_text = "Klip dihapus dari timeline".into();
+                        self.status_text = if removed_count > 1 {
+                            format!("{removed_count} klip dihapus dari timeline")
+                        } else {
+                            "Klip dihapus dari timeline".into()
+                        };
                     }
                 } else {
                     self.status_text = "Tidak ada klip terpilih untuk dihapus".into();
                 }
             }
             ReelCommand::MoveClip { track_idx: t_idx, clip_id, new_start } => {
-                self.workspace.move_clip(t_idx, clip_id, new_start);
+                if self.reel_ui.selected_clip_ids.len() > 1
+                    && self.reel_ui.selected_clip_ids.contains(&clip_id)
+                {
+                    let old_start = self
+                        .workspace
+                        .find_clip(clip_id)
+                        .map(|(_, c)| c.timing.start)
+                        .unwrap_or(new_start);
+                    let mut group: Vec<(usize, Uuid, f64)> = Vec::new();
+                    for &sid in &self.reel_ui.selected_clip_ids {
+                        if let Some((ti, c)) = self.workspace.find_clip(sid) {
+                            group.push((ti, sid, c.timing.start));
+                        }
+                    }
+                    let min_start = group
+                        .iter()
+                        .map(|(_, _, st)| *st)
+                        .fold(f64::INFINITY, f64::min);
+                    let delta = (new_start - old_start).max(-min_start);
+                    for (ti, sid, st) in group {
+                        self.workspace.move_clip(ti, sid, (st + delta).max(0.0));
+                    }
+                } else {
+                    self.workspace.move_clip(t_idx, clip_id, new_start);
+                }
                 let cur_time = self.workspace.current_time;
                 self.render_current_frame(ctx, cur_time);
             }
@@ -880,23 +953,19 @@ impl RonaApp {
                 let cur_t = self.workspace.current_time;
                 self.render_current_frame(ctx, cur_t);
             }
-            ReelCommand::SetClipDropShadow { track_idx, clip_id, enabled } => {
-                if let Some(track) = self.workspace.track_mut(track_idx) {
-                    if let Some(clip) = track.children.iter_mut().find(|c| c.id == clip_id) {
-                        clip.style.drop_shadows.clear();
-                        if enabled {
-                            clip.style.drop_shadows.push(rona_core::DropShadow::default());
-                        }
+            ReelCommand::SetClipDropShadow { track_idx: _, clip_id, enabled } => {
+                if let Some((_, clip)) = self.workspace.find_clip_mut(clip_id) {
+                    clip.style.drop_shadows.clear();
+                    if enabled {
+                        clip.style.drop_shadows.push(rona_core::DropShadow::default());
                     }
                 }
             }
-            ReelCommand::SetClipShadowsStroke { track_idx, clip_id, drop_shadow: drop_sh, inner_shadow: inner_sh, stroke: stroke_sp } => {
-                if let Some(track) = self.workspace.track_mut(track_idx) {
-                    if let Some(clip) = track.children.iter_mut().find(|c| c.id == clip_id) {
-                        clip.style.drop_shadows = drop_sh.into_iter().collect();
-                        clip.style.inner_shadows = inner_sh.into_iter().collect();
-                        clip.style.strokes = stroke_sp.into_iter().collect();
-                    }
+            ReelCommand::SetClipShadowsStroke { track_idx: _, clip_id, drop_shadow: drop_sh, inner_shadow: inner_sh, stroke: stroke_sp } => {
+                if let Some((_, clip)) = self.workspace.find_clip_mut(clip_id) {
+                    clip.style.drop_shadows = drop_sh.into_iter().collect();
+                    clip.style.inner_shadows = inner_sh.into_iter().collect();
+                    clip.style.strokes = stroke_sp.into_iter().collect();
                 }
                 let cur_t = self.workspace.current_time;
                 self.render_current_frame(ctx, cur_t);
@@ -1263,10 +1332,10 @@ impl RonaApp {
                 }
                 self.render_current_frame(ctx, cur_t);
             }
-            ReelCommand::UpdateTextClip { track_idx, clip_id, text, body } => {
+            ReelCommand::UpdateTextClip { track_idx: _, clip_id, text, body } => {
                 let cur_t = self.workspace.current_time;
-                if let Some(track) = self.workspace.track_mut(track_idx) {
-                    if let Some(clip) = track.children.iter_mut().find(|c| c.id == clip_id) {
+                if let Some((_, clip)) = self.workspace.find_clip_mut(clip_id) {
+                    {
                         let first_line: String = text
                             .lines()
                             .next()
@@ -1318,6 +1387,12 @@ impl RonaApp {
             }
             ReelCommand::ExportVideo => {
                 self.start_export(ctx);
+            }
+            ReelCommand::MoveTrack { track_idx, delta } => {
+                if self.workspace.move_track(track_idx, delta).is_some() {
+                    let cur_t = self.workspace.current_time;
+                    self.render_current_frame(ctx, cur_t);
+                }
             }
             ReelCommand::AddTrack { name, kind } => {
                 let idx = self.workspace.add_track(name.clone(), kind);

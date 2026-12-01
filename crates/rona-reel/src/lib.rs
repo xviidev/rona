@@ -1189,6 +1189,18 @@ impl ReelWorkspace {
                 unique_ids.push(id);
             }
         }
+        // Only clips on the same track can be grouped into a Compound Clip.
+        let mut source_track_idx: Option<usize> = None;
+        for &id in &unique_ids {
+            let (ti, _) = self.find_clip(id)?;
+            if let Some(prev) = source_track_idx {
+                if prev != ti {
+                    return None;
+                }
+            } else {
+                source_track_idx = Some(ti);
+            }
+        }
 
         let mut collected: Vec<(usize, TrackKind, i32, Rona)> = Vec::new();
         for (t_idx, tr) in self.root.children.iter().enumerate() {
@@ -1245,9 +1257,10 @@ impl ReelWorkspace {
         comp.children = children;
         let comp_id = comp.id;
 
-        let target_track = self
-            .primary_overlay_track_idx()
-            .unwrap_or_else(|| self.add_track("Overlay", TrackKind::Text));
+        let target_track = source_track_idx.unwrap_or_else(|| {
+            self.primary_overlay_track_idx()
+                .unwrap_or_else(|| self.add_track("Overlay", TrackKind::Text))
+        });
         if let Some(tr) = self.root.children.get_mut(target_track) {
             tr.children.push(comp);
         }
@@ -1334,20 +1347,67 @@ impl ReelWorkspace {
         self.root.canvas.as_ref().map_or(30, |c| c.fps)
     }
 
+    /// Memindahkan urutan track ke atas (`delta < 0`) atau ke bawah (`delta > 0`) dan menyinkronkan z-index.
+    pub fn move_track(&mut self, track_idx: usize, delta: isize) -> Option<usize> {
+        let len = self.root.children.len();
+        if track_idx >= len || delta == 0 {
+            return None;
+        }
+        let target = track_idx as isize + delta;
+        if target < 0 || target >= len as isize {
+            return None;
+        }
+        let new_idx = target as usize;
+        self.root.children.swap(track_idx, new_idx);
+        let total = self.root.children.len();
+        for (i, tr) in self.root.children.iter_mut().enumerate() {
+            tr.timing.z_index = ((total - i) as i32) * 10;
+        }
+        if self.selected_track == track_idx {
+            self.selected_track = new_idx;
+        } else if self.selected_track == new_idx {
+            self.selected_track = track_idx;
+        }
+        Some(new_idx)
+    }
+
     pub fn find_clip(&self, clip_id: Uuid) -> Option<(usize, &Rona)> {
+        fn find_in_slice(nodes: &[Rona], id: Uuid) -> Option<&Rona> {
+            for c in nodes {
+                if c.id == id {
+                    return Some(c);
+                }
+                if is_compound_clip(c) {
+                    if let Some(hit) = find_in_slice(&c.children, id) {
+                        return Some(hit);
+                    }
+                }
+            }
+            None
+        }
         self.root
             .children
             .iter()
             .enumerate()
-            .find_map(|(t_idx, t)| t.children.iter().find(|c| c.id == clip_id).map(|c| (t_idx, c)))
+            .find_map(|(t_idx, t)| find_in_slice(&t.children, clip_id).map(|c| (t_idx, c)))
     }
 
     pub fn find_clip_mut(&mut self, clip_id: Uuid) -> Option<(usize, &mut Rona)> {
+        fn find_in_slice_mut(nodes: &mut [Rona], id: Uuid) -> Option<&mut Rona> {
+            for c in nodes {
+                if c.id == id {
+                    return Some(c);
+                }
+                if is_compound_clip(c) {
+                    if let Some(hit) = find_in_slice_mut(&mut c.children, id) {
+                        return Some(hit);
+                    }
+                }
+            }
+            None
+        }
         self.root.children.iter_mut().enumerate().find_map(|(t_idx, t)| {
-            t.children
-                .iter_mut()
-                .find(|c| c.id == clip_id)
-                .map(|c| (t_idx, c))
+            find_in_slice_mut(&mut t.children, clip_id).map(|c| (t_idx, c))
         })
     }
 

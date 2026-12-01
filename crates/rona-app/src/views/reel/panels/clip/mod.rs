@@ -256,7 +256,7 @@ pub fn show(
     ui.ctx()
         .data_mut(|d| d.insert_temp(tab_state_id, active_tab));
 
-    // Footer tombol lebar khusus Subtitle di tab Teks (dideklarasikan sebelum panel_content)
+    // Footer tombol lebar khusus Subtitle di tab Teks & Simpan Preset di tab Properti
     if active_tab == InspectorTab::Teks && is_subtitle {
         panel_footer(ui, ("subtitle_apply_all_footer", clip.id), |ui| {
             if ui
@@ -278,6 +278,55 @@ pub fn show(
                     actions.restyle_all_subtitles = Some(cap_style);
                 }
             }
+        });
+    } else if active_tab == InspectorTab::Properti {
+        let is_compound = rona_reel::is_compound_clip(clip);
+        let save_cat = match &clip.body {
+            RonaBody::Text(_) => {
+                if rona_reel::is_caption_clip(clip) {
+                    Some(rona_files::UserTemplateCategory::Subtitle)
+                } else {
+                    Some(rona_files::UserTemplateCategory::Text)
+                }
+            }
+            RonaBody::Adjustment => Some(rona_files::UserTemplateCategory::Adjustment),
+            RonaBody::ComponentRef { .. } => Some(rona_files::UserTemplateCategory::Element),
+            _ if is_compound => Some(rona_files::UserTemplateCategory::Element),
+            _ => None,
+        };
+        panel_footer(ui, ("prop_save_preset_footer", clip.id), |ui| {
+            let name_id = ui.scope_id().with(("prop_save_preset_name", clip.id));
+            let mut preset_name = ui
+                .ctx()
+                .data(|d| d.get_temp::<String>(name_id).unwrap_or_else(|| clip.name.clone()));
+            ui.add_enabled_ui(save_cat.is_some(), |ui| {
+                ui.horizontal(|ui| {
+                    let btn_w = 94.0_f32;
+                    let input_w = (ui.available_width() - btn_w - 6.0).max(80.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut preset_name)
+                            .desired_width(input_w)
+                            .hint_text("Nama preset .rona..."),
+                    );
+                    if crate::components::button::primary_button(
+                        ui,
+                        "Simpan Preset",
+                        crate::components::button::ButtonSize::Small,
+                    )
+                    .clicked()
+                    {
+                        if let Some(cat) = save_cat {
+                            actions.push(crate::reel_command::ReelCommand::SaveClipAsTemplate {
+                                track_idx: t_idx,
+                                clip_id: clip.id,
+                                name: preset_name.clone(),
+                                category: cat,
+                            });
+                        }
+                    }
+                });
+            });
+            ui.ctx().data_mut(|d| d.insert_temp(name_id, preset_name));
         });
     }
 

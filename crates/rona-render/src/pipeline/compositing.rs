@@ -1394,6 +1394,23 @@ pub(crate) fn draw_item_into_scene<'f>(
                 let can_flush_accum = !needs_layer && item.masks.is_empty();
 
                 if all_paths {
+                    // Collect transformed sub-paths once so item-level drop_shadows, inner_shadows,
+                    // and strokes on ComponentRef elements (e.g. SVG logos) work cleanly.
+                    struct CompSubPath<'a> {
+                        path: Arc<vello::kurbo::BezPath>,
+                        sub_tr: Affine,
+                        path_bounds: Rect,
+                        vello_rule: Fill,
+                        fill: Option<&'a Paint>,
+                        stroke: Option<&'a StrokeSpec>,
+                        cl: f64,
+                        cr: f64,
+                        ct: f64,
+                        cb: f64,
+                        sub_blend: BlendMode,
+                        sop: f32,
+                    }
+                    let mut sub_paths: Vec<CompSubPath<'_>> = Vec::new();
                     for sub_item in &sub_plan.items {
                         let sop = (op * sub_item.opacity).clamp(0.0, 1.0);
                         if sop <= 0.004 {
@@ -1446,22 +1463,6 @@ pub(crate) fn draw_item_into_scene<'f>(
                                 }
                                 // SVG Path coordinates live in [0..cw, 0..ch] top-left space
                                 sub_tr = sub_tr * Affine::translate((-cw * 0.5, -ch * 0.5));
-                                let sub_cropped =
-                                    cl > 0.001 || cr < 0.999 || ct > 0.001 || cb < 0.999;
-                                let sub_blend = sub_item.style.blend_mode;
-                                let sub_layer =
-                                    sub_cropped || sop < 0.996 || sub_blend != BlendMode::Normal;
-                                if sub_layer {
-                                    let clip_rect =
-                                        Rect::new(cl * cw, ct * ch, cr * cw, cb * ch);
-                                    scene.push_layer(
-                                        Fill::NonZero,
-                                        map_blend_mode(sub_blend),
-                                        sop,
-                                        sub_tr,
-                                        &clip_rect,
-                                    );
-                                }
                                 let vello_rule = match fill_rule {
                                     FillRule::EvenOdd => Fill::EvenOdd,
                                     FillRule::NonZero => Fill::NonZero,
@@ -1473,34 +1474,210 @@ pub(crate) fn draw_item_into_scene<'f>(
                                     path_bb.x0 + path_bb.width().max(1.0),
                                     path_bb.y0 + path_bb.height().max(1.0),
                                 );
-                                if let Some(p) = fill.as_ref() {
-                                    draw_paint_fill(
+                                sub_paths.push(CompSubPath {
+                                    path,
+                                    sub_tr,
+                                    path_bounds,
+                                    vello_rule,
+                                    fill: fill.as_ref(),
+                                    stroke: stroke.as_ref(),
+                                    cl,
+                                    cr,
+                                    ct,
+                                    cb,
+                                    sub_blend: sub_item.style.blend_mode,
+                                    sop,
+                                });
+                            }
+                        }
+                    }
+
+                    // 1. Batched GPU blurred drop shadows (or direct crisp drop shadows) for ComponentRef
+                    if !item.style.drop_shadows.is_empty() && !sub_paths.is_empty() {
+                        let comp_inv_scale = (ratio_scale.abs().max(0.05)) as f64;
+                        for sh in &item.style.drop_shadows {
+                            if let Some([r, g, b, a]) = rona_core::parse_hex_rgba(&sh.color) {
+                                let sh_col = Color::from_rgba8(r, g, b, a);
+                                let sh_off = Affine::translate((
+                                    (sh.offset_x as f64) * (sx_scale as f64),
+                                    (sh.offset_y as f64) * (sy_scale as f64),
+                                ));
+                                if sh.blur > 0.5 && can_flush_accum {
+                                    if let Some(ga) = gpu_accum.as_deref_mut() {
+                                        if comp_clip {
+                                            scene.pop_layer();
+                                        }
+                                        let flushed = ga.flush_scene(engine, scene, out_w, out_h).is_ok();
+                                        if comp_clip {
+                                            if let Some(ref cs) = comp_clip_shape {
+                                                scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, comp_tr, cs);
+                                            }
+                                        }
+                                        if flushed {
+                                            let mut sh_scene = vello::Scene::new();
+                                            for sp in &sub_paths {
+                                                if sp.fill.is_none() && sp.stroke.is_none() {
+                                                    continue;
+                                                }
+                                                let s_tr = sh_off * sp.sub_tr;
+                                                if sp.fill.is_some() {
+                                                    sh_scene.fill(sp.vello_rule, s_tr, sh_col, None, sp.path.as_ref());
+                                                } else if let Some(nat_st) = sp.stroke {
+                                                    sh_scene.stroke(
+                                                        &vello::kurbo::Stroke::new(nat_st.width.max(1.0) as f64),
+                                                        s_tr,
+                                                        sh_col,
+                                                        None,
+                                                        sp.path.as_ref(),
+                                                    );
+                                                }
+                                                if sh.spread.abs() > 0.1 {
+                                                    let sw = (sh.spread.abs() as f64 * 2.0 / comp_inv_scale).max(1.0);
+                                                    sh_scene.stroke(
+                                                        &vello::kurbo::Stroke::new(sw),
+                                                        s_tr,
+                                                        sh_col,
+                                                        None,
+                                                        sp.path.as_ref(),
+                                                    );
+                                                }
+                                            }
+                                            let blur_r = (sh.blur * ((sx_scale + sy_scale) * 0.5).max(0.25)).max(0.5);
+                                            if engine
+                                                .gpu_accum_composite_vello_scene(
+                                                    &sh_scene,
+                                                    out_w,
+                                                    out_h,
+                                                    &[FilterEffect::Blur { radius: blur_r }],
+                                                    BlendMode::Normal,
+                                                    op,
+                                                )
+                                                .is_ok()
+                                            {
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                                for sp in &sub_paths {
+                                    draw_drop_shadows_for_shape(
                                         scene,
-                                        p,
-                                        vello_rule,
-                                        sub_tr,
-                                        path.as_ref(),
-                                        path_bounds,
-                                        1.0,
+                                        sp.path.as_ref(),
+                                        sp.sub_tr,
+                                        std::slice::from_ref(sh),
+                                        0.0,
                                     );
-                                }
-                                if let Some(st) = stroke.as_ref() {
-                                    draw_stroke(
-                                        scene,
-                                        st,
-                                        sub_tr,
-                                        path.as_ref(),
-                                        path_bounds,
-                                        1.0,
-                                    );
-                                }
-                                if sub_layer {
-                                    scene.pop_layer();
-                                }
-                                if let Some(ga) = gpu_accum.as_deref_mut() {
-                                    *ga.scene_has_content = true;
                                 }
                             }
+                        }
+                    }
+
+                    // 2. Outside strokes on ComponentRef
+                    let comp_stroke_scale = ratio_scale.abs().max(0.05) as f32;
+                    if !item.style.strokes.is_empty() {
+                        for sp in &sub_paths {
+                            for st in &item.style.strokes {
+                                if st.width > 0.001 && st.align == StrokeAlign::Outside {
+                                    draw_stroke_with_width(
+                                        scene,
+                                        st,
+                                        (st.width * 2.0) / comp_stroke_scale,
+                                        sp.sub_tr,
+                                        sp.path.as_ref(),
+                                        sp.path_bounds,
+                                        sp.sop,
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. Fills, native strokes, inner shadows, and Center/Inside item strokes
+                    for sp in &sub_paths {
+                        let sub_cropped =
+                            sp.cl > 0.001 || sp.cr < 0.999 || sp.ct > 0.001 || sp.cb < 0.999;
+                        let sub_layer =
+                            sub_cropped || sp.sop < 0.996 || sp.sub_blend != BlendMode::Normal;
+                        if sub_layer {
+                            let clip_rect =
+                                Rect::new(sp.cl * cw, sp.ct * ch, sp.cr * cw, sp.cb * ch);
+                            scene.push_layer(
+                                Fill::NonZero,
+                                map_blend_mode(sp.sub_blend),
+                                sp.sop,
+                                sp.sub_tr,
+                                &clip_rect,
+                            );
+                        }
+                        if let Some(p) = sp.fill {
+                            draw_paint_fill(
+                                scene,
+                                p,
+                                sp.vello_rule,
+                                sp.sub_tr,
+                                sp.path.as_ref(),
+                                sp.path_bounds,
+                                1.0,
+                            );
+                        }
+                        if !item.style.inner_shadows.is_empty() {
+                            draw_inner_shadows_for_shape(
+                                scene,
+                                sp.path.as_ref(),
+                                sp.sub_tr,
+                                &item.style.inner_shadows,
+                                sp.path_bounds.width(),
+                                sp.path_bounds.height(),
+                            );
+                        }
+                        if let Some(st) = sp.stroke {
+                            draw_stroke(
+                                scene,
+                                st,
+                                sp.sub_tr,
+                                sp.path.as_ref(),
+                                sp.path_bounds,
+                                1.0,
+                            );
+                        }
+                        for st in &item.style.strokes {
+                            if st.width <= 0.001 || st.align == StrokeAlign::Outside {
+                                continue;
+                            }
+                            let eff_w = st.width / comp_stroke_scale;
+                            match st.align {
+                                StrokeAlign::Outside => {}
+                                StrokeAlign::Center => {
+                                    draw_stroke_with_width(
+                                        scene,
+                                        st,
+                                        eff_w,
+                                        sp.sub_tr,
+                                        sp.path.as_ref(),
+                                        sp.path_bounds,
+                                        1.0,
+                                    );
+                                }
+                                StrokeAlign::Inside => {
+                                    scene.push_layer(sp.vello_rule, Mix::Normal, 1.0, sp.sub_tr, sp.path.as_ref());
+                                    draw_stroke_with_width(
+                                        scene,
+                                        st,
+                                        eff_w * 2.0,
+                                        sp.sub_tr,
+                                        sp.path.as_ref(),
+                                        sp.path_bounds,
+                                        1.0,
+                                    );
+                                    scene.pop_layer();
+                                }
+                            }
+                        }
+                        if sub_layer {
+                            scene.pop_layer();
+                        }
+                        if let Some(ga) = gpu_accum.as_deref_mut() {
+                            *ga.scene_has_content = true;
                         }
                     }
                 } else {

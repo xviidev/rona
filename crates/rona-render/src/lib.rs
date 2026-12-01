@@ -868,4 +868,175 @@ mod tests {
             &rgba[idx..idx + 4]
         );
     }
+
+    #[test]
+    fn component_ref_applies_drop_shadow_and_outside_stroke() {
+        let mut ctx = RenderContext::new_headless(
+            RenderConfig::new(200, 200).with_background("#000000ff"),
+        )
+        .expect("Headless RenderContext failed");
+
+        let path_node = Rona::new(
+            RonaKind::Element,
+            "LogoPath",
+            RonaBody::Path {
+                d: Bindable::Static("M 20 20 L 80 20 L 80 80 L 20 80 Z".to_string()),
+                fill: Some(Bindable::Static(Paint::Solid("#222222ff".to_string()))),
+                stroke: None,
+                trim_start: 0.0,
+                trim_end: 1.0,
+                trim_offset: 0.0,
+                fill_rule: rona_core::FillRule::NonZero,
+            },
+        );
+        let comp_root = Rona::new(RonaKind::Project, "LogoComp", RonaBody::Empty)
+            .with_canvas(CanvasSpec {
+                width: 100,
+                height: 100,
+                fps: 30,
+                background: None,
+            })
+            .with_child(path_node);
+        let pkg = rona_core::RonaPackage::new(comp_root);
+        let target_id = pkg.manifest.id;
+
+        let mut st = RonaStyle::default();
+        st.strokes.push(rona_core::StrokeSpec {
+            paint: Paint::Solid("#ff0000ff".to_string()),
+            width: 10.0,
+            align: rona_core::StrokeAlign::Outside,
+            ..Default::default()
+        });
+        st.drop_shadows.push(DropShadow {
+            color: "#00ff00ff".to_string(),
+            offset_x: 20.0,
+            offset_y: 20.0,
+            blur: 0.0,
+            spread: 0.0,
+        });
+
+        let comp_ref = Rona::new(
+            RonaKind::Element,
+            "LogoInstance",
+            RonaBody::ComponentRef {
+                target_id,
+                package_rel_path: None,
+                input_overrides: HashMap::new(),
+            },
+        )
+        .with_style(st);
+
+        let root = Rona::new(RonaKind::Project, "Doc", RonaBody::Empty)
+            .with_canvas(CanvasSpec {
+                width: 200,
+                height: 200,
+                fps: 30,
+                background: None,
+            })
+            .with_child(comp_ref);
+
+        let plan = evaluate_rona(&root, 0.0, &HashMap::new());
+        let elements = [pkg];
+        let store = AssetStore::empty().with_elements(&elements);
+        let rgba = ctx
+            .render_to_rgba(&plan, None, &store)
+            .expect("ComponentRef shadow+stroke render failed");
+
+        let red_pixels = rgba
+            .chunks_exact(4)
+            .filter(|px| px[0] > 180 && px[1] < 50 && px[2] < 50)
+            .count();
+        let green_pixels = rgba
+            .chunks_exact(4)
+            .filter(|px| px[1] > 180 && px[0] < 50 && px[2] < 50)
+            .count();
+        assert!(red_pixels > 50, "ComponentRef outside stroke must render red pixels, got {red_pixels}");
+        assert!(green_pixels > 50, "ComponentRef drop shadow must render green pixels, got {green_pixels}");
+    }
+
+    #[test]
+    fn component_ref_blurred_drop_shadow_preserves_svg_silhouette_not_bounding_box() {
+        let mut ctx = RenderContext::new_headless(
+            RenderConfig::new(200, 200).with_background("#000000ff"),
+        )
+        .expect("Headless RenderContext failed");
+
+        // L-shaped SVG path inside 100x100 component with clip_content = true:
+        // top-right quadrant [50..100, 0..50] is EMPTY inside the bounding box.
+        let path_node = Rona::new(
+            RonaKind::Element,
+            "LShape",
+            RonaBody::Path {
+                d: Bindable::Static("M 0 0 L 25 0 L 25 75 L 100 75 L 100 100 L 0 100 Z".to_string()),
+                fill: Some(Bindable::Static(Paint::Solid("#222222ff".to_string()))),
+                stroke: None,
+                trim_start: 0.0,
+                trim_end: 1.0,
+                trim_offset: 0.0,
+                fill_rule: rona_core::FillRule::NonZero,
+            },
+        );
+        let mut comp_root = Rona::new(RonaKind::Project, "LComp", RonaBody::Empty)
+            .with_canvas(CanvasSpec {
+                width: 100,
+                height: 100,
+                fps: 30,
+                background: None,
+            })
+            .with_child(path_node);
+        comp_root.style.clip_content = true;
+        let pkg = rona_core::RonaPackage::new(comp_root);
+        let target_id = pkg.manifest.id;
+
+        let mut st = RonaStyle::default();
+        st.clip_content = true;
+        st.drop_shadows.push(DropShadow {
+            color: "#ff0000ff".to_string(),
+            offset_x: 0.0,
+            offset_y: 45.0,
+            blur: 2.0,
+            spread: 0.0,
+        });
+
+        let comp_ref = Rona::new(
+            RonaKind::Element,
+            "LInstance",
+            RonaBody::ComponentRef {
+                target_id,
+                package_rel_path: None,
+                input_overrides: HashMap::new(),
+            },
+        )
+        .with_style(st);
+
+        let root = Rona::new(RonaKind::Project, "Doc", RonaBody::Empty)
+            .with_canvas(CanvasSpec {
+                width: 200,
+                height: 200,
+                fps: 30,
+                background: None,
+            })
+            .with_child(comp_ref);
+
+        let plan = evaluate_rona(&root, 0.0, &HashMap::new());
+        let elements = [pkg];
+        let store = AssetStore::empty().with_elements(&elements);
+        let rgba = ctx
+            .render_to_rgba(&plan, None, &store)
+            .expect("Blurred ComponentRef shadow render failed");
+
+        let red_at = |x: u32, y: u32| -> u8 { rgba[((y * 200 + x) * 4) as usize] };
+        // Shadow of bottom bar of L-shape (shifted +45y -> around y=182, x=120) must be red!
+        assert!(
+            red_at(120, 182) > 120,
+            "Blurred shadow below L-shape bar (120,182) must be red, got {}",
+            red_at(120, 182)
+        );
+        // Empty cutout inside L-shape bounding box (around x=130, y=115) must stay dark (NOT a red box!)
+        assert!(
+            red_at(130, 115) < 30,
+            "Empty cutout inside L-shape bounding box (130,115) must stay black (not blurred box!), got {}",
+            red_at(130, 115)
+        );
+    }
 }

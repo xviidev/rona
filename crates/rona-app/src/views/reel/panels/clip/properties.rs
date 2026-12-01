@@ -1,5 +1,5 @@
 use crate::components::panel::panel_title;
-use crate::components::button::{primary_button, subtle_button, symbol_button, ButtonSize};
+use crate::components::button::{subtle_button, symbol_button, ButtonSize};
 use crate::reel_command::ReelCommand;
 use crate::state::{ReelActions, ReelUiState};
 use crate::theme;
@@ -66,10 +66,10 @@ fn fit_label(fit: MediaFit) -> &'static str {
 /// Tab Properti: menampilkan informasi file dan status klip secara statis dan lengkap.
 pub(super) fn show(
     ui: &mut egui::Ui,
-    avail_w: f32,
+    _avail_w: f32,
     t_idx: usize,
     clip: &Rona,
-    ui_state: &ReelUiState,
+    ui_state: &mut ReelUiState,
     actions: &mut ReelActions,
 ) {
     let asset_id = rona_reel::clip_asset_id(clip);
@@ -228,62 +228,41 @@ pub(super) fn show(
         ui.add_space(10.0);
         panel_title(ui, "Isi Compound Clip");
         info_row(ui, "Jumlah Klip", &format!("{} klip", clip.children.len()));
-        for (idx, child) in clip.children.iter().take(6).enumerate() {
-            info_row(ui, &format!("Klip {}", idx + 1), &child.name);
-        }
-        if clip.children.len() > 6 {
-            info_row(ui, "Lainnya", &format!("+{} klip lagi", clip.children.len() - 6));
-        }
-        ui.add_space(6.0);
-        if subtle_button(ui, "Uraikan Compound Clip (Ungroup)") {
-            actions.push(ReelCommand::UngroupCompoundClip {
-                track_idx: t_idx,
-                clip_id: clip.id,
+        for (idx, child) in clip.children.iter().take(12).enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("{}.", idx + 1))
+                        .size(11.0)
+                        .color(theme::MUTED_FOREGROUND),
+                );
+                if subtle_button(ui, &child.name) {
+                    ui_state.active_compound_id = Some(clip.id);
+                    actions.select_clip = Some((t_idx, idx, child.id));
+                }
             });
         }
-    }
-
-    ui.add_space(12.0);
-    panel_title(ui, "Pustaka Preset (.rona)");
-    let save_cat = match &clip.body {
-        RonaBody::Text(_) => {
-            if rona_reel::is_caption_clip(clip) {
-                Some(rona_files::UserTemplateCategory::Subtitle)
-            } else {
-                Some(rona_files::UserTemplateCategory::Text)
-            }
+        if clip.children.len() > 12 {
+            info_row(ui, "Lainnya", &format!("+{} klip lagi", clip.children.len() - 12));
         }
-        RonaBody::Adjustment => Some(rona_files::UserTemplateCategory::Adjustment),
-        RonaBody::ComponentRef { .. } => Some(rona_files::UserTemplateCategory::Element),
-        _ if is_compound => Some(rona_files::UserTemplateCategory::Element),
-        _ => None,
-    };
-    let name_id = ui.scope_id().with(("prop_save_preset_name", clip.id));
-    let mut preset_name = ui
-        .ctx()
-        .data(|d| d.get_temp::<String>(name_id).unwrap_or_else(|| clip.name.clone()));
-    ui.add_enabled_ui(save_cat.is_some(), |ui| {
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
-            let btn_w = 64.0_f32;
-            let input_w = (avail_w - btn_w - 6.0).max(80.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut preset_name)
-                    .desired_width(input_w)
-                    .hint_text("Nama preset .rona..."),
-            );
-            if primary_button(ui, "Simpan", ButtonSize::Small).clicked() {
-                if let Some(cat) = save_cat {
-                    actions.push(ReelCommand::SaveClipAsTemplate {
-                        track_idx: t_idx,
-                        clip_id: clip.id,
-                        name: preset_name.clone(),
-                        category: cat,
-                    });
+            if subtle_button(ui, "Edit Isi Grup") {
+                ui_state.active_compound_id = Some(clip.id);
+                if let Some(first) = clip.children.first() {
+                    actions.select_clip = Some((t_idx, 0, first.id));
                 }
             }
+            if subtle_button(ui, "Uraikan (Ungroup)") {
+                if ui_state.active_compound_id == Some(clip.id) {
+                    ui_state.active_compound_id = None;
+                }
+                actions.push(ReelCommand::UngroupCompoundClip {
+                    track_idx: t_idx,
+                    clip_id: clip.id,
+                });
+            }
         });
-    });
-    ui.ctx().data_mut(|d| d.insert_temp(name_id, preset_name));
+    }
 
     if matches!(clip.body, RonaBody::Adjustment) {
         let adj_presets: Vec<&rona_files::UserTemplateEntry> = ui_state

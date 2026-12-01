@@ -32,6 +32,7 @@ struct ClipDragState {
     orig_in_point: f64,
     speed: f64,
     reorder_anchor_x: f32,
+    orig_lane: usize,
     target_lane: usize,
 }
 
@@ -461,7 +462,24 @@ pub fn show(
                         compound_ids.push(sel_id);
                     }
                 }
-                let can_compound = !compound_ids.is_empty();
+                let same_track = {
+                    let mut first_t: Option<usize> = None;
+                    let mut ok = !compound_ids.is_empty();
+                    for id in &compound_ids {
+                        if let Some((ti, _)) = workspace.find_clip(*id) {
+                            if let Some(ft) = first_t {
+                                if ft != ti {
+                                    ok = false;
+                                    break;
+                                }
+                            } else {
+                                first_t = Some(ti);
+                            }
+                        }
+                    }
+                    ok
+                };
+                let can_compound = !compound_ids.is_empty() && same_track;
                 let selected_compound = selected_pair
                     .filter(|(_, c)| rona_reel::is_compound_clip(c))
                     .map(|(t_idx, c)| (t_idx, c.id));
@@ -478,9 +496,46 @@ pub fn show(
                         });
                     }
                 });
+                if let Some((et_idx, ecid)) = ui
+                    .ctx()
+                    .data_mut(|d| d.remove_temp::<(usize, uuid::Uuid)>(egui::Id::unique("rona_enter_compound_req")))
+                {
+                    ui_state.active_compound_id = Some(ecid);
+                    if let Some((_, comp)) = workspace.find_clip(ecid) {
+                        if let Some(first) = comp.children.first() {
+                            actions.select_clip = Some((et_idx, 0, first.id));
+                        }
+                    }
+                }
+                if ui_state.active_compound_id.is_some() {
+                    if crate::components::button::subtle_button(ui, "← Keluar Grup") {
+                        let parent_id = ui_state.active_compound_id.take();
+                        if let Some(pid) = parent_id {
+                            if let Some((pt, _)) = workspace.find_clip(pid) {
+                                actions.select_clip = Some((pt, 0, pid));
+                            }
+                        }
+                    }
+                } else {
+                    ui.add_enabled_ui(selected_compound.is_some(), |ui| {
+                        if crate::components::button::subtle_button(ui, "Edit Isi") {
+                            if let Some((ct_idx, cid)) = selected_compound {
+                                ui_state.active_compound_id = Some(cid);
+                                if let Some((_, comp)) = workspace.find_clip(cid) {
+                                    if let Some(first) = comp.children.first() {
+                                        actions.select_clip = Some((ct_idx, 0, first.id));
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
                 ui.add_enabled_ui(selected_compound.is_some(), |ui| {
                     if crate::components::button::subtle_button(ui, "Uraikan") {
                         if let Some((ct_idx, cid)) = selected_compound {
+                            if ui_state.active_compound_id == Some(cid) {
+                                ui_state.active_compound_id = None;
+                            }
                             actions.push(ReelCommand::UngroupCompoundClip {
                                 track_idx: ct_idx,
                                 clip_id: cid,
@@ -537,6 +592,50 @@ pub fn show(
         Stroke::new(1.0, theme::BORDER),
     );
     ui.spacing_mut().item_spacing.y = 0.0;
+
+    if let Some(active_comp_id) = ui_state.active_compound_id {
+        if let Some((comp_t_idx, comp_clip)) = workspace.find_clip(active_comp_id) {
+            if rona_reel::is_compound_clip(comp_clip) {
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(0x11, 0x26, 0x26))
+                    .inner_margin(egui::Margin::symmetric(10, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!("Isi Grup '{}':", comp_clip.name))
+                                    .size(11.0)
+                                    .strong()
+                                    .color(Color32::from_rgb(0x5e, 0xea, 0xd4)),
+                            );
+                            for (c_idx, child) in comp_clip.children.iter().enumerate() {
+                                let is_sel = workspace.selected_clip_id == Some(child.id);
+                                let bg = if is_sel {
+                                    theme::PRIMARY
+                                } else {
+                                    Color32::from_rgb(0x1f, 0x3b, 0x3a)
+                                };
+                                let fg = if is_sel {
+                                    theme::PRIMARY_FOREGROUND
+                                } else {
+                                    Color32::from_rgb(0xe2, 0xf8, 0xf5)
+                                };
+                                let btn = egui::Button::new(RichText::new(&child.name).size(10.5).color(fg))
+                                    .fill(bg)
+                                    .corner_radius(CornerRadius::same(4));
+                                if ui.add(btn).clicked() {
+                                    actions.select_clip = Some((comp_t_idx, c_idx, child.id));
+                                    actions.seek_to = Some(comp_clip.timing.start + child.timing.start + 0.05);
+                                }
+                            }
+                        });
+                    });
+            } else {
+                ui_state.active_compound_id = None;
+            }
+        } else {
+            ui_state.active_compound_id = None;
+        }
+    }
 
     let avail_w = ui.available_width();
     let avail_lane_w = (avail_w - TRACK_HEADER_W).max(120.0);
@@ -757,9 +856,30 @@ pub fn show(
                         let btn_w = 15.0_f32;
                         let btn_h = 15.0_f32;
                         let gap = 2.0_f32;
-                        let base_x = h_rect.max.x - 4.0 - (btn_w * 4.0 + gap * 3.0);
+                        let total_tracks = workspace.tracks().len();
+                        let can_up = tl.track_idx > 0;
+                        let can_down = tl.track_idx + 1 < total_tracks;
+                        let btn_w = 13.5_f32;
+                        let gap = 1.5_f32;
+                        let base_x = h_rect.max.x - 4.0 - (btn_w * 6.0 + gap * 5.0);
                         let base_y = row_y - btn_h * 0.5;
                         let track_btns = [
+                            (
+                                "↑",
+                                false,
+                                can_up,
+                                "Naikkan Track",
+                                Color32::from_rgb(0x94, 0xa3, 0xb8),
+                                4u8,
+                            ),
+                            (
+                                "↓",
+                                false,
+                                can_down,
+                                "Turunkan Track",
+                                Color32::from_rgb(0x94, 0xa3, 0xb8),
+                                5u8,
+                            ),
                             (
                                 "V",
                                 tl.visible,
@@ -856,6 +976,8 @@ pub fn show(
                                     1 => actions.push(ReelCommand::ToggleTrackLocked(tl.track_idx)),
                                     2 => actions.push(ReelCommand::ToggleTrackSolo(tl.track_idx)),
                                     3 => actions.push(ReelCommand::RemoveTrack(tl.track_idx)),
+                                    4 => actions.push(ReelCommand::MoveTrack { track_idx: tl.track_idx, delta: -1 }),
+                                    5 => actions.push(ReelCommand::MoveTrack { track_idx: tl.track_idx, delta: 1 }),
                                     _ => {}
                                 }
                             }
@@ -1459,6 +1581,12 @@ fn draw_track_clips(
             Color32::WHITE,
         );
 
+        if body_resp.double_clicked() && is_comp {
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(egui::Id::unique("rona_enter_compound_req"), (t_idx, clip.id));
+            });
+        }
+
         if body_resp.clicked() {
             let shift = ui.ctx().input(|i| i.modifiers.shift);
             if shift {
@@ -1517,6 +1645,7 @@ fn draw_track_clips(
                     orig_in_point: rona_reel::clip_in_point(clip),
                     speed: rona_reel::clip_speed(clip),
                     reorder_anchor_x,
+                    orig_lane: lane_idx,
                     target_lane: lane_idx,
                 });
             }
@@ -1629,7 +1758,16 @@ fn draw_track_clips(
                     || body_resp.drag_stopped()
                 {
                     if !tl.is_primary_video && matches!(drag.kind, DragKind::Move) {
+                        let lane_delta = drag.target_lane as isize - drag.orig_lane as isize;
                         timeline_clip_lanes.insert(clip.id, drag.target_lane);
+                        if lane_delta != 0 && selected_clip_ids.len() > 1 && selected_clip_ids.contains(&clip.id) {
+                            for &sid in selected_clip_ids.iter() {
+                                if sid != clip.id && track.children.iter().any(|c| c.id == sid) {
+                                    let cur_l = timeline_clip_lanes.get(&sid).copied().unwrap_or(0) as isize;
+                                    timeline_clip_lanes.insert(sid, (cur_l + lane_delta).max(0) as usize);
+                                }
+                            }
+                        }
                         ui.ctx().data_mut(|d| {
                             d.insert_temp(egui::Id::unique(PRIORITY_CLIP_ID), (t_idx, clip.id));
                         });

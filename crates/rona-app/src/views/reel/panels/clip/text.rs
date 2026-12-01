@@ -186,6 +186,7 @@ pub(super) fn show(
     }
 
     let mut drop_shadow = clip.style.drop_shadows.first().cloned();
+    let mut inner_shadow = clip.style.inner_shadows.first().cloned();
     let mut shadow_changed = false;
 
     if is_subtitle && sub_target == SubtitleStyleTarget::Active {
@@ -802,59 +803,7 @@ pub(super) fn show(
                     changed = true;
                 }
 
-                // Garis Tepi (Border) Teks dengan posisi Tengah / Dalam / Luar (selalu tampil, disabled jika nonaktif)
-                ui.add_space(4.0);
-                let mut has_stroke = doc.stroke.is_some();
-                let mut st_edit = doc.stroke.clone().unwrap_or(StrokeSpec {
-                    paint: Paint::Solid("#000000".to_string()),
-                    width: 4.0,
-                    align: StrokeAlign::Outside,
-                    ..Default::default()
-                });
-                let mut stroke_changed = false;
-                if switch_row(
-                    ui,
-                    (clip.id, "right_text_stroke_sw"),
-                    "Garis Tepi (Border)",
-                    &mut has_stroke,
-                ) {
-                    stroke_changed = true;
-                }
-                ui.add_enabled_ui(has_stroke, |ui| {
-                    if let Some(np) = paint_picker_field(
-                        ui,
-                        (clip.id, "right_text_stroke_col"),
-                        "Warna Border",
-                        &st_edit.paint,
-                    ) {
-                        st_edit.paint = np;
-                        stroke_changed = true;
-                    }
-                    if stacked_slider_row(ui, "Ketebalan", &mut st_edit.width, 0.5..=24.0, " px", 1)
-                    {
-                        stroke_changed = true;
-                    }
-                    if let Some(sel) = segmented_group(
-                        ui,
-                        (clip.id, "right_text_stroke_align"),
-                        &[
-                            (None, "Tengah", st_edit.align == StrokeAlign::Center),
-                            (None, "Dalam", st_edit.align == StrokeAlign::Inside),
-                            (None, "Luar", st_edit.align == StrokeAlign::Outside),
-                        ],
-                    ) {
-                        st_edit.align = match sel {
-                            0 => StrokeAlign::Center,
-                            1 => StrokeAlign::Inside,
-                            _ => StrokeAlign::Outside,
-                        };
-                        stroke_changed = true;
-                    }
-                });
-                if stroke_changed {
-                    doc.stroke = if has_stroke { Some(st_edit) } else { None };
-                    changed = true;
-                }
+
             },
         );
 
@@ -950,85 +899,138 @@ pub(super) fn show(
             },
         );
 
-        // 5. Section Bayangan (Drop Shadow)
+        // 5. Section Bayangan & Garis Tepi (digabung lengkap sama seperti tab Dasar elemen lain)
+        let mut ds_enabled = drop_shadow.is_some();
+        let mut ds = drop_shadow.clone().unwrap_or(DropShadow {
+            color: "#000000B0".to_string(),
+            offset_x: 0.0,
+            offset_y: 6.0,
+            blur: 12.0,
+            spread: 0.0,
+        });
+        let mut is_enabled = inner_shadow.is_some();
+        let mut inner_sh = inner_shadow.clone().unwrap_or(rona_core::InnerShadow {
+            color: "#00000080".to_string(),
+            offset_x: 0.0,
+            offset_y: 4.0,
+            blur: 10.0,
+            choke: 0.0,
+        });
+        let mut st_enabled = doc.stroke.is_some();
+        let mut st = doc.stroke.clone().unwrap_or(StrokeSpec {
+            paint: Paint::Solid("#000000".to_string()),
+            width: 4.0,
+            align: StrokeAlign::Outside,
+            ..Default::default()
+        });
+        let mut stroke_changed = false;
+        let mut reset_ss = false;
+        let has_ss = ds_enabled || is_enabled || st_enabled;
+
         panel_section(
             ui,
-            (clip.id, "sec_text_shadow"),
-            "Bayangan",
-            drop_shadow.is_some(),
-            |_| {},
+            (clip.id, "sec_text_shadow_stroke"),
+            "Bayangan & Garis Tepi",
+            has_ss,
             |ui| {
-                let mut has_shadow = drop_shadow.is_some();
-                let mut sh_edit = drop_shadow.clone().unwrap_or(DropShadow {
-                    color: "#000000B0".to_string(),
-                    offset_x: 0.0,
-                    offset_y: 6.0,
-                    blur: 12.0,
-                    spread: 0.0,
+                ui.add_enabled_ui(has_ss, |ui| {
+                    if crate::components::button::subtle_button(ui, "Reset") {
+                        reset_ss = true;
+                    }
                 });
-                if switch_row(
-                    ui,
-                    (clip.id, "right_text_sh_sw"),
-                    "Aktifkan Bayangan",
-                    &mut has_shadow,
-                ) {
+            },
+            |ui| {
+                if switch_row(ui, (clip.id, "right_text_ds_sw"), "Bayangan Luar (Drop Shadow)", &mut ds_enabled) {
                     shadow_changed = true;
                 }
-                ui.add_enabled_ui(has_shadow, |ui| {
-                    if let Some(nh) = color_picker_field_rgba(
-                        ui,
-                        (clip.id, "right_text_sh_col"),
-                        "Warna Bayangan",
-                        &sh_edit.color,
-                    ) {
-                        sh_edit.color = nh;
+                ui.add_enabled_ui(ds_enabled, |ui| {
+                    if let Some(nh) = color_picker_field_rgba(ui, (clip.id, "right_text_ds_col"), "Warna Bayangan", &ds.color) {
+                        ds.color = nh;
                         shadow_changed = true;
                     }
-                    if compact_number_row(
-                        ui,
-                        "Offset X",
-                        &mut sh_edit.offset_x,
-                        -120.0..=120.0,
-                        1.0,
-                        "px",
-                        UnitPlacement::End,
-                        0,
-                    ) {
+                    if compact_number_row(ui, "Offset X", &mut ds.offset_x, -200.0..=200.0, 1.0, "px", UnitPlacement::End, 0) {
                         shadow_changed = true;
                     }
-                    if compact_number_row(
-                        ui,
-                        "Offset Y",
-                        &mut sh_edit.offset_y,
-                        -120.0..=120.0,
-                        1.0,
-                        "px",
-                        UnitPlacement::End,
-                        0,
-                    ) {
+                    if compact_number_row(ui, "Offset Y", &mut ds.offset_y, -200.0..=200.0, 1.0, "px", UnitPlacement::End, 0) {
                         shadow_changed = true;
                     }
-                    if stacked_slider_row(ui, "Blur", &mut sh_edit.blur, 0.0..=64.0, " px", 0) {
+                    if compact_number_row(ui, "Blur", &mut ds.blur, 0.0..=120.0, 1.0, "px", UnitPlacement::End, 0) {
                         shadow_changed = true;
                     }
-                    if compact_number_row(
-                        ui,
-                        "Sebaran",
-                        &mut sh_edit.spread,
-                        -24.0..=48.0,
-                        0.5,
-                        "px",
-                        UnitPlacement::End,
-                        1,
-                    ) {
+                    if compact_number_row(ui, "Spread", &mut ds.spread, -40.0..=80.0, 0.5, "px", UnitPlacement::End, 1) {
                         shadow_changed = true;
                     }
                 });
-                if shadow_changed {
-                    drop_shadow = if has_shadow { Some(sh_edit) } else { None };
+
+                ui.add_space(4.0);
+                if switch_row(ui, (clip.id, "right_text_is_sw"), "Bayangan Dalam (Inner Shadow)", &mut is_enabled) {
+                    shadow_changed = true;
                 }
+                ui.add_enabled_ui(is_enabled, |ui| {
+                    if let Some(nh) = color_picker_field_rgba(ui, (clip.id, "right_text_is_col"), "Warna Inner", &inner_sh.color) {
+                        inner_sh.color = nh;
+                        shadow_changed = true;
+                    }
+                    if compact_number_row(ui, "Inner X", &mut inner_sh.offset_x, -120.0..=120.0, 1.0, "px", UnitPlacement::End, 0) {
+                        shadow_changed = true;
+                    }
+                    if compact_number_row(ui, "Inner Y", &mut inner_sh.offset_y, -120.0..=120.0, 1.0, "px", UnitPlacement::End, 0) {
+                        shadow_changed = true;
+                    }
+                    if compact_number_row(ui, "Inner Blur", &mut inner_sh.blur, 0.0..=80.0, 1.0, "px", UnitPlacement::End, 0) {
+                        shadow_changed = true;
+                    }
+                    if compact_number_row(ui, "Choke", &mut inner_sh.choke, 0.0..=40.0, 0.5, "px", UnitPlacement::End, 1) {
+                        shadow_changed = true;
+                    }
+                });
+
+                ui.add_space(4.0);
+                if switch_row(ui, (clip.id, "right_text_st_sw"), "Garis Tepi (Border)", &mut st_enabled) {
+                    stroke_changed = true;
+                }
+                ui.add_enabled_ui(st_enabled, |ui| {
+                    if let Some(np) = paint_picker_field(ui, (clip.id, "right_text_st_col"), "Warna Border", &st.paint) {
+                        st.paint = np;
+                        stroke_changed = true;
+                    }
+                    if compact_number_row(ui, "Tebal", &mut st.width, 0.5..=64.0, 0.5, "px", UnitPlacement::End, 1) {
+                        stroke_changed = true;
+                    }
+                    if let Some(sel) = segmented_group(
+                        ui,
+                        (clip.id, "right_text_st_align"),
+                        &[
+                            (None, "Tengah", st.align == StrokeAlign::Center),
+                            (None, "Dalam", st.align == StrokeAlign::Inside),
+                            (None, "Luar", st.align == StrokeAlign::Outside),
+                        ],
+                    ) {
+                        st.align = match sel {
+                            0 => StrokeAlign::Center,
+                            1 => StrokeAlign::Inside,
+                            _ => StrokeAlign::Outside,
+                        };
+                        stroke_changed = true;
+                    }
+                });
             },
         );
+        if reset_ss {
+            ds_enabled = false;
+            is_enabled = false;
+            st_enabled = false;
+            shadow_changed = true;
+            stroke_changed = true;
+        }
+        if shadow_changed {
+            drop_shadow = if ds_enabled { Some(ds) } else { None };
+            inner_shadow = if is_enabled { Some(inner_sh) } else { None };
+        }
+        if stroke_changed {
+            doc.stroke = if st_enabled { Some(st) } else { None };
+            changed = true;
+        }
     }
 
     if changed {
@@ -1039,7 +1041,7 @@ pub(super) fn show(
             t_idx,
             clip.id,
             drop_shadow,
-            clip.style.inner_shadows.first().cloned(),
+            inner_shadow,
             clip.style.strokes.first().cloned(),
         ));
     }

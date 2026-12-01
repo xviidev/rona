@@ -126,7 +126,9 @@ pub(crate) fn plan_requires_gpu_graph(plan: &RenderPlan) -> bool {
                 || (matches!(it.body, ResolvedNodeBody::Adjustment) && !it.filters.is_empty())
                 || matches!(it.body, ResolvedNodeBody::Transition { .. })
                 || !it.filters.is_empty()
-                || item_needs_gpu_mask(it))
+                || item_needs_gpu_mask(it)
+                || (matches!(it.body, ResolvedNodeBody::ComponentRef { .. })
+                    && it.style.drop_shadows.iter().any(|sh| sh.blur > 0.5)))
     })
 }
 

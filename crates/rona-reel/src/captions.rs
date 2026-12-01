@@ -696,9 +696,35 @@ pub fn apply_caption_clips(
         .unwrap_or_else(|| workspace.add_track("Overlay", crate::TrackKind::Text));
     if let Some(track0) = workspace.track_mut(target_idx) {
         if replace_existing {
-            track0.children.retain(|c| !is_caption_clip(c));
+            track0.children.retain(|c| {
+                !is_caption_clip(c)
+                    && !(crate::is_compound_clip(c)
+                        && !c.children.is_empty()
+                        && c.children.iter().all(is_caption_clip))
+            });
         }
-        track0.children.extend(clips);
+        let min_start = clips
+            .iter()
+            .map(|c| c.timing.start)
+            .fold(f64::INFINITY, f64::min)
+            .max(0.0);
+        let max_end = clips
+            .iter()
+            .map(|c| c.timing.start + crate::clip_duration(c))
+            .fold(min_start + 0.2, f64::max);
+        let mut children = Vec::with_capacity(clips.len());
+        for mut c in clips {
+            c.timing.start = (c.timing.start - min_start).max(0.0);
+            children.push(c);
+        }
+        let mut comp = Rona::new(rona_core::RonaKind::Group, "Subtitle", RonaBody::Empty)
+            .with_timing(rona_core::RonaTiming {
+                start: min_start,
+                duration: Some((max_end - min_start).max(0.2)),
+                ..Default::default()
+            });
+        comp.children = children;
+        track0.children.push(comp);
     }
     workspace.recalculate_duration();
     count
@@ -711,36 +737,43 @@ pub fn restyle_caption_clips(workspace: &mut ReelWorkspace, style: &CaptionStyle
         if crate::track_kind(track0) != crate::TrackKind::Text {
             continue;
         }
-        for clip in &mut track0.children {
-            if !is_caption_clip(clip) {
-                continue;
-            }
-            clip.placement.y = style.y_offset;
-            clip.style.drop_shadows = style.drop_shadows.clone();
+        fn apply_style_recursive(nodes: &mut [Rona], style: &CaptionStyle, updated: &mut usize) {
             let resolved_active = style.resolved_active_style();
-            if let RonaBody::Text(doc) = &mut clip.body {
-                doc.font_family = style.font_family.clone();
-                doc.font_size = style.font_size;
-                doc.font_weight = style.font_weight;
-                doc.italic = style.italic;
-                doc.letter_spacing = style.letter_spacing;
-                doc.line_height = style.line_height;
-                doc.align = style.align;
-                doc.fill = style.base_fill.clone();
-                doc.stroke = style.stroke.clone();
-                doc.background = style.background.clone();
-                doc.wrap_width = style.wrap_width;
-                for span in &mut doc.spans {
-                    span.fill = Some(Bindable::Static(style.base_fill.clone()));
-                    if span.timing.is_some() {
-                        span.active_style = Some(resolved_active.clone());
-                    } else {
-                        span.active_style = None;
-                    }
+            for clip in nodes {
+                if crate::is_compound_clip(clip) {
+                    apply_style_recursive(&mut clip.children, style, updated);
+                    continue;
                 }
-                updated += 1;
+                if !is_caption_clip(clip) {
+                    continue;
+                }
+                clip.placement.y = style.y_offset;
+                clip.style.drop_shadows = style.drop_shadows.clone();
+                if let RonaBody::Text(doc) = &mut clip.body {
+                    doc.font_family = style.font_family.clone();
+                    doc.font_size = style.font_size;
+                    doc.font_weight = style.font_weight;
+                    doc.italic = style.italic;
+                    doc.letter_spacing = style.letter_spacing;
+                    doc.line_height = style.line_height;
+                    doc.align = style.align;
+                    doc.fill = style.base_fill.clone();
+                    doc.stroke = style.stroke.clone();
+                    doc.background = style.background.clone();
+                    doc.wrap_width = style.wrap_width;
+                    for span in &mut doc.spans {
+                        span.fill = Some(Bindable::Static(style.base_fill.clone()));
+                        if span.timing.is_some() {
+                            span.active_style = Some(resolved_active.clone());
+                        } else {
+                            span.active_style = None;
+                        }
+                    }
+                    *updated += 1;
+                }
             }
         }
+        apply_style_recursive(&mut track0.children, style, &mut updated);
     }
     updated
 }
@@ -758,25 +791,33 @@ fn format_srt_time(sec: f64) -> String {
 
 /// Mengekspor seluruh klip subtitle (atau teks) di Track 0 menjadi string format `.srt`.
 pub fn export_captions_to_srt(workspace: &ReelWorkspace) -> String {
-    let mut items: Vec<(f64, f64, String)> = workspace
+    let mut items: Vec<(f64, f64, String)> = Vec::new();
+    fn collect_srt(nodes: &[Rona], base_start: f64, out: &mut Vec<(f64, f64, String)>) {
+        for c in nodes {
+            if crate::is_compound_clip(c) {
+                collect_srt(&c.children, base_start + c.timing.start, out);
+                continue;
+            }
+            if !is_caption_clip(c) {
+                continue;
+            }
+            if let RonaBody::Text(doc) = &c.body {
+                let text = doc.plain_text().trim().to_string();
+                if !text.is_empty() {
+                    let start = base_start + c.timing.start;
+                    let end = start + crate::clip_duration(c);
+                    out.push((start, end, text));
+                }
+            }
+        }
+    }
+    for tr in workspace
         .tracks()
         .iter()
         .filter(|t| crate::track_kind(t) == crate::TrackKind::Text)
-        .flat_map(|t| t.children.iter())
-        .filter(|c| is_caption_clip(c))
-        .filter_map(|c| {
-            let RonaBody::Text(doc) = &c.body else {
-                return None;
-            };
-            let text = doc.plain_text().trim().to_string();
-            if text.is_empty() {
-                return None;
-            }
-            let start = c.timing.start;
-            let end = start + crate::clip_duration(c);
-            Some((start, end, text))
-        })
-        .collect();
+    {
+        collect_srt(&tr.children, 0.0, &mut items);
+    }
     items.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     let mut out = String::new();
