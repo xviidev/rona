@@ -18,7 +18,7 @@ pub fn show(
     let selected_audio = workspace
         .selected_clip_id
         .and_then(|id| workspace.find_clip(id))
-        .filter(|(t_idx, _)| *t_idx == 2 || *t_idx == 1);
+        .filter(|(_, t)| matches!(rona_reel::track_kind(t), rona_reel::TrackKind::Audio | rona_reel::TrackKind::Video));
 
     panel_header(ui, |ui| {
         if full_width_button(
@@ -81,7 +81,7 @@ pub fn show(
                     ));
                 }
 
-                if t_idx == 2 {
+                if workspace.is_audio_track(t_idx) {
                     let mut fi = fade_in as f32;
                     let mut fo = fade_out as f32;
                     let mut changed_audio = false;

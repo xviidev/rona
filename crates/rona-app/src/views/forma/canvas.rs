@@ -297,7 +297,7 @@ pub fn show(
 
     let pan_resp = ui.interact(
         viewport_rect,
-        ui.id().with("forma_canvas_pan"),
+        ui.scope_id().with("forma_canvas_pan"),
         egui::Sense::drag(),
     );
     if pan_resp.dragged() {
@@ -356,7 +356,7 @@ pub fn show(
 
     let cp = painter.with_clip_rect(canvas_rect);
 
-    let drag_id = ui.id().with("forma_canvas_drag");
+    let drag_id = ui.scope_id().with("forma_canvas_drag");
     let mut drag = ui
         .ctx()
         .data(|d| d.get_temp::<FormaDragState>(drag_id))
@@ -366,10 +366,10 @@ pub fn show(
     let (rw, rh) = preview_render_size(pw, ph);
     let asset_paths: Arc<HashMap<Uuid, PathBuf>> = ui
         .ctx()
-        .data(|d| d.get_temp::<Arc<HashMap<Uuid, PathBuf>>>(egui::Id::new("rona_asset_paths")))
+        .data(|d| d.get_temp::<Arc<HashMap<Uuid, PathBuf>>>(egui::Id::unique("rona_asset_paths")))
         .unwrap_or_default();
 
-    let cache_id = ui.id().with("forma_page_tex_cache");
+    let cache_id = ui.scope_id().with("forma_page_tex_cache");
     let mut cache = ui
         .ctx()
         .data(|d| d.get_temp::<FormaPageTexCache>(cache_id))
@@ -394,7 +394,7 @@ pub fn show(
     let gpu_preview_opt: Option<Arc<Mutex<crate::gpu_preview::ZeroCopyGpuPreview>>> = ui
         .ctx()
         .data(|d| {
-            d.get_temp::<Arc<Mutex<crate::gpu_preview::ZeroCopyGpuPreview>>>(egui::Id::new(
+            d.get_temp::<Arc<Mutex<crate::gpu_preview::ZeroCopyGpuPreview>>>(egui::Id::unique(
                 "rona_zero_copy_gpu",
             ))
         });

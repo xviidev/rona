@@ -3,6 +3,7 @@ pub mod decoder;
 #[cfg(feature = "ffmpeg-cli")]
 pub mod encoder;
 pub mod probe;
+pub mod proxy;
 pub mod thumbnail;
 
 use std::path::{Path, PathBuf};
@@ -14,6 +15,7 @@ pub use decoder::VideoDecoder;
 #[cfg(feature = "ffmpeg-cli")]
 pub use encoder::VideoEncoderCodec;
 pub use probe::{VideoMetadata, VideoProbe};
+pub use proxy::{ProxyCache, ProxyQuality};
 pub use thumbnail::ThumbnailGenerator;
 
 #[derive(Debug, Clone)]
@@ -22,8 +24,25 @@ pub struct RealMediaAsset {
     pub name: String,
     pub kind: AssetKind,
     pub source_path: PathBuf,
+    /// Berkas proxy ringan untuk pratinjau real-time (ekspor tetap selalu memakai `source_path`).
+    pub proxy_path: Option<PathBuf>,
     pub thumbnail_path: Option<PathBuf>,
     pub metadata: VideoMetadata,
+}
+
+impl RealMediaAsset {
+    /// Mengembalikan path terbaik untuk pratinjau: proxy apabila `use_proxy` aktif dan berkasnya ada,
+    /// selain itu kembali ke `source_path` asli.
+    pub fn playback_path(&self, use_proxy: bool) -> &PathBuf {
+        if use_proxy {
+            if let Some(ref p) = self.proxy_path {
+                if p.exists() {
+                    return p;
+                }
+            }
+        }
+        &self.source_path
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -62,6 +81,19 @@ pub trait MediaBackend: Send + Sync {
         width: u32,
         height: u32,
     ) -> Result<Vec<u8>, MediaError>;
+
+    /// Menghasilkan berkas video proxy ringan (H.264 intra-friendly) untuk pratinjau mulus.
+    fn generate_proxy(
+        &self,
+        source: &Path,
+        output: &Path,
+        quality: ProxyQuality,
+    ) -> Result<(), MediaError> {
+        let _ = (source, output, quality);
+        Err(MediaError::BackendUnavailable(
+            "generate_proxy tidak didukung oleh backend ini".to_string(),
+        ))
+    }
 }
 
 /// Desktop media backend powered by external `ffmpeg` / `ffprobe` CLI binaries.
@@ -108,6 +140,62 @@ impl MediaBackend for FfmpegCliBackend {
         Ok(ThumbnailGenerator::generate_thumbnail_rgba(
             path, time_secs, width, height,
         )?)
+    }
+
+    fn generate_proxy(
+        &self,
+        source: &Path,
+        output: &Path,
+        quality: ProxyQuality,
+    ) -> Result<(), MediaError> {
+        if !source.exists() {
+            return Err(MediaError::NotFound(source.to_string_lossy().to_string()));
+        }
+        if let Some(parent) = output.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let short_side = quality.max_short_side();
+        let scale_filter = format!(
+            "scale='if(gt(iw,ih),-2,min(iw,{s}))':'if(gt(iw,ih),min(ih,{s}),-2)'",
+            s = short_side
+        );
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-i",
+            ])
+            .arg(source)
+            .args([
+                "-vf",
+                &scale_filter,
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                &quality.crf().to_string(),
+                "-g",
+                "15",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(output)
+            .status()?;
+        if !status.success() {
+            return Err(MediaError::BackendUnavailable(format!(
+                "ffmpeg gagal membuat proxy (status {:?})",
+                status.code()
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -192,14 +280,43 @@ impl MediaManager {
             None
         };
 
+        let proxy_path = if kind == AssetKind::Video {
+            ProxyCache::default_cache().existing_proxy(path_ref, ProxyQuality::default())
+        } else {
+            None
+        };
+
         Ok(RealMediaAsset {
             id,
             name: filename,
             kind,
             source_path: path_ref.to_path_buf(),
+            proxy_path,
             thumbnail_path,
             metadata,
         })
+    }
+
+    /// Memastikan berkas proxy tersedia di `cache` untuk aset video melalui `default_backend()`.
+    pub fn ensure_proxy(
+        asset: &mut RealMediaAsset,
+        cache: &ProxyCache,
+        quality: ProxyQuality,
+    ) -> Result<PathBuf, MediaError> {
+        if asset.kind != AssetKind::Video {
+            return Ok(asset.source_path.clone());
+        }
+        if let Some(existing) = cache.existing_proxy(&asset.source_path, quality) {
+            asset.proxy_path = Some(existing.clone());
+            return Ok(existing);
+        }
+        let backend = default_backend().ok_or_else(|| {
+            MediaError::BackendUnavailable("Tidak ada MediaBackend aktif".to_string())
+        })?;
+        let out_path = cache.proxy_path_for(&asset.source_path, quality);
+        backend.generate_proxy(&asset.source_path, &out_path, quality)?;
+        asset.proxy_path = Some(out_path.clone());
+        Ok(out_path)
     }
 
     /// Mengimpor berkas media nyata menggunakan implementasi [`MediaBackend`] khusus (misalnya Android MediaCodec)
@@ -277,6 +394,7 @@ impl MediaManager {
             name: filename,
             kind,
             source_path: path_ref.to_path_buf(),
+            proxy_path: None,
             thumbnail_path,
             metadata,
         })

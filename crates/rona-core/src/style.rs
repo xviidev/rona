@@ -456,6 +456,7 @@ pub enum MaskKind {
     Alpha,
     Luminance,
     InvertedAlpha,
+    InvertedLuminance,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -465,6 +466,7 @@ pub enum MaskCombineMode {
     Add,
     Subtract,
     Intersect,
+    Exclude,
 }
 
 /// Spesifikasi masking menggunakan node lain.
@@ -489,6 +491,44 @@ pub struct CropRect {
 }
 
 /// Paket style visual yang dapat ditempelkan ke node `Rona` apa pun.
+/// Parameter Equalizer 3-Band & Gain audio (dalam desibel) pada klip atau bus track.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct AudioEq {
+    #[serde(default)]
+    pub gain_db: f32,
+    #[serde(default)]
+    pub low_db: f32,
+    #[serde(default)]
+    pub mid_db: f32,
+    #[serde(default)]
+    pub high_db: f32,
+}
+
+impl AudioEq {
+    /// Mengembalikan `true` jika seluruh band EQ & gain berada pada 0 dB (bypass).
+    pub fn is_neutral(&self) -> bool {
+        self.gain_db.abs() < 0.05
+            && self.low_db.abs() < 0.05
+            && self.mid_db.abs() < 0.05
+            && self.high_db.abs() < 0.05
+    }
+
+    /// Konversi `gain_db` menjadi faktor pengali linear (`10^(dB/20)`).
+    pub fn gain_linear(&self) -> f32 {
+        10.0_f32.powf(self.gain_db.clamp(-24.0, 24.0) / 20.0)
+    }
+
+    /// Menggabungkan EQ tingkat track bus dengan EQ tingkat klip.
+    pub fn combine(self, other: Self) -> Self {
+        Self {
+            gain_db: (self.gain_db + other.gain_db).clamp(-24.0, 24.0),
+            low_db: (self.low_db + other.low_db).clamp(-18.0, 18.0),
+            mid_db: (self.mid_db + other.mid_db).clamp(-18.0, 18.0),
+            high_db: (self.high_db + other.high_db).clamp(-18.0, 18.0),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RonaStyle {
     #[serde(default = "default_one")]
@@ -513,6 +553,8 @@ pub struct RonaStyle {
     pub crop: Option<CropRect>,
     #[serde(default)]
     pub masks: Vec<MaskSpec>,
+    #[serde(default, skip_serializing_if = "AudioEq::is_neutral")]
+    pub audio_eq: AudioEq,
 }
 
 impl Default for RonaStyle {
@@ -529,6 +571,7 @@ impl Default for RonaStyle {
             clip_content: false,
             crop: None,
             masks: Vec::new(),
+            audio_eq: AudioEq::default(),
         }
     }
 }

@@ -779,3 +779,312 @@ fn poll_screen_mouse_buttons() -> (bool, bool) {
 fn sample_screen_pixel_under_cursor() -> Option<Color32> {
     None
 }
+
+
+/// Pemilih `rona_core::Paint` lengkap (Solid RGBA, Gradien Linear dengan sudut, & Gradien Radial).
+/// Memakai swatch gradien live di baris utama dan panel editor inline yang menjaga lebar panel tetap statis.
+pub fn paint_picker_field(
+    ui: &mut egui::Ui,
+    id_salt: impl Hash + std::fmt::Debug,
+    label: &str,
+    current: &rona_core::Paint,
+) -> Option<rona_core::Paint> {
+    use rona_core::{GradientStop, Paint};
+
+    let base_id = ui.scope_id().with(id_salt);
+    let open_id = base_id.with("paint_open");
+    let mut is_open = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+
+    let (mode_idx, mut c0, mut c1, mut angle_deg, mut radius) = match current {
+        Paint::Solid(hex) => (0usize, hex.clone(), "#6366F1FF".to_string(), 90.0_f32, 0.85_f32),
+        Paint::LinearGradient { start, end, stops } => {
+            let s0 = stops
+                .first()
+                .map(|s| s.color.clone())
+                .unwrap_or_else(|| "#FFFFFF".to_string());
+            let s1 = stops
+                .last()
+                .map(|s| s.color.clone())
+                .unwrap_or_else(|| "#6366F1".to_string());
+            let dx = end[0] - start[0];
+            let dy = end[1] - start[1];
+            let ang = dy.atan2(dx).to_degrees().rem_euclid(360.0);
+            (1usize, s0, s1, ang, 0.85_f32)
+        }
+        Paint::RadialGradient { radius, stops, .. } => {
+            let s0 = stops
+                .first()
+                .map(|s| s.color.clone())
+                .unwrap_or_else(|| "#FFFFFF".to_string());
+            let s1 = stops
+                .last()
+                .map(|s| s.color.clone())
+                .unwrap_or_else(|| "#6366F1".to_string());
+            (2usize, s0, s1, 90.0_f32, *radius)
+        }
+        Paint::ConicGradient { stops, .. } => {
+            let s0 = stops
+                .first()
+                .map(|s| s.color.clone())
+                .unwrap_or_else(|| "#FFFFFF".to_string());
+            let s1 = stops
+                .last()
+                .map(|s| s.color.clone())
+                .unwrap_or_else(|| "#6366F1".to_string());
+            (1usize, s0, s1, 90.0_f32, 0.85_f32)
+        }
+    };
+
+    let build_linear = |a_hex: &str, b_hex: &str, deg: f32| -> Paint {
+        let rad = deg.to_radians();
+        let dx = rad.cos() * 0.5;
+        let dy = rad.sin() * 0.5;
+        Paint::LinearGradient {
+            start: [(0.5 - dx).clamp(0.0, 1.0), (0.5 - dy).clamp(0.0, 1.0)],
+            end: [(0.5 + dx).clamp(0.0, 1.0), (0.5 + dy).clamp(0.0, 1.0)],
+            stops: vec![
+                GradientStop {
+                    offset: 0.0,
+                    color: a_hex.to_string(),
+                },
+                GradientStop {
+                    offset: 1.0,
+                    color: b_hex.to_string(),
+                },
+            ],
+        }
+    };
+
+    let build_radial = |a_hex: &str, b_hex: &str, r: f32| -> Paint {
+        Paint::RadialGradient {
+            center: [0.5, 0.5],
+            radius: r.clamp(0.15, 2.0),
+            focal: None,
+            stops: vec![
+                GradientStop {
+                    offset: 0.0,
+                    color: a_hex.to_string(),
+                },
+                GradientStop {
+                    offset: 1.0,
+                    color: b_hex.to_string(),
+                },
+            ],
+        }
+    };
+
+    let mut out: Option<Paint> = None;
+
+    // Baris utama: Label + Pill [Swatch live | Tipe/Hex]
+    ui.horizontal(|ui| {
+        ui.set_width(ui.available_width());
+        ui.label(
+            RichText::new(label)
+                .size(11.0)
+                .color(theme::MUTED_FOREGROUND),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let pill_resp = egui::Frame::NONE
+                .fill(theme::INPUT)
+                .stroke(Stroke::new(
+                    1.0,
+                    if is_open { theme::PRIMARY } else { theme::BORDER },
+                ))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(6, 3))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (sw_rect, sw_r) =
+                            ui.allocate_exact_size(Vec2::new(28.0, 18.0), egui::Sense::click());
+                        let [r0, g0, b0, a0] = parse_hex_rgba(&c0);
+                        let [r1, g1, b1, a1] = parse_hex_rgba(&c1);
+                        let col0 = Color32::from_rgba_unmultiplied(r0, g0, b0, a0);
+                        let col1 = Color32::from_rgba_unmultiplied(r1, g1, b1, a1);
+                        if a0 < 255 || (mode_idx > 0 && a1 < 255) {
+                            paint_checkerboard(ui.painter(), sw_rect, 4.5);
+                        }
+                        if mode_idx == 0 {
+                            ui.painter().rect_filled(sw_rect, CornerRadius::same(4), col0);
+                        } else {
+                            let mut mesh = Mesh::default();
+                            mesh.colored_vertex(sw_rect.left_top(), col0);
+                            mesh.colored_vertex(sw_rect.right_top(), col1);
+                            mesh.colored_vertex(sw_rect.right_bottom(), col1);
+                            mesh.colored_vertex(sw_rect.left_bottom(), col0);
+                            mesh.add_triangle(0, 1, 2);
+                            mesh.add_triangle(0, 2, 3);
+                            ui.painter().add(egui::Shape::mesh(mesh));
+                        }
+                        ui.painter().rect_stroke(
+                            sw_rect,
+                            CornerRadius::same(4),
+                            Stroke::new(1.0, Color32::from_white_alpha(65)),
+                            egui::StrokeKind::Inside,
+                        );
+                        let tag = match mode_idx {
+                            0 => c0.to_ascii_uppercase(),
+                            1 => format!("Linear {}°", angle_deg.round() as i32),
+                            _ => "Radial".to_string(),
+                        };
+                        let lbl_r = ui.add(
+                            egui::Label::new(
+                                RichText::new(tag)
+                                    .size(11.0)
+                                    .monospace()
+                                    .color(theme::FOREGROUND),
+                            )
+                            .sense(egui::Sense::click()),
+                        );
+                        sw_r.union(lbl_r)
+                    })
+                    .inner
+                })
+                .inner;
+            if pill_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if pill_resp
+                .on_hover_text("Klik untuk memilih Solid / Gradien")
+                .clicked()
+            {
+                is_open = !is_open;
+                ui.ctx().data_mut(|d| d.insert_temp(open_id, is_open));
+            }
+        });
+    });
+
+    if is_open {
+        egui::Frame::NONE
+            .fill(theme::CONTROL_BG)
+            .stroke(Stroke::new(1.0, theme::BORDER))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+
+                // Switcher Solid / Linear / Radial
+                if let Some(sel) = crate::components::input::segmented_group(
+                    ui,
+                    base_id.with("paint_mode"),
+                    &[
+                        (None, "Solid", mode_idx == 0),
+                        (None, "Linear", mode_idx == 1),
+                        (None, "Radial", mode_idx == 2),
+                    ],
+                ) {
+                    out = Some(match sel {
+                        0 => Paint::Solid(c0.clone()),
+                        1 => build_linear(&c0, &c1, angle_deg),
+                        _ => build_radial(&c0, &c1, radius),
+                    });
+                }
+
+                if mode_idx == 0 {
+                    if let Some(nh) = color_picker_field_rgba(
+                        ui,
+                        base_id.with("solid_col"),
+                        "Warna",
+                        &c0,
+                    ) {
+                        out = Some(Paint::Solid(nh));
+                    }
+                } else {
+                    let mut g_changed = false;
+                    if let Some(nh) = color_picker_field_rgba(
+                        ui,
+                        base_id.with("grad_c0"),
+                        if mode_idx == 1 { "Warna Awal" } else { "Warna Pusat" },
+                        &c0,
+                    ) {
+                        c0 = nh;
+                        g_changed = true;
+                    }
+                    if let Some(nh) = color_picker_field_rgba(
+                        ui,
+                        base_id.with("grad_c1"),
+                        if mode_idx == 1 { "Warna Akhir" } else { "Warna Tepi" },
+                        &c1,
+                    ) {
+                        c1 = nh;
+                        g_changed = true;
+                    }
+                    if mode_idx == 1 {
+                        if crate::components::input::compact_number_row(
+                            ui,
+                            "Sudut",
+                            &mut angle_deg,
+                            0.0..=360.0,
+                            1.0,
+                            "°",
+                            crate::components::input::UnitPlacement::End,
+                            0,
+                        ) {
+                            g_changed = true;
+                        }
+                    } else if crate::components::input::compact_number_row(
+                        ui,
+                        "Radius",
+                        &mut radius,
+                        0.15..=1.8,
+                        0.02,
+                        "x",
+                        crate::components::input::UnitPlacement::End,
+                        2,
+                    ) {
+                        g_changed = true;
+                    }
+
+                    // 4 preset gradien cepat
+                    let presets: &[(&str, &str, &str)] = &[
+                        ("Sunset", "#FF512F", "#F09819"),
+                        ("Ocean", "#06B6D4", "#3B82F6"),
+                        ("Neon", "#A855F7", "#EC4899"),
+                        ("Emas", "#FDE047", "#F59E0B"),
+                    ];
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let w = ((ui.available_width() - 12.0) / 4.0).max(24.0);
+                        for (name, p0, p1) in presets {
+                            let (r, resp) =
+                                ui.allocate_exact_size(Vec2::new(w, 16.0), egui::Sense::click());
+                            let [ar, ag, ab, _] = parse_hex_rgba(p0);
+                            let [br, bg, bb, _] = parse_hex_rgba(p1);
+                            let mut mesh = Mesh::default();
+                            mesh.colored_vertex(r.left_top(), Color32::from_rgb(ar, ag, ab));
+                            mesh.colored_vertex(r.right_top(), Color32::from_rgb(br, bg, bb));
+                            mesh.colored_vertex(r.right_bottom(), Color32::from_rgb(br, bg, bb));
+                            mesh.colored_vertex(r.left_bottom(), Color32::from_rgb(ar, ag, ab));
+                            mesh.add_triangle(0, 1, 2);
+                            mesh.add_triangle(0, 2, 3);
+                            ui.painter().add(egui::Shape::mesh(mesh));
+                            ui.painter().rect_stroke(
+                                r,
+                                CornerRadius::same(3),
+                                Stroke::new(1.0, Color32::from_white_alpha(45)),
+                                egui::StrokeKind::Inside,
+                            );
+                            if resp.on_hover_text(*name).clicked() {
+                                c0 = (*p0).to_string();
+                                c1 = (*p1).to_string();
+                                g_changed = true;
+                            }
+                        }
+                    });
+
+                    if g_changed {
+                        out = Some(if mode_idx == 1 {
+                            build_linear(&c0, &c1, angle_deg)
+                        } else {
+                            build_radial(&c0, &c1, radius)
+                        });
+                    }
+                }
+            });
+    }
+
+    out
+}

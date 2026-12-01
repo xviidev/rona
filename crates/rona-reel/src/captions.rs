@@ -1,5 +1,5 @@
 use rona_core::{
-    build_caption_clips_from_words, Bindable, CaptionStyle, Paint, Rona, RonaBody, SpanActiveStyle,
+    build_caption_clips_from_words, Bindable, CaptionStyle, Paint, Rona, RonaBody,
     StrokeSpec, WordTimestamp,
 };
 
@@ -64,6 +64,7 @@ impl CaptionPresetKind {
                     ..Default::default()
                 }),
                 y_offset: y_pos,
+                ..Default::default()
             },
             Self::CapCutPill => CaptionStyle {
                 font_family: "Segoe UI".to_string(),
@@ -80,6 +81,7 @@ impl CaptionPresetKind {
                     ..Default::default()
                 }),
                 y_offset: y_pos,
+                ..Default::default()
             },
             Self::NeonGreen => CaptionStyle {
                 font_family: "Segoe UI".to_string(),
@@ -96,6 +98,7 @@ impl CaptionPresetKind {
                     ..Default::default()
                 }),
                 y_offset: y_pos,
+                ..Default::default()
             },
             Self::MinimalClean => CaptionStyle {
                 font_family: "Segoe UI".to_string(),
@@ -112,6 +115,7 @@ impl CaptionPresetKind {
                     ..Default::default()
                 }),
                 y_offset: y_pos,
+                ..Default::default()
             },
             Self::ClassicSubtitle => CaptionStyle {
                 font_family: "Segoe UI".to_string(),
@@ -124,6 +128,7 @@ impl CaptionPresetKind {
                 wrap_width: wrap,
                 stroke: None,
                 y_offset: (canvas_h as f32 * 0.36).clamp(140.0, 780.0),
+                ..Default::default()
             },
         }
     }
@@ -686,7 +691,10 @@ pub fn apply_caption_clips(
         clip.name = format!("{CAPTION_CLIP_PREFIX}{preview}");
     }
     let count = clips.len();
-    if let Some(track0) = workspace.track_mut(0) {
+    let target_idx = workspace
+        .primary_overlay_track_idx()
+        .unwrap_or_else(|| workspace.add_track("Overlay", crate::TrackKind::Text));
+    if let Some(track0) = workspace.track_mut(target_idx) {
         if replace_existing {
             track0.children.retain(|c| !is_caption_clip(c));
         }
@@ -699,28 +707,33 @@ pub fn apply_caption_clips(
 /// Menerapkan ulang `CaptionStyle` ke seluruh klip subtitle yang ada di Track 0 tanpa mengubah timing kata.
 pub fn restyle_caption_clips(workspace: &mut ReelWorkspace, style: &CaptionStyle) -> usize {
     let mut updated = 0usize;
-    if let Some(track0) = workspace.track_mut(0) {
+    for track0 in &mut workspace.root.children {
+        if crate::track_kind(track0) != crate::TrackKind::Text {
+            continue;
+        }
         for clip in &mut track0.children {
             if !is_caption_clip(clip) {
                 continue;
             }
             clip.placement.y = style.y_offset;
+            clip.style.drop_shadows = style.drop_shadows.clone();
+            let resolved_active = style.resolved_active_style();
             if let RonaBody::Text(doc) = &mut clip.body {
                 doc.font_family = style.font_family.clone();
                 doc.font_size = style.font_size;
                 doc.font_weight = style.font_weight;
+                doc.italic = style.italic;
+                doc.letter_spacing = style.letter_spacing;
+                doc.line_height = style.line_height;
+                doc.align = style.align;
                 doc.fill = style.base_fill.clone();
                 doc.stroke = style.stroke.clone();
+                doc.background = style.background.clone();
                 doc.wrap_width = style.wrap_width;
                 for span in &mut doc.spans {
                     span.fill = Some(Bindable::Static(style.base_fill.clone()));
                     if span.timing.is_some() {
-                        span.active_style = Some(SpanActiveStyle {
-                            fill: Some(style.active_fill.clone()),
-                            highlight: style.active_highlight.clone(),
-                            scale: Some(style.active_scale),
-                            ..Default::default()
-                        });
+                        span.active_style = Some(resolved_active.clone());
                     } else {
                         span.active_style = None;
                     }
@@ -745,12 +758,11 @@ fn format_srt_time(sec: f64) -> String {
 
 /// Mengekspor seluruh klip subtitle (atau teks) di Track 0 menjadi string format `.srt`.
 pub fn export_captions_to_srt(workspace: &ReelWorkspace) -> String {
-    let Some(track0) = workspace.track(0) else {
-        return String::new();
-    };
-    let mut items: Vec<(f64, f64, String)> = track0
-        .children
+    let mut items: Vec<(f64, f64, String)> = workspace
+        .tracks()
         .iter()
+        .filter(|t| crate::track_kind(t) == crate::TrackKind::Text)
+        .flat_map(|t| t.children.iter())
         .filter(|c| is_caption_clip(c))
         .filter_map(|c| {
             let RonaBody::Text(doc) = &c.body else {

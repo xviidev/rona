@@ -1,0 +1,790 @@
+use eframe::egui;
+use rona_media::VideoDecoder;
+use std::collections::{HashMap, VecDeque};
+use std::io::Read;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+const PREVIEW_CACHE_CAP: usize = 240;
+pub(crate) const PLAYBACK_STALE_BUCKETS: i64 = 3;
+
+/// Menghitung dimensi preview `(pw, ph, fps)` proporsional terhadap rasio aspek kanvas (sisi terpanjang <= 720px, genap).
+pub(crate) fn preview_dims_for_canvas(canvas: Option<&rona_core::CanvasSpec>) -> (u32, u32, u32) {
+    let (dw, dh, fps) = canvas
+        .map(|c| (c.width.max(2), c.height.max(2), c.fps.clamp(1, 120)))
+        .unwrap_or((1080, 1920, 30));
+    let longest = dw.max(dh) as f32;
+    let scale = (720.0 / longest).min(1.0);
+    let pw = (((dw as f32 * scale).round() as u32) & !1).max(2);
+    let ph = (((dh as f32 * scale).round() as u32) & !1).max(2);
+    (pw, ph, fps)
+}
+
+pub(crate) type FrameCacheKey = (PathBuf, i64, u32, u32);
+pub(crate) type DecodeReq = (PathBuf, i64, f64, u32, u32);
+pub(crate) type DecodeResp = (PathBuf, i64, u32, u32, Option<Arc<Vec<u8>>>);
+
+pub(crate) struct PreviewFrameCache {
+    map: HashMap<FrameCacheKey, Arc<Vec<u8>>>,
+    order: VecDeque<FrameCacheKey>,
+}
+
+impl PreviewFrameCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            map: HashMap::with_capacity(PREVIEW_CACHE_CAP),
+            order: VecDeque::with_capacity(PREVIEW_CACHE_CAP),
+        }
+    }
+
+    pub(crate) fn get(&self, path: &PathBuf, bucket: i64, pw: u32, ph: u32) -> Option<(i64, Arc<Vec<u8>>)> {
+        self.map
+            .get(&(path.clone(), bucket, pw, ph))
+            .map(|b| (bucket, Arc::clone(b)))
+    }
+
+    pub(crate) fn get_nearest(
+        &self,
+        path: &PathBuf,
+        bucket: i64,
+        pw: u32,
+        ph: u32,
+    ) -> Option<(i64, Arc<Vec<u8>>)> {
+        self.get_nearest_within(path, bucket, pw, ph, PLAYBACK_STALE_BUCKETS)
+    }
+
+    pub(crate) fn get_nearest_within(
+        &self,
+        path: &PathBuf,
+        bucket: i64,
+        pw: u32,
+        ph: u32,
+        max_delta: i64,
+    ) -> Option<(i64, Arc<Vec<u8>>)> {
+        if let Some(hit) = self.get(path, bucket, pw, ph) {
+            return Some(hit);
+        }
+        for delta in 1..=max_delta {
+            if let Some(hit) = self.get(path, bucket - delta, pw, ph) {
+                return Some(hit);
+            }
+            if let Some(hit) = self.get(path, bucket + delta, pw, ph) {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn insert(&mut self, path: PathBuf, bucket: i64, pw: u32, ph: u32, bytes: Arc<Vec<u8>>) {
+        let key = (path, bucket, pw, ph);
+        if self.map.contains_key(&key) {
+            return;
+        }
+        if self.order.len() >= PREVIEW_CACHE_CAP {
+            if let Some(old) = self.order.pop_front() {
+                self.map.remove(&old);
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, bytes);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+}
+
+pub(crate) struct PreviewStreamSlot {
+    path: PathBuf,
+    pw: u32,
+    ph: u32,
+    fps: u32,
+    speed: f64,
+    stop: Arc<AtomicBool>,
+}
+
+pub(crate) struct PreviewWorker {
+    req_queue: Arc<(Mutex<VecDeque<DecodeReq>>, Condvar)>,
+    frame_tx: mpsc::Sender<DecodeResp>,
+    pub(crate) frame_rx: Receiver<DecodeResp>,
+    pub(crate) in_flight: Vec<FrameCacheKey>,
+    pub(crate) streams: HashMap<Uuid, PreviewStreamSlot>,
+    pub(crate) cache: PreviewFrameCache,
+}
+
+impl PreviewWorker {
+    pub(crate) fn spawn(ctx: egui::Context) -> Self {
+        let req_queue = Arc::new((Mutex::new(VecDeque::<DecodeReq>::new()), Condvar::new()));
+        let worker_req = req_queue.clone();
+        let (frame_tx, frame_rx) = mpsc::channel();
+        let tx = frame_tx.clone();
+
+        std::thread::spawn(move || loop {
+            let req = {
+                let (lock, cvar) = &*worker_req;
+                let mut guard = lock.lock().unwrap();
+                while guard.is_empty() {
+                    guard = cvar.wait(guard).unwrap();
+                }
+                guard.pop_front()
+            };
+
+            if let Some((path, bucket, src_time, pw, ph)) = req {
+                let decoded = VideoDecoder::decode_frame_at(&path, src_time, pw, ph)
+                    .ok()
+                    .map(Arc::new);
+                let ok = decoded.is_some();
+                // Selalu kirim sinyal selesai agar in_flight tidak pernah bocor meski decode gagal
+                let _ = tx.send((path, bucket, pw, ph, decoded));
+                if ok {
+                    ctx.request_repaint();
+                }
+            }
+        });
+
+        Self {
+            req_queue,
+            frame_tx,
+            frame_rx,
+            in_flight: Vec::new(),
+            streams: HashMap::new(),
+            cache: PreviewFrameCache::new(),
+        }
+    }
+
+    /// Mengambil frame dari cache (`exact` atau terdekat) dan menjadwalkan decode async tanpa menimpa klip lain.
+    pub(crate) fn request_for_slot(
+        &mut self,
+        path: &PathBuf,
+        src_time: f64,
+        fps: u32,
+        pw: u32,
+        ph: u32,
+        allow_nearest: bool,
+    ) -> Option<(i64, Arc<Vec<u8>>)> {
+        let bucket = (src_time * fps.max(1) as f64).round() as i64;
+        if let Some(hit) = self.cache.get(path, bucket, pw, ph) {
+            return Some(hit);
+        }
+
+        let key = (path.clone(), bucket, pw, ph);
+        if !self.in_flight.iter().any(|k| k == &key) {
+            if self.in_flight.len() >= 12 {
+                self.in_flight.remove(0);
+            }
+            self.in_flight.push(key);
+            let (lock, cvar) = &*self.req_queue;
+            let mut q = lock.lock().unwrap();
+            if !q
+                .iter()
+                .any(|(p, b, _, w, h)| p == path && *b == bucket && *w == pw && *h == ph)
+            {
+                while q.len() >= 6 {
+                    q.pop_front();
+                }
+                q.push_back((path.clone(), bucket, src_time, pw, ph));
+                cvar.notify_one();
+            }
+        }
+
+        if allow_nearest {
+            self.cache.get_nearest(path, bucket, pw, ph)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn sync_streams(
+        &mut self,
+        ctx: &egui::Context,
+        wanted: &[(Uuid, PathBuf, f64, f64)],
+        fps: u32,
+        pw: u32,
+        ph: u32,
+    ) {
+        self.streams.retain(|cid, slot| {
+            let keep = slot.pw == pw
+                && slot.ph == ph
+                && slot.fps == fps
+                && wanted
+                    .iter()
+                    .any(|(id, p, _, spd)| id == cid && p == &slot.path && (slot.speed - *spd).abs() < 0.005);
+            if !keep {
+                slot.stop.store(true, Ordering::Relaxed);
+            }
+            keep
+        });
+        for (clip_id, path, src_time, speed) in wanted {
+            if !self.streams.contains_key(clip_id) {
+                self.spawn_stream_slot(
+                    ctx.clone(),
+                    *clip_id,
+                    path.clone(),
+                    *src_time,
+                    *speed,
+                    fps,
+                    pw,
+                    ph,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_stream_slot(
+        &mut self,
+        ctx: egui::Context,
+        clip_id: Uuid,
+        path: PathBuf,
+        src_time: f64,
+        speed: f64,
+        fps: u32,
+        pw: u32,
+        ph: u32,
+    ) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let fps = fps.clamp(1, 120);
+        self.streams.insert(
+            clip_id,
+            PreviewStreamSlot {
+                path: path.clone(),
+                pw,
+                ph,
+                fps,
+                speed: speed.clamp(0.1, 8.0),
+                stop: stop.clone(),
+            },
+        );
+
+        let tx = self.frame_tx.clone();
+        let spd = speed.clamp(0.1, 8.0);
+
+        std::thread::spawn(move || {
+            let vf = if (spd - 1.0).abs() > 0.01 {
+                format!(
+                    "setpts=(PTS-STARTPTS)/{spd:.4},scale={pw}:{ph}:force_original_aspect_ratio=decrease,format=rgba,pad={pw}:{ph}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,fps={fps}"
+                )
+            } else {
+                format!(
+                    "scale={pw}:{ph}:force_original_aspect_ratio=decrease,format=rgba,pad={pw}:{ph}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,fps={fps}"
+                )
+            };
+            let mut child: Child = match Command::new("ffmpeg")
+                .arg("-probesize")
+                .arg("32768")
+                .arg("-analyzeduration")
+                .arg("0")
+                .arg("-fflags")
+                .arg("+nobuffer")
+                .arg("-ss")
+                .arg(format!("{:.3}", src_time.max(0.0)))
+                .arg("-i")
+                .arg(&path)
+                .arg("-vf")
+                .arg(&vf)
+                .arg("-f")
+                .arg("rawvideo")
+                .arg("-pix_fmt")
+                .arg("rgba")
+                .arg("-")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+
+            let Some(mut stdout) = child.stdout.take() else {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            };
+
+            let frame_size = (pw as usize) * (ph as usize) * 4;
+            let mut frame_idx: i64 = 0;
+            let fps_f = fps as f64;
+            let start_bucket = (src_time * fps_f).round() as i64;
+            let mut stream_t0: Option<Instant> = None;
+            while !stop.load(Ordering::Relaxed) {
+                let mut buf = vec![0u8; frame_size];
+                if stdout.read_exact(&mut buf).is_err() {
+                    break;
+                }
+                let t0 = *stream_t0.get_or_insert_with(Instant::now);
+                let target_t = Duration::from_secs_f64((frame_idx - 4).max(0) as f64 / fps_f);
+                while !stop.load(Ordering::Relaxed) {
+                    let elapsed = t0.elapsed();
+                    if elapsed >= target_t {
+                        break;
+                    }
+                    std::thread::sleep((target_t - elapsed).min(Duration::from_millis(8)));
+                }
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let out_bucket = start_bucket + (frame_idx as f64 * spd).round() as i64;
+                if tx
+                    .send((path.clone(), out_bucket, pw, ph, Some(Arc::new(buf))))
+                    .is_err()
+                {
+                    break;
+                }
+                frame_idx += 1;
+                ctx.request_repaint();
+            }
+
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+    }
+
+    pub(crate) fn stop_stream(&mut self) {
+        for (_, slot) in self.streams.drain() {
+            slot.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn clear_all(&mut self) {
+        self.stop_stream();
+        self.cache.clear();
+        self.in_flight.clear();
+        let (lock, _) = &*self.req_queue;
+        if let Ok(mut q) = lock.lock() {
+            q.clear();
+        }
+        while self.frame_rx.try_recv().is_ok() {}
+    }
+}
+
+
+
+struct SingleFrameProvider {
+    asset_id: uuid::Uuid,
+    rgba: std::sync::Arc<Vec<u8>>,
+    doc_w: u32,
+    doc_h: u32,
+    src_w: u32,
+    src_h: u32,
+    content_w: u32,
+    content_h: u32,
+}
+
+impl rona_render::FrameProvider for SingleFrameProvider {
+    fn sample_video_frame(
+        &mut self,
+        asset_id: uuid::Uuid,
+        _media_time: f64,
+        _width: u32,
+        _height: u32,
+    ) -> Option<Vec<u8>> {
+        if asset_id == self.asset_id {
+            Some((*self.rgba).clone())
+        } else {
+            None
+        }
+    }
+
+    fn sample_video_frame_shared(
+        &mut self,
+        asset_id: uuid::Uuid,
+        _media_time: f64,
+        _width: u32,
+        _height: u32,
+    ) -> Option<std::sync::Arc<Vec<u8>>> {
+        if asset_id == self.asset_id {
+            Some(self.rgba.clone())
+        } else {
+            None
+        }
+    }
+
+    fn sample_video_frame_fit(
+        &mut self,
+        asset_id: uuid::Uuid,
+        _media_time: f64,
+        width: u32,
+        height: u32,
+        fit: rona_core::MediaFit,
+    ) -> Option<std::sync::Arc<Vec<u8>>> {
+        if asset_id != self.asset_id {
+            return None;
+        }
+        let sw_u = self.src_w.max(1) as usize;
+        let sh_u = self.src_h.max(1) as usize;
+        if self.rgba.len() < sw_u * sh_u * 4 {
+            return None;
+        }
+        if width == self.src_w
+            && height == self.src_h
+            && matches!(fit, rona_core::MediaFit::Contain)
+        {
+            return Some(self.rgba.clone());
+        }
+
+        // Ambil sub-area aktif (tanpa letterbox padding dari decoder) agar Cover/Fill akurat
+        let (act_x, act_y, act_w, act_h) = if self.content_w > 0 && self.content_h > 0 {
+            let mw = self.content_w as f32;
+            let mh = self.content_h as f32;
+            let fit_s = (sw_u as f32 / mw).min(sh_u as f32 / mh);
+            let aw = (mw * fit_s).round().clamp(2.0, sw_u as f32) as usize;
+            let ah = (mh * fit_s).round().clamp(2.0, sh_u as f32) as usize;
+            ((sw_u - aw) / 2, (sh_u - ah) / 2, aw, ah)
+        } else {
+            (0, 0, sw_u, sh_u)
+        };
+
+        let w = width.max(1) as usize;
+        let h = height.max(1) as usize;
+        let mut out = vec![0u8; w * h * 4];
+        let src_w = act_w as f32;
+        let src_h = act_h as f32;
+        let (scale_x, scale_y, ox, oy) = match fit {
+            rona_core::MediaFit::Fill => (w as f32 / src_w, h as f32 / src_h, 0.0, 0.0),
+            rona_core::MediaFit::Cover => {
+                let s = (w as f32 / src_w).max(h as f32 / src_h);
+                (
+                    s,
+                    s,
+                    (w as f32 - src_w * s) * 0.5,
+                    (h as f32 - src_h * s) * 0.5,
+                )
+            }
+            rona_core::MediaFit::None => {
+                let nat_w = if self.content_w > 0 {
+                    self.content_w as f32
+                } else {
+                    src_w
+                };
+                let nat_h = if self.content_h > 0 {
+                    self.content_h as f32
+                } else {
+                    src_h
+                };
+                let dw = self.doc_w.max(1) as f32;
+                let dh = self.doc_h.max(1) as f32;
+                let target_w = nat_w * (w as f32 / dw);
+                let target_h = nat_h * (h as f32 / dh);
+                (
+                    target_w / src_w,
+                    target_h / src_h,
+                    (w as f32 - target_w) * 0.5,
+                    (h as f32 - target_h) * 0.5,
+                )
+            }
+            rona_core::MediaFit::Contain => {
+                let s = (w as f32 / src_w).min(h as f32 / src_h);
+                (
+                    s,
+                    s,
+                    (w as f32 - src_w * s) * 0.5,
+                    (h as f32 - src_h * s) * 0.5,
+                )
+            }
+        };
+        for y in 0..h {
+            let sy = ((y as f32 - oy) / scale_y).round() as i32;
+            if sy < 0 || sy >= act_h as i32 {
+                continue;
+            }
+            let src_row = act_y + sy as usize;
+            for x in 0..w {
+                let sx = ((x as f32 - ox) / scale_x).round() as i32;
+                if sx < 0 || sx >= act_w as i32 {
+                    continue;
+                }
+                let src_col = act_x + sx as usize;
+                let si = (src_row * sw_u + src_col) * 4;
+                let di = (y * w + x) * 4;
+                out[di..di + 4].copy_from_slice(&self.rgba[si..si + 4]);
+            }
+        }
+        Some(std::sync::Arc::new(out))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_masked_or_blurred_preview(
+    clip: &rona_core::Rona,
+    asset_id: uuid::Uuid,
+    doc_w: u32,
+    doc_h: u32,
+    src_w: u32,
+    src_h: u32,
+    content_w: u32,
+    content_h: u32,
+    timeline_time: f64,
+    force_render: bool,
+    cached_rgba: &[u8],
+) -> Option<(u32, u32, Vec<u8>)> {
+    let tf = rona_reel::eval_clip_anim(clip, timeline_time);
+    let has_mask = !clip.style.masks.is_empty();
+    let has_blur = tf.blur > 0.5
+        || clip.style.filters.iter().any(|f| {
+            matches!(f, rona_core::FilterEffect::Blur { radius } if *radius > 0.5)
+        });
+    let has_filters = !clip.style.filters.is_empty()
+        || clip.style.color_adjust().as_ref().is_some_and(|a| !a.is_neutral());
+    let has_corner = clip.style.corner_radius.iter().any(|&r| r > 0.01);
+    if !has_mask && !has_blur && !has_filters && !has_corner && !force_render {
+        return None;
+    }
+
+    let mut tmp = clip.clone();
+    tmp.timing.start = 0.0;
+    tmp.placement = rona_core::RonaPlacement::default();
+    tmp.style.opacity = 1.0;
+    tmp.style.blend_mode = rona_core::BlendMode::Normal;
+    tmp.style.crop = None;
+    tmp.anim.keyframes.clear();
+    if tf.blur > 0.5 {
+        tmp.style
+            .filters
+            .retain(|f| !matches!(f, rona_core::FilterEffect::Blur { .. }));
+        tmp.style
+            .filters
+            .push(rona_core::FilterEffect::Blur { radius: tf.blur });
+    }
+    let dur = rona_reel::clip_duration(clip);
+    let local_t = (timeline_time - clip.timing.start).clamp(0.0, dur);
+    let plan = rona_core::evaluate_rona(&tmp, local_t, &HashMap::new());
+    let mut provider = SingleFrameProvider {
+        asset_id,
+        rgba: std::sync::Arc::new(cached_rgba.to_vec()),
+        doc_w,
+        doc_h,
+        src_w,
+        src_h,
+        content_w,
+        content_h,
+    };
+    let prev_w = src_w.max(2);
+    let prev_h = src_h.max(2);
+    rona_render::render_plan_rgba_scaled_with_frames(
+        &plan,
+        doc_w,
+        doc_h,
+        prev_w,
+        prev_h,
+        None,
+        &[],
+        &HashMap::new(),
+        &[],
+        Some(&mut provider),
+    )
+    .ok()
+    .map(|bytes| (prev_w, prev_h, bytes))
+}
+
+pub(crate) fn preview_bg_size(doc_w: u32, doc_h: u32) -> (u32, u32) {
+    let dw = doc_w.max(1) as f32;
+    let dh = doc_h.max(1) as f32;
+    let scale = (360.0 / dw.max(dh)).min(1.0);
+    (
+        (dw * scale).round().max(32.0) as u32,
+        (dh * scale).round().max(32.0) as u32,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_blurred_bg_preview(
+    asset_id: Uuid,
+    doc_w: u32,
+    doc_h: u32,
+    src_w: u32,
+    src_h: u32,
+    src_meta_w: u32,
+    src_meta_h: u32,
+    blur: f32,
+    opacity: f32,
+    tint: Option<&str>,
+    cached_rgba: &[u8],
+) -> Option<(u32, u32, Vec<u8>)> {
+    let sw_u = src_w.max(1) as usize;
+    let sh_u = src_h.max(1) as usize;
+    // Potong area letterbox hitam dari buffer preview agar Cover fill penuh tanpa bar hitam
+    let (cropped_rgba, active_w, active_h) = if src_meta_w > 0
+        && src_meta_h > 0
+        && cached_rgba.len() == sw_u * sh_u * 4
+    {
+        let mw = src_meta_w as f32;
+        let mh = src_meta_h as f32;
+        let fit_s = (sw_u as f32 / mw).min(sh_u as f32 / mh);
+        let aw = (mw * fit_s).round().clamp(16.0, sw_u as f32) as usize;
+        let ah = (mh * fit_s).round().clamp(16.0, sh_u as f32) as usize;
+        let ox = (sw_u - aw) / 2;
+        let oy = (sh_u - ah) / 2;
+        let mut buf = vec![0u8; aw * ah * 4];
+        for y in 0..ah {
+            let src_start = ((oy + y) * sw_u + ox) * 4;
+            let dst_start = y * aw * 4;
+            buf[dst_start..dst_start + aw * 4]
+                .copy_from_slice(&cached_rgba[src_start..src_start + aw * 4]);
+        }
+        (buf, aw, ah)
+    } else {
+        (cached_rgba.to_vec(), sw_u, sh_u)
+    };
+
+    let (out_w, out_h) = preview_bg_size(doc_w, doc_h);
+    let mut cover_rgba = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+    let sw = active_w as f32;
+    let sh = active_h as f32;
+    let dw = out_w as f32;
+    let dh = out_h as f32;
+    let scale = (dw / sw).max(dh / sh);
+    let cx = (dw - sw * scale) * 0.5;
+    let cy = (dh - sh * scale) * 0.5;
+    for y in 0..out_h as usize {
+        let sy = ((y as f32 - cy) / scale).clamp(0.0, sh - 1.0) as usize;
+        for x in 0..out_w as usize {
+            let sx = ((x as f32 - cx) / scale).clamp(0.0, sw - 1.0) as usize;
+            let si = (sy * active_w + sx) * 4;
+            let di = (y * (out_w as usize) + x) * 4;
+            cover_rgba[di..di + 4].copy_from_slice(&cropped_rgba[si..si + 4]);
+        }
+    }
+
+    let mut source_node = rona_core::Rona::new(
+        rona_core::RonaKind::Element,
+        "__bg_ref",
+        rona_core::RonaBody::Video {
+            asset_id: Some(asset_id),
+            src: rona_core::Bindable::Static(String::new()),
+            width: doc_w as f32,
+            height: doc_h as f32,
+            fit: rona_core::MediaFit::Cover,
+            in_point: 0.0,
+            freeze_frame: None,
+            speed: 1.0,
+            volume: 0.0,
+            muted: true,
+            loop_media: false,
+            reversed: false,
+        },
+    )
+    .with_timing(rona_core::RonaTiming {
+        start: 0.0,
+        duration: Some(1.0),
+        ..Default::default()
+    });
+    source_node.style.opacity = 0.0;
+
+    let root = rona_core::Rona::new(
+        rona_core::RonaKind::Project,
+        "__bg_preview",
+        rona_core::RonaBody::Empty,
+    )
+    .with_canvas(rona_core::CanvasSpec {
+        width: doc_w,
+        height: doc_h,
+        fps: 30,
+        background: Some(rona_core::CanvasBackground::BlurredSource {
+            blur,
+            opacity,
+            tint: tint.map(str::to_string),
+        }),
+    })
+    .with_child(source_node);
+
+    let plan = rona_core::evaluate_rona(&root, 0.0, &HashMap::new());
+    let mut provider = BgCoverFrameProvider {
+        asset_id,
+        rgba: std::sync::Arc::new(cover_rgba),
+        w: out_w,
+        h: out_h,
+    };
+    rona_render::render_plan_rgba_scaled_with_frames(
+        &plan,
+        doc_w,
+        doc_h,
+        out_w,
+        out_h,
+        None,
+        &[],
+        &HashMap::new(),
+        &[],
+        Some(&mut provider),
+    )
+    .ok()
+    .map(|bytes| (out_w, out_h, bytes))
+}
+
+pub(crate) fn resize_rgba_nearest(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let dw = dw.max(1);
+    let dh = dh.max(1);
+    let mut out = vec![0u8; (dw as usize) * (dh as usize) * 4];
+    if sw == 0 || sh == 0 || src.len() < (sw as usize) * (sh as usize) * 4 {
+        return out;
+    }
+    for y in 0..dh {
+        let sy = ((y as u64 * sh as u64) / dh as u64).min(sh as u64 - 1) as usize;
+        for x in 0..dw {
+            let sx = ((x as u64 * sw as u64) / dw as u64).min(sw as u64 - 1) as usize;
+            let si = (sy * sw as usize + sx) * 4;
+            let di = (y as usize * dw as usize + x as usize) * 4;
+            out[di..di + 4].copy_from_slice(&src[si..si + 4]);
+        }
+    }
+    out
+}
+
+struct BgCoverFrameProvider {
+    asset_id: Uuid,
+    rgba: std::sync::Arc<Vec<u8>>,
+    w: u32,
+    h: u32,
+}
+
+impl rona_render::FrameProvider for BgCoverFrameProvider {
+    fn sample_video_frame(
+        &mut self,
+        asset_id: Uuid,
+        _media_time: f64,
+        _width: u32,
+        _height: u32,
+    ) -> Option<Vec<u8>> {
+        (asset_id == self.asset_id).then(|| (*self.rgba).clone())
+    }
+
+    fn sample_video_frame_shared(
+        &mut self,
+        asset_id: Uuid,
+        _media_time: f64,
+        _width: u32,
+        _height: u32,
+    ) -> Option<std::sync::Arc<Vec<u8>>> {
+        (asset_id == self.asset_id).then(|| self.rgba.clone())
+    }
+
+    fn sample_video_frame_fit(
+        &mut self,
+        asset_id: Uuid,
+        _media_time: f64,
+        width: u32,
+        height: u32,
+        _fit: rona_core::MediaFit,
+    ) -> Option<std::sync::Arc<Vec<u8>>> {
+        if asset_id != self.asset_id {
+            return None;
+        }
+        if width == self.w && height == self.h {
+            Some(self.rgba.clone())
+        } else {
+            Some(std::sync::Arc::new(resize_rgba_nearest(
+                &self.rgba,
+                self.w,
+                self.h,
+                width,
+                height,
+            )))
+        }
+    }
+}
+

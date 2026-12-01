@@ -5,7 +5,8 @@ use crate::components::icons::Icon;
 use crate::components::input::switch_row;
 use crate::components::panel::{panel_content, panel_footer, panel_tab, panel_tabs, panel_title};
 use crate::components::slider::stacked_slider_row;
-use crate::state::ReelActions;
+use crate::reel_command::ReelCommand;
+use crate::state::{ReelActions, ReelUiState};
 use crate::theme;
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use rona_core::{Rona, RonaBody};
@@ -55,7 +56,7 @@ fn default_subtitle_style(cw: u32, ch: u32) -> rona_core::CaptionStyle {
 /// Panel kiri Teks: hanya dua tab (Teks & Subtitle) tanpa kotak input di header.
 /// - Tab Teks: daftar grid template teks `.rona` yang langsung ditambahkan ke monitor saat diklik.
 /// - Tab Subtitle: area input/impor subtitle datar tanpa `panel_section` + tombol panjang "Tambah Subtitle" di footer.
-pub fn show(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut ReelActions) {
+pub fn show(ui: &mut egui::Ui, ui_state: &ReelUiState, workspace: &ReelWorkspace, actions: &mut ReelActions) {
     let tab_id = ui.scope_id().with("left_text_panel_tab");
     let mut active_tab = ui
         .ctx()
@@ -77,17 +78,64 @@ pub fn show(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut ReelActi
     ui.ctx().data_mut(|d| d.insert_temp(tab_id, active_tab));
 
     match active_tab {
-        LeftTextTab::Text => show_text_templates_tab(ui, actions),
+        LeftTextTab::Text => show_text_templates_tab(ui, ui_state, actions),
         LeftTextTab::Subtitle => show_subtitle_tab(ui, workspace, actions),
     }
 }
 
-fn show_text_templates_tab(ui: &mut egui::Ui, actions: &mut ReelActions) {
+fn show_text_templates_tab(ui: &mut egui::Ui, ui_state: &ReelUiState, actions: &mut ReelActions) {
     let presets = cached_text_presets();
+    let user_text_tpls: Vec<&rona_files::UserTemplateEntry> = ui_state
+        .user_templates
+        .iter()
+        .filter(|e| e.category == rona_files::UserTemplateCategory::Text)
+        .collect();
     panel_content(ui, "text_templates_left_scroll", |ui, avail_w| {
         let gap = 8.0;
         let card_w = ((avail_w - gap) * 0.5).floor().max(90.0);
         let preview_h = 54.0;
+
+        if !user_text_tpls.is_empty() {
+            ui.label(
+                RichText::new("Template Saya (.rona)")
+                    .size(11.0)
+                    .color(theme::MUTED_FOREGROUND),
+            );
+            ui.add_space(4.0);
+            for pair in user_text_tpls.chunks(2) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for entry in pair {
+                        let resp = preview_grid_card(
+                            ui,
+                            card_w,
+                            preview_h,
+                            &entry.package.manifest.name,
+                            false,
+                            |painter, thumb_rect, _animate| {
+                                draw_text_template_thumb(painter, thumb_rect, &entry.package);
+                            },
+                        );
+                        if resp.clicked() {
+                            actions.add_text_preset = Some(entry.package.clone());
+                        }
+                        resp.context_menu(|ui| {
+                            if ui.button("Hapus Template").clicked() {
+                                actions.push(ReelCommand::DeleteUserTemplate(entry.path.clone()));
+                                ui.close();
+                            }
+                        });
+                    }
+                });
+            }
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("Bawaan")
+                    .size(11.0)
+                    .color(theme::MUTED_FOREGROUND),
+            );
+            ui.add_space(4.0);
+        }
 
         for pair in presets.chunks(2) {
             ui.horizontal(|ui| {
@@ -173,7 +221,7 @@ fn show_subtitle_tab(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut
         .unwrap_or_default();
 
     let caption_clips: Vec<&Rona> = workspace
-        .track(0)
+        .primary_overlay_track_idx().and_then(|i| workspace.track(i))
         .map(|t| {
             let mut v: Vec<&Rona> = t
                 .children

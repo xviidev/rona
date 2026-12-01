@@ -116,7 +116,7 @@ pub fn active_curve_target(workspace: &ReelWorkspace) -> Option<CurveTarget> {
 
     // Fallback: cek apakah playhead saat ini berada di dalam segmen transisi aktif pada Track 1
     let time = workspace.current_time;
-    if let Some(video_track) = workspace.track(1) {
+    if let Some(video_track) = workspace.primary_video_track_idx().and_then(|i| workspace.track(i)) {
         if video_track.timing.visible {
             for clip in &video_track.children {
                 if !clip.timing.visible {

@@ -1,5 +1,5 @@
 use crate::components::button::subtle_button;
-use crate::components::color_picker::{color_picker_field, color_picker_field_rgba};
+use crate::components::color_picker::{color_picker_field_rgba, paint_picker_field};
 use crate::components::input::{
     compact_number_row, keyframed_number_row, segmented_group, select_row, switch_row,
     KeyframeRowAction, KeyframeRowState, UnitPlacement,
@@ -345,7 +345,10 @@ pub(super) fn show(
             }
 
             if matches!(clip.body, RonaBody::Video { .. } | RonaBody::Image { .. }) {
-                if compact_number_row(
+                let (cr_prev, cr_active, cr_next) =
+                    rona_reel::prop_keyframe_nav(clip, local_t, &AnimProp::CornerRadius);
+                let cur_cr = corner_r;
+                let (cr_ch, cr_act) = keyframed_number_row(
                     ui,
                     "Radius Sudut",
                     &mut corner_r,
@@ -354,8 +357,31 @@ pub(super) fn show(
                     "px",
                     UnitPlacement::End,
                     0,
-                ) {
+                    KeyframeRowState {
+                        has_prev: cr_prev.is_some(),
+                        has_active: cr_active,
+                        has_next: cr_next.is_some(),
+                    },
+                );
+                if cr_ch {
                     style_changed = true;
+                }
+                match cr_act {
+                    KeyframeRowAction::Prev => {
+                        if let Some(pt) = cr_prev {
+                            actions.seek_to = Some(clip.timing.start + pt);
+                        }
+                    }
+                    KeyframeRowAction::Next => {
+                        if let Some(nt) = cr_next {
+                            actions.seek_to = Some(clip.timing.start + nt);
+                        }
+                    }
+                    KeyframeRowAction::Toggle => {
+                        actions.toggle_prop_keyframe =
+                            Some((t_idx, clip.id, AnimProp::CornerRadius, cur_cr));
+                    }
+                    KeyframeRowAction::None => {}
                 }
             }
 
@@ -489,16 +515,16 @@ pub(super) fn show(
 
                 let is_paint_bg = matches!(cur_bg, Some(CanvasBackground::Paint(_)));
                 let is_blur_bg = matches!(cur_bg, Some(CanvasBackground::BlurredSource { .. }));
-                let cur_hex = match &cur_bg {
-                    Some(CanvasBackground::Paint(p)) => p.primary_hex().to_string(),
-                    _ => "#000000".to_string(),
+                let cur_paint = match &cur_bg {
+                    Some(CanvasBackground::Paint(p)) => p.clone(),
+                    _ => Paint::Solid("#000000".to_string()),
                 };
                 ui.add_enabled_ui(is_paint_bg, |ui| {
-                    if let Some(new_hex) =
-                        color_picker_field(ui, "inspector_canvas_bg", "Warna Latar", &cur_hex)
+                    if let Some(new_paint) =
+                        paint_picker_field(ui, "inspector_canvas_bg", "Warna Latar", &cur_paint)
                     {
                         actions.set_canvas_background =
-                            Some(Some(CanvasBackground::Paint(Paint::Solid(new_hex))));
+                            Some(Some(CanvasBackground::Paint(new_paint)));
                     }
                 });
 
@@ -564,26 +590,50 @@ pub(super) fn show(
                 });
             },
             |ui| {
-                let mut cl = crop.left * 100.0;
-                let mut cr = crop.right * 100.0;
-                let mut ct = crop.top * 100.0;
-                let mut cb = crop.bottom * 100.0;
-                if compact_number_row(ui, "Kiri", &mut cl, 0.0..=45.0, 0.5, "%", UnitPlacement::End, 0) {
-                    crop.left = cl / 100.0;
-                    style_changed = true;
-                }
-                if compact_number_row(ui, "Kanan", &mut cr, 0.0..=45.0, 0.5, "%", UnitPlacement::End, 0) {
-                    crop.right = cr / 100.0;
-                    style_changed = true;
-                }
-                if compact_number_row(ui, "Atas", &mut ct, 0.0..=45.0, 0.5, "%", UnitPlacement::End, 0) {
-                    crop.top = ct / 100.0;
-                    style_changed = true;
-                }
-                if compact_number_row(ui, "Bawah", &mut cb, 0.0..=45.0, 0.5, "%", UnitPlacement::End, 0) {
-                    crop.bottom = cb / 100.0;
-                    style_changed = true;
-                }
+                let mut crop_row = |label: &str, field: &mut f32, prop: AnimProp| {
+                    let mut pct = *field * 100.0;
+                    let (prev_t, active, next_t) = rona_reel::prop_keyframe_nav(clip, local_t, &prop);
+                    let cur_norm = *field;
+                    let (ch, act) = keyframed_number_row(
+                        ui,
+                        label,
+                        &mut pct,
+                        0.0..=45.0,
+                        0.5,
+                        "%",
+                        UnitPlacement::End,
+                        0,
+                        KeyframeRowState {
+                            has_prev: prev_t.is_some(),
+                            has_active: active,
+                            has_next: next_t.is_some(),
+                        },
+                    );
+                    if ch {
+                        *field = pct / 100.0;
+                        style_changed = true;
+                    }
+                    match act {
+                        KeyframeRowAction::Prev => {
+                            if let Some(pt) = prev_t {
+                                actions.seek_to = Some(clip.timing.start + pt);
+                            }
+                        }
+                        KeyframeRowAction::Next => {
+                            if let Some(nt) = next_t {
+                                actions.seek_to = Some(clip.timing.start + nt);
+                            }
+                        }
+                        KeyframeRowAction::Toggle => {
+                            actions.toggle_prop_keyframe = Some((t_idx, clip.id, prop, cur_norm));
+                        }
+                        KeyframeRowAction::None => {}
+                    }
+                };
+                crop_row("Kiri", &mut crop.left, AnimProp::ClipLeft);
+                crop_row("Kanan", &mut crop.right, AnimProp::ClipRight);
+                crop_row("Atas", &mut crop.top, AnimProp::ClipTop);
+                crop_row("Bawah", &mut crop.bottom, AnimProp::ClipBottom);
             },
         );
         if reset_crop {
@@ -678,9 +728,8 @@ pub(super) fn show(
                     ss_changed = true;
                 }
                 ui.add_enabled_ui(st_enabled, |ui| {
-                    let st_hex = st.paint.primary_hex().to_string();
-                    if let Some(nh) = color_picker_field(ui, (clip.id, "st_col"), "Warna Border", &st_hex) {
-                        st.paint = Paint::Solid(nh);
+                    if let Some(np) = paint_picker_field(ui, (clip.id, "st_col"), "Warna Border", &st.paint) {
+                        st.paint = np;
                         ss_changed = true;
                     }
                     if compact_number_row(ui, "Tebal", &mut st.width, 0.5..=64.0, 0.5, "px", UnitPlacement::End, 1) {

@@ -3,6 +3,7 @@ use crate::components::icons::Icon;
 use crate::components::input::{
     keyframed_number_row, select_row, KeyframeRowAction, KeyframeRowState, UnitPlacement,
 };
+use crate::reel_command::ReelCommand;
 use crate::state::{ClipMaskParams, MaskShapeKind, ReelActions, ReelUiState};
 use crate::theme;
 use egui::{CornerRadius, Margin, Pos2, RichText, Stroke, Vec2};
@@ -62,6 +63,7 @@ pub fn mode_label(mode: MaskCombineMode) -> &'static str {
         MaskCombineMode::Add => "Add",
         MaskCombineMode::Subtract => "Subtract",
         MaskCombineMode::Intersect => "Intersect",
+        MaskCombineMode::Exclude => "Exclude (XOR)",
     }
 }
 
@@ -70,6 +72,7 @@ pub fn kind_label(kind: MaskKind) -> &'static str {
         MaskKind::Alpha => "Alpha",
         MaskKind::InvertedAlpha => "Invert Alpha",
         MaskKind::Luminance => "Luminance (Luma)",
+        MaskKind::InvertedLuminance => "Invert Luma",
     }
 }
 
@@ -393,6 +396,7 @@ pub fn show_mask_tab(
                 MaskCombineMode::Add,
                 MaskCombineMode::Subtract,
                 MaskCombineMode::Intersect,
+                MaskCombineMode::Exclude,
             ] {
                 if ui.selectable_label(cur_mode == m, mode_label(m)).clicked() {
                     cur_mode = m;
@@ -412,6 +416,7 @@ pub fn show_mask_tab(
                 MaskKind::Alpha,
                 MaskKind::InvertedAlpha,
                 MaskKind::Luminance,
+                MaskKind::InvertedLuminance,
             ] {
                 if ui.selectable_label(mask_kind == k, kind_label(k)).clicked() {
                     mask_kind = k;
@@ -500,6 +505,115 @@ pub fn show_mask_tab(
             height_pct: mask_height_pct,
             rotation_deg: mask_rotation_deg,
             opacity: (mask_opacity_pct / 100.0).clamp(0.0, 1.0),
+        });
+    }
+
+    // ── Bagian Track Matte (gunakan klip Teks/Video/Gambar/Elemen lain sebagai Matte) ──
+    ui.add_space(12.0);
+    ui.label(
+        RichText::new("Track Matte (Klip Lain)")
+            .size(11.5)
+            .color(theme::MUTED_FOREGROUND),
+    );
+    ui.add_space(4.0);
+
+    let child_ids: Vec<Uuid> = clip.children.iter().map(|c| c.id).collect();
+    let current_matte = clip.style.masks.iter().find(|m| {
+        m.mask_node_id
+            .is_some_and(|mid| mid != clip.id && !child_ids.contains(&mid))
+    });
+    let mut matte_clip_id = current_matte.and_then(|m| m.mask_node_id);
+    let mut matte_kind = current_matte.map_or(MaskKind::Alpha, |m| m.kind);
+    let mut matte_feather = current_matte.map_or(0.0, |m| m.feather);
+    let mut matte_changed = false;
+
+    let mut candidates: Vec<(Uuid, String)> = Vec::new();
+    for tr in workspace.tracks() {
+        if rona_reel::track_kind(tr) == rona_reel::TrackKind::Audio {
+            continue;
+        }
+        for c in &tr.children {
+            if c.id == clip.id
+                || matches!(
+                    c.body,
+                    rona_core::RonaBody::Audio { .. }
+                        | rona_core::RonaBody::Transition { .. }
+                        | rona_core::RonaBody::Adjustment
+                )
+            {
+                continue;
+            }
+            candidates.push((c.id, format!("{} ({})", c.name, tr.name)));
+        }
+    }
+    let current_matte_label = matte_clip_id
+        .and_then(|id| candidates.iter().find(|(cid, _)| *cid == id).map(|(_, lbl)| lbl.as_str()))
+        .unwrap_or("Tidak Ada");
+
+    select_row(
+        ui,
+        (clip.id, "track_matte_source"),
+        "Sumber Matte",
+        current_matte_label,
+        |ui| {
+            if ui
+                .selectable_label(matte_clip_id.is_none(), "Tidak Ada")
+                .clicked()
+            {
+                matte_clip_id = None;
+                matte_changed = true;
+            }
+            for (cid, lbl) in &candidates {
+                if ui
+                    .selectable_label(matte_clip_id == Some(*cid), lbl.as_str())
+                    .clicked()
+                {
+                    matte_clip_id = Some(*cid);
+                    matte_changed = true;
+                }
+            }
+        },
+    );
+
+    ui.add_enabled_ui(matte_clip_id.is_some(), |ui| {
+        select_row(
+            ui,
+            (clip.id, "track_matte_kind"),
+            "Mode Matte",
+            kind_label(matte_kind),
+            |ui| {
+                for k in [
+                    MaskKind::Alpha,
+                    MaskKind::InvertedAlpha,
+                    MaskKind::Luminance,
+                    MaskKind::InvertedLuminance,
+                ] {
+                    if ui.selectable_label(matte_kind == k, kind_label(k)).clicked() {
+                        matte_kind = k;
+                        matte_changed = true;
+                    }
+                }
+            },
+        );
+        if crate::components::slider::stacked_slider_row(
+            ui,
+            "Feather Matte",
+            &mut matte_feather,
+            0.0..=120.0,
+            " px",
+            0,
+        ) {
+            matte_changed = true;
+        }
+    });
+
+    if matte_changed {
+        actions.push(ReelCommand::SetClipTrackMatte {
+            track_idx: t_idx,
+            clip_id: clip.id,
+            matte_clip_id,
+            kind: matte_kind,
+            feather: matte_feather,
         });
     }
 }

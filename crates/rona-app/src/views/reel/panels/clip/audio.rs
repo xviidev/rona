@@ -1,8 +1,11 @@
 use crate::components::input::{
-    keyframe_controls, switch_row, KeyframeRowAction, KeyframeRowState,
+    keyframe_controls, keyframed_number_row, switch_row, KeyframeRowAction, KeyframeRowState,
+    UnitPlacement,
 };
 use crate::components::panel::panel_section;
 use crate::components::slider::stacked_slider_row;
+use crate::components::button::subtle_button;
+use crate::reel_command::ReelCommand;
 use crate::state::ReelActions;
 use crate::theme;
 use egui::RichText;
@@ -22,7 +25,7 @@ pub(super) fn show(
     let local_t = (workspace.current_time - clip.timing.start)
         .clamp(0.0, rona_reel::clip_duration(clip));
     let mut volume_pct = rona_reel::clip_volume(clip) * 100.0;
-    let mut speed = rona_reel::clip_speed(clip);
+    let mut speed = rona_reel::clip_speed_at(clip, workspace.current_time);
     let mut is_muted = rona_reel::clip_muted(clip);
     let mut is_reversed = rona_reel::clip_reversed(clip);
     let mut changed = false;
@@ -37,7 +40,7 @@ pub(super) fn show(
             if switch_row(ui, (clip.id, "audio_mute_sw"), "Bisukan (Mute)", &mut is_muted) {
                 actions.toggle_clip_flags = Some((t_idx, clip.id, is_muted, is_reversed));
             }
-            if t_idx == 1
+            if workspace.is_video_track(t_idx)
                 && switch_row(ui, (clip.id, "audio_rev_sw"), "Putar Mundur (Reverse)", &mut is_reversed)
             {
                 actions.toggle_clip_flags = Some((t_idx, clip.id, is_muted, is_reversed));
@@ -83,13 +86,197 @@ pub(super) fn show(
             if stacked_slider_row(ui, "Volume", &mut volume_pct, 0.0..=200.0, "%", 0) {
                 changed = true;
             }
-            if stacked_slider_row(ui, "Kecepatan", &mut speed, 0.25..=4.0, "x", 2) {
+            let (spd_prev, spd_active, spd_next) =
+                rona_reel::prop_keyframe_nav(clip, local_t, &AnimProp::Speed);
+            let mut spd_f32 = speed as f32;
+            let (spd_ch, spd_act) = keyframed_number_row(
+                ui,
+                "Kecepatan",
+                &mut spd_f32,
+                0.10..=8.00,
+                0.05,
+                "x",
+                UnitPlacement::End,
+                2,
+                KeyframeRowState {
+                    has_prev: spd_prev.is_some(),
+                    has_active: spd_active,
+                    has_next: spd_next.is_some(),
+                },
+            );
+            if spd_ch {
+                speed = spd_f32 as f64;
                 changed = true;
+            }
+            match spd_act {
+                KeyframeRowAction::Prev => {
+                    if let Some(pt) = spd_prev {
+                        actions.seek_to = Some(clip.timing.start + pt);
+                    }
+                }
+                KeyframeRowAction::Next => {
+                    if let Some(nt) = spd_next {
+                        actions.seek_to = Some(clip.timing.start + nt);
+                    }
+                }
+                KeyframeRowAction::Toggle => {
+                    actions.toggle_prop_keyframe =
+                        Some((t_idx, clip.id, AnimProp::Speed, speed as f32));
+                }
+                KeyframeRowAction::None => {}
             }
         },
     );
 
-    if t_idx == 2 {
+    // Bagian Kurva Speed Ramp (grafik kecepatan interaktif + 6 preset populer)
+    panel_section(
+        ui,
+        (clip.id, "sec_speed_ramp"),
+        "Kurva Speed Ramp",
+        true,
+        |_| {},
+        |ui| {
+            let clip_dur = rona_reel::clip_duration(clip).max(0.2);
+            let base_spd = rona_reel::clip_speed(clip);
+            let graph_w = ui.available_width().max(120.0);
+            let graph_h = 74.0_f32;
+            let (rect, resp) =
+                ui.allocate_exact_size(egui::Vec2::new(graph_w, graph_h), egui::Sense::click_and_drag());
+            let p = ui.painter_at(rect);
+            p.rect_filled(
+                rect,
+                egui::CornerRadius::same(6),
+                egui::Color32::from_rgb(0x13, 0x13, 0x19),
+            );
+            p.rect_stroke(
+                rect,
+                egui::CornerRadius::same(6),
+                egui::Stroke::new(1.0, theme::BORDER),
+                egui::StrokeKind::Inside,
+            );
+
+            // Mapping logaritmik-halus 0.1x..4.5x ke koordinat Y agar 1.0x berada di tengah
+            let speed_to_y = |spd: f64| -> f32 {
+                let norm = ((spd.clamp(0.1, 5.0).ln() - 0.1_f64.ln())
+                    / (5.0_f64.ln() - 0.1_f64.ln())) as f32;
+                rect.max.y - 8.0 - norm * (rect.height() - 16.0)
+            };
+
+            // Garis referensi 1.0x
+            let y_1x = speed_to_y(1.0);
+            p.line_segment(
+                [egui::pos2(rect.min.x + 4.0, y_1x), egui::pos2(rect.max.x - 4.0, y_1x)],
+                egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(0x94, 0xa3, 0xb8, 65)),
+            );
+            p.text(
+                egui::pos2(rect.min.x + 6.0, y_1x - 2.0),
+                egui::Align2::LEFT_BOTTOM,
+                "1x",
+                egui::FontId::proportional(9.0),
+                theme::MUTED_FOREGROUND,
+            );
+
+            // Sampel kurva kecepatan (48 titik)
+            let samples = 48usize;
+            let mut curve_pts = Vec::with_capacity(samples + 1);
+            for i in 0..=samples {
+                let frac = i as f64 / samples as f64;
+                let lt = frac * clip_dur;
+                let sp = rona_core::eval_speed_at(&clip.anim, lt, base_spd);
+                let x = rect.min.x + 4.0 + frac as f32 * (rect.width() - 8.0);
+                curve_pts.push(egui::pos2(x, speed_to_y(sp)));
+            }
+            p.add(egui::Shape::line(
+                curve_pts,
+                egui::Stroke::new(2.0, egui::Color32::from_rgb(0x38, 0xbd, 0xf8)),
+            ));
+
+            // Titik keyframe AnimProp::Speed
+            for kf in &clip.anim.keyframes {
+                if let Some(rona_core::AnimValue::Float(v)) = kf.values.get(&AnimProp::Speed) {
+                    let frac = (kf.time / clip_dur).clamp(0.0, 1.0) as f32;
+                    let x = rect.min.x + 4.0 + frac * (rect.width() - 8.0);
+                    let y = speed_to_y(*v as f64);
+                    p.circle_filled(
+                        egui::pos2(x, y),
+                        3.5,
+                        egui::Color32::from_rgb(0xf5, 0x9e, 0x0b),
+                    );
+                }
+            }
+
+            // Garis playhead aktif (klik/drag grafik untuk melompat ke waktu klip)
+            let ph_frac = (local_t / clip_dur).clamp(0.0, 1.0) as f32;
+            let ph_x = rect.min.x + 4.0 + ph_frac * (rect.width() - 8.0);
+            p.line_segment(
+                [egui::pos2(ph_x, rect.min.y + 3.0), egui::pos2(ph_x, rect.max.y - 3.0)],
+                egui::Stroke::new(1.2, egui::Color32::WHITE),
+            );
+            if resp.clicked() || resp.dragged() {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    let f = ((pos.x - (rect.min.x + 4.0)) / (rect.width() - 8.0).max(1.0))
+                        .clamp(0.0, 1.0) as f64;
+                    actions.seek_to = Some(clip.timing.start + f * clip_dur);
+                }
+            }
+
+            ui.add_space(6.0);
+            let presets = rona_core::SpeedRampPreset::all();
+            for pair in presets.chunks(2) {
+                ui.horizontal(|ui| {
+                    for &preset in pair {
+                        if subtle_button(ui, preset.label()) {
+                            actions.push(ReelCommand::ApplySpeedRampPreset {
+                                track_idx: t_idx,
+                                clip_id: clip.id,
+                                preset,
+                            });
+                        }
+                    }
+                });
+            }
+        },
+    );
+
+    // Bagian Equalizer 3-Band & Gain dB (berlaku untuk klip Audio maupun Video)
+    panel_section(
+        ui,
+        (clip.id, "sec_audio_eq"),
+        "Equalizer (3-Band EQ)",
+        true,
+        |_| {},
+        |ui| {
+            let mut eq = clip.style.audio_eq;
+            let mut eq_changed = false;
+            if stacked_slider_row(ui, "Gain", &mut eq.gain_db, -18.0..=18.0, " dB", 1) {
+                eq_changed = true;
+            }
+            if stacked_slider_row(ui, "Low (Bass)", &mut eq.low_db, -12.0..=12.0, " dB", 1) {
+                eq_changed = true;
+            }
+            if stacked_slider_row(ui, "Mid (Vokal)", &mut eq.mid_db, -12.0..=12.0, " dB", 1) {
+                eq_changed = true;
+            }
+            if stacked_slider_row(ui, "High (Treble)", &mut eq.high_db, -12.0..=12.0, " dB", 1) {
+                eq_changed = true;
+            }
+            ui.add_enabled_ui(!eq.is_neutral(), |ui| {
+                if subtle_button(ui, "Reset EQ") {
+                    eq = rona_core::AudioEq::default();
+                    eq_changed = true;
+                }
+            });
+            if eq_changed {
+                actions.push(ReelCommand::SetClipAudioEq {
+                    track_idx: t_idx,
+                    clip_id: clip.id,
+                    eq,
+                });
+            }
+        },
+    );
+
+    if workspace.is_audio_track(t_idx) {
         panel_section(
             ui,
             (clip.id, "sec_audio_fade"),
@@ -109,8 +296,43 @@ pub(super) fn show(
                     fade_out = fo as f64;
                     changed_audio = true;
                 }
-                if stacked_slider_row(ui, "Pan (L/R)", &mut pan, -1.0..=1.0, "", 2) {
+                let (pan_prev, pan_active, pan_next) =
+                    rona_reel::prop_keyframe_nav(clip, local_t, &AnimProp::Pan);
+                let cur_pan = pan;
+                let (pan_ch, pan_act) = keyframed_number_row(
+                    ui,
+                    "Pan (L/R)",
+                    &mut pan,
+                    -1.0..=1.0,
+                    0.02,
+                    "",
+                    UnitPlacement::End,
+                    2,
+                    KeyframeRowState {
+                        has_prev: pan_prev.is_some(),
+                        has_active: pan_active,
+                        has_next: pan_next.is_some(),
+                    },
+                );
+                if pan_ch {
                     changed_audio = true;
+                }
+                match pan_act {
+                    KeyframeRowAction::Prev => {
+                        if let Some(pt) = pan_prev {
+                            actions.seek_to = Some(clip.timing.start + pt);
+                        }
+                    }
+                    KeyframeRowAction::Next => {
+                        if let Some(nt) = pan_next {
+                            actions.seek_to = Some(clip.timing.start + nt);
+                        }
+                    }
+                    KeyframeRowAction::Toggle => {
+                        actions.toggle_prop_keyframe =
+                            Some((t_idx, clip.id, AnimProp::Pan, cur_pan));
+                    }
+                    KeyframeRowAction::None => {}
                 }
                 if changed_audio {
                     actions.set_audio_fade_pan = Some((t_idx, clip.id, fade_in, fade_out, pan));

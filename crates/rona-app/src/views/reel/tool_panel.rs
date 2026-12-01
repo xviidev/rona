@@ -29,7 +29,7 @@ fn show_section_contents(
         DockSection::Media => panels::media::show(ui, ui_state, actions),
         DockSection::Transition => panels::transition::show(ui, workspace, actions),
         DockSection::Elements => panels::elements::show(ui, ui_state, actions),
-        DockSection::Text => panels::text::show(ui, workspace, actions),
+        DockSection::Text => panels::text::show(ui, ui_state, workspace, actions),
         DockSection::Audio => panels::audio::show(ui, ui_state, workspace, actions),
         DockSection::Document => panels::document::show(ui, workspace, actions),
         DockSection::Projects => panels::projects::show(ui, actions),

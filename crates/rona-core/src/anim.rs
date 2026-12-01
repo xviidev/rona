@@ -74,6 +74,7 @@ pub enum AnimProp {
     CornerRadius,
     Volume,
     Pan,
+    Speed,
     Brightness,
     Contrast,
     Saturation,
@@ -1193,6 +1194,136 @@ fn apply_loop_preset(
     }
 }
 
+/// Preset kurva Speed Ramp populer (seperti CapCut / Premiere Pro).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeedRampPreset {
+    Normal,
+    Montage,
+    Hero,
+    Bullet,
+    FlashIn,
+    FlashOut,
+}
+
+impl SpeedRampPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal (1x)",
+            Self::Montage => "Montage",
+            Self::Hero => "Hero",
+            Self::Bullet => "Bullet",
+            Self::FlashIn => "Flash In",
+            Self::FlashOut => "Flash Out",
+        }
+    }
+
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::Normal,
+            Self::Montage,
+            Self::Hero,
+            Self::Bullet,
+            Self::FlashIn,
+            Self::FlashOut,
+        ]
+    }
+
+    /// Titik kontrol `(norm_t_0_1, speed_multiplier)` untuk preset.
+    pub fn control_points(self) -> &'static [(f64, f32)] {
+        match self {
+            Self::Normal => &[],
+            Self::Montage => &[
+                (0.0, 2.5),
+                (0.28, 0.45),
+                (0.65, 0.45),
+                (1.0, 2.2),
+            ],
+            Self::Hero => &[
+                (0.0, 1.0),
+                (0.22, 3.0),
+                (0.45, 0.35),
+                (0.75, 0.35),
+                (1.0, 1.0),
+            ],
+            Self::Bullet => &[
+                (0.0, 2.8),
+                (0.32, 0.25),
+                (0.68, 0.25),
+                (1.0, 2.8),
+            ],
+            Self::FlashIn => &[(0.0, 4.0), (0.35, 1.0), (1.0, 1.0)],
+            Self::FlashOut => &[(0.0, 1.0), (0.65, 1.0), (1.0, 4.0)],
+        }
+    }
+}
+
+/// Mengecek apakah `anim` memiliki keyframe kecepatan (`AnimProp::Speed`).
+pub fn has_speed_ramp(anim: &RonaAnimation) -> bool {
+    anim.keyframes
+        .iter()
+        .any(|kf| kf.values.contains_key(&AnimProp::Speed))
+}
+
+/// Mengevaluasi kecepatan sesaat (multiplier `0.1..=8.0`) pada waktu lokal `local_t`.
+pub fn eval_speed_at(anim: &RonaAnimation, local_t: f64, base_speed: f64) -> f64 {
+    let base = base_speed.clamp(0.1, 8.0);
+    if !has_speed_ramp(anim) {
+        return base;
+    }
+    let mut pts: Vec<(f64, f64, &EasingKind)> = anim
+        .keyframes
+        .iter()
+        .filter_map(|kf| {
+            kf.values.get(&AnimProp::Speed).and_then(|v| match v {
+                AnimValue::Float(f) => Some((kf.time, (*f as f64).clamp(0.1, 8.0), &kf.easing)),
+                _ => None,
+            })
+        })
+        .collect();
+    if pts.is_empty() {
+        return base;
+    }
+    pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if local_t <= pts[0].0 {
+        return pts[0].1;
+    }
+    if local_t >= pts[pts.len() - 1].0 {
+        return pts[pts.len() - 1].1;
+    }
+    for win in pts.windows(2) {
+        let (t0, v0, ease) = win[0];
+        let (t1, v1, _) = win[1];
+        if local_t >= t0 && local_t <= t1 {
+            let span = (t1 - t0).max(1e-9);
+            let raw = ((local_t - t0) / span).clamp(0.0, 1.0) as f32;
+            let k = apply_easing(ease, raw) as f64;
+            return (v0 + (v1 - v0) * k).clamp(0.1, 8.0);
+        }
+    }
+    base
+}
+
+/// Mengintegrasikan kurva kecepatan `∫_0^local_t speed(τ) dτ` untuk memetakan waktu lokal
+/// timeline menjadi waktu sumber media secara akurat (trapezoidal composite).
+pub fn integrate_speed_curve(anim: &RonaAnimation, local_t: f64, base_speed: f64) -> f64 {
+    let t = local_t.max(0.0);
+    let base = base_speed.clamp(0.1, 8.0);
+    if t <= 1e-9 {
+        return 0.0;
+    }
+    if !has_speed_ramp(anim) {
+        return t * base;
+    }
+    // Resolusi adaptif (~15ms/step, minimal 32 step, maksimal 256 step)
+    let steps = ((t * 64.0).ceil() as usize).clamp(32, 256);
+    let dt = t / steps as f64;
+    let mut sum = 0.5 * (eval_speed_at(anim, 0.0, base) + eval_speed_at(anim, t, base));
+    for i in 1..steps {
+        sum += eval_speed_at(anim, i as f64 * dt, base);
+    }
+    (sum * dt).max(0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1301,5 +1432,30 @@ mod tests {
         assert!((eval_animation(&anim, 3.5, 5.0, &base).x - 100.0).abs() < 1e-3);
         assert!(!anim.is_empty());
         assert!(RonaAnimation::new().is_empty());
+    }
+
+    #[test]
+    fn speed_ramp_eval_and_integration_match_analytic_linear_area() {
+        let mut anim = RonaAnimation::default();
+        // Kecepatan naik linear dari 1.0x di t=0 ke 3.0x di t=2 -> luas tepat = (1+3)/2 * 2 = 4.0s
+        anim.keyframes.push(
+            Keyframe::at(0.0)
+                .with_f32(AnimProp::Speed, 1.0)
+                .with_easing(EasingKind::Linear),
+        );
+        anim.keyframes.push(
+            Keyframe::at(2.0)
+                .with_f32(AnimProp::Speed, 3.0)
+                .with_easing(EasingKind::Linear),
+        );
+        assert!((eval_speed_at(&anim, 1.0, 1.0) - 2.0).abs() < 1e-4);
+        let integrated = integrate_speed_curve(&anim, 2.0, 1.0);
+        assert!(
+            (integrated - 4.0).abs() < 1e-3,
+            "expected ~4.0, got {integrated}"
+        );
+        // Tanpa keyframe kecepatan -> tepat sama dengan t * base_speed
+        let empty = RonaAnimation::default();
+        assert!((integrate_speed_curve(&empty, 3.0, 1.5) - 4.5).abs() < 1e-6);
     }
 }

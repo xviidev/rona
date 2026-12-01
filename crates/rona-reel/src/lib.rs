@@ -1,5 +1,7 @@
 pub mod captions;
 pub use captions::*;
+pub mod history;
+pub use history::{ReelHistory, ReelSnapshot};
 
 #[cfg(feature = "ffmpeg-cli")]
 pub mod export;
@@ -29,9 +31,11 @@ pub enum TrackKind {
     Video,
     Audio,
     Text,
+    Adjustment,
 }
 
 const EXTRA_TRACK_KIND: &str = "track_kind";
+const EXTRA_COMPOUND_SRC_KIND: &str = "compound_src_track_kind";
 
 /// State sesi editor Reel (menyimpan dokumen proyek langsung sebagai `root: Rona`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,6 +50,9 @@ pub struct ReelWorkspace {
     /// Aset tertanam dari arsip `.rona` (font, gambar, shader WGSL) yang dimuat di memori.
     #[serde(skip)]
     pub bundled_assets: HashMap<String, Vec<u8>>,
+    /// Tumpukan riwayat Undo/Redo proyek Reel (tidak disimpan ke file `.rona`).
+    #[serde(skip)]
+    pub history: ReelHistory,
 }
 
 impl Default for ReelWorkspace {
@@ -64,9 +71,9 @@ impl Default for ReelWorkspace {
             });
 
         root.children = vec![
-            make_track("Overlay", TrackKind::Text, 2),
-            make_track("Video Utama", TrackKind::Video, 0),
-            make_track("Audio / Musik", TrackKind::Audio, 1),
+            make_track("Overlay", TrackKind::Text, 30),
+            make_track("Video Utama", TrackKind::Video, 20),
+            make_track("Audio / Musik", TrackKind::Audio, 10),
         ];
 
         Self {
@@ -77,6 +84,7 @@ impl Default for ReelWorkspace {
             selected_track: 1, // Track video utama default
             selected_clip_id: None,
             bundled_assets: HashMap::new(),
+            history: ReelHistory::default(),
         }
     }
 }
@@ -127,6 +135,161 @@ pub fn default_text_body(text: impl Into<String>) -> RonaBody {
         wrap_width: Some(950.0),
         ellipsis: false,
         background: None,
+    })
+}
+
+/// Mengecek apakah node klip merupakan Compound Clip / Pre-Comp (`RonaKind::Group` dengan anak).
+pub fn is_compound_clip(clip: &Rona) -> bool {
+    clip.kind == RonaKind::Group
+        && matches!(clip.body, RonaBody::Empty)
+        && !clip.children.is_empty()
+}
+
+/// Preset starter shader WGSL compute siap pakai untuk `RonaBody::ShaderEffect`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShaderStarterPreset {
+    CrtScanline,
+    RgbGlitch,
+    ColorWash,
+}
+
+impl ShaderStarterPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CrtScanline => "CRT Scanline",
+            Self::RgbGlitch => "RGB Glitch",
+            Self::ColorWash => "Color Wash",
+        }
+    }
+
+    pub fn all() -> &'static [Self] {
+        &[Self::CrtScanline, Self::RgbGlitch, Self::ColorWash]
+    }
+
+    pub fn default_uniforms(self) -> HashMap<String, rona_core::ShaderUniform> {
+        let mut m = HashMap::new();
+        match self {
+            Self::CrtScanline => {
+                m.insert("a_density".to_string(), rona_core::ShaderUniform::Float(2.0));
+                m.insert("b_strength".to_string(), rona_core::ShaderUniform::Float(0.35));
+            }
+            Self::RgbGlitch => {
+                m.insert("a_shift_px".to_string(), rona_core::ShaderUniform::Float(6.0));
+                m.insert("b_speed".to_string(), rona_core::ShaderUniform::Float(4.0));
+            }
+            Self::ColorWash => {
+                m.insert("a_tint".to_string(), rona_core::ShaderUniform::Color("#38bdf8ff".to_string()));
+            }
+        }
+        m
+    }
+
+    pub fn wgsl(self) -> &'static str {
+        match self {
+            Self::CrtScanline => r#"
+@group(0) @binding(0) var<storage, read_write> pixels: array<u32>;
+@group(0) @binding(1) var<uniform> params: vec4<f32>;
+@group(0) @binding(2) var<uniform> extra: array<vec4<f32>, 4>;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(params.x);
+    let h = u32(params.y);
+    if (gid.x >= w || gid.y >= h) { return; }
+    let idx = gid.y * w + gid.x;
+    let px = pixels[idx];
+    let r = f32(px & 255u) / 255.0;
+    let g = f32((px >> 8u) & 255u) / 255.0;
+    let b = f32((px >> 16u) & 255u) / 255.0;
+    let a = (px >> 24u) & 255u;
+    let density = max(extra[0].x, 0.25);
+    let strength = clamp(extra[0].y, 0.0, 1.0) * params.w;
+    let scan = 0.5 + 0.5 * sin(f32(gid.y) * density + params.z * 6.0);
+    let mul = 1.0 - strength * (1.0 - scan);
+    let nr = u32(clamp(r * mul, 0.0, 1.0) * 255.0);
+    let ng = u32(clamp(g * mul, 0.0, 1.0) * 255.0);
+    let nb = u32(clamp(b * mul, 0.0, 1.0) * 255.0);
+    pixels[idx] = nr | (ng << 8u) | (nb << 16u) | (a << 24u);
+}
+"#,
+            Self::RgbGlitch => r#"
+@group(0) @binding(0) var<storage, read_write> pixels: array<u32>;
+@group(0) @binding(1) var<uniform> params: vec4<f32>;
+@group(0) @binding(2) var<uniform> extra: array<vec4<f32>, 4>;
+@group(0) @binding(3) var<storage, read> aux: array<u32>;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = i32(params.x);
+    let h = i32(params.y);
+    if (i32(gid.x) >= w || i32(gid.y) >= h) { return; }
+    let shift = i32(extra[0].x * sin(params.z * extra[0].y + f32(gid.y) * 0.03) * params.w);
+    let xr = clamp(i32(gid.x) + shift, 0, w - 1);
+    let xb = clamp(i32(gid.x) - shift, 0, w - 1);
+    let row = i32(gid.y) * w;
+    let pr = aux[u32(row + xr)];
+    let pg = aux[u32(row + i32(gid.x))];
+    let pb = aux[u32(row + xb)];
+    pixels[u32(row + i32(gid.x))] = (pr & 255u) | (pg & 0x0000FF00u) | (pb & 0x00FF0000u) | (pg & 0xFF000000u);
+}
+"#,
+            Self::ColorWash => r#"
+@group(0) @binding(0) var<storage, read_write> pixels: array<u32>;
+@group(0) @binding(1) var<uniform> params: vec4<f32>;
+@group(0) @binding(2) var<uniform> extra: array<vec4<f32>, 4>;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(params.x);
+    let h = u32(params.y);
+    if (gid.x >= w || gid.y >= h) { return; }
+    let idx = gid.y * w + gid.x;
+    let px = pixels[idx];
+    let src = vec3<f32>(
+        f32(px & 255u) / 255.0,
+        f32((px >> 8u) & 255u) / 255.0,
+        f32((px >> 16u) & 255u) / 255.0,
+    );
+    let a = (px >> 24u) & 255u;
+    let tint = extra[0].xyz;
+    let m = clamp(params.w * extra[0].w * 0.5, 0.0, 1.0);
+    let out = mix(src, tint, m);
+    let nr = u32(clamp(out.x, 0.0, 1.0) * 255.0);
+    let ng = u32(clamp(out.y, 0.0, 1.0) * 255.0);
+    let nb = u32(clamp(out.z, 0.0, 1.0) * 255.0);
+    pixels[idx] = nr | (ng << 8u) | (nb << 16u) | (a << 24u);
+}
+"#,
+        }
+    }
+}
+
+/// Membuat node klip efek shader WGSL berbasis `RonaBody::ShaderEffect`.
+pub fn new_shader_effect_clip(preset: ShaderStarterPreset, duration: f64) -> Rona {
+    Rona::new(
+        RonaKind::Clip,
+        preset.label(),
+        RonaBody::ShaderEffect {
+            name: preset.label().to_string(),
+            wgsl_rel_path: None,
+            wgsl_inline: Some(preset.wgsl().to_string()),
+            uniforms: preset.default_uniforms(),
+            mix: 1.0,
+        },
+    )
+    .with_timing(RonaTiming {
+        start: 0.0,
+        duration: Some(duration.max(0.2)),
+        ..Default::default()
+    })
+}
+
+/// Membuat node klip Adjustment Layer berbasis `RonaBody::Adjustment`.
+pub fn new_adjustment_clip(name: impl Into<String>, duration: f64) -> Rona {
+    Rona::new(RonaKind::Clip, name, RonaBody::Adjustment).with_timing(RonaTiming {
+        start: 0.0,
+        duration: Some(duration.max(0.2)),
+        ..Default::default()
     })
 }
 
@@ -414,7 +577,7 @@ pub fn active_transition_info_at(
     time: f64,
 ) -> Option<ActiveTransitionInfo> {
     let any_track_solo = workspace.root.children.iter().any(|t| t.timing.solo);
-    let video_track = workspace.track(1)?;
+    let video_track = workspace.primary_video_track_idx().and_then(|i| workspace.track(i))?;
     if !video_track.timing.visible || (any_track_solo && !video_track.timing.solo) {
         return None;
     }
@@ -471,7 +634,8 @@ pub fn set_boundary_transition(
     direction_deg: f32,
     easing: EasingKind,
 ) -> Option<Uuid> {
-    let track = workspace.track_mut(1)?;
+    let v_idx = workspace.primary_video_track_idx()?;
+    let track = workspace.track_mut(v_idx)?;
     let dur_a = track
         .children
         .iter()
@@ -783,15 +947,45 @@ pub fn toggle_clip_prop_keyframe(clip: &mut Rona, local_t: f64, prop: AnimProp, 
     clip.anim.keyframes.sort_by(|a, b| a.time.total_cmp(&b.time));
 }
 
+/// Mengembalikan kecepatan efektif klip pada waktu timeline `timeline_time` (mendukung kurva Speed Ramp).
+pub fn clip_speed_at(clip: &Rona, timeline_time: f64) -> f64 {
+    let dur = clip_duration(clip);
+    let local_t = (timeline_time - clip.timing.start).clamp(0.0, dur);
+    rona_core::eval_speed_at(&clip.anim, local_t, clip_speed(clip))
+}
+
+/// Menerapkan preset Speed Ramp (`Normal`, `Montage`, `Hero`, `Bullet`, `FlashIn`, `FlashOut`) pada klip.
+pub fn apply_speed_ramp_preset(clip: &mut Rona, preset: rona_core::SpeedRampPreset) {
+    // Hapus keyframe AnimProp::Speed sebelumnya
+    for kf in &mut clip.anim.keyframes {
+        kf.values.remove(&AnimProp::Speed);
+    }
+    clip.anim.keyframes.retain(|kf| !kf.values.is_empty());
+
+    let pts = preset.control_points();
+    if pts.is_empty() {
+        set_clip_speed(clip, 1.0);
+        return;
+    }
+    let dur = clip_duration(clip).max(0.2);
+    for &(norm_t, spd) in pts {
+        let local_t = (norm_t.clamp(0.0, 1.0) * dur).clamp(0.0, dur);
+        upsert_prop_keyframe(clip, local_t, AnimProp::Speed, spd.clamp(0.1, 8.0));
+    }
+    set_clip_speed(clip, 1.0);
+}
+
 pub fn clip_source_timestamp(clip: &Rona, timeline_time: f64) -> f64 {
     let dur = clip_duration(clip);
     let offset = (timeline_time - clip.timing.start).clamp(0.0, dur);
     let in_pt = clip_in_point(clip);
     let spd = clip_speed(clip);
     if clip_reversed(clip) {
-        in_pt + ((dur - offset).max(0.0) * spd)
+        let rel = rona_core::integrate_speed_curve(&clip.anim, (dur - offset).max(0.0), spd);
+        in_pt + rel
     } else {
-        in_pt + (offset * spd)
+        let rel = rona_core::integrate_speed_curve(&clip.anim, offset, spd);
+        in_pt + rel
     }
 }
 
@@ -803,6 +997,322 @@ pub fn clip_contains_time(clip: &Rona, timeline_time: f64) -> bool {
 impl ReelWorkspace {
     pub fn tracks(&self) -> &[Rona] {
         &self.root.children
+    }
+
+    /// Mengembalikan indeks track Video utama (pertama dengan `TrackKind::Video`).
+    pub fn primary_video_track_idx(&self) -> Option<usize> {
+        self.root
+            .children
+            .iter()
+            .position(|t| track_kind(t) == TrackKind::Video)
+    }
+
+    /// Mengembalikan indeks track Overlay/Teks utama (pertama dengan `TrackKind::Text`).
+    pub fn primary_overlay_track_idx(&self) -> Option<usize> {
+        self.root
+            .children
+            .iter()
+            .position(|t| track_kind(t) == TrackKind::Text)
+    }
+
+    /// Mengembalikan indeks track Audio utama (pertama dengan `TrackKind::Audio`).
+    pub fn primary_audio_track_idx(&self) -> Option<usize> {
+        self.root
+            .children
+            .iter()
+            .position(|t| track_kind(t) == TrackKind::Audio)
+    }
+
+    /// Mengembalikan indeks track Adjustment pertama (jika ada).
+    pub fn primary_adjustment_track_idx(&self) -> Option<usize> {
+        self.root
+            .children
+            .iter()
+            .position(|t| track_kind(t) == TrackKind::Adjustment)
+    }
+
+    pub fn track_kind_at(&self, track_idx: usize) -> Option<TrackKind> {
+        self.track(track_idx).map(track_kind)
+    }
+
+    pub fn is_video_track(&self, track_idx: usize) -> bool {
+        self.track_kind_at(track_idx) == Some(TrackKind::Video)
+    }
+
+    pub fn is_audio_track(&self, track_idx: usize) -> bool {
+        self.track_kind_at(track_idx) == Some(TrackKind::Audio)
+    }
+
+    pub fn is_overlay_track(&self, track_idx: usize) -> bool {
+        matches!(
+            self.track_kind_at(track_idx),
+            Some(TrackKind::Text | TrackKind::Adjustment)
+        )
+    }
+
+    /// Menyelaraskan `z_index` seluruh track agar urutan atas-ke-bawah di timeline selalu identik
+    /// dengan urutan komposit depan-ke-belakang di `evaluate_rona` (track paling atas = z_index tertinggi).
+    pub fn sync_track_z_indices(&mut self) {
+        let total = self.root.children.len() as i32;
+        for (idx, tr) in self.root.children.iter_mut().enumerate() {
+            tr.timing.z_index = (total - idx as i32) * 10;
+        }
+    }
+
+    /// Menambahkan track baru pada posisi z-order yang sesuai dengan `TrackKind`, lalu mengembalikan indeks barunya.
+    pub fn add_track(&mut self, name: impl Into<String>, kind: TrackKind) -> usize {
+        let insert_idx = match kind {
+            TrackKind::Adjustment | TrackKind::Text => 0,
+            TrackKind::Video => self
+                .primary_video_track_idx()
+                .unwrap_or(self.root.children.len()),
+            TrackKind::Audio => self.root.children.len(),
+        };
+        let track = make_track(name, kind, 0);
+        self.root.children.insert(insert_idx, track);
+        if self.selected_track >= insert_idx {
+            self.selected_track = (self.selected_track + 1).min(self.root.children.len() - 1);
+        }
+        self.sync_track_z_indices();
+        insert_idx
+    }
+
+    /// Menghapus track pada `track_idx`. Melindungi track Video terakhir agar proyek tetap valid.
+    pub fn remove_track(&mut self, track_idx: usize) -> bool {
+        let Some(kind) = self.track_kind_at(track_idx) else {
+            return false;
+        };
+        if kind == TrackKind::Video {
+            let video_count = self
+                .root
+                .children
+                .iter()
+                .filter(|t| track_kind(t) == TrackKind::Video)
+                .count();
+            if video_count <= 1 {
+                return false;
+            }
+        }
+        let removed = self.root.children.remove(track_idx);
+        if let Some(sel_id) = self.selected_clip_id {
+            if removed.children.iter().any(|c| c.id == sel_id) {
+                self.selected_clip_id = None;
+            }
+        }
+        if self.root.children.is_empty() {
+            self.selected_track = 0;
+        } else if self.selected_track == track_idx {
+            self.selected_track = track_idx.min(self.root.children.len() - 1);
+        } else if self.selected_track > track_idx {
+            self.selected_track -= 1;
+        }
+        self.sync_track_z_indices();
+        self.recalculate_duration();
+        true
+    }
+
+    pub fn toggle_track_visible(&mut self, track_idx: usize) -> bool {
+        if let Some(tr) = self.root.children.get_mut(track_idx) {
+            tr.timing.visible = !tr.timing.visible;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn toggle_track_locked(&mut self, track_idx: usize) -> bool {
+        if let Some(tr) = self.root.children.get_mut(track_idx) {
+            tr.timing.locked = !tr.timing.locked;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn toggle_track_solo(&mut self, track_idx: usize) -> bool {
+        if let Some(tr) = self.root.children.get_mut(track_idx) {
+            tr.timing.solo = !tr.timing.solo;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Memindahkan klip antar track sekaligus mengatur `timing.start`.
+    pub fn move_clip_to_track(
+        &mut self,
+        from_track: usize,
+        clip_id: Uuid,
+        to_track: usize,
+        new_start: f64,
+    ) -> bool {
+        if from_track >= self.root.children.len() || to_track >= self.root.children.len() {
+            return false;
+        }
+        if from_track == to_track {
+            return self.move_clip(from_track, clip_id, new_start);
+        }
+        let pos = self.root.children[from_track]
+            .children
+            .iter()
+            .position(|c| c.id == clip_id);
+        let Some(pos) = pos else {
+            return false;
+        };
+        let mut clip = self.root.children[from_track].children.remove(pos);
+        clip.timing.start = new_start.max(0.0);
+        self.root.children[to_track].children.push(clip);
+        if self.selected_clip_id == Some(clip_id) {
+            self.selected_track = to_track;
+        }
+        if self.primary_video_track_idx() == Some(from_track)
+            || self.primary_video_track_idx() == Some(to_track)
+        {
+            self.pack_video_track();
+        }
+        self.recalculate_duration();
+        true
+    }
+
+    /// Menggabungkan satu atau lebih klip (lintas maupun sesama track) menjadi satu Compound Clip / Pre-Comp.
+    /// Mengembalikan `(target_track_idx, compound_clip_id)` jika berhasil.
+    pub fn create_compound_clip(
+        &mut self,
+        clip_ids: &[Uuid],
+        name: impl Into<String>,
+    ) -> Option<(usize, Uuid)> {
+        if clip_ids.is_empty() {
+            return None;
+        }
+        let mut unique_ids: Vec<Uuid> = Vec::new();
+        for &id in clip_ids {
+            if !unique_ids.contains(&id) {
+                unique_ids.push(id);
+            }
+        }
+
+        let mut collected: Vec<(usize, TrackKind, i32, Rona)> = Vec::new();
+        for (t_idx, tr) in self.root.children.iter().enumerate() {
+            let kind = track_kind(tr);
+            let z = tr.timing.z_index;
+            for clip in &tr.children {
+                if unique_ids.contains(&clip.id)
+                    && !matches!(clip.body, RonaBody::Transition { .. })
+                {
+                    collected.push((t_idx, kind, z, clip.clone()));
+                }
+            }
+        }
+        if collected.is_empty() {
+            return None;
+        }
+
+        let min_start = collected
+            .iter()
+            .map(|(_, _, _, c)| c.timing.start)
+            .fold(f64::INFINITY, f64::min);
+        let max_end = collected
+            .iter()
+            .map(|(_, _, _, c)| c.timing.start + clip_duration(c))
+            .fold(0.0_f64, f64::max);
+        let comp_dur = (max_end - min_start).max(0.2);
+
+        let removed_ids: Vec<Uuid> = collected.iter().map(|(_, _, _, c)| c.id).collect();
+        let primary_v = self.primary_video_track_idx();
+        let mut touched_primary_video = false;
+        for (t_idx, tr) in self.root.children.iter_mut().enumerate() {
+            let before = tr.children.len();
+            tr.children.retain(|c| !removed_ids.contains(&c.id));
+            if tr.children.len() != before && primary_v == Some(t_idx) {
+                touched_primary_video = true;
+            }
+        }
+
+        let mut children: Vec<Rona> = Vec::with_capacity(collected.len());
+        for (_, kind, tr_z, mut clip) in collected {
+            clip.timing.start = (clip.timing.start - min_start).max(0.0);
+            clip.timing.z_index = tr_z;
+            if let Ok(val) = serde_json::to_value(kind) {
+                clip.extra.insert(EXTRA_COMPOUND_SRC_KIND.to_string(), val);
+            }
+            children.push(clip);
+        }
+
+        let mut comp = Rona::new(RonaKind::Group, name, RonaBody::Empty).with_timing(RonaTiming {
+            start: min_start.max(0.0),
+            duration: Some(comp_dur),
+            ..Default::default()
+        });
+        comp.children = children;
+        let comp_id = comp.id;
+
+        let target_track = self
+            .primary_overlay_track_idx()
+            .unwrap_or_else(|| self.add_track("Overlay", TrackKind::Text));
+        if let Some(tr) = self.root.children.get_mut(target_track) {
+            tr.children.push(comp);
+        }
+        if touched_primary_video {
+            self.pack_video_track();
+        }
+        self.selected_track = target_track;
+        self.selected_clip_id = Some(comp_id);
+        self.recalculate_duration();
+        Some((target_track, comp_id))
+    }
+
+    /// Menguraikan Compound Clip kembali ke klip-klip aslinya pada track yang sesuai.
+    pub fn ungroup_compound_clip(&mut self, track_idx: usize, clip_id: Uuid) -> Option<Vec<Uuid>> {
+        let tr = self.root.children.get_mut(track_idx)?;
+        let pos = tr
+            .children
+            .iter()
+            .position(|c| c.id == clip_id && is_compound_clip(c))?;
+        let comp = tr.children.remove(pos);
+        let base_start = comp.timing.start;
+        let mut restored_ids = Vec::with_capacity(comp.children.len());
+        let mut first_target: Option<(usize, Uuid)> = None;
+        let mut touched_primary_video = false;
+
+        for mut child in comp.children {
+            let src_kind = child
+                .extra
+                .remove(EXTRA_COMPOUND_SRC_KIND)
+                .and_then(|v| serde_json::from_value::<TrackKind>(v).ok());
+            child.timing.start = (base_start + child.timing.start).max(0.0);
+            let target_idx = match src_kind {
+                Some(TrackKind::Video) => self.primary_video_track_idx().unwrap_or(track_idx),
+                Some(TrackKind::Audio) => self.primary_audio_track_idx().unwrap_or(track_idx),
+                Some(TrackKind::Adjustment) => {
+                    self.primary_adjustment_track_idx().unwrap_or(track_idx)
+                }
+                Some(TrackKind::Text) => self.primary_overlay_track_idx().unwrap_or(track_idx),
+                None => track_idx,
+            };
+            let cid = child.id;
+            if self.primary_video_track_idx() == Some(target_idx) {
+                touched_primary_video = true;
+            }
+            if let Some(dest) = self.root.children.get_mut(target_idx) {
+                dest.children.push(child);
+                restored_ids.push(cid);
+                if first_target.is_none() {
+                    first_target = Some((target_idx, cid));
+                }
+            }
+        }
+
+        if touched_primary_video {
+            self.pack_video_track();
+        }
+        if let Some((t_idx, cid)) = first_target {
+            self.selected_track = t_idx;
+            self.selected_clip_id = Some(cid);
+        } else {
+            self.selected_clip_id = None;
+        }
+        self.recalculate_duration();
+        Some(restored_ids)
     }
 
     pub fn tracks_mut(&mut self) -> &mut Vec<Rona> {
@@ -907,7 +1417,7 @@ impl ReelWorkspace {
 
         let left_duration = split_time - original.timing.start;
         let right_duration = orig_dur - left_duration;
-        let right_in_point = clip_in_point(original) + (left_duration * clip_speed(original));
+        let right_in_point = clip_in_point(original) + rona_core::integrate_speed_curve(&original.anim, left_duration, clip_speed(original));
 
         let mut left_clip = original.clone();
         left_clip.timing.duration = Some(left_duration);
@@ -978,7 +1488,10 @@ impl ReelWorkspace {
     /// Merapatkan semua klip Video & Image di Track 1 secara magnetik agar tidak ada celah kosong,
     /// sekaligus menyelaraskan/membersihkan node Transition yang terkait.
     pub fn pack_video_track(&mut self) {
-        if let Some(track) = self.root.children.get_mut(1) {
+        let Some(v_idx) = self.primary_video_track_idx() else {
+            return;
+        };
+        if let Some(track) = self.root.children.get_mut(v_idx) {
             let mut visuals: Vec<Rona> = Vec::new();
             let mut transitions: Vec<Rona> = Vec::new();
             let mut others: Vec<Rona> = Vec::new();
@@ -1007,13 +1520,14 @@ impl ReelWorkspace {
 
     /// Menghapus klip berdasarkan ID (termasuk membersihkan transisi yatim pada Track 1).
     pub fn delete_clip(&mut self, track_idx: usize, clip_id: Uuid) -> bool {
+        let is_primary_video = self.primary_video_track_idx() == Some(track_idx);
         if let Some(track) = self.root.children.get_mut(track_idx) {
             let initial_len = track.children.len();
             track.children.retain(|c| {
                 if c.id == clip_id {
                     return false;
                 }
-                if track_idx == 1 {
+                if is_primary_video {
                     if let RonaBody::Transition {
                         target_a, target_b, ..
                     } = &c.body
@@ -1026,7 +1540,7 @@ impl ReelWorkspace {
                 true
             });
             if track.children.len() != initial_len {
-                if track_idx == 1 {
+                if is_primary_video {
                     self.pack_video_track();
                 }
                 self.recalculate_duration();
@@ -1051,7 +1565,7 @@ impl ReelWorkspace {
         dup_clip.anim.keyframes.clear();
 
         track.children.insert(clip_pos + 1, dup_clip);
-        if track_idx == 1 {
+        if self.primary_video_track_idx() == Some(track_idx) {
             self.pack_video_track();
         }
         self.recalculate_duration();
@@ -1068,7 +1582,7 @@ impl ReelWorkspace {
             }
         }
         if moved {
-            if track_idx == 1 {
+            if self.primary_video_track_idx() == Some(track_idx) {
                 self.pack_video_track();
             }
             self.recalculate_duration();
@@ -1079,7 +1593,10 @@ impl ReelWorkspace {
     /// Memindahkan urutan klip Video/Image pada Track 1 ke indeks target lalu merapatkan posisi secara magnetik
     /// dan menyelaraskan/membersihkan transisi yatim.
     pub fn reorder_video_clip(&mut self, clip_id: Uuid, target_index: usize) -> bool {
-        let Some(track) = self.root.children.get_mut(1) else {
+        let Some(v_idx) = self.primary_video_track_idx() else {
+            return false;
+        };
+        let Some(track) = self.root.children.get_mut(v_idx) else {
             return false;
         };
         let mut visuals: Vec<Rona> = Vec::new();
@@ -1140,7 +1657,7 @@ impl ReelWorkspace {
             }
         }
         if trimmed {
-            if track_idx == 1 {
+            if self.primary_video_track_idx() == Some(track_idx) {
                 self.pack_video_track();
             }
             self.recalculate_duration();
@@ -1201,7 +1718,94 @@ impl ReelWorkspace {
             selected_track: 1,
             selected_clip_id: None,
             bundled_assets: pkg.assets,
+            history: ReelHistory::default(),
         })
+    }
+
+    /// Mengambil snapshot keadaan dokumen saat ini untuk disimpan ke riwayat Undo/Redo.
+    fn capture_snapshot(&self, label: impl Into<String>) -> ReelSnapshot {
+        ReelSnapshot {
+            label: label.into(),
+            root: self.root.clone(),
+            selected_track: self.selected_track,
+            selected_clip_id: self.selected_clip_id,
+        }
+    }
+
+    /// Memulihkan dokumen dan seleksi klip secara aman dari snapshot.
+    fn restore_snapshot(&mut self, snap: ReelSnapshot) {
+        self.root = snap.root;
+        let track_count = self.root.children.len();
+        if track_count == 0 {
+            self.selected_track = 0;
+            self.selected_clip_id = None;
+        } else {
+            self.selected_track = snap.selected_track.min(track_count - 1);
+            if let Some(cid) = snap.selected_clip_id {
+                if let Some((t_idx, _)) = self.find_clip(cid) {
+                    self.selected_track = t_idx;
+                    self.selected_clip_id = Some(cid);
+                } else {
+                    self.selected_clip_id = None;
+                }
+            } else {
+                self.selected_clip_id = None;
+            }
+        }
+        let max_dur = self.duration();
+        if self.current_time > max_dur {
+            self.current_time = max_dur;
+        }
+    }
+
+    /// Menyimpan titik Undo diskrit sebelum melakukan mutasi proyek.
+    pub fn push_undo(&mut self, label: impl Into<String>) {
+        let snap = self.capture_snapshot(label);
+        self.history.push(snap);
+    }
+
+    /// Menyimpan titik Undo dengan coalescing untuk aksi kontinu (slider/drag/typing).
+    pub fn push_undo_coalesced(&mut self, label: impl Into<String>, coalesce_key: &str) {
+        let snap = self.capture_snapshot(label);
+        self.history.push_coalesced(snap, coalesce_key);
+    }
+
+    /// Mengurungkan perubahan terakhir dan mengembalikan label aksi yang diurungkan.
+    pub fn undo(&mut self) -> Option<String> {
+        let current = self.capture_snapshot("");
+        let prev = self.history.undo(current)?;
+        let label = prev.label.clone();
+        self.restore_snapshot(prev);
+        Some(label)
+    }
+
+    /// Mengulangi perubahan yang baru diurungkan dan mengembalikan label aksinya.
+    pub fn redo(&mut self) -> Option<String> {
+        let current = self.capture_snapshot("");
+        let next = self.history.redo(current)?;
+        let label = next.label.clone();
+        self.restore_snapshot(next);
+        Some(label)
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.history.can_undo()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.history.can_redo()
+    }
+
+    pub fn undo_label(&self) -> Option<&str> {
+        self.history.undo_label()
+    }
+
+    pub fn redo_label(&self) -> Option<&str> {
+        self.history.redo_label()
+    }
+
+    pub fn clear_history(&mut self) {
+        self.history.clear();
     }
 }
 
@@ -1293,5 +1897,115 @@ mod tests {
         assert!((v_after[0].timing.start - 0.0).abs() < 1e-6);
         assert_eq!(v_after[1].id, left_id);
         assert!((v_after[1].timing.start - clip_duration(&v_after[0])).abs() < 1e-6);
+    }
+
+    #[test]
+    fn workspace_undo_redo_restores_clips_and_selection() {
+        let mut ws = ReelWorkspace::default();
+        assert!(!ws.can_undo());
+        assert!(!ws.can_redo());
+
+        ws.push_undo("Tambah Klip Video");
+        let cid = ws.add_clip(1, new_video_clip("Scene1.mp4", None, 4.0));
+        ws.selected_track = 1;
+        ws.selected_clip_id = Some(cid);
+        assert_eq!(ws.track(1).unwrap().children.len(), 1);
+
+        ws.push_undo("Potong Klip");
+        let (_l, r) = ws.split_clip(1, cid, 2.0).expect("split ok");
+        ws.selected_clip_id = Some(r);
+        assert_eq!(ws.track(1).unwrap().children.len(), 2);
+        assert_eq!(ws.undo_label(), Some("Potong Klip"));
+
+        // Undo potong klip -> kembali ke 1 klip dengan seleksi cid
+        assert_eq!(ws.undo().as_deref(), Some("Potong Klip"));
+        assert_eq!(ws.track(1).unwrap().children.len(), 1);
+        assert_eq!(ws.selected_clip_id, Some(cid));
+        assert_eq!(ws.redo_label(), Some("Potong Klip"));
+
+        // Undo tambah klip -> kembali kosong tanpa seleksi
+        assert_eq!(ws.undo().as_deref(), Some("Tambah Klip Video"));
+        assert_eq!(ws.track(1).unwrap().children.len(), 0);
+        assert_eq!(ws.selected_clip_id, None);
+        assert!(!ws.can_undo());
+
+        // Redo 2x -> kembali ke 2 klip dengan seleksi r
+        assert_eq!(ws.redo().as_deref(), Some("Tambah Klip Video"));
+        assert_eq!(ws.track(1).unwrap().children.len(), 1);
+        assert_eq!(ws.redo().as_deref(), Some("Potong Klip"));
+        assert_eq!(ws.track(1).unwrap().children.len(), 2);
+        assert_eq!(ws.selected_clip_id, Some(r));
+        assert!(!ws.can_redo());
+    }
+
+    #[test]
+    fn dynamic_multi_track_and_adjustment_layer_lifecycle() {
+        let mut ws = ReelWorkspace::default();
+        assert_eq!(ws.tracks().len(), 3);
+        assert_eq!(ws.primary_video_track_idx(), Some(1));
+
+        // Tambah Adjustment track di posisi paling atas (indeks 0) -> Video utama bergeser ke indeks 2
+        let adj_t = ws.add_track("Adjustment 1", TrackKind::Adjustment);
+        assert_eq!(adj_t, 0);
+        assert_eq!(ws.tracks().len(), 4);
+        assert_eq!(ws.primary_video_track_idx(), Some(2));
+        assert!(ws.track(0).unwrap().timing.z_index > ws.track(2).unwrap().timing.z_index);
+
+        let mut adj_clip = new_adjustment_clip("Grade Sinematik", 4.0);
+        adj_clip.style.set_color_adjust(Some(rona_core::ColorAdjust {
+            contrast: 1.2,
+            saturation: 1.15,
+            ..Default::default()
+        }));
+        let adj_id = ws.add_clip(adj_t, adj_clip);
+        assert!(ws.find_clip(adj_id).is_some());
+
+        // Evaluasi plan memuat ResolvedNodeBody::Adjustment
+        let plan = ws.evaluate_at(1.0);
+        assert!(plan
+            .items
+            .iter()
+            .any(|it| matches!(it.body, rona_core::ResolvedNodeBody::Adjustment)));
+
+        // Tambah Audio track baru & pastikan tidak bisa menghapus Video track terakhir
+        let audio2 = ws.add_track("SFX", TrackKind::Audio);
+        assert_eq!(ws.track_kind_at(audio2), Some(TrackKind::Audio));
+        assert!(!ws.remove_track(ws.primary_video_track_idx().unwrap()));
+
+        // Hapus Adjustment track -> Video utama kembali ke indeks 1
+        assert!(ws.remove_track(adj_t));
+        assert_eq!(ws.primary_video_track_idx(), Some(1));
+    }
+
+    #[test]
+    fn compound_clip_create_evaluate_and_ungroup_roundtrip() {
+        let mut ws = ReelWorkspace::default();
+        let t1_id = ws.add_clip(0, new_text_clip("Judul", default_text_body("Judul"), 3.0));
+        assert!(ws.move_clip(0, t1_id, 1.0));
+
+        let t2_id = ws.add_clip(0, new_text_clip("Subjudul", default_text_body("Subjudul"), 2.0));
+        assert!(ws.move_clip(0, t2_id, 2.5));
+
+        let (comp_track, comp_id) = ws
+            .create_compound_clip(&[t1_id, t2_id], "Intro Pre-Comp")
+            .expect("create compound clip");
+        let (_, comp) = ws.find_clip(comp_id).expect("compound exists");
+        assert!(is_compound_clip(comp));
+        assert!((comp.timing.start - 1.0).abs() < 1e-6);
+        assert!((clip_duration(comp) - 3.5).abs() < 1e-6);
+        assert_eq!(comp.children.len(), 2);
+
+        let plan = ws.evaluate_at(3.0);
+        assert!(plan.items.len() >= 2);
+
+        let restored = ws
+            .ungroup_compound_clip(comp_track, comp_id)
+            .expect("ungroup ok");
+        assert_eq!(restored.len(), 2);
+        assert!(ws.find_clip(comp_id).is_none());
+        let (_, r1) = ws.find_clip(t1_id).expect("t1 restored");
+        let (_, r2) = ws.find_clip(t2_id).expect("t2 restored");
+        assert!((r1.timing.start - 1.0).abs() < 1e-6);
+        assert!((r2.timing.start - 2.5).abs() < 1e-6);
     }
 }

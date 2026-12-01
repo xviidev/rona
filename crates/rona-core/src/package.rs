@@ -131,6 +131,13 @@ pub fn default_elements_dir() -> Option<PathBuf> {
         .map(|b| PathBuf::from(b).join("Evetry").join("Rona").join("elements"))
 }
 
+/// Direktori default pustaka template `.rona` buatan pengguna (`%APPDATA%/Evetry/Rona/templates`).
+pub fn default_templates_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|b| PathBuf::from(b).join("Evetry").join("Rona").join("templates"))
+}
+
 fn is_safe_rel_path(path: &str) -> bool {
     !path.is_empty()
         && !path.starts_with('/')

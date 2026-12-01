@@ -8,7 +8,7 @@ pub mod style;
 pub mod tree;
 
 pub use anim::{
-    apply_easing, eval_animation, eval_keyframes, resolve_loop_time, AnimProp, AnimValue,
+    apply_easing, eval_speed_at, has_speed_ramp, integrate_speed_curve, SpeedRampPreset, eval_animation, eval_keyframes, resolve_loop_time, AnimProp, AnimValue,
     EasingKind, EvalTransform, Keyframe, LoopMode, MotionPreset, MotionPresetKind, RonaAnimation,
 };
 pub use helpers::{
@@ -21,7 +21,7 @@ pub use node::{
     TextBackground, TextBackgroundMode, TextDoc, TextSpan, TransitionKind, VerticalAlign,
 };
 pub use package::{
-    default_elements_dir, default_rona_dir, load_rona, load_rona_bytes, save_rona, save_rona_bytes,
+    default_elements_dir, default_rona_dir, default_templates_dir, load_rona, load_rona_bytes, save_rona, save_rona_bytes,
     scan_rona_dir, RonaManifest, RonaPackage, RonaTarget, CURRENT_SCHEMA_VERSION, RONA_EXTENSION,
 };
 pub use presets::{ColorPaletteSpec, CANVAS_PRESETS, COLOR_PALETTES, DEFAULT_FONT_FAMILIES};
@@ -32,7 +32,7 @@ pub use render::{
 };
 pub use serde_json;
 pub use style::{
-    format_rgba_hex, lerp_hex_color, parse_hex_rgba, Bindable, BlendMode, ColorAdjust, CropRect,
+    format_rgba_hex, lerp_hex_color, parse_hex_rgba, AudioEq, Bindable, BlendMode, ColorAdjust, CropRect,
     DropShadow, FilterEffect, GradientStop, InnerShadow, InputDef, InputKind, RichTextFeatures, LineCap, LineJoin,
     MaskCombineMode, MaskKind, MaskSpec, Paint, RonaStyle, StrokeAlign, StrokeSpec,
 };

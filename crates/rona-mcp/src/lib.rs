@@ -1,3 +1,5 @@
+mod timeline_tools;
+
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::atomic::AtomicBool;
@@ -92,6 +94,14 @@ impl RonaMcpSession {
             "create_text_or_template" => self.tool_create_text_or_template(&args),
             "list_ai_providers" => self.tool_list_ai_providers(&args),
             "run_ai_task" => self.tool_run_ai_task(&args),
+            "add_track" => self.tool_add_track(&args),
+            "set_track_state" => self.tool_set_track_state(&args),
+            "add_adjustment_layer" => self.tool_add_adjustment_layer(&args),
+            "set_speed_ramp" => self.tool_set_speed_ramp(&args),
+            "create_compound_clip" => self.tool_create_compound_clip(&args),
+            "ungroup_compound_clip" => self.tool_ungroup_compound_clip(&args),
+            "set_track_matte" => self.tool_set_track_matte(&args),
+            "update_shader_uniforms" => self.tool_update_shader_uniforms(&args),
             "render_preview_frame" => self.tool_render_preview_frame(&args),
             _ => Err(format!("Unknown MCP tool: '{tool_name}'")),
         }
@@ -1049,7 +1059,7 @@ pub struct RonaMcpServer;
 impl RonaMcpServer {
     /// Daftar lengkap tools dengan JSON Schema yang diekspos ke AI coding assistant / LLM.
     pub fn list_tools() -> Vec<McpTool> {
-        vec![
+        let mut tools = vec![
             // --- Project & Timeline CRUD ---
             McpTool {
                 name: "inspect_project".to_string(),
@@ -1132,8 +1142,8 @@ impl RonaMcpServer {
                         "node_id": { "type": "string", "description": "Target node UUID." },
                         "mask": { "type": "object", "description": "Optional full rona_core::MaskSpec object." },
                         "mask_node_id": { "type": "string", "description": "UUID of the mask shape node." },
-                        "kind": { "type": "string", "enum": ["alpha", "luminance", "inverted_alpha"], "default": "alpha" },
-                        "mode": { "type": "string", "enum": ["add", "subtract", "intersect"], "default": "add" },
+                        "kind": { "type": "string", "enum": ["alpha", "luminance", "inverted_alpha", "inverted_luminance"], "default": "alpha" },
+                        "mode": { "type": "string", "enum": ["add", "subtract", "intersect", "exclude"], "default": "add" },
                         "feather": { "type": "number", "default": 0.0 },
                         "replace": { "type": "boolean", "default": false }
                     },
@@ -1300,7 +1310,9 @@ impl RonaMcpServer {
                     }
                 }),
             },
-        ]
+        ];
+        tools.extend(timeline_tools::timeline_tool_schemas());
+        tools
     }
 
     /// Menangani request JSON-RPC stateless (misalnya `tools/list`).
@@ -1371,11 +1383,11 @@ impl RonaMcpServer {
     }
 }
 
-fn parse_uuid(raw: &str, field: &str) -> Result<Uuid, String> {
+pub(crate) fn parse_uuid(raw: &str, field: &str) -> Result<Uuid, String> {
     Uuid::parse_str(raw.trim()).map_err(|e| format!("Invalid UUID in '{field}': {e}"))
 }
 
-fn remove_node_recursive(parent: &mut Rona, target_id: Uuid) -> Option<Rona> {
+pub(crate) fn remove_node_recursive(parent: &mut Rona, target_id: Uuid) -> Option<Rona> {
     if let Some(pos) = parent.children.iter().position(|c| c.id == target_id) {
         return Some(parent.children.remove(pos));
     }
@@ -1508,7 +1520,7 @@ pub fn validate_wgsl_basic(wgsl: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_shader_uniforms(val: Option<&Value>) -> Result<HashMap<String, ShaderUniform>, String> {
+pub(crate) fn parse_shader_uniforms(val: Option<&Value>) -> Result<HashMap<String, ShaderUniform>, String> {
     let mut out = HashMap::new();
     let Some(obj) = val.and_then(Value::as_object) else {
         return Ok(out);
@@ -1587,7 +1599,7 @@ fn parse_shader_uniforms(val: Option<&Value>) -> Result<HashMap<String, ShaderUn
     Ok(out)
 }
 
-fn parse_filter_effect(val: &Value) -> Result<FilterEffect, String> {
+pub(crate) fn parse_filter_effect(val: &Value) -> Result<FilterEffect, String> {
     if let Ok(effect) = serde_json::from_value::<FilterEffect>(val.clone()) {
         return Ok(effect);
     }
@@ -1848,6 +1860,14 @@ mod tests {
             "create_text_or_template",
             "list_ai_providers",
             "run_ai_task",
+            "add_track",
+            "set_track_state",
+            "add_adjustment_layer",
+            "set_speed_ramp",
+            "create_compound_clip",
+            "ungroup_compound_clip",
+            "set_track_matte",
+            "update_shader_uniforms",
             "render_preview_frame",
         ] {
             assert!(
@@ -1993,7 +2013,7 @@ fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
         assert_eq!(track.children.len(), 2);
         match &track.children[0].body {
             RonaBody::Text(doc) => {
-                assert_eq!(doc.spans.len(), 2);
+                assert_eq!(doc.spans.iter().filter(|s| s.timing.is_some()).count(), 2);
                 assert!(doc.spans[0].timing.is_some());
                 assert!(doc.spans[0].active_style.is_some());
             }

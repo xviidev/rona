@@ -972,6 +972,208 @@ fn encoder_label_for_settings(settings: &ExportSettings) -> &'static str {
 
 /// Mengumpulkan semua klip audio (node `Audio` dan audio bawaan `Video`) di seluruh track workspace,
 /// menghormati `visible`, `solo`, `muted`, `loop_media`, `speed`, `fade_in`, `fade_out`, `pan`, dan `reversed`.
+/// Membangun segmen filter FFmpeg untuk 3-Band Audio EQ (Low 120Hz, Mid 1kHz, High 8kHz) + Gain dB.
+pub(crate) fn build_audio_eq_filter(eq: rona_core::AudioEq) -> String {
+    if eq.is_neutral() {
+        return String::new();
+    }
+    let mut out = String::new();
+    if eq.low_db.abs() >= 0.05 {
+        out.push_str(&format!(",bass=g={:.2}:f=120:w=0.7", eq.low_db.clamp(-18.0, 18.0)));
+    }
+    if eq.mid_db.abs() >= 0.05 {
+        out.push_str(&format!(
+            ",equalizer=f=1000:t=q:w=1.0:g={:.2}",
+            eq.mid_db.clamp(-18.0, 18.0)
+        ));
+    }
+    if eq.high_db.abs() >= 0.05 {
+        out.push_str(&format!(",treble=g={:.2}:f=8000:w=0.7", eq.high_db.clamp(-18.0, 18.0)));
+    }
+    if eq.gain_db.abs() >= 0.05 {
+        out.push_str(&format!(",volume={:.2}dB", eq.gain_db.clamp(-24.0, 24.0)));
+    }
+    out
+}
+
+fn append_clip_audio_input(
+    cmd: &mut Command,
+    clip: &Rona,
+    time_offset: f64,
+    parent_eq: rona_core::AudioEq,
+    asset_paths: &HashMap<uuid::Uuid, PathBuf>,
+    input_idx: &mut usize,
+    filter_parts: &mut Vec<String>,
+    audio_labels: &mut Vec<String>,
+) {
+    if !clip.timing.visible || clip.timing.muted {
+        return;
+    }
+
+    let combined_eq = parent_eq.combine(clip.style.audio_eq);
+
+    // Telusuri Compound Clip (`RonaKind::Group`) secara rekursif agar audio anak ikut diekspor
+    if crate::is_compound_clip(clip) {
+        let comp_start = time_offset + clip.timing.start.max(0.0);
+        for child in &clip.children {
+            append_clip_audio_input(
+                cmd,
+                child,
+                comp_start,
+                combined_eq,
+                asset_paths,
+                input_idx,
+                filter_parts,
+                audio_labels,
+            );
+        }
+        return;
+    }
+
+    let dur = crate::clip_duration(clip);
+    if dur <= 0.01 {
+        return;
+    }
+    let abs_start = (time_offset + clip.timing.start).max(0.0);
+
+    match &clip.body {
+        RonaBody::Audio {
+            asset_id,
+            in_point,
+            speed,
+            volume,
+            muted,
+            fade_in,
+            fade_out,
+            pan,
+            loop_media,
+            ..
+        } => {
+            let has_vol_kf = clip
+                .anim
+                .keyframes
+                .iter()
+                .any(|kf| kf.get_f32(&rona_core::AnimProp::Volume).is_some());
+            if *muted || (*volume <= 0.001 && !has_vol_kf) {
+                return;
+            }
+            let Some(aid) = asset_id else {
+                return;
+            };
+            let Some(path) = asset_paths.get(aid) else {
+                return;
+            };
+
+            let base_sp = speed.clamp(0.1, 10.0);
+            let src_dur = if rona_core::has_speed_ramp(&clip.anim) {
+                rona_core::integrate_speed_curve(&clip.anim, dur, base_sp).max(0.05)
+            } else {
+                dur * base_sp
+            };
+            let eff_sp = (src_dur / dur).clamp(0.1, 10.0);
+            if *loop_media {
+                cmd.arg("-stream_loop").arg("-1");
+            }
+            cmd.arg("-ss")
+                .arg(format!("{:.3}", in_point.max(0.0)))
+                .arg("-t")
+                .arg(format!("{:.3}", src_dur))
+                .arg("-i")
+                .arg(path);
+
+            let a_label = format!("[a{}]", audio_labels.len());
+            let delay_ms = (abs_start * 1000.0).round() as u64;
+            let mut chain = format!("[{}:a]asetpts=PTS-STARTPTS", *input_idx);
+            chain.push_str(&build_atempo_chain(eff_sp));
+            if *fade_in > 0.01 {
+                chain.push_str(&format!(",afade=t=in:st=0:d={:.3}", fade_in));
+            }
+            if *fade_out > 0.01 && dur > *fade_out {
+                chain.push_str(&format!(
+                    ",afade=t=out:st={:.3}:d={:.3}",
+                    (dur - fade_out).max(0.0),
+                    fade_out
+                ));
+            }
+            if pan.abs() > 0.01 {
+                let p = pan.clamp(-1.0, 1.0);
+                let l_gain = (1.0 - p).clamp(0.0, 1.0);
+                let r_gain = (1.0 + p).clamp(0.0, 1.0);
+                chain.push_str(&format!(
+                    ",pan=stereo|c0={:.3}*c0|c1={:.3}*c1",
+                    l_gain, r_gain
+                ));
+            }
+            chain.push_str(&build_audio_eq_filter(combined_eq));
+            chain.push_str(&build_volume_filter_expr(clip, *volume, dur));
+            chain.push_str(&format!(",adelay={}:all=1{}", delay_ms, a_label));
+            filter_parts.push(chain);
+            audio_labels.push(a_label);
+            *input_idx += 1;
+        }
+        RonaBody::Video {
+            asset_id,
+            in_point,
+            speed,
+            volume,
+            muted,
+            reversed,
+            loop_media,
+            ..
+        } => {
+            let has_vol_kf = clip
+                .anim
+                .keyframes
+                .iter()
+                .any(|kf| kf.get_f32(&rona_core::AnimProp::Volume).is_some());
+            if *muted || (*volume <= 0.001 && !has_vol_kf) {
+                return;
+            }
+            let Some(aid) = asset_id else {
+                return;
+            };
+            let Some(path) = asset_paths.get(aid) else {
+                return;
+            };
+            if is_image_path(path) || !has_audio_stream(path) {
+                return;
+            }
+
+            let base_sp = speed.clamp(0.1, 10.0);
+            let src_dur = if rona_core::has_speed_ramp(&clip.anim) {
+                rona_core::integrate_speed_curve(&clip.anim, dur, base_sp).max(0.05)
+            } else {
+                dur * base_sp
+            };
+            let eff_sp = (src_dur / dur).clamp(0.1, 10.0);
+            if *loop_media {
+                cmd.arg("-stream_loop").arg("-1");
+            }
+            cmd.arg("-ss")
+                .arg(format!("{:.3}", in_point.max(0.0)))
+                .arg("-t")
+                .arg(format!("{:.3}", src_dur))
+                .arg("-i")
+                .arg(path);
+
+            let a_label = format!("[a{}]", audio_labels.len());
+            let delay_ms = (abs_start * 1000.0).round() as u64;
+            let mut chain = format!("[{}:a]asetpts=PTS-STARTPTS", *input_idx);
+            if *reversed {
+                chain.push_str(",areverse");
+            }
+            chain.push_str(&build_atempo_chain(eff_sp));
+            chain.push_str(&build_audio_eq_filter(combined_eq));
+            chain.push_str(&build_volume_filter_expr(clip, *volume, dur));
+            chain.push_str(&format!(",adelay={}:all=1{}", delay_ms, a_label));
+            filter_parts.push(chain);
+            audio_labels.push(a_label);
+            *input_idx += 1;
+        }
+        _ => {}
+    }
+}
+
 fn append_workspace_audio_inputs(
     cmd: &mut Command,
     workspace: &crate::ReelWorkspace,
@@ -992,142 +1194,19 @@ fn append_workspace_audio_inputs(
         let any_clip_solo = track.children.iter().any(|c| c.timing.solo);
 
         for clip in &track.children {
-            if !clip.timing.visible || clip.timing.muted {
-                continue;
-            }
             if any_clip_solo && !clip.timing.solo {
                 continue;
             }
-
-            let dur = crate::clip_duration(clip);
-            if dur <= 0.01 {
-                continue;
-            }
-
-            match &clip.body {
-                RonaBody::Audio {
-                    asset_id,
-                    in_point,
-                    speed,
-                    volume,
-                    muted,
-                    fade_in,
-                    fade_out,
-                    pan,
-                    loop_media,
-                    ..
-                } => {
-                    let has_vol_kf = clip
-                        .anim
-                        .keyframes
-                        .iter()
-                        .any(|kf| kf.get_f32(&rona_core::AnimProp::Volume).is_some());
-                    if *muted || (*volume <= 0.001 && !has_vol_kf) {
-                        continue;
-                    }
-                    let Some(aid) = asset_id else {
-                        continue;
-                    };
-                    let Some(path) = asset_paths.get(aid) else {
-                        continue;
-                    };
-
-                    let sp = speed.clamp(0.1, 10.0);
-                    let src_dur = dur * sp;
-                    if *loop_media {
-                        cmd.arg("-stream_loop").arg("-1");
-                    }
-                    cmd.arg("-ss")
-                        .arg(format!("{:.3}", in_point.max(0.0)))
-                        .arg("-t")
-                        .arg(format!("{:.3}", src_dur))
-                        .arg("-i")
-                        .arg(path);
-
-                    let a_label = format!("[a{}]", audio_labels.len());
-                    let delay_ms = (clip.timing.start.max(0.0) * 1000.0).round() as u64;
-                    let mut chain = format!("[{}:a]asetpts=PTS-STARTPTS", *input_idx);
-                    chain.push_str(&build_atempo_chain(sp));
-                    if *fade_in > 0.01 {
-                        chain.push_str(&format!(",afade=t=in:st=0:d={:.3}", fade_in));
-                    }
-                    if *fade_out > 0.01 && dur > *fade_out {
-                        chain.push_str(&format!(
-                            ",afade=t=out:st={:.3}:d={:.3}",
-                            (dur - fade_out).max(0.0),
-                            fade_out
-                        ));
-                    }
-                    if pan.abs() > 0.01 {
-                        let p = pan.clamp(-1.0, 1.0);
-                        let l_gain = (1.0 - p).clamp(0.0, 1.0);
-                        let r_gain = (1.0 + p).clamp(0.0, 1.0);
-                        chain.push_str(&format!(
-                            ",pan=stereo|c0={:.3}*c0|c1={:.3}*c1",
-                            l_gain, r_gain
-                        ));
-                    }
-                    chain.push_str(&build_volume_filter_expr(clip, *volume, dur));
-                    chain.push_str(&format!(",adelay={}:all=1{}", delay_ms, a_label));
-                    filter_parts.push(chain);
-                    audio_labels.push(a_label);
-                    *input_idx += 1;
-                }
-                RonaBody::Video {
-                    asset_id,
-                    in_point,
-                    speed,
-                    volume,
-                    muted,
-                    reversed,
-                    loop_media,
-                    ..
-                } => {
-                    let has_vol_kf = clip
-                        .anim
-                        .keyframes
-                        .iter()
-                        .any(|kf| kf.get_f32(&rona_core::AnimProp::Volume).is_some());
-                    if *muted || (*volume <= 0.001 && !has_vol_kf) {
-                        continue;
-                    }
-                    let Some(aid) = asset_id else {
-                        continue;
-                    };
-                    let Some(path) = asset_paths.get(aid) else {
-                        continue;
-                    };
-                    if is_image_path(path) || !has_audio_stream(path) {
-                        continue;
-                    }
-
-                    let sp = speed.clamp(0.1, 10.0);
-                    let src_dur = dur * sp;
-                    if *loop_media {
-                        cmd.arg("-stream_loop").arg("-1");
-                    }
-                    cmd.arg("-ss")
-                        .arg(format!("{:.3}", in_point.max(0.0)))
-                        .arg("-t")
-                        .arg(format!("{:.3}", src_dur))
-                        .arg("-i")
-                        .arg(path);
-
-                    let a_label = format!("[a{}]", audio_labels.len());
-                    let delay_ms = (clip.timing.start.max(0.0) * 1000.0).round() as u64;
-                    let mut chain = format!("[{}:a]asetpts=PTS-STARTPTS", *input_idx);
-                    if *reversed {
-                        chain.push_str(",areverse");
-                    }
-                    chain.push_str(&build_atempo_chain(sp));
-                    chain.push_str(&build_volume_filter_expr(clip, *volume, dur));
-                    chain.push_str(&format!(",adelay={}:all=1{}", delay_ms, a_label));
-                    filter_parts.push(chain);
-                    audio_labels.push(a_label);
-                    *input_idx += 1;
-                }
-                _ => {}
-            }
+            append_clip_audio_input(
+                cmd,
+                clip,
+                0.0,
+                track.style.audio_eq,
+                asset_paths,
+                input_idx,
+                filter_parts,
+                &mut audio_labels,
+            );
         }
     }
 
@@ -1438,7 +1517,7 @@ impl VideoExporter {
         );
 
         let mut raw_clips: Vec<&Rona> = workspace
-            .track(1)
+            .primary_video_track_idx().and_then(|i| workspace.track(i))
             .map(|t| {
                 t.children
                     .iter()
@@ -2208,7 +2287,7 @@ fn export_workspace_ffmpeg_fast<F: Fn(u32, u32, f64)>(
     }
 
     let overlay_clips: Vec<&Rona> = workspace
-        .track(0)
+        .primary_overlay_track_idx().and_then(|i| workspace.track(i))
         .map(|t| {
             t.children
                 .iter()
@@ -2251,7 +2330,7 @@ fn export_workspace_ffmpeg_fast<F: Fn(u32, u32, f64)>(
         sorted_overlays.sort_by_key(|c| c.timing.z_index);
         let mut cur_label = "[basev]".to_string();
         for (idx, clip) in sorted_overlays.iter().enumerate() {
-            let mut single_track = workspace.track(0).unwrap().clone();
+            let mut single_track = workspace.primary_overlay_track_idx().and_then(|i| workspace.track(i)).unwrap().clone();
             single_track.children = vec![(*clip).clone()];
             let mid_t = clip.timing.start + crate::clip_duration(clip) * 0.5;
             let plan = rona_core::evaluate_rona(&single_track, mid_t, &empty_params);
@@ -2434,7 +2513,7 @@ fn export_workspace_ffmpeg_fast<F: Fn(u32, u32, f64)>(
     });
 
     let writer_handle = if use_pipe_overlay {
-        let overlay_track = workspace.track(0).cloned();
+        let overlay_track = workspace.primary_overlay_track_idx().and_then(|i| workspace.track(i)).cloned();
         let font_bufs = load_workspace_fonts(workspace);
         let bundled_snap = workspace.bundled_assets.clone();
         let elements_snap = elements.to_vec();
@@ -2773,10 +2852,9 @@ pub fn needs_full_compositor(workspace: &crate::ReelWorkspace) -> bool {
         .iter()
         .skip(3)
         .any(|t| !t.children.is_empty())
-        || workspace.track(2).is_some_and(|t| {
-            t.children
-                .iter()
-                .any(|c| !matches!(c.body, RonaBody::Audio { .. }))
+        || workspace.tracks().iter().any(|t| {
+            crate::track_kind(t) == crate::TrackKind::Audio
+                && t.children.iter().any(|c| !matches!(c.body, RonaBody::Audio { .. }))
         });
     let has_track_visibility_override = workspace
         .root
@@ -2793,7 +2871,7 @@ pub fn needs_full_compositor(workspace: &crate::ReelWorkspace) -> bool {
             .iter()
             .flat_map(|t| &t.children)
             .any(|c| {
-                matches!(c.body, RonaBody::ShaderEffect { .. })
+                matches!(c.body, RonaBody::ShaderEffect { .. } | RonaBody::Adjustment) || crate::is_compound_clip(c)
                     || c.style.blend_mode != rona_core::BlendMode::Normal
                     || !c.style.masks.is_empty()
                     || !c.style.filters.is_empty()
@@ -2826,7 +2904,7 @@ pub fn needs_full_compositor(workspace: &crate::ReelWorkspace) -> bool {
                         RonaBody::Image { fit, .. } if *fit != rona_core::MediaFit::Contain
                     )
             })
-        || workspace.track(1).is_some_and(|t| {
+        || workspace.primary_video_track_idx().and_then(|i| workspace.track(i)).is_some_and(|t| {
             t.children.iter().any(|c| {
                 !c.style.filters.is_empty()
                     || !c.anim.is_empty()
@@ -2949,5 +3027,31 @@ mod tests {
         settings.quality = VideoQualityPreset::Ultra;
         let ultra_mb = settings.estimate_size_mb(10.0, 1080, 1920);
         assert!(draft_mb < high_mb && high_mb < ultra_mb);
+    }
+}
+
+#[cfg(test)]
+mod audio_eq_export_tests {
+    use super::build_audio_eq_filter;
+    use rona_core::AudioEq;
+
+    #[test]
+    fn build_audio_eq_filter_neutral_is_empty() {
+        assert!(build_audio_eq_filter(AudioEq::default()).is_empty());
+    }
+
+    #[test]
+    fn build_audio_eq_filter_emits_bands_and_gain() {
+        let eq = AudioEq {
+            gain_db: 3.5,
+            low_db: 4.0,
+            mid_db: -2.0,
+            high_db: 5.5,
+        };
+        let chain = build_audio_eq_filter(eq);
+        assert!(chain.contains("bass=g=4.00:f=120"));
+        assert!(chain.contains("equalizer=f=1000:t=q:w=1.0:g=-2.00"));
+        assert!(chain.contains("treble=g=5.50:f=8000"));
+        assert!(chain.contains("volume=3.50dB"));
     }
 }

@@ -5,6 +5,7 @@ mod basic;
 mod curve;
 mod input;
 mod properties;
+mod shader;
 mod template;
 mod text;
 mod transition;
@@ -27,6 +28,7 @@ enum InspectorTab {
     Mask,
     Input,
     Adjust,
+    Shader,
     Suara,
     Animasi,
     Properti,
@@ -41,6 +43,7 @@ impl InspectorTab {
             Self::Mask => "Mask",
             Self::Input => "Input",
             Self::Adjust => "Sesuaikan",
+            Self::Shader => "Shader",
             Self::Suara => "Suara",
             Self::Animasi => "Animasi",
             Self::Properti => "Properti",
@@ -61,6 +64,7 @@ impl InspectorTab {
             Self::Mask => Icon::CircleDashed,
             Self::Input => Icon::Settings,
             Self::Adjust => Icon::Palette,
+            Self::Shader => Icon::Sparkles,
             Self::Suara => Icon::Volume2,
             Self::Animasi => Icon::CirclePlay,
             Self::Properti => Icon::Info,
@@ -84,6 +88,9 @@ pub fn panel_title_for_selection(
         return "Properti";
     };
 
+    if rona_reel::is_compound_clip(clip) {
+        return "Compound Clip";
+    }
     match &clip.body {
         RonaBody::Transition { .. } => "Transisi",
         RonaBody::Text(_) => {
@@ -96,15 +103,27 @@ pub fn panel_title_for_selection(
         RonaBody::Image { .. } => "Foto",
         RonaBody::Audio { .. } => "Audio",
         RonaBody::Video { .. } => "Video",
-        _ => match t_idx {
-            0 => "Elemen",
-            1 => "Video",
-            _ => "Audio",
+        RonaBody::Adjustment => "Adjustment",
+        RonaBody::ShaderEffect { .. } => "Efek Shader",
+        _ => match workspace.track_kind_at(t_idx) {
+            Some(rona_reel::TrackKind::Video) => "Video",
+            Some(rona_reel::TrackKind::Audio) => "Audio",
+            Some(rona_reel::TrackKind::Adjustment) => "Adjustment",
+            _ => "Elemen",
         },
     }
 }
 
 fn tabs_for_clip(t_idx: usize, clip: &Rona) -> &'static [InspectorTab] {
+    if rona_reel::is_compound_clip(clip) {
+        return &[
+            InspectorTab::Dasar,
+            InspectorTab::Mask,
+            InspectorTab::Adjust,
+            InspectorTab::Animasi,
+            InspectorTab::Properti,
+        ];
+    }
     match &clip.body {
         RonaBody::Text(_) => &[
             InspectorTab::Teks,
@@ -129,6 +148,18 @@ fn tabs_for_clip(t_idx: usize, clip: &Rona) -> &'static [InspectorTab] {
             InspectorTab::Properti,
         ],
         RonaBody::Audio { .. } => &[InspectorTab::Suara, InspectorTab::Properti],
+        RonaBody::Adjustment => &[
+            InspectorTab::Adjust,
+            InspectorTab::Dasar,
+            InspectorTab::Animasi,
+            InspectorTab::Properti,
+        ],
+        RonaBody::ShaderEffect { .. } => &[
+            InspectorTab::Shader,
+            InspectorTab::Dasar,
+            InspectorTab::Animasi,
+            InspectorTab::Properti,
+        ],
         RonaBody::Transition { .. } => &[],
         RonaBody::ComponentRef { .. } => &[
             InspectorTab::Dasar,
@@ -256,7 +287,7 @@ pub fn show(
                 text::show(ui, avail_w, t_idx, clip, workspace, actions);
             }
             InspectorTab::Template => {
-                template::show(ui, avail_w, t_idx, clip, workspace, actions);
+                template::show(ui, avail_w, t_idx, clip, ui_state, workspace, actions);
             }
             InspectorTab::Dasar => {
                 basic::show(ui, avail_w, t_idx, clip, workspace, ui_state, actions);
@@ -268,7 +299,10 @@ pub fn show(
                 input::show(ui, avail_w, t_idx, clip, &ui_state.elements, actions);
             }
             InspectorTab::Adjust => {
-                adjust::show(ui, avail_w, t_idx, clip, actions);
+                adjust::show(ui, avail_w, t_idx, clip, workspace, actions);
+            }
+            InspectorTab::Shader => {
+                shader::show(ui, avail_w, t_idx, clip, actions);
             }
             InspectorTab::Suara => {
                 audio::show(ui, avail_w, t_idx, clip, workspace, actions);
@@ -277,7 +311,7 @@ pub fn show(
                 animate::show(ui, avail_w, t_idx, clip, actions);
             }
             InspectorTab::Properti => {
-                properties::show(ui, avail_w, t_idx, clip, ui_state);
+                properties::show(ui, avail_w, t_idx, clip, ui_state, actions);
             }
         }
     });

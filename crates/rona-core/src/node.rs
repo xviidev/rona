@@ -100,9 +100,33 @@ pub struct SpanActiveStyle {
     #[serde(default)]
     pub highlight: Option<Paint>,
     #[serde(default)]
+    pub background: Option<TextBackground>,
+    #[serde(default)]
     pub scale: Option<f32>,
     #[serde(default)]
+    pub offset_x: Option<f32>,
+    #[serde(default)]
+    pub offset_y: Option<f32>,
+    #[serde(default)]
+    pub rotation_deg: Option<f32>,
+    #[serde(default)]
+    pub opacity: Option<f32>,
+    #[serde(default)]
+    pub font_weight: Option<u16>,
+    #[serde(default)]
+    pub italic: Option<bool>,
+    #[serde(default)]
+    pub underline: Option<bool>,
+    #[serde(default)]
+    pub strikethrough: Option<bool>,
+    #[serde(default)]
     pub stroke: Option<StrokeSpec>,
+    #[serde(default)]
+    pub drop_shadow: Option<crate::DropShadow>,
+    #[serde(default)]
+    pub easing: Option<crate::EasingKind>,
+    #[serde(default)]
+    pub transition_sec: Option<f32>,
 }
 
 /// Satu rentang teks di dalam `TextDoc` (mendukung gaya per-span dan timing karaoke).
@@ -433,6 +457,11 @@ pub enum RonaBody {
         #[serde(default)]
         uniforms: HashMap<String, f32>,
     },
+
+    /// Adjustment Layer non-destruktif: menerapkan seluruh `style.filters` (ColorAdjust,
+    /// Blur, Vignette, Glow, FX GPU) ke seluruh lapisan di bawahnya dengan dukungan
+    /// `opacity` (kekuatan efek) dan `blend_mode`.
+    Adjustment,
 
     /// Efek shader WGSL kustom (sebagai adjustment layer atau efek child).
     ShaderEffect {

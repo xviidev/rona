@@ -1921,6 +1921,49 @@ impl WgpuShaderRunner {
         )
     }
 
+    /// Menerapkan `filters` Adjustment Layer langsung pada `accum_buf` di VRAM (0 readback),
+    /// lalu menggabungkannya kembali ke `accum_buf` sesuai `opacity` dan `blend_mode`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gpu_accum_apply_adjustment(
+        &self,
+        width: u32,
+        height: u32,
+        filters: &[FilterEffect],
+        blend_mode: rona_core::BlendMode,
+        opacity: f32,
+    ) -> Result<(), String> {
+        if filters.is_empty() || opacity <= 0.004 {
+            return Ok(());
+        }
+        let w = width.max(1);
+        let h = height.max(1);
+        let needed = (w as u64) * (h as u64) * 4;
+        let _op = self.lock_op();
+        self.ensure_scratch_buffers(needed)?;
+        {
+            let guard = self
+                .scratch_buffers
+                .lock()
+                .map_err(|_| "WGSL scratch lock poisoned".to_string())?;
+            let bufs = guard.as_ref().ok_or("Scratch buffers missing")?;
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("rona_accum_adj_copy_enc"),
+                });
+            encoder.copy_buffer_to_buffer(&bufs.accum_buf, 0, &bufs.pixel_buf, 0, needed);
+            self.queue.submit(Some(encoder.finish()));
+        }
+        self.dispatch_filters_in_place(w, h, needed, filters)?;
+        self.dispatch_composite_pixel_over_accum(
+            w,
+            h,
+            opacity.clamp(0.0, 1.0),
+            Self::blend_mode_to_u32(blend_mode),
+            [0.0; 4],
+        )
+    }
+
     /// Menjalankan compute shader WGSL `ShaderEffect` langsung pada `accum_buf` di VRAM (0 readback).
     #[allow(clippy::too_many_arguments)]
     pub fn gpu_accum_apply_shader_effect(

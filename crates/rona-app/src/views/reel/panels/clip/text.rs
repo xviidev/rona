@@ -1,4 +1,4 @@
-use crate::components::color_picker::color_picker_field_rgba;
+use crate::components::color_picker::{color_picker_field_rgba, paint_picker_field};
 use crate::components::icons::Icon;
 use crate::components::input::{
     compact_number_row, labeled_row, segmented_group, select_row, switch_row, UnitPlacement,
@@ -10,8 +10,8 @@ use crate::state::ReelActions;
 use crate::theme;
 use egui::RichText;
 use rona_core::{
-    Bindable, CaptionStyle, DropShadow, Paint, Rona, RonaBody, SpanActiveStyle, StrokeAlign,
-    StrokeSpec, TextAlign, TextBackground, TextBackgroundMode, TextSpan,
+    Bindable, CaptionStyle, DropShadow, EasingKind, Paint, Rona, RonaBody, SpanActiveStyle,
+    StrokeAlign, StrokeSpec, TextAlign, TextBackground, TextBackgroundMode, TextSpan,
 };
 use rona_reel::ReelWorkspace;
 
@@ -24,6 +24,15 @@ const WEIGHT_CHOICES: &[(u16, &str)] = &[
     (900, "Black (900)"),
 ];
 
+const ACTIVE_EASING_CHOICES: &[(EasingKind, &str)] = &[
+    (EasingKind::EaseOutCubic, "Ease Out (Halus)"),
+    (EasingKind::EaseOutBack, "Pop Memantul (Back)"),
+    (EasingKind::EaseOutBounce, "Memantul (Bounce)"),
+    (EasingKind::EaseInOutCubic, "Ease In-Out"),
+    (EasingKind::Linear, "Linear"),
+    (EasingKind::Steps { count: 1, jump_start: true }, "Instan (Step)"),
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum SubtitleStyleTarget {
     #[default]
@@ -31,25 +40,24 @@ enum SubtitleStyleTarget {
     Active,
 }
 
-/// Bangun `CaptionStyle` dari klip Subtitle aktif untuk diterapkan ke semua klip subtitle di proyek.
+/// Bangun `CaptionStyle` penuh dari klip Subtitle aktif (Pasif + Aktif + BG + Bayangan)
+/// untuk diterapkan ke semua klip subtitle di proyek.
 pub(super) fn caption_style_from_clip(clip: &Rona, workspace: &ReelWorkspace) -> Option<CaptionStyle> {
     let RonaBody::Text(doc) = &clip.body else {
         return None;
     };
-    let active_hex = doc
-        .spans
-        .iter()
-        .find_map(|s| s.active_style.as_ref()?.fill.as_ref())
+    let active_style = doc.spans.iter().find_map(|s| s.active_style.clone());
+    let active_hex = active_style
+        .as_ref()
+        .and_then(|a| a.fill.as_ref())
         .map(|p| p.primary_hex().to_string())
         .unwrap_or_else(|| "#FFE600".to_string());
-    let pill_paint = doc
-        .spans
-        .iter()
-        .find_map(|s| s.active_style.as_ref()?.highlight.clone());
-    let active_scale = doc
-        .spans
-        .iter()
-        .find_map(|s| s.active_style.as_ref()?.scale)
+    let pill_paint = active_style
+        .as_ref()
+        .and_then(|a| a.highlight.clone());
+    let active_scale = active_style
+        .as_ref()
+        .and_then(|a| a.scale)
         .unwrap_or(1.1);
     let (cw, _) = workspace
         .root
@@ -61,19 +69,26 @@ pub(super) fn caption_style_from_clip(clip: &Rona, workspace: &ReelWorkspace) ->
         font_family: doc.font_family.clone(),
         font_size: doc.font_size,
         font_weight: doc.font_weight,
+        italic: doc.italic,
+        letter_spacing: doc.letter_spacing,
+        line_height: doc.line_height,
+        align: doc.align,
         base_fill: doc.fill.clone(),
         active_fill: Paint::Solid(active_hex),
         active_highlight: pill_paint,
         active_scale,
         wrap_width: doc.wrap_width.or(Some((cw as f32 * 0.84).max(320.0))),
         stroke: doc.stroke.clone(),
+        background: doc.background.clone(),
+        drop_shadows: clip.style.drop_shadows.clone(),
+        active_style,
         y_offset: clip.placement.y,
     })
 }
 
 /// Tab Teks di panel kanan: khusus mengedit isi teks, Tipografi, Warna, Latar Belakang, dan Bayangan.
-/// Untuk klip Subtitle, tersedia pemilih **Teks Pasif** dan **Teks Aktif** agar gaya kata pasif dan
-/// kata aktif (warna, pill sorotan, skala pop, dan border khusus) bisa diatur terpisah dengan fleksibel.
+/// Untuk klip Subtitle, tersedia pemilih **Teks Pasif** dan **Teks Aktif** dengan state override penuh
+/// (Transformasi + Kurva, Tipografi, Warna & Border, Latar Belakang custom, dan Bayangan khusus kata aktif).
 pub(super) fn show(
     ui: &mut egui::Ui,
     _avail_w: f32,
@@ -174,25 +189,33 @@ pub(super) fn show(
     let mut shadow_changed = false;
 
     if is_subtitle && sub_target == SubtitleStyleTarget::Active {
-        // === MODE TEKS AKTIF (KHUSUS KATA KARAOKE YANG SEDANG DIUCAPKAN) ===
+        // === MODE TEKS AKTIF (STATE OVERRIDE FLEKSIBEL + KURVA EASING) ===
         let cur_active = doc
             .spans
             .iter()
             .find_map(|s| s.active_style.clone())
             .unwrap_or_default();
-        let mut use_active_fill = cur_active.fill.is_some();
-        let mut active_hex = cur_active
-            .fill
-            .as_ref()
-            .map(|p| p.primary_hex().to_string())
-            .unwrap_or_else(|| "#FFE600".to_string());
-        let mut use_active_pill = cur_active.highlight.is_some();
-        let mut pill_hex = cur_active
-            .highlight
-            .as_ref()
-            .map(|p| p.primary_hex().to_string())
-            .unwrap_or_else(|| "#6366F1".to_string());
+
         let mut active_scale = cur_active.scale.unwrap_or(1.1);
+        let mut offset_x = cur_active.offset_x.unwrap_or(0.0);
+        let mut offset_y = cur_active.offset_y.unwrap_or(0.0);
+        let mut rotation_deg = cur_active.rotation_deg.unwrap_or(0.0);
+        let mut opacity_pct = cur_active.opacity.unwrap_or(1.0) * 100.0;
+        let mut active_easing = cur_active.easing.clone().unwrap_or(EasingKind::EaseOutCubic);
+        let mut transition_sec = cur_active.transition_sec.unwrap_or(0.08);
+
+        let mut use_active_weight = cur_active.font_weight.is_some();
+        let mut active_weight = cur_active.font_weight.unwrap_or(doc.font_weight);
+        let mut active_italic = cur_active.italic.unwrap_or(doc.italic);
+        let mut active_underline = cur_active.underline.unwrap_or(false);
+        let mut active_strike = cur_active.strikethrough.unwrap_or(false);
+
+        let mut use_active_fill = cur_active.fill.is_some();
+        let mut active_paint = cur_active
+            .fill
+            .clone()
+            .unwrap_or_else(|| Paint::Solid("#FFE600".to_string()));
+
         let mut use_active_stroke = cur_active.stroke.is_some();
         let mut active_stroke = cur_active.stroke.clone().unwrap_or(StrokeSpec {
             paint: Paint::Solid("#000000".to_string()),
@@ -200,12 +223,180 @@ pub(super) fn show(
             align: StrokeAlign::Outside,
             ..Default::default()
         });
+
+        let mut use_active_bg = cur_active.background.is_some() || cur_active.highlight.is_some();
+        let mut active_bg = cur_active.background.clone().unwrap_or_else(|| {
+            let paint = cur_active
+                .highlight
+                .clone()
+                .unwrap_or_else(|| Paint::Solid("#6366F1".to_string()));
+            TextBackground {
+                paint,
+                padding_x: 10.0,
+                padding_y: 4.0,
+                corner_radius: 10.0,
+                mode: TextBackgroundMode::Box,
+            }
+        });
+
+        let mut use_active_shadow = cur_active.drop_shadow.is_some();
+        let mut active_shadow = cur_active.drop_shadow.clone().unwrap_or(DropShadow {
+            color: "#FFE600B0".to_string(),
+            offset_x: 0.0,
+            offset_y: 0.0,
+            blur: 14.0,
+            spread: 0.0,
+        });
+
         let mut karaoke_changed = false;
 
+        // 1. Transformasi & Kurva Transisi Kata Aktif
+        panel_section(
+            ui,
+            (clip.id, "sec_sub_active_tf"),
+            "Transformasi & Kurva",
+            true,
+            |_| {},
+            |ui| {
+                if stacked_slider_row(ui, "Skala Pop", &mut active_scale, 1.0..=1.6, "x", 2) {
+                    karaoke_changed = true;
+                }
+                if compact_number_row(
+                    ui,
+                    "Offset X",
+                    &mut offset_x,
+                    -60.0..=60.0,
+                    1.0,
+                    "px",
+                    UnitPlacement::End,
+                    0,
+                ) {
+                    karaoke_changed = true;
+                }
+                if compact_number_row(
+                    ui,
+                    "Offset Y",
+                    &mut offset_y,
+                    -60.0..=60.0,
+                    1.0,
+                    "px",
+                    UnitPlacement::End,
+                    0,
+                ) {
+                    karaoke_changed = true;
+                }
+                if compact_number_row(
+                    ui,
+                    "Rotasi",
+                    &mut rotation_deg,
+                    -30.0..=30.0,
+                    0.5,
+                    "°",
+                    UnitPlacement::End,
+                    1,
+                ) {
+                    karaoke_changed = true;
+                }
+                if stacked_slider_row(ui, "Opasitas", &mut opacity_pct, 0.0..=100.0, "%", 0) {
+                    karaoke_changed = true;
+                }
+
+                let cur_ease_lbl = ACTIVE_EASING_CHOICES
+                    .iter()
+                    .find(|(e, _)| *e == active_easing)
+                    .map(|(_, l)| *l)
+                    .unwrap_or("Ease Out (Halus)");
+                select_row(
+                    ui,
+                    (clip.id, "sub_act_easing"),
+                    "Kurva Transisi",
+                    cur_ease_lbl,
+                    |ui| {
+                        for (ek, lbl) in ACTIVE_EASING_CHOICES {
+                            if ui.selectable_label(active_easing == *ek, *lbl).clicked() {
+                                active_easing = ek.clone();
+                                karaoke_changed = true;
+                            }
+                        }
+                    },
+                );
+                if compact_number_row(
+                    ui,
+                    "Durasi Transisi",
+                    &mut transition_sec,
+                    0.0..=0.35,
+                    0.01,
+                    "dtk",
+                    UnitPlacement::End,
+                    2,
+                ) {
+                    karaoke_changed = true;
+                }
+            },
+        );
+
+        // 2. Tipografi Kata Aktif
+        panel_section(
+            ui,
+            (clip.id, "sec_sub_active_typo"),
+            "Tipografi Aktif",
+            use_active_weight || cur_active.italic.is_some() || active_underline || active_strike,
+            |_| {},
+            |ui| {
+                if switch_row(
+                    ui,
+                    (clip.id, "sub_act_weight_sw"),
+                    "Ketebalan Khusus",
+                    &mut use_active_weight,
+                ) {
+                    karaoke_changed = true;
+                }
+                ui.add_enabled_ui(use_active_weight, |ui| {
+                    let cur_w_lbl = WEIGHT_CHOICES
+                        .iter()
+                        .min_by_key(|(w, _)| (*w as i32 - active_weight as i32).abs())
+                        .map(|(_, l)| *l)
+                        .unwrap_or("ExtraBold (800)");
+                    select_row(
+                        ui,
+                        (clip.id, "sub_act_weight_sel"),
+                        "Ketebalan",
+                        cur_w_lbl,
+                        |ui| {
+                            for &(w, lbl) in WEIGHT_CHOICES {
+                                if ui.selectable_label(active_weight == w, lbl).clicked() {
+                                    active_weight = w;
+                                    karaoke_changed = true;
+                                }
+                            }
+                        },
+                    );
+                });
+
+                if let Some(sel) = segmented_group(
+                    ui,
+                    (clip.id, "sub_act_deco"),
+                    &[
+                        (Some(Icon::Italic), "Miring", active_italic),
+                        (Some(Icon::Underline), "Garis", active_underline),
+                        (Some(Icon::Strikethrough), "Coret", active_strike),
+                    ],
+                ) {
+                    match sel {
+                        0 => active_italic = !active_italic,
+                        1 => active_underline = !active_underline,
+                        _ => active_strike = !active_strike,
+                    }
+                    karaoke_changed = true;
+                }
+            },
+        );
+
+        // 3. Warna & Garis Tepi Kata Aktif
         panel_section(
             ui,
             (clip.id, "sec_sub_active_color"),
-            "Warna & Sorotan Aktif",
+            "Warna & Garis Tepi",
             true,
             |_| {},
             |ui| {
@@ -218,50 +409,18 @@ pub(super) fn show(
                     karaoke_changed = true;
                 }
                 ui.add_enabled_ui(use_active_fill, |ui| {
-                    if let Some(nh) = color_picker_field_rgba(
+                    if let Some(np) = paint_picker_field(
                         ui,
                         (clip.id, "sub_right_act_col"),
                         "Warna Kata Aktif",
-                        &active_hex,
+                        &active_paint,
                     ) {
-                        active_hex = nh;
+                        active_paint = np;
                         karaoke_changed = true;
                     }
                 });
 
-                if switch_row(
-                    ui,
-                    (clip.id, "sub_right_pill_sw"),
-                    "Latar Pill Aktif",
-                    &mut use_active_pill,
-                ) {
-                    karaoke_changed = true;
-                }
-                ui.add_enabled_ui(use_active_pill, |ui| {
-                    if let Some(nh) = color_picker_field_rgba(
-                        ui,
-                        (clip.id, "sub_right_pill_col"),
-                        "Warna Pill",
-                        &pill_hex,
-                    ) {
-                        pill_hex = nh;
-                        karaoke_changed = true;
-                    }
-                });
-
-                if stacked_slider_row(ui, "Skala Pop", &mut active_scale, 1.0..=1.5, "x", 2) {
-                    karaoke_changed = true;
-                }
-            },
-        );
-
-        panel_section(
-            ui,
-            (clip.id, "sec_sub_active_stroke"),
-            "Garis Tepi Kata Aktif",
-            true,
-            |_| {},
-            |ui| {
+                ui.add_space(4.0);
                 if switch_row(
                     ui,
                     (clip.id, "sub_act_stroke_sw"),
@@ -271,14 +430,13 @@ pub(super) fn show(
                     karaoke_changed = true;
                 }
                 ui.add_enabled_ui(use_active_stroke, |ui| {
-                    let st_hex = active_stroke.paint.primary_hex().to_string();
-                    if let Some(nh) = color_picker_field_rgba(
+                    if let Some(np) = paint_picker_field(
                         ui,
                         (clip.id, "sub_act_stroke_col"),
                         "Warna Border",
-                        &st_hex,
+                        &active_stroke.paint,
                     ) {
-                        active_stroke.paint = Paint::Solid(nh);
+                        active_stroke.paint = np;
                         karaoke_changed = true;
                     }
                     if stacked_slider_row(
@@ -311,24 +469,184 @@ pub(super) fn show(
             },
         );
 
+        // 4. Latar Belakang Kata Aktif (padding, radius, warna sendiri)
+        panel_section(
+            ui,
+            (clip.id, "sec_sub_active_bg"),
+            "Latar Belakang Aktif",
+            use_active_bg,
+            |_| {},
+            |ui| {
+                if switch_row(
+                    ui,
+                    (clip.id, "sub_right_pill_sw"),
+                    "Aktifkan Latar Kata",
+                    &mut use_active_bg,
+                ) {
+                    karaoke_changed = true;
+                }
+                ui.add_enabled_ui(use_active_bg, |ui| {
+                    if let Some(np) = paint_picker_field(
+                        ui,
+                        (clip.id, "sub_right_pill_col"),
+                        "Warna Latar",
+                        &active_bg.paint,
+                    ) {
+                        active_bg.paint = np;
+                        karaoke_changed = true;
+                    }
+                    if stacked_slider_row(
+                        ui,
+                        "Radius Sudut",
+                        &mut active_bg.corner_radius,
+                        0.0..=40.0,
+                        " px",
+                        0,
+                    ) {
+                        karaoke_changed = true;
+                    }
+                    if compact_number_row(
+                        ui,
+                        "Padding X",
+                        &mut active_bg.padding_x,
+                        0.0..=48.0,
+                        1.0,
+                        "px",
+                        UnitPlacement::End,
+                        0,
+                    ) {
+                        karaoke_changed = true;
+                    }
+                    if compact_number_row(
+                        ui,
+                        "Padding Y",
+                        &mut active_bg.padding_y,
+                        0.0..=32.0,
+                        1.0,
+                        "px",
+                        UnitPlacement::End,
+                        0,
+                    ) {
+                        karaoke_changed = true;
+                    }
+                });
+            },
+        );
+
+        // 5. Bayangan / Glow Khusus Kata Aktif
+        panel_section(
+            ui,
+            (clip.id, "sec_sub_active_shadow"),
+            "Bayangan Aktif",
+            use_active_shadow,
+            |_| {},
+            |ui| {
+                if switch_row(
+                    ui,
+                    (clip.id, "sub_act_sh_sw"),
+                    "Bayangan Khusus Aktif",
+                    &mut use_active_shadow,
+                ) {
+                    karaoke_changed = true;
+                }
+                ui.add_enabled_ui(use_active_shadow, |ui| {
+                    if let Some(nh) = color_picker_field_rgba(
+                        ui,
+                        (clip.id, "sub_act_sh_col"),
+                        "Warna Bayangan",
+                        &active_shadow.color,
+                    ) {
+                        active_shadow.color = nh;
+                        karaoke_changed = true;
+                    }
+                    if compact_number_row(
+                        ui,
+                        "Offset X",
+                        &mut active_shadow.offset_x,
+                        -120.0..=120.0,
+                        1.0,
+                        "px",
+                        UnitPlacement::End,
+                        0,
+                    ) {
+                        karaoke_changed = true;
+                    }
+                    if compact_number_row(
+                        ui,
+                        "Offset Y",
+                        &mut active_shadow.offset_y,
+                        -120.0..=120.0,
+                        1.0,
+                        "px",
+                        UnitPlacement::End,
+                        0,
+                    ) {
+                        karaoke_changed = true;
+                    }
+                    if stacked_slider_row(
+                        ui,
+                        "Blur",
+                        &mut active_shadow.blur,
+                        0.0..=64.0,
+                        " px",
+                        0,
+                    ) {
+                        karaoke_changed = true;
+                    }
+                    if compact_number_row(
+                        ui,
+                        "Sebaran",
+                        &mut active_shadow.spread,
+                        -24.0..=48.0,
+                        0.5,
+                        "px",
+                        UnitPlacement::End,
+                        1,
+                    ) {
+                        karaoke_changed = true;
+                    }
+                });
+            },
+        );
+
         if karaoke_changed {
             let act = SpanActiveStyle {
                 fill: if use_active_fill {
-                    Some(Paint::Solid(active_hex))
+                    Some(active_paint)
                 } else {
                     None
                 },
-                highlight: if use_active_pill {
-                    Some(Paint::Solid(pill_hex))
+                highlight: if use_active_bg {
+                    Some(active_bg.paint.clone())
+                } else {
+                    None
+                },
+                background: if use_active_bg {
+                    Some(active_bg)
                 } else {
                     None
                 },
                 scale: Some(active_scale),
+                offset_x: (offset_x.abs() > 0.01).then_some(offset_x),
+                offset_y: (offset_y.abs() > 0.01).then_some(offset_y),
+                rotation_deg: (rotation_deg.abs() > 0.01).then_some(rotation_deg),
+                opacity: ((opacity_pct - 100.0).abs() > 0.5).then_some((opacity_pct / 100.0).clamp(0.0, 1.0)),
+                font_weight: use_active_weight.then_some(active_weight),
+                italic: (active_italic != doc.italic).then_some(active_italic),
+                underline: active_underline.then_some(true),
+                strikethrough: active_strike.then_some(true),
                 stroke: if use_active_stroke {
                     Some(active_stroke)
                 } else {
                     None
                 },
+                drop_shadow: if use_active_shadow {
+                    Some(active_shadow)
+                } else {
+                    None
+                },
+                easing: Some(active_easing),
+                transition_sec: Some(transition_sec),
             };
             for sp in &mut doc.spans {
                 if sp.timing.is_some() {
@@ -469,17 +787,16 @@ pub(super) fn show(
             true,
             |_| {},
             |ui| {
-                let cur_fill_hex = doc.fill.primary_hex().to_string();
-                if let Some(nh) = color_picker_field_rgba(
+                if let Some(np) = paint_picker_field(
                     ui,
                     (clip.id, "right_text_fill"),
                     "Warna Teks",
-                    &cur_fill_hex,
+                    &doc.fill,
                 ) {
-                    doc.fill = Paint::Solid(nh.clone());
+                    doc.fill = np.clone();
                     for sp in &mut doc.spans {
                         if sp.fill.is_some() {
-                            sp.fill = Some(Bindable::Static(Paint::Solid(nh.clone())));
+                            sp.fill = Some(Bindable::Static(np.clone()));
                         }
                     }
                     changed = true;
@@ -504,14 +821,13 @@ pub(super) fn show(
                     stroke_changed = true;
                 }
                 ui.add_enabled_ui(has_stroke, |ui| {
-                    let st_hex = st_edit.paint.primary_hex().to_string();
-                    if let Some(nh) = color_picker_field_rgba(
+                    if let Some(np) = paint_picker_field(
                         ui,
                         (clip.id, "right_text_stroke_col"),
                         "Warna Border",
-                        &st_hex,
+                        &st_edit.paint,
                     ) {
-                        st_edit.paint = Paint::Solid(nh);
+                        st_edit.paint = np;
                         stroke_changed = true;
                     }
                     if stacked_slider_row(ui, "Ketebalan", &mut st_edit.width, 0.5..=24.0, " px", 1)
@@ -568,14 +884,13 @@ pub(super) fn show(
                     bg_changed = true;
                 }
                 ui.add_enabled_ui(has_bg, |ui| {
-                    let bg_hex = bg_edit.paint.primary_hex().to_string();
-                    if let Some(nh) = color_picker_field_rgba(
+                    if let Some(np) = paint_picker_field(
                         ui,
                         (clip.id, "right_text_bg_col"),
                         "Warna Latar",
-                        &bg_hex,
+                        &bg_edit.paint,
                     ) {
-                        bg_edit.paint = Paint::Solid(nh);
+                        bg_edit.paint = np;
                         bg_changed = true;
                     }
                     if let Some(sel) = segmented_group(

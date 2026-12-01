@@ -6,10 +6,142 @@ mod timeline;
 mod tool_panel;
 
 use crate::components::panel::panel_right;
+use crate::reel_command::ReelCommand;
 use crate::state::{ReelActions, ReelUiState};
 use crate::theme;
 use egui::Margin;
 use rona_reel::ReelWorkspace;
+
+/// Tangani shortcut keyboard Pro-NLE untuk ruang kerja Reel.
+/// Dipanggil hanya saat tidak ada field teks `egui` yang sedang aktif.
+fn handle_reel_shortcuts(
+    ui: &egui::Ui,
+    ui_state: &ReelUiState,
+    workspace: &ReelWorkspace,
+    actions: &mut ReelActions,
+) {
+    if ui.ctx().egui_wants_keyboard_input() {
+        return;
+    }
+
+    let fps = workspace.fps().max(1) as f64;
+    let max_time = workspace.duration().max(workspace.current_time);
+
+    let (
+        undo,
+        redo,
+        toggle_k,
+        shuttle_j,
+        shuttle_l,
+        nudge_left,
+        nudge_right,
+        home,
+        end,
+        split,
+        duplicate,
+        compound,
+        ungroup,
+        shift_held,
+    ) = ui.ctx().input(|i| {
+        let cmd = i.modifiers.command;
+        let alt = i.modifiers.alt;
+        let shift = i.modifiers.shift;
+        let bare = !cmd && !alt && !shift;
+        let no_cmd_alt = !cmd && !alt;
+
+        (
+            cmd && !shift && !alt && i.key_pressed(egui::Key::Z),
+            cmd && !alt
+                && (i.key_pressed(egui::Key::Y) || (shift && i.key_pressed(egui::Key::Z))),
+            bare && i.key_pressed(egui::Key::K),
+            no_cmd_alt && i.key_pressed(egui::Key::J),
+            no_cmd_alt && i.key_pressed(egui::Key::L),
+            no_cmd_alt && i.key_pressed(egui::Key::ArrowLeft),
+            no_cmd_alt && i.key_pressed(egui::Key::ArrowRight),
+            no_cmd_alt && i.key_pressed(egui::Key::Home),
+            no_cmd_alt && i.key_pressed(egui::Key::End),
+            (bare && i.key_pressed(egui::Key::S))
+                || (cmd && !shift && !alt && i.key_pressed(egui::Key::B)),
+            cmd && !shift && !alt && i.key_pressed(egui::Key::D),
+            cmd && !shift && !alt && i.key_pressed(egui::Key::G),
+            cmd && shift && !alt && i.key_pressed(egui::Key::G),
+            shift,
+        )
+    });
+
+    if undo {
+        actions.push(ReelCommand::Undo);
+    }
+    if redo {
+        actions.push(ReelCommand::Redo);
+    }
+    if toggle_k {
+        actions.push(ReelCommand::TogglePlay);
+    }
+    if shuttle_j {
+        let step = if shift_held { 5.0 / fps } else { 1.0 };
+        actions.push(ReelCommand::SeekTo((workspace.current_time - step).max(0.0)));
+    }
+    if shuttle_l {
+        let step = if shift_held { 5.0 / fps } else { 1.0 };
+        actions.push(ReelCommand::SeekTo(
+            (workspace.current_time + step).min(max_time),
+        ));
+    }
+    if nudge_left {
+        let step = if shift_held { 10.0 / fps } else { 1.0 / fps };
+        actions.push(ReelCommand::SeekTo((workspace.current_time - step).max(0.0)));
+    }
+    if nudge_right {
+        let step = if shift_held { 10.0 / fps } else { 1.0 / fps };
+        actions.push(ReelCommand::SeekTo(
+            (workspace.current_time + step).min(max_time),
+        ));
+    }
+    if home {
+        actions.push(ReelCommand::SkipStart);
+    }
+    if end {
+        actions.push(ReelCommand::SkipEnd);
+    }
+    if split && workspace.selected_clip_id.is_some() {
+        actions.push(ReelCommand::SplitClip);
+    }
+    if duplicate && workspace.selected_clip_id.is_some() {
+        actions.push(ReelCommand::DuplicateClip);
+    }
+    if compound {
+        let mut compound_ids: Vec<uuid::Uuid> = ui_state
+            .selected_clip_ids
+            .iter()
+            .copied()
+            .filter(|id| workspace.find_clip(*id).is_some())
+            .collect();
+        if let Some(sel_id) = workspace.selected_clip_id {
+            if !compound_ids.contains(&sel_id) && workspace.find_clip(sel_id).is_some() {
+                compound_ids.push(sel_id);
+            }
+        }
+        if !compound_ids.is_empty() {
+            actions.push(ReelCommand::CreateCompoundClip {
+                clip_ids: compound_ids,
+                name: "Compound Clip".to_string(),
+            });
+        }
+    }
+    if ungroup {
+        if let Some(sel_id) = workspace.selected_clip_id {
+            if let Some((track_idx, clip)) = workspace.find_clip(sel_id) {
+                if rona_reel::is_compound_clip(clip) {
+                    actions.push(ReelCommand::UngroupCompoundClip {
+                        track_idx,
+                        clip_id: clip.id,
+                    });
+                }
+            }
+        }
+    }
+}
 
 pub fn show(
     ui: &mut egui::Ui,
@@ -24,6 +156,8 @@ pub fn show(
     preview_bg_texture: Option<&egui::TextureHandle>,
 ) -> ReelActions {
     let mut actions = ReelActions::default();
+
+    handle_reel_shortcuts(ui, ui_state, workspace, &mut actions);
 
     if ui_state.preview_fullscreen {
         if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -50,7 +184,7 @@ pub fn show(
     }
 
     // 1. Header Commandbar
-    header::show(ui, status_text, export_status, is_exporting, &mut actions);
+    header::show(ui, workspace, status_text, export_status, is_exporting, &mut actions);
 
     // 2. Dock Rail & Left Tool Panel mentok sampai bawah
     dock::show(ui, ui_state);

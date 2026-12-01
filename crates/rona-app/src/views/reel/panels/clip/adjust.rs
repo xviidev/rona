@@ -1,18 +1,24 @@
 use crate::components::button::subtle_button;
 use crate::components::color_picker::color_picker_field;
-use crate::components::input::{segmented_group, switch_row};
+use crate::components::input::{
+    keyframed_number_row, segmented_group, switch_row, KeyframeRowAction, KeyframeRowState,
+    UnitPlacement,
+};
 use crate::components::panel::panel_section;
 use crate::components::slider::stacked_slider_row;
 use crate::state::ReelActions;
-use rona_core::{ColorAdjust, FilterEffect, Rona};
+use rona_core::{AnimProp, ColorAdjust, FilterEffect, Rona};
+use rona_reel::ReelWorkspace;
 
 pub(super) fn show(
     ui: &mut egui::Ui,
     _avail_w: f32,
     t_idx: usize,
     clip: &Rona,
+    workspace: &ReelWorkspace,
     actions: &mut ReelActions,
 ) {
+    let local_t = (workspace.current_time - clip.timing.start).max(0.0);
     let mut adj = clip.style.color_adjust().unwrap_or_default();
     let mut changed = false;
 
@@ -31,24 +37,56 @@ pub(super) fn show(
             });
         },
         |ui| {
-            if stacked_slider_row(ui, "Eksposur", &mut adj.exposure, -2.0..=2.0, " EV", 2) {
-                changed = true;
-            }
-            if stacked_slider_row(ui, "Kecerahan", &mut adj.brightness, -1.0..=1.0, "", 2) {
-                changed = true;
-            }
-            if stacked_slider_row(ui, "Kontras", &mut adj.contrast, -1.0..=1.0, "", 2) {
-                changed = true;
-            }
-            if stacked_slider_row(ui, "Saturasi", &mut adj.saturation, -1.0..=1.0, "", 2) {
-                changed = true;
-            }
-            if stacked_slider_row(ui, "Vibransi", &mut adj.vibrance, -1.0..=1.0, "", 2) {
-                changed = true;
-            }
-            if stacked_slider_row(ui, "Suhu Warna", &mut adj.temperature, -1.0..=1.0, "", 2) {
-                changed = true;
-            }
+            let mut kf_row = |label: &str,
+                              val: &mut f32,
+                              range: std::ops::RangeInclusive<f32>,
+                              speed: f64,
+                              unit: &str,
+                              prop: AnimProp| {
+                let (prev_t, active, next_t) = rona_reel::prop_keyframe_nav(clip, local_t, &prop);
+                let cur_v = *val;
+                let (ch, act) = keyframed_number_row(
+                    ui,
+                    label,
+                    val,
+                    range,
+                    speed,
+                    unit,
+                    UnitPlacement::End,
+                    2,
+                    KeyframeRowState {
+                        has_prev: prev_t.is_some(),
+                        has_active: active,
+                        has_next: next_t.is_some(),
+                    },
+                );
+                if ch {
+                    changed = true;
+                }
+                match act {
+                    KeyframeRowAction::Prev => {
+                        if let Some(pt) = prev_t {
+                            actions.seek_to = Some(clip.timing.start + pt);
+                        }
+                    }
+                    KeyframeRowAction::Next => {
+                        if let Some(nt) = next_t {
+                            actions.seek_to = Some(clip.timing.start + nt);
+                        }
+                    }
+                    KeyframeRowAction::Toggle => {
+                        actions.toggle_prop_keyframe = Some((t_idx, clip.id, prop, cur_v));
+                    }
+                    KeyframeRowAction::None => {}
+                }
+            };
+
+            kf_row("Eksposur", &mut adj.exposure, -2.0..=2.0, 0.02, "EV", AnimProp::Exposure);
+            kf_row("Kecerahan", &mut adj.brightness, -1.0..=1.0, 0.01, "", AnimProp::Brightness);
+            kf_row("Kontras", &mut adj.contrast, -1.0..=1.0, 0.01, "", AnimProp::Contrast);
+            kf_row("Saturasi", &mut adj.saturation, -1.0..=1.0, 0.01, "", AnimProp::Saturation);
+            kf_row("Vibransi", &mut adj.vibrance, -1.0..=1.0, 0.01, "", AnimProp::Vibrance);
+            kf_row("Suhu Warna", &mut adj.temperature, -1.0..=1.0, 0.01, "", AnimProp::Temperature);
             if stacked_slider_row(ui, "Corak", &mut adj.tint, -1.0..=1.0, "", 2) {
                 changed = true;
             }

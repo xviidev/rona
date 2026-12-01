@@ -1,6 +1,6 @@
 use crate::components::icons::Icon;
 use crate::theme;
-use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
+use egui::{Color32, CornerRadius, RichText, Stroke, Vec2};
 
 /// Posisi badge satuan pada baris input numerik.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

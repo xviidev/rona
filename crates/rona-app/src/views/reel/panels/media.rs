@@ -1,4 +1,5 @@
-use crate::components::button::full_width_button;
+use crate::components::button::{full_width_button, subtle_button};
+use crate::reel_command::ReelCommand;
 use crate::components::card::media_list_card;
 use crate::components::icons::Icon;
 use crate::components::panel::{panel_content, panel_header_tabs, panel_tab, search_input};
@@ -27,6 +28,23 @@ pub fn show(ui: &mut egui::Ui, ui_state: &mut ReelUiState, actions: &mut ReelAct
             }
 
             search_input(ui, &mut ui_state.media_search, "Cari aset media...");
+
+            ui.horizontal(|ui| {
+                let proxy_lbl = if ui_state.proxy_mode {
+                    "Proxy: Aktif"
+                } else {
+                    "Proxy: Off"
+                };
+                if subtle_button(ui, proxy_lbl) {
+                    actions.push(ReelCommand::ToggleProxyMode);
+                }
+                if subtle_button(ui, "Buat Proxy") {
+                    actions.push(ReelCommand::GenerateMediaProxies);
+                }
+                if subtle_button(ui, "Hapus Cache") {
+                    actions.push(ReelCommand::ClearProxyCache);
+                }
+            });
         },
         |ui| {
             for (target, icon, label) in [

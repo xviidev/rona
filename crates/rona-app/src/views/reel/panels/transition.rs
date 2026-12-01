@@ -43,7 +43,7 @@ pub fn show(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut ReelActi
         })
         .or_else(|| {
             let t = workspace.current_time;
-            workspace.track(1).and_then(|track| {
+            workspace.primary_video_track_idx().and_then(|i| workspace.track(i)).and_then(|track| {
                 track.children.iter().find_map(|c| {
                     if let RonaBody::Transition {
                         kind,

@@ -1,6 +1,7 @@
 use egui::{Color32, Image, ImageSource, Vec2};
 
 #[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
 pub enum Icon {
     House,
     Layers,

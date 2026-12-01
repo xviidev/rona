@@ -292,6 +292,7 @@ pub fn full_width_button(
 }
 
 /// Tombol pil toggle selebar kolom (mis. Bold/Italic, Perataan, FPS, atau tab opsi).
+#[allow(dead_code)]
 pub fn pill_toggle(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
     let btn = egui::Button::new(
         RichText::new(label)

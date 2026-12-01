@@ -1,6 +1,9 @@
 use crate::components::card::preview_grid_card;
 use crate::components::color_picker::parse_hex_color32;
-use crate::state::ReelActions;
+use crate::components::button::{primary_button, ButtonSize};
+use crate::reel_command::ReelCommand;
+use crate::state::{ReelActions, ReelUiState};
+use crate::theme;
 use crate::views::reel::panels::text::draw_text_template_thumb;
 use egui::{Color32, ColorImage, CornerRadius, Rect, TextureHandle, TextureOptions, Vec2};
 use rona_core::{
@@ -129,14 +132,151 @@ pub(super) fn show(
     avail_w: f32,
     t_idx: usize,
     clip: &Rona,
+    ui_state: &ReelUiState,
     workspace: &ReelWorkspace,
     actions: &mut ReelActions,
 ) {
     let is_subtitle = rona_reel::is_caption_clip(clip);
+    let cat = if is_subtitle {
+        rona_files::UserTemplateCategory::Subtitle
+    } else {
+        rona_files::UserTemplateCategory::Text
+    };
     let gap = 8.0;
     let card_w = ((avail_w - gap) * 0.5).floor().max(80.0);
     let preview_h = 58.0;
     let now_sec = ui.ctx().input(|i| i.time);
+
+    // Bagian simpan klip aktif sebagai template .rona lokal
+    let name_state_id = ui.scope_id().with(("save_tpl_name", clip.id));
+    let mut tpl_name = ui.ctx().data(|d| {
+        d.get_temp::<String>(name_state_id)
+            .unwrap_or_else(|| clip.name.trim_start_matches("[Sub] ").to_string())
+    });
+    ui.label(
+        egui::RichText::new("Simpan ke Pustaka (.rona)")
+            .size(11.0)
+            .color(theme::MUTED_FOREGROUND),
+    );
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        let btn_w = 64.0_f32;
+        let input_w = (avail_w - btn_w - 6.0).max(80.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut tpl_name)
+                .desired_width(input_w)
+                .hint_text("Nama template..."),
+        );
+        if primary_button(ui, "Simpan", ButtonSize::Small).clicked() {
+            actions.push(ReelCommand::SaveClipAsTemplate {
+                track_idx: t_idx,
+                clip_id: clip.id,
+                name: tpl_name.clone(),
+                category: cat,
+            });
+        }
+    });
+    ui.ctx().data_mut(|d| d.insert_temp(name_state_id, tpl_name));
+    ui.add_space(10.0);
+
+    // Bagian Template Saya
+    let user_tpls: Vec<&rona_files::UserTemplateEntry> = ui_state
+        .user_templates
+        .iter()
+        .filter(|e| e.category == cat)
+        .collect();
+    ui.label(
+        egui::RichText::new(format!("Template Saya ({})", user_tpls.len()))
+            .size(11.0)
+            .color(theme::MUTED_FOREGROUND),
+    );
+    ui.add_space(4.0);
+    if user_tpls.is_empty() {
+        ui.label(
+            egui::RichText::new("Belum ada template tersimpan di kategori ini.")
+                .size(10.5)
+                .color(theme::MUTED_FOREGROUND),
+        );
+    } else {
+        let (cw, ch) = workspace
+            .root
+            .canvas
+            .as_ref()
+            .map(|c| (c.width, c.height))
+            .unwrap_or((1080, 1920));
+        for pair in user_tpls.chunks(2) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for entry in pair {
+                    let pkg = &entry.package;
+                    let resp = preview_grid_card(
+                        ui,
+                        card_w,
+                        preview_h,
+                        &pkg.manifest.name,
+                        false,
+                        |painter, thumb_rect, animate| {
+                            if is_subtitle {
+                                if animate {
+                                    painter.ctx().request_repaint();
+                                }
+                                let active_idx = if animate {
+                                    ((now_sec / 0.38) as usize) % SUBTITLE_SAMPLE_WORDS.len()
+                                } else {
+                                    2
+                                };
+                                if let Some(tex) =
+                                    get_or_render_subtitle_preview_tex(painter.ctx(), pkg, active_idx)
+                                {
+                                    painter.image(
+                                        tex.id(),
+                                        thumb_rect,
+                                        Rect::from_min_max(
+                                            egui::pos2(0.0, 0.0),
+                                            egui::pos2(1.0, 1.0),
+                                        ),
+                                        Color32::WHITE,
+                                    );
+                                } else {
+                                    draw_subtitle_template_thumb_fallback(
+                                        painter,
+                                        thumb_rect,
+                                        pkg,
+                                        active_idx,
+                                    );
+                                }
+                            } else {
+                                draw_text_template_thumb(painter, thumb_rect, pkg);
+                            }
+                        },
+                    );
+                    if resp.clicked() {
+                        if is_subtitle {
+                            let style = rona_files::subtitle_presets::caption_style_from_template(
+                                pkg, cw, ch,
+                            );
+                            actions.restyle_all_subtitles = Some(style);
+                        } else {
+                            actions.apply_text_template = Some((t_idx, clip.id, pkg.clone()));
+                        }
+                    }
+                    resp.context_menu(|ui| {
+                        if ui.button("Hapus Template").clicked() {
+                            actions.push(ReelCommand::DeleteUserTemplate(entry.path.clone()));
+                            ui.close();
+                        }
+                    });
+                }
+            });
+        }
+    }
+    ui.add_space(10.0);
+    ui.label(
+        egui::RichText::new("Template Bawaan")
+            .size(11.0)
+            .color(theme::MUTED_FOREGROUND),
+    );
+    ui.add_space(4.0);
 
     if is_subtitle {
         let (cw, ch) = workspace

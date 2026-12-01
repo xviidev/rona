@@ -23,13 +23,48 @@ pub struct CaptionStyle {
     pub font_family: String,
     pub font_size: f32,
     pub font_weight: u16,
+    #[serde(default)]
+    pub italic: bool,
+    #[serde(default)]
+    pub letter_spacing: f32,
+    #[serde(default = "default_caption_lh")]
+    pub line_height: f32,
+    #[serde(default = "default_caption_align")]
+    pub align: TextAlign,
     pub base_fill: Paint,
     pub active_fill: Paint,
     pub active_highlight: Option<Paint>,
     pub active_scale: f32,
     pub wrap_width: Option<f32>,
     pub stroke: Option<StrokeSpec>,
+    #[serde(default)]
+    pub background: Option<crate::TextBackground>,
+    #[serde(default)]
+    pub drop_shadows: Vec<crate::DropShadow>,
+    #[serde(default)]
+    pub active_style: Option<SpanActiveStyle>,
     pub y_offset: f32,
+}
+
+fn default_caption_lh() -> f32 {
+    1.2
+}
+
+fn default_caption_align() -> TextAlign {
+    TextAlign::Center
+}
+
+impl CaptionStyle {
+    /// Mengembalikan `SpanActiveStyle` efektif (memakai `active_style` penuh bila ada,
+    /// atau membangun fallback dari `active_fill`/`active_highlight`/`active_scale`).
+    pub fn resolved_active_style(&self) -> SpanActiveStyle {
+        self.active_style.clone().unwrap_or_else(|| SpanActiveStyle {
+            fill: Some(self.active_fill.clone()),
+            highlight: self.active_highlight.clone(),
+            scale: Some(self.active_scale),
+            ..Default::default()
+        })
+    }
 }
 
 impl Default for CaptionStyle {
@@ -38,6 +73,10 @@ impl Default for CaptionStyle {
             font_family: "Inter".to_string(),
             font_size: 64.0,
             font_weight: 800,
+            italic: false,
+            letter_spacing: 0.0,
+            line_height: 1.2,
+            align: TextAlign::Center,
             base_fill: Paint::Solid("#FFFFFF".to_string()),
             active_fill: Paint::Solid("#FFE600".to_string()),
             active_highlight: None,
@@ -48,6 +87,9 @@ impl Default for CaptionStyle {
                 width: 6.0,
                 ..Default::default()
             }),
+            background: None,
+            drop_shadows: Vec::new(),
+            active_style: None,
             y_offset: 560.0,
         }
     }
@@ -83,12 +125,7 @@ pub fn build_caption_clips_from_words(
                     start_sec: (w.start_sec - clip_start).max(0.0),
                     end_sec: (w.end_sec - clip_start).max(0.0),
                 }),
-                active_style: Some(SpanActiveStyle {
-                    fill: Some(style.active_fill.clone()),
-                    highlight: style.active_highlight.clone(),
-                    scale: Some(style.active_scale),
-                    ..Default::default()
-                }),
+                active_style: Some(style.resolved_active_style()),
                 ..Default::default()
             });
             if i + 1 < chunk.len() {
@@ -102,15 +139,15 @@ pub fn build_caption_clips_from_words(
             font_family: style.font_family.clone(),
             font_size: style.font_size,
             font_weight: style.font_weight,
-            italic: false,
+            italic: style.italic,
             fill: style.base_fill.clone(),
             stroke: style.stroke.clone(),
-            align: TextAlign::Center,
-            line_height: 1.2,
-            letter_spacing: 0.0,
+            align: style.align,
+            line_height: style.line_height,
+            letter_spacing: style.letter_spacing,
             wrap_width: style.wrap_width,
             ellipsis: false,
-            background: None,
+            background: style.background.clone(),
         };
 
         let clip = Rona::new(
@@ -125,6 +162,10 @@ pub fn build_caption_clips_from_words(
         })
         .with_placement(RonaPlacement {
             y: style.y_offset,
+            ..Default::default()
+        })
+        .with_style(crate::RonaStyle {
+            drop_shadows: style.drop_shadows.clone(),
             ..Default::default()
         });
 

@@ -1,13 +1,14 @@
 ﻿use crate::components::button::{icon_button, symbol_button, ButtonSize, IconButtonSize};
 use crate::components::icons::Icon;
+use crate::reel_command::ReelCommand;
 use crate::state::{MediaItemUi, ReelActions, ReelUiState};
 use crate::theme;
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
-use rona_reel::ReelWorkspace;
+use rona_reel::{ReelWorkspace, TrackKind};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-const TRACK_HEADER_W: f32 = 80.0;
+const TRACK_HEADER_W: f32 = 138.0;
 const RULER_H: f32 = 24.0;
 const TOOLBAR_H: f32 = 38.0;
 const ACTIVE_DRAG_ID: &str = "reel_timeline_active_clip_drag";
@@ -35,8 +36,14 @@ struct ClipDragState {
 }
 
 struct TrackLayout {
-    label: &'static str,
+    label: String,
     icon: Icon,
+    kind: TrackKind,
+    is_primary_video: bool,
+    visible: bool,
+    locked: bool,
+    solo: bool,
+    can_delete: bool,
     track_idx: usize,
     lane_h: f32,
     lane_count: usize,
@@ -163,27 +170,39 @@ fn compute_track_layouts(
     ctx: &egui::Context,
     ui_state: &mut ReelUiState,
     workspace: &ReelWorkspace,
-) -> [TrackLayout; 3] {
-    let active_drag = ctx.data_mut(|d| d.get_temp::<ClipDragState>(egui::Id::new(ACTIVE_DRAG_ID)));
+) -> Vec<TrackLayout> {
+    let active_drag = ctx.data_mut(|d| d.get_temp::<ClipDragState>(egui::Id::unique(ACTIVE_DRAG_ID)));
     let priority_clip =
-        ctx.data_mut(|d| d.get_temp::<(usize, Uuid)>(egui::Id::new(PRIORITY_CLIP_ID)));
+        ctx.data_mut(|d| d.get_temp::<(usize, Uuid)>(egui::Id::unique(PRIORITY_CLIP_ID)));
 
     // Bersihkan entri lane dari klip yang sudah dihapus
     ui_state
         .timeline_clip_lanes
         .retain(|id, _| workspace.find_clip(*id).is_some());
 
-    let specs = [
-        ("Overlay", Icon::Layers, 0usize, 34.0_f32, true),
-        ("Video", Icon::Film, 1usize, 48.0_f32, false),
-        ("Audio", Icon::Music, 2usize, 34.0_f32, true),
-    ];
+    let primary_video_idx = workspace.primary_video_track_idx();
+    let video_track_count = workspace
+        .tracks()
+        .iter()
+        .filter(|t| rona_reel::track_kind(t) == TrackKind::Video)
+        .count();
 
-    specs.map(|(label, icon, track_idx, lane_h, stackable)| {
-        let mut clip_lanes = HashMap::new();
-        let mut lane_count = 1usize;
+    workspace
+        .tracks()
+        .iter()
+        .enumerate()
+        .map(|(track_idx, track)| {
+            let kind = rona_reel::track_kind(track);
+            let is_primary_video = primary_video_idx == Some(track_idx);
+            let (icon, lane_h, stackable) = match kind {
+                TrackKind::Text => (Icon::Layers, 34.0_f32, true),
+                TrackKind::Adjustment => (Icon::Sparkles, 32.0_f32, true),
+                TrackKind::Video => (Icon::Film, if is_primary_video { 48.0 } else { 38.0 }, !is_primary_video),
+                TrackKind::Audio => (Icon::Music, 34.0_f32, true),
+            };
+            let mut clip_lanes = HashMap::new();
+            let mut lane_count = 1usize;
 
-        if let Some(track) = workspace.track(track_idx) {
             if stackable {
                 (clip_lanes, lane_count) = assign_stackable_lanes(
                     track_idx,
@@ -197,17 +216,24 @@ fn compute_track_layouts(
                     clip_lanes.insert(clip.id, 0);
                 }
             }
-        }
 
-        TrackLayout {
-            label,
-            icon,
-            track_idx,
-            lane_h,
-            lane_count,
-            clip_lanes,
-        }
-    })
+            let can_delete = kind != TrackKind::Video || video_track_count > 1;
+            TrackLayout {
+                label: track.name.clone(),
+                icon,
+                kind,
+                is_primary_video,
+                visible: track.timing.visible,
+                locked: track.timing.locked,
+                solo: track.timing.solo,
+                can_delete,
+                track_idx,
+                lane_h,
+                lane_count,
+                clip_lanes,
+            }
+        })
+        .collect()
 }
 
 /// Menghitung tinggi konten timeline sebenarnya agar batas atas resize mentok di tinggi konten.
@@ -252,7 +278,7 @@ pub fn show(
         .and_then(|id| workspace.find_clip(id));
     let selected_clip = selected_pair.map(|(_, c)| c);
     let is_visual_clip = selected_pair.is_some_and(|(t_idx, c)| {
-        (t_idx == 0 || t_idx == 1) && !matches!(c.body, rona_core::RonaBody::Transition { .. })
+        !workspace.is_audio_track(t_idx) && !matches!(c.body, rona_core::RonaBody::Transition { .. })
     });
     let can_split = selected_clip.is_some_and(|c| {
         let dur = rona_reel::clip_duration(c);
@@ -367,6 +393,102 @@ pub fn show(
                     ui_state.keyframe_curve_mode = !ui_state.keyframe_curve_mode;
                 }
 
+                ui.add_space(6.0);
+                ui.menu_button(
+                    RichText::new("+ Track")
+                        .size(11.0)
+                        .color(theme::FOREGROUND),
+                    |ui| {
+                        let track_count = workspace.tracks().len() + 1;
+                        if ui.button("Track Overlay / Teks").clicked() {
+                            actions.push(ReelCommand::AddTrack {
+                                name: format!("Overlay {track_count}"),
+                                kind: TrackKind::Text,
+                            });
+                            ui.close();
+                        }
+                        if ui.button("Track Adjustment").clicked() {
+                            actions.push(ReelCommand::AddTrack {
+                                name: format!("Adjustment {track_count}"),
+                                kind: TrackKind::Adjustment,
+                            });
+                            ui.close();
+                        }
+                        if ui.button("Track Video").clicked() {
+                            actions.push(ReelCommand::AddTrack {
+                                name: format!("Video {track_count}"),
+                                kind: TrackKind::Video,
+                            });
+                            ui.close();
+                        }
+                        if ui.button("Track Audio").clicked() {
+                            actions.push(ReelCommand::AddTrack {
+                                name: format!("Audio {track_count}"),
+                                kind: TrackKind::Audio,
+                            });
+                            ui.close();
+                        }
+                    },
+                );
+
+                if icon_button(
+                    ui,
+                    Icon::Sparkles,
+                    false,
+                    IconButtonSize::Medium,
+                    "Tambah Adjustment Layer di playhead",
+                )
+                .clicked()
+                {
+                    actions.push(ReelCommand::AddAdjustmentClip);
+                }
+
+                if crate::components::button::subtle_button(ui, "+ Shader") {
+                    actions.push(ReelCommand::AddShaderEffectClip(
+                        rona_reel::ShaderStarterPreset::CrtScanline,
+                    ));
+                }
+
+                // Gabung (Compound Clip / Pre-Comp) & Pisah Comp
+                let mut compound_ids: Vec<Uuid> = ui_state
+                    .selected_clip_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| workspace.find_clip(*id).is_some())
+                    .collect();
+                if let Some(sel_id) = workspace.selected_clip_id {
+                    if !compound_ids.contains(&sel_id) && workspace.find_clip(sel_id).is_some() {
+                        compound_ids.push(sel_id);
+                    }
+                }
+                let can_compound = !compound_ids.is_empty();
+                let selected_compound = selected_pair
+                    .filter(|(_, c)| rona_reel::is_compound_clip(c))
+                    .map(|(t_idx, c)| (t_idx, c.id));
+                ui.add_enabled_ui(can_compound, |ui| {
+                    let lbl = if compound_ids.len() > 1 {
+                        format!("Gabung ({})", compound_ids.len())
+                    } else {
+                        "Pre-Comp".to_string()
+                    };
+                    if crate::components::button::subtle_button(ui, &lbl) {
+                        actions.push(ReelCommand::CreateCompoundClip {
+                            clip_ids: compound_ids.clone(),
+                            name: "Compound Clip".to_string(),
+                        });
+                    }
+                });
+                ui.add_enabled_ui(selected_compound.is_some(), |ui| {
+                    if crate::components::button::subtle_button(ui, "Uraikan") {
+                        if let Some((ct_idx, cid)) = selected_compound {
+                            actions.push(ReelCommand::UngroupCompoundClip {
+                                track_idx: ct_idx,
+                                clip_id: cid,
+                            });
+                        }
+                    }
+                });
+
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if symbol_button(ui, "+", false, ButtonSize::Small, "Perbesar timeline")
                         .clicked()
@@ -419,7 +541,7 @@ pub fn show(
     let avail_w = ui.available_width();
     let avail_lane_w = (avail_w - TRACK_HEADER_W).max(120.0);
 
-    let scroll_x_id = ui.id().with("timeline_scroll_x");
+    let scroll_x_id = ui.scope_id().with("timeline_scroll_x");
     let mut scroll_x = ui.ctx().data_mut(|d| d.get_temp::<f32>(scroll_x_id).unwrap_or(0.0));
     let mut pending_scroll_x: Option<f32> = None;
 
@@ -486,7 +608,7 @@ pub fn show(
 
     let track_layouts = compute_track_layouts(ui.ctx(), ui_state, workspace);
     ui.ctx()
-        .data_mut(|d| d.remove::<(usize, Uuid)>(egui::Id::new(PRIORITY_CLIP_ID)));
+        .data_mut(|d| d.remove::<(usize, Uuid)>(egui::Id::unique(PRIORITY_CLIP_ID)));
 
     // 2. Baris Ruler Waktu (pinned di atas)
     let (ruler_row_rect, _) =
@@ -559,7 +681,7 @@ pub fn show(
 
     let ruler_resp = ui.interact(
         ruler_view_rect,
-        ui.id().with("pinned_ruler"),
+        ui.scope_id().with("pinned_ruler"),
         egui::Sense::click_and_drag(),
     );
     if ruler_resp.hovered() {
@@ -595,7 +717,12 @@ pub fn show(
                             egui::Sense::hover(),
                         );
                         let hp = ui.painter_at(h_rect);
-                        hp.rect_filled(h_rect, CornerRadius::ZERO, theme::SIDEBAR);
+                        let bg = if !tl.visible {
+                            Color32::from_rgb(0x12, 0x12, 0x17)
+                        } else {
+                            theme::SIDEBAR
+                        };
+                        hp.rect_filled(h_rect, CornerRadius::ZERO, bg);
                         hp.line_segment(
                             [h_rect.right_top(), h_rect.right_bottom()],
                             Stroke::new(1.0, theme::BORDER),
@@ -604,20 +731,135 @@ pub fn show(
                             [h_rect.left_bottom(), h_rect.right_bottom()],
                             Stroke::new(1.0, Color32::from_rgb(0x1a, 0x1a, 0x22)),
                         );
-                        tl.icon.image(13.0, theme::MUTED_FOREGROUND).paint_at(
+                        let label_color = if tl.visible {
+                            theme::MUTED_FOREGROUND
+                        } else {
+                            Color32::from_rgb(0x52, 0x52, 0x5b)
+                        };
+                        let row_y = h_rect.min.y + (tl.lane_h * 0.5).min(17.0);
+                        tl.icon.image(12.0, label_color).paint_at(
                             ui,
                             egui::Rect::from_center_size(
-                                egui::pos2(h_rect.min.x + 16.0, h_rect.min.y + tl.lane_h * 0.5),
-                                Vec2::splat(13.0),
+                                egui::pos2(h_rect.min.x + 12.0, row_y),
+                                Vec2::splat(12.0),
                             ),
                         );
+                        let short_label: String = tl.label.chars().take(8).collect();
                         hp.text(
-                            egui::pos2(h_rect.min.x + 28.0, h_rect.min.y + tl.lane_h * 0.5),
+                            egui::pos2(h_rect.min.x + 22.0, row_y),
                             egui::Align2::LEFT_CENTER,
-                            tl.label,
-                            egui::FontId::proportional(11.0),
-                            theme::MUTED_FOREGROUND,
+                            short_label,
+                            egui::FontId::proportional(10.5),
+                            label_color,
                         );
+
+                        // Tombol kontrol track: Visibilitas (V), Kunci (L), Solo (S), Hapus (×)
+                        let btn_w = 15.0_f32;
+                        let btn_h = 15.0_f32;
+                        let gap = 2.0_f32;
+                        let base_x = h_rect.max.x - 4.0 - (btn_w * 4.0 + gap * 3.0);
+                        let base_y = row_y - btn_h * 0.5;
+                        let track_btns = [
+                            (
+                                "V",
+                                tl.visible,
+                                true,
+                                if tl.visible {
+                                    "Sembunyikan Track"
+                                } else {
+                                    "Tampilkan Track"
+                                },
+                                Color32::from_rgb(0x38, 0xbd, 0xf8),
+                                0u8,
+                            ),
+                            (
+                                "L",
+                                tl.locked,
+                                true,
+                                if tl.locked {
+                                    "Buka Kunci Track"
+                                } else {
+                                    "Kunci Track"
+                                },
+                                Color32::from_rgb(0xf5, 0x9e, 0x0b),
+                                1u8,
+                            ),
+                            (
+                                "S",
+                                tl.solo,
+                                true,
+                                if tl.solo {
+                                    "Matikan Solo Track"
+                                } else {
+                                    "Solo Track"
+                                },
+                                Color32::from_rgb(0xa8, 0x55, 0xf7),
+                                2u8,
+                            ),
+                            (
+                                "×",
+                                false,
+                                tl.can_delete,
+                                if tl.can_delete {
+                                    "Hapus Track"
+                                } else {
+                                    "Track Video terakhir tidak dapat dihapus"
+                                },
+                                Color32::from_rgb(0xef, 0x44, 0x44),
+                                3u8,
+                            ),
+                        ];
+                        for (bi, (sym, active, enabled, tip, accent, kind_id)) in
+                            track_btns.into_iter().enumerate()
+                        {
+                            let bx = base_x + bi as f32 * (btn_w + gap);
+                            let brect = egui::Rect::from_min_size(
+                                egui::pos2(bx, base_y),
+                                Vec2::new(btn_w, btn_h),
+                            );
+                            let resp = ui
+                                .interact(
+                                    brect,
+                                    ui.scope_id().with(("tr_hdr_btn", tl.track_idx, kind_id)),
+                                    if enabled {
+                                        egui::Sense::click()
+                                    } else {
+                                        egui::Sense::hover()
+                                    },
+                                )
+                                .on_hover_text(tip);
+                            let fill = if active {
+                                accent.linear_multiply(0.32)
+                            } else if enabled && resp.hovered() {
+                                Color32::from_rgb(0x27, 0x27, 0x33)
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let fg = if !enabled {
+                                Color32::from_rgb(0x3f, 0x3f, 0x46)
+                            } else if active {
+                                accent
+                            } else {
+                                theme::MUTED_FOREGROUND
+                            };
+                            hp.rect_filled(brect, CornerRadius::same(3), fill);
+                            hp.text(
+                                brect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                sym,
+                                egui::FontId::proportional(9.5),
+                                fg,
+                            );
+                            if enabled && resp.clicked() {
+                                match kind_id {
+                                    0 => actions.push(ReelCommand::ToggleTrackVisible(tl.track_idx)),
+                                    1 => actions.push(ReelCommand::ToggleTrackLocked(tl.track_idx)),
+                                    2 => actions.push(ReelCommand::ToggleTrackSolo(tl.track_idx)),
+                                    3 => actions.push(ReelCommand::RemoveTrack(tl.track_idx)),
+                                    _ => {}
+                                }
+                            }
+                        }
                     }
                 });
 
@@ -690,6 +932,7 @@ pub fn show(
                                     scroll_x,
                                     &ui_state.media_items,
                                     &mut ui_state.timeline_clip_lanes,
+                                    &mut ui_state.selected_clip_ids,
                                     &mut ui_state.monitor_gizmo_active,
                                     &mut ui_state.mask_gizmo_active,
                                     workspace,
@@ -706,12 +949,12 @@ pub fn show(
                             }
 
                             // Snap guide line tipis (1px) dengan animasi fade-in/out yang halus
-                            let last_snap_id = ui.id().with("last_snap_t");
+                            let last_snap_id = ui.scope_id().with("last_snap_t");
                             if let Some(st) = snap_guide_time {
                                 ui.ctx().data_mut(|d| d.insert_temp(last_snap_id, st));
                             }
                             let snap_alpha = ui.ctx().animate_bool_with_time(
-                                ui.id().with("snap_guide_alpha"),
+                                ui.scope_id().with("snap_guide_alpha"),
                                 snap_guide_time.is_some(),
                                 0.14,
                             );
@@ -746,7 +989,7 @@ pub fn show(
                         });
                     });
 
-                let new_sx = h_scroll_out.state.offset().x;
+                let new_sx = h_scroll_out.state.clamped_offset().x;
                 if (new_sx - scroll_x).abs() > 0.25 {
                     ui.ctx().request_repaint();
                 }
@@ -784,6 +1027,7 @@ fn draw_track_clips(
     scroll_x: f32,
     media_items: &[MediaItemUi],
     timeline_clip_lanes: &mut HashMap<Uuid, usize>,
+    selected_clip_ids: &mut Vec<Uuid>,
     monitor_gizmo_active: &mut bool,
     mask_gizmo_active: &mut bool,
     workspace: &ReelWorkspace,
@@ -795,7 +1039,7 @@ fn draw_track_clips(
         return;
     };
 
-    let drag_id = egui::Id::new(ACTIVE_DRAG_ID);
+    let drag_id = egui::Id::unique(ACTIVE_DRAG_ID);
     let mut active_drag = ui.ctx().data_mut(|d| d.get_temp::<ClipDragState>(drag_id));
 
     let snap_threshold_sec = (10.0 / zoom) as f64;
@@ -803,18 +1047,19 @@ fn draw_track_clips(
     // Daftarkan interaksi background SEBELUM klip agar bar klip tetap berada di lapisan paling atas (hit-test)
     let bg_resp = ui.interact(
         lane_rect,
-        ui.id().with(("track_bg_blur", tl.track_idx)),
+        ui.scope_id().with(("track_bg_blur", tl.track_idx)),
         egui::Sense::click(),
     );
     if bg_resp.clicked() {
+        selected_clip_ids.clear();
         actions.deselect_clip = true;
     }
 
     // Mode Susun Ulang ala CapCut: saat klip Video pada Track 1 di-drag (Move),
     // semua bar video mengecil jadi kotak thumbnail & bergeser halus memberi ruang.
-    if t_idx == 1 {
+    if tl.is_primary_video {
         if let Some(drag) = active_drag {
-            let is_video_drag = drag.track_idx == 1
+            let is_video_drag = drag.track_idx == t_idx
                 && matches!(drag.kind, DragKind::Move)
                 && track.children.iter().any(|c| {
                     c.id == drag.clip_id
@@ -850,7 +1095,7 @@ fn draw_track_clips(
     }
 
     // Highlight lane target saat klip Overlay/Audio digeser vertikal
-    if t_idx == 0 || t_idx == 2 {
+    if !tl.is_primary_video {
         if let Some(drag) = active_drag {
             if drag.track_idx == t_idx && matches!(drag.kind, DragKind::Move) {
                 let target_y = lane_rect.min.y + drag.target_lane as f32 * tl.lane_h;
@@ -898,7 +1143,7 @@ fn draw_track_clips(
 
     for c_idx in draw_order {
         let clip = &track.children[c_idx];
-        if t_idx == 1 && matches!(clip.body, rona_core::RonaBody::Transition { .. }) {
+        if tl.is_primary_video && matches!(clip.body, rona_core::RonaBody::Transition { .. }) {
             continue;
         }
         let lane_idx = tl.clip_lanes.get(&clip.id).copied().unwrap_or(0);
@@ -913,20 +1158,37 @@ fn draw_track_clips(
             Vec2::new(w, tl.lane_h - 8.0),
         );
 
-        let is_selected = workspace.selected_clip_id == Some(clip.id);
-        let (clip_bg, clip_ink) = match t_idx {
-            0 => {
-                if matches!(clip.body, rona_core::RonaBody::Text(_)) {
-                    (theme::FORMA_SURFACE, theme::FORMA_INK)
-                } else {
-                    (theme::SPARK_SURFACE, theme::SPARK_INK)
+        let is_selected = workspace.selected_clip_id == Some(clip.id) || selected_clip_ids.contains(&clip.id);
+        let is_comp = rona_reel::is_compound_clip(clip);
+        let (clip_bg, clip_ink) = if is_comp {
+            (
+                Color32::from_rgb(0x13, 0x4e, 0x4a),
+                Color32::from_rgb(0x5e, 0xea, 0xd4),
+            )
+        } else if matches!(clip.body, rona_core::RonaBody::ShaderEffect { .. }) {
+            (
+                Color32::from_rgb(0x16, 0x3b, 0x52),
+                Color32::from_rgb(0x7d, 0xd3, 0xfc),
+            )
+        } else if matches!(clip.body, rona_core::RonaBody::Adjustment) {
+            (
+                Color32::from_rgb(0x2e, 0x1a, 0x47),
+                Color32::from_rgb(0xd8, 0xb4, 0xfe),
+            )
+        } else if matches!(clip.body, rona_core::RonaBody::Transition { .. }) {
+            (theme::RELAY_SURFACE, theme::RELAY_INK)
+        } else {
+            match tl.kind {
+                TrackKind::Text | TrackKind::Adjustment => {
+                    if matches!(clip.body, rona_core::RonaBody::Text(_)) {
+                        (theme::FORMA_SURFACE, theme::FORMA_INK)
+                    } else {
+                        (theme::SPARK_SURFACE, theme::SPARK_INK)
+                    }
                 }
+                TrackKind::Audio => (theme::STILL_SURFACE, theme::STILL_INK),
+                TrackKind::Video => (theme::REEL_SURFACE, theme::REEL_INK),
             }
-            1 if matches!(clip.body, rona_core::RonaBody::Transition { .. }) => {
-                (theme::RELAY_SURFACE, theme::RELAY_INK)
-            }
-            2 => (theme::STILL_SURFACE, theme::STILL_INK),
-            _ => (theme::REEL_SURFACE, theme::REEL_INK),
         };
 
         painter.rect_filled(clip_rect, CornerRadius::same(theme::RADIUS_SM), clip_bg);
@@ -934,7 +1196,7 @@ fn draw_track_clips(
         let media_info = rona_reel::clip_asset_id(clip)
             .and_then(|id| media_items.iter().find(|m| m.id == id));
 
-        if t_idx == 1 {
+        if tl.kind == TrackKind::Video {
             if let Some(tex) = media_info.and_then(|m| m.thumbnail.as_ref()) {
                 let tex_size = tex.size_vec2();
                 let src_aspect = (tex_size.x / tex_size.y.max(1.0)).max(0.05);
@@ -983,8 +1245,8 @@ fn draw_track_clips(
         }
 
         if let Some(info) = media_info {
-            if !info.peaks.is_empty() && (t_idx == 1 || t_idx == 2) {
-                let is_audio_track = t_idx == 2;
+            if !info.peaks.is_empty() && matches!(tl.kind, TrackKind::Video | TrackKind::Audio) {
+                let is_audio_track = tl.kind == TrackKind::Audio;
                 let wave_h = if is_audio_track {
                     (clip_rect.height() - 4.0).max(16.0)
                 } else {
@@ -1013,7 +1275,7 @@ fn draw_track_clips(
                 }
                 let bar_color = if muted {
                     Color32::from_rgba_unmultiplied(129, 140, 248, 70)
-                } else if t_idx == 2 {
+                } else if tl.kind == TrackKind::Audio {
                     theme::STILL_INK
                 } else {
                     theme::REEL_INK
@@ -1077,17 +1339,17 @@ fn draw_track_clips(
 
         let left_resp = ui.interact(
             left_handle,
-            ui.id().with(("trim_l", t_idx, clip.id)),
+            ui.scope_id().with(("trim_l", t_idx, clip.id)),
             egui::Sense::drag(),
         );
         let right_resp = ui.interact(
             right_handle,
-            ui.id().with(("trim_r", t_idx, clip.id)),
+            ui.scope_id().with(("trim_r", t_idx, clip.id)),
             egui::Sense::drag(),
         );
         let body_resp = ui.interact(
             body_rect,
-            ui.id().with(("clip_body", t_idx, clip.id)),
+            ui.scope_id().with(("clip_body", t_idx, clip.id)),
             egui::Sense::click_and_drag(),
         );
 
@@ -1102,7 +1364,7 @@ fn draw_track_clips(
                 let kf_rect = egui::Rect::from_center_size(kc, Vec2::splat(16.0));
                 let kf_resp = ui.interact(
                     kf_rect,
-                    ui.id().with(("kf", clip.id, kf_idx)),
+                    ui.scope_id().with(("kf", clip.id, kf_idx)),
                     egui::Sense::click_and_drag(),
                 );
                 let is_active_kf =
@@ -1183,16 +1445,37 @@ fn draw_track_clips(
             clip.name.clone()
         };
         let clip_text_rect = clip_rect.shrink2(egui::vec2(8.0, 2.0));
+        let display_label = if is_comp {
+            format!("[Comp · {}] {}", clip.children.len(), label_text)
+        } else {
+            label_text.to_string()
+        };
         let tp = ui.painter_at(clip_text_rect);
         tp.text(
             egui::pos2(clip_text_rect.min.x, clip_text_rect.center().y),
             egui::Align2::LEFT_CENTER,
-            label_text,
+            display_label,
             egui::FontId::proportional(11.0),
             Color32::WHITE,
         );
 
         if body_resp.clicked() {
+            let shift = ui.ctx().input(|i| i.modifiers.shift);
+            if shift {
+                if let Some(prev) = workspace.selected_clip_id {
+                    if !selected_clip_ids.contains(&prev) {
+                        selected_clip_ids.push(prev);
+                    }
+                }
+                if let Some(pos) = selected_clip_ids.iter().position(|&id| id == clip.id) {
+                    selected_clip_ids.remove(pos);
+                } else {
+                    selected_clip_ids.push(clip.id);
+                }
+            } else {
+                selected_clip_ids.clear();
+                selected_clip_ids.push(clip.id);
+            }
             actions.select_clip = Some((t_idx, c_idx, clip.id));
             *monitor_gizmo_active = false;
             *mask_gizmo_active = false;
@@ -1208,12 +1491,12 @@ fn draw_track_clips(
             None
         };
 
-        if let Some(kind) = started_kind {
+        if let Some(kind) = started_kind.filter(|_| !tl.locked) {
             if let Some(pos) = ui.ctx().pointer_interact_pos() {
                 actions.select_clip = Some((t_idx, c_idx, clip.id));
                 *monitor_gizmo_active = false;
                 *mask_gizmo_active = false;
-                let reorder_anchor_x = if t_idx == 1
+                let reorder_anchor_x = if tl.is_primary_video
                     && matches!(kind, DragKind::Move)
                     && matches!(
                         clip.body,
@@ -1269,7 +1552,7 @@ fn draw_track_clips(
                                 *snap_guide_time = guide;
                                 actions.move_clip = Some((t_idx, clip.id, snapped));
 
-                                if t_idx == 0 || t_idx == 2 {
+                                if !tl.is_primary_video {
                                     let other_max_lane = tl
                                         .clip_lanes
                                         .iter()
@@ -1345,10 +1628,10 @@ fn draw_track_clips(
                     || right_resp.drag_stopped()
                     || body_resp.drag_stopped()
                 {
-                    if (t_idx == 0 || t_idx == 2) && matches!(drag.kind, DragKind::Move) {
+                    if !tl.is_primary_video && matches!(drag.kind, DragKind::Move) {
                         timeline_clip_lanes.insert(clip.id, drag.target_lane);
                         ui.ctx().data_mut(|d| {
-                            d.insert_temp(egui::Id::new(PRIORITY_CLIP_ID), (t_idx, clip.id));
+                            d.insert_temp(egui::Id::unique(PRIORITY_CLIP_ID), (t_idx, clip.id));
                         });
                     }
                     active_drag = None;
@@ -1371,7 +1654,7 @@ fn draw_track_clips(
     }
 
     // Tombol batas transisi `[|]` di setiap sambungan antar klip pada Track Video (Track 1)
-    if t_idx == 1 {
+    if tl.is_primary_video {
         let mut videos: Vec<&rona_core::Rona> = track
             .children
             .iter()
@@ -1397,7 +1680,7 @@ fn draw_track_clips(
             let btn_rect = egui::Rect::from_center_size(egui::pos2(cx, cy), Vec2::splat(20.0));
             let btn_resp = ui.interact(
                 btn_rect,
-                ui.id().with(("tr_seam", clip_a.id, clip_b.id)),
+                ui.scope_id().with(("tr_seam", clip_a.id, clip_b.id)),
                 egui::Sense::click(),
             );
             let existing_tr = track.children.iter().find(|c| {
@@ -1591,7 +1874,7 @@ fn draw_video_reorder_mode(
         let target_x = anchor_x + slot as f32 * step;
         let anim_x =
             ui.ctx()
-                .animate_value_with_time(ui.id().with(("reorder_x", clip.id)), target_x, 0.14);
+                .animate_value_with_time(ui.scope_id().with(("reorder_x", clip.id)), target_x, 0.14);
         let card_rect = egui::Rect::from_center_size(
             egui::pos2(anim_x + card_size * 0.5, center_y),
             Vec2::splat(card_size),
@@ -1610,13 +1893,13 @@ fn draw_video_reorder_mode(
 
     let drag_resp = ui.interact(
         drag_rect,
-        ui.id().with(("clip_body", 1usize, drag.clip_id)),
+        ui.scope_id().with(("clip_body", 1usize, drag.clip_id)),
         egui::Sense::click_and_drag(),
     );
 
     let fg_painter = ui.ctx().layer_painter(egui::LayerId::new(
         egui::Order::Foreground,
-        ui.id().with("video_drag_ghost"),
+        ui.scope_id().with("video_drag_ghost"),
     ));
     fg_painter.rect_filled(
         drag_rect.translate(Vec2::new(0.0, 4.0)),

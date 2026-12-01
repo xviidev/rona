@@ -1,5 +1,7 @@
 use crate::components::panel::panel_title;
-use crate::state::ReelUiState;
+use crate::components::button::{primary_button, subtle_button, symbol_button, ButtonSize};
+use crate::reel_command::ReelCommand;
+use crate::state::{ReelActions, ReelUiState};
 use crate::theme;
 use egui::{RichText, Vec2};
 use rona_core::{MediaFit, Rona, RonaBody};
@@ -64,23 +66,30 @@ fn fit_label(fit: MediaFit) -> &'static str {
 /// Tab Properti: menampilkan informasi file dan status klip secara statis dan lengkap.
 pub(super) fn show(
     ui: &mut egui::Ui,
-    _avail_w: f32,
+    avail_w: f32,
     t_idx: usize,
     clip: &Rona,
     ui_state: &ReelUiState,
+    actions: &mut ReelActions,
 ) {
     let asset_id = rona_reel::clip_asset_id(clip);
     let media_item = asset_id.and_then(|aid| ui_state.media_items.iter().find(|m| m.id == aid));
 
-    let clip_type = match &clip.body {
+    let is_compound = rona_reel::is_compound_clip(clip);
+    let clip_type = if is_compound {
+        "Compound Clip (Pre-Comp)"
+    } else {
+        match &clip.body {
         RonaBody::Video { .. } => "Video",
         RonaBody::Image { .. } => "Foto",
         RonaBody::Audio { .. } => "Audio",
         RonaBody::Text(_) => "Teks",
         RonaBody::Transition { .. } => "Transisi",
         RonaBody::ComponentRef { .. } => "Komponen / Elemen",
+        RonaBody::Adjustment => "Adjustment Layer",
         RonaBody::ShaderEffect { .. } => "Efek Shader",
         _ => "Elemen",
+        }
     };
 
     let dur = rona_reel::clip_duration(clip);
@@ -214,4 +223,97 @@ pub(super) fn show(
         &format!("{}", clip.anim.keyframes.len()),
     );
     info_row(ui, "ID Klip", &clip.id.to_string()[..8]);
+
+    if is_compound {
+        ui.add_space(10.0);
+        panel_title(ui, "Isi Compound Clip");
+        info_row(ui, "Jumlah Klip", &format!("{} klip", clip.children.len()));
+        for (idx, child) in clip.children.iter().take(6).enumerate() {
+            info_row(ui, &format!("Klip {}", idx + 1), &child.name);
+        }
+        if clip.children.len() > 6 {
+            info_row(ui, "Lainnya", &format!("+{} klip lagi", clip.children.len() - 6));
+        }
+        ui.add_space(6.0);
+        if subtle_button(ui, "Uraikan Compound Clip (Ungroup)") {
+            actions.push(ReelCommand::UngroupCompoundClip {
+                track_idx: t_idx,
+                clip_id: clip.id,
+            });
+        }
+    }
+
+    ui.add_space(12.0);
+    panel_title(ui, "Pustaka Preset (.rona)");
+    let save_cat = match &clip.body {
+        RonaBody::Text(_) => {
+            if rona_reel::is_caption_clip(clip) {
+                Some(rona_files::UserTemplateCategory::Subtitle)
+            } else {
+                Some(rona_files::UserTemplateCategory::Text)
+            }
+        }
+        RonaBody::Adjustment => Some(rona_files::UserTemplateCategory::Adjustment),
+        RonaBody::ComponentRef { .. } => Some(rona_files::UserTemplateCategory::Element),
+        _ if is_compound => Some(rona_files::UserTemplateCategory::Element),
+        _ => None,
+    };
+    let name_id = ui.scope_id().with(("prop_save_preset_name", clip.id));
+    let mut preset_name = ui
+        .ctx()
+        .data(|d| d.get_temp::<String>(name_id).unwrap_or_else(|| clip.name.clone()));
+    ui.add_enabled_ui(save_cat.is_some(), |ui| {
+        ui.horizontal(|ui| {
+            let btn_w = 64.0_f32;
+            let input_w = (avail_w - btn_w - 6.0).max(80.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut preset_name)
+                    .desired_width(input_w)
+                    .hint_text("Nama preset .rona..."),
+            );
+            if primary_button(ui, "Simpan", ButtonSize::Small).clicked() {
+                if let Some(cat) = save_cat {
+                    actions.push(ReelCommand::SaveClipAsTemplate {
+                        track_idx: t_idx,
+                        clip_id: clip.id,
+                        name: preset_name.clone(),
+                        category: cat,
+                    });
+                }
+            }
+        });
+    });
+    ui.ctx().data_mut(|d| d.insert_temp(name_id, preset_name));
+
+    if matches!(clip.body, RonaBody::Adjustment) {
+        let adj_presets: Vec<&rona_files::UserTemplateEntry> = ui_state
+            .user_templates
+            .iter()
+            .filter(|e| e.category == rona_files::UserTemplateCategory::Adjustment)
+            .collect();
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(format!("Preset Adjustment Saya ({})", adj_presets.len()))
+                .size(11.0)
+                .color(theme::MUTED_FOREGROUND),
+        );
+        ui.add_space(4.0);
+        for entry in adj_presets {
+            ui.horizontal(|ui| {
+                if subtle_button(ui, &entry.package.manifest.name)
+                {
+                    actions.push(ReelCommand::ApplyAdjustmentTemplate {
+                        track_idx: t_idx,
+                        clip_id: clip.id,
+                        pkg: entry.package.clone(),
+                    });
+                }
+                if symbol_button(ui, "×", false, ButtonSize::Small, "Hapus Preset")
+                    .clicked()
+                {
+                    actions.push(ReelCommand::DeleteUserTemplate(entry.path.clone()));
+                }
+            });
+        }
+    }
 }

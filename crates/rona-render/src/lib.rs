@@ -176,6 +176,7 @@ pub fn measure_text_doc_bounds(doc: &rona_core::TextDoc, custom_fonts: &[&[u8]])
                 highlight: None,
                 scale: 1.0,
                 active_progress: 0.0,
+                ..Default::default()
             })
             .collect(),
         font_family: doc.font_family.clone(),
@@ -960,6 +961,7 @@ fn build_plan_scene(
     let use_gpu_graph = plan.items.iter().any(|it| {
         it.opacity > 0.004
             && (matches!(it.body, ResolvedNodeBody::ShaderEffect { mix, .. } if mix > 0.004)
+                || (matches!(it.body, ResolvedNodeBody::Adjustment) && !it.filters.is_empty())
                 || matches!(it.body, ResolvedNodeBody::Transition { .. })
                 || (!it.filters.is_empty() && !can_inline_media_filters(it)))
     });
@@ -1005,13 +1007,35 @@ fn build_plan_scene(
                 && matches!(item.body, ResolvedNodeBody::Video { .. })
                 && !plan.items[idx + 1..tr_i]
                     .iter()
-                    .any(|mid| matches!(mid.body, ResolvedNodeBody::ShaderEffect { .. }))
+                    .any(|mid| matches!(mid.body, ResolvedNodeBody::ShaderEffect { .. } | ResolvedNodeBody::Adjustment))
             {
                 continue;
             }
         }
 
         match &item.body {
+            ResolvedNodeBody::Adjustment if !item.filters.is_empty() => {
+                if scene_has_content {
+                    runner.gpu_accum_composite_vello_scene(
+                        &scene,
+                        w,
+                        h,
+                        &[],
+                        BlendMode::Normal,
+                        1.0,
+                    )?;
+                    scene.reset();
+                    scene_has_content = false;
+                }
+                runner.gpu_accum_apply_adjustment(
+                    w,
+                    h,
+                    &item.filters,
+                    item.style.blend_mode,
+                    op,
+                )?;
+            }
+            ResolvedNodeBody::Adjustment => {}
             ResolvedNodeBody::ShaderEffect {
                 wgsl_inline,
                 wgsl_rel_path,
@@ -1746,9 +1770,12 @@ fn draw_item_into_scene(
             &full_clip,
         );
 
-        let first_inverted = active_masks[0].kind == rona_core::MaskKind::InvertedAlpha;
+        let first_inverted = matches!(
+            active_masks[0].kind,
+            rona_core::MaskKind::InvertedAlpha | rona_core::MaskKind::InvertedLuminance
+        );
         let first_sub_mode = active_masks[0].mode == rona_core::MaskCombineMode::Subtract;
-        // Start mask accumulator with full white when first mask subtracts from canvas or is an inverted alpha mask (unless double-inverted by Subtract).
+        // Start mask accumulator with full white when first mask subtracts from canvas or is an inverted mask (unless double-inverted by Subtract).
         let first_needs_white = first_inverted ^ first_sub_mode;
         if first_needs_white {
             scene.fill(
@@ -1761,8 +1788,14 @@ fn draw_item_into_scene(
         }
 
         for (idx, resolved_mask) in active_masks.iter().enumerate() {
-            let is_inverted = resolved_mask.kind == rona_core::MaskKind::InvertedAlpha;
-            let is_luminance = resolved_mask.kind == rona_core::MaskKind::Luminance;
+            let is_inverted = matches!(
+                resolved_mask.kind,
+                rona_core::MaskKind::InvertedAlpha | rona_core::MaskKind::InvertedLuminance
+            );
+            let is_luminance = matches!(
+                resolved_mask.kind,
+                rona_core::MaskKind::Luminance | rona_core::MaskKind::InvertedLuminance
+            );
             let (outer_invert_add, compose_opt) = if idx == 0 {
                 if first_needs_white {
                     (false, Some(vello::peniko::Compose::DestOut))
@@ -1777,12 +1810,15 @@ fn draw_item_into_scene(
                     rona_core::MaskCombineMode::Intersect => (false, Some(vello::peniko::Compose::DestOut)),
                     // Subtract (1 - mask): dst * mask = DestIn
                     rona_core::MaskCombineMode::Subtract => (false, Some(vello::peniko::Compose::DestIn)),
+                    // Exclude (XOR) with inverted mask
+                    rona_core::MaskCombineMode::Exclude => (true, Some(vello::peniko::Compose::Xor)),
                 }
             } else {
                 match resolved_mask.mode {
                     rona_core::MaskCombineMode::Add => (false, None),
                     rona_core::MaskCombineMode::Subtract => (false, Some(vello::peniko::Compose::DestOut)),
                     rona_core::MaskCombineMode::Intersect => (false, Some(vello::peniko::Compose::DestIn)),
+                    rona_core::MaskCombineMode::Exclude => (false, Some(vello::peniko::Compose::Xor)),
                 }
             };
 
@@ -2813,6 +2849,7 @@ fn draw_item_into_scene(
         }
         ResolvedNodeBody::Empty
         | ResolvedNodeBody::Transition { .. }
+        | ResolvedNodeBody::Adjustment
         | ResolvedNodeBody::ShaderEffect { .. } => {}
     }
 
@@ -3960,14 +3997,29 @@ fn draw_text_doc_into_scene(
             let baseline_off = ((line.max_font_size - seg.font_size) as f64) * 0.80;
             let sw = seg.width.max(1.0);
             let sh = seg.height.max(seg.font_size as f64);
-            let base_span_tr = tr * Affine::translate((cursor_x, cursor_y + baseline_off));
-            // Per-span karaoke/narrator scale pop around span center
+            let seg_baseline = seg
+                .runs
+                .first()
+                .and_then(|r| r.glyphs.first())
+                .map(|g| g.y as f64)
+                .unwrap_or(seg.font_size as f64 * 0.82);
+            let ink_top = seg_baseline - seg.font_size as f64 * 0.76;
+            let ink_bot = seg_baseline + seg.font_size as f64 * 0.24;
+
+            let base_span_tr = tr
+                * Affine::translate((
+                    cursor_x + seg.span.offset_x as f64,
+                    cursor_y + baseline_off + seg.span.offset_y as f64,
+                ));
+            // Per-span karaoke scale pop & rotation around visual ink center
             let pop_scale = seg.span.scale.max(0.1) as f64;
-            let span_tr = if (pop_scale - 1.0).abs() > 0.001 {
+            let rot_rad = (seg.span.rotation_deg as f64).to_radians();
+            let span_tr = if (pop_scale - 1.0).abs() > 0.001 || rot_rad.abs() > 1e-4 {
                 let cx = sw * 0.5;
-                let cy = sh * 0.5;
+                let cy = (ink_top + ink_bot) * 0.5;
                 base_span_tr
                     * Affine::translate((cx, cy))
+                    * Affine::rotate(rot_rad)
                     * Affine::scale(pop_scale)
                     * Affine::translate((-cx, -cy))
             } else {
@@ -3975,18 +4027,41 @@ fn draw_text_doc_into_scene(
             };
             let seg_bounds = Rect::new(0.0, 0.0, sw, sh);
 
-            // Per-span rounded highlight pill
-            if let Some(hl_paint) = seg.span.highlight.as_ref() {
+            let span_opacity = seg.span.opacity.clamp(0.0, 1.0);
+            let pushed_span_layer = span_opacity < 0.999;
+            if pushed_span_layer {
+                scene.push_layer(
+                    Fill::NonZero,
+                    Mix::Normal,
+                    span_opacity,
+                    span_tr,
+                    &seg_bounds.inflate(80.0, 80.0),
+                );
+            }
+
+            // Per-span custom background (padding/radius penuh) atau fallback highlight pill
+            if let Some(sp_bg) = seg.span.background.as_ref() {
+                let pad_x = sp_bg.padding_x.max(0.0) as f64;
+                let pad_y = sp_bg.padding_y.max(0.0) as f64;
+                let pill_r = sp_bg.corner_radius.max(0.0) as f64;
+                let hl_rect = Rect::new(-pad_x, ink_top - pad_y, sw + pad_x, ink_bot + pad_y);
+                let hl_shape = RoundedRect::from_rect(hl_rect, pill_r);
+                draw_paint_fill(scene, &sp_bg.paint, Fill::NonZero, span_tr, &hl_shape, hl_rect, 1.0);
+            } else if let Some(hl_paint) = seg.span.highlight.as_ref() {
                 let pad_x = (seg.font_size as f64 * 0.16).clamp(3.0, 10.0);
                 let pad_y = (seg.font_size as f64 * 0.08).clamp(1.5, 6.0);
                 let pill_r = (seg.font_size as f64 * 0.28).clamp(4.0, 14.0);
-                let hl_rect = Rect::new(-pad_x, -pad_y, sw + pad_x, sh + pad_y);
+                let hl_rect = Rect::new(-pad_x, ink_top - pad_y, sw + pad_x, ink_bot + pad_y);
                 let hl_shape = RoundedRect::from_rect(hl_rect, pill_r);
                 draw_paint_fill(scene, hl_paint, Fill::NonZero, span_tr, &hl_shape, hl_rect, 1.0);
             }
 
-            // Drop shadows
-            for sh_spec in &item.style.drop_shadows {
+            // Drop shadows (pakai bayangan khusus kata aktif bila diset, kalau tidak pakai bayangan pasif)
+            let active_sh_slice: &[DropShadow] = match seg.span.drop_shadow.as_ref() {
+                Some(ash) => std::slice::from_ref(ash),
+                None => item.style.drop_shadows.as_slice(),
+            };
+            for sh_spec in active_sh_slice {
                 if let Some([r, g, b, a]) = parse_hex_rgba(&sh_spec.color) {
                     let sh_color = Color::from_rgba8(r, g, b, ((a as f32) * 0.65).round() as u8);
                     draw_blurred_glyph_shadow(
@@ -4063,6 +4138,9 @@ fn draw_text_doc_into_scene(
                     let s_rect = Rect::new(0.0, sy, sw, sy + thick);
                     scene.fill(Fill::NonZero, span_tr, deco_color, None, &s_rect);
                 }
+            }
+            if pushed_span_layer {
+                scene.pop_layer();
             }
             cursor_x += seg.width;
         }
@@ -4687,6 +4765,7 @@ mod tests {
                     stroke: None,
                     scale: 1.0,
                     active_progress: 0.0,
+                    ..Default::default()
                 }],
                 font_family: "Segoe UI".to_string(),
                 font_size: 64.0,
@@ -4764,6 +4843,7 @@ mod tests {
                     stroke: None,
                     scale: 1.0,
                     active_progress: 0.0,
+                    ..Default::default()
                 }],
                 font_family: "Default".to_string(),
                 font_size: 48.0,

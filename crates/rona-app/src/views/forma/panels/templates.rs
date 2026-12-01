@@ -17,7 +17,7 @@ pub fn show(
     workspace: &FormaWorkspace,
     actions: &mut FormaActions,
 ) {
-    let tab_id = ui.id().with("forma_tpl_tab");
+    let tab_id = ui.scope_id().with("forma_tpl_tab");
     let mut tab = ui.ctx().data(|d| d.get_temp::<usize>(tab_id).unwrap_or(0));
 
     panel_tabs(ui, "forma_tpl_tabs", |ui| {

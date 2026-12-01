@@ -111,9 +111,40 @@ pub struct ResolvedTextSpan {
     pub underline: bool,
     pub strikethrough: bool,
     pub highlight: Option<Paint>,
+    pub background: Option<TextBackground>,
     pub stroke: Option<StrokeSpec>,
+    pub drop_shadow: Option<crate::DropShadow>,
     pub scale: f32,
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub rotation_deg: f32,
+    pub opacity: f32,
     pub active_progress: f32,
+}
+
+impl Default for ResolvedTextSpan {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            fill: Paint::Solid("#FFFFFF".to_string()),
+            font_family: "sans-serif".to_string(),
+            font_size: 48.0,
+            font_weight: 400,
+            italic: false,
+            underline: false,
+            strikethrough: false,
+            highlight: None,
+            background: None,
+            stroke: None,
+            drop_shadow: None,
+            scale: 1.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            rotation_deg: 0.0,
+            opacity: 1.0,
+            active_progress: 0.0,
+        }
+    }
 }
 
 /// Dokumen teks terpadu yang sudah dievaluasi untuk rendering.
@@ -217,6 +248,7 @@ pub enum ResolvedNodeBody {
         custom_wgsl: Option<String>,
         uniforms: HashMap<String, f32>,
     },
+    Adjustment,
     ShaderEffect {
         name: String,
         wgsl_rel_path: Option<String>,
@@ -1008,6 +1040,7 @@ fn eval_recursive_with_dur(
         };
         let resolved_body = resolve_body(
             &node.body,
+            &node.anim,
             &tr,
             local_t,
             eff_dur,
@@ -1575,7 +1608,12 @@ fn apply_stroke_anim(stroke: Option<&StrokeSpec>, stroke_width: Option<f32>) -> 
     Some(s)
 }
 
-fn compute_span_active_progress(timing: Option<SpanTiming>, local_t: f64) -> f32 {
+fn compute_span_active_progress(
+    timing: Option<SpanTiming>,
+    local_t: f64,
+    transition_sec: Option<f32>,
+    easing: Option<&crate::EasingKind>,
+) -> f32 {
     let Some(SpanTiming { start_sec, end_sec }) = timing else {
         return 0.0;
     };
@@ -1583,18 +1621,22 @@ fn compute_span_active_progress(timing: Option<SpanTiming>, local_t: f64) -> f32
         return 0.0;
     }
     let dur = end_sec - start_sec;
-    let ramp = 0.08_f64.min(dur * 0.5);
+    let req_ramp = transition_sec.unwrap_or(0.08).max(0.0) as f64;
+    let ramp = req_ramp.min(dur * 0.5);
     if ramp <= 1e-6 {
         return 1.0;
     }
-    let smoothstep = |x: f64| -> f32 {
+    let eval_curve = |x: f64| -> f32 {
         let t = x.clamp(0.0, 1.0) as f32;
-        t * t * (3.0 - 2.0 * t)
+        match easing {
+            Some(ek) => crate::anim::apply_easing(ek, t),
+            None => t * t * (3.0 - 2.0 * t),
+        }
     };
     if local_t < start_sec + ramp {
-        smoothstep((local_t - start_sec) / ramp)
+        eval_curve((local_t - start_sec) / ramp)
     } else if local_t > end_sec - ramp {
-        smoothstep((end_sec - local_t) / ramp)
+        eval_curve((end_sec - local_t) / ramp)
     } else {
         1.0
     }
@@ -1640,6 +1682,7 @@ fn fade_paint_alpha(paint: &Paint, alpha_scale: f32) -> Paint {
 
 fn resolve_body(
     body: &RonaBody,
+    anim: &crate::anim::RonaAnimation,
     tr: &EvalTransform,
     local_t: f64,
     eff_dur: f64,
@@ -1778,7 +1821,13 @@ fn resolve_body(
                 .map(|sp| {
                     let raw_text = sp.text.resolve(inputs);
                     let text = interpolate_template(&raw_text, inputs);
-                    let active_progress = compute_span_active_progress(sp.timing, local_t);
+                    let active_progress = compute_span_active_progress(
+                        sp.timing,
+                        local_t,
+                        sp.active_style.as_ref().and_then(|a| a.transition_sec),
+                        sp.active_style.as_ref().and_then(|a| a.easing.as_ref()),
+                    );
+                    let clamped_p = active_progress.clamp(0.0, 1.0);
 
                     let base_fill = sp
                         .fill
@@ -1786,31 +1835,71 @@ fn resolve_body(
                         .map(|f| override_paint_color(f.resolve_paint(inputs), tr.color.as_deref()))
                         .unwrap_or_else(|| doc_fill.clone());
                     let base_highlight = sp.highlight.as_ref().map(|h| Paint::Solid(h.clone()));
+                    let base_weight = sp.font_weight.unwrap_or(doc.font_weight);
+                    let base_italic = sp.italic || doc.italic;
 
-                    let (fill, highlight, scale, active_stroke) = if active_progress > 0.0 {
+                    let mut fill = base_fill.clone();
+                    let mut highlight = base_highlight.clone();
+                    let mut active_bg: Option<TextBackground> = None;
+                    let mut scale = 1.0_f32;
+                    let mut offset_x = 0.0_f32;
+                    let mut offset_y = 0.0_f32;
+                    let mut rotation_deg = 0.0_f32;
+                    let mut opacity = 1.0_f32;
+                    let mut font_weight = base_weight;
+                    let mut italic = base_italic;
+                    let mut underline = sp.underline;
+                    let mut strikethrough = sp.strikethrough;
+                    let mut active_stroke: Option<StrokeSpec> = None;
+                    let mut active_shadow: Option<crate::DropShadow> = None;
+
+                    if active_progress.abs() > 1e-4 {
                         if let Some(ref act) = sp.active_style {
-                            let f = match &act.fill {
-                                Some(af) => blend_paint(&base_fill, af, active_progress),
-                                None => base_fill,
-                            };
-                            let hl = match (&base_highlight, &act.highlight) {
-                                (Some(bh), Some(ah)) => Some(blend_paint(bh, ah, active_progress)),
-                                (None, Some(ah)) => Some(fade_paint_alpha(ah, active_progress)),
-                                (bh, None) => bh.clone(),
-                            };
-                            let sc = 1.0 + (act.scale.unwrap_or(1.0) - 1.0) * active_progress;
-                            let ast = if active_progress >= 0.5 {
-                                act.stroke.clone()
-                            } else {
-                                None
-                            };
-                            (f, hl, sc, ast)
-                        } else {
-                            (base_fill, base_highlight, 1.0, None)
+                            if let Some(af) = &act.fill {
+                                fill = blend_paint(&base_fill, af, clamped_p);
+                            }
+                            if let Some(abg) = &act.background {
+                                let mut bg_res = abg.clone();
+                                bg_res.paint = fade_paint_alpha(&abg.paint, clamped_p);
+                                active_bg = Some(bg_res);
+                            } else if let Some(ah) = &act.highlight {
+                                highlight = match &base_highlight {
+                                    Some(bh) => Some(blend_paint(bh, ah, clamped_p)),
+                                    None => Some(fade_paint_alpha(ah, clamped_p)),
+                                };
+                            }
+                            scale = (1.0 + (act.scale.unwrap_or(1.0) - 1.0) * active_progress).max(0.1);
+                            offset_x = act.offset_x.unwrap_or(0.0) * active_progress;
+                            offset_y = act.offset_y.unwrap_or(0.0) * active_progress;
+                            rotation_deg = act.rotation_deg.unwrap_or(0.0) * active_progress;
+                            if let Some(ao) = act.opacity {
+                                opacity = (1.0 + (ao - 1.0) * clamped_p).clamp(0.0, 1.0);
+                            }
+                            if clamped_p >= 0.5 {
+                                if let Some(fw) = act.font_weight {
+                                    font_weight = fw;
+                                }
+                                if let Some(it) = act.italic {
+                                    italic = it;
+                                }
+                                if let Some(ul) = act.underline {
+                                    underline = ul;
+                                }
+                                if let Some(st) = act.strikethrough {
+                                    strikethrough = st;
+                                }
+                                active_stroke = act.stroke.clone();
+                            }
+                            if let Some(ash) = &act.drop_shadow {
+                                let mut sh_res = ash.clone();
+                                if let Some([sr, sg, sb, sa]) = crate::parse_hex_rgba(&ash.color) {
+                                    let na = ((sa as f32) * clamped_p).round().clamp(0.0, 255.0) as u8;
+                                    sh_res.color = format!("#{sr:02X}{sg:02X}{sb:02X}{na:02X}");
+                                }
+                                active_shadow = Some(sh_res);
+                            }
                         }
-                    } else {
-                        (base_fill, base_highlight, 1.0, None)
-                    };
+                    }
 
                     ResolvedTextSpan {
                         text,
@@ -1820,11 +1909,12 @@ fn resolve_body(
                             .clone()
                             .unwrap_or_else(|| doc.font_family.clone()),
                         font_size: sp.font_size.unwrap_or(doc_font_size).max(1.0),
-                        font_weight: sp.font_weight.unwrap_or(doc.font_weight),
-                        italic: sp.italic || doc.italic,
-                        underline: sp.underline,
-                        strikethrough: sp.strikethrough,
+                        font_weight,
+                        italic,
+                        underline,
+                        strikethrough,
                         highlight,
+                        background: active_bg,
                         stroke: apply_stroke_anim(
                             active_stroke
                                 .as_ref()
@@ -1832,7 +1922,12 @@ fn resolve_body(
                                 .or(doc.stroke.as_ref()),
                             tr.stroke_width,
                         ),
+                        drop_shadow: active_shadow,
                         scale,
+                        offset_x,
+                        offset_y,
+                        rotation_deg,
+                        opacity,
                         active_progress,
                     }
                 })
@@ -1893,10 +1988,15 @@ fn resolve_body(
                 .map(|d| d as f64)
                 .or_else(|| inputs.get("source_duration").and_then(Value::as_f64))
                 .filter(|&d| d > 0.0);
+            let inst_speed = crate::anim::eval_speed_at(anim, local_t, *speed);
             let media_time = if let Some(ff) = freeze_frame {
                 (*ff).max(0.0)
             } else if *reversed {
-                let rel = (eff_dur - local_t).max(0.0) * (*speed);
+                let rel = crate::anim::integrate_speed_curve(
+                    anim,
+                    (eff_dur - local_t).max(0.0),
+                    *speed,
+                );
                 let wrapped = if *loop_media {
                     src_dur.map_or(rel, |d| rel.rem_euclid(d))
                 } else {
@@ -1904,7 +2004,7 @@ fn resolve_body(
                 };
                 (*in_point + wrapped).max(0.0)
             } else {
-                let rel = local_t * (*speed);
+                let rel = crate::anim::integrate_speed_curve(anim, local_t, *speed);
                 let wrapped = if *loop_media {
                     src_dur.map_or(rel, |d| rel.rem_euclid(d))
                 } else {
@@ -1919,7 +2019,7 @@ fn resolve_body(
                 height: resolve_binding_f32(bindings, inputs, "height").unwrap_or(*height),
                 fit: *fit,
                 media_time,
-                speed: *speed,
+                speed: inst_speed,
                 volume: tr.volume.unwrap_or(*volume),
                 muted: parent_muted || *muted,
             }
@@ -1951,6 +2051,7 @@ fn resolve_body(
                 uniforms: merged_uniforms,
             }
         }
+        RonaBody::Adjustment => ResolvedNodeBody::Adjustment,
         RonaBody::ShaderEffect {
             name,
             wgsl_rel_path,

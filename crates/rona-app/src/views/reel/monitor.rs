@@ -362,7 +362,7 @@ pub fn show(
     // Geser area kerja saat mouse klik kiri ditahan di luar kanvas (atau drag tengah)
     let pan_resp = ui.interact(
         viewport_rect,
-        ui.id().with("preview_viewport_pan"),
+        ui.scope_id().with("preview_viewport_pan"),
         egui::Sense::click_and_drag(),
     );
     if pan_resp.clicked() {
@@ -406,18 +406,18 @@ pub fn show(
 
     let asset_paths: Arc<HashMap<uuid::Uuid, PathBuf>> = ui
         .ctx()
-        .data(|d| d.get_temp::<Arc<HashMap<uuid::Uuid, PathBuf>>>(egui::Id::new("rona_asset_paths")))
+        .data(|d| d.get_temp::<Arc<HashMap<uuid::Uuid, PathBuf>>>(egui::Id::unique("rona_asset_paths")))
         .unwrap_or_default();
     let preview_rgba_opt: Option<(u32, u32, Arc<Vec<u8>>)> = ui
         .ctx()
         .data(|d| {
-            d.get_temp::<Option<(u32, u32, Arc<Vec<u8>>)>>(egui::Id::new("rona_preview_rgba"))
+            d.get_temp::<Option<(u32, u32, Arc<Vec<u8>>)>>(egui::Id::unique("rona_preview_rgba"))
         })
         .flatten();
     let raw_preview_opt: Option<(uuid::Uuid, u32, u32, u32, u32, Arc<Vec<u8>>)> = ui
         .ctx()
         .data(|d| {
-            d.get_temp::<Option<(uuid::Uuid, u32, u32, u32, u32, Arc<Vec<u8>>)>>(egui::Id::new(
+            d.get_temp::<Option<(uuid::Uuid, u32, u32, u32, u32, Arc<Vec<u8>>)>>(egui::Id::unique(
                 "rona_raw_preview_frame",
             ))
         })
@@ -439,17 +439,17 @@ pub fn show(
                 u32,
                 Arc<Vec<u8>>,
                 Arc<Vec<u8>>,
-            )>>(egui::Id::new("rona_raw_transition_pair"))
+            )>>(egui::Id::unique("rona_raw_transition_pair"))
         })
         .flatten();
     let transition_gpu_rendered: bool = ui
         .ctx()
-        .data(|d| d.get_temp::<bool>(egui::Id::new("rona_transition_gpu_rendered")))
+        .data(|d| d.get_temp::<bool>(egui::Id::unique("rona_transition_gpu_rendered")))
         .unwrap_or(false);
     let gpu_preview_opt: Option<Arc<Mutex<crate::gpu_preview::ZeroCopyGpuPreview>>> = ui
         .ctx()
         .data(|d| {
-            d.get_temp::<Arc<Mutex<crate::gpu_preview::ZeroCopyGpuPreview>>>(egui::Id::new(
+            d.get_temp::<Arc<Mutex<crate::gpu_preview::ZeroCopyGpuPreview>>>(egui::Id::unique(
                 "rona_zero_copy_gpu",
             ))
         });
@@ -737,8 +737,9 @@ pub fn show(
         _ => {}
     }
 
-        let active_video_clip = workspace
-            .track(1)
+        let primary_v_idx = workspace.primary_video_track_idx();
+        let active_video_clip = primary_v_idx
+            .and_then(|i| workspace.track(i))
             .and_then(|t| {
                 t.children
                     .iter()
@@ -746,10 +747,11 @@ pub fn show(
                     .find(|(_, c)| rona_reel::clip_contains_time(c, workspace.current_time))
             });
 
-        let has_overlays = workspace.track(0).is_some_and(|t| {
-            t.children
-                .iter()
-                .any(|c| rona_reel::clip_contains_time(c, workspace.current_time))
+        let has_overlays = workspace.tracks().iter().any(|t| {
+            matches!(rona_reel::track_kind(t), rona_reel::TrackKind::Text | rona_reel::TrackKind::Adjustment)
+                && t.children
+                    .iter()
+                    .any(|c| rona_reel::clip_contains_time(c, workspace.current_time))
         });
 
         let active_tr_info = rona_reel::active_transition_info_at(workspace, workspace.current_time);
@@ -761,7 +763,7 @@ pub fn show(
             let inner = full_canvas_rect.shrink(1.0);
             let eval_track1_clip = |cid: Option<uuid::Uuid>| -> Option<rona_core::EvalTransform> {
                 let id = cid?;
-                let vclip = workspace.track(1)?.children.iter().find(|c| c.id == id)?;
+                let vclip = primary_v_idx.and_then(|i| workspace.track(i))?.children.iter().find(|c| c.id == id)?;
                 Some(rona_reel::eval_clip_anim(vclip, workspace.current_time))
             };
             let (v_sx, v_sy, v_px, v_py, v_rot_deg, v_opacity, v_info) =
@@ -890,7 +892,7 @@ pub fn show(
                         let (ac_l, ac_r, ac_t, ac_b) = active_tr_info
                             .as_ref()
                             .and_then(|tr| tr.clip_a_id)
-                            .and_then(|id| workspace.track(1)?.children.iter().find(|c| c.id == id))
+                            .and_then(|id| primary_v_idx.and_then(|i| workspace.track(i))?.children.iter().find(|c| c.id == id))
                             .and_then(|vc| vc.style.crop)
                             .map(|c| {
                                 (
@@ -953,7 +955,7 @@ pub fn show(
             let primary_clip_for_crop = active_tr_info
                 .as_ref()
                 .and_then(|tr| tr.clip_b_id)
-                .and_then(|id| workspace.track(1)?.children.iter().find(|c| c.id == id))
+                .and_then(|id| primary_v_idx.and_then(|i| workspace.track(i))?.children.iter().find(|c| c.id == id))
                 .or_else(|| active_video_clip.map(|(_, vc)| vc));
             let (crop_l, crop_r, crop_t, crop_b) = if transition_gpu_rendered {
                 (0.0, 0.0, 0.0, 0.0)
@@ -1061,7 +1063,8 @@ pub fn show(
         // Render overlay Track 0 secara Pure Rona (evaluasi `evaluate_rona` tiap frame, rasterisasi di-cache di GPU)
         let any_track_solo_ov = workspace.root.children.iter().any(|tr| tr.timing.solo);
         if let Some(overlay_track) = workspace
-            .track(0)
+            .primary_overlay_track_idx()
+            .and_then(|i| workspace.track(i))
             .filter(|tr| tr.timing.visible && (!any_track_solo_ov || tr.timing.solo))
         {
             let t = workspace.current_time;
@@ -1734,7 +1737,7 @@ where
     F: FnOnce() -> Option<(egui::ColorImage, f32, f32)>,
 {
     const MAX_GPU_TEXTURES: usize = 96;
-    let cache_id = egui::Id::new("reel_texture_cache");
+    let cache_id = egui::Id::unique("reel_texture_cache");
     let seq = next_texture_use_seq();
 
     let hit = ctx.data_mut(|mem| {
@@ -2169,7 +2172,7 @@ fn handle_live_canvas_controller(
         return;
     }
 
-    let drag_id = egui::Id::new("reel_canvas_live_ctrl");
+    let drag_id = egui::Id::unique("reel_canvas_live_ctrl");
     let mut drag_state = ui
         .ctx()
         .data(|d| d.get_temp::<CanvasDragState>(drag_id))
@@ -2698,7 +2701,7 @@ fn handle_mask_gizmo(
         draw_mask_outline(entry.shape, r, entry_rot, muted_stroke);
         let pick_resp = ui.interact(
             r,
-            ui.id().with(("mask_pick", cid, entry.node.id)),
+            ui.scope_id().with(("mask_pick", cid, entry.node.id)),
             egui::Sense::click(),
         );
         if pick_resp.hovered() || pick_resp.clicked() || pick_resp.is_pointer_button_down_on() {
@@ -2750,7 +2753,7 @@ fn handle_mask_gizmo(
     };
     let move_resp = ui.interact(
         move_rect,
-        ui.id().with(("mask_move", cid, active_mask_id)),
+        ui.scope_id().with(("mask_move", cid, active_mask_id)),
         egui::Sense::drag(),
     );
     painter.circle_filled(center, 3.5, accent);
@@ -2759,7 +2762,7 @@ fn handle_mask_gizmo(
     let feather_pos = rot_point(center, Vec2::new(0.0, -(half_h + 20.0)), rot_rad);
     let feather_resp = ui.interact(
         egui::Rect::from_center_size(feather_pos, Vec2::splat(20.0)),
-        ui.id().with(("mask_feather", cid, active_mask_id)),
+        ui.scope_id().with(("mask_feather", cid, active_mask_id)),
         egui::Sense::drag(),
     );
     painter.circle_stroke(
@@ -2779,7 +2782,7 @@ fn handle_mask_gizmo(
     let rotate_pos = rot_point(center, Vec2::new(0.0, half_h + 20.0), rot_rad);
     let rotate_resp = ui.interact(
         egui::Rect::from_center_size(rotate_pos, Vec2::splat(20.0)),
-        ui.id().with(("mask_rotate", cid, active_mask_id)),
+        ui.scope_id().with(("mask_rotate", cid, active_mask_id)),
         egui::Sense::drag(),
     );
     painter.circle_filled(
@@ -2801,7 +2804,7 @@ fn handle_mask_gizmo(
     let resize_resp = if sel_entry.shape != crate::state::MaskShapeKind::Linear {
         let r = ui.interact(
             egui::Rect::from_center_size(resize_pos, Vec2::splat(20.0)),
-            ui.id().with(("mask_resize", cid, active_mask_id)),
+            ui.scope_id().with(("mask_resize", cid, active_mask_id)),
             egui::Sense::drag(),
         );
         painter.circle(resize_pos, 5.0, accent, Stroke::new(1.5, Color32::BLACK));
@@ -2985,7 +2988,7 @@ fn collect_unified_interactables(
             }
             if matches!(
                 clip.body,
-                RonaBody::Audio { .. } | RonaBody::Transition { .. } | RonaBody::ShaderEffect { .. }
+                RonaBody::Audio { .. } | RonaBody::Transition { .. } | RonaBody::ShaderEffect { .. } | RonaBody::Adjustment
             ) {
                 continue;
             }
