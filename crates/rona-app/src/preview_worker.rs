@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -107,6 +107,9 @@ pub(crate) struct PreviewStreamSlot {
     fps: u32,
     speed: f64,
     stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    last_bucket: Arc<AtomicI64>,
+    paused_since: Option<Instant>,
 }
 
 pub(crate) struct PreviewWorker {
@@ -213,15 +216,33 @@ impl PreviewWorker {
         pw: u32,
         ph: u32,
     ) {
+        let max_resume_drift = (fps.max(15) as i64).min(45);
         self.streams.retain(|cid, slot| {
-            let keep = slot.pw == pw
-                && slot.ph == ph
-                && slot.fps == fps
-                && wanted
-                    .iter()
-                    .any(|(id, p, _, spd)| id == cid && p == &slot.path && (slot.speed - *spd).abs() < 0.005);
-            if !keep {
+            let matched = wanted.iter().find(|(id, p, _, spd)| {
+                id == cid && p == &slot.path && (slot.speed - *spd).abs() < 0.005
+            });
+            let keep = match matched {
+                Some((_, _, src_time, _))
+                    if slot.pw == pw && slot.ph == ph && slot.fps == fps =>
+                {
+                    let target_bucket = (*src_time * fps.max(1) as f64).round() as i64;
+                    let cur_bucket = slot.last_bucket.load(Ordering::Relaxed);
+                    if slot.paused.load(Ordering::Relaxed) {
+                        // Keep warm stream if user resumed near the paused position (instant 0ms resume)
+                        (cur_bucket - target_bucket).abs() <= max_resume_drift
+                    } else {
+                        // Active playing stream: restart only if user jumped far (> 1.5s)
+                        (cur_bucket - target_bucket).abs() <= (fps.max(1) as i64 * 2)
+                    }
+                }
+                _ => false,
+            };
+            if keep {
+                slot.paused.store(false, Ordering::Relaxed);
+                slot.paused_since = None;
+            } else {
                 slot.stop.store(true, Ordering::Relaxed);
+                slot.paused.store(false, Ordering::Relaxed);
             }
             keep
         });
@@ -241,6 +262,26 @@ impl PreviewWorker {
         }
     }
 
+    /// Pauses active FFmpeg preview streams in-place instead of killing them so Pause -> Play
+    /// resumes instantaneously without a 1-3s FFmpeg cold-start/seek delay.
+    /// Streams left paused for > 15s are reaped automatically.
+    pub(crate) fn pause_streams(&mut self) {
+        let now = Instant::now();
+        self.streams.retain(|_, slot| {
+            if !slot.paused.swap(true, Ordering::Relaxed) {
+                slot.paused_since = Some(now);
+            }
+            let expired = slot
+                .paused_since
+                .is_some_and(|t0| now.duration_since(t0) > Duration::from_secs(15));
+            if expired {
+                slot.stop.store(true, Ordering::Relaxed);
+                slot.paused.store(false, Ordering::Relaxed);
+            }
+            !expired
+        });
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn spawn_stream_slot(
         &mut self,
@@ -254,7 +295,10 @@ impl PreviewWorker {
         ph: u32,
     ) {
         let stop = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
         let fps = fps.clamp(1, 120);
+        let start_bucket = (src_time * fps as f64).round() as i64;
+        let last_bucket = Arc::new(AtomicI64::new(start_bucket));
         self.streams.insert(
             clip_id,
             PreviewStreamSlot {
@@ -264,6 +308,9 @@ impl PreviewWorker {
                 fps,
                 speed: speed.clamp(0.1, 8.0),
                 stop: stop.clone(),
+                paused: paused.clone(),
+                last_bucket: last_bucket.clone(),
+                paused_since: None,
             },
         );
 
@@ -280,8 +327,8 @@ impl PreviewWorker {
                     "scale={pw}:{ph}:force_original_aspect_ratio=decrease,format=rgba,pad={pw}:{ph}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,fps={fps}"
                 )
             };
-            let mut child: Child = match Command::new("ffmpeg")
-                .arg("-probesize")
+            let mut cmd = Command::new("ffmpeg");
+            cmd.arg("-probesize")
                 .arg("32768")
                 .arg("-analyzeduration")
                 .arg("0")
@@ -298,10 +345,15 @@ impl PreviewWorker {
                 .arg("-pix_fmt")
                 .arg("rgba")
                 .arg("-")
+                .stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
+                .stderr(Stdio::null());
+            #[cfg(windows)]
             {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            let mut child: Child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(_) => return,
             };
@@ -315,9 +367,21 @@ impl PreviewWorker {
             let frame_size = (pw as usize) * (ph as usize) * 4;
             let mut frame_idx: i64 = 0;
             let fps_f = fps as f64;
-            let start_bucket = (src_time * fps_f).round() as i64;
             let mut stream_t0: Option<Instant> = None;
+            let mut paused_accum = Duration::ZERO;
             while !stop.load(Ordering::Relaxed) {
+                if paused.load(Ordering::Relaxed) {
+                    let p_start = Instant::now();
+                    while paused.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    if stream_t0.is_some() {
+                        paused_accum += p_start.elapsed();
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
                 let mut buf = vec![0u8; frame_size];
                 if stdout.read_exact(&mut buf).is_err() {
                     break;
@@ -325,7 +389,15 @@ impl PreviewWorker {
                 let t0 = *stream_t0.get_or_insert_with(Instant::now);
                 let target_t = Duration::from_secs_f64((frame_idx - 4).max(0) as f64 / fps_f);
                 while !stop.load(Ordering::Relaxed) {
-                    let elapsed = t0.elapsed();
+                    if paused.load(Ordering::Relaxed) {
+                        let p_start = Instant::now();
+                        while paused.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        paused_accum += p_start.elapsed();
+                        continue;
+                    }
+                    let elapsed = t0.elapsed().saturating_sub(paused_accum);
                     if elapsed >= target_t {
                         break;
                     }
@@ -335,6 +407,7 @@ impl PreviewWorker {
                     break;
                 }
                 let out_bucket = start_bucket + (frame_idx as f64 * spd).round() as i64;
+                last_bucket.store(out_bucket, Ordering::Relaxed);
                 if tx
                     .send((path.clone(), out_bucket, pw, ph, Some(Arc::new(buf))))
                     .is_err()

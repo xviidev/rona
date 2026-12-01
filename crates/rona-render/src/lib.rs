@@ -784,4 +784,88 @@ mod tests {
             green_at(140, 100)
         );
     }
+
+    #[test]
+    fn active_karaoke_span_renders_above_subsequent_inactive_span() {
+        let mut ctx = RenderContext::new_headless(
+            RenderConfig::new(240, 120).with_background("#000000ff"),
+        )
+        .expect("Headless RenderContext failed");
+
+        let item = RenderItem {
+            node_id: Uuid::new_v4(),
+            kind: RonaKind::Text,
+            name: "KaraokeZOrder".to_string(),
+            local_time: 0.5,
+            duration: 2.0,
+            z_index: 0,
+            world_x: 0.0,
+            world_y: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            rotation_deg: 0.0,
+            skew_x: 0.0,
+            skew_y: 0.0,
+            anchor_x: 0.5,
+            anchor_y: 0.5,
+            opacity: 1.0,
+            filters: Vec::new(),
+            transform: rona_core::EvalTransform::default(),
+            style: RonaStyle::default(),
+            masks: Vec::new(),
+            body: ResolvedNodeBody::Text(ResolvedTextDoc {
+                spans: vec![
+                    ResolvedTextSpan {
+                        text: "AA".to_string(),
+                        fill: Paint::Solid("#ffff00ff".to_string()),
+                        font_family: "Default".to_string(),
+                        font_size: 40.0,
+                        font_weight: 700,
+                        highlight: Some(Paint::Solid("#ffff00ff".to_string())),
+                        offset_x: 30.0,
+                        active_progress: 1.0,
+                        ..Default::default()
+                    },
+                    ResolvedTextSpan {
+                        text: "BB".to_string(),
+                        fill: Paint::Solid("#0000ffff".to_string()),
+                        font_family: "Default".to_string(),
+                        font_size: 40.0,
+                        font_weight: 700,
+                        highlight: Some(Paint::Solid("#0000ffff".to_string())),
+                        active_progress: 0.0,
+                        ..Default::default()
+                    },
+                ],
+                font_family: "Default".to_string(),
+                font_size: 40.0,
+                font_weight: 700,
+                italic: false,
+                fill: Paint::Solid("#ffffffff".to_string()),
+                stroke: None,
+                align: TextAlign::Center,
+                line_height: 1.2,
+                letter_spacing: 0.0,
+                wrap_width: None,
+                ellipsis: false,
+                background: None,
+                text_reveal: 1.0,
+            }),
+        };
+        let plan = RenderPlan {
+            time: 0.5,
+            background: None,
+            items: vec![item],
+            audio_items: Vec::new(),
+        };
+        let rgba = ctx
+            .render_to_rgba(&plan, None, &AssetStore::empty())
+            .expect("Karaoke z-order render failed");
+        let idx = (60 * 240 + 120) * 4;
+        assert!(
+            rgba[idx] > 180 && rgba[idx + 1] > 180 && rgba[idx + 2] < 80,
+            "Active yellow span must render above subsequent blue span at overlap, got rgba={:?}",
+            &rgba[idx..idx + 4]
+        );
+    }
 }

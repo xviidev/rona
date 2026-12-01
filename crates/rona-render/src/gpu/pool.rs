@@ -33,10 +33,20 @@ pub(crate) struct GpuSurfacePool {
     pub(crate) extra_buf: wgpu::Buffer,
     pub(crate) readback: wgpu::Buffer,
     pub(crate) readback_ring: [wgpu::Buffer; 2],
+    // Cached per-pool BindGroups (zero per-frame driver allocations for composite & NV12 export)
+    pub(crate) bg_composite: wgpu::BindGroup,
+    pub(crate) bg_nv12_accum_y: wgpu::BindGroup,
+    pub(crate) bg_nv12_accum_uv: wgpu::BindGroup,
+    pub(crate) bg_nv12_pixel_y: wgpu::BindGroup,
+    pub(crate) bg_nv12_pixel_uv: wgpu::BindGroup,
 }
 
 impl GpuSurfacePool {
-    pub(crate) fn allocate(device: &wgpu::Device, needed: u64) -> Self {
+    pub(crate) fn allocate(
+        device: &wgpu::Device,
+        pipelines: &super::pipelines::BuiltinPipelines,
+        needed: u64,
+    ) -> Self {
         let storage_usage =
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
         let make_storage = |label: &'static str| {
@@ -69,13 +79,80 @@ impl GpuSurfacePool {
             mapped_at_creation: false,
         });
 
+        let pixel_buf = make_storage("rona_pixel_buf");
+        let aux_buf = make_storage("rona_aux_buf");
+        let accum_buf = make_storage("rona_accum_buf");
+        let scratch_a = make_storage("rona_scratch_a");
+        let scratch_b = make_storage("rona_scratch_b");
+
+        let comp_off = SLOT_COMPOSITE * UNIFORM_STRIDE;
+        let bg_composite = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rona_cached_composite_bg"),
+            layout: &pipelines.composite.0,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: accum_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: pixel_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &param_buf,
+                        offset: comp_off,
+                        size: std::num::NonZeroU64::new(16),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &extra_buf,
+                        offset: comp_off,
+                        size: std::num::NonZeroU64::new(16),
+                    }),
+                },
+            ],
+        });
+
+        let make_nv12_bg = |src: &wgpu::Buffer, offset: u64, label: &'static str| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &pipelines.rgba_to_nv12.0,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: src.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: aux_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &param_buf,
+                            offset,
+                            size: std::num::NonZeroU64::new(16),
+                        }),
+                    },
+                ],
+            })
+        };
+        let bg_nv12_accum_y = make_nv12_bg(&accum_buf, 0, "rona_cached_nv12_accum_y");
+        let bg_nv12_accum_uv = make_nv12_bg(&accum_buf, UNIFORM_STRIDE, "rona_cached_nv12_accum_uv");
+        let bg_nv12_pixel_y = make_nv12_bg(&pixel_buf, 0, "rona_cached_nv12_pixel_y");
+        let bg_nv12_pixel_uv = make_nv12_bg(&pixel_buf, UNIFORM_STRIDE, "rona_cached_nv12_pixel_uv");
+
         Self {
             capacity: needed,
-            pixel_buf: make_storage("rona_pixel_buf"),
-            aux_buf: make_storage("rona_aux_buf"),
-            accum_buf: make_storage("rona_accum_buf"),
-            scratch_a: make_storage("rona_scratch_a"),
-            scratch_b: make_storage("rona_scratch_b"),
+            pixel_buf,
+            aux_buf,
+            accum_buf,
+            scratch_a,
+            scratch_b,
             tr_save_buf: None,
             mask_accum_buf: None,
             mask_target_buf: None,
@@ -85,6 +162,11 @@ impl GpuSurfacePool {
             extra_buf,
             readback: make_readback("rona_readback"),
             readback_ring: [make_readback("rona_rb_ring_0"), make_readback("rona_rb_ring_1")],
+            bg_composite,
+            bg_nv12_accum_y,
+            bg_nv12_accum_uv,
+            bg_nv12_pixel_y,
+            bg_nv12_pixel_uv,
         }
     }
 

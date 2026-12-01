@@ -1155,7 +1155,7 @@ impl RonaApp {
 
     fn tick_playback(&mut self, ctx: &egui::Context) {
         if !self.workspace.is_playing {
-            self.preview_worker.stop_stream();
+            self.preview_worker.pause_streams();
             self.last_play_tick = Instant::now();
             return;
         }

@@ -655,6 +655,17 @@ pub(crate) fn draw_text_doc_into_scene(
         }
     }
 
+    struct PositionedSeg<'a> {
+        seg: &'a TextDocSegment<'a>,
+        span_tr: Affine,
+        seg_bounds: Rect,
+        sw: f64,
+        ink_top: f64,
+        ink_bot: f64,
+        is_active: bool,
+    }
+
+    let mut positioned: Vec<PositionedSeg<'_>> = Vec::new();
     let mut cursor_y = y0;
     for line in &layout.lines {
         let line_x0 = match doc.align {
@@ -694,7 +705,86 @@ pub(crate) fn draw_text_doc_into_scene(
             } else {
                 base_span_tr
             };
-            let seg_bounds = Rect::new(0.0, 0.0, sw, sh);
+            positioned.push(PositionedSeg {
+                seg,
+                span_tr,
+                seg_bounds: Rect::new(0.0, 0.0, sw, sh),
+                sw,
+                ink_top,
+                ink_bot,
+                is_active: seg.span.active_progress > 0.001,
+            });
+            cursor_x += seg.width;
+        }
+        cursor_y += line.height;
+    }
+
+    // Pass 1 (batched blurred shadows): render ALL blurred text shadows across all words into
+    // a single Vello scene + ONE GPU Gaussian blur pass instead of flushing per-word!
+    let mut batched_blur_scene: Option<(vello::Scene, f32)> = None;
+    let can_gpu_blur_batch = !text_cropped && gpu_accum.is_some();
+    if can_gpu_blur_batch {
+        for ps in &positioned {
+            let span_opacity = ps.seg.span.opacity.clamp(0.0, 1.0);
+            let active_sh_slice: &[DropShadow] = match ps.seg.span.drop_shadow.as_ref() {
+                Some(ash) => std::slice::from_ref(ash),
+                None => item.style.drop_shadows.as_slice(),
+            };
+            for sh_spec in active_sh_slice {
+                if sh_spec.blur > 0.5 {
+                    if let Some([r, g, b, a]) = parse_hex_rgba(&sh_spec.color) {
+                        let sh_color = Color::from_rgba8(
+                            r,
+                            g,
+                            b,
+                            ((a as f32) * 0.65 * span_opacity).round() as u8,
+                        );
+                        let sh_tr = ps.span_tr
+                            * Affine::translate((sh_spec.offset_x as f64, sh_spec.offset_y as f64));
+                        let blur_r =
+                            (sh_spec.blur * ((sx_scale + sy_scale) * 0.5).max(0.25)).max(0.5);
+                        let entry = batched_blur_scene
+                            .get_or_insert_with(|| (vello::Scene::new(), blur_r));
+                        entry.1 = entry.1.max(blur_r);
+                        draw_gpu_glyph_runs(&mut entry.0, cache, &ps.seg.runs, sh_tr, sh_color);
+                    }
+                }
+            }
+        }
+    }
+    let mut blurred_shadows_drawn = false;
+    if let Some((sh_scene, blur_r)) = batched_blur_scene {
+        if let Some(ga) = gpu_accum.as_deref_mut() {
+            if ga.flush_scene(engine, scene, out_w, out_h).is_ok()
+                && engine
+                    .gpu_accum_composite_vello_scene(
+                        &sh_scene,
+                        out_w,
+                        out_h,
+                        &[rona_core::FilterEffect::Blur { radius: blur_r }],
+                        rona_core::BlendMode::Normal,
+                        1.0,
+                    )
+                    .is_ok()
+            {
+                blurred_shadows_drawn = true;
+            }
+        }
+    }
+
+    // Pass 2 & 3 (z-ordered): draw inactive words first, then active karaoke words ON TOP
+    // so scaled/highlighted active captions never get covered by subsequent words.
+    for pass_active in [false, true] {
+        for ps in &positioned {
+            if ps.is_active != pass_active {
+                continue;
+            }
+            let seg = ps.seg;
+            let span_tr = ps.span_tr;
+            let seg_bounds = ps.seg_bounds;
+            let sw = ps.sw;
+            let ink_top = ps.ink_top;
+            let ink_bot = ps.ink_bot;
 
             let span_opacity = seg.span.opacity.clamp(0.0, 1.0);
             let pushed_span_layer = span_opacity < 0.999;
@@ -729,9 +819,11 @@ pub(crate) fn draw_text_doc_into_scene(
                 None => item.style.drop_shadows.as_slice(),
             };
             for sh_spec in active_sh_slice {
+                if sh_spec.blur > 0.5 && blurred_shadows_drawn {
+                    continue;
+                }
                 if let Some([r, g, b, a]) = parse_hex_rgba(&sh_spec.color) {
                     let sh_color = Color::from_rgba8(r, g, b, ((a as f32) * 0.65).round() as u8);
-                    // Only flush to gpu_accum when not inside a pushed clip/opacity layer
                     let mut eff_accum_opt: Option<&mut GpuAccumState<'_>> =
                         if !text_cropped && !pushed_span_layer {
                             gpu_accum.as_deref_mut()
@@ -835,9 +927,7 @@ pub(crate) fn draw_text_doc_into_scene(
             if pushed_span_layer {
                 scene.pop_layer();
             }
-            cursor_x += seg.width;
         }
-        cursor_y += line.height;
     }
 
     if text_cropped {

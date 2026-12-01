@@ -129,7 +129,7 @@ impl GpuEngine {
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
         let needs_alloc = guard.as_ref().map(|p| p.capacity < needed).unwrap_or(true);
         if needs_alloc {
-            *guard = Some(GpuSurfacePool::allocate(&self.device, needed));
+            *guard = Some(GpuSurfacePool::allocate(&self.device, &self.pipelines, needed));
         }
         Ok(())
     }
@@ -267,42 +267,12 @@ impl GpuEngine {
         self.queue
             .write_buffer(&pool.extra_buf, comp_off, bytemuck::cast_slice(&clear_col));
 
-        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rona_composite_bg"),
-            layout: &self.pipelines.composite.0,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: pool.accum_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: pool.pixel_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &pool.param_buf,
-                        offset: comp_off,
-                        size: std::num::NonZeroU64::new(16),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &pool.extra_buf,
-                        offset: comp_off,
-                        size: std::num::NonZeroU64::new(16),
-                    }),
-                },
-            ],
-        });
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("rona_composite_pass"),
             timestamp_writes: None,
         });
         pass.set_pipeline(&self.pipelines.composite.1);
-        pass.set_bind_group(0, &bg, &[]);
+        pass.set_bind_group(0, &pool.bg_composite, &[]);
         pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
     }
 

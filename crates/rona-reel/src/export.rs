@@ -2715,6 +2715,15 @@ fn export_workspace_ffmpeg_fast<F: Fn(u32, u32, f64)>(
             if has_any_anim(c) {
                 return false;
             }
+            if let RonaBody::Text(doc) = &c.body {
+                if doc
+                    .spans
+                    .iter()
+                    .any(|sp| sp.active_style.is_some())
+                {
+                    return false;
+                }
+            }
             if let RonaBody::ComponentRef { target_id, .. } = &c.body {
                 return elements
                     .iter()
@@ -3249,7 +3258,8 @@ pub fn needs_full_compositor(workspace: &crate::ReelWorkspace) -> bool {
         Some(rona_core::CanvasBackground::BlurredSource { .. })
         | Some(rona_core::CanvasBackground::Image { .. })
         | Some(rona_core::CanvasBackground::Video { .. }) => true,
-        Some(rona_core::CanvasBackground::Paint(p)) => p.primary_hex() != "#000000",
+        Some(rona_core::CanvasBackground::Paint(p)) => rona_core::parse_hex_rgba(&p.primary_hex())
+            .is_none_or(|c| c[0] != 0 || c[1] != 0 || c[2] != 0),
         None => false,
     });
     let has_extra_tracks = workspace
@@ -3387,6 +3397,14 @@ mod tests {
         assert!(
             !needs_full_compositor(&ws),
             "Default Contain + zero crop video should stay on fast export"
+        );
+
+        ws.root.canvas.as_mut().unwrap().background = Some(rona_core::CanvasBackground::Paint(
+            rona_core::Paint::Solid("#000000FF".to_string()),
+        ));
+        assert!(
+            !needs_full_compositor(&ws),
+            "Plain black #000000FF background must stay on fast export"
         );
 
         ws.track_mut(1).unwrap().children[0].style.corner_radius = [16.0; 4];

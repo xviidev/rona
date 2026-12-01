@@ -514,9 +514,19 @@ pub fn show(
                 (Arc::as_ptr(ba) as usize).hash(&mut uh);
                 (Arc::as_ptr(bb) as usize).hash(&mut uh);
             }
-            if let Ok(canvas_bytes) = serde_json::to_vec(&workspace.root.canvas) {
-                canvas_bytes.hash(&mut uh);
+            struct HashWriter<'a, H: Hasher>(&'a mut H);
+            impl<H: Hasher> std::io::Write for HashWriter<'_, H> {
+                #[inline]
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    self.0.write(buf);
+                    Ok(buf.len())
+                }
+                #[inline]
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
             }
+            let _ = serde_json::to_writer(HashWriter(&mut uh), &workspace.root.canvas);
             let cur_t = workspace.current_time;
             for track in &workspace.root.children {
                 track.id.hash(&mut uh);
@@ -537,21 +547,11 @@ pub fn show(
                     c.timing.solo.hash(&mut uh);
                     c.timing.start.to_bits().hash(&mut uh);
                     c.timing.duration.map(f64::to_bits).hash(&mut uh);
-                    if let Ok(b) = serde_json::to_vec(&c.placement) {
-                        b.hash(&mut uh);
-                    }
-                    if let Ok(b) = serde_json::to_vec(&c.style) {
-                        b.hash(&mut uh);
-                    }
-                    if let Ok(b) = serde_json::to_vec(&c.body) {
-                        b.hash(&mut uh);
-                    }
-                    if let Ok(b) = serde_json::to_vec(&c.anim) {
-                        b.hash(&mut uh);
-                    }
-                    if let Ok(b) = serde_json::to_vec(&c.children) {
-                        b.hash(&mut uh);
-                    }
+                    let _ = serde_json::to_writer(HashWriter(&mut uh), &c.placement);
+                    let _ = serde_json::to_writer(HashWriter(&mut uh), &c.style);
+                    let _ = serde_json::to_writer(HashWriter(&mut uh), &c.body);
+                    let _ = serde_json::to_writer(HashWriter(&mut uh), &c.anim);
+                    let _ = serde_json::to_writer(HashWriter(&mut uh), &c.children);
                 }
             }
             let unified_key = uh.finish();

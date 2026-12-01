@@ -293,32 +293,11 @@ impl GpuEngine {
                     bytemuck::cast_slice(&uv_params),
                 );
 
-                let make_bg = |offset: u64| {
-                    self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("rona_nv12_async_bg"),
-                        layout: &self.pipelines.rgba_to_nv12.0,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: src_buf.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: pool.aux_buf.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                    buffer: &pool.param_buf,
-                                    offset,
-                                    size: std::num::NonZeroU64::new(16),
-                                }),
-                            },
-                        ],
-                    })
+                let (bg_y, bg_uv) = if from_accum {
+                    (&pool.bg_nv12_accum_y, &pool.bg_nv12_accum_uv)
+                } else {
+                    (&pool.bg_nv12_pixel_y, &pool.bg_nv12_pixel_uv)
                 };
-                let bg_y = make_bg(0);
-                let bg_uv = make_bg(UNIFORM_STRIDE);
                 let w4 = w / 4;
                 let h2 = h / 2;
 
@@ -328,7 +307,7 @@ impl GpuEngine {
                         timestamp_writes: None,
                     });
                     pass.set_pipeline(&self.pipelines.rgba_to_nv12.1);
-                    pass.set_bind_group(0, &bg_y, &[]);
+                    pass.set_bind_group(0, bg_y, &[]);
                     pass.dispatch_workgroups((w4 + 7) / 8, (h + 7) / 8, 1);
                 }
                 {
@@ -337,7 +316,7 @@ impl GpuEngine {
                         timestamp_writes: None,
                     });
                     pass.set_pipeline(&self.pipelines.rgba_to_nv12.1);
-                    pass.set_bind_group(0, &bg_uv, &[]);
+                    pass.set_bind_group(0, bg_uv, &[]);
                     pass.dispatch_workgroups((w4 + 7) / 8, (h2 + 7) / 8, 1);
                 }
                 encoder.copy_buffer_to_buffer(
