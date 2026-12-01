@@ -1,3 +1,4 @@
+use crate::text::fonts::FontRegistry;
 use vello::kurbo::Shape;
 use rona_core::{
     evaluate_rona, evaluate_rona_with_duration, page_spec, parse_hex_rgba, BlendMode, DropShadow,
@@ -40,6 +41,41 @@ pub fn render_items_to_svg_with_fonts(
 }
 
 /// Sama seperti `render_items_to_svg_with_fonts`, dengan dukungan `CustomNodeRenderer` untuk `ResolvedNodeBody::Custom`.
+pub fn render_plan_to_svg_with_registry(
+    plan: &RenderPlan,
+    width: u32,
+    height: u32,
+    bg_hex: Option<&str>,
+    elements: &[RonaPackage],
+    custom_renderer: Option<&dyn crate::CustomNodeRenderer>,
+    fonts: &mut FontRegistry,
+) -> String {
+    let w = width.max(1);
+    let h = height.max(1);
+    let mut defs = String::new();
+    let mut grad_idx = 0usize;
+    let body_svg = render_items_to_svg_inner(
+        w,
+        h,
+        bg_hex,
+        &plan.items,
+        elements,
+        fonts,
+        custom_renderer,
+        &mut defs,
+        &mut grad_idx,
+    );
+    let defs_tag = if defs.is_empty() {
+        String::new()
+    } else {
+        format!("<defs>{}</defs>", defs)
+    };
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" viewBox=\"0 0 {} {}\">{}{}</svg>",
+        w, h, w, h, defs_tag, body_svg
+    )
+}
+
 pub fn render_items_to_svg_with_custom(
     width: u32,
     height: u32,
@@ -49,6 +85,10 @@ pub fn render_items_to_svg_with_custom(
     custom_fonts: &[&[u8]],
     custom_renderer: Option<&dyn crate::CustomNodeRenderer>,
 ) -> String {
+    let mut fonts = FontRegistry::new();
+    for &bytes in custom_fonts {
+        fonts.load_font_bytes(bytes);
+    }
     let w = width.max(1);
     let h = height.max(1);
     let mut defs = String::new();
@@ -59,7 +99,7 @@ pub fn render_items_to_svg_with_custom(
         bg_hex,
         items,
         elements,
-        custom_fonts,
+        &mut fonts,
         custom_renderer,
         &mut defs,
         &mut grad_idx,
@@ -101,7 +141,7 @@ fn svg_item_bounds_size(
     item: &RenderItem,
     canvas_w: u32,
     elements: &[RonaPackage],
-    custom_fonts: &[&[u8]],
+    fonts: &mut FontRegistry,
 ) -> (f32, f32) {
     match &item.body {
         ResolvedNodeBody::Rect { width, height, .. }
@@ -111,7 +151,7 @@ fn svg_item_bounds_size(
         ResolvedNodeBody::Ellipse { rx, ry, .. } => (*rx * 2.0, *ry * 2.0),
         ResolvedNodeBody::Polygon { radius, .. } => (*radius * 2.0, *radius * 2.0),
         ResolvedNodeBody::Line { x1, y1, x2, y2, .. } => ((x2 - x1).abs(), (y2 - y1).abs()),
-        ResolvedNodeBody::Path { d, .. } => crate::parse_svg_path_cached(d)
+        ResolvedNodeBody::Path { d, .. } => vello::kurbo::BezPath::from_svg(d).ok()
             .map(|p| {
                 let bb = p.bounding_box();
                 (bb.width() as f32, bb.height() as f32)
@@ -130,20 +170,17 @@ fn svg_item_bounds_size(
             } else {
                 doc.font_family.as_str()
             };
-            let m = crate::measure_text_layout(
-                &crate::TextStyleSpec {
-                    text: &shown,
-                    font_family: fam,
-                    font_size: doc.font_size,
-                    line_height: doc.line_height,
-                    font_weight: doc.font_weight,
-                    italic: doc.italic,
-                    align: doc.align,
-                    wrap_width: doc.wrap_width,
-                    color_rgba: [255, 255, 255, 255],
-                },
-                custom_fonts,
-            );
+            let m = fonts.measure_text(&crate::TextStyleSpec {
+                text: &shown,
+                font_family: fam,
+                font_size: doc.font_size,
+                line_height: doc.line_height,
+                font_weight: doc.font_weight,
+                italic: doc.italic,
+                align: doc.align,
+                wrap_width: doc.wrap_width,
+                color_rgba: [255, 255, 255, 255],
+            });
             (
                 doc.wrap_width
                     .map(|w| w.max(1.0))
@@ -172,7 +209,7 @@ fn render_items_to_svg_inner(
     bg_hex: Option<&str>,
     items: &[RenderItem],
     elements: &[RonaPackage],
-    custom_fonts: &[&[u8]],
+    fonts: &mut FontRegistry,
     custom_renderer: Option<&dyn crate::CustomNodeRenderer>,
     mut defs: &mut String,
     mut grad_idx: &mut usize,
@@ -212,7 +249,7 @@ fn render_items_to_svg_inner(
         }
         transform.push_str(&format!(" scale({:.4},{:.4})", sx, sy));
         if (item.anchor_x - 0.5).abs() > 0.01 || (item.anchor_y - 0.5).abs() > 0.01 {
-            let (bw, bh) = svg_item_bounds_size(item, w, elements, custom_fonts);
+            let (bw, bh) = svg_item_bounds_size(item, w, elements, fonts);
             transform.push_str(&format!(
                 " translate({:.2},{:.2})",
                 -(item.anchor_x - 0.5) * bw,
@@ -495,20 +532,17 @@ fn render_items_to_svg_inner(
                             span.font_family.as_str()
                         };
                         let s_size = span.font_size.max(1.0);
-                        let m = crate::measure_text_layout(
-                            &crate::TextStyleSpec {
-                                text: seg_text,
-                                font_family: s_fam,
-                                font_size: s_size,
-                                line_height: doc.line_height,
-                                font_weight: span.font_weight,
-                                italic: span.italic,
-                                align: TextAlign::Left,
-                                wrap_width: None,
-                                color_rgba: [255, 255, 255, 255],
-                            },
-                            custom_fonts,
-                        );
+                        let m = fonts.measure_text(&crate::TextStyleSpec {
+                            text: seg_text,
+                            font_family: s_fam,
+                            font_size: s_size,
+                            line_height: doc.line_height,
+                            font_weight: span.font_weight,
+                            italic: span.italic,
+                            align: TextAlign::Left,
+                            wrap_width: None,
+                            color_rgba: [255, 255, 255, 255],
+                        });
                         let sw = if m.width > 0.5 {
                             m.width + (seg_text.chars().count().saturating_sub(1) as f32) * doc.letter_spacing
                         } else {
@@ -745,7 +779,7 @@ fn render_items_to_svg_inner(
                                         sub_item,
                                         cw as u32,
                                         elements,
-                                        custom_fonts,
+                                        fonts,
                                     );
                                     sub_tr.push_str(&format!(
                                         " translate({:.2},{:.2})",
@@ -779,7 +813,7 @@ fn render_items_to_svg_inner(
                             None,
                             &sub_plan.items,
                             elements,
-                            custom_fonts,
+                            fonts,
                             custom_renderer,
                             &mut defs,
                             &mut grad_idx,

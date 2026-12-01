@@ -1,37 +1,19 @@
-use crate::cache::{draw_rgba_arc_into_scene, load_rona_cached, LruCache};
-use crate::text_scene::{draw_gpu_glyph_runs, layout_text_doc_lines, parse_svg_path_cached};
-use crate::{gpu, text, GpuGlyphRun};
+use super::cache::VectorCache;
+use crate::text::fonts::FontRegistry;
+use crate::text::layout::layout_text_doc_lines;
 use rona_core::{
-    parse_hex_rgba, DropShadow, FilterEffect, LineCap, LineJoin, Paint, RenderItem,
-    ResolvedNodeBody, RonaPackage, StrokeSpec,
+    parse_hex_rgba, LineCap, LineJoin, Paint, RenderItem, ResolvedNodeBody, RonaPackage, StrokeSpec,
 };
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use vello::kurbo::{Affine, BezPath, Cap, Join, Rect, RoundedRect, Shape, Stroke};
-use vello::peniko::{self, Color, Extend, Fill, Gradient, Mix};
-
-#[allow(dead_code)]
-pub(crate) fn can_inline_media_filters(item: &RenderItem) -> bool {
-    matches!(
-        item.body,
-        ResolvedNodeBody::Video { .. } | ResolvedNodeBody::Image { .. }
-    ) && item.style.drop_shadows.is_empty()
-        && item.style.inner_shadows.is_empty()
-        && item.style.strokes.is_empty()
-        && item.filters.iter().all(|f| {
-            !matches!(
-                f,
-                FilterEffect::Blur { .. }
-                    | FilterEffect::MotionBlur { .. }
-                    | FilterEffect::Glow { .. }
-            )
-        })
-}
+use vello::peniko::{self, Color, Extend, Fill, Gradient};
 
 pub(crate) fn item_local_bounds_size(
     item: &RenderItem,
     doc_w: u32,
     elements: &[RonaPackage],
-    text_renderer: &mut Option<&mut text::TextRenderer>,
+    fonts: &mut FontRegistry,
+    cache: &mut VectorCache,
 ) -> (f64, f64) {
     match &item.body {
         ResolvedNodeBody::Rect { width, height, .. }
@@ -43,14 +25,15 @@ pub(crate) fn item_local_bounds_size(
         ResolvedNodeBody::Line { x1, y1, x2, y2, .. } => {
             ((x2 - x1).abs() as f64, (y2 - y1).abs() as f64)
         }
-        ResolvedNodeBody::Path { d, .. } => parse_svg_path_cached(d)
+        ResolvedNodeBody::Path { d, .. } => cache
+            .parse_svg_path(d)
             .map(|p| {
                 let bb = p.bounding_box();
                 (bb.width(), bb.height())
             })
             .unwrap_or((0.0, 0.0)),
         ResolvedNodeBody::Text(doc) => {
-            let layout = layout_text_doc_lines(doc, text_renderer);
+            let layout = layout_text_doc_lines(doc, fonts);
             (layout.block_w, layout.block_h)
         }
         ResolvedNodeBody::ComponentRef {
@@ -58,13 +41,14 @@ pub(crate) fn item_local_bounds_size(
             package_rel_path,
             ..
         } => {
-            let loaded_arc: Option<Arc<RonaPackage>> = if elements.iter().any(|e| e.manifest.id == *target_id) {
-                None
-            } else if let Some(rel) = package_rel_path {
-                load_rona_cached(std::path::Path::new(rel))
-            } else {
-                None
-            };
+            let loaded_arc: Option<Arc<RonaPackage>> =
+                if elements.iter().any(|e| e.manifest.id == *target_id) {
+                    None
+                } else if let Some(rel) = package_rel_path {
+                    cache.load_rona(std::path::Path::new(rel))
+                } else {
+                    None
+                };
             let loaded_pkg: Option<&RonaPackage> = elements
                 .iter()
                 .find(|e| e.manifest.id == *target_id)
@@ -95,12 +79,12 @@ pub(crate) fn build_item_affine(
     sy_scale: f64,
     doc_w: u32,
     elements: &[RonaPackage],
-    text_renderer: &mut Option<&mut text::TextRenderer>,
+    fonts: &mut FontRegistry,
+    cache: &mut VectorCache,
 ) -> Affine {
     let lx = cx + (item.world_x as f64) * sx_scale;
     let ly = cy + (item.world_y as f64) * sy_scale;
     let rot = (item.rotation_deg as f64).to_radians();
-    // Apply output scaling outside rotation so rotated items never skew when sx_scale != sy_scale.
     let mut tr = Affine::translate((lx, ly))
         * Affine::scale_non_uniform(sx_scale, sy_scale)
         * Affine::rotate(rot);
@@ -111,7 +95,7 @@ pub(crate) fn build_item_affine(
     }
     tr = tr * Affine::scale_non_uniform(item.scale_x as f64, item.scale_y as f64);
     if (item.anchor_x - 0.5).abs() > 0.01 || (item.anchor_y - 0.5).abs() > 0.01 {
-        let (bw, bh) = item_local_bounds_size(item, doc_w, elements, text_renderer);
+        let (bw, bh) = item_local_bounds_size(item, doc_w, elements, fonts, cache);
         tr = tr * Affine::translate((
             -(item.anchor_x as f64 - 0.5) * bw,
             -(item.anchor_y as f64 - 0.5) * bh,
@@ -202,8 +186,14 @@ pub(crate) fn build_polygon_path(pts: &[[f64; 2]], corner_rounding: f64) -> BezP
         let prev = pts[(i + n - 1) % n];
         let curr = pts[i];
         let next = pts[(i + 1) % n];
-        let p_in = [curr[0] + (prev[0] - curr[0]) * r, curr[1] + (prev[1] - curr[1]) * r];
-        let p_out = [curr[0] + (next[0] - curr[0]) * r, curr[1] + (next[1] - curr[1]) * r];
+        let p_in = [
+            curr[0] + (prev[0] - curr[0]) * r,
+            curr[1] + (prev[1] - curr[1]) * r,
+        ];
+        let p_out = [
+            curr[0] + (next[0] - curr[0]) * r,
+            curr[1] + (next[1] - curr[1]) * r,
+        ];
         if i == 0 {
             p.move_to((p_in[0], p_in[1]));
         } else {
@@ -215,110 +205,11 @@ pub(crate) fn build_polygon_path(pts: &[[f64; 2]], corner_rounding: f64) -> BezP
     p
 }
 
-pub(crate) fn draw_drop_shadows_for_shape(
-    scene: &mut vello::Scene,
-    shape: &impl Shape,
-    tr: Affine,
-    shadows: &[DropShadow],
-    corner_radius: f64,
-    sx_scale: f32,
-) {
-    let _ = sx_scale;
-    for sh in shadows {
-        if let Some([r, g, b, a]) = parse_hex_rgba(&sh.color) {
-            let sh_tr = tr * Affine::translate((sh.offset_x as f64, sh.offset_y as f64));
-            let color = Color::from_rgba8(r, g, b, ((a as f32) * 0.8).round() as u8);
-            let spread = sh.spread as f64;
-            if sh.blur > 0.5 {
-                let bb = shape.bounding_box().inflate(spread, spread);
-                if bb.width() > 0.0 && bb.height() > 0.0 {
-                    let max_r = (bb.width().min(bb.height()) * 0.5).max(0.0);
-                    let eff_r = (corner_radius + spread).clamp(0.0, max_r);
-                    scene.draw_blurred_rounded_rect(sh_tr, bb, color, eff_r, sh.blur as f64);
-                }
-            } else {
-                scene.fill(Fill::NonZero, sh_tr, color, None, shape);
-                if spread > 0.01 {
-                    let spread_stroke = Stroke::new(spread * 2.0);
-                    scene.stroke(&spread_stroke, sh_tr, color, None, shape);
-                }
-            }
-        }
-    }
-}
-
-pub(crate) fn draw_inner_shadows_for_shape(
-    scene: &mut vello::Scene,
-    shape: &impl Shape,
-    tr: Affine,
-    shadows: &[rona_core::InnerShadow],
-    bw: f64,
-    bh: f64,
-) {
-    if shadows.is_empty() {
-        return;
-    }
-    let outer_pad = bw.max(bh).max(64.0) * 2.0;
-    let outer_rect = Rect::new(-outer_pad, -outer_pad, outer_pad, outer_pad);
-    let mut ring = BezPath::new();
-    ring.move_to((outer_rect.x0, outer_rect.y0));
-    ring.line_to((outer_rect.x1, outer_rect.y0));
-    ring.line_to((outer_rect.x1, outer_rect.y1));
-    ring.line_to((outer_rect.x0, outer_rect.y1));
-    ring.close_path();
-    for el in shape.path_elements(0.1) {
-        ring.push(el);
-    }
-    scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, tr, shape);
-    for sh in shadows {
-        if let Some([r, g, b, a]) = parse_hex_rgba(&sh.color) {
-            let sh_tr = tr * Affine::translate((sh.offset_x as f64, sh.offset_y as f64));
-            let blur = sh.blur.max(0.0);
-            let choke = sh.choke.clamp(0.0, 1.0);
-            if blur <= 0.5 {
-                let color = Color::from_rgba8(r, g, b, ((a as f32) * 0.85).round() as u8);
-                scene.fill(Fill::EvenOdd, sh_tr, color, None, &ring);
-            } else {
-                // Soft inner shadow: base ring (dipertebal sesuai choke) + beberapa lapisan stroke halus
-                // di dalam clip shape untuk menghasilkan falloff blur tanpa mid-frame readback.
-                let steps: usize = (blur.ceil() as usize).clamp(3, 10);
-                let base_alpha = (a as f32 / 255.0) * 0.85;
-                if choke > 0.01 {
-                    let choke_w = (blur * choke * 2.0).max(1.0) as f64;
-                    let choke_col = Color::from_rgba8(r, g, b, (base_alpha * 255.0).round() as u8);
-                    scene.fill(Fill::EvenOdd, sh_tr, choke_col, None, &ring);
-                    scene.stroke(
-                        &Stroke::new(choke_w),
-                        sh_tr,
-                        choke_col,
-                        None,
-                        shape,
-                    );
-                } else {
-                    let core_col = Color::from_rgba8(r, g, b, (base_alpha * 0.45 * 255.0).round() as u8);
-                    scene.fill(Fill::EvenOdd, sh_tr, core_col, None, &ring);
-                }
-                let per_step_a = (base_alpha / steps as f32).clamp(0.01, 0.5);
-                for s in 1..=steps {
-                    let frac = s as f32 / steps as f32;
-                    let w = (blur * (choke + (1.0 - choke) * frac) * 2.0).max(1.0) as f64;
-                    let falloff = (1.0 - frac * 0.65).max(0.15);
-                    let ca = (per_step_a * falloff * 255.0).round().clamp(1.0, 255.0) as u8;
-                    scene.stroke(
-                        &Stroke::new(w),
-                        sh_tr,
-                        Color::from_rgba8(r, g, b, ca),
-                        None,
-                        shape,
-                    );
-                }
-            }
-        }
-    }
-    scene.pop_layer();
-}
-
-pub(crate) fn paint_to_peniko_gradient(paint: &Paint, bounds: Rect, alpha_mul: f32) -> Option<Gradient> {
+pub(crate) fn paint_to_peniko_gradient(
+    paint: &Paint,
+    bounds: Rect,
+    alpha_mul: f32,
+) -> Option<Gradient> {
     let x0 = bounds.x0;
     let y0 = bounds.y0;
     let bw = bounds.width().max(1.0);
@@ -419,7 +310,12 @@ pub(crate) fn map_stroke_spec_with_width(st: &StrokeSpec, width_override: f32) -
     };
     stroke.miter_limit = st.miter_limit.max(1.0) as f64;
     if !st.dash_array.is_empty() {
-        stroke.dash_pattern = st.dash_array.iter().map(|v| *v as f64).collect::<Vec<_>>().into();
+        stroke.dash_pattern = st
+            .dash_array
+            .iter()
+            .map(|v| *v as f64)
+            .collect::<Vec<_>>()
+            .into();
         stroke.dash_offset = st.dash_offset as f64;
     }
     stroke
@@ -482,88 +378,4 @@ pub(crate) fn draw_paint_stroke(
             }
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_blurred_glyph_shadow(
-    scene: &mut vello::Scene,
-    runs: &[GpuGlyphRun],
-    local_bounds: Rect,
-    text_tr: Affine,
-    sh: &DropShadow,
-    sh_color: Color,
-    runner: Option<&gpu::WgpuShaderRunner>,
-    sx_scale: f32,
-    sy_scale: f32,
-) {
-    let sh_tr = text_tr * Affine::translate((sh.offset_x as f64, sh.offset_y as f64));
-    if sh.blur > 0.5 {
-        if let Some(r) = runner {
-            let scale = ((sx_scale + sy_scale) * 0.5).clamp(0.5, 4.0) as f64;
-            let pad = (sh.blur as f64 * 2.5).ceil().max(4.0);
-            let bx0 = local_bounds.x0 - pad;
-            let by0 = local_bounds.y0 - pad;
-            let bw = (local_bounds.width() + pad * 2.0).max(1.0);
-            let bh = (local_bounds.height() + pad * 2.0).max(1.0);
-            let px_w = (bw * scale).ceil().clamp(1.0, 4096.0) as u32;
-            let px_h = (bh * scale).ceil().clamp(1.0, 4096.0) as u32;
-            let eff_sx = px_w as f64 / bw;
-            let eff_sy = px_h as f64 / bh;
-            use std::hash::{Hash, Hasher};
-            static SHADOW_CACHE: OnceLock<Mutex<LruCache<Arc<Vec<u8>>>>> = OnceLock::new();
-            let blur_r = (sh.blur * ((eff_sx + eff_sy) * 0.5) as f32).max(0.5);
-            let place_tr = sh_tr
-                * Affine::translate((bx0, by0))
-                * Affine::scale_non_uniform(1.0 / eff_sx, 1.0 / eff_sy);
-
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            px_w.hash(&mut h);
-            px_h.hash(&mut h);
-            blur_r.to_bits().hash(&mut h);
-            bx0.to_bits().hash(&mut h);
-            by0.to_bits().hash(&mut h);
-            for c in sh_color.components {
-                c.to_bits().hash(&mut h);
-            }
-            for run in runs {
-                (Arc::as_ptr(&run.font_bytes) as usize).hash(&mut h);
-                run.face_index.hash(&mut h);
-                run.font_size.to_bits().hash(&mut h);
-                run.glyphs.len().hash(&mut h);
-                for g in &run.glyphs {
-                    g.id.hash(&mut h);
-                    g.x.to_bits().hash(&mut h);
-                    g.y.to_bits().hash(&mut h);
-                }
-            }
-            let key = h.finish();
-            let cache = SHADOW_CACHE.get_or_init(|| Mutex::new(LruCache::new(128, 64 * 1024 * 1024)));
-            if let Ok(mut guard) = cache.lock() {
-                if let Some(hit) = guard.get(key) {
-                    draw_rgba_arc_into_scene(scene, hit, px_w, px_h, place_tr, 1.0);
-                    return;
-                }
-            }
-
-            let mut sh_scene = vello::Scene::new();
-            let off_tr = Affine::scale_non_uniform(eff_sx, eff_sy) * Affine::translate((-bx0, -by0));
-            draw_gpu_glyph_runs(&mut sh_scene, runs, off_tr, sh_color);
-            if let Ok(blurred) = r.render_vello_scene_with_filters_rgba(
-                &sh_scene,
-                px_w,
-                px_h,
-                Color::TRANSPARENT,
-                &[FilterEffect::Blur { radius: blur_r }],
-            ) {
-                let bytes = blurred.len();
-                let arc = Arc::new(blurred);
-                if let Ok(mut guard) = cache.lock() {
-                    guard.insert(key, bytes, Arc::clone(&arc));
-                }
-                draw_rgba_arc_into_scene(scene, arc, px_w, px_h, place_tr, 1.0);
-                return;
-            }
-        }
-    }
-    draw_gpu_glyph_runs(scene, runs, sh_tr, sh_color);
 }

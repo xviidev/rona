@@ -41,7 +41,7 @@ pub fn font_family_picker(
                     changed = true;
                 }
             }
-            for sys_fam in rona_render::list_system_font_families() {
+            for sys_fam in rona_render::FontRegistry::new().system_font_families() {
                 if !DEFAULT_FONT_FAMILIES.contains(&sys_fam.as_str())
                     && !project_fonts.iter().any(|f| f.family == *sys_fam)
                     && ui

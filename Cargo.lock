@@ -3376,6 +3376,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "realfft"
+version = "3.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "538895ccf2006b473aafbe8d72770e21038961ab67aae34f3c577485fc703a7d"
+dependencies = [
+ "rustfft",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3496,6 +3505,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ringbuf"
+version = "0.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe47b720588c8702e34b5979cb3271a8b1842c7cb6f57408efa70c779363488c"
+dependencies = [
+ "crossbeam-utils",
+ "portable-atomic",
+ "portable-atomic-util",
+]
+
+[[package]]
 name = "rona-ai"
 version = "0.1.0"
 dependencies = [
@@ -3511,11 +3531,11 @@ dependencies = [
 name = "rona-app"
 version = "0.1.0"
 dependencies = [
- "cpal",
  "eframe",
  "egui",
  "egui_extras",
  "rfd",
+ "rona-audio",
  "rona-core",
  "rona-files",
  "rona-forma",
@@ -3527,9 +3547,22 @@ dependencies = [
  "rona-spark",
  "rona-still",
  "serde_json",
- "symphonia",
  "tracing",
  "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "rona-audio"
+version = "0.1.0"
+dependencies = [
+ "cpal",
+ "ringbuf",
+ "rona-core",
+ "rubato",
+ "symphonia",
+ "thiserror 2.0.21",
+ "tracing",
  "uuid",
 ]
 
@@ -3603,6 +3636,7 @@ name = "rona-reel"
 version = "0.1.0"
 dependencies = [
  "resvg 0.37.0",
+ "rona-audio",
  "rona-core",
  "rona-media",
  "rona-render",
@@ -3684,6 +3718,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9da7f59328b09405b181fee1018925fad50f157afb43c0c0f5c522c256dd5907"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "rubato"
+version = "0.16.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5258099699851cfd0082aeb645feb9c084d9a5e1f1b8d5372086b989fc5e56a1"
+dependencies = [
+ "num-complex",
+ "num-integer",
+ "num-traits",
+ "realfft",
 ]
 
 [[package]]

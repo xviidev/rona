@@ -90,18 +90,10 @@ fn get_or_render_subtitle_preview_tex(
     let sample_t = word_idx as f64 * SUBTITLE_WORD_STEP_SEC + SUBTITLE_WORD_STEP_SEC * 0.5;
     let out_w: u32 = 260;
     let out_h: u32 = 118;
-    let rendered = rona_render::render_rona_rgba_scaled(
-        &preview_root,
-        sample_t,
-        520,
-        236,
-        out_w,
-        out_h,
-        Some("#14151B"),
-        &[],
-        &HashMap::new(),
-        &[],
-    );
+    let plan = rona_core::evaluate_rona(&preview_root, sample_t, &HashMap::new());
+    let cfg = rona_render::RenderConfig::scaled(520, 236, out_w, out_h).with_background("#14151B");
+    let rendered = rona_render::RenderContext::new_headless(cfg)
+        .and_then(|mut ctx| ctx.render_to_rgba(&plan, None, &rona_render::AssetStore::empty()));
 
     let handle_opt = match rendered {
         Ok(rgba) if rgba.len() == (out_w * out_h * 4) as usize => {

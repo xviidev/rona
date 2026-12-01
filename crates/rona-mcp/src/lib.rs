@@ -12,7 +12,7 @@ use rona_core::{
     RonaPackage, RonaPlacement, RonaStyle, RonaTiming, ShaderUniform, StrokeSpec, TextAlign,
     TextBackground, TextDoc, TextSpan, TransitionKind, WordTimestamp,
 };
-use rona_render::RenderContext;
+use rona_render::{AssetStore, RenderConfig, RenderContext};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -1013,26 +1013,13 @@ impl RonaMcpSession {
         let bg_hex = args.get("bg_hex").and_then(Value::as_str);
 
         let plan = evaluate_rona(&self.root, time, &self.inputs);
-        let mut ctx = RenderContext::new_headless()
+        let cfg = RenderConfig::scaled(doc_w, doc_h, out_w, out_h)
+            .with_background_opt(bg_hex.map(ToOwned::to_owned));
+        let mut ctx = RenderContext::new_headless(cfg)
             .map_err(|e| format!("Failed to initialize headless RenderContext: {e}"))?;
 
-        let empty_paths = HashMap::new();
-        let empty_bundled = HashMap::new();
         let rgba = ctx
-            .render_plan_rgba_scaled_with_custom(
-                &plan,
-                doc_w,
-                doc_h,
-                out_w,
-                out_h,
-                bg_hex,
-                &[],
-                &empty_paths,
-                &empty_bundled,
-                &[],
-                None,
-                None,
-            )
+            .render_to_rgba(&plan, None, &AssetStore::empty())
             .map_err(|e| format!("Headless frame render failed: {e}"))?;
 
         let img = image::RgbaImage::from_raw(out_w, out_h, rgba)

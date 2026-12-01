@@ -5,6 +5,10 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
+[features]
+default = ["svg"]
+svg = []
+
 [dependencies]
 rona-core.workspace = true
 cosmic-text.workspace = true

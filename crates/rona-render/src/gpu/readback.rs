@@ -1,0 +1,403 @@
+use super::pool::UNIFORM_STRIDE;
+use super::GpuEngine;
+use crate::target::{AsyncExportTicket, ExportFormat};
+use std::sync::atomic::Ordering;
+
+impl GpuEngine {
+    /// Copies `accum_buf` directly into an existing `wgpu::TextureView` (`Rgba8Unorm`, premultiplied) — zero CPU readback.
+    pub(crate) fn gpu_accum_copy_to_texture_view(
+        &self,
+        target_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let _op = self.lock_op();
+        let guard = self
+            .pool
+            .lock()
+            .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
+        let pool = guard.as_ref().ok_or("GPU surface pool missing")?;
+        let params: [f32; 4] = [w as f32, h as f32, 1.0, 0.0];
+        self.queue
+            .write_buffer(&pool.param_buf, 0, bytemuck::cast_slice(&params));
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rona_buf_to_tex_bg"),
+            layout: &self.pipelines.buf_to_tex.0,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: pool.accum_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(target_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &pool.param_buf,
+                        offset: 0,
+                        size: std::num::NonZeroU64::new(16),
+                    }),
+                },
+            ],
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rona_buf_to_tex_enc"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("rona_buf_to_tex_pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipelines.buf_to_tex.1);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+        }
+        self.queue.submit(Some(encoder.finish()));
+        Ok(())
+    }
+
+    /// Renders a `vello::Scene` directly into an existing `wgpu::TextureView` (zero-alloc, zero-copy).
+    pub(crate) fn render_vello_scene_into_texture_view(
+        &self,
+        scene: &vello::Scene,
+        target_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        base_color: [f64; 4],
+    ) -> Result<(), String> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let to_u8 = |c: f64| -> u8 { (c.clamp(0.0, 1.0) * 255.0).round() as u8 };
+        let color = vello::peniko::Color::from_rgba8(
+            to_u8(base_color[0]),
+            to_u8(base_color[1]),
+            to_u8(base_color[2]),
+            to_u8(base_color[3]),
+        );
+
+        let _op = self.lock_op();
+        let mut renderer = self
+            .vello_renderer
+            .lock()
+            .map_err(|_| "Vello renderer lock poisoned".to_string())?;
+        renderer
+            .render_to_texture(
+                &self.device,
+                &self.queue,
+                scene,
+                target_view,
+                &vello::RenderParams {
+                    base_color: color,
+                    width: w,
+                    height: h,
+                    antialiasing_method: vello::AaConfig::Area,
+                },
+            )
+            .map_err(|e| format!("Vello texture view render error: {e:?}"))
+    }
+
+    /// Allocates a new `Rgba8Unorm` texture and renders `scene` into it (zero CPU readback).
+    pub(crate) fn create_output_texture(&self, width: u32, height: u32) -> wgpu::Texture {
+        self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("rona_preview_output"),
+            size: wgpu::Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            view_formats: &[],
+        })
+    }
+
+    /// Synchronous single final readback of `accum_buf` as straight RGBA8.
+    pub(crate) fn gpu_accum_finish_rgba(&self, width: u32, height: u32) -> Result<Vec<u8>, String> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let needed = (w as u64) * (h as u64) * 4;
+        let _op = self.lock_op();
+        self.record_readback();
+        let guard = self
+            .pool
+            .lock()
+            .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
+        let pool = guard.as_ref().ok_or("GPU surface pool missing")?;
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rona_accum_finish_enc"),
+            });
+        encoder.copy_buffer_to_buffer(&pool.accum_buf, 0, &pool.readback, 0, needed);
+        let sub_idx = self.queue.submit(Some(encoder.finish()));
+
+        let slice = pool.readback.slice(..needed);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(sub_idx),
+                timeout: None,
+            })
+            .map_err(|e| format!("wgpu readback poll error: {e:?}"))?;
+        rx.recv()
+            .map_err(|e| format!("wgpu readback recv error: {e}"))?
+            .map_err(|e| format!("wgpu readback map error: {e:?}"))?;
+        let data = slice
+            .get_mapped_range()
+            .map_err(|e| format!("wgpu readback mapped_range error: {e:?}"))?;
+        let out = data.to_vec();
+        drop(data);
+        pool.readback.unmap();
+        Ok(out)
+    }
+
+    /// Synchronous single final readback of a `vello::Scene` as straight RGBA8.
+    pub(crate) fn render_vello_scene_rgba(
+        &self,
+        scene: &vello::Scene,
+        width: u32,
+        height: u32,
+        base_color: vello::peniko::Color,
+    ) -> Result<Vec<u8>, String> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let needed = (w as u64) * (h as u64) * 4;
+        let _op = self.lock_op();
+        self.ensure_pool(needed)?;
+        self.record_readback();
+        let guard = self
+            .pool
+            .lock()
+            .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
+        let pool = guard.as_ref().ok_or("GPU surface pool missing")?;
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rona_vello_rgba_enc"),
+            });
+        self.encode_vello_into_pixel_buf(&mut encoder, pool, scene, w, h, base_color)?;
+        encoder.copy_buffer_to_buffer(&pool.pixel_buf, 0, &pool.readback, 0, needed);
+        let sub_idx = self.queue.submit(Some(encoder.finish()));
+
+        let slice = pool.readback.slice(..needed);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(sub_idx),
+                timeout: None,
+            })
+            .map_err(|e| format!("wgpu vello readback poll error: {e:?}"))?;
+        rx.recv()
+            .map_err(|e| format!("wgpu vello readback recv error: {e}"))?
+            .map_err(|e| format!("wgpu vello readback map error: {e:?}"))?;
+        let data = slice
+            .get_mapped_range()
+            .map_err(|e| format!("wgpu vello readback mapped_range error: {e:?}"))?;
+        let out = data.to_vec();
+        drop(data);
+        pool.readback.unmap();
+        Ok(out)
+    }
+
+    /// Submits an async export readback (NV12 or RGBA8) into `readback_ring[slot]` WITHOUT blocking.
+    /// Stores `wgpu::SubmissionIndex` in `AsyncExportTicket` so `collect_export_async` waits
+    /// specifically for frame `N-1` while GPU encodes frame `N` in parallel.
+    pub(crate) fn submit_export_async(
+        &self,
+        slot: usize,
+        from_accum: bool,
+        scene_opt: Option<(&vello::Scene, vello::peniko::Color)>,
+        width: u32,
+        height: u32,
+        format: ExportFormat,
+    ) -> Result<AsyncExportTicket, String> {
+        let slot_idx = slot & 1;
+        let w = width.max(1);
+        let h = height.max(1);
+        if matches!(format, ExportFormat::Nv12 { .. }) && (w % 4 != 0 || h % 2 != 0) {
+            return Err(format!(
+                "NV12 requires width % 4 == 0 and height % 2 == 0, got {w}x{h}"
+            ));
+        }
+
+        let rgba_bytes = (w as u64) * (h as u64) * 4;
+        let byte_len = match format {
+            ExportFormat::Rgba8 => rgba_bytes,
+            ExportFormat::Nv12 { .. } => (w as u64) * (h as u64) * 3 / 2,
+        };
+
+        let _op = self.lock_op();
+        self.ensure_pool(rgba_bytes)?;
+        self.record_readback();
+
+        let guard = self
+            .pool
+            .lock()
+            .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
+        let pool = guard.as_ref().ok_or("GPU surface pool missing")?;
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rona_export_async_enc"),
+            });
+
+        if let Some((scene, base_color)) = scene_opt {
+            self.encode_vello_into_pixel_buf(&mut encoder, pool, scene, w, h, base_color)?;
+        }
+
+        let src_buf = if from_accum {
+            &pool.accum_buf
+        } else {
+            &pool.pixel_buf
+        };
+
+        match format {
+            ExportFormat::Rgba8 => {
+                encoder.copy_buffer_to_buffer(
+                    src_buf,
+                    0,
+                    &pool.readback_ring[slot_idx],
+                    0,
+                    byte_len,
+                );
+            }
+            ExportFormat::Nv12 { bt709 } => {
+                let bt_flag = if bt709 { 1.0_f32 } else { 0.0_f32 };
+                let y_params: [f32; 4] = [w as f32, h as f32, bt_flag, 0.0];
+                let uv_params: [f32; 4] = [w as f32, h as f32, bt_flag, 1.0];
+                self.queue
+                    .write_buffer(&pool.param_buf, 0, bytemuck::cast_slice(&y_params));
+                self.queue.write_buffer(
+                    &pool.param_buf,
+                    UNIFORM_STRIDE,
+                    bytemuck::cast_slice(&uv_params),
+                );
+
+                let make_bg = |offset: u64| {
+                    self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("rona_nv12_async_bg"),
+                        layout: &self.pipelines.rgba_to_nv12.0,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: src_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: pool.aux_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &pool.param_buf,
+                                    offset,
+                                    size: std::num::NonZeroU64::new(16),
+                                }),
+                            },
+                        ],
+                    })
+                };
+                let bg_y = make_bg(0);
+                let bg_uv = make_bg(UNIFORM_STRIDE);
+                let w4 = w / 4;
+                let h2 = h / 2;
+
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("rona_nv12_async_y"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&self.pipelines.rgba_to_nv12.1);
+                    pass.set_bind_group(0, &bg_y, &[]);
+                    pass.dispatch_workgroups((w4 + 7) / 8, (h + 7) / 8, 1);
+                }
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("rona_nv12_async_uv"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&self.pipelines.rgba_to_nv12.1);
+                    pass.set_bind_group(0, &bg_uv, &[]);
+                    pass.dispatch_workgroups((w4 + 7) / 8, (h2 + 7) / 8, 1);
+                }
+                encoder.copy_buffer_to_buffer(
+                    &pool.aux_buf,
+                    0,
+                    &pool.readback_ring[slot_idx],
+                    0,
+                    byte_len,
+                );
+            }
+        }
+
+        let submission_index = self.queue.submit(Some(encoder.finish()));
+
+        let slice = pool.readback_ring[slot_idx].slice(..byte_len);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.device.poll(wgpu::PollType::Poll);
+
+        Ok(AsyncExportTicket {
+            slot: slot_idx,
+            format,
+            byte_len,
+            submission_index,
+            rx,
+        })
+    }
+
+    /// Waits for the exact `submission_index` in `ticket` and returns the mapped export bytes.
+    pub(crate) fn collect_export_async(&self, ticket: AsyncExportTicket) -> Result<Vec<u8>, String> {
+        let guard = self
+            .pool
+            .lock()
+            .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
+        let pool = guard.as_ref().ok_or("GPU surface pool missing")?;
+        let rb = &pool.readback_ring[ticket.slot & 1];
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(ticket.submission_index),
+                timeout: None,
+            })
+            .map_err(|e| format!("wgpu async poll error: {e:?}"))?;
+        ticket
+            .rx
+            .recv()
+            .map_err(|e| format!("wgpu async recv error: {e}"))?
+            .map_err(|e| format!("wgpu async map_async error: {e:?}"))?;
+        let slice = rb.slice(..ticket.byte_len);
+        let data = slice
+            .get_mapped_range()
+            .map_err(|e| format!("wgpu async mapped_range error: {e:?}"))?;
+        let out = data.to_vec();
+        drop(data);
+        rb.unmap();
+        Ok(out)
+    }
+
+    pub(crate) fn record_readback(&self) {
+        self.readback_count.fetch_add(1, Ordering::Relaxed);
+    }
+}

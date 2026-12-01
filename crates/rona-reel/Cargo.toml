@@ -13,6 +13,7 @@ ffmpeg-cli = ["rona-media/ffmpeg-cli"]
 rona-core.workspace = true
 rona-media = { workspace = true, default-features = false }
 rona-render.workspace = true
+rona-audio = { path = "../rona-audio", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

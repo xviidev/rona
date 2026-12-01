@@ -49,7 +49,7 @@ fn cached_forma_font_bytes(workspace: &FormaWorkspace) -> Vec<Arc<Vec<u8>>> {
                     return Some(Arc::clone(bytes));
                 }
             }
-            let bytes = rona_render::load_font_family_bytes(&f.family, f.weight >= 600, f.italic)?;
+            let bytes = rona_render::FontRegistry::new().load_font_family_bytes(&f.family, f.weight >= 600, f.italic)?;
             let arc = Arc::new(bytes);
             if let Ok(mut guard) = cache.lock() {
                 if guard.len() >= 64 {
@@ -403,7 +403,10 @@ pub fn show(
         let font_bufs = font_bufs_opt.get_or_insert_with(|| cached_forma_font_bytes(workspace));
         let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
         let plan = rona_core::evaluate_rona(page, 0.0, &eff_inputs);
-        let empty_bundled = HashMap::new();
+        let assets_store = rona_render::AssetStore::empty()
+            .with_elements(elements)
+            .with_asset_paths(&asset_paths)
+            .with_custom_fonts(&font_refs);
         let mut guard = gpu.lock().ok()?;
         guard
             .render_plan_slot(
@@ -415,10 +418,7 @@ pub fn show(
                 rw,
                 rh,
                 Some(bg_hex),
-                elements,
-                &asset_paths,
-                &empty_bundled,
-                &font_refs,
+                &assets_store,
                 None,
             )
             .map(|(tex_id, _, _)| tex_id)
@@ -441,20 +441,14 @@ pub fn show(
             let font_bufs = font_bufs_opt.get_or_insert_with(|| cached_forma_font_bytes(workspace));
             let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
             let plan = rona_core::evaluate_rona(page, 0.0, &eff_inputs);
-            let empty_bundled = HashMap::new();
-            if let Ok(rgba) = rona_render::render_plan_rgba_scaled_with_assets(
-                &plan,
-                pw,
-                ph,
-                rw,
-                rh,
-                Some(bg_hex),
-                elements,
-                &asset_paths,
-                &empty_bundled,
-                &font_refs,
-                None,
-            ) {
+            let store = rona_render::AssetStore::empty()
+                .with_elements(elements)
+                .with_asset_paths(&asset_paths)
+                .with_custom_fonts(&font_refs);
+            let cfg = rona_render::RenderConfig::scaled(pw, ph, rw, rh).with_background(bg_hex);
+            if let Ok(rgba) = rona_render::RenderContext::new_headless(cfg)
+                .and_then(|mut ctx| ctx.render_to_rgba(&plan, None, &store))
+            {
                 let img =
                     egui::ColorImage::from_rgba_unmultiplied([rw as usize, rh as usize], &rgba);
                 let tex = ui.ctx().load_texture(
@@ -501,7 +495,13 @@ pub fn show(
                 wrap_width: doc.wrap_width,
                 color_rgba: [255, 255, 255, 255],
             };
-            let m = rona_render::measure_text_layout(&spec, &font_refs);
+            let m = {
+                let mut reg = rona_render::FontRegistry::new();
+                for &b in &font_refs {
+                    reg.load_font_bytes(b);
+                }
+                reg.measure_text(&spec)
+            };
             if m.width > 1.0 && m.height > 1.0 {
                 let (bg_px, bg_py) = doc
                     .background

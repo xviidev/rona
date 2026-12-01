@@ -1702,7 +1702,7 @@ impl ReelWorkspace {
         for (k, v) in &self.bundled_assets {
             pkg.assets.insert(k.clone(), v.clone());
         }
-        rona_render::bundle_used_fonts(&mut pkg);
+        rona_render::FontRegistry::new().bundle_used_fonts(&mut pkg);
         core_save_rona(path, &pkg)
     }
 
@@ -2007,4 +2007,92 @@ mod tests {
         assert!((r1.timing.start - 1.0).abs() < 1e-6);
         assert!((r2.timing.start - 2.5).abs() < 1e-6);
     }
+}
+
+/// Collects active audio & video-audio clips from a `ReelWorkspace` and renders a pure-Rust
+/// 48 kHz stereo mixdown via `rona-audio` (identical DSP engine to live preview, zero FFmpeg CLI).
+pub fn mixdown_workspace_audio_f32(
+    workspace: &ReelWorkspace,
+    asset_paths: &HashMap<Uuid, std::path::PathBuf>,
+) -> Result<(Vec<f32>, rona_audio::AudioMeter), rona_audio::AudioError> {
+    let mut decoded_cache: HashMap<std::path::PathBuf, std::sync::Arc<rona_audio::AudioSampleBuffer>> =
+        HashMap::new();
+    let mut clips: Vec<rona_audio::AudioTrackClip> = Vec::new();
+    let any_solo = workspace.root.children.iter().any(|t| t.timing.solo);
+
+    for track in &workspace.root.children {
+        if track.timing.muted || (any_solo && !track.timing.solo) {
+            continue;
+        }
+        for node in &track.children {
+            if !node.timing.visible || node.timing.muted {
+                continue;
+            }
+            let (aid_opt, in_pt, speed, vol, muted, loop_m, fade_in, fade_out, pan) = match &node.body {
+                RonaBody::Audio {
+                    asset_id,
+                    in_point,
+                    speed,
+                    volume,
+                    muted,
+                    loop_media,
+                    fade_in,
+                    fade_out,
+                    pan,
+                    ..
+                } => (
+                    *asset_id, *in_point, *speed, *volume, *muted, *loop_media, *fade_in, *fade_out, *pan,
+                ),
+                RonaBody::Video {
+                    asset_id,
+                    in_point,
+                    speed,
+                    volume,
+                    muted,
+                    loop_media,
+                    ..
+                } => (*asset_id, *in_point, *speed, *volume, *muted, *loop_media, 0.0, 0.0, 0.0),
+                _ => continue,
+            };
+            if muted || vol <= 0.0001 {
+                continue;
+            }
+            let Some(aid) = aid_opt else { continue };
+            let Some(path) = asset_paths.get(&aid) else { continue };
+            let buf = if let Some(hit) = decoded_cache.get(path) {
+                std::sync::Arc::clone(hit)
+            } else {
+                let Ok(decoded) = rona_audio::decode_file_to_48k_stereo(path) else {
+                    continue;
+                };
+                let arc = std::sync::Arc::new(decoded);
+                decoded_cache.insert(path.clone(), std::sync::Arc::clone(&arc));
+                arc
+            };
+            let dur = clip_duration(node);
+            clips.push(rona_audio::AudioTrackClip {
+                id: node.id,
+                buffer: buf,
+                start_sec: node.timing.start,
+                duration_sec: dur,
+                in_point_sec: in_pt,
+                speed: speed.max(0.01),
+                volume: vol,
+                pan,
+                muted: false,
+                loop_media: loop_m,
+                fade_in_sec: fade_in,
+                fade_out_sec: fade_out,
+                fade_curve: rona_audio::CrossfadeCurve::EqualPower,
+                eq: node.style.audio_eq,
+                volume_keyframes: rona_audio::AudioTrackClip::volume_keyframes_from_rona(node),
+            });
+        }
+    }
+
+    Ok(rona_audio::render_mixdown_f32(
+        &clips,
+        workspace.duration(),
+        rona_audio::TARGET_SAMPLE_RATE,
+    ))
 }

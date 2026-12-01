@@ -119,7 +119,6 @@ impl RonaApp {
         let mut reel_ui = ReelUiState::default();
         reel_ui.elements = rona_files::load_all_elements();
         reel_ui.user_templates = rona_files::load_user_templates(None);
-        rona_render::warmup_fonts();
 
         let gpu_preview = cc
             .wgpu_render_state
@@ -815,7 +814,7 @@ impl RonaApp {
                     }
                     Arc::clone(raw)
                 };
-                let tr_key = (
+                let _tr_key = (
                     PathBuf::from(format!(
                         "__gpu_tr|{:?}|{:.3}|{:.1}|{}|{}|{}x{}|{}",
                         tr.kind,
@@ -838,34 +837,13 @@ impl RonaApp {
                     self.transition_gpu_rendered = false;
                     return true;
                 }
-                if self.preview_tex_key.as_ref() != Some(&tr_key) || self.preview_texture.is_none()
-                {
-                    let buf_a = prep_buf(&ca, &slot_a, bytes_a);
-                    let buf_b = prep_buf(&cb, &slot_b, bytes_b);
-                    let blended = rona_render::apply_transition_rgba_with_custom(
-                        &buf_a,
-                        &buf_b,
-                        pw,
-                        ph,
-                        tr.kind,
-                        tr.progress,
-                        tr.direction_deg,
-                        tr.custom_wgsl.as_deref(),
-                    );
-                    if blended.len() == (pw as usize) * (ph as usize) * 4 {
-                        let blended_arc = Arc::new(blended);
-                        self.set_preview_rgba(
-                            ctx,
-                            Some(tr_key),
-                            [pw as usize, ph as usize],
-                            &blended_arc,
-                        );
-                        self.preview_rgba = Some((pw, ph, blended_arc));
-                    }
-                }
+                // Transitions always render 100% GPU-resident via RenderContext::render_to_texture
+                let buf_a = prep_buf(&ca, &slot_a, bytes_a);
+                let buf_b = prep_buf(&cb, &slot_b, bytes_b);
+                self.raw_transition_pair = Some((ca.id, cb.id, pw, ph, buf_a, buf_b));
                 self.preview_prev_texture = None;
                 self.preview_prev_tex_key = None;
-                self.transition_gpu_rendered = true;
+                self.transition_gpu_rendered = false;
                 return true;
             }
         }

@@ -204,7 +204,7 @@ pub fn ensure_text_font_loaded(ctx: &egui::Context, font_family: &str, bold: boo
     };
 
     let mut list = Vec::new();
-    if let Some(bytes) = rona_render::load_font_family_bytes(trimmed, bold, false) {
+    if let Some(bytes) = rona_render::FontRegistry::new().load_font_family_bytes(trimmed, bold, false) {
         let data_key = format!("rona_sys_{fam_name}");
         fonts
             .font_data

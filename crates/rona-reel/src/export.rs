@@ -3,9 +3,7 @@ use rona_core::{Rona, RonaBody, RonaPackage};
 use rona_media::encoder::VideoQualityPreset;
 #[cfg(feature = "ffmpeg-cli")]
 use rona_media::VideoEncoderCodec;
-use rona_render::FrameProvider;
-#[cfg(feature = "ffmpeg-cli")]
-use rona_render::RenderEngine;
+use rona_render::{AssetStore, FrameProvider, RenderConfig, RenderContext, TransitionSource};
 use std::collections::HashMap;
 #[cfg(feature = "ffmpeg-cli")]
 use std::io::{BufRead, BufReader, Read, Write};
@@ -211,7 +209,7 @@ fn load_workspace_fonts(workspace: &crate::ReelWorkspace) -> Vec<Vec<u8>> {
                     return Some(bytes);
                 }
             }
-            rona_render::load_font_family_bytes(&f.family, f.weight >= 600, f.italic)
+            rona_render::FontRegistry::new().load_font_family_bytes(&f.family, f.weight >= 600, f.italic)
         })
         .collect()
 }
@@ -703,23 +701,6 @@ impl FrameProvider for ReelFrameProvider {
         media_time: f64,
         width: u32,
         height: u32,
-    ) -> Option<Vec<u8>> {
-        self.sample_shared_internal(
-            asset_id,
-            media_time,
-            width,
-            height,
-            rona_core::MediaFit::Contain,
-        )
-        .map(|a| (*a).clone())
-    }
-
-    fn sample_video_frame_shared(
-        &mut self,
-        asset_id: uuid::Uuid,
-        media_time: f64,
-        width: u32,
-        height: u32,
     ) -> Option<Arc<Vec<u8>>> {
         self.sample_shared_internal(
             asset_id,
@@ -741,125 +722,14 @@ impl FrameProvider for ReelFrameProvider {
         self.sample_shared_internal(asset_id, media_time, width, height, fit)
     }
 
-    fn sample_transition_pair(
+    fn sample_transition_sources(
         &mut self,
         target_a: Option<uuid::Uuid>,
         target_b: Option<uuid::Uuid>,
         timeline_time: f64,
         width: u32,
         height: u32,
-    ) -> Option<(Vec<u8>, Vec<u8>)> {
-        self.sample_transition_pair_shared(target_a, target_b, timeline_time, width, height)
-            .map(|(a, b)| ((*a).clone(), (*b).clone()))
-    }
-
-    fn sample_transition_pair_shared(
-        &mut self,
-        target_a: Option<uuid::Uuid>,
-        target_b: Option<uuid::Uuid>,
-        timeline_time: f64,
-        width: u32,
-        height: u32,
-    ) -> Option<(Arc<Vec<u8>>, Arc<Vec<u8>>)> {
-        let cid_a = target_a.or_else(|| {
-            self.ordered_video_clips
-                .iter()
-                .rev()
-                .find(|(_, s, _)| *s <= timeline_time)
-                .map(|(id, _, _)| *id)
-        })?;
-        let cid_b = target_b.or_else(|| {
-            self.ordered_video_clips
-                .iter()
-                .find(|(id, _, e)| *id != cid_a && *e > timeline_time)
-                .map(|(id, _, _)| *id)
-        })?;
-        let mut buf_a = self.sample_clip_shared(cid_a, timeline_time, width, height)?;
-        let mut buf_b = self.sample_clip_shared(cid_b, timeline_time, width, height)?;
-
-        let render_transformed =
-            |fp: &mut Self, cid: uuid::Uuid, raw: Arc<Vec<u8>>| -> Arc<Vec<u8>> {
-                let Some(clip) = fp.clips_by_id.get(&cid).cloned() else {
-                    return raw;
-                };
-                let has_xform = !clip.style.filters.is_empty()
-                    || !clip.style.masks.is_empty()
-                    || clip.style.color_adjust().as_ref().is_some_and(|a| !a.is_neutral())
-                    || clip.style.crop.is_some_and(|cr| {
-                        cr.left > 0.001 || cr.right > 0.001 || cr.top > 0.001 || cr.bottom > 0.001
-                    })
-                    || clip.style.corner_radius.iter().any(|&r| r > 0.01)
-                    || !clip.style.strokes.is_empty()
-                    || !clip.style.drop_shadows.is_empty()
-                    || !clip.style.inner_shadows.is_empty()
-                    || (clip.style.opacity - 1.0).abs() > 0.01
-                    || !clip.anim.is_empty()
-                    || (clip.placement.scale_x - 1.0).abs() > 1e-3
-                    || (clip.placement.scale_y - 1.0).abs() > 1e-3
-                    || clip.placement.x.abs() > 0.5
-                    || clip.placement.y.abs() > 0.5
-                    || clip.placement.rotation_deg.abs() > 0.05
-                    || clip.placement.skew_x.abs() > 0.01
-                    || clip.placement.skew_y.abs() > 0.01
-                    || (clip.placement.anchor_x - 0.5).abs() > 0.01
-                    || (clip.placement.anchor_y - 0.5).abs() > 0.01;
-                if !has_xform {
-                    return raw;
-                }
-                let dur = crate::clip_duration(&clip);
-                let clamped_t = timeline_time.clamp(
-                    clip.timing.start,
-                    (clip.timing.start + dur - 1e-4).max(clip.timing.start),
-                );
-                let mut tmp_clip = clip.clone();
-                tmp_clip.timing.start = 0.0;
-                tmp_clip.timing.duration = Some(dur);
-                let local_t = (clamped_t - clip.timing.start).clamp(0.0, (dur - 1e-4).max(0.0));
-                let doc_w = fp.canvas_w.max(1);
-                let doc_h = fp.canvas_h.max(1);
-                let elements = Arc::clone(&fp.elements);
-                let assets = fp.asset_paths.clone();
-                let bundled = Arc::clone(&fp.bundled_assets);
-                let font_bufs = Arc::clone(&fp.custom_fonts);
-                let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
-                let plan = rona_core::evaluate_rona_with_duration(
-                    &tmp_clip,
-                    local_t,
-                    Some(dur),
-                    &HashMap::new(),
-                );
-                if let Ok(rendered) = rona_render::render_plan_rgba_scaled_with_assets(
-                    &plan,
-                    doc_w,
-                    doc_h,
-                    width,
-                    height,
-                    None,
-                    &elements,
-                    &assets,
-                    &bundled,
-                    &font_refs,
-                    Some(fp),
-                ) {
-                    Arc::new(rendered)
-                } else {
-                    raw
-                }
-            };
-
-        buf_a = render_transformed(self, cid_a, buf_a);
-        buf_b = render_transformed(self, cid_b, buf_b);
-        Some((buf_a, buf_b))
-    }
-
-    fn sample_transition_inputs(
-        &mut self,
-        target_a: Option<uuid::Uuid>,
-        target_b: Option<uuid::Uuid>,
-        timeline_time: f64,
-        width: u32,
-        height: u32,
-    ) -> Option<(rona_render::TransitionInput, rona_render::TransitionInput)> {
+    ) -> Option<(TransitionSource, TransitionSource)> {
         let cid_a = target_a.or_else(|| {
             self.ordered_video_clips
                 .iter()
@@ -875,16 +745,16 @@ impl FrameProvider for ReelFrameProvider {
         })?;
 
         let make_side =
-            |fp: &mut Self, cid: uuid::Uuid| -> Option<rona_render::TransitionInput> {
+            |fp: &mut Self, cid: uuid::Uuid| -> Option<TransitionSource> {
                 if let Some(clip) = fp.clips_by_id.get(&cid).cloned() {
                     if clip_has_transition_xform(&clip) {
-                        return Some(rona_render::TransitionInput::Plan(Box::new(
+                        return Some(TransitionSource::Plan(Box::new(
                             eval_transition_clip_plan(&clip, timeline_time),
                         )));
                     }
                 }
                 fp.sample_clip_shared(cid, timeline_time, width, height)
-                    .map(rona_render::TransitionInput::RawRgba)
+                    .map(TransitionSource::RawRgba)
             };
 
         let in_a = make_side(self, cid_a)?;
@@ -1473,7 +1343,7 @@ impl VideoExporter {
         let duration = workspace.duration().max(0.1);
         let total_frames = ((duration * fps as f64).ceil() as u32).max(1);
         let bt709_matrix = is_hd_resolution(width, height);
-        let render_ctx_opt = rona_render::RenderContext::new_headless().ok();
+        let render_ctx_opt = RenderContext::new_headless(RenderConfig::scaled(canvas_w, canvas_h, width, height).with_bt709(is_hd_resolution(width, height))).ok();
         let use_gpu_nv12 =
             sink.prefers_nv12() && render_ctx_opt.is_some() && width % 4 == 0 && height % 2 == 0;
         let start_time = Instant::now();
@@ -1483,21 +1353,11 @@ impl VideoExporter {
             videos: HashMap<(uuid::Uuid, i64, u32, u32, u8), Arc<Vec<u8>>>,
             transitions: HashMap<
                 (Option<uuid::Uuid>, Option<uuid::Uuid>, i64),
-                (rona_render::TransitionInput, rona_render::TransitionInput),
+                (TransitionSource, TransitionSource),
             >,
         }
         impl FrameProvider for PreSampledFrames {
             fn sample_video_frame(
-                &mut self,
-                asset_id: uuid::Uuid,
-                media_time: f64,
-                width: u32,
-                height: u32,
-            ) -> Option<Vec<u8>> {
-                self.sample_video_frame_shared(asset_id, media_time, width, height)
-                    .map(|a| (*a).clone())
-            }
-            fn sample_video_frame_shared(
                 &mut self,
                 asset_id: uuid::Uuid,
                 media_time: f64,
@@ -1525,42 +1385,14 @@ impl VideoExporter {
                     .get(&(asset_id, b, width, height, fit_tag_of(fit)))
                     .cloned()
             }
-            fn sample_transition_pair(
-                &mut self,
-                target_a: Option<uuid::Uuid>,
-                target_b: Option<uuid::Uuid>,
-                timeline_time: f64,
-                width: u32,
-                height: u32,
-            ) -> Option<(Vec<u8>, Vec<u8>)> {
-                self.sample_transition_pair_shared(target_a, target_b, timeline_time, width, height)
-                    .map(|(a, b)| ((*a).clone(), (*b).clone()))
-            }
-            fn sample_transition_pair_shared(
+            fn sample_transition_sources(
                 &mut self,
                 target_a: Option<uuid::Uuid>,
                 target_b: Option<uuid::Uuid>,
                 timeline_time: f64,
                 _width: u32,
                 _height: u32,
-            ) -> Option<(Arc<Vec<u8>>, Arc<Vec<u8>>)> {
-                let b = (timeline_time.max(0.0) * self.fps).round() as i64;
-                match self.transitions.get(&(target_a, target_b, b))? {
-                    (
-                        rona_render::TransitionInput::RawRgba(a),
-                        rona_render::TransitionInput::RawRgba(b),
-                    ) => Some((Arc::clone(a), Arc::clone(b))),
-                    _ => None,
-                }
-            }
-            fn sample_transition_inputs(
-                &mut self,
-                target_a: Option<uuid::Uuid>,
-                target_b: Option<uuid::Uuid>,
-                timeline_time: f64,
-                _width: u32,
-                _height: u32,
-            ) -> Option<(rona_render::TransitionInput, rona_render::TransitionInput)> {
+            ) -> Option<(TransitionSource, TransitionSource)> {
                 let b = (timeline_time.max(0.0) * self.fps).round() as i64;
                 self.transitions.get(&(target_a, target_b, b)).cloned()
             }
@@ -1684,11 +1516,11 @@ impl VideoExporter {
                         rona_core::ResolvedNodeBody::Transition {
                             target_a, target_b, ..
                         } => {
-                            if let Some((in_a, in_b)) = frame_provider.sample_transition_inputs(
+                            if let Some((in_a, in_b)) = frame_provider.sample_transition_sources(
                                 *target_a, *target_b, plan.time, width, height,
                             ) {
                                 for side in [&in_a, &in_b] {
-                                    if let rona_render::TransitionInput::Plan(sub_plan) = side {
+                                    if let TransitionSource::Plan(sub_plan) = side {
                                         for sub_it in &sub_plan.items {
                                             if let rona_core::ResolvedNodeBody::Video {
                                                 asset_id: Some(aid),
@@ -1736,99 +1568,71 @@ impl VideoExporter {
         let mut render_ctx = render_ctx_opt;
         let render_handle = std::thread::spawn(move || {
             let font_refs: Vec<&[u8]> = fonts_render.iter().map(|v| v.as_slice()).collect();
-            let mut pending_nv12: Option<(u32, rona_render::AsyncNv12Ticket)> = None;
+            let store = AssetStore::empty()
+                .with_elements(&elements_render)
+                .with_asset_paths(&assets_render)
+                .with_bundled_assets(&bundled_render)
+                .with_custom_fonts(&font_refs);
+            let mut pending_nv12: Option<(u32, rona_render::AsyncExportTicket)> = None;
             for (fi, plan, mut pre) in render_rx {
                 let bg_override = if plan.background.is_some() {
                     None
                 } else {
-                    Some("#000000")
+                    Some("#000000".to_string())
                 };
+                let Some(ctx) = render_ctx.as_mut() else {
+                    let _ = encode_tx.send(Err(ExportError::ProcessFailed(
+                        "GPU RenderContext tidak tersedia".to_string(),
+                    )));
+                    break;
+                };
+                ctx.set_config(
+                    RenderConfig::scaled(canvas_w, canvas_h, width, height)
+                        .with_background_opt(bg_override)
+                        .with_bt709(bt709_matrix),
+                );
                 if use_gpu_nv12 {
-                    if let Some(ctx) = render_ctx.as_mut() {
-                        let slot = (fi as usize) & 1;
-                        let ticket_res = ctx
-                            .submit_plan_nv12_async(
-                                slot,
-                                &plan,
-                                canvas_w,
-                                canvas_h,
-                                width,
-                                height,
-                                bg_override,
-                                &elements_render,
-                                &assets_render,
-                                &bundled_render,
-                                &font_refs,
-                                Some(&mut pre),
-                                None,
-                                bt709_matrix,
-                            )
+                    let ticket_res = ctx
+                        .submit_export_frame(
+                            &plan,
+                            Some(&mut pre),
+                            &store,
+                            rona_render::ExportFormat::Nv12 { bt709: bt709_matrix },
+                        )
+                        .map_err(|err| {
+                            ExportError::ProcessFailed(format!(
+                                "Gagal submit async NV12 frame {}: {}",
+                                fi, err
+                            ))
+                        });
+                    if let Some((prev_fi, prev_ticket)) = pending_nv12.take() {
+                        let prev_res = ctx
+                            .collect_export_frame(prev_ticket)
+                            .map(|bytes| (prev_fi, bytes, true))
                             .map_err(|err| {
                                 ExportError::ProcessFailed(format!(
-                                    "Gagal submit async NV12 frame {}: {}",
-                                    fi, err
+                                    "Gagal collect async NV12 frame {}: {}",
+                                    prev_fi, err
                                 ))
                             });
-                        if let Some((prev_fi, prev_ticket)) = pending_nv12.take() {
-                            let prev_res = ctx
-                                .collect_nv12_async(prev_ticket)
-                                .map(|bytes| (prev_fi, bytes, true))
-                                .map_err(|err| {
-                                    ExportError::ProcessFailed(format!(
-                                        "Gagal collect async NV12 frame {}: {}",
-                                        prev_fi, err
-                                    ))
-                                });
-                            let prev_err = prev_res.is_err();
-                            if encode_tx.send(prev_res).is_err() || prev_err {
-                                break;
-                            }
+                        let prev_err = prev_res.is_err();
+                        if encode_tx.send(prev_res).is_err() || prev_err {
+                            break;
                         }
-                        match ticket_res {
-                            Ok(ticket) => pending_nv12 = Some((fi, ticket)),
-                            Err(err) => {
-                                let _ = encode_tx.send(Err(err));
-                                break;
-                            }
-                        }
-                        continue;
                     }
+                    match ticket_res {
+                        Ok(ticket) => pending_nv12 = Some((fi, ticket)),
+                        Err(err) => {
+                            let _ = encode_tx.send(Err(err));
+                            break;
+                        }
+                    }
+                    continue;
                 }
-                let res = if let Some(ctx) = render_ctx.as_mut() {
-                    ctx.render_plan_rgba_scaled_with_custom(
-                        &plan,
-                        canvas_w,
-                        canvas_h,
-                        width,
-                        height,
-                        bg_override,
-                        &elements_render,
-                        &assets_render,
-                        &bundled_render,
-                        &font_refs,
-                        Some(&mut pre),
-                        None,
-                    )
+                let res = ctx
+                    .render_to_rgba(&plan, Some(&mut pre), &store)
                     .map(|bytes| (fi, bytes, false))
-                    .map_err(|e| ExportError::ProcessFailed(format!("Gagal render frame {}: {}", fi, e)))
-                } else {
-                    rona_render::render_plan_rgba_scaled_with_custom(
-                        &plan,
-                        canvas_w,
-                        canvas_h,
-                        width,
-                        height,
-                        bg_override,
-                        &elements_render,
-                        &assets_render,
-                        &bundled_render,
-                        &font_refs,
-                        Some(&mut pre),
-                        None,
-                    )
-                    .map(|bytes| (fi, bytes, false))
-                    .map_err(|e| ExportError::ProcessFailed(format!("Gagal render frame {}: {}", fi, e)))
-                };
+                    .map_err(|e| ExportError::ProcessFailed(format!("Gagal render frame {}: {}", fi, e)));
                 let is_err = res.is_err();
                 if encode_tx.send(res).is_err() || is_err {
                     break;
@@ -1836,7 +1640,7 @@ impl VideoExporter {
             }
             if let (Some(ctx), Some((last_fi, last_ticket))) = (render_ctx.as_ref(), pending_nv12.take()) {
                 let last_res = ctx
-                    .collect_nv12_async(last_ticket)
+                    .collect_export_frame(last_ticket)
                     .map(|bytes| (last_fi, bytes, true))
                     .map_err(|err| {
                         ExportError::ProcessFailed(format!(
@@ -1958,44 +1762,20 @@ impl VideoExporter {
             })
         });
 
-        let mut render_ctx = rona_render::RenderContext::new_headless().ok();
-        let render_engine = RenderEngine::new(width, height);
+        let mut render_ctx = RenderContext::new_headless(RenderConfig::new(width, height))
+            .map_err(|e| ExportError::ProcessFailed(format!("Gagal inisialisasi GPU RenderContext: {e}")))?;
         let start_time = Instant::now();
-        let empty_assets = HashMap::new();
-        let empty_bundled = HashMap::new();
         let empty_props = HashMap::new();
+        let empty_store = AssetStore::empty();
 
         for frame_idx in 0..total_frames {
             let timestamp = frame_idx as f64 / fps as f64;
-            let frame_buffer = if let Some(ctx) = render_ctx.as_mut() {
-                let plan = rona_core::evaluate_rona(root, timestamp, &empty_props);
-                ctx.render_plan_rgba_scaled_with_custom(
-                    &plan,
-                    width,
-                    height,
-                    width,
-                    height,
-                    None,
-                    &[],
-                    &empty_assets,
-                    &empty_bundled,
-                    &[],
-                    None,
-                    None,
-                )
+            let plan = rona_core::evaluate_rona(root, timestamp, &empty_props);
+            let frame_buffer = render_ctx
+                .render_to_rgba(&plan, None, &empty_store)
                 .map_err(|e| {
                     ExportError::ProcessFailed(format!("Gagal render frame {}: {}", frame_idx, e))
-                })?
-            } else {
-                render_engine
-                    .render_rona(root, timestamp, None, &[], &empty_assets, &[], None)
-                    .map_err(|e| {
-                        ExportError::ProcessFailed(format!(
-                            "Gagal render frame {}: {}",
-                            frame_idx, e
-                        ))
-                    })?
-            };
+                })?;
 
             stdin
                 .write_all(&frame_buffer)
@@ -2232,7 +2012,7 @@ impl VideoExporter {
             );
         }
 
-        let render_ctx_opt = rona_render::RenderContext::new_headless().ok();
+        let render_ctx_opt = RenderContext::new_headless(RenderConfig::scaled(canvas_w, canvas_h, width, height).with_bt709(is_hd_resolution(width, height))).ok();
         let use_gpu_nv12 = settings.format != ExportFormat::Gif
             && render_ctx_opt.is_some()
             && width % 4 == 0
@@ -2371,21 +2151,11 @@ impl VideoExporter {
             videos: HashMap<(uuid::Uuid, i64, u32, u32, u8), Arc<Vec<u8>>>,
             transitions: HashMap<
                 (Option<uuid::Uuid>, Option<uuid::Uuid>, i64),
-                (rona_render::TransitionInput, rona_render::TransitionInput),
+                (TransitionSource, TransitionSource),
             >,
         }
         impl FrameProvider for PreSampledFrames {
             fn sample_video_frame(
-                &mut self,
-                asset_id: uuid::Uuid,
-                media_time: f64,
-                width: u32,
-                height: u32,
-            ) -> Option<Vec<u8>> {
-                self.sample_video_frame_shared(asset_id, media_time, width, height)
-                    .map(|a| (*a).clone())
-            }
-            fn sample_video_frame_shared(
                 &mut self,
                 asset_id: uuid::Uuid,
                 media_time: f64,
@@ -2413,48 +2183,14 @@ impl VideoExporter {
                     .get(&(asset_id, b, width, height, fit_tag_of(fit)))
                     .cloned()
             }
-            fn sample_transition_pair(
+            fn sample_transition_sources(
                 &mut self,
                 target_a: Option<uuid::Uuid>,
                 target_b: Option<uuid::Uuid>,
                 timeline_time: f64,
                 _width: u32,
                 _height: u32,
-            ) -> Option<(Vec<u8>, Vec<u8>)> {
-                self.sample_transition_pair_shared(
-                    target_a,
-                    target_b,
-                    timeline_time,
-                    _width,
-                    _height,
-                )
-                .map(|(a, b)| ((*a).clone(), (*b).clone()))
-            }
-            fn sample_transition_pair_shared(
-                &mut self,
-                target_a: Option<uuid::Uuid>,
-                target_b: Option<uuid::Uuid>,
-                timeline_time: f64,
-                _width: u32,
-                _height: u32,
-            ) -> Option<(Arc<Vec<u8>>, Arc<Vec<u8>>)> {
-                let b = (timeline_time.max(0.0) * self.fps).round() as i64;
-                match self.transitions.get(&(target_a, target_b, b))? {
-                    (
-                        rona_render::TransitionInput::RawRgba(a),
-                        rona_render::TransitionInput::RawRgba(b),
-                    ) => Some((Arc::clone(a), Arc::clone(b))),
-                    _ => None,
-                }
-            }
-            fn sample_transition_inputs(
-                &mut self,
-                target_a: Option<uuid::Uuid>,
-                target_b: Option<uuid::Uuid>,
-                timeline_time: f64,
-                _width: u32,
-                _height: u32,
-            ) -> Option<(rona_render::TransitionInput, rona_render::TransitionInput)> {
+            ) -> Option<(TransitionSource, TransitionSource)> {
                 let b = (timeline_time.max(0.0) * self.fps).round() as i64;
                 self.transitions.get(&(target_a, target_b, b)).cloned()
             }
@@ -2586,11 +2322,11 @@ impl VideoExporter {
                         rona_core::ResolvedNodeBody::Transition {
                             target_a, target_b, ..
                         } => {
-                            if let Some((in_a, in_b)) = frame_provider.sample_transition_inputs(
+                            if let Some((in_a, in_b)) = frame_provider.sample_transition_sources(
                                 *target_a, *target_b, plan.time, width, height,
                             ) {
                                 for side in [&in_a, &in_b] {
-                                    if let rona_render::TransitionInput::Plan(sub_plan) = side {
+                                    if let TransitionSource::Plan(sub_plan) = side {
                                         for sub_it in &sub_plan.items {
                                             if let rona_core::ResolvedNodeBody::Video {
                                                 asset_id: Some(aid),
@@ -2640,100 +2376,69 @@ impl VideoExporter {
         let mut render_ctx = render_ctx_opt;
         let render_handle = std::thread::spawn(move || {
             let font_refs: Vec<&[u8]> = fonts_render.iter().map(|v| v.as_slice()).collect();
-            let mut pending_nv12: Option<(u32, rona_render::AsyncNv12Ticket)> = None;
+            let store = AssetStore::empty()
+                .with_elements(&elements_render)
+                .with_asset_paths(&assets_render)
+                .with_bundled_assets(&bundled_render)
+                .with_custom_fonts(&font_refs);
+            let mut pending_nv12: Option<(u32, rona_render::AsyncExportTicket)> = None;
             for (fi, plan, mut pre) in render_rx {
                 let bg_override = if plan.background.is_some() {
                     None
                 } else {
-                    Some("#000000")
+                    Some("#000000".to_string())
                 };
+                let Some(ctx) = render_ctx.as_mut() else {
+                    let _ = encode_tx.send(Err(ExportError::ProcessFailed(
+                        "GPU RenderContext tidak tersedia".to_string(),
+                    )));
+                    break;
+                };
+                ctx.set_config(
+                    RenderConfig::scaled(canvas_w, canvas_h, width, height)
+                        .with_background_opt(bg_override)
+                        .with_bt709(bt709_matrix),
+                );
                 if use_gpu_nv12 {
-                    if let Some(ctx) = render_ctx.as_mut() {
-                        // Double-buffered async NV12 ring: submit frame N ke slot (fi & 1),
-                        // lalu collect frame N-1 dari slot sebelumnya agar GPU & CPU overlap.
-                        let slot = (fi as usize) & 1;
-                        let ticket_res = ctx
-                            .submit_plan_nv12_async(
-                                slot,
-                                &plan,
-                                canvas_w,
-                                canvas_h,
-                                width,
-                                height,
-                                bg_override,
-                                &elements_render,
-                                &assets_render,
-                                &bundled_render,
-                                &font_refs,
-                                Some(&mut pre),
-                                None,
-                                bt709_matrix,
-                            )
-                            .map_err(|err| {
-                                ExportError::ProcessFailed(format!(
-                                    "Gagal submit async NV12 frame {}: {}",
-                                    fi, err
-                                ))
-                            });
-                        if let Some((prev_fi, prev_ticket)) = pending_nv12.take() {
-                            let prev_res = ctx.collect_nv12_async(prev_ticket).map_err(|err| {
-                                ExportError::ProcessFailed(format!(
-                                    "Gagal collect async NV12 frame {}: {}",
-                                    prev_fi, err
-                                ))
-                            });
-                            let prev_err = prev_res.is_err();
-                            if encode_tx.send(prev_res).is_err() || prev_err {
-                                break;
-                            }
+                    let ticket_res = ctx
+                        .submit_export_frame(
+                            &plan,
+                            Some(&mut pre),
+                            &store,
+                            rona_render::ExportFormat::Nv12 { bt709: bt709_matrix },
+                        )
+                        .map_err(|err| {
+                            ExportError::ProcessFailed(format!(
+                                "Gagal submit async NV12 frame {}: {}",
+                                fi, err
+                            ))
+                        });
+                    if let Some((prev_fi, prev_ticket)) = pending_nv12.take() {
+                        let prev_res = ctx.collect_export_frame(prev_ticket).map_err(|err| {
+                            ExportError::ProcessFailed(format!(
+                                "Gagal collect async NV12 frame {}: {}",
+                                prev_fi, err
+                            ))
+                        });
+                        let prev_err = prev_res.is_err();
+                        if encode_tx.send(prev_res).is_err() || prev_err {
+                            break;
                         }
-                        match ticket_res {
-                            Ok(ticket) => pending_nv12 = Some((fi, ticket)),
-                            Err(err) => {
-                                let _ = encode_tx.send(Err(err));
-                                break;
-                            }
-                        }
-                        continue;
                     }
+                    match ticket_res {
+                        Ok(ticket) => pending_nv12 = Some((fi, ticket)),
+                        Err(err) => {
+                            let _ = encode_tx.send(Err(err));
+                            break;
+                        }
+                    }
+                    continue;
                 }
-                let res = if let Some(ctx) = render_ctx.as_mut() {
-                    ctx.render_plan_rgba_scaled_with_custom(
-                        &plan,
-                        canvas_w,
-                        canvas_h,
-                        width,
-                        height,
-                        bg_override,
-                        &elements_render,
-                        &assets_render,
-                        &bundled_render,
-                        &font_refs,
-                        Some(&mut pre),
-                        None,
-                    )
+                let res = ctx
+                    .render_to_rgba(&plan, Some(&mut pre), &store)
                     .map_err(|e| {
                         ExportError::ProcessFailed(format!("Gagal render frame {}: {}", fi, e))
-                    })
-                } else {
-                    rona_render::render_plan_rgba_scaled_with_custom(
-                        &plan,
-                        canvas_w,
-                        canvas_h,
-                        width,
-                        height,
-                        bg_override,
-                        &elements_render,
-                        &assets_render,
-                        &bundled_render,
-                        &font_refs,
-                        Some(&mut pre),
-                        None,
-                    )
-                    .map_err(|e| {
-                        ExportError::ProcessFailed(format!("Gagal render frame {}: {}", fi, e))
-                    })
-                };
+                    });
                 let is_err = res.is_err();
                 if encode_tx.send(res).is_err() || is_err {
                     break;
@@ -2741,7 +2446,7 @@ impl VideoExporter {
             }
             // Drain tiket NV12 terakhir di akhir stream
             if let (Some(ctx), Some((last_fi, last_ticket))) = (render_ctx.as_ref(), pending_nv12.take()) {
-                let last_res = ctx.collect_nv12_async(last_ticket).map_err(|err| {
+                let last_res = ctx.collect_export_frame(last_ticket).map_err(|err| {
                     ExportError::ProcessFailed(format!(
                         "Gagal collect async NV12 frame terakhir {}: {}",
                         last_fi, err
@@ -3033,28 +2738,24 @@ fn export_workspace_ffmpeg_fast<F: Fn(u32, u32, f64)>(
         let empty_params = HashMap::new();
         let mut sorted_overlays = overlay_clips.clone();
         sorted_overlays.sort_by_key(|c| c.timing.z_index);
+        let mut ov_ctx = RenderContext::new_headless(RenderConfig::scaled(canvas_w, canvas_h, width, height))
+            .map_err(|e| ExportError::ProcessFailed(format!("Gagal inisialisasi GPU RenderContext overlay: {e}")))?;
+        let ov_store = AssetStore::empty()
+            .with_elements(elements)
+            .with_asset_paths(asset_paths)
+            .with_bundled_assets(&workspace.bundled_assets)
+            .with_custom_fonts(&font_refs);
         let mut cur_label = "[basev]".to_string();
         for (idx, clip) in sorted_overlays.iter().enumerate() {
             let mut single_track = workspace.primary_overlay_track_idx().and_then(|i| workspace.track(i)).unwrap().clone();
             single_track.children = vec![(*clip).clone()];
             let mid_t = clip.timing.start + crate::clip_duration(clip) * 0.5;
             let plan = rona_core::evaluate_rona(&single_track, mid_t, &empty_params);
-            let rgba = rona_render::render_plan_rgba_scaled_with_assets(
-                &plan,
-                canvas_w,
-                canvas_h,
-                width,
-                height,
-                None,
-                elements,
-                asset_paths,
-                &workspace.bundled_assets,
-                &font_refs,
-                None,
-            )
-            .map_err(|e| {
-                ExportError::ProcessFailed(format!("Gagal render overlay statis #{}: {}", idx, e))
-            })?;
+            let rgba = ov_ctx
+                .render_to_rgba(&plan, None, &ov_store)
+                .map_err(|e| {
+                    ExportError::ProcessFailed(format!("Gagal render overlay statis #{}: {}", idx, e))
+                })?;
             let png_path = std::env::temp_dir()
                 .join(format!("rona_ov_{}_{}.png", uuid::Uuid::new_v4(), idx));
             rona_render::save_rgba_png(&png_path, &rgba, width, height).map_err(|e| {
@@ -3255,56 +2956,36 @@ fn export_workspace_ffmpeg_fast<F: Fn(u32, u32, f64)>(
                     f = end_f;
                     continue;
                 }
-                let rendered_batch: Vec<Result<Option<Vec<u8>>, ExportError>> =
-                    std::thread::scope(|s| {
-                        let handles: Vec<_> = (f..end_f)
-                            .zip(active_flags.iter())
-                            .map(|(fi, &active)| {
-                                let elems = &elements_snap;
-                                let assets = &assets_snap;
-                                let bundled = &bundled_snap;
-                                let frefs = &font_refs;
-                                let params = &empty_params;
-                                s.spawn(move || {
-                                    if !active {
-                                        return Ok(None);
-                                    }
-                                    let t = fi as f64 / fps as f64;
-                                    let plan = rona_core::evaluate_rona(track, t, params);
-                                    rona_render::render_plan_rgba_scaled_with_assets(
-                                        &plan,
-                                        canvas_w,
-                                        canvas_h,
-                                        width,
-                                        height,
-                                        None,
-                                        elems,
-                                        assets,
-                                        bundled,
-                                        frefs,
-                                        None,
-                                    )
-                                    .map(Some)
-                                    .map_err(|e| {
-                                        ExportError::ProcessFailed(format!(
-                                            "Gagal render overlay frame {}: {}",
-                                            fi, e
-                                        ))
-                                    })
-                                })
+                let mut batch_ctx = RenderContext::new_headless(RenderConfig::scaled(
+                    canvas_w, canvas_h, width, height,
+                ))
+                .map_err(|e| {
+                    ExportError::ProcessFailed(format!("Gagal inisialisasi GPU RenderContext overlay: {e}"))
+                })?;
+                let batch_store = AssetStore::empty()
+                    .with_elements(&elements_snap)
+                    .with_asset_paths(&assets_snap)
+                    .with_bundled_assets(&bundled_snap)
+                    .with_custom_fonts(&font_refs);
+                let rendered_batch: Vec<Result<Option<Vec<u8>>, ExportError>> = (f..end_f)
+                    .zip(active_flags.iter())
+                    .map(|(fi, &active)| {
+                        if !active {
+                            return Ok(None);
+                        }
+                        let t = fi as f64 / fps as f64;
+                        let plan = rona_core::evaluate_rona(track, t, &empty_params);
+                        batch_ctx
+                            .render_to_rgba(&plan, None, &batch_store)
+                            .map(Some)
+                            .map_err(|e| {
+                                ExportError::ProcessFailed(format!(
+                                    "Gagal render overlay frame {}: {}",
+                                    fi, e
+                                ))
                             })
-                            .collect();
-                        handles
-                            .into_iter()
-                            .map(|h| {
-                                h.join().unwrap_or_else(|_| {
-                                    Err(ExportError::ProcessFailed(
-                                        "Thread render overlay panic".to_string(),
-                                    ))
-                                })
-                            })
-                            .collect()
-                    });
+                    })
+                    .collect();
                 for opt_res in rendered_batch {
                     let opt_buf = opt_res?;
                     let slice = opt_buf.as_deref().unwrap_or(&empty_frame);

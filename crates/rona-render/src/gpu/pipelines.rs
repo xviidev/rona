@@ -1,0 +1,491 @@
+use std::collections::HashMap;
+use std::future::Future;
+use std::hash::{Hash, Hasher};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+pub(crate) const COMPOSITE_WGSL: &str = include_str!("shaders/composite.wgsl");
+pub(crate) const FILTERS_WGSL: &str = include_str!("shaders/filters.wgsl");
+pub(crate) const CHROMA_KEY_WGSL: &str = include_str!("shaders/chroma_key.wgsl");
+pub(crate) const LUT3D_WGSL: &str = include_str!("shaders/lut3d.wgsl");
+pub(crate) const BLUR_WGSL: &str = include_str!("shaders/blur.wgsl");
+pub(crate) const MASK_WGSL: &str = include_str!("shaders/mask.wgsl");
+pub(crate) const TRANSITION_WGSL: &str = include_str!("shaders/transition.wgsl");
+pub(crate) const YUV_CONVERT_WGSL: &str = include_str!("shaders/yuv_convert.wgsl");
+
+const PIPELINE_CACHE_CAP: usize = 64;
+
+pub(crate) fn block_on_sync<F: Future>(mut fut: F) -> F::Output {
+    fn clone(_: *const ()) -> RawWaker {
+        RawWaker::new(std::ptr::null(), &VTABLE)
+    }
+    fn wake(_: *const ()) {}
+    fn wake_by_ref(_: *const ()) {}
+    fn drop_waker(_: *const ()) {}
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_by_ref, drop_waker);
+
+    let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = unsafe { Pin::new_unchecked(&mut fut) };
+    loop {
+        match Pin::as_mut(&mut fut).poll(&mut cx) {
+            Poll::Ready(val) => return val,
+            Poll::Pending => std::thread::yield_now(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PipelineKey {
+    pub(crate) source_hash: u64,
+    pub(crate) source_len: usize,
+    pub(crate) binding_flags: u8,
+}
+
+pub(crate) struct PipelineLruCache {
+    entries: HashMap<PipelineKey, (u64, Arc<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>)>,
+    tick: u64,
+}
+
+impl PipelineLruCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            tick: 0,
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub(crate) fn get(
+        &mut self,
+        key: PipelineKey,
+    ) -> Option<Arc<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let entry = self.entries.get_mut(&key)?;
+        entry.0 = tick;
+        Some(Arc::clone(&entry.1))
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        key: PipelineKey,
+        value: Arc<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>,
+    ) {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        if !self.entries.contains_key(&key) && self.entries.len() >= PIPELINE_CACHE_CAP {
+            if let Some((&oldest_key, _)) = self.entries.iter().min_by_key(|(_, (t, _))| *t) {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(key, (tick, value));
+    }
+}
+
+pub(crate) struct BuiltinPipelines {
+    pub(crate) tex_to_straight: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
+    pub(crate) composite: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
+    pub(crate) buf_to_tex: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
+    pub(crate) filters: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
+    pub(crate) chroma_key: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
+    pub(crate) lut3d: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
+    pub(crate) blur: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
+    pub(crate) mask: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
+    pub(crate) transition: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
+    pub(crate) rgba_to_nv12: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
+    pub(crate) nv12_to_rgba: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
+}
+
+impl BuiltinPipelines {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
+        let composite_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rona_composite_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(COMPOSITE_WGSL.into()),
+        });
+        let yuv_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rona_yuv_convert_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(YUV_CONVERT_WGSL.into()),
+        });
+
+        Self {
+            tex_to_straight: build_tex_to_straight(device, &composite_mod),
+            composite: build_composite(device, &composite_mod),
+            buf_to_tex: build_buf_to_tex(device, &composite_mod),
+            filters: build_4bind_filter(device, "rona_filters", FILTERS_WGSL),
+            chroma_key: build_4bind_filter(device, "rona_chroma_key", CHROMA_KEY_WGSL),
+            lut3d: build_4bind_filter(device, "rona_lut3d", LUT3D_WGSL),
+            blur: build_blur(device),
+            mask: build_mask(device),
+            transition: build_transition(device),
+            rgba_to_nv12: build_yuv_pipe(device, &yuv_mod, "rgba_to_nv12"),
+            nv12_to_rgba: build_yuv_pipe(device, &yuv_mod, "nv12_to_rgba"),
+        }
+    }
+}
+
+fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn uniform_entry(binding: u32, has_dynamic_offset: bool) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn finish_compute_pipe(
+    device: &wgpu::Device,
+    label: &str,
+    module: &wgpu::ShaderModule,
+    entry_point: &str,
+    entries: &[wgpu::BindGroupLayoutEntry],
+) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries,
+    });
+    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(label),
+        layout: Some(&pl),
+        module,
+        entry_point: Some(entry_point),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    (bgl, pipeline)
+}
+
+fn build_tex_to_straight(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
+    finish_compute_pipe(
+        device,
+        "rona_tex_to_straight",
+        module,
+        "tex_to_straight",
+        &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            storage_entry(1, false),
+            uniform_entry(2, false),
+        ],
+    )
+}
+
+fn build_composite(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
+    finish_compute_pipe(
+        device,
+        "rona_composite_layer",
+        module,
+        "composite_layer",
+        &[
+            storage_entry(0, false),
+            storage_entry(1, true),
+            uniform_entry(2, false),
+            uniform_entry(3, false),
+        ],
+    )
+}
+
+fn build_buf_to_tex(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
+    finish_compute_pipe(
+        device,
+        "rona_buf_to_tex",
+        module,
+        "buf_to_tex",
+        &[
+            storage_entry(0, true),
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::StorageTexture {
+                    access: wgpu::StorageTextureAccess::WriteOnly,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                },
+                count: None,
+            },
+            uniform_entry(2, false),
+        ],
+    )
+}
+
+fn build_4bind_filter(
+    device: &wgpu::Device,
+    label: &str,
+    wgsl: &str,
+) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+    });
+    finish_compute_pipe(
+        device,
+        label,
+        &module,
+        "main",
+        &[
+            storage_entry(0, false),
+            uniform_entry(1, false),
+            uniform_entry(2, false),
+            storage_entry(3, false),
+        ],
+    )
+}
+
+fn build_blur(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("rona_blur_wgsl"),
+        source: wgpu::ShaderSource::Wgsl(BLUR_WGSL.into()),
+    });
+    finish_compute_pipe(
+        device,
+        "rona_blur",
+        &module,
+        "main",
+        &[
+            storage_entry(0, false),
+            uniform_entry(1, true),
+            uniform_entry(2, true),
+            storage_entry(3, false),
+            storage_entry(4, false),
+        ],
+    )
+}
+
+fn build_mask(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("rona_mask_wgsl"),
+        source: wgpu::ShaderSource::Wgsl(MASK_WGSL.into()),
+    });
+    finish_compute_pipe(
+        device,
+        "rona_mask",
+        &module,
+        "main",
+        &[
+            storage_entry(0, false),
+            storage_entry(1, true),
+            uniform_entry(2, false),
+            uniform_entry(3, false),
+        ],
+    )
+}
+
+fn build_transition(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("rona_transition_wgsl"),
+        source: wgpu::ShaderSource::Wgsl(TRANSITION_WGSL.into()),
+    });
+    finish_compute_pipe(
+        device,
+        "rona_transition",
+        &module,
+        "main",
+        &[
+            storage_entry(0, false),
+            uniform_entry(1, false),
+            uniform_entry(2, false),
+            storage_entry(3, false),
+            storage_entry(4, true),
+        ],
+    )
+}
+
+fn build_yuv_pipe(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+    entry_point: &str,
+) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
+    finish_compute_pipe(
+        device,
+        entry_point,
+        module,
+        entry_point,
+        &[
+            storage_entry(0, true),
+            storage_entry(1, false),
+            uniform_entry(2, false),
+        ],
+    )
+}
+
+pub(crate) fn compile_custom_pipeline(
+    device: &wgpu::Device,
+    cache: &mut PipelineLruCache,
+    wgsl_source: &str,
+    has_extra_binding: bool,
+    has_aux_binding: bool,
+    has_src_a_binding: bool,
+) -> Arc<(wgpu::BindGroupLayout, wgpu::ComputePipeline)> {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    wgsl_source.hash(&mut hasher);
+    let binding_flags = (u8::from(has_extra_binding))
+        | (u8::from(has_aux_binding) << 1)
+        | (u8::from(has_src_a_binding) << 2);
+    let key = PipelineKey {
+        source_hash: hasher.finish(),
+        source_len: wgsl_source.len(),
+        binding_flags,
+    };
+    if let Some(entry) = cache.get(key) {
+        return entry;
+    }
+
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("rona_custom_wgsl"),
+        source: wgpu::ShaderSource::Wgsl(wgsl_source.into()),
+    });
+
+    let mut entries = vec![storage_entry(0, false), uniform_entry(1, false)];
+    if has_extra_binding {
+        entries.push(uniform_entry(2, false));
+    }
+    if has_aux_binding {
+        entries.push(storage_entry(3, false));
+    }
+    if has_src_a_binding {
+        entries.push(storage_entry(4, true));
+    }
+    let pair = Arc::new(finish_compute_pipe(
+        device,
+        "rona_custom_wgsl_pipe",
+        &module,
+        "main",
+        &entries,
+    ));
+    cache.insert(key, Arc::clone(&pair));
+    pair
+}
+
+/// Validates WGSL compute shader structure (and optionally compiles on `device` inside a validation error scope).
+pub(crate) fn validate_wgsl_source(source: &str, device: Option<&wgpu::Device>) -> Result<(), String> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return Err("WGSL shader source is empty".to_string());
+    }
+    if !trimmed.contains("@compute") {
+        return Err("WGSL compute shader must declare a @compute entry point".to_string());
+    }
+    if !trimmed.contains("@workgroup_size") {
+        return Err("WGSL compute shader must specify @workgroup_size(...)".to_string());
+    }
+    if !trimmed.contains("fn main") {
+        return Err("WGSL compute shader must define a `fn main` entry point".to_string());
+    }
+
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    let mut depth_brace = 0i32;
+    let mut depth_paren = 0i32;
+    let mut depth_bracket = 0i32;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err("WGSL shader contains an unterminated block comment".to_string());
+            }
+            continue;
+        }
+        match bytes[i] {
+            b'{' => depth_brace += 1,
+            b'}' => {
+                depth_brace -= 1;
+                if depth_brace < 0 {
+                    return Err("WGSL shader has an unmatched closing '}'".to_string());
+                }
+            }
+            b'(' => depth_paren += 1,
+            b')' => {
+                depth_paren -= 1;
+                if depth_paren < 0 {
+                    return Err("WGSL shader has an unmatched closing ')'".to_string());
+                }
+            }
+            b'[' => depth_bracket += 1,
+            b']' => {
+                depth_bracket -= 1;
+                if depth_bracket < 0 {
+                    return Err("WGSL shader has an unmatched closing ']'".to_string());
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if depth_brace != 0 || depth_paren != 0 || depth_bracket != 0 {
+        return Err(format!(
+            "WGSL shader has unbalanced delimiters (braces={depth_brace}, parens={depth_paren}, brackets={depth_bracket})"
+        ));
+    }
+
+    if let Some(dev) = device {
+        let scope = dev.push_error_scope(wgpu::ErrorFilter::Validation);
+        let _module = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rona_wgsl_validate"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        if let Some(err) = block_on_sync(scope.pop()) {
+            return Err(format!("WGSL compilation error: {err}"));
+        }
+    }
+
+    Ok(())
+}

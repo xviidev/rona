@@ -1,8 +1,9 @@
-use rona_core::{RenderPlan, RonaPackage};
-use rona_render::{wgpu, FrameProvider, RenderContext};
+use rona_core::{RenderPlan, TextDoc};
+use rona_render::{
+    wgpu, AssetStore, FontRegistry, FrameProvider, RenderConfig, RenderContext, TextLayoutMetrics,
+    TextStyleSpec,
+};
 use std::collections::HashMap;
-use std::path::PathBuf;
-use uuid::Uuid;
 
 struct GpuTextureSlot {
     _texture: wgpu::Texture,
@@ -14,8 +15,8 @@ struct GpuTextureSlot {
 }
 
 /// Zero-copy GPU preview bridge that renders `RenderPlan` directly into a `wgpu::Texture`
-/// on the shared `egui_wgpu` device/queue and registers/updates it as a native egui texture
-/// with zero CPU readback.
+/// on the shared `egui_wgpu` device/queue via `RenderContext::render_to_texture` and registers
+/// it as a native `egui::TextureId` with zero CPU readback.
 pub struct ZeroCopyGpuPreview {
     render_state: eframe::egui_wgpu::RenderState,
     render_ctx: RenderContext,
@@ -24,9 +25,12 @@ pub struct ZeroCopyGpuPreview {
 
 impl ZeroCopyGpuPreview {
     pub fn new(render_state: eframe::egui_wgpu::RenderState) -> Option<Self> {
-        let render_ctx =
-            RenderContext::from_wgpu(render_state.device.clone(), render_state.queue.clone())
-                .ok()?;
+        let render_ctx = RenderContext::from_wgpu(
+            render_state.device.clone(),
+            render_state.queue.clone(),
+            RenderConfig::default(),
+        )
+        .ok()?;
         Some(Self {
             render_state,
             render_ctx,
@@ -34,7 +38,29 @@ impl ZeroCopyGpuPreview {
         })
     }
 
-    /// Mengembalikan tekstur slot yang sudah ter-cache tanpa perlu mengevaluasi `RenderPlan` ulang.
+    pub fn fonts(&self) -> &FontRegistry {
+        self.render_ctx.fonts()
+    }
+
+    pub fn fonts_mut(&mut self) -> &mut FontRegistry {
+        self.render_ctx.fonts_mut()
+    }
+
+    pub fn measure_text(&mut self, spec: &TextStyleSpec<'_>, custom_fonts: &[&[u8]]) -> TextLayoutMetrics {
+        for &b in custom_fonts {
+            self.render_ctx.fonts_mut().load_font_bytes(b);
+        }
+        self.render_ctx.measure_text(spec)
+    }
+
+    pub fn measure_text_doc_bounds(&mut self, doc: &TextDoc, custom_fonts: &[&[u8]]) -> (f32, f32) {
+        for &b in custom_fonts {
+            self.render_ctx.fonts_mut().load_font_bytes(b);
+        }
+        self.render_ctx.measure_text_doc_bounds(doc)
+    }
+
+    /// Returns a cached native `egui::TextureId` without re-evaluating `RenderPlan`.
     pub fn get_cached_slot(
         &self,
         slot_name: &str,
@@ -63,37 +89,24 @@ impl ZeroCopyGpuPreview {
         out_w: u32,
         out_h: u32,
         bg_hex: Option<&str>,
-        elements: &[RonaPackage],
-        asset_paths: &HashMap<Uuid, PathBuf>,
-        bundled_assets: &HashMap<String, Vec<u8>>,
-        custom_fonts: &[&[u8]],
+        assets: &AssetStore<'_>,
         frames: Option<&mut dyn FrameProvider>,
     ) -> Option<(egui::TextureId, u32, u32)> {
         let w = out_w.max(1);
         let h = out_h.max(1);
+        self.render_ctx.set_config(
+            RenderConfig::scaled(doc_w, doc_h, w, h)
+                .with_background_opt(bg_hex.map(ToOwned::to_owned)),
+        );
 
         if let Some(slot) = self.slots.get_mut(slot_name) {
             if slot.width == w && slot.height == h {
                 if slot.key == cache_key {
                     return Some((slot.tex_id, w, h));
                 }
-                // Reuse existing wgpu::Texture + TextureView + egui::TextureId (zero texture allocation!)
+                // Reuse existing wgpu::Texture + TextureView + egui::TextureId (zero alloc, zero readback!)
                 self.render_ctx
-                    .render_plan_into_texture_view(
-                        plan,
-                        doc_w,
-                        doc_h,
-                        w,
-                        h,
-                        &slot.view,
-                        bg_hex,
-                        elements,
-                        asset_paths,
-                        bundled_assets,
-                        custom_fonts,
-                        frames,
-                        None,
-                    )
+                    .render_to_texture(plan, frames, assets, &slot.view)
                     .ok()?;
                 slot.key = cache_key;
                 return Some((slot.tex_id, w, h));
@@ -102,20 +115,7 @@ impl ZeroCopyGpuPreview {
 
         let texture = self
             .render_ctx
-            .render_plan_to_texture(
-                plan,
-                doc_w,
-                doc_h,
-                w,
-                h,
-                bg_hex,
-                elements,
-                asset_paths,
-                bundled_assets,
-                custom_fonts,
-                frames,
-                None,
-            )
+            .render_to_new_texture(plan, frames, assets)
             .ok()?;
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());

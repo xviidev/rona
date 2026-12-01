@@ -1,0 +1,148 @@
+use super::cache::VectorCache;
+use crate::gpu::GpuEngine;
+use crate::pipeline::compositing::GpuAccumState;
+use crate::text::layout::draw_gpu_glyph_runs;
+use crate::text::GpuGlyphRun;
+use rona_core::{parse_hex_rgba, BlendMode, DropShadow, FilterEffect, InnerShadow};
+use vello::kurbo::{Affine, BezPath, Rect, Shape, Stroke};
+use vello::peniko::{Color, Fill, Mix};
+
+pub(crate) fn draw_drop_shadows_for_shape(
+    scene: &mut vello::Scene,
+    shape: &impl Shape,
+    tr: Affine,
+    shadows: &[DropShadow],
+    corner_radius: f64,
+) {
+    for sh in shadows {
+        if let Some([r, g, b, a]) = parse_hex_rgba(&sh.color) {
+            let sh_tr = tr * Affine::translate((sh.offset_x as f64, sh.offset_y as f64));
+            let color = Color::from_rgba8(r, g, b, ((a as f32) * 0.8).round() as u8);
+            let spread = sh.spread as f64;
+            if sh.blur > 0.5 {
+                let bb = shape.bounding_box().inflate(spread, spread);
+                if bb.width() > 0.0 && bb.height() > 0.0 {
+                    let max_r = (bb.width().min(bb.height()) * 0.5).max(0.0);
+                    let eff_r = (corner_radius + spread).clamp(0.0, max_r);
+                    scene.draw_blurred_rounded_rect(sh_tr, bb, color, eff_r, sh.blur as f64);
+                }
+            } else {
+                scene.fill(Fill::NonZero, sh_tr, color, None, shape);
+                if spread > 0.01 {
+                    let spread_stroke = Stroke::new(spread * 2.0);
+                    scene.stroke(&spread_stroke, sh_tr, color, None, shape);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn draw_inner_shadows_for_shape(
+    scene: &mut vello::Scene,
+    shape: &impl Shape,
+    tr: Affine,
+    shadows: &[InnerShadow],
+    bw: f64,
+    bh: f64,
+) {
+    if shadows.is_empty() {
+        return;
+    }
+    let outer_pad = bw.max(bh).max(64.0) * 2.0;
+    let outer_rect = Rect::new(-outer_pad, -outer_pad, outer_pad, outer_pad);
+    let mut ring = BezPath::new();
+    ring.move_to((outer_rect.x0, outer_rect.y0));
+    ring.line_to((outer_rect.x1, outer_rect.y0));
+    ring.line_to((outer_rect.x1, outer_rect.y1));
+    ring.line_to((outer_rect.x0, outer_rect.y1));
+    ring.close_path();
+    for el in shape.path_elements(0.1) {
+        ring.push(el);
+    }
+    scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, tr, shape);
+    for sh in shadows {
+        if let Some([r, g, b, a]) = parse_hex_rgba(&sh.color) {
+            let sh_tr = tr * Affine::translate((sh.offset_x as f64, sh.offset_y as f64));
+            let blur = sh.blur.max(0.0);
+            let choke = sh.choke.clamp(0.0, 1.0);
+            if blur <= 0.5 {
+                let color = Color::from_rgba8(r, g, b, ((a as f32) * 0.85).round() as u8);
+                scene.fill(Fill::EvenOdd, sh_tr, color, None, &ring);
+            } else {
+                let steps: usize = (blur.ceil() as usize).clamp(3, 10);
+                let base_alpha = (a as f32 / 255.0) * 0.85;
+                if choke > 0.01 {
+                    let choke_w = (blur * choke * 2.0).max(1.0) as f64;
+                    let choke_col =
+                        Color::from_rgba8(r, g, b, (base_alpha * 255.0).round() as u8);
+                    scene.fill(Fill::EvenOdd, sh_tr, choke_col, None, &ring);
+                    scene.stroke(&Stroke::new(choke_w), sh_tr, choke_col, None, shape);
+                } else {
+                    let core_col =
+                        Color::from_rgba8(r, g, b, (base_alpha * 0.45 * 255.0).round() as u8);
+                    scene.fill(Fill::EvenOdd, sh_tr, core_col, None, &ring);
+                }
+                let per_step_a = (base_alpha / steps as f32).clamp(0.01, 0.5);
+                for s in 1..=steps {
+                    let frac = s as f32 / steps as f32;
+                    let w = (blur * (choke + (1.0 - choke) * frac) * 2.0).max(1.0) as f64;
+                    let falloff = (1.0 - frac * 0.65).max(0.15);
+                    let ca = (per_step_a * falloff * 255.0).round().clamp(1.0, 255.0) as u8;
+                    scene.stroke(
+                        &Stroke::new(w),
+                        sh_tr,
+                        Color::from_rgba8(r, g, b, ca),
+                        None,
+                        shape,
+                    );
+                }
+            }
+        }
+    }
+    scene.pop_layer();
+}
+
+/// Renders text glyph drop shadow 100% GPU-resident with zero CPU readback.
+/// When `sh.blur > 0.5` and `gpu_accum` is available, flushes the current scene to `accum_buf`,
+/// renders the shadow glyphs into `GpuSurfacePool`, applies Gaussian blur in VRAM, and composites
+/// directly onto `accum_buf`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_blurred_glyph_shadow(
+    scene: &mut vello::Scene,
+    runs: &[GpuGlyphRun],
+    text_tr: Affine,
+    sh: &DropShadow,
+    sh_color: Color,
+    engine: &GpuEngine,
+    cache: &mut VectorCache,
+    out_w: u32,
+    out_h: u32,
+    sx_scale: f32,
+    sy_scale: f32,
+    gpu_accum: &mut Option<&mut GpuAccumState<'_>>,
+) {
+    let sh_tr = text_tr * Affine::translate((sh.offset_x as f64, sh.offset_y as f64));
+    if sh.blur > 0.5 {
+        if let Some(ga) = gpu_accum.as_deref_mut() {
+            if ga.flush_scene(engine, scene, out_w, out_h).is_ok() {
+                let mut sh_scene = vello::Scene::new();
+                draw_gpu_glyph_runs(&mut sh_scene, cache, runs, sh_tr, sh_color);
+                let blur_r = (sh.blur * ((sx_scale + sy_scale) * 0.5).max(0.25)).max(0.5);
+                if engine
+                    .gpu_accum_composite_vello_scene(
+                        &sh_scene,
+                        out_w,
+                        out_h,
+                        &[FilterEffect::Blur { radius: blur_r }],
+                        BlendMode::Normal,
+                        1.0,
+                    )
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+        }
+    }
+    draw_gpu_glyph_runs(scene, cache, runs, sh_tr, sh_color);
+}

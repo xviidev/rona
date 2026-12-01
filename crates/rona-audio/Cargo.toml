@@ -1,0 +1,20 @@
+[package]
+name = "rona-audio"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[features]
+default = ["cpal-output"]
+cpal-output = ["dep:cpal", "dep:ringbuf"]
+
+[dependencies]
+rona-core.workspace = true
+symphonia.workspace = true
+rubato.workspace = true
+ringbuf = { workspace = true, optional = true }
+cpal = { workspace = true, optional = true }
+thiserror.workspace = true
+uuid.workspace = true
+tracing.workspace = true

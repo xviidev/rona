@@ -388,20 +388,6 @@ impl rona_render::FrameProvider for SingleFrameProvider {
         _media_time: f64,
         _width: u32,
         _height: u32,
-    ) -> Option<Vec<u8>> {
-        if asset_id == self.asset_id {
-            Some((*self.rgba).clone())
-        } else {
-            None
-        }
-    }
-
-    fn sample_video_frame_shared(
-        &mut self,
-        asset_id: uuid::Uuid,
-        _media_time: f64,
-        _width: u32,
-        _height: u32,
     ) -> Option<std::sync::Arc<Vec<u8>>> {
         if asset_id == self.asset_id {
             Some(self.rgba.clone())
@@ -571,18 +557,12 @@ pub(crate) fn render_masked_or_blurred_preview(
     };
     let prev_w = src_w.max(2);
     let prev_h = src_h.max(2);
-    rona_render::render_plan_rgba_scaled_with_frames(
-        &plan,
-        doc_w,
-        doc_h,
-        prev_w,
-        prev_h,
-        None,
-        &[],
-        &HashMap::new(),
-        &[],
-        Some(&mut provider),
-    )
+    rona_render::RenderContext::new_headless(rona_render::RenderConfig::scaled(
+        doc_w, doc_h, prev_w, prev_h,
+    ))
+    .and_then(|mut ctx| {
+        ctx.render_to_rgba(&plan, Some(&mut provider), &rona_render::AssetStore::empty())
+    })
     .ok()
     .map(|bytes| (prev_w, prev_h, bytes))
 }
@@ -705,18 +685,12 @@ pub(crate) fn render_blurred_bg_preview(
         w: out_w,
         h: out_h,
     };
-    rona_render::render_plan_rgba_scaled_with_frames(
-        &plan,
-        doc_w,
-        doc_h,
-        out_w,
-        out_h,
-        None,
-        &[],
-        &HashMap::new(),
-        &[],
-        Some(&mut provider),
-    )
+    rona_render::RenderContext::new_headless(rona_render::RenderConfig::scaled(
+        doc_w, doc_h, out_w, out_h,
+    ))
+    .and_then(|mut ctx| {
+        ctx.render_to_rgba(&plan, Some(&mut provider), &rona_render::AssetStore::empty())
+    })
     .ok()
     .map(|bytes| (out_w, out_h, bytes))
 }
@@ -749,16 +723,6 @@ struct BgCoverFrameProvider {
 
 impl rona_render::FrameProvider for BgCoverFrameProvider {
     fn sample_video_frame(
-        &mut self,
-        asset_id: Uuid,
-        _media_time: f64,
-        _width: u32,
-        _height: u32,
-    ) -> Option<Vec<u8>> {
-        (asset_id == self.asset_id).then(|| (*self.rgba).clone())
-    }
-
-    fn sample_video_frame_shared(
         &mut self,
         asset_id: Uuid,
         _media_time: f64,

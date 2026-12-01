@@ -9,6 +9,7 @@ license.workspace = true
 rona-core.workspace = true
 rona-files.workspace = true
 rona-render.workspace = true
+rona-audio.workspace = true
 rona-media.workspace = true
 rona-mcp.workspace = true
 rona-forma.workspace = true
@@ -24,5 +25,3 @@ tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 serde_json.workspace = true
 rfd = "0.15"
-cpal.workspace = true
-symphonia.workspace = true

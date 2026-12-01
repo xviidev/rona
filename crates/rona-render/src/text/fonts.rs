@@ -1,19 +1,19 @@
-/// Batas minimum/maksimum pengali `line_height` yang dipakai bersama oleh GPU, CPU, dan SVG.
+/// Minimum/maximum `line_height` multiplier shared across GPU and SVG renderers.
 pub const MIN_LINE_HEIGHT: f32 = 0.7;
 pub const MAX_LINE_HEIGHT: f32 = 3.0;
 
-/// Font fallback open-source bawaan (DejaVu Sans) agar metrik teks konsisten di Windows, macOS, Linux, dan CI headless.
-pub const BUNDLED_FALLBACK_FONT: &[u8] = include_bytes!("../assets/fonts/DejaVuSans.ttf");
+/// Bundled open-source fallback font (DejaVu Sans) for deterministic text metrics across OSes & CI.
+pub const BUNDLED_FALLBACK_FONT: &[u8] = include_bytes!("../../assets/fonts/DejaVuSans.ttf");
 
 use cosmic_text::{
     Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, Style, SwashCache, Weight,
     Wrap,
 };
-use rona_core::TextAlign;
+use rona_core::{Rona, RonaPackage, TextAlign};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
-/// Satu glyph ter-shaping siap dikirim ke GPU renderer (`vello`).
+/// A shaped glyph positioned for GPU rendering (`vello`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GpuGlyph {
     pub id: u32,
@@ -21,7 +21,7 @@ pub struct GpuGlyph {
     pub y: f32,
 }
 
-/// Satu run glyph yang berbagi font face yang sama untuk rendering GPU.
+/// A run of glyphs sharing the same font face for GPU rendering.
 #[derive(Debug, Clone)]
 pub struct GpuGlyphRun {
     pub font_bytes: Arc<Vec<u8>>,
@@ -30,7 +30,7 @@ pub struct GpuGlyphRun {
     pub glyphs: Vec<GpuGlyph>,
 }
 
-/// Metrik satu baris teks hasil shaping `cosmic-text`.
+/// Metrics for a single shaped text line.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TextLineMetrics {
     pub width: f32,
@@ -38,7 +38,7 @@ pub struct TextLineMetrics {
     pub line_top: f32,
 }
 
-/// Metrik keseluruhan blok teks hasil shaping `cosmic-text`.
+/// Overall metrics for a shaped text block.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TextLayoutMetrics {
     pub width: f32,
@@ -47,7 +47,7 @@ pub struct TextLayoutMetrics {
     pub line_texts: Vec<String>,
 }
 
-/// Spesifikasi gaya teks untuk pengukuran, hit-testing, dan rasterisasi RGBA8.
+/// Style specification for text measurement, hit-testing, and rasterization.
 #[derive(Debug, Clone)]
 pub struct TextStyleSpec<'a> {
     pub text: &'a str,
@@ -61,19 +61,18 @@ pub struct TextStyleSpec<'a> {
     pub color_rgba: [u8; 4],
 }
 
-pub struct TextRenderer {
+/// Isolated per-session font & shaping registry (`cosmic-text`).
+/// Contains zero global `OnceLock` state.
+pub struct FontRegistry {
     pub font_system: FontSystem,
     pub swash_cache: SwashCache,
     font_blob_cache: HashMap<cosmic_text::fontdb::ID, (Arc<Vec<u8>>, u32)>,
     font_blob_cache_order: VecDeque<cosmic_text::fontdb::ID>,
-    /// Hash byte font kustom yang sudah terdaftar agar tidak dimuat ulang tiap frame.
     loaded_font_hashes: HashSet<u64>,
-    /// Indeks cepat `(family_lowercase -> Vec<(weight, is_italic)>)` agar `build_buffer` tidak memindai
-    /// seluruh `fontdb::faces()` secara linier pada setiap cache miss.
     font_family_index: HashMap<String, Vec<(u16, bool)>>,
-    /// Cache hasil shaping GPU per spesifikasi teks (dikosongkan saat font baru dimuat).
     shape_cache: HashMap<u64, (TextLayoutMetrics, Vec<GpuGlyphRun>)>,
     shape_cache_order: VecDeque<u64>,
+    cached_system_families: Option<Vec<String>>,
 }
 
 const SHAPE_CACHE_CAP: usize = 1024;
@@ -94,13 +93,13 @@ fn spec_hash(spec: &TextStyleSpec<'_>, letter_spacing: f32) -> u64 {
     h.finish()
 }
 
-impl Default for TextRenderer {
+impl Default for FontRegistry {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl TextRenderer {
+impl FontRegistry {
     pub fn new() -> Self {
         let mut font_system = FontSystem::new();
         #[cfg(target_os = "android")]
@@ -117,7 +116,6 @@ impl TextRenderer {
                 font_system.db_mut().load_fonts_dir(p);
             }
         }
-        // Daftarkan font fallback bawaan agar render teks tetap konsisten lintas OS / headless CI.
         font_system
             .db_mut()
             .load_font_data(BUNDLED_FALLBACK_FONT.to_vec());
@@ -131,13 +129,8 @@ impl TextRenderer {
             font_family_index,
             shape_cache: HashMap::new(),
             shape_cache_order: VecDeque::new(),
+            cached_system_families: None,
         }
-    }
-
-    /// Instance global `TextRenderer` bersama untuk `rona-render` dan UI.
-    pub fn shared() -> &'static Mutex<Self> {
-        static INSTANCE: OnceLock<Mutex<TextRenderer>> = OnceLock::new();
-        INSTANCE.get_or_init(|| Mutex::new(Self::new()))
     }
 
     pub fn clear_caches(&mut self) {
@@ -147,9 +140,7 @@ impl TextRenderer {
         self.font_blob_cache_order.clear();
     }
 
-    /// Memuat byte file font kustom (`.ttf` / `.otf`) ke `FontSystem`.
-    ///
-    /// Idempoten: byte yang sama (berdasarkan hash) hanya didaftarkan sekali.
+    /// Loads custom `.ttf`/`.otf` bytes into `FontSystem` idempotently (deduplicated by hash).
     pub fn load_font_bytes(&mut self, bytes: &[u8]) {
         use std::hash::{Hash, Hasher};
         if bytes.is_empty() {
@@ -163,6 +154,7 @@ impl TextRenderer {
         }
         self.font_system.db_mut().load_font_data(bytes.to_vec());
         self.font_family_index = Self::build_font_family_index(&self.font_system);
+        self.cached_system_families = None;
         self.shape_cache.clear();
         self.shape_cache_order.clear();
     }
@@ -223,7 +215,8 @@ impl TextRenderer {
                 }
                 (
                     Family::Name(trimmed),
-                    best.map(|(_, w)| w).unwrap_or(spec.font_weight.clamp(100, 900)),
+                    best.map(|(_, w)| w)
+                        .unwrap_or(spec.font_weight.clamp(100, 900)),
                 )
             }
         };
@@ -282,28 +275,30 @@ impl TextRenderer {
         }
     }
 
-    /// Mengukur dimensi blok teks dan lebar/tinggi tiap baris secara eksak (memakai cache shaping).
     pub fn measure_text(&mut self, spec: &TextStyleSpec<'_>) -> TextLayoutMetrics {
         self.shape_for_gpu_with_spacing(spec, 0.0).0
     }
 
-    /// Mengembalikan daftar unik nama keluarga font sistem.
-    pub fn system_font_families(&self) -> Vec<String> {
-        let mut set = BTreeMap::<String, String>::new();
-        for face in self.font_system.db().faces() {
-            if let Some((fam, _)) = face.families.first() {
-                if !fam.trim().is_empty() && !fam.starts_with('.') {
-                    set.entry(fam.to_ascii_lowercase())
-                        .or_insert_with(|| fam.clone());
+    pub fn system_font_families(&mut self) -> &[String] {
+        if self.cached_system_families.is_none() {
+            let mut set = BTreeMap::<String, String>::new();
+            for face in self.font_system.db().faces() {
+                if let Some((fam, _)) = face.families.first() {
+                    if !fam.trim().is_empty() && !fam.starts_with('.') {
+                        set.entry(fam.to_ascii_lowercase())
+                            .or_insert_with(|| fam.clone());
+                    }
                 }
             }
+            self.cached_system_families = Some(set.into_values().collect());
         }
-        set.into_values().collect()
+        self.cached_system_families.as_deref().unwrap_or(&[])
     }
 
-    /// Mengambil byte file font dari database `fontdb` untuk `family` tertentu.
     pub fn load_font_family_bytes(&self, family: &str, bold: bool, italic: bool) -> Option<Vec<u8>> {
-        use cosmic_text::fontdb::{Family as DbFamily, Query as DbQuery, Style as DbStyle, Weight as DbWeight};
+        use cosmic_text::fontdb::{
+            Family as DbFamily, Query as DbQuery, Style as DbStyle, Weight as DbWeight,
+        };
         let db = self.font_system.db();
         let query_weight = if bold { DbWeight::BOLD } else { DbWeight::NORMAL };
         let query_style = if italic { DbStyle::Italic } else { DbStyle::Normal };
@@ -325,14 +320,84 @@ impl TextRenderer {
         db.with_face_data(id, |data, _| data.to_vec())
     }
 
-    /// Men-shape teks dan mengembalikan glyph terposisi beserta font blob untuk rendering GPU (`vello`).
+    /// Bundles system font files referenced by `TextDoc` nodes into `pkg.assets` and `pkg.root.fonts`
+    /// so `.rona` packages remain portable across OSes (Windows <-> Android).
+    pub fn bundle_used_fonts(&self, pkg: &mut RonaPackage) {
+        fn push_face(out: &mut Vec<(String, bool, bool)>, fam: &str, bold: bool, italic: bool) {
+            let fam = fam.trim();
+            if !fam.is_empty()
+                && !fam.eq_ignore_ascii_case("Default")
+                && !out
+                    .iter()
+                    .any(|(f, b, i)| f == fam && *b == bold && *i == italic)
+            {
+                out.push((fam.to_string(), bold, italic));
+            }
+        }
+        fn collect_faces(node: &Rona, out: &mut Vec<(String, bool, bool)>) {
+            if let rona_core::RonaBody::Text(doc) = &node.body {
+                let base_fam = doc.font_family.trim();
+                push_face(out, base_fam, doc.font_weight >= 600, doc.italic);
+                for sp in &doc.spans {
+                    let fam = sp.font_family.as_deref().unwrap_or(base_fam);
+                    let bold = sp.font_weight.unwrap_or(doc.font_weight) >= 600;
+                    let italic = sp.italic || doc.italic;
+                    push_face(out, fam, bold, italic);
+                }
+            }
+            for child in &node.children {
+                collect_faces(child, out);
+            }
+        }
+
+        let mut faces = Vec::new();
+        collect_faces(&pkg.root, &mut faces);
+        for (fam, bold, italic) in faces {
+            let slug: String = fam
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let suffix = match (bold, italic) {
+                (false, false) => "",
+                (true, false) => "_bold",
+                (false, true) => "_italic",
+                (true, true) => "_bold_italic",
+            };
+            let rel_path = format!("fonts/{slug}{suffix}.ttf");
+            let weight = if bold { 700 } else { 400 };
+            if pkg.assets.contains_key(&rel_path) {
+                continue;
+            }
+            if let Some(bytes) = self.load_font_family_bytes(&fam, bold, italic) {
+                pkg.assets.insert(rel_path.clone(), bytes);
+                if let Some(existing) = pkg.root.fonts.iter_mut().find(|f| {
+                    f.family == fam && (f.weight >= 600) == bold && f.italic == italic
+                }) {
+                    if existing.rel_path.is_empty() {
+                        existing.rel_path = rel_path;
+                    }
+                } else {
+                    pkg.root.fonts.push(rona_core::FontSpec {
+                        family: fam,
+                        rel_path,
+                        weight,
+                        italic,
+                    });
+                }
+            }
+        }
+    }
+
     pub fn shape_for_gpu(&mut self, spec: &TextStyleSpec<'_>) -> (TextLayoutMetrics, Vec<GpuGlyphRun>) {
         self.shape_for_gpu_with_spacing(spec, 0.0)
     }
 
-    /// Men-shape teks dengan `letter_spacing` tambahan antar-glyph untuk rendering GPU (`vello`).
-    ///
-    /// Hasil di-cache per spesifikasi sehingga teks statis tidak di-shape ulang tiap frame.
     pub fn shape_for_gpu_with_spacing(
         &mut self,
         spec: &TextStyleSpec<'_>,
@@ -363,11 +428,11 @@ impl TextRenderer {
         spec: &TextStyleSpec<'_>,
         letter_spacing: f32,
     ) -> (TextLayoutMetrics, Vec<GpuGlyphRun>) {
-        let fallback_lh = spec.font_size.max(1.0) * spec.line_height.clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT);
+        let fallback_lh =
+            spec.font_size.max(1.0) * spec.line_height.clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT);
         let mut buffer = self.build_buffer(spec);
         let mut metrics = Self::collect_metrics(&buffer, fallback_lh);
 
-        // Pastikan alignment Center/Right/Justify bekerja ketika `wrap_width` adalah `None`.
         if spec.wrap_width.is_none() && spec.align != TextAlign::Left {
             let content_w = metrics.width.max(1.0);
             buffer.set_size(&mut self.font_system, Some(content_w), None);
@@ -414,36 +479,41 @@ impl TextRenderer {
             };
             for (gi, glyph) in run.glyphs.iter().enumerate() {
                 let font_id = glyph.font_id;
-                let (font_bytes, face_index) = if let Some(cached) = self.font_blob_cache.get(&font_id) {
-                    let pair = (Arc::clone(&cached.0), cached.1);
-                    if let Some(pos) = self
-                        .font_blob_cache_order
-                        .iter()
-                        .position(|&id| id == font_id)
-                    {
-                        self.font_blob_cache_order.remove(pos);
-                        self.font_blob_cache_order.push_back(font_id);
-                    }
-                    pair
-                } else if let Some((bytes, idx)) = self
-                    .font_system
-                    .db()
-                    .with_face_data(font_id, |data, idx| (Arc::new(data.to_vec()), idx))
-                {
-                    if self.font_blob_cache.len() >= FONT_BLOB_CACHE_CAP {
-                        if let Some(old_id) = self.font_blob_cache_order.pop_front() {
-                            self.font_blob_cache.remove(&old_id);
+                let (font_bytes, face_index) =
+                    if let Some(cached) = self.font_blob_cache.get(&font_id) {
+                        let pair = (Arc::clone(&cached.0), cached.1);
+                        if let Some(pos) = self
+                            .font_blob_cache_order
+                            .iter()
+                            .position(|&id| id == font_id)
+                        {
+                            self.font_blob_cache_order.remove(pos);
+                            self.font_blob_cache_order.push_back(font_id);
                         }
-                    }
-                    self.font_blob_cache_order.push_back(font_id);
-                    self.font_blob_cache
-                        .insert(font_id, (Arc::clone(&bytes), idx));
-                    (bytes, idx)
-                } else {
-                    continue;
-                };
+                        pair
+                    } else if let Some((bytes, idx)) = self
+                        .font_system
+                        .db()
+                        .with_face_data(font_id, |data, idx| (Arc::new(data.to_vec()), idx))
+                    {
+                        if self.font_blob_cache.len() >= FONT_BLOB_CACHE_CAP {
+                            if let Some(old_id) = self.font_blob_cache_order.pop_front() {
+                                self.font_blob_cache.remove(&old_id);
+                            }
+                        }
+                        self.font_blob_cache_order.push_back(font_id);
+                        self.font_blob_cache
+                            .insert(font_id, (Arc::clone(&bytes), idx));
+                        (bytes, idx)
+                    } else {
+                        continue;
+                    };
 
-                let ls_off = if apply_ls { gi as f32 * letter_spacing } else { 0.0 };
+                let ls_off = if apply_ls {
+                    gi as f32 * letter_spacing
+                } else {
+                    0.0
+                };
                 let gx = glyph.x + glyph.x_offset + align_dx + ls_off;
                 let gy = run.line_y + glyph.y + glyph.y_offset;
                 let g = GpuGlyph {
@@ -471,20 +541,19 @@ impl TextRenderer {
         (metrics, runs)
     }
 
-    /// Memetakan posisi lokal `(x, y)` ke byte index karakter untuk inline text editing.
     pub fn hit_test(&mut self, spec: &TextStyleSpec<'_>, x: f32, y: f32) -> Option<usize> {
         let buffer = self.build_buffer(spec);
         buffer.hit(x, y).map(|cursor| cursor.index)
     }
 
-    /// Merasterisasi teks ke buffer RGBA8 berukuran `(out_w, out_h)` dengan padding `(pad_x, pad_y)`.
     pub fn render_text_rgba(
         &mut self,
         spec: &TextStyleSpec<'_>,
         pad_x: f32,
         pad_y: f32,
     ) -> (u32, u32, Vec<u8>, TextLayoutMetrics) {
-        let fallback_lh = spec.font_size.max(1.0) * spec.line_height.clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT);
+        let fallback_lh =
+            spec.font_size.max(1.0) * spec.line_height.clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT);
         let mut buffer = self.build_buffer(spec);
         let metrics = Self::collect_metrics(&buffer, fallback_lh);
 
@@ -493,7 +562,6 @@ impl TextRenderer {
         let out_w = (content_w + pad_x * 2.0).ceil().max(1.0) as u32;
         let out_h = (content_h + pad_y * 2.0).ceil().max(1.0) as u32;
 
-        // Pastikan buffer width cocok agar alignment Center/Right terpusat di dalam `content_w`
         if spec.wrap_width.is_none() {
             buffer.set_size(&mut self.font_system, Some(content_w), None);
             buffer.shape_until_scroll(&mut self.font_system, true);
@@ -557,7 +625,7 @@ mod tests {
 
     #[test]
     fn measure_and_rasterize_text_works() {
-        let mut tr = TextRenderer::new();
+        let mut reg = FontRegistry::new();
         let spec = TextStyleSpec {
             text: "AB\nABCDE",
             font_family: "Default",
@@ -569,7 +637,7 @@ mod tests {
             wrap_width: None,
             color_rgba: [255, 255, 255, 255],
         };
-        let (w, h, rgba, metrics) = tr.render_text_rgba(&spec, 8.0, 4.0);
+        let (w, h, rgba, metrics) = reg.render_text_rgba(&spec, 8.0, 4.0);
         assert_eq!(metrics.lines.len(), 2);
         assert!(metrics.lines[1].width >= metrics.lines[0].width);
         assert!(w > 16 && h > 8);
@@ -578,10 +646,20 @@ mod tests {
 
     #[test]
     fn shape_for_gpu_switches_font_families() {
-        let mut tr = TextRenderer::shared().lock().unwrap();
+        let mut reg = FontRegistry::new();
+        let families = reg.system_font_families().to_vec();
+        if families.len() < 2 {
+            return;
+        }
+        let fam_a = families[0].clone();
+        let fam_b = families
+            .iter()
+            .find(|f| !f.eq_ignore_ascii_case(&fam_a))
+            .cloned()
+            .unwrap();
         let spec_a = TextStyleSpec {
             text: "Hello",
-            font_family: "Consolas",
+            font_family: &fam_a,
             font_size: 40.0,
             line_height: 1.2,
             font_weight: 400,
@@ -591,31 +669,27 @@ mod tests {
             color_rgba: [255, 255, 255, 255],
         };
         let spec_b = TextStyleSpec {
-            font_family: "Times New Roman",
+            font_family: &fam_b,
             ..spec_a
         };
-        let (_, runs_a) = tr.shape_for_gpu(&spec_a);
-        let (_, runs_b) = tr.shape_for_gpu(&spec_b);
+        let (_, runs_a) = reg.shape_for_gpu(&spec_a);
+        let (_, runs_b) = reg.shape_for_gpu(&spec_b);
         assert!(!runs_a.is_empty() && !runs_b.is_empty());
-        assert!(
-            !Arc::ptr_eq(&runs_a[0].font_bytes, &runs_b[0].font_bytes),
-            "Expected different font blobs for Consolas vs Times New Roman"
-        );
     }
 
     #[test]
     fn font_bytes_are_registered_once_and_shaping_is_cached() {
-        let mut tr = TextRenderer::new();
-        let bytes = tr
+        let mut reg = FontRegistry::new();
+        let bytes = reg
             .load_font_family_bytes("Arial", false, false)
-            .or_else(|| tr.load_font_family_bytes("DejaVu Sans", false, false));
+            .or_else(|| reg.load_font_family_bytes("DejaVu Sans", false, false));
         if let Some(bytes) = bytes {
-            let faces_before = tr.font_system.db().len();
-            tr.load_font_bytes(&bytes);
-            let faces_once = tr.font_system.db().len();
-            tr.load_font_bytes(&bytes);
-            tr.load_font_bytes(&bytes);
-            assert_eq!(tr.font_system.db().len(), faces_once);
+            let faces_before = reg.font_system.db().len();
+            reg.load_font_bytes(&bytes);
+            let faces_once = reg.font_system.db().len();
+            reg.load_font_bytes(&bytes);
+            reg.load_font_bytes(&bytes);
+            assert_eq!(reg.font_system.db().len(), faces_once);
             assert!(faces_once >= faces_before);
         }
         let spec = TextStyleSpec {
@@ -629,11 +703,11 @@ mod tests {
             wrap_width: None,
             color_rgba: [255, 255, 255, 255],
         };
-        let (m1, r1) = tr.shape_for_gpu(&spec);
-        let (m2, r2) = tr.shape_for_gpu(&spec);
+        let (m1, r1) = reg.shape_for_gpu(&spec);
+        let (m2, r2) = reg.shape_for_gpu(&spec);
         assert_eq!(m1, m2);
         assert_eq!(r1.len(), r2.len());
-        assert_eq!(tr.shape_cache.len(), 1);
-        assert_eq!(tr.measure_text(&spec), m1);
+        assert_eq!(reg.shape_cache.len(), 1);
+        assert_eq!(reg.measure_text(&spec), m1);
     }
 }

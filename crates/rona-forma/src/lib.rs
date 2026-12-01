@@ -124,7 +124,7 @@ fn load_workspace_fonts(workspace: &FormaWorkspace) -> Vec<Vec<u8>> {
                     return Some(bytes);
                 }
             }
-            rona_render::load_font_family_bytes(&f.family, f.weight >= 600, f.italic)
+            rona_render::FontRegistry::new().load_font_family_bytes(&f.family, f.weight >= 600, f.italic)
         })
         .collect()
 }
@@ -418,7 +418,7 @@ impl FormaWorkspace {
     pub fn save_rona(&self, path: &Path) -> Result<(), RonaError> {
         let mut pkg = RonaPackage::new(self.root.clone());
         pkg.manifest.targets = vec![RonaTarget::Forma];
-        rona_render::bundle_used_fonts(&mut pkg);
+        rona_render::FontRegistry::new().bundle_used_fonts(&mut pkg);
         save_rona(path, &pkg)
     }
 
@@ -488,10 +488,10 @@ impl FormaWorkspace {
         let font_bufs = load_workspace_fonts(self);
         let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
 
-        let mut render_ctx = rona_render::RenderContext::new_headless()
+        let cfg = rona_render::RenderConfig::new(w, h).with_background(bg_hex);
+        let mut render_ctx = rona_render::RenderContext::new_headless(cfg)
             .map_err(|e| format!("Gagal inisialisasi RenderContext headless: {e}"))?;
-        let empty_assets: HashMap<Uuid, PathBuf> = HashMap::new();
-        let empty_bundled: HashMap<String, Vec<u8>> = HashMap::new();
+        let assets = rona_render::AssetStore::empty().with_custom_fonts(&font_refs);
         let safe_prefix = if prefix.trim().is_empty() {
             "page"
         } else {
@@ -501,20 +501,7 @@ impl FormaWorkspace {
         let mut outputs = Vec::with_capacity(plans.len());
         for (idx, plan) in plans.iter().enumerate() {
             let rgba = render_ctx
-                .render_plan_rgba_scaled_with_custom(
-                    plan,
-                    w,
-                    h,
-                    w,
-                    h,
-                    Some(bg_hex),
-                    &[],
-                    &empty_assets,
-                    &empty_bundled,
-                    &font_refs,
-                    None,
-                    None,
-                )
+                .render_to_rgba(plan, None, &assets)
                 .map_err(|e| format!("Gagal render batch item #{}: {e}", idx + 1))?;
 
             let out_path = out_dir.join(format!("{safe_prefix}_{:04}.png", idx + 1));
@@ -544,15 +531,16 @@ pub fn export_active_page_png(
 
     let inputs = workspace.effective_inputs();
     let plan = evaluate_rona(page, 0.0, &inputs);
-    let rgba = rona_render::render_plan_rgba(
-        &plan,
-        w,
-        h,
-        Some(bg_hex),
-        elements,
-        asset_paths,
-        &font_refs,
-    )?;
+    let cfg = rona_render::RenderConfig::new(w, h).with_background(bg_hex);
+    let mut render_ctx = rona_render::RenderContext::new_headless(cfg)
+        .map_err(|e| format!("Gagal inisialisasi RenderContext headless: {e}"))?;
+    let assets = rona_render::AssetStore::empty()
+        .with_elements(elements)
+        .with_asset_paths(asset_paths)
+        .with_custom_fonts(&font_refs);
+    let rgba = render_ctx
+        .render_to_rgba(&plan, None, &assets)
+        .map_err(|e| e.to_string())?;
 
     image::save_buffer(output_path, &rgba, w, h, image::ColorType::Rgba8)
         .map_err(|e| format!("Gagal menyimpan PNG: {e}"))?;

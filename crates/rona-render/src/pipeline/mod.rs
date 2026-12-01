@@ -1,0 +1,432 @@
+pub(crate) mod compositing;
+pub(crate) mod planner;
+pub(crate) mod transition;
+
+use crate::gpu::GpuEngine;
+use crate::provider::{AssetStore, FrameProvider};
+use crate::text::fonts::FontRegistry;
+use crate::vector::cache::VectorCache;
+use compositing::{
+    composite_gpu_masked_item, draw_item_into_scene, render_canvas_background, GpuAccumState,
+};
+use planner::{
+    bg_is_plain_black, item_needs_gpu_mask, plain_fullframe_video_params, plan_requires_gpu_graph,
+    try_plain_single_video_bypass,
+};
+use rona_core::{parse_hex_rgba, BlendMode, RenderPlan, ResolvedNodeBody};
+use transition::execute_gpu_transition;
+
+pub(crate) enum BuiltFrame {
+    Scene {
+        scene: vello::Scene,
+        base_color_rgba: [u8; 4],
+    },
+    /// 100% GPU-resident composition result in `accum_buf` VRAM (zero mid-frame CPU readbacks).
+    GpuAccumulated {
+        width: u32,
+        height: u32,
+    },
+    /// Direct raw RGBA fast-path when caller wants RGBA bytes for a single unmodified video.
+    PreRenderedRgba(Vec<u8>),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_render_plan<'f>(
+    plan: &RenderPlan,
+    doc_w: u32,
+    doc_h: u32,
+    out_w: u32,
+    out_h: u32,
+    bg_hex: Option<&str>,
+    assets: &AssetStore<'_>,
+    mut frames: Option<&mut (dyn FrameProvider + 'f)>,
+    engine: &GpuEngine,
+    fonts: &mut FontRegistry,
+    cache: &mut VectorCache,
+    allow_rgba_shortcut: bool,
+) -> Result<BuiltFrame, String> {
+    let dw = doc_w.max(1);
+    let dh = doc_h.max(1);
+    let w = out_w.max(1);
+    let h = out_h.max(1);
+    let sx_scale = w as f32 / dw as f32;
+    let sy_scale = h as f32 / dh as f32;
+
+    // Fast path 1: single unmodified full-frame video skips Vello completely
+    if let Some(rgba) = try_plain_single_video_bypass(plan, dw, dh, w, h, bg_hex, &mut frames) {
+        if allow_rgba_shortcut {
+            return Ok(BuiltFrame::PreRenderedRgba((*rgba).clone()));
+        }
+        engine.gpu_accum_upload_rgba(&rgba, w, h)?;
+        return Ok(BuiltFrame::GpuAccumulated {
+            width: w,
+            height: h,
+        });
+    }
+
+    let mut base_color_rgba = bg_hex.and_then(parse_hex_rgba).unwrap_or([0, 0, 0, 0]);
+
+    let opaque_tr_idx = plan.items.iter().rposition(|it| {
+        matches!(it.body, ResolvedNodeBody::Transition { .. })
+            && it.opacity >= 0.996
+            && it.style.blend_mode == BlendMode::Normal
+            && it.filters.is_empty()
+    });
+
+    let mut gpu_accum_active = plan_requires_gpu_graph(plan);
+    let mut skipped_base_video_idx: Option<usize> = None;
+
+    // Fast path 2: base-video upload directly to accum_buf so Vello only draws transparent overlays
+    if opaque_tr_idx.is_none() && bg_is_plain_black(plan, bg_hex) {
+        if let Some((first_idx, first_item)) = plan
+            .items
+            .iter()
+            .enumerate()
+            .find(|(_, it)| it.opacity > 0.004 && !matches!(it.body, ResolvedNodeBody::Empty))
+        {
+            if let Some((aid, fit, media_time)) =
+                plain_fullframe_video_params(first_item, dw, dh, true, true)
+            {
+                if let Some(fp) = frames.as_deref_mut() {
+                    if let Some(rgba) = fp.sample_video_frame_fit(aid, media_time, w, h, fit) {
+                        if rgba.len() == (w as usize) * (h as usize) * 4 {
+                            if first_item.filters.is_empty() {
+                                engine.gpu_accum_upload_rgba(&rgba, w, h)?;
+                            } else {
+                                engine.gpu_accum_begin(w, h, base_color_rgba)?;
+                                engine.gpu_accum_upload_filtered_rgba(
+                                    &rgba,
+                                    w,
+                                    h,
+                                    &first_item.filters,
+                                    false,
+                                    first_item.style.blend_mode,
+                                    first_item.opacity.clamp(0.0, 1.0),
+                                )?;
+                            }
+                            base_color_rgba = [0, 0, 0, 0];
+                            gpu_accum_active = true;
+                            skipped_base_video_idx = Some(first_idx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if gpu_accum_active && skipped_base_video_idx.is_none() {
+        engine.gpu_accum_begin(w, h, base_color_rgba)?;
+        base_color_rgba = [0, 0, 0, 0];
+    }
+
+    let mut scene = vello::Scene::new();
+    let mut scene_has_content = false;
+
+    if bg_hex.is_none() && skipped_base_video_idx.is_none() {
+        if let Some(ref bg) = plan.background {
+            let mut ga = GpuAccumState {
+                active: &mut gpu_accum_active,
+                base_color_rgba: &mut base_color_rgba,
+                scene_has_content: &mut scene_has_content,
+            };
+            render_canvas_background(
+                &mut scene,
+                engine,
+                bg,
+                plan,
+                dw,
+                dh,
+                w,
+                h,
+                sx_scale,
+                sy_scale,
+                assets,
+                &mut frames,
+                fonts,
+                cache,
+                Some(&mut ga),
+            )?;
+        }
+    }
+
+    for (idx, item) in plan.items.iter().enumerate() {
+        if skipped_base_video_idx == Some(idx) {
+            continue;
+        }
+        let op = item.opacity.clamp(0.0, 1.0);
+        if op <= 0.004 || matches!(item.body, ResolvedNodeBody::Empty) {
+            continue;
+        }
+        if let Some(tr_i) = opaque_tr_idx {
+            if idx < tr_i
+                && matches!(item.body, ResolvedNodeBody::Video { .. })
+                && !plan.items[idx + 1..tr_i].iter().any(|mid| {
+                    matches!(
+                        mid.body,
+                        ResolvedNodeBody::ShaderEffect { .. } | ResolvedNodeBody::Adjustment
+                    )
+                })
+            {
+                continue;
+            }
+        }
+
+        match &item.body {
+            ResolvedNodeBody::Adjustment if !item.filters.is_empty() => {
+                let mut ga = GpuAccumState {
+                    active: &mut gpu_accum_active,
+                    base_color_rgba: &mut base_color_rgba,
+                    scene_has_content: &mut scene_has_content,
+                };
+                ga.flush_scene(engine, &mut scene, w, h)?;
+                engine.gpu_accum_apply_adjustment(
+                    w,
+                    h,
+                    &item.filters,
+                    item.style.blend_mode,
+                    op,
+                )?;
+            }
+            ResolvedNodeBody::Adjustment => {}
+            ResolvedNodeBody::ShaderEffect {
+                wgsl_inline,
+                wgsl_rel_path,
+                mix,
+                uniforms,
+                ..
+            } if *mix > 0.004 => {
+                let wgsl_src = wgsl_inline.clone().or_else(|| {
+                    wgsl_rel_path.as_deref().and_then(|p| {
+                        assets
+                            .bundled_asset(p)
+                            .and_then(|b| std::str::from_utf8(b).ok())
+                            .map(ToOwned::to_owned)
+                            .or_else(|| std::fs::read_to_string(p).ok())
+                    })
+                });
+                if let Some(src) = wgsl_src.as_deref() {
+                    let mut extra = [0.0_f32; 16];
+                    let mut keys: Vec<&String> = uniforms.keys().collect();
+                    keys.sort();
+                    let mut eidx = 0usize;
+                    for k in keys {
+                        if eidx >= 16 {
+                            break;
+                        }
+                        match uniforms.get(k) {
+                            Some(rona_core::ShaderUniform::Float(v)) => {
+                                extra[eidx] = *v;
+                                eidx += 1;
+                            }
+                            Some(rona_core::ShaderUniform::Vec2(v)) if eidx + 2 <= 16 => {
+                                extra[eidx] = v[0];
+                                extra[eidx + 1] = v[1];
+                                eidx += 2;
+                            }
+                            Some(rona_core::ShaderUniform::Vec3(v)) if eidx + 3 <= 16 => {
+                                extra[eidx..eidx + 3].copy_from_slice(v);
+                                eidx += 3;
+                            }
+                            Some(rona_core::ShaderUniform::Vec4(v)) if eidx + 4 <= 16 => {
+                                extra[eidx..eidx + 4].copy_from_slice(v);
+                                eidx += 4;
+                            }
+                            Some(rona_core::ShaderUniform::Color(hex)) if eidx + 4 <= 16 => {
+                                if let Some([r, g, b, a]) = parse_hex_rgba(hex) {
+                                    extra[eidx] = r as f32 / 255.0;
+                                    extra[eidx + 1] = g as f32 / 255.0;
+                                    extra[eidx + 2] = b as f32 / 255.0;
+                                    extra[eidx + 3] = a as f32 / 255.0;
+                                    eidx += 4;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let mut ga = GpuAccumState {
+                        active: &mut gpu_accum_active,
+                        base_color_rgba: &mut base_color_rgba,
+                        scene_has_content: &mut scene_has_content,
+                    };
+                    ga.flush_scene(engine, &mut scene, w, h)?;
+                    engine.gpu_accum_apply_shader_effect(
+                        w,
+                        h,
+                        src,
+                        plan.time as f32,
+                        *mix * op,
+                        &extra,
+                    )?;
+                }
+            }
+            ResolvedNodeBody::Transition {
+                kind,
+                progress,
+                direction_deg,
+                target_a,
+                target_b,
+                custom_wgsl,
+                ..
+            } => {
+                let sources = frames.as_deref_mut().and_then(|fp| {
+                    fp.sample_transition_sources(*target_a, *target_b, plan.time, w, h)
+                });
+                if let Some((in_a, in_b)) = sources {
+                    let mut ga = GpuAccumState {
+                        active: &mut gpu_accum_active,
+                        base_color_rgba: &mut base_color_rgba,
+                        scene_has_content: &mut scene_has_content,
+                    };
+                    ga.flush_scene(engine, &mut scene, w, h)?;
+                    execute_gpu_transition(
+                        in_a,
+                        in_b,
+                        dw,
+                        dh,
+                        w,
+                        h,
+                        *kind,
+                        *progress,
+                        *direction_deg,
+                        custom_wgsl.as_deref(),
+                        &item.filters,
+                        item.style.blend_mode,
+                        op,
+                        assets,
+                        &mut frames,
+                        engine,
+                        fonts,
+                        cache,
+                    )?;
+                }
+            }
+            _ => {
+                if !item.filters.is_empty() {
+                    let mut ga = GpuAccumState {
+                        active: &mut gpu_accum_active,
+                        base_color_rgba: &mut base_color_rgba,
+                        scene_has_content: &mut scene_has_content,
+                    };
+                    ga.flush_scene(engine, &mut scene, w, h)?;
+
+                    // Direct-GPU path for full-frame filtered video (zero Vello, zero CPU readback)
+                    let mut uploaded_direct = false;
+                    if let Some((aid, fit, media_time)) =
+                        plain_fullframe_video_params(item, dw, dh, true, false)
+                    {
+                        if let Some(fp) = frames.as_deref_mut() {
+                            if let Some(rgba) =
+                                fp.sample_video_frame_fit(aid, media_time, w, h, fit)
+                            {
+                                if rgba.len() == (w as usize) * (h as usize) * 4 {
+                                    engine.gpu_accum_upload_filtered_rgba(
+                                        &rgba,
+                                        w,
+                                        h,
+                                        &item.filters,
+                                        false,
+                                        item.style.blend_mode,
+                                        op,
+                                    )?;
+                                    uploaded_direct = true;
+                                }
+                            }
+                        }
+                    }
+
+                    if !uploaded_direct {
+                        if item_needs_gpu_mask(item) {
+                            composite_gpu_masked_item(
+                                item,
+                                dw,
+                                dh,
+                                w,
+                                h,
+                                sx_scale,
+                                sy_scale,
+                                None,
+                                assets,
+                                &mut frames,
+                                engine,
+                                fonts,
+                                cache,
+                                &item.filters,
+                                op,
+                            )?;
+                        } else {
+                            let mut sub_scene = vello::Scene::new();
+                            draw_item_into_scene(
+                                &mut sub_scene,
+                                item,
+                                dw,
+                                dh,
+                                w,
+                                h,
+                                sx_scale,
+                                sy_scale,
+                                None,
+                                assets,
+                                &mut frames,
+                                engine,
+                                fonts,
+                                cache,
+                                1.0,
+                                None,
+                            );
+                            engine.gpu_accum_composite_vello_scene(
+                                &sub_scene,
+                                w,
+                                h,
+                                &item.filters,
+                                item.style.blend_mode,
+                                op,
+                            )?;
+                        }
+                    }
+                } else {
+                    let is_comp = matches!(item.body, ResolvedNodeBody::ComponentRef { .. });
+                    let mut ga = GpuAccumState {
+                        active: &mut gpu_accum_active,
+                        base_color_rgba: &mut base_color_rgba,
+                        scene_has_content: &mut scene_has_content,
+                    };
+                    draw_item_into_scene(
+                        &mut scene,
+                        item,
+                        dw,
+                        dh,
+                        w,
+                        h,
+                        sx_scale,
+                        sy_scale,
+                        None,
+                        assets,
+                        &mut frames,
+                        engine,
+                        fonts,
+                        cache,
+                        op,
+                        Some(&mut ga),
+                    );
+                    if !is_comp && !item_needs_gpu_mask(item) {
+                        scene_has_content = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if gpu_accum_active {
+        if scene_has_content {
+            engine.gpu_accum_composite_vello_scene(&scene, w, h, &[], BlendMode::Normal, 1.0)?;
+        }
+        return Ok(BuiltFrame::GpuAccumulated {
+            width: w,
+            height: h,
+        });
+    }
+    Ok(BuiltFrame::Scene {
+        scene,
+        base_color_rgba,
+    })
+}

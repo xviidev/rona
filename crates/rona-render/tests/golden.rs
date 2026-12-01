@@ -7,7 +7,8 @@ use rona_core::{
     TextAlign, TextBackground, TextBackgroundMode, TextDoc, TextSpan, TransitionKind,
     CURRENT_SCHEMA_VERSION,
 };
-use rona_render::{save_rgba_png, FrameProvider, RenderContext};
+use rona_render::{save_rgba_png, AssetStore, FrameProvider, RenderConfig, RenderContext, TransitionSource};
+use std::sync::Arc;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
@@ -18,7 +19,7 @@ static GOLDEN_CTX: OnceLock<Mutex<RenderContext>> = OnceLock::new();
 fn with_render_ctx<R>(f: impl FnOnce(&mut RenderContext) -> R) -> R {
     let mtx = GOLDEN_CTX.get_or_init(|| {
         Mutex::new(
-            RenderContext::new_headless()
+            RenderContext::new_headless(RenderConfig::new(GOLDEN_W, GOLDEN_H))
                 .expect("Failed to create headless RenderContext for golden test"),
         )
     });
@@ -87,20 +88,12 @@ fn verify_golden(
 ) {
     let plan = evaluate_rona(root, time, &HashMap::new());
     let rgba = with_render_ctx(|ctx| {
-        ctx.render_plan_rgba_scaled_with_custom(
-            &plan,
-            GOLDEN_W,
-            GOLDEN_H,
-            GOLDEN_W,
-            GOLDEN_H,
-            bg_hex,
-            elements,
-            &HashMap::new(),
-            &HashMap::new(),
-            &[],
-            frames,
-            None,
-        )
+        ctx.set_config(
+            RenderConfig::new(GOLDEN_W, GOLDEN_H)
+                .with_background_opt(bg_hex.map(ToOwned::to_owned)),
+        );
+        let assets = AssetStore::empty().with_elements(elements);
+        ctx.render_to_rgba(&plan, frames, &assets)
     })
     .unwrap_or_else(|e| panic!("Golden scenario '{name}' failed to render: {e}"));
 
@@ -887,18 +880,18 @@ fn golden_09_transition_angled_slide_alpha() {
             _media_time: f64,
             _width: u32,
             _height: u32,
-        ) -> Option<Vec<u8>> {
+        ) -> Option<Arc<Vec<u8>>> {
             None
         }
 
-        fn sample_transition_pair(
+        fn sample_transition_sources(
             &mut self,
             _target_a: Option<Uuid>,
             _target_b: Option<Uuid>,
             _timeline_time: f64,
             width: u32,
             height: u32,
-        ) -> Option<(Vec<u8>, Vec<u8>)> {
+        ) -> Option<(TransitionSource, TransitionSource)> {
             let w = width as usize;
             let h = height as usize;
             let mut a = vec![0u8; w * h * 4];
@@ -923,7 +916,7 @@ fn golden_09_transition_angled_slide_alpha() {
                     };
                 }
             }
-            Some((a, b))
+            Some((TransitionSource::RawRgba(Arc::new(a)), TransitionSource::RawRgba(Arc::new(b))))
         }
     }
 
@@ -1215,8 +1208,8 @@ fn golden_12_mask_feather_keyframe_animation() {
 #[test]
 fn golden_13_chroma_key_and_karaoke_captions() {
     // Validate WGSL shader helper sanity check
-    assert!(rona_render::gpu::validate_wgsl_shader("").is_err());
-    assert!(rona_render::gpu::validate_wgsl_shader("fn foo() {}").is_err());
+    assert!(rona_render::validate_wgsl("").is_err());
+    assert!(rona_render::validate_wgsl("fn foo() {}").is_err());
 
     // Green-screen foreground card keyed out over a dark studio canvas + Lut3D graded accent
     let mut chroma_style = RonaStyle::default();
@@ -1298,6 +1291,7 @@ fn golden_13_chroma_key_and_karaoke_captions() {
                         fill: Some(Paint::Solid("#FFD166FF".to_string())),
                         highlight: Some(Paint::Solid("#2B2D42DD".to_string())),
                         scale: Some(1.16),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 },
@@ -1311,6 +1305,7 @@ fn golden_13_chroma_key_and_karaoke_captions() {
                         fill: Some(Paint::Solid("#0B0D14FF".to_string())),
                         highlight: Some(Paint::Solid("#FFD166FF".to_string())),
                         scale: Some(1.20),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 },
@@ -1324,6 +1319,7 @@ fn golden_13_chroma_key_and_karaoke_captions() {
                         fill: Some(Paint::Solid("#06D6A0FF".to_string())),
                         highlight: Some(Paint::Solid("#1B263BDD".to_string())),
                         scale: Some(1.16),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 },

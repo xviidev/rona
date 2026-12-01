@@ -4,6 +4,7 @@ members = [
     "crates/rona-core",
     "crates/rona-files",
     "crates/rona-render",
+    "crates/rona-audio",
     "crates/rona-media",
     "crates/rona-ai",
     "crates/rona-mcp",
@@ -26,6 +27,7 @@ license = "MIT OR Apache-2.0"
 rona-core = { path = "crates/rona-core" }
 rona-files = { path = "crates/rona-files" }
 rona-render = { path = "crates/rona-render" }
+rona-audio = { path = "crates/rona-audio" }
 rona-media = { path = "crates/rona-media" }
 rona-ai = { path = "crates/rona-ai" }
 rona-mcp = { path = "crates/rona-mcp" }
@@ -62,6 +64,8 @@ cosmic-text = "0.12"
 # Audio
 cpal = "0.18"
 symphonia = { version = "0.6", features = ["all"] }
+rubato = "0.16"
+ringbuf = "0.4"
 
 [profile.dev.package.rona-core]
 opt-level = 2
