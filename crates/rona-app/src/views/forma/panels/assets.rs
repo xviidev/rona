@@ -61,6 +61,7 @@ pub fn show(
                     &m.meta,
                     "Tambahkan ke halaman",
                     None,
+                    m.loading_bg,
                 );
                 if res.clicked || res.add_clicked {
                     actions.add_image = Some(m.id);

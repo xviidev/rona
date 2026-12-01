@@ -753,17 +753,25 @@ pub(crate) fn draw_item_into_scene<'f>(
     }
 
     let tr = if let Some(ptr) = parent_tr {
-        ptr * build_item_affine(
-            item,
-            0.0,
-            0.0,
-            1.0,
-            1.0,
-            doc_w,
-            assets.elements,
-            fonts,
-            cache,
-        )
+        let base = ptr
+            * build_item_affine(
+                item,
+                0.0,
+                0.0,
+                1.0,
+                1.0,
+                doc_w,
+                assets.elements,
+                fonts,
+                cache,
+            );
+        // Standard pivot-sandwich: T(+cw/2, +ch/2) * R * Skew * S * Anchor * T(-cw/2, -ch/2)
+        // for SVG Path sub-items whose coordinates live in [0..cw, 0..ch] component viewBox space.
+        if matches!(item.body, ResolvedNodeBody::Path { .. }) {
+            base * Affine::translate((-(doc_w as f64) * 0.5, -(doc_h as f64) * 0.5))
+        } else {
+            base
+        }
     } else {
         build_item_affine(
             item,
@@ -1357,6 +1365,27 @@ pub(crate) fn draw_item_into_scene<'f>(
                     None
                 };
 
+                let all_paths = sub_plan.items.iter().all(|s| match &s.body {
+                    ResolvedNodeBody::Empty => true,
+                    ResolvedNodeBody::Path {
+                        trim_start,
+                        trim_end,
+                        trim_offset,
+                        ..
+                    } => {
+                        s.style.fills.is_empty()
+                            && s.style.strokes.is_empty()
+                            && s.style.drop_shadows.is_empty()
+                            && s.style.inner_shadows.is_empty()
+                            && s.filters.is_empty()
+                            && s.masks.is_empty()
+                            && *trim_start <= 0.001
+                            && *trim_end >= 0.999
+                            && trim_offset.abs() <= 0.001
+                    }
+                    _ => false,
+                });
+
                 // Zero-clone AssetStore overlay for ComponentRef bundled assets
                 let sub_assets = assets.with_bundled_overlay(&el.assets);
                 let sub_center_tr = comp_tr * Affine::translate((cw * 0.5, ch * 0.5));
@@ -1364,6 +1393,117 @@ pub(crate) fn draw_item_into_scene<'f>(
                 let sub_doc_h = el.manifest.canvas.height.max(1);
                 let can_flush_accum = !needs_layer && item.masks.is_empty();
 
+                if all_paths {
+                    for sub_item in &sub_plan.items {
+                        let sop = (op * sub_item.opacity).clamp(0.0, 1.0);
+                        if sop <= 0.004 {
+                            continue;
+                        }
+                        if let ResolvedNodeBody::Path {
+                            d,
+                            fill,
+                            stroke,
+                            fill_rule,
+                            ..
+                        } = &sub_item.body
+                        {
+                            if let Some(path) = cache.parse_svg_path(d) {
+                                let (cl, cr, ct, cb) = effective_crop_bounds(sub_item);
+                                if cr - cl <= 1e-4 || cb - ct <= 1e-4 {
+                                    continue;
+                                }
+                                let mut sub_tr = comp_tr
+                                    * Affine::translate((
+                                        cw * 0.5 + sub_item.world_x as f64,
+                                        ch * 0.5 + sub_item.world_y as f64,
+                                    ))
+                                    * Affine::rotate((sub_item.rotation_deg as f64).to_radians());
+                                if sub_item.skew_x.abs() > 0.01 || sub_item.skew_y.abs() > 0.01 {
+                                    let kx = (sub_item.skew_x as f64).to_radians().tan();
+                                    let ky = (sub_item.skew_y as f64).to_radians().tan();
+                                    sub_tr = sub_tr * Affine::new([1.0, ky, kx, 1.0, 0.0, 0.0]);
+                                }
+                                sub_tr = sub_tr
+                                    * Affine::scale_non_uniform(
+                                        sub_item.scale_x as f64,
+                                        sub_item.scale_y as f64,
+                                    );
+                                if (sub_item.anchor_x - 0.5).abs() > 0.01
+                                    || (sub_item.anchor_y - 0.5).abs() > 0.01
+                                {
+                                    let (sbw, sbh) = crate::vector::shapes::item_local_bounds_size(
+                                        sub_item,
+                                        sub_doc_w,
+                                        assets.elements,
+                                        fonts,
+                                        cache,
+                                    );
+                                    sub_tr = sub_tr
+                                        * Affine::translate((
+                                            -(sub_item.anchor_x as f64 - 0.5) * sbw,
+                                            -(sub_item.anchor_y as f64 - 0.5) * sbh,
+                                        ));
+                                }
+                                // SVG Path coordinates live in [0..cw, 0..ch] top-left space
+                                sub_tr = sub_tr * Affine::translate((-cw * 0.5, -ch * 0.5));
+                                let sub_cropped =
+                                    cl > 0.001 || cr < 0.999 || ct > 0.001 || cb < 0.999;
+                                let sub_blend = sub_item.style.blend_mode;
+                                let sub_layer =
+                                    sub_cropped || sop < 0.996 || sub_blend != BlendMode::Normal;
+                                if sub_layer {
+                                    let clip_rect =
+                                        Rect::new(cl * cw, ct * ch, cr * cw, cb * ch);
+                                    scene.push_layer(
+                                        Fill::NonZero,
+                                        map_blend_mode(sub_blend),
+                                        sop,
+                                        sub_tr,
+                                        &clip_rect,
+                                    );
+                                }
+                                let vello_rule = match fill_rule {
+                                    FillRule::EvenOdd => Fill::EvenOdd,
+                                    FillRule::NonZero => Fill::NonZero,
+                                };
+                                let path_bb = path.bounding_box();
+                                let path_bounds = Rect::new(
+                                    path_bb.x0,
+                                    path_bb.y0,
+                                    path_bb.x0 + path_bb.width().max(1.0),
+                                    path_bb.y0 + path_bb.height().max(1.0),
+                                );
+                                if let Some(p) = fill.as_ref() {
+                                    draw_paint_fill(
+                                        scene,
+                                        p,
+                                        vello_rule,
+                                        sub_tr,
+                                        path.as_ref(),
+                                        path_bounds,
+                                        1.0,
+                                    );
+                                }
+                                if let Some(st) = stroke.as_ref() {
+                                    draw_stroke(
+                                        scene,
+                                        st,
+                                        sub_tr,
+                                        path.as_ref(),
+                                        path_bounds,
+                                        1.0,
+                                    );
+                                }
+                                if sub_layer {
+                                    scene.pop_layer();
+                                }
+                                if let Some(ga) = gpu_accum.as_deref_mut() {
+                                    *ga.scene_has_content = true;
+                                }
+                            }
+                        }
+                    }
+                } else {
                 for sub_item in &sub_plan.items {
                     let sop = (op * sub_item.opacity).clamp(0.0, 1.0);
                     if sop <= 0.004 || matches!(sub_item.body, ResolvedNodeBody::Empty) {
@@ -1455,6 +1595,7 @@ pub(crate) fn draw_item_into_scene<'f>(
                     if let Some(ga) = gpu_accum.as_deref_mut() {
                         *ga.scene_has_content = true;
                     }
+                }
                 }
                 if comp_clip {
                     scene.pop_layer();

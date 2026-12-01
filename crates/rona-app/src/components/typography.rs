@@ -41,7 +41,11 @@ pub fn font_family_picker(
                     changed = true;
                 }
             }
-            for sys_fam in rona_render::FontRegistry::new().system_font_families() {
+            static SYS_FAMS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+            let sys_fams = SYS_FAMS.get_or_init(|| {
+                crate::theme::with_shared_font_registry(|reg| reg.system_font_families().to_vec())
+            });
+            for sys_fam in sys_fams {
                 if !DEFAULT_FONT_FAMILIES.contains(&sys_fam.as_str())
                     && !project_fonts.iter().any(|f| f.family == *sys_fam)
                     && ui

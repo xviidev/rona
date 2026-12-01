@@ -1,7 +1,7 @@
 use crate::dsp::{AudioMeter, AudioTrackClip, MultiTrackMixer};
 use crate::{AudioError, TARGET_SAMPLE_RATE};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
+use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig, I24};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::HeapRb;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -62,6 +62,7 @@ pub struct RealtimeAudioOutput {
     clock: MasterClock,
     meter: Arc<Mutex<AudioMeter>>,
     device_sample_rate: u32,
+    flush_requested: Arc<AtomicBool>,
 }
 
 impl RealtimeAudioOutput {
@@ -80,13 +81,15 @@ impl RealtimeAudioOutput {
         let device_sr = supported.sample_rate();
         let config: StreamConfig = supported.into();
 
-        // ~200ms stereo ring buffer
-        let rb_cap = ((device_sr as usize) * 2 / 5).max(8192) & !1;
+        // ~180ms stereo ring buffer
+        let rb_cap = ((device_sr as usize) * 2 * 180 / 1000).max(8192) & !1;
         let rb = HeapRb::<f32>::new(rb_cap);
         let (producer, consumer) = rb.split();
 
         let clock = MasterClock::new(device_sr);
         let cb_clock = clock.clone();
+        let flush_requested = Arc::new(AtomicBool::new(false));
+        let cb_flush = Arc::clone(&flush_requested);
 
         fn build_stream<T>(
             device: &cpal::Device,
@@ -94,6 +97,7 @@ impl RealtimeAudioOutput {
             channels: usize,
             mut consumer: ringbuf::HeapCons<f32>,
             clock: MasterClock,
+            flush_requested: Arc<AtomicBool>,
         ) -> Result<cpal::Stream, AudioError>
         where
             T: SizedSample + FromSample<f32>,
@@ -102,9 +106,14 @@ impl RealtimeAudioOutput {
                 .build_output_stream(
                     config.clone(),
                     move |data: &mut [T], _| {
+                        if flush_requested.swap(false, Ordering::AcqRel) {
+                            while consumer.try_pop().is_some() {}
+                        }
                         let playing = clock.is_playing();
                         let frames = data.len() / channels;
                         if !playing {
+                            // Drain stale samples while paused so resume is instant.
+                            while consumer.try_pop().is_some() {}
                             for s in data.iter_mut() {
                                 *s = T::from_sample(0.0_f32);
                             }
@@ -137,9 +146,39 @@ impl RealtimeAudioOutput {
         }
 
         let stream = match sample_format {
-            SampleFormat::F32 => build_stream::<f32>(&device, &config, channels, consumer, cb_clock)?,
-            SampleFormat::I16 => build_stream::<i16>(&device, &config, channels, consumer, cb_clock)?,
-            SampleFormat::U16 => build_stream::<u16>(&device, &config, channels, consumer, cb_clock)?,
+            SampleFormat::F32 => {
+                build_stream::<f32>(&device, &config, channels, consumer, cb_clock, cb_flush)?
+            }
+            SampleFormat::I16 => {
+                build_stream::<i16>(&device, &config, channels, consumer, cb_clock, cb_flush)?
+            }
+            SampleFormat::U16 => {
+                build_stream::<u16>(&device, &config, channels, consumer, cb_clock, cb_flush)?
+            }
+            SampleFormat::I32 => {
+                build_stream::<i32>(&device, &config, channels, consumer, cb_clock, cb_flush)?
+            }
+            SampleFormat::U32 => {
+                build_stream::<u32>(&device, &config, channels, consumer, cb_clock, cb_flush)?
+            }
+            SampleFormat::F64 => {
+                build_stream::<f64>(&device, &config, channels, consumer, cb_clock, cb_flush)?
+            }
+            SampleFormat::I8 => {
+                build_stream::<i8>(&device, &config, channels, consumer, cb_clock, cb_flush)?
+            }
+            SampleFormat::U8 => {
+                build_stream::<u8>(&device, &config, channels, consumer, cb_clock, cb_flush)?
+            }
+            SampleFormat::I24 => {
+                build_stream::<I24>(&device, &config, channels, consumer, cb_clock, cb_flush)?
+            }
+            SampleFormat::I64 => {
+                build_stream::<i64>(&device, &config, channels, consumer, cb_clock, cb_flush)?
+            }
+            SampleFormat::U64 => {
+                build_stream::<u64>(&device, &config, channels, consumer, cb_clock, cb_flush)?
+            }
             other => {
                 return Err(AudioError::Device(format!(
                     "Unsupported cpal sample format: {other:?}"
@@ -157,6 +196,7 @@ impl RealtimeAudioOutput {
             clock,
             meter: Arc::new(Mutex::new(AudioMeter::default())),
             device_sample_rate: device_sr,
+            flush_requested,
         })
     }
 
@@ -172,6 +212,11 @@ impl RealtimeAudioOutput {
         self.meter.lock().map(|g| *g).unwrap_or_default()
     }
 
+    /// Requests the audio callback to drain buffered samples immediately (e.g. on seek).
+    pub fn request_flush(&self) {
+        self.flush_requested.store(true, Ordering::Release);
+    }
+
     /// Mixes and pushes stereo samples into the lock-free ring buffer up to available capacity.
     /// Returns the number of stereo frames pushed.
     pub fn pump_from_clips(&mut self, clips: &[AudioTrackClip], timeline_cursor_sec: f64) -> usize {
@@ -179,7 +224,7 @@ impl RealtimeAudioOutput {
         if free_samples < 256 {
             return 0;
         }
-        let max_chunk_samples = free_samples.min(4096);
+        let max_chunk_samples = free_samples.min(8192);
         let mut scratch = vec![0.0_f32; max_chunk_samples];
         let m = self.mixer.mix_block(clips, timeline_cursor_sec, &mut scratch);
         if let Ok(mut g) = self.meter.lock() {

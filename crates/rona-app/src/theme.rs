@@ -204,7 +204,7 @@ pub fn ensure_text_font_loaded(ctx: &egui::Context, font_family: &str, bold: boo
     };
 
     let mut list = Vec::new();
-    if let Some(bytes) = rona_render::FontRegistry::new().load_font_family_bytes(trimmed, bold, false) {
+    if let Some(bytes) = with_shared_font_registry(|reg| reg.load_font_family_bytes(trimmed, bold, false)) {
         let data_key = format!("rona_sys_{fam_name}");
         fonts
             .font_data
@@ -240,4 +240,14 @@ pub fn resolve_text_font_family(
     } else {
         egui::FontFamily::Proportional
     }
+}
+
+/// Persistent UI-side `FontRegistry` shared by `rona-app` so system font discovery
+/// runs once per process instead of rescanning OS font directories on every frame.
+pub fn with_shared_font_registry<R>(f: impl FnOnce(&mut rona_render::FontRegistry) -> R) -> R {
+    static SHARED_FONTS: std::sync::OnceLock<std::sync::Mutex<rona_render::FontRegistry>> =
+        std::sync::OnceLock::new();
+    let lock = SHARED_FONTS.get_or_init(|| std::sync::Mutex::new(rona_render::FontRegistry::new()));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    f(&mut guard)
 }

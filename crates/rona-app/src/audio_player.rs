@@ -1,52 +1,84 @@
 use rona_audio::{
     decode_file_to_48k_stereo, AudioMeter, AudioSampleBuffer, AudioTrackClip, CrossfadeCurve,
-    MasterClock, RealtimeAudioOutput,
+    RealtimeAudioOutput, TARGET_SAMPLE_RATE,
 };
 use rona_core::RonaBody;
 use rona_media::RealMediaAsset;
 use rona_reel::ReelWorkspace;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use uuid::Uuid;
 
 const MAX_PCM_CACHE_ENTRIES: usize = 16;
 
-/// Pure-Rust real-time audio preview player powered by `rona-audio`
-/// (`symphonia` decode + `rubato` 48 kHz resample + `MultiTrackMixer` DSP + `cpal` + lock-free `ringbuf`).
+struct SharedPlaybackState {
+    is_playing: bool,
+    target_time_sec: f64,
+    seek_seq: u64,
+    clips: Vec<AudioTrackClip>,
+    meter: AudioMeter,
+}
+
+/// Real-time audio preview player powered by `rona-audio` (`MultiTrackMixer` + `cpal` + lock-free `ringbuf`),
+/// fed continuously from a dedicated background thread so UI frame dips never starve audio.
 pub struct AudioPreviewPlayer {
-    output: Option<RealtimeAudioOutput>,
+    state: Arc<Mutex<SharedPlaybackState>>,
     cache: Arc<Mutex<HashMap<PathBuf, Arc<AudioSampleBuffer>>>>,
     cache_order: Arc<Mutex<VecDeque<PathBuf>>>,
     decoding: Arc<Mutex<HashSet<PathBuf>>>,
     failed: Arc<Mutex<HashSet<PathBuf>>>,
-    pump_cursor_sec: f64,
+    shutdown: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    last_synced_time: f64,
     was_playing: bool,
 }
 
 impl AudioPreviewPlayer {
     pub fn new() -> Self {
-        let output = RealtimeAudioOutput::open().ok();
+        let state = Arc::new(Mutex::new(SharedPlaybackState {
+            is_playing: false,
+            target_time_sec: 0.0,
+            seek_seq: 0,
+            clips: Vec::new(),
+            meter: AudioMeter::default(),
+        }));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let st_clone = Arc::clone(&state);
+        let sd_clone = Arc::clone(&shutdown);
+
+        let worker = std::thread::Builder::new()
+            .name("rona-audio-feeder".to_string())
+            .spawn(move || audio_feeder_loop(st_clone, sd_clone))
+            .ok();
+
         Self {
-            output,
+            state,
             cache: Arc::new(Mutex::new(HashMap::new())),
             cache_order: Arc::new(Mutex::new(VecDeque::new())),
             decoding: Arc::new(Mutex::new(HashSet::new())),
             failed: Arc::new(Mutex::new(HashSet::new())),
-            pump_cursor_sec: 0.0,
+            shutdown,
+            worker,
+            last_synced_time: 0.0,
             was_playing: false,
         }
     }
 
     pub fn stop_all(&mut self) {
-        if let Some(ref out) = self.output {
-            out.clock().set_playing(false);
-        }
         self.was_playing = false;
+        if let Ok(mut st) = self.state.lock() {
+            st.is_playing = false;
+        }
     }
 
     pub fn clear_cache(&mut self) {
         self.stop_all();
+        if let Ok(mut st) = self.state.lock() {
+            st.clips.clear();
+        }
         if let Ok(mut g) = self.cache.lock() {
             g.clear();
         }
@@ -60,15 +92,10 @@ impl AudioPreviewPlayer {
 
     #[allow(dead_code)]
     pub fn meter(&self) -> AudioMeter {
-        self.output
-            .as_ref()
-            .map(|o| o.meter())
+        self.state
+            .lock()
+            .map(|st| st.meter)
             .unwrap_or_default()
-    }
-
-    #[allow(dead_code)]
-    pub fn master_clock(&self) -> Option<&MasterClock> {
-        self.output.as_ref().map(|o| o.clock())
     }
 
     fn ensure_decoded(&self, path: &PathBuf) -> Option<Arc<AudioSampleBuffer>> {
@@ -94,8 +121,12 @@ impl AudioPreviewPlayer {
             let decoding = Arc::clone(&self.decoding);
             let failed = Arc::clone(&self.failed);
             std::thread::spawn(move || {
-                match decode_file_to_48k_stereo(&p) {
-                    Ok(buf) => {
+                let decoded_opt = match decode_file_to_48k_stereo(&p) {
+                    Ok(buf) if !buf.samples.is_empty() => Some(buf),
+                    _ => decode_with_ffmpeg_fallback(&p),
+                };
+                match decoded_opt {
+                    Some(buf) => {
                         let arc = Arc::new(buf);
                         if let (Ok(mut c), Ok(mut ord)) = (cache.lock(), order.lock()) {
                             while ord.len() >= MAX_PCM_CACHE_ENTRIES {
@@ -107,7 +138,7 @@ impl AudioPreviewPlayer {
                             c.insert(p.clone(), arc);
                         }
                     }
-                    Err(_) => {
+                    None => {
                         if let Ok(mut f) = failed.lock() {
                             f.insert(p.clone());
                         }
@@ -130,27 +161,19 @@ impl AudioPreviewPlayer {
     ) {
         if !is_playing {
             self.stop_all();
-            self.pump_cursor_sec = current_time;
+            self.last_synced_time = current_time;
             return;
-        }
-
-        if !self.was_playing || (self.pump_cursor_sec - current_time).abs() > 0.35 {
-            self.pump_cursor_sec = current_time;
-            if let Some(ref out) = self.output {
-                out.clock().seek(current_time);
-                out.clock().set_playing(true);
-            }
-            self.was_playing = true;
         }
 
         let any_solo = workspace.root.children.iter().any(|t| t.timing.solo);
         let mut active_clips: Vec<AudioTrackClip> = Vec::new();
         for track in &workspace.root.children {
-            if track.timing.muted || (any_solo && !track.timing.solo) {
+            if !track.timing.visible || track.timing.muted || (any_solo && !track.timing.solo) {
                 continue;
             }
+            let any_clip_solo = track.children.iter().any(|c| c.timing.solo);
             for node in &track.children {
-                if !node.timing.visible || node.timing.muted {
+                if !node.timing.visible || node.timing.muted || (any_clip_solo && !node.timing.solo) {
                     continue;
                 }
                 let (aid_opt, in_pt, speed, vol, muted, loop_m, fade_in, fade_out, pan) =
@@ -178,7 +201,10 @@ impl AudioPreviewPlayer {
                             muted,
                             loop_media,
                             ..
-                        } => (*asset_id, *in_point, *speed, *volume, *muted, *loop_media, 0.0, 0.0, 0.0),
+                        } => (
+                            *asset_id, *in_point, *speed, *volume, *muted, *loop_media, 0.0, 0.0,
+                            0.0,
+                        ),
                         _ => continue,
                     };
                 if muted || vol <= 0.0001 {
@@ -209,12 +235,113 @@ impl AudioPreviewPlayer {
             }
         }
 
-        if let Some(ref mut out) = self.output {
-            let sr = out.sample_rate().max(1) as f64;
-            let pushed = out.pump_from_clips(&active_clips, self.pump_cursor_sec);
-            if pushed > 0 {
-                self.pump_cursor_sec += pushed as f64 / sr;
+        let jumped = !self.was_playing || (current_time - self.last_synced_time).abs() > 0.25;
+        self.last_synced_time = current_time;
+        self.was_playing = true;
+
+        if let Ok(mut st) = self.state.lock() {
+            st.is_playing = true;
+            st.target_time_sec = current_time;
+            if jumped {
+                st.seek_seq = st.seek_seq.wrapping_add(1);
             }
+            st.clips = active_clips;
         }
     }
+}
+
+impl Drop for AudioPreviewPlayer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn audio_feeder_loop(state: Arc<Mutex<SharedPlaybackState>>, shutdown: Arc<AtomicBool>) {
+    let mut output = match RealtimeAudioOutput::open() {
+        Ok(out) => out,
+        Err(err) => {
+            tracing::warn!("Audio preview disabled (cpal init failed): {err}");
+            return;
+        }
+    };
+
+    let sr = output.sample_rate().max(1) as f64;
+    let mut cursor_sec = 0.0_f64;
+    let mut last_seek_seq = 0_u64;
+    let mut was_playing = false;
+
+    while !shutdown.load(Ordering::Relaxed) {
+        let (is_playing, target_t, seek_seq, clips) = match state.lock() {
+            Ok(st) => (st.is_playing, st.target_time_sec, st.seek_seq, st.clips.clone()),
+            Err(_) => break,
+        };
+
+        if !is_playing {
+            if was_playing {
+                output.clock().set_playing(false);
+                output.request_flush();
+                was_playing = false;
+            }
+            std::thread::sleep(Duration::from_millis(12));
+            continue;
+        }
+
+        if !was_playing || seek_seq != last_seek_seq || (cursor_sec - target_t).abs() > 0.35 {
+            cursor_sec = target_t;
+            last_seek_seq = seek_seq;
+            output.request_flush();
+            output.clock().seek(target_t);
+            output.clock().set_playing(true);
+            was_playing = true;
+        }
+
+        let pushed = output.pump_from_clips(&clips, cursor_sec);
+        if pushed > 0 {
+            cursor_sec += pushed as f64 / sr;
+            if let Ok(mut st) = state.lock() {
+                st.meter = output.meter();
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(6));
+        }
+    }
+
+    output.clock().set_playing(false);
+}
+
+fn decode_with_ffmpeg_fallback(path: &Path) -> Option<AudioSampleBuffer> {
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd.arg("-v")
+        .arg("error")
+        .arg("-i")
+        .arg(path)
+        .arg("-vn")
+        .arg("-f")
+        .arg("f32le")
+        .arg("-ac")
+        .arg("2")
+        .arg("-ar")
+        .arg(TARGET_SAMPLE_RATE.to_string())
+        .arg("pipe:1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd.output().ok()?;
+    if output.stdout.len() < 8 {
+        return None;
+    }
+    let samples: Vec<f32> = output
+        .stdout
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    Some(AudioSampleBuffer::from_stereo_f32(TARGET_SAMPLE_RATE, samples))
 }

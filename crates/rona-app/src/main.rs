@@ -77,11 +77,14 @@ enum ExportEvent {
 struct ImportedMediaPayload {
     asset: RealMediaAsset,
     thumb: Option<(u32, u32, Vec<u8>)>,
-    peaks: Vec<f32>,
+    needs_peaks: bool,
 }
 
 enum ImportEvent {
-    Finished(Vec<Result<ImportedMediaPayload, String>>),
+    AssetReady(ImportedMediaPayload),
+    PeaksReady { asset_id: Uuid, peaks: Vec<f32> },
+    Error(String),
+    AllDone,
 }
 
 struct RonaApp {
@@ -358,6 +361,7 @@ impl RonaApp {
                     thumbnail: thumb_tex,
                     peaks,
                     duration_secs: dur,
+                    loading_bg: false,
                 });
             }
         }
@@ -896,49 +900,50 @@ impl RonaApp {
             let ctx_clone = ctx.clone();
 
             std::thread::spawn(move || {
-                let results = std::thread::scope(|s| {
-                    let handles: Vec<_> = paths
-                        .into_iter()
-                        .map(|path| {
-                            s.spawn(move || {
-                                let asset = MediaManager::import_real_media(&path, None)
-                                    .map_err(|e| e.to_string())?;
-                                let thumb = if asset.kind != AssetKind::Audio {
-                                    let (tw, th) = fit_thumb_dims(
-                                        asset.metadata.width,
-                                        asset.metadata.height,
-                                        160,
-                                    );
-                                    VideoDecoder::decode_frame_at(&path, 0.0, tw, th)
-                                        .ok()
-                                        .map(|bytes| (tw, th, bytes))
-                                } else {
-                                    None
-                                };
-                                let peaks = if asset.kind != AssetKind::Image {
-                                    extract_audio_peaks(&path)
-                                } else {
-                                    Vec::new()
-                                };
-                                Ok(ImportedMediaPayload {
-                                    asset,
-                                    thumb,
-                                    peaks,
-                                })
-                            })
-                        })
-                        .collect();
+                let mut peak_queue: Vec<(Uuid, PathBuf)> = Vec::new();
+                for path in paths {
+                    // Stage 1: fast metadata probe + 1-frame thumbnail -> show card immediately
+                    let asset = match MediaManager::import_real_media(&path, None) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            let _ = tx.send(ImportEvent::Error(e.to_string()));
+                            ctx_clone.request_repaint();
+                            continue;
+                        }
+                    };
+                    let asset_id = asset.id;
+                    let needs_peaks = asset.kind != AssetKind::Image;
+                    let thumb = if asset.kind != AssetKind::Audio {
+                        let (tw, th) = fit_thumb_dims(
+                            asset.metadata.width,
+                            asset.metadata.height,
+                            160,
+                        );
+                        VideoDecoder::decode_frame_at(&path, 0.0, tw, th)
+                            .ok()
+                            .map(|bytes| (tw, th, bytes))
+                    } else {
+                        None
+                    };
+                    if needs_peaks {
+                        peak_queue.push((asset_id, path));
+                    }
+                    let _ = tx.send(ImportEvent::AssetReady(ImportedMediaPayload {
+                        asset,
+                        thumb,
+                        needs_peaks,
+                    }));
+                    ctx_clone.request_repaint();
+                }
 
-                    handles
-                        .into_iter()
-                        .map(|h| {
-                            h.join()
-                                .unwrap_or_else(|_| Err("Thread impor panic".to_string()))
-                        })
-                        .collect::<Vec<_>>()
-                });
+                // Stage 2: serialized background waveform extraction (1 file at a time, zero CPU/disk storm)
+                for (asset_id, path) in peak_queue {
+                    let peaks = extract_audio_peaks(&path);
+                    let _ = tx.send(ImportEvent::PeaksReady { asset_id, peaks });
+                    ctx_clone.request_repaint();
+                }
 
-                let _ = tx.send(ImportEvent::Finished(results));
+                let _ = tx.send(ImportEvent::AllDone);
                 ctx_clone.request_repaint();
             });
         }
@@ -946,73 +951,82 @@ impl RonaApp {
 
     fn poll_import(&mut self, ctx: &egui::Context) {
         let mut done = false;
+        let mut events = Vec::new();
         if let Some(rx) = &self.import_rx {
-            if let Ok(ImportEvent::Finished(results)) = rx.try_recv() {
-                done = true;
-                let mut loaded_count = 0usize;
-                let mut last_err = None;
-
-                for res in results {
-                    match res {
-                        Ok(payload) => {
-                            loaded_count += 1;
-                            let asset = payload.asset;
-                            let asset_id = asset.id;
-                            let asset_name = asset.name.clone();
-                            let kind = asset.kind;
-                            let dur = asset.metadata.duration_seconds.max(0.1);
-                            let meta = match kind {
-                                AssetKind::Audio => {
-                                    format!("Audio · {:.1} dtk", asset.metadata.duration_seconds)
-                                }
-                                AssetKind::Image => format!(
-                                    "Gambar · {}×{}",
-                                    asset.metadata.width, asset.metadata.height
-                                ),
-                                _ => format!(
-                                    "Video · {:.1} dtk · {}×{}",
-                                    asset.metadata.duration_seconds,
-                                    asset.metadata.width,
-                                    asset.metadata.height
-                                ),
-                            };
-
-                            self.assets.insert(asset_id, asset);
-
-                            let thumb_tex = payload.thumb.map(|(tw, th, raw_bytes)| {
-                                let img = egui::ColorImage::from_rgba_unmultiplied(
-                                    [tw as usize, th as usize],
-                                    &raw_bytes,
-                                );
-                                ctx.load_texture(
-                                    format!("media_thumb_{}", asset_id),
-                                    img,
-                                    egui::TextureOptions::LINEAR,
-                                )
-                            });
-
-                            self.reel_ui.media_items.push(MediaItemUi {
-                                id: asset_id,
-                                title: asset_name,
-                                meta,
-                                kind,
-                                thumbnail: thumb_tex,
-                                peaks: payload.peaks,
-                                duration_secs: dur,
-                            });
-                            self.reel_ui.selected_media_id = Some(asset_id);
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
+            }
+        }
+        for ev in events {
+            match ev {
+                ImportEvent::AssetReady(payload) => {
+                    let asset = payload.asset;
+                    let asset_id = asset.id;
+                    let asset_name = asset.name.clone();
+                    let kind = asset.kind;
+                    let dur = asset.metadata.duration_seconds.max(0.1);
+                    let meta = match kind {
+                        AssetKind::Audio => {
+                            format!("Audio · {:.1} dtk", asset.metadata.duration_seconds)
                         }
-                        Err(e) => {
-                            tracing::error!("Error import media: {}", e);
-                            last_err = Some(e);
-                        }
+                        AssetKind::Image => format!(
+                            "Gambar · {}×{}",
+                            asset.metadata.width, asset.metadata.height
+                        ),
+                        _ => format!(
+                            "Video · {:.1} dtk · {}×{}",
+                            asset.metadata.duration_seconds,
+                            asset.metadata.width,
+                            asset.metadata.height
+                        ),
+                    };
+
+                    self.assets.insert(asset_id, asset);
+
+                    let thumb_tex = payload.thumb.map(|(tw, th, raw_bytes)| {
+                        let img = egui::ColorImage::from_rgba_unmultiplied(
+                            [tw as usize, th as usize],
+                            &raw_bytes,
+                        );
+                        ctx.load_texture(
+                            format!("media_thumb_{}", asset_id),
+                            img,
+                            egui::TextureOptions::LINEAR,
+                        )
+                    });
+
+                    self.reel_ui.media_items.push(MediaItemUi {
+                        id: asset_id,
+                        title: asset_name,
+                        meta,
+                        kind,
+                        thumbnail: thumb_tex,
+                        peaks: Vec::new(),
+                        duration_secs: dur,
+                        loading_bg: payload.needs_peaks,
+                    });
+                    self.reel_ui.selected_media_id = Some(asset_id);
+                    self.status_text = if payload.needs_peaks {
+                        "Media siap digunakan · memproses waveform di latar belakang...".into()
+                    } else {
+                        "Media dimuat ke daftar".into()
+                    };
+                }
+                ImportEvent::PeaksReady { asset_id, peaks } => {
+                    if let Some(item) = self.reel_ui.media_items.iter_mut().find(|m| m.id == asset_id) {
+                        item.peaks = peaks;
+                        item.loading_bg = false;
+                    }
+                    if !self.reel_ui.media_items.iter().any(|m| m.loading_bg) {
+                        self.status_text = "Siap".into();
                     }
                 }
-
-                if loaded_count > 0 {
-                    self.status_text = format!("{} media dimuat ke daftar", loaded_count);
-                } else if let Some(err) = last_err {
-                    self.status_text = format!("Gagal memproses media: {}", err);
+                ImportEvent::Error(e) => {
+                    tracing::error!("Error import media: {}", e);
+                    self.status_text = format!("Gagal memproses media: {}", e);
+                }
+                ImportEvent::AllDone => {
+                    done = true;
                 }
             }
         }
@@ -1807,7 +1821,7 @@ impl eframe::App for RonaApp {
                 .collect(),
         );
         ctx.data_mut(|d| {
-            d.insert_temp(egui::Id::unique("rona_asset_paths"), asset_paths_arc);
+            d.insert_temp(egui::Id::unique("rona_asset_paths"), Arc::clone(&asset_paths_arc));
             d.insert_temp(egui::Id::unique("rona_preview_rgba"), self.preview_rgba.clone());
             d.insert_temp(egui::Id::unique("rona_raw_preview_frame"), self.raw_preview_frame.clone());
             d.insert_temp(egui::Id::unique("rona_raw_transition_pair"), self.raw_transition_pair.clone());
@@ -1885,8 +1899,8 @@ fn fit_thumb_dims(w: u32, h: u32, max_side: u32) -> (u32, u32) {
 
 /// Mengekstrak peak audio ringan (40 sampel/detik) untuk waveform di klip timeline.
 fn extract_audio_peaks(path: &std::path::Path) -> Vec<f32> {
-    let Ok(output) = std::process::Command::new("ffmpeg")
-        .arg("-v")
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd.arg("-v")
         .arg("error")
         .arg("-i")
         .arg(path)
@@ -1898,8 +1912,15 @@ fn extract_audio_peaks(path: &std::path::Path) -> Vec<f32> {
         .arg("-f")
         .arg("s16le")
         .arg("-")
-        .output()
-    else {
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let Ok(output) = cmd.output() else {
         return Vec::new();
     };
     if !output.status.success() || output.stdout.len() < 2 {

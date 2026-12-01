@@ -557,12 +557,10 @@ pub(crate) fn render_masked_or_blurred_preview(
     };
     let prev_w = src_w.max(2);
     let prev_h = src_h.max(2);
-    rona_render::RenderContext::new_headless(rona_render::RenderConfig::scaled(
-        doc_w, doc_h, prev_w, prev_h,
-    ))
-    .and_then(|mut ctx| {
-        ctx.render_to_rgba(&plan, Some(&mut provider), &rona_render::AssetStore::empty())
-    })
+    with_worker_render_ctx(
+        rona_render::RenderConfig::scaled(doc_w, doc_h, prev_w, prev_h),
+        |ctx| ctx.render_to_rgba(&plan, Some(&mut provider), &rona_render::AssetStore::empty()),
+    )
     .ok()
     .map(|bytes| (prev_w, prev_h, bytes))
 }
@@ -685,12 +683,10 @@ pub(crate) fn render_blurred_bg_preview(
         w: out_w,
         h: out_h,
     };
-    rona_render::RenderContext::new_headless(rona_render::RenderConfig::scaled(
-        doc_w, doc_h, out_w, out_h,
-    ))
-    .and_then(|mut ctx| {
-        ctx.render_to_rgba(&plan, Some(&mut provider), &rona_render::AssetStore::empty())
-    })
+    with_worker_render_ctx(
+        rona_render::RenderConfig::scaled(doc_w, doc_h, out_w, out_h),
+        |ctx| ctx.render_to_rgba(&plan, Some(&mut provider), &rona_render::AssetStore::empty()),
+    )
     .ok()
     .map(|bytes| (out_w, out_h, bytes))
 }
@@ -757,3 +753,25 @@ impl rona_render::FrameProvider for BgCoverFrameProvider {
     }
 }
 
+
+fn with_worker_render_ctx<T>(
+    cfg: rona_render::RenderConfig,
+    f: impl FnOnce(&mut rona_render::RenderContext) -> Result<T, rona_render::RenderError>,
+) -> Result<T, rona_render::RenderError> {
+    thread_local! {
+        static WORKER_RENDER_CTX: std::cell::RefCell<Option<rona_render::RenderContext>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    WORKER_RENDER_CTX.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if let Some(ctx) = slot.as_mut() {
+            ctx.set_config(cfg);
+            f(ctx)
+        } else {
+            let mut ctx = rona_render::RenderContext::new_headless(cfg)?;
+            let res = f(&mut ctx);
+            *slot = Some(ctx);
+            res
+        }
+    })
+}

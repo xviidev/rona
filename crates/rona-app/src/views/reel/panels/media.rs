@@ -110,6 +110,7 @@ pub fn show(ui: &mut egui::Ui, ui_state: &mut ReelUiState, actions: &mut ReelAct
                 &item.meta,
                 "Tambahkan ke Timeline",
                 Some("Hapus media (Del)"),
+                item.loading_bg,
             );
 
             if res.add_clicked {

@@ -617,4 +617,171 @@ mod tests {
         let center_i = (50 * 100 + 50) * 4;
         assert!(rgba[center_i + 3] > 200, "Center should be opaque");
     }
+
+    #[test]
+    fn component_ref_svg_path_is_centered_at_canvas_origin() {
+        let mut ctx = RenderContext::new_headless(
+            RenderConfig::new(200, 200).with_background("#000000ff"),
+        )
+        .expect("Headless RenderContext failed");
+
+        // Component 100x100 with an SVG Path covering [0..100, 0..100] (top-left origin)
+        let path_node = Rona::new(
+            RonaKind::Element,
+            "LogoPath",
+            RonaBody::Path {
+                d: Bindable::Static("M 0 0 L 100 0 L 100 100 L 0 100 Z".to_string()),
+                fill: Some(Bindable::Static(Paint::Solid("#00ff88ff".to_string()))),
+                stroke: None,
+                trim_start: 0.0,
+                trim_end: 1.0,
+                trim_offset: 0.0,
+                fill_rule: rona_core::FillRule::NonZero,
+            },
+        );
+        let comp_root = Rona::new(RonaKind::Project, "LogoComp", RonaBody::Empty)
+            .with_canvas(CanvasSpec {
+                width: 100,
+                height: 100,
+                fps: 30,
+                background: None,
+            })
+            .with_child(path_node);
+        let pkg = rona_core::RonaPackage::new(comp_root);
+        let target_id = pkg.manifest.id;
+
+        let comp_ref = Rona::new(
+            RonaKind::Element,
+            "LogoInstance",
+            RonaBody::ComponentRef {
+                target_id,
+                package_rel_path: None,
+                input_overrides: HashMap::new(),
+            },
+        );
+        let root = Rona::new(RonaKind::Project, "Doc", RonaBody::Empty)
+            .with_canvas(CanvasSpec {
+                width: 200,
+                height: 200,
+                fps: 30,
+                background: None,
+            })
+            .with_child(comp_ref);
+
+        let plan = evaluate_rona(&root, 0.0, &HashMap::new());
+        let elements = [pkg];
+        let store = AssetStore::empty().with_elements(&elements);
+        let rgba = ctx
+            .render_to_rgba(&plan, None, &store)
+            .expect("ComponentRef SVG Path render failed");
+
+        let green_at = |x: u32, y: u32| -> u8 { rgba[((y * 200 + x) * 4 + 1) as usize] };
+        // Centered at [50..150, 50..150]: (60, 60) must be green, (175, 175) must be black!
+        assert!(
+            green_at(60, 60) > 200,
+            "Top-left quadrant of centered ComponentRef (60,60) must be filled, got {}",
+            green_at(60, 60)
+        );
+        assert!(
+            green_at(140, 140) > 200,
+            "Bottom-right inside ComponentRef (140,140) must be filled, got {}",
+            green_at(140, 140)
+        );
+        assert!(
+            green_at(175, 175) < 20,
+            "Outside ComponentRef (175,175) must stay black (no +cw/2 shift!), got {}",
+            green_at(175, 175)
+        );
+    }
+
+    #[test]
+    fn component_ref_mixed_rotated_svg_path_pivots_around_component_center() {
+        let mut ctx = RenderContext::new_headless(
+            RenderConfig::new(200, 200).with_background("#000000ff"),
+        )
+        .expect("Headless RenderContext failed");
+
+        // Mixed ComponentRef (Path + Rect) so it takes the general compositing branch.
+        // Path is a horizontal bar [0..100, 40..60] rotated 90 deg around component center (50, 50)
+        // -> should become a vertical bar [40..60, 0..100] centered at canvas [90..110, 50..150].
+        let mut path_node = Rona::new(
+            RonaKind::Element,
+            "RotatedBar",
+            RonaBody::Path {
+                d: Bindable::Static("M 0 40 L 100 40 L 100 60 L 0 60 Z".to_string()),
+                fill: Some(Bindable::Static(Paint::Solid("#00ff88ff".to_string()))),
+                stroke: None,
+                trim_start: 0.0,
+                trim_end: 1.0,
+                trim_offset: 0.0,
+                fill_rule: rona_core::FillRule::NonZero,
+            },
+        );
+        path_node.placement.rotation_deg = 90.0;
+
+        let tiny_rect = Rona::new(
+            RonaKind::Element,
+            "Marker",
+            RonaBody::Rect {
+                width: 2.0,
+                height: 2.0,
+                corner_radius: [0.0; 4],
+                fill: Some(Bindable::Static(Paint::Solid("#00000001".to_string()))),
+                stroke: None,
+            },
+        );
+
+        let comp_root = Rona::new(RonaKind::Project, "MixedComp", RonaBody::Empty)
+            .with_canvas(CanvasSpec {
+                width: 100,
+                height: 100,
+                fps: 30,
+                background: None,
+            })
+            .with_child(tiny_rect)
+            .with_child(path_node);
+        let pkg = rona_core::RonaPackage::new(comp_root);
+        let target_id = pkg.manifest.id;
+
+        let comp_ref = Rona::new(
+            RonaKind::Element,
+            "MixedInstance",
+            RonaBody::ComponentRef {
+                target_id,
+                package_rel_path: None,
+                input_overrides: HashMap::new(),
+            },
+        );
+        let root = Rona::new(RonaKind::Project, "Doc", RonaBody::Empty)
+            .with_canvas(CanvasSpec {
+                width: 200,
+                height: 200,
+                fps: 30,
+                background: None,
+            })
+            .with_child(comp_ref);
+
+        let plan = evaluate_rona(&root, 0.0, &HashMap::new());
+        let elements = [pkg];
+        let store = AssetStore::empty().with_elements(&elements);
+        let rgba = ctx
+            .render_to_rgba(&plan, None, &store)
+            .expect("Mixed rotated ComponentRef render failed");
+
+        let green_at = |x: u32, y: u32| -> u8 { rgba[((y * 200 + x) * 4 + 1) as usize] };
+        // Vertical bar at x=100, y in [50..150]: (100, 60) and (100, 140) must be green;
+        // horizontal arms (60, 100) and (140, 100) must be black.
+        assert!(
+            green_at(100, 60) > 200 && green_at(100, 140) > 200,
+            "Rotated vertical bar endpoints (100,60)={} (100,140)={} must be filled",
+            green_at(100, 60),
+            green_at(100, 140)
+        );
+        assert!(
+            green_at(60, 100) < 20 && green_at(140, 100) < 20,
+            "Horizontal positions (60,100)={} (140,100)={} must stay black after 90-deg center rotation",
+            green_at(60, 100),
+            green_at(140, 100)
+        );
+    }
 }

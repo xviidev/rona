@@ -2934,64 +2934,73 @@ fn export_workspace_ffmpeg_fast<F: Fn(u32, u32, f64)>(
             let frame_bytes = (width * height * 4) as usize;
             let empty_frame = vec![0u8; frame_bytes];
             let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
-            let batch_size = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .clamp(2, 4) as u32;
             let empty_params = HashMap::new();
-            let mut f = 0u32;
-            while f < total_frames {
-                let end_f = (f + batch_size).min(total_frames);
-                let active_flags: Vec<bool> = (f..end_f)
-                    .map(|fi| {
-                        let t = fi as f64 / fps as f64;
-                        track.children.iter().any(|c| crate::clip_contains_time(c, t))
-                    })
-                    .collect();
-                if active_flags.iter().all(|&a| !a) {
-                    for _ in f..end_f {
-                        pipe.write_all(&empty_frame)
-                            .map_err(ExportError::PipeWrite)?;
+            let mut overlay_ctx: Option<RenderContext> = None;
+            let overlay_store = AssetStore::empty()
+                .with_elements(&elements_snap)
+                .with_asset_paths(&assets_snap)
+                .with_bundled_assets(&bundled_snap)
+                .with_custom_fonts(&font_refs);
+            let mut pending: Option<(u32, rona_render::AsyncExportTicket)> = None;
+
+            for fi in 0..total_frames {
+                let t = fi as f64 / fps as f64;
+                let active = track.children.iter().any(|c| crate::clip_contains_time(c, t));
+                if !active {
+                    if let (Some(ctx), Some((_, prev_ticket))) = (overlay_ctx.as_ref(), pending.take()) {
+                        let prev_bytes = ctx.collect_export_frame(prev_ticket).map_err(|e| {
+                            ExportError::ProcessFailed(format!("Gagal collect overlay frame: {e}"))
+                        })?;
+                        pipe.write_all(&prev_bytes).map_err(ExportError::PipeWrite)?;
                     }
-                    f = end_f;
+                    pipe.write_all(&empty_frame)
+                        .map_err(ExportError::PipeWrite)?;
                     continue;
                 }
-                let mut batch_ctx = RenderContext::new_headless(RenderConfig::scaled(
-                    canvas_w, canvas_h, width, height,
-                ))
-                .map_err(|e| {
-                    ExportError::ProcessFailed(format!("Gagal inisialisasi GPU RenderContext overlay: {e}"))
-                })?;
-                let batch_store = AssetStore::empty()
-                    .with_elements(&elements_snap)
-                    .with_asset_paths(&assets_snap)
-                    .with_bundled_assets(&bundled_snap)
-                    .with_custom_fonts(&font_refs);
-                let rendered_batch: Vec<Result<Option<Vec<u8>>, ExportError>> = (f..end_f)
-                    .zip(active_flags.iter())
-                    .map(|(fi, &active)| {
-                        if !active {
-                            return Ok(None);
-                        }
-                        let t = fi as f64 / fps as f64;
-                        let plan = rona_core::evaluate_rona(track, t, &empty_params);
-                        batch_ctx
-                            .render_to_rgba(&plan, None, &batch_store)
-                            .map(Some)
-                            .map_err(|e| {
-                                ExportError::ProcessFailed(format!(
-                                    "Gagal render overlay frame {}: {}",
-                                    fi, e
-                                ))
-                            })
-                    })
-                    .collect();
-                for opt_res in rendered_batch {
-                    let opt_buf = opt_res?;
-                    let slice = opt_buf.as_deref().unwrap_or(&empty_frame);
-                    pipe.write_all(slice).map_err(ExportError::PipeWrite)?;
+
+                let ctx = match overlay_ctx.as_mut() {
+                    Some(c) => c,
+                    None => {
+                        let created = RenderContext::new_headless(RenderConfig::scaled(
+                            canvas_w, canvas_h, width, height,
+                        ))
+                        .map_err(|e| {
+                            ExportError::ProcessFailed(format!(
+                                "Gagal inisialisasi GPU RenderContext overlay: {e}"
+                            ))
+                        })?;
+                        overlay_ctx = Some(created);
+                        overlay_ctx.as_mut().unwrap()
+                    }
+                };
+                let plan = rona_core::evaluate_rona(track, t, &empty_params);
+                let ticket = ctx
+                    .submit_export_frame(&plan, None, &overlay_store, rona_render::ExportFormat::Rgba8)
+                    .map_err(|e| {
+                        ExportError::ProcessFailed(format!(
+                            "Gagal submit overlay frame {}: {}",
+                            fi, e
+                        ))
+                    })?;
+                if let Some((prev_fi, prev_ticket)) = pending.take() {
+                    let prev_bytes = ctx.collect_export_frame(prev_ticket).map_err(|e| {
+                        ExportError::ProcessFailed(format!(
+                            "Gagal collect overlay frame {}: {}",
+                            prev_fi, e
+                        ))
+                    })?;
+                    pipe.write_all(&prev_bytes).map_err(ExportError::PipeWrite)?;
                 }
-                f = end_f;
+                pending = Some((fi, ticket));
+            }
+            if let (Some(ctx), Some((last_fi, last_ticket))) = (overlay_ctx.as_ref(), pending.take()) {
+                let last_bytes = ctx.collect_export_frame(last_ticket).map_err(|e| {
+                    ExportError::ProcessFailed(format!(
+                        "Gagal collect overlay frame {}: {}",
+                        last_fi, e
+                    ))
+                })?;
+                pipe.write_all(&last_bytes).map_err(ExportError::PipeWrite)?;
             }
             pipe.flush().map_err(ExportError::PipeWrite)?;
             Ok(())

@@ -218,6 +218,7 @@ pub fn media_list_card(
     meta: &str,
     add_tooltip: &str,
     delete_tooltip: Option<&str>,
+    loading: bool,
 ) -> MediaCardResult {
     let row_w = width.max(180.0);
     let (row_rect, row_resp) =
@@ -349,6 +350,33 @@ pub fn media_list_card(
         .selectable(false)
         .truncate(),
     );
+
+    if loading {
+        let bar_h = 2.5;
+        let track_rect = egui::Rect::from_min_max(
+            egui::pos2(row_rect.min.x + 6.0, row_rect.max.y - bar_h - 1.5),
+            egui::pos2(row_rect.max.x - 6.0, row_rect.max.y - 1.5),
+        );
+        p.rect_filled(
+            track_rect,
+            CornerRadius::same(2),
+            theme::PRIMARY.gamma_multiply(0.18),
+        );
+        let t = (ui.input(|i| i.time) as f32 * 0.95).fract();
+        let seg_w = (track_rect.width() * 0.34).max(24.0);
+        let travel = track_rect.width() + seg_w;
+        let x0 = (track_rect.min.x - seg_w + travel * t).clamp(track_rect.min.x, track_rect.max.x);
+        let x1 = (track_rect.min.x - seg_w + travel * t + seg_w)
+            .clamp(track_rect.min.x, track_rect.max.x);
+        if x1 > x0 + 1.0 {
+            let fill_rect = egui::Rect::from_min_max(
+                egui::pos2(x0, track_rect.min.y),
+                egui::pos2(x1, track_rect.max.y),
+            );
+            p.rect_filled(fill_rect, CornerRadius::same(2), theme::PRIMARY);
+        }
+        ui.ctx().request_repaint();
+    }
 
     let del_hovered = del_resp.as_ref().is_some_and(|r| r.hovered());
     if row_resp.hovered() || add_resp.hovered() || del_hovered {

@@ -59,7 +59,7 @@ fn cached_workspace_font_bytes(workspace: &ReelWorkspace) -> Vec<Arc<Vec<u8>>> {
                     return Some(Arc::clone(arc));
                 }
             }
-            let bytes = rona_render::FontRegistry::new().load_font_family_bytes(&f.family, f.weight >= 600, f.italic)?;
+            let bytes = crate::theme::with_shared_font_registry(|reg| reg.load_font_family_bytes(&f.family, f.weight >= 600, f.italic))?;
             let arc = Arc::new(bytes);
             if let Ok(mut guard) = cache.lock() {
                 if guard.len() >= 64 {
@@ -474,10 +474,23 @@ pub fn show(
         if let Some(gpu) = gpu_preview_opt.as_ref() {
             use std::hash::{Hash, Hasher};
             let ppp = ui.ctx().pixels_per_point();
-            let out_w = (full_canvas_rect.width() * ppp)
-                .round()
-                .clamp(64.0, (doc_w_f as u32).min(1280) as f32) as u32;
-            let out_h = ((out_w as f32 * (doc_h_f / doc_w_f)).round() as u32).max(2);
+            let (out_w, out_h) = if workspace.is_playing {
+                if let Some((_, pw, ph, _, _, _)) = raw_preview_opt {
+                    (pw.max(64), ph.max(64))
+                } else {
+                    let w = (full_canvas_rect.width() * ppp)
+                        .round()
+                        .clamp(64.0, (doc_w_f as u32).min(960) as f32) as u32;
+                    let h = ((w as f32 * (doc_h_f / doc_w_f)).round() as u32).max(2);
+                    (w, h)
+                }
+            } else {
+                let w = (full_canvas_rect.width() * ppp)
+                    .round()
+                    .clamp(64.0, (doc_w_f as u32).min(1280) as f32) as u32;
+                let h = ((w as f32 * (doc_h_f / doc_w_f)).round() as u32).max(2);
+                (w, h)
+            };
             let t_bucket = (workspace.current_time * workspace.fps().max(1) as f64).round() as i64;
             let mut uh = std::collections::hash_map::DefaultHasher::new();
             0x55u8.hash(&mut uh);
@@ -504,14 +517,23 @@ pub fn show(
             if let Ok(canvas_bytes) = serde_json::to_vec(&workspace.root.canvas) {
                 canvas_bytes.hash(&mut uh);
             }
+            let cur_t = workspace.current_time;
             for track in &workspace.root.children {
                 track.id.hash(&mut uh);
                 track.timing.visible.hash(&mut uh);
                 track.timing.solo.hash(&mut uh);
-                track.children.len().hash(&mut uh);
+                if !track.timing.visible {
+                    continue;
+                }
                 for c in &track.children {
+                    if !c.timing.visible {
+                        continue;
+                    }
+                    let dur = rona_reel::clip_duration(c);
+                    if cur_t < c.timing.start - 0.05 || cur_t > c.timing.start + dur + 0.05 {
+                        continue;
+                    }
                     c.id.hash(&mut uh);
-                    c.timing.visible.hash(&mut uh);
                     c.timing.solo.hash(&mut uh);
                     c.timing.start.to_bits().hash(&mut uh);
                     c.timing.duration.map(f64::to_bits).hash(&mut uh);
@@ -1055,15 +1077,33 @@ fn handle_live_canvas_controller(
 
     if resp.drag_started() {
         if let Some(pos) = resp.interact_pointer_pos() {
-            if let Some(&(t_idx, c_idx, cid, bbox, s, px, py)) =
-                interactables.iter().rev().find(|(_, _, cid, b, _, _, _)| {
+            let selected_hit = if ui_state.monitor_gizmo_active {
+                selected.filter(|&(_, _, cid, b, _, _, _)| {
                     let rot = workspace
-                        .find_clip(*cid)
+                        .find_clip(cid)
                         .map(|(_, c)| rona_reel::eval_clip_anim(c, workspace.current_time).rotation_deg)
                         .unwrap_or(0.0);
-                    crate::components::gizmo::hit_rotated_rect(*b, rot, pos)
+                    crate::components::gizmo::hit_rotated_rect(b, rot, pos)
                 })
-            {
+            } else {
+                None
+            };
+            let hit = selected_hit.or_else(|| {
+                interactables
+                    .iter()
+                    .rev()
+                    .find(|(_, _, cid, b, _, _, _)| {
+                        let rot = workspace
+                            .find_clip(*cid)
+                            .map(|(_, c)| {
+                                rona_reel::eval_clip_anim(c, workspace.current_time).rotation_deg
+                            })
+                            .unwrap_or(0.0);
+                        crate::components::gizmo::hit_rotated_rect(*b, rot, pos)
+                    })
+                    .copied()
+            });
+            if let Some((t_idx, c_idx, cid, bbox, s, px, py)) = hit {
                 let (cur_sx, cur_sy, cur_rot) = workspace
                     .find_clip(cid)
                     .map(|(_, c)| {
@@ -1622,13 +1662,12 @@ fn collect_unified_interactables(
                     let font_bufs = font_bufs_opt
                         .get_or_insert_with(|| cached_workspace_font_bytes(workspace));
                     let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
-                    let (w, h) = {
-                        let mut reg = rona_render::FontRegistry::new();
+                    let (w, h) = crate::theme::with_shared_font_registry(|reg| {
                         for &b in &font_refs {
                             reg.load_font_bytes(b);
                         }
-                        rona_render::text::layout::measure_text_doc_bounds(doc, &mut reg)
-                    };
+                        rona_render::text::layout::measure_text_doc_bounds(doc, reg)
+                    });
                     (
                         w * tf.scale_x.abs() * px_ratio,
                         h * tf.scale_y.abs() * px_ratio,

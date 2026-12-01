@@ -49,7 +49,7 @@ fn cached_forma_font_bytes(workspace: &FormaWorkspace) -> Vec<Arc<Vec<u8>>> {
                     return Some(Arc::clone(bytes));
                 }
             }
-            let bytes = rona_render::FontRegistry::new().load_font_family_bytes(&f.family, f.weight >= 600, f.italic)?;
+            let bytes = crate::theme::with_shared_font_registry(|reg| reg.load_font_family_bytes(&f.family, f.weight >= 600, f.italic))?;
             let arc = Arc::new(bytes);
             if let Ok(mut guard) = cache.lock() {
                 if guard.len() >= 64 {
@@ -495,13 +495,12 @@ pub fn show(
                 wrap_width: doc.wrap_width,
                 color_rgba: [255, 255, 255, 255],
             };
-            let m = {
-                let mut reg = rona_render::FontRegistry::new();
+            let m = crate::theme::with_shared_font_registry(|reg| {
                 for &b in &font_refs {
                     reg.load_font_bytes(b);
                 }
                 reg.measure_text(&spec)
-            };
+            });
             if m.width > 1.0 && m.height > 1.0 {
                 let (bg_px, bg_py) = doc
                     .background

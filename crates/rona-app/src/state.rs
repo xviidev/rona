@@ -66,6 +66,7 @@ pub struct MediaItemUi {
     pub thumbnail: Option<egui::TextureHandle>,
     pub peaks: Vec<f32>,
     pub duration_secs: f64,
+    pub loading_bg: bool,
 }
 
 pub struct ReelUiState {
