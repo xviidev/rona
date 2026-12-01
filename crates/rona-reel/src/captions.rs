@@ -7,7 +7,7 @@ use crate::ReelWorkspace;
 
 pub const CAPTION_CLIP_PREFIX: &str = "Subtitle: ";
 
-/// Satu entri subtitle (hasil parse SRT/VTT) sebelum dipecah menjadi timestamp per kata.
+/// Satu entri subtitle (hasil parse SRT/VTT/ASS) sebelum dipecah menjadi timestamp per kata.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CaptionEntry {
     pub start_sec: f64,
@@ -129,7 +129,8 @@ impl CaptionPresetKind {
     }
 }
 
-/// Mengurai timestamp SRT (`HH:MM:SS,mmm`) atau WebVTT (`HH:MM:SS.mmm` / `MM:SS.mmm`) menjadi detik.
+/// Mengurai timestamp SRT (`HH:MM:SS,mmm`), WebVTT (`HH:MM:SS.mmm` / `MM:SS.mmm`),
+/// atau ASS (`H:MM:SS.cc`) menjadi detik.
 pub fn parse_timestamp_sec(raw: &str) -> Option<f64> {
     let clean = raw
         .trim()
@@ -153,7 +154,93 @@ pub fn parse_timestamp_sec(raw: &str) -> Option<f64> {
     }
 }
 
-/// Mengurai konten berkas `.srt` atau `.vtt` menjadi daftar `CaptionEntry`.
+/// Mengurai satu cue SRT/VTT (termasuk tag timestamp inline WebVTT `<HH:MM:SS.mmm>` dan tag `<c>`/`<i>`)
+/// menjadi daftar `WordTimestamp`.
+fn parse_vtt_cue_words(start_sec: f64, end_sec: f64, raw_text: &str) -> Vec<WordTimestamp> {
+    let mut segments: Vec<(f64, String)> = Vec::new();
+    let mut cur_start = start_sec;
+    let mut cur_buf = String::new();
+    let mut has_inline_ts = false;
+
+    let bytes = raw_text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if let Some(rel_end) = raw_text[i + 1..].find('>') {
+                let inner = &raw_text[i + 1..i + 1 + rel_end];
+                if let Some(ts) = parse_timestamp_sec(inner) {
+                    has_inline_ts = true;
+                    let trimmed = cur_buf.trim().to_string();
+                    if !trimmed.is_empty() {
+                        segments.push((cur_start, trimmed));
+                    }
+                    cur_buf.clear();
+                    cur_start = ts.clamp(start_sec, end_sec);
+                }
+                // Tag markup VTT/SRT lain (<c>, </c>, <i>, <b>, <v ...>) diabaikan bersih
+                i = i + 1 + rel_end + 1;
+                continue;
+            }
+        }
+        if let Some(ch) = raw_text[i..].chars().next() {
+            cur_buf.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let tail = cur_buf.trim().to_string();
+    if !tail.is_empty() {
+        segments.push((cur_start, tail));
+    }
+
+    if segments.is_empty() {
+        return Vec::new();
+    }
+
+    if !has_inline_ts {
+        let joined = segments
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect::<Vec<_>>()
+            .join(" ");
+        return entries_to_word_timestamps(&[CaptionEntry {
+            start_sec,
+            end_sec,
+            text: joined,
+        }]);
+    }
+
+    let mut out = Vec::new();
+    for idx in 0..segments.len() {
+        let seg_start = segments[idx].0;
+        let seg_end = segments
+            .get(idx + 1)
+            .map(|(next_t, _)| (*next_t).max(seg_start + 0.04))
+            .unwrap_or(end_sec)
+            .max(seg_start + 0.04);
+        let words: Vec<&str> = segments[idx].1.split_whitespace().collect();
+        if words.is_empty() {
+            continue;
+        }
+        if words.len() == 1 {
+            out.push(WordTimestamp {
+                word: words[0].to_string(),
+                start_sec: seg_start,
+                end_sec: seg_end,
+            });
+        } else {
+            out.extend(entries_to_word_timestamps(&[CaptionEntry {
+                start_sec: seg_start,
+                end_sec: seg_end,
+                text: words.join(" "),
+            }]));
+        }
+    }
+    out
+}
+
+/// Mengurai konten berkas `.srt` atau `.vtt` menjadi daftar `CaptionEntry` (teks bersih tanpa tag markup).
 pub fn parse_srt_or_vtt(input: &str) -> Vec<CaptionEntry> {
     let normalized = input
         .trim_start_matches('\u{feff}')
@@ -190,9 +277,11 @@ pub fn parse_srt_or_vtt(input: &str) -> Vec<CaptionEntry> {
         if end_sec <= start_sec {
             continue;
         }
-        let text = lines[arrow_idx + 1..]
-            .join(" ")
-            .split_whitespace()
+        let raw_text = lines[arrow_idx + 1..].join(" ");
+        let words = parse_vtt_cue_words(start_sec, end_sec, &raw_text);
+        let text = words
+            .into_iter()
+            .map(|w| w.word)
             .collect::<Vec<_>>()
             .join(" ");
         if !text.is_empty() {
@@ -204,6 +293,297 @@ pub fn parse_srt_or_vtt(input: &str) -> Vec<CaptionEntry> {
         }
     }
     out
+}
+
+/// Mengurai konten `.srt` atau `.vtt` langsung menjadi `WordTimestamp` dengan mempertahankan
+/// timestamp per-kata inline WebVTT (`<00:00:01.200>`) bila tersedia.
+pub fn parse_srt_or_vtt_words(input: &str) -> Vec<WordTimestamp> {
+    let normalized = input
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+
+    let mut out = Vec::new();
+    for block in normalized.split("\n\n") {
+        let lines: Vec<&str> = block
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.is_empty() || lines[0].starts_with("WEBVTT") || lines[0].starts_with("NOTE") {
+            continue;
+        }
+        let Some(arrow_idx) = lines.iter().position(|l| l.contains("-->")) else {
+            continue;
+        };
+        let timing_line = lines[arrow_idx];
+        let mut halves = timing_line.split("-->");
+        let Some(start_raw) = halves.next() else {
+            continue;
+        };
+        let Some(end_raw) = halves.next() else {
+            continue;
+        };
+        let Some(start_sec) = parse_timestamp_sec(start_raw) else {
+            continue;
+        };
+        let Some(end_sec) = parse_timestamp_sec(end_raw) else {
+            continue;
+        };
+        if end_sec <= start_sec {
+            continue;
+        }
+        let raw_text = lines[arrow_idx + 1..].join(" ");
+        out.extend(parse_vtt_cue_words(start_sec, end_sec, &raw_text));
+    }
+    out
+}
+
+/// Ekstrak durasi karaoke (detik) atau offset absolut `\kt` dari blok override ASS `{...}`.
+/// Mengembalikan `(karaoke_dur_sec, karaoke_abs_offset_sec)`.
+fn parse_ass_override_karaoke(block: &str) -> (Option<f64>, Option<f64>) {
+    let mut dur_sec: Option<f64> = None;
+    let mut kt_sec: Option<f64> = None;
+
+    for tag in block.split('\\').skip(1) {
+        let (kind, rest) = if let Some(r) = tag.strip_prefix("kf") {
+            ("dur", r)
+        } else if let Some(r) = tag.strip_prefix("ko") {
+            ("dur", r)
+        } else if let Some(r) = tag.strip_prefix("kt") {
+            ("kt", r)
+        } else if let Some(r) = tag.strip_prefix('k') {
+            ("dur", r)
+        } else if let Some(r) = tag.strip_prefix('K') {
+            ("dur", r)
+        } else {
+            continue;
+        };
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(cs) = digits.parse::<f64>() {
+            match kind {
+                "dur" => dur_sec = Some(cs * 0.01),
+                "kt" => kt_sec = Some(cs * 0.01),
+                _ => {}
+            }
+        }
+    }
+    (dur_sec, kt_sec)
+}
+
+/// Mengurai satu baris teks `Dialogue:` ASS beserta tag karaoke `\k`/`\kf`/`\ko`/`\K`/`\kt`
+/// menjadi daftar `WordTimestamp`.
+fn parse_ass_dialogue_words(start_sec: f64, end_sec: f64, raw_text: &str) -> Vec<WordTimestamp> {
+    // Ganti newline/non-breaking space ASS dengan spasi biasa
+    let cleaned_newlines = raw_text
+        .replace("\\N", " ")
+        .replace("\\n", " ")
+        .replace("\\h", " ");
+
+    // Pecah menjadi token (karaoke_dur, kt_offset, teks_polos)
+    struct AssToken {
+        dur: Option<f64>,
+        kt: Option<f64>,
+        text: String,
+    }
+    let mut tokens: Vec<AssToken> = Vec::new();
+    let mut cur_dur: Option<f64> = None;
+    let mut cur_kt: Option<f64> = None;
+    let mut cur_text = String::new();
+    let mut has_karaoke = false;
+
+    let bytes = cleaned_newlines.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            if let Some(rel_end) = cleaned_newlines[i + 1..].find('}') {
+                let inner = &cleaned_newlines[i + 1..i + 1 + rel_end];
+                let (k_dur, k_kt) = parse_ass_override_karaoke(inner);
+                if k_dur.is_some() || k_kt.is_some() {
+                    has_karaoke = true;
+                    if !cur_text.is_empty() || cur_dur.is_some() || cur_kt.is_some() {
+                        tokens.push(AssToken {
+                            dur: cur_dur,
+                            kt: cur_kt,
+                            text: std::mem::take(&mut cur_text),
+                        });
+                    }
+                    cur_dur = k_dur;
+                    cur_kt = k_kt;
+                }
+                i = i + 1 + rel_end + 1;
+                continue;
+            }
+        }
+        if let Some(ch) = cleaned_newlines[i..].chars().next() {
+            cur_text.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if !cur_text.is_empty() || cur_dur.is_some() || cur_kt.is_some() {
+        tokens.push(AssToken {
+            dur: cur_dur,
+            kt: cur_kt,
+            text: cur_text,
+        });
+    }
+
+    if !has_karaoke {
+        let plain = tokens
+            .into_iter()
+            .map(|t| t.text)
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if plain.is_empty() {
+            return Vec::new();
+        }
+        return entries_to_word_timestamps(&[CaptionEntry {
+            start_sec,
+            end_sec,
+            text: plain,
+        }]);
+    }
+
+    // Gabungkan suku kata yang menyambung dalam satu kata (tanpa spasi di batas token)
+    let mut out: Vec<WordTimestamp> = Vec::new();
+    let mut cursor = start_sec;
+    let mut prev_ended_with_space = true;
+
+    for tok in tokens {
+        if let Some(kt) = tok.kt {
+            cursor = (start_sec + kt).clamp(start_sec, end_sec);
+        }
+        let tok_start = cursor;
+        let tok_end = match tok.dur {
+            Some(d) => (cursor + d).min(end_sec).max(tok_start),
+            None => tok_start,
+        };
+        cursor = tok_end;
+
+        if tok.text.is_empty() {
+            continue;
+        }
+
+        let starts_with_space = tok.text.chars().next().is_some_and(char::is_whitespace);
+        let ends_with_space = tok.text.chars().last().is_some_and(char::is_whitespace);
+        let parts: Vec<&str> = tok.text.split_whitespace().collect();
+        if parts.is_empty() {
+            prev_ended_with_space = true;
+            continue;
+        }
+
+        let span_end = tok_end.max(tok_start + 0.04);
+        if parts.len() == 1 {
+            if !prev_ended_with_space && !starts_with_space {
+                if let Some(last) = out.last_mut() {
+                    last.word.push_str(parts[0]);
+                    last.end_sec = last.end_sec.max(span_end);
+                    prev_ended_with_space = ends_with_space;
+                    continue;
+                }
+            }
+            out.push(WordTimestamp {
+                word: parts[0].to_string(),
+                start_sec: tok_start,
+                end_sec: span_end,
+            });
+        } else {
+            let sub_words = entries_to_word_timestamps(&[CaptionEntry {
+                start_sec: tok_start,
+                end_sec: span_end,
+                text: parts.join(" "),
+            }]);
+            for (idx, sw) in sub_words.into_iter().enumerate() {
+                if idx == 0 && !prev_ended_with_space && !starts_with_space {
+                    if let Some(last) = out.last_mut() {
+                        last.word.push_str(&sw.word);
+                        last.end_sec = last.end_sec.max(sw.end_sec);
+                        continue;
+                    }
+                }
+                out.push(sw);
+            }
+        }
+        prev_ended_with_space = ends_with_space;
+    }
+
+    out
+}
+
+/// Mengurai konten berkas `.ass` / `.ssa` (Advanced SubStation Alpha) menjadi `WordTimestamp`
+/// dengan dukungan penuh tag karaoke `\k`, `\kf`, `\ko`, `\K`, dan `\kt`.
+pub fn parse_ass_to_words(input: &str) -> Vec<WordTimestamp> {
+    let normalized = input
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+
+    let mut in_events = false;
+    let mut start_idx: usize = 1;
+    let mut end_idx: usize = 2;
+    let mut text_idx: usize = 9;
+    let mut out = Vec::new();
+
+    for raw_line in normalized.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_events = line.eq_ignore_ascii_case("[Events]");
+            continue;
+        }
+        if in_events {
+            if let Some(fmt) = line.strip_prefix("Format:") {
+                for (idx, col) in fmt.split(',').enumerate() {
+                    match col.trim().to_ascii_lowercase().as_str() {
+                        "start" => start_idx = idx,
+                        "end" => end_idx = idx,
+                        "text" => text_idx = idx,
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+        }
+        if let Some(rest) = line.strip_prefix("Dialogue:") {
+            let fields: Vec<&str> = rest.splitn(text_idx + 1, ',').collect();
+            if fields.len() <= text_idx {
+                continue;
+            }
+            let Some(start_sec) = parse_timestamp_sec(fields[start_idx]) else {
+                continue;
+            };
+            let Some(end_sec) = parse_timestamp_sec(fields[end_idx]) else {
+                continue;
+            };
+            if end_sec <= start_sec {
+                continue;
+            }
+            out.extend(parse_ass_dialogue_words(start_sec, end_sec, fields[text_idx]));
+        }
+    }
+
+    out
+}
+
+/// Mendeteksi otomatis format berkas subtitle (`.ass`/`.ssa`, `.vtt` dengan/tanpa timestamp per kata,
+/// atau `.srt`) dan mengembalikannya sebagai `WordTimestamp`.
+pub fn parse_subtitle_to_words(input: &str) -> Vec<WordTimestamp> {
+    if input.contains("Dialogue:") || input.contains("[Events]") {
+        let ass = parse_ass_to_words(input);
+        if !ass.is_empty() {
+            return ass;
+        }
+    }
+    if input.contains("-->") {
+        return parse_srt_or_vtt_words(input);
+    }
+    Vec::new()
 }
 
 /// Memecah daftar `CaptionEntry` menjadi `WordTimestamp` berbobot panjang karakter untuk karaoke.
@@ -257,16 +637,16 @@ pub fn script_to_word_timestamps(
     }])
 }
 
-/// Otomatis mendeteksi apakah input berupa SRT/VTT atau naskah biasa, lalu mengembalikan `WordTimestamp`.
+/// Otomatis mendeteksi apakah input berupa ASS, SRT/VTT, atau naskah biasa, lalu mengembalikan `WordTimestamp`.
 pub fn parse_input_to_words(
     input: &str,
     start_sec: f64,
     duration_sec: f64,
 ) -> Vec<WordTimestamp> {
-    if input.contains("-->") {
-        let entries = parse_srt_or_vtt(input);
-        if !entries.is_empty() {
-            return entries_to_word_timestamps(&entries);
+    if input.contains("Dialogue:") || input.contains("[Events]") || input.contains("-->") {
+        let sub_words = parse_subtitle_to_words(input);
+        if !sub_words.is_empty() {
+            return sub_words;
         }
     }
     script_to_word_timestamps(input, start_sec, duration_sec)
@@ -280,7 +660,7 @@ pub fn is_caption_clip(clip: &Rona) -> bool {
     matches!(&clip.body, RonaBody::Text(doc) if doc.spans.iter().any(|s| s.timing.is_some()))
 }
 
-/// Membangun klip subtitle karaoke dari daftar `WordTimestamp` dan menambahkannya ke Track 0 (Overlay/Teks).
+/// Menambahkan (atau mengganti) klip-klip subtitle karaoke ke Track 0 (Elemen/Teks) pada `ReelWorkspace`.
 pub fn apply_caption_clips(
     workspace: &mut ReelWorkspace,
     words: &[WordTimestamp],
@@ -293,13 +673,15 @@ pub fn apply_caption_clips(
         return 0;
     }
     for clip in &mut clips {
-        let preview = match &clip.body {
-            RonaBody::Text(doc) => {
-                let txt = doc.plain_text();
-                let short: String = txt.chars().take(24).collect();
-                short
-            }
-            _ => String::new(),
+        let preview: String = match &clip.body {
+            RonaBody::Text(doc) => doc
+                .plain_text()
+                .chars()
+                .take(26)
+                .collect::<String>()
+                .trim()
+                .to_string(),
+            _ => clip.name.clone(),
         };
         clip.name = format!("{CAPTION_CLIP_PREFIX}{preview}");
     }
@@ -331,17 +713,16 @@ pub fn restyle_caption_clips(workspace: &mut ReelWorkspace, style: &CaptionStyle
                 doc.stroke = style.stroke.clone();
                 doc.wrap_width = style.wrap_width;
                 for span in &mut doc.spans {
-                    if span.timing.is_some() {
-                        span.fill = Some(Bindable::static_val(style.base_fill.clone()));
-                        span.active_style = Some(SpanActiveStyle {
-                            fill: Some(style.active_fill.clone()),
-                            highlight: style.active_highlight.clone(),
-                            scale: Some(style.active_scale),
-                        });
-                    }
+                    span.fill = Some(Bindable::Static(style.base_fill.clone()));
+                    span.active_style = Some(SpanActiveStyle {
+                        fill: Some(style.active_fill.clone()),
+                        highlight: style.active_highlight.clone(),
+                        scale: Some(style.active_scale),
+                        ..Default::default()
+                    });
                 }
+                updated += 1;
             }
-            updated += 1;
         }
     }
     updated
@@ -352,8 +733,9 @@ fn format_srt_time(sec: f64) -> String {
     let ms = total_ms % 1000;
     let total_s = total_ms / 1000;
     let s = total_s % 60;
-    let m = (total_s / 60) % 60;
-    let h = total_s / 3600;
+    let total_m = total_s / 60;
+    let m = total_m % 60;
+    let h = total_m / 60;
     format!("{h:02}:{m:02}:{s:02},{ms:03}")
 }
 
@@ -362,37 +744,33 @@ pub fn export_captions_to_srt(workspace: &ReelWorkspace) -> String {
     let Some(track0) = workspace.track(0) else {
         return String::new();
     };
-    let mut clips: Vec<&Rona> = track0
+    let mut items: Vec<(f64, f64, String)> = track0
         .children
         .iter()
         .filter(|c| is_caption_clip(c))
+        .filter_map(|c| {
+            let RonaBody::Text(doc) = &c.body else {
+                return None;
+            };
+            let text = doc.plain_text().trim().to_string();
+            if text.is_empty() {
+                return None;
+            }
+            let start = c.timing.start;
+            let end = start + crate::clip_duration(c);
+            Some((start, end, text))
+        })
         .collect();
-    if clips.is_empty() {
-        clips = track0
-            .children
-            .iter()
-            .filter(|c| matches!(c.body, RonaBody::Text(_)))
-            .collect();
-    }
-    clips.sort_by(|a, b| a.timing.start.total_cmp(&b.timing.start));
+    items.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     let mut out = String::new();
-    for (idx, clip) in clips.iter().enumerate() {
-        let text = match &clip.body {
-            RonaBody::Text(doc) => doc.plain_text(),
-            _ => continue,
-        };
-        if text.trim().is_empty() {
-            continue;
-        }
-        let start = clip.timing.start.max(0.0);
-        let end = start + crate::clip_duration(clip).max(0.2);
+    for (idx, (start, end, text)) in items.into_iter().enumerate() {
         out.push_str(&format!(
             "{}\n{} --> {}\n{}\n\n",
             idx + 1,
             format_srt_time(start),
             format_srt_time(end),
-            text.trim()
+            text
         ));
     }
     out
@@ -408,17 +786,61 @@ mod tests {
         let entries = parse_srt_or_vtt(srt);
         assert_eq!(entries.len(), 2);
         assert!((entries[0].start_sec - 0.5).abs() < 1e-6);
-        assert_eq!(entries[1].text, "Subtitle karaoke");
-
+        assert!((entries[0].end_sec - 2.0).abs() < 1e-6);
         let words = entries_to_word_timestamps(&entries);
         assert_eq!(words.len(), 5);
         assert_eq!(words[0].word, "Halo");
-        assert!((words[2].end_sec - 2.0).abs() < 1e-6);
+        assert_eq!(words[4].word, "karaoke");
 
         let vtt = "WEBVTT\n\n00:01.000 --> 00:02.500\nCepat dan rapi\n";
         let vtt_entries = parse_srt_or_vtt(vtt);
         assert_eq!(vtt_entries.len(), 1);
         assert!((vtt_entries[0].start_sec - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_vtt_inline_per_word_timestamps() {
+        let vtt = "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHalo <00:00:01.400><c>dunia</c> <00:00:02.200><c.yellow>Rona</c>\n";
+        let words = parse_subtitle_to_words(vtt);
+        assert_eq!(words.len(), 3);
+        assert_eq!(words[0].word, "Halo");
+        assert!((words[0].start_sec - 1.0).abs() < 1e-6);
+        assert!((words[0].end_sec - 1.4).abs() < 1e-6);
+        assert_eq!(words[1].word, "dunia");
+        assert!((words[1].start_sec - 1.4).abs() < 1e-6);
+        assert!((words[1].end_sec - 2.2).abs() < 1e-6);
+        assert_eq!(words[2].word, "Rona");
+        assert!((words[2].start_sec - 2.2).abs() < 1e-6);
+        assert!((words[2].end_sec - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_ass_dialogue_with_karaoke_tags_and_plain_fallback() {
+        let ass = "\
+[Script Info]
+Title: Test
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\k50}Ha{\\k30}lo {\\kf70}dunia {\\ko50}Rona
+Dialogue: 0,0:00:03.50,0:00:05.00,Default,,0,0,0,,{\\an8}Baris satu\\NBaris, dua
+";
+        let words = parse_input_to_words(ass, 0.0, 5.0);
+        assert_eq!(words.len(), 7);
+        // Suku kata Ha + lo digabung menjadi satu kata "Halo" dengan total 0.80 dtk (1.00..1.80)
+        assert_eq!(words[0].word, "Halo");
+        assert!((words[0].start_sec - 1.0).abs() < 1e-6);
+        assert!((words[0].end_sec - 1.8).abs() < 1e-6);
+        assert_eq!(words[1].word, "dunia");
+        assert!((words[1].start_sec - 1.8).abs() < 1e-6);
+        assert!((words[1].end_sec - 2.5).abs() < 1e-6);
+        assert_eq!(words[2].word, "Rona");
+        assert!((words[2].start_sec - 2.5).abs() < 1e-6);
+        assert!((words[2].end_sec - 3.0).abs() < 1e-6);
+        // Baris tanpa tag karaoke tetap dibersihkan override-nya & koma di teks terjaga
+        assert_eq!(words[3].word, "Baris");
+        assert_eq!(words[5].word, "Baris,");
+        assert_eq!(words[6].word, "dua");
     }
 
     #[test]

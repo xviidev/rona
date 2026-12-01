@@ -1498,35 +1498,12 @@ pub fn show(
                 let mut ry_off = 0.0_f32;
                 let (bw, bh) = match &clip.body {
                     RonaBody::Text(doc) => {
-                        let shown = doc.plain_text();
-                        let fam = doc.font_family.as_str();
                         let font_bufs = font_bufs_opt.get_or_insert_with(|| {
                             cached_workspace_font_bytes(workspace)
                         });
                         let font_refs: Vec<&[u8]> =
                             font_bufs.iter().map(|v| v.as_slice()).collect();
-                        let m = rona_render::measure_text_layout(
-                            &rona_render::TextStyleSpec {
-                                text: &shown,
-                                font_family: if fam.trim().is_empty() { "Default" } else { fam },
-                                font_size: doc.font_size,
-                                line_height: doc.line_height,
-                                font_weight: doc.font_weight,
-                                italic: doc.italic,
-                                align: doc.align,
-                                wrap_width: doc.wrap_width,
-                                color_rgba: [255, 255, 255, 255],
-                            },
-                            &font_refs,
-                        );
-                        let (bg_px, bg_py) = doc
-                            .background
-                            .as_ref()
-                            .map(|bg| (bg.padding_x * 2.0, bg.padding_y * 2.0))
-                            .unwrap_or((16.0, 12.0));
-                        let st_pad = doc.stroke.as_ref().map(|s| s.width * 2.0).unwrap_or(0.0);
-                        let w = (m.width.max(doc.font_size * 0.6) + bg_px + st_pad).max(64.0);
-                        let h = (m.height.max(doc.font_size) + bg_py + st_pad).max(32.0);
+                        let (w, h) = rona_render::measure_text_doc_bounds(doc, &font_refs);
                         (
                             w * tf.scale_x.abs() * px_ratio,
                             h * tf.scale_y.abs() * px_ratio,
@@ -3028,33 +3005,10 @@ fn collect_unified_interactables(
                     (full_w, full_h)
                 }
                 RonaBody::Text(doc) => {
-                    let shown = doc.plain_text();
-                    let fam = doc.font_family.as_str();
                     let font_bufs = font_bufs_opt
                         .get_or_insert_with(|| cached_workspace_font_bytes(workspace));
                     let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
-                    let m = rona_render::measure_text_layout(
-                        &rona_render::TextStyleSpec {
-                            text: &shown,
-                            font_family: if fam.trim().is_empty() { "Default" } else { fam },
-                            font_size: doc.font_size,
-                            line_height: doc.line_height,
-                            font_weight: doc.font_weight,
-                            italic: doc.italic,
-                            align: doc.align,
-                            wrap_width: doc.wrap_width,
-                            color_rgba: [255, 255, 255, 255],
-                        },
-                        &font_refs,
-                    );
-                    let (bg_px, bg_py) = doc
-                        .background
-                        .as_ref()
-                        .map(|bg| (bg.padding_x * 2.0, bg.padding_y * 2.0))
-                        .unwrap_or((16.0, 12.0));
-                    let st_pad = doc.stroke.as_ref().map(|s| s.width * 2.0).unwrap_or(0.0);
-                    let w = (m.width.max(doc.font_size * 0.6) + bg_px + st_pad).max(64.0);
-                    let h = (m.height.max(doc.font_size) + bg_py + st_pad).max(32.0);
+                    let (w, h) = rona_render::measure_text_doc_bounds(doc, &font_refs);
                     (
                         w * tf.scale_x.abs() * px_ratio,
                         h * tf.scale_y.abs() * px_ratio,

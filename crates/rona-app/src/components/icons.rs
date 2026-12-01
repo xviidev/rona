@@ -65,6 +65,7 @@ pub enum Icon {
     LayoutTemplate,
     Volume2,
     Info,
+    CirclePlay,
 }
 
 impl Icon {
@@ -138,6 +139,7 @@ impl Icon {
             Self::LayoutTemplate => egui::include_image!("../../assets/icons/layout-template.svg"),
             Self::Volume2 => egui::include_image!("../../assets/icons/volume-2.svg"),
             Self::Info => egui::include_image!("../../assets/icons/info.svg"),
+            Self::CirclePlay => egui::include_image!("../../assets/icons/circle-play.svg"),
         }
     }
 

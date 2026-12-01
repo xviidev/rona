@@ -1,4 +1,3 @@
-use crate::components::button::subtle_button;
 use crate::components::color_picker::color_picker_field_rgba;
 use crate::components::icons::Icon;
 use crate::components::input::{
@@ -11,8 +10,8 @@ use crate::state::ReelActions;
 use crate::theme;
 use egui::RichText;
 use rona_core::{
-    Bindable, CaptionStyle, Paint, Rona, RonaBody, SpanActiveStyle, StrokeAlign, StrokeSpec,
-    TextAlign, TextBackground, TextBackgroundMode, TextSpan,
+    Bindable, CaptionStyle, DropShadow, Paint, Rona, RonaBody, SpanActiveStyle, StrokeAlign,
+    StrokeSpec, TextAlign, TextBackground, TextBackgroundMode, TextSpan,
 };
 use rona_reel::ReelWorkspace;
 
@@ -25,8 +24,48 @@ const WEIGHT_CHOICES: &[(u16, &str)] = &[
     (900, "Black (900)"),
 ];
 
+/// Bangun `CaptionStyle` dari klip Subtitle aktif untuk diterapkan ke semua klip subtitle di proyek.
+pub(super) fn caption_style_from_clip(clip: &Rona, workspace: &ReelWorkspace) -> Option<CaptionStyle> {
+    let RonaBody::Text(doc) = &clip.body else {
+        return None;
+    };
+    let active_hex = doc
+        .spans
+        .iter()
+        .find_map(|s| s.active_style.as_ref()?.fill.as_ref())
+        .map(|p| p.primary_hex().to_string())
+        .unwrap_or_else(|| "#FFE600".to_string());
+    let pill_paint = doc
+        .spans
+        .iter()
+        .find_map(|s| s.active_style.as_ref()?.highlight.clone());
+    let active_scale = doc
+        .spans
+        .iter()
+        .find_map(|s| s.active_style.as_ref()?.scale)
+        .unwrap_or(1.1);
+    let (cw, _) = workspace
+        .root
+        .canvas
+        .as_ref()
+        .map(|c| (c.width, c.height))
+        .unwrap_or((1080, 1920));
+    Some(CaptionStyle {
+        font_family: doc.font_family.clone(),
+        font_size: doc.font_size,
+        font_weight: doc.font_weight,
+        base_fill: doc.fill.clone(),
+        active_fill: Paint::Solid(active_hex),
+        active_highlight: pill_paint,
+        active_scale,
+        wrap_width: doc.wrap_width.or(Some((cw as f32 * 0.84).max(320.0))),
+        stroke: doc.stroke.clone(),
+        y_offset: clip.placement.y,
+    })
+}
+
 /// Tab Teks di panel kanan: khusus mengedit isi teks, Tipografi, Warna (termasuk karaoke & border Tengah/Dalam/Luar),
-/// dan Latar Belakang untuk klip Teks maupun Subtitle.
+/// Latar Belakang, dan Bayangan untuk klip Teks maupun Subtitle.
 pub(super) fn show(
     ui: &mut egui::Ui,
     _avail_w: f32,
@@ -230,7 +269,6 @@ pub(super) fn show(
         .iter()
         .find_map(|s| s.active_style.as_ref()?.scale)
         .unwrap_or(1.1);
-    let mut apply_all_subtitles = false;
 
     panel_section(
         ui,
@@ -343,10 +381,6 @@ pub(super) fn show(
                     changed = true;
                 }
             }
-
-            if is_subtitle && subtle_button(ui, "Terapkan Gaya ke Semua Subtitle") {
-                apply_all_subtitles = true;
-            }
         },
     );
 
@@ -363,8 +397,8 @@ pub(super) fn show(
                 if has_bg {
                     doc.background = Some(TextBackground {
                         paint: Paint::Solid("#000000B0".to_string()),
-                        padding_x: 16.0,
-                        padding_y: 8.0,
+                        padding_x: 10.0,
+                        padding_y: 5.0,
                         corner_radius: 10.0,
                         mode: TextBackgroundMode::Box,
                     });
@@ -428,33 +462,94 @@ pub(super) fn show(
         },
     );
 
-    if changed {
-        actions.update_text_clip = Some((t_idx, clip.id, text_val, RonaBody::Text(doc.clone())));
-    }
+    // 5. Section Bayangan (Drop Shadow)
+    let mut drop_shadow = clip.style.drop_shadows.first().cloned();
+    let mut shadow_changed = false;
+    panel_section(
+        ui,
+        (clip.id, "sec_text_shadow"),
+        "Bayangan",
+        drop_shadow.is_some(),
+        |_| {},
+        |ui| {
+            let mut has_shadow = drop_shadow.is_some();
+            if switch_row(ui, (clip.id, "right_text_sh_sw"), "Aktifkan Bayangan", &mut has_shadow) {
+                if has_shadow {
+                    drop_shadow = Some(DropShadow {
+                        color: "#000000B0".to_string(),
+                        offset_x: 0.0,
+                        offset_y: 6.0,
+                        blur: 12.0,
+                        spread: 0.0,
+                    });
+                } else {
+                    drop_shadow = None;
+                }
+                shadow_changed = true;
+            }
+            if let Some(sh) = drop_shadow.as_mut() {
+                if let Some(nh) = color_picker_field_rgba(
+                    ui,
+                    (clip.id, "right_text_sh_col"),
+                    "Warna Bayangan",
+                    &sh.color,
+                ) {
+                    sh.color = nh;
+                    shadow_changed = true;
+                }
+                if compact_number_row(
+                    ui,
+                    "Offset X",
+                    &mut sh.offset_x,
+                    -120.0..=120.0,
+                    1.0,
+                    "px",
+                    UnitPlacement::End,
+                    0,
+                ) {
+                    shadow_changed = true;
+                }
+                if compact_number_row(
+                    ui,
+                    "Offset Y",
+                    &mut sh.offset_y,
+                    -120.0..=120.0,
+                    1.0,
+                    "px",
+                    UnitPlacement::End,
+                    0,
+                ) {
+                    shadow_changed = true;
+                }
+                if stacked_slider_row(ui, "Blur", &mut sh.blur, 0.0..=64.0, " px", 0) {
+                    shadow_changed = true;
+                }
+                if compact_number_row(
+                    ui,
+                    "Sebaran",
+                    &mut sh.spread,
+                    -24.0..=48.0,
+                    0.5,
+                    "px",
+                    UnitPlacement::End,
+                    1,
+                ) {
+                    shadow_changed = true;
+                }
+            }
+        },
+    );
 
-    if apply_all_subtitles {
-        let (cw, _) = workspace
-            .root
-            .canvas
-            .as_ref()
-            .map(|c| (c.width, c.height))
-            .unwrap_or((1080, 1920));
-        let cap_style = CaptionStyle {
-            font_family: doc.font_family.clone(),
-            font_size: doc.font_size,
-            font_weight: doc.font_weight,
-            base_fill: doc.fill.clone(),
-            active_fill: Paint::Solid(active_hex),
-            active_highlight: if use_active_pill {
-                Some(Paint::Solid(pill_hex))
-            } else {
-                None
-            },
-            active_scale,
-            wrap_width: doc.wrap_width.or(Some((cw as f32 * 0.84).max(320.0))),
-            stroke: doc.stroke.clone(),
-            y_offset: clip.placement.y,
-        };
-        actions.restyle_all_subtitles = Some(cap_style);
+    if changed {
+        actions.update_text_clip = Some((t_idx, clip.id, text_val, RonaBody::Text(doc)));
+    }
+    if shadow_changed {
+        actions.set_clip_shadows_stroke = Some((
+            t_idx,
+            clip.id,
+            drop_shadow,
+            clip.style.inner_shadows.first().cloned(),
+            clip.style.strokes.first().cloned(),
+        ));
     }
 }

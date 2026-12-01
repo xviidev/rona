@@ -104,8 +104,7 @@ fn show_text_templates_tab(ui: &mut egui::Ui, actions: &mut ReelActions) {
                         },
                     );
                     if resp.clicked() {
-                        actions.add_text_preset =
-                            Some((pkg.manifest.name.clone(), pkg.root.body.clone()));
+                        actions.add_text_preset = Some(pkg.clone());
                     }
                 }
             });
@@ -220,7 +219,7 @@ fn show_subtitle_tab(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut
                     Vec2::new(cols[0].available_width(), 28.0),
                     egui::Button::image_and_text(
                         Icon::Upload.image(12.0, theme::FOREGROUND),
-                        RichText::new("Impor .SRT")
+                        RichText::new("Impor Subtitle")
                             .size(11.0)
                             .color(theme::FOREGROUND),
                     )
@@ -258,19 +257,21 @@ fn show_subtitle_tab(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut
         });
 
         ui.label(
-            RichText::new("Tempel naskah atau isi SRT/VTT:")
+            RichText::new("Tempel naskah atau isi SRT / VTT / ASS:")
                 .size(10.5)
                 .color(theme::MUTED_FOREGROUND),
         );
         ui.add(
             egui::TextEdit::multiline(&mut draft.input_text)
-                .hint_text("Ketik naskah atau tempel teks .srt di sini...")
+                .hint_text("Ketik naskah atau tempel .srt / .vtt / .ass di sini...")
                 .desired_rows(5)
                 .desired_width(ui.available_width()),
         );
 
-        let is_srt = draft.input_text.contains("-->");
-        if !is_srt {
+        let has_timestamps = draft.input_text.contains("-->")
+            || draft.input_text.contains("Dialogue:")
+            || draft.input_text.contains("[Events]");
+        if !has_timestamps {
             stacked_slider_row(ui, "Mulai", &mut draft.start_sec, 0.0..=120.0, " dtk", 1);
             stacked_slider_row(
                 ui,

@@ -2546,12 +2546,11 @@ impl RonaApp {
         }
         if let Some((max_words, cap_style, replace_existing)) = actions.import_srt_file {
             if let Some(path) = rfd::FileDialog::new()
-                .add_filter("Subtitle (SRT / VTT)", &["srt", "vtt"])
+                .add_filter("Subtitle (SRT / VTT / ASS)", &["srt", "vtt", "ass", "ssa"])
                 .pick_file()
             {
                 if let Ok(raw) = std::fs::read_to_string(&path) {
-                    let entries = rona_reel::parse_srt_or_vtt(&raw);
-                    let words = rona_reel::entries_to_word_timestamps(&entries);
+                    let words = rona_reel::parse_subtitle_to_words(&raw);
                     let added = rona_reel::apply_caption_clips(
                         &mut self.workspace,
                         &words,
@@ -2752,17 +2751,85 @@ impl RonaApp {
             self.workspace = ReelWorkspace::default();
             self.status_text = "Proyek Rona baru dibuat".into();
         }
-        if let Some((text, body)) = actions.add_text_preset {
-            let mut clip = rona_reel::new_text_clip(text, body, 3.0);
+        if let Some(pkg) = actions.add_text_preset {
+            let (cw, ch) = self
+                .workspace
+                .root
+                .canvas
+                .as_ref()
+                .map(|c| (c.width as f32, c.height as f32))
+                .unwrap_or((1080.0, 1920.0));
+            let dur = pkg.root.timing.duration.unwrap_or(3.0).max(0.5);
+            let mut clip = rona_reel::new_text_clip(pkg.manifest.name.clone(), pkg.root.body.clone(), dur);
             clip.timing.start = self.workspace.current_time;
+            let mut pl = pkg.root.placement.clone();
+            if pl.x_ratio.is_some() || pl.y_ratio.is_some() {
+                let (rx, ry) = pl.resolve_offset_in(cw, ch);
+                if pl.x_ratio.is_some() {
+                    pl.x += rx;
+                    pl.x_ratio = None;
+                }
+                if pl.y_ratio.is_some() {
+                    pl.y += ry;
+                    pl.y_ratio = None;
+                }
+            }
+            clip.placement = pl;
+            clip.style = pkg.root.style.clone();
+            clip.anim = pkg.root.anim.clone();
             let cid = clip.id;
             if let Some(track) = self.workspace.track_mut(0) {
                 track.children.push(clip);
                 self.workspace.recalculate_duration();
                 self.workspace.selected_track = 0;
                 self.workspace.selected_clip_id = Some(cid);
-                self.status_text = "Teks ditambahkan ke timeline".into();
+                self.status_text = format!("Template teks '{}' ditambahkan", pkg.manifest.name);
             }
+            let cur_t = self.workspace.current_time;
+            self.render_current_frame(ctx, cur_t);
+        }
+        if let Some((track_idx, clip_id, pkg)) = actions.apply_text_template {
+            let (cw, ch) = self
+                .workspace
+                .root
+                .canvas
+                .as_ref()
+                .map(|c| (c.width as f32, c.height as f32))
+                .unwrap_or((1080.0, 1920.0));
+            let cur_t = self.workspace.current_time;
+            if let Some(track) = self.workspace.track_mut(track_idx) {
+                if let Some(clip) = track.children.iter_mut().find(|c| c.id == clip_id) {
+                    if let rona_core::RonaBody::Text(tpl_doc) = &pkg.root.body {
+                        let cur_text = match &clip.body {
+                            rona_core::RonaBody::Text(doc) => doc.plain_text(),
+                            _ => clip.name.clone(),
+                        };
+                        let mut new_doc = tpl_doc.clone();
+                        new_doc.spans = vec![rona_core::TextSpan::plain(&cur_text)];
+                        clip.body = rona_core::RonaBody::Text(new_doc);
+                    }
+                    clip.style.drop_shadows = pkg.root.style.drop_shadows.clone();
+                    clip.anim.in_presets = pkg.root.anim.in_presets.clone();
+                    clip.anim.out_presets = pkg.root.anim.out_presets.clone();
+                    clip.anim.loop_presets = pkg.root.anim.loop_presets.clone();
+                    if pkg.root.placement != rona_core::RonaPlacement::default() {
+                        let mut pl = pkg.root.placement.clone();
+                        if pl.x_ratio.is_some() || pl.y_ratio.is_some() {
+                            let (rx, ry) = pl.resolve_offset_in(cw, ch);
+                            if pl.x_ratio.is_some() {
+                                pl.x += rx;
+                                pl.x_ratio = None;
+                            }
+                            if pl.y_ratio.is_some() {
+                                pl.y += ry;
+                                pl.y_ratio = None;
+                            }
+                        }
+                        clip.placement = pl;
+                    }
+                }
+            }
+            self.render_current_frame(ctx, cur_t);
         }
         if let Some((track_idx, clip_id, text, body)) = actions.update_text_clip {
             let cur_t = self.workspace.current_time;

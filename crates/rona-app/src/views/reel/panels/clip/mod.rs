@@ -12,9 +12,10 @@ mod transition;
 pub use curve::{active_curve_target, CurveTarget};
 
 use crate::components::icons::Icon;
-use crate::components::panel::{empty_state, panel_content, panel_tab, panel_tabs};
+use crate::components::panel::{empty_state, panel_content, panel_footer, panel_tab, panel_tabs};
 use crate::state::{ReelActions, ReelUiState};
-use egui::Margin;
+use crate::theme;
+use egui::{CornerRadius, Margin, RichText, Stroke, Vec2};
 use rona_core::{Rona, RonaBody};
 use rona_reel::ReelWorkspace;
 
@@ -61,7 +62,7 @@ impl InspectorTab {
             Self::Input => Icon::Settings,
             Self::Adjust => Icon::Palette,
             Self::Suara => Icon::Volume2,
-            Self::Animasi => Icon::Sparkles,
+            Self::Animasi => Icon::CirclePlay,
             Self::Properti => Icon::Info,
         }
     }
@@ -223,6 +224,31 @@ pub fn show(
     });
     ui.ctx()
         .data_mut(|d| d.insert_temp(tab_state_id, active_tab));
+
+    // Footer tombol lebar khusus Subtitle di tab Teks (dideklarasikan sebelum panel_content)
+    if active_tab == InspectorTab::Teks && is_subtitle {
+        panel_footer(ui, ("subtitle_apply_all_footer", clip.id), |ui| {
+            if ui
+                .add_sized(
+                    Vec2::new(ui.available_width(), 32.0),
+                    egui::Button::new(
+                        RichText::new("Terapkan ke Semua Subtitle")
+                            .size(12.0)
+                            .strong()
+                            .color(theme::PRIMARY_FOREGROUND),
+                    )
+                    .fill(theme::PRIMARY)
+                    .stroke(Stroke::new(1.0, theme::PRIMARY_HOVER))
+                    .corner_radius(CornerRadius::same(theme::RADIUS_MD)),
+                )
+                .clicked()
+            {
+                if let Some(cap_style) = text::caption_style_from_clip(clip, workspace) {
+                    actions.restyle_all_subtitles = Some(cap_style);
+                }
+            }
+        });
+    }
 
     panel_content(ui, ("inspector_scroll", clip.id, active_tab as u8), |ui, avail_w| {
         match active_tab {

@@ -147,6 +147,72 @@ pub fn measure_text_layout(spec: &TextStyleSpec<'_>, custom_fonts: &[&[u8]]) -> 
     tr.measure_text(spec)
 }
 
+/// Mengukur ukuran bounding box visual `(width, height)` dari `rona_core::TextDoc` memakai
+/// mesin layout yang identik dengan `draw_text_doc_into_scene` (termasuk `spans`, `letter_spacing`,
+/// `background` padding, dan `stroke`) agar gizmo di monitor presisi 1:1 dengan hasil render.
+pub fn measure_text_doc_bounds(doc: &rona_core::TextDoc, custom_fonts: &[&[u8]]) -> (f32, f32) {
+    ensure_custom_fonts_loaded(custom_fonts);
+    let resolved = ResolvedTextDoc {
+        spans: doc
+            .spans
+            .iter()
+            .map(|sp| ResolvedTextSpan {
+                text: match &sp.text { rona_core::Bindable::Static(v) | rona_core::Bindable::Input { fallback: v, .. } => v.clone() },
+                font_family: sp
+                    .font_family
+                    .clone()
+                    .unwrap_or_else(|| doc.font_family.clone()),
+                font_size: sp.font_size.unwrap_or(doc.font_size),
+                font_weight: sp.font_weight.unwrap_or(doc.font_weight),
+                italic: sp.italic || doc.italic,
+                fill: sp
+                    .fill
+                    .as_ref()
+                    .map(|b| match b { rona_core::Bindable::Static(v) | rona_core::Bindable::Input { fallback: v, .. } => v.clone() })
+                    .unwrap_or_else(|| doc.fill.clone()),
+                stroke: sp.stroke.clone(),
+                underline: sp.underline,
+                strikethrough: sp.strikethrough,
+                highlight: None,
+                scale: 1.0,
+                active_progress: 0.0,
+            })
+            .collect(),
+        font_family: doc.font_family.clone(),
+        font_size: doc.font_size,
+        font_weight: doc.font_weight,
+        italic: doc.italic,
+        fill: doc.fill.clone(),
+        stroke: doc.stroke.clone(),
+        align: doc.align,
+        line_height: doc.line_height,
+        letter_spacing: doc.letter_spacing,
+        wrap_width: doc.wrap_width,
+        ellipsis: doc.ellipsis,
+        background: doc.background.clone(),
+        text_reveal: 1.0,
+    };
+    let mut tr_opt: Option<&mut text::TextRenderer> = None;
+    let layout = layout_text_doc_lines(&resolved, &mut tr_opt);
+    let (vis_top, vis_bot, _) = compute_text_doc_visual_metrics(&layout);
+    let vis_h = (vis_bot - vis_top).max(doc.font_size as f64);
+    let vis_w = layout.max_line_w.max((doc.font_size * 0.6) as f64);
+    let (bg_px, bg_py) = doc
+        .background
+        .as_ref()
+        .map(|bg| ((bg.padding_x * 2.0) as f64, (bg.padding_y * 2.0) as f64))
+        .unwrap_or((8.0, 6.0));
+    let st_pad = doc
+        .stroke
+        .as_ref()
+        .map(|s| (s.width * 2.0) as f64)
+        .unwrap_or(0.0);
+    (
+        ((vis_w + bg_px + st_pad) as f32).max(48.0),
+        ((vis_h + bg_py + st_pad) as f32).max(24.0),
+    )
+}
+
 /// Merasterisasi teks ke buffer RGBA8 menggunakan `rona-text` (`cosmic-text`).
 pub fn render_text_rgba(
     spec: &TextStyleSpec<'_>,
@@ -3545,6 +3611,53 @@ fn layout_text_doc_lines<'a>(
     }
 }
 
+struct LineInkSpan {
+    idx: usize,
+    top: f64,
+    bot: f64,
+}
+
+/// Menghitung batas tinta vertikal eksak `(vis_top, vis_bot, per_line_inks)` dari baseline glyph
+/// yang sebenarnya, sehingga padding atas/bawah kotak latar & pusat rotasi sejajar dengan huruf.
+fn compute_text_doc_visual_metrics(layout: &TextDocLayout<'_>) -> (f64, f64, Vec<LineInkSpan>) {
+    let mut inks = Vec::new();
+    let mut cur_y = 0.0_f64;
+    for (idx, line) in layout.lines.iter().enumerate() {
+        if !line.segments.is_empty() {
+            let mut l_top = f64::INFINITY;
+            let mut l_bot = f64::NEG_INFINITY;
+            for seg in &line.segments {
+                let baseline_off = ((line.max_font_size - seg.font_size) as f64) * 0.80;
+                let seg_baseline = seg
+                    .runs
+                    .first()
+                    .and_then(|r| r.glyphs.first())
+                    .map(|g| g.y as f64)
+                    .unwrap_or(seg.font_size as f64 * 0.82);
+                let base_y = cur_y + baseline_off + seg_baseline;
+                let fs = seg.font_size.max(1.0) as f64;
+                l_top = l_top.min(base_y - fs * 0.76);
+                l_bot = l_bot.max(base_y + fs * 0.24);
+            }
+            if l_top.is_finite() && l_bot.is_finite() {
+                inks.push(LineInkSpan {
+                    idx,
+                    top: l_top,
+                    bot: l_bot,
+                });
+            }
+        }
+        cur_y += line.height;
+    }
+    if inks.is_empty() {
+        (0.0, layout.block_h, inks)
+    } else {
+        let vis_top = inks.first().unwrap().top;
+        let vis_bot = inks.last().unwrap().bot;
+        (vis_top, vis_bot, inks)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_text_doc_into_scene(
     scene: &mut vello::Scene,
@@ -3562,14 +3675,13 @@ fn draw_text_doc_into_scene(
         return;
     }
 
-    let block_w = layout.block_w;
-    let block_h = layout.block_h;
-    let x0 = match doc.align {
-        TextAlign::Left | TextAlign::Justify => 0.0,
-        TextAlign::Center => -block_w * 0.5,
-        TextAlign::Right => -block_w,
-    };
-    let y0 = -block_h * 0.5;
+    let (vis_top, vis_bot, line_inks) = compute_text_doc_visual_metrics(&layout);
+    let vis_h = (vis_bot - vis_top).max(1.0);
+    let vis_mid_y = (vis_top + vis_bot) * 0.5;
+    let mw = layout.max_line_w.max(1.0);
+    // Pusat horizontal & vertikal selalu terkunci di (0, 0) agar poros rotasi & gizmo tidak bergeser saat rata kiri/kanan
+    let x0 = -mw * 0.5;
+    let y0 = -vis_mid_y;
 
     let (cl, cr, ct, cb) = effective_crop_bounds(item);
     let text_cropped = cl > 0.001 || cr < 0.999 || ct > 0.001 || cb < 0.999;
@@ -3577,11 +3689,18 @@ fn draw_text_doc_into_scene(
         if cr - cl <= 1e-4 || cb - ct <= 1e-4 {
             return;
         }
+        let (pad_x, pad_y) = doc
+            .background
+            .as_ref()
+            .map(|b| (b.padding_x as f64, b.padding_y as f64))
+            .unwrap_or((0.0, 0.0));
+        let full_w = mw + pad_x * 2.0;
+        let full_h = vis_h + pad_y * 2.0;
         let clip_rect = Rect::new(
-            x0 + block_w * cl,
-            y0 + block_h * ct,
-            x0 + block_w * cr,
-            y0 + block_h * cb,
+            -full_w * 0.5 + full_w * cl,
+            -full_h * 0.5 + full_h * ct,
+            -full_w * 0.5 + full_w * cr,
+            -full_h * 0.5 + full_h * cb,
         );
         scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, tr, &clip_rect);
     }
@@ -3593,36 +3712,237 @@ fn draw_text_doc_into_scene(
         let py = bg.padding_y as f64;
         match bg.mode {
             TextBackgroundMode::Box => {
-                let mw = layout.max_line_w.max(1.0);
-                let bx0 = match doc.align {
-                    TextAlign::Left | TextAlign::Justify => x0,
-                    TextAlign::Center => x0 + (block_w - mw) * 0.5,
-                    TextAlign::Right => x0 + (block_w - mw),
-                };
-                let rect = Rect::new(bx0 - px, y0 - py, bx0 + mw + px, y0 + block_h + py);
+                let rect = Rect::new(
+                    x0 - px,
+                    -vis_h * 0.5 - py,
+                    x0 + mw + px,
+                    vis_h * 0.5 + py,
+                );
                 let shape = RoundedRect::from_rect(rect, rx);
                 draw_paint_fill(scene, &bg.paint, Fill::NonZero, tr, &shape, rect, 1.0);
             }
             TextBackgroundMode::PerLine => {
-                let mut bg_y = y0;
-                for line in &layout.lines {
-                    if !line.segments.is_empty() {
-                        let lw = line.width.max(1.0);
-                        let lx = match doc.align {
-                            TextAlign::Left | TextAlign::Justify => x0,
-                            TextAlign::Center => x0 + (block_w - lw) * 0.5,
-                            TextAlign::Right => x0 + (block_w - lw),
-                        };
-                        let rect = Rect::new(
-                            lx - px,
-                            bg_y - py * 0.5,
-                            lx + lw + px,
-                            bg_y + line.height + py * 0.5,
-                        );
-                        let shape = RoundedRect::from_rect(rect, rx);
-                        draw_paint_fill(scene, &bg.paint, Fill::NonZero, tr, &shape, rect, 1.0);
+                // Kumpulkan kotak tiap baris non-kosong memakai batas tinta eksak + sambungan titik tengah
+                struct LineBox {
+                    idx: usize,
+                    x0: f64,
+                    x1: f64,
+                    y0: f64,
+                    y1: f64,
+                }
+                let mut boxes: Vec<LineBox> = Vec::with_capacity(line_inks.len());
+                for (i, ink) in line_inks.iter().enumerate() {
+                    let line = &layout.lines[ink.idx];
+                    let lw = line.width.max(1.0);
+                    let lx = match doc.align {
+                        TextAlign::Left | TextAlign::Justify => x0,
+                        TextAlign::Center => x0 + (mw - lw) * 0.5,
+                        TextAlign::Right => x0 + (mw - lw),
+                    };
+                    let has_prev = i > 0 && line_inks[i - 1].idx + 1 == ink.idx;
+                    let has_next =
+                        i + 1 < line_inks.len() && line_inks[i + 1].idx == ink.idx + 1;
+                    let y_top = if has_prev {
+                        let prev = &line_inks[i - 1];
+                        y0 + (prev.bot + ink.top) * 0.5
+                    } else {
+                        y0 + ink.top - py
+                    };
+                    let y_bot = if has_next {
+                        let next = &line_inks[i + 1];
+                        y0 + (ink.bot + next.top) * 0.5
+                    } else {
+                        y0 + ink.bot + py
+                    };
+                    boxes.push(LineBox {
+                        idx: ink.idx,
+                        x0: lx - px,
+                        x1: lx + lw + px,
+                        y0: y_top,
+                        y1: y_bot,
+                    });
+                }
+                if !boxes.is_empty() {
+
+                    let mut union_rect = Rect::new(
+                        boxes[0].x0,
+                        boxes[0].y0,
+                        boxes[0].x1,
+                        boxes[0].y1,
+                    );
+                    for b in &boxes[1..] {
+                        union_rect = union_rect.union(Rect::new(b.x0, b.y0, b.x1, b.y1));
                     }
-                    bg_y += line.height;
+
+                    // Untuk warna solid semi-transparan, bungkus dalam 1 layer opacity agar sambungan antar baris tidak menumpuk/gelap
+                    let semi_transparent_solid = match &bg.paint {
+                        Paint::Solid(hex) => parse_hex_rgba(hex).and_then(|[r, g, b, a]| {
+                            if a < 255 {
+                                Some((r, g, b, a as f32 / 255.0))
+                            } else {
+                                None
+                            }
+                        }),
+                        _ => None,
+                    };
+                    let fill_paint = if let Some((r, g, b, layer_a)) = semi_transparent_solid {
+                        scene.push_layer(Fill::NonZero, Mix::Normal, layer_a, tr, &union_rect.inflate(2.0, 2.0));
+                        Paint::Solid(format!("#{r:02X}{g:02X}{b:02X}FF"))
+                    } else {
+                        bg.paint.clone()
+                    };
+
+                    const KAPPA: f64 = 0.5522847498;
+
+                    // 1. Gambar tiap baris dengan radius sudut cembung hanya di sudut luar yang menonjol
+                    for i in 0..boxes.len() {
+                        let b = &boxes[i];
+                        let prev = if i > 0 && boxes[i - 1].idx + 1 == b.idx {
+                            Some(&boxes[i - 1])
+                        } else {
+                            None
+                        };
+                        let next = if i + 1 < boxes.len() && boxes[i + 1].idx == b.idx + 1 {
+                            Some(&boxes[i + 1])
+                        } else {
+                            None
+                        };
+                        let h = (b.y1 - b.y0).max(1.0);
+                        let w = (b.x1 - b.x0).max(1.0);
+                        let max_r = rx.min(h * 0.5).min(w * 0.5);
+
+                        let r_tl = match prev {
+                            None => max_r,
+                            Some(p) if b.x0 < p.x0 - 0.5 => max_r.min((p.x0 - b.x0) * 0.5),
+                            _ => 0.0,
+                        };
+                        let r_tr = match prev {
+                            None => max_r,
+                            Some(p) if b.x1 > p.x1 + 0.5 => max_r.min((b.x1 - p.x1) * 0.5),
+                            _ => 0.0,
+                        };
+                        let r_bl = match next {
+                            None => max_r,
+                            Some(n) if b.x0 < n.x0 - 0.5 => max_r.min((n.x0 - b.x0) * 0.5),
+                            _ => 0.0,
+                        };
+                        let r_br = match next {
+                            None => max_r,
+                            Some(n) if b.x1 > n.x1 + 0.5 => max_r.min((b.x1 - n.x1) * 0.5),
+                            _ => 0.0,
+                        };
+
+                        // Overlap 0.5px ke baris bawah agar tidak ada garis rambut subpixel
+                        let y1_draw = if next.is_some() { b.y1 + 0.5 } else { b.y1 };
+                        let rect = Rect::new(b.x0, b.y0, b.x1, y1_draw);
+                        let shape = RoundedRect::from_rect(
+                            rect,
+                            kurbo::RoundedRectRadii::new(r_tl, r_tr, r_br, r_bl),
+                        );
+                        draw_paint_fill(scene, &fill_paint, Fill::NonZero, tr, &shape, union_rect, 1.0);
+                    }
+
+                    // 2. Gambar fillet cekung (melengkung keluar) di setiap sudut pertemuan dua baris yang beda lebar
+                    if rx > 0.5 {
+                        for i in 0..boxes.len().saturating_sub(1) {
+                            let a = &boxes[i];
+                            let b = &boxes[i + 1];
+                            if b.idx != a.idx + 1 {
+                                continue;
+                            }
+                            let y_seam = a.y1;
+                            let ha = (a.y1 - a.y0).max(1.0);
+                            let hb = (b.y1 - b.y0).max(1.0);
+
+                            // Sisi kiri: fillet cekung
+                            let dl = (a.x0 - b.x0).abs();
+                            if dl > 1.0 {
+                                let r = if a.x0 > b.x0 {
+                                    // Atas lebih sempit -> lengkungan menghadap kiri-atas di (a.x0, y_seam)
+                                    rx.min(dl * 0.5).min(ha * 0.5)
+                                } else {
+                                    // Bawah lebih sempit -> lengkungan menghadap kiri-bawah di (b.x0, y_seam)
+                                    rx.min(dl * 0.5).min(hb * 0.5)
+                                };
+                                if r > 0.5 {
+                                    let mut p = BezPath::new();
+                                    let c = r * (1.0 - KAPPA);
+                                    if a.x0 > b.x0 {
+                                        let cx = a.x0;
+                                        p.move_to((cx + 0.5, y_seam + 0.5));
+                                        p.line_to((cx + 0.5, y_seam - r));
+                                        p.line_to((cx, y_seam - r));
+                                        p.curve_to(
+                                            (cx, y_seam - c),
+                                            (cx - c, y_seam),
+                                            (cx - r, y_seam),
+                                        );
+                                        p.line_to((cx - r, y_seam + 0.5));
+                                        p.close_path();
+                                    } else {
+                                        let cx = b.x0;
+                                        p.move_to((cx + 0.5, y_seam - 0.5));
+                                        p.line_to((cx + 0.5, y_seam + r));
+                                        p.line_to((cx, y_seam + r));
+                                        p.curve_to(
+                                            (cx, y_seam + c),
+                                            (cx - c, y_seam),
+                                            (cx - r, y_seam),
+                                        );
+                                        p.line_to((cx - r, y_seam - 0.5));
+                                        p.close_path();
+                                    }
+                                    draw_paint_fill(scene, &fill_paint, Fill::NonZero, tr, &p, union_rect, 1.0);
+                                }
+                            }
+
+                            // Sisi kanan: fillet cekung
+                            let dr = (a.x1 - b.x1).abs();
+                            if dr > 1.0 {
+                                let r = if a.x1 < b.x1 {
+                                    // Atas lebih sempit -> lengkungan menghadap kanan-atas di (a.x1, y_seam)
+                                    rx.min(dr * 0.5).min(ha * 0.5)
+                                } else {
+                                    // Bawah lebih sempit -> lengkungan menghadap kanan-bawah di (b.x1, y_seam)
+                                    rx.min(dr * 0.5).min(hb * 0.5)
+                                };
+                                if r > 0.5 {
+                                    let mut p = BezPath::new();
+                                    let c = r * (1.0 - KAPPA);
+                                    if a.x1 < b.x1 {
+                                        let cx = a.x1;
+                                        p.move_to((cx - 0.5, y_seam + 0.5));
+                                        p.line_to((cx - 0.5, y_seam - r));
+                                        p.line_to((cx, y_seam - r));
+                                        p.curve_to(
+                                            (cx, y_seam - c),
+                                            (cx + c, y_seam),
+                                            (cx + r, y_seam),
+                                        );
+                                        p.line_to((cx + r, y_seam + 0.5));
+                                        p.close_path();
+                                    } else {
+                                        let cx = b.x1;
+                                        p.move_to((cx - 0.5, y_seam - 0.5));
+                                        p.line_to((cx - 0.5, y_seam + r));
+                                        p.line_to((cx, y_seam + r));
+                                        p.curve_to(
+                                            (cx, y_seam + c),
+                                            (cx + c, y_seam),
+                                            (cx + r, y_seam),
+                                        );
+                                        p.line_to((cx + r, y_seam - 0.5));
+                                        p.close_path();
+                                    }
+                                    draw_paint_fill(scene, &fill_paint, Fill::NonZero, tr, &p, union_rect, 1.0);
+                                }
+                            }
+                        }
+                    }
+
+                    if semi_transparent_solid.is_some() {
+                        scene.pop_layer();
+                    }
                 }
             }
         }
@@ -3632,8 +3952,8 @@ fn draw_text_doc_into_scene(
     for line in &layout.lines {
         let line_x0 = match doc.align {
             TextAlign::Left | TextAlign::Justify => x0,
-            TextAlign::Center => x0 + (block_w - line.width) * 0.5,
-            TextAlign::Right => x0 + (block_w - line.width),
+            TextAlign::Center => x0 + (mw - line.width) * 0.5,
+            TextAlign::Right => x0 + (mw - line.width),
         };
         let mut cursor_x = line_x0;
         for seg in &line.segments {

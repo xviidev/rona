@@ -149,8 +149,8 @@ fn make_text_template(
             ellipsis: false,
             background: bg_color.map(|bg| TextBackground {
                 paint: Paint::Solid(bg.to_string()),
-                padding_x: 16.0,
-                padding_y: 8.0,
+                padding_x: 12.0,
+                padding_y: 6.0,
                 corner_radius: 10.0,
                 mode: Default::default(),
             }),
