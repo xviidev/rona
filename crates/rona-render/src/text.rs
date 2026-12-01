@@ -140,6 +140,13 @@ impl TextRenderer {
         INSTANCE.get_or_init(|| Mutex::new(Self::new()))
     }
 
+    pub fn clear_caches(&mut self) {
+        self.shape_cache.clear();
+        self.shape_cache_order.clear();
+        self.font_blob_cache.clear();
+        self.font_blob_cache_order.clear();
+    }
+
     /// Memuat byte file font kustom (`.ttf` / `.otf`) ke `FontSystem`.
     ///
     /// Idempoten: byte yang sama (berdasarkan hash) hanya didaftarkan sekali.

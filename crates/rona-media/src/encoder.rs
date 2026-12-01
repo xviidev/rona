@@ -54,6 +54,14 @@ impl VideoEncoderCodec {
         }
     }
 
+    /// Pixel format output yang paling kompatibel dengan encoder FFmpeg target.
+    pub fn output_pix_fmt(&self) -> &'static str {
+        match self {
+            Self::MediaFoundation | Self::IntelQsv => "nv12",
+            _ => "yuv420p",
+        }
+    }
+
     pub fn display_name(&self) -> &'static str {
         match self {
             Self::AmdAmf => "AMD AMF GPU Acceleration",
@@ -158,11 +166,8 @@ impl VideoEncoderCodec {
                 ]);
             }
             Self::MediaFoundation => {
+                let _ = mf_quality;
                 cmd.args([
-                    "-rate_control",
-                    "quality",
-                    "-quality",
-                    mf_quality,
                     "-b:v",
                     &format!("{target_mbps}M"),
                     "-maxrate",
@@ -189,25 +194,27 @@ impl VideoEncoderCodec {
         cmd.args(["-movflags", "+faststart"]);
     }
 
-    /// Uji cepat 1-frame ke null muxer untuk memastikan hardware encoder benar-benar berfungsi.
+    /// Uji cepat 1-frame ke null muxer dengan argumen kualitas asli untuk memastikan
+    /// hardware encoder benar-benar mendukung opsi yang akan dipakai saat export.
     fn probe_encoder(codec: Self) -> bool {
-        Command::new("ffmpeg")
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=c=black:s=64x64:d=0.04",
-                "-frames:v",
-                "1",
-                "-c:v",
-                codec.ffmpeg_name(),
-                "-f",
-                "null",
-                "-",
-            ])
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=256x256:d=0.04",
+            "-frames:v",
+            "1",
+            "-c:v",
+            codec.ffmpeg_name(),
+            "-pix_fmt",
+            codec.output_pix_fmt(),
+        ]);
+        codec.add_quality_args(&mut cmd, 256, 256);
+        cmd.args(["-f", "null", "-"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

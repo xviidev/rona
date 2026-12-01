@@ -11,8 +11,7 @@ mod text_scene;
 pub mod text;
 pub use scene::blurred_bg_dims;
 use cache::draw_rgba_image_into_scene;
-use scene::{draw_item_into_scene, render_canvas_background};
-use shapes::can_inline_media_filters;
+use scene::{draw_item_into_scene, render_canvas_background, AssetLookup, GpuAccumState};
 pub(crate) use text_scene::parse_svg_path_cached;
 use text_scene::{compute_text_doc_visual_metrics, layout_text_doc_lines};
 pub use text::{
@@ -92,6 +91,29 @@ pub trait FrameProvider {
         self.sample_transition_pair(target_a, target_b, timeline_time, width, height)
             .map(|(a, b)| (Arc::new(a), Arc::new(b)))
     }
+
+    /// Opsional: menyediakan pasangan input transisi `(input_a, input_b)` yang mendukung
+    /// `TransitionInput::Plan` agar klip A/B dengan filter/transformasi/animasi dirender
+    /// 100% di GPU (langsung ke `src_a_buf` & `aux_buf` VRAM tanpa readback CPU).
+    fn sample_transition_inputs(
+        &mut self,
+        target_a: Option<Uuid>,
+        target_b: Option<Uuid>,
+        timeline_time: f64,
+        width: u32,
+        height: u32,
+    ) -> Option<(TransitionInput, TransitionInput)> {
+        self.sample_transition_pair_shared(target_a, target_b, timeline_time, width, height)
+            .map(|(a, b)| (TransitionInput::RawRgba(a), TransitionInput::RawRgba(b)))
+    }
+}
+
+/// Input satu sisi transisi (klip A atau klip B): frame RGBA mentah atau sub-`RenderPlan`
+/// untuk dirender 100% GPU-resident di VRAM tanpa readback CPU perantara.
+#[derive(Clone)]
+pub enum TransitionInput {
+    RawRgba(Arc<Vec<u8>>),
+    Plan(Box<RenderPlan>),
 }
 
 /// Memuat indeks font sistem (`rona-text` `FontSystem`) & inisialisasi GPU `WgpuShaderRunner` di background thread.
@@ -100,6 +122,18 @@ pub fn warmup_fonts() {
         let _ = TextRenderer::shared();
         let _ = gpu::WgpuShaderRunner::shared();
     });
+}
+
+/// Melepas seluruh cache CPU (gambar, blob RGBA, font shaping) dan scratch buffer VRAM global.
+/// Panggil dari Android `onTrimMemory` atau saat aplikasi berpindah ke background.
+pub fn trim_memory() {
+    cache::clear_all_caches();
+    if let Ok(mut tr) = TextRenderer::shared().lock() {
+        tr.clear_caches();
+    }
+    if let Some(runner) = gpu::WgpuShaderRunner::shared() {
+        runner.trim_scratch_buffers();
+    }
 }
 
 fn hash_font_bytes(bytes: &[u8]) -> u64 {
@@ -906,6 +940,15 @@ impl RenderContext {
             .ok_or_else(|| RenderError::GpuUnavailable("GPU runner not initialized".to_string()))?;
         runner.collect_nv12_async(ticket).map_err(RenderError::Gpu)
     }
+
+    /// Melepas cache teks, cache gambar statis, serta scratch buffer VRAM pada `RenderContext` ini.
+    pub fn trim_memory(&mut self) {
+        self.text.clear_caches();
+        cache::clear_all_caches();
+        if let Some(ref runner) = self.runner {
+            runner.trim_scratch_buffers();
+        }
+    }
 }
 
 pub(crate) fn with_text_renderer<R>(
@@ -933,19 +976,8 @@ enum BuiltScene {
     PreRenderedRgba(Vec<u8>),
 }
 
-/// Mengecek apakah `RenderPlan` adalah 1 frame video polos ukuran penuh tanpa overlay/efek/transformasi
-/// sehingga Vello dapat dilewati sepenuhnya (langsung ke GPU RGBA->NV12 atau buffer RGBA).
-fn try_plain_single_video_bypass(
-    plan: &RenderPlan,
-    dw: u32,
-    dh: u32,
-    w: u32,
-    h: u32,
-    bg_hex: Option<&str>,
-    frames: &mut Option<&mut dyn FrameProvider>,
-) -> Option<Arc<Vec<u8>>> {
-    // Pastikan latar belakang netral (None atau hitam solid #000000) agar letterbox identik
-    let bg_is_plain_black = match bg_hex {
+fn bg_is_plain_black(plan: &RenderPlan, bg_hex: Option<&str>) -> bool {
+    match bg_hex {
         Some(hex) => parse_hex_rgba(hex).is_some_and(|c| c[0] == 0 && c[1] == 0 && c[2] == 0),
         None => match &plan.background {
             None => true,
@@ -954,25 +986,20 @@ fn try_plain_single_video_bypass(
             }
             _ => false,
         },
-    };
-    if !bg_is_plain_black {
-        return None;
     }
+}
 
-    let mut candidate: Option<&RenderItem> = None;
-    for it in &plan.items {
-        if it.opacity <= 0.004 || matches!(it.body, ResolvedNodeBody::Empty) {
-            continue;
-        }
-        if candidate.is_some() {
-            return None; // Multi-layer: wajib lewat Vello/GPU graph
-        }
-        candidate = Some(it);
-    }
-    let item = candidate?;
-    if item.opacity < 0.996
-        || item.style.blend_mode != BlendMode::Normal
-        || !item.filters.is_empty()
+/// Mengecek apakah sebuah `RenderItem` adalah video ukuran penuh tanpa transformasi/clip/mask/stroke/shadow.
+/// Jika `allow_filters == true`, item dengan `filters` tetap lolos untuk jalur direct-GPU upload + filter.
+fn plain_fullframe_video_params(
+    item: &RenderItem,
+    dw: u32,
+    dh: u32,
+    allow_filters: bool,
+    require_opaque_normal: bool,
+) -> Option<(Uuid, MediaFit, f64)> {
+    if (require_opaque_normal && (item.opacity < 0.996 || item.style.blend_mode != BlendMode::Normal))
+        || (!allow_filters && !item.filters.is_empty())
         || !item.masks.is_empty()
         || !item.style.strokes.is_empty()
         || !item.style.drop_shadows.is_empty()
@@ -1010,6 +1037,37 @@ fn try_plain_single_video_bypass(
         return None;
     }
 
+    Some((aid, fit, media_time))
+}
+
+/// Mengecek apakah `RenderPlan` adalah 1 frame video polos ukuran penuh tanpa overlay/efek/transformasi
+/// sehingga Vello dapat dilewati sepenuhnya (langsung ke GPU RGBA->NV12 atau buffer RGBA).
+fn try_plain_single_video_bypass<'f>(
+    plan: &RenderPlan,
+    dw: u32,
+    dh: u32,
+    w: u32,
+    h: u32,
+    bg_hex: Option<&str>,
+    frames: &mut Option<&mut (dyn FrameProvider + 'f)>,
+) -> Option<Arc<Vec<u8>>> {
+    if !bg_is_plain_black(plan, bg_hex) {
+        return None;
+    }
+
+    let mut candidate: Option<&RenderItem> = None;
+    for it in &plan.items {
+        if it.opacity <= 0.004 || matches!(it.body, ResolvedNodeBody::Empty) {
+            continue;
+        }
+        if candidate.is_some() {
+            return None; // Multi-layer: ditangani oleh base video bypass + overlay Vello
+        }
+        candidate = Some(it);
+    }
+    let item = candidate?;
+    let (aid, fit, media_time) = plain_fullframe_video_params(item, dw, dh, false, true)?;
+
     let fp = frames.as_deref_mut()?;
     let rgba = fp.sample_video_frame_fit(aid, media_time, w, h, fit)?;
     let expected = (w as usize) * (h as usize) * 4;
@@ -1021,7 +1079,7 @@ fn try_plain_single_video_bypass(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_plan_scene(
+fn build_plan_scene<'f>(
     plan: &RenderPlan,
     doc_w: u32,
     doc_h: u32,
@@ -1031,7 +1089,7 @@ fn build_plan_scene(
     elements: &[RonaPackage],
     asset_paths: &HashMap<Uuid, PathBuf>,
     bundled_assets: &HashMap<String, Vec<u8>>,
-    mut frames: Option<&mut dyn FrameProvider>,
+    mut frames: Option<&mut (dyn FrameProvider + 'f)>,
     custom_renderer: Option<&dyn CustomNodeRenderer>,
     runner: &gpu::WgpuShaderRunner,
     text_renderer: &mut Option<&mut text::TextRenderer>,
@@ -1043,6 +1101,7 @@ fn build_plan_scene(
     let h = out_h.max(1);
     let sx_scale = w as f32 / dw as f32;
     let sy_scale = h as f32 / dh as f32;
+    let asset_lookup = AssetLookup::new(bundled_assets);
 
     // Jalur cepat 100% Rona-Native: lewati Vello sepenuhnya untuk frame video polos ukuran penuh
     if let Some(rgba) = try_plain_single_video_bypass(plan, dw, dh, w, h, bg_hex, &mut frames) {
@@ -1065,14 +1124,59 @@ fn build_plan_scene(
             && it.filters.is_empty()
     });
 
+    // Semua item berfilter (termasuk Video/Image dengan Adjust/ChromaKey/LUT3D/Vignette)
+    // langsung diarahkan ke GPU graph (`accum_buf`) agar 0 mid-frame CPU readback.
     let use_gpu_graph = plan.items.iter().any(|it| {
         it.opacity > 0.004
             && (matches!(it.body, ResolvedNodeBody::ShaderEffect { mix, .. } if mix > 0.004)
                 || (matches!(it.body, ResolvedNodeBody::Adjustment) && !it.filters.is_empty())
                 || matches!(it.body, ResolvedNodeBody::Transition { .. })
-                || (!it.filters.is_empty() && !can_inline_media_filters(it)))
+                || !it.filters.is_empty())
     });
-    if use_gpu_graph {
+    let mut gpu_accum_active = use_gpu_graph;
+    let mut skipped_base_video_idx: Option<usize> = None;
+
+    // Bypass Vello untuk layer video dasar ukuran penuh meskipun ada overlay teks/elemen di atasnya:
+    // unggah video dasar langsung ke `accum_buf` (dan jalankan filter di GPU bila ada),
+    // lalu biarkan Vello hanya merender overlay transparan di atasnya.
+    if opaque_tr_idx.is_none() && bg_is_plain_black(plan, bg_hex) {
+        if let Some((first_idx, first_item)) = plan
+            .items
+            .iter()
+            .enumerate()
+            .find(|(_, it)| it.opacity > 0.004 && !matches!(it.body, ResolvedNodeBody::Empty))
+        {
+            if let Some((aid, fit, media_time)) =
+                plain_fullframe_video_params(first_item, dw, dh, true, true)
+            {
+                if let Some(fp) = frames.as_deref_mut() {
+                    if let Some(rgba) = fp.sample_video_frame_fit(aid, media_time, w, h, fit) {
+                        if rgba.len() == (w as usize) * (h as usize) * 4 {
+                            if first_item.filters.is_empty() {
+                                runner.gpu_accum_upload_rgba(&rgba, w, h)?;
+                            } else {
+                                runner.gpu_accum_begin(w, h, base_color_rgba)?;
+                                runner.gpu_accum_upload_filtered_rgba(
+                                    &rgba,
+                                    w,
+                                    h,
+                                    &first_item.filters,
+                                    false,
+                                    first_item.style.blend_mode,
+                                    first_item.opacity.clamp(0.0, 1.0),
+                                )?;
+                            }
+                            base_color_rgba = [0, 0, 0, 0];
+                            gpu_accum_active = true;
+                            skipped_base_video_idx = Some(first_idx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if gpu_accum_active && skipped_base_video_idx.is_none() {
         runner.gpu_accum_begin(w, h, base_color_rgba)?;
         base_color_rgba = [0, 0, 0, 0];
     }
@@ -1080,8 +1184,13 @@ fn build_plan_scene(
     let mut scene = vello::Scene::new();
     let mut scene_has_content = false;
 
-    if bg_hex.is_none() {
+    if bg_hex.is_none() && skipped_base_video_idx.is_none() {
         if let Some(ref bg) = plan.background {
+            let mut ga = GpuAccumState {
+                active: &mut gpu_accum_active,
+                base_color_rgba: &mut base_color_rgba,
+                scene_has_content: &mut scene_has_content,
+            };
             render_canvas_background(
                 &mut scene,
                 runner,
@@ -1095,16 +1204,19 @@ fn build_plan_scene(
                 sy_scale,
                 elements,
                 asset_paths,
-                bundled_assets,
+                asset_lookup,
                 &mut frames,
                 custom_renderer,
                 text_renderer,
+                Some(&mut ga),
             )?;
-            scene_has_content = true;
         }
     }
 
     for (idx, item) in plan.items.iter().enumerate() {
+        if skipped_base_video_idx == Some(idx) {
+            continue;
+        }
         let op = item.opacity.clamp(0.0, 1.0);
         if op <= 0.004 || matches!(item.body, ResolvedNodeBody::Empty) {
             continue;
@@ -1122,6 +1234,11 @@ fn build_plan_scene(
 
         match &item.body {
             ResolvedNodeBody::Adjustment if !item.filters.is_empty() => {
+                if !gpu_accum_active {
+                    runner.gpu_accum_begin(w, h, base_color_rgba)?;
+                    base_color_rgba = [0, 0, 0, 0];
+                    gpu_accum_active = true;
+                }
                 if scene_has_content {
                     runner.gpu_accum_composite_vello_scene(
                         &scene,
@@ -1198,6 +1315,11 @@ fn build_plan_scene(
                             _ => {}
                         }
                     }
+                    if !gpu_accum_active {
+                        runner.gpu_accum_begin(w, h, base_color_rgba)?;
+                        base_color_rgba = [0, 0, 0, 0];
+                        gpu_accum_active = true;
+                    }
                     if scene_has_content {
                         runner.gpu_accum_composite_vello_scene(
                             &scene,
@@ -1229,60 +1351,15 @@ fn build_plan_scene(
                 custom_wgsl,
                 ..
             } => {
-                if let Some(fp) = frames.as_deref_mut() {
-                    if let Some((buf_a, buf_b)) =
-                        fp.sample_transition_pair_shared(*target_a, *target_b, plan.time, w, h)
-                    {
-                        if scene_has_content {
-                            runner.gpu_accum_composite_vello_scene(
-                                &scene,
-                                w,
-                                h,
-                                &[],
-                                BlendMode::Normal,
-                                1.0,
-                            )?;
-                            scene.reset();
-                            scene_has_content = false;
-                        }
-                        runner.gpu_accum_composite_transition(
-                            &buf_a,
-                            &buf_b,
-                            w,
-                            h,
-                            *kind,
-                            *progress,
-                            *direction_deg,
-                            custom_wgsl.as_deref(),
-                            &item.filters,
-                            item.style.blend_mode,
-                            op,
-                        )?;
+                let inputs = frames
+                    .as_deref_mut()
+                    .and_then(|fp| fp.sample_transition_inputs(*target_a, *target_b, plan.time, w, h));
+                if let Some((in_a, in_b)) = inputs {
+                    if !gpu_accum_active {
+                        runner.gpu_accum_begin(w, h, base_color_rgba)?;
+                        base_color_rgba = [0, 0, 0, 0];
+                        gpu_accum_active = true;
                     }
-                }
-            }
-            _ => {
-                if !item.filters.is_empty() && !can_inline_media_filters(item) {
-                    let mut sub_scene = vello::Scene::new();
-                    draw_item_into_scene(
-                        &mut sub_scene,
-                        item,
-                        dw,
-                        dh,
-                        w,
-                        h,
-                        sx_scale,
-                        sy_scale,
-                        None,
-                        elements,
-                        asset_paths,
-                        bundled_assets,
-                        &mut frames,
-                        custom_renderer,
-                        Some(runner),
-                        text_renderer,
-                        1.0,
-                    );
                     if scene_has_content {
                         runner.gpu_accum_composite_vello_scene(
                             &scene,
@@ -1295,15 +1372,173 @@ fn build_plan_scene(
                         scene.reset();
                         scene_has_content = false;
                     }
-                    runner.gpu_accum_composite_vello_scene(
-                        &sub_scene,
-                        w,
-                        h,
-                        &item.filters,
-                        item.style.blend_mode,
-                        op,
-                    )?;
+                    match (in_a, in_b) {
+                        (TransitionInput::RawRgba(buf_a), TransitionInput::RawRgba(buf_b)) => {
+                            runner.gpu_accum_composite_transition(
+                                &buf_a,
+                                &buf_b,
+                                w,
+                                h,
+                                *kind,
+                                *progress,
+                                *direction_deg,
+                                custom_wgsl.as_deref(),
+                                &item.filters,
+                                item.style.blend_mode,
+                                op,
+                            )?;
+                        }
+                        (in_a, in_b) => {
+                            // Render klip A & B 100% GPU-resident langsung ke `src_a_buf` & `aux_buf`
+                            // di VRAM (0 readback CPU, 0 re-upload PCIe).
+                            runner.gpu_accum_save_for_transition(w, h)?;
+                            for (is_a, side) in [(true, in_a), (false, in_b)] {
+                                match side {
+                                    TransitionInput::RawRgba(buf) => {
+                                        runner.gpu_transition_upload_slot_rgba(is_a, &buf, w, h)?;
+                                    }
+                                    TransitionInput::Plan(sub_plan) => {
+                                        match build_plan_scene(
+                                            &sub_plan,
+                                            dw,
+                                            dh,
+                                            w,
+                                            h,
+                                            None,
+                                            elements,
+                                            asset_paths,
+                                            bundled_assets,
+                                            frames.as_deref_mut(),
+                                            custom_renderer,
+                                            runner,
+                                            text_renderer,
+                                            false,
+                                        )? {
+                                            BuiltScene::GpuAccumulated { width, height } => {
+                                                runner.gpu_transition_capture_accum_to_slot(
+                                                    is_a, width, height,
+                                                )?;
+                                            }
+                                            BuiltScene::Scene {
+                                                scene: sub_scene,
+                                                base_color_rgba: bc,
+                                            } => {
+                                                let base_color =
+                                                    Color::from_rgba8(bc[0], bc[1], bc[2], bc[3]);
+                                                runner.gpu_transition_render_scene_to_slot(
+                                                    is_a,
+                                                    &sub_scene,
+                                                    w,
+                                                    h,
+                                                    base_color,
+                                                )?;
+                                            }
+                                            BuiltScene::PreRenderedRgba(rgba) => {
+                                                runner.gpu_transition_upload_slot_rgba(
+                                                    is_a, &rgba, w, h,
+                                                )?;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            runner.gpu_accum_restore_after_transition(w, h)?;
+                            runner.gpu_accum_composite_transition_from_vram(
+                                w,
+                                h,
+                                *kind,
+                                *progress,
+                                *direction_deg,
+                                custom_wgsl.as_deref(),
+                                &item.filters,
+                                item.style.blend_mode,
+                                op,
+                            )?;
+                        }
+                    }
+                }
+            }
+            _ => {
+                if !item.filters.is_empty() {
+                    if !gpu_accum_active {
+                        runner.gpu_accum_begin(w, h, base_color_rgba)?;
+                        base_color_rgba = [0, 0, 0, 0];
+                        gpu_accum_active = true;
+                    }
+                    if scene_has_content {
+                        runner.gpu_accum_composite_vello_scene(
+                            &scene,
+                            w,
+                            h,
+                            &[],
+                            BlendMode::Normal,
+                            1.0,
+                        )?;
+                        scene.reset();
+                        scene_has_content = false;
+                    }
+                    // Jalur cepat direct-GPU untuk video penuh berfilter (0 Vello, 0 CPU readback)
+                    let mut uploaded_direct = false;
+                    if let Some((aid, fit, media_time)) =
+                        plain_fullframe_video_params(item, dw, dh, true, false)
+                    {
+                        if let Some(fp) = frames.as_deref_mut() {
+                            if let Some(rgba) =
+                                fp.sample_video_frame_fit(aid, media_time, w, h, fit)
+                            {
+                                if rgba.len() == (w as usize) * (h as usize) * 4 {
+                                    runner.gpu_accum_upload_filtered_rgba(
+                                        &rgba,
+                                        w,
+                                        h,
+                                        &item.filters,
+                                        false,
+                                        item.style.blend_mode,
+                                        op,
+                                    )?;
+                                    uploaded_direct = true;
+                                }
+                            }
+                        }
+                    }
+                    if !uploaded_direct {
+                        let mut sub_scene = vello::Scene::new();
+                        draw_item_into_scene(
+                            &mut sub_scene,
+                            item,
+                            dw,
+                            dh,
+                            w,
+                            h,
+                            sx_scale,
+                            sy_scale,
+                            None,
+                            elements,
+                            asset_paths,
+                            asset_lookup,
+                            &mut frames,
+                            custom_renderer,
+                            Some(runner),
+                            text_renderer,
+                            1.0,
+                            None,
+                        );
+                        runner.gpu_accum_composite_vello_scene(
+                            &sub_scene,
+                            w,
+                            h,
+                            &item.filters,
+                            item.style.blend_mode,
+                            op,
+                        )?;
+                    }
                 } else {
+                    let is_comp = matches!(item.body, ResolvedNodeBody::ComponentRef { .. });
+                    let mut ga = GpuAccumState {
+                        active: &mut gpu_accum_active,
+                        base_color_rgba: &mut base_color_rgba,
+                        scene_has_content: &mut scene_has_content,
+                    };
                     draw_item_into_scene(
                         &mut scene,
                         item,
@@ -1316,20 +1551,23 @@ fn build_plan_scene(
                         None,
                         elements,
                         asset_paths,
-                        bundled_assets,
+                        asset_lookup,
                         &mut frames,
                         custom_renderer,
                         Some(runner),
                         text_renderer,
                         op,
+                        Some(&mut ga),
                     );
-                    scene_has_content = true;
+                    if !is_comp {
+                        scene_has_content = true;
+                    }
                 }
             }
         }
     }
 
-    if use_gpu_graph {
+    if gpu_accum_active {
         if scene_has_content {
             runner.gpu_accum_composite_vello_scene(
                 &scene,
@@ -1368,6 +1606,14 @@ pub fn render_plan_rgba_scaled_with_custom(
         .ok_or_else(|| "GPU renderer (wgpu + vello) tidak tersedia pada perangkat ini".to_string())?;
 
     ensure_custom_fonts_loaded(custom_fonts);
+
+    // Lindungi `accum_buf` pada global `WgpuShaderRunner::shared()` agar thread paralel
+    // (mis. thumbnail + live preview) tidak saling menimpa frame yang sedang dikomposit.
+    static SHARED_FRAME_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let _frame_guard = SHARED_FRAME_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
 
     let mut text_opt: Option<&mut text::TextRenderer> = None;
     let w = out_w.max(1);
@@ -2316,5 +2562,215 @@ mod tests {
             &mut fp_opt2,
         );
         assert!(hit_fx.is_none(), "Filtered video must NOT bypass Vello/GPU filter graph");
+    }
+
+    #[test]
+    fn gpu_zero_midframe_readbacks_for_filtered_video_blurred_bg_and_transition_plan() {
+        use rona_core::{
+            evaluate_rona, Bindable, CanvasBackground, CanvasSpec, FilterEffect, MediaFit, Rona,
+            RonaBody, RonaKind, RonaStyle, TransitionKind,
+        };
+
+        struct StubProvider {
+            rgba_a: Arc<Vec<u8>>,
+            rgba_b: Arc<Vec<u8>>,
+            plan_a: Option<RenderPlan>,
+            plan_b: Option<RenderPlan>,
+        }
+        impl FrameProvider for StubProvider {
+            fn sample_video_frame(
+                &mut self,
+                asset_id: Uuid,
+                media_time: f64,
+                width: u32,
+                height: u32,
+            ) -> Option<Vec<u8>> {
+                self.sample_video_frame_shared(asset_id, media_time, width, height)
+                    .map(|a| (*a).clone())
+            }
+            fn sample_video_frame_shared(
+                &mut self,
+                _asset_id: Uuid,
+                _media_time: f64,
+                width: u32,
+                height: u32,
+            ) -> Option<Arc<Vec<u8>>> {
+                if (width as usize) * (height as usize) * 4 == self.rgba_a.len() {
+                    Some(Arc::clone(&self.rgba_a))
+                } else {
+                    Some(Arc::new(vec![180u8; (width as usize) * (height as usize) * 4]))
+                }
+            }
+            fn sample_transition_inputs(
+                &mut self,
+                _target_a: Option<Uuid>,
+                _target_b: Option<Uuid>,
+                _timeline_time: f64,
+                _width: u32,
+                _height: u32,
+            ) -> Option<(TransitionInput, TransitionInput)> {
+                let a = self
+                    .plan_a
+                    .clone()
+                    .map(|p| TransitionInput::Plan(Box::new(p)))
+                    .unwrap_or_else(|| TransitionInput::RawRgba(Arc::clone(&self.rgba_a)));
+                let b = self
+                    .plan_b
+                    .clone()
+                    .map(|p| TransitionInput::Plan(Box::new(p)))
+                    .unwrap_or_else(|| TransitionInput::RawRgba(Arc::clone(&self.rgba_b)));
+                Some((a, b))
+            }
+        }
+
+        let w = 64u32;
+        let h = 64u32;
+        let mut rgba_a = vec![0u8; (w * h * 4) as usize];
+        let mut rgba_b = vec![0u8; (w * h * 4) as usize];
+        for px in rgba_a.chunks_exact_mut(4) {
+            px.copy_from_slice(&[200, 60, 40, 255]);
+        }
+        for px in rgba_b.chunks_exact_mut(4) {
+            px.copy_from_slice(&[40, 120, 220, 255]);
+        }
+
+        // 1. Filtered video clip (no can_inline_media_filters readback!)
+        let aid = Uuid::new_v4();
+        let mut vstyle = RonaStyle::default();
+        vstyle.filters.push(FilterEffect::Brightness { delta: 0.1 });
+        vstyle.filters.push(FilterEffect::Vignette {
+            intensity: 0.4,
+            radius: 0.7,
+        });
+        let vid_node = Rona::new(
+            RonaKind::Clip,
+            "FilteredVid",
+            RonaBody::Video {
+                asset_id: Some(aid),
+                src: Bindable::static_val("a.mp4".to_string()),
+                width: w as f32,
+                height: h as f32,
+                fit: MediaFit::Contain,
+                in_point: 0.0,
+                speed: 1.0,
+                volume: 1.0,
+                muted: false,
+                reversed: false,
+                loop_media: false,
+                freeze_frame: None,
+            },
+        )
+        .with_style(vstyle);
+        let root_flt = Rona::new(RonaKind::Project, "FltTest", RonaBody::Empty)
+            .with_canvas(CanvasSpec {
+                width: w,
+                height: h,
+                fps: 30,
+                background: None,
+            })
+            .with_child(vid_node.clone());
+        let plan_flt = evaluate_rona(&root_flt, 0.0, &HashMap::new());
+        let mut fp = StubProvider {
+            rgba_a: Arc::new(rgba_a),
+            rgba_b: Arc::new(rgba_b),
+            plan_a: Some(plan_flt.clone()),
+            plan_b: Some(plan_flt.clone()),
+        };
+        let before = gpu::WgpuShaderRunner::thread_readback_count();
+        let out_flt = render_plan_rgba_scaled_with_assets(
+            &plan_flt,
+            w,
+            h,
+            w,
+            h,
+            Some("#000000ff"),
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            &[],
+            Some(&mut fp),
+        )
+        .expect("Filtered video render failed");
+        let delta_flt = gpu::WgpuShaderRunner::thread_readback_count() - before;
+        assert_eq!(delta_flt, 1, "Filtered video must have 0 mid-frame readbacks, got {delta_flt}");
+        let ci = ((h / 2) * w + (w / 2)) as usize * 4;
+        assert!(out_flt[ci] > 100 && out_flt[ci + 3] == 255, "center px: {:?}", &out_flt[ci..ci + 4]);
+
+        // 2. BlurredSource background (0 mid-frame readbacks!)
+        let root_bg = Rona::new(RonaKind::Project, "BlurBgTest", RonaBody::Empty)
+            .with_canvas(CanvasSpec {
+                width: w,
+                height: h,
+                fps: 30,
+                background: Some(CanvasBackground::BlurredSource {
+                    blur: 12.0,
+                    opacity: 1.0,
+                    tint: None,
+                }),
+            })
+            .with_child(vid_node);
+        let plan_bg = evaluate_rona(&root_bg, 0.0, &HashMap::new());
+        let before = gpu::WgpuShaderRunner::thread_readback_count();
+        let _out_bg = render_plan_rgba_scaled_with_assets(
+            &plan_bg,
+            w,
+            h,
+            w,
+            h,
+            None,
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            &[],
+            Some(&mut fp),
+        )
+        .expect("BlurredSource render failed");
+        let delta_bg = gpu::WgpuShaderRunner::thread_readback_count() - before;
+        assert_eq!(delta_bg, 1, "BlurredSource must have 0 mid-frame readbacks, got {delta_bg}");
+
+        // 3. GPU-resident Transition with TransitionInput::Plan on both sides (0 mid-frame readbacks!)
+        let tr_node = Rona::new(
+            RonaKind::Clip,
+            "Tr",
+            RonaBody::Transition {
+                kind: TransitionKind::Crossfade,
+                duration: 1.0,
+                easing: Default::default(),
+                direction_deg: 0.0,
+                target_a: None,
+                target_b: None,
+                custom_wgsl: None,
+                uniforms: HashMap::new(),
+            },
+        );
+        let root_tr = Rona::new(RonaKind::Project, "TrTest", RonaBody::Empty)
+            .with_canvas(CanvasSpec {
+                width: w,
+                height: h,
+                fps: 30,
+                background: None,
+            })
+            .with_child(tr_node);
+        let plan_tr = evaluate_rona(&root_tr, 0.25, &HashMap::new());
+        let before = gpu::WgpuShaderRunner::thread_readback_count();
+        let _out_tr = render_plan_rgba_scaled_with_assets(
+            &plan_tr,
+            w,
+            h,
+            w,
+            h,
+            Some("#000000ff"),
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            &[],
+            Some(&mut fp),
+        )
+        .expect("Transition Plan render failed");
+        let delta_tr = gpu::WgpuShaderRunner::thread_readback_count() - before;
+        assert_eq!(
+            delta_tr, 1,
+            "GPU-resident TransitionInput::Plan must have 0 mid-frame readbacks, got {delta_tr}"
+        );
     }
 }

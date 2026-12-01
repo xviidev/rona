@@ -34,6 +34,7 @@ fn block_on_sync<F: Future>(fut: F) -> F::Output {
 pub struct AsyncNv12Ticket {
     pub slot: usize,
     nv12_bytes: u64,
+    submission_index: wgpu::SubmissionIndex,
     rx: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
 }
 
@@ -43,8 +44,9 @@ struct ReusableBuffers {
     aux_buf: wgpu::Buffer,
     accum_buf: wgpu::Buffer,
     src_a_buf: wgpu::Buffer,
-    f32_buf_a: wgpu::Buffer,
-    f32_buf_b: wgpu::Buffer,
+    tr_save_buf: Option<wgpu::Buffer>,
+    f32_buf_a: Option<wgpu::Buffer>,
+    f32_buf_b: Option<wgpu::Buffer>,
     param_buf: wgpu::Buffer,
     extra_buf: wgpu::Buffer,
     readback: wgpu::Buffer,
@@ -53,6 +55,11 @@ struct ReusableBuffers {
 
 const UNIFORM_STRIDE: u64 = 256;
 const MAX_BATCH_PASSES: usize = 64;
+const MAX_FILTER_BATCH_PASSES: usize = 60;
+const SLOT_TRANSITION: u64 = 60;
+const SLOT_CUSTOM_TR: u64 = 61;
+const SLOT_COMPOSITE: u64 = 62;
+const SLOT_TEX_COPY: u64 = 63;
 const VELLO_TARGET_POOL_CAP: usize = 8;
 const PIPELINE_CACHE_CAP: usize = 64;
 
@@ -322,6 +329,42 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     if (mode == 99u) {
         dst_px[idx] = pack_rgba(clear_col);
+        return;
+    }
+
+    if (mode == 98u) {
+        // Bilinear upsample dari src_px (sw x sh) ke dst_px (w x h) dengan opacity = params.z (0 readback)
+        let sw = max(clear_col.x, 1.0);
+        let sh = max(clear_col.y, 1.0);
+        let sw_u = u32(sw);
+        let sh_u = u32(sh);
+        let u = ((f32(gid.x) + 0.5) / f32(w)) * sw - 0.5;
+        let v = ((f32(gid.y) + 0.5) / f32(h)) * sh - 0.5;
+        let x0 = u32(clamp(floor(u), 0.0, sw - 1.0));
+        let y0 = u32(clamp(floor(v), 0.0, sh - 1.0));
+        let x1 = min(x0 + 1u, sw_u - 1u);
+        let y1 = min(y0 + 1u, sh_u - 1u);
+        let fx = clamp(u - floor(u), 0.0, 1.0);
+        let fy = clamp(v - floor(v), 0.0, 1.0);
+        let c00 = unpack_rgba(src_px[y0 * sw_u + x0]);
+        let c10 = unpack_rgba(src_px[y0 * sw_u + x1]);
+        let c01 = unpack_rgba(src_px[y1 * sw_u + x0]);
+        let c11 = unpack_rgba(src_px[y1 * sw_u + x1]);
+        let top = mix(c00, c10, fx);
+        let bot = mix(c01, c11, fx);
+        let s_raw = mix(top, bot, fy);
+        let opacity = clamp(params.z, 0.0, 1.0);
+        let sa = s_raw.a * opacity;
+        if (sa <= 0.0005) { return; }
+        let d = unpack_rgba(dst_px[idx]);
+        let da = d.a;
+        let out_a = sa + da * (1.0 - sa);
+        if (out_a <= 0.0005) {
+            dst_px[idx] = 0u;
+            return;
+        }
+        let out_rgb = clamp((s_raw.rgb * sa + d.rgb * da * (1.0 - sa)) / out_a, vec3<f32>(0.0), vec3<f32>(1.0));
+        dst_px[idx] = pack_rgba(vec4<f32>(out_rgb, out_a));
         return;
     }
 
@@ -797,6 +840,57 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+
+/// Mengonversi frame NV12 (Y plane w*h + interleaved UV plane w*h/2) langsung ke straight-RGBA8 di GPU.
+/// Dipakai oleh decoder hardware Android (`MediaCodec`) dan Windows (`MediaFoundation`) tanpa konversi CPU.
+const NV12_TO_RGBA_WGSL: &str = r#"
+@group(0) @binding(0) var<storage, read> nv12_in: array<u32>;
+@group(0) @binding(1) var<storage, read_write> rgba_out: array<u32>;
+@group(0) @binding(2) var<uniform> params: vec4<f32>; // (w, h, bt709, tv_range)
+
+fn read_u8(byte_idx: u32) -> u32 {
+    let word = nv12_in[byte_idx >> 2u];
+    return (word >> ((byte_idx & 3u) * 8u)) & 255u;
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(params.x);
+    let h = u32(params.y);
+    if (gid.x >= w || gid.y >= h) { return; }
+    let y_raw = f32(read_u8(gid.y * w + gid.x));
+    let uv_base = w * h + (gid.y >> 1u) * w + (gid.x & ~1u);
+    let u_raw = f32(read_u8(uv_base));
+    let v_raw = f32(read_u8(uv_base + 1u));
+
+    let tv_range = params.w > 0.5;
+    let y = select(y_raw / 255.0, (y_raw - 16.0) / 219.0, tv_range);
+    let u = (u_raw - 128.0) / select(255.0, 224.0, tv_range);
+    let v = (v_raw - 128.0) / select(255.0, 224.0, tv_range);
+
+    let bt709 = params.z > 0.5;
+    var rgb: vec3<f32>;
+    if (bt709) {
+        rgb = vec3<f32>(
+            y + 1.5748 * v,
+            y - 0.187324 * u - 0.468124 * v,
+            y + 1.8556 * u,
+        );
+    } else {
+        rgb = vec3<f32>(
+            y + 1.402 * v,
+            y - 0.344136 * u - 0.714136 * v,
+            y + 1.772 * u,
+        );
+    }
+    let cl = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let r = u32(round(cl.r * 255.0));
+    let g = u32(round(cl.g * 255.0));
+    let b = u32(round(cl.b * 255.0));
+    rgba_out[gid.y * w + gid.x] = r | (g << 8u) | (b << 16u) | (255u << 24u);
+}
+"#;
+
 const TRANSITION_COMPUTE_WGSL: &str = r#"
 @group(0) @binding(0) var<storage, read_write> out_pixels: array<u32>;
 @group(0) @binding(1) var<uniform> params: vec4<f32>;
@@ -927,6 +1021,7 @@ pub struct WgpuShaderRunner {
     tex_copy_pipe: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     gauss_pipe: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     nv12_pipe: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
+    nv12_to_rgba_pipe: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     composite_pipe: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     buf_to_tex_pipe: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     scratch_buffers: Mutex<Option<ReusableBuffers>>,
@@ -961,10 +1056,11 @@ impl WgpuShaderRunner {
         .map_err(|e| format!("Failed to request wgpu adapter: {e:?}"))?;
         let features = adapter.features();
         let maybe_features = wgpu::Features::CLEAR_TEXTURE | wgpu::Features::PIPELINE_CACHE;
+        let limits = adapter.limits();
         let (device, queue) = block_on_sync(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("rona_render_wgpu"),
             required_features: features & maybe_features,
-            required_limits: wgpu::Limits::default(),
+            required_limits: limits,
             ..Default::default()
         }))
         .map_err(|e| format!("Failed to request wgpu device: {e:?}"))?;
@@ -988,6 +1084,7 @@ impl WgpuShaderRunner {
         let tex_copy_pipe = Self::build_tex_copy_pipeline(&device);
         let gauss_pipe = Self::build_gauss_pipeline(&device);
         let nv12_pipe = Self::build_nv12_pipeline(&device);
+        let nv12_to_rgba_pipe = Self::build_nv12_to_rgba_pipeline(&device);
         let composite_pipe = Self::build_composite_pipeline(&device);
         let buf_to_tex_pipe = Self::build_buf_to_tex_pipeline(&device);
 
@@ -1000,6 +1097,7 @@ impl WgpuShaderRunner {
             tex_copy_pipe,
             gauss_pipe,
             nv12_pipe,
+            nv12_to_rgba_pipe,
             composite_pipe,
             buf_to_tex_pipe,
             scratch_buffers: Mutex::new(None),
@@ -1021,6 +1119,29 @@ impl WgpuShaderRunner {
     /// Jumlah total readback GPU->CPU sejak runner diinisialisasi.
     pub fn readback_count(&self) -> u64 {
         self.readback_count.load(Ordering::Relaxed)
+    }
+
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    /// Melepas scratch buffer VRAM, target tekstur Vello, dan cache pipeline saat OS
+    /// meminta pengurangan memori (mis. `onTrimMemory` di Android atau backgrounding).
+    pub fn trim_scratch_buffers(&self) {
+        let _op = self.lock_op();
+        if let Ok(mut guard) = self.scratch_buffers.lock() {
+            *guard = None;
+        }
+        if let Ok(mut pool) = self.vello_targets.lock() {
+            pool.targets.clear();
+        }
+        if let Ok(mut pcache) = self.pipeline_cache.lock() {
+            pcache.entries.clear();
+        }
     }
 
     fn lock_op(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -1205,6 +1326,61 @@ impl WgpuShaderRunner {
         (bgl, pipeline)
     }
 
+    fn build_nv12_to_rgba_pipeline(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rona_nv12_to_rgba"),
+            source: wgpu::ShaderSource::Wgsl(NV12_TO_RGBA_WGSL.into()),
+        });
+        let storage_ro = wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let storage_rw = wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let uniform = wgpu::BindGroupLayoutEntry {
+            binding: 2,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("rona_nv12_to_rgba_bgl"),
+            entries: &[storage_ro, storage_rw, uniform],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("rona_nv12_to_rgba_pl"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("rona_nv12_to_rgba_pipe"),
+            layout: Some(&pl),
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        (bgl, pipeline)
+    }
+
     fn build_nv12_pipeline(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rona_rgba_to_nv12"),
@@ -1332,21 +1508,13 @@ impl WgpuShaderRunner {
             let src_a_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("rona_src_a_buf"),
                 size: needed,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            let f32_buf_a = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("rona_f32_a"),
-                size: needed * 4,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            });
-            let f32_buf_b = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("rona_f32_b"),
-                size: needed * 4,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            });
+            // Alokasikan f32_buf_a/b secara lazy hanya saat efek Blur/MotionBlur/Glow aktif
+            // agar menghemat ~265 MB VRAM pada 4K dan aman terhadap batas storage buffer Android (128 MB).
             let param_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("rona_param_buf"),
                 size: UNIFORM_STRIDE * (MAX_BATCH_PASSES as u64),
@@ -1388,8 +1556,9 @@ impl WgpuShaderRunner {
                 aux_buf,
                 accum_buf,
                 src_a_buf,
-                f32_buf_a,
-                f32_buf_b,
+                tr_save_buf: None,
+                f32_buf_a: None,
+                f32_buf_b: None,
                 param_buf,
                 extra_buf,
                 readback,
@@ -1397,6 +1566,26 @@ impl WgpuShaderRunner {
             });
         }
         Ok(())
+    }
+
+    fn ensure_f32_buffers(&self, bufs: &mut ReusableBuffers) {
+        let f32_size = bufs.capacity * 4;
+        if bufs.f32_buf_a.is_none() {
+            bufs.f32_buf_a = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("rona_f32_a"),
+                size: f32_size,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            }));
+        }
+        if bufs.f32_buf_b.is_none() {
+            bufs.f32_buf_b = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("rona_f32_b"),
+                size: f32_size,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            }));
+        }
     }
 
     fn get_or_compile_pipeline(
@@ -1557,6 +1746,80 @@ impl WgpuShaderRunner {
         out[..needed as usize].copy_from_slice(&data);
         drop(data);
         bufs.readback.unmap();
+        Ok(())
+    }
+
+    /// Merender `vello::Scene` ke tekstur Vello lalu merekam pass unpremultiply->`pixel_buf`
+    /// langsung ke `encoder` yang sama (menggunakan `SLOT_TEX_COPY` agar bisa di-batch dalam 1 `queue.submit`).
+    fn encode_vello_into_pixel_buf(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        bufs: &ReusableBuffers,
+        scene: &vello::Scene,
+        w: u32,
+        h: u32,
+        base_color: vello::peniko::Color,
+    ) -> Result<(), String> {
+        let mut target_pool = self
+            .vello_targets
+            .lock()
+            .map_err(|_| "Vello target pool lock poisoned".to_string())?;
+        let target_view = target_pool.get_or_create(&self.device, w, h);
+
+        {
+            let mut renderer = self
+                .vello_renderer
+                .lock()
+                .map_err(|_| "Vello renderer lock poisoned".to_string())?;
+            renderer
+                .render_to_texture(
+                    &self.device,
+                    &self.queue,
+                    scene,
+                    target_view,
+                    &vello::RenderParams {
+                        base_color,
+                        width: w,
+                        height: h,
+                        antialiasing_method: vello::AaConfig::Area,
+                    },
+                )
+                .map_err(|e| format!("Vello render error: {e}"))?;
+        }
+
+        let u_off = SLOT_TEX_COPY * UNIFORM_STRIDE;
+        let dims: [f32; 4] = [w as f32, h as f32, 0.0, 0.0];
+        self.queue
+            .write_buffer(&bufs.param_buf, u_off, bytemuck::cast_slice(&dims));
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rona_tex_copy_bg"),
+            layout: &self.tex_copy_pipe.0,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(target_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: bufs.pixel_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &bufs.param_buf,
+                        offset: u_off,
+                        size: std::num::NonZeroU64::new(16),
+                    }),
+                },
+            ],
+        });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("rona_tex_copy_pass"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.tex_copy_pipe.1);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
         Ok(())
     }
 
@@ -1810,24 +2073,24 @@ impl WgpuShaderRunner {
         }
     }
 
-    fn dispatch_composite_pixel_over_accum(
+    /// Merekam pass komposit `pixel_buf` -> `accum_buf` ke `encoder` yang sudah ada
+    /// menggunakan `SLOT_COMPOSITE` (memungkinkan 1 `queue.submit()` per langkah render).
+    fn encode_composite_pixel_over_accum(
         &self,
+        encoder: &mut wgpu::CommandEncoder,
+        bufs: &ReusableBuffers,
         w: u32,
         h: u32,
         opacity: f32,
         mode_id: u32,
         clear_rgba: [f32; 4],
-    ) -> Result<(), String> {
-        let guard = self
-            .scratch_buffers
-            .lock()
-            .map_err(|_| "WGSL scratch lock poisoned".to_string())?;
-        let bufs = guard.as_ref().ok_or("Scratch buffers missing")?;
+    ) {
+        let u_off = SLOT_COMPOSITE * UNIFORM_STRIDE;
         let params: [f32; 4] = [w as f32, h as f32, opacity, mode_id as f32];
         self.queue
-            .write_buffer(&bufs.param_buf, 0, bytemuck::cast_slice(&params));
+            .write_buffer(&bufs.param_buf, u_off, bytemuck::cast_slice(&params));
         self.queue
-            .write_buffer(&bufs.extra_buf, 0, bytemuck::cast_slice(&clear_rgba));
+            .write_buffer(&bufs.extra_buf, u_off, bytemuck::cast_slice(&clear_rgba));
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("rona_comp_bg"),
             layout: &self.composite_pipe.0,
@@ -1844,7 +2107,7 @@ impl WgpuShaderRunner {
                     binding: 2,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: &bufs.param_buf,
-                        offset: 0,
+                        offset: u_off,
                         size: std::num::NonZeroU64::new(16),
                     }),
                 },
@@ -1852,26 +2115,40 @@ impl WgpuShaderRunner {
                     binding: 3,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: &bufs.extra_buf,
-                        offset: 0,
+                        offset: u_off,
                         size: std::num::NonZeroU64::new(16),
                     }),
                 },
             ],
         });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("rona_comp_pass"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.composite_pipe.1);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+    }
+
+    fn dispatch_composite_pixel_over_accum(
+        &self,
+        w: u32,
+        h: u32,
+        opacity: f32,
+        mode_id: u32,
+        clear_rgba: [f32; 4],
+    ) -> Result<(), String> {
+        let guard = self
+            .scratch_buffers
+            .lock()
+            .map_err(|_| "WGSL scratch lock poisoned".to_string())?;
+        let bufs = guard.as_ref().ok_or("Scratch buffers missing")?;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("rona_comp_enc"),
             });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("rona_comp_pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.composite_pipe.1);
-            pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
-        }
+        self.encode_composite_pixel_over_accum(&mut encoder, bufs, w, h, opacity, mode_id, clear_rgba);
         self.queue.submit(Some(encoder.finish()));
         Ok(())
     }
@@ -1901,6 +2178,282 @@ impl WgpuShaderRunner {
         Ok(())
     }
 
+    /// Mengunggah frame NV12 langsung dari decoder hardware (Android `MediaCodec` / Windows `MediaFoundation`)
+    /// lalu mengonversinya ke straight-RGBA8 di `accum_buf` lewat GPU compute shader (0 konversi CPU).
+    pub fn gpu_accum_upload_nv12(
+        &self,
+        nv12: &[u8],
+        width: u32,
+        height: u32,
+        bt709: bool,
+        tv_range: bool,
+    ) -> Result<(), String> {
+        let w = width.max(2) & !1;
+        let h = height.max(2) & !1;
+        let rgba_bytes = (w as u64) * (h as u64) * 4;
+        let nv12_bytes = (w as u64) * (h as u64) * 3 / 2;
+        if (nv12.len() as u64) < nv12_bytes {
+            return Err("NV12 buffer too small for gpu_accum_upload_nv12".to_string());
+        }
+        let _op = self.lock_op();
+        self.ensure_scratch_buffers(rgba_bytes)?;
+        let guard = self
+            .scratch_buffers
+            .lock()
+            .map_err(|_| "WGSL scratch lock poisoned".to_string())?;
+        let bufs = guard.as_ref().ok_or("Scratch buffers missing")?;
+
+        // Pad ke kelipatan 4 byte agar array<u32> aman di akhir buffer
+        let aligned_len = ((nv12_bytes as usize) + 3) & !3;
+        if nv12.len() >= aligned_len {
+            self.queue.write_buffer(&bufs.aux_buf, 0, &nv12[..aligned_len]);
+        } else {
+            self.queue.write_buffer(&bufs.aux_buf, 0, &nv12[..nv12_bytes as usize]);
+        }
+        let params: [f32; 4] = [
+            w as f32,
+            h as f32,
+            if bt709 { 1.0 } else { 0.0 },
+            if tv_range { 1.0 } else { 0.0 },
+        ];
+        self.queue
+            .write_buffer(&bufs.param_buf, 0, bytemuck::cast_slice(&params));
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rona_nv12_to_rgba_bg"),
+            layout: &self.nv12_to_rgba_pipe.0,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: bufs.aux_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: bufs.accum_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &bufs.param_buf,
+                        offset: 0,
+                        size: std::num::NonZeroU64::new(16),
+                    }),
+                },
+            ],
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rona_nv12_to_rgba_enc"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("rona_nv12_to_rgba_pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.nv12_to_rgba_pipe.1);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+        }
+        self.queue.submit(Some(encoder.finish()));
+        Ok(())
+    }
+
+    /// Mengunggah frame RGBA8 langsung ke GPU (bypass Vello), menerapkan `filters` in-place bila ada,
+    /// lalu menimpa `accum_buf` (`replace_accum = true`) atau mengkompositkannya ke `accum_buf` (0 readback).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gpu_accum_upload_filtered_rgba(
+        &self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        filters: &[FilterEffect],
+        replace_accum: bool,
+        blend_mode: rona_core::BlendMode,
+        opacity: f32,
+    ) -> Result<(), String> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let needed = (w as u64) * (h as u64) * 4;
+        if (rgba.len() as u64) < needed {
+            return Err("RGBA buffer too small for gpu_accum_upload_filtered_rgba".to_string());
+        }
+        if replace_accum && filters.is_empty() {
+            return self.gpu_accum_upload_rgba(rgba, w, h);
+        }
+        let _op = self.lock_op();
+        self.ensure_scratch_buffers(needed)?;
+        let mut guard = self
+            .scratch_buffers
+            .lock()
+            .map_err(|_| "WGSL scratch lock poisoned".to_string())?;
+        let bufs = guard.as_mut().ok_or("Scratch buffers missing")?;
+        self.queue
+            .write_buffer(&bufs.pixel_buf, 0, &rgba[..needed as usize]);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rona_upload_filtered_enc"),
+            });
+        if !filters.is_empty() {
+            self.encode_filters_in_place(&mut encoder, bufs, w, h, needed, filters);
+        }
+        if replace_accum {
+            encoder.copy_buffer_to_buffer(&bufs.pixel_buf, 0, &bufs.accum_buf, 0, needed);
+        } else {
+            self.encode_composite_pixel_over_accum(
+                &mut encoder,
+                bufs,
+                w,
+                h,
+                opacity,
+                Self::blend_mode_to_u32(blend_mode),
+                [0.0; 4],
+            );
+        }
+        self.queue.submit(Some(encoder.finish()));
+        Ok(())
+    }
+
+    /// Menyimpan isi `accum_buf` saat ini ke buffer cadangan VRAM (`tr_save_buf`) sebelum merender sub-plan transisi.
+    pub fn gpu_accum_save_for_transition(&self, width: u32, height: u32) -> Result<(), String> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let needed = (w as u64) * (h as u64) * 4;
+        let _op = self.lock_op();
+        self.ensure_scratch_buffers(needed)?;
+        let mut guard = self
+            .scratch_buffers
+            .lock()
+            .map_err(|_| "WGSL scratch lock poisoned".to_string())?;
+        let bufs = guard.as_mut().ok_or("Scratch buffers missing")?;
+        if bufs.tr_save_buf.is_none() {
+            bufs.tr_save_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("rona_tr_save_buf"),
+                size: bufs.capacity,
+                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        let save_buf = bufs.tr_save_buf.as_ref().unwrap();
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rona_tr_save_accum_enc"),
+            });
+        encoder.copy_buffer_to_buffer(&bufs.accum_buf, 0, save_buf, 0, needed);
+        self.queue.submit(Some(encoder.finish()));
+        Ok(())
+    }
+
+    /// Mengembalikan isi `accum_buf` dari `tr_save_buf` di VRAM setelah kedua sisi transisi selesai dirender.
+    pub fn gpu_accum_restore_after_transition(&self, width: u32, height: u32) -> Result<(), String> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let needed = (w as u64) * (h as u64) * 4;
+        let _op = self.lock_op();
+        let guard = self
+            .scratch_buffers
+            .lock()
+            .map_err(|_| "WGSL scratch lock poisoned".to_string())?;
+        let bufs = guard.as_ref().ok_or("Scratch buffers missing")?;
+        let save_buf = bufs
+            .tr_save_buf
+            .as_ref()
+            .ok_or("Transition save buffer missing")?;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rona_tr_restore_accum_enc"),
+            });
+        encoder.copy_buffer_to_buffer(save_buf, 0, &bufs.accum_buf, 0, needed);
+        self.queue.submit(Some(encoder.finish()));
+        Ok(())
+    }
+
+    /// Mengunggah frame RGBA mentah langsung ke slot transisi VRAM (`src_a_buf` untuk A, `aux_buf` untuk B).
+    pub fn gpu_transition_upload_slot_rgba(
+        &self,
+        is_a: bool,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let needed = (w as u64) * (h as u64) * 4;
+        if (rgba.len() as u64) < needed {
+            return Err("Transition slot RGBA buffer too small".to_string());
+        }
+        let _op = self.lock_op();
+        self.ensure_scratch_buffers(needed)?;
+        let guard = self
+            .scratch_buffers
+            .lock()
+            .map_err(|_| "WGSL scratch lock poisoned".to_string())?;
+        let bufs = guard.as_ref().ok_or("Scratch buffers missing")?;
+        let dst = if is_a { &bufs.src_a_buf } else { &bufs.aux_buf };
+        self.queue.write_buffer(dst, 0, &rgba[..needed as usize]);
+        Ok(())
+    }
+
+    /// Menyalin hasil komposisi sub-plan di `accum_buf` langsung ke slot transisi VRAM (`src_a_buf` atau `aux_buf`), 0 readback.
+    pub fn gpu_transition_capture_accum_to_slot(
+        &self,
+        is_a: bool,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let needed = (w as u64) * (h as u64) * 4;
+        let _op = self.lock_op();
+        let guard = self
+            .scratch_buffers
+            .lock()
+            .map_err(|_| "WGSL scratch lock poisoned".to_string())?;
+        let bufs = guard.as_ref().ok_or("Scratch buffers missing")?;
+        let dst = if is_a { &bufs.src_a_buf } else { &bufs.aux_buf };
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rona_tr_capture_accum_enc"),
+            });
+        encoder.copy_buffer_to_buffer(&bufs.accum_buf, 0, dst, 0, needed);
+        self.queue.submit(Some(encoder.finish()));
+        Ok(())
+    }
+
+    /// Merender `vello::Scene` sub-klip transisi langsung ke slot VRAM (`src_a_buf` atau `aux_buf`), 0 readback.
+    pub fn gpu_transition_render_scene_to_slot(
+        &self,
+        is_a: bool,
+        scene: &vello::Scene,
+        width: u32,
+        height: u32,
+        base_color: vello::peniko::Color,
+    ) -> Result<(), String> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let needed = (w as u64) * (h as u64) * 4;
+        let _op = self.lock_op();
+        self.ensure_scratch_buffers(needed)?;
+        self.render_vello_into_pixel_buf(scene, w, h, base_color)?;
+        let guard = self
+            .scratch_buffers
+            .lock()
+            .map_err(|_| "WGSL scratch lock poisoned".to_string())?;
+        let bufs = guard.as_ref().ok_or("Scratch buffers missing")?;
+        let dst = if is_a { &bufs.src_a_buf } else { &bufs.aux_buf };
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rona_tr_capture_scene_enc"),
+            });
+        encoder.copy_buffer_to_buffer(&bufs.pixel_buf, 0, dst, 0, needed);
+        self.queue.submit(Some(encoder.finish()));
+        Ok(())
+    }
+
     /// Menginisialisasi `accum_buf` di VRAM dengan `base_color_rgba` (0 CPU readback).
     pub fn gpu_accum_begin(&self, width: u32, height: u32, base_color_rgba: [u8; 4]) -> Result<(), String> {
         let w = width.max(1);
@@ -1917,7 +2470,8 @@ impl WgpuShaderRunner {
         self.dispatch_composite_pixel_over_accum(w, h, 1.0, 99, clear)
     }
 
-    /// Merender `vello::Scene` (dan opsional `filters`) lalu mengkompositkannya ke atas `accum_buf` di VRAM (0 readback).
+    /// Merender `vello::Scene` (dan opsional `filters`) lalu mengkompositkannya ke atas `accum_buf`
+    /// dalam 1 `CommandEncoder` / `queue.submit()` (0 readback).
     #[allow(clippy::too_many_arguments)]
     pub fn gpu_accum_composite_vello_scene(
         &self,
@@ -1933,20 +2487,98 @@ impl WgpuShaderRunner {
         let needed = (w as u64) * (h as u64) * 4;
         let _op = self.lock_op();
         self.ensure_scratch_buffers(needed)?;
-        self.render_vello_into_pixel_buf(scene, w, h, vello::peniko::Color::TRANSPARENT)?;
+        let mut guard = self
+            .scratch_buffers
+            .lock()
+            .map_err(|_| "WGSL scratch lock poisoned".to_string())?;
+        let bufs = guard.as_mut().ok_or("Scratch buffers missing")?;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rona_accum_vello_enc"),
+            });
+        self.encode_vello_into_pixel_buf(
+            &mut encoder,
+            bufs,
+            scene,
+            w,
+            h,
+            vello::peniko::Color::TRANSPARENT,
+        )?;
         if !filters.is_empty() {
-            self.dispatch_filters_in_place(w, h, needed, filters)?;
+            self.encode_filters_in_place(&mut encoder, bufs, w, h, needed, filters);
         }
-        self.dispatch_composite_pixel_over_accum(
+        self.encode_composite_pixel_over_accum(
+            &mut encoder,
+            bufs,
             w,
             h,
             opacity,
             Self::blend_mode_to_u32(blend_mode),
             [0.0; 4],
-        )
+        );
+        self.queue.submit(Some(encoder.finish()));
+        Ok(())
     }
 
-    /// Menerapkan `filters` Adjustment Layer langsung pada `accum_buf` di VRAM (0 readback),
+    /// Merender latar belakang blur (`BlurredSource` / `Image`/`Video` blur) di resolusi downsample
+    /// `bw x bh`, menerapkan Gaussian Blur di GPU, lalu melakukan bilinear upsample + komposit
+    /// langsung ke `accum_buf` (`out_w x out_h`) dalam 1 `CommandEncoder` (0 CPU readback!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gpu_accum_composite_blurred_bg(
+        &self,
+        scene: &vello::Scene,
+        bw: u32,
+        bh: u32,
+        out_w: u32,
+        out_h: u32,
+        blur_radius: f32,
+        opacity: f32,
+    ) -> Result<(), String> {
+        let bw = bw.max(1);
+        let bh = bh.max(1);
+        let ow = out_w.max(1);
+        let oh = out_h.max(1);
+        let out_bytes = (ow as u64) * (oh as u64) * 4;
+        let bg_bytes = (bw as u64) * (bh as u64) * 4;
+        let _op = self.lock_op();
+        self.ensure_scratch_buffers(out_bytes.max(bg_bytes))?;
+        let mut guard = self
+            .scratch_buffers
+            .lock()
+            .map_err(|_| "WGSL scratch lock poisoned".to_string())?;
+        let bufs = guard.as_mut().ok_or("Scratch buffers missing")?;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rona_accum_blurred_bg_enc"),
+            });
+        self.encode_vello_into_pixel_buf(
+            &mut encoder,
+            bufs,
+            scene,
+            bw,
+            bh,
+            vello::peniko::Color::TRANSPARENT,
+        )?;
+        let blur_filter = [FilterEffect::Blur {
+            radius: blur_radius,
+        }];
+        self.encode_filters_in_place(&mut encoder, bufs, bw, bh, bg_bytes, &blur_filter);
+        self.encode_composite_pixel_over_accum(
+            &mut encoder,
+            bufs,
+            ow,
+            oh,
+            opacity.clamp(0.0, 1.0),
+            98,
+            [bw as f32, bh as f32, 0.0, 0.0],
+        );
+        self.queue.submit(Some(encoder.finish()));
+        Ok(())
+    }
+
+    /// Menerapkan `filters` Adjustment Layer langsung pada `accum_buf` di VRAM dalam 1 `CommandEncoder` (0 readback),
     /// lalu menggabungkannya kembali ke `accum_buf` sesuai `opacity` dan `blend_mode`.
     #[allow(clippy::too_many_arguments)]
     pub fn gpu_accum_apply_adjustment(
@@ -1965,28 +2597,29 @@ impl WgpuShaderRunner {
         let needed = (w as u64) * (h as u64) * 4;
         let _op = self.lock_op();
         self.ensure_scratch_buffers(needed)?;
-        {
-            let guard = self
-                .scratch_buffers
-                .lock()
-                .map_err(|_| "WGSL scratch lock poisoned".to_string())?;
-            let bufs = guard.as_ref().ok_or("Scratch buffers missing")?;
-            let mut encoder = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("rona_accum_adj_copy_enc"),
-                });
-            encoder.copy_buffer_to_buffer(&bufs.accum_buf, 0, &bufs.pixel_buf, 0, needed);
-            self.queue.submit(Some(encoder.finish()));
-        }
-        self.dispatch_filters_in_place(w, h, needed, filters)?;
-        self.dispatch_composite_pixel_over_accum(
+        let mut guard = self
+            .scratch_buffers
+            .lock()
+            .map_err(|_| "WGSL scratch lock poisoned".to_string())?;
+        let bufs = guard.as_mut().ok_or("Scratch buffers missing")?;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rona_accum_adj_enc"),
+            });
+        encoder.copy_buffer_to_buffer(&bufs.accum_buf, 0, &bufs.pixel_buf, 0, needed);
+        self.encode_filters_in_place(&mut encoder, bufs, w, h, needed, filters);
+        self.encode_composite_pixel_over_accum(
+            &mut encoder,
+            bufs,
             w,
             h,
             opacity.clamp(0.0, 1.0),
             Self::blend_mode_to_u32(blend_mode),
             [0.0; 4],
-        )
+        );
+        self.queue.submit(Some(encoder.finish()));
+        Ok(())
     }
 
     /// Menjalankan compute shader WGSL `ShaderEffect` langsung pada `accum_buf` di VRAM (0 readback).
@@ -2104,6 +2737,39 @@ impl WgpuShaderRunner {
         if buf_a.len() < needed as usize || buf_b.len() < needed as usize {
             return Err("Transition buffer too small".to_string());
         }
+        self.gpu_transition_upload_slot_rgba(true, buf_a, w, h)?;
+        self.gpu_transition_upload_slot_rgba(false, buf_b, w, h)?;
+        self.gpu_accum_composite_transition_from_vram(
+            w,
+            h,
+            kind,
+            progress,
+            direction_deg,
+            custom_wgsl,
+            post_filters,
+            blend_mode,
+            opacity,
+        )
+    }
+
+    /// Menjalankan shader transisi langsung dari `src_a_buf` (klip A) dan `aux_buf` (klip B) yang sudah
+    /// berada di VRAM, menerapkan `post_filters`, lalu mengkompositkannya ke `accum_buf` (0 readback).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gpu_accum_composite_transition_from_vram(
+        &self,
+        width: u32,
+        height: u32,
+        kind: TransitionKind,
+        progress: f32,
+        direction_deg: f32,
+        custom_wgsl: Option<&str>,
+        post_filters: &[FilterEffect],
+        blend_mode: rona_core::BlendMode,
+        opacity: f32,
+    ) -> Result<(), String> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let needed = (w as u64) * (h as u64) * 4;
         let custom_direct = kind == TransitionKind::CustomWgsl
             && custom_wgsl.is_some_and(|s| s.contains("@binding(3)"));
         let wgsl = if custom_direct {
@@ -2113,42 +2779,104 @@ impl WgpuShaderRunner {
         };
         let has_src_a = !custom_direct || wgsl.contains("@binding(4)");
         let pipe = self.get_or_compile_pipeline(wgsl, true, true, has_src_a);
+        let custom_1buf = if kind == TransitionKind::CustomWgsl && !custom_direct {
+            custom_wgsl.filter(|s| !s.trim().is_empty()).map(|custom_src| {
+                let has_extra = custom_src.contains("@binding(2)");
+                (has_extra, self.get_or_compile_pipeline(custom_src, has_extra, false, false))
+            })
+        } else {
+            None
+        };
         let _op = self.lock_op();
         self.ensure_scratch_buffers(needed)?;
+        let mut guard = self
+            .scratch_buffers
+            .lock()
+            .map_err(|_| "WGSL scratch lock poisoned".to_string())?;
+        let bufs = guard.as_mut().ok_or("Scratch buffers missing")?;
+
+        let tr_off = SLOT_TRANSITION * UNIFORM_STRIDE;
+        let kind_id: f32 = match kind {
+            TransitionKind::Crossfade | TransitionKind::Blur | TransitionKind::CustomWgsl => 0.0,
+            TransitionKind::DipToBlack => 1.0,
+            TransitionKind::DipToWhite => 2.0,
+            TransitionKind::Wipe => 3.0,
+            TransitionKind::Slide => 4.0,
+            TransitionKind::Push => 5.0,
+            TransitionKind::ZoomIn => 6.0,
+            TransitionKind::ZoomOut => 7.0,
+            TransitionKind::Glitch => 8.0,
+        };
+        let params: [f32; 4] = [w as f32, h as f32, kind_id, progress.clamp(0.0, 1.0)];
+        let mut extra = [0.0_f32; 16];
+        extra[0] = direction_deg;
+        self.queue
+            .write_buffer(&bufs.param_buf, tr_off, bytemuck::cast_slice(&params));
+        self.queue
+            .write_buffer(&bufs.extra_buf, tr_off, bytemuck::cast_slice(&extra));
+        let bg_entries_5 = [
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: bufs.pixel_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &bufs.param_buf,
+                    offset: tr_off,
+                    size: std::num::NonZeroU64::new(16),
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &bufs.extra_buf,
+                    offset: tr_off,
+                    size: std::num::NonZeroU64::new(64),
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: bufs.aux_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: bufs.src_a_buf.as_entire_binding(),
+            },
+        ];
+        let entries_slice: &[wgpu::BindGroupEntry<'_>] = if has_src_a {
+            &bg_entries_5
+        } else {
+            &bg_entries_5[..4]
+        };
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rona_accum_tr_bg"),
+            layout: &pipe.0,
+            entries: entries_slice,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rona_accum_tr_enc"),
+            });
+        if !has_src_a {
+            encoder.copy_buffer_to_buffer(&bufs.src_a_buf, 0, &bufs.pixel_buf, 0, needed);
+        }
         {
-            let guard = self
-                .scratch_buffers
-                .lock()
-                .map_err(|_| "WGSL scratch lock poisoned".to_string())?;
-            let bufs = guard.as_ref().ok_or("Scratch buffers missing")?;
-            if has_src_a {
-                self.queue
-                    .write_buffer(&bufs.src_a_buf, 0, &buf_a[..needed as usize]);
-            } else {
-                self.queue
-                    .write_buffer(&bufs.pixel_buf, 0, &buf_a[..needed as usize]);
-            }
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("rona_accum_tr_pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipe.1);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+        }
+        if let Some((has_extra, custom_pipe)) = custom_1buf {
+            let c_off = SLOT_CUSTOM_TR * UNIFORM_STRIDE;
+            let c_params: [f32; 4] = [w as f32, h as f32, 0.0, progress.clamp(0.0, 1.0)];
             self.queue
-                .write_buffer(&bufs.aux_buf, 0, &buf_b[..needed as usize]);
-            let kind_id: f32 = match kind {
-                TransitionKind::Crossfade | TransitionKind::Blur | TransitionKind::CustomWgsl => 0.0,
-                TransitionKind::DipToBlack => 1.0,
-                TransitionKind::DipToWhite => 2.0,
-                TransitionKind::Wipe => 3.0,
-                TransitionKind::Slide => 4.0,
-                TransitionKind::Push => 5.0,
-                TransitionKind::ZoomIn => 6.0,
-                TransitionKind::ZoomOut => 7.0,
-                TransitionKind::Glitch => 8.0,
-            };
-            let params: [f32; 4] = [w as f32, h as f32, kind_id, progress.clamp(0.0, 1.0)];
-            let mut extra = [0.0_f32; 16];
-            extra[0] = direction_deg;
-            self.queue
-                .write_buffer(&bufs.param_buf, 0, bytemuck::cast_slice(&params));
-            self.queue
-                .write_buffer(&bufs.extra_buf, 0, bytemuck::cast_slice(&extra));
-            let bg_entries_5 = [
+                .write_buffer(&bufs.param_buf, c_off, bytemuck::cast_slice(&c_params));
+            let mut bg_entries = vec![
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: bufs.pixel_buf.as_entire_binding(),
@@ -2157,121 +2885,48 @@ impl WgpuShaderRunner {
                     binding: 1,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: &bufs.param_buf,
-                        offset: 0,
+                        offset: c_off,
                         size: std::num::NonZeroU64::new(16),
                     }),
                 },
-                wgpu::BindGroupEntry {
+            ];
+            if has_extra {
+                bg_entries.push(wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: &bufs.extra_buf,
-                        offset: 0,
+                        offset: tr_off,
                         size: std::num::NonZeroU64::new(64),
                     }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: bufs.aux_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: bufs.src_a_buf.as_entire_binding(),
-                },
-            ];
-            let entries_slice: &[wgpu::BindGroupEntry<'_>] = if has_src_a {
-                &bg_entries_5
-            } else {
-                &bg_entries_5[..4]
-            };
-            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("rona_accum_tr_bg"),
-                layout: &pipe.0,
-                entries: entries_slice,
+                });
+            }
+            let c_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("rona_accum_tr_custom_1buf_bg"),
+                layout: &custom_pipe.0,
+                entries: &bg_entries,
             });
-            let mut encoder = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("rona_accum_tr_enc"),
-                });
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("rona_accum_tr_pass"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&pipe.1);
-                pass.set_bind_group(0, &bg, &[]);
-                pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
-            }
-            self.queue.submit(Some(encoder.finish()));
-        }
-        if kind == TransitionKind::CustomWgsl && !custom_direct {
-            if let Some(custom_src) = custom_wgsl.filter(|s| !s.trim().is_empty()) {
-                let has_extra = custom_src.contains("@binding(2)");
-                let custom_pipe = self.get_or_compile_pipeline(custom_src, has_extra, false, false);
-                let guard = self
-                    .scratch_buffers
-                    .lock()
-                    .map_err(|_| "WGSL scratch lock poisoned".to_string())?;
-                let bufs = guard.as_ref().ok_or("Scratch buffers missing")?;
-                let params: [f32; 4] = [w as f32, h as f32, 0.0, progress.clamp(0.0, 1.0)];
-                self.queue
-                    .write_buffer(&bufs.param_buf, 0, bytemuck::cast_slice(&params));
-                let mut bg_entries = vec![
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: bufs.pixel_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &bufs.param_buf,
-                            offset: 0,
-                            size: std::num::NonZeroU64::new(16),
-                        }),
-                    },
-                ];
-                if has_extra {
-                    bg_entries.push(wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &bufs.extra_buf,
-                            offset: 0,
-                            size: std::num::NonZeroU64::new(64),
-                        }),
-                    });
-                }
-                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("rona_accum_tr_custom_1buf_bg"),
-                    layout: &custom_pipe.0,
-                    entries: &bg_entries,
-                });
-                let mut encoder =
-                    self.device
-                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("rona_accum_tr_custom_1buf_enc"),
-                        });
-                {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("rona_accum_tr_custom_1buf_pass"),
-                        timestamp_writes: None,
-                    });
-                    pass.set_pipeline(&custom_pipe.1);
-                    pass.set_bind_group(0, &bg, &[]);
-                    pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
-                }
-                self.queue.submit(Some(encoder.finish()));
-            }
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("rona_accum_tr_custom_1buf_pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&custom_pipe.1);
+            pass.set_bind_group(0, &c_bg, &[]);
+            pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
         }
         if !post_filters.is_empty() {
-            self.dispatch_filters_in_place(w, h, needed, post_filters)?;
+            self.encode_filters_in_place(&mut encoder, bufs, w, h, needed, post_filters);
         }
-        self.dispatch_composite_pixel_over_accum(
+        self.encode_composite_pixel_over_accum(
+            &mut encoder,
+            bufs,
             w,
             h,
             opacity,
             Self::blend_mode_to_u32(blend_mode),
             [0.0; 4],
-        )
+        );
+        self.queue.submit(Some(encoder.finish()));
+        Ok(())
     }
 
     /// Menulis `accum_buf` langsung ke `wgpu::TextureView` (`rgba8unorm` premultiplied) — 0 total CPU readback!
@@ -2473,7 +3128,7 @@ impl WgpuShaderRunner {
             0,
             nv12_bytes,
         );
-        self.queue.submit(Some(encoder.finish()));
+        let submission_index = self.queue.submit(Some(encoder.finish()));
 
         let slice = bufs.readback_ring[slot_idx].slice(..nv12_bytes);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2484,6 +3139,7 @@ impl WgpuShaderRunner {
         Ok(AsyncNv12Ticket {
             slot: slot_idx,
             nv12_bytes,
+            submission_index,
             rx,
         })
     }
@@ -2497,7 +3153,10 @@ impl WgpuShaderRunner {
         let bufs = guard.as_ref().ok_or("Scratch buffers missing")?;
         let rb = &bufs.readback_ring[ticket.slot & 1];
         self.device
-            .poll(wgpu::PollType::wait_indefinitely())
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(ticket.submission_index),
+                timeout: None,
+            })
             .map_err(|e| format!("wgpu async poll error: {e:?}"))?;
         ticket
             .rx
@@ -2644,11 +3303,11 @@ impl WgpuShaderRunner {
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
-                        resource: bufs.f32_buf_a.as_entire_binding(),
+                        resource: bufs.f32_buf_a.as_ref().unwrap().as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 4,
-                        resource: bufs.f32_buf_b.as_entire_binding(),
+                        resource: bufs.f32_buf_b.as_ref().unwrap().as_entire_binding(),
                     },
                 ],
             });
@@ -2774,6 +3433,33 @@ impl WgpuShaderRunner {
         needed: u64,
         filters: &[FilterEffect],
     ) -> Result<(), String> {
+        let mut guard = self
+            .scratch_buffers
+            .lock()
+            .map_err(|_| "WGSL scratch lock poisoned".to_string())?;
+        let bufs = guard.as_mut().ok_or("Scratch buffers missing")?;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rona_flt_batch_enc"),
+            });
+        self.encode_filters_in_place(&mut encoder, bufs, w, h, needed, filters);
+        self.queue.submit(Some(encoder.finish()));
+        Ok(())
+    }
+
+    /// Merekam seluruh pass `FilterEffect` pada `pixel_buf` ke dalam `encoder` yang sudah ada
+    /// (menggunakan slot uniform `0..MAX_FILTER_BATCH_PASSES`). Jika melebihi kapasitas batch,
+    /// otomatis melakukan flush chunk tengah dan melanjutkan di `encoder` pemanggil.
+    fn encode_filters_in_place(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        bufs: &mut ReusableBuffers,
+        w: u32,
+        h: u32,
+        needed: u64,
+        filters: &[FilterEffect],
+    ) {
         enum GpuPass {
             Standard {
                 params: [f32; 4],
@@ -2974,28 +3660,22 @@ impl WgpuShaderRunner {
         }
 
         if all_passes.is_empty() {
-            return Ok(());
+            return;
         }
 
         let cached = self.get_or_compile_pipeline(FILTER_COMPUTE_WGSL, true, true, false);
         let (bgl, pipeline) = (&cached.0, &cached.1);
         let (gauss_bgl, gauss_pipeline) = (&self.gauss_pipe.0, &self.gauss_pipe.1);
-        let guard = self
-            .scratch_buffers
-            .lock()
-            .map_err(|_| "WGSL scratch lock poisoned".to_string())?;
-        let bufs = guard.as_ref().unwrap();
-
         let wg_x = (w + 7) / 8;
         let wg_y = (h + 7) / 8;
         let mut src_in_pixel = true;
 
-        for chunk in all_passes.chunks(MAX_BATCH_PASSES) {
-            let mut encoder = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("rona_flt_batch_enc"),
-                });
+        if all_passes.iter().any(|p| matches!(p, GpuPass::Gauss { .. })) {
+            self.ensure_f32_buffers(bufs);
+        }
+        let chunks: Vec<&[GpuPass]> = all_passes.chunks(MAX_FILTER_BATCH_PASSES).collect();
+        let last_chunk_idx = chunks.len().saturating_sub(1);
+        for (ci, chunk) in chunks.into_iter().enumerate() {
             let mut gauss_bg_a_to_b: Option<wgpu::BindGroup> = None;
             let mut gauss_bg_b_to_a: Option<wgpu::BindGroup> = None;
             for (slot, pass_item) in chunk.iter().enumerate() {
@@ -3096,11 +3776,11 @@ impl WgpuShaderRunner {
                                         },
                                         wgpu::BindGroupEntry {
                                             binding: 3,
-                                            resource: bufs.f32_buf_a.as_entire_binding(),
+                                            resource: bufs.f32_buf_a.as_ref().unwrap().as_entire_binding(),
                                         },
                                         wgpu::BindGroupEntry {
                                             binding: 4,
-                                            resource: bufs.f32_buf_b.as_entire_binding(),
+                                            resource: bufs.f32_buf_b.as_ref().unwrap().as_entire_binding(),
                                         },
                                     ],
                                 })
@@ -3133,11 +3813,11 @@ impl WgpuShaderRunner {
                                         },
                                         wgpu::BindGroupEntry {
                                             binding: 3,
-                                            resource: bufs.f32_buf_b.as_entire_binding(),
+                                            resource: bufs.f32_buf_b.as_ref().unwrap().as_entire_binding(),
                                         },
                                         wgpu::BindGroupEntry {
                                             binding: 4,
-                                            resource: bufs.f32_buf_a.as_entire_binding(),
+                                            resource: bufs.f32_buf_a.as_ref().unwrap().as_entire_binding(),
                                         },
                                     ],
                                 })
@@ -3158,9 +3838,17 @@ impl WgpuShaderRunner {
                 encoder.copy_buffer_to_buffer(&bufs.aux_buf, 0, &bufs.pixel_buf, 0, needed);
                 src_in_pixel = true;
             }
-            self.queue.submit(Some(encoder.finish()));
+            if ci < last_chunk_idx {
+                let finished = std::mem::replace(
+                    encoder,
+                    self.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("rona_flt_batch_cont_enc"),
+                        }),
+                );
+                self.queue.submit(Some(finished.finish()));
+            }
         }
-        Ok(())
     }
 
     /// Menjalankan daftar `FilterEffect` pada buffer RGBA8 langsung di GPU.

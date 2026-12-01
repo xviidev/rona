@@ -1,13 +1,64 @@
 use rona_core::{Rona, RonaBody, RonaPackage};
+#[cfg(feature = "ffmpeg-cli")]
 use rona_media::encoder::VideoQualityPreset;
+#[cfg(feature = "ffmpeg-cli")]
 use rona_media::VideoEncoderCodec;
-use rona_render::{FrameProvider, RenderEngine};
+use rona_render::FrameProvider;
+#[cfg(feature = "ffmpeg-cli")]
+use rona_render::RenderEngine;
 use std::collections::HashMap;
+#[cfg(feature = "ffmpeg-cli")]
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(feature = "ffmpeg-cli")]
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
+
+/// Stream dekoder video/gambar per klip (dapat diimplementasikan oleh Android `MediaCodec`,
+/// Windows `MediaFoundation`, atau `ClipFrameReader` FFmpeg di desktop).
+pub trait ClipDecoderStream: Send {
+    /// Mengembalikan frame RGBA8 berikutnya berukuran `width * height * 4` byte, atau `None` jika EOF.
+    fn next_frame(&mut self) -> Option<&[u8]>;
+}
+
+/// Pabrik dekoder native lintas-platform agar `ReelFrameProvider` tidak bergantung pada FFmpeg CLI.
+pub trait ClipDecoderBackend: Send + Sync {
+    #[allow(clippy::too_many_arguments)]
+    fn open_stream(
+        &self,
+        path: &Path,
+        start_time_secs: f64,
+        is_image: bool,
+        width: u32,
+        height: u32,
+        fps: u32,
+        fit: rona_core::MediaFit,
+    ) -> Option<Box<dyn ClipDecoderStream>>;
+
+    fn decode_frame_at(
+        &self,
+        path: &Path,
+        time_secs: f64,
+        width: u32,
+        height: u32,
+    ) -> Option<Vec<u8>>;
+}
+
+/// Sink tujuan frame hasil render GPU untuk export tanpa FFmpeg CLI
+/// (mis. Android `MediaCodec` + `MediaMuxer` atau Windows `MediaFoundation` `IMFSinkWriter`).
+pub trait VideoFrameSink: Send {
+    fn prefers_nv12(&self) -> bool {
+        true
+    }
+    fn write_frame(
+        &mut self,
+        frame_index: u32,
+        data: &[u8],
+        is_nv12: bool,
+    ) -> Result<(), ExportError>;
+    fn finish(self: Box<Self>) -> Result<(), ExportError>;
+}
 
 struct StreamSlot {
     asset_id: uuid::Uuid,
@@ -19,8 +70,9 @@ struct StreamSlot {
     last_mt: f64,
     last_frame: Arc<Vec<u8>>,
     eof: bool,
+    is_image: bool,
     last_used: u64,
-    reader: ClipFrameReader,
+    reader: Box<dyn ClipDecoderStream>,
 }
 
 fn fit_tag_of(fit: rona_core::MediaFit) -> u8 {
@@ -52,6 +104,7 @@ fn is_hd_resolution(width: u32, height: u32) -> bool {
     width >= 1280 || height >= 720
 }
 
+#[cfg(feature = "ffmpeg-cli")]
 fn add_hd_color_tags(cmd: &mut Command, width: u32, height: u32) {
     if is_hd_resolution(width, height) {
         cmd.args([
@@ -272,6 +325,7 @@ pub struct ReelFrameProvider {
     elements: Arc<Vec<RonaPackage>>,
     bundled_assets: Arc<HashMap<String, Vec<u8>>>,
     custom_fonts: Arc<Vec<Vec<u8>>>,
+    decoder_backend: Option<Arc<dyn ClipDecoderBackend>>,
     streams: Vec<StreamSlot>,
     recent_frames: Vec<((uuid::Uuid, u32, u32, u8, i64), Arc<Vec<u8>>)>,
     use_seq: u64,
@@ -290,6 +344,7 @@ impl ReelFrameProvider {
             elements: Arc::new(Vec::new()),
             bundled_assets: Arc::new(HashMap::new()),
             custom_fonts: Arc::new(Vec::new()),
+            decoder_backend: None,
             streams: Vec::new(),
             recent_frames: Vec::new(),
             use_seq: 0,
@@ -342,6 +397,11 @@ impl ReelFrameProvider {
     }
 
     /// Menyediakan paket komponen, aset bundel, dan font kustom untuk rendering transisi yang akurat.
+    pub fn with_decoder_backend(mut self, backend: Arc<dyn ClipDecoderBackend>) -> Self {
+        self.decoder_backend = Some(backend);
+        self
+    }
+
     pub fn with_context(
         mut self,
         elements: Vec<RonaPackage>,
@@ -441,7 +501,7 @@ impl ReelFrameProvider {
                 && s.width == width
                 && s.height == height
                 && s.fit_tag == ftag
-                && (s.reader.is_image
+                && (s.is_image
                     || (mt - s.last_mt).abs() <= frame_step * 0.45
                     || (s.eof && mt >= s.last_mt - 0.002))
         });
@@ -462,7 +522,7 @@ impl ReelFrameProvider {
                     && s.height == height
                     && s.fit_tag == ftag
                     && !s.eof
-                    && !s.reader.is_image
+                    && !s.is_image
                     && mt > s.last_mt
                     && (mt - s.last_mt) <= frame_step * 16.0
             })
@@ -510,18 +570,32 @@ impl ReelFrameProvider {
             if is_reverse_seek {
                 let win_start = (mt - 1.0 + frame_step).max(0.0);
                 let win_dur = (mt - win_start + frame_step * 2.0).max(frame_step * 2.0);
-                if let Some(mut reader) = ClipFrameReader::open_with_fit(
-                    &path,
-                    win_start,
-                    Some(win_dur),
-                    1.0,
-                    false,
-                    false,
-                    width,
-                    height,
-                    self.fps,
-                    fit,
-                ) {
+                let rev_reader: Option<Box<dyn ClipDecoderStream>> =
+                    if let Some(ref backend) = self.decoder_backend {
+                        backend.open_stream(&path, win_start, false, width, height, self.fps, fit)
+                    } else {
+                        #[cfg(feature = "ffmpeg-cli")]
+                        {
+                            ClipFrameReader::open_with_fit(
+                                &path,
+                                win_start,
+                                Some(win_dur),
+                                1.0,
+                                false,
+                                false,
+                                width,
+                                height,
+                                self.fps,
+                                fit,
+                            )
+                            .map(|r| Box::new(r) as Box<dyn ClipDecoderStream>)
+                        }
+                        #[cfg(not(feature = "ffmpeg-cli"))]
+                        {
+                            None
+                        }
+                    };
+                if let Some(mut reader) = rev_reader {
                     let max_frames = ((win_dur * fps).ceil() as usize).clamp(1, 40);
                     let mut target_frame: Option<Arc<Vec<u8>>> = None;
                     for i in 0..max_frames {
@@ -546,19 +620,32 @@ impl ReelFrameProvider {
             }
         }
 
-        // Streaming terbuka tanpa batas 300 detik (`clip_dur: None`) agar klip panjang tidak pernah membeku.
-        if let Some(mut reader) = ClipFrameReader::open_with_fit(
-            &path,
-            mt,
-            None,
-            1.0,
-            is_image,
-            false,
-            width,
-            height,
-            self.fps,
-            fit,
-        ) {
+        let opened_reader: Option<Box<dyn ClipDecoderStream>> = if let Some(ref backend) = self.decoder_backend {
+            backend.open_stream(&path, mt, is_image, width, height, self.fps, fit)
+        } else {
+            #[cfg(feature = "ffmpeg-cli")]
+            {
+                ClipFrameReader::open_with_fit(
+                    &path,
+                    mt,
+                    None,
+                    1.0,
+                    is_image,
+                    false,
+                    width,
+                    height,
+                    self.fps,
+                    fit,
+                )
+                .map(|r| Box::new(r) as Box<dyn ClipDecoderStream>)
+            }
+            #[cfg(not(feature = "ffmpeg-cli"))]
+            {
+                None
+            }
+        };
+
+        if let Some(mut reader) = opened_reader {
             if let Some(first) = reader.next_frame() {
                 let frame = Arc::new(first.to_vec());
                 if self.streams.len() >= 6 {
@@ -582,6 +669,7 @@ impl ReelFrameProvider {
                     last_mt: mt,
                     last_frame: Arc::clone(&frame),
                     eof: false,
+                    is_image,
                     last_used: seq,
                     reader,
                 });
@@ -590,10 +678,19 @@ impl ReelFrameProvider {
             }
         }
 
-        if let Ok(decoded) = rona_media::VideoDecoder::decode_frame_at(&path, mt, width, height) {
-            let arc = Arc::new(decoded);
-            self.cache_recent(rkey, Arc::clone(&arc));
-            return Some(arc);
+        if let Some(ref backend) = self.decoder_backend {
+            if let Some(decoded) = backend.decode_frame_at(&path, mt, width, height) {
+                let arc = Arc::new(decoded);
+                self.cache_recent(rkey, Arc::clone(&arc));
+                return Some(arc);
+            }
+        } else {
+            #[cfg(feature = "ffmpeg-cli")]
+            if let Ok(decoded) = rona_media::VideoDecoder::decode_frame_at(&path, mt, width, height) {
+                let arc = Arc::new(decoded);
+                self.cache_recent(rkey, Arc::clone(&arc));
+                return Some(arc);
+            }
         }
         None
     }
@@ -754,6 +851,83 @@ impl FrameProvider for ReelFrameProvider {
         buf_b = render_transformed(self, cid_b, buf_b);
         Some((buf_a, buf_b))
     }
+
+    fn sample_transition_inputs(
+        &mut self,
+        target_a: Option<uuid::Uuid>,
+        target_b: Option<uuid::Uuid>,
+        timeline_time: f64,
+        width: u32,
+        height: u32,
+    ) -> Option<(rona_render::TransitionInput, rona_render::TransitionInput)> {
+        let cid_a = target_a.or_else(|| {
+            self.ordered_video_clips
+                .iter()
+                .rev()
+                .find(|(_, s, _)| *s <= timeline_time)
+                .map(|(id, _, _)| *id)
+        })?;
+        let cid_b = target_b.or_else(|| {
+            self.ordered_video_clips
+                .iter()
+                .find(|(id, _, e)| *id != cid_a && *e > timeline_time)
+                .map(|(id, _, _)| *id)
+        })?;
+
+        let make_side =
+            |fp: &mut Self, cid: uuid::Uuid| -> Option<rona_render::TransitionInput> {
+                if let Some(clip) = fp.clips_by_id.get(&cid).cloned() {
+                    if clip_has_transition_xform(&clip) {
+                        return Some(rona_render::TransitionInput::Plan(Box::new(
+                            eval_transition_clip_plan(&clip, timeline_time),
+                        )));
+                    }
+                }
+                fp.sample_clip_shared(cid, timeline_time, width, height)
+                    .map(rona_render::TransitionInput::RawRgba)
+            };
+
+        let in_a = make_side(self, cid_a)?;
+        let in_b = make_side(self, cid_b)?;
+        Some((in_a, in_b))
+    }
+}
+
+fn clip_has_transition_xform(clip: &rona_core::Rona) -> bool {
+    !clip.style.filters.is_empty()
+        || !clip.style.masks.is_empty()
+        || clip.style.color_adjust().as_ref().is_some_and(|a| !a.is_neutral())
+        || clip.style.crop.is_some_and(|cr| {
+            cr.left > 0.001 || cr.right > 0.001 || cr.top > 0.001 || cr.bottom > 0.001
+        })
+        || clip.style.corner_radius.iter().any(|&r| r > 0.01)
+        || !clip.style.strokes.is_empty()
+        || !clip.style.drop_shadows.is_empty()
+        || !clip.style.inner_shadows.is_empty()
+        || (clip.style.opacity - 1.0).abs() > 0.01
+        || !clip.anim.is_empty()
+        || (clip.placement.scale_x - 1.0).abs() > 1e-3
+        || (clip.placement.scale_y - 1.0).abs() > 1e-3
+        || clip.placement.x.abs() > 0.5
+        || clip.placement.y.abs() > 0.5
+        || clip.placement.rotation_deg.abs() > 0.05
+        || clip.placement.skew_x.abs() > 0.01
+        || clip.placement.skew_y.abs() > 0.01
+        || (clip.placement.anchor_x - 0.5).abs() > 0.01
+        || (clip.placement.anchor_y - 0.5).abs() > 0.01
+}
+
+fn eval_transition_clip_plan(clip: &rona_core::Rona, timeline_time: f64) -> rona_core::RenderPlan {
+    let dur = crate::clip_duration(clip);
+    let clamped_t = timeline_time.clamp(
+        clip.timing.start,
+        (clip.timing.start + dur - 1e-4).max(clip.timing.start),
+    );
+    let mut tmp_clip = clip.clone();
+    tmp_clip.timing.start = 0.0;
+    tmp_clip.timing.duration = Some(dur);
+    let local_t = (clamped_t - clip.timing.start).clamp(0.0, (dur - 1e-4).max(0.0));
+    rona_core::evaluate_rona_with_duration(&tmp_clip, local_t, Some(dur), &HashMap::new())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -774,7 +948,42 @@ pub struct ExportStats {
     pub encoder_used: &'static str,
 }
 
+#[cfg(feature = "ffmpeg-cli")]
 pub type ExportQuality = VideoQualityPreset;
+
+#[cfg(not(feature = "ffmpeg-cli"))]
+type VideoQualityPreset = ExportQuality;
+
+#[cfg(not(feature = "ffmpeg-cli"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExportQuality {
+    Draft,
+    Medium,
+    #[default]
+    High,
+    Ultra,
+}
+
+#[cfg(not(feature = "ffmpeg-cli"))]
+impl ExportQuality {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Draft => "Draft",
+            Self::Medium => "Sedang",
+            Self::High => "Tinggi",
+            Self::Ultra => "Ultra",
+        }
+    }
+
+    pub fn bitrate_multiplier(self) -> f64 {
+        match self {
+            Self::Draft => 0.45,
+            Self::Medium => 0.72,
+            Self::High => 1.0,
+            Self::Ultra => 1.5,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExportFormat {
@@ -955,6 +1164,7 @@ fn vp9_crf_for_quality(quality: VideoQualityPreset) -> &'static str {
     }
 }
 
+#[cfg(feature = "ffmpeg-cli")]
 fn resolve_h264_encoder(pref: ExportEncoderPreference) -> VideoEncoderCodec {
     match pref {
         ExportEncoderPreference::AutoHardware => VideoEncoderCodec::detect_best(),
@@ -962,6 +1172,7 @@ fn resolve_h264_encoder(pref: ExportEncoderPreference) -> VideoEncoderCodec {
     }
 }
 
+#[cfg(feature = "ffmpeg-cli")]
 fn encoder_label_for_settings(settings: &ExportSettings) -> &'static str {
     match settings.format {
         ExportFormat::Mp4 | ExportFormat::Mov => resolve_h264_encoder(settings.encoder).display_name(),
@@ -996,6 +1207,7 @@ pub(crate) fn build_audio_eq_filter(eq: rona_core::AudioEq) -> String {
     out
 }
 
+#[cfg(feature = "ffmpeg-cli")]
 fn append_clip_audio_input(
     cmd: &mut Command,
     clip: &Rona,
@@ -1174,6 +1386,7 @@ fn append_clip_audio_input(
     }
 }
 
+#[cfg(feature = "ffmpeg-cli")]
 fn append_workspace_audio_inputs(
     cmd: &mut Command,
     workspace: &crate::ReelWorkspace,
@@ -1228,6 +1441,451 @@ fn append_workspace_audio_inputs(
 pub struct VideoExporter;
 
 impl VideoExporter {
+    /// Mengekspor `ReelWorkspace` menggunakan pipeline 3-tahap konkuren (`Decode -> GPU Render -> VideoFrameSink`)
+    /// tanpa bergantung pada FFmpeg CLI — siap dipakai di Android (`MediaCodec`), Windows (`MediaFoundation`), atau sink kustom.
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_workspace_with_sink<F: Fn(u32, u32, f64)>(
+        workspace: &crate::ReelWorkspace,
+        asset_paths: &HashMap<uuid::Uuid, PathBuf>,
+        elements: &[RonaPackage],
+        width: u32,
+        height: u32,
+        fps: u32,
+        decoder_backend: Option<Arc<dyn ClipDecoderBackend>>,
+        mut sink: Box<dyn VideoFrameSink>,
+        progress_cb: F,
+    ) -> Result<ExportStats, ExportError> {
+        let width = align_even_dim(width);
+        let height = align_even_dim(height);
+        let fps = fps.max(1);
+        let canvas_w = workspace
+            .root
+            .canvas
+            .as_ref()
+            .map(|c| c.width.max(1))
+            .unwrap_or(width);
+        let canvas_h = workspace
+            .root
+            .canvas
+            .as_ref()
+            .map(|c| c.height.max(1))
+            .unwrap_or(height);
+        let duration = workspace.duration().max(0.1);
+        let total_frames = ((duration * fps as f64).ceil() as u32).max(1);
+        let bt709_matrix = is_hd_resolution(width, height);
+        let render_ctx_opt = rona_render::RenderContext::new_headless().ok();
+        let use_gpu_nv12 =
+            sink.prefers_nv12() && render_ctx_opt.is_some() && width % 4 == 0 && height % 2 == 0;
+        let start_time = Instant::now();
+
+        struct PreSampledFrames {
+            fps: f64,
+            videos: HashMap<(uuid::Uuid, i64, u32, u32, u8), Arc<Vec<u8>>>,
+            transitions: HashMap<
+                (Option<uuid::Uuid>, Option<uuid::Uuid>, i64),
+                (rona_render::TransitionInput, rona_render::TransitionInput),
+            >,
+        }
+        impl FrameProvider for PreSampledFrames {
+            fn sample_video_frame(
+                &mut self,
+                asset_id: uuid::Uuid,
+                media_time: f64,
+                width: u32,
+                height: u32,
+            ) -> Option<Vec<u8>> {
+                self.sample_video_frame_shared(asset_id, media_time, width, height)
+                    .map(|a| (*a).clone())
+            }
+            fn sample_video_frame_shared(
+                &mut self,
+                asset_id: uuid::Uuid,
+                media_time: f64,
+                width: u32,
+                height: u32,
+            ) -> Option<Arc<Vec<u8>>> {
+                self.sample_video_frame_fit(
+                    asset_id,
+                    media_time,
+                    width,
+                    height,
+                    rona_core::MediaFit::Contain,
+                )
+            }
+            fn sample_video_frame_fit(
+                &mut self,
+                asset_id: uuid::Uuid,
+                media_time: f64,
+                width: u32,
+                height: u32,
+                fit: rona_core::MediaFit,
+            ) -> Option<Arc<Vec<u8>>> {
+                let b = (media_time.max(0.0) * self.fps).round() as i64;
+                self.videos
+                    .get(&(asset_id, b, width, height, fit_tag_of(fit)))
+                    .cloned()
+            }
+            fn sample_transition_pair(
+                &mut self,
+                target_a: Option<uuid::Uuid>,
+                target_b: Option<uuid::Uuid>,
+                timeline_time: f64,
+                width: u32,
+                height: u32,
+            ) -> Option<(Vec<u8>, Vec<u8>)> {
+                self.sample_transition_pair_shared(target_a, target_b, timeline_time, width, height)
+                    .map(|(a, b)| ((*a).clone(), (*b).clone()))
+            }
+            fn sample_transition_pair_shared(
+                &mut self,
+                target_a: Option<uuid::Uuid>,
+                target_b: Option<uuid::Uuid>,
+                timeline_time: f64,
+                _width: u32,
+                _height: u32,
+            ) -> Option<(Arc<Vec<u8>>, Arc<Vec<u8>>)> {
+                let b = (timeline_time.max(0.0) * self.fps).round() as i64;
+                match self.transitions.get(&(target_a, target_b, b))? {
+                    (
+                        rona_render::TransitionInput::RawRgba(a),
+                        rona_render::TransitionInput::RawRgba(b),
+                    ) => Some((Arc::clone(a), Arc::clone(b))),
+                    _ => None,
+                }
+            }
+            fn sample_transition_inputs(
+                &mut self,
+                target_a: Option<uuid::Uuid>,
+                target_b: Option<uuid::Uuid>,
+                timeline_time: f64,
+                _width: u32,
+                _height: u32,
+            ) -> Option<(rona_render::TransitionInput, rona_render::TransitionInput)> {
+                let b = (timeline_time.max(0.0) * self.fps).round() as i64;
+                self.transitions.get(&(target_a, target_b, b)).cloned()
+            }
+        }
+
+        let (render_tx, render_rx) =
+            std::sync::mpsc::sync_channel::<(u32, rona_core::RenderPlan, PreSampledFrames)>(4);
+        let (encode_tx, encode_rx) =
+            std::sync::mpsc::sync_channel::<Result<(u32, Vec<u8>, bool), ExportError>>(4);
+
+        let font_bufs_shared = Arc::new(load_workspace_fonts(workspace));
+        let ws_decode = workspace.clone();
+        let elements_decode = elements.to_vec();
+        let assets_decode = asset_paths.clone();
+        let fonts_decode = (*font_bufs_shared).clone();
+
+        let decode_handle = std::thread::spawn(move || {
+            let mut frame_provider = ReelFrameProvider::new(assets_decode)
+                .with_workspace(&ws_decode)
+                .with_fps(fps)
+                .with_context(
+                    elements_decode,
+                    ws_decode.bundled_assets.clone(),
+                    fonts_decode,
+                );
+            if let Some(backend) = decoder_backend {
+                frame_provider = frame_provider.with_decoder_backend(backend);
+            }
+            let empty_params = HashMap::new();
+            let sx_scale = width as f32 / canvas_w.max(1) as f32;
+            let sy_scale = height as f32 / canvas_h.max(1) as f32;
+
+            for fi in 0..total_frames {
+                let t = fi as f64 / fps as f64;
+                let plan = rona_core::evaluate_rona(&ws_decode.root, t, &empty_params);
+                let mut pre = PreSampledFrames {
+                    fps: fps as f64,
+                    videos: HashMap::new(),
+                    transitions: HashMap::new(),
+                };
+                if let Some(rona_core::ResolvedCanvasBackground::Video {
+                    asset_id: Some(aid),
+                    fit,
+                    media_time,
+                    blur,
+                    ..
+                }) = &plan.background
+                {
+                    let (bg_w, bg_h) = if *blur > 0.5 {
+                        rona_render::blurred_bg_dims(width, height)
+                    } else {
+                        (width, height)
+                    };
+                    if let Some(bg_buf) =
+                        frame_provider.sample_video_frame_fit(*aid, *media_time, bg_w, bg_h, *fit)
+                    {
+                        let b = (media_time.max(0.0) * fps as f64).round() as i64;
+                        pre.videos
+                            .insert((*aid, b, bg_w, bg_h, fit_tag_of(*fit)), bg_buf);
+                    }
+                }
+                let blurred_bg_blur = match &plan.background {
+                    Some(rona_core::ResolvedCanvasBackground::BlurredSource { blur, .. }) => {
+                        Some(*blur)
+                    }
+                    _ => None,
+                };
+                let mut blurred_bg_populated = false;
+                for item in &plan.items {
+                    match &item.body {
+                        rona_core::ResolvedNodeBody::Video {
+                            asset_id: Some(aid),
+                            width: bw,
+                            height: bh,
+                            fit,
+                            media_time,
+                            ..
+                        } => {
+                            let base_w = (bw * sx_scale).round().max(1.0) as u32;
+                            let base_h = (bh * sy_scale).round().max(1.0) as u32;
+                            if let Some(buf) = frame_provider
+                                .sample_video_frame_fit(*aid, *media_time, base_w, base_h, *fit)
+                            {
+                                let b = (media_time.max(0.0) * fps as f64).round() as i64;
+                                pre.videos.insert(
+                                    (*aid, b, base_w, base_h, fit_tag_of(*fit)),
+                                    Arc::clone(&buf),
+                                );
+                                if let Some(blur_amt) = blurred_bg_blur {
+                                    if !blurred_bg_populated {
+                                        let (bg_w, bg_h) = if blur_amt > 0.5 {
+                                            rona_render::blurred_bg_dims(width, height)
+                                        } else {
+                                            (width, height)
+                                        };
+                                        let bg_buf = if base_w == bg_w
+                                            && base_h == bg_h
+                                            && *fit == rona_core::MediaFit::Cover
+                                        {
+                                            Arc::clone(&buf)
+                                        } else {
+                                            Arc::new(downsample_rgba_cover(
+                                                &buf, base_w, base_h, bg_w, bg_h,
+                                            ))
+                                        };
+                                        pre.videos.insert(
+                                            (
+                                                *aid,
+                                                b,
+                                                bg_w,
+                                                bg_h,
+                                                fit_tag_of(rona_core::MediaFit::Cover),
+                                            ),
+                                            bg_buf,
+                                        );
+                                        blurred_bg_populated = true;
+                                    }
+                                }
+                            }
+                        }
+                        rona_core::ResolvedNodeBody::Transition {
+                            target_a, target_b, ..
+                        } => {
+                            if let Some((in_a, in_b)) = frame_provider.sample_transition_inputs(
+                                *target_a, *target_b, plan.time, width, height,
+                            ) {
+                                for side in [&in_a, &in_b] {
+                                    if let rona_render::TransitionInput::Plan(sub_plan) = side {
+                                        for sub_it in &sub_plan.items {
+                                            if let rona_core::ResolvedNodeBody::Video {
+                                                asset_id: Some(aid),
+                                                width: bw,
+                                                height: bh,
+                                                fit,
+                                                media_time,
+                                                ..
+                                            } = &sub_it.body
+                                            {
+                                                let base_w = (bw * sx_scale).round().max(1.0) as u32;
+                                                let base_h = (bh * sy_scale).round().max(1.0) as u32;
+                                                let vb = (media_time.max(0.0) * fps as f64).round() as i64;
+                                                let vkey = (*aid, vb, base_w, base_h, fit_tag_of(*fit));
+                                                if !pre.videos.contains_key(&vkey) {
+                                                    if let Some(vbuf) = frame_provider
+                                                        .sample_video_frame_fit(
+                                                            *aid, *media_time, base_w, base_h, *fit,
+                                                        )
+                                                    {
+                                                        pre.videos.insert(vkey, vbuf);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                let b = (plan.time.max(0.0) * fps as f64).round() as i64;
+                                pre.transitions.insert((*target_a, *target_b, b), (in_a, in_b));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if render_tx.send((fi, plan, pre)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let elements_render = elements.to_vec();
+        let assets_render = asset_paths.clone();
+        let bundled_render = workspace.bundled_assets.clone();
+        let fonts_render = Arc::clone(&font_bufs_shared);
+        let mut render_ctx = render_ctx_opt;
+        let render_handle = std::thread::spawn(move || {
+            let font_refs: Vec<&[u8]> = fonts_render.iter().map(|v| v.as_slice()).collect();
+            let mut pending_nv12: Option<(u32, rona_render::AsyncNv12Ticket)> = None;
+            for (fi, plan, mut pre) in render_rx {
+                let bg_override = if plan.background.is_some() {
+                    None
+                } else {
+                    Some("#000000")
+                };
+                if use_gpu_nv12 {
+                    if let Some(ctx) = render_ctx.as_mut() {
+                        let slot = (fi as usize) & 1;
+                        let ticket_res = ctx
+                            .submit_plan_nv12_async(
+                                slot,
+                                &plan,
+                                canvas_w,
+                                canvas_h,
+                                width,
+                                height,
+                                bg_override,
+                                &elements_render,
+                                &assets_render,
+                                &bundled_render,
+                                &font_refs,
+                                Some(&mut pre),
+                                None,
+                                bt709_matrix,
+                            )
+                            .map_err(|err| {
+                                ExportError::ProcessFailed(format!(
+                                    "Gagal submit async NV12 frame {}: {}",
+                                    fi, err
+                                ))
+                            });
+                        if let Some((prev_fi, prev_ticket)) = pending_nv12.take() {
+                            let prev_res = ctx
+                                .collect_nv12_async(prev_ticket)
+                                .map(|bytes| (prev_fi, bytes, true))
+                                .map_err(|err| {
+                                    ExportError::ProcessFailed(format!(
+                                        "Gagal collect async NV12 frame {}: {}",
+                                        prev_fi, err
+                                    ))
+                                });
+                            let prev_err = prev_res.is_err();
+                            if encode_tx.send(prev_res).is_err() || prev_err {
+                                break;
+                            }
+                        }
+                        match ticket_res {
+                            Ok(ticket) => pending_nv12 = Some((fi, ticket)),
+                            Err(err) => {
+                                let _ = encode_tx.send(Err(err));
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                let res = if let Some(ctx) = render_ctx.as_mut() {
+                    ctx.render_plan_rgba_scaled_with_custom(
+                        &plan,
+                        canvas_w,
+                        canvas_h,
+                        width,
+                        height,
+                        bg_override,
+                        &elements_render,
+                        &assets_render,
+                        &bundled_render,
+                        &font_refs,
+                        Some(&mut pre),
+                        None,
+                    )
+                    .map(|bytes| (fi, bytes, false))
+                    .map_err(|e| ExportError::ProcessFailed(format!("Gagal render frame {}: {}", fi, e)))
+                } else {
+                    rona_render::render_plan_rgba_scaled_with_custom(
+                        &plan,
+                        canvas_w,
+                        canvas_h,
+                        width,
+                        height,
+                        bg_override,
+                        &elements_render,
+                        &assets_render,
+                        &bundled_render,
+                        &font_refs,
+                        Some(&mut pre),
+                        None,
+                    )
+                    .map(|bytes| (fi, bytes, false))
+                    .map_err(|e| ExportError::ProcessFailed(format!("Gagal render frame {}: {}", fi, e)))
+                };
+                let is_err = res.is_err();
+                if encode_tx.send(res).is_err() || is_err {
+                    break;
+                }
+            }
+            if let (Some(ctx), Some((last_fi, last_ticket))) = (render_ctx.as_ref(), pending_nv12.take()) {
+                let last_res = ctx
+                    .collect_nv12_async(last_ticket)
+                    .map(|bytes| (last_fi, bytes, true))
+                    .map_err(|err| {
+                        ExportError::ProcessFailed(format!(
+                            "Gagal collect async NV12 frame terakhir {}: {}",
+                            last_fi, err
+                        ))
+                    });
+                let _ = encode_tx.send(last_res);
+            }
+        });
+
+        let mut sink_err: Option<ExportError> = None;
+        for frame_res in encode_rx {
+            match frame_res {
+                Ok((fi, bytes, is_nv12)) => {
+                    if let Err(err) = sink.write_frame(fi, &bytes, is_nv12) {
+                        sink_err = Some(err);
+                        break;
+                    }
+                    let elapsed = start_time.elapsed().as_secs_f64();
+                    progress_cb(fi + 1, total_frames, elapsed);
+                }
+                Err(err) => {
+                    sink_err = Some(err);
+                    break;
+                }
+            }
+        }
+        let _ = render_handle.join();
+        let _ = decode_handle.join();
+        if let Some(err) = sink_err {
+            return Err(err);
+        }
+        sink.finish()?;
+
+        let total_elapsed = start_time.elapsed().as_secs_f64();
+        let render_fps = total_frames as f64 / total_elapsed.max(0.001);
+        progress_cb(total_frames, total_frames, total_elapsed);
+        Ok(ExportStats {
+            total_frames,
+            elapsed_seconds: total_elapsed,
+            fps: render_fps,
+            encoder_used: "native-sink",
+        })
+    }
+}
+
+#[cfg(feature = "ffmpeg-cli")]
+impl VideoExporter {
     /// Mengekspor dokumen `Rona` ke file MP4 dengan akselerasi hardware melalui `rona-render`.
     pub fn export_rona_mp4<P: AsRef<Path>, F: Fn(u32, u32, f64)>(
         root: &Rona,
@@ -1277,7 +1935,7 @@ impl VideoExporter {
             .arg("-c:v")
             .arg(encoder_name)
             .arg("-pix_fmt")
-            .arg("yuv420p");
+            .arg(encoder.output_pix_fmt());
 
         add_hd_color_tags(&mut cmd, width, height);
 
@@ -1587,9 +2245,6 @@ impl VideoExporter {
             .arg("rawvideo")
             .arg("-pix_fmt")
             .arg(if use_gpu_nv12 { "nv12" } else { "rgba" });
-        if use_gpu_nv12 {
-            cmd.arg("-color_range").arg("tv");
-        }
         cmd.arg("-s")
             .arg(format!("{}x{}", width, height))
             .arg("-r")
@@ -1668,7 +2323,7 @@ impl VideoExporter {
                     cmd.arg("-c:v")
                         .arg(encoder.ffmpeg_name())
                         .arg("-pix_fmt")
-                        .arg("yuv420p");
+                        .arg(encoder.output_pix_fmt());
                     add_hd_color_tags(&mut cmd, width, height);
                     encoder.add_quality_args_with_preset(&mut cmd, width, height, settings.quality);
                 }
@@ -1714,7 +2369,10 @@ impl VideoExporter {
         struct PreSampledFrames {
             fps: f64,
             videos: HashMap<(uuid::Uuid, i64, u32, u32, u8), Arc<Vec<u8>>>,
-            transitions: HashMap<(Option<uuid::Uuid>, Option<uuid::Uuid>, i64), (Arc<Vec<u8>>, Arc<Vec<u8>>)>,
+            transitions: HashMap<
+                (Option<uuid::Uuid>, Option<uuid::Uuid>, i64),
+                (rona_render::TransitionInput, rona_render::TransitionInput),
+            >,
         }
         impl FrameProvider for PreSampledFrames {
             fn sample_video_frame(
@@ -1780,6 +2438,23 @@ impl VideoExporter {
                 _width: u32,
                 _height: u32,
             ) -> Option<(Arc<Vec<u8>>, Arc<Vec<u8>>)> {
+                let b = (timeline_time.max(0.0) * self.fps).round() as i64;
+                match self.transitions.get(&(target_a, target_b, b))? {
+                    (
+                        rona_render::TransitionInput::RawRgba(a),
+                        rona_render::TransitionInput::RawRgba(b),
+                    ) => Some((Arc::clone(a), Arc::clone(b))),
+                    _ => None,
+                }
+            }
+            fn sample_transition_inputs(
+                &mut self,
+                target_a: Option<uuid::Uuid>,
+                target_b: Option<uuid::Uuid>,
+                timeline_time: f64,
+                _width: u32,
+                _height: u32,
+            ) -> Option<(rona_render::TransitionInput, rona_render::TransitionInput)> {
                 let b = (timeline_time.max(0.0) * self.fps).round() as i64;
                 self.transitions.get(&(target_a, target_b, b)).cloned()
             }
@@ -1911,11 +2586,40 @@ impl VideoExporter {
                         rona_core::ResolvedNodeBody::Transition {
                             target_a, target_b, ..
                         } => {
-                            if let Some(pair) = frame_provider.sample_transition_pair_shared(
+                            if let Some((in_a, in_b)) = frame_provider.sample_transition_inputs(
                                 *target_a, *target_b, plan.time, width, height,
                             ) {
+                                for side in [&in_a, &in_b] {
+                                    if let rona_render::TransitionInput::Plan(sub_plan) = side {
+                                        for sub_it in &sub_plan.items {
+                                            if let rona_core::ResolvedNodeBody::Video {
+                                                asset_id: Some(aid),
+                                                width: bw,
+                                                height: bh,
+                                                fit,
+                                                media_time,
+                                                ..
+                                            } = &sub_it.body
+                                            {
+                                                let base_w = (bw * sx_scale).round().max(1.0) as u32;
+                                                let base_h = (bh * sy_scale).round().max(1.0) as u32;
+                                                let vb = (media_time.max(0.0) * fps as f64).round() as i64;
+                                                let vkey = (*aid, vb, base_w, base_h, fit_tag_of(*fit));
+                                                if !pre.videos.contains_key(&vkey) {
+                                                    if let Some(vbuf) = frame_provider
+                                                        .sample_video_frame_fit(
+                                                            *aid, *media_time, base_w, base_h, *fit,
+                                                        )
+                                                    {
+                                                        pre.videos.insert(vkey, vbuf);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 let b = (plan.time.max(0.0) * fps as f64).round() as i64;
-                                pre.transitions.insert((*target_a, *target_b, b), pair);
+                                pre.transitions.insert((*target_a, *target_b, b), (in_a, in_b));
                             }
                         }
                         _ => {}
@@ -2130,6 +2834,7 @@ struct ExportVideoClip {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "ffmpeg-cli")]
 fn export_workspace_ffmpeg_fast<F: Fn(u32, u32, f64)>(
     workspace: &crate::ReelWorkspace,
     video_clips: &[ExportVideoClip],
@@ -2465,7 +3170,7 @@ fn export_workspace_ffmpeg_fast<F: Fn(u32, u32, f64)>(
                 cmd.arg("-c:v")
                     .arg(encoder.ffmpeg_name())
                     .arg("-pix_fmt")
-                    .arg("yuv420p");
+                    .arg(encoder.output_pix_fmt());
                 add_hd_color_tags(&mut cmd, width, height);
                 encoder.add_quality_args_with_preset(&mut cmd, width, height, settings.quality);
             }
@@ -2663,8 +3368,10 @@ fn export_workspace_ffmpeg_fast<F: Fn(u32, u32, f64)>(
     })
 }
 
+#[cfg(feature = "ffmpeg-cli")]
 static AUDIO_STREAM_CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
 
+#[cfg(feature = "ffmpeg-cli")]
 fn has_audio_stream(path: &Path) -> bool {
     let key = path.to_string_lossy().into_owned();
     let cache = AUDIO_STREAM_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -2692,6 +3399,7 @@ fn has_audio_stream(path: &Path) -> bool {
     result
 }
 
+#[cfg(feature = "ffmpeg-cli")]
 struct ClipFrameReader {
     is_image: bool,
     buf: Vec<u8>,
@@ -2699,6 +3407,7 @@ struct ClipFrameReader {
     stdout: Option<std::process::ChildStdout>,
 }
 
+#[cfg(feature = "ffmpeg-cli")]
 impl ClipFrameReader {
     #[allow(clippy::too_many_arguments)]
     fn open_with_fit(
@@ -2826,7 +3535,14 @@ impl ClipFrameReader {
         None
     }
 }
+#[cfg(feature = "ffmpeg-cli")]
+impl ClipDecoderStream for ClipFrameReader {
+    fn next_frame(&mut self) -> Option<&[u8]> {
+        ClipFrameReader::next_frame(self)
+    }
+}
 
+#[cfg(feature = "ffmpeg-cli")]
 impl Drop for ClipFrameReader {
     fn drop(&mut self) {
         self.stdout.take();

@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use vello::kurbo::{Affine, BezPath, Cap, Join, Rect, RoundedRect, Shape, Stroke};
 use vello::peniko::{self, Color, Extend, Fill, Gradient, Mix};
 
+#[allow(dead_code)]
 pub(crate) fn can_inline_media_filters(item: &RenderItem) -> bool {
     matches!(
         item.body,

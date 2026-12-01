@@ -1,10 +1,11 @@
 use crate::cache::{
-    draw_rgba_arc_into_scene, draw_rgba_image_into_scene, fit_resize_rgba_cached,
-    load_image_cached, load_image_from_bytes_cached, load_rona_cached, map_blend_mode,
+    draw_rgba_arc_into_scene, draw_rgba_arc_uncached_into_scene, draw_rgba_image_into_scene,
+    fit_resize_rgba_cached, load_image_cached, load_image_from_bytes_cached, load_rona_cached,
+    map_blend_mode,
 };
 use crate::shapes::{
     build_item_affine, build_polygon_path, build_rounded_rect_path,
-    build_rounded_rect_path_from_rect, can_inline_media_filters, cropped_local_rect,
+    build_rounded_rect_path_from_rect, cropped_local_rect,
     draw_drop_shadows_for_shape, draw_inner_shadows_for_shape, draw_paint_fill, draw_paint_stroke,
     draw_stroke, draw_stroke_with_width, effective_crop_bounds, item_local_bounds_size,
     map_stroke_spec,
@@ -22,8 +23,86 @@ use uuid::Uuid;
 use vello::kurbo::{self, Affine, Point, Rect, Shape};
 use vello::peniko::{Color, Fill, Mix};
 
+/// Lookup aset tertanam zero-allocation dengan dukungan overlay bertingkat untuk `ComponentRef`.
+#[derive(Clone, Copy)]
+pub(crate) struct AssetLookup<'a> {
+    current: &'a HashMap<String, Vec<u8>>,
+    parent: Option<&'a AssetLookup<'a>>,
+}
+
+impl<'a> AssetLookup<'a> {
+    pub(crate) fn new(base: &'a HashMap<String, Vec<u8>>) -> Self {
+        Self {
+            current: base,
+            parent: None,
+        }
+    }
+
+    pub(crate) fn child(&'a self, overlay: &'a HashMap<String, Vec<u8>>) -> Self {
+        if overlay.is_empty() {
+            *self
+        } else {
+            Self {
+                current: overlay,
+                parent: Some(self),
+            }
+        }
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<&'a Vec<u8>> {
+        if let Some(v) = self.current.get(key) {
+            return Some(v);
+        }
+        let mut cur = self.parent;
+        while let Some(p) = cur {
+            if let Some(v) = p.current.get(key) {
+                return Some(v);
+            }
+            cur = p.parent;
+        }
+        None
+    }
+}
+
+/// State akumulator GPU-resident yang diteruskan ke `draw_item_into_scene` agar sub-item berfilter
+/// di dalam `ComponentRef` dapat langsung di-flush ke `accum_buf` tanpa CPU readback perantara.
+pub(crate) struct GpuAccumState<'a> {
+    pub active: &'a mut bool,
+    pub base_color_rgba: &'a mut [u8; 4],
+    pub scene_has_content: &'a mut bool,
+}
+
+impl<'a> GpuAccumState<'a> {
+    pub(crate) fn flush_scene(
+        &mut self,
+        runner: &gpu::WgpuShaderRunner,
+        scene: &mut vello::Scene,
+        w: u32,
+        h: u32,
+    ) -> Result<(), String> {
+        if !*self.active {
+            runner.gpu_accum_begin(w, h, *self.base_color_rgba)?;
+            *self.base_color_rgba = [0, 0, 0, 0];
+            *self.active = true;
+        }
+        if *self.scene_has_content {
+            runner.gpu_accum_composite_vello_scene(
+                scene,
+                w,
+                h,
+                &[],
+                BlendMode::Normal,
+                1.0,
+            )?;
+            scene.reset();
+            *self.scene_has_content = false;
+        }
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn render_canvas_background(
+pub(crate) fn render_canvas_background<'f>(
     scene: &mut vello::Scene,
     runner: &gpu::WgpuShaderRunner,
     bg: &rona_core::ResolvedCanvasBackground,
@@ -36,10 +115,11 @@ pub(crate) fn render_canvas_background(
     sy_scale: f32,
     elements: &[RonaPackage],
     asset_paths: &HashMap<Uuid, PathBuf>,
-    bundled_assets: &HashMap<String, Vec<u8>>,
-    frames: &mut Option<&mut dyn FrameProvider>,
+    bundled_assets: AssetLookup<'_>,
+    frames: &mut Option<&mut (dyn FrameProvider + 'f)>,
     custom_renderer: Option<&dyn CustomNodeRenderer>,
     text_renderer: &mut Option<&mut text::TextRenderer>,
+    mut gpu_accum: Option<&mut GpuAccumState<'_>>,
 ) -> Result<(), String> {
     let full_rect = Rect::new(0.0, 0.0, w as f64, h as f64);
     match bg {
@@ -53,6 +133,9 @@ pub(crate) fn render_canvas_background(
                 full_rect,
                 1.0,
             );
+            if let Some(ga) = gpu_accum.as_deref_mut() {
+                *ga.scene_has_content = true;
+            }
         }
         rona_core::ResolvedCanvasBackground::Image {
             asset_id,
@@ -88,6 +171,7 @@ pub(crate) fn render_canvas_background(
                 frames,
                 custom_renderer,
                 text_renderer,
+                gpu_accum,
             )?;
         }
         rona_core::ResolvedCanvasBackground::Video {
@@ -127,6 +211,7 @@ pub(crate) fn render_canvas_background(
                 frames,
                 custom_renderer,
                 text_renderer,
+                gpu_accum,
             )?;
         }
         rona_core::ResolvedCanvasBackground::BlurredSource {
@@ -183,6 +268,7 @@ pub(crate) fn render_canvas_background(
                     frames,
                     custom_renderer,
                     text_renderer,
+                    gpu_accum,
                 )?;
             } else if let Some(hex) = tint.as_deref() {
                 draw_paint_fill(
@@ -194,6 +280,9 @@ pub(crate) fn render_canvas_background(
                     full_rect,
                     *opacity,
                 );
+                if let Some(ga) = gpu_accum.as_deref_mut() {
+                    *ga.scene_has_content = true;
+                }
             }
         }
     }
@@ -212,7 +301,7 @@ pub fn blurred_bg_dims(w: u32, h: u32) -> (u32, u32) {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn render_media_bg_item(
+pub(crate) fn render_media_bg_item<'f>(
     scene: &mut vello::Scene,
     runner: &gpu::WgpuShaderRunner,
     body: ResolvedNodeBody,
@@ -227,10 +316,11 @@ pub(crate) fn render_media_bg_item(
     sy_scale: f32,
     elements: &[RonaPackage],
     asset_paths: &HashMap<Uuid, PathBuf>,
-    bundled_assets: &HashMap<String, Vec<u8>>,
-    frames: &mut Option<&mut dyn FrameProvider>,
+    bundled_assets: AssetLookup<'_>,
+    frames: &mut Option<&mut (dyn FrameProvider + 'f)>,
     custom_renderer: Option<&dyn CustomNodeRenderer>,
     text_renderer: &mut Option<&mut text::TextRenderer>,
+    mut gpu_accum: Option<&mut GpuAccumState<'_>>,
 ) -> Result<(), String> {
     let op = opacity.clamp(0.0, 1.0);
     if op <= 0.004 {
@@ -285,16 +375,23 @@ pub(crate) fn render_media_bg_item(
             Some(runner),
             text_renderer,
             1.0,
+            None,
         );
-        let rgba = runner.render_vello_scene_with_filters_rgba(
-            &sub_scene,
-            bw,
-            bh,
-            Color::TRANSPARENT,
-            &[rona_core::FilterEffect::Blur { radius: scaled_blur }],
-        )?;
-        let up_tr = Affine::scale_non_uniform(w as f64 / bw as f64, h as f64 / bh as f64);
-        draw_rgba_image_into_scene(scene, rgba, bw, bh, up_tr, op);
+        if let Some(ga) = gpu_accum.as_deref_mut() {
+            // 100% GPU-resident: blur pada bw x bh + bilinear upsample ke accum_buf (0 CPU readback!)
+            ga.flush_scene(runner, scene, w, h)?;
+            runner.gpu_accum_composite_blurred_bg(&sub_scene, bw, bh, w, h, scaled_blur, op)?;
+        } else {
+            let rgba = runner.render_vello_scene_with_filters_rgba(
+                &sub_scene,
+                bw,
+                bh,
+                Color::TRANSPARENT,
+                &[rona_core::FilterEffect::Blur { radius: scaled_blur }],
+            )?;
+            let up_tr = Affine::scale_non_uniform(w as f64 / bw as f64, h as f64 / bh as f64);
+            draw_rgba_image_into_scene(scene, rgba, bw, bh, up_tr, op);
+        }
     } else {
         draw_item_into_scene(
             scene,
@@ -314,7 +411,11 @@ pub(crate) fn render_media_bg_item(
             Some(runner),
             text_renderer,
             op,
+            None,
         );
+        if let Some(ga) = gpu_accum.as_deref_mut() {
+            *ga.scene_has_content = true;
+        }
     }
     if let Some(hex) = tint {
         let full_rect = Rect::new(0.0, 0.0, w as f64, h as f64);
@@ -328,12 +429,15 @@ pub(crate) fn render_media_bg_item(
             full_rect,
             tint_alpha,
         );
+        if let Some(ga) = gpu_accum.as_deref_mut() {
+            *ga.scene_has_content = true;
+        }
     }
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_item_into_scene(
+pub(crate) fn draw_item_into_scene<'f>(
     scene: &mut vello::Scene,
     item: &RenderItem,
     doc_w: u32,
@@ -345,12 +449,13 @@ pub(crate) fn draw_item_into_scene(
     parent_tr: Option<Affine>,
     elements: &[RonaPackage],
     asset_paths: &HashMap<Uuid, PathBuf>,
-    bundled_assets: &HashMap<String, Vec<u8>>,
-    frames: &mut Option<&mut dyn FrameProvider>,
+    bundled_assets: AssetLookup<'_>,
+    frames: &mut Option<&mut (dyn FrameProvider + 'f)>,
     custom_renderer: Option<&dyn CustomNodeRenderer>,
     runner: Option<&gpu::WgpuShaderRunner>,
     text_renderer: &mut Option<&mut text::TextRenderer>,
     opacity: f32,
+    mut gpu_accum: Option<&mut GpuAccumState<'_>>,
 ) {
     let op = opacity.clamp(0.0, 1.0);
     if op <= 0.004 {
@@ -383,6 +488,7 @@ pub(crate) fn draw_item_into_scene(
             runner,
             text_renderer,
             1.0,
+            None,
         );
         scene.push_layer(
             Fill::NonZero,
@@ -516,6 +622,7 @@ pub(crate) fn draw_item_into_scene(
                         runner,
                         text_renderer,
                         resolved_mask.item.opacity,
+                        None,
                     );
                     let blur_filters: Vec<FilterEffect> = if m_feather > 0.5 {
                         vec![FilterEffect::Blur { radius: m_feather }]
@@ -554,6 +661,7 @@ pub(crate) fn draw_item_into_scene(
                         runner,
                         text_renderer,
                         resolved_mask.item.opacity,
+                        None,
                     );
                 }
             } else if scaled_feather > 0.5 {
@@ -635,6 +743,7 @@ pub(crate) fn draw_item_into_scene(
                         runner,
                         text_renderer,
                         resolved_mask.item.opacity,
+                        None,
                     );
                     if let Ok(blurred_mask) = r.render_vello_scene_with_filters_rgba(
                         &mask_scene,
@@ -676,6 +785,7 @@ pub(crate) fn draw_item_into_scene(
                     runner,
                     text_renderer,
                     resolved_mask.item.opacity,
+                    None,
                 );
             }
 
@@ -1055,21 +1165,8 @@ pub(crate) fn draw_item_into_scene(
                 let img_tr = tr
                     * Affine::translate((-lbw * 0.5, -lbh * 0.5))
                     * Affine::scale_non_uniform(lbw / base_w as f64, lbh / base_h as f64);
-                if !item.filters.is_empty() && can_inline_media_filters(item) {
-                    if let Some(r) = runner {
-                        if let Ok(filtered) =
-                            r.run_filters_rgba_to_vec(&resized, base_w, base_h, &item.filters)
-                        {
-                            draw_rgba_image_into_scene(scene, filtered, base_w, base_h, img_tr, 1.0);
-                        } else {
-                            draw_rgba_arc_into_scene(scene, Arc::clone(&resized), base_w, base_h, img_tr, 1.0);
-                        }
-                    } else {
-                        draw_rgba_arc_into_scene(scene, Arc::clone(&resized), base_w, base_h, img_tr, 1.0);
-                    }
-                } else {
-                    draw_rgba_arc_into_scene(scene, Arc::clone(&resized), base_w, base_h, img_tr, 1.0);
-                }
+                // Filter media ditangani 100% di GPU via jalur `accum_buf` (0 CPU readback).
+                draw_rgba_arc_into_scene(scene, Arc::clone(&resized), base_w, base_h, img_tr, 1.0);
                 if !item.style.inner_shadows.is_empty() {
                     draw_inner_shadows_for_shape(scene, &clip_shape, tr, &item.style.inner_shadows, lbw, lbh);
                 }
@@ -1143,49 +1240,16 @@ pub(crate) fn draw_item_into_scene(
                     let vid_tr = tr
                         * Affine::translate((-lbw * 0.5, -lbh * 0.5))
                         * Affine::scale_non_uniform(lbw / base_w as f64, lbh / base_h as f64);
-                    if !item.filters.is_empty() && can_inline_media_filters(item) {
-                        if let Some(r) = runner {
-                            if let Ok(filtered) =
-                                r.run_filters_rgba_to_vec(&vbuf_arc, base_w, base_h, &item.filters)
-                            {
-                                draw_rgba_image_into_scene(
-                                    scene,
-                                    filtered,
-                                    base_w,
-                                    base_h,
-                                    vid_tr,
-                                    1.0,
-                                );
-                            } else {
-                                draw_rgba_arc_into_scene(
-                                    scene,
-                                    vbuf_arc,
-                                    base_w,
-                                    base_h,
-                                    vid_tr,
-                                    1.0,
-                                );
-                            }
-                        } else {
-                            draw_rgba_arc_into_scene(
-                                scene,
-                                vbuf_arc,
-                                base_w,
-                                base_h,
-                                vid_tr,
-                                1.0,
-                            );
-                        }
-                    } else {
-                        draw_rgba_arc_into_scene(
-                            scene,
-                            vbuf_arc,
-                            base_w,
-                            base_h,
-                            vid_tr,
-                            1.0,
-                        );
-                    }
+                    // Frame video berubah setiap frame: gunakan Blob langsung tanpa RGBA_BLOB_CACHE
+                    // agar tidak menggusur gambar statis/elemen dari cache 512 MB.
+                    draw_rgba_arc_uncached_into_scene(
+                        scene,
+                        vbuf_arc,
+                        base_w,
+                        base_h,
+                        vid_tr,
+                        1.0,
+                    );
                     draw_inner_shadows_for_shape(scene, &clip_shape, tr, &item.style.inner_shadows, lbw, lbh);
                     if clip_vid {
                         scene.pop_layer();
@@ -1263,14 +1327,17 @@ pub(crate) fn draw_item_into_scene(
                     _ => false,
                 });
                 let comp_clip = item.style.clip_content || el.root.style.clip_content;
-                if comp_clip {
+                let comp_clip_shape = if comp_clip {
                     let comp_clip_rect = Rect::new(0.0, 0.0, cw, ch);
-                    let comp_clip_shape = build_rounded_rect_path_from_rect(
+                    let s = build_rounded_rect_path_from_rect(
                         comp_clip_rect,
                         item.style.corner_radius,
                     );
-                    scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, comp_tr, &comp_clip_shape);
-                }
+                    scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, comp_tr, &s);
+                    Some(s)
+                } else {
+                    None
+                };
                 if all_paths {
                     let sub_doc_w = el.manifest.canvas.width.max(1);
                     for sub_item in &sub_plan.items {
@@ -1357,27 +1424,73 @@ pub(crate) fn draw_item_into_scene(
                         }
                     }
                 } else {
-                    let merged_assets_owned: Option<HashMap<String, Vec<u8>>> =
-                        if el.assets.is_empty() {
-                            None
-                        } else {
-                            let mut merged = bundled_assets.clone();
-                            for (k, v) in &el.assets {
-                                merged.insert(k.clone(), v.clone());
-                            }
-                            Some(merged)
-                        };
-                    let sub_assets = merged_assets_owned.as_ref().unwrap_or(bundled_assets);
+                    // Zero-allocation overlay lookup untuk aset tertanam elemen (tidak ada clone HashMap/Vec<u8>).
+                    let sub_assets = bundled_assets.child(&el.assets);
                     let sub_center_tr = comp_tr * Affine::translate((cw * 0.5, ch * 0.5));
                     let sub_doc_w = el.manifest.canvas.width.max(1);
                     let sub_doc_h = el.manifest.canvas.height.max(1);
+                    let can_flush_accum = !needs_layer && item.masks.is_empty();
                     for sub_item in &sub_plan.items {
                         let sop = (op * sub_item.opacity).clamp(0.0, 1.0);
                         if sop <= 0.004 || matches!(sub_item.body, ResolvedNodeBody::Empty) {
                             continue;
                         }
-                        if !sub_item.filters.is_empty() && !can_inline_media_filters(sub_item) {
+                        if !sub_item.filters.is_empty() {
                             if let Some(r) = runner {
+                                if can_flush_accum {
+                                    if let Some(ga) = gpu_accum.as_deref_mut() {
+                                        if comp_clip {
+                                            scene.pop_layer();
+                                        }
+                                        let flush_ok = ga.flush_scene(r, scene, out_w, out_h).is_ok();
+                                        if comp_clip {
+                                            if let Some(ref s) = comp_clip_shape {
+                                                scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, comp_tr, s);
+                                            }
+                                        }
+                                        if flush_ok {
+                                            let mut sub_scene = vello::Scene::new();
+                                            if let Some(ref s) = comp_clip_shape {
+                                                sub_scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, comp_tr, s);
+                                            }
+                                            draw_item_into_scene(
+                                                &mut sub_scene,
+                                                sub_item,
+                                                sub_doc_w,
+                                                sub_doc_h,
+                                                out_w,
+                                                out_h,
+                                                sx_scale,
+                                                sy_scale,
+                                                Some(sub_center_tr),
+                                                elements,
+                                                asset_paths,
+                                                sub_assets,
+                                                frames,
+                                                custom_renderer,
+                                                runner,
+                                                text_renderer,
+                                                1.0,
+                                                None,
+                                            );
+                                            if comp_clip {
+                                                sub_scene.pop_layer();
+                                            }
+                                            if r.gpu_accum_composite_vello_scene(
+                                                &sub_scene,
+                                                out_w,
+                                                out_h,
+                                                &sub_item.filters,
+                                                sub_item.style.blend_mode,
+                                                sop,
+                                            )
+                                            .is_ok()
+                                            {
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
                                 let mut sub_scene = vello::Scene::new();
                                 draw_item_into_scene(
                                     &mut sub_scene,
@@ -1397,6 +1510,7 @@ pub(crate) fn draw_item_into_scene(
                                     runner,
                                     text_renderer,
                                     1.0,
+                                    None,
                                 );
                                 if let Ok(item_rgba) = r.render_vello_scene_with_filters_rgba(
                                     &sub_scene,
@@ -1438,6 +1552,11 @@ pub(crate) fn draw_item_into_scene(
                                 }
                             }
                         }
+                        let sub_gpu_accum = if can_flush_accum && !comp_clip {
+                            gpu_accum.as_deref_mut()
+                        } else {
+                            None
+                        };
                         draw_item_into_scene(
                             scene,
                             sub_item,
@@ -1456,7 +1575,11 @@ pub(crate) fn draw_item_into_scene(
                             runner,
                             text_renderer,
                             sop,
+                            sub_gpu_accum,
                         );
+                        if let Some(ga) = gpu_accum.as_deref_mut() {
+                            *ga.scene_has_content = true;
+                        }
                     }
                 }
                 if comp_clip {

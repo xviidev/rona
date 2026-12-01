@@ -6,14 +6,12 @@ use vello::peniko::{Blob, ImageAlphaType, ImageBrush, ImageData, ImageFormat, Mi
 
 pub(crate) fn load_rona_cached(path: &std::path::Path) -> Option<Arc<RonaPackage>> {
     use std::hash::{Hash, Hasher};
-    use std::time::{Duration, Instant, SystemTime};
-    static CACHE: OnceLock<Mutex<LruCache<(Instant, Option<SystemTime>, Arc<RonaPackage>)>>> =
-        OnceLock::new();
+    use std::time::{Duration, Instant};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     path.hash(&mut h);
     let key = h.finish();
     let now = Instant::now();
-    let cache = CACHE.get_or_init(|| Mutex::new(LruCache::new(64, 256 * 1024 * 1024)));
+    let cache = rona_pkg_cache();
     if let Ok(mut guard) = cache.lock() {
         if let Some((checked_at, cached_mtime, pkg)) = guard.get(key) {
             if now.duration_since(checked_at) < Duration::from_secs(2) {
@@ -43,8 +41,7 @@ pub(crate) fn cached_rgba_blob(rgba: Arc<Vec<u8>>) -> Blob<u8> {
     use std::hash::{Hash, Hasher};
     // Because Blob<u8> retains an Arc reference to `rgba` while in the LRU cache,
     // its pointer cannot be freed/reused until evicted, preventing ABA collisions.
-    static RGBA_BLOB_CACHE: OnceLock<Mutex<LruCache<Blob<u8>>>> = OnceLock::new();
-    let cache = RGBA_BLOB_CACHE.get_or_init(|| Mutex::new(LruCache::new(64, 512 * 1024 * 1024)));
+    let cache = rgba_blob_cache();
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (Arc::as_ptr(&rgba) as usize).hash(&mut h);
     rgba.len().hash(&mut h);
@@ -74,6 +71,30 @@ pub(crate) fn draw_rgba_arc_into_scene(
     }
     let img_data = ImageData {
         data: cached_rgba_blob(rgba),
+        format: ImageFormat::Rgba8,
+        alpha_type: ImageAlphaType::Alpha,
+        width,
+        height,
+    };
+    let brush = ImageBrush::new(img_data).with_alpha(alpha.clamp(0.0, 1.0));
+    scene.draw_image(&brush, tr);
+}
+
+/// Varian tanpa `RGBA_BLOB_CACHE` untuk frame video dinamis yang berubah setiap frame
+/// agar tidak menggusur gambar statis/elemen dari cache 512 MB.
+pub(crate) fn draw_rgba_arc_uncached_into_scene(
+    scene: &mut vello::Scene,
+    rgba: Arc<Vec<u8>>,
+    width: u32,
+    height: u32,
+    tr: Affine,
+    alpha: f32,
+) {
+    if width == 0 || height == 0 || rgba.len() < (width as usize) * (height as usize) * 4 {
+        return;
+    }
+    let img_data = ImageData {
+        data: Blob::new(rgba),
         format: ImageFormat::Rgba8,
         alpha_type: ImageAlphaType::Alpha,
         width,
@@ -174,20 +195,23 @@ impl<V: Clone> LruCache<V> {
         self.total_bytes += bytes;
         self.entries.push((key, bytes, value));
     }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
 }
 
 pub(crate) fn load_image_cached(asset_id: Uuid, path: &std::path::Path) -> Option<Arc<image::DynamicImage>> {
     use std::hash::{Hash, Hasher};
-    use std::time::{Duration, Instant, SystemTime};
+    use std::time::{Duration, Instant};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     asset_id.hash(&mut hasher);
     path.hash(&mut hasher);
     let key = hasher.finish();
     let now = Instant::now();
 
-    static IMG_CACHE: OnceLock<Mutex<LruCache<(Instant, u64, Option<SystemTime>, Arc<image::DynamicImage>)>>> =
-        OnceLock::new();
-    let cache = IMG_CACHE.get_or_init(|| Mutex::new(LruCache::new(32, 128 * 1024 * 1024)));
+    let cache = img_cache();
     if let Ok(mut guard) = cache.lock() {
         if let Some((checked_at, cached_len, cached_mtime, hit)) = guard.get(key) {
             if now.duration_since(checked_at) < Duration::from_secs(2) {
@@ -232,8 +256,7 @@ pub(crate) fn load_image_from_bytes_cached(asset_id: Uuid, raw: &[u8]) -> Option
     }
     let key = hasher.finish();
 
-    static BYTES_IMG_CACHE: OnceLock<Mutex<LruCache<Arc<image::DynamicImage>>>> = OnceLock::new();
-    let cache = BYTES_IMG_CACHE.get_or_init(|| Mutex::new(LruCache::new(32, 128 * 1024 * 1024)));
+    let cache = bytes_img_cache();
     if let Ok(mut guard) = cache.lock() {
         if let Some(hit) = guard.get(key) {
             return Some(hit);
@@ -279,8 +302,7 @@ pub(crate) fn fit_resize_rgba_cached(
     ((fy * 1000.0).round() as i32).hash(&mut hasher);
     let key = hasher.finish();
 
-    static RESIZED_CACHE: OnceLock<Mutex<LruCache<Arc<Vec<u8>>>>> = OnceLock::new();
-    let cache = RESIZED_CACHE.get_or_init(|| Mutex::new(LruCache::new(48, 256 * 1024 * 1024)));
+    let cache = resized_img_cache();
     if let Ok(mut guard) = cache.lock() {
         if let Some(hit) = guard.get(key) {
             return hit;
@@ -346,3 +368,53 @@ pub(crate) fn fit_resize_rgba_cached(
 // =============================================================================
 // RenderEngine
 // =============================================================================
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const MOBILE_CACHE_DIVISOR: usize = 4;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const MOBILE_CACHE_DIVISOR: usize = 1;
+
+fn rona_pkg_cache() -> &'static Mutex<LruCache<(std::time::Instant, Option<std::time::SystemTime>, Arc<RonaPackage>)>> {
+    static CACHE: OnceLock<Mutex<LruCache<(std::time::Instant, Option<std::time::SystemTime>, Arc<RonaPackage>)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(LruCache::new(64, (256 * 1024 * 1024) / MOBILE_CACHE_DIVISOR)))
+}
+
+fn rgba_blob_cache() -> &'static Mutex<LruCache<Blob<u8>>> {
+    static CACHE: OnceLock<Mutex<LruCache<Blob<u8>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(LruCache::new(64, (512 * 1024 * 1024) / MOBILE_CACHE_DIVISOR)))
+}
+
+fn img_cache() -> &'static Mutex<LruCache<(std::time::Instant, u64, Option<std::time::SystemTime>, Arc<image::DynamicImage>)>> {
+    static CACHE: OnceLock<Mutex<LruCache<(std::time::Instant, u64, Option<std::time::SystemTime>, Arc<image::DynamicImage>)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(LruCache::new(32, (128 * 1024 * 1024) / MOBILE_CACHE_DIVISOR)))
+}
+
+fn bytes_img_cache() -> &'static Mutex<LruCache<Arc<image::DynamicImage>>> {
+    static CACHE: OnceLock<Mutex<LruCache<Arc<image::DynamicImage>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(LruCache::new(32, (128 * 1024 * 1024) / MOBILE_CACHE_DIVISOR)))
+}
+
+fn resized_img_cache() -> &'static Mutex<LruCache<Arc<Vec<u8>>>> {
+    static CACHE: OnceLock<Mutex<LruCache<Arc<Vec<u8>>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(LruCache::new(48, (256 * 1024 * 1024) / MOBILE_CACHE_DIVISOR)))
+}
+
+pub(crate) fn clear_all_caches() {
+    if let Ok(mut g) = rona_pkg_cache().lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = rgba_blob_cache().lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = img_cache().lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = bytes_img_cache().lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = resized_img_cache().lock() {
+        g.clear();
+    }
+}

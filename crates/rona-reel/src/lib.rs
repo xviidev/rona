@@ -3,12 +3,11 @@ pub use captions::*;
 pub mod history;
 pub use history::{ReelHistory, ReelSnapshot};
 
-#[cfg(feature = "ffmpeg-cli")]
 pub mod export;
-#[cfg(feature = "ffmpeg-cli")]
 pub use export::{
-    ExportEncoderPreference, ExportError, ExportFormat, ExportFpsPreset, ExportQuality,
-    ExportResolutionPreset, ExportSettings, ExportStats, VideoExporter,
+    ClipDecoderBackend, ClipDecoderStream, ExportEncoderPreference, ExportError, ExportFormat,
+    ExportFpsPreset, ExportQuality, ExportResolutionPreset, ExportSettings, ExportStats,
+    VideoExporter, VideoFrameSink,
 };
 
 use std::collections::HashMap;
