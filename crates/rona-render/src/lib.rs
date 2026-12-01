@@ -933,6 +933,93 @@ enum BuiltScene {
     PreRenderedRgba(Vec<u8>),
 }
 
+/// Mengecek apakah `RenderPlan` adalah 1 frame video polos ukuran penuh tanpa overlay/efek/transformasi
+/// sehingga Vello dapat dilewati sepenuhnya (langsung ke GPU RGBA->NV12 atau buffer RGBA).
+fn try_plain_single_video_bypass(
+    plan: &RenderPlan,
+    dw: u32,
+    dh: u32,
+    w: u32,
+    h: u32,
+    bg_hex: Option<&str>,
+    frames: &mut Option<&mut dyn FrameProvider>,
+) -> Option<Arc<Vec<u8>>> {
+    // Pastikan latar belakang netral (None atau hitam solid #000000) agar letterbox identik
+    let bg_is_plain_black = match bg_hex {
+        Some(hex) => parse_hex_rgba(hex).is_some_and(|c| c[0] == 0 && c[1] == 0 && c[2] == 0),
+        None => match &plan.background {
+            None => true,
+            Some(rona_core::ResolvedCanvasBackground::Paint(rona_core::Paint::Solid(hex))) => {
+                parse_hex_rgba(hex).is_some_and(|c| c[0] == 0 && c[1] == 0 && c[2] == 0)
+            }
+            _ => false,
+        },
+    };
+    if !bg_is_plain_black {
+        return None;
+    }
+
+    let mut candidate: Option<&RenderItem> = None;
+    for it in &plan.items {
+        if it.opacity <= 0.004 || matches!(it.body, ResolvedNodeBody::Empty) {
+            continue;
+        }
+        if candidate.is_some() {
+            return None; // Multi-layer: wajib lewat Vello/GPU graph
+        }
+        candidate = Some(it);
+    }
+    let item = candidate?;
+    if item.opacity < 0.996
+        || item.style.blend_mode != BlendMode::Normal
+        || !item.filters.is_empty()
+        || !item.masks.is_empty()
+        || !item.style.strokes.is_empty()
+        || !item.style.drop_shadows.is_empty()
+        || !item.style.inner_shadows.is_empty()
+        || item.style.corner_radius.iter().any(|&r| r > 0.01)
+        || item.style.crop.is_some_and(|c| {
+            c.left > 0.001 || c.right > 0.001 || c.top > 0.001 || c.bottom > 0.001
+        })
+        || (item.transform.scale_x - 1.0).abs() > 1e-3
+        || (item.transform.scale_y - 1.0).abs() > 1e-3
+        || item.transform.x.abs() > 0.5
+        || item.transform.y.abs() > 0.5
+        || item.transform.rotation_deg.abs() > 0.05
+        || item.transform.skew_x.abs() > 0.01
+        || item.transform.skew_y.abs() > 0.01
+        || (item.transform.anchor_x - 0.5).abs() > 0.01
+        || (item.transform.anchor_y - 0.5).abs() > 0.01
+    {
+        return None;
+    }
+
+    let ResolvedNodeBody::Video {
+        asset_id: Some(aid),
+        width: vw,
+        height: vh,
+        fit,
+        media_time,
+        ..
+    } = item.body
+    else {
+        return None;
+    };
+
+    if (vw - dw as f32).abs() > 1.0 || (vh - dh as f32).abs() > 1.0 {
+        return None;
+    }
+
+    let fp = frames.as_deref_mut()?;
+    let rgba = fp.sample_video_frame_fit(aid, media_time, w, h, fit)?;
+    let expected = (w as usize) * (h as usize) * 4;
+    if rgba.len() == expected {
+        Some(rgba)
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_plan_scene(
     plan: &RenderPlan,
@@ -956,6 +1043,18 @@ fn build_plan_scene(
     let h = out_h.max(1);
     let sx_scale = w as f32 / dw as f32;
     let sy_scale = h as f32 / dh as f32;
+
+    // Jalur cepat 100% Rona-Native: lewati Vello sepenuhnya untuk frame video polos ukuran penuh
+    if let Some(rgba) = try_plain_single_video_bypass(plan, dw, dh, w, h, bg_hex, &mut frames) {
+        if allow_rgba_shortcut {
+            return Ok(BuiltScene::PreRenderedRgba((*rgba).clone()));
+        }
+        runner.gpu_accum_upload_rgba(&rgba, w, h)?;
+        return Ok(BuiltScene::GpuAccumulated {
+            width: w,
+            height: h,
+        });
+    }
 
     let mut base_color_rgba = bg_hex.and_then(parse_hex_rgba).unwrap_or([0, 0, 0, 0]);
 
@@ -1230,7 +1329,6 @@ fn build_plan_scene(
         }
     }
 
-    let _ = allow_rgba_shortcut;
     if use_gpu_graph {
         if scene_has_content {
             runner.gpu_accum_composite_vello_scene(
@@ -2127,5 +2225,96 @@ mod tests {
 
         let center_i = (50 * 100 + 50) * 4;
         assert!(rgba[center_i + 3] > 200, "Center should be opaque");
+    }
+
+    #[test]
+    fn plain_single_video_bypass_triggers_only_for_unmodified_full_frame() {
+        struct StubFrames {
+            rgba: Arc<Vec<u8>>,
+        }
+        impl FrameProvider for StubFrames {
+            fn sample_video_frame(
+                &mut self,
+                _asset_id: Uuid,
+                _media_time: f64,
+                _width: u32,
+                _height: u32,
+            ) -> Option<Vec<u8>> {
+                Some((*self.rgba).clone())
+            }
+            fn sample_video_frame_shared(
+                &mut self,
+                _asset_id: Uuid,
+                _media_time: f64,
+                _width: u32,
+                _height: u32,
+            ) -> Option<Arc<Vec<u8>>> {
+                Some(Arc::clone(&self.rgba))
+            }
+        }
+
+        let aid = Uuid::new_v4();
+        let mut root = rona_core::Rona::new(
+            rona_core::RonaKind::Project,
+            "Bypass Test",
+            rona_core::RonaBody::Empty,
+        )
+        .with_canvas(rona_core::CanvasSpec {
+            width: 16,
+            height: 16,
+            fps: 30,
+            background: None,
+        });
+        let clip = rona_core::Rona::new(
+            rona_core::RonaKind::Clip,
+            "Plain Video",
+            rona_core::RonaBody::Video {
+                asset_id: Some(aid),
+                src: rona_core::Bindable::static_val("clip.mp4".to_string()),
+                width: 16.0,
+                height: 16.0,
+                fit: MediaFit::Contain,
+                in_point: 0.0,
+                speed: 1.0,
+                volume: 1.0,
+                muted: false,
+                reversed: false,
+                loop_media: false,
+                freeze_frame: None,
+            },
+        )
+        .with_timing(rona_core::RonaTiming {
+            start: 0.0,
+            duration: Some(2.0),
+            ..Default::default()
+        });
+        root.children.push(clip);
+
+        let plan = evaluate_rona(&root, 0.5, &HashMap::new());
+        let mut stub = StubFrames {
+            rgba: Arc::new(vec![42u8; 16 * 16 * 4]),
+        };
+        let mut fp_opt: Option<&mut dyn FrameProvider> = Some(&mut stub);
+        let hit = try_plain_single_video_bypass(&plan, 16, 16, 16, 16, Some("#000000"), &mut fp_opt);
+        assert!(hit.is_some(), "Plain unmodified full-frame video should bypass Vello");
+        assert_eq!(hit.unwrap()[0], 42);
+
+        // Menambah filter harus mematikan bypass dan kembali ke jalur Vello/GPU normal
+        root.children[0]
+            .style
+            .filters
+            .push(FilterEffect::Blur { radius: 4.0 });
+        let plan_fx = evaluate_rona(&root, 0.5, &HashMap::new());
+        let mut fp_opt2: Option<&mut dyn FrameProvider> = Some(&mut stub);
+        let hit_fx = try_plain_single_video_bypass(
+            &plan_fx,
+            16,
+            16,
+            16,
+            16,
+            Some("#000000"),
+            &mut fp_opt2,
+        );
+        assert!(hit_fx.is_none(), "Filtered video must NOT bypass Vello/GPU filter graph");
     }
 }

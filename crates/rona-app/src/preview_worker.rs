@@ -121,32 +121,37 @@ pub(crate) struct PreviewWorker {
 impl PreviewWorker {
     pub(crate) fn spawn(ctx: egui::Context) -> Self {
         let req_queue = Arc::new((Mutex::new(VecDeque::<DecodeReq>::new()), Condvar::new()));
-        let worker_req = req_queue.clone();
         let (frame_tx, frame_rx) = mpsc::channel();
-        let tx = frame_tx.clone();
 
-        std::thread::spawn(move || loop {
-            let req = {
-                let (lock, cvar) = &*worker_req;
-                let mut guard = lock.lock().unwrap();
-                while guard.is_empty() {
-                    guard = cvar.wait(guard).unwrap();
-                }
-                guard.pop_front()
-            };
+        // 2 worker paralel dengan antrean LIFO (pop_back) agar frame scrubbing terbaru & pasangan 2 klip transisi
+        // didekode serentak tanpa tertunda frame lama.
+        for _ in 0..2 {
+            let worker_req = req_queue.clone();
+            let tx = frame_tx.clone();
+            let ctx_w = ctx.clone();
+            std::thread::spawn(move || loop {
+                let req = {
+                    let (lock, cvar) = &*worker_req;
+                    let mut guard = lock.lock().unwrap();
+                    while guard.is_empty() {
+                        guard = cvar.wait(guard).unwrap();
+                    }
+                    guard.pop_back()
+                };
 
-            if let Some((path, bucket, src_time, pw, ph)) = req {
-                let decoded = VideoDecoder::decode_frame_at(&path, src_time, pw, ph)
-                    .ok()
-                    .map(Arc::new);
-                let ok = decoded.is_some();
-                // Selalu kirim sinyal selesai agar in_flight tidak pernah bocor meski decode gagal
-                let _ = tx.send((path, bucket, pw, ph, decoded));
-                if ok {
-                    ctx.request_repaint();
+                if let Some((path, bucket, src_time, pw, ph)) = req {
+                    let decoded = VideoDecoder::decode_frame_at(&path, src_time, pw, ph)
+                        .ok()
+                        .map(Arc::new);
+                    let ok = decoded.is_some();
+                    // Selalu kirim sinyal selesai agar in_flight tidak pernah bocor meski decode gagal
+                    let _ = tx.send((path, bucket, pw, ph, decoded));
+                    if ok {
+                        ctx_w.request_repaint();
+                    }
                 }
-            }
-        });
+            });
+        }
 
         Self {
             req_queue,

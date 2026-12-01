@@ -656,7 +656,7 @@ impl RonaApp {
             self.transition_gpu_rendered = false;
             return false;
         };
-        let mut videos: Vec<rona_core::Rona> = track
+        let mut videos: Vec<&rona_core::Rona> = track
             .children
             .iter()
             .filter(|c| {
@@ -666,26 +666,26 @@ impl RonaApp {
                         | rona_core::RonaBody::Image { .. }
                 )
             })
-            .cloned()
             .collect();
         videos.sort_by(|a, b| a.timing.start.total_cmp(&b.timing.start));
 
         let mid = (tr.start + tr.end) * 0.5;
         let clip_a = tr
             .clip_a_id
-            .and_then(|id| videos.iter().find(|c| c.id == id))
+            .and_then(|id| videos.iter().copied().find(|c| c.id == id))
             .or_else(|| {
-                videos.iter().min_by_key(|c| {
+                videos.iter().copied().min_by_key(|c| {
                     ((c.timing.start + rona_reel::clip_duration(c) - mid).abs() * 1000.0) as i64
                 })
             })
             .cloned();
         let clip_b = tr
             .clip_b_id
-            .and_then(|id| videos.iter().find(|c| c.id == id))
+            .and_then(|id| videos.iter().copied().find(|c| c.id == id))
             .or_else(|| {
                 videos
                     .iter()
+                    .copied()
                     .min_by_key(|c| ((c.timing.start - mid).abs() * 1000.0) as i64)
             })
             .cloned();
@@ -790,7 +790,7 @@ impl RonaApp {
                 let prep_buf = |clip: &rona_core::Rona,
                                 slot: &Option<(Uuid, RealMediaAsset, f64, bool)>,
                                 raw: &Arc<Vec<u8>>|
-                 -> Vec<u8> {
+                 -> Arc<Vec<u8>> {
                     if clip_needs_fx(clip) {
                         if let Some((_, asset, _, _)) = slot {
                             if let Some((rw, rh, rendered)) = render_masked_or_blurred_preview(
@@ -807,13 +807,13 @@ impl RonaApp {
                                 raw,
                             ) {
                                 if rw == pw && rh == ph {
-                                    return rendered;
+                                    return Arc::new(rendered);
                                 }
-                                return resize_rgba_nearest(&rendered, rw, rh, pw, ph);
+                                return Arc::new(resize_rgba_nearest(&rendered, rw, rh, pw, ph));
                             }
                         }
                     }
-                    (**raw).clone()
+                    Arc::clone(raw)
                 };
                 let tr_key = (
                     PathBuf::from(format!(
@@ -830,8 +830,8 @@ impl RonaApp {
                     (time * fps as f64).round() as i64,
                 );
                 if self.gpu_preview.is_some() {
-                    let buf_a = Arc::new(prep_buf(&ca, &slot_a, bytes_a));
-                    let buf_b = Arc::new(prep_buf(&cb, &slot_b, bytes_b));
+                    let buf_a = prep_buf(&ca, &slot_a, bytes_a);
+                    let buf_b = prep_buf(&cb, &slot_b, bytes_b);
                     self.raw_transition_pair = Some((ca.id, cb.id, pw, ph, buf_a, buf_b));
                     self.preview_prev_texture = None;
                     self.preview_prev_tex_key = None;

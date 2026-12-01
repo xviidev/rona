@@ -1,0 +1,516 @@
+diff --git a/crates/rona-app/src/main.rs b/crates/rona-app/src/main.rs
+index 602ca5b..c3d50eb 100644
+--- a/crates/rona-app/src/main.rs
++++ b/crates/rona-app/src/main.rs
+@@ -656,7 +656,7 @@ impl RonaApp {
+             self.transition_gpu_rendered = false;
+             return false;
+         };
+-        let mut videos: Vec<rona_core::Rona> = track
++        let mut videos: Vec<&rona_core::Rona> = track
+             .children
+             .iter()
+             .filter(|c| {
+@@ -666,26 +666,26 @@ impl RonaApp {
+                         | rona_core::RonaBody::Image { .. }
+                 )
+             })
+-            .cloned()
+             .collect();
+         videos.sort_by(|a, b| a.timing.start.total_cmp(&b.timing.start));
+ 
+         let mid = (tr.start + tr.end) * 0.5;
+         let clip_a = tr
+             .clip_a_id
+-            .and_then(|id| videos.iter().find(|c| c.id == id))
++            .and_then(|id| videos.iter().copied().find(|c| c.id == id))
+             .or_else(|| {
+-                videos.iter().min_by_key(|c| {
++                videos.iter().copied().min_by_key(|c| {
+                     ((c.timing.start + rona_reel::clip_duration(c) - mid).abs() * 1000.0) as i64
+                 })
+             })
+             .cloned();
+         let clip_b = tr
+             .clip_b_id
+-            .and_then(|id| videos.iter().find(|c| c.id == id))
++            .and_then(|id| videos.iter().copied().find(|c| c.id == id))
+             .or_else(|| {
+                 videos
+                     .iter()
++                    .copied()
+                     .min_by_key(|c| ((c.timing.start - mid).abs() * 1000.0) as i64)
+             })
+             .cloned();
+@@ -790,7 +790,7 @@ impl RonaApp {
+                 let prep_buf = |clip: &rona_core::Rona,
+                                 slot: &Option<(Uuid, RealMediaAsset, f64, bool)>,
+                                 raw: &Arc<Vec<u8>>|
+-                 -> Vec<u8> {
++                 -> Arc<Vec<u8>> {
+                     if clip_needs_fx(clip) {
+                         if let Some((_, asset, _, _)) = slot {
+                             if let Some((rw, rh, rendered)) = render_masked_or_blurred_preview(
+@@ -807,13 +807,13 @@ impl RonaApp {
+                                 raw,
+                             ) {
+                                 if rw == pw && rh == ph {
+-                                    return rendered;
++                                    return Arc::new(rendered);
+                                 }
+-                                return resize_rgba_nearest(&rendered, rw, rh, pw, ph);
++                                return Arc::new(resize_rgba_nearest(&rendered, rw, rh, pw, ph));
+                             }
+                         }
+                     }
+-                    (**raw).clone()
++                    Arc::clone(raw)
+                 };
+                 let tr_key = (
+                     PathBuf::from(format!(
+@@ -830,8 +830,8 @@ impl RonaApp {
+                     (time * fps as f64).round() as i64,
+                 );
+                 if self.gpu_preview.is_some() {
+-                    let buf_a = Arc::new(prep_buf(&ca, &slot_a, bytes_a));
+-                    let buf_b = Arc::new(prep_buf(&cb, &slot_b, bytes_b));
++                    let buf_a = prep_buf(&ca, &slot_a, bytes_a);
++                    let buf_b = prep_buf(&cb, &slot_b, bytes_b);
+                     self.raw_transition_pair = Some((ca.id, cb.id, pw, ph, buf_a, buf_b));
+                     self.preview_prev_texture = None;
+                     self.preview_prev_tex_key = None;
+diff --git a/crates/rona-app/src/preview_worker.rs b/crates/rona-app/src/preview_worker.rs
+index b67fbaa..c6c9df6 100644
+--- a/crates/rona-app/src/preview_worker.rs
++++ b/crates/rona-app/src/preview_worker.rs
+@@ -121,32 +121,37 @@ pub(crate) struct PreviewWorker {
+ impl PreviewWorker {
+     pub(crate) fn spawn(ctx: egui::Context) -> Self {
+         let req_queue = Arc::new((Mutex::new(VecDeque::<DecodeReq>::new()), Condvar::new()));
+-        let worker_req = req_queue.clone();
+         let (frame_tx, frame_rx) = mpsc::channel();
+-        let tx = frame_tx.clone();
+-
+-        std::thread::spawn(move || loop {
+-            let req = {
+-                let (lock, cvar) = &*worker_req;
+-                let mut guard = lock.lock().unwrap();
+-                while guard.is_empty() {
+-                    guard = cvar.wait(guard).unwrap();
+-                }
+-                guard.pop_front()
+-            };
+ 
+-            if let Some((path, bucket, src_time, pw, ph)) = req {
+-                let decoded = VideoDecoder::decode_frame_at(&path, src_time, pw, ph)
+-                    .ok()
+-                    .map(Arc::new);
+-                let ok = decoded.is_some();
+-                // Selalu kirim sinyal selesai agar in_flight tidak pernah bocor meski decode gagal
+-                let _ = tx.send((path, bucket, pw, ph, decoded));
+-                if ok {
+-                    ctx.request_repaint();
++        // 2 worker paralel dengan antrean LIFO (pop_back) agar frame scrubbing terbaru & pasangan 2 klip transisi
++        // didekode serentak tanpa tertunda frame lama.
++        for _ in 0..2 {
++            let worker_req = req_queue.clone();
++            let tx = frame_tx.clone();
++            let ctx_w = ctx.clone();
++            std::thread::spawn(move || loop {
++                let req = {
++                    let (lock, cvar) = &*worker_req;
++                    let mut guard = lock.lock().unwrap();
++                    while guard.is_empty() {
++                        guard = cvar.wait(guard).unwrap();
++                    }
++                    guard.pop_back()
++                };
++
++                if let Some((path, bucket, src_time, pw, ph)) = req {
++                    let decoded = VideoDecoder::decode_frame_at(&path, src_time, pw, ph)
++                        .ok()
++                        .map(Arc::new);
++                    let ok = decoded.is_some();
++                    // Selalu kirim sinyal selesai agar in_flight tidak pernah bocor meski decode gagal
++                    let _ = tx.send((path, bucket, pw, ph, decoded));
++                    if ok {
++                        ctx_w.request_repaint();
++                    }
+                 }
+-            }
+-        });
++            });
++        }
+ 
+         Self {
+             req_queue,
+diff --git a/crates/rona-reel/src/export.rs b/crates/rona-reel/src/export.rs
+index d8dbbeb..551374e 100644
+--- a/crates/rona-reel/src/export.rs
++++ b/crates/rona-reel/src/export.rs
+@@ -269,9 +269,9 @@ pub struct ReelFrameProvider {
+     fps: u32,
+     canvas_w: u32,
+     canvas_h: u32,
+-    elements: Vec<RonaPackage>,
+-    bundled_assets: HashMap<String, Vec<u8>>,
+-    custom_fonts: Vec<Vec<u8>>,
++    elements: Arc<Vec<RonaPackage>>,
++    bundled_assets: Arc<HashMap<String, Vec<u8>>>,
++    custom_fonts: Arc<Vec<Vec<u8>>>,
+     streams: Vec<StreamSlot>,
+     recent_frames: Vec<((uuid::Uuid, u32, u32, u8, i64), Arc<Vec<u8>>)>,
+     use_seq: u64,
+@@ -287,9 +287,9 @@ impl ReelFrameProvider {
+             fps: 30,
+             canvas_w: 1080,
+             canvas_h: 1920,
+-            elements: Vec::new(),
+-            bundled_assets: HashMap::new(),
+-            custom_fonts: Vec::new(),
++            elements: Arc::new(Vec::new()),
++            bundled_assets: Arc::new(HashMap::new()),
++            custom_fonts: Arc::new(Vec::new()),
+             streams: Vec::new(),
+             recent_frames: Vec::new(),
+             use_seq: 0,
+@@ -305,8 +305,8 @@ impl ReelFrameProvider {
+         } else {
+             self.fps = 30;
+         }
+-        self.bundled_assets = workspace.bundled_assets.clone();
+-        self.custom_fonts = load_workspace_fonts(workspace);
++        self.bundled_assets = Arc::new(workspace.bundled_assets.clone());
++        self.custom_fonts = Arc::new(load_workspace_fonts(workspace));
+         for track in &workspace.root.children {
+             for clip in &track.children {
+                 if let Some(aid) = crate::clip_asset_id(clip) {
+@@ -348,9 +348,9 @@ impl ReelFrameProvider {
+         bundled_assets: HashMap<String, Vec<u8>>,
+         custom_fonts: Vec<Vec<u8>>,
+     ) -> Self {
+-        self.elements = elements;
+-        self.bundled_assets = bundled_assets;
+-        self.custom_fonts = custom_fonts;
++        self.elements = Arc::new(elements);
++        self.bundled_assets = Arc::new(bundled_assets);
++        self.custom_fonts = Arc::new(custom_fonts);
+         self
+     }
+ 
+@@ -687,7 +687,7 @@ impl FrameProvider for ReelFrameProvider {
+                 };
+                 let has_xform = !clip.style.filters.is_empty()
+                     || !clip.style.masks.is_empty()
+-                    || clip.style.color_adjust().is_some()
++                    || clip.style.color_adjust().as_ref().is_some_and(|a| !a.is_neutral())
+                     || clip.style.crop.is_some_and(|cr| {
+                         cr.left > 0.001 || cr.right > 0.001 || cr.top > 0.001 || cr.bottom > 0.001
+                     })
+@@ -720,10 +720,10 @@ impl FrameProvider for ReelFrameProvider {
+                 let local_t = (clamped_t - clip.timing.start).clamp(0.0, (dur - 1e-4).max(0.0));
+                 let doc_w = fp.canvas_w.max(1);
+                 let doc_h = fp.canvas_h.max(1);
+-                let elements = fp.elements.clone();
++                let elements = Arc::clone(&fp.elements);
+                 let assets = fp.asset_paths.clone();
+-                let bundled = fp.bundled_assets.clone();
+-                let font_bufs = fp.custom_fonts.clone();
++                let bundled = Arc::clone(&fp.bundled_assets);
++                let font_bufs = Arc::clone(&fp.custom_fonts);
+                 let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
+                 let plan = rona_core::evaluate_rona_with_duration(
+                     &tmp_clip,
+diff --git a/crates/rona-render/src/gpu.rs b/crates/rona-render/src/gpu.rs
+index 6b4917f..65caf3d 100644
+--- a/crates/rona-render/src/gpu.rs
++++ b/crates/rona-render/src/gpu.rs
+@@ -1876,6 +1876,31 @@ impl WgpuShaderRunner {
+         Ok(())
+     }
+ 
++    /// Mengunggah frame RGBA8 langsung ke `accum_buf` di VRAM (bypass Vello 100% untuk frame video polos).
++    pub fn gpu_accum_upload_rgba(
++        &self,
++        rgba: &[u8],
++        width: u32,
++        height: u32,
++    ) -> Result<(), String> {
++        let w = width.max(1);
++        let h = height.max(1);
++        let needed = (w as u64) * (h as u64) * 4;
++        if (rgba.len() as u64) < needed {
++            return Err("RGBA buffer too small for gpu_accum_upload_rgba".to_string());
++        }
++        let _op = self.lock_op();
++        self.ensure_scratch_buffers(needed)?;
++        let guard = self
++            .scratch_buffers
++            .lock()
++            .map_err(|_| "WGSL scratch lock poisoned".to_string())?;
++        let bufs = guard.as_ref().ok_or("Scratch buffers missing")?;
++        self.queue
++            .write_buffer(&bufs.accum_buf, 0, &rgba[..needed as usize]);
++        Ok(())
++    }
++
+     /// Menginisialisasi `accum_buf` di VRAM dengan `base_color_rgba` (0 CPU readback).
+     pub fn gpu_accum_begin(&self, width: u32, height: u32, base_color_rgba: [u8; 4]) -> Result<(), String> {
+         let w = width.max(1);
+@@ -2123,7 +2148,7 @@ impl WgpuShaderRunner {
+                 .write_buffer(&bufs.param_buf, 0, bytemuck::cast_slice(&params));
+             self.queue
+                 .write_buffer(&bufs.extra_buf, 0, bytemuck::cast_slice(&extra));
+-            let mut bg_entries = vec![
++            let bg_entries_5 = [
+                 wgpu::BindGroupEntry {
+                     binding: 0,
+                     resource: bufs.pixel_buf.as_entire_binding(),
+@@ -2148,17 +2173,20 @@ impl WgpuShaderRunner {
+                     binding: 3,
+                     resource: bufs.aux_buf.as_entire_binding(),
+                 },
+-            ];
+-            if has_src_a {
+-                bg_entries.push(wgpu::BindGroupEntry {
++                wgpu::BindGroupEntry {
+                     binding: 4,
+                     resource: bufs.src_a_buf.as_entire_binding(),
+-                });
+-            }
++                },
++            ];
++            let entries_slice: &[wgpu::BindGroupEntry<'_>] = if has_src_a {
++                &bg_entries_5
++            } else {
++                &bg_entries_5[..4]
++            };
+             let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                 label: Some("rona_accum_tr_bg"),
+                 layout: &pipe.0,
+-                entries: &bg_entries,
++                entries: entries_slice,
+             });
+             let mut encoder = self
+                 .device
+diff --git a/crates/rona-render/src/lib.rs b/crates/rona-render/src/lib.rs
+index 9b563b3..d8495b5 100644
+--- a/crates/rona-render/src/lib.rs
++++ b/crates/rona-render/src/lib.rs
+@@ -933,6 +933,93 @@ enum BuiltScene {
+     PreRenderedRgba(Vec<u8>),
+ }
+ 
++/// Mengecek apakah `RenderPlan` adalah 1 frame video polos ukuran penuh tanpa overlay/efek/transformasi
++/// sehingga Vello dapat dilewati sepenuhnya (langsung ke GPU RGBA->NV12 atau buffer RGBA).
++fn try_plain_single_video_bypass(
++    plan: &RenderPlan,
++    dw: u32,
++    dh: u32,
++    w: u32,
++    h: u32,
++    bg_hex: Option<&str>,
++    frames: &mut Option<&mut dyn FrameProvider>,
++) -> Option<Arc<Vec<u8>>> {
++    // Pastikan latar belakang netral (None atau hitam solid #000000) agar letterbox identik
++    let bg_is_plain_black = match bg_hex {
++        Some(hex) => parse_hex_rgba(hex).is_some_and(|c| c[0] == 0 && c[1] == 0 && c[2] == 0),
++        None => match &plan.background {
++            None => true,
++            Some(rona_core::ResolvedCanvasBackground::Paint(rona_core::Paint::Solid(hex))) => {
++                parse_hex_rgba(hex).is_some_and(|c| c[0] == 0 && c[1] == 0 && c[2] == 0)
++            }
++            _ => false,
++        },
++    };
++    if !bg_is_plain_black {
++        return None;
++    }
++
++    let mut candidate: Option<&RenderItem> = None;
++    for it in &plan.items {
++        if it.opacity <= 0.004 || matches!(it.body, ResolvedNodeBody::Empty) {
++            continue;
++        }
++        if candidate.is_some() {
++            return None; // Multi-layer: wajib lewat Vello/GPU graph
++        }
++        candidate = Some(it);
++    }
++    let item = candidate?;
++    if item.opacity < 0.996
++        || item.style.blend_mode != BlendMode::Normal
++        || !item.filters.is_empty()
++        || !item.masks.is_empty()
++        || !item.style.strokes.is_empty()
++        || !item.style.drop_shadows.is_empty()
++        || !item.style.inner_shadows.is_empty()
++        || item.style.corner_radius.iter().any(|&r| r > 0.01)
++        || item.style.crop.is_some_and(|c| {
++            c.left > 0.001 || c.right > 0.001 || c.top > 0.001 || c.bottom > 0.001
++        })
++        || (item.transform.scale_x - 1.0).abs() > 1e-3
++        || (item.transform.scale_y - 1.0).abs() > 1e-3
++        || item.transform.x.abs() > 0.5
++        || item.transform.y.abs() > 0.5
++        || item.transform.rotation_deg.abs() > 0.05
++        || item.transform.skew_x.abs() > 0.01
++        || item.transform.skew_y.abs() > 0.01
++        || (item.transform.anchor_x - 0.5).abs() > 0.01
++        || (item.transform.anchor_y - 0.5).abs() > 0.01
++    {
++        return None;
++    }
++
++    let ResolvedNodeBody::Video {
++        asset_id: Some(aid),
++        width: vw,
++        height: vh,
++        fit,
++        media_time,
++        ..
++    } = item.body
++    else {
++        return None;
++    };
++
++    if (vw - dw as f32).abs() > 1.0 || (vh - dh as f32).abs() > 1.0 {
++        return None;
++    }
++
++    let fp = frames.as_deref_mut()?;
++    let rgba = fp.sample_video_frame_fit(aid, media_time, w, h, fit)?;
++    let expected = (w as usize) * (h as usize) * 4;
++    if rgba.len() == expected {
++        Some(rgba)
++    } else {
++        None
++    }
++}
++
+ #[allow(clippy::too_many_arguments)]
+ fn build_plan_scene(
+     plan: &RenderPlan,
+@@ -957,6 +1044,18 @@ fn build_plan_scene(
+     let sx_scale = w as f32 / dw as f32;
+     let sy_scale = h as f32 / dh as f32;
+ 
++    // Jalur cepat 100% Rona-Native: lewati Vello sepenuhnya untuk frame video polos ukuran penuh
++    if let Some(rgba) = try_plain_single_video_bypass(plan, dw, dh, w, h, bg_hex, &mut frames) {
++        if allow_rgba_shortcut {
++            return Ok(BuiltScene::PreRenderedRgba((*rgba).clone()));
++        }
++        runner.gpu_accum_upload_rgba(&rgba, w, h)?;
++        return Ok(BuiltScene::GpuAccumulated {
++            width: w,
++            height: h,
++        });
++    }
++
+     let mut base_color_rgba = bg_hex.and_then(parse_hex_rgba).unwrap_or([0, 0, 0, 0]);
+ 
+     let opaque_tr_idx = plan.items.iter().rposition(|it| {
+@@ -1230,7 +1329,6 @@ fn build_plan_scene(
+         }
+     }
+ 
+-    let _ = allow_rgba_shortcut;
+     if use_gpu_graph {
+         if scene_has_content {
+             runner.gpu_accum_composite_vello_scene(
+@@ -2128,4 +2226,95 @@ mod tests {
+         let center_i = (50 * 100 + 50) * 4;
+         assert!(rgba[center_i + 3] > 200, "Center should be opaque");
+     }
++
++    #[test]
++    fn plain_single_video_bypass_triggers_only_for_unmodified_full_frame() {
++        struct StubFrames {
++            rgba: Arc<Vec<u8>>,
++        }
++        impl FrameProvider for StubFrames {
++            fn sample_video_frame(
++                &mut self,
++                _asset_id: Uuid,
++                _media_time: f64,
++                _width: u32,
++                _height: u32,
++            ) -> Option<Vec<u8>> {
++                Some((*self.rgba).clone())
++            }
++            fn sample_video_frame_shared(
++                &mut self,
++                _asset_id: Uuid,
++                _media_time: f64,
++                _width: u32,
++                _height: u32,
++            ) -> Option<Arc<Vec<u8>>> {
++                Some(Arc::clone(&self.rgba))
++            }
++        }
++
++        let aid = Uuid::new_v4();
++        let mut root = rona_core::Rona::new(
++            rona_core::RonaKind::Project,
++            "Bypass Test",
++            rona_core::RonaBody::Empty,
++        )
++        .with_canvas(rona_core::CanvasSpec {
++            width: 16,
++            height: 16,
++            fps: 30,
++            background: None,
++        });
++        let clip = rona_core::Rona::new(
++            rona_core::RonaKind::Clip,
++            "Plain Video",
++            rona_core::RonaBody::Video {
++                asset_id: Some(aid),
++                src: rona_core::Bindable::static_val("clip.mp4".to_string()),
++                width: 16.0,
++                height: 16.0,
++                fit: MediaFit::Contain,
++                in_point: 0.0,
++                speed: 1.0,
++                volume: 1.0,
++                muted: false,
++                reversed: false,
++                loop_media: false,
++                freeze_frame: None,
++            },
++        )
++        .with_timing(rona_core::RonaTiming {
++            start: 0.0,
++            duration: Some(2.0),
++            ..Default::default()
++        });
++        root.children.push(clip);
++
++        let plan = evaluate_rona(&root, 0.5, &HashMap::new());
++        let mut stub = StubFrames {
++            rgba: Arc::new(vec![42u8; 16 * 16 * 4]),
++        };
++        let mut fp_opt: Option<&mut dyn FrameProvider> = Some(&mut stub);
++        let hit = try_plain_single_video_bypass(&plan, 16, 16, 16, 16, Some("#000000"), &mut fp_opt);
++        assert!(hit.is_some(), "Plain unmodified full-frame video should bypass Vello");
++        assert_eq!(hit.unwrap()[0], 42);
++
++        // Menambah filter harus mematikan bypass dan kembali ke jalur Vello/GPU normal
++        root.children[0]
++            .style
++            .filters
++            .push(FilterEffect::Blur { radius: 4.0 });
++        let plan_fx = evaluate_rona(&root, 0.5, &HashMap::new());
++        let mut fp_opt2: Option<&mut dyn FrameProvider> = Some(&mut stub);
++        let hit_fx = try_plain_single_video_bypass(
++            &plan_fx,
++            16,
++            16,
++            16,
++            16,
++            Some("#000000"),
++            &mut fp_opt2,
++        );
++        assert!(hit_fx.is_none(), "Filtered video must NOT bypass Vello/GPU filter graph");
++    }
+ }

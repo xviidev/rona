@@ -269,9 +269,9 @@ pub struct ReelFrameProvider {
     fps: u32,
     canvas_w: u32,
     canvas_h: u32,
-    elements: Vec<RonaPackage>,
-    bundled_assets: HashMap<String, Vec<u8>>,
-    custom_fonts: Vec<Vec<u8>>,
+    elements: Arc<Vec<RonaPackage>>,
+    bundled_assets: Arc<HashMap<String, Vec<u8>>>,
+    custom_fonts: Arc<Vec<Vec<u8>>>,
     streams: Vec<StreamSlot>,
     recent_frames: Vec<((uuid::Uuid, u32, u32, u8, i64), Arc<Vec<u8>>)>,
     use_seq: u64,
@@ -287,9 +287,9 @@ impl ReelFrameProvider {
             fps: 30,
             canvas_w: 1080,
             canvas_h: 1920,
-            elements: Vec::new(),
-            bundled_assets: HashMap::new(),
-            custom_fonts: Vec::new(),
+            elements: Arc::new(Vec::new()),
+            bundled_assets: Arc::new(HashMap::new()),
+            custom_fonts: Arc::new(Vec::new()),
             streams: Vec::new(),
             recent_frames: Vec::new(),
             use_seq: 0,
@@ -305,8 +305,8 @@ impl ReelFrameProvider {
         } else {
             self.fps = 30;
         }
-        self.bundled_assets = workspace.bundled_assets.clone();
-        self.custom_fonts = load_workspace_fonts(workspace);
+        self.bundled_assets = Arc::new(workspace.bundled_assets.clone());
+        self.custom_fonts = Arc::new(load_workspace_fonts(workspace));
         for track in &workspace.root.children {
             for clip in &track.children {
                 if let Some(aid) = crate::clip_asset_id(clip) {
@@ -348,9 +348,9 @@ impl ReelFrameProvider {
         bundled_assets: HashMap<String, Vec<u8>>,
         custom_fonts: Vec<Vec<u8>>,
     ) -> Self {
-        self.elements = elements;
-        self.bundled_assets = bundled_assets;
-        self.custom_fonts = custom_fonts;
+        self.elements = Arc::new(elements);
+        self.bundled_assets = Arc::new(bundled_assets);
+        self.custom_fonts = Arc::new(custom_fonts);
         self
     }
 
@@ -687,7 +687,7 @@ impl FrameProvider for ReelFrameProvider {
                 };
                 let has_xform = !clip.style.filters.is_empty()
                     || !clip.style.masks.is_empty()
-                    || clip.style.color_adjust().is_some()
+                    || clip.style.color_adjust().as_ref().is_some_and(|a| !a.is_neutral())
                     || clip.style.crop.is_some_and(|cr| {
                         cr.left > 0.001 || cr.right > 0.001 || cr.top > 0.001 || cr.bottom > 0.001
                     })
@@ -720,10 +720,10 @@ impl FrameProvider for ReelFrameProvider {
                 let local_t = (clamped_t - clip.timing.start).clamp(0.0, (dur - 1e-4).max(0.0));
                 let doc_w = fp.canvas_w.max(1);
                 let doc_h = fp.canvas_h.max(1);
-                let elements = fp.elements.clone();
+                let elements = Arc::clone(&fp.elements);
                 let assets = fp.asset_paths.clone();
-                let bundled = fp.bundled_assets.clone();
-                let font_bufs = fp.custom_fonts.clone();
+                let bundled = Arc::clone(&fp.bundled_assets);
+                let font_bufs = Arc::clone(&fp.custom_fonts);
                 let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
                 let plan = rona_core::evaluate_rona_with_duration(
                     &tmp_clip,

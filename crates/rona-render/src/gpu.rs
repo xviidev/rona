@@ -1876,6 +1876,31 @@ impl WgpuShaderRunner {
         Ok(())
     }
 
+    /// Mengunggah frame RGBA8 langsung ke `accum_buf` di VRAM (bypass Vello 100% untuk frame video polos).
+    pub fn gpu_accum_upload_rgba(
+        &self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let needed = (w as u64) * (h as u64) * 4;
+        if (rgba.len() as u64) < needed {
+            return Err("RGBA buffer too small for gpu_accum_upload_rgba".to_string());
+        }
+        let _op = self.lock_op();
+        self.ensure_scratch_buffers(needed)?;
+        let guard = self
+            .scratch_buffers
+            .lock()
+            .map_err(|_| "WGSL scratch lock poisoned".to_string())?;
+        let bufs = guard.as_ref().ok_or("Scratch buffers missing")?;
+        self.queue
+            .write_buffer(&bufs.accum_buf, 0, &rgba[..needed as usize]);
+        Ok(())
+    }
+
     /// Menginisialisasi `accum_buf` di VRAM dengan `base_color_rgba` (0 CPU readback).
     pub fn gpu_accum_begin(&self, width: u32, height: u32, base_color_rgba: [u8; 4]) -> Result<(), String> {
         let w = width.max(1);
@@ -2123,7 +2148,7 @@ impl WgpuShaderRunner {
                 .write_buffer(&bufs.param_buf, 0, bytemuck::cast_slice(&params));
             self.queue
                 .write_buffer(&bufs.extra_buf, 0, bytemuck::cast_slice(&extra));
-            let mut bg_entries = vec![
+            let bg_entries_5 = [
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: bufs.pixel_buf.as_entire_binding(),
@@ -2148,17 +2173,20 @@ impl WgpuShaderRunner {
                     binding: 3,
                     resource: bufs.aux_buf.as_entire_binding(),
                 },
-            ];
-            if has_src_a {
-                bg_entries.push(wgpu::BindGroupEntry {
+                wgpu::BindGroupEntry {
                     binding: 4,
                     resource: bufs.src_a_buf.as_entire_binding(),
-                });
-            }
+                },
+            ];
+            let entries_slice: &[wgpu::BindGroupEntry<'_>] = if has_src_a {
+                &bg_entries_5
+            } else {
+                &bg_entries_5[..4]
+            };
             let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("rona_accum_tr_bg"),
                 layout: &pipe.0,
-                entries: &bg_entries,
+                entries: entries_slice,
             });
             let mut encoder = self
                 .device
