@@ -5,9 +5,9 @@ use crate::state::FormaActions;
 use crate::theme;
 use crate::views::forma::panels::parse_hex;
 use egui::{Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
-use rona_core::RonaPackage;
+use rona_core::{RonaBody, RonaPackage};
 use rona_files::forma_presets::{builtin_forma_templates, FORMA_TEMPLATE_CATEGORIES};
-use rona_forma::{layer_fill_hex, page_spec, FormaWorkspace, COLOR_PALETTES};
+use rona_forma::{layer_bounds, layer_fill_hex, page_spec, FormaWorkspace, COLOR_PALETTES};
 
 fn cached_forma_templates() -> &'static [RonaPackage] {
     static CACHE: std::sync::OnceLock<Vec<RonaPackage>> = std::sync::OnceLock::new();
@@ -25,6 +25,79 @@ fn ratio_label(w: u32, h: u32) -> &'static str {
         "16:9"
     } else {
         "Kustom"
+    }
+}
+
+fn draw_template_miniature(
+    painter: &egui::Painter,
+    mini: Rect,
+    pkg: &RonaPackage,
+    pw: u32,
+    ph: u32,
+    fg_bar: Color32,
+) {
+    let sx = mini.width() / pw.max(1) as f32;
+    let sy = mini.height() / ph.max(1) as f32;
+    let mini_painter = painter.with_clip_rect(mini);
+
+    for layer in &pkg.root.children {
+        let (lw, lh) = layer_bounds(layer);
+        let cx = mini.center().x + layer.placement.x * sx;
+        let cy = mini.center().y + layer.placement.y * sy;
+        let rw = (lw * sx).max(1.5);
+        let rh = (lh * sy).max(1.5);
+        let lrect = Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(rw, rh));
+
+        match &layer.body {
+            RonaBody::Rect { fill, stroke, .. } => {
+                if let Some(hex) = layer_fill_hex(layer) {
+                    if fill.is_some() {
+                        let col = parse_hex(hex);
+                        mini_painter.rect_filled(lrect, CornerRadius::same(1), col);
+                    }
+                } else if let Some(st) = stroke {
+                    let col = parse_hex(st.paint.primary_hex());
+                    mini_painter.rect_stroke(
+                        lrect,
+                        CornerRadius::ZERO,
+                        Stroke::new(0.8, col),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+            RonaBody::Text(doc) => {
+                let col = doc
+                    .spans
+                    .iter()
+                    .find_map(|s| match &s.fill {
+                        Some(rona_core::Bindable::Static(p)) => Some(parse_hex(p.primary_hex())),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| {
+                        let p = doc.fill.primary_hex();
+                        if p.is_empty() {
+                            fg_bar
+                        } else {
+                            parse_hex(p)
+                        }
+                    });
+                let bar_h = (doc.font_size * sy * 0.85).clamp(1.5, rh.clamp(1.5, 8.0));
+                let bar = Rect::from_min_size(
+                    Pos2::new(lrect.min.x, lrect.min.y),
+                    Vec2::new((rw * 0.78).max(6.0), bar_h),
+                );
+                mini_painter.rect_filled(
+                    bar,
+                    CornerRadius::same(1),
+                    Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 210),
+                );
+            }
+            RonaBody::Path { .. } => {
+                let col = layer_fill_hex(layer).map(parse_hex).unwrap_or(fg_bar);
+                mini_painter.rect_filled(lrect, CornerRadius::same(1), col);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -50,7 +123,8 @@ pub fn show(ui: &mut egui::Ui, workspace: &FormaWorkspace, actions: &mut FormaAc
 
     if tab == 0 {
         panel_header(ui, |ui| {
-            select_row(ui, "forma_tpl_cat_select", "Kategori", &active_cat, |ui| {
+            let selected_label = active_cat.clone();
+            select_row(ui, "forma_tpl_cat_select", "Kategori", &selected_label, |ui| {
                 if ui.selectable_label(active_cat == "Semua", "Semua").clicked() {
                     active_cat = "Semua".to_string();
                 }
@@ -70,7 +144,6 @@ pub fn show(ui: &mut egui::Ui, workspace: &FormaWorkspace, actions: &mut FormaAc
         let card_w = ((avail_w - gap) * 0.5).floor().max(100.0);
 
         if tab == 0 {
-
             let cur_name = workspace
                 .active_page()
                 .map(|p| p.name.as_str())
@@ -86,16 +159,9 @@ pub fn show(ui: &mut egui::Ui, workspace: &FormaWorkspace, actions: &mut FormaAc
                     ui.spacing_mut().item_spacing.x = gap;
                     for pkg in pair {
                         let (pw, ph, bg_hex) = page_spec(&pkg.root);
-                        let accent_hex = pkg
-                            .root
-                            .children
-                            .first()
-                            .and_then(layer_fill_hex)
-                            .unwrap_or("#f5b33d");
                         let active = cur_name == pkg.root.name;
                         let bg = parse_hex(bg_hex);
-                        let acc = parse_hex(accent_hex);
-                        let light_bg = bg_hex.eq_ignore_ascii_case("#f5f0e8");
+                        let light_bg = (bg.r() as u32 + bg.g() as u32 + bg.b() as u32) > 384;
                         let fg_bar = if light_bg {
                             Color32::from_rgb(0x1c, 0x19, 0x17)
                         } else {
@@ -146,37 +212,7 @@ pub fn show(ui: &mut egui::Ui, workspace: &FormaWorkspace, actions: &mut FormaAc
                             egui::StrokeKind::Inside,
                         );
 
-                        let badge_r = Rect::from_center_size(
-                            Pos2::new(mini.center().x, mini.min.y + mh * 0.16),
-                            Vec2::new(mw * 0.34, (mh * 0.08).max(4.0)),
-                        );
-                        painter.rect_filled(badge_r, CornerRadius::same(3), acc);
-
-                        let title_r = Rect::from_center_size(
-                            Pos2::new(mini.center().x, mini.min.y + mh * 0.33),
-                            Vec2::new(mw * 0.64, (mh * 0.08).max(4.0)),
-                        );
-                        painter.rect_filled(title_r, CornerRadius::same(2), fg_bar);
-
-                        let box_r = Rect::from_center_size(
-                            Pos2::new(mini.center().x, mini.min.y + mh * 0.62),
-                            Vec2::new(mw * 0.72, mh * 0.32),
-                        );
-                        painter.rect_filled(
-                            box_r,
-                            CornerRadius::same(4),
-                            Color32::from_rgba_unmultiplied(acc.r(), acc.g(), acc.b(), 64),
-                        );
-
-                        let sub_r = Rect::from_center_size(
-                            Pos2::new(mini.center().x, mini.min.y + mh * 0.87),
-                            Vec2::new(mw * 0.50, (mh * 0.05).max(2.5)),
-                        );
-                        painter.rect_filled(
-                            sub_r,
-                            CornerRadius::same(1),
-                            Color32::from_rgba_unmultiplied(fg_bar.r(), fg_bar.g(), fg_bar.b(), 120),
-                        );
+                        draw_template_miniature(&painter, mini, pkg, pw, ph, fg_bar);
 
                         painter.text(
                             Pos2::new(rect.min.x + 9.0, rect.max.y - 26.0),

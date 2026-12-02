@@ -4,7 +4,7 @@ use crate::state::ActiveTool;
 use crate::theme;
 use egui::{Margin, RichText};
 
-const APPS: &[AppCardSpec<ActiveTool>] = &[
+const MAIN_APPS: &[AppCardSpec<ActiveTool>] = &[
     AppCardSpec {
         id: ActiveTool::Forma,
         title: "Forma",
@@ -14,20 +14,23 @@ const APPS: &[AppCardSpec<ActiveTool>] = &[
         ink: theme::FORMA_INK,
     },
     AppCardSpec {
-        id: ActiveTool::Spark,
-        title: "Spark",
-        description: "Prompt foto dan video AI",
-        icon: Icon::Sparkles,
-        surface: theme::SPARK_SURFACE,
-        ink: theme::SPARK_INK,
-    },
-    AppCardSpec {
         id: ActiveTool::Reel,
         title: "Reel",
         description: "Video editor timeline native",
         icon: Icon::Clapperboard,
         surface: theme::REEL_SURFACE,
         ink: theme::REEL_INK,
+    },
+];
+
+const TOOLS: &[AppCardSpec<ActiveTool>] = &[
+    AppCardSpec {
+        id: ActiveTool::Spark,
+        title: "Spark",
+        description: "Prompt foto dan video AI",
+        icon: Icon::Sparkles,
+        surface: theme::SPARK_SURFACE,
+        ink: theme::SPARK_INK,
     },
     AppCardSpec {
         id: ActiveTool::Still,
@@ -46,6 +49,46 @@ const APPS: &[AppCardSpec<ActiveTool>] = &[
         ink: theme::RELAY_INK,
     },
 ];
+
+fn render_card_section(
+    ui: &mut egui::Ui,
+    title: &str,
+    items: &[AppCardSpec<ActiveTool>],
+    selected: &mut Option<ActiveTool>,
+) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(title)
+                .size(14.0)
+                .strong()
+                .color(theme::FOREGROUND),
+        );
+        ui.label(
+            RichText::new(items.len().to_string())
+                .size(12.0)
+                .color(theme::SUBTLE_FOREGROUND),
+        );
+    });
+
+    ui.add_space(10.0);
+
+    let avail_w = ui.available_width();
+    let cols = if avail_w >= 620.0 { 2 } else { 1 };
+    let gap = 20.0;
+    let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(220.0);
+
+    for row in items.chunks(cols) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for item in row {
+                if app_card(ui, item, card_w) {
+                    *selected = Some(item.id);
+                }
+            }
+        });
+        ui.add_space(12.0);
+    }
+}
 
 pub fn show(ui: &mut egui::Ui) -> Option<ActiveTool> {
     let mut selected = None;
@@ -77,38 +120,11 @@ pub fn show(ui: &mut egui::Ui) -> Option<ActiveTool> {
 
                 ui.add_space(24.0);
 
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Aplikasi")
-                            .size(14.0)
-                            .strong()
-                            .color(theme::FOREGROUND),
-                    );
-                    ui.label(
-                        RichText::new("5")
-                            .size(12.0)
-                            .color(theme::SUBTLE_FOREGROUND),
-                    );
-                });
+                render_card_section(ui, "Aplikasi", MAIN_APPS, &mut selected);
 
-                ui.add_space(10.0);
+                ui.add_space(16.0);
 
-                let avail_w = ui.available_width();
-                let cols = if avail_w >= 620.0 { 2 } else { 1 };
-                let gap = 20.0;
-                let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(220.0);
-
-                for row in APPS.chunks(cols) {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        for app in row {
-                            if app_card(ui, app, card_w) {
-                                selected = Some(app.id);
-                            }
-                        }
-                    });
-                    ui.add_space(12.0);
-                }
+                render_card_section(ui, "Alat", TOOLS, &mut selected);
             });
     });
 

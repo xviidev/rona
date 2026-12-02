@@ -1849,6 +1849,24 @@ impl RonaApp {
                                 .color(theme::SUBTLE_FOREGROUND),
                         );
                         ui.add_space(4.0);
+                    } else if item.id == ActiveTool::Spark {
+                        ui.add_space(14.0);
+                        ui.label(
+                            egui::RichText::new("ALAT")
+                                .size(11.0)
+                                .strong()
+                                .color(theme::SUBTLE_FOREGROUND),
+                        );
+                        ui.add_space(4.0);
+                    } else if item.id == ActiveTool::Spark {
+                        ui.add_space(14.0);
+                        ui.label(
+                            egui::RichText::new("ALAT")
+                                .size(11.0)
+                                .strong()
+                                .color(theme::SUBTLE_FOREGROUND),
+                        );
+                        ui.add_space(4.0);
                     }
 
                     let active = self.active_tool == item.id;
