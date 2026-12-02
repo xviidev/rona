@@ -17,7 +17,7 @@ use rona_core::{
     apply_easing, eval_animation, evaluate_rona, load_rona as core_load_rona, parse_hex_rgba,
     save_rona as core_save_rona, AnimProp, Bindable, CanvasSpec, DropShadow, EasingKind,
     EvalTransform, Keyframe, Paint, RenderPlan, Rona, RonaBody, RonaKind, RonaPackage, RonaTarget,
-    RonaTiming, StrokeSpec, TextAlign, TextBackground, TextDoc, TextSpan, TransitionKind,
+    RonaTiming, ShaderUniform, StrokeSpec, TextAlign, TextBackground, TextDoc, TextSpan, TransitionKind,
 };
 use rona_core::RonaError;
 use serde::{Deserialize, Serialize};
@@ -145,46 +145,138 @@ pub fn is_compound_clip(clip: &Rona) -> bool {
 }
 
 /// Preset starter shader WGSL compute siap pakai untuk `RonaBody::ShaderEffect`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShaderStarterPreset {
+    Blank,
     CrtScanline,
     RgbGlitch,
+    VhsRetro,
+    CameraShake,
+    PrismSplit,
     ColorWash,
 }
 
 impl ShaderStarterPreset {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Blank => "Efek Custom",
             Self::CrtScanline => "CRT Scanline",
             Self::RgbGlitch => "RGB Glitch",
+            Self::VhsRetro => "VHS Retro",
+            Self::CameraShake => "Camera Shake",
+            Self::PrismSplit => "Prism Split",
             Self::ColorWash => "Color Wash",
         }
     }
 
     pub fn all() -> &'static [Self] {
-        &[Self::CrtScanline, Self::RgbGlitch, Self::ColorWash]
+        &[
+            Self::CrtScanline,
+            Self::RgbGlitch,
+            Self::VhsRetro,
+            Self::CameraShake,
+            Self::PrismSplit,
+            Self::ColorWash,
+        ]
     }
 
-    pub fn default_uniforms(self) -> HashMap<String, rona_core::ShaderUniform> {
+    pub fn default_uniforms(self) -> HashMap<String, ShaderUniform> {
         let mut m = HashMap::new();
         match self {
+            Self::Blank => {}
             Self::CrtScanline => {
-                m.insert("a_density".to_string(), rona_core::ShaderUniform::Float(2.0));
-                m.insert("b_strength".to_string(), rona_core::ShaderUniform::Float(0.35));
+                m.insert("a_density".into(), ShaderUniform::Float(1.4));
+                m.insert("b_strength".into(), ShaderUniform::Float(0.45));
             }
             Self::RgbGlitch => {
-                m.insert("a_shift_px".to_string(), rona_core::ShaderUniform::Float(6.0));
-                m.insert("b_speed".to_string(), rona_core::ShaderUniform::Float(4.0));
+                m.insert("a_shift".into(), ShaderUniform::Float(7.0));
+                m.insert("b_speed".into(), ShaderUniform::Float(8.0));
+            }
+            Self::VhsRetro => {
+                m.insert("a_jitter".into(), ShaderUniform::Float(5.0));
+                m.insert("b_grain".into(), ShaderUniform::Float(0.28));
+            }
+            Self::CameraShake => {
+                m.insert("a_amount".into(), ShaderUniform::Float(8.0));
+                m.insert("b_speed".into(), ShaderUniform::Float(10.0));
+            }
+            Self::PrismSplit => {
+                m.insert("a_spread".into(), ShaderUniform::Float(10.0));
+                m.insert("b_speed".into(), ShaderUniform::Float(3.0));
             }
             Self::ColorWash => {
-                m.insert("a_tint".to_string(), rona_core::ShaderUniform::Color("#38bdf8ff".to_string()));
+                m.insert("a_tint".into(), ShaderUniform::Color("#38bdf8ff".into()));
             }
         }
         m
     }
 
+    pub fn default_inputs(self) -> Vec<rona_core::InputDef> {
+        let num = |key: &str, label: &str, min: f64, max: f64, step: f64, def: f64| {
+            rona_core::InputDef {
+                key: key.to_string(),
+                label: label.to_string(),
+                kind: rona_core::InputKind::Number { min, max, step },
+                default_value: serde_json::json!(def),
+                group: None,
+                description: None,
+            }
+        };
+        let col = |key: &str, label: &str, def: &str| rona_core::InputDef {
+            key: key.to_string(),
+            label: label.to_string(),
+            kind: rona_core::InputKind::Color,
+            default_value: serde_json::json!(def),
+            group: None,
+            description: None,
+        };
+        match self {
+            Self::Blank => Vec::new(),
+            Self::CrtScanline => vec![
+                num("a_density", "Kepadatan Garis", 0.25, 4.0, 0.05, 1.4),
+                num("b_strength", "Kekuatan Scanline", 0.0, 1.0, 0.02, 0.45),
+            ],
+            Self::RgbGlitch => vec![
+                num("a_shift", "Jarak Pergeseran RGB", 0.0, 30.0, 0.5, 7.0),
+                num("b_speed", "Kecepatan Glitch", 0.0, 25.0, 0.5, 8.0),
+            ],
+            Self::VhsRetro => vec![
+                num("a_jitter", "Getaran Pita VHS", 0.0, 25.0, 0.5, 5.0),
+                num("b_grain", "Noise / Grain", 0.0, 1.0, 0.02, 0.28),
+            ],
+            Self::CameraShake => vec![
+                num("a_amount", "Kekuatan Guncangan", 0.0, 30.0, 0.5, 8.0),
+                num("b_speed", "Kecepatan Guncangan", 0.0, 30.0, 0.5, 10.0),
+            ],
+            Self::PrismSplit => vec![
+                num("a_spread", "Lebar Prisma", 0.0, 35.0, 0.5, 10.0),
+                num("b_speed", "Kecepatan Putar", 0.0, 15.0, 0.25, 3.0),
+            ],
+            Self::ColorWash => vec![col("a_tint", "Warna Wash", "#38bdf8ff")],
+        }
+    }
+
     pub fn wgsl(self) -> &'static str {
         match self {
+            Self::Blank => r#"
+// Efek Custom WGSL — tulis shader dari 0 di sini
+// params: x = width, y = height, z = time (detik), w = mix (0..1)
+// extra: array<vec4<f32>, 4> diisi berurutan dari parameter yang kamu tambah
+@group(0) @binding(0) var<storage, read_write> pixels: array<u32>;
+@group(0) @binding(1) var<uniform> params: vec4<f32>;
+@group(0) @binding(2) var<uniform> extra: array<vec4<f32>, 4>;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(params.x);
+    let h = u32(params.y);
+    if (gid.x >= w || gid.y >= h) { return; }
+    let idx = gid.y * w + gid.x;
+    // Passthrough: ubah nilai pixels[idx] (format RGBA8 packed u32)
+    let px = pixels[idx];
+    pixels[idx] = px;
+}
+"#,
             Self::CrtScanline => r#"
 @group(0) @binding(0) var<storage, read_write> pixels: array<u32>;
 @group(0) @binding(1) var<uniform> params: vec4<f32>;
@@ -222,7 +314,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = i32(params.x);
     let h = i32(params.y);
     if (i32(gid.x) >= w || i32(gid.y) >= h) { return; }
-    let shift = i32(extra[0].x * sin(params.z * extra[0].y + f32(gid.y) * 0.03) * params.w);
+    let shift = i32(extra[0].x * sin(params.z * extra[0].y + f32(gid.y) * 0.06) * params.w);
     let xr = clamp(i32(gid.x) + shift, 0, w - 1);
     let xb = clamp(i32(gid.x) - shift, 0, w - 1);
     let row = i32(gid.y) * w;
@@ -230,6 +322,80 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pg = aux[u32(row + i32(gid.x))];
     let pb = aux[u32(row + xb)];
     pixels[u32(row + i32(gid.x))] = (pr & 255u) | (pg & 0x0000FF00u) | (pb & 0x00FF0000u) | (pg & 0xFF000000u);
+}
+"#,
+            Self::VhsRetro => r#"
+@group(0) @binding(0) var<storage, read_write> pixels: array<u32>;
+@group(0) @binding(1) var<uniform> params: vec4<f32>;
+@group(0) @binding(2) var<uniform> extra: array<vec4<f32>, 4>;
+@group(0) @binding(3) var<storage, read> aux: array<u32>;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = i32(params.x);
+    let h = i32(params.y);
+    if (i32(gid.x) >= w || i32(gid.y) >= h) { return; }
+    let band = sin(f32(gid.y) * 0.12 - params.z * 7.0);
+    let jitter = i32(extra[0].x * step(0.82, band) * sin(params.z * 23.0 + f32(gid.y)) * params.w);
+    let bleed = i32(2.0 * params.w);
+    let row = i32(gid.y) * w;
+    let pr = aux[u32(row + clamp(i32(gid.x) + jitter + bleed, 0, w - 1))];
+    let pg = aux[u32(row + clamp(i32(gid.x) + jitter, 0, w - 1))];
+    let pb = aux[u32(row + clamp(i32(gid.x) + jitter - bleed, 0, w - 1))];
+    let hash = fract(sin(f32(gid.x) * 12.9898 + f32(gid.y) * 78.233 + params.z * 37.0) * 43758.5453);
+    let grain = (hash - 0.5) * extra[0].y * params.w;
+    let r = clamp(f32(pr & 255u) / 255.0 + grain + 0.03 * params.w, 0.0, 1.0);
+    let g = clamp(f32((pg >> 8u) & 255u) / 255.0 + grain, 0.0, 1.0);
+    let b = clamp(f32((pb >> 16u) & 255u) / 255.0 + grain - 0.02 * params.w, 0.0, 1.0);
+    let a = (pg >> 24u) & 255u;
+    pixels[u32(row + i32(gid.x))] = u32(r * 255.0) | (u32(g * 255.0) << 8u) | (u32(b * 255.0) << 16u) | (a << 24u);
+}
+"#,
+            Self::CameraShake => r#"
+@group(0) @binding(0) var<storage, read_write> pixels: array<u32>;
+@group(0) @binding(1) var<uniform> params: vec4<f32>;
+@group(0) @binding(2) var<uniform> extra: array<vec4<f32>, 4>;
+@group(0) @binding(3) var<storage, read> aux: array<u32>;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = i32(params.x);
+    let h = i32(params.y);
+    if (i32(gid.x) >= w || i32(gid.y) >= h) { return; }
+    let t = params.z * extra[0].y;
+    let amp = extra[0].x * params.w;
+    let dx = i32((sin(t) * 0.65 + sin(t * 2.3 + 1.1) * 0.35) * amp);
+    let dy = i32((cos(t * 1.4 + 0.5) * 0.65 + cos(t * 2.9) * 0.35) * amp * 0.7);
+    let sx = clamp(i32(gid.x) + dx, 0, w - 1);
+    let sy = clamp(i32(gid.y) + dy, 0, h - 1);
+    pixels[u32(i32(gid.y) * w + i32(gid.x))] = aux[u32(sy * w + sx)];
+}
+"#,
+            Self::PrismSplit => r#"
+@group(0) @binding(0) var<storage, read_write> pixels: array<u32>;
+@group(0) @binding(1) var<uniform> params: vec4<f32>;
+@group(0) @binding(2) var<uniform> extra: array<vec4<f32>, 4>;
+@group(0) @binding(3) var<storage, read> aux: array<u32>;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = i32(params.x);
+    let h = i32(params.y);
+    if (i32(gid.x) >= w || i32(gid.y) >= h) { return; }
+    let ang = params.z * extra[0].y;
+    let sp = extra[0].x * params.w;
+    let dx1 = i32(cos(ang) * sp);
+    let dy1 = i32(sin(ang) * sp);
+    let dx2 = i32(cos(ang + 2.094) * sp);
+    let dy2 = i32(sin(ang + 2.094) * sp);
+    let p0 = aux[u32(i32(gid.y) * w + i32(gid.x))];
+    let p1 = aux[u32(clamp(i32(gid.y) + dy1, 0, h - 1) * w + clamp(i32(gid.x) + dx1, 0, w - 1))];
+    let p2 = aux[u32(clamp(i32(gid.y) + dy2, 0, h - 1) * w + clamp(i32(gid.x) + dx2, 0, w - 1))];
+    let r = (f32(p0 & 255u) * 0.45 + f32(p1 & 255u) * 0.35 + f32(p2 & 255u) * 0.20);
+    let g = (f32((p0 >> 8u) & 255u) * 0.45 + f32((p1 >> 8u) & 255u) * 0.20 + f32((p2 >> 8u) & 255u) * 0.35);
+    let b = (f32((p0 >> 16u) & 255u) * 0.45 + f32((p1 >> 16u) & 255u) * 0.30 + f32((p2 >> 16u) & 255u) * 0.25);
+    let a = (p0 >> 24u) & 255u;
+    pixels[u32(i32(gid.y) * w + i32(gid.x))] = u32(clamp(r, 0.0, 255.0)) | (u32(clamp(g, 0.0, 255.0)) << 8u) | (u32(clamp(b, 0.0, 255.0)) << 16u) | (a << 24u);
 }
 "#,
             Self::ColorWash => r#"
@@ -265,22 +431,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 /// Membuat node klip efek shader WGSL berbasis `RonaBody::ShaderEffect`.
 pub fn new_shader_effect_clip(preset: ShaderStarterPreset, duration: f64) -> Rona {
-    Rona::new(
+    let mut node = Rona::new(
         RonaKind::Clip,
         preset.label(),
         RonaBody::ShaderEffect {
             name: preset.label().to_string(),
-            wgsl_rel_path: None,
-            wgsl_inline: Some(preset.wgsl().to_string()),
+            source: rona_core::ShaderSource::wgsl(preset.wgsl()),
             uniforms: preset.default_uniforms(),
             mix: 1.0,
+            requires: Vec::new(),
         },
     )
     .with_timing(RonaTiming {
         start: 0.0,
         duration: Some(duration.max(0.2)),
         ..Default::default()
-    })
+    });
+    node.inputs = preset.default_inputs();
+    node
 }
 
 /// Membuat node klip Adjustment Layer berbasis `RonaBody::Adjustment`.

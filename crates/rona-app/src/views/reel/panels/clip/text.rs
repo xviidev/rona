@@ -5,7 +5,7 @@ use crate::components::input::{
 };
 use crate::components::panel::panel_section;
 use crate::components::slider::stacked_slider_row;
-use crate::components::typography::font_family_picker;
+use crate::components::typography::{available_font_weights, font_family_picker, snap_weight_for_family, weight_label};
 use crate::state::ReelActions;
 use crate::theme;
 use egui::RichText;
@@ -676,6 +676,7 @@ pub(super) fn show(
                         &mut doc.font_family,
                         &workspace.root.fonts,
                     ) {
+                        doc.font_weight = snap_weight_for_family(&doc.font_family, doc.font_weight);
                         changed = true;
                     }
                 });
@@ -685,20 +686,20 @@ pub(super) fn show(
                     changed = true;
                 }
 
-                let cur_w_lbl = WEIGHT_CHOICES
-                    .iter()
-                    .min_by_key(|(w, _)| (*w as i32 - doc.font_weight as i32).abs())
-                    .map(|(_, l)| *l)
-                    .unwrap_or("Bold (700)");
+                let avail_weights = available_font_weights(&doc.font_family);
+                let snapped_w = snap_weight_for_family(&doc.font_family, doc.font_weight);
                 select_row(
                     ui,
                     (clip.id, "right_text_weight"),
                     "Ketebalan",
-                    cur_w_lbl,
+                    weight_label(snapped_w),
                     |ui| {
-                        for &(w, lbl) in WEIGHT_CHOICES {
-                            if ui.selectable_label(doc.font_weight == w, lbl).clicked() {
-                                doc.font_weight = w;
+                        for w in &avail_weights {
+                            if ui
+                                .selectable_label(snapped_w == *w, weight_label(*w))
+                                .clicked()
+                            {
+                                doc.font_weight = *w;
                                 changed = true;
                             }
                         }

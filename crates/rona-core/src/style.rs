@@ -381,6 +381,21 @@ pub enum FilterEffect {
         smoothness: f32,
         spill: f32,
     },
+    Shader {
+        name: String,
+        #[serde(default)]
+        source: crate::node::ShaderSource,
+        #[serde(default)]
+        uniforms: std::collections::HashMap<String, crate::node::ShaderUniform>,
+        #[serde(default = "default_one_f32")]
+        mix: f32,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        requires: Vec<crate::node::ShaderRequirement>,
+    },
+}
+
+fn default_one_f32() -> f32 {
+    1.0
 }
 
 /// Penyesuaian warna dan pencahayaan dasar (Color Adjust) untuk video, gambar, teks, maupun elemen.

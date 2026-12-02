@@ -20,6 +20,11 @@ const SECTIONS: &[SectionItem] = &[
         icon: Icon::Blend,
     },
     SectionItem {
+        id: DockSection::Effects,
+        label: "Efek",
+        icon: Icon::Sparkles,
+    },
+    SectionItem {
         id: DockSection::Elements,
         label: "Elemen",
         icon: Icon::Shapes,
@@ -38,11 +43,6 @@ const SECTIONS: &[SectionItem] = &[
         id: DockSection::Document,
         label: "Dokumen",
         icon: Icon::Settings,
-    },
-    SectionItem {
-        id: DockSection::Projects,
-        label: "Proyek",
-        icon: Icon::Folder,
     },
     SectionItem {
         id: DockSection::Export,

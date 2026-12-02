@@ -295,6 +295,32 @@ impl FontRegistry {
         self.cached_system_families.as_deref().unwrap_or(&[])
     }
 
+    /// Returns sorted unique font weights (`100..=900`) available in the font database for `family`.
+    pub fn available_weights(&self, family: &str) -> Vec<u16> {
+        let trimmed = family.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("Default") {
+            return vec![300, 400, 500, 600, 700, 800, 900];
+        }
+        let mut weights: Vec<u16> = self
+            .font_system
+            .db()
+            .faces()
+            .filter(|face| {
+                face.families
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case(trimmed))
+            })
+            .map(|face| ((face.weight.0 + 50) / 100 * 100).clamp(100, 900))
+            .collect();
+        weights.sort_unstable();
+        weights.dedup();
+        if weights.is_empty() {
+            vec![400, 700]
+        } else {
+            weights
+        }
+    }
+
     pub fn load_font_family_bytes(&self, family: &str, bold: bool, italic: bool) -> Option<Vec<u8>> {
         use cosmic_text::fontdb::{
             Family as DbFamily, Query as DbQuery, Style as DbStyle, Weight as DbWeight,

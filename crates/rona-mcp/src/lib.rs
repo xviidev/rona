@@ -509,10 +509,14 @@ impl RonaMcpSession {
             name.clone(),
             RonaBody::ShaderEffect {
                 name: name.clone(),
-                wgsl_rel_path: wgsl_rel_path.clone(),
-                wgsl_inline: Some(wgsl.clone()),
+                source: if let Some(ref rel) = wgsl_rel_path {
+                    rona_core::ShaderSource::file(rel.clone())
+                } else {
+                    rona_core::ShaderSource::wgsl(wgsl.clone())
+                },
                 uniforms: uniforms.clone(),
                 mix,
+                requires: Vec::new(),
             },
         );
 

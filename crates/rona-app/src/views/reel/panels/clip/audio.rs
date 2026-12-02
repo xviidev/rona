@@ -1,3 +1,4 @@
+use egui::{Color32, CornerRadius, Stroke, Vec2};
 use crate::components::input::{
     keyframe_controls, keyframed_number_row, switch_row, KeyframeRowAction, KeyframeRowState,
     UnitPlacement,
@@ -222,10 +223,83 @@ pub(super) fn show(
 
             ui.add_space(6.0);
             let presets = rona_core::SpeedRampPreset::all();
+            let card_gap = 6.0_f32;
+            let card_w = ((ui.available_width() - card_gap) * 0.5).max(88.0);
+            let card_h = 54.0_f32;
             for pair in presets.chunks(2) {
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = card_gap;
                     for &preset in pair {
-                        if subtle_button(ui, preset.label()) {
+                        let (crect, cresp) = ui.allocate_exact_size(
+                            Vec2::new(card_w, card_h),
+                            egui::Sense::click(),
+                        );
+                        let hovered = cresp.hovered();
+                        if hovered {
+                            ui.ctx().request_repaint();
+                        }
+                        let cp = ui.painter();
+                        cp.rect(
+                            crect,
+                            CornerRadius::same(theme::RADIUS_SM),
+                            if hovered {
+                                Color32::from_rgb(0x1b, 0x1b, 0x26)
+                            } else {
+                                Color32::from_rgb(0x13, 0x13, 0x1b)
+                            },
+                            Stroke::new(
+                                1.0,
+                                if hovered { theme::PRIMARY } else { theme::BORDER },
+                            ),
+                            egui::StrokeKind::Inside,
+                        );
+                        let plot = egui::Rect::from_min_max(
+                            egui::pos2(crect.min.x + 8.0, crect.min.y + 6.0),
+                            egui::pos2(crect.max.x - 8.0, crect.max.y - 18.0),
+                        );
+                        let map_pt = |nx: f32, spd: f32| -> egui::Pos2 {
+                            let y_norm = ((spd - 0.1) / 4.2).clamp(0.0, 1.0);
+                            egui::pos2(
+                                plot.min.x + nx.clamp(0.0, 1.0) * plot.width(),
+                                plot.max.y - y_norm * plot.height(),
+                            )
+                        };
+                        let y1 = map_pt(0.0, 1.0).y;
+                        cp.line_segment(
+                            [egui::pos2(plot.min.x, y1), egui::pos2(plot.max.x, y1)],
+                            Stroke::new(1.0, Color32::from_rgb(0x28, 0x28, 0x36)),
+                        );
+                        let ctrl = preset.control_points();
+                        let path_pts: Vec<egui::Pos2> = if ctrl.is_empty() {
+                            vec![map_pt(0.0, 1.0), map_pt(1.0, 1.0)]
+                        } else {
+                            ctrl.iter().map(|&(t, s)| map_pt(t as f32, s)).collect()
+                        };
+                        let stroke_col = if hovered {
+                            Color32::from_rgb(0x38, 0xbd, 0xf8)
+                        } else {
+                            Color32::from_rgb(0x81, 0x8c, 0xf8)
+                        };
+                        cp.add(egui::Shape::line(path_pts.clone(), Stroke::new(1.8, stroke_col)));
+                        for &pt in &path_pts {
+                            cp.circle_filled(pt, 2.0, stroke_col);
+                        }
+                        if hovered && path_pts.len() >= 2 {
+                            let phase = (ui.input(|i| i.time) as f32 * 0.75).fract();
+                            let seg_f = phase * (path_pts.len() - 1) as f32;
+                            let idx = (seg_f as usize).min(path_pts.len() - 2);
+                            let frac = seg_f - idx as f32;
+                            let dot = path_pts[idx].lerp(path_pts[idx + 1], frac);
+                            cp.circle_filled(dot, 3.0, Color32::WHITE);
+                        }
+                        cp.text(
+                            egui::pos2(crect.center().x, crect.max.y - 9.0),
+                            egui::Align2::CENTER_CENTER,
+                            preset.label(),
+                            egui::FontId::proportional(10.0),
+                            if hovered { theme::FOREGROUND } else { theme::MUTED_FOREGROUND },
+                        );
+                        if cresp.clicked() {
                             actions.push(ReelCommand::ApplySpeedRampPreset {
                                 track_idx: t_idx,
                                 clip_id: clip.id,
@@ -234,6 +308,7 @@ pub(super) fn show(
                         }
                     }
                 });
+                ui.add_space(card_gap);
             }
         },
     );

@@ -336,7 +336,8 @@ pub enum ReelCommand {
         clip_id: Uuid,
         mix: f32,
         uniforms: std::collections::HashMap<String, rona_core::ShaderUniform>,
-        wgsl_inline: Option<String>,
+        source: Option<rona_core::ShaderSource>,
+        inputs: Option<Vec<rona_core::InputDef>>,
     },
 
     // ── Proxy Preview Cache ───────────────────────────────────────────────

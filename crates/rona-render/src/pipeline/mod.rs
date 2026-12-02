@@ -119,6 +119,7 @@ pub(crate) fn execute_render_plan<'f>(
         base_color_rgba = [0, 0, 0, 0];
     }
 
+    engine.current_frame_time_bits.store((plan.time as f32).to_bits(), std::sync::atomic::Ordering::Relaxed);
     let mut scene = vello::Scene::new();
     let mut scene_has_content = false;
 
@@ -189,14 +190,13 @@ pub(crate) fn execute_render_plan<'f>(
             }
             ResolvedNodeBody::Adjustment => {}
             ResolvedNodeBody::ShaderEffect {
-                wgsl_inline,
-                wgsl_rel_path,
+                source,
                 mix,
                 uniforms,
                 ..
             } if *mix > 0.004 => {
-                let wgsl_src = wgsl_inline.clone().or_else(|| {
-                    wgsl_rel_path.as_deref().and_then(|p| {
+                let wgsl_src = source.inline_code().map(ToOwned::to_owned).or_else(|| {
+                    source.file_path().and_then(|p| {
                         assets
                             .bundled_asset(p)
                             .and_then(|b| std::str::from_utf8(b).ok())

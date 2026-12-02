@@ -31,7 +31,7 @@ pub enum DockSection {
     Text,
     Audio,
     Document,
-    Projects,
+    Effects,
     Export,
 }
 
@@ -44,7 +44,7 @@ impl DockSection {
             Self::Text => "Teks",
             Self::Audio => "Audio",
             Self::Document => "Dokumen",
-            Self::Projects => "Proyek",
+            Self::Effects => "Efek",
             Self::Export => "Ekspor",
         }
     }

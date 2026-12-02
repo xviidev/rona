@@ -17,7 +17,7 @@ pub use helpers::{
     page_spec, set_node_fill_hex, set_node_stroke, CaptionStyle, WordTimestamp,
 };
 pub use node::{
-    FillRule, MediaFit, RonaBody, ShaderUniform, SpanActiveStyle, SpanTiming, TextAlign,
+    FillRule, MediaFit, RonaBody, ShaderRequirement, ShaderSource, ShaderUniform, SpanActiveStyle, SpanTiming, TextAlign,
     TextBackground, TextBackgroundMode, TextDoc, TextSpan, TransitionKind, VerticalAlign,
 };
 pub use package::{

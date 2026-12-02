@@ -405,20 +405,6 @@ pub fn show(
                     actions.push(ReelCommand::AddAdjustmentClip);
                 }
 
-                if icon_button(
-                    ui,
-                    Icon::WandSparkles,
-                    false,
-                    IconButtonSize::Medium,
-                    "Tambah Shader FX di playhead",
-                )
-                .clicked()
-                {
-                    actions.push(ReelCommand::AddShaderEffectClip(
-                        rona_reel::ShaderStarterPreset::CrtScanline,
-                    ));
-                }
-
                 // Gabung (Grup), Edit Isi / Keluar Grup, & Uraikan (icon-only Lucide; Video track tidak bisa digrup)
                 let mut compound_ids: Vec<Uuid> = ui_state
                     .selected_clip_ids
@@ -469,79 +455,20 @@ pub fn show(
                 } else {
                     "Buat Grup dari klip terpilih"
                 };
-                ui.add_enabled_ui(can_compound, |ui| {
+                // 1 tombol toggle Gabung / Uraikan (seperti tombol keyframe)
+                let is_ungroup_mode = selected_compound.is_some();
+                ui.add_enabled_ui(is_ungroup_mode || can_compound, |ui| {
+                    let (grp_icon, grp_tip) = if is_ungroup_mode {
+                        (Icon::Ungroup, "Uraikan grup menjadi klip terpisah")
+                    } else {
+                        (Icon::Group, group_tip)
+                    };
                     if icon_button(
                         ui,
-                        Icon::Group,
-                        false,
+                        grp_icon,
+                        is_ungroup_mode,
                         IconButtonSize::Medium,
-                        group_tip,
-                    )
-                    .clicked()
-                    {
-                        actions.push(ReelCommand::CreateCompoundClip {
-                            clip_ids: compound_ids.clone(),
-                            name: "Grup".to_string(),
-                        });
-                    }
-                });
-                if let Some((et_idx, ecid)) = ui
-                    .ctx()
-                    .data_mut(|d| d.remove_temp::<(usize, uuid::Uuid)>(egui::Id::unique("rona_enter_compound_req")))
-                {
-                    ui_state.active_compound_id = Some(ecid);
-                    if let Some((_, comp)) = workspace.find_clip(ecid) {
-                        if let Some(first) = comp.children.first() {
-                            actions.select_clip = Some((et_idx, 0, first.id));
-                        }
-                    }
-                }
-                if ui_state.active_compound_id.is_some() {
-                    if icon_button(
-                        ui,
-                        Icon::ArrowLeft,
-                        true,
-                        IconButtonSize::Medium,
-                        "Keluar dari mode edit grup (Esc)",
-                    )
-                    .clicked()
-                    {
-                        let parent_id = ui_state.active_compound_id.take();
-                        if let Some(pid) = parent_id {
-                            if let Some((pt, _)) = workspace.find_clip(pid) {
-                                actions.select_clip = Some((pt, 0, pid));
-                            }
-                        }
-                    }
-                } else {
-                    ui.add_enabled_ui(selected_compound.is_some(), |ui| {
-                        if icon_button(
-                            ui,
-                            Icon::SquarePen,
-                            false,
-                            IconButtonSize::Medium,
-                            "Edit isi grup (atau klik ganda)",
-                        )
-                        .clicked()
-                        {
-                            if let Some((ct_idx, cid)) = selected_compound {
-                                ui_state.active_compound_id = Some(cid);
-                                if let Some((_, comp)) = workspace.find_clip(cid) {
-                                    if let Some(first) = comp.children.first() {
-                                        actions.select_clip = Some((ct_idx, 0, first.id));
-                                    }
-                                }
-                            }
-                        }
-                    });
-                }
-                ui.add_enabled_ui(selected_compound.is_some(), |ui| {
-                    if icon_button(
-                        ui,
-                        Icon::Ungroup,
-                        false,
-                        IconButtonSize::Medium,
-                        "Uraikan grup menjadi klip terpisah",
+                        grp_tip,
                     )
                     .clicked()
                     {
@@ -553,6 +480,58 @@ pub fn show(
                                 track_idx: ct_idx,
                                 clip_id: cid,
                             });
+                        } else if can_compound {
+                            actions.push(ReelCommand::CreateCompoundClip {
+                                clip_ids: compound_ids.clone(),
+                                name: "Grup".to_string(),
+                            });
+                        }
+                    }
+                });
+
+                if let Some((et_idx, ecid)) = ui
+                    .ctx()
+                    .data_mut(|d| d.remove_temp::<(usize, uuid::Uuid)>(egui::Id::unique("rona_enter_compound_req")))
+                {
+                    ui_state.active_compound_id = Some(ecid);
+                    if let Some((_, comp)) = workspace.find_clip(ecid) {
+                        if let Some(first) = comp.children.first() {
+                            actions.select_clip = Some((et_idx, 0, first.id));
+                        }
+                    }
+                }
+
+                // 1 tombol Mode Edit Isi Grup (ikon tetap, hanya status aktif yang berubah)
+                let in_group_edit = ui_state.active_compound_id.is_some();
+                let can_toggle_edit = in_group_edit || selected_compound.is_some();
+                ui.add_enabled_ui(can_toggle_edit, |ui| {
+                    let edit_tip = if in_group_edit {
+                        "Keluar dari mode edit grup (Esc)"
+                    } else {
+                        "Edit isi grup (atau klik ganda)"
+                    };
+                    if icon_button(
+                        ui,
+                        Icon::SquarePen,
+                        in_group_edit,
+                        IconButtonSize::Medium,
+                        edit_tip,
+                    )
+                    .clicked()
+                    {
+                        if in_group_edit {
+                            if let Some(pid) = ui_state.active_compound_id.take() {
+                                if let Some((pt, _)) = workspace.find_clip(pid) {
+                                    actions.select_clip = Some((pt, 0, pid));
+                                }
+                            }
+                        } else if let Some((ct_idx, cid)) = selected_compound {
+                            ui_state.active_compound_id = Some(cid);
+                            if let Some((_, comp)) = workspace.find_clip(cid) {
+                                if let Some(first) = comp.children.first() {
+                                    actions.select_clip = Some((ct_idx, 0, first.id));
+                                }
+                            }
                         }
                     }
                 });

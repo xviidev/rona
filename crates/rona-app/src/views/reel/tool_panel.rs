@@ -32,7 +32,7 @@ fn show_section_contents(
         DockSection::Text => panels::text::show(ui, ui_state, workspace, actions),
         DockSection::Audio => panels::audio::show(ui, ui_state, workspace, actions),
         DockSection::Document => panels::document::show(ui, workspace, actions),
-        DockSection::Projects => panels::projects::show(ui, actions),
+        DockSection::Effects => panels::clip::show_effects_dock(ui, actions),
         DockSection::Export => panels::export::show(ui, ui_state, workspace, actions),
     }
 }

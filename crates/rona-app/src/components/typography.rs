@@ -377,3 +377,43 @@ pub fn font_family_picker(
 
     changed
 }
+
+/// Label manusiawi untuk nilai ketebalan font CSS/OpenType (`100..=900`).
+pub fn weight_label(weight: u16) -> &'static str {
+    match ((weight + 50) / 100 * 100).clamp(100, 900) {
+        100 => "Thin (100)",
+        200 => "ExtraLight (200)",
+        300 => "Light (300)",
+        400 => "Regular (400)",
+        500 => "Medium (500)",
+        600 => "SemiBold (600)",
+        700 => "Bold (700)",
+        800 => "ExtraBold (800)",
+        _ => "Black (900)",
+    }
+}
+
+/// Mengembalikan daftar ketebalan yang didukung font `family` (di-cache agar 0 overhead per frame).
+pub fn available_font_weights(family: &str) -> Vec<u16> {
+    static WEIGHT_CACHE: OnceLock<Mutex<HashMap<String, Vec<u16>>>> = OnceLock::new();
+    let cache = WEIGHT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = family.trim().to_lowercase();
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return hit.clone();
+    }
+    let weights = theme::with_shared_font_registry(|reg| reg.available_weights(family));
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, weights.clone());
+    weights
+}
+
+/// Menyesuaikan ketebalan `weight` ke opsi terdekat yang tersedia pada font `family`.
+pub fn snap_weight_for_family(family: &str, weight: u16) -> u16 {
+    let weights = available_font_weights(family);
+    weights
+        .into_iter()
+        .min_by_key(|&w| (w as i32 - weight as i32).abs())
+        .unwrap_or(400)
+}

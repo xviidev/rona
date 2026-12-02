@@ -22,6 +22,13 @@ enum FilterPass {
         extra: [f32; 16],
         src_is_a: bool,
     },
+    CustomShader {
+        wgsl: String,
+        params: [f32; 4],
+        extra: [f32; 16],
+        has_extra: bool,
+        has_aux: bool,
+    },
 }
 
 impl GpuEngine {
@@ -217,6 +224,69 @@ impl GpuEngine {
                         extra: ex,
                     });
                 }
+                FilterEffect::Shader {
+                    source,
+                    uniforms,
+                    mix,
+                    ..
+                } if *mix > 0.004 => {
+                    let wgsl_opt = source
+                        .inline_code()
+                        .map(ToOwned::to_owned)
+                        .or_else(|| source.file_path().and_then(|p| std::fs::read_to_string(p).ok()));
+                    if let Some(wgsl) = wgsl_opt {
+                        let mut extra = [0.0_f32; 16];
+                        let mut keys: Vec<&String> = uniforms.keys().collect();
+                        keys.sort();
+                        let mut eidx = 0usize;
+                        for k in keys {
+                            if eidx >= 16 {
+                                break;
+                            }
+                            match uniforms.get(k) {
+                                Some(rona_core::ShaderUniform::Float(v)) => {
+                                    extra[eidx] = *v;
+                                    eidx += 1;
+                                }
+                                Some(rona_core::ShaderUniform::Vec2(v)) if eidx + 2 <= 16 => {
+                                    extra[eidx] = v[0];
+                                    extra[eidx + 1] = v[1];
+                                    eidx += 2;
+                                }
+                                Some(rona_core::ShaderUniform::Vec3(v)) if eidx + 3 <= 16 => {
+                                    extra[eidx..eidx + 3].copy_from_slice(v);
+                                    eidx += 3;
+                                }
+                                Some(rona_core::ShaderUniform::Vec4(v)) if eidx + 4 <= 16 => {
+                                    extra[eidx..eidx + 4].copy_from_slice(v);
+                                    eidx += 4;
+                                }
+                                Some(rona_core::ShaderUniform::Color(hex)) if eidx + 4 <= 16 => {
+                                    if let Some([r, g, b, a]) = parse_hex_rgba(hex) {
+                                        extra[eidx] = r as f32 / 255.0;
+                                        extra[eidx + 1] = g as f32 / 255.0;
+                                        extra[eidx + 2] = b as f32 / 255.0;
+                                        extra[eidx + 3] = a as f32 / 255.0;
+                                        eidx += 4;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        let frame_time = f32::from_bits(
+                            self.current_frame_time_bits.load(Ordering::Relaxed),
+                        );
+                        let has_extra = wgsl.contains("@binding(2)");
+                        let has_aux = wgsl.contains("@binding(3)");
+                        all_passes.push(FilterPass::CustomShader {
+                            wgsl,
+                            params: [w as f32, h as f32, frame_time, mix.clamp(0.0, 1.0)],
+                            extra,
+                            has_extra,
+                            has_aux,
+                        });
+                    }
+                }
                 _ => {}
             }
         }
@@ -307,6 +377,62 @@ impl GpuEngine {
                         cpass.set_bind_group(0, &bg, &[]);
                         cpass.dispatch_workgroups(wg_x, wg_y, 1);
                         src_in_pixel = !src_in_pixel;
+                    }
+                    FilterPass::CustomShader {
+                        wgsl,
+                        params,
+                        extra,
+                        has_extra,
+                        has_aux,
+                    } => {
+                        if !src_in_pixel {
+                            encoder.copy_buffer_to_buffer(&pool.aux_buf, 0, &pool.pixel_buf, 0, needed);
+                            src_in_pixel = true;
+                        }
+                        if *has_aux {
+                            encoder.copy_buffer_to_buffer(&pool.pixel_buf, 0, &pool.aux_buf, 0, needed);
+                        }
+                        let pipe = self.get_or_compile_pipeline(wgsl, *has_extra, *has_aux, false);
+                        self.queue
+                            .write_buffer(&pool.param_buf, u_off, bytemuck::cast_slice(params));
+                        if *has_extra {
+                            self.queue
+                                .write_buffer(&pool.extra_buf, u_off, bytemuck::cast_slice(extra));
+                        }
+                        let mut entries = vec![
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: pool.pixel_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: param_res,
+                            },
+                        ];
+                        if *has_extra {
+                            entries.push(wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: extra_res,
+                            });
+                        }
+                        if *has_aux {
+                            entries.push(wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: pool.aux_buf.as_entire_binding(),
+                            });
+                        }
+                        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("rona_clip_shader_bg"),
+                            layout: &pipe.0,
+                            entries: &entries,
+                        });
+                        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("rona_clip_shader_pass"),
+                            timestamp_writes: None,
+                        });
+                        cpass.set_pipeline(&pipe.1);
+                        cpass.set_bind_group(0, &bg, &[]);
+                        cpass.dispatch_workgroups(wg_x, wg_y, 1);
                     }
                     FilterPass::Gauss {
                         op,

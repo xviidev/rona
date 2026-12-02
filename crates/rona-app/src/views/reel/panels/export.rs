@@ -205,7 +205,7 @@ pub fn show(
             );
 
             if ui_state.export_in_progress {
-                let frac = (ui_state.export_progress_pct / 100.0).clamp(0.0, 1.0);
+                let frac = ui_state.export_progress_pct.clamp(0.0, 1.0);
                 ui.add(
                     egui::ProgressBar::new(frac)
                         .show_percentage()

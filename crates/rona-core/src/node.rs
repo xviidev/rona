@@ -280,6 +280,60 @@ pub enum TransitionKind {
     CustomWgsl,
 }
 
+/// Sumber kode shader untuk `ShaderEffect` atau `FilterEffect::Shader`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ShaderSource {
+    /// Kode WGSL tertanam langsung di dalam file `.rona`.
+    Wgsl { code: String },
+    /// Path relatif menuju file `.wgsl` di dalam paket proyek / Rona Hub.
+    File { path: String },
+}
+
+impl Default for ShaderSource {
+    fn default() -> Self {
+        Self::Wgsl {
+            code: String::new(),
+        }
+    }
+}
+
+impl ShaderSource {
+    pub fn wgsl(code: impl Into<String>) -> Self {
+        Self::Wgsl { code: code.into() }
+    }
+
+    pub fn file(path: impl Into<String>) -> Self {
+        Self::File { path: path.into() }
+    }
+
+    pub fn inline_code(&self) -> Option<&str> {
+        match self {
+            Self::Wgsl { code } if !code.trim().is_empty() => Some(code.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn file_path(&self) -> Option<&str> {
+        match self {
+            Self::File { path } if !path.trim().is_empty() => Some(path.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// Kebutuhan input/kapabilitas engine yang diminta sebuah shader sebelum frame dirender.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShaderRequirement {
+    PrevFrame,
+    PersonMask,
+    BodyPose,
+    DepthMap,
+    AudioSpectrum,
+    Custom(String),
+}
+
 /// Nilai uniform untuk node `ShaderEffect`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
@@ -467,13 +521,13 @@ pub enum RonaBody {
     ShaderEffect {
         name: String,
         #[serde(default)]
-        wgsl_rel_path: Option<String>,
-        #[serde(default)]
-        wgsl_inline: Option<String>,
+        source: ShaderSource,
         #[serde(default)]
         uniforms: HashMap<String, ShaderUniform>,
         #[serde(default = "default_one")]
         mix: f32,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        requires: Vec<ShaderRequirement>,
     },
 
     /// Referensi ke node atau file `.rona` lain untuk komposisi ulang (reusable component).

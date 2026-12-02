@@ -680,7 +680,7 @@ impl RonaMcpSession {
         match &mut node.body {
             RonaBody::ShaderEffect {
                 name,
-                wgsl_inline,
+                source,
                 uniforms,
                 mix,
                 ..
@@ -696,7 +696,7 @@ impl RonaMcpSession {
                     *mix = m;
                 }
                 if let Some(code) = new_wgsl {
-                    *wgsl_inline = Some(code);
+                    *source = rona_core::ShaderSource::wgsl(code);
                 }
                 Ok(json!({
                     "node_id": target_id.to_string(),

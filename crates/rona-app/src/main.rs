@@ -1571,6 +1571,7 @@ impl RonaApp {
         }
     }
 
+    #[allow(dead_code)]
     fn show_desktop_sidebar(&mut self, ui: &mut egui::Ui) {
         let resp = egui::Panel::left("main_sidebar")
             .exact_size(232.0)
@@ -1835,7 +1836,6 @@ impl eframe::App for RonaApp {
         });
 
         if self.active_tool == ActiveTool::Forma {
-            self.show_desktop_sidebar(ui);
             let actions = views::forma::show(
                 ui,
                 &self.status_text,
@@ -1849,9 +1849,6 @@ impl eframe::App for RonaApp {
         }
 
         if self.active_tool == ActiveTool::Reel {
-            if !self.reel_ui.preview_fullscreen {
-                self.show_desktop_sidebar(ui);
-            }
             let actions = views::reel::show(
                 ui,
                 &self.workspace.root.name,
@@ -1868,7 +1865,6 @@ impl eframe::App for RonaApp {
             return;
         }
 
-        self.show_desktop_sidebar(ui);
         self.show_global_topbar(ui);
 
         egui::CentralPanel::default()
@@ -1957,7 +1953,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("Evetry Rona")
             .with_inner_size([1240.0, 780.0])
-            .with_min_inner_size([420.0, 540.0]),
+            .with_min_inner_size([960.0, 620.0]),
         ..Default::default()
     };
 

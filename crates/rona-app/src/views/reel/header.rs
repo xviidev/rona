@@ -12,6 +12,7 @@ pub fn show(
     status_text: &str,
     export_status: &str,
     is_exporting: bool,
+    export_progress: f32,
     actions: &mut ReelActions,
 ) {
     let canvas_badge = workspace
@@ -60,6 +61,19 @@ pub fn show(
                     actions.export_video = true;
                 }
             });
+
+            if is_exporting {
+                ui.add_space(8.0);
+                let frac = export_progress.clamp(0.0, 1.0);
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .desired_width(140.0)
+                        .desired_height(14.0)
+                        .show_percentage()
+                        .animate(true),
+                );
+                ui.ctx().request_repaint();
+            }
 
             let info = if !export_status.is_empty() {
                 export_status

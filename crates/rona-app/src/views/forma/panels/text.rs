@@ -2,7 +2,7 @@ use crate::components::button::{full_width_button, symbol_button, ButtonSize};
 use crate::components::color_picker::color_picker_field;
 use crate::components::panel::{panel_title, section_card};
 use crate::components::slider::stacked_slider_row;
-use crate::components::typography::font_family_picker;
+use crate::components::typography::{available_font_weights, font_family_picker, snap_weight_for_family, weight_label};
 use crate::state::FormaActions;
 use crate::theme;
 use egui::RichText;
@@ -68,6 +68,27 @@ pub fn show(
                     &mut ff,
                     &workspace.root.fonts,
                 );
+                if ff_ch {
+                    fw = snap_weight_for_family(&ff, fw);
+                }
+
+                let mut fw_ch = false;
+                let avail_weights = available_font_weights(&ff);
+                let snapped_fw = snap_weight_for_family(&ff, fw);
+                egui::ComboBox::from_id_salt(("forma_font_weight", lid))
+                    .width((avail_w - 28.0).max(120.0))
+                    .selected_text(weight_label(snapped_fw))
+                    .show_ui(ui, |ui| {
+                        for w in &avail_weights {
+                            if ui
+                                .selectable_label(snapped_fw == *w, weight_label(*w))
+                                .clicked()
+                            {
+                                fw = *w;
+                                fw_ch = true;
+                            }
+                        }
+                    });
 
                 let s_ch = stacked_slider_row(ui, "Ukuran Font", &mut fsize, 12.0..=220.0, " px", 0);
 
@@ -106,7 +127,7 @@ pub fn show(
                     }
                 });
 
-                if t_ch || ff_ch || s_ch || style_ch {
+                if t_ch || ff_ch || fw_ch || s_ch || style_ch {
                     actions.update_text_layer = Some((lid, txt, ff, fsize, fw, it, al));
                 }
             });

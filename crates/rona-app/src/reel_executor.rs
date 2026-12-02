@@ -1429,11 +1429,9 @@ impl RonaApp {
             ReelCommand::AddAdjustmentClip => {
                 let adj_t = self
                     .workspace
-                    .primary_adjustment_track_idx()
-                    .unwrap_or_else(|| {
-                        self.workspace
-                            .add_track("Adjustment", rona_reel::TrackKind::Adjustment)
-                    });
+                    .primary_overlay_track_idx()
+                    .or_else(|| self.workspace.primary_adjustment_track_idx())
+                    .unwrap_or(0);
                 let mut clip = rona_reel::new_adjustment_clip("Adjustment Layer", 4.0);
                 clip.timing.start = self.workspace.current_time;
                 let cid = clip.id;
@@ -1612,22 +1610,20 @@ impl RonaApp {
                 self.render_current_frame(ctx, cur_t);
             }
             ReelCommand::AddShaderEffectClip(preset) => {
-                let adj_t = self
+                let target_t = self
                     .workspace
-                    .primary_adjustment_track_idx()
-                    .unwrap_or_else(|| {
-                        self.workspace
-                            .add_track("Adjustment", rona_reel::TrackKind::Adjustment)
-                    });
+                    .primary_overlay_track_idx()
+                    .or_else(|| self.workspace.primary_adjustment_track_idx())
+                    .unwrap_or(0);
                 let mut clip = rona_reel::new_shader_effect_clip(preset, 4.0);
                 clip.timing.start = self.workspace.current_time;
                 let cid = clip.id;
-                if let Some(track) = self.workspace.track_mut(adj_t) {
+                if let Some(track) = self.workspace.track_mut(target_t) {
                     track.children.push(clip);
                     self.workspace.recalculate_duration();
-                    self.workspace.selected_track = adj_t;
+                    self.workspace.selected_track = target_t;
                     self.workspace.selected_clip_id = Some(cid);
-                    self.status_text = format!("Efek Shader '{}' ditambahkan", preset.label());
+                    self.status_text = format!("Efek '{}' ditambahkan", preset.label());
                 }
                 let cur_t = self.workspace.current_time;
                 self.render_current_frame(ctx, cur_t);
@@ -1637,24 +1633,28 @@ impl RonaApp {
                 clip_id,
                 mix,
                 uniforms,
-                wgsl_inline,
+                source,
+                inputs,
             } => {
-                if let Some(track) = self.workspace.track_mut(track_idx) {
-                    if let Some(clip) = track.children.iter_mut().find(|c| c.id == clip_id) {
-                        if let rona_core::RonaBody::ShaderEffect {
-                            mix: m,
-                            uniforms: u,
-                            wgsl_inline: w,
-                            ..
-                        } = &mut clip.body
-                        {
-                            *m = mix.clamp(0.0, 1.0);
-                            *u = uniforms;
-                            if wgsl_inline.is_some() {
-                                *w = wgsl_inline;
-                            }
+                if let Some((_, clip)) = self.workspace.find_clip_mut(clip_id) {
+                    if let rona_core::RonaBody::ShaderEffect {
+                        mix: m,
+                        uniforms: u,
+                        source: s,
+                        ..
+                    } = &mut clip.body
+                    {
+                        *m = mix.clamp(0.0, 1.0);
+                        *u = uniforms;
+                        if let Some(new_src) = source {
+                            *s = new_src;
                         }
                     }
+                    if let Some(new_inputs) = inputs {
+                        clip.inputs = new_inputs;
+                    }
+                } else {
+                    let _ = track_idx;
                 }
                 let cur_t = self.workspace.current_time;
                 self.render_current_frame(ctx, cur_t);

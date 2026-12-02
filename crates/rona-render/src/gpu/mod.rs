@@ -28,6 +28,7 @@ pub(crate) struct GpuEngine {
     pub(crate) op_lock: Mutex<()>,
     pub(crate) noise_seed: AtomicU64,
     pub(crate) readback_count: AtomicU64,
+    pub(crate) current_frame_time_bits: std::sync::atomic::AtomicU32,
 }
 
 impl GpuEngine {
@@ -90,6 +91,7 @@ impl GpuEngine {
             op_lock: Mutex::new(()),
             noise_seed: AtomicU64::new(1),
             readback_count: AtomicU64::new(0),
+            current_frame_time_bits: std::sync::atomic::AtomicU32::new(0),
         })
     }
 

@@ -251,10 +251,10 @@ pub enum ResolvedNodeBody {
     Adjustment,
     ShaderEffect {
         name: String,
-        wgsl_rel_path: Option<String>,
-        wgsl_inline: Option<String>,
+        source: crate::node::ShaderSource,
         uniforms: HashMap<String, ShaderUniform>,
         mix: f32,
+        requires: Vec<crate::node::ShaderRequirement>,
     },
     ComponentRef {
         target_id: Uuid,
@@ -2054,10 +2054,10 @@ fn resolve_body(
         RonaBody::Adjustment => ResolvedNodeBody::Adjustment,
         RonaBody::ShaderEffect {
             name,
-            wgsl_rel_path,
-            wgsl_inline,
+            source,
             uniforms,
             mix,
+            requires,
         } => {
             let mut merged_uniforms = uniforms.clone();
             for (k, v) in &tr.scalars {
@@ -2075,10 +2075,10 @@ fn resolve_body(
                 .clamp(0.0, 1.0);
             ResolvedNodeBody::ShaderEffect {
                 name: name.clone(),
-                wgsl_rel_path: wgsl_rel_path.clone(),
-                wgsl_inline: wgsl_inline.clone(),
+                source: source.clone(),
                 uniforms: merged_uniforms,
                 mix: eff_mix,
+                requires: requires.clone(),
             }
         }
         RonaBody::ComponentRef {
@@ -2479,10 +2479,10 @@ mod tests {
             "Glow",
             RonaBody::ShaderEffect {
                 name: "glow".into(),
-                wgsl_rel_path: None,
-                wgsl_inline: None,
+                source: crate::node::ShaderSource::default(),
                 uniforms: HashMap::new(),
                 mix: 0.5,
+                requires: Vec::new(),
             },
         )
         .with_anim(

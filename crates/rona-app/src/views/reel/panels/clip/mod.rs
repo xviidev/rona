@@ -11,6 +11,7 @@ mod text;
 mod transition;
 
 pub use curve::{active_curve_target, CurveTarget};
+pub use shader::show_effects_dock;
 
 use crate::components::icons::Icon;
 use crate::components::panel::{empty_state, panel_content, panel_footer, panel_tab, panel_tabs};
@@ -28,7 +29,7 @@ enum InspectorTab {
     Mask,
     Input,
     Adjust,
-    Shader,
+    Efek,
     Suara,
     Animasi,
     Properti,
@@ -43,7 +44,7 @@ impl InspectorTab {
             Self::Mask => "Mask",
             Self::Input => "Input",
             Self::Adjust => "Sesuaikan",
-            Self::Shader => "Shader",
+            Self::Efek => "Efek",
             Self::Suara => "Suara",
             Self::Animasi => "Animasi",
             Self::Properti => "Properti",
@@ -64,7 +65,7 @@ impl InspectorTab {
             Self::Mask => Icon::CircleDashed,
             Self::Input => Icon::Settings,
             Self::Adjust => Icon::Palette,
-            Self::Shader => Icon::Sparkles,
+            Self::Efek => Icon::Sparkles,
             Self::Suara => Icon::Volume2,
             Self::Animasi => Icon::CirclePlay,
             Self::Properti => Icon::Info,
@@ -104,7 +105,7 @@ pub fn panel_title_for_selection(
         RonaBody::Audio { .. } => "Audio",
         RonaBody::Video { .. } => "Video",
         RonaBody::Adjustment => "Adjustment",
-        RonaBody::ShaderEffect { .. } => "Efek Shader",
+        RonaBody::ShaderEffect { .. } => "Efek",
         _ => match workspace.track_kind_at(t_idx) {
             Some(rona_reel::TrackKind::Video) => "Video",
             Some(rona_reel::TrackKind::Audio) => "Audio",
@@ -127,6 +128,7 @@ fn tabs_for_clip(t_idx: usize, clip: &Rona) -> &'static [InspectorTab] {
             InspectorTab::Teks,
             InspectorTab::Template,
             InspectorTab::Dasar,
+            InspectorTab::Efek,
             InspectorTab::Animasi,
             InspectorTab::Properti,
         ],
@@ -134,6 +136,7 @@ fn tabs_for_clip(t_idx: usize, clip: &Rona) -> &'static [InspectorTab] {
             InspectorTab::Dasar,
             InspectorTab::Mask,
             InspectorTab::Adjust,
+            InspectorTab::Efek,
             InspectorTab::Suara,
             InspectorTab::Animasi,
             InspectorTab::Properti,
@@ -142,26 +145,24 @@ fn tabs_for_clip(t_idx: usize, clip: &Rona) -> &'static [InspectorTab] {
             InspectorTab::Dasar,
             InspectorTab::Mask,
             InspectorTab::Adjust,
+            InspectorTab::Efek,
             InspectorTab::Animasi,
             InspectorTab::Properti,
         ],
         RonaBody::Audio { .. } => &[InspectorTab::Suara, InspectorTab::Properti],
         RonaBody::Adjustment => &[
             InspectorTab::Adjust,
-            InspectorTab::Dasar,
-            InspectorTab::Animasi,
             InspectorTab::Properti,
         ],
         RonaBody::ShaderEffect { .. } => &[
-            InspectorTab::Shader,
-            InspectorTab::Dasar,
-            InspectorTab::Animasi,
+            InspectorTab::Efek,
             InspectorTab::Properti,
         ],
         RonaBody::Transition { .. } => &[],
         RonaBody::ComponentRef { .. } => &[
             InspectorTab::Dasar,
             InspectorTab::Mask,
+            InspectorTab::Efek,
             InspectorTab::Input,
             InspectorTab::Animasi,
             InspectorTab::Properti,
@@ -348,7 +349,7 @@ pub fn show(
             InspectorTab::Adjust => {
                 adjust::show(ui, avail_w, t_idx, clip, workspace, actions);
             }
-            InspectorTab::Shader => {
+            InspectorTab::Efek => {
                 shader::show(ui, avail_w, t_idx, clip, actions);
             }
             InspectorTab::Suara => {
