@@ -232,7 +232,7 @@ mod tests {
     }
 
     #[test]
-    fn gpu_zero_midframe_readbacks_for_filtered_video_blurred_bg_transition_and_shadow() {
+    fn gpu_zero_midframe_readbacks() {
         struct StubProvider {
             rgba_a: Arc<Vec<u8>>,
             rgba_b: Arc<Vec<u8>>,
@@ -695,7 +695,7 @@ mod tests {
     }
 
     #[test]
-    fn component_ref_mixed_rotated_svg_path_pivots_around_component_center() {
+    fn component_ref_rotated_path_pivot() {
         let mut ctx = RenderContext::new_headless(
             RenderConfig::new(200, 200).with_background("#000000ff"),
         )
@@ -786,7 +786,7 @@ mod tests {
     }
 
     #[test]
-    fn active_karaoke_span_renders_above_subsequent_inactive_span() {
+    fn karaoke_active_span_z_order() {
         let mut ctx = RenderContext::new_headless(
             RenderConfig::new(240, 120).with_background("#000000ff"),
         )
@@ -955,7 +955,7 @@ mod tests {
     }
 
     #[test]
-    fn component_ref_blurred_drop_shadow_preserves_svg_silhouette_not_bounding_box() {
+    fn component_ref_shadow_blur_silhouette() {
         let mut ctx = RenderContext::new_headless(
             RenderConfig::new(200, 200).with_background("#000000ff"),
         )

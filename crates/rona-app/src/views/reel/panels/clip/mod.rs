@@ -118,8 +118,6 @@ fn tabs_for_clip(t_idx: usize, clip: &Rona) -> &'static [InspectorTab] {
     if rona_reel::is_compound_clip(clip) {
         return &[
             InspectorTab::Dasar,
-            InspectorTab::Mask,
-            InspectorTab::Adjust,
             InspectorTab::Animasi,
             InspectorTab::Properti,
         ];

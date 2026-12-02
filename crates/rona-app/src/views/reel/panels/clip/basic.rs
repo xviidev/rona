@@ -313,42 +313,44 @@ pub(super) fn show(
                 KeyframeRowAction::None => {}
             }
 
-            let (bl_prev, bl_active, bl_next) =
-                rona_reel::prop_keyframe_nav(clip, local_t, &AnimProp::Blur);
-            let cur_blur = blur_val;
-            let (bl_ch, bl_act) = keyframed_number_row(
-                ui,
-                "Blur",
-                &mut blur_val,
-                0.0..=64.0,
-                0.5,
-                "px",
-                UnitPlacement::End,
-                1,
-                KeyframeRowState {
-                    has_prev: bl_prev.is_some(),
-                    has_active: bl_active,
-                    has_next: bl_next.is_some(),
-                },
-            );
-            if bl_ch {
-                blur_changed = true;
-            }
-            match bl_act {
-                KeyframeRowAction::Prev => {
-                    if let Some(pt) = bl_prev {
-                        actions.seek_to = Some(clip.timing.start + pt);
+            if !rona_reel::is_compound_clip(clip) {
+                let (bl_prev, bl_active, bl_next) =
+                    rona_reel::prop_keyframe_nav(clip, local_t, &AnimProp::Blur);
+                let cur_blur = blur_val;
+                let (bl_ch, bl_act) = keyframed_number_row(
+                    ui,
+                    "Blur",
+                    &mut blur_val,
+                    0.0..=64.0,
+                    0.5,
+                    "px",
+                    UnitPlacement::End,
+                    1,
+                    KeyframeRowState {
+                        has_prev: bl_prev.is_some(),
+                        has_active: bl_active,
+                        has_next: bl_next.is_some(),
+                    },
+                );
+                if bl_ch {
+                    blur_changed = true;
+                }
+                match bl_act {
+                    KeyframeRowAction::Prev => {
+                        if let Some(pt) = bl_prev {
+                            actions.seek_to = Some(clip.timing.start + pt);
+                        }
                     }
-                }
-                KeyframeRowAction::Next => {
-                    if let Some(nt) = bl_next {
-                        actions.seek_to = Some(clip.timing.start + nt);
+                    KeyframeRowAction::Next => {
+                        if let Some(nt) = bl_next {
+                            actions.seek_to = Some(clip.timing.start + nt);
+                        }
                     }
+                    KeyframeRowAction::Toggle => {
+                        actions.toggle_prop_keyframe = Some((t_idx, clip.id, AnimProp::Blur, cur_blur));
+                    }
+                    KeyframeRowAction::None => {}
                 }
-                KeyframeRowAction::Toggle => {
-                    actions.toggle_prop_keyframe = Some((t_idx, clip.id, AnimProp::Blur, cur_blur));
-                }
-                KeyframeRowAction::None => {}
             }
 
             if matches!(clip.body, RonaBody::Video { .. } | RonaBody::Image { .. }) {
@@ -650,7 +652,7 @@ pub(super) fn show(
     }
 
     // 5. Section Bayangan & Garis Tepi (khusus non-Teks/Subtitle; Teks & Subtitle mengaturnya di tab Teks)
-    if !matches!(clip.body, RonaBody::Text(_)) {
+    if !matches!(clip.body, RonaBody::Text(_)) && !rona_reel::is_compound_clip(clip) {
         let mut ds_enabled = !clip.style.drop_shadows.is_empty();
         let mut ds = clip.style.drop_shadows.first().cloned().unwrap_or_default();
         let mut is_enabled = !clip.style.inner_shadows.is_empty();

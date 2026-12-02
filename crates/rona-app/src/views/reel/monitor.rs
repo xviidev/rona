@@ -1637,10 +1637,12 @@ fn collect_unified_interactables(
             if !clip.timing.visible || (any_clip_solo && !clip.timing.solo) {
                 continue;
             }
-            if matches!(
-                clip.body,
-                RonaBody::Audio { .. } | RonaBody::Transition { .. } | RonaBody::ShaderEffect { .. } | RonaBody::Adjustment
-            ) {
+            if rona_reel::is_compound_clip(clip)
+                || matches!(
+                    clip.body,
+                    RonaBody::Audio { .. } | RonaBody::Transition { .. } | RonaBody::ShaderEffect { .. } | RonaBody::Adjustment
+                )
+            {
                 continue;
             }
             let dur = rona_reel::clip_duration(clip);

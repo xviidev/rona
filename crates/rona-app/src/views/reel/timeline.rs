@@ -258,6 +258,15 @@ pub fn show(
         if ui.input(|i| i.key_pressed(egui::Key::Space)) {
             actions.toggle_play = true;
         }
+        if ui_state.active_compound_id.is_some()
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            if let Some(pid) = ui_state.active_compound_id.take() {
+                if let Some((pt, _)) = workspace.find_clip(pid) {
+                    actions.select_clip = Some((pt, 0, pid));
+                }
+            }
+        }
         if workspace.selected_clip_id.is_some()
             && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
         {
@@ -594,45 +603,10 @@ pub fn show(
     ui.spacing_mut().item_spacing.y = 0.0;
 
     if let Some(active_comp_id) = ui_state.active_compound_id {
-        if let Some((comp_t_idx, comp_clip)) = workspace.find_clip(active_comp_id) {
-            if rona_reel::is_compound_clip(comp_clip) {
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(0x11, 0x26, 0x26))
-                    .inner_margin(egui::Margin::symmetric(10, 4))
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(format!("Isi Grup '{}':", comp_clip.name))
-                                    .size(11.0)
-                                    .strong()
-                                    .color(Color32::from_rgb(0x5e, 0xea, 0xd4)),
-                            );
-                            for (c_idx, child) in comp_clip.children.iter().enumerate() {
-                                let is_sel = workspace.selected_clip_id == Some(child.id);
-                                let bg = if is_sel {
-                                    theme::PRIMARY
-                                } else {
-                                    Color32::from_rgb(0x1f, 0x3b, 0x3a)
-                                };
-                                let fg = if is_sel {
-                                    theme::PRIMARY_FOREGROUND
-                                } else {
-                                    Color32::from_rgb(0xe2, 0xf8, 0xf5)
-                                };
-                                let btn = egui::Button::new(RichText::new(&child.name).size(10.5).color(fg))
-                                    .fill(bg)
-                                    .corner_radius(CornerRadius::same(4));
-                                if ui.add(btn).clicked() {
-                                    actions.select_clip = Some((comp_t_idx, c_idx, child.id));
-                                    actions.seek_to = Some(comp_clip.timing.start + child.timing.start + 0.05);
-                                }
-                            }
-                        });
-                    });
-            } else {
-                ui_state.active_compound_id = None;
-            }
-        } else {
+        if workspace
+            .find_clip(active_comp_id)
+            .is_none_or(|(_, c)| !rona_reel::is_compound_clip(c))
+        {
             ui_state.active_compound_id = None;
         }
     }
@@ -1055,6 +1029,7 @@ pub fn show(
                                     &ui_state.media_items,
                                     &mut ui_state.timeline_clip_lanes,
                                     &mut ui_state.selected_clip_ids,
+                                    ui_state.active_compound_id,
                                     &mut ui_state.monitor_gizmo_active,
                                     &mut ui_state.mask_gizmo_active,
                                     workspace,
@@ -1150,6 +1125,7 @@ fn draw_track_clips(
     media_items: &[MediaItemUi],
     timeline_clip_lanes: &mut HashMap<Uuid, usize>,
     selected_clip_ids: &mut Vec<Uuid>,
+    active_compound_id: Option<Uuid>,
     monitor_gizmo_active: &mut bool,
     mask_gizmo_active: &mut bool,
     workspace: &ReelWorkspace,
@@ -1282,6 +1258,8 @@ fn draw_track_clips(
 
         let is_selected = workspace.selected_clip_id == Some(clip.id) || selected_clip_ids.contains(&clip.id);
         let is_comp = rona_reel::is_compound_clip(clip);
+        let is_isolated_target = active_compound_id == Some(clip.id) && is_comp;
+        let is_dimmed_by_isolation = active_compound_id.is_some() && !is_isolated_target;
         let (clip_bg, clip_ink) = if is_comp {
             (
                 Color32::from_rgb(0x13, 0x4e, 0x4a),
@@ -1459,6 +1437,256 @@ fn draw_track_clips(
             egui::pos2(right_handle.min.x, clip_rect.max.y),
         );
 
+        // Native child clip colors helper so grouped children render identically to normal clips
+        let child_colors = |ch: &rona_core::Rona| -> (Color32, Color32) {
+            if matches!(ch.body, rona_core::RonaBody::ShaderEffect { .. }) {
+                (Color32::from_rgb(0x16, 0x3b, 0x52), Color32::from_rgb(0x7d, 0xd3, 0xfc))
+            } else if matches!(ch.body, rona_core::RonaBody::Adjustment) {
+                (Color32::from_rgb(0x2e, 0x1a, 0x47), Color32::from_rgb(0xd8, 0xb4, 0xfe))
+            } else {
+                match tl.kind {
+                    TrackKind::Text | TrackKind::Adjustment => {
+                        if matches!(ch.body, rona_core::RonaBody::Text(_)) {
+                            (theme::FORMA_SURFACE, theme::FORMA_INK)
+                        } else {
+                            (theme::SPARK_SURFACE, theme::SPARK_INK)
+                        }
+                    }
+                    TrackKind::Audio => (theme::STILL_SURFACE, theme::STILL_INK),
+                    TrackKind::Video => (theme::REEL_SURFACE, theme::REEL_INK),
+                }
+            }
+        };
+
+        // 1-level native child bars inside collapsed Composition wrapper (no custom UI hiding children)
+        if is_comp && !is_isolated_target && !clip.children.is_empty() {
+            // Subtle translucent group tint over the wrapper
+            painter.rect(
+                clip_rect,
+                CornerRadius::same(theme::RADIUS_SM),
+                Color32::from_rgba_unmultiplied(28, 72, 62, 130),
+                if is_selected {
+                    Stroke::new(1.5, theme::PRIMARY)
+                } else {
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(94, 234, 212, 110))
+                },
+                egui::StrokeKind::Inside,
+            );
+            for child in &clip.children {
+                let cx0 = clip_rect.min.x + child.timing.start as f32 * zoom + 1.0;
+                let cw = (rona_reel::clip_duration(child) as f32 * zoom - 2.0).max(12.0);
+                let gx0 = cx0.max(clip_rect.min.x + 2.0);
+                let gx1 = (cx0 + cw).min(clip_rect.max.x - 2.0);
+                if gx1 <= gx0 + 2.0 {
+                    continue;
+                }
+                let crect = egui::Rect::from_min_max(
+                    egui::pos2(gx0, clip_rect.min.y + 2.0),
+                    egui::pos2(gx1, clip_rect.max.y - 2.0),
+                );
+                let (c_bg, c_ink) = child_colors(child);
+                painter.rect(
+                    crect,
+                    CornerRadius::same(theme::RADIUS_SM),
+                    c_bg.linear_multiply(0.92),
+                    Stroke::new(1.0, c_ink.linear_multiply(0.55)),
+                    egui::StrokeKind::Inside,
+                );
+                if crect.width() > 26.0 {
+                    let cp = ui.painter_at(crect.shrink2(Vec2::new(5.0, 0.0)));
+                    cp.text(
+                        egui::pos2(crect.min.x + 5.0, crect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        &child.name,
+                        egui::FontId::proportional(10.5),
+                        Color32::from_rgba_unmultiplied(235, 240, 240, 215),
+                    );
+                }
+            }
+        }
+
+        // Illustrator-style Isolation Mode: dim all other clips in-place and lock interaction
+        if is_dimmed_by_isolation {
+            painter.rect_filled(
+                clip_rect,
+                CornerRadius::same(theme::RADIUS_SM),
+                Color32::from_rgba_unmultiplied(9, 9, 13, 175),
+            );
+            continue;
+        }
+
+        // Illustrator-style Isolation Mode: render each child natively with FULL move + left/right trim handles!
+        if is_isolated_target {
+            painter.rect(
+                clip_rect.expand(1.5),
+                CornerRadius::same(theme::RADIUS_SM),
+                Color32::from_rgba_unmultiplied(22, 62, 54, 155),
+                Stroke::new(1.5, Color32::from_rgb(0x5e, 0xea, 0xd4)),
+                egui::StrokeKind::Outside,
+            );
+            for (child_idx, child) in clip.children.iter().enumerate() {
+                let child_abs_start = clip.timing.start + child.timing.start;
+                let child_dur = rona_reel::clip_duration(child);
+                let cx0 = lane_rect.min.x + child_abs_start as f32 * zoom + 1.0;
+                let cw = (child_dur as f32 * zoom - 2.0).max(20.0);
+                let child_rect = egui::Rect::from_min_size(
+                    egui::pos2(cx0, clip_rect.min.y + 2.0),
+                    Vec2::new(cw, (clip_rect.height() - 4.0).max(12.0)),
+                );
+                let is_child_sel = workspace.selected_clip_id == Some(child.id);
+                let (c_bg, c_ink) = child_colors(child);
+                let ch_hw = (child_rect.width() * 0.2).clamp(6.0, 9.0);
+                let ch_left = egui::Rect::from_min_size(
+                    child_rect.min,
+                    Vec2::new(ch_hw, child_rect.height()),
+                );
+                let ch_right = egui::Rect::from_min_size(
+                    egui::pos2(child_rect.max.x - ch_hw, child_rect.min.y),
+                    Vec2::new(ch_hw, child_rect.height()),
+                );
+                let ch_body = egui::Rect::from_min_max(
+                    egui::pos2(ch_left.max.x, child_rect.min.y),
+                    egui::pos2(ch_right.min.x, child_rect.max.y),
+                );
+                let ch_l_resp = ui.interact(
+                    ch_left,
+                    ui.scope_id().with(("comp_ch_tl", clip.id, child.id)),
+                    egui::Sense::drag(),
+                );
+                let ch_r_resp = ui.interact(
+                    ch_right,
+                    ui.scope_id().with(("comp_ch_tr", clip.id, child.id)),
+                    egui::Sense::drag(),
+                );
+                let ch_b_resp = ui.interact(
+                    ch_body,
+                    ui.scope_id().with(("comp_ch_bd", clip.id, child.id)),
+                    egui::Sense::click_and_drag(),
+                );
+
+                painter.rect(
+                    child_rect,
+                    CornerRadius::same(theme::RADIUS_SM),
+                    c_bg,
+                    if is_child_sel {
+                        Stroke::new(1.5, theme::PRIMARY)
+                    } else if ch_b_resp.hovered() {
+                        Stroke::new(1.0, c_ink)
+                    } else {
+                        Stroke::new(1.0, c_ink.linear_multiply(0.65))
+                    },
+                    egui::StrokeKind::Inside,
+                );
+                if is_child_sel || ch_l_resp.hovered() || ch_r_resp.hovered() {
+                    let pill_col = if is_child_sel { Color32::WHITE } else { c_ink };
+                    let p_h = (child_rect.height() * 0.45).max(8.0);
+                    painter.rect_filled(
+                        egui::Rect::from_center_size(
+                            egui::pos2(child_rect.min.x + 3.0, child_rect.center().y),
+                            Vec2::new(2.5, p_h),
+                        ),
+                        CornerRadius::same(1),
+                        pill_col,
+                    );
+                    painter.rect_filled(
+                        egui::Rect::from_center_size(
+                            egui::pos2(child_rect.max.x - 3.0, child_rect.center().y),
+                            Vec2::new(2.5, p_h),
+                        ),
+                        CornerRadius::same(1),
+                        pill_col,
+                    );
+                }
+                if child_rect.width() > 26.0 {
+                    let cp = ui.painter_at(child_rect.shrink2(Vec2::new(8.0, 0.0)));
+                    cp.text(
+                        egui::pos2(child_rect.min.x + 8.0, child_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        &child.name,
+                        egui::FontId::proportional(11.0),
+                        Color32::WHITE,
+                    );
+                }
+                if ch_l_resp.hovered() || ch_r_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                } else if ch_b_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                }
+                if ch_b_resp.clicked() {
+                    actions.select_clip = Some((t_idx, child_idx, child.id));
+                    actions.seek_to = Some(child_abs_start + 0.05);
+                }
+
+                let started = if ch_l_resp.drag_started() {
+                    Some(DragKind::TrimLeft)
+                } else if ch_r_resp.drag_started() {
+                    Some(DragKind::TrimRight)
+                } else if ch_b_resp.drag_started() {
+                    Some(DragKind::Move)
+                } else {
+                    None
+                };
+                if let Some(kind) = started.filter(|_| !tl.locked) {
+                    if let Some(pos) = ui.ctx().pointer_interact_pos() {
+                        actions.select_clip = Some((t_idx, child_idx, child.id));
+                        active_drag = Some(ClipDragState {
+                            track_idx: t_idx,
+                            clip_id: child.id,
+                            kind,
+                            start_pointer_x: pos.x,
+                            orig_start_time: child_abs_start,
+                            orig_duration: child_dur,
+                            orig_in_point: rona_reel::clip_in_point(child),
+                            speed: rona_reel::clip_speed(child),
+                            reorder_anchor_x: 0.0,
+                            orig_lane: lane_idx,
+                            target_lane: lane_idx,
+                        });
+                    }
+                }
+                if let Some(drag) = active_drag {
+                    if drag.track_idx == t_idx && drag.clip_id == child.id {
+                        if ch_l_resp.dragged() || ch_r_resp.dragged() || ch_b_resp.dragged() {
+                            if let Some(pos) = ui.ctx().pointer_interact_pos() {
+                                let dt = ((pos.x - drag.start_pointer_x) / zoom) as f64;
+                                match drag.kind {
+                                    DragKind::Move => {
+                                        let new_st = (drag.orig_start_time + dt).max(0.0);
+                                        actions.move_clip = Some((t_idx, child.id, new_st));
+                                    }
+                                    DragKind::TrimLeft => {
+                                        let min_dt = -drag.orig_start_time;
+                                        let max_dt = drag.orig_duration - 0.2;
+                                        let clamped = dt.clamp(min_dt, max_dt);
+                                        let ns = (drag.orig_start_time + clamped).max(0.0);
+                                        let nd = (drag.orig_duration - clamped).max(0.2);
+                                        let ni = (drag.orig_in_point + clamped * drag.speed).max(0.0);
+                                        actions.trim_clip = Some((t_idx, child.id, ns, nd, ni));
+                                    }
+                                    DragKind::TrimRight => {
+                                        let nd = (drag.orig_duration + dt).max(0.2);
+                                        actions.trim_clip = Some((
+                                            t_idx,
+                                            child.id,
+                                            drag.orig_start_time,
+                                            nd,
+                                            drag.orig_in_point,
+                                        ));
+                                    }
+                                }
+                            }
+                        } else if ch_l_resp.drag_stopped()
+                            || ch_r_resp.drag_stopped()
+                            || ch_b_resp.drag_stopped()
+                        {
+                            active_drag = None;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
         let left_resp = ui.interact(
             left_handle,
             ui.scope_id().with(("trim_l", t_idx, clip.id)),
@@ -1572,14 +1800,16 @@ fn draw_track_clips(
         } else {
             label_text.to_string()
         };
-        let tp = ui.painter_at(clip_text_rect);
-        tp.text(
-            egui::pos2(clip_text_rect.min.x, clip_text_rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            display_label,
-            egui::FontId::proportional(11.0),
-            Color32::WHITE,
-        );
+        if !(is_comp && !clip.children.is_empty()) {
+            let tp = ui.painter_at(clip_text_rect);
+            tp.text(
+                egui::pos2(clip_text_rect.min.x, clip_text_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                display_label,
+                egui::FontId::proportional(11.0),
+                Color32::WHITE,
+            );
+        }
 
         if body_resp.double_clicked() && is_comp {
             ui.ctx().data_mut(|d| {

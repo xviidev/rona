@@ -1632,12 +1632,63 @@ impl ReelWorkspace {
     }
 
     /// Menggeser posisi awal klip pada track (Track Video otomatis merapat ke klip sebelumnya).
+    fn refit_compound_bounds(comp: &mut Rona, abs_starts: &[(Uuid, f64)]) {
+        if comp.children.is_empty() {
+            return;
+        }
+        let mut min_start = f64::INFINITY;
+        let mut max_end = 0.0_f64;
+        for c in &comp.children {
+            let st = abs_starts
+                .iter()
+                .find(|(id, _)| *id == c.id)
+                .map(|(_, s)| *s)
+                .unwrap_or(comp.timing.start + c.timing.start)
+                .max(0.0);
+            let en = st + clip_duration(c);
+            min_start = min_start.min(st);
+            max_end = max_end.max(en);
+        }
+        let min_start = if min_start.is_finite() { min_start.max(0.0) } else { 0.0 };
+        comp.timing.start = min_start;
+        comp.timing.duration = Some((max_end - min_start).max(0.2));
+        for c in &mut comp.children {
+            let st = abs_starts
+                .iter()
+                .find(|(id, _)| *id == c.id)
+                .map(|(_, s)| *s)
+                .unwrap_or(min_start + c.timing.start)
+                .max(0.0);
+            c.timing.start = (st - min_start).max(0.0);
+        }
+    }
+
     pub fn move_clip(&mut self, track_idx: usize, clip_id: Uuid, new_start_time: f64) -> bool {
         let mut moved = false;
         if let Some(track) = self.root.children.get_mut(track_idx) {
             if let Some(clip) = track.children.iter_mut().find(|c| c.id == clip_id) {
                 clip.timing.start = new_start_time.max(0.0);
                 moved = true;
+            } else {
+                for comp in &mut track.children {
+                    if is_compound_clip(comp) && comp.children.iter().any(|c| c.id == clip_id) {
+                        let base = comp.timing.start;
+                        let abs_starts: Vec<(Uuid, f64)> = comp
+                            .children
+                            .iter()
+                            .map(|c| {
+                                if c.id == clip_id {
+                                    (c.id, new_start_time.max(0.0))
+                                } else {
+                                    (c.id, (base + c.timing.start).max(0.0))
+                                }
+                            })
+                            .collect();
+                        Self::refit_compound_bounds(comp, &abs_starts);
+                        moved = true;
+                        break;
+                    }
+                }
             }
         }
         if moved {
@@ -1713,6 +1764,30 @@ impl ReelWorkspace {
                 clip.timing.duration = Some(new_duration.max(0.2));
                 set_clip_in_point(clip, new_in_point);
                 trimmed = true;
+            } else {
+                for comp in &mut track.children {
+                    if is_compound_clip(comp) && comp.children.iter().any(|c| c.id == clip_id) {
+                        let base = comp.timing.start;
+                        let abs_starts: Vec<(Uuid, f64)> = comp
+                            .children
+                            .iter()
+                            .map(|c| {
+                                if c.id == clip_id {
+                                    (c.id, new_start_time.max(0.0))
+                                } else {
+                                    (c.id, (base + c.timing.start).max(0.0))
+                                }
+                            })
+                            .collect();
+                        if let Some(child) = comp.children.iter_mut().find(|c| c.id == clip_id) {
+                            child.timing.duration = Some(new_duration.max(0.2));
+                            set_clip_in_point(child, new_in_point);
+                        }
+                        Self::refit_compound_bounds(comp, &abs_starts);
+                        trimmed = true;
+                        break;
+                    }
+                }
             }
         }
         if trimmed {
