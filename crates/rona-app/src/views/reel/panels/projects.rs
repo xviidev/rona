@@ -21,7 +21,7 @@ pub fn show(ui: &mut egui::Ui, actions: &mut ReelActions) {
         )
         .clicked()
         {
-            actions.save_project_rnf = true;
+            actions.save_project_rona = true;
         }
 
         ui.columns(2, |cols| {
@@ -37,7 +37,7 @@ pub fn show(ui: &mut egui::Ui, actions: &mut ReelActions) {
                     .add_filter("Rona Project", &["rona"])
                     .pick_file()
                 {
-                    actions.open_project_rnf = Some(path);
+                    actions.open_project_rona = Some(path);
                 }
             }
 
@@ -89,7 +89,7 @@ pub fn show(ui: &mut egui::Ui, actions: &mut ReelActions) {
                 None,
                 Some("Klik untuk membuka proyek ini"),
             ) {
-                actions.open_project_rnf = Some(path);
+                actions.open_project_rona = Some(path);
             }
         }
     });

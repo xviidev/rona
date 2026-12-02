@@ -1211,7 +1211,7 @@ impl RonaApp {
                 let cur_t = self.workspace.current_time;
                 self.render_current_frame(ctx, cur_t);
             }
-            ReelCommand::SaveProjectRnf => {
+            ReelCommand::SaveProjectRona => {
                 let default_dir = rona_core::default_rona_dir();
                 let _ = std::fs::create_dir_all(&default_dir);
                 if let Some(path) = rfd::FileDialog::new()
@@ -1232,7 +1232,7 @@ impl RonaApp {
                     }
                 }
             }
-            ReelCommand::OpenProjectRnf(path) => {
+            ReelCommand::OpenProjectRona(path) => {
                 match ReelWorkspace::load_rona(&path) {
                     Ok(ws) => {
                         self.reset_preview_and_audio();

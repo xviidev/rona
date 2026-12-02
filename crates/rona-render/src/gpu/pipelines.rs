@@ -351,6 +351,21 @@ fn build_yuv_pipe(
     )
 }
 
+fn storage_binding_is_read_only(wgsl_source: &str, binding: u32) -> bool {
+    let needle = format!("@binding({binding})");
+    if let Some(idx) = wgsl_source.find(&needle) {
+        let rest = &wgsl_source[idx..];
+        let decl = rest.split(';').next().unwrap_or(rest);
+        if decl.contains("read_write") {
+            return false;
+        }
+        if decl.contains("read") {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn compile_custom_pipeline(
     device: &wgpu::Device,
     cache: &mut PipelineLruCache,
@@ -359,11 +374,13 @@ pub(crate) fn compile_custom_pipeline(
     has_aux_binding: bool,
     has_src_a_binding: bool,
 ) -> Arc<(wgpu::BindGroupLayout, wgpu::ComputePipeline)> {
+    let aux_read_only = has_aux_binding && storage_binding_is_read_only(wgsl_source, 3);
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     wgsl_source.hash(&mut hasher);
     let binding_flags = (u8::from(has_extra_binding))
         | (u8::from(has_aux_binding) << 1)
-        | (u8::from(has_src_a_binding) << 2);
+        | (u8::from(has_src_a_binding) << 2)
+        | (u8::from(aux_read_only) << 3);
     let key = PipelineKey {
         source_hash: hasher.finish(),
         source_len: wgsl_source.len(),
@@ -383,7 +400,7 @@ pub(crate) fn compile_custom_pipeline(
         entries.push(uniform_entry(2, false));
     }
     if has_aux_binding {
-        entries.push(storage_entry(3, false));
+        entries.push(storage_entry(3, aux_read_only));
     }
     if has_src_a_binding {
         entries.push(storage_entry(4, true));

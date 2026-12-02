@@ -1189,10 +1189,13 @@ impl ReelWorkspace {
                 unique_ids.push(id);
             }
         }
-        // Only clips on the same track can be grouped into a Compound Clip.
+        // Only clips on the same non-Video track can be grouped into a Compound Clip.
         let mut source_track_idx: Option<usize> = None;
         for &id in &unique_ids {
             let (ti, _) = self.find_clip(id)?;
+            if track_kind(&self.root.children[ti]) == TrackKind::Video {
+                return None;
+            }
             if let Some(prev) = source_track_idx {
                 if prev != ti {
                     return None;
@@ -1978,7 +1981,7 @@ mod tests {
     use rona_core::MotionPresetKind;
 
     #[test]
-    fn rona_native_workspace_clip_lifecycle_and_rnf_roundtrip() {
+    fn rona_native_workspace_clip_lifecycle_and_rona_roundtrip() {
         let mut ws = ReelWorkspace::default();
         assert_eq!(ws.tracks().len(), 3);
 

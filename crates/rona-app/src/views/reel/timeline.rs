@@ -43,8 +43,6 @@ struct TrackLayout {
     is_primary_video: bool,
     visible: bool,
     locked: bool,
-    solo: bool,
-    can_delete: bool,
     track_idx: usize,
     lane_h: f32,
     lane_count: usize,
@@ -182,11 +180,6 @@ fn compute_track_layouts(
         .retain(|id, _| workspace.find_clip(*id).is_some());
 
     let primary_video_idx = workspace.primary_video_track_idx();
-    let video_track_count = workspace
-        .tracks()
-        .iter()
-        .filter(|t| rona_reel::track_kind(t) == TrackKind::Video)
-        .count();
 
     workspace
         .tracks()
@@ -217,8 +210,6 @@ fn compute_track_layouts(
                     clip_lanes.insert(clip.id, 0);
                 }
             }
-
-            let can_delete = kind != TrackKind::Video || video_track_count > 1;
             TrackLayout {
                 label: track.name.clone(),
                 icon,
@@ -226,8 +217,6 @@ fn compute_track_layouts(
                 is_primary_video,
                 visible: track.timing.visible,
                 locked: track.timing.locked,
-                solo: track.timing.solo,
-                can_delete,
                 track_idx,
                 lane_h,
                 lane_count,
@@ -404,43 +393,6 @@ pub fn show(
                 }
 
                 ui.add_space(6.0);
-                ui.menu_button(
-                    RichText::new("+ Track")
-                        .size(11.0)
-                        .color(theme::FOREGROUND),
-                    |ui| {
-                        let track_count = workspace.tracks().len() + 1;
-                        if ui.button("Track Overlay / Teks").clicked() {
-                            actions.push(ReelCommand::AddTrack {
-                                name: format!("Overlay {track_count}"),
-                                kind: TrackKind::Text,
-                            });
-                            ui.close();
-                        }
-                        if ui.button("Track Adjustment").clicked() {
-                            actions.push(ReelCommand::AddTrack {
-                                name: format!("Adjustment {track_count}"),
-                                kind: TrackKind::Adjustment,
-                            });
-                            ui.close();
-                        }
-                        if ui.button("Track Video").clicked() {
-                            actions.push(ReelCommand::AddTrack {
-                                name: format!("Video {track_count}"),
-                                kind: TrackKind::Video,
-                            });
-                            ui.close();
-                        }
-                        if ui.button("Track Audio").clicked() {
-                            actions.push(ReelCommand::AddTrack {
-                                name: format!("Audio {track_count}"),
-                                kind: TrackKind::Audio,
-                            });
-                            ui.close();
-                        }
-                    },
-                );
-
                 if icon_button(
                     ui,
                     Icon::Sparkles,
@@ -453,13 +405,21 @@ pub fn show(
                     actions.push(ReelCommand::AddAdjustmentClip);
                 }
 
-                if crate::components::button::subtle_button(ui, "+ Shader") {
+                if icon_button(
+                    ui,
+                    Icon::WandSparkles,
+                    false,
+                    IconButtonSize::Medium,
+                    "Tambah Shader FX di playhead",
+                )
+                .clicked()
+                {
                     actions.push(ReelCommand::AddShaderEffectClip(
                         rona_reel::ShaderStarterPreset::CrtScanline,
                     ));
                 }
 
-                // Gabung (Compound Clip / Pre-Comp) & Pisah Comp
+                // Gabung (Grup), Edit Isi / Keluar Grup, & Uraikan (icon-only Lucide; Video track tidak bisa digrup)
                 let mut compound_ids: Vec<Uuid> = ui_state
                     .selected_clip_ids
                     .iter()
@@ -471,11 +431,21 @@ pub fn show(
                         compound_ids.push(sel_id);
                     }
                 }
-                let same_track = {
+                let mut has_video_track = false;
+                let same_non_video_track = {
                     let mut first_t: Option<usize> = None;
                     let mut ok = !compound_ids.is_empty();
                     for id in &compound_ids {
                         if let Some((ti, _)) = workspace.find_clip(*id) {
+                            if workspace
+                                .tracks()
+                                .get(ti)
+                                .is_some_and(|t| rona_reel::track_kind(t) == TrackKind::Video)
+                            {
+                                has_video_track = true;
+                                ok = false;
+                                break;
+                            }
                             if let Some(ft) = first_t {
                                 if ft != ti {
                                     ok = false;
@@ -488,20 +458,30 @@ pub fn show(
                     }
                     ok
                 };
-                let can_compound = !compound_ids.is_empty() && same_track;
+                let can_compound = !compound_ids.is_empty() && same_non_video_track;
                 let selected_compound = selected_pair
                     .filter(|(_, c)| rona_reel::is_compound_clip(c))
                     .map(|(t_idx, c)| (t_idx, c.id));
+                let group_tip = if has_video_track {
+                    "Klip di Track Video tidak dapat digabungkan menjadi Grup"
+                } else if compound_ids.len() > 1 {
+                    "Gabungkan klip terpilih menjadi Grup"
+                } else {
+                    "Buat Grup dari klip terpilih"
+                };
                 ui.add_enabled_ui(can_compound, |ui| {
-                    let lbl = if compound_ids.len() > 1 {
-                        format!("Gabung ({})", compound_ids.len())
-                    } else {
-                        "Pre-Comp".to_string()
-                    };
-                    if crate::components::button::subtle_button(ui, &lbl) {
+                    if icon_button(
+                        ui,
+                        Icon::Group,
+                        false,
+                        IconButtonSize::Medium,
+                        group_tip,
+                    )
+                    .clicked()
+                    {
                         actions.push(ReelCommand::CreateCompoundClip {
                             clip_ids: compound_ids.clone(),
-                            name: "Compound Clip".to_string(),
+                            name: "Grup".to_string(),
                         });
                     }
                 });
@@ -517,7 +497,15 @@ pub fn show(
                     }
                 }
                 if ui_state.active_compound_id.is_some() {
-                    if crate::components::button::subtle_button(ui, "← Keluar Grup") {
+                    if icon_button(
+                        ui,
+                        Icon::ArrowLeft,
+                        true,
+                        IconButtonSize::Medium,
+                        "Keluar dari mode edit grup (Esc)",
+                    )
+                    .clicked()
+                    {
                         let parent_id = ui_state.active_compound_id.take();
                         if let Some(pid) = parent_id {
                             if let Some((pt, _)) = workspace.find_clip(pid) {
@@ -527,7 +515,15 @@ pub fn show(
                     }
                 } else {
                     ui.add_enabled_ui(selected_compound.is_some(), |ui| {
-                        if crate::components::button::subtle_button(ui, "Edit Isi") {
+                        if icon_button(
+                            ui,
+                            Icon::SquarePen,
+                            false,
+                            IconButtonSize::Medium,
+                            "Edit isi grup (atau klik ganda)",
+                        )
+                        .clicked()
+                        {
                             if let Some((ct_idx, cid)) = selected_compound {
                                 ui_state.active_compound_id = Some(cid);
                                 if let Some((_, comp)) = workspace.find_clip(cid) {
@@ -540,7 +536,15 @@ pub fn show(
                     });
                 }
                 ui.add_enabled_ui(selected_compound.is_some(), |ui| {
-                    if crate::components::button::subtle_button(ui, "Uraikan") {
+                    if icon_button(
+                        ui,
+                        Icon::Ungroup,
+                        false,
+                        IconButtonSize::Medium,
+                        "Uraikan grup menjadi klip terpisah",
+                    )
+                    .clicked()
+                    {
                         if let Some((ct_idx, cid)) = selected_compound {
                             if ui_state.active_compound_id == Some(cid) {
                                 ui_state.active_compound_id = None;
@@ -817,7 +821,7 @@ pub fn show(
                                 Vec2::splat(12.0),
                             ),
                         );
-                        let short_label: String = tl.label.chars().take(8).collect();
+                        let short_label: String = tl.label.chars().take(14).collect();
                         hp.text(
                             egui::pos2(h_rect.min.x + 22.0, row_y),
                             egui::Align2::LEFT_CENTER,
@@ -826,50 +830,38 @@ pub fn show(
                             label_color,
                         );
 
-                        // Tombol kontrol track: Visibilitas (V), Kunci (L), Solo (S), Hapus (×)
-                        let btn_w = 15.0_f32;
-                        let btn_h = 15.0_f32;
-                        let gap = 2.0_f32;
-                        let total_tracks = workspace.tracks().len();
-                        let can_up = tl.track_idx > 0;
-                        let can_down = tl.track_idx + 1 < total_tracks;
-                        let btn_w = 13.5_f32;
-                        let gap = 1.5_f32;
-                        let base_x = h_rect.max.x - 4.0 - (btn_w * 6.0 + gap * 5.0);
+                        // Tombol kontrol track ringkas (Lucide SVG): Visibilitas/Audio & Kunci
+                        let btn_w = 18.0_f32;
+                        let btn_h = 18.0_f32;
+                        let gap = 3.0_f32;
+                        let base_x = h_rect.max.x - 6.0 - (btn_w * 2.0 + gap);
                         let base_y = row_y - btn_h * 0.5;
+                        let vis_icon = if tl.kind == TrackKind::Audio {
+                            if tl.visible { Icon::Volume2 } else { Icon::VolumeX }
+                        } else if tl.visible {
+                            Icon::Eye
+                        } else {
+                            Icon::EyeOff
+                        };
+                        let vis_tip = if tl.kind == TrackKind::Audio {
+                            if tl.visible { "Bisukan Track Audio" } else { "Aktifkan Track Audio" }
+                        } else if tl.visible {
+                            "Sembunyikan Track"
+                        } else {
+                            "Tampilkan Track"
+                        };
+                        let lock_icon = if tl.locked { Icon::Lock } else { Icon::LockOpen };
                         let track_btns = [
                             (
-                                "↑",
-                                false,
-                                can_up,
-                                "Naikkan Track",
-                                Color32::from_rgb(0x94, 0xa3, 0xb8),
-                                4u8,
-                            ),
-                            (
-                                "↓",
-                                false,
-                                can_down,
-                                "Turunkan Track",
-                                Color32::from_rgb(0x94, 0xa3, 0xb8),
-                                5u8,
-                            ),
-                            (
-                                "V",
-                                tl.visible,
-                                true,
-                                if tl.visible {
-                                    "Sembunyikan Track"
-                                } else {
-                                    "Tampilkan Track"
-                                },
+                                vis_icon,
+                                !tl.visible,
+                                vis_tip,
                                 Color32::from_rgb(0x38, 0xbd, 0xf8),
                                 0u8,
                             ),
                             (
-                                "L",
+                                lock_icon,
                                 tl.locked,
-                                true,
                                 if tl.locked {
                                     "Buka Kunci Track"
                                 } else {
@@ -878,32 +870,8 @@ pub fn show(
                                 Color32::from_rgb(0xf5, 0x9e, 0x0b),
                                 1u8,
                             ),
-                            (
-                                "S",
-                                tl.solo,
-                                true,
-                                if tl.solo {
-                                    "Matikan Solo Track"
-                                } else {
-                                    "Solo Track"
-                                },
-                                Color32::from_rgb(0xa8, 0x55, 0xf7),
-                                2u8,
-                            ),
-                            (
-                                "×",
-                                false,
-                                tl.can_delete,
-                                if tl.can_delete {
-                                    "Hapus Track"
-                                } else {
-                                    "Track Video terakhir tidak dapat dihapus"
-                                },
-                                Color32::from_rgb(0xef, 0x44, 0x44),
-                                3u8,
-                            ),
                         ];
-                        for (bi, (sym, active, enabled, tip, accent, kind_id)) in
+                        for (bi, (icon, highlight, tip, accent, kind_id)) in
                             track_btns.into_iter().enumerate()
                         {
                             let bx = base_x + bi as f32 * (btn_w + gap);
@@ -915,43 +883,32 @@ pub fn show(
                                 .interact(
                                     brect,
                                     ui.scope_id().with(("tr_hdr_btn", tl.track_idx, kind_id)),
-                                    if enabled {
-                                        egui::Sense::click()
-                                    } else {
-                                        egui::Sense::hover()
-                                    },
+                                    egui::Sense::click(),
                                 )
                                 .on_hover_text(tip);
-                            let fill = if active {
-                                accent.linear_multiply(0.32)
-                            } else if enabled && resp.hovered() {
+                            let fill = if highlight {
+                                accent.linear_multiply(0.28)
+                            } else if resp.hovered() {
                                 Color32::from_rgb(0x27, 0x27, 0x33)
                             } else {
                                 Color32::TRANSPARENT
                             };
-                            let fg = if !enabled {
-                                Color32::from_rgb(0x3f, 0x3f, 0x46)
-                            } else if active {
+                            let fg = if highlight {
                                 accent
+                            } else if resp.hovered() {
+                                theme::FOREGROUND
                             } else {
                                 theme::MUTED_FOREGROUND
                             };
-                            hp.rect_filled(brect, CornerRadius::same(3), fill);
-                            hp.text(
-                                brect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                sym,
-                                egui::FontId::proportional(9.5),
-                                fg,
+                            hp.rect_filled(brect, CornerRadius::same(4), fill);
+                            icon.image(11.5, fg).paint_at(
+                                ui,
+                                egui::Rect::from_center_size(brect.center(), Vec2::splat(11.5)),
                             );
-                            if enabled && resp.clicked() {
+                            if resp.clicked() {
                                 match kind_id {
                                     0 => actions.push(ReelCommand::ToggleTrackVisible(tl.track_idx)),
                                     1 => actions.push(ReelCommand::ToggleTrackLocked(tl.track_idx)),
-                                    2 => actions.push(ReelCommand::ToggleTrackSolo(tl.track_idx)),
-                                    3 => actions.push(ReelCommand::RemoveTrack(tl.track_idx)),
-                                    4 => actions.push(ReelCommand::MoveTrack { track_idx: tl.track_idx, delta: -1 }),
-                                    5 => actions.push(ReelCommand::MoveTrack { track_idx: tl.track_idx, delta: 1 }),
                                     _ => {}
                                 }
                             }
@@ -1258,8 +1215,25 @@ fn draw_track_clips(
 
         let is_selected = workspace.selected_clip_id == Some(clip.id) || selected_clip_ids.contains(&clip.id);
         let is_comp = rona_reel::is_compound_clip(clip);
+        let has_comp_children = is_comp && !clip.children.is_empty();
         let is_isolated_target = active_compound_id == Some(clip.id) && is_comp;
         let is_dimmed_by_isolation = active_compound_id.is_some() && !is_isolated_target;
+        let group_rect = if has_comp_children {
+            let mut g_min_x = f32::INFINITY;
+            let mut g_max_x = f32::NEG_INFINITY;
+            for ch in &clip.children {
+                let cx0 = lane_rect.min.x + (clip.timing.start + ch.timing.start) as f32 * zoom + 1.0;
+                let cw = (rona_reel::clip_duration(ch) as f32 * zoom - 2.0).max(20.0);
+                g_min_x = g_min_x.min(cx0);
+                g_max_x = g_max_x.max(cx0 + cw);
+            }
+            egui::Rect::from_min_max(
+                egui::pos2(g_min_x, clip_rect.min.y),
+                egui::pos2(g_max_x, clip_rect.max.y),
+            )
+        } else {
+            clip_rect
+        };
         let (clip_bg, clip_ink) = if is_comp {
             (
                 Color32::from_rgb(0x13, 0x4e, 0x4a),
@@ -1291,7 +1265,9 @@ fn draw_track_clips(
             }
         };
 
-        painter.rect_filled(clip_rect, CornerRadius::same(theme::RADIUS_SM), clip_bg);
+        if !has_comp_children {
+            painter.rect_filled(clip_rect, CornerRadius::same(theme::RADIUS_SM), clip_bg);
+        }
 
         let media_info = rona_reel::clip_asset_id(clip)
             .and_then(|id| media_items.iter().find(|m| m.id == id));
@@ -1416,25 +1392,27 @@ fn draw_track_clips(
         } else {
             Stroke::new(1.0, clip_ink)
         };
-        painter.rect_stroke(
-            clip_rect,
-            CornerRadius::same(theme::RADIUS_SM),
-            border,
-            egui::StrokeKind::Inside,
-        );
+        if !has_comp_children {
+            painter.rect_stroke(
+                clip_rect,
+                CornerRadius::same(theme::RADIUS_SM),
+                border,
+                egui::StrokeKind::Inside,
+            );
+        }
 
-        let handle_w = 7.0_f32.min(clip_rect.width() * 0.22);
+        let handle_w = 7.0_f32.min(group_rect.width() * 0.22);
         let left_handle = egui::Rect::from_min_size(
-            clip_rect.min,
-            Vec2::new(handle_w, clip_rect.height()),
+            group_rect.min,
+            Vec2::new(handle_w, group_rect.height()),
         );
         let right_handle = egui::Rect::from_min_size(
-            egui::pos2(clip_rect.max.x - handle_w, clip_rect.min.y),
-            Vec2::new(handle_w, clip_rect.height()),
+            egui::pos2(group_rect.max.x - handle_w, group_rect.min.y),
+            Vec2::new(handle_w, group_rect.height()),
         );
         let body_rect = egui::Rect::from_min_max(
-            egui::pos2(left_handle.max.x, clip_rect.min.y),
-            egui::pos2(right_handle.min.x, clip_rect.max.y),
+            egui::pos2(left_handle.max.x, group_rect.min.y),
+            egui::pos2(right_handle.min.x, group_rect.max.y),
         );
 
         // Native child clip colors helper so grouped children render identically to normal clips
@@ -1458,71 +1436,72 @@ fn draw_track_clips(
             }
         };
 
-        // 1-level native child bars inside collapsed Composition wrapper (no custom UI hiding children)
-        if is_comp && !is_isolated_target && !clip.children.is_empty() {
-            // Subtle translucent group tint over the wrapper
-            painter.rect(
-                clip_rect,
-                CornerRadius::same(theme::RADIUS_SM),
-                Color32::from_rgba_unmultiplied(28, 72, 62, 130),
-                if is_selected {
-                    Stroke::new(1.5, theme::PRIMARY)
-                } else {
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(94, 234, 212, 110))
-                },
-                egui::StrokeKind::Inside,
-            );
+        // Normal mode: draw children at exact native size first, then cover with group fill (opacity 0.5) + border (opacity 1.0), zero padding
+        if has_comp_children && !is_isolated_target {
             for child in &clip.children {
-                let cx0 = clip_rect.min.x + child.timing.start as f32 * zoom + 1.0;
-                let cw = (rona_reel::clip_duration(child) as f32 * zoom - 2.0).max(12.0);
-                let gx0 = cx0.max(clip_rect.min.x + 2.0);
-                let gx1 = (cx0 + cw).min(clip_rect.max.x - 2.0);
-                if gx1 <= gx0 + 2.0 {
-                    continue;
-                }
-                let crect = egui::Rect::from_min_max(
-                    egui::pos2(gx0, clip_rect.min.y + 2.0),
-                    egui::pos2(gx1, clip_rect.max.y - 2.0),
+                let child_abs_start = clip.timing.start + child.timing.start;
+                let child_dur = rona_reel::clip_duration(child);
+                let cx0 = lane_rect.min.x + child_abs_start as f32 * zoom + 1.0;
+                let cw = (child_dur as f32 * zoom - 2.0).max(20.0);
+                let crect = egui::Rect::from_min_size(
+                    egui::pos2(cx0, clip_rect.min.y),
+                    Vec2::new(cw, clip_rect.height()),
                 );
                 let (c_bg, c_ink) = child_colors(child);
                 painter.rect(
                     crect,
                     CornerRadius::same(theme::RADIUS_SM),
-                    c_bg.linear_multiply(0.92),
-                    Stroke::new(1.0, c_ink.linear_multiply(0.55)),
+                    c_bg,
+                    Stroke::new(1.0, c_ink),
                     egui::StrokeKind::Inside,
                 );
-                if crect.width() > 26.0 {
-                    let cp = ui.painter_at(crect.shrink2(Vec2::new(5.0, 0.0)));
+                let c_label = if crect.width() > 95.0 {
+                    format!("{} ({:.1}s)", child.name, child_dur)
+                } else {
+                    child.name.clone()
+                };
+                let c_text_rect = crect.shrink2(egui::vec2(8.0, 2.0));
+                if c_text_rect.width() > 4.0 {
+                    let cp = ui.painter_at(c_text_rect);
                     cp.text(
-                        egui::pos2(crect.min.x + 5.0, crect.center().y),
+                        egui::pos2(c_text_rect.min.x, c_text_rect.center().y),
                         egui::Align2::LEFT_CENTER,
-                        &child.name,
-                        egui::FontId::proportional(10.5),
-                        Color32::from_rgba_unmultiplied(235, 240, 240, 215),
+                        c_label,
+                        egui::FontId::proportional(11.0),
+                        Color32::WHITE,
                     );
                 }
             }
+            // Group cover on top of children: fill opacity 0.5 (128), border opacity 1.0 (255), exact child bounds
+            painter.rect(
+                group_rect,
+                CornerRadius::same(theme::RADIUS_SM),
+                Color32::from_rgba_unmultiplied(0x13, 0x4e, 0x4a, 128),
+                if is_selected {
+                    Stroke::new(1.5, theme::PRIMARY)
+                } else {
+                    Stroke::new(1.0, clip_ink)
+                },
+                egui::StrokeKind::Inside,
+            );
         }
 
         // Illustrator-style Isolation Mode: dim all other clips in-place and lock interaction
         if is_dimmed_by_isolation {
             painter.rect_filled(
-                clip_rect,
+                group_rect,
                 CornerRadius::same(theme::RADIUS_SM),
                 Color32::from_rgba_unmultiplied(9, 9, 13, 175),
             );
             continue;
         }
 
-        // Illustrator-style Isolation Mode: render each child natively with FULL move + left/right trim handles!
+        // Illustrator-style Isolation Mode: group sits BEHIND children with NO border and exact child height & span
         if is_isolated_target {
-            painter.rect(
-                clip_rect.expand(1.5),
+            painter.rect_filled(
+                group_rect,
                 CornerRadius::same(theme::RADIUS_SM),
-                Color32::from_rgba_unmultiplied(22, 62, 54, 155),
-                Stroke::new(1.5, Color32::from_rgb(0x5e, 0xea, 0xd4)),
-                egui::StrokeKind::Outside,
+                Color32::from_rgba_unmultiplied(0x13, 0x4e, 0x4a, 128),
             );
             for (child_idx, child) in clip.children.iter().enumerate() {
                 let child_abs_start = clip.timing.start + child.timing.start;
@@ -1530,12 +1509,12 @@ fn draw_track_clips(
                 let cx0 = lane_rect.min.x + child_abs_start as f32 * zoom + 1.0;
                 let cw = (child_dur as f32 * zoom - 2.0).max(20.0);
                 let child_rect = egui::Rect::from_min_size(
-                    egui::pos2(cx0, clip_rect.min.y + 2.0),
-                    Vec2::new(cw, (clip_rect.height() - 4.0).max(12.0)),
+                    egui::pos2(cx0, clip_rect.min.y),
+                    Vec2::new(cw, clip_rect.height()),
                 );
                 let is_child_sel = workspace.selected_clip_id == Some(child.id);
                 let (c_bg, c_ink) = child_colors(child);
-                let ch_hw = (child_rect.width() * 0.2).clamp(6.0, 9.0);
+                let ch_hw = 7.0_f32.min(child_rect.width() * 0.22);
                 let ch_left = egui::Rect::from_min_size(
                     child_rect.min,
                     Vec2::new(ch_hw, child_rect.height()),
@@ -1570,39 +1549,34 @@ fn draw_track_clips(
                     c_bg,
                     if is_child_sel {
                         Stroke::new(1.5, theme::PRIMARY)
-                    } else if ch_b_resp.hovered() {
-                        Stroke::new(1.0, c_ink)
                     } else {
-                        Stroke::new(1.0, c_ink.linear_multiply(0.65))
+                        Stroke::new(1.0, c_ink)
                     },
                     egui::StrokeKind::Inside,
                 );
                 if is_child_sel || ch_l_resp.hovered() || ch_r_resp.hovered() {
                     let pill_col = if is_child_sel { Color32::WHITE } else { c_ink };
                     let p_h = (child_rect.height() * 0.45).max(8.0);
-                    painter.rect_filled(
-                        egui::Rect::from_center_size(
-                            egui::pos2(child_rect.min.x + 3.0, child_rect.center().y),
+                    for h_rect in [ch_left, ch_right] {
+                        let pill = egui::Rect::from_center_size(
+                            h_rect.center(),
                             Vec2::new(2.5, p_h),
-                        ),
-                        CornerRadius::same(1),
-                        pill_col,
-                    );
-                    painter.rect_filled(
-                        egui::Rect::from_center_size(
-                            egui::pos2(child_rect.max.x - 3.0, child_rect.center().y),
-                            Vec2::new(2.5, p_h),
-                        ),
-                        CornerRadius::same(1),
-                        pill_col,
-                    );
+                        );
+                        painter.rect_filled(pill, CornerRadius::same(2), pill_col);
+                    }
                 }
-                if child_rect.width() > 26.0 {
-                    let cp = ui.painter_at(child_rect.shrink2(Vec2::new(8.0, 0.0)));
+                let c_label = if child_rect.width() > 95.0 {
+                    format!("{} ({:.1}s)", child.name, child_dur)
+                } else {
+                    child.name.clone()
+                };
+                let c_text_rect = child_rect.shrink2(egui::vec2(8.0, 2.0));
+                if c_text_rect.width() > 4.0 {
+                    let cp = ui.painter_at(c_text_rect);
                     cp.text(
-                        egui::pos2(child_rect.min.x + 8.0, child_rect.center().y),
+                        egui::pos2(c_text_rect.min.x, c_text_rect.center().y),
                         egui::Align2::LEFT_CENTER,
-                        &child.name,
+                        c_label,
                         egui::FontId::proportional(11.0),
                         Color32::WHITE,
                     );

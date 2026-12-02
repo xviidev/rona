@@ -74,7 +74,7 @@ pub fn show(
             )
             .clicked()
             {
-                actions.open_rnf = true;
+                actions.open_rona = true;
             }
             if !status_text.is_empty() {
                 ui.add_space(8.0);

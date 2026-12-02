@@ -67,6 +67,15 @@ pub enum Icon {
     Volume2,
     Info,
     CirclePlay,
+    Eye,
+    EyeOff,
+    VolumeX,
+    Lock,
+    LockOpen,
+    WandSparkles,
+    Group,
+    Ungroup,
+    SquarePen,
 }
 
 impl Icon {
@@ -141,6 +150,15 @@ impl Icon {
             Self::Volume2 => egui::include_image!("../../assets/icons/volume-2.svg"),
             Self::Info => egui::include_image!("../../assets/icons/info.svg"),
             Self::CirclePlay => egui::include_image!("../../assets/icons/circle-play.svg"),
+            Self::Eye => egui::include_image!("../../assets/icons/eye.svg"),
+            Self::EyeOff => egui::include_image!("../../assets/icons/eye-off.svg"),
+            Self::VolumeX => egui::include_image!("../../assets/icons/volume-x.svg"),
+            Self::Lock => egui::include_image!("../../assets/icons/lock.svg"),
+            Self::LockOpen => egui::include_image!("../../assets/icons/lock-open.svg"),
+            Self::WandSparkles => egui::include_image!("../../assets/icons/wand-sparkles.svg"),
+            Self::Group => egui::include_image!("../../assets/icons/group.svg"),
+            Self::Ungroup => egui::include_image!("../../assets/icons/ungroup.svg"),
+            Self::SquarePen => egui::include_image!("../../assets/icons/square-pen.svg"),
         }
     }
 

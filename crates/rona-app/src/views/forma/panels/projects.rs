@@ -28,12 +28,12 @@ pub fn show(
         if full_width_button(ui, Some(Icon::Folder), "Simpan Proyek (.rona)", false, btn_w, 32.0)
             .clicked()
         {
-            actions.save_rnf = true;
+            actions.save_rona = true;
         }
         if full_width_button(ui, Some(Icon::Upload), "Buka Proyek (.rona)", false, btn_w, 32.0)
             .clicked()
         {
-            actions.open_rnf = true;
+            actions.open_rona = true;
         }
         if full_width_button(
             ui,

@@ -17,8 +17,8 @@ pub enum ReelCommand {
     Undo,
     Redo,
     ExportVideo,
-    SaveProjectRnf,
-    OpenProjectRnf(PathBuf),
+    SaveProjectRona,
+    OpenProjectRona(PathBuf),
     NewProject,
 
     // ── Media & Pustaka Elemen ────────────────────────────────────────────
@@ -379,8 +379,8 @@ impl ReelCommand {
             | Self::Undo
             | Self::Redo
             | Self::ExportVideo
-            | Self::SaveProjectRnf
-            | Self::OpenProjectRnf(_)
+            | Self::SaveProjectRona
+            | Self::OpenProjectRona(_)
             | Self::NewProject
             | Self::ImportMedia
             | Self::RefreshElements
@@ -868,11 +868,11 @@ impl ReelActions {
                 bg_hex,
             });
         }
-        if self.save_project_rnf {
-            cmds.push(ReelCommand::SaveProjectRnf);
+        if self.save_project_rona {
+            cmds.push(ReelCommand::SaveProjectRona);
         }
-        if let Some(path) = self.open_project_rnf {
-            cmds.push(ReelCommand::OpenProjectRnf(path));
+        if let Some(path) = self.open_project_rona {
+            cmds.push(ReelCommand::OpenProjectRona(path));
         }
         if self.new_project {
             cmds.push(ReelCommand::NewProject);

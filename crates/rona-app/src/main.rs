@@ -1510,7 +1510,7 @@ impl RonaApp {
             self.forma_workspace.push_undo();
             self.forma_workspace.delete_page(idx);
         }
-        if actions.save_rnf {
+        if actions.save_rona {
             if let Some(path) = rfd::FileDialog::new()
                 .set_file_name(format!("{}.rona", self.forma_workspace.root.name))
                 .add_filter("Rona File", &["rona"])
@@ -1527,7 +1527,7 @@ impl RonaApp {
                 }
             }
         }
-        if actions.open_rnf {
+        if actions.open_rona {
             if let Some(path) = rfd::FileDialog::new()
                 .add_filter("Rona File", &["rona"])
                 .pick_file()

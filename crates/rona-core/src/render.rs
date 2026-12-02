@@ -2168,7 +2168,7 @@ mod tests {
     }
 
     #[test]
-    fn evaluate_rona_tree_and_rnf_roundtrip() {
+    fn evaluate_rona_tree_and_rona_roundtrip() {
         let text_node = Rona::new(
             RonaKind::Text,
             "Judul Utama",

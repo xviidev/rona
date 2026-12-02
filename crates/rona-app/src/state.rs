@@ -279,8 +279,8 @@ pub struct ReelActions {
     pub open_transition_boundary: Option<(Uuid, Uuid, f64, Option<Uuid>)>,
     pub set_audio_fade_pan: Option<(usize, Uuid, f64, f64, f32)>,
     pub update_document_settings: Option<(String, u32, u32, u32, Option<String>)>,
-    pub save_project_rnf: bool,
-    pub open_project_rnf: Option<std::path::PathBuf>,
+    pub save_project_rona: bool,
+    pub open_project_rona: Option<std::path::PathBuf>,
     pub new_project: bool,
 }
 
@@ -333,8 +333,8 @@ pub struct FormaActions {
     pub undo: bool,
     pub redo: bool,
     pub export_png: bool,
-    pub save_rnf: bool,
-    pub open_rnf: bool,
+    pub save_rona: bool,
+    pub open_rona: bool,
     pub new_project: bool,
     pub import_media: bool,
     pub apply_template: Option<String>,
