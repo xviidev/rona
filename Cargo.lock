@@ -3595,6 +3595,7 @@ dependencies = [
  "image",
  "resvg 0.37.0",
  "rona-core",
+ "rona-files",
  "rona-render",
  "serde",
  "serde_json",

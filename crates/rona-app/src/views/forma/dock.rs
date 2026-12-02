@@ -44,6 +44,11 @@ const SECTIONS: &[SectionItem] = &[
         label: "Proyek",
         icon: Icon::Folder,
     },
+    SectionItem {
+        id: FormaSection::Export,
+        label: "Ekspor",
+        icon: Icon::Upload,
+    },
 ];
 
 pub fn show(ui: &mut egui::Ui, ui_state: &mut FormaUiState) {

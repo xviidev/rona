@@ -1,15 +1,13 @@
-﻿use crate::components::button::{full_width_button, symbol_button, ButtonSize};
-use crate::components::card::media_list_card;
+use crate::components::button::full_width_button;
+use crate::components::card::{list_row_card, media_list_card};
 use crate::components::icons::Icon;
-use crate::components::panel::{panel_tab, panel_tabs, panel_title, section_card};
+use crate::components::panel::{empty_state, panel_content, panel_header, panel_tab, panel_tabs};
 use crate::state::{FormaActions, MediaItemUi};
 use crate::theme;
-use egui::RichText;
 use rona_core::{RonaPackage, RonaTarget};
 
 pub fn show(
     ui: &mut egui::Ui,
-    avail_w: f32,
     media_items: &[MediaItemUi],
     elements: &[RonaPackage],
     actions: &mut FormaActions,
@@ -18,42 +16,43 @@ pub fn show(
     let mut tab = ui.ctx().data(|d| d.get_temp::<usize>(tab_id).unwrap_or(0));
 
     panel_tabs(ui, "forma_assets_tabs", |ui| {
-        if panel_tab(ui, None, "Gambar", tab == 0) {
+        if panel_tab(ui, Some(Icon::Scan), "Gambar", tab == 0) {
             tab = 0;
         }
-        if panel_tab(ui, None, "Elemen .rona", tab == 1) {
+        if panel_tab(ui, Some(Icon::Sparkles), "Elemen .rona", tab == 1) {
             tab = 1;
         }
     });
     ui.ctx().data_mut(|d| d.insert_temp(tab_id, tab));
 
-    let btn_w = avail_w - 28.0;
     if tab == 0 {
-        section_card(ui, avail_w, |ui| {
-            ui.horizontal(|ui| {
-                panel_title(ui, "Gambar Proyek");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if symbol_button(ui, "+", false, ButtonSize::Small, "Impor gambar").clicked() {
-                        actions.import_media = true;
-                    }
-                });
-            });
+        panel_header(ui, |ui| {
+            let w = ui.available_width();
+            if full_width_button(ui, Some(Icon::Upload), "Impor Gambar", true, w, 32.0).clicked() {
+                actions.import_media = true;
+            }
+        });
+
+        panel_content(ui, "forma_assets_imgs_scroll", |ui, avail_w| {
             let imgs: Vec<&MediaItemUi> = media_items
                 .iter()
                 .filter(|m| m.kind == rona_core::AssetKind::Image)
                 .collect();
             if imgs.is_empty() {
-                ui.label(
-                    RichText::new("Klik + untuk mengimpor gambar PNG/JPG")
-                        .size(11.5)
-                        .color(theme::MUTED_FOREGROUND),
+                empty_state(
+                    ui,
+                    avail_w,
+                    "Belum Ada Gambar",
+                    Some("Klik Impor Gambar di atas untuk menambahkan PNG atau JPG ke proyek."),
                 );
+                return;
             }
+            ui.spacing_mut().item_spacing.y = 6.0;
             for m in imgs {
                 let res = media_list_card(
                     ui,
                     m.id,
-                    btn_w,
+                    avail_w,
                     false,
                     m.thumbnail.as_ref(),
                     Icon::Scan,
@@ -69,22 +68,38 @@ pub fn show(
             }
         });
     } else {
-        section_card(ui, avail_w, |ui| {
-            panel_title(ui, "Elemen Vektor (.rona)");
+        panel_content(ui, "forma_assets_el_scroll", |ui, avail_w| {
             let forma_elements: Vec<&RonaPackage> = elements
                 .iter()
                 .filter(|el| el.manifest.supports_target(RonaTarget::Forma))
                 .collect();
             if forma_elements.is_empty() {
-                ui.label(
-                    RichText::new("Belum ada elemen .rona untuk Forma di folder ronafiles")
-                        .size(11.5)
-                        .color(theme::MUTED_FOREGROUND),
+                empty_state(
+                    ui,
+                    avail_w,
+                    "Belum Ada Elemen",
+                    Some("Belum ada file .rona untuk Forma di folder elemen."),
                 );
+                return;
             }
+            ui.spacing_mut().item_spacing.y = 6.0;
+            let row_w = (avail_w - 4.0).max(160.0);
             for el in forma_elements {
-                if full_width_button(ui, None, &el.manifest.name, false, btn_w, 32.0).clicked() {
-                    actions.add_element = Some(el.manifest.id);
+                let m = &el.manifest;
+                let meta = format!("{} · .rona", m.category);
+                if list_row_card(
+                    ui,
+                    row_w,
+                    58.0,
+                    Icon::Sparkles,
+                    theme::FORMA_INK,
+                    theme::FORMA_SURFACE,
+                    &m.name,
+                    &meta,
+                    Some(Icon::Plus),
+                    Some(&m.description),
+                ) {
+                    actions.add_element = Some(m.id);
                 }
             }
         });

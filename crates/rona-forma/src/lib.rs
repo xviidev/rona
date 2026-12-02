@@ -5,97 +5,15 @@
     set_node_stroke as set_layer_stroke, ColorPaletteSpec, InputDef, InputKind, TextDoc, TextSpan,
     CANVAS_PRESETS, COLOR_PALETTES,
 };
+pub use rona_files::forma_presets::{builtin_forma_templates, FORMA_TEMPLATE_CATEGORIES};
 pub use rona_render::page_to_svg;
 use rona_core::{
     evaluate_batch, evaluate_rona, load_rona, save_rona, CanvasSpec, Rona, RonaBody, RonaError,
-    RonaKind, RonaManifest, RonaPackage, RonaTarget,
+    RonaKind, RonaPackage, RonaTarget,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
-
-fn build_forma_template_package(
-    name: &str,
-    category: &str,
-    width: u32,
-    height: u32,
-    background: &str,
-    accent: &str,
-) -> RonaPackage {
-    let text_col = if background == "#f5f0e8" {
-        "#1c1917"
-    } else {
-        "#ffffff"
-    };
-    let sub_col = if background == "#f5f0e8" {
-        "#57534e"
-    } else {
-        "#d4d4d8"
-    };
-
-    let mut root = Rona::new(RonaKind::Template, name, RonaBody::Empty).with_canvas(CanvasSpec {
-        width,
-        height,
-        fps: 30,
-        background: Some(rona_core::CanvasBackground::solid(background)),
-    });
-
-    let mut badge = new_rect_layer("Badge Aksen", 280.0, 56.0, accent, 28.0);
-    badge.placement.y = -(height as f32 * 0.34);
-    root.children.push(badge);
-
-    let mut tag = new_text_layer("Kategori", category.to_uppercase(), 26.0, "#18181b", 700);
-    tag.placement.y = -(height as f32 * 0.34);
-    root.children.push(tag);
-
-    let mut title = new_text_layer("Judul Template", name.to_uppercase(), 86.0, text_col, 800);
-    title.placement.y = -(height as f32 * 0.14);
-    root.children.push(title);
-
-    let mut card = new_rect_layer(
-        "Kartu Konten",
-        width as f32 * 0.76,
-        height as f32 * 0.36,
-        accent,
-        32.0,
-    );
-    card.placement.y = height as f32 * 0.12;
-    card.style.opacity = 0.22;
-    root.children.push(card);
-
-    let mut sub = new_text_layer(
-        "Subjudul",
-        "Sesuaikan teks, warna, & foto katalog di sini",
-        34.0,
-        sub_col,
-        500,
-    );
-    sub.placement.y = height as f32 * 0.36;
-    root.children.push(sub);
-
-    let mut manifest = RonaManifest::from_root(&root);
-    manifest.category = category.to_string();
-    manifest.description = format!("{width}×{height} • {category}");
-
-    RonaPackage {
-        manifest,
-        root,
-        assets: HashMap::new(),
-        thumbnail_png: None,
-    }
-}
-
-/// Kumpulan template desain Forma bawaan sebagai paket `.rona` (`RonaPackage`).
-pub fn builtin_forma_templates() -> Vec<RonaPackage> {
-    vec![
-        build_forma_template_package("Editorial Look", "Konten", 1080, 1350, "#161616", "#f5b33d"),
-        build_forma_template_package("Product Cover", "Produk", 1080, 1080, "#181b3a", "#a5b4fc"),
-        build_forma_template_package("Promo & CTA", "Produk", 1080, 1080, "#2f1727", "#f4a6c8"),
-        build_forma_template_package("Ranked List", "Konten", 1080, 1350, "#132b24", "#b8d9a0"),
-        build_forma_template_package("TikTok / Reel Cover", "Konten", 1080, 1920, "#102a36", "#7dd3fc"),
-        build_forma_template_package("Minimalis Kertas", "Produk", 1080, 1080, "#f5f0e8", "#9d6747"),
-    ]
-}
 
 fn collect_default_inputs(
     root: &Rona,
@@ -129,6 +47,58 @@ fn load_workspace_fonts(workspace: &FormaWorkspace) -> Vec<Vec<u8>> {
         .collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FormaExportFormat {
+    #[default]
+    Png,
+    Jpeg,
+    Svg,
+}
+
+impl FormaExportFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+            Self::Svg => "svg",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::Jpeg => "JPEG",
+            Self::Svg => "SVG",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FormaExportScope {
+    #[default]
+    ActivePage,
+    AllPages,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FormaExportSettings {
+    pub format: FormaExportFormat,
+    pub scale: f32,
+    pub jpeg_quality: u8,
+    pub scope: FormaExportScope,
+}
+
+impl Default for FormaExportSettings {
+    fn default() -> Self {
+        Self {
+            format: FormaExportFormat::Png,
+            scale: 1.0,
+            jpeg_quality: 90,
+            scope: FormaExportScope::ActivePage,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FormaWorkspace {
     pub root: Rona,
@@ -138,6 +108,8 @@ pub struct FormaWorkspace {
     pub input_values: HashMap<String, serde_json::Value>,
     pub undo_stack: Vec<Rona>,
     pub redo_stack: Vec<Rona>,
+    pub undo_labels: Vec<String>,
+    pub redo_labels: Vec<String>,
 }
 
 impl Default for FormaWorkspace {
@@ -155,6 +127,8 @@ impl Default for FormaWorkspace {
             input_values,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            undo_labels: Vec::new(),
+            redo_labels: Vec::new(),
         }
     }
 }
@@ -312,12 +286,29 @@ impl FormaWorkspace {
         }
     }
 
-    pub fn push_undo(&mut self) {
+    pub fn push_undo_labeled(&mut self, label: impl Into<String>) {
         if self.undo_stack.len() >= 40 {
             self.undo_stack.remove(0);
+            if !self.undo_labels.is_empty() {
+                self.undo_labels.remove(0);
+            }
         }
         self.undo_stack.push(self.root.clone());
+        self.undo_labels.push(label.into());
         self.redo_stack.clear();
+        self.redo_labels.clear();
+    }
+
+    pub fn push_undo(&mut self) {
+        self.push_undo_labeled("Perubahan");
+    }
+
+    pub fn undo_label(&self) -> Option<&str> {
+        self.undo_labels.last().map(|s| s.as_str())
+    }
+
+    pub fn redo_label(&self) -> Option<&str> {
+        self.redo_labels.last().map(|s| s.as_str())
     }
 
     pub fn can_undo(&self) -> bool {
@@ -332,7 +323,12 @@ impl FormaWorkspace {
         let Some(prev) = self.undo_stack.pop() else {
             return false;
         };
+        let lbl = self
+            .undo_labels
+            .pop()
+            .unwrap_or_else(|| "Perubahan".to_string());
         self.redo_stack.push(self.root.clone());
+        self.redo_labels.push(lbl);
         self.root = prev;
         if self.active_page_idx >= self.root.children.len() {
             self.active_page_idx = self.root.children.len().saturating_sub(1);
@@ -345,7 +341,12 @@ impl FormaWorkspace {
         let Some(next) = self.redo_stack.pop() else {
             return false;
         };
+        let lbl = self
+            .redo_labels
+            .pop()
+            .unwrap_or_else(|| "Perubahan".to_string());
         self.undo_stack.push(self.root.clone());
+        self.undo_labels.push(lbl);
         self.root = next;
         if self.active_page_idx >= self.root.children.len() {
             self.active_page_idx = self.root.children.len().saturating_sub(1);
@@ -439,6 +440,8 @@ impl FormaWorkspace {
             input_values,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            undo_labels: Vec::new(),
+            redo_labels: Vec::new(),
         })
     }
 
@@ -546,6 +549,106 @@ pub fn export_active_page_png(
         .map_err(|e| format!("Gagal menyimpan PNG: {e}"))?;
 
     Ok((w, h))
+}
+
+/// Mengekspor satu halaman Forma berdasarkan indeks ke format PNG, JPEG, atau SVG dengan skala resolusi.
+pub fn export_page_to_path(
+    workspace: &FormaWorkspace,
+    page_idx: usize,
+    settings: FormaExportSettings,
+    asset_paths: &HashMap<Uuid, PathBuf>,
+    elements: &[RonaPackage],
+    output_path: &Path,
+) -> Result<(u32, u32), String> {
+    let page = workspace
+        .pages()
+        .get(page_idx)
+        .ok_or_else(|| "Halaman tidak ditemukan".to_string())?;
+    let (w, h, bg_hex) = page_spec(page);
+
+    let mut inputs = collect_default_inputs(&workspace.root, page_idx);
+    for (k, v) in &workspace.input_values {
+        inputs.insert(k.clone(), v.clone());
+    }
+    let plan = evaluate_rona(page, 0.0, &inputs);
+
+    if settings.format == FormaExportFormat::Svg {
+        let svg = rona_render::render_plan_to_svg(w, h, Some(bg_hex), &plan, elements);
+        std::fs::write(output_path, svg).map_err(|e| format!("Gagal menyimpan SVG: {e}"))?;
+        return Ok((w, h));
+    }
+
+    let scale = settings.scale.clamp(0.25, 4.0);
+    let out_w = ((w as f32 * scale).round() as u32).max(1);
+    let out_h = ((h as f32 * scale).round() as u32).max(1);
+
+    let font_bufs = load_workspace_fonts(workspace);
+    let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
+
+    let cfg = rona_render::RenderConfig::scaled(w, h, out_w, out_h).with_background(bg_hex);
+    let mut render_ctx = rona_render::RenderContext::new_headless(cfg)
+        .map_err(|e| format!("Gagal inisialisasi RenderContext headless: {e}"))?;
+    let assets = rona_render::AssetStore::empty()
+        .with_elements(elements)
+        .with_asset_paths(asset_paths)
+        .with_custom_fonts(&font_refs);
+    let rgba = render_ctx
+        .render_to_rgba(&plan, None, &assets)
+        .map_err(|e| e.to_string())?;
+
+    match settings.format {
+        FormaExportFormat::Png => {
+            image::save_buffer(output_path, &rgba, out_w, out_h, image::ColorType::Rgba8)
+                .map_err(|e| format!("Gagal menyimpan PNG: {e}"))?;
+        }
+        FormaExportFormat::Jpeg => {
+            let mut rgb = Vec::with_capacity((out_w as usize) * (out_h as usize) * 3);
+            for px in rgba.chunks_exact(4) {
+                rgb.extend_from_slice(&px[..3]);
+            }
+            let file = std::fs::File::create(output_path)
+                .map_err(|e| format!("Gagal membuat berkas JPEG: {e}"))?;
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(
+                file,
+                settings.jpeg_quality.clamp(10, 100),
+            );
+            enc.encode(&rgb, out_w, out_h, image::ExtendedColorType::Rgb8)
+                .map_err(|e| format!("Gagal menyimpan JPEG: {e}"))?;
+        }
+        FormaExportFormat::Svg => unreachable!(),
+    }
+
+    Ok((out_w, out_h))
+}
+
+/// Mengekspor seluruh halaman dalam proyek Forma ke direktori tujuan sesuai `FormaExportSettings`.
+pub fn export_all_pages_to_dir(
+    workspace: &FormaWorkspace,
+    settings: FormaExportSettings,
+    asset_paths: &HashMap<Uuid, PathBuf>,
+    elements: &[RonaPackage],
+    out_dir: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| format!("Gagal membuat direktori output: {e}"))?;
+    let ext = settings.format.extension();
+    let mut outputs = Vec::with_capacity(workspace.pages().len());
+    for (idx, page) in workspace.pages().iter().enumerate() {
+        let safe_name: String = page
+            .name
+            .chars()
+            .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let stem = if safe_name.trim_matches('_').is_empty() {
+            format!("halaman_{:02}", idx + 1)
+        } else {
+            format!("{:02}_{}", idx + 1, safe_name.trim_matches('_'))
+        };
+        let out_path = out_dir.join(format!("{stem}.{ext}"));
+        export_page_to_path(workspace, idx, settings, asset_paths, elements, &out_path)?;
+        outputs.push(out_path);
+    }
+    Ok(outputs)
 }
 
 #[cfg(test)]

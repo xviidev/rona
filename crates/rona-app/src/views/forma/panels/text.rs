@@ -1,136 +1,149 @@
-use crate::components::button::{full_width_button, symbol_button, ButtonSize};
-use crate::components::color_picker::color_picker_field;
-use crate::components::panel::{panel_title, section_card};
-use crate::components::slider::stacked_slider_row;
-use crate::components::typography::{available_font_weights, font_family_picker, snap_weight_for_family, weight_label};
+use crate::components::icons::Icon;
+use crate::components::panel::panel_content;
 use crate::state::FormaActions;
 use crate::theme;
-use egui::RichText;
-use rona_core::{RonaBody, TextAlign};
-use rona_forma::{layer_fill_hex, FormaWorkspace};
+use crate::views::forma::panels::parse_hex;
+use egui::{CornerRadius, Pos2, Rect, Stroke, Vec2};
 
-pub fn show(
-    ui: &mut egui::Ui,
-    avail_w: f32,
-    workspace: &FormaWorkspace,
-    actions: &mut FormaActions,
-) {
-    section_card(ui, avail_w, |ui| {
-        panel_title(ui, "Tambah Tipografi");
-        let presets = [
-            ("Judul Besar", "JUDUL UTAMA", 84.0_f32, "#ffffff", 700_u16),
-            ("Subjudul", "Subjudul banner", 46.0_f32, "#e4e4e7", 600_u16),
-            (
-                "Teks Isi",
-                "Tulis deskripsi di sini",
-                30.0_f32,
-                "#a1a1aa",
-                400_u16,
-            ),
-            ("Promo Tag", "DISKON 50%", 40.0_f32, "#fbbf24", 700_u16),
-        ];
-        for (name, txt, sz, col, wt) in presets {
-            if full_width_button(ui, None, name, false, avail_w - 28.0, 32.0).clicked() {
-                actions.add_text = Some((name.to_string(), txt.to_string(), sz, col, wt));
+struct TextPresetCard {
+    name: &'static str,
+    sample: &'static str,
+    insert_text: &'static str,
+    font_size: f32,
+    preview_px: f32,
+    hex: &'static str,
+    weight: u16,
+    meta: &'static str,
+}
+
+const TEXT_PRESETS: &[TextPresetCard] = &[
+    TextPresetCard {
+        name: "Judul Besar",
+        sample: "JUDUL UTAMA",
+        insert_text: "JUDUL UTAMA",
+        font_size: 84.0,
+        preview_px: 19.0,
+        hex: "#ffffff",
+        weight: 800,
+        meta: "84 px • ExtraBold",
+    },
+    TextPresetCard {
+        name: "Subjudul",
+        sample: "Subjudul banner",
+        insert_text: "Subjudul banner",
+        font_size: 46.0,
+        preview_px: 15.0,
+        hex: "#e4e4e7",
+        weight: 600,
+        meta: "46 px • SemiBold",
+    },
+    TextPresetCard {
+        name: "Teks Isi",
+        sample: "Tulis deskripsi singkat di sini",
+        insert_text: "Tulis deskripsi di sini",
+        font_size: 30.0,
+        preview_px: 12.5,
+        hex: "#a1a1aa",
+        weight: 400,
+        meta: "30 px • Regular",
+    },
+    TextPresetCard {
+        name: "Promo Tag",
+        sample: "DISKON 50%",
+        insert_text: "DISKON 50%",
+        font_size: 44.0,
+        preview_px: 15.5,
+        hex: "#fbbf24",
+        weight: 700,
+        meta: "44 px • Bold",
+    },
+    TextPresetCard {
+        name: "Label Aksen",
+        sample: "KOLEKSI BARU",
+        insert_text: "KOLEKSI BARU",
+        font_size: 28.0,
+        preview_px: 12.5,
+        hex: "#c084fc",
+        weight: 700,
+        meta: "28 px • Bold",
+    },
+    TextPresetCard {
+        name: "Kutipan",
+        sample: "\"Desain yang baik berbicara sendiri.\"",
+        insert_text: "\"Desain yang baik berbicara sendiri.\"",
+        font_size: 36.0,
+        preview_px: 13.5,
+        hex: "#38bdf8",
+        weight: 500,
+        meta: "36 px • Medium",
+    },
+];
+
+pub fn show(ui: &mut egui::Ui, actions: &mut FormaActions) {
+    panel_content(ui, "forma_text_presets_scroll", |ui, avail_w| {
+        let card_w = avail_w.max(160.0);
+        let card_h = 62.0;
+
+        for preset in TEXT_PRESETS {
+            let (rect, resp) =
+                ui.allocate_exact_size(Vec2::new(card_w, card_h), egui::Sense::click());
+            let hovered = resp.hovered();
+            let hover_t = ui.ctx().animate_bool(resp.id, hovered);
+            let bg = theme::lerp_color(theme::CARD, theme::CARD_HOVER, hover_t);
+            let border = theme::lerp_color(theme::BORDER, theme::BORDER_HOVER, hover_t);
+            let painter = ui.painter_at(rect);
+
+            painter.rect(
+                rect,
+                CornerRadius::same(theme::RADIUS_MD),
+                bg,
+                Stroke::new(1.0, border),
+                egui::StrokeKind::Inside,
+            );
+
+            let text_col = parse_hex(preset.hex);
+            let left_x = rect.min.x + 12.0;
+            let max_text_w = (rect.width() - 44.0).max(80.0);
+
+            let sample_galley = painter.layout(
+                preset.sample.to_string(),
+                egui::FontId::proportional(preset.preview_px),
+                text_col,
+                max_text_w,
+            );
+            painter.galley(
+                Pos2::new(left_x, rect.min.y + 11.0),
+                sample_galley,
+                text_col,
+            );
+
+            painter.text(
+                Pos2::new(left_x, rect.max.y - 13.0),
+                egui::Align2::LEFT_CENTER,
+                format!("{} • {}", preset.name, preset.meta),
+                egui::FontId::proportional(10.5),
+                theme::MUTED_FOREGROUND,
+            );
+
+            let plus_rect = Rect::from_center_size(
+                Pos2::new(rect.max.x - 18.0, rect.center().y),
+                Vec2::splat(14.0),
+            );
+            let plus_tint = theme::lerp_color(theme::SUBTLE_FOREGROUND, theme::FORMA_INK, hover_t);
+            Icon::Plus.image(14.0, plus_tint).paint_at(ui, plus_rect);
+
+            if hovered {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                actions.add_text = Some((
+                    preset.name.to_string(),
+                    preset.insert_text.to_string(),
+                    preset.font_size,
+                    preset.hex,
+                    preset.weight,
+                ));
             }
         }
     });
-
-    if let Some(layer) = workspace.selected_layer() {
-        let lid = layer.id;
-        if let RonaBody::Text(doc) = &layer.body {
-            section_card(ui, avail_w, |ui| {
-                ui.label(
-                    RichText::new("Edit Teks Terpilih")
-                        .size(12.0)
-                        .strong()
-                        .color(theme::FOREGROUND),
-                );
-                let mut txt = doc.plain_text();
-                let mut ff = doc.font_family.clone();
-                let mut fsize = doc.font_size;
-                let mut fw = doc.font_weight;
-                let mut it = doc.italic;
-                let mut al = doc.align;
-
-                let t_ch = ui
-                    .add(
-                        egui::TextEdit::multiline(&mut txt)
-                            .desired_rows(2)
-                            .desired_width(avail_w - 28.0),
-                    )
-                    .changed();
-
-                let ff_ch = font_family_picker(
-                    ui,
-                    ("forma_font_family", lid),
-                    avail_w - 28.0,
-                    &mut ff,
-                    &workspace.root.fonts,
-                );
-                if ff_ch {
-                    fw = snap_weight_for_family(&ff, fw);
-                }
-
-                let mut fw_ch = false;
-                let avail_weights = available_font_weights(&ff);
-                let snapped_fw = snap_weight_for_family(&ff, fw);
-                egui::ComboBox::from_id_salt(("forma_font_weight", lid))
-                    .width((avail_w - 28.0).max(120.0))
-                    .selected_text(weight_label(snapped_fw))
-                    .show_ui(ui, |ui| {
-                        for w in &avail_weights {
-                            if ui
-                                .selectable_label(snapped_fw == *w, weight_label(*w))
-                                .clicked()
-                            {
-                                fw = *w;
-                                fw_ch = true;
-                            }
-                        }
-                    });
-
-                let s_ch = stacked_slider_row(ui, "Ukuran Font", &mut fsize, 12.0..=220.0, " px", 0);
-
-                if let Some(cur_hex) = layer_fill_hex(layer) {
-                    if let Some(picked) =
-                        color_picker_field(ui, ("forma_text_fill", lid), "Warna Teks", cur_hex)
-                    {
-                        actions.update_layer_style =
-                            Some((lid, Some(picked), None, None, None, None));
-                    }
-                }
-
-                let mut style_ch = false;
-                ui.horizontal(|ui| {
-                    let is_bold = fw >= 700;
-                    if symbol_button(ui, "B", is_bold, ButtonSize::Small, "Tebal").clicked() {
-                        fw = if is_bold { 400 } else { 700 };
-                        style_ch = true;
-                    }
-                    if symbol_button(ui, "I", it, ButtonSize::Small, "Miring").clicked() {
-                        it = !it;
-                        style_ch = true;
-                    }
-                    ui.separator();
-                    for (lbl, target) in [
-                        ("L", TextAlign::Left),
-                        ("C", TextAlign::Center),
-                        ("R", TextAlign::Right),
-                    ] {
-                        if symbol_button(ui, lbl, al == target, ButtonSize::Small, "Perataan")
-                            .clicked()
-                        {
-                            al = target;
-                            style_ch = true;
-                        }
-                    }
-                });
-
-                if t_ch || ff_ch || fw_ch || s_ch || style_ch {
-                    actions.update_text_layer = Some((lid, txt, ff, fsize, fw, it, al));
-                }
-            });
-        }
-    }
 }

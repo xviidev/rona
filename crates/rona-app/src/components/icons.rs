@@ -76,6 +76,10 @@ pub enum Icon {
     Group,
     Ungroup,
     SquarePen,
+    Magnet,
+    Grid3x3,
+    PenTool,
+    MousePointer,
 }
 
 impl Icon {
@@ -159,6 +163,10 @@ impl Icon {
             Self::Group => egui::include_image!("../../assets/icons/group.svg"),
             Self::Ungroup => egui::include_image!("../../assets/icons/ungroup.svg"),
             Self::SquarePen => egui::include_image!("../../assets/icons/square-pen.svg"),
+            Self::Magnet => egui::include_image!("../../assets/icons/magnet.svg"),
+            Self::Grid3x3 => egui::include_image!("../../assets/icons/grid-3x3.svg"),
+            Self::PenTool => egui::include_image!("../../assets/icons/pen-tool.svg"),
+            Self::MousePointer => egui::include_image!("../../assets/icons/mouse-pointer-2.svg"),
         }
     }
 

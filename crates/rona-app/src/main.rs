@@ -1305,22 +1305,52 @@ impl RonaApp {
             self.import_media(ctx);
         }
         if let Some((name, w, h, hex, rad)) = actions.add_rect {
-            self.forma_workspace.push_undo();
+            self.forma_workspace.push_undo_labeled("Tambah Bentuk");
             self.forma_workspace
                 .add_layer(rona_forma::new_rect_layer(name, w, h, hex, rad));
         }
         if let Some((name, diam, hex)) = actions.add_circle {
-            self.forma_workspace.push_undo();
+            self.forma_workspace.push_undo_labeled("Tambah Lingkaran");
             self.forma_workspace
                 .add_layer(rona_forma::new_circle_layer(name, diam, hex));
         }
         if let Some((name, sides, diam, hex)) = actions.add_polygon {
-            self.forma_workspace.push_undo();
+            self.forma_workspace.push_undo_labeled("Tambah Poligon");
             self.forma_workspace
                 .add_layer(rona_forma::new_polygon_layer(name, sides, diam, hex));
         }
+        if let Some((name, d, cx, cy, w, h, fill_hex, stroke_hex, stroke_w)) = actions.add_path {
+            self.forma_workspace.push_undo_labeled("Gambar Path");
+            let layer = rona_core::Rona::new(
+                rona_core::RonaKind::Layer,
+                name,
+                rona_core::RonaBody::Path {
+                    d: rona_core::Bindable::Static(d),
+                    fill: fill_hex.map(|hex| rona_core::Bindable::Static(rona_core::Paint::Solid(hex))),
+                    stroke: Some(rona_core::StrokeSpec {
+                        paint: rona_core::Paint::Solid(stroke_hex),
+                        width: stroke_w,
+                        line_cap: rona_core::LineCap::Round,
+                        line_join: rona_core::LineJoin::Round,
+                        ..Default::default()
+                    }),
+                    trim_start: 0.0,
+                    trim_end: 1.0,
+                    trim_offset: 0.0,
+                    fill_rule: rona_core::FillRule::NonZero,
+                },
+            )
+            .with_placement(rona_core::RonaPlacement {
+                x: cx,
+                y: cy,
+                width: Some(w),
+                height: Some(h),
+                ..Default::default()
+            });
+            self.forma_workspace.add_layer(layer);
+        }
         if let Some((name, text, size, hex, weight)) = actions.add_text {
-            self.forma_workspace.push_undo();
+            self.forma_workspace.push_undo_labeled("Tambah Teks");
             self.forma_workspace
                 .add_layer(rona_forma::new_text_layer(name, text, size, hex, weight));
         }
@@ -1396,15 +1426,15 @@ impl RonaApp {
             }
         }
         if let Some(lid) = actions.duplicate_layer {
-            self.forma_workspace.push_undo();
+            self.forma_workspace.push_undo_labeled("Gandakan Lapisan");
             self.forma_workspace.duplicate_layer(lid);
         }
         if let Some(lid) = actions.delete_layer {
-            self.forma_workspace.push_undo();
+            self.forma_workspace.push_undo_labeled("Hapus Lapisan");
             self.forma_workspace.delete_layer(lid);
         }
         if let Some((lid, delta)) = actions.reorder_layer {
-            self.forma_workspace.push_undo();
+            self.forma_workspace.push_undo_labeled("Urutkan Lapisan");
             self.forma_workspace.move_layer_order(lid, delta);
         }
         if let Some(lid) = actions.toggle_layer_visible {
@@ -1475,6 +1505,142 @@ impl RonaApp {
                 });
             }
         }
+        if let Some((lid, doc)) = actions.update_text_doc {
+            let ff = doc.font_family.clone();
+            let fw = doc.font_weight;
+            let italic = doc.italic;
+            self.forma_workspace.push_undo_labeled("Ubah Teks");
+            if let Some(page) = self.forma_workspace.active_page_mut() {
+                if let Some(layer) = page.children.iter_mut().find(|l| l.id == lid) {
+                    layer.body = rona_core::RonaBody::Text(doc);
+                }
+            }
+            if !self
+                .forma_workspace
+                .root
+                .fonts
+                .iter()
+                .any(|f| f.family == ff)
+            {
+                self.forma_workspace.root.fonts.push(rona_core::FontSpec {
+                    family: ff,
+                    rel_path: String::new(),
+                    weight: fw,
+                    italic,
+                });
+            }
+        }
+        if let Some((lid, pl)) = actions.set_layer_placement {
+            self.forma_workspace.push_undo_labeled("Ubah Transformasi");
+            if let Some(page) = self.forma_workspace.active_page_mut() {
+                if let Some(layer) = page.children.iter_mut().find(|l| l.id == lid) {
+                    layer.placement = pl;
+                }
+            }
+        }
+        if let Some((lid, fill_paint, opacity, blend, corner_rad, crop)) =
+            actions.set_layer_appearance
+        {
+            self.forma_workspace.push_undo_labeled("Ubah Tampilan");
+            if let Some(page) = self.forma_workspace.active_page_mut() {
+                if let Some(layer) = page.children.iter_mut().find(|l| l.id == lid) {
+                    if let Some(paint) = fill_paint {
+                        match &mut layer.body {
+                            rona_core::RonaBody::Rect { fill, .. }
+                            | rona_core::RonaBody::Circle { fill, .. }
+                            | rona_core::RonaBody::Ellipse { fill, .. }
+                            | rona_core::RonaBody::Polygon { fill, .. }
+                            | rona_core::RonaBody::Path { fill, .. } => {
+                                *fill = Some(rona_core::Bindable::Static(paint));
+                            }
+                            rona_core::RonaBody::Text(doc) => {
+                                doc.fill = paint;
+                            }
+                            _ => {}
+                        }
+                    }
+                    layer.style.opacity = opacity.clamp(0.0, 1.0);
+                    layer.style.blend_mode = blend;
+                    layer.style.corner_radius = corner_rad;
+                    layer.style.crop = crop;
+                    match &mut layer.body {
+                        rona_core::RonaBody::Rect { corner_radius, .. }
+                        | rona_core::RonaBody::Image { corner_radius, .. } => {
+                            *corner_radius = corner_rad;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if let Some((lid, ds, is_sh, st)) = actions.set_layer_shadows_stroke {
+            self.forma_workspace.push_undo_labeled("Ubah Bayangan & Garis");
+            if let Some(page) = self.forma_workspace.active_page_mut() {
+                if let Some(layer) = page.children.iter_mut().find(|l| l.id == lid) {
+                    layer.style.drop_shadows = ds.into_iter().collect();
+                    layer.style.inner_shadows = is_sh.into_iter().collect();
+                    match &mut layer.body {
+                        rona_core::RonaBody::Rect { .. }
+                        | rona_core::RonaBody::Circle { .. }
+                        | rona_core::RonaBody::Ellipse { .. }
+                        | rona_core::RonaBody::Polygon { .. }
+                        | rona_core::RonaBody::Path { .. }
+                        | rona_core::RonaBody::Text(_) => {
+                            rona_forma::set_layer_stroke(layer, st);
+                        }
+                        _ => {
+                            layer.style.strokes = st.into_iter().collect();
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((lid, radius)) = actions.set_layer_blur {
+            self.forma_workspace.push_undo();
+            if let Some(page) = self.forma_workspace.active_page_mut() {
+                if let Some(layer) = page.children.iter_mut().find(|l| l.id == lid) {
+                    layer
+                        .style
+                        .filters
+                        .retain(|f| !matches!(f, rona_core::FilterEffect::Blur { .. }));
+                    if radius > 0.05 {
+                        layer
+                            .style
+                            .filters
+                            .push(rona_core::FilterEffect::Blur { radius });
+                    }
+                }
+            }
+        }
+        if let Some((lid, adj)) = actions.set_layer_color_adjust {
+            self.forma_workspace.push_undo_labeled("Sesuaikan Warna");
+            if let Some(page) = self.forma_workspace.active_page_mut() {
+                if let Some(layer) = page.children.iter_mut().find(|l| l.id == lid) {
+                    layer
+                        .style
+                        .set_color_adjust(if adj.is_neutral() { None } else { Some(adj) });
+                }
+            }
+        }
+        if let Some((lid, name, visible, locked)) = actions.set_layer_meta {
+            self.forma_workspace.push_undo();
+            if let Some(page) = self.forma_workspace.active_page_mut() {
+                if let Some(layer) = page.children.iter_mut().find(|l| l.id == lid) {
+                    layer.name = name;
+                    layer.timing.visible = visible;
+                    layer.timing.locked = locked;
+                }
+            }
+        }
+        if let Some(name) = actions.set_page_name {
+            self.forma_workspace.push_undo();
+            if let Some(page) = self.forma_workspace.active_page_mut() {
+                page.name = name;
+            }
+        }
+        if actions.toggle_snap {
+            self.forma_workspace.snap_enabled = !self.forma_workspace.snap_enabled;
+        }
         if let Some((key, val)) = actions.set_forma_input {
             self.forma_workspace.set_input_value(key, val);
         }
@@ -1540,6 +1706,70 @@ impl RonaApp {
                         self.status_text = "Proyek Forma dibuka".into();
                     }
                     Err(e) => self.status_text = format!("Gagal membuka .rona: {e}"),
+                }
+            }
+        }
+        if actions.run_export {
+            let settings = self.forma_ui.export_settings;
+            let path_map: HashMap<Uuid, PathBuf> = self
+                .assets
+                .iter()
+                .map(|(id, asset)| (*id, asset.source_path.clone()))
+                .collect();
+            match settings.scope {
+                rona_forma::FormaExportScope::ActivePage => {
+                    let ext = settings.format.extension();
+                    let label = settings.format.label();
+                    let default_name = format!("{}.{}", self.forma_workspace.root.name, ext);
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_file_name(&default_name)
+                        .add_filter(label, &[ext])
+                        .save_file()
+                    {
+                        match rona_forma::export_page_to_path(
+                            &self.forma_workspace,
+                            self.forma_workspace.active_page_idx,
+                            settings,
+                            &path_map,
+                            &self.reel_ui.elements,
+                            &path,
+                        ) {
+                            Ok((w, h)) => {
+                                self.status_text = format!(
+                                    "Diekspor {} ({}×{}) ke {:?}",
+                                    label,
+                                    w,
+                                    h,
+                                    path.file_name().unwrap_or_default()
+                                );
+                            }
+                            Err(e) => self.status_text = format!("Gagal ekspor {label}: {e}"),
+                        }
+                    }
+                }
+                rona_forma::FormaExportScope::AllPages => {
+                    if let Some(dir) = rfd::FileDialog::new()
+                        .set_title("Pilih folder tujuan ekspor semua halaman")
+                        .pick_folder()
+                    {
+                        match rona_forma::export_all_pages_to_dir(
+                            &self.forma_workspace,
+                            settings,
+                            &path_map,
+                            &self.reel_ui.elements,
+                            &dir,
+                        ) {
+                            Ok(paths) => {
+                                self.status_text = format!(
+                                    "{} halaman berhasil diekspor ({}) ke {:?}",
+                                    paths.len(),
+                                    settings.format.label(),
+                                    dir.file_name().unwrap_or_default()
+                                );
+                            }
+                            Err(e) => self.status_text = format!("Gagal ekspor semua halaman: {e}"),
+                        }
+                    }
                 }
             }
         }

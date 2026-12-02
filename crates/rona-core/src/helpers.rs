@@ -344,6 +344,10 @@ pub fn node_bounds(node: &Rona) -> (f32, f32) {
             node.placement.width.unwrap_or(*width),
             node.placement.height.unwrap_or(*height),
         ),
+        RonaBody::Path { .. } => (
+            node.placement.width.unwrap_or(240.0),
+            node.placement.height.unwrap_or(240.0),
+        ),
         RonaBody::ComponentRef { .. } => (
             node.placement.width.unwrap_or(360.0),
             node.placement.height.unwrap_or(360.0),
@@ -358,7 +362,8 @@ pub fn set_node_fill_hex(node: &mut Rona, hex: &str) {
         RonaBody::Rect { fill, .. }
         | RonaBody::Circle { fill, .. }
         | RonaBody::Ellipse { fill, .. }
-        | RonaBody::Polygon { fill, .. } => *fill = Some(Bindable::Static(paint)),
+        | RonaBody::Polygon { fill, .. }
+        | RonaBody::Path { fill, .. } => *fill = Some(Bindable::Static(paint)),
         RonaBody::Text(doc) => doc.fill = paint,
         _ => {}
     }
@@ -369,7 +374,8 @@ pub fn node_fill_hex(node: &Rona) -> Option<&str> {
         RonaBody::Rect { fill, .. }
         | RonaBody::Circle { fill, .. }
         | RonaBody::Ellipse { fill, .. }
-        | RonaBody::Polygon { fill, .. } => fill.as_ref().map(|f| f.fallback().primary_hex()),
+        | RonaBody::Polygon { fill, .. }
+        | RonaBody::Path { fill, .. } => fill.as_ref().map(|f| f.fallback().primary_hex()),
         RonaBody::Text(doc) => Some(doc.fill.primary_hex()),
         _ => None,
     }
@@ -380,7 +386,8 @@ pub fn set_node_stroke(node: &mut Rona, stroke_spec: Option<StrokeSpec>) {
         RonaBody::Rect { stroke, .. }
         | RonaBody::Circle { stroke, .. }
         | RonaBody::Ellipse { stroke, .. }
-        | RonaBody::Polygon { stroke, .. } => *stroke = stroke_spec,
+        | RonaBody::Polygon { stroke, .. }
+        | RonaBody::Path { stroke, .. } => *stroke = stroke_spec,
         RonaBody::Text(doc) => doc.stroke = stroke_spec,
         _ => {}
     }
@@ -392,6 +399,7 @@ pub fn node_stroke(node: &Rona) -> Option<&StrokeSpec> {
         | RonaBody::Circle { stroke, .. }
         | RonaBody::Ellipse { stroke, .. }
         | RonaBody::Polygon { stroke, .. } => stroke.as_ref(),
+        RonaBody::Path { stroke, .. } => stroke.as_ref(),
         RonaBody::Text(doc) => doc.stroke.as_ref(),
         _ => None,
     }

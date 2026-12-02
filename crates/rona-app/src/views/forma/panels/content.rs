@@ -1,17 +1,15 @@
 use crate::components::color_picker::color_picker_field;
 use crate::components::input::rich_text_input_editor;
-use crate::components::panel::panel_title;
+use crate::components::panel::{panel_content, panel_section};
 use crate::components::typography::font_family_picker;
 use crate::state::{FormaActions, MediaItemUi};
 use crate::theme;
-use crate::views::forma::panels::section_card;
 use egui::{RichText, Stroke, Vec2};
 use rona_core::{InputDef, InputKind, RonaBody};
 use rona_forma::{page_spec, FormaWorkspace, CANVAS_PRESETS};
 
 pub fn show(
     ui: &mut egui::Ui,
-    avail_w: f32,
     workspace: &FormaWorkspace,
     media_items: &[MediaItemUi],
     actions: &mut FormaActions,
@@ -21,146 +19,168 @@ pub fn show(
     };
     let (pw, ph, bg_hex) = page_spec(page);
 
-    // 1. Auto-Generated Data Form Panel from `InputDef` (active page + workspace root)
-    let mut all_inputs: Vec<&InputDef> = Vec::new();
-    for inp in &page.inputs {
-        if !all_inputs.iter().any(|existing| existing.key == inp.key) {
-            all_inputs.push(inp);
+    panel_content(ui, ("forma_content_scroll", page.id), |ui, avail_w| {
+        // 1. Auto-Generated Data Form Panel from `InputDef` (active page + workspace root)
+        let mut all_inputs: Vec<&InputDef> = Vec::new();
+        for inp in &page.inputs {
+            if !all_inputs.iter().any(|existing| existing.key == inp.key) {
+                all_inputs.push(inp);
+            }
         }
-    }
-    for inp in &workspace.root.inputs {
-        if !all_inputs.iter().any(|existing| existing.key == inp.key) {
-            all_inputs.push(inp);
-        }
-    }
-
-    if !all_inputs.is_empty() {
-        let eff_inputs = workspace.effective_inputs();
-        let mut group_order: Vec<&str> = Vec::new();
-        for inp in &all_inputs {
-            let g = inp
-                .group
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("Data Template");
-            if !group_order.contains(&g) {
-                group_order.push(g);
+        for inp in &workspace.root.inputs {
+            if !all_inputs.iter().any(|existing| existing.key == inp.key) {
+                all_inputs.push(inp);
             }
         }
 
-        for group_name in group_order {
-            section_card(ui, avail_w, |ui| {
-                panel_title(ui, group_name);
-                for inp in all_inputs.iter().copied().filter(|i| {
-                    i.group
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or("Data Template")
-                        == group_name
-                }) {
-                    let cur_val = eff_inputs
-                        .get(&inp.key)
-                        .unwrap_or(&inp.default_value);
-                    render_input_control(
-                        ui,
-                        avail_w,
-                        workspace,
-                        media_items,
-                        inp,
-                        cur_val,
-                        actions,
-                    );
+        if !all_inputs.is_empty() {
+            let eff_inputs = workspace.effective_inputs();
+            let mut group_order: Vec<&str> = Vec::new();
+            for inp in &all_inputs {
+                let g = inp
+                    .group
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("Data Template");
+                if !group_order.contains(&g) {
+                    group_order.push(g);
                 }
-            });
+            }
+
+            for group_name in group_order {
+                panel_section(
+                    ui,
+                    ("forma_inp_grp", group_name),
+                    group_name,
+                    true,
+                    |_| {},
+                    |ui| {
+                        for inp in all_inputs.iter().copied().filter(|i| {
+                            i.group
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or("Data Template")
+                                == group_name
+                        }) {
+                            let cur_val = eff_inputs
+                                .get(&inp.key)
+                                .unwrap_or(&inp.default_value);
+                            render_input_control(
+                                ui,
+                                avail_w + 28.0,
+                                workspace,
+                                media_items,
+                                inp,
+                                cur_val,
+                                actions,
+                            );
+                        }
+                    },
+                );
+            }
         }
-    }
 
-    // 2. Quick-Edit Teks Lapisan Halaman Aktif
-    let text_layers: Vec<_> = page
-        .children
-        .iter()
-        .filter_map(|layer| match &layer.body {
-            RonaBody::Text(doc) => Some((layer.id, layer.name.as_str(), doc)),
-            _ => None,
-        })
-        .collect();
+        // 2. Quick-Edit Teks Lapisan Halaman Aktif
+        let text_layers: Vec<_> = page
+            .children
+            .iter()
+            .filter_map(|layer| match &layer.body {
+                RonaBody::Text(doc) => Some((layer.id, layer.name.as_str(), doc)),
+                _ => None,
+            })
+            .collect();
 
-    if !text_layers.is_empty() {
-        section_card(ui, avail_w, |ui| {
-            panel_title(ui, "Edit Cepat Teks Halaman");
-            for (lid, lname, doc) in text_layers {
+        if !text_layers.is_empty() {
+            panel_section(
+                ui,
+                (page.id, "forma_quick_texts"),
+                "Edit Cepat Teks Halaman",
+                true,
+                |_| {},
+                |ui| {
+                    for (lid, lname, doc) in text_layers {
+                        ui.label(
+                            RichText::new(lname)
+                                .size(11.0)
+                                .color(theme::MUTED_FOREGROUND),
+                        );
+                        let mut txt = doc.plain_text();
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut txt)
+                                .id_salt(("forma_quick_text", lid))
+                                .desired_width(avail_w),
+                        );
+                        if resp.changed() {
+                            actions.update_text_layer = Some((
+                                lid,
+                                txt,
+                                doc.font_family.clone(),
+                                doc.font_size,
+                                doc.font_weight,
+                                doc.italic,
+                                doc.align,
+                            ));
+                        }
+                    }
+                },
+            );
+        }
+
+        // 3. Pengaturan Halaman (Warna Latar & Preset Ukuran Kanvas)
+        panel_section(
+            ui,
+            (page.id, "forma_content_page_spec"),
+            "Pengaturan Halaman",
+            true,
+            |_| {},
+            |ui| {
+                if let Some(picked_bg) =
+                    color_picker_field(ui, "forma_page_bg", "Warna Latar", bg_hex)
+                {
+                    actions.set_page_spec = Some((pw, ph, picked_bg));
+                }
+
+                ui.add_space(4.0);
                 ui.label(
-                    RichText::new(lname)
-                        .size(11.0)
+                    RichText::new("Preset Ukuran Kanvas")
+                        .size(11.5)
                         .color(theme::MUTED_FOREGROUND),
                 );
-                let mut txt = doc.plain_text();
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut txt)
-                        .id_salt(("forma_quick_text", lid))
-                        .desired_width(avail_w - 28.0),
-                );
-                if resp.changed() {
-                    actions.update_text_layer = Some((
-                        lid,
-                        txt,
-                        doc.font_family.clone(),
-                        doc.font_size,
-                        doc.font_weight,
-                        doc.italic,
-                        doc.align,
-                    ));
+                for &(label, w, h) in CANVAS_PRESETS {
+                    let active = w == pw && h == ph;
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(label).size(11.5).color(if active {
+                                theme::FORMA_INK
+                            } else {
+                                theme::FOREGROUND
+                            }))
+                            .fill(if active {
+                                theme::FORMA_SURFACE
+                            } else {
+                                theme::INPUT
+                            })
+                            .stroke(Stroke::new(
+                                1.0,
+                                if active {
+                                    theme::FORMA_INK
+                                } else {
+                                    theme::BORDER
+                                },
+                            ))
+                            .min_size(Vec2::new(avail_w, 28.0)),
+                        )
+                        .clicked()
+                    {
+                        actions.set_page_spec = Some((w, h, bg_hex.to_string()));
+                    }
                 }
-            }
-        });
-    }
-
-    // 3. Pengaturan Halaman (Warna Latar & Preset Ukuran Kanvas)
-    section_card(ui, avail_w, |ui| {
-        panel_title(ui, "Pengaturan Halaman");
-        if let Some(picked_bg) = color_picker_field(ui, "forma_page_bg", "Warna Latar", bg_hex) {
-            actions.set_page_spec = Some((pw, ph, picked_bg));
-        }
-
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new("Preset Ukuran Kanvas")
-                .size(11.5)
-                .color(theme::MUTED_FOREGROUND),
+            },
         );
-        for &(label, w, h) in CANVAS_PRESETS {
-            let active = w == pw && h == ph;
-            if ui
-                .add(
-                    egui::Button::new(RichText::new(label).size(11.5).color(if active {
-                        theme::FORMA_INK
-                    } else {
-                        theme::FOREGROUND
-                    }))
-                    .fill(if active {
-                        theme::FORMA_SURFACE
-                    } else {
-                        theme::INPUT
-                    })
-                    .stroke(Stroke::new(
-                        1.0,
-                        if active {
-                            theme::FORMA_INK
-                        } else {
-                            theme::BORDER
-                        },
-                    ))
-                    .min_size(Vec2::new(avail_w - 28.0, 28.0)),
-                )
-                .clicked()
-            {
-                actions.set_page_spec = Some((w, h, bg_hex.to_string()));
-            }
-        }
     });
 }
 
-fn render_input_control(
+pub(crate) fn render_input_control(
     ui: &mut egui::Ui,
     avail_w: f32,
     workspace: &FormaWorkspace,

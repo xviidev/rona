@@ -293,6 +293,7 @@ pub enum FormaSection {
     Shapes,
     Layers,
     Projects,
+    Export,
 }
 
 impl FormaSection {
@@ -305,8 +306,26 @@ impl FormaSection {
             Self::Shapes => "Bentuk",
             Self::Layers => "Lapisan",
             Self::Projects => "Proyek",
+            Self::Export => "Ekspor",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FormaCanvasTool {
+    #[default]
+    Select,
+    Pen,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FormaPenNode {
+    /// Koordinat titik jangkar relatif terhadap pusat kanvas (px).
+    pub pos: [f32; 2],
+    /// Handle masuk (cubic Bezier) relatif terhadap `pos` — independen agar sudut lancip tidak meluruskan kurva sebelumnya.
+    pub handle_in: Option<[f32; 2]>,
+    /// Handle keluar (cubic Bezier) relatif terhadap `pos`.
+    pub handle_out: Option<[f32; 2]>,
 }
 
 pub struct FormaUiState {
@@ -314,6 +333,12 @@ pub struct FormaUiState {
     pub panel_open: bool,
     pub canvas_zoom: f32,
     pub canvas_pan: egui::Vec2,
+    pub show_grid: bool,
+    pub active_tool: FormaCanvasTool,
+    pub pen_nodes: Vec<FormaPenNode>,
+    pub pen_redo_nodes: Vec<FormaPenNode>,
+    pub pen_sharp_mode: bool,
+    pub export_settings: rona_forma::FormaExportSettings,
 }
 
 impl Default for FormaUiState {
@@ -323,6 +348,12 @@ impl Default for FormaUiState {
             panel_open: true,
             canvas_zoom: 1.0,
             canvas_pan: egui::Vec2::ZERO,
+            show_grid: false,
+            active_tool: FormaCanvasTool::Select,
+            pen_nodes: Vec::new(),
+            pen_redo_nodes: Vec::new(),
+            pen_sharp_mode: false,
+            export_settings: rona_forma::FormaExportSettings::default(),
         }
     }
 }
@@ -333,6 +364,7 @@ pub struct FormaActions {
     pub undo: bool,
     pub redo: bool,
     pub export_png: bool,
+    pub run_export: bool,
     pub save_rona: bool,
     pub open_rona: bool,
     pub new_project: bool,
@@ -342,6 +374,8 @@ pub struct FormaActions {
     pub add_rect: Option<(String, f32, f32, &'static str, f32)>,
     pub add_circle: Option<(String, f32, &'static str)>,
     pub add_polygon: Option<(String, u32, f32, &'static str)>,
+    /// `(name, svg_d, cx, cy, width, height, fill_hex_opt, stroke_hex, stroke_width)`
+    pub add_path: Option<(String, String, f32, f32, f32, f32, Option<String>, String, f32)>,
     pub add_text: Option<(String, String, f32, &'static str, u16)>,
     pub add_image: Option<Uuid>,
     pub add_element: Option<Uuid>,
@@ -364,10 +398,38 @@ pub struct FormaActions {
     )>,
     /// `(layer_id, text, font_family, font_size, font_weight, italic, align)`
     pub update_text_layer: Option<(Uuid, String, String, f32, u16, bool, rona_core::TextAlign)>,
+    /// Memperbarui seluruh dokumen teks (tipografi, gradien, latar, garis tepi, wrap).
+    pub update_text_doc: Option<(Uuid, rona_core::TextDoc)>,
+    /// Memperbarui seluruh transformasi placement layer (posisi, skala, rotasi, skew, anchor, flip, align).
+    pub set_layer_placement: Option<(Uuid, rona_core::RonaPlacement)>,
+    /// `(layer_id, fill_paint, opacity, blend_mode, corner_radius, crop)`
+    pub set_layer_appearance: Option<(
+        Uuid,
+        Option<rona_core::Paint>,
+        f32,
+        rona_core::BlendMode,
+        [f32; 4],
+        Option<rona_core::CropRect>,
+    )>,
+    /// `(layer_id, drop_shadow, inner_shadow, stroke)`
+    pub set_layer_shadows_stroke: Option<(
+        Uuid,
+        Option<rona_core::DropShadow>,
+        Option<rona_core::InnerShadow>,
+        Option<rona_core::StrokeSpec>,
+    )>,
+    /// `(layer_id, blur_radius)`
+    pub set_layer_blur: Option<(Uuid, f32)>,
+    /// `(layer_id, color_adjust)`
+    pub set_layer_color_adjust: Option<(Uuid, rona_core::ColorAdjust)>,
+    /// `(layer_id, name, visible, locked)`
+    pub set_layer_meta: Option<(Uuid, String, bool, bool)>,
+    pub set_page_name: Option<String>,
     pub set_page_spec: Option<(u32, u32, String)>,
     pub select_page: Option<usize>,
     pub add_page: bool,
     pub duplicate_page: bool,
     pub delete_page: Option<usize>,
     pub set_forma_input: Option<(String, serde_json::Value)>,
+    pub toggle_snap: bool,
 }
