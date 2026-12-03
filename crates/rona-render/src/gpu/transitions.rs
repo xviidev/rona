@@ -1,50 +1,54 @@
+use super::copy_tex;
 use super::pool::{SLOT_CUSTOM_TR, SLOT_TRANSITION, UNIFORM_STRIDE};
 use super::GpuEngine;
 use rona_core::{BlendMode, FilterEffect, TransitionKind};
 
 impl GpuEngine {
-    /// Saves `accum_buf` into `tr_save_buf` in VRAM before rendering transition clips A/B.
+    /// Saves `accum` into `tr_save_tex` in VRAM before rendering transition clips A/B.
     pub(crate) fn gpu_accum_save_for_transition(&self, width: u32, height: u32) -> Result<(), String> {
         let w = width.max(1);
         let h = height.max(1);
-        let needed = (w as u64) * (h as u64) * 4;
         let _op = self.lock_op();
-        self.ensure_pool(needed)?;
+        self.ensure_pool(w, h)?;
         let mut guard = self
             .pool
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
         let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
-        pool.ensure_tr_save_buf(&self.device);
-        let save_buf = pool.tr_save_buf.as_ref().unwrap();
+        pool.ensure_tr_save_tex(&self.device);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("rona_tr_save_accum_enc"),
             });
-        encoder.copy_buffer_to_buffer(&pool.accum_buf, 0, save_buf, 0, needed);
+        copy_tex(
+            &mut encoder,
+            &pool.current_accum().tex,
+            &pool.tr_save_tex.as_ref().unwrap().tex,
+            w,
+            h,
+        );
         self.queue.submit(Some(encoder.finish()));
         Ok(())
     }
 
-    /// Restores `accum_buf` from `tr_save_buf` in VRAM after rendering transition clips A/B.
+    /// Restores `accum` from `tr_save_tex` in VRAM after rendering transition clips A/B.
     pub(crate) fn gpu_accum_restore_after_transition(&self, width: u32, height: u32) -> Result<(), String> {
         let w = width.max(1);
         let h = height.max(1);
-        let needed = (w as u64) * (h as u64) * 4;
         let _op = self.lock_op();
         let guard = self
             .pool
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
         let pool = guard.as_ref().ok_or("GPU surface pool missing")?;
-        let save_buf = pool.tr_save_buf.as_ref().ok_or("tr_save_buf missing")?;
+        let save_tex = pool.tr_save_tex.as_ref().ok_or("tr_save_tex missing")?;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("rona_tr_restore_accum_enc"),
             });
-        encoder.copy_buffer_to_buffer(save_buf, 0, &pool.accum_buf, 0, needed);
+        copy_tex(&mut encoder, &save_tex.tex, &pool.current_accum().tex, w, h);
         self.queue.submit(Some(encoder.finish()));
         Ok(())
     }
@@ -59,23 +63,40 @@ impl GpuEngine {
     ) -> Result<(), String> {
         let w = width.max(1);
         let h = height.max(1);
-        let needed = (w as u64) * (h as u64) * 4;
-        if rgba.len() < needed as usize {
+        let needed = (w as usize) * (h as usize) * 4;
+        if rgba.len() < needed {
             return Err("Transition slot RGBA buffer too small".to_string());
         }
         let _op = self.lock_op();
-        self.ensure_pool(needed)?;
+        self.ensure_pool(w, h)?;
         let guard = self
             .pool
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
         let pool = guard.as_ref().ok_or("GPU surface pool missing")?;
-        let dst = if is_a { &pool.scratch_a } else { &pool.scratch_b };
-        self.queue.write_buffer(dst, 0, &rgba[..needed as usize]);
+        let dst = if is_a {
+            &pool.scratch_a.tex
+        } else {
+            &pool.scratch_b.tex
+        };
+        self.queue.write_texture(
+            dst.as_image_copy(),
+            &rgba[..needed],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
         Ok(())
     }
 
-    /// Copies current `accum_buf` into `scratch_a` (is_a=true) or `scratch_b` (is_a=false) in VRAM.
+    /// Copies current `accum` into `scratch_a` (is_a=true) or `scratch_b` (is_a=false) in VRAM.
     pub(crate) fn gpu_transition_capture_accum_to_slot(
         &self,
         is_a: bool,
@@ -84,21 +105,24 @@ impl GpuEngine {
     ) -> Result<(), String> {
         let w = width.max(1);
         let h = height.max(1);
-        let needed = (w as u64) * (h as u64) * 4;
         let _op = self.lock_op();
-        self.ensure_pool(needed)?;
+        self.ensure_pool(w, h)?;
         let guard = self
             .pool
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
         let pool = guard.as_ref().ok_or("GPU surface pool missing")?;
-        let dst = if is_a { &pool.scratch_a } else { &pool.scratch_b };
+        let dst = if is_a {
+            &pool.scratch_a.tex
+        } else {
+            &pool.scratch_b.tex
+        };
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("rona_tr_capture_accum_enc"),
             });
-        encoder.copy_buffer_to_buffer(&pool.accum_buf, 0, dst, 0, needed);
+        copy_tex(&mut encoder, &pool.current_accum().tex, dst, w, h);
         self.queue.submit(Some(encoder.finish()));
         Ok(())
     }
@@ -114,27 +138,30 @@ impl GpuEngine {
     ) -> Result<(), String> {
         let w = width.max(1);
         let h = height.max(1);
-        let needed = (w as u64) * (h as u64) * 4;
         let _op = self.lock_op();
-        self.ensure_pool(needed)?;
+        self.ensure_pool(w, h)?;
         let guard = self
             .pool
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
         let pool = guard.as_ref().ok_or("GPU surface pool missing")?;
-        let dst = if is_a { &pool.scratch_a } else { &pool.scratch_b };
+        let dst = if is_a {
+            &pool.scratch_a.tex
+        } else {
+            &pool.scratch_b.tex
+        };
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("rona_tr_render_scene_enc"),
             });
-        self.encode_vello_into_pixel_buf(&mut encoder, pool, scene, w, h, base_color)?;
-        encoder.copy_buffer_to_buffer(&pool.pixel_buf, 0, dst, 0, needed);
+        self.encode_vello_into_pixel_tex(&mut encoder, pool, scene, w, h, base_color)?;
+        copy_tex(&mut encoder, &pool.pixel_tex.tex, dst, w, h);
         self.queue.submit(Some(encoder.finish()));
         Ok(())
     }
 
-    /// Uploads raw A/B buffers and executes GPU transition directly into `accum_buf`.
+    /// Uploads raw A/B buffers and executes GPU transition directly into `accum`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn gpu_accum_composite_transition(
         &self,
@@ -152,8 +179,8 @@ impl GpuEngine {
     ) -> Result<(), String> {
         let w = width.max(1);
         let h = height.max(1);
-        let needed = (w as u64) * (h as u64) * 4;
-        if buf_a.len() < needed as usize || buf_b.len() < needed as usize {
+        let needed = (w as usize) * (h as usize) * 4;
+        if buf_a.len() < needed || buf_b.len() < needed {
             return Err("Transition buffer too small".to_string());
         }
         self.gpu_transition_upload_slot_rgba(true, buf_a, w, h)?;
@@ -172,7 +199,8 @@ impl GpuEngine {
     }
 
     /// Executes transition compute shader directly from `scratch_a` (clip A) and `scratch_b` (clip B)
-    /// in VRAM, applies `post_filters`, and composites into `accum_buf` (zero CPU readback).
+    /// in VRAM, applies `post_filters`, and composites into `accum` (zero CPU readback).
+    /// Legacy `CustomWgsl` transitions run seamlessly via the `texture <-> buffer` compatibility bridge.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn gpu_accum_composite_transition_from_vram(
         &self,
@@ -188,7 +216,6 @@ impl GpuEngine {
     ) -> Result<(), String> {
         let w = width.max(1);
         let h = height.max(1);
-        let needed = (w as u64) * (h as u64) * 4;
 
         let custom_direct = kind == TransitionKind::CustomWgsl
             && custom_wgsl.is_some_and(|s| s.contains("@binding(3)"));
@@ -215,12 +242,16 @@ impl GpuEngine {
         };
 
         let _op = self.lock_op();
-        self.ensure_pool(needed)?;
+        self.ensure_pool(w, h)?;
         let mut guard = self
             .pool
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
         let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
+
+        if custom_pipe_opt.is_some() || custom_1buf.is_some() {
+            pool.ensure_custom_bridge_buffers(&self.device);
+        }
 
         let tr_off = SLOT_TRANSITION * UNIFORM_STRIDE;
         let kind_id: f32 = match kind {
@@ -242,78 +273,91 @@ impl GpuEngine {
         self.queue
             .write_buffer(&pool.extra_buf, tr_off, bytemuck::cast_slice(&extra));
 
-        let (bgl, pipe, has_src_a): (&wgpu::BindGroupLayout, &wgpu::ComputePipeline, bool) =
-            if let Some((has_a, ref custom)) = custom_pipe_opt {
-                (&custom.0, &custom.1, has_a)
-            } else {
-                (&self.pipelines.transition.0, &self.pipelines.transition.1, true)
-            };
-
-        let bg_entries_5 = [
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: pool.pixel_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &pool.param_buf,
-                    offset: tr_off,
-                    size: std::num::NonZeroU64::new(16),
-                }),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &pool.extra_buf,
-                    offset: tr_off,
-                    size: std::num::NonZeroU64::new(64),
-                }),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: pool.scratch_b.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: pool.scratch_a.as_entire_binding(),
-            },
-        ];
-        let owned_bg = if std::ptr::eq(bgl, &self.pipelines.transition.0) && has_src_a {
-            None
-        } else {
-            let entries_slice: &[wgpu::BindGroupEntry<'_>] = if has_src_a {
-                &bg_entries_5
-            } else {
-                &bg_entries_5[..4]
-            };
-            Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("rona_accum_tr_bg"),
-                layout: bgl,
-                entries: entries_slice,
-            }))
-        };
-        let bg: &wgpu::BindGroup = owned_bg.as_ref().unwrap_or(&pool.bg_transition);
-
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("rona_accum_tr_enc"),
             });
-        if !has_src_a {
-            encoder.copy_buffer_to_buffer(&pool.scratch_a, 0, &pool.pixel_buf, 0, needed);
-        }
-        {
+
+        if let Some((has_src_a, custom)) = custom_pipe_opt {
+            // Custom WGSL transition via texture <-> buffer bridge
+            let buf_a = pool.custom_buf_a.as_ref().unwrap();
+            let buf_b = pool.custom_buf_b.as_ref().unwrap();
+            let buf_out = pool.custom_buf_out.as_ref().unwrap();
+            self.encode_tex_to_buf(&mut encoder, pool, &pool.scratch_a.view, buf_a, w, h);
+            self.encode_tex_to_buf(&mut encoder, pool, &pool.scratch_b.view, buf_b, w, h);
+            let out_binding_buf = if has_src_a { buf_out } else { buf_a };
+            let bg_entries_5 = [
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: out_binding_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &pool.param_buf,
+                        offset: tr_off,
+                        size: std::num::NonZeroU64::new(16),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &pool.extra_buf,
+                        offset: tr_off,
+                        size: std::num::NonZeroU64::new(64),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: buf_b.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: buf_a.as_entire_binding(),
+                },
+            ];
+            let entries_slice = if has_src_a {
+                &bg_entries_5[..]
+            } else {
+                &bg_entries_5[..4]
+            };
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("rona_accum_tr_custom_bg"),
+                layout: &custom.0,
+                entries: entries_slice,
+            });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("rona_accum_tr_custom_pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&custom.1);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+            }
+            self.encode_buf_to_straight_tex(
+                &mut encoder,
+                pool,
+                out_binding_buf,
+                &pool.pixel_tex.view,
+                w,
+                h,
+            );
+        } else {
+            // Native 2D wgpu::Texture transition shader
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("rona_accum_tr_pass"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(pipe);
-            pass.set_bind_group(0, bg, &[]);
+            pass.set_pipeline(&self.pipelines.transition.1);
+            pass.set_bind_group(0, &pool.bg_transition, &[]);
             pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
         }
 
         if let Some((has_extra, custom_pipe)) = custom_1buf {
+            let buf_a = pool.custom_buf_a.as_ref().unwrap();
+            self.encode_tex_to_buf(&mut encoder, pool, &pool.pixel_tex.view, buf_a, w, h);
             let c_off = SLOT_CUSTOM_TR * UNIFORM_STRIDE;
             let c_params: [f32; 4] = [w as f32, h as f32, 0.0, progress.clamp(0.0, 1.0)];
             self.queue
@@ -321,7 +365,7 @@ impl GpuEngine {
             let mut bg_entries = vec![
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: pool.pixel_buf.as_entire_binding(),
+                    resource: buf_a.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -347,17 +391,20 @@ impl GpuEngine {
                 layout: &custom_pipe.0,
                 entries: &bg_entries,
             });
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("rona_accum_tr_custom_1buf_pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&custom_pipe.1);
-            pass.set_bind_group(0, &c_bg, &[]);
-            pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("rona_accum_tr_custom_1buf_pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&custom_pipe.1);
+                pass.set_bind_group(0, &c_bg, &[]);
+                pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+            }
+            self.encode_buf_to_straight_tex(&mut encoder, pool, buf_a, &pool.pixel_tex.view, w, h);
         }
 
         if !post_filters.is_empty() {
-            self.encode_filters_in_place(&mut encoder, pool, w, h, needed, post_filters);
+            self.encode_filters_in_place(&mut encoder, pool, w, h, post_filters);
         }
         self.encode_composite_pixel_over_accum(
             &mut encoder,

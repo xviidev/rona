@@ -2426,9 +2426,9 @@ impl VideoExporter {
 
         // Pipeline 3-tahap konkuren (Decode -> Render -> Writer) via bounded sync_channel(4).
         let (render_tx, render_rx) =
-            std::sync::mpsc::sync_channel::<(u32, rona_core::RenderPlan, PreSampledFrames)>(4);
+            std::sync::mpsc::sync_channel::<(u32, rona_core::RenderPlan, PreSampledFrames)>(8);
         let (encode_tx, encode_rx) =
-            std::sync::mpsc::sync_channel::<Result<Vec<u8>, ExportError>>(4);
+            std::sync::mpsc::sync_channel::<Result<Vec<u8>, ExportError>>(8);
 
         let font_bufs_shared = Arc::new(load_workspace_fonts(workspace));
         let ws_decode = workspace.clone();
@@ -3528,6 +3528,8 @@ impl ClipFrameReader {
             cmd.arg("-t").arg(format!("{:.3}", src_dur));
         }
         let mut child = cmd
+            .arg("-threads")
+            .arg("0")
             .arg("-i")
             .arg(path)
             .arg("-sws_flags")
@@ -3557,8 +3559,15 @@ impl ClipFrameReader {
     fn detect_hwaccel_decode() -> Option<&'static str> {
         static HW_DEC: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
         *HW_DEC.get_or_init(|| {
+            // Di Windows iGPU (terutama AMD Radeon), d3d11va lewat pipe FFmpeg berebut blok VCN
+            // dengan encoder AMF/NVENC dan bisa memperlambat decode hingga 150ms/frame saat ada mask/blur.
+            // Aktifkan HW decode di Windows hanya jika diminta eksplisit lewat `RONA_HW_DECODE=1`.
             let preferred: &[&'static str] = if cfg!(target_os = "windows") {
-                &["d3d11va", "dxva2"]
+                if std::env::var("RONA_HW_DECODE").ok().as_deref() == Some("1") {
+                    &["d3d11va", "dxva2"]
+                } else {
+                    &[]
+                }
             } else if cfg!(target_os = "macos") {
                 &["videotoolbox"]
             } else {

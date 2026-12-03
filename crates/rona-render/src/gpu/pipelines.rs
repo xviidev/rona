@@ -90,7 +90,11 @@ impl PipelineLruCache {
 pub(crate) struct BuiltinPipelines {
     pub(crate) tex_to_straight: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     pub(crate) composite: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
-    pub(crate) buf_to_tex: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
+    pub(crate) straight_to_premul_tex: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
+    pub(crate) tex_composite: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
+    pub(crate) tex_sample_to_accum: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
+    pub(crate) tex_to_buf: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
+    pub(crate) buf_to_straight_tex: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     pub(crate) filters: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     pub(crate) chroma_key: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     pub(crate) lut3d: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
@@ -100,6 +104,7 @@ pub(crate) struct BuiltinPipelines {
     pub(crate) rgba_to_nv12: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     pub(crate) nv12_to_rgba: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     pub(crate) nv12_overlay_nv12: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
+    pub(crate) linear_sampler: wgpu::Sampler,
 }
 
 impl BuiltinPipelines {
@@ -116,16 +121,30 @@ impl BuiltinPipelines {
         Self {
             tex_to_straight: build_tex_to_straight(device, &composite_mod),
             composite: build_composite(device, &composite_mod),
-            buf_to_tex: build_buf_to_tex(device, &composite_mod),
+            straight_to_premul_tex: build_straight_to_premul_tex(device, &composite_mod),
+            tex_composite: build_tex_composite(device, &composite_mod),
+            tex_sample_to_accum: build_tex_sample_to_accum(device, &composite_mod),
+            tex_to_buf: build_tex_to_buf(device, &composite_mod),
+            buf_to_straight_tex: build_buf_to_straight_tex(device, &composite_mod),
             filters: build_4bind_filter(device, "rona_filters", FILTERS_WGSL),
             chroma_key: build_4bind_filter(device, "rona_chroma_key", CHROMA_KEY_WGSL),
             lut3d: build_4bind_filter(device, "rona_lut3d", LUT3D_WGSL),
             blur: build_blur(device),
             mask: build_mask(device),
             transition: build_transition(device),
-            rgba_to_nv12: build_yuv_pipe(device, &yuv_mod, "rgba_to_nv12"),
-            nv12_to_rgba: build_yuv_pipe(device, &yuv_mod, "nv12_to_rgba"),
+            rgba_to_nv12: build_rgba_to_nv12(device, &yuv_mod),
+            nv12_to_rgba: build_nv12_to_rgba(device, &yuv_mod),
             nv12_overlay_nv12: build_nv12_overlay_pipe(device, &yuv_mod),
+            linear_sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("rona_linear_sampler"),
+                address_mode_u: wgpu::AddressMode::ClampToEdge,
+                address_mode_v: wgpu::AddressMode::ClampToEdge,
+                address_mode_w: wgpu::AddressMode::ClampToEdge,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+                ..Default::default()
+            }),
         }
     }
 }
@@ -152,6 +171,41 @@ fn uniform_entry(binding: u32, has_dynamic_offset: bool) -> wgpu::BindGroupLayou
             has_dynamic_offset,
             min_binding_size: None,
         },
+        count: None,
+    }
+}
+
+fn tex_2d_entry(binding: u32, filterable: bool) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn storage_tex_entry(binding: u32, format: wgpu::TextureFormat) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format,
+            view_dimension: wgpu::TextureViewDimension::D2,
+        },
+        count: None,
+    }
+}
+
+fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
         count: None,
     }
 }
@@ -193,17 +247,8 @@ fn build_tex_to_straight(
         module,
         "tex_to_straight",
         &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            storage_entry(1, false),
+            tex_2d_entry(0, false),
+            storage_tex_entry(1, wgpu::TextureFormat::Rgba8Unorm),
             uniform_entry(2, false),
         ],
     )
@@ -219,35 +264,99 @@ fn build_composite(
         module,
         "composite_layer",
         &[
-            storage_entry(0, false),
-            storage_entry(1, true),
-            uniform_entry(2, false),
-            uniform_entry(3, false),
+            storage_tex_entry(0, wgpu::TextureFormat::Rgba8Unorm),
+            tex_2d_entry(1, false),
+            tex_2d_entry(2, true),
+            sampler_entry(3),
+            uniform_entry(4, false),
+            uniform_entry(5, false),
         ],
     )
 }
 
-fn build_buf_to_tex(
+fn build_straight_to_premul_tex(
     device: &wgpu::Device,
     module: &wgpu::ShaderModule,
 ) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
     finish_compute_pipe(
         device,
-        "rona_buf_to_tex",
+        "rona_straight_to_premul_tex",
         module,
-        "buf_to_tex",
+        "straight_to_premul_tex",
+        &[
+            tex_2d_entry(0, false),
+            storage_tex_entry(1, wgpu::TextureFormat::Rgba8Unorm),
+            uniform_entry(2, false),
+        ],
+    )
+}
+
+fn build_tex_composite(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
+    finish_compute_pipe(
+        device,
+        "rona_tex_composite_layer",
+        module,
+        "tex_composite_layer",
+        &[
+            storage_tex_entry(0, wgpu::TextureFormat::Rgba8Unorm),
+            tex_2d_entry(1, false),
+            tex_2d_entry(2, false),
+            uniform_entry(3, false),
+        ],
+    )
+}
+
+fn build_tex_sample_to_accum(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
+    finish_compute_pipe(
+        device,
+        "rona_tex_sample_to_accum",
+        module,
+        "tex_sample_to_accum",
+        &[
+            storage_tex_entry(0, wgpu::TextureFormat::Rgba8Unorm),
+            tex_2d_entry(1, true),
+            sampler_entry(2),
+            uniform_entry(3, false),
+            uniform_entry(4, false),
+        ],
+    )
+}
+
+fn build_tex_to_buf(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
+    finish_compute_pipe(
+        device,
+        "rona_tex_to_buf",
+        module,
+        "tex_to_buf",
+        &[
+            tex_2d_entry(0, false),
+            storage_entry(1, false),
+            uniform_entry(2, false),
+        ],
+    )
+}
+
+fn build_buf_to_straight_tex(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
+    finish_compute_pipe(
+        device,
+        "rona_buf_to_straight_tex",
+        module,
+        "buf_to_straight_tex",
         &[
             storage_entry(0, true),
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::StorageTexture {
-                    access: wgpu::StorageTextureAccess::WriteOnly,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                },
-                count: None,
-            },
+            storage_tex_entry(1, wgpu::TextureFormat::Rgba8Unorm),
             uniform_entry(2, false),
         ],
     )
@@ -268,10 +377,10 @@ fn build_4bind_filter(
         &module,
         "main",
         &[
-            storage_entry(0, false),
+            storage_tex_entry(0, wgpu::TextureFormat::Rgba8Unorm),
             uniform_entry(1, true),
             uniform_entry(2, true),
-            storage_entry(3, true),
+            tex_2d_entry(3, false),
         ],
     )
 }
@@ -287,11 +396,12 @@ fn build_blur(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::ComputePip
         &module,
         "main",
         &[
-            storage_entry(0, false),
+            tex_2d_entry(0, false),
             uniform_entry(1, true),
             uniform_entry(2, true),
-            storage_entry(3, false),
-            storage_entry(4, false),
+            tex_2d_entry(3, false),
+            storage_tex_entry(4, wgpu::TextureFormat::Rgba16Float),
+            storage_tex_entry(5, wgpu::TextureFormat::Rgba8Unorm),
         ],
     )
 }
@@ -307,10 +417,12 @@ fn build_mask(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::ComputePip
         &module,
         "main",
         &[
-            storage_entry(0, false),
-            storage_entry(1, true),
-            uniform_entry(2, false),
-            uniform_entry(3, false),
+            storage_tex_entry(0, wgpu::TextureFormat::Rgba8Unorm),
+            tex_2d_entry(1, false),
+            tex_2d_entry(2, true),
+            sampler_entry(3),
+            uniform_entry(4, false),
+            uniform_entry(5, false),
         ],
     )
 }
@@ -326,28 +438,44 @@ fn build_transition(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::Comp
         &module,
         "main",
         &[
-            storage_entry(0, false),
+            storage_tex_entry(0, wgpu::TextureFormat::Rgba8Unorm),
             uniform_entry(1, false),
             uniform_entry(2, false),
-            storage_entry(3, true),
-            storage_entry(4, true),
+            tex_2d_entry(3, false),
+            tex_2d_entry(4, false),
         ],
     )
 }
 
-fn build_yuv_pipe(
+fn build_rgba_to_nv12(
     device: &wgpu::Device,
     module: &wgpu::ShaderModule,
-    entry_point: &str,
 ) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
     finish_compute_pipe(
         device,
-        entry_point,
+        "rgba_to_nv12",
         module,
-        entry_point,
+        "rgba_to_nv12",
+        &[
+            tex_2d_entry(0, false),
+            storage_entry(1, false),
+            uniform_entry(2, false),
+        ],
+    )
+}
+
+fn build_nv12_to_rgba(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
+    finish_compute_pipe(
+        device,
+        "nv12_to_rgba",
+        module,
+        "nv12_to_rgba",
         &[
             storage_entry(0, true),
-            storage_entry(1, false),
+            storage_tex_entry(1, wgpu::TextureFormat::Rgba8Unorm),
             uniform_entry(2, false),
         ],
     )
@@ -366,7 +494,7 @@ fn build_nv12_overlay_pipe(
             storage_entry(0, true),
             storage_entry(1, false),
             uniform_entry(2, false),
-            storage_entry(3, true),
+            tex_2d_entry(3, false),
         ],
     )
 }

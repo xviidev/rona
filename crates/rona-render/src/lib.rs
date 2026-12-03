@@ -497,6 +497,252 @@ mod tests {
     }
 
     #[test]
+    fn looping_component_ref_does_not_freeze_in_overlay_cache() {
+        let mut ctx = RenderContext::new_headless(RenderConfig::new(64, 64))
+            .expect("headless GPU context should initialize");
+        let comp_id = uuid::Uuid::new_v4();
+        let mut mover = rona_core::Rona::new(
+            rona_core::RonaKind::Element,
+            "Mover",
+            rona_core::RonaBody::Rect {
+                width: 16.0,
+                height: 16.0,
+                corner_radius: [0.0; 4],
+                fill: Some(rona_core::Bindable::Static(rona_core::Paint::Solid(
+                    "#FF0000".to_string(),
+                ))),
+                stroke: None,
+            },
+        );
+        mover.anim = rona_core::RonaAnimation {
+            loop_mode: rona_core::LoopMode::Repeat,
+            loop_duration: Some(2.0),
+            fit_loop_to_duration: false,
+            keyframes: vec![
+                rona_core::Keyframe::at(0.0).with_f32(rona_core::AnimProp::X, 0.0),
+                rona_core::Keyframe::at(1.0).with_f32(rona_core::AnimProp::X, 40.0),
+                rona_core::Keyframe::at(2.0).with_f32(rona_core::AnimProp::X, 0.0),
+            ],
+            ..Default::default()
+        };
+        let comp_root = rona_core::Rona::new(
+            rona_core::RonaKind::Page,
+            "Comp",
+            rona_core::RonaBody::Empty,
+        )
+        .with_child(mover);
+        let mut el = rona_core::RonaPackage::new(comp_root);
+        el.manifest.id = comp_id;
+        el.manifest.canvas.width = 64;
+        el.manifest.canvas.height = 64;
+        let elements = vec![el];
+        let store = AssetStore::empty().with_elements(&elements);
+
+        let root = rona_core::Rona::new(
+            rona_core::RonaKind::Page,
+            "Root",
+            rona_core::RonaBody::Empty,
+        )
+        .with_child(rona_core::Rona::new(
+            rona_core::RonaKind::Element,
+            "Ref",
+            rona_core::RonaBody::ComponentRef {
+                target_id: comp_id,
+                package_rel_path: None,
+                input_overrides: Default::default(),
+            },
+        ));
+
+        // Evaluate past the 2.0s loop period (e.g. t = 4.0s vs t = 5.0s)
+        let plan_a = rona_core::evaluate_rona(&root, 4.0, &std::collections::HashMap::new());
+        let plan_b = rona_core::evaluate_rona(&root, 5.0, &std::collections::HashMap::new());
+        let rgba_a = ctx.render_to_rgba(&plan_a, None, &store).expect("render t=4.0");
+        let rgba_b = ctx.render_to_rgba(&plan_b, None, &store).expect("render t=5.0");
+        assert_ne!(
+            rgba_a, rgba_b,
+            "LoopMode::Repeat ComponentRef must keep animating past loop period without freezing in overlay_cache"
+        );
+    }
+
+    #[test]
+    fn custom_wgsl_bridge_on_texture_pipeline_works() {
+        let mut ctx = RenderContext::new_headless(RenderConfig::new(32, 32))
+            .expect("headless GPU context should initialize");
+        // Legacy storage-buffer custom WGSL shader that swaps R and B channels
+        let wgsl = r#"
+@group(0) @binding(0) var<storage, read_write> pixels: array<u32>;
+@group(0) @binding(1) var<uniform> params: vec4<f32>;
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(params.x);
+    let h = u32(params.y);
+    if (gid.x >= w || gid.y >= h) { return; }
+    let idx = gid.y * w + gid.x;
+    let p = pixels[idx];
+    let r = p & 255u;
+    let g = (p >> 8u) & 255u;
+    let b = (p >> 16u) & 255u;
+    let a = (p >> 24u) & 255u;
+    pixels[idx] = b | (g << 8u) | (r << 16u) | (a << 24u);
+}
+"#;
+        let mut rect = rona_core::Rona::new(
+            rona_core::RonaKind::Element,
+            "Rect",
+            rona_core::RonaBody::Rect {
+                width: 32.0,
+                height: 32.0,
+                corner_radius: [0.0; 4],
+                fill: Some(rona_core::Bindable::Static(rona_core::Paint::Solid(
+                    "#FF2010".to_string(),
+                ))),
+                stroke: None,
+            },
+        );
+        rect.style.filters.push(rona_core::FilterEffect::Shader {
+            name: "swap_rb".to_string(),
+            source: rona_core::ShaderSource::wgsl(wgsl),
+            uniforms: Default::default(),
+            mix: 1.0,
+            requires: Default::default(),
+        });
+        let root = rona_core::Rona::new(
+            rona_core::RonaKind::Page,
+            "Root",
+            rona_core::RonaBody::Empty,
+        )
+        .with_child(rect);
+        let plan = rona_core::evaluate_rona(&root, 0.0, &std::collections::HashMap::new());
+        let rgba = ctx
+            .render_to_rgba(&plan, None, &AssetStore::empty())
+            .expect("custom WGSL bridge render");
+        assert_eq!(rgba.len(), 32 * 32 * 4);
+        let center = (16 * 32 + 16) * 4;
+        // Original #FF2010 (R=255, G=32, B=16) -> swapped (R=16, G=32, B=255)
+        assert!(rgba[center] <= 24, "expected swapped R~16, got {}", rgba[center]);
+        assert!(rgba[center + 2] >= 245, "expected swapped B~255, got {}", rgba[center + 2]);
+    }
+
+    #[test]
+    fn zero_copy_gpu_texture_video_provider_and_direct_vello_tex_composite_work() {
+        let mut ctx = RenderContext::new_headless(RenderConfig::new(64, 64))
+            .expect("headless GPU context should initialize");
+        // Create a real GPU texture filled with solid green (#00FF00) simulating an Android MediaCodec AHardwareBuffer surface
+        let tex = ctx.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("test_zero_copy_video_tex"),
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            view_formats: &[],
+        });
+        let green_row: Vec<u8> = [0u8, 255, 0, 255].repeat(64 * 64);
+        ctx.queue().write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &green_row,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(64 * 4),
+                rows_per_image: Some(64),
+            },
+            wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        struct ZeroCopyTexProvider {
+            view: wgpu::TextureView,
+        }
+        impl FrameProvider for ZeroCopyTexProvider {
+            fn sample_video_frame(
+                &mut self,
+                _asset_id: uuid::Uuid,
+                _media_time: f64,
+                _width: u32,
+                _height: u32,
+            ) -> Option<std::sync::Arc<Vec<u8>>> {
+                panic!("CPU fallback should not be called when zero-copy GPU texture is provided");
+            }
+            fn sample_video_texture_fit(
+                &mut self,
+                _asset_id: uuid::Uuid,
+                _media_time: f64,
+                _width: u32,
+                _height: u32,
+                _fit: rona_core::MediaFit,
+            ) -> Option<(wgpu::TextureView, u32, u32)> {
+                Some((self.view.clone(), 64, 64))
+            }
+        }
+
+        let vid_id = uuid::Uuid::new_v4();
+        let root = rona_core::Rona::new(
+            rona_core::RonaKind::Page,
+            "Root",
+            rona_core::RonaBody::Empty,
+        )
+        .with_child(rona_core::Rona::new(
+            rona_core::RonaKind::Clip,
+            "Video",
+            rona_core::RonaBody::Video {
+                asset_id: Some(vid_id),
+                src: rona_core::Bindable::Static(String::new()),
+                width: 64.0,
+                height: 64.0,
+                fit: rona_core::MediaFit::Cover,
+                in_point: 0.0,
+                speed: 1.0,
+                volume: 1.0,
+                muted: true,
+                reversed: false,
+                loop_media: false,
+                freeze_frame: None,
+            },
+        ))
+        .with_child(rona_core::Rona::new(
+            rona_core::RonaKind::Element,
+            "RedBox",
+            rona_core::RonaBody::Rect {
+                width: 24.0,
+                height: 24.0,
+                corner_radius: [0.0; 4],
+                fill: Some(rona_core::Bindable::Static(rona_core::Paint::Solid(
+                    "#FF0000".to_string(),
+                ))),
+                stroke: None,
+            },
+        ));
+        let plan = rona_core::evaluate_rona(&root, 0.0, &std::collections::HashMap::new());
+        let mut prov = ZeroCopyTexProvider { view };
+        let rgba = ctx
+            .render_to_rgba(&plan, Some(&mut prov), &AssetStore::empty())
+            .expect("zero-copy GPU texture + direct Vello tex_composite should render");
+
+        // Corner pixel (2,2) must be green from zero-copy GPU texture
+        let corner = ((2 * 64 + 2) * 4) as usize;
+        assert!(rgba[corner] < 10 && rgba[corner + 1] > 245 && rgba[corner + 2] < 10);
+        // Center pixel (32,32) must be red from direct 1-pass Vello tex_composite
+        let center = ((32 * 64 + 32) * 4) as usize;
+        assert!(rgba[center] > 245 && rgba[center + 1] < 10 && rgba[center + 2] < 10);
+        // Only the 1 final readback from render_to_rgba (0 mid-frame readbacks!)
+        assert_eq!(ctx.readback_count(), 1);
+    }
+
+    #[test]
     fn plain_single_video_bypass_triggers_only_for_unmodified_full_frame() {
         struct StubFrames {
             rgba: Arc<Vec<u8>>,

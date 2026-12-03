@@ -1,3 +1,4 @@
+use super::copy_tex;
 use super::pool::{GpuSurfacePool, MAX_FILTER_BATCH_PASSES, UNIFORM_STRIDE};
 use super::GpuEngine;
 use rona_core::{parse_hex_rgba, FilterEffect};
@@ -21,6 +22,7 @@ enum FilterPass {
         arg0: f32,
         extra: [f32; 16],
         src_is_a: bool,
+        writes_rgba: bool,
     },
     CustomShader {
         wgsl: String,
@@ -32,14 +34,14 @@ enum FilterPass {
 }
 
 impl GpuEngine {
-    /// Encodes all `FilterEffect` passes in-place on `pool.pixel_buf` inside `encoder` (zero CPU readback).
+    /// Encodes all `FilterEffect` passes on `pool.pixel_tex` (ping-ponging with `pool.aux_tex`) inside `encoder`.
+    /// Upon return, the final filtered result is guaranteed to reside in `pool.pixel_tex`.
     pub(crate) fn encode_filters_in_place(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         pool: &mut GpuSurfacePool,
         w: u32,
         h: u32,
-        needed: u64,
         filters: &[FilterEffect],
     ) {
         let mut all_passes: Vec<FilterPass> = Vec::new();
@@ -97,14 +99,38 @@ impl GpuEngine {
                 }
                 FilterEffect::Blur { radius } if *radius >= 0.3 => {
                     let sigma = (*radius * 0.75).max(0.4);
-                    all_passes.push(FilterPass::Gauss { op: 7.0, arg0: sigma, extra: [0.0; 16], src_is_a: false });
-                    all_passes.push(FilterPass::Gauss { op: 8.0, arg0: sigma, extra: [0.0; 16], src_is_a: true });
+                    all_passes.push(FilterPass::Gauss {
+                        op: 7.0,
+                        arg0: sigma,
+                        extra: [0.0; 16],
+                        src_is_a: false,
+                        writes_rgba: false,
+                    });
+                    all_passes.push(FilterPass::Gauss {
+                        op: 8.0,
+                        arg0: sigma,
+                        extra: [0.0; 16],
+                        src_is_a: true,
+                        writes_rgba: true,
+                    });
                 }
                 FilterEffect::MotionBlur { angle_deg, distance } if *distance >= 0.5 => {
                     let mut ex = [0.0_f32; 16];
                     ex[0] = angle_deg.to_radians();
-                    all_passes.push(FilterPass::Gauss { op: 10.0, arg0: *distance, extra: ex, src_is_a: false });
-                    all_passes.push(FilterPass::Gauss { op: 3.0, arg0: 0.0, extra: [0.0; 16], src_is_a: true });
+                    all_passes.push(FilterPass::Gauss {
+                        op: 10.0,
+                        arg0: *distance,
+                        extra: ex,
+                        src_is_a: false,
+                        writes_rgba: false,
+                    });
+                    all_passes.push(FilterPass::Gauss {
+                        op: 3.0,
+                        arg0: 0.0,
+                        extra: [0.0; 16],
+                        src_is_a: true,
+                        writes_rgba: true,
+                    });
                 }
                 FilterEffect::Sharpen { amount } if *amount > 0.01 => {
                     all_passes.push(FilterPass::Standard {
@@ -141,8 +167,20 @@ impl GpuEngine {
                         ex[2] = b as f32 / 255.0;
                         let sigma = (radius.max(2.0) * 0.5).max(1.0);
                         ex[3] = sigma;
-                        all_passes.push(FilterPass::Gauss { op: 7.0, arg0: sigma, extra: [0.0; 16], src_is_a: false });
-                        all_passes.push(FilterPass::Gauss { op: 9.0, arg0: intensity.clamp(0.0, 2.0), extra: ex, src_is_a: true });
+                        all_passes.push(FilterPass::Gauss {
+                            op: 7.0,
+                            arg0: sigma,
+                            extra: [0.0; 16],
+                            src_is_a: false,
+                            writes_rgba: false,
+                        });
+                        all_passes.push(FilterPass::Gauss {
+                            op: 9.0,
+                            arg0: intensity.clamp(0.0, 2.0),
+                            extra: ex,
+                            src_is_a: true,
+                            writes_rgba: true,
+                        });
                     }
                 }
                 FilterEffect::Adjust(adj) if !adj.is_neutral() => {
@@ -292,11 +330,18 @@ impl GpuEngine {
         }
 
         if all_passes.iter().any(|p| matches!(p, FilterPass::Gauss { .. })) {
-            pool.ensure_f32_buffers(&self.device, &self.pipelines.blur.0);
+            pool.ensure_f32_textures(&self.device, &self.pipelines.blur.0);
+        }
+        if all_passes
+            .iter()
+            .any(|p| matches!(p, FilterPass::CustomShader { .. }))
+        {
+            pool.ensure_custom_bridge_buffers(&self.device);
         }
 
         let wg_x = (w + 7) / 8;
         let wg_y = (h + 7) / 8;
+        let needed = (w as u64) * (h as u64) * 4;
         let mut src_in_pixel = true;
 
         let chunks: Vec<&[FilterPass]> = all_passes.chunks(MAX_FILTER_BATCH_PASSES).collect();
@@ -323,15 +368,27 @@ impl GpuEngine {
                         let (pipeline, bg) = match pass_item {
                             FilterPass::Standard { .. } => (
                                 &self.pipelines.filters.1,
-                                if src_in_pixel { &pool.bg_flt_p2a } else { &pool.bg_flt_a2p },
+                                if src_in_pixel {
+                                    &pool.bg_flt_p2a
+                                } else {
+                                    &pool.bg_flt_a2p
+                                },
                             ),
                             FilterPass::ChromaKey { .. } => (
                                 &self.pipelines.chroma_key.1,
-                                if src_in_pixel { &pool.bg_ck_p2a } else { &pool.bg_ck_a2p },
+                                if src_in_pixel {
+                                    &pool.bg_ck_p2a
+                                } else {
+                                    &pool.bg_ck_a2p
+                                },
                             ),
                             FilterPass::Lut3D { .. } => (
                                 &self.pipelines.lut3d.1,
-                                if src_in_pixel { &pool.bg_lut_p2a } else { &pool.bg_lut_a2p },
+                                if src_in_pixel {
+                                    &pool.bg_lut_p2a
+                                } else {
+                                    &pool.bg_lut_a2p
+                                },
                             ),
                             _ => unreachable!(),
                         };
@@ -355,12 +412,16 @@ impl GpuEngine {
                         has_extra,
                         has_aux,
                     } => {
-                        if !src_in_pixel {
-                            encoder.copy_buffer_to_buffer(&pool.aux_buf, 0, &pool.pixel_buf, 0, needed);
-                            src_in_pixel = true;
-                        }
+                        let cur_view = if src_in_pixel {
+                            &pool.pixel_tex.view
+                        } else {
+                            &pool.aux_tex.view
+                        };
+                        let buf_a = pool.custom_buf_a.as_ref().unwrap();
+                        let buf_b = pool.custom_buf_b.as_ref().unwrap();
+                        self.encode_tex_to_buf(encoder, pool, cur_view, buf_a, w, h);
                         if *has_aux {
-                            encoder.copy_buffer_to_buffer(&pool.pixel_buf, 0, &pool.aux_buf, 0, needed);
+                            encoder.copy_buffer_to_buffer(buf_a, 0, buf_b, 0, needed);
                         }
                         let pipe = self.get_or_compile_pipeline(wgsl, *has_extra, *has_aux, false);
                         self.queue
@@ -372,7 +433,7 @@ impl GpuEngine {
                         let mut entries = vec![
                             wgpu::BindGroupEntry {
                                 binding: 0,
-                                resource: pool.pixel_buf.as_entire_binding(),
+                                resource: buf_a.as_entire_binding(),
                             },
                             wgpu::BindGroupEntry {
                                 binding: 1,
@@ -388,7 +449,7 @@ impl GpuEngine {
                         if *has_aux {
                             entries.push(wgpu::BindGroupEntry {
                                 binding: 3,
-                                resource: pool.aux_buf.as_entire_binding(),
+                                resource: buf_b.as_entire_binding(),
                             });
                         }
                         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -396,34 +457,44 @@ impl GpuEngine {
                             layout: &pipe.0,
                             entries: &entries,
                         });
-                        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                            label: Some("rona_clip_shader_pass"),
-                            timestamp_writes: None,
-                        });
-                        cpass.set_pipeline(&pipe.1);
-                        cpass.set_bind_group(0, &bg, &[]);
-                        cpass.dispatch_workgroups(wg_x, wg_y, 1);
+                        {
+                            let mut cpass =
+                                encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: Some("rona_clip_shader_pass"),
+                                    timestamp_writes: None,
+                                });
+                            cpass.set_pipeline(&pipe.1);
+                            cpass.set_bind_group(0, &bg, &[]);
+                            cpass.dispatch_workgroups(wg_x, wg_y, 1);
+                        }
+                        self.encode_buf_to_straight_tex(
+                            encoder,
+                            pool,
+                            buf_a,
+                            &pool.pixel_tex.view,
+                            w,
+                            h,
+                        );
+                        src_in_pixel = true;
                     }
                     FilterPass::Gauss {
                         op,
                         arg0,
                         extra,
                         src_is_a,
+                        writes_rgba,
                     } => {
-                        if !src_in_pixel {
-                            encoder.copy_buffer_to_buffer(&pool.aux_buf, 0, &pool.pixel_buf, 0, needed);
-                            src_in_pixel = true;
-                        }
                         let params = [w as f32, h as f32, *op, *arg0];
                         self.queue
                             .write_buffer(&pool.param_buf, u_off, bytemuck::cast_slice(&params));
                         self.queue
                             .write_buffer(&pool.extra_buf, u_off, bytemuck::cast_slice(extra));
                         let gauss_pipeline = &self.pipelines.blur.1;
-                        let bg = if *src_is_a {
-                            pool.bg_gauss_a_to_b.as_ref().unwrap()
-                        } else {
-                            pool.bg_gauss_b_to_a.as_ref().unwrap()
+                        let bg = match (src_in_pixel, *src_is_a) {
+                            (true, true) => pool.bg_gauss_p_ab.as_ref().unwrap(),
+                            (true, false) => pool.bg_gauss_p_ba.as_ref().unwrap(),
+                            (false, true) => pool.bg_gauss_a_ab.as_ref().unwrap(),
+                            (false, false) => pool.bg_gauss_a_ba.as_ref().unwrap(),
                         };
                         let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                             label: Some("rona_gauss_pass"),
@@ -432,11 +503,14 @@ impl GpuEngine {
                         cpass.set_pipeline(gauss_pipeline);
                         cpass.set_bind_group(0, bg, &[dyn_off, dyn_off]);
                         cpass.dispatch_workgroups(wg_x, wg_y, 1);
+                        if *writes_rgba {
+                            src_in_pixel = !src_in_pixel;
+                        }
                     }
                 }
             }
             if !src_in_pixel {
-                encoder.copy_buffer_to_buffer(&pool.aux_buf, 0, &pool.pixel_buf, 0, needed);
+                copy_tex(encoder, &pool.aux_tex.tex, &pool.pixel_tex.tex, w, h);
                 src_in_pixel = true;
             }
             if ci < last_chunk_idx {

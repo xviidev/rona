@@ -1,33 +1,4 @@
-// Texture (premultiplied rgba8unorm) -> straight RGBA8 storage buffer
-@group(0) @binding(0) var src_tex: texture_2d<f32>;
-@group(0) @binding(1) var<storage, read_write> tex_out_pixels: array<u32>;
-@group(0) @binding(2) var<uniform> tex_dims: vec4<f32>;
-
-@compute @workgroup_size(8, 8, 1)
-fn tex_to_straight(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let w = u32(tex_dims.x);
-    let h = u32(tex_dims.y);
-    if (gid.x >= w || gid.y >= h) { return; }
-    let c = textureLoad(src_tex, vec2<i32>(i32(gid.x), i32(gid.y)), 0);
-    let a = clamp(c.a, 0.0, 1.0);
-    var rgb = vec3<f32>(0.0);
-    if (a >= 0.999) {
-        rgb = c.rgb;
-    } else if (a > 0.002) {
-        rgb = clamp(c.rgb / a, vec3<f32>(0.0), vec3<f32>(1.0));
-    }
-    let r = u32(round(rgb.r * 255.0));
-    let g = u32(round(rgb.g * 255.0));
-    let b = u32(round(rgb.b * 255.0));
-    let au = u32(round(a * 255.0));
-    tex_out_pixels[gid.y * w + gid.x] = r | (g << 8u) | (b << 16u) | (au << 24u);
-}
-
-// GPU Layer Compositor (Porter-Duff SrcOver + 17 BlendModes + Clear + Bilinear Upsample)
-@group(0) @binding(0) var<storage, read_write> dst_px: array<u32>;
-@group(0) @binding(1) var<storage, read> src_px: array<u32>;
-@group(0) @binding(2) var<uniform> params: vec4<f32>;
-@group(0) @binding(3) var<uniform> clear_col: vec4<f32>;
+// 100% Texture-based GPU Compositor, Vello Un-premultiply, Zero-Copy Sampler & Custom-WGSL Bridge
 
 fn unpack_rgba(p: u32) -> vec4<f32> {
     return vec4<f32>(
@@ -46,6 +17,36 @@ fn pack_rgba(c: vec4<f32>) -> u32 {
     let a = u32(round(cl.a * 255.0));
     return r | (g << 8u) | (b << 16u) | (a << 24u);
 }
+
+// 1. Vello Texture (premultiplied rgba8unorm) -> straight rgba8unorm storage texture
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var tex_out_straight: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(2) var<uniform> tex_dims: vec4<f32>;
+
+@compute @workgroup_size(8, 8, 1)
+fn tex_to_straight(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(tex_dims.x);
+    let h = u32(tex_dims.y);
+    if (gid.x >= w || gid.y >= h) { return; }
+    let coord = vec2<i32>(i32(gid.x), i32(gid.y));
+    let c = textureLoad(src_tex, coord, 0);
+    let a = clamp(c.a, 0.0, 1.0);
+    var rgb = vec3<f32>(0.0);
+    if (a >= 0.999) {
+        rgb = clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    } else if (a > 0.002) {
+        rgb = clamp(c.rgb / a, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    textureStore(tex_out_straight, coord, vec4<f32>(rgb, a));
+}
+
+// 2. GPU Texture Layer Compositor (Porter-Duff SrcOver + 17 BlendModes + Clear + Hardware Bilinear Upsample + ROI)
+@group(0) @binding(0) var comp_dst_out: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(1) var comp_dst_in: texture_2d<f32>;
+@group(0) @binding(2) var comp_src: texture_2d<f32>;
+@group(0) @binding(3) var comp_sampler: sampler;
+@group(0) @binding(4) var<uniform> params: vec4<f32>;
+@group(0) @binding(5) var<uniform> clear_col: vec4<f32>;
 
 fn blend_channel_overlay(cb: f32, cs: f32) -> f32 {
     if (cb <= 0.5) { return 2.0 * cb * cs; }
@@ -145,51 +146,10 @@ fn blend_rgb(cb: vec3<f32>, cs: vec3<f32>, mode: u32) -> vec3<f32> {
 fn composite_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = u32(params.x);
     let h = u32(params.y);
-    if (gid.x >= w || gid.y >= h) { return; }
-    let idx = gid.y * w + gid.x;
     let mode = u32(params.w + 0.5);
 
-    if (mode == 99u) {
-        dst_px[idx] = pack_rgba(clear_col);
-        return;
-    }
-
-    if (mode == 98u) {
-        let sw = max(clear_col.x, 1.0);
-        let sh = max(clear_col.y, 1.0);
-        let sw_u = u32(sw);
-        let sh_u = u32(sh);
-        let u = ((f32(gid.x) + 0.5) / f32(w)) * sw - 0.5;
-        let v = ((f32(gid.y) + 0.5) / f32(h)) * sh - 0.5;
-        let x0 = u32(clamp(floor(u), 0.0, sw - 1.0));
-        let y0 = u32(clamp(floor(v), 0.0, sh - 1.0));
-        let x1 = min(x0 + 1u, sw_u - 1u);
-        let y1 = min(y0 + 1u, sh_u - 1u);
-        let fx = clamp(u - floor(u), 0.0, 1.0);
-        let fy = clamp(v - floor(v), 0.0, 1.0);
-        let c00 = unpack_rgba(src_px[y0 * sw_u + x0]);
-        let c10 = unpack_rgba(src_px[y0 * sw_u + x1]);
-        let c01 = unpack_rgba(src_px[y1 * sw_u + x0]);
-        let c11 = unpack_rgba(src_px[y1 * sw_u + x1]);
-        let top = mix(c00, c10, fx);
-        let bot = mix(c01, c11, fx);
-        let s_raw = mix(top, bot, fy);
-        let opacity = clamp(params.z, 0.0, 1.0);
-        let sa = s_raw.a * opacity;
-        if (sa <= 0.0005) { return; }
-        let d = unpack_rgba(dst_px[idx]);
-        let da = d.a;
-        let out_a = sa + da * (1.0 - sa);
-        if (out_a <= 0.0005) {
-            dst_px[idx] = 0u;
-            return;
-        }
-        let out_rgb = clamp((s_raw.rgb * sa + d.rgb * da * (1.0 - sa)) / out_a, vec3<f32>(0.0), vec3<f32>(1.0));
-        dst_px[idx] = pack_rgba(vec4<f32>(out_rgb, out_a));
-        return;
-    }
-
     // Mode 97: tight-bbox ROI SrcOver blit (`clear_col = vec4(roi_x, roi_y, roi_w, roi_h)`)
+    // Caller pre-copied dst_in -> dst_out so transparent ROI pixels can skip write.
     if (mode == 97u) {
         let rx = u32(clear_col.x);
         let ry = u32(clear_col.y);
@@ -199,41 +159,77 @@ fn composite_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
         let dx = rx + gid.x;
         let dy = ry + gid.y;
         if (dx >= w || dy >= h) { return; }
-        let s_raw = unpack_rgba(src_px[gid.y * rw + gid.x]);
+        let s_raw = textureLoad(comp_src, vec2<i32>(i32(gid.x), i32(gid.y)), 0);
         let sa = s_raw.a * clamp(params.z, 0.0, 1.0);
         if (sa <= 0.0005) { return; }
-        let didx = dy * w + dx;
-        let d = unpack_rgba(dst_px[didx]);
+        let dcoord = vec2<i32>(i32(dx), i32(dy));
+        let d = textureLoad(comp_dst_in, dcoord, 0);
         let da = d.a;
         let out_a = sa + da * (1.0 - sa);
         if (out_a <= 0.0005) {
-            dst_px[didx] = 0u;
+            textureStore(comp_dst_out, dcoord, vec4<f32>(0.0));
             return;
         }
         let out_rgb = clamp((s_raw.rgb * sa + d.rgb * da * (1.0 - sa)) / out_a, vec3<f32>(0.0), vec3<f32>(1.0));
-        dst_px[didx] = pack_rgba(vec4<f32>(out_rgb, out_a));
+        textureStore(comp_dst_out, dcoord, vec4<f32>(out_rgb, out_a));
+        return;
+    }
+
+    if (gid.x >= w || gid.y >= h) { return; }
+    let coord = vec2<i32>(i32(gid.x), i32(gid.y));
+
+    if (mode == 99u) {
+        textureStore(comp_dst_out, coord, clamp(clear_col, vec4<f32>(0.0), vec4<f32>(1.0)));
+        return;
+    }
+
+    if (mode == 98u) {
+        // Hardware bilinear upsample from (sw, sh) sub-region of comp_src
+        let tex_dims_f = vec2<f32>(textureDimensions(comp_src, 0));
+        let sw = max(clear_col.x, 1.0);
+        let sh = max(clear_col.y, 1.0);
+        let u = clamp(((f32(gid.x) + 0.5) / f32(w)) * sw, 0.5, max(sw - 0.5, 0.5)) / max(tex_dims_f.x, 1.0);
+        let v = clamp(((f32(gid.y) + 0.5) / f32(h)) * sh, 0.5, max(sh - 0.5, 0.5)) / max(tex_dims_f.y, 1.0);
+        let s_raw = textureSampleLevel(comp_src, comp_sampler, vec2<f32>(u, v), 0.0);
+        let d = textureLoad(comp_dst_in, coord, 0);
+        let opacity = clamp(params.z, 0.0, 1.0);
+        let sa = s_raw.a * opacity;
+        if (sa <= 0.0005) {
+            textureStore(comp_dst_out, coord, d);
+            return;
+        }
+        let da = d.a;
+        let out_a = sa + da * (1.0 - sa);
+        if (out_a <= 0.0005) {
+            textureStore(comp_dst_out, coord, vec4<f32>(0.0));
+            return;
+        }
+        let out_rgb = clamp((s_raw.rgb * sa + d.rgb * da * (1.0 - sa)) / out_a, vec3<f32>(0.0), vec3<f32>(1.0));
+        textureStore(comp_dst_out, coord, vec4<f32>(out_rgb, out_a));
         return;
     }
 
     let opacity = clamp(params.z, 0.0, 1.0);
-    let s_raw = unpack_rgba(src_px[idx]);
+    let s_raw = textureLoad(comp_src, coord, 0);
+    let d = textureLoad(comp_dst_in, coord, 0);
     let sa = s_raw.a * opacity;
-    if (sa <= 0.0005) { return; }
+    if (sa <= 0.0005) {
+        textureStore(comp_dst_out, coord, d);
+        return;
+    }
 
-    let d = unpack_rgba(dst_px[idx]);
     let da = d.a;
-
     if (mode == 16u) {
         let out_a = clamp(da + sa, 0.0, 1.0);
         let pre = d.rgb * da + s_raw.rgb * sa;
         let out_rgb = select(vec3<f32>(0.0), clamp(pre / max(out_a, 1e-5), vec3<f32>(0.0), vec3<f32>(1.0)), out_a > 0.001);
-        dst_px[idx] = pack_rgba(vec4<f32>(out_rgb, out_a));
+        textureStore(comp_dst_out, coord, vec4<f32>(out_rgb, out_a));
         return;
     }
 
     let out_a = sa + da * (1.0 - sa);
     if (out_a <= 0.0005) {
-        dst_px[idx] = 0u;
+        textureStore(comp_dst_out, coord, vec4<f32>(0.0));
         return;
     }
     var blended = s_raw.rgb;
@@ -243,23 +239,153 @@ fn composite_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
     let src_term = sa * ((1.0 - da) * s_raw.rgb + da * blended);
     let dst_term = da * (1.0 - sa) * d.rgb;
     let out_rgb = clamp((src_term + dst_term) / out_a, vec3<f32>(0.0), vec3<f32>(1.0));
-    dst_px[idx] = pack_rgba(vec4<f32>(out_rgb, out_a));
+    textureStore(comp_dst_out, coord, vec4<f32>(out_rgb, out_a));
 }
 
-// Straight RGBA8 storage buffer -> premultiplied rgba8unorm storage texture
-@group(0) @binding(0) var<storage, read> b2t_src_px: array<u32>;
-@group(0) @binding(1) var b2t_dst_tex: texture_storage_2d<rgba8unorm, write>;
-@group(0) @binding(2) var<uniform> b2t_params: vec4<f32>;
+// 3. Straight rgba8unorm texture -> premultiplied rgba8unorm storage texture (zero-copy preview output)
+@group(0) @binding(0) var s2p_src_tex: texture_2d<f32>;
+@group(0) @binding(1) var s2p_dst_tex: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(2) var<uniform> s2p_params: vec4<f32>;
 
 @compute @workgroup_size(8, 8, 1)
-fn buf_to_tex(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let w = u32(b2t_params.x);
-    let h = u32(b2t_params.y);
+fn straight_to_premul_tex(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(s2p_params.x);
+    let h = u32(s2p_params.y);
     if (gid.x >= w || gid.y >= h) { return; }
-    let p = b2t_src_px[gid.y * w + gid.x];
-    let r = f32(p & 255u) / 255.0;
-    let g = f32((p >> 8u) & 255u) / 255.0;
-    let b = f32((p >> 16u) & 255u) / 255.0;
-    let a = f32((p >> 24u) & 255u) / 255.0;
-    textureStore(b2t_dst_tex, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(r * a, g * a, b * a, a));
+    let coord = vec2<i32>(i32(gid.x), i32(gid.y));
+    let c = textureLoad(s2p_src_tex, coord, 0);
+    textureStore(s2p_dst_tex, coord, vec4<f32>(c.rgb * c.a, c.a));
+}
+
+// 4. Direct 1-pass premultiplied Vello rgba8unorm Texture + straight accum_in -> straight accum_out
+@group(0) @binding(0) var tc_dst_out: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(1) var tc_dst_in: texture_2d<f32>;
+@group(0) @binding(2) var tc_src_tex: texture_2d<f32>;
+@group(0) @binding(3) var<uniform> tc_params: vec4<f32>;
+
+@compute @workgroup_size(8, 8, 1)
+fn tex_composite_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(tc_params.x);
+    let h = u32(tc_params.y);
+    if (gid.x >= w || gid.y >= h) { return; }
+
+    let coord = vec2<i32>(i32(gid.x), i32(gid.y));
+    let c = textureLoad(tc_src_tex, coord, 0);
+    let d = textureLoad(tc_dst_in, coord, 0);
+    let raw_a = clamp(c.a, 0.0, 1.0);
+    let sa = raw_a * clamp(tc_params.z, 0.0, 1.0);
+    if (sa <= 0.0005) {
+        textureStore(tc_dst_out, coord, d);
+        return;
+    }
+
+    var s_rgb = vec3<f32>(0.0);
+    if (raw_a >= 0.999) {
+        s_rgb = clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    } else if (raw_a > 0.002) {
+        s_rgb = clamp(c.rgb / raw_a, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+
+    let mode = u32(tc_params.w + 0.5);
+    let da = d.a;
+
+    if (mode == 16u) {
+        let out_a = clamp(da + sa, 0.0, 1.0);
+        let pre = d.rgb * da + s_rgb * sa;
+        let out_rgb = select(vec3<f32>(0.0), clamp(pre / max(out_a, 1e-5), vec3<f32>(0.0), vec3<f32>(1.0)), out_a > 0.001);
+        textureStore(tc_dst_out, coord, vec4<f32>(out_rgb, out_a));
+        return;
+    }
+
+    let out_a = sa + da * (1.0 - sa);
+    if (out_a <= 0.0005) {
+        textureStore(tc_dst_out, coord, vec4<f32>(0.0));
+        return;
+    }
+    var blended = s_rgb;
+    if (mode != 0u) {
+        blended = blend_rgb(d.rgb, s_rgb, mode);
+    }
+    let src_term = sa * ((1.0 - da) * s_rgb + da * blended);
+    let dst_term = da * (1.0 - sa) * d.rgb;
+    let out_rgb = clamp((src_term + dst_term) / out_a, vec3<f32>(0.0), vec3<f32>(1.0));
+    textureStore(tc_dst_out, coord, vec4<f32>(out_rgb, out_a));
+}
+
+// 5. Hardware bilinear sampled external Texture -> straight rgba8unorm accum texture (zero-copy Android MediaCodec / HW video input)
+// ts_params = (out_w, out_h, src_w, src_h); ts_extra = (fit_mode, 0, 0, 0) [0=Contain, 1=Cover, 2=Fill, 3=None]
+@group(0) @binding(0) var ts_dst_out: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(1) var ts_src_tex: texture_2d<f32>;
+@group(0) @binding(2) var ts_sampler: sampler;
+@group(0) @binding(3) var<uniform> ts_params: vec4<f32>;
+@group(0) @binding(4) var<uniform> ts_extra: vec4<f32>;
+
+@compute @workgroup_size(8, 8, 1)
+fn tex_sample_to_accum(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let ow = u32(ts_params.x);
+    let oh = u32(ts_params.y);
+    if (gid.x >= ow || gid.y >= oh) { return; }
+
+    let out_wf = ts_params.x;
+    let out_hf = ts_params.y;
+    let src_wf = max(ts_params.z, 1.0);
+    let src_hf = max(ts_params.w, 1.0);
+    let fit = u32(ts_extra.x + 0.5);
+
+    let px = f32(gid.x) + 0.5;
+    let py = f32(gid.y) + 0.5;
+    var uv: vec2<f32>;
+
+    if (fit == 2u) {
+        uv = vec2<f32>(px / out_wf, py / out_hf);
+    } else if (fit == 3u) {
+        let ox = (out_wf - src_wf) * 0.5;
+        let oy = (out_hf - src_hf) * 0.5;
+        uv = vec2<f32>((px - ox) / src_wf, (py - oy) / src_hf);
+    } else {
+        let sx = out_wf / src_wf;
+        let sy = out_hf / src_hf;
+        let scale = select(min(sx, sy), max(sx, sy), fit == 1u);
+        let draw_w = src_wf * scale;
+        let draw_h = src_hf * scale;
+        let ox = (out_wf - draw_w) * 0.5;
+        let oy = (out_hf - draw_h) * 0.5;
+        uv = vec2<f32>((px - ox) / draw_w, (py - oy) / draw_h);
+    }
+
+    let coord = vec2<i32>(i32(gid.x), i32(gid.y));
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+        textureStore(ts_dst_out, coord, vec4<f32>(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+    let c = textureSampleLevel(ts_src_tex, ts_sampler, uv, 0.0);
+    textureStore(ts_dst_out, coord, clamp(c, vec4<f32>(0.0), vec4<f32>(1.0)));
+}
+
+// 6. Custom-WGSL compatibility bridge: straight rgba8unorm texture -> linear array<u32> storage buffer
+@group(0) @binding(0) var br_t2b_src: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read_write> br_t2b_dst: array<u32>;
+@group(0) @binding(2) var<uniform> br_t2b_params: vec4<f32>;
+
+@compute @workgroup_size(8, 8, 1)
+fn tex_to_buf(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(br_t2b_params.x);
+    let h = u32(br_t2b_params.y);
+    if (gid.x >= w || gid.y >= h) { return; }
+    let c = textureLoad(br_t2b_src, vec2<i32>(i32(gid.x), i32(gid.y)), 0);
+    br_t2b_dst[gid.y * w + gid.x] = pack_rgba(c);
+}
+
+// 7. Custom-WGSL compatibility bridge: linear array<u32> storage buffer -> straight rgba8unorm texture
+@group(0) @binding(0) var<storage, read> br_b2t_src: array<u32>;
+@group(0) @binding(1) var br_b2t_dst: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(2) var<uniform> br_b2t_params: vec4<f32>;
+
+@compute @workgroup_size(8, 8, 1)
+fn buf_to_straight_tex(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(br_b2t_params.x);
+    let h = u32(br_b2t_params.y);
+    if (gid.x >= w || gid.y >= h) { return; }
+    let c = unpack_rgba(br_b2t_src[gid.y * w + gid.x]);
+    textureStore(br_b2t_dst, vec2<i32>(i32(gid.x), i32(gid.y)), c);
 }

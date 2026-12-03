@@ -1,15 +1,4 @@
-// RGBA8 <-> NV12 (BT.709 / BT.601) GPU conversion shaders
-@group(0) @binding(0) var<storage, read> px_u32: array<u32>;
-@group(0) @binding(1) var<storage, read_write> nv12_u32: array<u32>;
-@group(0) @binding(2) var<uniform> params: vec4<f32>;
-
-fn unpack_rgb(p: u32) -> vec3<f32> {
-    return vec3<f32>(
-        f32(p & 255u) / 255.0,
-        f32((p >> 8u) & 255u) / 255.0,
-        f32((p >> 16u) & 255u) / 255.0,
-    );
-}
+// RGBA8 Texture <-> NV12 (BT.709 / BT.601) GPU conversion shaders
 
 fn rgb_to_y(rgb: vec3<f32>, bt709: bool) -> u32 {
     let luma = select(
@@ -36,72 +25,82 @@ fn rgb_to_uv(rgb: vec3<f32>, bt709: bool) -> vec2<u32> {
     return vec2<u32>(u8_val, v8_val);
 }
 
+// 1. Straight rgba8unorm Texture -> packed NV12 storage buffer
+@group(0) @binding(0) var r2n_src_tex: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read_write> r2n_nv12_out: array<u32>;
+@group(0) @binding(2) var<uniform> r2n_params: vec4<f32>;
+
 @compute @workgroup_size(8, 8, 1)
 fn rgba_to_nv12(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let w = u32(params.x);
-    let h = u32(params.y);
-    let bt709 = params.z > 0.5;
+    let w = u32(r2n_params.x);
+    let h = u32(r2n_params.y);
+    let bt709 = r2n_params.z > 0.5;
     let w4 = w >> 2u;
     let h2 = h >> 1u;
     if (gid.x >= w4 || gid.y >= h2) { return; }
 
-    let x0 = gid.x << 2u;
+    let x0 = i32(gid.x << 2u);
+    let y0_i = i32(gid.y << 1u);
+    let y1_i = y0_i + 1;
+
+    let c00 = textureLoad(r2n_src_tex, vec2<i32>(x0, y0_i), 0).rgb;
+    let c01 = textureLoad(r2n_src_tex, vec2<i32>(x0 + 1, y0_i), 0).rgb;
+    let c02 = textureLoad(r2n_src_tex, vec2<i32>(x0 + 2, y0_i), 0).rgb;
+    let c03 = textureLoad(r2n_src_tex, vec2<i32>(x0 + 3, y0_i), 0).rgb;
+
+    let c10 = textureLoad(r2n_src_tex, vec2<i32>(x0, y1_i), 0).rgb;
+    let c11 = textureLoad(r2n_src_tex, vec2<i32>(x0 + 1, y1_i), 0).rgb;
+    let c12 = textureLoad(r2n_src_tex, vec2<i32>(x0 + 2, y1_i), 0).rgb;
+    let c13 = textureLoad(r2n_src_tex, vec2<i32>(x0 + 3, y1_i), 0).rgb;
+
     let y_top = gid.y << 1u;
-    let r0 = y_top * w;
-    let r1 = (y_top + 1u) * w;
-
-    let c00 = unpack_rgb(px_u32[r0 + x0]);
-    let c01 = unpack_rgb(px_u32[r0 + x0 + 1u]);
-    let c02 = unpack_rgb(px_u32[r0 + x0 + 2u]);
-    let c03 = unpack_rgb(px_u32[r0 + x0 + 3u]);
-
-    let c10 = unpack_rgb(px_u32[r1 + x0]);
-    let c11 = unpack_rgb(px_u32[r1 + x0 + 1u]);
-    let c12 = unpack_rgb(px_u32[r1 + x0 + 2u]);
-    let c13 = unpack_rgb(px_u32[r1 + x0 + 3u]);
-
     let y00 = rgb_to_y(c00, bt709);
     let y01 = rgb_to_y(c01, bt709);
     let y02 = rgb_to_y(c02, bt709);
     let y03 = rgb_to_y(c03, bt709);
-    nv12_u32[y_top * w4 + gid.x] = y00 | (y01 << 8u) | (y02 << 16u) | (y03 << 24u);
+    r2n_nv12_out[y_top * w4 + gid.x] = y00 | (y01 << 8u) | (y02 << 16u) | (y03 << 24u);
 
     let y10 = rgb_to_y(c10, bt709);
     let y11 = rgb_to_y(c11, bt709);
     let y12 = rgb_to_y(c12, bt709);
     let y13 = rgb_to_y(c13, bt709);
-    nv12_u32[(y_top + 1u) * w4 + gid.x] = y10 | (y11 << 8u) | (y12 << 16u) | (y13 << 24u);
+    r2n_nv12_out[(y_top + 1u) * w4 + gid.x] = y10 | (y11 << 8u) | (y12 << 16u) | (y13 << 24u);
 
     let avg0 = (c00 + c01 + c10 + c11) * 0.25;
     let avg1 = (c02 + c03 + c12 + c13) * 0.25;
     let uv0 = rgb_to_uv(avg0, bt709);
     let uv1 = rgb_to_uv(avg1, bt709);
     let y_words = h * w4;
-    nv12_u32[y_words + gid.y * w4 + gid.x] =
+    r2n_nv12_out[y_words + gid.y * w4 + gid.x] =
         uv0.x | (uv0.y << 8u) | (uv1.x << 16u) | (uv1.y << 24u);
 }
 
-fn read_u8(byte_idx: u32) -> u32 {
-    let word = px_u32[byte_idx >> 2u];
+// 2. Packed NV12 storage buffer -> straight rgba8unorm storage texture
+@group(0) @binding(0) var<storage, read> n2r_nv12_in: array<u32>;
+@group(0) @binding(1) var n2r_dst_tex: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(2) var<uniform> n2r_params: vec4<f32>;
+
+fn read_u8_n2r(byte_idx: u32) -> u32 {
+    let word = n2r_nv12_in[byte_idx >> 2u];
     return (word >> ((byte_idx & 3u) * 8u)) & 255u;
 }
 
 @compute @workgroup_size(8, 8, 1)
 fn nv12_to_rgba(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let w = u32(params.x);
-    let h = u32(params.y);
+    let w = u32(n2r_params.x);
+    let h = u32(n2r_params.y);
     if (gid.x >= w || gid.y >= h) { return; }
-    let y_raw = f32(read_u8(gid.y * w + gid.x));
+    let y_raw = f32(read_u8_n2r(gid.y * w + gid.x));
     let uv_base = w * h + (gid.y >> 1u) * w + (gid.x & ~1u);
-    let u_raw = f32(read_u8(uv_base));
-    let v_raw = f32(read_u8(uv_base + 1u));
+    let u_raw = f32(read_u8_n2r(uv_base));
+    let v_raw = f32(read_u8_n2r(uv_base + 1u));
 
-    let tv_range = params.w > 0.5;
+    let tv_range = n2r_params.w > 0.5;
     let y = select(y_raw / 255.0, (y_raw - 16.0) / 219.0, tv_range);
     let u = (u_raw - 128.0) / select(255.0, 224.0, tv_range);
     let v = (v_raw - 128.0) / select(255.0, 224.0, tv_range);
 
-    let bt709 = params.z > 0.5;
+    let bt709 = n2r_params.z > 0.5;
     var rgb: vec3<f32>;
     if (bt709) {
         rgb = vec3<f32>(
@@ -117,14 +116,14 @@ fn nv12_to_rgba(@builtin(global_invocation_id) gid: vec3<u32>) {
         );
     }
     let cl = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
-    let r = u32(round(cl.r * 255.0));
-    let g = u32(round(cl.g * 255.0));
-    let b = u32(round(cl.b * 255.0));
-    nv12_u32[gid.y * w + gid.x] = r | (g << 8u) | (b << 16u) | (255u << 24u);
+    textureStore(n2r_dst_tex, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(cl, 1.0));
 }
 
-// 1-Pass Fused NV12 + Straight-RGBA Overlay -> NV12 (fast-skips ~90% transparent 4x2 blocks with lossless word copy!)
-@group(0) @binding(3) var<storage, read> ov_rgba: array<u32>;
+// 3. 1-Pass Fused NV12 + Cached Straight-RGBA Overlay Texture -> NV12 (fast-skips ~90% transparent 4x2 blocks losslessly!)
+@group(0) @binding(0) var<storage, read> ov_nv12_in: array<u32>;
+@group(0) @binding(1) var<storage, read_write> ov_nv12_out: array<u32>;
+@group(0) @binding(2) var<uniform> ov_params: vec4<f32>;
+@group(0) @binding(3) var ov_rgba_tex: texture_2d<f32>;
 
 fn yuv_to_rgb_tv(y_u8: u32, u_u8: u32, v_u8: u32, bt709: bool) -> vec3<f32> {
     let y = (f32(y_u8) - 16.0) / 219.0;
@@ -147,57 +146,57 @@ fn yuv_to_rgb_tv(y_u8: u32, u_u8: u32, v_u8: u32, bt709: bool) -> vec3<f32> {
     return clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-fn composite_over_opaque(bg: vec3<f32>, ov_word: u32) -> vec3<f32> {
-    let a_u8 = (ov_word >> 24u) & 255u;
-    if (a_u8 == 0u) {
+fn composite_over_opaque(bg: vec3<f32>, ov: vec4<f32>) -> vec3<f32> {
+    if (ov.a <= 0.001) {
         return bg;
     }
-    let ov_rgb = unpack_rgb(ov_word);
-    if (a_u8 == 255u) {
-        return ov_rgb;
+    if (ov.a >= 0.999) {
+        return ov.rgb;
     }
-    let a = f32(a_u8) / 255.0;
-    return clamp(ov_rgb * a + bg * (1.0 - a), vec3<f32>(0.0), vec3<f32>(1.0));
+    return clamp(ov.rgb * ov.a + bg * (1.0 - ov.a), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 @compute @workgroup_size(8, 8, 1)
 fn nv12_overlay_nv12(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let w = u32(params.x);
-    let h = u32(params.y);
-    let bt709 = params.z > 0.5;
+    let w = u32(ov_params.x);
+    let h = u32(ov_params.y);
+    let bt709 = ov_params.z > 0.5;
     let w4 = w >> 2u;
     let h2 = h >> 1u;
     if (gid.x >= w4 || gid.y >= h2) { return; }
 
-    let x0 = gid.x << 2u;
+    let x0 = i32(gid.x << 2u);
+    let y0_i = i32(gid.y << 1u);
+    let y1_i = y0_i + 1;
+
+    let o00 = textureLoad(ov_rgba_tex, vec2<i32>(x0, y0_i), 0);
+    let o01 = textureLoad(ov_rgba_tex, vec2<i32>(x0 + 1, y0_i), 0);
+    let o02 = textureLoad(ov_rgba_tex, vec2<i32>(x0 + 2, y0_i), 0);
+    let o03 = textureLoad(ov_rgba_tex, vec2<i32>(x0 + 3, y0_i), 0);
+    let o10 = textureLoad(ov_rgba_tex, vec2<i32>(x0, y1_i), 0);
+    let o11 = textureLoad(ov_rgba_tex, vec2<i32>(x0 + 1, y1_i), 0);
+    let o12 = textureLoad(ov_rgba_tex, vec2<i32>(x0 + 2, y1_i), 0);
+    let o13 = textureLoad(ov_rgba_tex, vec2<i32>(x0 + 3, y1_i), 0);
+
     let y_top = gid.y << 1u;
-    let r0 = y_top * w + x0;
-    let r1 = (y_top + 1u) * w + x0;
-
-    let o00 = ov_rgba[r0];
-    let o01 = ov_rgba[r0 + 1u];
-    let o02 = ov_rgba[r0 + 2u];
-    let o03 = ov_rgba[r0 + 3u];
-    let o10 = ov_rgba[r1];
-    let o11 = ov_rgba[r1 + 1u];
-    let o12 = ov_rgba[r1 + 2u];
-    let o13 = ov_rgba[r1 + 3u];
-
     let y_idx0 = y_top * w4 + gid.x;
     let y_idx1 = (y_top + 1u) * w4 + gid.x;
     let uv_idx = h * w4 + gid.y * w4 + gid.x;
 
-    // Fast-skip: if all 8 overlay pixels in this 4x2 block are fully transparent, copy NV12 words losslessly!
-    if (((o00 | o01 | o02 | o03 | o10 | o11 | o12 | o13) & 0xFF000000u) == 0u) {
-        nv12_u32[y_idx0] = px_u32[y_idx0];
-        nv12_u32[y_idx1] = px_u32[y_idx1];
-        nv12_u32[uv_idx] = px_u32[uv_idx];
+    let max_a = max(
+        max(max(o00.a, o01.a), max(o02.a, o03.a)),
+        max(max(o10.a, o11.a), max(o12.a, o13.a)),
+    );
+    if (max_a <= 0.001) {
+        ov_nv12_out[y_idx0] = ov_nv12_in[y_idx0];
+        ov_nv12_out[y_idx1] = ov_nv12_in[y_idx1];
+        ov_nv12_out[uv_idx] = ov_nv12_in[uv_idx];
         return;
     }
 
-    let sy0 = px_u32[y_idx0];
-    let sy1 = px_u32[y_idx1];
-    let suv = px_u32[uv_idx];
+    let sy0 = ov_nv12_in[y_idx0];
+    let sy1 = ov_nv12_in[y_idx1];
+    let suv = ov_nv12_in[uv_idx];
 
     let u0 = suv & 255u;
     let v0 = (suv >> 8u) & 255u;
@@ -228,7 +227,7 @@ fn nv12_overlay_nv12(@builtin(global_invocation_id) gid: vec3<u32>) {
     let duv0 = rgb_to_uv(avg0, bt709);
     let duv1 = rgb_to_uv(avg1, bt709);
 
-    nv12_u32[y_idx0] = dy0;
-    nv12_u32[y_idx1] = dy1;
-    nv12_u32[uv_idx] = duv0.x | (duv0.y << 8u) | (duv1.x << 16u) | (duv1.y << 24u);
+    ov_nv12_out[y_idx0] = dy0;
+    ov_nv12_out[y_idx1] = dy1;
+    ov_nv12_out[uv_idx] = duv0.x | (duv0.y << 8u) | (duv1.x << 16u) | (duv1.y << 24u);
 }

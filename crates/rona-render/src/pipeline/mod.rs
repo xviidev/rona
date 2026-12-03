@@ -101,7 +101,24 @@ pub(crate) fn execute_render_plan<'f>(
                 plain_fullframe_video_params(first_item, dw, dh, true, true)
             {
                 if let Some(fp) = frames.as_deref_mut() {
-                    let nv12_done = if first_item.filters.is_empty() && w % 4 == 0 && h % 2 == 0 {
+                    let tex_done = if first_item.filters.is_empty() {
+                        if let Some((tex_view, src_w, src_h)) =
+                            fp.sample_video_texture_fit(aid, media_time, w, h, fit)
+                        {
+                            engine.gpu_accum_upload_texture(&tex_view, src_w, src_h, w, h, fit)?;
+                            base_color_rgba = [0, 0, 0, 0];
+                            gpu_accum_active = true;
+                            skipped_base_video_idx = Some(first_idx);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    let nv12_done = if tex_done {
+                        true
+                    } else if first_item.filters.is_empty() && w % 4 == 0 && h % 2 == 0 {
                         if let Some((nv12, bt709, tv_range)) =
                             fp.sample_video_frame_nv12_fit(aid, media_time, w, h, fit)
                         {
@@ -643,6 +660,9 @@ fn rona_tree_is_animating_at(node: &rona_core::Rona, local_t: f64, dur: f64) -> 
         return true;
     }
     if !node.anim.keyframes.is_empty() {
+        if node.anim.loop_mode != rona_core::LoopMode::Clamp {
+            return true;
+        }
         let min_t = node
             .anim
             .keyframes
@@ -664,9 +684,19 @@ fn rona_tree_is_animating_at(node: &rona_core::Rona, local_t: f64, dur: f64) -> 
             return true;
         }
     }
-    node.children
-        .iter()
-        .any(|c| rona_tree_is_animating_at(c, local_t, dur))
+    node.children.iter().any(|c| {
+        if c.timing.start > 0.001 && (local_t - c.timing.start).abs() <= 0.1 {
+            return true;
+        }
+        if let Some(cd) = c.timing.duration {
+            if (local_t - (c.timing.start + cd)).abs() <= 0.1 {
+                return true;
+            }
+        }
+        let child_t = (local_t - c.timing.start).max(0.0);
+        let child_dur = c.timing.duration.unwrap_or(dur);
+        rona_tree_is_animating_at(c, child_t, child_dur)
+    })
 }
 
 fn compute_overlay_cache_key(
@@ -744,6 +774,9 @@ pub(crate) fn try_fused_nv12_export<'f>(
                     slot: slot % 3,
                     format,
                     byte_len,
+                    unpadded_bpr: w * 4,
+                    padded_bpr: w * 4,
+                    height: h,
                     submission_index: None,
                     rx: None,
                     pre_encoded: Some(nv12),

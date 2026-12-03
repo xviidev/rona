@@ -172,6 +172,16 @@ impl RenderContext {
         self.engine.overlay_cache_stats()
     }
 
+    /// Exposes the underlying `wgpu::Device` for zero-copy GPU texture import (e.g. Android `MediaCodec` `AHardwareBuffer`).
+    pub fn device(&self) -> &wgpu::Device {
+        &self.engine.device
+    }
+
+    /// Exposes the underlying `wgpu::Queue` for zero-copy GPU texture upload/submission.
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.engine.queue
+    }
+
     fn load_store_fonts(&mut self, assets: &AssetStore<'_>) {
         for &bytes in assets.custom_fonts {
             if !bytes.is_empty() {

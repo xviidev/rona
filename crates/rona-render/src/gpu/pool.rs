@@ -14,30 +14,91 @@ pub(crate) const SLOT_AUX_PARAMS: u64 = 63;
 
 const VELLO_TARGET_POOL_CAP: usize = 8;
 
-/// Reusable VRAM storage & readback surface pool owned per `RenderContext`.
-/// Separates transient per-frame GPU surfaces (accum, scratch_a/b, mask, f32 blur ping-pong,
-/// double-buffered async export ring) from static CPU asset caches.
+/// Computes the 256-byte aligned `bytes_per_row` required by `copy_texture_to_buffer`.
+pub(crate) fn aligned_rgba_bpr(width: u32) -> u32 {
+    let raw = width.max(1) * 4;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    ((raw + align - 1) / align) * align
+}
+
+pub(crate) struct TexSurface {
+    pub(crate) tex: wgpu::Texture,
+    pub(crate) view: wgpu::TextureView,
+}
+
+impl TexSurface {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        label: &'static str,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) -> Self {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            format,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        Self { tex, view }
+    }
+}
+
+/// Reusable 2D `wgpu::Texture` & readback surface pool owned per `RenderContext`.
+/// All compositing, filtering, blur (`Rgba16Float`), masking, transitions, and overlay caching
+/// operate natively on 2D `wgpu::Texture`s with hardware 2D tile caching and `wgpu::Sampler`.
+/// Linear `StorageBuffer`s are retained strictly for packed NV12 I/O and the lazy Custom-WGSL bridge.
 pub(crate) struct GpuSurfacePool {
-    pub(crate) capacity: u64,
-    pub(crate) pixel_buf: wgpu::Buffer,
-    pub(crate) aux_buf: wgpu::Buffer,
-    pub(crate) accum_buf: wgpu::Buffer,
-    pub(crate) scratch_a: wgpu::Buffer,
-    pub(crate) scratch_b: wgpu::Buffer,
-    pub(crate) tr_save_buf: Option<wgpu::Buffer>,
-    pub(crate) mask_accum_buf: Option<wgpu::Buffer>,
-    pub(crate) mask_target_buf: Option<wgpu::Buffer>,
-    pub(crate) f32_buf_a: Option<wgpu::Buffer>,
-    pub(crate) f32_buf_b: Option<wgpu::Buffer>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) pixel_tex: TexSurface,
+    pub(crate) aux_tex: TexSurface,
+    pub(crate) accum_a: TexSurface,
+    pub(crate) accum_b: TexSurface,
+    pub(crate) accum_is_a: bool,
+    pub(crate) scratch_a: TexSurface,
+    pub(crate) scratch_b: TexSurface,
+    pub(crate) tr_save_tex: Option<TexSurface>,
+    pub(crate) mask_accum_a: Option<TexSurface>,
+    pub(crate) mask_accum_b: Option<TexSurface>,
+    pub(crate) mask_target_tex: Option<TexSurface>,
+    pub(crate) f32_tex_a: Option<TexSurface>,
+    pub(crate) f32_tex_b: Option<TexSurface>,
+    pub(crate) overlay_cache_tex: Option<TexSurface>,
+    pub(crate) overlay_cache_key: Option<(u64, u32, u32)>,
+    pub(crate) static_overlay_tex: Option<TexSurface>,
+    pub(crate) static_overlay_key: Option<(u64, u32, u32)>,
+    // Packed NV12 linear staging buffers (I/O boundary with video decoders/encoders)
+    pub(crate) nv12_in_buf: wgpu::Buffer,
+    pub(crate) nv12_out_buf: wgpu::Buffer,
+    // Lazy Custom-WGSL compatibility bridge buffers (allocated only when custom WGSL shaders run)
+    pub(crate) custom_buf_a: Option<wgpu::Buffer>,
+    pub(crate) custom_buf_b: Option<wgpu::Buffer>,
+    pub(crate) custom_buf_out: Option<wgpu::Buffer>,
     pub(crate) param_buf: wgpu::Buffer,
     pub(crate) extra_buf: wgpu::Buffer,
     pub(crate) readback: wgpu::Buffer,
     pub(crate) readback_ring: [wgpu::Buffer; 3],
     // Cached per-pool BindGroups (zero per-frame driver allocations)
-    pub(crate) bg_composite: wgpu::BindGroup,
-    pub(crate) bg_nv12_accum: wgpu::BindGroup,
-    pub(crate) bg_nv12_pixel: wgpu::BindGroup,
-    pub(crate) bg_nv12_to_rgba: wgpu::BindGroup,
+    pub(crate) bg_comp_a_to_b: wgpu::BindGroup,
+    pub(crate) bg_comp_b_to_a: wgpu::BindGroup,
+    pub(crate) bg_nv12_from_accum_a: wgpu::BindGroup,
+    pub(crate) bg_nv12_from_accum_b: wgpu::BindGroup,
+    pub(crate) bg_nv12_from_pixel: wgpu::BindGroup,
+    pub(crate) bg_nv12_to_accum_a: wgpu::BindGroup,
+    pub(crate) bg_nv12_to_accum_b: wgpu::BindGroup,
     pub(crate) bg_flt_p2a: wgpu::BindGroup,
     pub(crate) bg_flt_a2p: wgpu::BindGroup,
     pub(crate) bg_ck_p2a: wgpu::BindGroup,
@@ -45,39 +106,34 @@ pub(crate) struct GpuSurfacePool {
     pub(crate) bg_lut_p2a: wgpu::BindGroup,
     pub(crate) bg_lut_a2p: wgpu::BindGroup,
     pub(crate) bg_transition: wgpu::BindGroup,
-    pub(crate) bg_gauss_a_to_b: Option<wgpu::BindGroup>,
-    pub(crate) bg_gauss_b_to_a: Option<wgpu::BindGroup>,
-    pub(crate) bg_mask_init: Option<wgpu::BindGroup>,
-    pub(crate) bg_mask_combine: Option<wgpu::BindGroup>,
-    pub(crate) bg_mask_apply: Option<wgpu::BindGroup>,
-    pub(crate) overlay_cache_buf: Option<wgpu::Buffer>,
-    pub(crate) bg_composite_overlay: Option<wgpu::BindGroup>,
+    pub(crate) bg_gauss_p_ab: Option<wgpu::BindGroup>,
+    pub(crate) bg_gauss_p_ba: Option<wgpu::BindGroup>,
+    pub(crate) bg_gauss_a_ab: Option<wgpu::BindGroup>,
+    pub(crate) bg_gauss_a_ba: Option<wgpu::BindGroup>,
+    pub(crate) bg_comp_ov_a_to_b: Option<wgpu::BindGroup>,
+    pub(crate) bg_comp_ov_b_to_a: Option<wgpu::BindGroup>,
     pub(crate) bg_nv12_overlay: Option<wgpu::BindGroup>,
-    pub(crate) overlay_cache_key: Option<(u64, u32, u32)>,
-    pub(crate) static_overlay_buf: Option<wgpu::Buffer>,
-    pub(crate) static_overlay_key: Option<(u64, u32, u32)>,
 }
 
 impl GpuSurfacePool {
     pub(crate) fn allocate(
         device: &wgpu::Device,
         pipelines: &super::pipelines::BuiltinPipelines,
-        needed: u64,
+        width: u32,
+        height: u32,
     ) -> Self {
+        let w = width.max(1);
+        let h = height.max(1);
+        let padded_bpr = aligned_rgba_bpr(w) as u64;
+        let readback_capacity = (padded_bpr * (h as u64)).max(256);
+        let nv12_capacity = ((((w as u64) * (h as u64) * 3 / 2) + 3) & !3).max(256);
+
         let storage_usage =
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
-        let make_storage = |label: &'static str| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: needed,
-                usage: storage_usage,
-                mapped_at_creation: false,
-            })
-        };
         let make_readback = |label: &'static str| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
-                size: needed,
+                size: readback_capacity,
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             })
@@ -95,98 +151,135 @@ impl GpuSurfacePool {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-
-        let pixel_buf = make_storage("rona_pixel_buf");
-        let aux_buf = make_storage("rona_aux_buf");
-        let accum_buf = make_storage("rona_accum_buf");
-        let scratch_a = make_storage("rona_scratch_a");
-        let scratch_b = make_storage("rona_scratch_b");
-
-        let comp_off = SLOT_COMPOSITE * UNIFORM_STRIDE;
-        let bg_composite = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rona_cached_composite_bg"),
-            layout: &pipelines.composite.0,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: accum_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: pixel_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &param_buf,
-                        offset: comp_off,
-                        size: std::num::NonZeroU64::new(16),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &extra_buf,
-                        offset: comp_off,
-                        size: std::num::NonZeroU64::new(16),
-                    }),
-                },
-            ],
+        let nv12_in_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rona_nv12_in_buf"),
+            size: nv12_capacity,
+            usage: storage_usage,
+            mapped_at_creation: false,
+        });
+        let nv12_out_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rona_nv12_out_buf"),
+            size: nv12_capacity,
+            usage: storage_usage,
+            mapped_at_creation: false,
         });
 
-        let make_nv12_bg = |src: &wgpu::Buffer, offset: u64, label: &'static str| {
+        let rgba8 = wgpu::TextureFormat::Rgba8Unorm;
+        let pixel_tex = TexSurface::new(device, "rona_pixel_tex", w, h, rgba8);
+        let aux_tex = TexSurface::new(device, "rona_aux_tex", w, h, rgba8);
+        let accum_a = TexSurface::new(device, "rona_accum_a_tex", w, h, rgba8);
+        let accum_b = TexSurface::new(device, "rona_accum_b_tex", w, h, rgba8);
+        let scratch_a = TexSurface::new(device, "rona_scratch_a_tex", w, h, rgba8);
+        let scratch_b = TexSurface::new(device, "rona_scratch_b_tex", w, h, rgba8);
+
+        let comp_off = SLOT_COMPOSITE * UNIFORM_STRIDE;
+        let make_comp_bg = |dst_out: &wgpu::TextureView,
+                            dst_in: &wgpu::TextureView,
+                            src: &wgpu::TextureView,
+                            label: &'static str| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(label),
-                layout: &pipelines.rgba_to_nv12.0,
+                layout: &pipelines.composite.0,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: src.as_entire_binding(),
+                        resource: wgpu::BindingResource::TextureView(dst_out),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: aux_buf.as_entire_binding(),
+                        resource: wgpu::BindingResource::TextureView(dst_in),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
+                        resource: wgpu::BindingResource::TextureView(src),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(&pipelines.linear_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
                         resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                             buffer: &param_buf,
-                            offset,
+                            offset: comp_off,
+                            size: std::num::NonZeroU64::new(16),
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &extra_buf,
+                            offset: comp_off,
                             size: std::num::NonZeroU64::new(16),
                         }),
                     },
                 ],
             })
         };
-        let bg_nv12_accum = make_nv12_bg(&accum_buf, 0, "rona_cached_nv12_accum");
-        let bg_nv12_pixel = make_nv12_bg(&pixel_buf, 0, "rona_cached_nv12_pixel");
+        let bg_comp_a_to_b =
+            make_comp_bg(&accum_b.view, &accum_a.view, &pixel_tex.view, "rona_comp_a2b_bg");
+        let bg_comp_b_to_a =
+            make_comp_bg(&accum_a.view, &accum_b.view, &pixel_tex.view, "rona_comp_b2a_bg");
+
+        let make_r2n_bg = |src_view: &wgpu::TextureView, label: &'static str| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &pipelines.rgba_to_nv12.0,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(src_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: nv12_out_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &param_buf,
+                            offset: 0,
+                            size: std::num::NonZeroU64::new(16),
+                        }),
+                    },
+                ],
+            })
+        };
+        let bg_nv12_from_accum_a = make_r2n_bg(&accum_a.view, "rona_r2n_accum_a_bg");
+        let bg_nv12_from_accum_b = make_r2n_bg(&accum_b.view, "rona_r2n_accum_b_bg");
+        let bg_nv12_from_pixel = make_r2n_bg(&pixel_tex.view, "rona_r2n_pixel_bg");
+
         let aux_off = SLOT_AUX_PARAMS * UNIFORM_STRIDE;
-        let bg_nv12_to_rgba = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rona_cached_nv12_to_rgba_bg"),
-            layout: &pipelines.nv12_to_rgba.0,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: pixel_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: accum_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &param_buf,
-                        offset: aux_off,
-                        size: std::num::NonZeroU64::new(16),
-                    }),
-                },
-            ],
-        });
+        let make_n2r_bg = |dst_view: &wgpu::TextureView, label: &'static str| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &pipelines.nv12_to_rgba.0,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: nv12_in_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(dst_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &param_buf,
+                            offset: aux_off,
+                            size: std::num::NonZeroU64::new(16),
+                        }),
+                    },
+                ],
+            })
+        };
+        let bg_nv12_to_accum_a = make_n2r_bg(&accum_a.view, "rona_n2r_accum_a_bg");
+        let bg_nv12_to_accum_b = make_n2r_bg(&accum_b.view, "rona_n2r_accum_b_bg");
 
         let make_4bind_bg = |layout: &wgpu::BindGroupLayout,
-                             src: &wgpu::Buffer,
-                             dst: &wgpu::Buffer,
+                             src: &wgpu::TextureView,
+                             dst: &wgpu::TextureView,
                              label: &'static str| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(label),
@@ -194,7 +287,7 @@ impl GpuSurfacePool {
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: dst.as_entire_binding(),
+                        resource: wgpu::BindingResource::TextureView(dst),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -214,17 +307,23 @@ impl GpuSurfacePool {
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
-                        resource: src.as_entire_binding(),
+                        resource: wgpu::BindingResource::TextureView(src),
                     },
                 ],
             })
         };
-        let bg_flt_p2a = make_4bind_bg(&pipelines.filters.0, &pixel_buf, &aux_buf, "rona_cached_flt_p2a");
-        let bg_flt_a2p = make_4bind_bg(&pipelines.filters.0, &aux_buf, &pixel_buf, "rona_cached_flt_a2p");
-        let bg_ck_p2a = make_4bind_bg(&pipelines.chroma_key.0, &pixel_buf, &aux_buf, "rona_cached_ck_p2a");
-        let bg_ck_a2p = make_4bind_bg(&pipelines.chroma_key.0, &aux_buf, &pixel_buf, "rona_cached_ck_a2p");
-        let bg_lut_p2a = make_4bind_bg(&pipelines.lut3d.0, &pixel_buf, &aux_buf, "rona_cached_lut_p2a");
-        let bg_lut_a2p = make_4bind_bg(&pipelines.lut3d.0, &aux_buf, &pixel_buf, "rona_cached_lut_a2p");
+        let bg_flt_p2a =
+            make_4bind_bg(&pipelines.filters.0, &pixel_tex.view, &aux_tex.view, "rona_flt_p2a_bg");
+        let bg_flt_a2p =
+            make_4bind_bg(&pipelines.filters.0, &aux_tex.view, &pixel_tex.view, "rona_flt_a2p_bg");
+        let bg_ck_p2a =
+            make_4bind_bg(&pipelines.chroma_key.0, &pixel_tex.view, &aux_tex.view, "rona_ck_p2a_bg");
+        let bg_ck_a2p =
+            make_4bind_bg(&pipelines.chroma_key.0, &aux_tex.view, &pixel_tex.view, "rona_ck_a2p_bg");
+        let bg_lut_p2a =
+            make_4bind_bg(&pipelines.lut3d.0, &pixel_tex.view, &aux_tex.view, "rona_lut_p2a_bg");
+        let bg_lut_a2p =
+            make_4bind_bg(&pipelines.lut3d.0, &aux_tex.view, &pixel_tex.view, "rona_lut_a2p_bg");
 
         let tr_off = SLOT_TRANSITION * UNIFORM_STRIDE;
         let bg_transition = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -233,7 +332,7 @@ impl GpuSurfacePool {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: pixel_buf.as_entire_binding(),
+                    resource: wgpu::BindingResource::TextureView(&pixel_tex.view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -253,35 +352,55 @@ impl GpuSurfacePool {
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: scratch_b.as_entire_binding(),
+                    resource: wgpu::BindingResource::TextureView(&scratch_b.view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
-                    resource: scratch_a.as_entire_binding(),
+                    resource: wgpu::BindingResource::TextureView(&scratch_a.view),
                 },
             ],
         });
 
         Self {
-            capacity: needed,
-            pixel_buf,
-            aux_buf,
-            accum_buf,
+            width: w,
+            height: h,
+            pixel_tex,
+            aux_tex,
+            accum_a,
+            accum_b,
+            accum_is_a: true,
             scratch_a,
             scratch_b,
-            tr_save_buf: None,
-            mask_accum_buf: None,
-            mask_target_buf: None,
-            f32_buf_a: None,
-            f32_buf_b: None,
+            tr_save_tex: None,
+            mask_accum_a: None,
+            mask_accum_b: None,
+            mask_target_tex: None,
+            f32_tex_a: None,
+            f32_tex_b: None,
+            overlay_cache_tex: None,
+            overlay_cache_key: None,
+            static_overlay_tex: None,
+            static_overlay_key: None,
+            nv12_in_buf,
+            nv12_out_buf,
+            custom_buf_a: None,
+            custom_buf_b: None,
+            custom_buf_out: None,
             param_buf,
             extra_buf,
             readback: make_readback("rona_readback"),
-            readback_ring: [make_readback("rona_rb_ring_0"), make_readback("rona_rb_ring_1"), make_readback("rona_rb_ring_2")],
-            bg_composite,
-            bg_nv12_accum,
-            bg_nv12_pixel,
-            bg_nv12_to_rgba,
+            readback_ring: [
+                make_readback("rona_rb_ring_0"),
+                make_readback("rona_rb_ring_1"),
+                make_readback("rona_rb_ring_2"),
+            ],
+            bg_comp_a_to_b,
+            bg_comp_b_to_a,
+            bg_nv12_from_accum_a,
+            bg_nv12_from_accum_b,
+            bg_nv12_from_pixel,
+            bg_nv12_to_accum_a,
+            bg_nv12_to_accum_b,
             bg_flt_p2a,
             bg_flt_a2p,
             bg_ck_p2a,
@@ -289,53 +408,87 @@ impl GpuSurfacePool {
             bg_lut_p2a,
             bg_lut_a2p,
             bg_transition,
-            bg_gauss_a_to_b: None,
-            bg_gauss_b_to_a: None,
-            bg_mask_init: None,
-            bg_mask_combine: None,
-            bg_mask_apply: None,
-            overlay_cache_buf: None,
-            bg_composite_overlay: None,
+            bg_gauss_p_ab: None,
+            bg_gauss_p_ba: None,
+            bg_gauss_a_ab: None,
+            bg_gauss_a_ba: None,
+            bg_comp_ov_a_to_b: None,
+            bg_comp_ov_b_to_a: None,
             bg_nv12_overlay: None,
-            overlay_cache_key: None,
-            static_overlay_buf: None,
-            static_overlay_key: None,
         }
     }
 
-    pub(crate) fn ensure_f32_buffers(
+    pub(crate) fn current_accum(&self) -> &TexSurface {
+        if self.accum_is_a {
+            &self.accum_a
+        } else {
+            &self.accum_b
+        }
+    }
+
+    pub(crate) fn next_accum(&self) -> &TexSurface {
+        if self.accum_is_a {
+            &self.accum_b
+        } else {
+            &self.accum_a
+        }
+    }
+
+    pub(crate) fn flip_accum(&mut self) {
+        self.accum_is_a = !self.accum_is_a;
+    }
+
+    pub(crate) fn bg_comp_pixel_over_accum(&self) -> &wgpu::BindGroup {
+        if self.accum_is_a {
+            &self.bg_comp_a_to_b
+        } else {
+            &self.bg_comp_b_to_a
+        }
+    }
+
+    pub(crate) fn bg_nv12_from_accum(&self) -> &wgpu::BindGroup {
+        if self.accum_is_a {
+            &self.bg_nv12_from_accum_a
+        } else {
+            &self.bg_nv12_from_accum_b
+        }
+    }
+
+    pub(crate) fn bg_nv12_to_accum(&self) -> &wgpu::BindGroup {
+        if self.accum_is_a {
+            &self.bg_nv12_to_accum_a
+        } else {
+            &self.bg_nv12_to_accum_b
+        }
+    }
+
+    pub(crate) fn ensure_f32_textures(
         &mut self,
         device: &wgpu::Device,
         blur_bgl: &wgpu::BindGroupLayout,
     ) {
-        let f32_size = self.capacity * 4;
-        if self.f32_buf_a.is_none() {
-            self.f32_buf_a = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("rona_f32_a"),
-                size: f32_size,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            }));
+        let f16 = wgpu::TextureFormat::Rgba16Float;
+        if self.f32_tex_a.is_none() {
+            self.f32_tex_a = Some(TexSurface::new(device, "rona_f16_a_tex", self.width, self.height, f16));
         }
-        if self.f32_buf_b.is_none() {
-            self.f32_buf_b = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("rona_f32_b"),
-                size: f32_size,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            }));
+        if self.f32_tex_b.is_none() {
+            self.f32_tex_b = Some(TexSurface::new(device, "rona_f16_b_tex", self.width, self.height, f16));
         }
-        if self.bg_gauss_a_to_b.is_none() {
-            let a = self.f32_buf_a.as_ref().unwrap();
-            let b = self.f32_buf_b.as_ref().unwrap();
-            let make_gauss_bg = |src: &wgpu::Buffer, dst: &wgpu::Buffer, label: &'static str| {
+        if self.bg_gauss_p_ab.is_none() {
+            let a = self.f32_tex_a.as_ref().unwrap();
+            let b = self.f32_tex_b.as_ref().unwrap();
+            let make_bg = |src_rgba: &wgpu::TextureView,
+                           dst_rgba: &wgpu::TextureView,
+                           src_f32: &wgpu::TextureView,
+                           dst_f32: &wgpu::TextureView,
+                           label: &'static str| {
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some(label),
                     layout: blur_bgl,
                     entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
-                            resource: self.pixel_buf.as_entire_binding(),
+                            resource: wgpu::BindingResource::TextureView(src_rgba),
                         },
                         wgpu::BindGroupEntry {
                             binding: 1,
@@ -355,77 +508,119 @@ impl GpuSurfacePool {
                         },
                         wgpu::BindGroupEntry {
                             binding: 3,
-                            resource: src.as_entire_binding(),
+                            resource: wgpu::BindingResource::TextureView(src_f32),
                         },
                         wgpu::BindGroupEntry {
                             binding: 4,
-                            resource: dst.as_entire_binding(),
+                            resource: wgpu::BindingResource::TextureView(dst_f32),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::TextureView(dst_rgba),
                         },
                     ],
                 })
             };
-            self.bg_gauss_a_to_b = Some(make_gauss_bg(a, b, "rona_cached_gauss_bg_ab"));
-            self.bg_gauss_b_to_a = Some(make_gauss_bg(b, a, "rona_cached_gauss_bg_ba"));
+            self.bg_gauss_p_ab = Some(make_bg(
+                &self.pixel_tex.view,
+                &self.aux_tex.view,
+                &a.view,
+                &b.view,
+                "rona_gauss_p_ab_bg",
+            ));
+            self.bg_gauss_p_ba = Some(make_bg(
+                &self.pixel_tex.view,
+                &self.aux_tex.view,
+                &b.view,
+                &a.view,
+                "rona_gauss_p_ba_bg",
+            ));
+            self.bg_gauss_a_ab = Some(make_bg(
+                &self.aux_tex.view,
+                &self.pixel_tex.view,
+                &a.view,
+                &b.view,
+                "rona_gauss_a_ab_bg",
+            ));
+            self.bg_gauss_a_ba = Some(make_bg(
+                &self.aux_tex.view,
+                &self.pixel_tex.view,
+                &b.view,
+                &a.view,
+                "rona_gauss_a_ba_bg",
+            ));
         }
     }
 
     pub(crate) fn ensure_overlay_cache(
         &mut self,
         device: &wgpu::Device,
-        comp_bgl: &wgpu::BindGroupLayout,
-        nv12_ov_bgl: &wgpu::BindGroupLayout,
+        pipelines: &super::pipelines::BuiltinPipelines,
     ) {
-        if self.overlay_cache_buf.is_none() {
-            let buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("rona_overlay_cache_buf"),
-                size: self.capacity,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_SRC
-                    | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+        if self.overlay_cache_tex.is_none() {
+            let ov = TexSurface::new(
+                device,
+                "rona_overlay_cache_tex",
+                self.width,
+                self.height,
+                wgpu::TextureFormat::Rgba8Unorm,
+            );
             let comp_off = SLOT_COMPOSITE * UNIFORM_STRIDE;
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("rona_cached_composite_overlay_bg"),
-                layout: comp_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.accum_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &self.param_buf,
-                            offset: comp_off,
-                            size: std::num::NonZeroU64::new(16),
-                        }),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &self.extra_buf,
-                            offset: comp_off,
-                            size: std::num::NonZeroU64::new(16),
-                        }),
-                    },
-                ],
-            });
+            let make_ov_comp = |dst_out: &wgpu::TextureView,
+                                dst_in: &wgpu::TextureView,
+                                label: &'static str| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(label),
+                    layout: &pipelines.composite.0,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(dst_out),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(dst_in),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&ov.view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::Sampler(&pipelines.linear_sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &self.param_buf,
+                                offset: comp_off,
+                                size: std::num::NonZeroU64::new(16),
+                            }),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &self.extra_buf,
+                                offset: comp_off,
+                                size: std::num::NonZeroU64::new(16),
+                            }),
+                        },
+                    ],
+                })
+            };
+            let bg_ab = make_ov_comp(&self.accum_b.view, &self.accum_a.view, "rona_comp_ov_a2b");
+            let bg_ba = make_ov_comp(&self.accum_a.view, &self.accum_b.view, "rona_comp_ov_b2a");
             let bg_nv12 = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("rona_cached_nv12_overlay_bg"),
-                layout: nv12_ov_bgl,
+                layout: &pipelines.nv12_overlay_nv12.0,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: self.pixel_buf.as_entire_binding(),
+                        resource: self.nv12_in_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: self.aux_buf.as_entire_binding(),
+                        resource: self.nv12_out_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
@@ -437,122 +632,86 @@ impl GpuSurfacePool {
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
-                        resource: buf.as_entire_binding(),
+                        resource: wgpu::BindingResource::TextureView(&ov.view),
                     },
                 ],
             });
-            self.overlay_cache_buf = Some(buf);
-            self.bg_composite_overlay = Some(bg);
+            self.overlay_cache_tex = Some(ov);
+            self.bg_comp_ov_a_to_b = Some(bg_ab);
+            self.bg_comp_ov_b_to_a = Some(bg_ba);
             self.bg_nv12_overlay = Some(bg_nv12);
             self.overlay_cache_key = None;
         }
     }
 
-    pub(crate) fn ensure_static_overlay_buf(&mut self, device: &wgpu::Device) {
-        if self.static_overlay_buf.is_none() {
-            self.static_overlay_buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("rona_static_overlay_buf"),
-                size: self.capacity,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_SRC
-                    | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
+    pub(crate) fn ensure_static_overlay_tex(&mut self, device: &wgpu::Device) {
+        if self.static_overlay_tex.is_none() {
+            self.static_overlay_tex = Some(TexSurface::new(
+                device,
+                "rona_static_overlay_tex",
+                self.width,
+                self.height,
+                wgpu::TextureFormat::Rgba8Unorm,
+            ));
         }
     }
 
-    pub(crate) fn ensure_tr_save_buf(&mut self, device: &wgpu::Device) {
-        if self.tr_save_buf.is_none() {
-            self.tr_save_buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("rona_tr_save_buf"),
-                size: self.capacity,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_SRC
-                    | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
+    pub(crate) fn ensure_tr_save_tex(&mut self, device: &wgpu::Device) {
+        if self.tr_save_tex.is_none() {
+            self.tr_save_tex = Some(TexSurface::new(
+                device,
+                "rona_tr_save_tex",
+                self.width,
+                self.height,
+                wgpu::TextureFormat::Rgba8Unorm,
+            ));
         }
     }
 
-    pub(crate) fn ensure_mask_buffers(
-        &mut self,
-        device: &wgpu::Device,
-        mask_bgl: &wgpu::BindGroupLayout,
-    ) {
+    pub(crate) fn ensure_mask_textures(&mut self, device: &wgpu::Device) {
+        let rgba8 = wgpu::TextureFormat::Rgba8Unorm;
+        if self.mask_accum_a.is_none() {
+            self.mask_accum_a =
+                Some(TexSurface::new(device, "rona_mask_accum_a_tex", self.width, self.height, rgba8));
+        }
+        if self.mask_accum_b.is_none() {
+            self.mask_accum_b =
+                Some(TexSurface::new(device, "rona_mask_accum_b_tex", self.width, self.height, rgba8));
+        }
+        if self.mask_target_tex.is_none() {
+            self.mask_target_tex =
+                Some(TexSurface::new(device, "rona_mask_target_tex", self.width, self.height, rgba8));
+        }
+    }
+
+    /// Lazily allocates linear `StorageBuffer`s for the Custom-WGSL compatibility bridge.
+    pub(crate) fn ensure_custom_bridge_buffers(&mut self, device: &wgpu::Device) {
+        let buf_size = ((self.width as u64) * (self.height as u64) * 4).max(256);
         let usage =
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
-        if self.mask_accum_buf.is_none() {
-            self.mask_accum_buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("rona_mask_accum_buf"),
-                size: self.capacity,
+        if self.custom_buf_a.is_none() {
+            self.custom_buf_a = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("rona_custom_bridge_a"),
+                size: buf_size,
                 usage,
                 mapped_at_creation: false,
             }));
         }
-        if self.mask_target_buf.is_none() {
-            self.mask_target_buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("rona_mask_target_buf"),
-                size: self.capacity,
+        if self.custom_buf_b.is_none() {
+            self.custom_buf_b = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("rona_custom_bridge_b"),
+                size: buf_size,
                 usage,
                 mapped_at_creation: false,
             }));
         }
-        if self.bg_mask_init.is_none() {
-            let mask_accum_buf = self.mask_accum_buf.as_ref().unwrap();
-            let make_mask_bg = |b0: &wgpu::Buffer,
-                                b1: &wgpu::Buffer,
-                                slot: u64,
-                                label: &'static str| {
-                let off = slot * UNIFORM_STRIDE;
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some(label),
-                    layout: mask_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: b0.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: b1.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &self.param_buf,
-                                offset: off,
-                                size: std::num::NonZeroU64::new(16),
-                            }),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &self.extra_buf,
-                                offset: off,
-                                size: std::num::NonZeroU64::new(16),
-                            }),
-                        },
-                    ],
-                })
-            };
-            self.bg_mask_init = Some(make_mask_bg(
-                mask_accum_buf,
-                &self.pixel_buf,
-                SLOT_MASK_INIT,
-                "rona_cached_mask_init_bg",
-            ));
-            self.bg_mask_combine = Some(make_mask_bg(
-                mask_accum_buf,
-                &self.pixel_buf,
-                SLOT_MASK_COMBINE,
-                "rona_cached_mask_combine_bg",
-            ));
-            self.bg_mask_apply = Some(make_mask_bg(
-                &self.pixel_buf,
-                mask_accum_buf,
-                SLOT_MASK_APPLY,
-                "rona_cached_mask_apply_bg",
-            ));
+        if self.custom_buf_out.is_none() {
+            self.custom_buf_out = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("rona_custom_bridge_out"),
+                size: buf_size,
+                usage,
+                mapped_at_creation: false,
+            }));
         }
     }
 }

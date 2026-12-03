@@ -1,37 +1,19 @@
-@group(0) @binding(0) var<storage, read_write> pixels: array<u32>;
+@group(0) @binding(0) var dst_tex: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(1) var<uniform> params: vec4<f32>;
 @group(0) @binding(2) var<uniform> extra: array<vec4<f32>, 4>;
-@group(0) @binding(3) var<storage, read> src_copy: array<u32>;
-
-fn unpack_rgba(p: u32) -> vec4<f32> {
-    return vec4<f32>(
-        f32(p & 255u) / 255.0,
-        f32((p >> 8u) & 255u) / 255.0,
-        f32((p >> 16u) & 255u) / 255.0,
-        f32((p >> 24u) & 255u) / 255.0,
-    );
-}
-
-fn pack_rgba(c: vec4<f32>) -> u32 {
-    let cl = clamp(c, vec4<f32>(0.0), vec4<f32>(1.0));
-    let r = u32(round(cl.r * 255.0));
-    let g = u32(round(cl.g * 255.0));
-    let b = u32(round(cl.b * 255.0));
-    let a = u32(round(cl.a * 255.0));
-    return r | (g << 8u) | (b << 16u) | (a << 24u);
-}
+@group(0) @binding(3) var src_tex: texture_2d<f32>;
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = u32(params.x);
     let h = u32(params.y);
     if (gid.x >= w || gid.y >= h) { return; }
-    let idx = gid.y * w + gid.x;
+    let coord = vec2<i32>(i32(gid.x), i32(gid.y));
     let kind = u32(params.z + 0.5);
     let v0 = params.w;
     var c = vec4<f32>(0.0);
     if (kind != 6u) {
-        c = unpack_rgba(src_copy[idx]);
+        c = textureLoad(src_tex, coord, 0);
     }
 
     if (kind == 1u) { // Brightness
@@ -55,7 +37,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let bs = max(u32(round(v0)), 2u);
         let sx = (gid.x / bs) * bs;
         let sy = (gid.y / bs) * bs;
-        c = unpack_rgba(src_copy[sy * w + sx]);
+        c = textureLoad(src_tex, vec2<i32>(i32(sx), i32(sy)), 0);
     } else if (kind == 7u) { // HueRotate
         let rad = radians(v0);
         let s = sin(rad);
@@ -65,14 +47,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let nb = c.r * (0.213 - 0.213 * co - 0.787 * s) + c.g * (0.715 - 0.715 * co + 0.715 * s) + c.b * (0.072 + 0.928 * co + 0.072 * s);
         c = vec4<f32>(nr, ng, nb, c.a);
     } else if (kind == 10u) { // Sharpen (alpha-weighted)
-        let x0 = u32(max(i32(gid.x) - 1, 0));
-        let x1 = min(gid.x + 1u, w - 1u);
-        let y0 = u32(max(i32(gid.y) - 1, 0));
-        let y1 = min(gid.y + 1u, h - 1u);
-        let n0 = unpack_rgba(src_copy[y0 * w + gid.x]);
-        let n1 = unpack_rgba(src_copy[y1 * w + gid.x]);
-        let n2 = unpack_rgba(src_copy[gid.y * w + x0]);
-        let n3 = unpack_rgba(src_copy[gid.y * w + x1]);
+        let x0 = max(i32(gid.x) - 1, 0);
+        let x1 = min(i32(gid.x) + 1, i32(w) - 1);
+        let y0 = max(i32(gid.y) - 1, 0);
+        let y1 = min(i32(gid.y) + 1, i32(h) - 1);
+        let n0 = textureLoad(src_tex, vec2<i32>(i32(gid.x), y0), 0);
+        let n1 = textureLoad(src_tex, vec2<i32>(i32(gid.x), y1), 0);
+        let n2 = textureLoad(src_tex, vec2<i32>(x0, i32(gid.y)), 0);
+        let n3 = textureLoad(src_tex, vec2<i32>(x1, i32(gid.y)), 0);
         let w_sum = n0.a + n1.a + n2.a + n3.a;
         if (w_sum > 0.002 && c.a > 0.002) {
             let avg = (n0.rgb * n0.a + n1.rgb * n1.a + n2.rgb * n2.a + n3.rgb * n3.a) / w_sum;
@@ -82,12 +64,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let rad = radians(extra[0].x);
         let dx = i32(round(cos(rad) * v0));
         let dy = i32(round(sin(rad) * v0));
-        let rx = u32(clamp(i32(gid.x) + dx, 0, i32(w) - 1));
-        let ry = u32(clamp(i32(gid.y) + dy, 0, i32(h) - 1));
-        let bx = u32(clamp(i32(gid.x) - dx, 0, i32(w) - 1));
-        let by = u32(clamp(i32(gid.y) - dy, 0, i32(h) - 1));
-        let sr = unpack_rgba(src_copy[ry * w + rx]);
-        let sb = unpack_rgba(src_copy[by * w + bx]);
+        let rx = clamp(i32(gid.x) + dx, 0, i32(w) - 1);
+        let ry = clamp(i32(gid.y) + dy, 0, i32(h) - 1);
+        let bx = clamp(i32(gid.x) - dx, 0, i32(w) - 1);
+        let by = clamp(i32(gid.y) - dy, 0, i32(h) - 1);
+        let sr = textureLoad(src_tex, vec2<i32>(rx, ry), 0);
+        let sb = textureLoad(src_tex, vec2<i32>(bx, by), 0);
         let out_a = max(c.a, max(sr.a, sb.a));
         if (out_a > 0.002) {
             let pr = sr.r * sr.a;
@@ -159,5 +141,5 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         rgb = mix(vec3<f32>(l2), rgb, max((1.0 + sat) * vib_factor, 0.0));
         c = vec4<f32>(rgb, c.a);
     }
-    pixels[idx] = pack_rgba(c);
+    textureStore(dst_tex, coord, clamp(c, vec4<f32>(0.0), vec4<f32>(1.0)));
 }

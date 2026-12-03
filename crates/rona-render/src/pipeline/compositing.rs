@@ -417,7 +417,12 @@ pub(crate) fn composite_gpu_masked_item<'f>(
             })
             .fold(resolved_mask.feather.max(0.0), f32::max);
         let scaled_feather = doc_feather * blur_scale;
-        let (mw, mh) = if scaled_feather > 0.5 {
+        let (mw, mh) = if out_w >= 960 && scaled_feather >= 8.0 {
+            (
+                (out_w / 4).max(64).min(out_w),
+                (out_h / 4).max(64).min(out_h),
+            )
+        } else if scaled_feather > 0.5 {
             (
                 (out_w / 2).max(64).min(out_w),
                 (out_h / 2).max(64).min(out_h),

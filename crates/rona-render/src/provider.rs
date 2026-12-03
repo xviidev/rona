@@ -50,6 +50,19 @@ pub trait FrameProvider {
         None
     }
 
+    /// Optional zero-copy GPU texture input path (e.g. Android `MediaCodec` `AHardwareBuffer` -> Vulkan -> `wgpu::TextureView`,
+    /// or desktop hardware decoder surface): returns `(texture_view, src_width, src_height)` with ZERO CPU byte copies.
+    fn sample_video_texture_fit(
+        &mut self,
+        _asset_id: Uuid,
+        _media_time: f64,
+        _width: u32,
+        _height: u32,
+        _fit: MediaFit,
+    ) -> Option<(wgpu::TextureView, u32, u32)> {
+        None
+    }
+
     /// Optional: provides `(source_a, source_b)` for `ResolvedNodeBody::Transition`.
     /// Returning `TransitionSource::Plan` renders each clip 100% GPU-resident into VRAM
     /// without mid-frame CPU readback.

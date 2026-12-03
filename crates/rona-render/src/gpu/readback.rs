@@ -1,10 +1,25 @@
-use super::pool::{SLOT_AUX_PARAMS, SLOT_COMPOSITE, UNIFORM_STRIDE};
+use super::pool::{aligned_rgba_bpr, SLOT_AUX_PARAMS, SLOT_COMPOSITE, UNIFORM_STRIDE};
 use super::GpuEngine;
 use crate::target::{AsyncExportTicket, ExportFormat};
 use std::sync::atomic::Ordering;
 
+fn strip_row_padding(data: &[u8], unpadded_bpr: u32, padded_bpr: u32, height: u32) -> Vec<u8> {
+    let ub = unpadded_bpr as usize;
+    let pb = padded_bpr as usize;
+    let h = height as usize;
+    if pb == ub {
+        return data[..ub * h].to_vec();
+    }
+    let mut out = Vec::with_capacity(ub * h);
+    for row in 0..h {
+        let start = row * pb;
+        out.extend_from_slice(&data[start..start + ub]);
+    }
+    out
+}
+
 impl GpuEngine {
-    /// Copies `accum_buf` directly into an existing `wgpu::TextureView` (`Rgba8Unorm`, premultiplied) — zero CPU readback.
+    /// Copies `accum` directly into an existing `wgpu::TextureView` (`Rgba8Unorm`, premultiplied) — zero CPU readback.
     pub(crate) fn gpu_accum_copy_to_texture_view(
         &self,
         target_view: &wgpu::TextureView,
@@ -23,12 +38,12 @@ impl GpuEngine {
         self.queue
             .write_buffer(&pool.param_buf, 0, bytemuck::cast_slice(&params));
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rona_buf_to_tex_bg"),
-            layout: &self.pipelines.buf_to_tex.0,
+            label: Some("rona_straight_to_premul_bg"),
+            layout: &self.pipelines.straight_to_premul_tex.0,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: pool.accum_buf.as_entire_binding(),
+                    resource: wgpu::BindingResource::TextureView(&pool.current_accum().view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -47,14 +62,14 @@ impl GpuEngine {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("rona_buf_to_tex_enc"),
+                label: Some("rona_straight_to_premul_enc"),
             });
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("rona_buf_to_tex_pass"),
+                label: Some("rona_straight_to_premul_pass"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.pipelines.buf_to_tex.1);
+            pass.set_pipeline(&self.pipelines.straight_to_premul_tex.1);
             pass.set_bind_group(0, &bg, &[]);
             pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
         }
@@ -122,11 +137,13 @@ impl GpuEngine {
         })
     }
 
-    /// Synchronous single final readback of `accum_buf` as straight RGBA8.
+    /// Synchronous single final readback of `accum` texture as straight RGBA8.
     pub(crate) fn gpu_accum_finish_rgba(&self, width: u32, height: u32) -> Result<Vec<u8>, String> {
         let w = width.max(1);
         let h = height.max(1);
-        let needed = (w as u64) * (h as u64) * 4;
+        let unpadded_bpr = w * 4;
+        let padded_bpr = aligned_rgba_bpr(w);
+        let copy_len = (padded_bpr as u64) * (h as u64);
         let _op = self.lock_op();
         self.record_readback();
         let guard = self
@@ -140,10 +157,25 @@ impl GpuEngine {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("rona_accum_finish_enc"),
             });
-        encoder.copy_buffer_to_buffer(&pool.accum_buf, 0, &pool.readback, 0, needed);
+        encoder.copy_texture_to_buffer(
+            pool.current_accum().tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &pool.readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
         let sub_idx = self.queue.submit(Some(encoder.finish()));
 
-        let slice = pool.readback.slice(..needed);
+        let slice = pool.readback.slice(..copy_len);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
@@ -160,7 +192,7 @@ impl GpuEngine {
         let data = slice
             .get_mapped_range()
             .map_err(|e| format!("wgpu readback mapped_range error: {e:?}"))?;
-        let out = data.to_vec();
+        let out = strip_row_padding(&data, unpadded_bpr, padded_bpr, h);
         drop(data);
         pool.readback.unmap();
         Ok(out)
@@ -176,9 +208,11 @@ impl GpuEngine {
     ) -> Result<Vec<u8>, String> {
         let w = width.max(1);
         let h = height.max(1);
-        let needed = (w as u64) * (h as u64) * 4;
+        let unpadded_bpr = w * 4;
+        let padded_bpr = aligned_rgba_bpr(w);
+        let copy_len = (padded_bpr as u64) * (h as u64);
         let _op = self.lock_op();
-        self.ensure_pool(needed)?;
+        self.ensure_pool(w, h)?;
         self.record_readback();
         let guard = self
             .pool
@@ -191,11 +225,26 @@ impl GpuEngine {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("rona_vello_rgba_enc"),
             });
-        self.encode_vello_into_pixel_buf(&mut encoder, pool, scene, w, h, base_color)?;
-        encoder.copy_buffer_to_buffer(&pool.pixel_buf, 0, &pool.readback, 0, needed);
+        self.encode_vello_into_pixel_tex(&mut encoder, pool, scene, w, h, base_color)?;
+        encoder.copy_texture_to_buffer(
+            pool.pixel_tex.tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &pool.readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
         let sub_idx = self.queue.submit(Some(encoder.finish()));
 
-        let slice = pool.readback.slice(..needed);
+        let slice = pool.readback.slice(..copy_len);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
@@ -212,7 +261,7 @@ impl GpuEngine {
         let data = slice
             .get_mapped_range()
             .map_err(|e| format!("wgpu vello readback mapped_range error: {e:?}"))?;
-        let out = data.to_vec();
+        let out = strip_row_padding(&data, unpadded_bpr, padded_bpr, h);
         drop(data);
         pool.readback.unmap();
         Ok(out)
@@ -239,14 +288,15 @@ impl GpuEngine {
             ));
         }
 
-        let rgba_bytes = (w as u64) * (h as u64) * 4;
+        let unpadded_bpr = w * 4;
+        let padded_bpr = aligned_rgba_bpr(w);
         let byte_len = match format {
-            ExportFormat::Rgba8 => rgba_bytes,
+            ExportFormat::Rgba8 => (padded_bpr as u64) * (h as u64),
             ExportFormat::Nv12 { .. } => (w as u64) * (h as u64) * 3 / 2,
         };
 
         let _op = self.lock_op();
-        self.ensure_pool(rgba_bytes)?;
+        self.ensure_pool(w, h)?;
         self.record_readback();
 
         let guard = self
@@ -262,23 +312,31 @@ impl GpuEngine {
             });
 
         if let Some((scene, base_color)) = scene_opt {
-            self.encode_vello_into_pixel_buf(&mut encoder, pool, scene, w, h, base_color)?;
+            self.encode_vello_into_pixel_tex(&mut encoder, pool, scene, w, h, base_color)?;
         }
-
-        let src_buf = if from_accum {
-            &pool.accum_buf
-        } else {
-            &pool.pixel_buf
-        };
 
         match format {
             ExportFormat::Rgba8 => {
-                encoder.copy_buffer_to_buffer(
-                    src_buf,
-                    0,
-                    &pool.readback_ring[slot_idx],
-                    0,
-                    byte_len,
+                let src_tex = if from_accum {
+                    &pool.current_accum().tex
+                } else {
+                    &pool.pixel_tex.tex
+                };
+                encoder.copy_texture_to_buffer(
+                    src_tex.as_image_copy(),
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &pool.readback_ring[slot_idx],
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(padded_bpr),
+                            rows_per_image: Some(h),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
                 );
             }
             ExportFormat::Nv12 { bt709 } => {
@@ -288,9 +346,9 @@ impl GpuEngine {
                     .write_buffer(&pool.param_buf, 0, bytemuck::cast_slice(&params));
 
                 let bg = if from_accum {
-                    &pool.bg_nv12_accum
+                    pool.bg_nv12_from_accum()
                 } else {
-                    &pool.bg_nv12_pixel
+                    &pool.bg_nv12_from_pixel
                 };
                 let w4 = w / 4;
                 let h2 = h / 2;
@@ -305,7 +363,7 @@ impl GpuEngine {
                     pass.dispatch_workgroups((w4 + 7) / 8, (h2 + 7) / 8, 1);
                 }
                 encoder.copy_buffer_to_buffer(
-                    &pool.aux_buf,
+                    &pool.nv12_out_buf,
                     0,
                     &pool.readback_ring[slot_idx],
                     0,
@@ -327,15 +385,18 @@ impl GpuEngine {
             slot: slot_idx,
             format,
             byte_len,
+            unpadded_bpr,
+            padded_bpr,
+            height: h,
             submission_index: Some(submission_index),
             rx: Some(rx),
             pre_encoded: None,
         })
     }
 
-    /// Fused 1-submit export path: uploads NV12 -> `nv12_to_rgba` -> composites `overlay_cache_buf`
-    /// -> `rgba_to_nv12` (or RGBA8) -> `copy_buffer_to_buffer` into `readback_ring[slot]` in ONE `CommandEncoder`
-    /// and ONE `queue.submit()`.
+    /// Fused 1-submit export path: uploads NV12 -> `nv12_overlay_nv12` (1-pass fast-skip) or
+    /// `nv12_to_rgba` -> `overlay_cache_tex` -> `rgba_to_nv12` (or RGBA8) -> `readback_ring[slot]`
+    /// in ONE `CommandEncoder` and ONE `queue.submit()`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn submit_export_nv12_fused_cached_overlay(
         &self,
@@ -352,32 +413,33 @@ impl GpuEngine {
         let w = width.max(4);
         let h = height.max(2);
         let nv12_bytes = (w as u64) * (h as u64) * 3 / 2;
-        let rgba_bytes = (w as u64) * (h as u64) * 4;
         if (nv12.len() as u64) < nv12_bytes {
             return Err("Fused NV12 upload buffer too small".to_string());
         }
+        let unpadded_bpr = w * 4;
+        let padded_bpr = aligned_rgba_bpr(w);
         let byte_len = match format {
-            ExportFormat::Rgba8 => rgba_bytes,
+            ExportFormat::Rgba8 => (padded_bpr as u64) * (h as u64),
             ExportFormat::Nv12 { .. } => nv12_bytes,
         };
 
         let _op = self.lock_op();
-        self.ensure_pool(rgba_bytes)?;
+        self.ensure_pool(w, h)?;
         self.record_readback();
 
-        let guard = self
+        let mut guard = self
             .pool
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
-        let pool = guard.as_ref().ok_or("GPU surface pool missing")?;
+        let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
 
         let padded_len = ((nv12_bytes + 3) & !3) as usize;
         if nv12.len() >= padded_len {
-            self.queue.write_buffer(&pool.pixel_buf, 0, &nv12[..padded_len]);
+            self.queue.write_buffer(&pool.nv12_in_buf, 0, &nv12[..padded_len]);
         } else {
             let mut padded = vec![0u8; padded_len];
             padded[..nv12_bytes as usize].copy_from_slice(&nv12[..nv12_bytes as usize]);
-            self.queue.write_buffer(&pool.pixel_buf, 0, &padded);
+            self.queue.write_buffer(&pool.nv12_in_buf, 0, &padded);
         }
 
         let aux_off = SLOT_AUX_PARAMS * UNIFORM_STRIDE;
@@ -391,7 +453,7 @@ impl GpuEngine {
             .write_buffer(&pool.param_buf, aux_off, bytemuck::cast_slice(&in_params));
 
         let use_overlay = overlay_key.is_some_and(|k| {
-            pool.overlay_cache_key == Some((k, w, h)) && pool.bg_composite_overlay.is_some()
+            pool.overlay_cache_key == Some((k, w, h)) && pool.bg_comp_ov_a_to_b.is_some()
         });
         if use_overlay {
             let comp_off = SLOT_COMPOSITE * UNIFORM_STRIDE;
@@ -415,7 +477,7 @@ impl GpuEngine {
                 label: Some("rona_fused_1submit_export_enc"),
             });
 
-        // Fast 1-pass NV12 + cached RGBA overlay -> NV12 (fast-skips ~90% transparent 4x2 blocks, 5x less VRAM bandwidth!)
+        // Fast 1-pass NV12 + cached RGBA overlay texture -> NV12 (fast-skips ~90% transparent 4x2 blocks!)
         let direct_1pass = matches!(format, ExportFormat::Nv12 { bt709 } if bt709 == src_bt709)
             && src_tv_range
             && use_overlay
@@ -435,7 +497,7 @@ impl GpuEngine {
                 pass.dispatch_workgroups((w4 + 7) / 8, (h2 + 7) / 8, 1);
             }
             encoder.copy_buffer_to_buffer(
-                &pool.aux_buf,
+                &pool.nv12_out_buf,
                 0,
                 &pool.readback_ring[slot_idx],
                 0,
@@ -449,30 +511,46 @@ impl GpuEngine {
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&self.pipelines.nv12_to_rgba.1);
-                pass.set_bind_group(0, &pool.bg_nv12_to_rgba, &[]);
+                pass.set_bind_group(0, pool.bg_nv12_to_accum(), &[]);
                 pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
             }
 
             if use_overlay {
-                let bg_ov = pool.bg_composite_overlay.as_ref().unwrap();
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("rona_fused_overlay_hit"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.pipelines.composite.1);
-                pass.set_bind_group(0, bg_ov, &[]);
-                pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+                {
+                    let bg_ov = if pool.accum_is_a {
+                        pool.bg_comp_ov_a_to_b.as_ref().unwrap()
+                    } else {
+                        pool.bg_comp_ov_b_to_a.as_ref().unwrap()
+                    };
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("rona_fused_overlay_hit"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&self.pipelines.composite.1);
+                    pass.set_bind_group(0, bg_ov, &[]);
+                    pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+                }
+                pool.flip_accum();
                 self.overlay_cache_hits.fetch_add(1, Ordering::Relaxed);
             }
 
             match format {
                 ExportFormat::Rgba8 => {
-                    encoder.copy_buffer_to_buffer(
-                        &pool.accum_buf,
-                        0,
-                        &pool.readback_ring[slot_idx],
-                        0,
-                        byte_len,
+                    encoder.copy_texture_to_buffer(
+                        pool.current_accum().tex.as_image_copy(),
+                        wgpu::TexelCopyBufferInfo {
+                            buffer: &pool.readback_ring[slot_idx],
+                            layout: wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(padded_bpr),
+                                rows_per_image: Some(h),
+                            },
+                        },
+                        wgpu::Extent3d {
+                            width: w,
+                            height: h,
+                            depth_or_array_layers: 1,
+                        },
                     );
                 }
                 ExportFormat::Nv12 { .. } => {
@@ -484,11 +562,11 @@ impl GpuEngine {
                             timestamp_writes: None,
                         });
                         pass.set_pipeline(&self.pipelines.rgba_to_nv12.1);
-                        pass.set_bind_group(0, &pool.bg_nv12_accum, &[]);
+                        pass.set_bind_group(0, pool.bg_nv12_from_accum(), &[]);
                         pass.dispatch_workgroups((w4 + 7) / 8, (h2 + 7) / 8, 1);
                     }
                     encoder.copy_buffer_to_buffer(
-                        &pool.aux_buf,
+                        &pool.nv12_out_buf,
                         0,
                         &pool.readback_ring[slot_idx],
                         0,
@@ -511,6 +589,9 @@ impl GpuEngine {
             slot: slot_idx,
             format,
             byte_len,
+            unpadded_bpr,
+            padded_bpr,
+            height: h,
             submission_index: Some(submission_index),
             rx: Some(rx),
             pre_encoded: None,
@@ -550,7 +631,12 @@ impl GpuEngine {
         let data = slice
             .get_mapped_range()
             .map_err(|e| format!("wgpu async mapped_range error: {e:?}"))?;
-        let out = data.to_vec();
+        let out = match ticket.format {
+            ExportFormat::Rgba8 => {
+                strip_row_padding(&data, ticket.unpadded_bpr, ticket.padded_bpr, ticket.height)
+            }
+            ExportFormat::Nv12 { .. } => data.to_vec(),
+        };
         drop(data);
         rb.unmap();
         Ok(out)
