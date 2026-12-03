@@ -527,7 +527,7 @@ pub fn segmented_group(
 
 
 /// Editor rich text berbasis Markdown standar (`**bold**`, `*italic*`, `__u__`, `~~s~~`, `==highlight==`,
-/// list `- ` / `1. `) dan gaya XML (`<span style="color:#HEX">...</span>`), dengan tombol toolbar Lucide
+/// list `- ` / `1. `) dan tag warna (`[color=#HEX]...[/color]`), dengan tombol toolbar Lucide
 /// yang hanya aktif sesuai `features`.
 pub fn rich_text_input_editor(
     ui: &mut egui::Ui,
@@ -537,139 +537,706 @@ pub fn rich_text_input_editor(
     features: &rona_core::RichTextFeatures,
     width: f32,
 ) -> bool {
+    rich_text_input_editor_with_params(ui, id_salt, label, value, features, width, &[])
+}
+
+/// Rich text editor terpadu dengan toolbar aktif, toggle format presisi pada teks terseleksi,
+/// pemilih warna cepat, dan daftar parameter `{{key}}` opsional (untuk Inspector Teks Forma).
+pub fn rich_text_input_editor_with_params(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    label: &str,
+    value: &mut String,
+    features: &rona_core::RichTextFeatures,
+    width: f32,
+    insert_params: &[(&str, &str)],
+) -> bool {
     let mut changed = false;
     let ed_id = ui.scope_id().with(("rona_rich_ed", id_salt));
     let sel_id = ed_id.with("sel_range");
+    let color_open_id = ed_id.with("color_popup_open");
+
+    let saved_sel = ui.ctx().data(|d| d.get_temp::<(usize, usize)>(sel_id));
+    let chars_snapshot: Vec<char> = value.chars().collect();
+    let (sel_lo, sel_hi) = saved_sel
+        .map(|(a, b)| (a.min(b).min(chars_snapshot.len()), a.max(b).min(chars_snapshot.len())))
+        .unwrap_or((chars_snapshot.len(), chars_snapshot.len()));
+
+    let is_wrapped = |open: &str, close: &str| -> bool {
+        let prefix: String = chars_snapshot[..sel_lo].iter().collect();
+        let mid: String = chars_snapshot[sel_lo..sel_hi].iter().collect();
+        let suffix: String = chars_snapshot[sel_hi..].iter().collect();
+        if sel_lo < sel_hi {
+            (mid.starts_with(open) && mid.ends_with(close) && mid.len() >= open.len() + close.len())
+                || (prefix.ends_with(open) && suffix.starts_with(close))
+        } else {
+            prefix.ends_with(open) && suffix.starts_with(close)
+        }
+    };
+
+    let is_italic_active = || -> bool {
+        let prefix: String = chars_snapshot[..sel_lo].iter().collect();
+        let mid: String = chars_snapshot[sel_lo..sel_hi].iter().collect();
+        let suffix: String = chars_snapshot[sel_hi..].iter().collect();
+        let single_star_edge = (prefix.ends_with('*') && !prefix.ends_with("**"))
+            && (suffix.starts_with('*') && !suffix.starts_with("**"));
+        let mid_single_star = sel_lo < sel_hi
+            && mid.starts_with('*')
+            && !mid.starts_with("**")
+            && mid.ends_with('*')
+            && !mid.ends_with("**")
+            && mid.len() >= 2;
+        single_star_edge || mid_single_star
+    };
+
+    let is_color_active = || -> bool {
+        let prefix: String = chars_snapshot[..sel_lo].iter().collect();
+        let mid: String = chars_snapshot[sel_lo..sel_hi].iter().collect();
+        let suffix: String = chars_snapshot[sel_hi..].iter().collect();
+        (mid.starts_with("[color=") && mid.ends_with("[/color]"))
+            || (prefix
+                .rfind("[color=")
+                .is_some_and(|p| prefix[p..].find("[/color]").is_none())
+                && suffix.contains("[/color]"))
+    };
+
+    enum RichAction {
+        ToggleWrap(&'static str, &'static str, &'static str),
+        ToggleLinePrefix(&'static str, &'static str),
+        ApplyColor(&'static str),
+        ClearColor,
+    }
+
+    let mut pending: Option<RichAction> = None;
+    let mut color_open = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(color_open_id))
+        .unwrap_or(false);
+    let mut color_btn_rect: Option<egui::Rect> = None;
+    let mut color_btn_clicked = false;
+
+    let has_any_toolbar = features.bold
+        || features.italic
+        || features.underline
+        || features.strikethrough
+        || features.highlight
+        || features.list
+        || features.color;
+
+    let card_w = width.max(140.0);
 
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
-        ui.label(
-            RichText::new(label)
-                .size(11.0)
-                .color(theme::MUTED_FOREGROUND),
-        );
-
-        enum RichAction {
-            Wrap(&'static str, &'static str, &'static str),
-            LinePrefix(&'static str, &'static str),
+        if !label.is_empty() {
+            ui.label(
+                RichText::new(label)
+                    .size(11.0)
+                    .color(theme::MUTED_FOREGROUND),
+            );
         }
 
-        let mut pending: Option<RichAction> = None;
-        let has_any_toolbar = features.bold
-            || features.italic
-            || features.underline
-            || features.strikethrough
-            || features.highlight
-            || features.list
-            || features.color;
+        egui::Frame::NONE
+            .fill(theme::INPUT)
+            .stroke(Stroke::new(1.0, theme::BORDER))
+            .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+            .show(ui, |ui| {
+                ui.set_min_width(card_w);
+                ui.set_max_width(card_w);
+                ui.spacing_mut().item_spacing.y = 0.0;
 
-        if has_any_toolbar {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                let mut tool_btn = |icon: Icon, tip: &str| -> bool {
-                    let (rect, resp) =
-                        ui.allocate_exact_size(Vec2::new(24.0, 22.0), egui::Sense::click());
-                    let hov = resp.hovered();
-                    ui.painter().rect(
-                        rect,
-                        CornerRadius::same(theme::RADIUS_SM),
-                        if hov { theme::HOVER_SURFACE } else { theme::CONTROL_BG },
-                        Stroke::new(1.0, if hov { theme::PRIMARY } else { theme::BORDER }),
-                        egui::StrokeKind::Inside,
+                if has_any_toolbar {
+                    egui::Frame::NONE
+                        .fill(theme::CONTROL_BG)
+                        .inner_margin(egui::Margin::symmetric(6, 5))
+                        .corner_radius(CornerRadius {
+                            nw: theme::RADIUS_MD,
+                            ne: theme::RADIUS_MD,
+                            sw: 0,
+                            se: 0,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width((card_w - 12.0).max(100.0));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
+                                let mut tool_btn =
+                                    |icon: Icon, tip: &str, active: bool| -> bool {
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            Vec2::new(24.0, 22.0),
+                                            egui::Sense::click(),
+                                        );
+                                        let hov = resp.hovered();
+                                        let fill = if active {
+                                            theme::FORMA_SURFACE
+                                        } else if hov {
+                                            theme::HOVER_SURFACE
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        };
+                                        let stroke = if active {
+                                            Stroke::new(1.0, theme::FORMA_INK)
+                                        } else if hov {
+                                            Stroke::new(1.0, theme::BORDER)
+                                        } else {
+                                            Stroke::NONE
+                                        };
+                                        ui.painter().rect(
+                                            rect,
+                                            CornerRadius::same(theme::RADIUS_SM),
+                                            fill,
+                                            stroke,
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        let fg = if active {
+                                            theme::FORMA_INK
+                                        } else if hov {
+                                            Color32::WHITE
+                                        } else {
+                                            theme::MUTED_FOREGROUND
+                                        };
+                                        icon.image(13.0, fg).paint_at(
+                                            ui,
+                                            egui::Rect::from_center_size(
+                                                rect.center(),
+                                                Vec2::splat(13.0),
+                                            ),
+                                        );
+                                        if hov {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        resp.on_hover_text(tip).clicked()
+                                    };
+
+                                if features.bold
+                                    && tool_btn(
+                                        Icon::Bold,
+                                        "Tebal (**...**)",
+                                        is_wrapped("**", "**"),
+                                    )
+                                {
+                                    pending = Some(RichAction::ToggleWrap("**", "**", "tebal"));
+                                }
+                                if features.italic
+                                    && tool_btn(
+                                        Icon::Italic,
+                                        "Miring (*...*)",
+                                        is_italic_active(),
+                                    )
+                                {
+                                    pending = Some(RichAction::ToggleWrap("*", "*", "miring"));
+                                }
+                                if features.underline
+                                    && tool_btn(
+                                        Icon::Underline,
+                                        "Garis Bawah (__...__)",
+                                        is_wrapped("__", "__"),
+                                    )
+                                {
+                                    pending = Some(RichAction::ToggleWrap("__", "__", "garis"));
+                                }
+                                if features.strikethrough
+                                    && tool_btn(
+                                        Icon::Strikethrough,
+                                        "Coret (~~...~~)",
+                                        is_wrapped("~~", "~~"),
+                                    )
+                                {
+                                    pending = Some(RichAction::ToggleWrap("~~", "~~", "coret"));
+                                }
+                                if features.highlight
+                                    && tool_btn(
+                                        Icon::Highlighter,
+                                        "Sorot (==...==)",
+                                        is_wrapped("==", "=="),
+                                    )
+                                {
+                                    pending = Some(RichAction::ToggleWrap("==", "==", "sorot"));
+                                }
+                                if features.list {
+                                    if tool_btn(Icon::List, "Daftar Bullet (- item)", false) {
+                                        pending =
+                                            Some(RichAction::ToggleLinePrefix("- ", "Item daftar"));
+                                    }
+                                    if tool_btn(
+                                        Icon::ListOrdered,
+                                        "Daftar Bernomor (1. item)",
+                                        false,
+                                    ) {
+                                        pending = Some(RichAction::ToggleLinePrefix(
+                                            "1. ",
+                                            "Item pertama",
+                                        ));
+                                    }
+                                }
+                                if features.color {
+                                    let active = color_open || is_color_active();
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        Vec2::new(24.0, 22.0),
+                                        egui::Sense::click(),
+                                    );
+                                    let hov = resp.hovered();
+                                    let fill = if active {
+                                        theme::FORMA_SURFACE
+                                    } else if hov {
+                                        theme::HOVER_SURFACE
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    };
+                                    let stroke = if active {
+                                        Stroke::new(1.0, theme::FORMA_INK)
+                                    } else if hov {
+                                        Stroke::new(1.0, theme::BORDER)
+                                    } else {
+                                        Stroke::NONE
+                                    };
+                                    ui.painter().rect(
+                                        rect,
+                                        CornerRadius::same(theme::RADIUS_SM),
+                                        fill,
+                                        stroke,
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    let fg = if active {
+                                        theme::FORMA_INK
+                                    } else if hov {
+                                        Color32::WHITE
+                                    } else {
+                                        theme::MUTED_FOREGROUND
+                                    };
+                                    Icon::Palette.image(13.0, fg).paint_at(
+                                        ui,
+                                        egui::Rect::from_center_size(
+                                            rect.center(),
+                                            Vec2::splat(13.0),
+                                        ),
+                                    );
+                                    if hov {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    color_btn_rect = Some(rect);
+                                    if resp.on_hover_text("Warna Teks").clicked() {
+                                        color_open = !color_open;
+                                        color_btn_clicked = true;
+                                        ui.ctx().data_mut(|d| {
+                                            d.insert_temp(color_open_id, color_open)
+                                        });
+                                    }
+                                }
+                            });
+                        });
+
+                    let (div_rect, _) = ui.allocate_exact_size(
+                        Vec2::new(card_w, 1.0),
+                        egui::Sense::hover(),
                     );
-                    let fg = if hov { Color32::WHITE } else { theme::FOREGROUND };
-                    icon.image(13.0, fg)
-                        .paint_at(ui, egui::Rect::from_center_size(rect.center(), Vec2::splat(13.0)));
-                    if hov {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    resp.on_hover_text(tip).clicked()
-                };
+                    ui.painter().rect_filled(div_rect, 0.0, theme::BORDER);
+                }
 
-                if features.bold && tool_btn(Icon::Bold, "Tebal (**...**)") {
-                    pending = Some(RichAction::Wrap("**", "**", "tebal"));
-                }
-                if features.italic && tool_btn(Icon::Italic, "Miring (*...*)") {
-                    pending = Some(RichAction::Wrap("*", "*", "miring"));
-                }
-                if features.underline && tool_btn(Icon::Underline, "Garis Bawah (__...__)") {
-                    pending = Some(RichAction::Wrap("__", "__", "garis"));
-                }
-                if features.strikethrough && tool_btn(Icon::Strikethrough, "Coret (~~...~~)") {
-                    pending = Some(RichAction::Wrap("~~", "~~", "coret"));
-                }
-                if features.highlight && tool_btn(Icon::Highlighter, "Sorot (==...==)") {
-                    pending = Some(RichAction::Wrap("==", "==", "sorot"));
-                }
-                if features.list {
-                    if tool_btn(Icon::List, "Daftar Bullet (- item)") {
-                        pending = Some(RichAction::LinePrefix("- ", "Item daftar"));
-                    }
-                    if tool_btn(Icon::ListOrdered, "Daftar Bernomor (1. item)") {
-                        pending = Some(RichAction::LinePrefix("1. ", "Item pertama"));
-                    }
-                }
-                if features.color && tool_btn(Icon::Palette, "Warna XML (<span style=\"color:#FFE600\">...</span>)") {
-                    pending = Some(RichAction::Wrap(
-                        "<span style=\"color:#FFE600\">",
-                        "</span>",
-                        "teks",
-                    ));
-                }
-            });
-        }
+                if features.color && color_open {
+                    if let Some(btn_rect) = color_btn_rect {
+                        let popup_pos = egui::Pos2::new(
+                            (btn_rect.right() - 124.0).max(4.0),
+                            btn_rect.bottom() + 4.0,
+                        );
+                        let area_resp = egui::Area::new(ed_id.with("color_popup_area"))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(popup_pos)
+                            .show(ui.ctx(), |ui| {
+                                egui::Frame::NONE
+                                    .fill(theme::SIDEBAR)
+                                    .stroke(Stroke::new(1.0, theme::BORDER))
+                                    .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+                                    .inner_margin(egui::Margin::same(4))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(116.0);
+                                        ui.spacing_mut().item_spacing.y = 2.0;
 
-        if let Some(act) = pending {
-            match act {
-                RichAction::Wrap(open, close, sample) => {
-                    let sel = ui.ctx().data(|d| d.get_temp::<(usize, usize)>(sel_id));
-                    if let Some((a, b)) = sel {
-                        let chars: Vec<char> = value.chars().collect();
-                        let lo = a.min(b).min(chars.len());
-                        let hi = a.max(b).min(chars.len());
-                        if lo < hi {
+                                        let mut add_theme_color =
+                                            |ui: &mut egui::Ui, name: &str, hex: &'static str| {
+                                                let rgb = rona_core::parse_hex_rgba(hex)
+                                                    .map(|[r, g, b, a]| {
+                                                        Color32::from_rgba_unmultiplied(r, g, b, a)
+                                                    })
+                                                    .unwrap_or(Color32::WHITE);
+                                                let (row_rect, row_resp) = ui.allocate_exact_size(
+                                                    Vec2::new(116.0, 22.0),
+                                                    egui::Sense::click(),
+                                                );
+                                                if row_resp.hovered() {
+                                                    ui.painter().rect_filled(
+                                                        row_rect,
+                                                        CornerRadius::same(theme::RADIUS_SM),
+                                                        theme::HOVER_SURFACE,
+                                                    );
+                                                    ui.ctx().set_cursor_icon(
+                                                        egui::CursorIcon::PointingHand,
+                                                    );
+                                                }
+                                                let sw_rect = egui::Rect::from_center_size(
+                                                    egui::Pos2::new(
+                                                        row_rect.left() + 11.0,
+                                                        row_rect.center().y,
+                                                    ),
+                                                    Vec2::splat(10.0),
+                                                );
+                                                ui.painter().rect(
+                                                    sw_rect,
+                                                    CornerRadius::same(3),
+                                                    rgb,
+                                                    Stroke::new(1.0, theme::BORDER),
+                                                    egui::StrokeKind::Inside,
+                                                );
+                                                ui.painter().text(
+                                                    egui::Pos2::new(
+                                                        row_rect.left() + 23.0,
+                                                        row_rect.center().y,
+                                                    ),
+                                                    egui::Align2::LEFT_CENTER,
+                                                    name,
+                                                    egui::FontId::proportional(11.0),
+                                                    theme::FOREGROUND,
+                                                );
+                                                if row_resp.clicked() {
+                                                    pending = Some(RichAction::ApplyColor(hex));
+                                                    color_open = false;
+                                                    ui.ctx().data_mut(|d| {
+                                                        d.insert_temp(color_open_id, false)
+                                                    });
+                                                }
+                                            };
+
+                                        for pal in rona_core::COLOR_PALETTES {
+                                            add_theme_color(ui, pal.label, pal.accent);
+                                        }
+                                        add_theme_color(ui, "Putih", "#FFFFFF");
+                                        add_theme_color(ui, "Gelap", "#1C1917");
+
+                                        let (sep_rect, _) = ui.allocate_exact_size(
+                                            Vec2::new(116.0, 1.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(sep_rect, 0.0, theme::BORDER);
+
+                                        let (rst_rect, rst_resp) = ui.allocate_exact_size(
+                                            Vec2::new(116.0, 21.0),
+                                            egui::Sense::click(),
+                                        );
+                                        if rst_resp.hovered() {
+                                            ui.painter().rect_filled(
+                                                rst_rect,
+                                                CornerRadius::same(theme::RADIUS_SM),
+                                                theme::HOVER_SURFACE,
+                                            );
+                                            ui.ctx().set_cursor_icon(
+                                                egui::CursorIcon::PointingHand,
+                                            );
+                                        }
+                                        ui.painter().text(
+                                            egui::Pos2::new(
+                                                rst_rect.left() + 8.0,
+                                                rst_rect.center().y,
+                                            ),
+                                            egui::Align2::LEFT_CENTER,
+                                            "Reset Warna",
+                                            egui::FontId::proportional(10.5),
+                                            theme::MUTED_FOREGROUND,
+                                        );
+                                        if rst_resp.clicked() {
+                                            pending = Some(RichAction::ClearColor);
+                                            color_open = false;
+                                            ui.ctx().data_mut(|d| {
+                                                d.insert_temp(color_open_id, false)
+                                            });
+                                        }
+                                    });
+                            });
+                        if (!color_btn_clicked && area_resp.response.clicked_elsewhere())
+                            || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                        {
+                            color_open = false;
+                            ui.ctx()
+                                .data_mut(|d| d.insert_temp(color_open_id, false));
+                        }
+                    }
+                }
+
+                let mut restore_sel: Option<(usize, usize)> = None;
+                if let Some(act) = pending {
+                    let chars: Vec<char> = value.chars().collect();
+                    let lo = sel_lo.min(chars.len());
+                    let hi = sel_hi.min(chars.len());
+                    match act {
+                        RichAction::ToggleWrap(open, close, sample) => {
                             let prefix: String = chars[..lo].iter().collect();
                             let mid: String = chars[lo..hi].iter().collect();
                             let suffix: String = chars[hi..].iter().collect();
-                            *value = format!("{prefix}{open}{mid}{close}{suffix}");
-                        } else {
-                            if !value.is_empty() && !value.ends_with(' ') && !value.ends_with('\n') {
-                                value.push(' ');
+                            let open_c = open.chars().count();
+                            let close_c = close.chars().count();
+                            if lo < hi {
+                                if mid.starts_with(open)
+                                    && mid.ends_with(close)
+                                    && mid.len() >= open.len() + close.len()
+                                {
+                                    let inner = &mid[open.len()..mid.len() - close.len()];
+                                    let inner_c = inner.chars().count();
+                                    *value = format!("{prefix}{inner}{suffix}");
+                                    restore_sel = Some((lo, lo + inner_c));
+                                } else if prefix.ends_with(open) && suffix.starts_with(close) {
+                                    let new_prefix = &prefix[..prefix.len() - open.len()];
+                                    let new_suffix = &suffix[close.len()..];
+                                    let mid_c = mid.chars().count();
+                                    *value = format!("{new_prefix}{mid}{new_suffix}");
+                                    let new_lo = lo.saturating_sub(open_c);
+                                    restore_sel = Some((new_lo, new_lo + mid_c));
+                                } else {
+                                    let mid_c = mid.chars().count();
+                                    *value = format!("{prefix}{open}{mid}{close}{suffix}");
+                                    restore_sel = Some((lo + open_c, lo + open_c + mid_c));
+                                }
+                            } else {
+                                let sample_c = sample.chars().count();
+                                *value = format!("{prefix}{open}{sample}{close}{suffix}");
+                                restore_sel = Some((lo + open_c, lo + open_c + sample_c));
                             }
-                            value.push_str(&format!("{open}{sample}{close}"));
+                            let _ = close_c;
+                            changed = true;
                         }
-                    } else {
-                        if !value.is_empty() && !value.ends_with(' ') && !value.ends_with('\n') {
-                            value.push(' ');
+                        RichAction::ApplyColor(hex) => {
+                            let open = format!("[color={hex}]");
+                            let close = "[/color]";
+                            let open_c = open.chars().count();
+                            let prefix: String = chars[..lo].iter().collect();
+                            let mid: String = chars[lo..hi].iter().collect();
+                            let suffix: String = chars[hi..].iter().collect();
+                            if lo < hi {
+                                // Bersihkan tag [color=...]...[/color] lama bila sudah membungkus pilihan
+                                let clean_mid =
+                                    if mid.starts_with("[color=") && mid.ends_with(close) {
+                                        mid.find(']')
+                                            .map(|br| &mid[br + 1..mid.len() - close.len()])
+                                            .unwrap_or(mid.as_str())
+                                    } else {
+                                        mid.as_str()
+                                    };
+                                let inner_c = clean_mid.chars().count();
+                                *value = format!("{prefix}{open}{clean_mid}{close}{suffix}");
+                                restore_sel = Some((lo + open_c, lo + open_c + inner_c));
+                            } else {
+                                let sample = "teks";
+                                *value = format!("{prefix}{open}{sample}{close}{suffix}");
+                                restore_sel = Some((lo + open_c, lo + open_c + sample.len()));
+                            }
+                            changed = true;
                         }
-                        value.push_str(&format!("{open}{sample}{close}"));
+                        RichAction::ClearColor => {
+                            let close = "[/color]";
+                            let prefix: String = chars[..lo].iter().collect();
+                            let mid: String = chars[lo..hi].iter().collect();
+                            let suffix: String = chars[hi..].iter().collect();
+                            if mid.starts_with("[color=") && mid.ends_with(close) {
+                                if let Some(br) = mid.find(']') {
+                                    let inner = &mid[br + 1..mid.len() - close.len()];
+                                    let inner_c = inner.chars().count();
+                                    *value = format!("{prefix}{inner}{suffix}");
+                                    restore_sel = Some((lo, lo + inner_c));
+                                    changed = true;
+                                }
+                            } else if let Some(tag_start) = prefix.rfind("[color=") {
+                                if let Some(br_rel) = prefix[tag_start..].find(']') {
+                                    if let Some(end_rel) = suffix.find(close) {
+                                        let new_prefix = format!(
+                                            "{}{}",
+                                            &prefix[..tag_start],
+                                            &prefix[tag_start + br_rel + 1..]
+                                        );
+                                        let new_suffix = format!(
+                                            "{}{}",
+                                            &suffix[..end_rel],
+                                            &suffix[end_rel + close.len()..]
+                                        );
+                                        let removed_c =
+                                            prefix[tag_start..tag_start + br_rel + 1]
+                                                .chars()
+                                                .count();
+                                        let mid_c = mid.chars().count();
+                                        *value = format!("{new_prefix}{mid}{new_suffix}");
+                                        let new_lo = lo.saturating_sub(removed_c);
+                                        restore_sel = Some((new_lo, new_lo + mid_c));
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                        RichAction::ToggleLinePrefix(prefix_str, sample) => {
+                            if value.is_empty() {
+                                *value = format!("{prefix_str}{sample}");
+                                restore_sel = Some((
+                                    prefix_str.chars().count(),
+                                    value.chars().count(),
+                                ));
+                            } else {
+                                // Temukan awal baris dari `lo` dan akhir baris dari `hi`
+                                let line_start = chars[..lo]
+                                    .iter()
+                                    .rposition(|&c| c == '\n')
+                                    .map(|p| p + 1)
+                                    .unwrap_or(0);
+                                let line_end = chars[hi..]
+                                    .iter()
+                                    .position(|&c| c == '\n')
+                                    .map(|p| hi + p)
+                                    .unwrap_or(chars.len());
+                                let before: String = chars[..line_start].iter().collect();
+                                let block: String = chars[line_start..line_end].iter().collect();
+                                let after: String = chars[line_end..].iter().collect();
+                                let all_prefixed = block
+                                    .lines()
+                                    .all(|l| l.trim_start().starts_with(prefix_str));
+                                let transformed: String = block
+                                    .split('\n')
+                                    .enumerate()
+                                    .map(|(idx, line)| {
+                                        if all_prefixed {
+                                            line.strip_prefix(prefix_str)
+                                                .unwrap_or(line)
+                                                .to_string()
+                                        } else if prefix_str == "1. " {
+                                            format!("{}. {}", idx + 1, line)
+                                        } else {
+                                            format!("{prefix_str}{line}")
+                                        }
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                let new_end = line_start + transformed.chars().count();
+                                *value = format!("{before}{transformed}{after}");
+                                restore_sel = Some((line_start, new_end));
+                            }
+                            changed = true;
+                        }
                     }
-                    changed = true;
                 }
-                RichAction::LinePrefix(prefix, sample) => {
-                    if !value.is_empty() && !value.ends_with('\n') {
-                        value.push('\n');
-                    }
-                    value.push_str(prefix);
-                    value.push_str(sample);
-                    changed = true;
-                }
-            }
-        }
 
-        let out = egui::TextEdit::multiline(value)
-            .id(ed_id)
-            .desired_rows(3)
-            .desired_width(width.max(120.0))
-            .show(ui);
-        if let Some(cr) = out.cursor_range {
-            let p_idx = cr.primary.index;
-            let s_idx = cr.secondary.index;
-            ui.ctx().data_mut(|d| d.insert_temp(sel_id, (p_idx, s_idx)));
-        }
-        if out.response.changed() {
-            changed = true;
-        }
+                // Area TextEdit borderless yang menyatu di dalam kartu
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        let mut out = egui::TextEdit::multiline(value)
+                            .id(ed_id)
+                            .frame(egui::Frame::NONE)
+                            .hint_text("Ketik teks di sini...")
+                            .desired_rows(3)
+                            .desired_width((card_w - 16.0).max(100.0))
+                            .show(ui);
+
+                        if let Some((n_lo, n_hi)) = restore_sel {
+                            out.state.cursor.set_char_range(Some(
+                                egui::text::CCursorRange::two(
+                                    egui::text::CCursor::new(n_lo),
+                                    egui::text::CCursor::new(n_hi),
+                                ),
+                            ));
+                            out.state.store(ui.ctx(), out.response.id);
+                            out.response.request_focus();
+                            ui.ctx().data_mut(|d| d.insert_temp(sel_id, (n_lo, n_hi)));
+                        } else if out.response.has_focus() {
+                            if let Some(cr) = out.cursor_range {
+                                ui.ctx().data_mut(|d| {
+                                    d.insert_temp(sel_id, (cr.primary.index, cr.secondary.index))
+                                });
+                            }
+                        }
+
+                        if out.response.changed() {
+                            changed = true;
+                        }
+                    });
+
+                // Daftar chip parameter `{{key}}` (khusus Forma Text Inspector)
+                if !insert_params.is_empty() {
+                    let (div_rect, _) = ui.allocate_exact_size(
+                        Vec2::new(card_w, 1.0),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().rect_filled(div_rect, 0.0, theme::BORDER);
+
+                    egui::Frame::NONE
+                        .fill(theme::CONTROL_BG)
+                        .inner_margin(egui::Margin::symmetric(4, 2))
+                        .corner_radius(CornerRadius {
+                            nw: 0,
+                            ne: 0,
+                            sw: theme::RADIUS_MD,
+                            se: theme::RADIUS_MD,
+                        })
+                        .show(ui, |ui| {
+                            let strip_w = (card_w - 8.0).max(100.0);
+                            ui.set_max_width(strip_w);
+                            ui.spacing_mut().scroll = egui::style::ScrollStyle::floating();
+                            ui.spacing_mut().button_padding = Vec2::new(4.0, 0.5);
+                            ui.spacing_mut().interact_size.y = 14.0;
+                            egui::ScrollArea::horizontal()
+                                .id_salt(ed_id.with("param_scroll"))
+                                .max_width(strip_w)
+                                .auto_shrink([false, true])
+                                .scroll_bar_visibility(
+                                    egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                                )
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(3.0, 0.0);
+                                        for &(key, inp_label) in insert_params {
+                                            let chip_txt = format!("{{{{{key}}}}}");
+                                            let resp = ui.add(
+                                                egui::Button::new(
+                                                    RichText::new(&chip_txt)
+                                                        .size(9.0)
+                                                        .monospace()
+                                                        .color(theme::FORMA_INK),
+                                                )
+                                                .fill(theme::FORMA_SURFACE)
+                                                .stroke(Stroke::new(
+                                                    1.0,
+                                                    theme::FORMA_INK.gamma_multiply(0.4),
+                                                ))
+                                                .corner_radius(CornerRadius::same(3))
+                                                .min_size(Vec2::new(0.0, 15.0)),
+                                            );
+                                    if resp.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if resp
+                                        .on_hover_text(format!("Sisipkan {chip_txt} ({inp_label})"))
+                                        .clicked()
+                                    {
+                                        let chars: Vec<char> = value.chars().collect();
+                                        let lo = sel_lo.min(chars.len());
+                                        let hi = sel_hi.min(chars.len());
+                                        let prefix: String = chars[..lo].iter().collect();
+                                        let suffix: String = chars[hi..].iter().collect();
+                                        let tok_c = chip_txt.chars().count();
+                                        *value = format!("{prefix}{chip_txt}{suffix}");
+                                        let n_pos = lo + tok_c;
+                                        if let Some(mut state) =
+                                            egui::TextEdit::load_state(ui.ctx(), ed_id)
+                                        {
+                                            state.cursor.set_char_range(Some(
+                                                egui::text::CCursorRange::one(
+                                                    egui::text::CCursor::new(n_pos),
+                                                ),
+                                            ));
+                                            state.store(ui.ctx(), ed_id);
+                                        }
+                                        ui.memory_mut(|m| m.request_focus(ed_id));
+                                        ui.ctx()
+                                            .data_mut(|d| d.insert_temp(sel_id, (n_pos, n_pos)));
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                                });
+                        });
+                }
+            });
     });
 
     changed

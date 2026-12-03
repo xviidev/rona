@@ -316,6 +316,7 @@ pub enum FormaCanvasTool {
     #[default]
     Select,
     Pen,
+    NodeEdit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -326,6 +327,8 @@ pub struct FormaPenNode {
     pub handle_in: Option<[f32; 2]>,
     /// Handle keluar (cubic Bezier) relatif terhadap `pos`.
     pub handle_out: Option<[f32; 2]>,
+    /// Radius sudut per titik (ala Live Corners Illustrator) untuk titik sudut tajam.
+    pub corner_radius: f32,
 }
 
 pub struct FormaUiState {
@@ -338,6 +341,13 @@ pub struct FormaUiState {
     pub pen_nodes: Vec<FormaPenNode>,
     pub pen_redo_nodes: Vec<FormaPenNode>,
     pub pen_sharp_mode: bool,
+    /// Sedang menahan drag pada titik awal untuk mengatur kurva penutup path sebelum dilepas.
+    pub pen_closing_drag: bool,
+    /// ID layer yang sedang diedit titik/kurvanya dalam mode `NodeEdit`.
+    pub node_edit_layer_id: Option<Uuid>,
+    pub node_edit_nodes: Vec<FormaPenNode>,
+    pub node_edit_closed: bool,
+    pub node_edit_selected: Option<usize>,
     pub export_settings: rona_forma::FormaExportSettings,
 }
 
@@ -353,6 +363,11 @@ impl Default for FormaUiState {
             pen_nodes: Vec::new(),
             pen_redo_nodes: Vec::new(),
             pen_sharp_mode: false,
+            pen_closing_drag: false,
+            node_edit_layer_id: None,
+            node_edit_nodes: Vec::new(),
+            node_edit_closed: true,
+            node_edit_selected: None,
             export_settings: rona_forma::FormaExportSettings::default(),
         }
     }
@@ -418,6 +433,14 @@ pub struct FormaActions {
         Option<rona_core::InnerShadow>,
         Option<rona_core::StrokeSpec>,
     )>,
+    /// `(layer_id, clip_content, masks)`
+    pub set_layer_masks: Option<(Uuid, bool, Vec<rona_core::MaskSpec>)>,
+    /// Toggle Clipping Mask 1-klik dengan layer tepat di bawahnya.
+    pub toggle_clipping_mask: Option<Uuid>,
+    /// `(layer_id, width_opt, height_opt)` — mengubah dimensi geometri nyata layer.
+    pub set_layer_geometry_size: Option<(Uuid, Option<f32>, Option<f32>)>,
+    /// `(layer_id, svg_d, cx, cy, w, h)` — memperbarui path hasil edit titik/kurva (atau konversi shape -> path).
+    pub update_path_layer: Option<(Uuid, String, f32, f32, f32, f32)>,
     /// `(layer_id, blur_radius)`
     pub set_layer_blur: Option<(Uuid, f32)>,
     /// `(layer_id, color_adjust)`

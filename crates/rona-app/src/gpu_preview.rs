@@ -53,11 +53,17 @@ impl ZeroCopyGpuPreview {
         self.render_ctx.measure_text(spec)
     }
 
-    pub fn measure_text_doc_bounds(&mut self, doc: &TextDoc, custom_fonts: &[&[u8]]) -> (f32, f32) {
+    pub fn measure_text_doc_bounds(
+        &mut self,
+        doc: &TextDoc,
+        box_w: Option<f32>,
+        box_h: Option<f32>,
+        custom_fonts: &[&[u8]],
+    ) -> (f32, f32) {
         for &b in custom_fonts {
             self.render_ctx.fonts_mut().load_font_bytes(b);
         }
-        self.render_ctx.measure_text_doc_bounds(doc)
+        self.render_ctx.measure_text_doc_bounds(doc, box_w, box_h)
     }
 
     /// Returns a cached native `egui::TextureId` without re-evaluating `RenderPlan`.

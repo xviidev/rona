@@ -695,6 +695,11 @@ pub enum InputKind {
     Font,
     Vec2,
     Duration,
+    /// Daftar array objek dinamis (mis. daftar produk pada template koleksi Forma).
+    List {
+        #[serde(default)]
+        item_fields: Vec<InputDef>,
+    },
 }
 
 fn default_step() -> f64 {

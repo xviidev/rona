@@ -8,7 +8,7 @@ use crate::vector::shapes::{
 };
 use rona_core::{
     parse_hex_rgba, DropShadow, Paint, RenderItem, ResolvedTextDoc, ResolvedTextSpan, StrokeAlign,
-    TextAlign, TextBackgroundMode, TextDoc,
+    TextAlign, TextBackgroundMode, TextDoc, TextOverflow, VerticalAlign,
 };
 use vello::kurbo::{self, Affine, BezPath, Rect, RoundedRect, Stroke};
 use vello::peniko::{Color, Fill, FontData, Mix};
@@ -45,18 +45,88 @@ pub(crate) fn layout_text_doc_lines<'a>(
     doc: &'a ResolvedTextDoc,
     fonts: &mut FontRegistry,
 ) -> TextDocLayout<'a> {
+    let max_w = doc.max_width.filter(|w| *w > 1.0).map(|w| w as f64);
+    let max_h = doc.max_height.filter(|h| *h > 1.0).map(|h| h as f64);
+
+    if doc.overflow == TextOverflow::ShrinkToFit {
+        let min_scale = 1.0 / doc.font_size.max(1.0);
+        match (max_w, max_h) {
+            // Single-line / explicit-newline shrink to fit max_width (no word wrap)
+            (Some(limit_w), None) => {
+                let mut layout = layout_text_doc_lines_scaled(doc, fonts, 1.0, None, None);
+                if layout.max_line_w > limit_w {
+                    let scale1 = ((limit_w / layout.max_line_w) as f32).clamp(min_scale, 1.0);
+                    layout = layout_text_doc_lines_scaled(doc, fonts, scale1, None, None);
+                    if layout.max_line_w > limit_w * 1.005 && scale1 > min_scale {
+                        let scale2 = (scale1 * (limit_w / layout.max_line_w) as f32 * 0.995)
+                            .clamp(min_scale, 1.0);
+                        layout = layout_text_doc_lines_scaled(doc, fonts, scale2, None, None);
+                    }
+                }
+                return layout;
+            }
+            // Box shrink: wrap to max_width (if set) and binary-search font scale so height <= max_height
+            (opt_w, Some(limit_h)) => {
+                let initial = layout_text_doc_lines_scaled(doc, fonts, 1.0, opt_w, None);
+                let fits = |l: &TextDocLayout<'_>| {
+                    l.block_h <= limit_h + 0.5
+                        && opt_w.map_or(true, |lw| l.max_line_w <= lw + 0.5)
+                };
+                if fits(&initial) {
+                    return initial;
+                }
+                let mut lo = min_scale;
+                let mut hi = 1.0_f32;
+                let mut best = layout_text_doc_lines_scaled(doc, fonts, lo, opt_w, None);
+                for _ in 0..7 {
+                    let mid = (lo + hi) * 0.5;
+                    let cand = layout_text_doc_lines_scaled(doc, fonts, mid, opt_w, None);
+                    if fits(&cand) {
+                        lo = mid;
+                        best = cand;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                return best;
+            }
+            (None, None) => {}
+        }
+    }
+
+    let max_lines = if doc.overflow == TextOverflow::Ellipsis {
+        max_h.map(|lh| {
+            let base_line =
+                (doc.font_size.max(1.0) * doc.line_height.clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT))
+                    as f64;
+            ((lh / base_line.max(1.0)).floor() as usize).max(1)
+        })
+    } else {
+        None
+    };
+
+    layout_text_doc_lines_scaled(doc, fonts, 1.0, max_w, max_lines)
+}
+
+fn layout_text_doc_lines_scaled<'a>(
+    doc: &'a ResolvedTextDoc,
+    fonts: &mut FontRegistry,
+    size_scale: f32,
+    max_w: Option<f64>,
+    max_lines: Option<usize>,
+) -> TextDocLayout<'a> {
     let base_fam = if doc.font_family.trim().is_empty() {
         "sans-serif"
     } else {
         doc.font_family.as_str()
     };
-    let base_size = doc.font_size.max(1.0);
+    let base_size = (doc.font_size.max(1.0) * size_scale).max(1.0);
+    let eff_letter_spacing = doc.letter_spacing * size_scale;
     let lh_mul = doc.line_height.clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT);
     let default_line_h = (base_size * lh_mul) as f64;
     let total_chars: usize = doc.spans.iter().map(|s| s.text.chars().count()).sum();
     let mut remaining_chars =
         ((total_chars as f32) * doc.text_reveal.clamp(0.0, 1.0)).round() as usize;
-    let max_w = doc.wrap_width.filter(|w| *w > 1.0).map(|w| w as f64);
 
     let mut lines: Vec<TextDocLine<'a>> = vec![TextDocLine {
         segments: Vec::new(),
@@ -78,7 +148,7 @@ pub(crate) fn layout_text_doc_lines<'a>(
                 wrap_width: None,
                 color_rgba: [255, 255, 255, 255],
             },
-            doc.letter_spacing,
+            eff_letter_spacing,
         )
     };
 
@@ -96,11 +166,15 @@ pub(crate) fn layout_text_doc_lines<'a>(
         } else {
             span.font_family.as_str()
         };
-        let s_size = span.font_size.max(1.0);
+        let s_size = (span.font_size.max(1.0) * size_scale).max(1.0);
         let s_wt = span.font_weight;
 
         for (part_idx, part) in shown_span.split('\n').enumerate() {
             if part_idx > 0 {
+                if max_lines.is_some_and(|ml| lines.len() >= ml) {
+                    remaining_chars = 0;
+                    break;
+                }
                 lines.push(TextDocLine {
                     segments: Vec::new(),
                     width: 0.0,
@@ -112,7 +186,9 @@ pub(crate) fn layout_text_doc_lines<'a>(
                 continue;
             }
             if let Some(limit_w) = max_w {
-                if doc.ellipsis {
+                let at_ellipsis_line = doc.overflow == TextOverflow::Ellipsis
+                    && max_lines.map_or(true, |ml| lines.len() >= ml);
+                if at_ellipsis_line {
                     let cur_line_w = lines.last().unwrap().width;
                     let (m_full, runs_full) = shape_seg(part, s_fam, s_size, s_wt, span.italic);
                     if cur_line_w + (m_full.width as f64) > limit_w {
@@ -190,6 +266,22 @@ pub(crate) fn layout_text_doc_lines<'a>(
                             });
                             buf.clear();
                         }
+                        if max_lines.is_some_and(|ml| lines.len() >= ml) {
+                            // Baris terakhir mencapai batas max_height: tambahkan "..." lalu hentikan
+                            let line = lines.last_mut().unwrap();
+                            let (m_el, runs_el) = shape_seg("...", s_fam, s_size, s_wt, span.italic);
+                            line.width += m_el.width as f64;
+                            line.segments.push(TextDocSegment {
+                                span,
+                                font_size: s_size,
+                                width: m_el.width as f64,
+                                height: m_el.height.max(s_size) as f64,
+                                runs: runs_el,
+                            });
+                            remaining_chars = 0;
+                            buf.clear();
+                            break;
+                        }
                         lines.push(TextDocLine {
                             segments: Vec::new(),
                             width: 0.0,
@@ -247,6 +339,27 @@ pub(crate) fn layout_text_doc_lines<'a>(
     }
 }
 
+fn seg_vertical_extents(seg: &TextDocSegment<'_>) -> (f64, f64) {
+    let fs = seg.font_size.max(1.0) as f64;
+    let mut asc = 0.0_f64;
+    let mut desc = 0.0_f64;
+    for r in &seg.runs {
+        if r.ascent > 0.0 {
+            asc = asc.max(r.ascent as f64);
+        }
+        if r.descent > 0.0 {
+            desc = desc.max(r.descent as f64);
+        }
+    }
+    if asc <= 0.0 {
+        asc = fs * 0.76;
+    }
+    if desc <= 0.0 {
+        desc = fs * 0.24;
+    }
+    (asc, desc)
+}
+
 pub(crate) fn compute_text_doc_visual_metrics(
     layout: &TextDocLayout<'_>,
 ) -> (f64, f64, Vec<LineInkSpan>) {
@@ -265,9 +378,9 @@ pub(crate) fn compute_text_doc_visual_metrics(
                     .map(|g| g.y as f64)
                     .unwrap_or(seg.font_size as f64 * 0.82);
                 let base_y = cur_y + baseline_off + seg_baseline;
-                let fs = seg.font_size.max(1.0) as f64;
-                l_top = l_top.min(base_y - fs * 0.76);
-                l_bot = l_bot.max(base_y + fs * 0.24);
+                let (asc, desc) = seg_vertical_extents(seg);
+                l_top = l_top.min(base_y - asc);
+                l_bot = l_bot.max(base_y + desc);
             }
             if l_top.is_finite() && l_bot.is_finite() {
                 inks.push(LineInkSpan {
@@ -290,7 +403,12 @@ pub(crate) fn compute_text_doc_visual_metrics(
 
 /// Measures the exact visual bounding box `(width, height)` of a `TextDoc` using the same layout
 /// engine as `draw_text_doc_into_scene`.
-pub fn measure_text_doc_bounds(doc: &TextDoc, fonts: &mut FontRegistry) -> (f32, f32) {
+pub fn measure_text_doc_bounds(
+    doc: &TextDoc,
+    box_w: Option<f32>,
+    box_h: Option<f32>,
+    fonts: &mut FontRegistry,
+) -> (f32, f32) {
     let resolved = ResolvedTextDoc {
         spans: doc
             .spans
@@ -331,17 +449,34 @@ pub fn measure_text_doc_bounds(doc: &TextDoc, fonts: &mut FontRegistry) -> (f32,
         fill: doc.fill.clone(),
         stroke: doc.stroke.clone(),
         align: doc.align,
+        vertical_align: doc.vertical_align,
         line_height: doc.line_height,
         letter_spacing: doc.letter_spacing,
-        wrap_width: doc.wrap_width,
-        ellipsis: doc.ellipsis,
+        max_width: box_w,
+        max_height: box_h,
+        overflow: doc.overflow,
         background: doc.background.clone(),
         text_reveal: 1.0,
     };
     let layout = layout_text_doc_lines(&resolved, fonts);
     let (vis_top, vis_bot, _) = compute_text_doc_visual_metrics(&layout);
-    let vis_h = (vis_bot - vis_top).max(doc.font_size as f64);
-    let vis_w = layout.max_line_w.max((doc.font_size * 0.6) as f64);
+    let raw_vis_h = (vis_bot - vis_top).max(1.0);
+    let vis_h = if doc.vertical_align != VerticalAlign::Middle {
+        box_h
+            .filter(|&h| h > 1.0)
+            .map(|h| (h as f64).max(raw_vis_h))
+            .unwrap_or(raw_vis_h)
+    } else {
+        raw_vis_h
+    };
+    let vis_w = if doc.align != TextAlign::Center {
+        box_w
+            .filter(|&w| w > 1.0)
+            .map(|w| (w as f64).max(layout.max_line_w))
+            .unwrap_or(layout.max_line_w.max(1.0))
+    } else {
+        layout.max_line_w.max(1.0)
+    };
     let (bg_px, bg_py) = doc
         .background
         .as_ref()
@@ -382,9 +517,25 @@ pub(crate) fn draw_text_doc_into_scene(
     let (vis_top, vis_bot, line_inks) = compute_text_doc_visual_metrics(&layout);
     let vis_h = (vis_bot - vis_top).max(1.0);
     let vis_mid_y = (vis_top + vis_bot) * 0.5;
-    let mw = layout.max_line_w.max(1.0);
+    let mw = if doc.align != TextAlign::Center {
+        doc.max_width
+            .filter(|&w| w > 1.0)
+            .map(|w| (w as f64).max(layout.max_line_w))
+            .unwrap_or(layout.max_line_w.max(1.0))
+    } else {
+        layout.max_line_w.max(1.0)
+    };
     let x0 = -mw * 0.5;
-    let y0 = -vis_mid_y;
+    let y0 = if let Some(mh) = doc.max_height.filter(|&h| h > 1.0) {
+        let box_h = (mh as f64).max(vis_h);
+        match doc.vertical_align {
+            VerticalAlign::Top => -box_h * 0.5 - vis_top,
+            VerticalAlign::Middle => -vis_mid_y,
+            VerticalAlign::Bottom => box_h * 0.5 - vis_bot,
+        }
+    } else {
+        -vis_mid_y
+    };
 
     let (cl, cr, ct, cb) = effective_crop_bounds(item);
     let text_cropped = cl > 0.001 || cr < 0.999 || ct > 0.001 || cb < 0.999;
@@ -454,7 +605,8 @@ pub(crate) fn draw_text_doc_into_scene(
                         y0 + (ink.bot + next.top) * 0.5
                     } else {
                         y0 + ink.bot + py
-                    };
+                    }
+                    .max(y_top + 1.0);
                     boxes.push(LineBox {
                         idx: ink.idx,
                         x0: lx - px,
@@ -684,8 +836,9 @@ pub(crate) fn draw_text_doc_into_scene(
                 .and_then(|r| r.glyphs.first())
                 .map(|g| g.y as f64)
                 .unwrap_or(seg.font_size as f64 * 0.82);
-            let ink_top = seg_baseline - seg.font_size as f64 * 0.76;
-            let ink_bot = seg_baseline + seg.font_size as f64 * 0.24;
+            let (seg_asc, seg_desc) = seg_vertical_extents(seg);
+            let ink_top = seg_baseline - seg_asc;
+            let ink_bot = seg_baseline + seg_desc;
 
             let base_span_tr = tr
                 * Affine::translate((

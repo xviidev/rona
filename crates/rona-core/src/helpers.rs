@@ -35,7 +35,8 @@ pub struct CaptionStyle {
     pub active_fill: Paint,
     pub active_highlight: Option<Paint>,
     pub active_scale: f32,
-    pub wrap_width: Option<f32>,
+    #[serde(default)]
+    pub max_width: Option<f32>,
     pub stroke: Option<StrokeSpec>,
     #[serde(default)]
     pub background: Option<crate::TextBackground>,
@@ -81,7 +82,7 @@ impl Default for CaptionStyle {
             active_fill: Paint::Solid("#FFE600".to_string()),
             active_highlight: None,
             active_scale: 1.12,
-            wrap_width: Some(900.0),
+            max_width: Some(900.0),
             stroke: Some(StrokeSpec {
                 paint: Paint::Solid("#000000".to_string()),
                 width: 6.0,
@@ -143,10 +144,10 @@ pub fn build_caption_clips_from_words(
             fill: style.base_fill.clone(),
             stroke: style.stroke.clone(),
             align: style.align,
+            vertical_align: crate::VerticalAlign::Middle,
             line_height: style.line_height,
             letter_spacing: style.letter_spacing,
-            wrap_width: style.wrap_width,
-            ellipsis: false,
+            overflow: crate::TextOverflow::Wrap,
             background: style.background.clone(),
         };
 
@@ -162,6 +163,7 @@ pub fn build_caption_clips_from_words(
         })
         .with_placement(RonaPlacement {
             y: style.y_offset,
+            width: style.max_width,
             ..Default::default()
         })
         .with_style(crate::RonaStyle {
@@ -279,13 +281,16 @@ pub fn new_text_layer(
         fill: Paint::Solid(fill_hex.into()),
         stroke: None,
         align: TextAlign::Center,
+        vertical_align: crate::VerticalAlign::Middle,
         line_height: 1.2,
         letter_spacing: 0.0,
-        wrap_width: Some(860.0),
-        ellipsis: false,
+        overflow: crate::TextOverflow::Wrap,
         background: None,
     };
-    Rona::new(RonaKind::Text, name, RonaBody::Text(doc)).with_placement(RonaPlacement::default())
+    Rona::new(RonaKind::Text, name, RonaBody::Text(doc)).with_placement(RonaPlacement {
+        width: Some(860.0),
+        ..Default::default()
+    })
 }
 
 pub fn new_image_layer(name: impl Into<String>, asset_id: Uuid, w: f32, h: f32) -> Rona {
@@ -336,7 +341,7 @@ pub fn node_bounds(node: &Rona) -> (f32, f32) {
             let full = doc.plain_text();
             let lines = full.lines().count().max(1) as f32;
             let approx_w = (full.chars().count() as f32 * doc.font_size * 0.56)
-                .clamp(80.0, doc.wrap_width.unwrap_or(860.0));
+                .clamp(80.0, node.placement.width.unwrap_or(860.0));
             let approx_h = (lines * doc.font_size * 1.25).max(doc.font_size * 1.3);
             (approx_w, approx_h)
         }

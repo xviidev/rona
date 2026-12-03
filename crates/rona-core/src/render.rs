@@ -6,7 +6,7 @@ use uuid::Uuid;
 use super::anim::{eval_animation, AnimProp, EvalTransform, MotionPresetKind};
 use super::node::{
     FillRule, MediaFit, RonaBody, ShaderUniform, SpanTiming, TextAlign, TextBackground,
-    TransitionKind,
+    TextOverflow, TransitionKind, VerticalAlign,
 };
 use super::style::{
     format_rgba_hex, lerp_hex_color, parse_hex_rgba, FilterEffect, MaskCombineMode, MaskKind,
@@ -158,10 +158,12 @@ pub struct ResolvedTextDoc {
     pub fill: Paint,
     pub stroke: Option<StrokeSpec>,
     pub align: TextAlign,
+    pub vertical_align: VerticalAlign,
     pub line_height: f32,
     pub letter_spacing: f32,
-    pub wrap_width: Option<f32>,
-    pub ellipsis: bool,
+    pub max_width: Option<f32>,
+    pub max_height: Option<f32>,
+    pub overflow: TextOverflow,
     pub background: Option<TextBackground>,
     pub text_reveal: f32,
 }
@@ -800,7 +802,26 @@ fn resolve_canvas_background(
     inputs: &HashMap<String, Value>,
 ) -> ResolvedCanvasBackground {
     match bg {
-        CanvasBackground::Paint(p) => ResolvedCanvasBackground::Paint(p.clone()),
+        CanvasBackground::Paint(p) => {
+            let resolved_p = match p {
+                Paint::Solid(hex) => {
+                    if hex.contains("{{") {
+                        Paint::Solid(interpolate_template(hex, inputs))
+                    } else if let Some(ov) = inputs
+                        .get("background")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| s.starts_with('#'))
+                    {
+                        Paint::Solid(ov.to_string())
+                    } else {
+                        Paint::Solid(hex.clone())
+                    }
+                }
+                other => other.clone(),
+            };
+            ResolvedCanvasBackground::Paint(resolved_p)
+        }
         CanvasBackground::Image {
             asset_id,
             src,
@@ -1040,6 +1061,7 @@ fn eval_recursive_with_dur(
         };
         let resolved_body = resolve_body(
             &node.body,
+            &node.placement,
             &node.anim,
             &tr,
             local_t,
@@ -1218,7 +1240,42 @@ fn eval_recursive_with_dur(
     };
 
     let has_solo = node.children.iter().any(|c| c.timing.solo);
-    if let Some(ref layout) = node.layout.as_ref().filter(|l| l.direction != LayoutDirection::None) {
+    if let Some(ref rep) = node.repeat {
+        if let Some(arr) = eff_inputs.get(&rep.input_key).and_then(Value::as_array) {
+            let max_n = if rep.limit == 0 { arr.len() } else { rep.limit.min(arr.len()) };
+            for (idx, item_val) in arr.iter().take(max_n).enumerate() {
+                let mut item_inputs = eff_inputs.clone();
+                item_inputs.insert("item_index".to_string(), Value::from((idx + 1) as u64));
+                if let Some(obj) = item_val.as_object() {
+                    for (k, v) in obj {
+                        item_inputs.insert(format!("item.{k}"), v.clone());
+                    }
+                }
+                let mut iter_ctx = child_ctx.clone();
+                iter_ctx.matrix = child_ctx.matrix.mul(&Mat2D::from_trs(
+                    rep.step_x * idx as f32,
+                    rep.step_y * idx as f32,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                ));
+                for child in &node.children {
+                    eval_recursive(
+                        child,
+                        local_t,
+                        &iter_ctx,
+                        &item_inputs,
+                        rich_features,
+                        items,
+                        audio_items,
+                        blur_animated_nodes,
+                    );
+                }
+            }
+        }
+    } else if let Some(ref layout) = node.layout.as_ref().filter(|l| l.direction != LayoutDirection::None) {
         let [pad_top, pad_right, pad_bottom, pad_left] = layout.padding;
         let visible_children: Vec<&Rona> = node
             .children
@@ -1298,32 +1355,73 @@ fn estimate_text_size(
     font_size: f32,
     letter_spacing: f32,
     line_height: f32,
-    wrap_width: Option<f32>,
+    max_width: Option<f32>,
+    max_height: Option<f32>,
+    overflow: TextOverflow,
 ) -> (f32, f32) {
     let fs = font_size.max(1.0);
     let lh = if line_height > 0.0 { line_height } else { 1.2 };
     let char_w = (fs * 0.58 + letter_spacing.max(0.0)).max(1.0);
     let mut total_lines = 0usize;
     let mut max_line_w = 0.0_f32;
-    let wrap = wrap_width.filter(|&w| w > 0.0);
+    let limit_w = max_width.filter(|&w| w > 0.0);
+    let limit_h = max_height.filter(|&h| h > 0.0);
+    let wrap_lines = match overflow {
+        TextOverflow::Wrap => limit_w.is_some(),
+        TextOverflow::Ellipsis | TextOverflow::ShrinkToFit => {
+            limit_w.is_some() && limit_h.is_some()
+        }
+    };
 
     for line in raw.split('\n') {
         let line_w = line.chars().count() as f32 * char_w;
-        if let Some(ww) = wrap {
-            let wrapped = ((line_w / ww).ceil() as usize).max(1);
+        if wrap_lines {
+            let mw = limit_w.unwrap();
+            let wrapped = ((line_w / mw).ceil() as usize).max(1);
             total_lines += wrapped;
-            max_line_w = max_line_w.max(line_w.min(ww));
+            max_line_w = max_line_w.max(line_w.min(mw));
+        } else if let (Some(mw), TextOverflow::Ellipsis) = (limit_w, overflow) {
+            total_lines += 1;
+            max_line_w = max_line_w.max(line_w.min(mw));
         } else {
             total_lines += 1;
             max_line_w = max_line_w.max(line_w);
         }
     }
 
-    let width = match wrap {
-        Some(ww) => ww,
-        None => max_line_w,
+    let (eff_fs, width) = match (limit_w, limit_h, overflow) {
+        (Some(mw), None, TextOverflow::ShrinkToFit) if max_line_w > mw => {
+            let scale = (mw / max_line_w).clamp(1.0 / fs, 1.0);
+            (fs * scale, mw)
+        }
+        (Some(_mw), None, TextOverflow::ShrinkToFit) => (fs, max_line_w),
+        (Some(mw), Some(mh), TextOverflow::ShrinkToFit) => {
+            let raw_h = total_lines.max(1) as f32 * fs * lh;
+            let scale = if raw_h > mh {
+                (mh / raw_h).sqrt().clamp(1.0 / fs, 1.0)
+            } else {
+                1.0
+            };
+            (fs * scale, mw)
+        }
+        (None, Some(mh), TextOverflow::ShrinkToFit) => {
+            let raw_h = total_lines.max(1) as f32 * fs * lh;
+            let scale = if raw_h > mh {
+                (mh / raw_h).clamp(1.0 / fs, 1.0)
+            } else {
+                1.0
+            };
+            (fs * scale, max_line_w * scale)
+        }
+        (Some(mw), _, _) => (fs, mw),
+        (None, _, _) => (fs, max_line_w),
     };
-    let height = total_lines.max(1) as f32 * fs * lh;
+    let mut height = total_lines.max(1) as f32 * eff_fs * lh;
+    if let Some(mh) = limit_h {
+        if matches!(overflow, TextOverflow::Ellipsis | TextOverflow::ShrinkToFit) {
+            height = height.min(mh);
+        }
+    }
     (width, height)
 }
 
@@ -1348,7 +1446,9 @@ fn node_local_explicit_size(node: &Rona) -> (f32, f32) {
                 max_fs,
                 doc.letter_spacing,
                 doc.line_height,
-                doc.wrap_width,
+                node.placement.width,
+                node.placement.height,
+                doc.overflow,
             )
         }
         _ => (0.0, 0.0),
@@ -1682,6 +1782,7 @@ fn fade_paint_alpha(paint: &Paint, alpha_scale: f32) -> Paint {
 
 fn resolve_body(
     body: &RonaBody,
+    placement: &crate::RonaPlacement,
     anim: &crate::anim::RonaAnimation,
     tr: &EvalTransform,
     local_t: f64,
@@ -1811,6 +1912,19 @@ fn resolve_body(
                                 }
                             }
                         }
+                    }
+                    let raw_text = sp.text.resolve(inputs);
+                    let interpolated = interpolate_template(&raw_text, inputs);
+                    if crate::node::has_rich_text_markup(&interpolated) {
+                        // Jika span merujuk ke `{{key}}` dengan RichTextFeatures tertentu, pakai itu;
+                        // jika tidak (mis. halaman dievaluasi langsung atau rich text langsung di TextDoc),
+                        // pakai seluruh fitur rich text bawaan.
+                        let feats = rich_features
+                            .iter()
+                            .find(|(k, _)| raw_text.contains(&format!("{{{{{k}}}}}")))
+                            .map(|(_, f)| f.clone())
+                            .unwrap_or_default();
+                        return crate::node::parse_rich_text_markup(&interpolated, sp, &feats);
                     }
                     vec![sp.clone()]
                 })
@@ -1942,10 +2056,12 @@ fn resolve_body(
                 fill: doc_fill,
                 stroke: doc_stroke,
                 align: doc.align,
+                vertical_align: doc.vertical_align,
                 line_height: doc_line_height,
                 letter_spacing: doc_letter_spacing,
-                wrap_width: doc.wrap_width,
-                ellipsis: doc.ellipsis,
+                max_width: placement.width,
+                max_height: placement.height,
+                overflow: doc.overflow,
                 background: doc.background.clone(),
                 text_reveal: tr.text_reveal.clamp(0.0, 1.0),
             })
@@ -1958,18 +2074,22 @@ fn resolve_body(
             fit,
             focal_point,
             corner_radius,
-        } => ResolvedNodeBody::Image {
-            asset_id: *asset_id,
-            src: src.resolve(inputs),
-            width: resolve_binding_f32(bindings, inputs, "width").unwrap_or(*width),
-            height: resolve_binding_f32(bindings, inputs, "height").unwrap_or(*height),
-            fit: *fit,
-            focal_point: *focal_point,
-            corner_radius: tr
-                .corner_radius
-                .map(|r| [r.max(0.0); 4])
-                .unwrap_or(*corner_radius),
-        },
+        } => {
+            let resolved_src = src.resolve(inputs);
+            let resolved_asset_id = Uuid::parse_str(resolved_src.trim()).ok().or(*asset_id);
+            ResolvedNodeBody::Image {
+                asset_id: resolved_asset_id,
+                src: resolved_src,
+                width: resolve_binding_f32(bindings, inputs, "width").unwrap_or(*width),
+                height: resolve_binding_f32(bindings, inputs, "height").unwrap_or(*height),
+                fit: *fit,
+                focal_point: *focal_point,
+                corner_radius: tr
+                    .corner_radius
+                    .map(|r| [r.max(0.0); 4])
+                    .unwrap_or(*corner_radius),
+            }
+        }
         RonaBody::Video {
             asset_id,
             src,
@@ -2012,9 +2132,11 @@ fn resolve_body(
                 };
                 (*in_point + wrapped).max(0.0)
             };
+            let resolved_src = src.resolve(inputs);
+            let resolved_asset_id = Uuid::parse_str(resolved_src.trim()).ok().or(*asset_id);
             ResolvedNodeBody::Video {
-                asset_id: *asset_id,
-                src: src.resolve(inputs),
+                asset_id: resolved_asset_id,
+                src: resolved_src,
                 width: resolve_binding_f32(bindings, inputs, "width").unwrap_or(*width),
                 height: resolve_binding_f32(bindings, inputs, "height").unwrap_or(*height),
                 fit: *fit,
@@ -2181,10 +2303,10 @@ mod tests {
                 fill: Paint::Solid("#FFFFFF".into()),
                 stroke: None,
                 align: TextAlign::Center,
+                vertical_align: VerticalAlign::Middle,
                 line_height: 1.2,
                 letter_spacing: 2.0,
-                wrap_width: None,
-                ellipsis: false,
+                overflow: TextOverflow::Wrap,
                 background: None,
             }),
         )
@@ -2896,10 +3018,13 @@ mod tests {
                 font_size: 16.0,
                 line_height: 1.25,
                 align: TextAlign::Left,
-                wrap_width: Some(120.0),
                 ..Default::default()
             }),
-        );
+        )
+        .with_placement(crate::RonaPlacement {
+            width: Some(120.0),
+            ..Default::default()
+        });
         let (rw, rh) = node_layout_size(&rich_node);
         assert!((rw - 120.0).abs() < 1e-4, "wrapped TextDoc width={rw}");
         assert!(rh >= 30.0, "wrapped TextDoc height={rh}");
@@ -3272,7 +3397,7 @@ mod tests {
         overrides.insert(
             "headline".to_string(),
             serde_json::json!(
-                "- Diskon **50%** ==hari ini== __tetap__\n1. <span style=\"color:#FF0000\">Gratis</span>"
+                "- Diskon **50%** ==hari ini== __tetap__\n1. [color=#FF0000]Gratis[/color]"
             ),
         );
         let plan = evaluate_rona(&root, 0.0, &overrides);
@@ -3367,5 +3492,149 @@ mod tests {
                 other => panic!("expected Text, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn test_text_overflow_shrink_to_fit_via_placement_width() {
+        let shrink_node = Rona::new(
+            RonaKind::Text,
+            "Title",
+            RonaBody::Text(crate::TextDoc {
+                spans: vec![crate::TextSpan::plain(
+                    "Judul Sangat Panjang Untuk Template Forma",
+                )],
+                font_size: 64.0,
+                line_height: 1.2,
+                overflow: TextOverflow::ShrinkToFit,
+                ..Default::default()
+            }),
+        )
+        .with_placement(crate::RonaPlacement {
+            width: Some(240.0),
+            ..Default::default()
+        });
+        let (sw, sh) = node_layout_size(&shrink_node);
+        assert!((sw - 240.0).abs() < 1e-4, "shrink width={sw}");
+        assert!(sh < 64.0 * 1.2, "shrink height should scale down, got {sh}");
+    }
+
+    #[test]
+    fn test_image_asset_input_uuid_resolution() {
+        let chosen_id = Uuid::new_v4();
+        let img = Rona::new(
+            RonaKind::Layer,
+            "PhotoSlot",
+            RonaBody::Image {
+                asset_id: None,
+                src: crate::Bindable::input("photo", String::new()),
+                width: 400.0,
+                height: 300.0,
+                fit: MediaFit::Cover,
+                focal_point: [0.5, 0.5],
+                corner_radius: [0.0; 4],
+            },
+        );
+        let root = Rona::new(RonaKind::Page, "Page", RonaBody::Empty).with_child(img);
+        let mut inputs = HashMap::new();
+        inputs.insert("photo".to_string(), Value::String(chosen_id.to_string()));
+        let plan = evaluate_rona(&root, 0.0, &inputs);
+        let item = plan
+            .items
+            .iter()
+            .find(|i| i.name == "PhotoSlot")
+            .expect("PhotoSlot should exist");
+        match &item.body {
+            ResolvedNodeBody::Image { asset_id, src, .. } => {
+                assert_eq!(*asset_id, Some(chosen_id));
+                assert_eq!(src, &chosen_id.to_string());
+            }
+            other => panic!("expected Image, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_rich_text_markup_in_template_placeholder_and_static_doc() {
+        let node = Rona::new(
+            RonaKind::Text,
+            "RichTitle",
+            RonaBody::Text(crate::TextDoc {
+                spans: vec![crate::TextSpan::plain("{{headline}}")],
+                font_size: 48.0,
+                font_weight: 400,
+                ..Default::default()
+            }),
+        );
+        let page = Rona::new(RonaKind::Page, "Page", RonaBody::Empty).with_child(node);
+        let mut inputs = HashMap::new();
+        inputs.insert(
+            "headline".to_string(),
+            Value::String("Halo **Dunia** [color=#f5b33d]Rona[/color]".to_string()),
+        );
+        let plan = evaluate_rona(&page, 0.0, &inputs);
+        let item = plan
+            .items
+            .iter()
+            .find(|i| i.name == "RichTitle")
+            .expect("RichTitle should exist");
+        match &item.body {
+            ResolvedNodeBody::Text(doc) => {
+                assert_eq!(doc.plain_text(), "Halo Dunia Rona");
+                assert!(doc.spans.iter().any(|s| s.text == "Dunia" && s.font_weight >= 700));
+                assert!(doc
+                    .spans
+                    .iter()
+                    .any(|s| s.text == "Rona" && s.fill.primary_hex().eq_ignore_ascii_case("#f5b33d")));
+            }
+            other => panic!("expected Text, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_repeat_spec_and_bindable_background() {
+        let rep_group = Rona::new(RonaKind::Group, "Rows", RonaBody::Empty)
+            .with_repeat(crate::RepeatSpec {
+                input_key: "items".into(),
+                limit: 3,
+                step_x: 0.0,
+                step_y: 100.0,
+            })
+            .with_child(Rona::new(
+                RonaKind::Text,
+                "RowLabel",
+                RonaBody::Text(crate::TextDoc {
+                    spans: vec![crate::TextSpan::plain("{{item.name}}")],
+                    ..Default::default()
+                }),
+            ));
+
+        let page = Rona::new(RonaKind::Page, "Page", RonaBody::Empty)
+            .with_canvas(crate::CanvasSpec {
+                width: 1080,
+                height: 1350,
+                fps: 30,
+                background: Some(CanvasBackground::solid("#161616")),
+            })
+            .with_child(rep_group);
+
+        let mut inputs = HashMap::new();
+        inputs.insert("background".into(), Value::String("#222328".into()));
+        inputs.insert(
+            "items".into(),
+            serde_json::json!([
+                { "name": "Produk A" },
+                { "name": "Produk B" }
+            ]),
+        );
+
+        let plan = evaluate_rona(&page, 0.0, &inputs);
+        match plan.background {
+            Some(ResolvedCanvasBackground::Paint(Paint::Solid(ref hex))) => {
+                assert_eq!(hex, "#222328");
+            }
+            other => panic!("expected solid #222328 background, got {other:?}"),
+        }
+        let rows: Vec<_> = plan.items.iter().filter(|i| i.name == "RowLabel").collect();
+        assert_eq!(rows.len(), 2);
+        assert!((rows[1].world_y - rows[0].world_y - 100.0).abs() < 1e-4);
     }
 }

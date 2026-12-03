@@ -57,7 +57,7 @@ impl CaptionPresetKind {
                 active_fill: Paint::Solid("#FFE600".to_string()),
                 active_highlight: None,
                 active_scale: 1.15,
-                wrap_width: wrap,
+                max_width: wrap,
                 stroke: Some(StrokeSpec {
                     paint: Paint::Solid("#000000".to_string()),
                     width: 6.5,
@@ -74,7 +74,7 @@ impl CaptionPresetKind {
                 active_fill: Paint::Solid("#FFFFFF".to_string()),
                 active_highlight: Some(Paint::Solid("#6366F1".to_string())),
                 active_scale: 1.08,
-                wrap_width: wrap,
+                max_width: wrap,
                 stroke: Some(StrokeSpec {
                     paint: Paint::Solid("#09090B".to_string()),
                     width: 4.0,
@@ -91,7 +91,7 @@ impl CaptionPresetKind {
                 active_fill: Paint::Solid("#22C55E".to_string()),
                 active_highlight: None,
                 active_scale: 1.12,
-                wrap_width: wrap,
+                max_width: wrap,
                 stroke: Some(StrokeSpec {
                     paint: Paint::Solid("#000000".to_string()),
                     width: 5.5,
@@ -108,7 +108,7 @@ impl CaptionPresetKind {
                 active_fill: Paint::Solid("#FDE047".to_string()),
                 active_highlight: None,
                 active_scale: 1.04,
-                wrap_width: wrap,
+                max_width: wrap,
                 stroke: Some(StrokeSpec {
                     paint: Paint::Solid("#000000B0".to_string()),
                     width: 3.0,
@@ -125,7 +125,7 @@ impl CaptionPresetKind {
                 active_fill: Paint::Solid("#FFFFFF".to_string()),
                 active_highlight: Some(Paint::Solid("#000000B8".to_string())),
                 active_scale: 1.0,
-                wrap_width: wrap,
+                max_width: wrap,
                 stroke: None,
                 y_offset: (canvas_h as f32 * 0.36).clamp(140.0, 780.0),
                 ..Default::default()
@@ -760,7 +760,7 @@ pub fn restyle_caption_clips(workspace: &mut ReelWorkspace, style: &CaptionStyle
                     doc.fill = style.base_fill.clone();
                     doc.stroke = style.stroke.clone();
                     doc.background = style.background.clone();
-                    doc.wrap_width = style.wrap_width;
+                    clip.placement.width = style.max_width;
                     for span in &mut doc.spans {
                         span.fill = Some(Bindable::Static(style.base_fill.clone()));
                         if span.timing.is_some() {

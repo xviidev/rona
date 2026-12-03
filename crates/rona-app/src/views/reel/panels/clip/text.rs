@@ -77,7 +77,7 @@ pub(super) fn caption_style_from_clip(clip: &Rona, workspace: &ReelWorkspace) ->
         active_fill: Paint::Solid(active_hex),
         active_highlight: pill_paint,
         active_scale,
-        wrap_width: doc.wrap_width.or(Some((cw as f32 * 0.84).max(320.0))),
+        max_width: clip.placement.width.or(Some((cw as f32 * 0.84).max(320.0))),
         stroke: doc.stroke.clone(),
         background: doc.background.clone(),
         drop_shadows: clip.style.drop_shadows.clone(),

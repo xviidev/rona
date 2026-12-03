@@ -1668,7 +1668,12 @@ fn collect_unified_interactables(
                         for &b in &font_refs {
                             reg.load_font_bytes(b);
                         }
-                        rona_render::text::layout::measure_text_doc_bounds(doc, reg)
+                        rona_render::text::layout::measure_text_doc_bounds(
+                            doc,
+                            clip.placement.width,
+                            clip.placement.height,
+                            reg,
+                        )
                     });
                     (
                         w * tf.scale_x.abs() * px_ratio,

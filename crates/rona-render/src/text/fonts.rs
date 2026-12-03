@@ -21,12 +21,128 @@ pub struct GpuGlyph {
     pub y: f32,
 }
 
+/// Normalized vertical metrics extracted once per font face (`OS/2` typo metrics with `hhea` fallback).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FontVerticalMetrics {
+    /// Positive distance above baseline divided by `unitsPerEm`.
+    pub ascent_ratio: f32,
+    /// Positive distance below baseline divided by `unitsPerEm`.
+    pub descent_ratio: f32,
+}
+
+impl Default for FontVerticalMetrics {
+    fn default() -> Self {
+        Self {
+            ascent_ratio: 0.76,
+            descent_ratio: 0.24,
+        }
+    }
+}
+
+/// Parses `head`, `hhea`, and `OS/2` SFNT tables (including `.ttc` collections) directly from
+/// font bytes so vertical background/gizmo extents match each font face accurately with zero
+/// extra crate dependencies.
+pub(crate) fn parse_sfnt_vertical_metrics(data: &[u8], face_index: u32) -> FontVerticalMetrics {
+    let read_u16 = |off: usize| -> Option<u16> {
+        let b = data.get(off..off + 2)?;
+        Some(u16::from_be_bytes([b[0], b[1]]))
+    };
+    let read_i16 = |off: usize| -> Option<i16> {
+        let b = data.get(off..off + 2)?;
+        Some(i16::from_be_bytes([b[0], b[1]]))
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let b = data.get(off..off + 4)?;
+        Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+
+    let sfnt_off = if data.get(0..4) == Some(b"ttcf") {
+        let num_fonts = read_u32(8).unwrap_or(0);
+        if face_index >= num_fonts {
+            return FontVerticalMetrics::default();
+        }
+        match read_u32(12 + (face_index as usize) * 4) {
+            Some(off) => off as usize,
+            None => return FontVerticalMetrics::default(),
+        }
+    } else {
+        0
+    };
+
+    let Some(num_tables) = read_u16(sfnt_off + 4) else {
+        return FontVerticalMetrics::default();
+    };
+
+    let mut head_tbl: Option<(usize, usize)> = None;
+    let mut hhea_tbl: Option<(usize, usize)> = None;
+    let mut os2_tbl: Option<(usize, usize)> = None;
+
+    for i in 0..(num_tables as usize) {
+        let rec = sfnt_off + 12 + i * 16;
+        let Some(tag) = data.get(rec..rec + 4) else {
+            break;
+        };
+        let (Some(off), Some(len)) = (read_u32(rec + 8), read_u32(rec + 12)) else {
+            break;
+        };
+        let pair = (off as usize, len as usize);
+        match tag {
+            b"head" => head_tbl = Some(pair),
+            b"hhea" => hhea_tbl = Some(pair),
+            b"OS/2" => os2_tbl = Some(pair),
+            _ => {}
+        }
+    }
+
+    let upm = head_tbl
+        .filter(|&(_, len)| len >= 20)
+        .and_then(|(off, _)| read_u16(off + 18))
+        .unwrap_or(0) as f32;
+    if upm <= 0.0 {
+        return FontVerticalMetrics::default();
+    }
+
+    // Prefer OS/2 typographic metrics (sTypoAscender / sTypoDescender) because winAscent/winDescent
+    // often include oversized diacritic headroom that breaks tight PerLine backgrounds.
+    if let Some((off, len)) = os2_tbl {
+        if len >= 72 {
+            if let (Some(typo_asc), Some(typo_desc)) = (read_i16(off + 68), read_i16(off + 70)) {
+                if typo_asc > 0 && typo_desc <= 0 {
+                    return FontVerticalMetrics {
+                        ascent_ratio: (typo_asc as f32 / upm).clamp(0.35, 1.25),
+                        descent_ratio: ((-typo_desc) as f32 / upm).clamp(0.05, 0.60),
+                    };
+                }
+            }
+        }
+    }
+
+    if let Some((off, len)) = hhea_tbl {
+        if len >= 8 {
+            if let (Some(h_asc), Some(h_desc)) = (read_i16(off + 4), read_i16(off + 6)) {
+                if h_asc > 0 {
+                    return FontVerticalMetrics {
+                        ascent_ratio: (h_asc as f32 / upm).clamp(0.35, 1.25),
+                        descent_ratio: ((-h_desc).max(0) as f32 / upm).clamp(0.05, 0.60),
+                    };
+                }
+            }
+        }
+    }
+
+    FontVerticalMetrics::default()
+}
+
 /// A run of glyphs sharing the same font face for GPU rendering.
 #[derive(Debug, Clone)]
 pub struct GpuGlyphRun {
     pub font_bytes: Arc<Vec<u8>>,
     pub face_index: u32,
     pub font_size: f32,
+    /// Positive pixel ascent above baseline for this face at `font_size`.
+    pub ascent: f32,
+    /// Positive pixel descent below baseline for this face at `font_size`.
+    pub descent: f32,
     pub glyphs: Vec<GpuGlyph>,
 }
 
@@ -66,7 +182,7 @@ pub struct TextStyleSpec<'a> {
 pub struct FontRegistry {
     pub font_system: FontSystem,
     pub swash_cache: SwashCache,
-    font_blob_cache: HashMap<cosmic_text::fontdb::ID, (Arc<Vec<u8>>, u32)>,
+    font_blob_cache: HashMap<cosmic_text::fontdb::ID, (Arc<Vec<u8>>, u32, FontVerticalMetrics)>,
     font_blob_cache_order: VecDeque<cosmic_text::fontdb::ID>,
     loaded_font_hashes: HashSet<u64>,
     font_family_index: HashMap<String, Vec<(u16, bool)>>,
@@ -505,9 +621,9 @@ impl FontRegistry {
             };
             for (gi, glyph) in run.glyphs.iter().enumerate() {
                 let font_id = glyph.font_id;
-                let (font_bytes, face_index) =
+                let (font_bytes, face_index, v_metrics) =
                     if let Some(cached) = self.font_blob_cache.get(&font_id) {
-                        let pair = (Arc::clone(&cached.0), cached.1);
+                        let entry = (Arc::clone(&cached.0), cached.1, cached.2);
                         if let Some(pos) = self
                             .font_blob_cache_order
                             .iter()
@@ -516,11 +632,14 @@ impl FontRegistry {
                             self.font_blob_cache_order.remove(pos);
                             self.font_blob_cache_order.push_back(font_id);
                         }
-                        pair
-                    } else if let Some((bytes, idx)) = self
+                        entry
+                    } else if let Some((bytes, idx, vm)) = self
                         .font_system
                         .db()
-                        .with_face_data(font_id, |data, idx| (Arc::new(data.to_vec()), idx))
+                        .with_face_data(font_id, |data, idx| {
+                            let vm = parse_sfnt_vertical_metrics(data, idx);
+                            (Arc::new(data.to_vec()), idx, vm)
+                        })
                     {
                         if self.font_blob_cache.len() >= FONT_BLOB_CACHE_CAP {
                             if let Some(old_id) = self.font_blob_cache_order.pop_front() {
@@ -529,8 +648,8 @@ impl FontRegistry {
                         }
                         self.font_blob_cache_order.push_back(font_id);
                         self.font_blob_cache
-                            .insert(font_id, (Arc::clone(&bytes), idx));
-                        (bytes, idx)
+                            .insert(font_id, (Arc::clone(&bytes), idx, vm));
+                        (bytes, idx, vm)
                     } else {
                         continue;
                     };
@@ -560,6 +679,8 @@ impl FontRegistry {
                     font_bytes,
                     face_index,
                     font_size: glyph.font_size,
+                    ascent: v_metrics.ascent_ratio * glyph.font_size,
+                    descent: v_metrics.descent_ratio * glyph.font_size,
                     glyphs: vec![g],
                 });
             }

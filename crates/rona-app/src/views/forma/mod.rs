@@ -110,16 +110,32 @@ fn handle_forma_shortcuts(
     if zoom_out {
         ui_state.canvas_zoom = (ui_state.canvas_zoom - 0.15).max(0.25);
     }
+    let tool_node_edit = !ui.ctx().egui_wants_keyboard_input()
+        && ui.input(|i| !i.modifiers.ctrl && !i.modifiers.command && i.key_pressed(egui::Key::A));
     if tool_select {
         ui_state.active_tool = FormaCanvasTool::Select;
         ui_state.pen_nodes.clear();
         ui_state.pen_redo_nodes.clear();
+        ui_state.pen_closing_drag = false;
+        ui_state.node_edit_layer_id = None;
+        ui_state.node_edit_nodes.clear();
+        ui_state.node_edit_selected = None;
     }
     if tool_pen {
         ui_state.active_tool = FormaCanvasTool::Pen;
+        ui_state.pen_closing_drag = false;
+        ui_state.node_edit_layer_id = None;
+        ui_state.node_edit_nodes.clear();
         actions.deselect_layer = true;
     }
-    if ui_state.active_tool == FormaCanvasTool::Pen {
+    if tool_node_edit && workspace.selected_layer_id.is_some() {
+        ui_state.active_tool = FormaCanvasTool::NodeEdit;
+        ui_state.pen_nodes.clear();
+        ui_state.pen_redo_nodes.clear();
+    }
+    if ui_state.active_tool == FormaCanvasTool::Pen
+        || ui_state.active_tool == FormaCanvasTool::NodeEdit
+    {
         return;
     }
     if deselect {

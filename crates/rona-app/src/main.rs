@@ -1397,7 +1397,8 @@ impl RonaApp {
                 .and_then(|p| p.children.iter().find(|l| l.id == lid))
                 .is_some_and(|l| (l.placement.x - x).abs() > 1e-4 || (l.placement.y - y).abs() > 1e-4);
             if changed {
-                self.forma_workspace.push_undo();
+                self.forma_workspace
+                    .push_undo_coalesced("Geser Lapisan", &format!("move_{lid}"));
                 if let Some(page) = self.forma_workspace.active_page_mut() {
                     if let Some(layer) = page.children.iter_mut().find(|l| l.id == lid) {
                         layer.placement.x = x;
@@ -1416,12 +1417,69 @@ impl RonaApp {
                         || (l.placement.scale_y - sy).abs() > 1e-4
                 });
             if changed {
-                self.forma_workspace.push_undo();
+                self.forma_workspace
+                    .push_undo_coalesced("Ubah Skala", &format!("scale_{lid}"));
                 if let Some(page) = self.forma_workspace.active_page_mut() {
                     if let Some(layer) = page.children.iter_mut().find(|l| l.id == lid) {
                         layer.placement.scale_x = sx;
                         layer.placement.scale_y = sy;
                     }
+                }
+            }
+        }
+        if let Some((lid, w_opt, h_opt)) = actions.set_layer_geometry_size {
+            self.forma_workspace
+                .push_undo_coalesced("Ubah Ukuran", &format!("size_{lid}"));
+            self.forma_workspace
+                .set_layer_geometry_size(lid, w_opt, h_opt);
+        }
+        if let Some((lid, d, cx, cy, w, h)) = actions.update_path_layer {
+            self.forma_workspace
+                .push_undo_coalesced("Edit Path", &format!("path_{lid}"));
+            if let Some(page) = self.forma_workspace.active_page_mut() {
+                if let Some(layer) = page.children.iter_mut().find(|l| l.id == lid) {
+                    let prev_fill = match &layer.body {
+                        rona_core::RonaBody::Path { fill, .. }
+                        | rona_core::RonaBody::Rect { fill, .. }
+                        | rona_core::RonaBody::Circle { fill, .. }
+                        | rona_core::RonaBody::Ellipse { fill, .. }
+                        | rona_core::RonaBody::Polygon { fill, .. } => fill.clone(),
+                        _ => None,
+                    };
+                    let prev_stroke = match &layer.body {
+                        rona_core::RonaBody::Path { stroke, .. }
+                        | rona_core::RonaBody::Rect { stroke, .. }
+                        | rona_core::RonaBody::Circle { stroke, .. }
+                        | rona_core::RonaBody::Ellipse { stroke, .. }
+                        | rona_core::RonaBody::Polygon { stroke, .. } => stroke.clone(),
+                        _ => None,
+                    };
+                    let (trim_start, trim_end, trim_offset, fill_rule) = match &layer.body {
+                        rona_core::RonaBody::Path {
+                            trim_start,
+                            trim_end,
+                            trim_offset,
+                            fill_rule,
+                            ..
+                        } => (*trim_start, *trim_end, *trim_offset, *fill_rule),
+                        _ => (0.0, 1.0, 0.0, rona_core::FillRule::NonZero),
+                    };
+                    layer.body = rona_core::RonaBody::Path {
+                        d: rona_core::Bindable::Static(d),
+                        fill: prev_fill,
+                        stroke: prev_stroke,
+                        trim_start,
+                        trim_end,
+                        trim_offset,
+                        fill_rule,
+                    };
+                    layer.placement.x = cx;
+                    layer.placement.y = cy;
+                    layer.placement.width = Some(w);
+                    layer.placement.height = Some(h);
+                    layer.placement.scale_x = 1.0;
+                    layer.placement.scale_y = 1.0;
+                    layer.placement.rotation_deg = 0.0;
                 }
             }
         }
@@ -1444,7 +1502,8 @@ impl RonaApp {
         if let Some((lid, fill_hex, opacity, rot, corner_rad, stroke_opt)) =
             actions.update_layer_style
         {
-            self.forma_workspace.push_undo();
+            self.forma_workspace
+                .push_undo_coalesced("Ubah Gaya", &format!("style_{lid}"));
             if let Some(page) = self.forma_workspace.active_page_mut() {
                 if let Some(layer) = page.children.iter_mut().find(|l| l.id == lid) {
                     if let Some(hex) = fill_hex {
@@ -1509,7 +1568,8 @@ impl RonaApp {
             let ff = doc.font_family.clone();
             let fw = doc.font_weight;
             let italic = doc.italic;
-            self.forma_workspace.push_undo_labeled("Ubah Teks");
+            self.forma_workspace
+                .push_undo_coalesced("Ubah Teks", &format!("text_{lid}"));
             if let Some(page) = self.forma_workspace.active_page_mut() {
                 if let Some(layer) = page.children.iter_mut().find(|l| l.id == lid) {
                     layer.body = rona_core::RonaBody::Text(doc);
@@ -1531,17 +1591,32 @@ impl RonaApp {
             }
         }
         if let Some((lid, pl)) = actions.set_layer_placement {
-            self.forma_workspace.push_undo_labeled("Ubah Transformasi");
+            self.forma_workspace
+                .push_undo_coalesced("Ubah Transformasi", &format!("place_{lid}"));
             if let Some(page) = self.forma_workspace.active_page_mut() {
                 if let Some(layer) = page.children.iter_mut().find(|l| l.id == lid) {
                     layer.placement = pl;
                 }
             }
         }
+        if let Some((lid, clip_content, masks)) = actions.set_layer_masks {
+            self.forma_workspace.push_undo_labeled("Ubah Mask");
+            if let Some(page) = self.forma_workspace.active_page_mut() {
+                if let Some(layer) = page.children.iter_mut().find(|l| l.id == lid) {
+                    layer.style.clip_content = clip_content;
+                    layer.style.masks = masks;
+                }
+            }
+        }
+        if let Some(lid) = actions.toggle_clipping_mask {
+            self.forma_workspace.push_undo_labeled("Clipping Mask");
+            self.forma_workspace.toggle_clipping_mask(lid);
+        }
         if let Some((lid, fill_paint, opacity, blend, corner_rad, crop)) =
             actions.set_layer_appearance
         {
-            self.forma_workspace.push_undo_labeled("Ubah Tampilan");
+            self.forma_workspace
+                .push_undo_coalesced("Ubah Tampilan", &format!("appear_{lid}"));
             if let Some(page) = self.forma_workspace.active_page_mut() {
                 if let Some(layer) = page.children.iter_mut().find(|l| l.id == lid) {
                     if let Some(paint) = fill_paint {
@@ -1596,7 +1671,8 @@ impl RonaApp {
             }
         }
         if let Some((lid, radius)) = actions.set_layer_blur {
-            self.forma_workspace.push_undo();
+            self.forma_workspace
+                .push_undo_coalesced("Ubah Blur", &format!("blur_{lid}"));
             if let Some(page) = self.forma_workspace.active_page_mut() {
                 if let Some(layer) = page.children.iter_mut().find(|l| l.id == lid) {
                     layer
@@ -1613,7 +1689,8 @@ impl RonaApp {
             }
         }
         if let Some((lid, adj)) = actions.set_layer_color_adjust {
-            self.forma_workspace.push_undo_labeled("Sesuaikan Warna");
+            self.forma_workspace
+                .push_undo_coalesced("Sesuaikan Warna", &format!("color_{lid}"));
             if let Some(page) = self.forma_workspace.active_page_mut() {
                 if let Some(layer) = page.children.iter_mut().find(|l| l.id == lid) {
                     layer

@@ -185,6 +185,19 @@ impl TextSpan {
     }
 }
 
+/// Perilaku teks ketika ukurannya melebihi kotak `placement.width` / `placement.height`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextOverflow {
+    /// Melipat teks ke baris baru (word-wrap).
+    #[default]
+    Wrap,
+    /// Memotong teks yang meluber dengan `...`.
+    Ellipsis,
+    /// Memperkecil ukuran font & spasi huruf secara proporsional agar muat dalam kotak teks.
+    ShrinkToFit,
+}
+
 /// Dokumen teks terpadu (menggantikan `Text` dan `RichText`) dengan dukungan multi-span & karaoke.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextDoc {
@@ -203,14 +216,14 @@ pub struct TextDoc {
     pub stroke: Option<StrokeSpec>,
     #[serde(default)]
     pub align: TextAlign,
+    #[serde(default)]
+    pub vertical_align: VerticalAlign,
     #[serde(default = "default_line_height")]
     pub line_height: f32,
     #[serde(default)]
     pub letter_spacing: f32,
     #[serde(default)]
-    pub wrap_width: Option<f32>,
-    #[serde(default)]
-    pub ellipsis: bool,
+    pub overflow: TextOverflow,
     #[serde(default)]
     pub background: Option<TextBackground>,
 }
@@ -226,10 +239,10 @@ impl Default for TextDoc {
             fill: Paint::default(),
             stroke: None,
             align: TextAlign::default(),
+            vertical_align: VerticalAlign::default(),
             line_height: default_line_height(),
             letter_spacing: 0.0,
-            wrap_width: None,
-            ellipsis: false,
+            overflow: TextOverflow::default(),
             background: None,
         }
     }
@@ -586,8 +599,82 @@ fn default_line_height() -> f32 {
 }
 
 
+/// Mengecek cepat apakah string mengandung markup rich text yang didukung `parse_rich_text_markup`.
+pub fn has_rich_text_markup(s: &str) -> bool {
+    if s.contains("**")
+        || s.contains("__")
+        || s.contains("~~")
+        || s.contains("==")
+        || s.contains("[color=")
+        || s.contains("[bg=")
+    {
+        return true;
+    }
+    if let Some(first) = s.find('*') {
+        let rest = &s[first + 1..];
+        if let Some(second) = rest.find('*') {
+            if second > 0 && !rest.starts_with(' ') && !rest[..second].ends_with(' ') {
+                return true;
+            }
+        }
+    }
+    s.lines().any(|l| {
+        let t = l.trim_start();
+        t.starts_with("- ") || t.starts_with("* ")
+    })
+}
+
+/// Mengonversi `TextDoc` (termasuk multi-span berwarna/bergaya) menjadi string markup rich text
+/// untuk diedit pada rich text editor tanpa kehilangan gaya per-span.
+pub fn text_doc_to_markup(doc: &TextDoc) -> String {
+    if doc.spans.is_empty() {
+        return String::new();
+    }
+    let doc_color = doc.fill.primary_hex().to_ascii_lowercase();
+    let doc_bold = doc.font_weight >= 600;
+    let mut out = String::new();
+    for sp in &doc.spans {
+        let raw = match &sp.text {
+            Bindable::Static(s) => s.clone(),
+            Bindable::Input { key, .. } => format!("{{{{{key}}}}}"),
+        };
+        if raw.is_empty() {
+            continue;
+        }
+        let mut piece = raw;
+        let sp_bold = sp.font_weight.is_some_and(|w| w >= 600);
+        if sp_bold && !doc_bold && !piece.contains("**") {
+            piece = format!("**{piece}**");
+        }
+        if sp.italic && !doc.italic && !piece.contains('*') {
+            piece = format!("*{piece}*");
+        }
+        if sp.underline && !piece.contains("__") {
+            piece = format!("__{piece}__");
+        }
+        if sp.strikethrough && !piece.contains("~~") {
+            piece = format!("~~{piece}~~");
+        }
+        if let Some(ref bg) = sp.highlight {
+            if bg.eq_ignore_ascii_case("#FFE60055") && !piece.contains("==") {
+                piece = format!("=={piece}==");
+            } else if !piece.contains("[bg=") {
+                piece = format!("[bg={bg}]{piece}[/bg]");
+            }
+        }
+        if let Some(ref fill_b) = sp.fill {
+            let hex = fill_b.fallback().primary_hex();
+            if hex.to_ascii_lowercase() != doc_color && !piece.contains("[color=") {
+                piece = format!("[color={hex}]{piece}[/color]");
+            }
+        }
+        out.push_str(&piece);
+    }
+    out
+}
+
 /// Mengurai markup rich text standar (`**bold**`, `*italic*`, `__underline__`, `~~strike~~`,
-/// `==highlight==`, list `- ` / `* ` / `1. `, serta gaya XML `<span style="color:#HEX; background:#HEX">...</span>`)
+/// `==highlight==`, list `- ` / `* ` / `1. `, serta warna `[color=#HEX]...[/color]` & `[bg=#HEX]...[/bg]`)
 /// menjadi `Vec<TextSpan>` dengan hanya mengaktifkan fitur yang diizinkan di `features`.
 pub fn parse_rich_text_markup(
     markup: &str,
@@ -636,7 +723,6 @@ pub fn parse_rich_text_markup(
     };
     let mut color_stack: Vec<Option<String>> = Vec::new();
     let mut bg_stack: Vec<Option<String>> = Vec::new();
-    let mut span_stack: Vec<(Option<String>, Option<String>)> = Vec::new();
     let mut spans: Vec<TextSpan> = Vec::new();
     let mut buf = String::new();
 
@@ -659,48 +745,6 @@ pub fn parse_rich_text_markup(
         }
         sp.highlight = ctx.bg.clone();
         spans.push(sp);
-    };
-
-    let parse_xml_span_attrs = |attrs: &str| -> (Option<String>, Option<String>) {
-        let mut col = None;
-        let mut bg = None;
-        let lower = attrs.to_ascii_lowercase();
-        if let Some(s_pos) = lower.find("style=") {
-            let after = &attrs[s_pos + 6..];
-            let quote = after.chars().next().filter(|&c| c == '"' || c == '\'');
-            let inner = if let Some(q) = quote {
-                after[1..].split(q).next().unwrap_or("")
-            } else {
-                after
-            };
-            for decl in inner.split(';') {
-                let mut kv = decl.splitn(2, ':');
-                let k = kv.next().unwrap_or("").trim().to_ascii_lowercase();
-                let v = kv.next().unwrap_or("").trim();
-                if k == "color" && !v.is_empty() {
-                    col = Some(v.to_string());
-                } else if (k == "background" || k == "background-color" || k == "bg") && !v.is_empty() {
-                    bg = Some(v.to_string());
-                }
-            }
-        }
-        for (attr_name, target) in [("color=", &mut col), ("bg=", &mut bg)] {
-            if target.is_none() {
-                if let Some(pos) = lower.find(attr_name) {
-                    let after = &attrs[pos + attr_name.len()..];
-                    let val = after
-                        .trim_start_matches(['"', '\''])
-                        .split(['"', '\'', ' ', '>'])
-                        .next()
-                        .unwrap_or("")
-                        .trim();
-                    if !val.is_empty() {
-                        *target = Some(val.to_string());
-                    }
-                }
-            }
-        }
-        (col, bg)
     };
 
     let bytes = normalized.as_bytes();
@@ -732,30 +776,6 @@ pub fn parse_rich_text_markup(
             flush(&mut buf, &ctx, &mut spans);
             ctx.italic = !ctx.italic;
             i += 1;
-        } else if features.color && rest.starts_with("<span") {
-            if let Some(end) = rest.find('>') {
-                let attrs = &rest[5..end];
-                let (new_col, new_bg) = parse_xml_span_attrs(attrs);
-                flush(&mut buf, &ctx, &mut spans);
-                span_stack.push((ctx.color.clone(), ctx.bg.clone()));
-                if new_col.is_some() {
-                    ctx.color = new_col;
-                }
-                if new_bg.is_some() {
-                    ctx.bg = new_bg;
-                }
-                i += end + 1;
-                continue;
-            }
-            buf.push('<');
-            i += 1;
-        } else if features.color && rest.starts_with("</span>") {
-            flush(&mut buf, &ctx, &mut spans);
-            if let Some((prev_col, prev_bg)) = span_stack.pop() {
-                ctx.color = prev_col;
-                ctx.bg = prev_bg;
-            }
-            i += 7;
         } else if features.color && rest.starts_with("[color=") {
             if let Some(end) = rest.find(']') {
                 let hex = rest[7..end].trim().to_string();

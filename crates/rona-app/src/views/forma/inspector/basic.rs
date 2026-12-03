@@ -6,8 +6,8 @@ use crate::components::input::{
 use crate::components::panel::panel_section;
 use crate::state::FormaActions;
 use rona_core::{
-    BlendMode, CropRect, DropShadow, FilterEffect, InnerShadow, Paint, Rona, RonaBody,
-    RonaPlacement, StrokeAlign, StrokeSpec,
+    BlendMode, CropRect, DropShadow, FilterEffect, InnerShadow, MaskCombineMode, MaskKind,
+    MaskSpec, Paint, Rona, RonaBody, RonaPlacement, StrokeAlign, StrokeSpec,
 };
 use rona_forma::{layer_bounds, layer_stroke, page_spec, FormaWorkspace};
 
@@ -110,11 +110,107 @@ pub(super) fn show(
                 pl_changed = true;
             }
 
+            let lock_id = egui::Id::new(("forma_lock_scale", lid));
+            let mut lock_scale = ui.ctx().data(|d| d.get_temp::<bool>(lock_id).unwrap_or(true));
+            if switch_row(ui, (lid, "forma_lock_scale_sw"), "Kunci Rasio", &mut lock_scale) {
+                ui.ctx().data_mut(|d| d.insert_temp(lock_id, lock_scale));
+            }
+
+            if matches!(layer.body, RonaBody::Text(_)) {
+                let mut has_w = pl.width.is_some();
+                let mut w_val = pl.width.unwrap_or_else(|| bw.clamp(40.0, 2400.0));
+                if switch_row(ui, (lid, "forma_pl_w_sw"), "Lebar Tetap", &mut has_w) {
+                    pl.width = has_w.then_some(w_val);
+                    pl_changed = true;
+                }
+                ui.add_enabled_ui(has_w, |ui| {
+                    if compact_number_row(
+                        ui,
+                        "Lebar (W)",
+                        &mut w_val,
+                        40.0..=2400.0,
+                        4.0,
+                        "px",
+                        UnitPlacement::End,
+                        0,
+                    ) {
+                        pl.width = Some(w_val);
+                        pl_changed = true;
+                    }
+                });
+
+                let mut has_h = pl.height.is_some();
+                let mut h_val = pl.height.unwrap_or_else(|| bh.clamp(20.0, 2400.0));
+                if switch_row(ui, (lid, "forma_pl_h_sw"), "Tinggi Tetap", &mut has_h) {
+                    pl.height = has_h.then_some(h_val);
+                    pl_changed = true;
+                }
+                ui.add_enabled_ui(has_h, |ui| {
+                    if compact_number_row(
+                        ui,
+                        "Tinggi (H)",
+                        &mut h_val,
+                        20.0..=2400.0,
+                        4.0,
+                        "px",
+                        UnitPlacement::End,
+                        0,
+                    ) {
+                        pl.height = Some(h_val);
+                        pl_changed = true;
+                    }
+                });
+            } else {
+                let mut w_val = bw.max(1.0);
+                let mut h_val = bh.max(1.0);
+                let prev_w = w_val;
+                let prev_h = h_val;
+                if compact_number_row(
+                    ui,
+                    "Lebar (W)",
+                    &mut w_val,
+                    1.0..=4000.0,
+                    2.0,
+                    "px",
+                    UnitPlacement::End,
+                    0,
+                ) {
+                    if (w_val - prev_w).abs() > 1e-4 {
+                        let new_h = if lock_scale && prev_w > 1e-4 {
+                            Some((prev_h * (w_val / prev_w)).clamp(1.0, 4000.0))
+                        } else {
+                            None
+                        };
+                        actions.set_layer_geometry_size = Some((lid, Some(w_val), new_h));
+                    }
+                }
+                if compact_number_row(
+                    ui,
+                    "Tinggi (H)",
+                    &mut h_val,
+                    1.0..=4000.0,
+                    2.0,
+                    "px",
+                    UnitPlacement::End,
+                    0,
+                ) {
+                    if (h_val - prev_h).abs() > 1e-4 {
+                        let new_w = if lock_scale && prev_h > 1e-4 {
+                            Some((prev_w * (h_val / prev_h)).clamp(1.0, 4000.0))
+                        } else {
+                            None
+                        };
+                        actions.set_layer_geometry_size = Some((lid, new_w, Some(h_val)));
+                    }
+                }
+            }
+
             let flip_x_sign = if pl.scale_x < 0.0 { -1.0 } else { 1.0 };
             let flip_y_sign = if pl.scale_y < 0.0 { -1.0 } else { 1.0 };
             let mut sx_pct = pl.scale_x.abs() * 100.0;
             let mut sy_pct = pl.scale_y.abs() * 100.0;
             let prev_sx = sx_pct;
+            let prev_sy = sy_pct;
 
             if compact_number_row(
                 ui,
@@ -128,6 +224,10 @@ pub(super) fn show(
             ) {
                 if (sx_pct - prev_sx).abs() > 1e-4 {
                     pl.scale_x = (sx_pct / 100.0) * flip_x_sign;
+                    if lock_scale && prev_sx > 1e-4 {
+                        let ratio = sx_pct / prev_sx;
+                        pl.scale_y = ((prev_sy * ratio).clamp(5.0, 500.0) / 100.0) * flip_y_sign;
+                    }
                     pl_changed = true;
                 }
             }
@@ -141,8 +241,14 @@ pub(super) fn show(
                 UnitPlacement::End,
                 0,
             ) {
-                pl.scale_y = (sy_pct / 100.0) * flip_y_sign;
-                pl_changed = true;
+                if (sy_pct - prev_sy).abs() > 1e-4 {
+                    pl.scale_y = (sy_pct / 100.0) * flip_y_sign;
+                    if lock_scale && prev_sy > 1e-4 {
+                        let ratio = sy_pct / prev_sy;
+                        pl.scale_x = ((prev_sx * ratio).clamp(5.0, 500.0) / 100.0) * flip_x_sign;
+                    }
+                    pl_changed = true;
+                }
             }
 
             if compact_number_row(
@@ -682,5 +788,152 @@ pub(super) fn show(
                 st_enabled.then_some(st),
             ));
         }
+    }
+
+    // 5. Section Mask & Clipping
+    let mut clip_content = layer.style.clip_content;
+    let mut masks = layer.style.masks.clone();
+    let mut mask_changed = false;
+    let mut reset_mask = false;
+    let has_mask = clip_content || !masks.is_empty();
+
+    let candidate_layers: Vec<(uuid::Uuid, String)> = workspace
+        .active_page()
+        .map(|p| {
+            p.children
+                .iter()
+                .filter(|l| l.id != lid)
+                .map(|l| (l.id, l.name.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    panel_section(
+        ui,
+        (lid, "forma_sec_mask"),
+        "Mask & Clipping",
+        has_mask,
+        |ui| {
+            ui.add_enabled_ui(has_mask, |ui| {
+                if subtle_button(ui, "Reset") {
+                    reset_mask = true;
+                }
+            });
+        },
+        |ui| {
+            if switch_row(
+                ui,
+                (lid, "forma_clip_content_sw"),
+                "Potong Isi (Clip)",
+                &mut clip_content,
+            ) {
+                mask_changed = true;
+            }
+
+            let cur_mask_id = masks.first().and_then(|m| m.mask_node_id);
+            let cur_mask_lbl = cur_mask_id
+                .and_then(|mid| {
+                    candidate_layers
+                        .iter()
+                        .find(|(id, _)| *id == mid)
+                        .map(|(_, n)| n.as_str())
+                })
+                .unwrap_or("Tidak Ada");
+
+            select_row(
+                ui,
+                (lid, "forma_mask_node_sel"),
+                "Layer Mask",
+                cur_mask_lbl,
+                |ui| {
+                    if ui.selectable_label(cur_mask_id.is_none(), "Tidak Ada").clicked() {
+                        masks.clear();
+                        mask_changed = true;
+                    }
+                    for (cid, cname) in &candidate_layers {
+                        if ui
+                            .selectable_label(cur_mask_id == Some(*cid), cname.as_str())
+                            .clicked()
+                        {
+                            if let Some(first) = masks.first_mut() {
+                                first.mask_node_id = Some(*cid);
+                            } else {
+                                masks.push(MaskSpec {
+                                    mask_node_id: Some(*cid),
+                                    kind: MaskKind::Alpha,
+                                    mode: MaskCombineMode::Add,
+                                    feather: 0.0,
+                                });
+                            }
+                            mask_changed = true;
+                        }
+                    }
+                },
+            );
+
+            if let Some(first) = masks.first_mut() {
+                let kind_opts = [
+                    (MaskKind::Alpha, "Alpha"),
+                    (MaskKind::Luminance, "Luminance"),
+                    (MaskKind::InvertedAlpha, "Alpha Terbalik"),
+                    (MaskKind::InvertedLuminance, "Luminance Terbalik"),
+                ];
+                let cur_kind_lbl = kind_opts
+                    .iter()
+                    .find(|(k, _)| *k == first.kind)
+                    .map(|(_, l)| *l)
+                    .unwrap_or("Alpha");
+                select_row(ui, (lid, "forma_mask_kind_sel"), "Jenis", cur_kind_lbl, |ui| {
+                    for (k, lbl) in kind_opts {
+                        if ui.selectable_label(first.kind == k, lbl).clicked() {
+                            first.kind = k;
+                            mask_changed = true;
+                        }
+                    }
+                });
+
+                let mode_opts = [
+                    (MaskCombineMode::Add, "Tambah"),
+                    (MaskCombineMode::Subtract, "Kurang"),
+                    (MaskCombineMode::Intersect, "Irisan"),
+                    (MaskCombineMode::Exclude, "Kecuali"),
+                ];
+                let cur_mode_lbl = mode_opts
+                    .iter()
+                    .find(|(m, _)| *m == first.mode)
+                    .map(|(_, l)| *l)
+                    .unwrap_or("Tambah");
+                select_row(ui, (lid, "forma_mask_mode_sel"), "Mode", cur_mode_lbl, |ui| {
+                    for (m, lbl) in mode_opts {
+                        if ui.selectable_label(first.mode == m, lbl).clicked() {
+                            first.mode = m;
+                            mask_changed = true;
+                        }
+                    }
+                });
+
+                if compact_number_row(
+                    ui,
+                    "Feather",
+                    &mut first.feather,
+                    0.0..=100.0,
+                    0.5,
+                    "px",
+                    UnitPlacement::End,
+                    1,
+                ) {
+                    mask_changed = true;
+                }
+            }
+        },
+    );
+
+    if reset_mask {
+        clip_content = false;
+        masks.clear();
+        mask_changed = true;
+    }
+    if mask_changed {
+        actions.set_layer_masks = Some((lid, clip_content, masks));
     }
 }

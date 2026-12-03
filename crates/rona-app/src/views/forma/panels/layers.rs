@@ -79,6 +79,11 @@ pub fn show(ui: &mut egui::Ui, workspace: &FormaWorkspace, actions: &mut FormaAc
         let mut drop_target: Option<(usize, usize)> = None;
         let mut row_rects: Vec<(Uuid, usize, Rect)> = Vec::with_capacity(layers.len());
 
+        let mask_source_ids: std::collections::HashSet<Uuid> = layers
+            .iter()
+            .flat_map(|l| l.style.masks.iter().filter_map(|m| m.mask_node_id))
+            .collect();
+
         ui.spacing_mut().item_spacing.y = 5.0;
 
         for (vis_idx, layer) in layers.iter().enumerate() {
@@ -86,6 +91,9 @@ pub fn show(ui: &mut egui::Ui, workspace: &FormaWorkspace, actions: &mut FormaAc
             let selected = workspace.selected_layer_id == Some(lid);
             let is_dragging = dragging_id == Some(lid);
             let is_renaming = renaming_id == Some(lid);
+            let is_clipped = layer.style.masks.iter().any(|m| m.mask_node_id.is_some());
+            let is_mask_source = mask_source_ids.contains(&lid);
+            let has_below = vis_idx + 1 < layers.len();
             let (icon, icon_ink, icon_surface) = layer_badge_style(layer);
 
             let row_fill = if selected {
@@ -97,17 +105,30 @@ pub fn show(ui: &mut egui::Ui, workspace: &FormaWorkspace, actions: &mut FormaAc
             };
             let row_stroke = if selected {
                 theme::FORMA_INK
+            } else if is_mask_source {
+                theme::FORMA_INK.gamma_multiply(0.45)
             } else {
                 theme::BORDER
             };
 
-            let frame_resp = egui::Frame::NONE
+            let indent_px = if is_clipped { 14.0 } else { 0.0 };
+            let frame_resp = ui.horizontal(|ui| {
+                if is_clipped {
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("↳")
+                            .size(12.0)
+                            .strong()
+                            .color(theme::FORMA_INK),
+                    );
+                }
+                egui::Frame::NONE
                 .fill(row_fill)
                 .stroke(Stroke::new(1.0, row_stroke))
                 .corner_radius(CornerRadius::same(theme::RADIUS_MD))
                 .inner_margin(Margin::symmetric(8, 6))
                 .show(ui, |ui| {
-                    ui.set_width((avail_w - 18.0).max(150.0));
+                    ui.set_width((avail_w - 18.0 - indent_px).max(136.0));
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
 
@@ -165,10 +186,15 @@ pub fn show(ui: &mut egui::Ui, workspace: &FormaWorkspace, actions: &mut FormaAc
                                 theme::HOVER_TEXT
                             };
                             let painter = ui.painter_at(lbl_rect);
+                            let display_name = if is_mask_source {
+                                format!("{} [MASK]", layer.name)
+                            } else {
+                                layer.name.clone()
+                            };
                             painter.text(
                                 Pos2::new(lbl_rect.min.x, lbl_rect.center().y),
                                 egui::Align2::LEFT_CENTER,
-                                &layer.name,
+                                &display_name,
                                 egui::FontId::proportional(12.0),
                                 fg,
                             );
@@ -249,9 +275,68 @@ pub fn show(ui: &mut egui::Ui, workspace: &FormaWorkspace, actions: &mut FormaAc
                             }
                         });
                     });
-                });
+                }).response
+            });
 
-            row_rects.push((lid, vis_idx, frame_resp.response.rect));
+            let row_rect = frame_resp.response.rect;
+            let ctx_resp = ui.interact(
+                row_rect,
+                ui.scope_id().with(("forma_layer_ctx", lid)),
+                egui::Sense::click(),
+            );
+            ctx_resp.context_menu(|ui| {
+                if is_clipped {
+                    if ui.button("Lepas Clipping Mask").clicked() {
+                        actions.toggle_clipping_mask = Some(lid);
+                        ui.close();
+                    }
+                } else if ui
+                    .add_enabled(has_below, egui::Button::new("Jadikan Clipping Mask"))
+                    .clicked()
+                {
+                    actions.toggle_clipping_mask = Some(lid);
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Gandakan").clicked() {
+                    actions.duplicate_layer = Some(lid);
+                    ui.close();
+                }
+                if ui
+                    .button(if layer.timing.locked {
+                        "Buka Kunci"
+                    } else {
+                        "Kunci Lapisan"
+                    })
+                    .clicked()
+                {
+                    actions.set_layer_meta = Some((
+                        lid,
+                        layer.name.clone(),
+                        layer.timing.visible,
+                        !layer.timing.locked,
+                    ));
+                    ui.close();
+                }
+                if ui
+                    .button(if layer.timing.visible {
+                        "Sembunyikan"
+                    } else {
+                        "Tampilkan"
+                    })
+                    .clicked()
+                {
+                    actions.toggle_layer_visible = Some(lid);
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Hapus Lapisan").clicked() {
+                    actions.delete_layer = Some(lid);
+                    ui.close();
+                }
+            });
+
+            row_rects.push((lid, vis_idx, row_rect));
         }
 
         if let (Some(drag_lid), Some(pos)) = (dragging_id, pointer_pos) {

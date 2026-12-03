@@ -432,8 +432,13 @@ impl RenderContext {
         self.fonts.measure_text(spec)
     }
 
-    pub fn measure_text_doc_bounds(&mut self, doc: &TextDoc) -> (f32, f32) {
-        measure_text_doc_bounds(doc, &mut self.fonts)
+    pub fn measure_text_doc_bounds(
+        &mut self,
+        doc: &TextDoc,
+        box_w: Option<f32>,
+        box_h: Option<f32>,
+    ) -> (f32, f32) {
+        measure_text_doc_bounds(doc, box_w, box_h, &mut self.fonts)
     }
 
     /// Rasterizes a single SVG path (`d`) as white straight-RGBA8 on GPU via Vello.

@@ -17,8 +17,10 @@ pub use helpers::{
     page_spec, set_node_fill_hex, set_node_stroke, CaptionStyle, WordTimestamp,
 };
 pub use node::{
-    FillRule, MediaFit, RonaBody, ShaderRequirement, ShaderSource, ShaderUniform, SpanActiveStyle, SpanTiming, TextAlign,
-    TextBackground, TextBackgroundMode, TextDoc, TextSpan, TransitionKind, VerticalAlign,
+    has_rich_text_markup, parse_rich_text_markup, text_doc_to_markup, FillRule, MediaFit, RonaBody,
+    ShaderRequirement, ShaderSource, ShaderUniform, SpanActiveStyle, SpanTiming, TextAlign,
+    TextBackground, TextBackgroundMode, TextDoc, TextOverflow, TextSpan, TransitionKind,
+    VerticalAlign,
 };
 pub use package::{
     default_elements_dir, default_rona_dir, default_templates_dir, load_rona, load_rona_bytes, save_rona, save_rona_bytes,
@@ -37,8 +39,8 @@ pub use style::{
     MaskCombineMode, MaskKind, MaskSpec, Paint, RonaStyle, StrokeAlign, StrokeSpec,
 };
 pub use tree::{
-    CanvasBackground, CanvasSpec, FontSpec, LayoutAlign, LayoutDirection, LayoutSpec, Rona,
-    RonaKind, RonaPlacement, RonaTiming,
+    CanvasBackground, CanvasSpec, FontSpec, LayoutAlign, LayoutDirection, LayoutSpec, RepeatSpec,
+    Rona, RonaKind, RonaPlacement, RonaTiming,
 };
 
 use serde::{Deserialize, Serialize};

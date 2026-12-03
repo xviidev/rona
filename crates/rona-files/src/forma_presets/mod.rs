@@ -1,13 +1,11 @@
 use std::collections::HashMap;
 
 use rona_core::{
-    Bindable, CanvasBackground, CanvasSpec, FillRule, FontSpec, GradientStop, InputDef, InputKind,
-    Paint, RichTextFeatures, Rona, RonaBody, RonaKind, RonaManifest, RonaPackage, RonaPlacement,
-    RonaTarget, StrokeSpec, TextAlign, TextDoc, TextSpan,
+    Bindable, CanvasBackground, CanvasSpec, FontSpec, GradientStop, InputDef, InputKind, MediaFit,
+    Paint, RepeatSpec, RichTextFeatures, Rona, RonaBody, RonaKind, RonaManifest, RonaPackage,
+    RonaPlacement, RonaTarget, RonaTiming, StrokeSpec, TextAlign, TextDoc, TextOverflow, TextSpan,
+    VerticalAlign,
 };
-
-use crate::elements::caseflip_logo::CASEFLIP_LOGO_PATH;
-use crate::elements::evetry_logo::EVETRY_LOGO_PATH;
 
 const W: f32 = 1080.0;
 const H: f32 = 1350.0;
@@ -123,13 +121,48 @@ fn text_at(
         fill: Paint::Solid(fill_hex.to_string()),
         stroke: None,
         align,
+        vertical_align: VerticalAlign::Middle,
         line_height,
         letter_spacing: 0.0,
-        wrap_width: Some(w),
-        ellipsis: false,
+        overflow: TextOverflow::Wrap,
         background: None,
     };
     Rona::new(RonaKind::Text, name, RonaBody::Text(doc)).with_placement(pos_at(x, y, w, h))
+}
+
+fn with_text_fit(mut node: Rona, box_height: Option<f32>, overflow: TextOverflow) -> Rona {
+    node.placement.height = box_height;
+    if let RonaBody::Text(ref mut doc) = node.body {
+        doc.overflow = overflow;
+    }
+    node
+}
+
+fn with_valign(mut node: Rona, valign: VerticalAlign) -> Rona {
+    if let RonaBody::Text(ref mut doc) = node.body {
+        doc.vertical_align = valign;
+    }
+    node
+}
+
+fn bound_rect_at(name: &str, x: f32, y: f32, w: f32, h: f32, input_key: &str, fallback_hex: &str) -> Rona {
+    Rona::new(
+        RonaKind::Layer,
+        name,
+        RonaBody::Rect {
+            width: w,
+            height: h,
+            corner_radius: [0.0; 4],
+            fill: Some(Bindable::input(input_key, Paint::Solid(fallback_hex.to_string()))),
+            stroke: None,
+        },
+    )
+    .with_placement(pos_at(x, y, w, h))
+}
+
+fn with_skew_x(mut node: Rona, skew_x_deg: f32) -> Rona {
+    node.placement.skew_x = skew_x_deg;
+    node
 }
 
 fn span(text: &str, color_hex: Option<&str>, weight: Option<u16>) -> TextSpan {
@@ -142,42 +175,109 @@ fn span(text: &str, color_hex: Option<&str>, weight: Option<u16>) -> TextSpan {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn logo_path_at(
+fn logo_component_at(
     name: &str,
-    path_d: &str,
-    native_w: f32,
-    native_h: f32,
+    pkg: &RonaPackage,
     x: f32,
     y: f32,
     w: f32,
     h: f32,
     fill_hex: &str,
 ) -> Rona {
-    let mut placement = pos_at(x, y, w, h);
-    placement.scale_x = w / native_w;
-    placement.scale_y = h / native_h;
+    let cw = pkg.manifest.canvas.width.max(1) as f32;
+    let ch = pkg.manifest.canvas.height.max(1) as f32;
+    let ratio_scale = pkg.root.placement.resolve_scale_in(cw, W);
+    let (rx_off, ry_off) = pkg.root.placement.resolve_offset_in(W, H);
+    let target_cx = (x + w * 0.5) - W * 0.5;
+    let target_cy = (y + h * 0.5) - H * 0.5;
+    let placement = RonaPlacement {
+        x: target_cx - rx_off,
+        y: target_cy - ry_off,
+        scale_x: w / (cw * ratio_scale).max(1.0),
+        scale_y: h / (ch * ratio_scale).max(1.0),
+        ..Default::default()
+    };
+    let mut input_overrides = HashMap::new();
+    input_overrides.insert(
+        "color".to_string(),
+        serde_json::Value::String(fill_hex.to_string()),
+    );
     Rona::new(
         RonaKind::Element,
         name,
-        RonaBody::Path {
-            d: Bindable::Static(path_d.to_string()),
-            fill: Some(Bindable::Static(Paint::Solid(fill_hex.to_string()))),
-            stroke: None,
-            trim_start: 0.0,
-            trim_end: 1.0,
-            trim_offset: 0.0,
-            fill_rule: FillRule::NonZero,
+        RonaBody::ComponentRef {
+            target_id: pkg.manifest.id,
+            package_rel_path: None,
+            input_overrides,
         },
     )
+    .with_timing(RonaTiming {
+        // Offset ke fase full-logo hold (1.5s dari periode 3.35s) agar statis penuh pada t = 0.0 di Forma.
+        start: -1.5,
+        duration: Some(3.35),
+        ..Default::default()
+    })
     .with_placement(placement)
 }
 
+fn evetry_logo_at(x: f32, y: f32, w: f32, h: f32, fill_hex: &str) -> Rona {
+    let pkg = crate::elements::evetry_logo::build();
+    logo_component_at("Logo Evetry", &pkg, x, y, w, h, fill_hex)
+}
+
+fn caseflip_logo_at(x: f32, y: f32, w: f32, h: f32, fill_hex: &str) -> Rona {
+    let pkg = crate::elements::caseflip_logo::build();
+    logo_component_at("Logo Caseflip", &pkg, x, y, w, h, fill_hex)
+}
+
+fn image_slot_at(name: &str, input_key: &str, x: f32, y: f32, w: f32, h: f32) -> Rona {
+    Rona::new(
+        RonaKind::Layer,
+        name,
+        RonaBody::Image {
+            asset_id: None,
+            src: Bindable::input(input_key, String::new()),
+            width: w,
+            height: h,
+            fit: MediaFit::Cover,
+            focal_point: [0.5, 0.5],
+            corner_radius: [0.0; 4],
+        },
+    )
+    .with_placement(pos_at(x, y, w, h))
+}
+
+fn input_color(key: &str, label: &str, group: &str, default_hex: &str) -> InputDef {
+    InputDef {
+        key: key.to_string(),
+        label: label.to_string(),
+        kind: InputKind::Color,
+        group: Some(group.to_string()),
+        default_value: serde_json::Value::String(default_hex.to_string()),
+        description: None,
+    }
+}
+
 fn photo_slot(name: &str, x: f32, y: f32, w: f32, h: f32, fill_hex: &str, border_hex: Option<&str>) -> Vec<Rona> {
-    let mut out = vec![rect_at(name, x, y, w, h, fill_hex, 0.0)];
+    let mut out = vec![
+        rect_at(&format!("Latar {name}"), x, y, w, h, fill_hex, 0.0),
+        image_slot_at(name, "photo", x, y, w, h),
+    ];
     if let Some(b) = border_hex {
         out.push(stroke_rect_at(&format!("Bingkai {name}"), x, y, w, h, b, 1.0));
     }
     out
+}
+
+fn input_asset(key: &str, label: &str, group: &str) -> InputDef {
+    InputDef {
+        key: key.to_string(),
+        label: label.to_string(),
+        kind: InputKind::Asset,
+        group: Some(group.to_string()),
+        default_value: serde_json::Value::String(String::new()),
+        description: None,
+    }
 }
 
 fn input_text(key: &str, label: &str, group: &str, default_val: &str, multiline: bool) -> InputDef {
@@ -287,6 +387,7 @@ fn tpl_editorial_bebas() -> RonaPackage {
                 "Judul, gambar, dan teks bebas untuk sampul atau cerita.",
                 true,
             ),
+            input_asset("photo", "Gambar", "Media"),
         ],
         vec![font("Figtree", 400), font("Figtree", 600)],
     )
@@ -297,23 +398,27 @@ fn tpl_fly_cta() -> RonaPackage {
     let layers = vec![
         stroke_rect_at("Bingkai Luar", 60.0, 60.0, 960.0, 1230.0, "#2f2f35", 1.0),
         rect_at("Garis Header", 100.0, 148.0, 880.0, 1.0, "#2f2f35", 0.0),
-        logo_path_at("Logo Evetry", EVETRY_LOGO_PATH, 110.0, 24.0, 100.0, 100.0, 128.0, 28.0, "#ffffff"),
-        text_at(
-            "Judul Utama",
-            vec![
-                span("Simpan", Some("#f5b33d"), Some(700)),
-                span(" Dulu", Some("#ffffff"), Some(700)),
-            ],
-            100.0,
-            450.0,
-            880.0,
-            300.0,
-            "Bricolage Grotesque",
-            90.0,
-            700,
-            "#ffffff",
-            TextAlign::Left,
-            1.05,
+        evetry_logo_at(100.0, 100.0, 128.0, 28.0, "#ffffff"),
+        with_valign(
+            with_text_fit(
+                text_at(
+                    "Judul Utama",
+                    vec![span("{{title}}", None, None)],
+                    100.0,
+                    450.0,
+                    880.0,
+                    300.0,
+                    "Bricolage Grotesque",
+                    90.0,
+                    700,
+                    "#ffffff",
+                    TextAlign::Left,
+                    1.05,
+                ),
+                Some(300.0),
+                TextOverflow::ShrinkToFit,
+            ),
+            VerticalAlign::Bottom,
         ),
         text_at(
             "Teks Penjelas",
@@ -354,6 +459,13 @@ fn tpl_fly_cta() -> RonaPackage {
         layers,
         vec![
             input_text(
+                "title",
+                "Judul",
+                "Konten",
+                "[color=#f5b33d]Simpan[/color] Dulu",
+                true,
+            ),
+            input_text(
                 "body",
                 "Teks",
                 "Konten",
@@ -361,6 +473,8 @@ fn tpl_fly_cta() -> RonaPackage {
                 true,
             ),
             input_text("action", "Label aksi", "Konten", "SIMPAN POSTINGAN", false),
+            input_color("background", "Warna latar", "Warna", "#161616"),
+            input_color("accent", "Warna sorotan", "Warna", "#f5b33d"),
         ],
         vec![
             font("Bricolage Grotesque", 700),
@@ -385,7 +499,7 @@ fn tpl_ranked_list() -> RonaPackage {
     layers.push(rect_at("Aksen Foto", 100.0, 184.0, 80.0, 2.0, "#f5b33d", 0.0));
     layers.push(stroke_rect_at("Bingkai Luar", 60.0, 60.0, 960.0, 1230.0, "#2f2f35", 1.0));
     layers.push(rect_at("Garis Header", 100.0, 148.0, 880.0, 1.0, "#2f2f35", 0.0));
-    layers.push(logo_path_at("Logo Evetry", EVETRY_LOGO_PATH, 110.0, 24.0, 100.0, 100.0, 128.0, 28.0, "#ffffff"));
+    layers.push(evetry_logo_at(100.0, 100.0, 128.0, 28.0, "#ffffff"));
     layers.push(text_at(
         "Penghitung Item",
         vec![span("{{item_number}} / {{item_total}}", None, None)],
@@ -429,37 +543,42 @@ fn tpl_ranked_list() -> RonaPackage {
         TextAlign::Left,
         1.1,
     ));
-    layers.push(text_at(
-        "Judul Item",
-        vec![
-            span("Pilih Bahan yang ", Some("#ffffff"), Some(700)),
-            span("Nyaman", Some("#f5b33d"), Some(700)),
-        ],
-        100.0,
-        780.0,
-        880.0,
-        150.0,
-        "Bricolage Grotesque",
-        60.0,
-        700,
-        "#ffffff",
-        TextAlign::Left,
-        1.1,
+    layers.push(with_text_fit(
+        text_at(
+            "Judul Item",
+            vec![span("{{title}}", None, None)],
+            100.0,
+            780.0,
+            880.0,
+            150.0,
+            "Bricolage Grotesque",
+            60.0,
+            700,
+            "#ffffff",
+            TextAlign::Left,
+            1.1,
+        ),
+        Some(150.0),
+        TextOverflow::ShrinkToFit,
     ));
     layers.push(rect_at("Garis Pemisah", 100.0, 952.0, 60.0, 2.0, "#f5b33d", 0.0));
-    layers.push(text_at(
-        "Penjelasan",
-        vec![span("{{body}}", None, None)],
-        100.0,
-        980.0,
-        880.0,
-        230.0,
-        "Outfit",
-        32.0,
-        400,
-        "#e4e4e7",
-        TextAlign::Left,
-        1.25,
+    layers.push(with_text_fit(
+        text_at(
+            "Penjelasan",
+            vec![span("{{body}}", None, None)],
+            100.0,
+            980.0,
+            880.0,
+            230.0,
+            "Outfit",
+            32.0,
+            400,
+            "#ffffff",
+            TextAlign::Left,
+            1.2,
+        ),
+        Some(230.0),
+        TextOverflow::Ellipsis,
     ));
 
     finish_template(
@@ -472,6 +591,14 @@ fn tpl_ranked_list() -> RonaPackage {
             input_text("item_number", "Nomor item", "Item", "01", false),
             input_text("item_total", "Total item", "Item", "05", false),
             input_text("item_label", "Label item", "Item", "PILIHAN", false),
+            input_text(
+                "title",
+                "Judul item",
+                "Item",
+                "Pilih Bahan yang [color=#f5b33d]Nyaman[/color]",
+                true,
+            ),
+            input_asset("photo", "Foto item", "Media"),
             input_text(
                 "body",
                 "Penjelasan",
@@ -491,7 +618,8 @@ fn tpl_ranked_list() -> RonaPackage {
 /// 4. Sampul TikTok (`../lab/packages/forma/src/templates/tiktok-cover`)
 fn tpl_tiktok_cover() -> RonaPackage {
     let layers = vec![
-        rect_at("Area Foto Penuh", 0.0, 0.0, W, H, "#1e2024", 0.0),
+        rect_at("Latar Foto Penuh", 0.0, 0.0, W, H, "#1e2024", 0.0),
+        image_slot_at("Foto Utama", "photo", 0.0, 0.0, W, H),
         gradient_rect_at(
             "Gradasi Bawah",
             0.0,
@@ -514,39 +642,46 @@ fn tpl_tiktok_cover() -> RonaPackage {
         ),
         stroke_rect_at("Bingkai Luar", 60.0, 60.0, 960.0, 1230.0, "#ffffff59", 1.0),
         rect_at("Garis Header", 100.0, 148.0, 880.0, 1.0, "#ffffff40", 0.0),
-        logo_path_at("Logo Evetry", EVETRY_LOGO_PATH, 110.0, 24.0, 100.0, 100.0, 128.0, 28.0, "#ffffff"),
-        text_at(
-            "Judul Utama",
-            vec![
-                span("3 Cara ", Some("#ffffff"), Some(700)),
-                span("Padukan", Some("#f5b33d"), Some(700)),
-                span("\nOutfit Harian", Some("#ffffff"), Some(700)),
-            ],
-            100.0,
-            908.0,
-            880.0,
-            276.0,
-            "Bricolage Grotesque",
-            90.0,
-            700,
-            "#ffffff",
-            TextAlign::Left,
-            1.02,
+        evetry_logo_at(100.0, 100.0, 128.0, 28.0, "#ffffff"),
+        with_valign(
+            with_text_fit(
+                text_at(
+                    "Judul Utama",
+                    vec![span("{{title}}", None, None)],
+                    100.0,
+                    908.0,
+                    880.0,
+                    276.0,
+                    "Bricolage Grotesque",
+                    90.0,
+                    700,
+                    "#ffffff",
+                    TextAlign::Left,
+                    1.0,
+                ),
+                Some(276.0),
+                TextOverflow::Ellipsis,
+            ),
+            VerticalAlign::Bottom,
         ),
-        rect_at("Garis Aksen", 100.0, 1200.0, 80.0, 2.0, "#f5b33d", 0.0),
-        text_at(
-            "Subjudul",
-            vec![span("{{subtitle}}", None, None)],
-            100.0,
-            1214.0,
-            880.0,
-            60.0,
-            "Outfit",
-            32.0,
-            400,
-            "#d9d9d9",
-            TextAlign::Left,
-            1.1,
+        bound_rect_at("Garis Aksen", 100.0, 1200.0, 80.0, 2.0, "accent", "#f5b33d"),
+        with_text_fit(
+            text_at(
+                "Subjudul",
+                vec![span("{{subtitle}}", None, None)],
+                100.0,
+                1210.0,
+                880.0,
+                70.0,
+                "Outfit",
+                32.0,
+                400,
+                "#ffffffd9",
+                TextAlign::Left,
+                1.1,
+            ),
+            Some(70.0),
+            TextOverflow::Ellipsis,
         ),
     ];
 
@@ -556,13 +691,25 @@ fn tpl_tiktok_cover() -> RonaPackage {
         "Foto penuh, bingkai tipis, logo Evetry, dan judul dengan gaya Full Banner.",
         "#161616",
         layers,
-        vec![input_text(
-            "subtitle",
-            "Subjudul",
-            "Konten",
-            "Inspirasi gaya harian yang ringkas",
-            false,
-        )],
+        vec![
+            input_text(
+                "title",
+                "Judul",
+                "Konten",
+                "3 Cara [color=#f5b33d]Padukan[/color]\nOutfit Harian",
+                true,
+            ),
+            input_asset("photo", "Foto Utama", "Media"),
+            input_text(
+                "subtitle",
+                "Subjudul",
+                "Konten",
+                "Inspirasi gaya harian yang ringkas",
+                true,
+            ),
+            input_color("background", "Warna latar", "Warna", "#161616"),
+            input_color("accent", "Warna sorotan", "Warna", "#f5b33d"),
+        ],
         vec![font("Bricolage Grotesque", 700), font("Outfit", 400)],
     )
 }
@@ -570,7 +717,8 @@ fn tpl_tiktok_cover() -> RonaPackage {
 /// 5. Cover Produk (`../lab/packages/forma/src/templates/product-cover`)
 fn tpl_product_cover() -> RonaPackage {
     let layers = vec![
-        rect_at("Area Foto Penuh", 0.0, 0.0, W, H, "#1e2024", 0.0),
+        rect_at("Latar Foto Penuh", 0.0, 0.0, W, H, "#1e2024", 0.0),
+        image_slot_at("Foto Utama", "photo", 0.0, 0.0, W, H),
         gradient_rect_at(
             "Gradasi Bawah",
             0.0,
@@ -593,38 +741,82 @@ fn tpl_product_cover() -> RonaPackage {
         ),
         stroke_rect_at("Bingkai Luar", 60.0, 60.0, 960.0, 1230.0, "#ffffff59", 1.0),
         rect_at("Garis Header", 100.0, 148.0, 880.0, 1.0, "#ffffff40", 0.0),
-        logo_path_at("Logo Evetry", EVETRY_LOGO_PATH, 110.0, 24.0, 100.0, 100.0, 128.0, 28.0, "#ffffff"),
-        text_at(
-            "Teks Hook",
-            vec![
-                span("Nyari celana formal tapi nggak pengen kelihatan ", Some("#ffffff"), Some(700)),
-                span("kaku?", Some("#f5b33d"), Some(700)),
-            ],
-            100.0,
-            920.0,
-            880.0,
-            264.0,
-            "Bricolage Grotesque",
-            74.0,
-            700,
-            "#ffffff",
-            TextAlign::Left,
-            1.08,
+        evetry_logo_at(100.0, 100.0, 128.0, 28.0, "#ffffff"),
+        with_text_fit(
+            text_at(
+                "Label Atas",
+                vec![span("{{label}}", None, None)],
+                690.0,
+                105.0,
+                290.0,
+                28.0,
+                "Outfit",
+                22.0,
+                400,
+                "#ffffffd9",
+                TextAlign::Right,
+                1.1,
+            ),
+            None,
+            TextOverflow::Ellipsis,
         ),
-        rect_at("Garis Aksen", 100.0, 1200.0, 80.0, 2.0, "#f5b33d", 0.0),
-        text_at(
-            "Subjudul",
-            vec![span("{{subtitle}}", None, None)],
-            100.0,
-            1214.0,
-            880.0,
-            60.0,
-            "Outfit",
-            32.0,
-            400,
-            "#d9d9d9",
-            TextAlign::Left,
-            1.1,
+        with_text_fit(
+            text_at(
+                "Kode Produk",
+                vec![span("{{code}}", None, None)],
+                690.0,
+                170.0,
+                290.0,
+                28.0,
+                "Outfit",
+                22.0,
+                400,
+                "#ffffffd9",
+                TextAlign::Right,
+                1.1,
+            ),
+            None,
+            TextOverflow::Ellipsis,
+        ),
+        with_valign(
+            with_text_fit(
+                text_at(
+                    "Teks Hook",
+                    vec![span("{{title}}", None, None)],
+                    100.0,
+                    756.0,
+                    880.0,
+                    428.0,
+                    "Bricolage Grotesque",
+                    82.0,
+                    700,
+                    "#ffffff",
+                    TextAlign::Left,
+                    1.08,
+                ),
+                Some(428.0),
+                TextOverflow::ShrinkToFit,
+            ),
+            VerticalAlign::Bottom,
+        ),
+        bound_rect_at("Garis Aksen", 100.0, 1200.0, 80.0, 2.0, "accent", "#f5b33d"),
+        with_text_fit(
+            text_at(
+                "Keterangan Produk",
+                vec![span("{{subtitle}}", None, None)],
+                100.0,
+                1210.0,
+                880.0,
+                70.0,
+                "Outfit",
+                32.0,
+                400,
+                "#ffffffd9",
+                TextAlign::Left,
+                1.1,
+            ),
+            Some(70.0),
+            TextOverflow::Ellipsis,
         ),
     ];
 
@@ -634,30 +826,34 @@ fn tpl_product_cover() -> RonaPackage {
         "Foto penuh dengan teks hook, bingkai tipis, dan logo Evetry.",
         "#161616",
         layers,
-        vec![input_text(
-            "subtitle",
-            "Subjudul",
-            "Konten",
-            "Cek detail bahan dan potongannya",
-            false,
-        )],
+        vec![
+            input_text(
+                "title",
+                "Teks Hook",
+                "Konten",
+                "Nyari celana formal tapi nggak pengen kelihatan [color=#f5b33d]kaku?[/color]",
+                true,
+            ),
+            input_asset("photo", "Foto Utama", "Media"),
+            input_text(
+                "subtitle",
+                "Keterangan Produk",
+                "Konten",
+                "Cek detail bahan dan potongannya",
+                true,
+            ),
+            input_text("label", "Label Atas", "Data Template", "", false),
+            input_text("code", "Kode Produk", "Data Template", "", false),
+            input_color("background", "Warna latar", "Warna", "#161616"),
+            input_color("accent", "Warna sorotan", "Warna", "#f5b33d"),
+        ],
         vec![font("Bricolage Grotesque", 700), font("Outfit", 400)],
     )
 }
 
 /// 6. Produk · Editorial Ringkas (`../lab/packages/forma/src/templates/product-minimal`)
 fn tpl_product_minimal() -> RonaPackage {
-    let mut layers = vec![logo_path_at(
-        "Logo Evetry",
-        EVETRY_LOGO_PATH,
-        110.0,
-        24.0,
-        480.0,
-        64.0,
-        120.0,
-        26.0,
-        "#292929",
-    )];
+    let mut layers = vec![evetry_logo_at(476.0, 64.0, 128.0, 28.0, "#292929")];
     layers.extend(photo_slot(
         "Foto Produk",
         200.0,
@@ -717,7 +913,8 @@ fn tpl_product_minimal() -> RonaPackage {
         "#f3f3f1",
         layers,
         vec![
-            input_text("title", "Judul produk", "Konten Halaman", "Kemeja Linen Relaxed", false),
+            input_text("title", "Judul", "Konten Halaman", "Kemeja Linen Relaxed", true),
+            input_asset("photo", "Foto Halaman", "Media"),
             input_text("meta", "Brand & Kategori", "Data Template", "EVETRY · ATASAN", false),
             input_text("price", "Harga", "Data Template", "Rp 249.000", false),
         ],
@@ -740,7 +937,7 @@ fn tpl_starter_product_page() -> RonaPackage {
     ];
     layers.extend(photo_slot("Foto Produk", 56.0, 164.0, 664.0, 830.0, "#ebe4d8", None));
     layers.extend([
-        logo_path_at("Logo Evetry", EVETRY_LOGO_PATH, 110.0, 24.0, 88.0, 96.0, 128.0, 28.0, "#1c1917"),
+        evetry_logo_at(88.0, 96.0, 128.0, 28.0, "#1c1917"),
         text_at(
             "Penghitung Halaman",
             vec![span("{{counter}}", None, None)],
@@ -862,6 +1059,7 @@ fn tpl_starter_product_page() -> RonaPackage {
         "#f5f0e8",
         layers,
         vec![
+            input_asset("photo", "Foto halaman", "Media"),
             input_text("counter", "Nomor halaman", "Data Template", "01 / 04", false),
             input_text("price", "Harga", "Data Template", "Rp 189.000", false),
             input_text("rating", "Rating", "Data Template", "4.9 ★", false),
@@ -879,7 +1077,8 @@ fn tpl_starter_product_page() -> RonaPackage {
 /// 8. Sampul Caseflip (`../lab/packages/forma/src/templates/studio-caseflip-cover`)
 fn tpl_caseflip_cover() -> RonaPackage {
     let layers = vec![
-        rect_at("Area Foto Penuh", 0.0, 0.0, W, H, "#2d222a", 0.0),
+        rect_at("Latar Foto Penuh", 0.0, 0.0, W, H, "#222328", 0.0),
+        image_slot_at("Foto Utama", "photo", 0.0, 0.0, W, H),
         gradient_rect_at(
             "Gradasi Plum",
             0.0,
@@ -894,44 +1093,48 @@ fn tpl_caseflip_cover() -> RonaPackage {
                 (1.0, "#1a0d17d9"),
             ],
         ),
-        logo_path_at(
-            "Logo Caseflip",
-            CASEFLIP_LOGO_PATH,
-            75.0,
-            24.0,
-            82.0,
-            858.0,
-            125.0,
-            40.0,
-            "#fff1db",
+        caseflip_logo_at(82.0, 858.0, 125.0, 40.0, "#fff1db"),
+        with_skew_x(
+            with_text_fit(
+                text_at(
+                    "Judul Produk",
+                    vec![span("{{upper(title)}}", None, None)],
+                    98.0,
+                    918.0,
+                    948.0,
+                    139.0,
+                    "Oswald",
+                    124.0,
+                    700,
+                    "#fff1db",
+                    TextAlign::Left,
+                    1.08,
+                ),
+                None,
+                TextOverflow::ShrinkToFit,
+            ),
+            -8.0,
         ),
-        text_at(
-            "Judul Produk",
-            vec![span("{{title}}", None, None)],
-            98.0,
-            918.0,
-            948.0,
-            139.0,
-            "Oswald",
-            124.0,
-            700,
-            "#fff1db",
-            TextAlign::Left,
-            1.08,
-        ),
-        text_at(
-            "Varian Produk",
-            vec![span("{{subtitle}}", None, None)],
-            95.0,
-            1052.0,
-            948.0,
-            111.0,
-            "Oswald",
-            98.0,
-            600,
-            "#ffc19b",
-            TextAlign::Left,
-            1.08,
+        with_skew_x(
+            with_text_fit(
+                text_at(
+                    "Varian Produk",
+                    vec![span("{{upper(subtitle)}}", None, None)],
+                    95.0,
+                    1052.0,
+                    948.0,
+                    111.0,
+                    "Oswald",
+                    98.0,
+                    600,
+                    "#ffc19b",
+                    TextAlign::Left,
+                    1.08,
+                ),
+                None,
+                TextOverflow::ShrinkToFit,
+            ),
+            -8.0,
         ),
     ];
 
@@ -942,8 +1145,9 @@ fn tpl_caseflip_cover() -> RonaPackage {
         "#222328",
         layers,
         vec![
-            input_text("title", "Judul", "Konten", "NANO GLAZE", false),
-            input_text("subtitle", "Subjudul", "Konten", "RED WINE", false),
+            input_text("title", "Judul", "Konten", "Nano Glaze", true),
+            input_text("subtitle", "Subjudul", "Konten", "Red Wine", true),
+            input_asset("photo", "Foto utama", "Media"),
         ],
         vec![font("Oswald", 600), font("Oswald", 700)],
     )
@@ -960,7 +1164,7 @@ fn tpl_starter_collection_cover() -> RonaPackage {
     ];
     layers.extend(photo_slot("Foto Sampul", 56.0, 424.0, 696.0, 870.0, "#ebe4d8", None));
     layers.extend([
-        logo_path_at("Logo Evetry", EVETRY_LOGO_PATH, 110.0, 24.0, 88.0, 96.0, 128.0, 28.0, "#1c1917"),
+        evetry_logo_at(88.0, 96.0, 128.0, 28.0, "#1c1917"),
         text_at(
             "Judul Sampul",
             vec![span("{{title}}", None, None)],
@@ -1056,6 +1260,7 @@ fn tpl_starter_collection_cover() -> RonaPackage {
         layers,
         vec![
             input_text("title", "Judul", "Konten Halaman", "Pilihan Minggu Ini", true),
+            input_asset("photo", "Foto halaman", "Media"),
             input_text("cta_text", "Ajakan", "Konten Halaman", "CEK LINK DI BIO", false),
             input_text("code_label", "Label kode", "Data Template", "CARI NOMOR", false),
             input_text("code", "Kode tautan", "Data Template", "01", false),
@@ -1077,7 +1282,7 @@ fn tpl_collection_look() -> RonaPackage {
     layers.extend(photo_slot("Foto Look Kiri", 0.0, 0.0, 560.0, H, "#e7e5e4", None));
     layers.push(rect_at("Garis Tepi Foto", 560.0, 0.0, 1.0, H, "#d6d3d1", 0.0));
     layers.push(stroke_rect_at("Bingkai Dalam", 32.0, 32.0, 1016.0, 1286.0, "#d6d3d1", 1.0));
-    layers.push(logo_path_at("Logo Evetry", EVETRY_LOGO_PATH, 110.0, 24.0, 604.0, 64.0, 128.0, 28.0, "#1c1917"));
+    layers.push(evetry_logo_at(604.0, 64.0, 128.0, 28.0, "#1c1917"));
     layers.push(text_at(
         "Kode Look",
         vec![span("{{code}}", None, None)],
@@ -1236,17 +1441,81 @@ fn tpl_collection_look() -> RonaPackage {
         ));
     }
 
+    let repeat_row = Rona::new(RonaKind::Group, "Daftar Produk Dinamis", RonaBody::Empty)
+        .with_repeat(RepeatSpec {
+            input_key: "look_products".to_string(),
+            limit: 4,
+            step_x: 0.0,
+            step_y: 176.0,
+        })
+        .with_child(image_slot_at("Foto Produk Item", "item.image", 604.0, 432.0, 144.0, 160.0))
+        .with_child(with_text_fit(
+            text_at(
+                "Nama Produk Item",
+                vec![span("{{item.name}}", None, None)],
+                768.0,
+                440.0,
+                260.0,
+                62.0,
+                "Bricolage Grotesque",
+                25.0,
+                700,
+                "#1c1917",
+                TextAlign::Left,
+                1.15,
+            ),
+            Some(62.0),
+            TextOverflow::Ellipsis,
+        ))
+        .with_child(with_text_fit(
+            text_at(
+                "Catatan Produk Item",
+                vec![span("{{item.note}}", None, None)],
+                768.0,
+                510.0,
+                260.0,
+                60.0,
+                "Outfit",
+                17.0,
+                400,
+                "#78716c",
+                TextAlign::Left,
+                1.15,
+            ),
+            Some(60.0),
+            TextOverflow::Ellipsis,
+        ));
+    layers.push(repeat_row);
+
     finish_template(
         "Collection · Detail Look",
         "Koleksi",
         "Foto utama di kiri dan rincian hingga empat produk di kanan.",
-        "#fafaf9",
+        "#f5f0e8",
         layers,
         vec![
+            input_asset("photo", "Foto utama", "Media"),
             input_text("code", "Kode look", "Konten", "LOOK 01", false),
             input_text("subtitle", "Subjudul koleksi", "Konten", "Paduan warna alami", false),
             input_text("tagline", "Tagline", "Konten", "Nyaman dipakai harian, mudah dipadukan.", true),
             input_text("section_title", "Judul detail", "Konten", "DETAIL LOOK", false),
+            InputDef {
+                key: "look_products".to_string(),
+                label: "Produk dalam look".to_string(),
+                kind: InputKind::List {
+                    item_fields: vec![
+                        input_text("name", "Nama produk", "Item", "Kemeja Linen", false),
+                        input_text("note", "Catatan", "Item", "Relaxed fit", false),
+                        input_asset("image", "Foto", "Item"),
+                        input_color("color", "Warna", "Item", "#788366"),
+                    ],
+                },
+                group: Some("Produk".to_string()),
+                default_value: serde_json::json!([]),
+                description: Some("Daftar produk dinamis (maks 4 baris).".to_string()),
+            },
+            input_color("background", "Warna latar", "Warna", "#f5f0e8"),
+            input_color("accent", "Warna sorotan", "Warna", "#788366"),
         ],
         vec![
             font("Bricolage Grotesque", 700),

@@ -455,16 +455,17 @@ fn golden_04_text_alignment_and_spacing() {
                 fill: Paint::Solid(color.to_string()),
                 stroke: None,
                 align,
+                vertical_align: rona_core::VerticalAlign::Middle,
                 line_height: 1.35,
                 letter_spacing: spacing,
-                wrap_width: Some(210.0),
-                ellipsis: false,
+                overflow: rona_core::TextOverflow::Wrap,
                 background: None,
             }),
         )
         .with_placement(RonaPlacement {
             x: 0.0,
             y,
+            width: Some(210.0),
             ..Default::default()
         })
     };
@@ -544,10 +545,13 @@ fn golden_05_richtext_multiline_wrap() {
             letter_spacing: 0.5,
             line_height: 1.35,
             align: TextAlign::Center,
-            wrap_width: Some(196.0),
             ..Default::default()
         }),
-    );
+    )
+    .with_placement(RonaPlacement {
+        width: Some(196.0),
+        ..Default::default()
+    });
 
     let root = base_project("RichText").with_child(rich);
     verify_golden(
@@ -1330,7 +1334,6 @@ fn golden_13_chroma_key_and_karaoke_captions() {
             fill: Paint::Solid("#FFFFFFFF".to_string()),
             align: TextAlign::Center,
             line_height: 1.3,
-            wrap_width: Some(220.0),
             background: Some(TextBackground {
                 paint: Paint::Solid("#00000088".to_string()),
                 padding_x: 10.0,
@@ -1341,6 +1344,10 @@ fn golden_13_chroma_key_and_karaoke_captions() {
             ..Default::default()
         }),
     )
+    .with_placement(RonaPlacement {
+        width: Some(220.0),
+        ..Default::default()
+    })
     .with_timing(RonaTiming {
         start: 0.0,
         duration: Some(2.0),

@@ -302,6 +302,20 @@ pub struct LayoutSpec {
 
 /// Unit inti universal di ekosistem Rona ("Everything is Rona").
 /// Project, Page, Layer, Clip, Text, Element, Template, Transition, dan Effect
+/// Spesifikasi pengulangan anak node berdasarkan array JSON pada `inputs[input_key]`
+/// (mis. daftar produk pada template koleksi Forma).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RepeatSpec {
+    pub input_key: String,
+    /// Batas maksimum item yang dirender (`0` = tanpa batas).
+    #[serde(default)]
+    pub limit: usize,
+    #[serde(default)]
+    pub step_x: f32,
+    #[serde(default)]
+    pub step_y: f32,
+}
+
 /// semuanya direpresentasikan sebagai pohon `Rona` yang komposabel.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Rona {
@@ -315,6 +329,8 @@ pub struct Rona {
     pub placement: RonaPlacement,
     #[serde(default)]
     pub layout: Option<LayoutSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<RepeatSpec>,
     #[serde(default)]
     pub style: RonaStyle,
     #[serde(default)]
@@ -344,6 +360,7 @@ impl Rona {
             timing: RonaTiming::default(),
             placement: RonaPlacement::default(),
             layout: None,
+            repeat: None,
             style: RonaStyle::default(),
             anim: RonaAnimation::default(),
             body,
@@ -354,6 +371,11 @@ impl Rona {
             children: Vec::new(),
             extra: HashMap::new(),
         }
+    }
+
+    pub fn with_repeat(mut self, repeat: RepeatSpec) -> Self {
+        self.repeat = Some(repeat);
+        self
     }
 
     pub fn with_timing(mut self, timing: RonaTiming) -> Self {

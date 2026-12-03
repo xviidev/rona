@@ -3,7 +3,7 @@ use vello::kurbo::Shape;
 use rona_core::{
     evaluate_rona, evaluate_rona_with_duration, page_spec, parse_hex_rgba, BlendMode, DropShadow,
     FillRule, FilterEffect, LineCap, LineJoin, Paint, RenderItem, RenderPlan, ResolvedNodeBody,
-    Rona, RonaPackage, StrokeSpec, TextAlign, TextBackgroundMode,
+    Rona, RonaPackage, StrokeSpec, TextAlign, TextBackgroundMode, TextOverflow,
 };
 
 /// Mengekspor `RenderPlan` hasil `evaluate_rona` menjadi string SVG standar.
@@ -178,11 +178,15 @@ fn svg_item_bounds_size(
                 font_weight: doc.font_weight,
                 italic: doc.italic,
                 align: doc.align,
-                wrap_width: doc.wrap_width,
+                wrap_width: if doc.overflow == TextOverflow::Wrap {
+                    doc.max_width
+                } else {
+                    None
+                },
                 color_rgba: [255, 255, 255, 255],
             });
             (
-                doc.wrap_width
+                doc.max_width
                     .map(|w| w.max(1.0))
                     .unwrap_or(m.width.max(1.0)),
                 m.height.max(doc.font_size),
@@ -434,20 +438,24 @@ fn render_items_to_svg_inner(
                 } else {
                     doc.font_family.as_str()
                 };
-                let base_size = doc.font_size.max(1.0);
+                let raw_base_size = doc.font_size.max(1.0);
                 let lh_mul = doc
                     .line_height
                     .clamp(crate::MIN_LINE_HEIGHT, crate::MAX_LINE_HEIGHT);
-                let line_h = base_size * lh_mul;
                 let total_chars: usize = doc.spans.iter().map(|s| s.text.chars().count()).sum();
                 let mut remaining_chars =
                     ((total_chars as f32) * doc.text_reveal.clamp(0.0, 1.0)).round() as usize;
-                let max_chars = doc
-                    .wrap_width
-                    .filter(|w| *w > base_size)
-                    .map(|w| ((w / (base_size * 0.56)).floor() as usize).max(1));
+                let max_chars = if doc.overflow == TextOverflow::ShrinkToFit
+                    && doc.max_height.is_none()
+                {
+                    None
+                } else {
+                    doc.max_width
+                        .filter(|w| *w > raw_base_size)
+                        .map(|w| ((w / (raw_base_size * 0.56)).floor() as usize).max(1))
+                };
 
-                // Split revealed spans into lines respecting \n, wrap_width, and ellipsis
+                // Split revealed spans into lines respecting \n, max_width, and overflow
                 let mut wrapped_lines: Vec<Vec<(usize, String)>> = vec![Vec::new()];
                 let mut cur_line_chars = 0usize;
                 for (si, span) in doc.spans.iter().enumerate() {
@@ -465,7 +473,7 @@ fn render_items_to_svg_inner(
                             continue;
                         }
                         if let Some(limit) = max_chars {
-                            if doc.ellipsis {
+                            if doc.overflow == TextOverflow::Ellipsis {
                                 let pc = part.chars().count();
                                 if cur_line_chars + pc > limit {
                                     let avail = limit.saturating_sub(cur_line_chars);
@@ -555,8 +563,43 @@ fn render_items_to_svg_inner(
                     line_seg_widths.push(seg_ws);
                 }
 
+                let raw_max_line_w = line_widths.iter().copied().fold(0.0_f32, f32::max).max(1.0);
+                let shrink_scale = if doc.overflow == TextOverflow::ShrinkToFit {
+                    let mut sc = 1.0_f32;
+                    if let Some(mw) = doc.max_width.filter(|&w| w > 1.0) {
+                        if raw_max_line_w > mw {
+                            sc = sc.min(mw / raw_max_line_w);
+                        }
+                    }
+                    if let Some(mh) = doc.max_height.filter(|&h| h > 1.0) {
+                        let raw_h = (wrapped_lines.len().max(1) as f32) * raw_base_size * lh_mul;
+                        if raw_h > mh {
+                            sc = sc.min(mh / raw_h);
+                        }
+                    }
+                    sc.clamp(1.0 / raw_base_size, 1.0)
+                } else {
+                    1.0
+                };
+                if (shrink_scale - 1.0).abs() > 1e-4 {
+                    for lw in &mut line_widths {
+                        *lw *= shrink_scale;
+                    }
+                    for seg_ws in &mut line_seg_widths {
+                        for sw in seg_ws {
+                            *sw *= shrink_scale;
+                        }
+                    }
+                }
+                let base_size = (raw_base_size * shrink_scale).max(1.0);
+                let line_h = base_size * lh_mul;
+                let eff_letter_spacing = doc.letter_spacing * shrink_scale;
                 let max_line_w = line_widths.iter().copied().fold(0.0_f32, f32::max).max(1.0);
-                let block_w = doc.wrap_width.map(|w| w.max(1.0)).unwrap_or(max_line_w);
+                let block_w = if doc.overflow == TextOverflow::ShrinkToFit {
+                    max_line_w
+                } else {
+                    doc.max_width.map(|w| w.max(1.0)).unwrap_or(max_line_w)
+                };
                 let total_h = (wrapped_lines.len().max(1) as f32) * line_h;
                 let block_span = (wrapped_lines.len().saturating_sub(1) as f32) * line_h;
                 let y0 = -block_span * 0.5 + base_size * 0.35;
@@ -633,7 +676,7 @@ fn render_items_to_svg_inner(
                         } else {
                             span.font_family.as_str()
                         };
-                        let s_size = span.font_size.max(1.0);
+                        let s_size = (span.font_size.max(1.0) * shrink_scale).max(1.0);
                         let s_style = if span.italic { "italic" } else { "normal" };
                         let s_fill_attr =
                             format_fill_attr(Some(&span.fill), &mut defs, &mut grad_idx);
@@ -679,7 +722,7 @@ fn render_items_to_svg_inner(
                             s_size,
                             span.font_weight,
                             s_style,
-                            doc.letter_spacing,
+                            eff_letter_spacing,
                             s_fill_attr,
                             s_st,
                             s_deco,

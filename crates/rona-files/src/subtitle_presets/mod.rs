@@ -145,7 +145,7 @@ pub fn caption_style_from_template(
             active_fill,
             active_highlight,
             active_scale,
-            wrap_width: wrap,
+            max_width: wrap,
             stroke: doc.stroke.clone(),
             background: doc.background.clone(),
             drop_shadows: pkg.root.style.drop_shadows.clone(),
@@ -154,7 +154,7 @@ pub fn caption_style_from_template(
         }
     } else {
         CaptionStyle {
-            wrap_width: wrap,
+            max_width: wrap,
             y_offset: default_y,
             ..Default::default()
         }
@@ -207,14 +207,19 @@ fn make_subtitle_template(
         fill: Paint::Solid(base_hex.to_string()),
         stroke,
         align: TextAlign::Center,
+        vertical_align: rona_core::VerticalAlign::Middle,
         line_height: 1.2,
         letter_spacing: 0.0,
-        wrap_width: Some(900.0),
-        ellipsis: false,
+        overflow: rona_core::TextOverflow::Wrap,
         background: None,
     };
 
-    let mut root = Rona::new(RonaKind::Element, name, RonaBody::Text(doc));
+    let mut root = Rona::new(RonaKind::Element, name, RonaBody::Text(doc)).with_placement(
+        rona_core::RonaPlacement {
+            width: Some(900.0),
+            ..Default::default()
+        },
+    );
     root.timing = RonaTiming {
         start: 0.0,
         duration: Some(3.0),

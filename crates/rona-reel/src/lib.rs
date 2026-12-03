@@ -129,10 +129,10 @@ pub fn default_text_body(text: impl Into<String>) -> RonaBody {
         fill: Paint::Solid("#ffffff".to_string()),
         stroke: None,
         align: TextAlign::Center,
+        vertical_align: rona_core::VerticalAlign::Middle,
         line_height: 1.2,
         letter_spacing: 0.0,
-        wrap_width: Some(950.0),
-        ellipsis: false,
+        overflow: rona_core::TextOverflow::Wrap,
         background: None,
     })
 }

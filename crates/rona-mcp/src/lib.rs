@@ -834,8 +834,10 @@ impl RonaMcpSession {
             if let Some(ls) = args.get("letter_spacing").and_then(Value::as_f64) {
                 d.letter_spacing = ls as f32;
             }
-            if let Some(ww) = args.get("wrap_width").and_then(Value::as_f64) {
-                d.wrap_width = Some(ww as f32);
+            // Lebar/tinggi kotak teks diatur lewat `placement.width` / `placement.height`
+            if let Some(ov_val) = args.get("overflow") {
+                d.overflow = serde_json::from_value::<rona_core::TextOverflow>(ov_val.clone())
+                    .map_err(|e| format!("Invalid 'overflow': {e}"))?;
             }
             if let Some(bg_val) = args.get("background") {
                 d.background = Some(
@@ -1249,7 +1251,9 @@ impl RonaMcpServer {
                         "align": { "type": "string", "enum": ["left", "center", "right", "justify"] },
                         "line_height": { "type": "number" },
                         "letter_spacing": { "type": "number" },
-                        "wrap_width": { "type": "number" },
+                        "max_width": { "type": "number" },
+                        "max_height": { "type": "number" },
+                        "overflow": { "type": "string", "enum": ["wrap", "ellipsis", "shrink_to_fit"] },
                         "background": { "type": "object" },
                         "inputs": { "type": "array", "items": { "type": "object" }, "description": "Explicit InputDef declarations." },
                         "auto_detect_inputs": { "type": "boolean", "default": true },

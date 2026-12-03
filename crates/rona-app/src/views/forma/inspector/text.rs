@@ -2,7 +2,8 @@ use crate::components::button::subtle_button;
 use crate::components::color_picker::{color_picker_field_rgba, paint_picker_field};
 use crate::components::icons::Icon;
 use crate::components::input::{
-    compact_number_row, labeled_row, segmented_group, select_row, switch_row, UnitPlacement,
+    compact_number_row, labeled_row, rich_text_input_editor_with_params, segmented_group,
+    select_row, switch_row, UnitPlacement,
 };
 use crate::components::panel::panel_section;
 use crate::components::slider::stacked_slider_row;
@@ -14,7 +15,7 @@ use crate::theme;
 use egui::RichText;
 use rona_core::{
     Bindable, DropShadow, InnerShadow, Paint, Rona, RonaBody, StrokeAlign, StrokeSpec, TextAlign,
-    TextBackground, TextBackgroundMode,
+    TextBackground, TextBackgroundMode, TextOverflow, VerticalAlign,
 };
 use rona_forma::FormaWorkspace;
 
@@ -31,26 +32,46 @@ pub(super) fn show(
 
     let lid = layer.id;
     let mut doc = orig_doc.clone();
-    let mut text_val = doc.plain_text();
+    let mut text_val = rona_core::text_doc_to_markup(&doc);
     let mut changed = false;
 
-    // 1. Isi Teks
-    ui.label(
-        RichText::new("Isi Teks")
-            .size(11.0)
-            .color(theme::MUTED_FOREGROUND),
-    );
-    if ui
-        .add(
-            egui::TextEdit::multiline(&mut text_val)
-                .id_salt(("forma_insp_text_body", lid))
-                .hint_text("Ketik teks di sini...")
-                .desired_rows(3)
-                .desired_width(ui.available_width()),
-        )
-        .changed()
-    {
+    // Kumpulkan daftar parameter InputDef yang tersedia (halaman aktif + root proyek)
+    let mut param_chips: Vec<(String, String)> = Vec::new();
+    if let Some(page) = workspace.active_page() {
+        for inp in &page.inputs {
+            if !param_chips.iter().any(|(k, _)| k == &inp.key) {
+                param_chips.push((inp.key.clone(), inp.label.clone()));
+            }
+        }
+    }
+    for inp in &workspace.root.inputs {
+        if !param_chips.iter().any(|(k, _)| k == &inp.key) {
+            param_chips.push((inp.key.clone(), inp.label.clone()));
+        }
+    }
+    let param_refs: Vec<(&str, &str)> = param_chips
+        .iter()
+        .map(|(k, l)| (k.as_str(), l.as_str()))
+        .collect();
+
+    // 1. Isi Teks (mendukung Rich Text + sisip cepat parameter `{{key}}`)
+    let rich_feats = rona_core::RichTextFeatures::default();
+    if rich_text_input_editor_with_params(
+        ui,
+        ("forma_insp_text_body", lid),
+        "Isi Teks",
+        &mut text_val,
+        &rich_feats,
+        ui.available_width(),
+        &param_refs,
+    ) {
         let mut sp = doc.spans.first().cloned().unwrap_or_default();
+        sp.fill = None;
+        sp.font_weight = None;
+        sp.italic = false;
+        sp.underline = false;
+        sp.strikethrough = false;
+        sp.highlight = None;
         sp.text = Bindable::Static(text_val);
         doc.spans = vec![sp];
         changed = true;
@@ -180,24 +201,50 @@ pub(super) fn show(
                 changed = true;
             }
 
-            let mut wrap_enabled = doc.wrap_width.is_some();
-            let mut wrap_w = doc.wrap_width.unwrap_or(720.0);
-            if switch_row(ui, (lid, "forma_text_wrap_sw"), "Bungkus Teks", &mut wrap_enabled) {
-                doc.wrap_width = wrap_enabled.then_some(wrap_w);
-                changed = true;
+            let has_box_w = layer.placement.width.is_some();
+            let has_box_h = layer.placement.height.is_some();
+            if !has_box_w && !has_box_h {
+                ui.label(
+                    egui::RichText::new("Atur Lebar/Tinggi di Transformasi untuk mengaktifkan kotak teks.")
+                        .size(10.0)
+                        .color(crate::theme::MUTED_FOREGROUND),
+                );
             }
-            ui.add_enabled_ui(wrap_enabled, |ui| {
-                if compact_number_row(
+
+            ui.add_enabled_ui(has_box_h, |ui| {
+                if let Some(sel) = segmented_group(
                     ui,
-                    "Lebar Maks",
-                    &mut wrap_w,
-                    120.0..=2400.0,
-                    4.0,
-                    "px",
-                    UnitPlacement::End,
-                    0,
+                    (lid, "forma_insp_text_valign"),
+                    &[
+                        (None, "Atas", doc.vertical_align == VerticalAlign::Top),
+                        (None, "Tengah", doc.vertical_align == VerticalAlign::Middle),
+                        (None, "Bawah", doc.vertical_align == VerticalAlign::Bottom),
+                    ],
                 ) {
-                    doc.wrap_width = Some(wrap_w);
+                    doc.vertical_align = match sel {
+                        0 => VerticalAlign::Top,
+                        1 => VerticalAlign::Middle,
+                        _ => VerticalAlign::Bottom,
+                    };
+                    changed = true;
+                }
+            });
+
+            ui.add_enabled_ui(has_box_w || has_box_h, |ui| {
+                if let Some(sel) = segmented_group(
+                    ui,
+                    (lid, "forma_insp_text_overflow"),
+                    &[
+                        (None, "Lipat", doc.overflow == TextOverflow::Wrap),
+                        (None, "Potong", doc.overflow == TextOverflow::Ellipsis),
+                        (None, "Perkecil", doc.overflow == TextOverflow::ShrinkToFit),
+                    ],
+                ) {
+                    doc.overflow = match sel {
+                        0 => TextOverflow::Wrap,
+                        1 => TextOverflow::Ellipsis,
+                        _ => TextOverflow::ShrinkToFit,
+                    };
                     changed = true;
                 }
             });

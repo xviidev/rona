@@ -120,10 +120,12 @@ mod tests {
                 fill: Paint::Solid("#FFFFFFFF".to_string()),
                 stroke: None,
                 align: TextAlign::Center,
+                vertical_align: rona_core::VerticalAlign::Middle,
                 line_height: 1.2,
                 letter_spacing: 0.0,
-                wrap_width: None,
-                ellipsis: false,
+                max_width: None,
+                max_height: None,
+                overflow: rona_core::TextOverflow::Wrap,
                 background: None,
                 text_reveal: 1.0,
             }),
@@ -844,10 +846,12 @@ mod tests {
                 fill: Paint::Solid("#ffffffff".to_string()),
                 stroke: None,
                 align: TextAlign::Center,
+                vertical_align: rona_core::VerticalAlign::Middle,
                 line_height: 1.2,
                 letter_spacing: 0.0,
-                wrap_width: None,
-                ellipsis: false,
+                max_width: None,
+                max_height: None,
+                overflow: rona_core::TextOverflow::Wrap,
                 background: None,
                 text_reveal: 1.0,
             }),
@@ -1037,6 +1041,43 @@ mod tests {
             red_at(130, 115) < 30,
             "Empty cutout inside L-shape bounding box (130,115) must stay black (not blurred box!), got {}",
             red_at(130, 115)
+        );
+    }
+
+    #[test]
+    fn test_sfnt_vertical_metrics_and_shrink_to_fit() {
+        let vm = crate::text::fonts::parse_sfnt_vertical_metrics(BUNDLED_FALLBACK_FONT, 0);
+        assert!(
+            (vm.ascent_ratio - 0.7598).abs() < 0.01,
+            "DejaVuSans typo ascent ratio should be ~0.76, got {}",
+            vm.ascent_ratio
+        );
+        assert!(
+            (vm.descent_ratio - 0.2402).abs() < 0.01,
+            "DejaVuSans typo descent ratio should be ~0.24, got {}",
+            vm.descent_ratio
+        );
+
+        let mut fonts = FontRegistry::new();
+        let doc = rona_core::TextDoc {
+            spans: vec![rona_core::TextSpan::plain(
+                "Nama Panjang Sekali Untuk Sertifikat Forma",
+            )],
+            font_family: "Default".to_string(),
+            font_size: 72.0,
+            line_height: 1.2,
+            overflow: rona_core::TextOverflow::ShrinkToFit,
+            ..Default::default()
+        };
+        let (bw, bh) =
+            crate::text::layout::measure_text_doc_bounds(&doc, Some(260.0), None, &mut fonts);
+        assert!(
+            bw <= 276.0,
+            "ShrinkToFit bounding width should stay near box_w (260 + default pad), got {bw}"
+        );
+        assert!(
+            bh < 72.0,
+            "ShrinkToFit bounding height should shrink below base font_size 72, got {bh}"
         );
     }
 }

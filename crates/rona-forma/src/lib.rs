@@ -99,6 +99,9 @@ impl Default for FormaExportSettings {
     }
 }
 
+const FORMA_MAX_HISTORY: usize = 80;
+const FORMA_COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_millis(800);
+
 #[derive(Debug, Clone)]
 pub struct FormaWorkspace {
     pub root: Rona,
@@ -110,6 +113,7 @@ pub struct FormaWorkspace {
     pub redo_stack: Vec<Rona>,
     pub undo_labels: Vec<String>,
     pub redo_labels: Vec<String>,
+    last_coalesce: Option<(String, std::time::Instant)>,
 }
 
 impl Default for FormaWorkspace {
@@ -129,6 +133,7 @@ impl Default for FormaWorkspace {
             redo_stack: Vec::new(),
             undo_labels: Vec::new(),
             redo_labels: Vec::new(),
+            last_coalesce: None,
         }
     }
 }
@@ -249,6 +254,13 @@ impl FormaWorkspace {
         let before = page.children.len();
         page.children.retain(|l| l.id != layer_id);
         if page.children.len() != before {
+            // Bersihkan referensi clipping mask yang menunjuk ke layer yang dihapus
+            for sibling in &mut page.children {
+                sibling
+                    .style
+                    .masks
+                    .retain(|m| m.mask_node_id != Some(layer_id));
+            }
             if self.selected_layer_id == Some(layer_id) {
                 self.selected_layer_id = None;
             }
@@ -256,6 +268,98 @@ impl FormaWorkspace {
         } else {
             false
         }
+    }
+
+    /// Mengatur dimensi geometri nyata layer (Rect/Image/Ellipse/Circle/Polygon → `body`, Text → `placement`).
+    pub fn set_layer_geometry_size(
+        &mut self,
+        layer_id: Uuid,
+        width: Option<f32>,
+        height: Option<f32>,
+    ) -> bool {
+        let Some(page) = self.active_page_mut() else {
+            return false;
+        };
+        let Some(layer) = page.children.iter_mut().find(|l| l.id == layer_id) else {
+            return false;
+        };
+        match &mut layer.body {
+            RonaBody::Rect {
+                width: bw,
+                height: bh,
+                ..
+            }
+            | RonaBody::Image {
+                width: bw,
+                height: bh,
+                ..
+            }
+            | RonaBody::Video {
+                width: bw,
+                height: bh,
+                ..
+            } => {
+                if let Some(w) = width {
+                    *bw = w.max(1.0);
+                }
+                if let Some(h) = height {
+                    *bh = h.max(1.0);
+                }
+                layer.placement.width = None;
+                layer.placement.height = None;
+            }
+            RonaBody::Ellipse { rx, ry, .. } => {
+                if let Some(w) = width {
+                    *rx = (w * 0.5).max(0.5);
+                }
+                if let Some(h) = height {
+                    *ry = (h * 0.5).max(0.5);
+                }
+                layer.placement.width = None;
+                layer.placement.height = None;
+            }
+            RonaBody::Circle { radius, .. } | RonaBody::Polygon { radius, .. } => {
+                let d = match (width, height) {
+                    (Some(w), Some(h)) => w.max(h),
+                    (Some(w), None) => w,
+                    (None, Some(h)) => h,
+                    (None, None) => *radius * 2.0,
+                };
+                *radius = (d * 0.5).max(1.0);
+                layer.placement.width = None;
+                layer.placement.height = None;
+            }
+            _ => {
+                layer.placement.width = width.map(|w| w.max(1.0));
+                layer.placement.height = height.map(|h| h.max(1.0));
+            }
+        }
+        true
+    }
+
+    /// Toggle Clipping Mask 1-klik: mengaitkan layer ke layer tepat di bawahnya (atau melepas jika sudah ter-mask).
+    pub fn toggle_clipping_mask(&mut self, layer_id: Uuid) -> bool {
+        let Some(page) = self.active_page_mut() else {
+            return false;
+        };
+        let Some(idx) = page.children.iter().position(|l| l.id == layer_id) else {
+            return false;
+        };
+        if !page.children[idx].style.masks.is_empty() {
+            page.children[idx].style.masks.clear();
+            return true;
+        }
+        if idx == 0 {
+            return false;
+        }
+        let below_id = page.children[idx - 1].id;
+        page.children[idx].style.masks = vec![rona_core::MaskSpec {
+            mask_node_id: Some(below_id),
+            kind: rona_core::MaskKind::Alpha,
+            mode: rona_core::MaskCombineMode::Add,
+            feather: 0.0,
+        }];
+        true
     }
 
     pub fn move_layer_order(&mut self, layer_id: Uuid, delta: isize) -> bool {
@@ -287,7 +391,7 @@ impl FormaWorkspace {
     }
 
     pub fn push_undo_labeled(&mut self, label: impl Into<String>) {
-        if self.undo_stack.len() >= 40 {
+        if self.undo_stack.len() >= FORMA_MAX_HISTORY {
             self.undo_stack.remove(0);
             if !self.undo_labels.is_empty() {
                 self.undo_labels.remove(0);
@@ -297,6 +401,36 @@ impl FormaWorkspace {
         self.undo_labels.push(label.into());
         self.redo_stack.clear();
         self.redo_labels.clear();
+        self.last_coalesce = None;
+    }
+
+    /// Menyimpan snapshot dengan penggabungan (coalescing) ala Reel untuk aksi kontinu
+    /// (drag posisi/skala/rotasi, slider inspector, mengetik teks, edit titik path).
+    pub fn push_undo_coalesced(&mut self, label: impl Into<String>, coalesce_key: &str) {
+        let now = std::time::Instant::now();
+        if !self.undo_stack.is_empty() {
+            if let Some((last_key, last_at)) = &self.last_coalesce {
+                if last_key == coalesce_key
+                    && now.saturating_duration_since(*last_at) <= FORMA_COALESCE_WINDOW
+                {
+                    self.last_coalesce = Some((coalesce_key.to_string(), now));
+                    self.redo_stack.clear();
+                    self.redo_labels.clear();
+                    return;
+                }
+            }
+        }
+        if self.undo_stack.len() >= FORMA_MAX_HISTORY {
+            self.undo_stack.remove(0);
+            if !self.undo_labels.is_empty() {
+                self.undo_labels.remove(0);
+            }
+        }
+        self.undo_stack.push(self.root.clone());
+        self.undo_labels.push(label.into());
+        self.redo_stack.clear();
+        self.redo_labels.clear();
+        self.last_coalesce = Some((coalesce_key.to_string(), now));
     }
 
     pub fn push_undo(&mut self) {
@@ -330,10 +464,18 @@ impl FormaWorkspace {
         self.redo_stack.push(self.root.clone());
         self.redo_labels.push(lbl);
         self.root = prev;
+        self.last_coalesce = None;
         if self.active_page_idx >= self.root.children.len() {
             self.active_page_idx = self.root.children.len().saturating_sub(1);
         }
-        self.selected_layer_id = None;
+        if let Some(sid) = self.selected_layer_id {
+            let exists = self
+                .active_page()
+                .is_some_and(|p| p.children.iter().any(|l| l.id == sid));
+            if !exists {
+                self.selected_layer_id = None;
+            }
+        }
         true
     }
 
@@ -348,10 +490,18 @@ impl FormaWorkspace {
         self.undo_stack.push(self.root.clone());
         self.undo_labels.push(lbl);
         self.root = next;
+        self.last_coalesce = None;
         if self.active_page_idx >= self.root.children.len() {
             self.active_page_idx = self.root.children.len().saturating_sub(1);
         }
-        self.selected_layer_id = None;
+        if let Some(sid) = self.selected_layer_id {
+            let exists = self
+                .active_page()
+                .is_some_and(|p| p.children.iter().any(|l| l.id == sid));
+            if !exists {
+                self.selected_layer_id = None;
+            }
+        }
         true
     }
 
@@ -442,6 +592,7 @@ impl FormaWorkspace {
             redo_stack: Vec::new(),
             undo_labels: Vec::new(),
             redo_labels: Vec::new(),
+            last_coalesce: None,
         })
     }
 
@@ -533,8 +684,14 @@ pub fn export_active_page_png(
     let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
 
     let inputs = workspace.effective_inputs();
+    let eff_bg = inputs
+        .get("background")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| s.starts_with('#'))
+        .unwrap_or(bg_hex);
     let plan = evaluate_rona(page, 0.0, &inputs);
-    let cfg = rona_render::RenderConfig::new(w, h).with_background(bg_hex);
+    let cfg = rona_render::RenderConfig::new(w, h).with_background(eff_bg);
     let mut render_ctx = rona_render::RenderContext::new_headless(cfg)
         .map_err(|e| format!("Gagal inisialisasi RenderContext headless: {e}"))?;
     let assets = rona_render::AssetStore::empty()
@@ -585,7 +742,13 @@ pub fn export_page_to_path(
     let font_bufs = load_workspace_fonts(workspace);
     let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
 
-    let cfg = rona_render::RenderConfig::scaled(w, h, out_w, out_h).with_background(bg_hex);
+    let eff_bg = inputs
+        .get("background")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| s.starts_with('#'))
+        .unwrap_or(bg_hex);
+    let cfg = rona_render::RenderConfig::scaled(w, h, out_w, out_h).with_background(eff_bg);
     let mut render_ctx = rona_render::RenderContext::new_headless(cfg)
         .map_err(|e| format!("Gagal inisialisasi RenderContext headless: {e}"))?;
     let assets = rona_render::AssetStore::empty()

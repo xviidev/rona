@@ -143,10 +143,10 @@ fn make_text_template(
                 ..Default::default()
             }),
             align: TextAlign::Center,
+            vertical_align: rona_core::VerticalAlign::Middle,
             line_height: 1.2,
             letter_spacing: 0.0,
-            wrap_width: Some(950.0),
-            ellipsis: false,
+            overflow: rona_core::TextOverflow::Wrap,
             background: bg_color.map(|bg| TextBackground {
                 paint: Paint::Solid(bg.to_string()),
                 padding_x: 12.0,
