@@ -1512,12 +1512,53 @@ pub(crate) fn draw_item_into_scene<'f>(
                                             }
                                         }
                                         if flushed {
-                                            let mut sh_scene = vello::Scene::new();
+                                            let blur_r = (sh.blur * ((sx_scale + sy_scale) * 0.5).max(0.25)).max(0.5);
+                                            let mut min_x = f64::INFINITY;
+                                            let mut min_y = f64::INFINITY;
+                                            let mut max_x = f64::NEG_INFINITY;
+                                            let mut max_y = f64::NEG_INFINITY;
                                             for sp in &sub_paths {
                                                 if sp.fill.is_none() && sp.stroke.is_none() {
                                                     continue;
                                                 }
                                                 let s_tr = sh_off * sp.sub_tr;
+                                                let b = sp.path_bounds;
+                                                for (px, py) in [
+                                                    (b.x0, b.y0),
+                                                    (b.x1, b.y0),
+                                                    (b.x0, b.y1),
+                                                    (b.x1, b.y1),
+                                                ] {
+                                                    let pt = s_tr * vello::kurbo::Point::new(px, py);
+                                                    min_x = min_x.min(pt.x);
+                                                    min_y = min_y.min(pt.y);
+                                                    max_x = max_x.max(pt.x);
+                                                    max_y = max_y.max(pt.y);
+                                                }
+                                            }
+                                            let pad = (blur_r as f64 * 3.0 + sh.spread.abs() as f64 + 6.0).ceil();
+                                            let rx0 = ((min_x - pad).floor() as i64).clamp(0, out_w as i64) as u32;
+                                            let ry0 = ((min_y - pad).floor() as i64).clamp(0, out_h as i64) as u32;
+                                            let rx1 = ((max_x + pad).ceil() as i64).clamp(0, out_w as i64) as u32;
+                                            let ry1 = ((max_y + pad).ceil() as i64).clamp(0, out_h as i64) as u32;
+                                            let rw = rx1.saturating_sub(rx0);
+                                            let rh = ry1.saturating_sub(ry0);
+                                            let use_roi = min_x.is_finite()
+                                                && rw >= 4
+                                                && rh >= 4
+                                                && (rw as u64) * (rh as u64) * 2 < (out_w as u64) * (out_h as u64);
+                                            let roi_shift = if use_roi {
+                                                Affine::translate((-(rx0 as f64), -(ry0 as f64)))
+                                            } else {
+                                                Affine::IDENTITY
+                                            };
+
+                                            let mut sh_scene = vello::Scene::new();
+                                            for sp in &sub_paths {
+                                                if sp.fill.is_none() && sp.stroke.is_none() {
+                                                    continue;
+                                                }
+                                                let s_tr = roi_shift * sh_off * sp.sub_tr;
                                                 if sp.fill.is_some() {
                                                     sh_scene.fill(sp.vello_rule, s_tr, sh_col, None, sp.path.as_ref());
                                                 } else if let Some(nat_st) = sp.stroke {
@@ -1540,18 +1581,33 @@ pub(crate) fn draw_item_into_scene<'f>(
                                                     );
                                                 }
                                             }
-                                            let blur_r = (sh.blur * ((sx_scale + sy_scale) * 0.5).max(0.25)).max(0.5);
-                                            if engine
-                                                .gpu_accum_composite_vello_scene(
-                                                    &sh_scene,
-                                                    out_w,
-                                                    out_h,
-                                                    &[FilterEffect::Blur { radius: blur_r }],
-                                                    BlendMode::Normal,
-                                                    op,
-                                                )
-                                                .is_ok()
-                                            {
+                                            let blur_ok = if use_roi {
+                                                engine
+                                                    .gpu_accum_composite_vello_scene_roi(
+                                                        &sh_scene,
+                                                        out_w,
+                                                        out_h,
+                                                        rx0,
+                                                        ry0,
+                                                        rw,
+                                                        rh,
+                                                        &[FilterEffect::Blur { radius: blur_r }],
+                                                        op,
+                                                    )
+                                                    .is_ok()
+                                            } else {
+                                                engine
+                                                    .gpu_accum_composite_vello_scene(
+                                                        &sh_scene,
+                                                        out_w,
+                                                        out_h,
+                                                        &[FilterEffect::Blur { radius: blur_r }],
+                                                        BlendMode::Normal,
+                                                        op,
+                                                    )
+                                                    .is_ok()
+                                            };
+                                            if blur_ok {
                                                 continue;
                                             }
                                         }

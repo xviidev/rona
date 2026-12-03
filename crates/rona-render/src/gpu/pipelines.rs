@@ -99,6 +99,7 @@ pub(crate) struct BuiltinPipelines {
     pub(crate) transition: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     pub(crate) rgba_to_nv12: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     pub(crate) nv12_to_rgba: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
+    pub(crate) nv12_overlay_nv12: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
 }
 
 impl BuiltinPipelines {
@@ -124,6 +125,7 @@ impl BuiltinPipelines {
             transition: build_transition(device),
             rgba_to_nv12: build_yuv_pipe(device, &yuv_mod, "rgba_to_nv12"),
             nv12_to_rgba: build_yuv_pipe(device, &yuv_mod, "nv12_to_rgba"),
+            nv12_overlay_nv12: build_nv12_overlay_pipe(device, &yuv_mod),
         }
     }
 }
@@ -347,6 +349,24 @@ fn build_yuv_pipe(
             storage_entry(0, true),
             storage_entry(1, false),
             uniform_entry(2, false),
+        ],
+    )
+}
+
+fn build_nv12_overlay_pipe(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
+    finish_compute_pipe(
+        device,
+        "nv12_overlay_nv12",
+        module,
+        "nv12_overlay_nv12",
+        &[
+            storage_entry(0, true),
+            storage_entry(1, false),
+            uniform_entry(2, false),
+            storage_entry(3, true),
         ],
     )
 }

@@ -189,6 +189,32 @@ fn composite_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
+    // Mode 97: tight-bbox ROI SrcOver blit (`clear_col = vec4(roi_x, roi_y, roi_w, roi_h)`)
+    if (mode == 97u) {
+        let rx = u32(clear_col.x);
+        let ry = u32(clear_col.y);
+        let rw = u32(clear_col.z);
+        let rh = u32(clear_col.w);
+        if (gid.x >= rw || gid.y >= rh) { return; }
+        let dx = rx + gid.x;
+        let dy = ry + gid.y;
+        if (dx >= w || dy >= h) { return; }
+        let s_raw = unpack_rgba(src_px[gid.y * rw + gid.x]);
+        let sa = s_raw.a * clamp(params.z, 0.0, 1.0);
+        if (sa <= 0.0005) { return; }
+        let didx = dy * w + dx;
+        let d = unpack_rgba(dst_px[didx]);
+        let da = d.a;
+        let out_a = sa + da * (1.0 - sa);
+        if (out_a <= 0.0005) {
+            dst_px[didx] = 0u;
+            return;
+        }
+        let out_rgb = clamp((s_raw.rgb * sa + d.rgb * da * (1.0 - sa)) / out_a, vec3<f32>(0.0), vec3<f32>(1.0));
+        dst_px[didx] = pack_rgba(vec4<f32>(out_rgb, out_a));
+        return;
+    }
+
     let opacity = clamp(params.z, 0.0, 1.0);
     let s_raw = unpack_rgba(src_px[idx]);
     let sa = s_raw.a * opacity;

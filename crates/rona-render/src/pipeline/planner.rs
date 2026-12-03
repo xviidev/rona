@@ -71,6 +71,41 @@ pub(crate) fn plain_fullframe_video_params(
 
 /// Fast path: if the plan contains a single unmodified full-frame video with plain black background,
 /// skip Vello entirely and return the sampled RGBA frame directly.
+/// Fast path NV12: single unmodified full-frame video with plain black background uploads NV12 directly to GPU.
+pub(crate) fn try_plain_single_video_nv12_bypass<'f>(
+    plan: &RenderPlan,
+    dw: u32,
+    dh: u32,
+    w: u32,
+    h: u32,
+    bg_hex: Option<&str>,
+    frames: &mut Option<&mut (dyn FrameProvider + 'f)>,
+) -> Option<(Arc<Vec<u8>>, bool, bool)> {
+    if w % 4 != 0 || h % 2 != 0 || !bg_is_plain_black(plan, bg_hex) {
+        return None;
+    }
+    let mut candidate: Option<&RenderItem> = None;
+    for it in &plan.items {
+        if it.opacity <= 0.004 || matches!(it.body, ResolvedNodeBody::Empty) {
+            continue;
+        }
+        if candidate.is_some() {
+            return None;
+        }
+        candidate = Some(it);
+    }
+    let item = candidate?;
+    let (aid, fit, media_time) = plain_fullframe_video_params(item, dw, dh, false, true)?;
+    let fp = frames.as_deref_mut()?;
+    let (nv12, bt709, tv_range) = fp.sample_video_frame_nv12_fit(aid, media_time, w, h, fit)?;
+    let expected = (w as usize) * (h as usize) * 3 / 2;
+    if nv12.len() >= expected {
+        Some((nv12, bt709, tv_range))
+    } else {
+        None
+    }
+}
+
 pub(crate) fn try_plain_single_video_bypass<'f>(
     plan: &RenderPlan,
     dw: u32,

@@ -1,5 +1,5 @@
 use crate::gpu::GpuEngine;
-use crate::pipeline::{execute_render_plan, BuiltFrame};
+use crate::pipeline::{execute_render_plan, try_fused_nv12_export, BuiltFrame};
 use crate::provider::{AssetStore, FrameProvider};
 use crate::target::{AsyncExportTicket, ExportFormat, RenderOutput, RenderTarget};
 use crate::text::fonts::{FontRegistry, TextLayoutMetrics, TextStyleSpec};
@@ -168,6 +168,10 @@ impl RenderContext {
         self.engine.readback_count()
     }
 
+    pub fn overlay_cache_stats(&self) -> (u64, u64) {
+        self.engine.overlay_cache_stats()
+    }
+
     fn load_store_fonts(&mut self, assets: &AssetStore<'_>) {
         for &bytes in assets.custom_fonts {
             if !bytes.is_empty() {
@@ -305,7 +309,7 @@ impl RenderContext {
         assets: &AssetStore<'_>,
         format: ExportFormat,
     ) -> Result<AsyncExportTicket, RenderError> {
-        let slot = self.export_slot & 1;
+        let slot = self.export_slot % 3;
         self.export_slot = self.export_slot.wrapping_add(1);
         self.submit_export_frame_in_slot(slot, plan, frames, assets, format)
     }
@@ -326,6 +330,25 @@ impl RenderContext {
             ExportFormat::Rgba8 => (self.config.out_width.max(1), self.config.out_height.max(1)),
         };
         let bg_hex = self.config.background_hex.as_deref();
+        let mut frames_opt = frames;
+
+        if let Some(ticket) = try_fused_nv12_export(
+            slot,
+            plan,
+            dw,
+            dh,
+            w,
+            h,
+            bg_hex,
+            assets,
+            &mut frames_opt,
+            &self.engine,
+            format,
+        )
+        .map_err(RenderError::Gpu)?
+        {
+            return Ok(ticket);
+        }
 
         match execute_render_plan(
             plan,
@@ -335,7 +358,7 @@ impl RenderContext {
             h,
             bg_hex,
             assets,
-            frames,
+            frames_opt,
             &self.engine,
             &mut self.fonts,
             &mut self.cache,

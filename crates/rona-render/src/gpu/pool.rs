@@ -32,7 +32,7 @@ pub(crate) struct GpuSurfacePool {
     pub(crate) param_buf: wgpu::Buffer,
     pub(crate) extra_buf: wgpu::Buffer,
     pub(crate) readback: wgpu::Buffer,
-    pub(crate) readback_ring: [wgpu::Buffer; 2],
+    pub(crate) readback_ring: [wgpu::Buffer; 3],
     // Cached per-pool BindGroups (zero per-frame driver allocations)
     pub(crate) bg_composite: wgpu::BindGroup,
     pub(crate) bg_nv12_accum: wgpu::BindGroup,
@@ -52,7 +52,10 @@ pub(crate) struct GpuSurfacePool {
     pub(crate) bg_mask_apply: Option<wgpu::BindGroup>,
     pub(crate) overlay_cache_buf: Option<wgpu::Buffer>,
     pub(crate) bg_composite_overlay: Option<wgpu::BindGroup>,
+    pub(crate) bg_nv12_overlay: Option<wgpu::BindGroup>,
     pub(crate) overlay_cache_key: Option<(u64, u32, u32)>,
+    pub(crate) static_overlay_buf: Option<wgpu::Buffer>,
+    pub(crate) static_overlay_key: Option<(u64, u32, u32)>,
 }
 
 impl GpuSurfacePool {
@@ -274,7 +277,7 @@ impl GpuSurfacePool {
             param_buf,
             extra_buf,
             readback: make_readback("rona_readback"),
-            readback_ring: [make_readback("rona_rb_ring_0"), make_readback("rona_rb_ring_1")],
+            readback_ring: [make_readback("rona_rb_ring_0"), make_readback("rona_rb_ring_1"), make_readback("rona_rb_ring_2")],
             bg_composite,
             bg_nv12_accum,
             bg_nv12_pixel,
@@ -293,7 +296,10 @@ impl GpuSurfacePool {
             bg_mask_apply: None,
             overlay_cache_buf: None,
             bg_composite_overlay: None,
+            bg_nv12_overlay: None,
             overlay_cache_key: None,
+            static_overlay_buf: None,
+            static_overlay_key: None,
         }
     }
 
@@ -367,6 +373,7 @@ impl GpuSurfacePool {
         &mut self,
         device: &wgpu::Device,
         comp_bgl: &wgpu::BindGroupLayout,
+        nv12_ov_bgl: &wgpu::BindGroupLayout,
     ) {
         if self.overlay_cache_buf.is_none() {
             let buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -408,9 +415,49 @@ impl GpuSurfacePool {
                     },
                 ],
             });
+            let bg_nv12 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("rona_cached_nv12_overlay_bg"),
+                layout: nv12_ov_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.pixel_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: self.aux_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &self.param_buf,
+                            offset: 0,
+                            size: std::num::NonZeroU64::new(16),
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: buf.as_entire_binding(),
+                    },
+                ],
+            });
             self.overlay_cache_buf = Some(buf);
             self.bg_composite_overlay = Some(bg);
+            self.bg_nv12_overlay = Some(bg_nv12);
             self.overlay_cache_key = None;
+        }
+    }
+
+    pub(crate) fn ensure_static_overlay_buf(&mut self, device: &wgpu::Device) {
+        if self.static_overlay_buf.is_none() {
+            self.static_overlay_buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("rona_static_overlay_buf"),
+                size: self.capacity,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
         }
     }
 

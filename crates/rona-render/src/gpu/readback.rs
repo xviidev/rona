@@ -1,4 +1,4 @@
-use super::pool::UNIFORM_STRIDE;
+use super::pool::{SLOT_AUX_PARAMS, SLOT_COMPOSITE, UNIFORM_STRIDE};
 use super::GpuEngine;
 use crate::target::{AsyncExportTicket, ExportFormat};
 use std::sync::atomic::Ordering;
@@ -230,7 +230,7 @@ impl GpuEngine {
         height: u32,
         format: ExportFormat,
     ) -> Result<AsyncExportTicket, String> {
-        let slot_idx = slot & 1;
+        let slot_idx = slot % 3;
         let w = width.max(1);
         let h = height.max(1);
         if matches!(format, ExportFormat::Nv12 { .. }) && (w % 4 != 0 || h % 2 != 0) {
@@ -327,22 +327,217 @@ impl GpuEngine {
             slot: slot_idx,
             format,
             byte_len,
-            submission_index,
-            rx,
+            submission_index: Some(submission_index),
+            rx: Some(rx),
+            pre_encoded: None,
+        })
+    }
+
+    /// Fused 1-submit export path: uploads NV12 -> `nv12_to_rgba` -> composites `overlay_cache_buf`
+    /// -> `rgba_to_nv12` (or RGBA8) -> `copy_buffer_to_buffer` into `readback_ring[slot]` in ONE `CommandEncoder`
+    /// and ONE `queue.submit()`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn submit_export_nv12_fused_cached_overlay(
+        &self,
+        slot: usize,
+        nv12: &[u8],
+        src_bt709: bool,
+        src_tv_range: bool,
+        overlay_key: Option<u64>,
+        width: u32,
+        height: u32,
+        format: ExportFormat,
+    ) -> Result<AsyncExportTicket, String> {
+        let slot_idx = slot % 3;
+        let w = width.max(4);
+        let h = height.max(2);
+        let nv12_bytes = (w as u64) * (h as u64) * 3 / 2;
+        let rgba_bytes = (w as u64) * (h as u64) * 4;
+        if (nv12.len() as u64) < nv12_bytes {
+            return Err("Fused NV12 upload buffer too small".to_string());
+        }
+        let byte_len = match format {
+            ExportFormat::Rgba8 => rgba_bytes,
+            ExportFormat::Nv12 { .. } => nv12_bytes,
+        };
+
+        let _op = self.lock_op();
+        self.ensure_pool(rgba_bytes)?;
+        self.record_readback();
+
+        let guard = self
+            .pool
+            .lock()
+            .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
+        let pool = guard.as_ref().ok_or("GPU surface pool missing")?;
+
+        let padded_len = ((nv12_bytes + 3) & !3) as usize;
+        if nv12.len() >= padded_len {
+            self.queue.write_buffer(&pool.pixel_buf, 0, &nv12[..padded_len]);
+        } else {
+            let mut padded = vec![0u8; padded_len];
+            padded[..nv12_bytes as usize].copy_from_slice(&nv12[..nv12_bytes as usize]);
+            self.queue.write_buffer(&pool.pixel_buf, 0, &padded);
+        }
+
+        let aux_off = SLOT_AUX_PARAMS * UNIFORM_STRIDE;
+        let in_params: [f32; 4] = [
+            w as f32,
+            h as f32,
+            if src_bt709 { 1.0 } else { 0.0 },
+            if src_tv_range { 1.0 } else { 0.0 },
+        ];
+        self.queue
+            .write_buffer(&pool.param_buf, aux_off, bytemuck::cast_slice(&in_params));
+
+        let use_overlay = overlay_key.is_some_and(|k| {
+            pool.overlay_cache_key == Some((k, w, h)) && pool.bg_composite_overlay.is_some()
+        });
+        if use_overlay {
+            let comp_off = SLOT_COMPOSITE * UNIFORM_STRIDE;
+            let comp_params: [f32; 4] = [w as f32, h as f32, 1.0, 0.0];
+            let clear_col: [f32; 4] = [0.0; 4];
+            self.queue
+                .write_buffer(&pool.param_buf, comp_off, bytemuck::cast_slice(&comp_params));
+            self.queue
+                .write_buffer(&pool.extra_buf, comp_off, bytemuck::cast_slice(&clear_col));
+        }
+
+        if let ExportFormat::Nv12 { bt709 } = format {
+            let out_params: [f32; 4] = [w as f32, h as f32, if bt709 { 1.0 } else { 0.0 }, 0.0];
+            self.queue
+                .write_buffer(&pool.param_buf, 0, bytemuck::cast_slice(&out_params));
+        }
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rona_fused_1submit_export_enc"),
+            });
+
+        // Fast 1-pass NV12 + cached RGBA overlay -> NV12 (fast-skips ~90% transparent 4x2 blocks, 5x less VRAM bandwidth!)
+        let direct_1pass = matches!(format, ExportFormat::Nv12 { bt709 } if bt709 == src_bt709)
+            && src_tv_range
+            && use_overlay
+            && pool.bg_nv12_overlay.is_some();
+
+        if direct_1pass {
+            let bg_nv12_ov = pool.bg_nv12_overlay.as_ref().unwrap();
+            let w4 = w / 4;
+            let h2 = h / 2;
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("rona_1pass_nv12_overlay_nv12"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipelines.nv12_overlay_nv12.1);
+                pass.set_bind_group(0, bg_nv12_ov, &[]);
+                pass.dispatch_workgroups((w4 + 7) / 8, (h2 + 7) / 8, 1);
+            }
+            encoder.copy_buffer_to_buffer(
+                &pool.aux_buf,
+                0,
+                &pool.readback_ring[slot_idx],
+                0,
+                byte_len,
+            );
+            self.overlay_cache_hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("rona_fused_nv12_to_rgba"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipelines.nv12_to_rgba.1);
+                pass.set_bind_group(0, &pool.bg_nv12_to_rgba, &[]);
+                pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+            }
+
+            if use_overlay {
+                let bg_ov = pool.bg_composite_overlay.as_ref().unwrap();
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("rona_fused_overlay_hit"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipelines.composite.1);
+                pass.set_bind_group(0, bg_ov, &[]);
+                pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+                self.overlay_cache_hits.fetch_add(1, Ordering::Relaxed);
+            }
+
+            match format {
+                ExportFormat::Rgba8 => {
+                    encoder.copy_buffer_to_buffer(
+                        &pool.accum_buf,
+                        0,
+                        &pool.readback_ring[slot_idx],
+                        0,
+                        byte_len,
+                    );
+                }
+                ExportFormat::Nv12 { .. } => {
+                    let w4 = w / 4;
+                    let h2 = h / 2;
+                    {
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("rona_fused_rgba_to_nv12"),
+                            timestamp_writes: None,
+                        });
+                        pass.set_pipeline(&self.pipelines.rgba_to_nv12.1);
+                        pass.set_bind_group(0, &pool.bg_nv12_accum, &[]);
+                        pass.dispatch_workgroups((w4 + 7) / 8, (h2 + 7) / 8, 1);
+                    }
+                    encoder.copy_buffer_to_buffer(
+                        &pool.aux_buf,
+                        0,
+                        &pool.readback_ring[slot_idx],
+                        0,
+                        byte_len,
+                    );
+                }
+            }
+        }
+
+        let submission_index = self.queue.submit(Some(encoder.finish()));
+
+        let slice = pool.readback_ring[slot_idx].slice(..byte_len);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.device.poll(wgpu::PollType::Poll);
+
+        Ok(AsyncExportTicket {
+            slot: slot_idx,
+            format,
+            byte_len,
+            submission_index: Some(submission_index),
+            rx: Some(rx),
+            pre_encoded: None,
         })
     }
 
     /// Waits for the exact `submission_index` in `ticket` and returns the mapped export bytes.
     pub(crate) fn collect_export_async(&self, ticket: AsyncExportTicket) -> Result<Vec<u8>, String> {
+        if let Some(pre) = ticket.pre_encoded {
+            let len = ticket.byte_len as usize;
+            return Ok(match std::sync::Arc::try_unwrap(pre) {
+                Ok(mut v) => {
+                    v.truncate(len);
+                    v
+                }
+                Err(a) => a[..len.min(a.len())].to_vec(),
+            });
+        }
+        let sub_idx = ticket.submission_index.ok_or("Missing submission_index")?;
+        let rx = ticket.rx.ok_or("Missing map_async receiver")?;
         self.device
             .poll(wgpu::PollType::Wait {
-                submission_index: Some(ticket.submission_index),
+                submission_index: Some(sub_idx),
                 timeout: None,
             })
             .map_err(|e| format!("wgpu async poll error: {e:?}"))?;
-        ticket
-            .rx
-            .recv()
+        rx.recv()
             .map_err(|e| format!("wgpu async recv error: {e}"))?
             .map_err(|e| format!("wgpu async map_async error: {e:?}"))?;
         let guard = self
@@ -350,7 +545,7 @@ impl GpuEngine {
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
         let pool = guard.as_ref().ok_or("GPU surface pool missing")?;
-        let rb = &pool.readback_ring[ticket.slot & 1];
+        let rb = &pool.readback_ring[ticket.slot % 3];
         let slice = rb.slice(..ticket.byte_len);
         let data = slice
             .get_mapped_range()

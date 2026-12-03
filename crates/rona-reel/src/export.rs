@@ -327,7 +327,9 @@ pub struct ReelFrameProvider {
     custom_fonts: Arc<Vec<Vec<u8>>>,
     decoder_backend: Option<Arc<dyn ClipDecoderBackend>>,
     streams: Vec<StreamSlot>,
+    asset_dims: HashMap<uuid::Uuid, Option<(u32, u32)>>,
     recent_frames: Vec<((uuid::Uuid, u32, u32, u8, i64), Arc<Vec<u8>>)>,
+    free_nv12_bufs: Vec<Vec<u8>>,
     use_seq: u64,
 }
 
@@ -346,7 +348,9 @@ impl ReelFrameProvider {
             custom_fonts: Arc::new(Vec::new()),
             decoder_backend: None,
             streams: Vec::new(),
+            asset_dims: HashMap::new(),
             recent_frames: Vec::new(),
+            free_nv12_bufs: Vec::new(),
             use_seq: 0,
         }
     }
@@ -423,8 +427,13 @@ impl ReelFrameProvider {
             *existing = buf;
             return;
         }
-        if self.recent_frames.len() >= 48 {
-            self.recent_frames.remove(0);
+        if self.recent_frames.len() >= 6 {
+            let (_, old_arc) = self.recent_frames.remove(0);
+            if let Ok(old_vec) = Arc::try_unwrap(old_arc) {
+                if self.free_nv12_bufs.len() < 4 {
+                    self.free_nv12_bufs.push(old_vec);
+                }
+            }
         }
         self.recent_frames.push((key, buf));
     }
@@ -694,6 +703,167 @@ impl ReelFrameProvider {
         }
         None
     }
+    /// Membaca frame video langsung dalam format NV12 (3,11 MB untuk 1080p vs 8,29 MB RGBA)
+    /// tanpa swscale CPU YUV->RGBA di dekoder FFmpeg.
+    fn sample_nv12_shared_internal(
+        &mut self,
+        asset_id: uuid::Uuid,
+        media_time: f64,
+        width: u32,
+        height: u32,
+        fit: rona_core::MediaFit,
+    ) -> Option<(Arc<Vec<u8>>, bool, bool)> {
+        #[cfg(not(feature = "ffmpeg-cli"))]
+        {
+            let _ = (asset_id, media_time, width, height, fit);
+            return None;
+        }
+        #[cfg(feature = "ffmpeg-cli")]
+        {
+            if self.decoder_backend.is_some() || width % 4 != 0 || height % 2 != 0 {
+                return None;
+            }
+            let path = self.asset_paths.get(&asset_id)?.clone();
+            if is_image_path(&path) {
+                return None;
+            }
+            let mt = media_time.max(0.0);
+            let fps = self.fps.max(1) as f64;
+            let frame_step = 1.0 / fps;
+            let bucket = (mt * fps).round() as i64;
+            let ftag = fit_tag_of(fit) + 10;
+            let bt709 = is_hd_resolution(width, height);
+            let rkey = (asset_id, width, height, ftag, bucket);
+
+            if let Some((_, cached)) = self.recent_frames.iter().find(|(k, _)| *k == rkey) {
+                return Some((Arc::clone(cached), bt709, true));
+            }
+
+            self.use_seq += 1;
+            let seq = self.use_seq;
+
+            let exact_idx = self.streams.iter().position(|s| {
+                s.asset_id == asset_id
+                    && s.width == width
+                    && s.height == height
+                    && s.fit_tag == ftag
+                    && ((mt - s.last_mt).abs() <= frame_step * 0.55
+                        || (s.eof && mt >= s.last_mt - 0.002))
+            });
+            if let Some(idx) = exact_idx {
+                self.streams[idx].last_used = seq;
+                let frame = Arc::clone(&self.streams[idx].last_frame);
+                self.cache_recent(rkey, Arc::clone(&frame));
+                return Some((frame, bt709, true));
+            }
+
+            let forward_idx = self
+                .streams
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| {
+                    s.asset_id == asset_id
+                        && s.width == width
+                        && s.height == height
+                        && s.fit_tag == ftag
+                        && !s.eof
+                        && mt > s.last_mt
+                        && (mt - s.last_mt) <= frame_step * 16.0
+                })
+                .min_by(|(_, a), (_, b)| (mt - a.last_mt).total_cmp(&(mt - b.last_mt)))
+                .map(|(i, _)| i);
+
+            if let Some(idx) = forward_idx {
+                let slot = &mut self.streams[idx];
+                slot.last_used = seq;
+                let steps = (((mt - slot.last_mt) / frame_step).round() as usize).max(1);
+                let mut updated: Option<Vec<u8>> = self
+                    .free_nv12_bufs
+                    .iter()
+                    .position(|b| b.len() == ((width as usize) * (height as usize) * 3) / 2)
+                    .map(|i| self.free_nv12_bufs.swap_remove(i));
+                let mut got_new = false;
+                for _ in 0..steps {
+                    if let Some(frame) = slot.reader.next_frame() {
+                        if let Some(ref mut buf) = updated {
+                            if buf.len() == frame.len() {
+                                buf.copy_from_slice(frame);
+                            } else {
+                                *buf = frame.to_vec();
+                            }
+                        } else {
+                            updated = Some(frame.to_vec());
+                        }
+                        got_new = true;
+                        slot.frames_read += 1;
+                        slot.last_mt = slot.start_mt + slot.frames_read as f64 * frame_step;
+                    } else {
+                        slot.eof = true;
+                        break;
+                    }
+                }
+                if got_new {
+                    if let Some(buf) = updated {
+                        let old = std::mem::replace(&mut slot.last_frame, Arc::new(buf));
+                        if let Ok(old_vec) = Arc::try_unwrap(old) {
+                            if self.free_nv12_bufs.len() < 4 {
+                                self.free_nv12_bufs.push(old_vec);
+                            }
+                        }
+                    }
+                } else if let Some(buf) = updated {
+                    if self.free_nv12_bufs.len() < 4 {
+                        self.free_nv12_bufs.push(buf);
+                    }
+                }
+                let frame = Arc::clone(&slot.last_frame);
+                self.cache_recent(rkey, Arc::clone(&frame));
+                return Some((frame, bt709, true));
+            }
+
+            let src_dims = *self.asset_dims.entry(asset_id).or_insert_with(|| {
+                rona_media::VideoProbe::probe_video(&path)
+                    .ok()
+                    .map(|m| (m.width, m.height))
+            });
+            let skip_scale = src_dims == Some((width, height));
+            if let Some((reader, first_vec)) =
+                ClipFrameReader::open_with_fit_nv12_verified(&path, mt, None, 1.0, false, width, height, self.fps, fit, skip_scale)
+            {
+                {
+                    let frame = Arc::new(first_vec);
+                    if self.streams.len() >= 6 {
+                        if let Some(lru_idx) = self
+                            .streams
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, s)| s.last_used)
+                            .map(|(i, _)| i)
+                        {
+                            self.streams.remove(lru_idx);
+                        }
+                    }
+                    self.streams.push(StreamSlot {
+                        asset_id,
+                        width,
+                        height,
+                        fit_tag: ftag,
+                        start_mt: mt,
+                        frames_read: 0,
+                        last_mt: mt,
+                        last_frame: Arc::clone(&frame),
+                        eof: false,
+                        is_image: false,
+                        last_used: seq,
+                        reader: Box::new(reader),
+                    });
+                    self.cache_recent(rkey, Arc::clone(&frame));
+                    return Some((frame, bt709, true));
+                }
+            }
+            None
+        }
+    }
 }
 
 impl FrameProvider for ReelFrameProvider {
@@ -722,6 +892,17 @@ impl FrameProvider for ReelFrameProvider {
         fit: rona_core::MediaFit,
     ) -> Option<Arc<Vec<u8>>> {
         self.sample_shared_internal(asset_id, media_time, width, height, fit)
+    }
+
+    fn sample_video_frame_nv12_fit(
+        &mut self,
+        asset_id: uuid::Uuid,
+        media_time: f64,
+        width: u32,
+        height: u32,
+        fit: rona_core::MediaFit,
+    ) -> Option<(Arc<Vec<u8>>, bool, bool)> {
+        self.sample_nv12_shared_internal(asset_id, media_time, width, height, fit)
     }
 
     fn sample_transition_sources(
@@ -2173,6 +2354,7 @@ impl VideoExporter {
         struct PreSampledFrames {
             fps: f64,
             videos: HashMap<(uuid::Uuid, i64, u32, u32, u8), Arc<Vec<u8>>>,
+            videos_nv12: HashMap<(uuid::Uuid, i64, u32, u32, u8), (Arc<Vec<u8>>, bool, bool)>,
             transitions: HashMap<
                 (Option<uuid::Uuid>, Option<uuid::Uuid>, i64),
                 (TransitionSource, TransitionSource),
@@ -2207,6 +2389,19 @@ impl VideoExporter {
                     .get(&(asset_id, b, width, height, fit_tag_of(fit)))
                     .cloned()
             }
+            fn sample_video_frame_nv12_fit(
+                &mut self,
+                asset_id: uuid::Uuid,
+                media_time: f64,
+                width: u32,
+                height: u32,
+                fit: rona_core::MediaFit,
+            ) -> Option<(Arc<Vec<u8>>, bool, bool)> {
+                let b = (media_time.max(0.0) * self.fps).round() as i64;
+                self.videos_nv12
+                    .get(&(asset_id, b, width, height, fit_tag_of(fit)))
+                    .cloned()
+            }
             fn sample_transition_sources(
                 &mut self,
                 target_a: Option<uuid::Uuid>,
@@ -2219,6 +2414,15 @@ impl VideoExporter {
                 self.transitions.get(&(target_a, target_b, b)).cloned()
             }
         }
+
+        // Instrumentasi waktu per tahap (mikrodetik) agar bottleneck ekspor terukur pasti di log
+        let prof_decode_us = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let prof_submit_us = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let prof_collect_us = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let prof_write_us = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let prof_nv12_frames = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let prof_ov_hits = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let prof_ov_misses = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
         // Pipeline 3-tahap konkuren (Decode -> Render -> Writer) via bounded sync_channel(4).
         let (render_tx, render_rx) =
@@ -2233,6 +2437,8 @@ impl VideoExporter {
         let fonts_decode = (*font_bufs_shared).clone();
 
         // Tahap 1: Thread Decode (evaluasi timeline + pre-sampling frame video/transisi/background)
+        let prof_decode_c = Arc::clone(&prof_decode_us);
+        let prof_nv12_c = Arc::clone(&prof_nv12_frames);
         let decode_handle = std::thread::spawn(move || {
             let mut frame_provider = ReelFrameProvider::new(assets_decode)
                 .with_workspace(&ws_decode)
@@ -2247,6 +2453,7 @@ impl VideoExporter {
             let sy_scale = height as f32 / canvas_h.max(1) as f32;
 
             for fi in 0..total_frames {
+                let t_dec0 = Instant::now();
                 let t = fi as f64 / fps as f64;
                 // Evaluasi persis seperti Live Preview (`evaluate_rona`) agar `ComponentRef` tetap
                 // dirender dengan centering `(-cw/2, -ch/2)`, clip/wipe ruang komponen, dan durasi aslinya.
@@ -2254,6 +2461,7 @@ impl VideoExporter {
                 let mut pre = PreSampledFrames {
                     fps: fps as f64,
                     videos: HashMap::new(),
+                    videos_nv12: HashMap::new(),
                     transitions: HashMap::new(),
                 };
 
@@ -2300,6 +2508,45 @@ impl VideoExporter {
                         } => {
                             let base_w = (bw * sx_scale).round().max(1.0) as u32;
                             let base_h = (bh * sy_scale).round().max(1.0) as u32;
+                            let can_use_nv12 = use_gpu_nv12
+                                && blurred_bg_blur.is_none()
+                                && base_w == width
+                                && base_h == height
+                                && width % 4 == 0
+                                && height % 2 == 0
+                                && item.filters.is_empty()
+                                && item.masks.is_empty()
+                                && item.style.blend_mode == rona_core::BlendMode::Normal
+                                && item.opacity >= 0.996
+                                && item.style.strokes.is_empty()
+                                && item.style.drop_shadows.is_empty()
+                                && item.style.inner_shadows.is_empty()
+                                && item.style.corner_radius.iter().all(|&r| r <= 0.01)
+                                && item.style.crop.is_none_or(|c| {
+                                    c.left <= 0.001 && c.right <= 0.001 && c.top <= 0.001 && c.bottom <= 0.001
+                                })
+                                && (item.transform.scale_x - 1.0).abs() <= 1e-3
+                                && (item.transform.scale_y - 1.0).abs() <= 1e-3
+                                && item.transform.x.abs() <= 0.5
+                                && item.transform.y.abs() <= 0.5
+                                && item.transform.rotation_deg.abs() <= 0.05
+                                && item.transform.skew_x.abs() <= 0.01
+                                && item.transform.skew_y.abs() <= 0.01
+                                && (item.transform.anchor_x - 0.5).abs() <= 0.01
+                                && (item.transform.anchor_y - 0.5).abs() <= 0.01;
+                            if can_use_nv12 {
+                                if let Some(nv12_tuple) = frame_provider
+                                    .sample_video_frame_nv12_fit(*aid, *media_time, base_w, base_h, *fit)
+                                {
+                                    let b = (media_time.max(0.0) * fps as f64).round() as i64;
+                                    pre.videos_nv12.insert(
+                                        (*aid, b, base_w, base_h, fit_tag_of(*fit)),
+                                        nv12_tuple,
+                                    );
+                                    prof_nv12_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    continue;
+                                }
+                            }
                             if let Some(buf) = frame_provider
                                 .sample_video_frame_fit(*aid, *media_time, base_w, base_h, *fit)
                             {
@@ -2386,6 +2633,10 @@ impl VideoExporter {
                     }
                 }
 
+                prof_decode_c.fetch_add(
+                    t_dec0.elapsed().as_micros() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 if render_tx.send((fi, plan, pre)).is_err() {
                     break;
                 }
@@ -2398,6 +2649,10 @@ impl VideoExporter {
         let bundled_render = workspace.bundled_assets.clone();
         let fonts_render = Arc::clone(&font_bufs_shared);
         let mut render_ctx = render_ctx_opt;
+        let prof_submit_c = Arc::clone(&prof_submit_us);
+        let prof_collect_c = Arc::clone(&prof_collect_us);
+        let prof_ov_hits_c = Arc::clone(&prof_ov_hits);
+        let prof_ov_misses_c = Arc::clone(&prof_ov_misses);
         let render_handle = std::thread::spawn(move || {
             let font_refs: Vec<&[u8]> = fonts_render.iter().map(|v| v.as_slice()).collect();
             let store = AssetStore::empty()
@@ -2405,7 +2660,7 @@ impl VideoExporter {
                 .with_asset_paths(&assets_render)
                 .with_bundled_assets(&bundled_render)
                 .with_custom_fonts(&font_refs);
-            let mut pending_nv12: Option<(u32, rona_render::AsyncExportTicket)> = None;
+            let mut pending_nv12: std::collections::VecDeque<(u32, rona_render::AsyncExportTicket)> = std::collections::VecDeque::with_capacity(3);
             for (fi, plan, mut pre) in render_rx {
                 let bg_override = if plan.background.is_some() {
                     None
@@ -2424,6 +2679,7 @@ impl VideoExporter {
                         .with_bt709(bt709_matrix),
                 );
                 if use_gpu_nv12 {
+                    let t_sub0 = Instant::now();
                     let ticket_res = ctx
                         .submit_export_frame(
                             &plan,
@@ -2437,23 +2693,35 @@ impl VideoExporter {
                                 fi, err
                             ))
                         });
-                    if let Some((prev_fi, prev_ticket)) = pending_nv12.take() {
-                        let prev_res = ctx.collect_export_frame(prev_ticket).map_err(|err| {
-                            ExportError::ProcessFailed(format!(
-                                "Gagal collect async NV12 frame {}: {}",
-                                prev_fi, err
-                            ))
-                        });
-                        let prev_err = prev_res.is_err();
-                        if encode_tx.send(prev_res).is_err() || prev_err {
-                            break;
-                        }
-                    }
+                    prof_submit_c.fetch_add(
+                        t_sub0.elapsed().as_micros() as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                     match ticket_res {
-                        Ok(ticket) => pending_nv12 = Some((fi, ticket)),
+                        Ok(ticket) => pending_nv12.push_back((fi, ticket)),
                         Err(err) => {
                             let _ = encode_tx.send(Err(err));
                             break;
+                        }
+                    }
+                    while pending_nv12.len() >= 3 {
+                        if let Some((prev_fi, prev_ticket)) = pending_nv12.pop_front() {
+                            let t_col0 = Instant::now();
+                            let prev_res = ctx.collect_export_frame(prev_ticket).map_err(|err| {
+                                ExportError::ProcessFailed(format!(
+                                    "Gagal collect async NV12 frame {}: {}",
+                                    prev_fi, err
+                                ))
+                            });
+                            prof_collect_c.fetch_add(
+                                t_col0.elapsed().as_micros() as u64,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            let prev_err = prev_res.is_err();
+                            if encode_tx.send(prev_res).is_err() || prev_err {
+                                pending_nv12.clear();
+                                break;
+                            }
                         }
                     }
                     continue;
@@ -2468,20 +2736,35 @@ impl VideoExporter {
                     break;
                 }
             }
-            // Drain tiket NV12 terakhir di akhir stream
-            if let (Some(ctx), Some((last_fi, last_ticket))) = (render_ctx.as_ref(), pending_nv12.take()) {
-                let last_res = ctx.collect_export_frame(last_ticket).map_err(|err| {
-                    ExportError::ProcessFailed(format!(
-                        "Gagal collect async NV12 frame terakhir {}: {}",
-                        last_fi, err
-                    ))
-                });
-                let _ = encode_tx.send(last_res);
+            // Drain semua tiket NV12 tersisa di akhir stream
+            if let Some(ctx) = render_ctx.as_ref() {
+                while let Some((last_fi, last_ticket)) = pending_nv12.pop_front() {
+                    let t_col0 = Instant::now();
+                    let last_res = ctx.collect_export_frame(last_ticket).map_err(|err| {
+                        ExportError::ProcessFailed(format!(
+                            "Gagal collect async NV12 frame terakhir {}: {}",
+                            last_fi, err
+                        ))
+                    });
+                    prof_collect_c.fetch_add(
+                        t_col0.elapsed().as_micros() as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    if encode_tx.send(last_res).is_err() {
+                        break;
+                    }
+                }
+            }
+            if let Some(ctx) = render_ctx.as_ref() {
+                let (h, m) = ctx.overlay_cache_stats();
+                prof_ov_hits_c.store(h, std::sync::atomic::Ordering::Relaxed);
+                prof_ov_misses_c.store(m, std::sync::atomic::Ordering::Relaxed);
             }
         });
 
-        // Tahap 3: Thread Writer (menulis RGBA hasil render ke stdin FFmpeg)
+        // Tahap 3: Thread Writer (menulis RGBA/NV12 hasil render ke stdin FFmpeg)
         let mut stdin = child.stdin.take();
+        let prof_write_c = Arc::clone(&prof_write_us);
         let writer_handle = std::thread::spawn(move || -> Result<(), ExportError> {
             let Some(ref mut pipe) = stdin else {
                 return Err(ExportError::ProcessFailed(
@@ -2490,7 +2773,12 @@ impl VideoExporter {
             };
             for frame_res in encode_rx {
                 let rgba = frame_res?;
+                let t_w0 = Instant::now();
                 pipe.write_all(&rgba).map_err(ExportError::PipeWrite)?;
+                prof_write_c.fetch_add(
+                    t_w0.elapsed().as_micros() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
             }
             pipe.flush().map_err(ExportError::PipeWrite)?;
             drop(stdin);
@@ -2535,11 +2823,26 @@ impl VideoExporter {
         let render_fps = total_frames as f64 / total_elapsed.max(0.001);
         progress_cb(total_frames, total_frames, total_elapsed);
 
+        let nf = total_frames.max(1) as f64;
+        let dec_ms = prof_decode_us.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0 / nf;
+        let sub_ms = prof_submit_us.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0 / nf;
+        let col_ms = prof_collect_us.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0 / nf;
+        let wr_ms = prof_write_us.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0 / nf;
+        let nv12_n = prof_nv12_frames.load(std::sync::atomic::Ordering::Relaxed);
+        let ov_h = prof_ov_hits.load(std::sync::atomic::Ordering::Relaxed);
+        let ov_m = prof_ov_misses.load(std::sync::atomic::Ordering::Relaxed);
         tracing::info!(
-            "Ekspor cepat selesai dalam {:.2} detik ({:.1} fps) via {}!",
+            "Ekspor headless selesai dalam {:.2} detik ({:.1} fps) via {} | avg/frame: decode={:.2}ms, gpu_submit={:.2}ms, gpu_collect={:.2}ms, pipe_write={:.2}ms | nv12_decode={} | overlay_cache={}/{}",
             total_elapsed,
             render_fps,
-            encoder_used
+            encoder_used,
+            dec_ms,
+            sub_ms,
+            col_ms,
+            wr_ms,
+            nv12_n,
+            ov_h,
+            ov_h + ov_m
         );
 
         Ok(ExportStats {
@@ -3129,7 +3432,7 @@ struct ClipFrameReader {
     is_image: bool,
     buf: Vec<u8>,
     child: Option<std::process::Child>,
-    stdout: Option<std::process::ChildStdout>,
+    stdout: Option<BufReader<std::process::ChildStdout>>,
 }
 
 #[cfg(feature = "ffmpeg-cli")]
@@ -3227,6 +3530,8 @@ impl ClipFrameReader {
         let mut child = cmd
             .arg("-i")
             .arg(path)
+            .arg("-sws_flags")
+            .arg("fast_bilinear")
             .arg("-vf")
             .arg(&vf)
             .arg("-f")
@@ -3239,7 +3544,162 @@ impl ClipFrameReader {
             .spawn()
             .ok()?;
 
-        let stdout = child.stdout.take();
+        let stdout = child.stdout.take().map(|s| BufReader::with_capacity(4 * 1024 * 1024, s));
+        Some(Self {
+            is_image: false,
+            buf: vec![0u8; frame_bytes],
+            child: Some(child),
+            stdout,
+        })
+    }
+
+    /// Deteksi akselerator dekode hardware yang aman untuk OS aktif (di-cache via `OnceLock`).
+    fn detect_hwaccel_decode() -> Option<&'static str> {
+        static HW_DEC: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+        *HW_DEC.get_or_init(|| {
+            let preferred: &[&'static str] = if cfg!(target_os = "windows") {
+                &["d3d11va", "dxva2"]
+            } else if cfg!(target_os = "macos") {
+                &["videotoolbox"]
+            } else {
+                &[]
+            };
+            if preferred.is_empty() {
+                return None;
+            }
+            let out = Command::new("ffmpeg")
+                .args(["-hide_banner", "-hwaccels"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            let text = String::from_utf8_lossy(&out.stdout);
+            for &cand in preferred {
+                if text.lines().any(|l| l.trim() == cand) {
+                    tracing::info!("Hardware decoder terdeteksi untuk ClipFrameReader: {}", cand);
+                    return Some(cand);
+                }
+            }
+            None
+        })
+    }
+
+    /// Membuka stream NV12 dengan mencoba hardware decode terlebih dahulu (`d3d11va` di Windows / `videotoolbox` di macOS)
+    /// dan memverifikasi pembacaan frame pertama; bila codec/klip gagal di HW, otomatis fallback ke CPU decode.
+    #[allow(clippy::too_many_arguments)]
+    fn open_with_fit_nv12_verified(
+        path: &Path,
+        in_point: f64,
+        clip_dur: Option<f64>,
+        speed: f64,
+        reversed: bool,
+        width: u32,
+        height: u32,
+        fps: u32,
+        fit: rona_core::MediaFit,
+        skip_scale: bool,
+    ) -> Option<(Self, Vec<u8>)> {
+        if let Some(hw) = Self::detect_hwaccel_decode() {
+            if let Some(mut r) = Self::open_with_fit_nv12(
+                path, in_point, clip_dur, speed, reversed, width, height, fps, fit, skip_scale, Some(hw),
+            ) {
+                if let Some(first) = r.next_frame() {
+                    let first_vec = first.to_vec();
+                    return Some((r, first_vec));
+                }
+            }
+            tracing::warn!(
+                "HW decode ({}) gagal pada {:?}, fallback ke CPU decode",
+                hw,
+                path.file_name().unwrap_or_default()
+            );
+        }
+        let mut r = Self::open_with_fit_nv12(
+            path, in_point, clip_dur, speed, reversed, width, height, fps, fit, skip_scale, None,
+        )?;
+        let first_vec = r.next_frame()?.to_vec();
+        Some((r, first_vec))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_with_fit_nv12(
+        path: &Path,
+        in_point: f64,
+        clip_dur: Option<f64>,
+        speed: f64,
+        reversed: bool,
+        width: u32,
+        height: u32,
+        fps: u32,
+        fit: rona_core::MediaFit,
+        skip_scale: bool,
+        hwaccel: Option<&str>,
+    ) -> Option<Self> {
+        if width % 4 != 0 || height % 2 != 0 {
+            return None;
+        }
+        let frame_bytes = ((width as usize) * (height as usize) * 3) / 2;
+        let pts_expr = if (speed - 1.0).abs() > 0.01 {
+            format!("setpts=(PTS-STARTPTS)/{:.4}", speed)
+        } else {
+            "setpts=PTS-STARTPTS".to_string()
+        };
+        let rev_filter = if reversed { ",reverse" } else { "" };
+        let vf = if skip_scale {
+            format!("{}{},fps={}", pts_expr, rev_filter, fps)
+        } else {
+            let scale_pad = match fit {
+                rona_core::MediaFit::Cover => format!(
+                    "scale={}:{}:force_original_aspect_ratio=increase,crop={}:{}",
+                    width, height, width, height
+                ),
+                rona_core::MediaFit::Fill => format!("scale={}:{}", width, height),
+                rona_core::MediaFit::None => format!(
+                    "pad=max(iw\\,{0}):max(ih\\,{1}):(ow-iw)/2:(oh-ih)/2:color=black,crop={0}:{1}:(iw-{0})/2:(ih-{1})/2",
+                    width, height
+                ),
+                rona_core::MediaFit::Contain => format!(
+                    "scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2:color=black",
+                    width, height, width, height
+                ),
+            };
+            format!("{}{},{},fps={}", pts_expr, rev_filter, scale_pad, fps)
+        };
+
+        let mut cmd = Command::new("ffmpeg");
+        if let Some(hw) = hwaccel {
+            cmd.arg("-hwaccel").arg(hw);
+        }
+        cmd.arg("-threads").arg("0").arg("-probesize")
+            .arg("5000000")
+            .arg("-analyzeduration")
+            .arg("2000000")
+            .arg("-fflags")
+            .arg("+nobuffer")
+            .arg("-ss")
+            .arg(format!("{:.3}", in_point.max(0.0)));
+        if let Some(dur) = clip_dur {
+            let src_dur = (dur * speed).max(0.05);
+            cmd.arg("-t").arg(format!("{:.3}", src_dur));
+        }
+        let mut child = cmd
+            .arg("-i")
+            .arg(path)
+            .arg("-sws_flags")
+            .arg("fast_bilinear")
+            .arg("-vf")
+            .arg(&vf)
+            .arg("-f")
+            .arg("rawvideo")
+            .arg("-pix_fmt")
+            .arg("nv12")
+            .arg("-")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+
+        let stdout = child.stdout.take().map(|s| BufReader::with_capacity(4 * 1024 * 1024, s));
         Some(Self {
             is_image: false,
             buf: vec![0u8; frame_bytes],
