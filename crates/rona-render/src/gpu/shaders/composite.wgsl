@@ -210,7 +210,10 @@ fn composite_layer(@builtin(global_invocation_id) gid: vec3<u32>) {
         dst_px[idx] = 0u;
         return;
     }
-    let blended = select(blend_rgb(d.rgb, s_raw.rgb, mode), s_raw.rgb, mode == 0u);
+    var blended = s_raw.rgb;
+    if (mode != 0u) {
+        blended = blend_rgb(d.rgb, s_raw.rgb, mode);
+    }
     let src_term = sa * ((1.0 - da) * s_raw.rgb + da * blended);
     let dst_term = da * (1.0 - sa) * d.rgb;
     let out_rgb = clamp((src_term + dst_term) / out_a, vec3<f32>(0.0), vec3<f32>(1.0));

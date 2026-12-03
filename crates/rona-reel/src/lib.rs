@@ -2383,6 +2383,7 @@ pub fn mixdown_workspace_audio_f32(
                 duration_sec: dur,
                 in_point_sec: in_pt,
                 speed: speed.max(0.01),
+                reversed: clip_reversed(node),
                 volume: vol,
                 pan,
                 muted: false,

@@ -147,10 +147,8 @@ fn show_visual_asset_picker(
                         .clicked()
                     {
                         if let Some(path) = rfd::FileDialog::new()
-                            .add_filter(
-                                "Media",
-                                &["png", "jpg", "jpeg", "webp", "svg", "mp4", "mov", "webm"],
-                            )
+                            .set_title("Pilih Gambar")
+                            .add_filter("Gambar", &["png", "jpg", "jpeg", "webp", "bmp"])
                             .pick_file()
                         {
                             picked = Some(path.to_string_lossy().into_owned());
@@ -175,63 +173,16 @@ fn show_visual_asset_picker(
             });
 
             if is_open {
+                let _ = &mut filter_idx;
                 ui.add_space(6.0);
-                // Chip filter jenis media (Semua / Gambar / Video / Audio)
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                    for (idx, lbl) in [
-                        (0_u8, "Semua"),
-                        (1_u8, "Gambar"),
-                        (2_u8, "Video"),
-                        (3_u8, "Audio"),
-                    ] {
-                        let active = filter_idx == idx;
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(lbl).size(9.5).color(if active {
-                                        theme::FORMA_INK
-                                    } else {
-                                        theme::MUTED_FOREGROUND
-                                    }),
-                                )
-                                .fill(if active {
-                                    theme::FORMA_SURFACE
-                                } else {
-                                    theme::INPUT
-                                })
-                                .stroke(Stroke::new(
-                                    1.0,
-                                    if active {
-                                        theme::FORMA_INK.gamma_multiply(0.6)
-                                    } else {
-                                        theme::BORDER
-                                    },
-                                ))
-                                .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-                                .min_size(Vec2::new(0.0, 18.0)),
-                            )
-                            .clicked()
-                        {
-                            filter_idx = idx;
-                        }
-                    }
-                });
-
-                ui.add_space(5.0);
                 let filtered: Vec<&MediaItemUi> = media_items
                     .iter()
-                    .filter(|m| match filter_idx {
-                        1 => m.kind == AssetKind::Image,
-                        2 => m.kind == AssetKind::Video,
-                        3 => m.kind == AssetKind::Audio,
-                        _ => m.kind != AssetKind::Font,
-                    })
+                    .filter(|m| m.kind == AssetKind::Image)
                     .collect();
 
                 if filtered.is_empty() {
                     ui.label(
-                        RichText::new("Tidak ada media sesuai filter. Klik File untuk memilih dari disk.")
+                        RichText::new("Belum ada gambar di proyek. Klik File untuk memilih gambar dari disk.")
                             .size(10.0)
                             .color(theme::MUTED_FOREGROUND),
                     );

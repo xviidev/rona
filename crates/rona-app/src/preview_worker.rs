@@ -30,21 +30,22 @@ pub(crate) type DecodeReq = (PathBuf, i64, f64, u32, u32);
 pub(crate) type DecodeResp = (PathBuf, i64, u32, u32, Option<Arc<Vec<u8>>>);
 
 pub(crate) struct PreviewFrameCache {
-    map: HashMap<FrameCacheKey, Arc<Vec<u8>>>,
+    map: HashMap<PathBuf, HashMap<(i64, u32, u32), Arc<Vec<u8>>>>,
     order: VecDeque<FrameCacheKey>,
 }
 
 impl PreviewFrameCache {
     pub(crate) fn new() -> Self {
         Self {
-            map: HashMap::with_capacity(PREVIEW_CACHE_CAP),
+            map: HashMap::new(),
             order: VecDeque::with_capacity(PREVIEW_CACHE_CAP),
         }
     }
 
     pub(crate) fn get(&self, path: &PathBuf, bucket: i64, pw: u32, ph: u32) -> Option<(i64, Arc<Vec<u8>>)> {
         self.map
-            .get(&(path.clone(), bucket, pw, ph))
+            .get(path)
+            .and_then(|inner| inner.get(&(bucket, pw, ph)))
             .map(|b| (bucket, Arc::clone(b)))
     }
 
@@ -81,17 +82,22 @@ impl PreviewFrameCache {
     }
 
     pub(crate) fn insert(&mut self, path: PathBuf, bucket: i64, pw: u32, ph: u32, bytes: Arc<Vec<u8>>) {
-        let key = (path, bucket, pw, ph);
-        if self.map.contains_key(&key) {
+        let sub = (bucket, pw, ph);
+        if self.map.get(&path).is_some_and(|m| m.contains_key(&sub)) {
             return;
         }
         if self.order.len() >= PREVIEW_CACHE_CAP {
-            if let Some(old) = self.order.pop_front() {
-                self.map.remove(&old);
+            if let Some((op, ob, ow, oh)) = self.order.pop_front() {
+                if let Some(inner) = self.map.get_mut(&op) {
+                    inner.remove(&(ob, ow, oh));
+                    if inner.is_empty() {
+                        self.map.remove(&op);
+                    }
+                }
             }
         }
-        self.order.push_back(key.clone());
-        self.map.insert(key, bytes);
+        self.order.push_back((path.clone(), bucket, pw, ph));
+        self.map.entry(path).or_default().insert(sub, bytes);
     }
 
     pub(crate) fn clear(&mut self) {
@@ -108,6 +114,7 @@ pub(crate) struct PreviewStreamSlot {
     speed: f64,
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
+    pause_cv: Arc<(Mutex<()>, Condvar)>,
     last_bucket: Arc<AtomicI64>,
     paused_since: Option<Instant>,
 }
@@ -194,7 +201,9 @@ impl PreviewWorker {
                 .any(|(p, b, _, w, h)| p == path && *b == bucket && *w == pw && *h == ph)
             {
                 while q.len() >= 6 {
-                    q.pop_front();
+                    if let Some((dp, db, _, dw, dh)) = q.pop_front() {
+                        self.in_flight.retain(|k| !(k.0 == dp && k.1 == db && k.2 == dw && k.3 == dh));
+                    }
                 }
                 q.push_back((path.clone(), bucket, src_time, pw, ph));
                 cvar.notify_one();
@@ -240,9 +249,11 @@ impl PreviewWorker {
             if keep {
                 slot.paused.store(false, Ordering::Relaxed);
                 slot.paused_since = None;
+                slot.pause_cv.1.notify_all();
             } else {
                 slot.stop.store(true, Ordering::Relaxed);
                 slot.paused.store(false, Ordering::Relaxed);
+                slot.pause_cv.1.notify_all();
             }
             keep
         });
@@ -277,6 +288,7 @@ impl PreviewWorker {
             if expired {
                 slot.stop.store(true, Ordering::Relaxed);
                 slot.paused.store(false, Ordering::Relaxed);
+                slot.pause_cv.1.notify_all();
             }
             !expired
         });
@@ -296,6 +308,7 @@ impl PreviewWorker {
     ) {
         let stop = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
+        let pause_cv = Arc::new((Mutex::new(()), Condvar::new()));
         let fps = fps.clamp(1, 120);
         let start_bucket = (src_time * fps as f64).round() as i64;
         let last_bucket = Arc::new(AtomicI64::new(start_bucket));
@@ -309,6 +322,7 @@ impl PreviewWorker {
                 speed: speed.clamp(0.1, 8.0),
                 stop: stop.clone(),
                 paused: paused.clone(),
+                pause_cv: pause_cv.clone(),
                 last_bucket: last_bucket.clone(),
                 paused_since: None,
             },
@@ -372,9 +386,12 @@ impl PreviewWorker {
             while !stop.load(Ordering::Relaxed) {
                 if paused.load(Ordering::Relaxed) {
                     let p_start = Instant::now();
+                    let (ref lock, ref cv) = *pause_cv;
+                    let mut g = lock.lock().unwrap();
                     while paused.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
-                        std::thread::sleep(Duration::from_millis(10));
+                        g = cv.wait_timeout(g, Duration::from_millis(100)).unwrap().0;
                     }
+                    drop(g);
                     if stream_t0.is_some() {
                         paused_accum += p_start.elapsed();
                     }
@@ -391,9 +408,12 @@ impl PreviewWorker {
                 while !stop.load(Ordering::Relaxed) {
                     if paused.load(Ordering::Relaxed) {
                         let p_start = Instant::now();
+                        let (ref lock, ref cv) = *pause_cv;
+                        let mut g = lock.lock().unwrap();
                         while paused.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
-                            std::thread::sleep(Duration::from_millis(10));
+                            g = cv.wait_timeout(g, Duration::from_millis(100)).unwrap().0;
                         }
+                        drop(g);
                         paused_accum += p_start.elapsed();
                         continue;
                     }
@@ -426,6 +446,7 @@ impl PreviewWorker {
     pub(crate) fn stop_stream(&mut self) {
         for (_, slot) in self.streams.drain() {
             slot.stop.store(true, Ordering::Relaxed);
+            slot.pause_cv.1.notify_all();
         }
     }
 

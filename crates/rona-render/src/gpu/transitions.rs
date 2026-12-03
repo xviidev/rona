@@ -279,16 +279,21 @@ impl GpuEngine {
                 resource: pool.scratch_a.as_entire_binding(),
             },
         ];
-        let entries_slice: &[wgpu::BindGroupEntry<'_>] = if has_src_a {
-            &bg_entries_5
+        let owned_bg = if std::ptr::eq(bgl, &self.pipelines.transition.0) && has_src_a {
+            None
         } else {
-            &bg_entries_5[..4]
+            let entries_slice: &[wgpu::BindGroupEntry<'_>] = if has_src_a {
+                &bg_entries_5
+            } else {
+                &bg_entries_5[..4]
+            };
+            Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("rona_accum_tr_bg"),
+                layout: bgl,
+                entries: entries_slice,
+            }))
         };
-        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rona_accum_tr_bg"),
-            layout: bgl,
-            entries: entries_slice,
-        });
+        let bg: &wgpu::BindGroup = owned_bg.as_ref().unwrap_or(&pool.bg_transition);
 
         let mut encoder = self
             .device
@@ -304,7 +309,7 @@ impl GpuEngine {
                 timestamp_writes: None,
             });
             pass.set_pipeline(pipe);
-            pass.set_bind_group(0, &bg, &[]);
+            pass.set_bind_group(0, bg, &[]);
             pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
         }
 

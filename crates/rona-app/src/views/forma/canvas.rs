@@ -62,6 +62,17 @@ fn cached_forma_font_bytes(workspace: &FormaWorkspace) -> Vec<Arc<Vec<u8>>> {
         .collect()
 }
 
+struct FormaHashWriter<'a>(&'a mut DefaultHasher);
+impl std::io::Write for FormaHashWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn page_visual_hash(
     page: &rona_core::Rona,
     pw: u32,
@@ -104,12 +115,8 @@ fn page_visual_hash(
         layer.placement.anchor_y.to_bits().hash(&mut hasher);
         layer.placement.width.map(f32::to_bits).hash(&mut hasher);
         layer.placement.height.map(f32::to_bits).hash(&mut hasher);
-        if let Ok(body_json) = serde_json::to_string(&layer.body) {
-            body_json.hash(&mut hasher);
-        }
-        if let Ok(style_json) = serde_json::to_string(&layer.style) {
-            style_json.hash(&mut hasher);
-        }
+        let _ = serde_json::to_writer(FormaHashWriter(&mut hasher), &layer.body);
+        let _ = serde_json::to_writer(FormaHashWriter(&mut hasher), &layer.style);
         if let RonaBody::Image {
             asset_id: Some(aid),
             ..
@@ -123,9 +130,7 @@ fn page_visual_hash(
     sorted_inputs.len().hash(&mut hasher);
     for (k, v) in sorted_inputs {
         k.hash(&mut hasher);
-        if let Ok(vj) = serde_json::to_string(v) {
-            vj.hash(&mut hasher);
-        }
+        let _ = serde_json::to_writer(FormaHashWriter(&mut hasher), v);
     }
     hasher.finish()
 }
@@ -216,7 +221,7 @@ fn resolve_page_thumbnail(
         }
         let font_bufs = font_bufs_opt.get_or_insert_with(|| cached_forma_font_bytes(workspace));
         let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
-        let plan = rona_core::evaluate_rona(page, 0.0, eff_inputs);
+        let plan = rona_core::evaluate_rona_with_input_defs(page, 0.0, eff_inputs, &workspace.root.inputs);
         let assets_store = rona_render::AssetStore::empty()
             .with_elements(elements)
             .with_asset_paths(asset_paths)
@@ -247,7 +252,7 @@ fn resolve_page_thumbnail(
 
     let font_bufs = font_bufs_opt.get_or_insert_with(|| cached_forma_font_bytes(workspace));
     let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
-    let plan = rona_core::evaluate_rona(page, 0.0, eff_inputs);
+    let plan = rona_core::evaluate_rona_with_input_defs(page, 0.0, eff_inputs, &workspace.root.inputs);
     let store = rona_render::AssetStore::empty()
         .with_elements(elements)
         .with_asset_paths(asset_paths)
@@ -369,7 +374,7 @@ pub fn show_page_strip(
                                 ui_state.active_tool = FormaCanvasTool::Select;
                                 ui_state.node_edit_layer_id = None;
                                 ui_state.node_edit_nodes.clear();
-                                ui_state.node_edit_selected = None;
+                                ui_state.node_edit_selected.clear();
                             } else if workspace.selected_layer_id.is_some() {
                                 ui_state.active_tool = FormaCanvasTool::NodeEdit;
                                 ui_state.pen_nodes.clear();
@@ -567,6 +572,9 @@ pub fn show_page_strip(
                                 Vec2::new(card_w, card_h),
                                 egui::Sense::click(),
                             );
+                            if !ui.is_rect_visible(rect) {
+                                continue;
+                            }
                             let ptr_in = ui.rect_contains_pointer(rect);
                             let hovered = resp.hovered() || ptr_in;
                             let hover_t = ui.ctx().animate_bool(resp.id, hovered);
@@ -821,43 +829,15 @@ fn sample_cubic(p0: Pos2, c1: Pos2, c2: Pos2, p3: Pos2, steps: usize) -> Vec<Pos
     out
 }
 
-fn build_svg_path_and_bounds(
+fn compute_corner_fillets(
     nodes: &[FormaPenNode],
     closed: bool,
-) -> Option<(String, f32, f32, f32, f32)> {
-    if nodes.len() < 2 {
-        return None;
-    }
-    let mut min_x = f32::INFINITY;
-    let mut min_y = f32::INFINITY;
-    let mut max_x = f32::NEG_INFINITY;
-    let mut max_y = f32::NEG_INFINITY;
-
-    let mut include_pt = |x: f32, y: f32| {
-        min_x = min_x.min(x);
-        min_y = min_y.min(y);
-        max_x = max_x.max(x);
-        max_y = max_y.max(y);
-    };
-
-    for n in nodes {
-        include_pt(n.pos[0], n.pos[1]);
-        if let Some(hi) = n.handle_in {
-            include_pt(n.pos[0] + hi[0], n.pos[1] + hi[1]);
-        }
-        if let Some(ho) = n.handle_out {
-            include_pt(n.pos[0] + ho[0], n.pos[1] + ho[1]);
-        }
-    }
-
-    let cx = (min_x + max_x) * 0.5;
-    let cy = (min_y + max_y) * 0.5;
-    let w = (max_x - min_x).max(16.0);
-    let h = (max_y - min_y).max(16.0);
-
-    // Hitung titik awal/akhir sudut melengkung (Live Corners ala Illustrator) untuk vertex tajam dengan corner_radius > 0
+) -> Vec<Option<([f32; 2], [f32; 2])>> {
     let n_len = nodes.len();
     let mut corner_fillet: Vec<Option<([f32; 2], [f32; 2])>> = vec![None; n_len];
+    if n_len < 3 {
+        return corner_fillet;
+    }
     for i in 0..n_len {
         let node = &nodes[i];
         if node.corner_radius <= 0.5 || node.handle_in.is_some() || node.handle_out.is_some() {
@@ -893,6 +873,64 @@ fn build_svg_path_and_bounds(
         ];
         corner_fillet[i] = Some((p_before, p_after));
     }
+    corner_fillet
+}
+
+fn node_max_corner_radius(nodes: &[FormaPenNode], idx: usize, closed: bool) -> f32 {
+    let n_len = nodes.len();
+    if n_len < 3 || idx >= n_len || (!closed && (idx == 0 || idx + 1 == n_len)) {
+        return 0.0;
+    }
+    let n = &nodes[idx];
+    if n.handle_in.is_some() || n.handle_out.is_some() {
+        return 0.0;
+    }
+    let prev = &nodes[(idx + n_len - 1) % n_len];
+    let next = &nodes[(idx + 1) % n_len];
+    if prev.handle_out.is_some() || next.handle_in.is_some() {
+        return 0.0;
+    }
+    let l1 = ((prev.pos[0] - n.pos[0]).hypot(prev.pos[1] - n.pos[1])).max(0.0);
+    let l2 = ((next.pos[0] - n.pos[0]).hypot(next.pos[1] - n.pos[1])).max(0.0);
+    (l1.min(l2) * 0.48).max(0.0)
+}
+
+fn build_svg_path_and_bounds(
+    nodes: &[FormaPenNode],
+    closed: bool,
+) -> Option<(String, f32, f32, f32, f32)> {
+    if nodes.len() < 2 {
+        return None;
+    }
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+
+    let mut include_pt = |x: f32, y: f32| {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    };
+
+    for n in nodes {
+        include_pt(n.pos[0], n.pos[1]);
+        if let Some(hi) = n.handle_in {
+            include_pt(n.pos[0] + hi[0], n.pos[1] + hi[1]);
+        }
+        if let Some(ho) = n.handle_out {
+            include_pt(n.pos[0] + ho[0], n.pos[1] + ho[1]);
+        }
+    }
+
+    let cx = (min_x + max_x) * 0.5;
+    let cy = (min_y + max_y) * 0.5;
+    let w = (max_x - min_x).max(16.0);
+    let h = (max_y - min_y).max(16.0);
+
+    let n_len = nodes.len();
+    let corner_fillet = compute_corner_fillets(nodes, closed);
 
     let start_pt = corner_fillet[0].map(|(_, pa)| pa).unwrap_or(nodes[0].pos);
     let mut d = format!("M {:.2} {:.2}", start_pt[0] - cx, start_pt[1] - cy);
@@ -986,24 +1024,28 @@ fn extract_editable_nodes(layer: &rona_core::Rona) -> Option<(Vec<FormaPenNode>,
                     handle_in: None,
                     handle_out: None,
                     corner_radius: corner_radius[0],
+                    broken_handles: false,
                 },
                 FormaPenNode {
                     pos: xf(hw, -hh),
                     handle_in: None,
                     handle_out: None,
                     corner_radius: corner_radius[1],
+                    broken_handles: false,
                 },
                 FormaPenNode {
                     pos: xf(hw, hh),
                     handle_in: None,
                     handle_out: None,
                     corner_radius: corner_radius[2],
+                    broken_handles: false,
                 },
                 FormaPenNode {
                     pos: xf(-hw, hh),
                     handle_in: None,
                     handle_out: None,
                     corner_radius: corner_radius[3],
+                    broken_handles: false,
                 },
             ];
             Some((nodes, true))
@@ -1018,6 +1060,7 @@ fn extract_editable_nodes(layer: &rona_core::Rona) -> Option<(Vec<FormaPenNode>,
                     handle_in: None,
                     handle_out: None,
                     corner_radius: 0.0,
+                    broken_handles: false,
                 });
             }
             Some((nodes, true))
@@ -1031,24 +1074,28 @@ fn extract_editable_nodes(layer: &rona_core::Rona) -> Option<(Vec<FormaPenNode>,
                     handle_in: Some(xf_vec(-k, 0.0)),
                     handle_out: Some(xf_vec(k, 0.0)),
                     corner_radius: 0.0,
+                    broken_handles: false,
                 },
                 FormaPenNode {
                     pos: xf(r, 0.0),
                     handle_in: Some(xf_vec(0.0, -k)),
                     handle_out: Some(xf_vec(0.0, k)),
                     corner_radius: 0.0,
+                    broken_handles: false,
                 },
                 FormaPenNode {
                     pos: xf(0.0, r),
                     handle_in: Some(xf_vec(k, 0.0)),
                     handle_out: Some(xf_vec(-k, 0.0)),
                     corner_radius: 0.0,
+                    broken_handles: false,
                 },
                 FormaPenNode {
                     pos: xf(-r, 0.0),
                     handle_in: Some(xf_vec(0.0, k)),
                     handle_out: Some(xf_vec(0.0, -k)),
                     corner_radius: 0.0,
+                    broken_handles: false,
                 },
             ];
             Some((nodes, true))
@@ -1062,24 +1109,28 @@ fn extract_editable_nodes(layer: &rona_core::Rona) -> Option<(Vec<FormaPenNode>,
                     handle_in: Some(xf_vec(-kx, 0.0)),
                     handle_out: Some(xf_vec(kx, 0.0)),
                     corner_radius: 0.0,
+                    broken_handles: false,
                 },
                 FormaPenNode {
                     pos: xf(*rx, 0.0),
                     handle_in: Some(xf_vec(0.0, -ky)),
                     handle_out: Some(xf_vec(0.0, ky)),
                     corner_radius: 0.0,
+                    broken_handles: false,
                 },
                 FormaPenNode {
                     pos: xf(0.0, *ry),
                     handle_in: Some(xf_vec(kx, 0.0)),
                     handle_out: Some(xf_vec(-kx, 0.0)),
                     corner_radius: 0.0,
+                    broken_handles: false,
                 },
                 FormaPenNode {
                     pos: xf(-*rx, 0.0),
                     handle_in: Some(xf_vec(0.0, ky)),
                     handle_out: Some(xf_vec(0.0, -ky)),
                     corner_radius: 0.0,
+                    broken_handles: false,
                 },
             ];
             Some((nodes, true))
@@ -1108,6 +1159,7 @@ fn extract_editable_nodes(layer: &rona_core::Rona) -> Option<(Vec<FormaPenNode>,
                                     handle_in: None,
                                     handle_out: None,
                                     corner_radius: 0.0,
+                                    broken_handles: false,
                                 });
                             }
                             i += 3;
@@ -1152,6 +1204,7 @@ fn extract_editable_nodes(layer: &rona_core::Rona) -> Option<(Vec<FormaPenNode>,
                                         handle_in: hi,
                                         handle_out: None,
                                         corner_radius: 0.0,
+                                        broken_handles: false,
                                     });
                                 }
                             }
@@ -1327,7 +1380,16 @@ pub fn show(
         .unwrap_or_default();
 
     let _ = media_items;
-    let (rw, rh) = preview_render_size(pw, ph);
+    let (rw, rh) = if drag.layer_id.is_some() {
+        let longest = pw.max(ph).max(1) as f32;
+        let s = (1280.0 / longest).min(1.0);
+        (
+            (pw as f32 * s).round().max(1.0) as u32,
+            (ph as f32 * s).round().max(1.0) as u32,
+        )
+    } else {
+        preview_render_size(pw, ph)
+    };
     let asset_paths: Arc<HashMap<Uuid, PathBuf>> = ui
         .ctx()
         .data(|d| d.get_temp::<Arc<HashMap<Uuid, PathBuf>>>(egui::Id::unique("rona_asset_paths")))
@@ -1370,9 +1432,14 @@ pub fn show(
         });
 
     let zero_copy_tex_id = gpu_preview_opt.and_then(|gpu| {
+        if let Ok(guard) = gpu.lock() {
+            if let Some((tex_id, _, _)) = guard.get_cached_slot("forma_page", page_hash, rw, rh) {
+                return Some(tex_id);
+            }
+        }
         let font_bufs = font_bufs_opt.get_or_insert_with(|| cached_forma_font_bytes(workspace));
         let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
-        let plan = rona_core::evaluate_rona(page, 0.0, &eff_inputs);
+        let plan = rona_core::evaluate_rona_with_input_defs(page, 0.0, &eff_inputs, &workspace.root.inputs);
         let assets_store = rona_render::AssetStore::empty()
             .with_elements(elements)
             .with_asset_paths(&asset_paths)
@@ -1410,7 +1477,7 @@ pub fn show(
         if needs_render {
             let font_bufs = font_bufs_opt.get_or_insert_with(|| cached_forma_font_bytes(workspace));
             let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
-            let plan = rona_core::evaluate_rona(page, 0.0, &eff_inputs);
+            let plan = rona_core::evaluate_rona_with_input_defs(page, 0.0, &eff_inputs, &workspace.root.inputs);
             let store = rona_render::AssetStore::empty()
                 .with_elements(elements)
                 .with_asset_paths(&asset_paths)
@@ -1633,6 +1700,7 @@ pub fn show(
                             handle_in: None,
                             handle_out: None,
                             corner_radius: 0.0,
+                            broken_handles: false,
                         });
                         ui_state.pen_redo_nodes.clear();
                     }
@@ -1689,6 +1757,7 @@ pub fn show(
                             handle_in: None,
                             handle_out: None,
                             corner_radius: 0.0,
+                            broken_handles: false,
                         });
                         ui_state.pen_redo_nodes.clear();
                     }
@@ -1824,7 +1893,7 @@ pub fn show(
                     ui_state.node_edit_layer_id = Some(layer.id);
                     ui_state.node_edit_nodes = nodes;
                     ui_state.node_edit_closed = closed;
-                    ui_state.node_edit_selected = None;
+                    ui_state.node_edit_selected.clear();
                 } else {
                     ui_state.active_tool = FormaCanvasTool::Select;
                 }
@@ -1833,35 +1902,47 @@ pub fn show(
             ui_state.active_tool = FormaCanvasTool::Select;
             ui_state.node_edit_layer_id = None;
             ui_state.node_edit_nodes.clear();
+            ui_state.node_edit_selected.clear();
         }
 
         if ui_state.active_tool == FormaCanvasTool::NodeEdit && !ui_state.node_edit_nodes.is_empty() {
             let mut nodes_changed = false;
             let mut node_hud: Option<(Pos2, String)> = None;
             let alt_down = ui.input(|i| i.modifiers.alt);
+            let shift_down = ui.input(|i| i.modifiers.shift);
+
+            let total_n = ui_state.node_edit_nodes.len();
+            ui_state.node_edit_selected.retain(|&i| i < total_n);
 
             if !ui.ctx().egui_wants_keyboard_input() {
                 if ui.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter)) {
                     ui_state.active_tool = FormaCanvasTool::Select;
                     ui_state.node_edit_layer_id = None;
                     ui_state.node_edit_nodes.clear();
-                    ui_state.node_edit_selected = None;
+                    ui_state.node_edit_selected.clear();
+                } else if ui.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::A)) {
+                    ui_state.node_edit_selected = (0..ui_state.node_edit_nodes.len()).collect();
                 } else if ui.input(|i| {
                     i.key_pressed(egui::Key::Backspace) || i.key_pressed(egui::Key::Delete)
                 }) {
-                    if let Some(sel_i) = ui_state.node_edit_selected {
-                        if ui_state.node_edit_nodes.len() > 2 && sel_i < ui_state.node_edit_nodes.len() {
-                            ui_state.node_edit_nodes.remove(sel_i);
-                            ui_state.node_edit_selected = None;
-                            nodes_changed = true;
+                    if !ui_state.node_edit_selected.is_empty() {
+                        let mut to_del = ui_state.node_edit_selected.clone();
+                        to_del.sort_unstable();
+                        to_del.dedup();
+                        for &del_i in to_del.iter().rev() {
+                            if ui_state.node_edit_nodes.len() > 2 && del_i < ui_state.node_edit_nodes.len() {
+                                ui_state.node_edit_nodes.remove(del_i);
+                                nodes_changed = true;
+                            }
                         }
+                        ui_state.node_edit_selected.clear();
                     }
                 }
             }
 
             let ne_drag_id = ui.scope_id().with("forma_node_edit_drag");
-            let mut active_drag: Option<(usize, u8)> =
-                ui.ctx().data(|d| d.get_temp::<Option<(usize, u8)>>(ne_drag_id)).flatten();
+            let mut active_drag: Option<(usize, u8, [f32; 2])> =
+                ui.ctx().data(|d| d.get_temp::<Option<(usize, u8, [f32; 2])>>(ne_drag_id)).flatten();
 
             let stroke_col = theme::FORMA_INK;
             let handle_col = Color32::from_rgb(0x38, 0xbd, 0xf8);
@@ -1869,13 +1950,17 @@ pub fn show(
             let n_len = ui_state.node_edit_nodes.len();
             let closed = ui_state.node_edit_closed;
 
+            let fillets = compute_corner_fillets(&ui_state.node_edit_nodes, closed);
+            const KAPPA_WF: f32 = 0.552_284_8;
             let seg_count = if closed { n_len } else { n_len.saturating_sub(1) };
             let mut insert_at: Option<(usize, [f32; 2])> = None;
             for i in 0..seg_count {
                 let a = ui_state.node_edit_nodes[i];
-                let b = ui_state.node_edit_nodes[(i + 1) % n_len];
-                let p0 = to_screen(a.pos);
-                let p3 = to_screen(b.pos);
+                let b_idx = (i + 1) % n_len;
+                let b = ui_state.node_edit_nodes[b_idx];
+                let p0 = to_screen(fillets[i].map(|(_, pa)| pa).unwrap_or(a.pos));
+                let p3_end = fillets[b_idx].map(|(pb, _)| pb).unwrap_or(b.pos);
+                let p3 = to_screen(p3_end);
                 let mid = if a.handle_out.is_some() || b.handle_in.is_some() {
                     let c1 = a
                         .handle_out
@@ -1891,10 +1976,22 @@ pub fn show(
                     m
                 } else {
                     painter.line_segment([p0, p3], Stroke::new(1.5, stroke_col));
+                    if let Some((pb, pa)) = fillets[b_idx] {
+                        let c1 = to_screen([
+                            pb[0] + (b.pos[0] - pb[0]) * KAPPA_WF,
+                            pb[1] + (b.pos[1] - pb[1]) * KAPPA_WF,
+                        ]);
+                        let c2 = to_screen([
+                            pa[0] + (b.pos[0] - pa[0]) * KAPPA_WF,
+                            pa[1] + (b.pos[1] - pa[1]) * KAPPA_WF,
+                        ]);
+                        let fpts = sample_cubic(to_screen(pb), c1, c2, to_screen(pa), 12);
+                        painter.add(egui::Shape::line(fpts, Stroke::new(1.6, corner_col)));
+                    }
                     Pos2::new((p0.x + p3.x) * 0.5, (p0.y + p3.y) * 0.5)
                 };
 
-                let mid_rect = egui::Rect::from_center_size(mid, Vec2::splat(10.0));
+                let mid_rect = egui::Rect::from_center_size(mid, Vec2::splat(11.0));
                 let mid_resp = ui.interact(
                     mid_rect,
                     ui.scope_id().with(("forma_ne_mid", i)),
@@ -1918,9 +2015,10 @@ pub fn show(
                         handle_in: None,
                         handle_out: None,
                         corner_radius: 0.0,
+                        broken_handles: false,
                     },
                 );
-                ui_state.node_edit_selected = Some(idx);
+                ui_state.node_edit_selected = vec![idx];
                 nodes_changed = true;
             }
 
@@ -1928,14 +2026,14 @@ pub fn show(
             for idx in 0..cur_len {
                 let n = ui_state.node_edit_nodes[idx];
                 let sp = to_screen(n.pos);
-                let is_sel = ui_state.node_edit_selected == Some(idx);
+                let is_sel = ui_state.node_edit_selected.contains(&idx);
 
                 if let Some(hi) = n.handle_in {
                     let hp = to_screen([n.pos[0] + hi[0], n.pos[1] + hi[1]]);
                     painter.line_segment([sp, hp], Stroke::new(1.0, handle_col));
-                    painter.circle(hp, 3.8, handle_col, Stroke::new(1.0, Color32::WHITE));
+                    painter.circle(hp, 4.0, handle_col, Stroke::new(1.0, Color32::WHITE));
                     let h_resp = ui.interact(
-                        egui::Rect::from_center_size(hp, Vec2::splat(14.0)),
+                        egui::Rect::from_center_size(hp, Vec2::splat(16.0)),
                         ui.scope_id().with(("forma_ne_hi", idx)),
                         egui::Sense::drag(),
                     );
@@ -1943,16 +2041,22 @@ pub fn show(
                         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                     }
                     if h_resp.drag_started() {
-                        active_drag = Some((idx, 1));
-                        ui_state.node_edit_selected = Some(idx);
+                        let c = h_resp.interact_pointer_pos().map(to_canvas).unwrap_or(n.pos);
+                        active_drag = Some((idx, 1, c));
+                        if !is_sel {
+                            ui_state.node_edit_selected = vec![idx];
+                        }
                     }
-                    if h_resp.dragged() && active_drag == Some((idx, 1)) {
+                    if h_resp.dragged() && matches!(active_drag, Some((d_i, 1, _)) if d_i == idx) {
                         if let Some(p) = h_resp.interact_pointer_pos() {
                             let c = to_canvas(p);
                             let dx = c[0] - ui_state.node_edit_nodes[idx].pos[0];
                             let dy = c[1] - ui_state.node_edit_nodes[idx].pos[1];
                             ui_state.node_edit_nodes[idx].handle_in = Some([dx, dy]);
-                            if !alt_down {
+                            if alt_down {
+                                ui_state.node_edit_nodes[idx].broken_handles = true;
+                            }
+                            if !alt_down && !ui_state.node_edit_nodes[idx].broken_handles {
                                 ui_state.node_edit_nodes[idx].handle_out = Some([-dx, -dy]);
                             }
                             nodes_changed = true;
@@ -1966,9 +2070,9 @@ pub fn show(
                 if let Some(ho) = n.handle_out {
                     let hp = to_screen([n.pos[0] + ho[0], n.pos[1] + ho[1]]);
                     painter.line_segment([sp, hp], Stroke::new(1.0, handle_col));
-                    painter.circle(hp, 3.8, handle_col, Stroke::new(1.0, Color32::WHITE));
+                    painter.circle(hp, 4.0, handle_col, Stroke::new(1.0, Color32::WHITE));
                     let h_resp = ui.interact(
-                        egui::Rect::from_center_size(hp, Vec2::splat(14.0)),
+                        egui::Rect::from_center_size(hp, Vec2::splat(16.0)),
                         ui.scope_id().with(("forma_ne_ho", idx)),
                         egui::Sense::drag(),
                     );
@@ -1976,16 +2080,22 @@ pub fn show(
                         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                     }
                     if h_resp.drag_started() {
-                        active_drag = Some((idx, 2));
-                        ui_state.node_edit_selected = Some(idx);
+                        let c = h_resp.interact_pointer_pos().map(to_canvas).unwrap_or(n.pos);
+                        active_drag = Some((idx, 2, c));
+                        if !is_sel {
+                            ui_state.node_edit_selected = vec![idx];
+                        }
                     }
-                    if h_resp.dragged() && active_drag == Some((idx, 2)) {
+                    if h_resp.dragged() && matches!(active_drag, Some((d_i, 2, _)) if d_i == idx) {
                         if let Some(p) = h_resp.interact_pointer_pos() {
                             let c = to_canvas(p);
                             let dx = c[0] - ui_state.node_edit_nodes[idx].pos[0];
                             let dy = c[1] - ui_state.node_edit_nodes[idx].pos[1];
                             ui_state.node_edit_nodes[idx].handle_out = Some([dx, dy]);
-                            if !alt_down {
+                            if alt_down {
+                                ui_state.node_edit_nodes[idx].broken_handles = true;
+                            }
+                            if !alt_down && !ui_state.node_edit_nodes[idx].broken_handles {
                                 ui_state.node_edit_nodes[idx].handle_in = Some([-dx, -dy]);
                             }
                             nodes_changed = true;
@@ -1996,10 +2106,124 @@ pub fn show(
                     }
                 }
 
-                let is_sharp_corner = n.handle_in.is_none()
-                    && n.handle_out.is_none()
-                    && (closed || (idx > 0 && idx + 1 < cur_len));
-                if is_sharp_corner && cur_len >= 3 {
+                let a_resp = ui.interact(
+                    egui::Rect::from_center_size(sp, Vec2::splat(15.0)),
+                    ui.scope_id().with(("forma_ne_pt", idx)),
+                    egui::Sense::click_and_drag(),
+                );
+                if a_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
+                }
+                if a_resp.double_clicked() {
+                    let targets: Vec<usize> = if ui_state.node_edit_selected.contains(&idx) {
+                        ui_state.node_edit_selected.clone()
+                    } else {
+                        ui_state.node_edit_selected = vec![idx];
+                        vec![idx]
+                    };
+                    for t_i in targets {
+                        if t_i >= cur_len {
+                            continue;
+                        }
+                        if ui_state.node_edit_nodes[t_i].handle_in.is_some()
+                            || ui_state.node_edit_nodes[t_i].handle_out.is_some()
+                        {
+                            ui_state.node_edit_nodes[t_i].handle_in = None;
+                            ui_state.node_edit_nodes[t_i].handle_out = None;
+                            ui_state.node_edit_nodes[t_i].broken_handles = false;
+                        } else {
+                            let prev = ui_state.node_edit_nodes[(t_i + cur_len - 1) % cur_len].pos;
+                            let next = ui_state.node_edit_nodes[(t_i + 1) % cur_len].pos;
+                            let tx = (next[0] - prev[0]) * 0.18;
+                            let ty = (next[1] - prev[1]) * 0.18;
+                            ui_state.node_edit_nodes[t_i].handle_in = Some([-tx, -ty]);
+                            ui_state.node_edit_nodes[t_i].handle_out = Some([tx, ty]);
+                            ui_state.node_edit_nodes[t_i].corner_radius = 0.0;
+                            ui_state.node_edit_nodes[t_i].broken_handles = false;
+                        }
+                    }
+                    nodes_changed = true;
+                } else if a_resp.clicked() {
+                    if shift_down {
+                        if let Some(pos) = ui_state.node_edit_selected.iter().position(|&s| s == idx) {
+                            ui_state.node_edit_selected.remove(pos);
+                        } else {
+                            ui_state.node_edit_selected.push(idx);
+                        }
+                    } else {
+                        ui_state.node_edit_selected = vec![idx];
+                    }
+                    if alt_down {
+                        if ui_state.node_edit_nodes[idx].handle_in.is_some()
+                            || ui_state.node_edit_nodes[idx].handle_out.is_some()
+                        {
+                            ui_state.node_edit_nodes[idx].handle_in = None;
+                            ui_state.node_edit_nodes[idx].handle_out = None;
+                            ui_state.node_edit_nodes[idx].broken_handles = false;
+                        } else {
+                            let prev = ui_state.node_edit_nodes[(idx + cur_len - 1) % cur_len].pos;
+                            let next = ui_state.node_edit_nodes[(idx + 1) % cur_len].pos;
+                            let tx = (next[0] - prev[0]) * 0.18;
+                            let ty = (next[1] - prev[1]) * 0.18;
+                            ui_state.node_edit_nodes[idx].handle_in = Some([-tx, -ty]);
+                            ui_state.node_edit_nodes[idx].handle_out = Some([tx, ty]);
+                            ui_state.node_edit_nodes[idx].corner_radius = 0.0;
+                            ui_state.node_edit_nodes[idx].broken_handles = false;
+                        }
+                        nodes_changed = true;
+                    }
+                }
+                if a_resp.drag_started() {
+                    let start_c = a_resp.interact_pointer_pos().map(to_canvas).unwrap_or(n.pos);
+                    if !ui_state.node_edit_selected.contains(&idx) {
+                        if shift_down {
+                            ui_state.node_edit_selected.push(idx);
+                        } else {
+                            ui_state.node_edit_selected = vec![idx];
+                        }
+                    }
+                    active_drag = Some((idx, 0, start_c));
+                }
+                if a_resp.dragged() {
+                    if let Some((d_i, 0, last_c)) = active_drag {
+                        if d_i == idx {
+                            if let Some(p) = a_resp.interact_pointer_pos() {
+                                let cur_c = to_canvas(p);
+                                let dx = cur_c[0] - last_c[0];
+                                let dy = cur_c[1] - last_c[1];
+                                if dx.abs() > 1e-4 || dy.abs() > 1e-4 {
+                                    let move_ids = if ui_state.node_edit_selected.contains(&idx) {
+                                        ui_state.node_edit_selected.clone()
+                                    } else {
+                                        vec![idx]
+                                    };
+                                    for m_i in move_ids {
+                                        if m_i < ui_state.node_edit_nodes.len() {
+                                            ui_state.node_edit_nodes[m_i].pos[0] += dx;
+                                            ui_state.node_edit_nodes[m_i].pos[1] += dy;
+                                        }
+                                    }
+                                    active_drag = Some((idx, 0, cur_c));
+                                    let pos = ui_state.node_edit_nodes[idx].pos;
+                                    let sel_cnt = ui_state.node_edit_selected.len();
+                                    let hud_txt = if sel_cnt > 1 {
+                                        format!("{} titik  ({:.0}, {:.0})", sel_cnt, pos[0], pos[1])
+                                    } else {
+                                        format!("X: {:.0}  Y: {:.0}", pos[0], pos[1])
+                                    };
+                                    node_hud = Some((sp + Vec2::new(0.0, -20.0), hud_txt));
+                                    nodes_changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if a_resp.drag_stopped() {
+                    active_drag = None;
+                }
+
+                let max_r = node_max_corner_radius(&ui_state.node_edit_nodes, idx, closed);
+                if max_r > 1.0 {
                     let prev = ui_state.node_edit_nodes[(idx + cur_len - 1) % cur_len].pos;
                     let next = ui_state.node_edit_nodes[(idx + 1) % cur_len].pos;
                     let v1 = [prev[0] - n.pos[0], prev[1] - n.pos[1]];
@@ -2009,18 +2233,20 @@ pub fn show(
                     let bx = v1[0] / l1 + v2[0] / l2;
                     let by = v1[1] / l1 + v2[1] / l2;
                     let blen = (bx * bx + by * by).sqrt();
-                    if blen > 0.15 {
+                    if blen > 0.12 {
                         let ux = bx / blen;
                         let uy = by / blen;
-                        let offset_canvas = (18.0 / scale_px.max(0.25)) + n.corner_radius * 0.85;
+                        let base_off = (18.0 / scale_px.max(0.25)).min(max_r * 0.65);
+                        let offset_canvas = (base_off + n.corner_radius * 0.75).min(max_r * 1.15);
                         let dot_pos = to_screen([
                             n.pos[0] + ux * offset_canvas,
                             n.pos[1] + uy * offset_canvas,
                         ]);
-                        painter.circle(dot_pos, 4.0, Color32::WHITE, Stroke::new(1.5, corner_col));
-                        painter.circle_filled(dot_pos, 1.5, corner_col);
+                        let dot_r = if is_sel || n.corner_radius > 0.5 { 4.5 } else { 3.6 };
+                        painter.circle(dot_pos, dot_r, Color32::WHITE, Stroke::new(1.5, corner_col));
+                        painter.circle_filled(dot_pos, 1.8, corner_col);
                         let c_resp = ui.interact(
-                            egui::Rect::from_center_size(dot_pos, Vec2::splat(14.0)),
+                            egui::Rect::from_center_size(dot_pos, Vec2::splat(16.0)),
                             ui.scope_id().with(("forma_ne_rad", idx)),
                             egui::Sense::drag(),
                         );
@@ -2028,20 +2254,36 @@ pub fn show(
                             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
                         }
                         if c_resp.drag_started() {
-                            active_drag = Some((idx, 3));
-                            ui_state.node_edit_selected = Some(idx);
+                            let start_c = c_resp.interact_pointer_pos().map(to_canvas).unwrap_or(n.pos);
+                            active_drag = Some((idx, 3, start_c));
+                            if !ui_state.node_edit_selected.contains(&idx) {
+                                ui_state.node_edit_selected = vec![idx];
+                            }
                         }
-                        if c_resp.dragged() && active_drag == Some((idx, 3)) {
+                        if c_resp.dragged() && matches!(active_drag, Some((d_i, 3, _)) if d_i == idx) {
                             if let Some(p) = c_resp.interact_pointer_pos() {
                                 let c = to_canvas(p);
                                 let proj = (c[0] - n.pos[0]) * ux + (c[1] - n.pos[1]) * uy;
-                                let max_r = l1.min(l2) * 0.48;
-                                let new_r = (proj - (14.0 / scale_px.max(0.25))).clamp(0.0, max_r);
-                                ui_state.node_edit_nodes[idx].corner_radius = new_r;
-                                node_hud = Some((
-                                    dot_pos + Vec2::new(0.0, -18.0),
-                                    format!("Radius: {:.0}px", new_r),
-                                ));
+                                let new_r = (proj - base_off * 0.85).clamp(0.0, max_r);
+                                let targets: Vec<usize> = if ui_state.node_edit_selected.contains(&idx) {
+                                    ui_state.node_edit_selected.clone()
+                                } else {
+                                    vec![idx]
+                                };
+                                let mut applied_cnt = 0usize;
+                                for t_i in targets {
+                                    let t_max = node_max_corner_radius(&ui_state.node_edit_nodes, t_i, closed);
+                                    if t_max > 1.0 {
+                                        ui_state.node_edit_nodes[t_i].corner_radius = new_r.min(t_max);
+                                        applied_cnt += 1;
+                                    }
+                                }
+                                let hud_lbl = if applied_cnt > 1 {
+                                    format!("Radius: {:.0}px ({} sudut)", new_r, applied_cnt)
+                                } else {
+                                    format!("Radius: {:.0}px", new_r)
+                                };
+                                node_hud = Some((dot_pos + Vec2::new(0.0, -20.0), hud_lbl));
                                 nodes_changed = true;
                             }
                         }
@@ -2051,68 +2293,200 @@ pub fn show(
                     }
                 }
 
-                let a_resp = ui.interact(
-                    egui::Rect::from_center_size(sp, Vec2::splat(14.0)),
-                    ui.scope_id().with(("forma_ne_pt", idx)),
-                    egui::Sense::click_and_drag(),
-                );
-                if a_resp.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
-                }
-                if a_resp.clicked() {
-                    ui_state.node_edit_selected = Some(idx);
-                    if alt_down {
-                        if ui_state.node_edit_nodes[idx].handle_in.is_some()
-                            || ui_state.node_edit_nodes[idx].handle_out.is_some()
-                        {
-                            ui_state.node_edit_nodes[idx].handle_in = None;
-                            ui_state.node_edit_nodes[idx].handle_out = None;
-                        } else {
-                            let prev = ui_state.node_edit_nodes[(idx + cur_len - 1) % cur_len].pos;
-                            let next = ui_state.node_edit_nodes[(idx + 1) % cur_len].pos;
-                            let tx = (next[0] - prev[0]) * 0.18;
-                            let ty = (next[1] - prev[1]) * 0.18;
-                            ui_state.node_edit_nodes[idx].handle_in = Some([-tx, -ty]);
-                            ui_state.node_edit_nodes[idx].handle_out = Some([tx, ty]);
-                            ui_state.node_edit_nodes[idx].corner_radius = 0.0;
-                        }
-                        nodes_changed = true;
-                    }
-                }
-                if a_resp.drag_started() {
-                    active_drag = Some((idx, 0));
-                    ui_state.node_edit_selected = Some(idx);
-                }
-                if a_resp.dragged() && active_drag == Some((idx, 0)) {
-                    if let Some(p) = a_resp.interact_pointer_pos() {
-                        ui_state.node_edit_nodes[idx].pos = to_canvas(p);
-                        let pos = ui_state.node_edit_nodes[idx].pos;
-                        node_hud = Some((
-                            sp + Vec2::new(0.0, -18.0),
-                            format!("X: {:.0}  Y: {:.0}", pos[0], pos[1]),
-                        ));
-                        nodes_changed = true;
-                    }
-                }
-                if a_resp.drag_stopped() {
-                    active_drag = None;
-                }
-
                 let fill_c = if is_sel { stroke_col } else { Color32::WHITE };
                 let ring_c = if is_sel { Color32::WHITE } else { stroke_col };
+                let hovered_pt = a_resp.hovered();
                 if n.handle_in.is_none() && n.handle_out.is_none() {
-                    let sq = egui::Rect::from_center_size(sp, Vec2::splat(8.5));
+                    let sz = if is_sel || hovered_pt { 9.5 } else { 8.0 };
+                    let sq = egui::Rect::from_center_size(sp, Vec2::splat(sz));
                     painter.rect(
                         sq,
                         CornerRadius::same(1),
                         fill_c,
-                        Stroke::new(1.5, ring_c),
+                        Stroke::new(1.6, ring_c),
                         egui::StrokeKind::Inside,
                     );
                 } else {
-                    painter.circle(sp, 4.5, fill_c, Stroke::new(1.5, ring_c));
+                    let r_pt = if is_sel || hovered_pt { 5.2 } else { 4.4 };
+                    let pt_ring = if n.broken_handles { corner_col } else { ring_c };
+                    painter.circle(sp, r_pt, fill_c, Stroke::new(1.6, pt_ring));
                 }
             }
+
+            // Floating NodeEdit Toolbar
+            let tb_top = Pos2::new(viewport_rect.center().x, viewport_rect.min.y + 14.0);
+            egui::Area::new(ui.scope_id().with("forma_node_edit_toolbar"))
+                .pivot(egui::Align2::CENTER_TOP)
+                .fixed_pos(tb_top)
+                .order(egui::Order::Foreground)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgba_unmultiplied(18, 18, 24, 238))
+                        .stroke(Stroke::new(1.0, theme::BORDER))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let sel_count = ui_state.node_edit_selected.len();
+                                let sel_lbl = if sel_count == 0 {
+                                    "Semua titik aktif (Shift+Klik multi-pilih)".to_string()
+                                } else {
+                                    format!("{} titik dipilih", sel_count)
+                                };
+                                ui.label(
+                                    RichText::new(sel_lbl)
+                                        .size(11.0)
+                                        .color(theme::MUTED_FOREGROUND),
+                                );
+
+                                let op_targets: Vec<usize> = if ui_state.node_edit_selected.is_empty() {
+                                    (0..ui_state.node_edit_nodes.len()).collect()
+                                } else {
+                                    ui_state.node_edit_selected.clone()
+                                };
+
+                                ui.separator();
+
+                                if ui
+                                    .add(egui::Button::new(RichText::new("Lancip").size(11.0)).corner_radius(CornerRadius::same(6)))
+                                    .on_hover_text("Ubah sudut menjadi lancip (hapus handle kurva)")
+                                    .clicked()
+                                {
+                                    for &t_i in &op_targets {
+                                        if let Some(nd) = ui_state.node_edit_nodes.get_mut(t_i) {
+                                            nd.handle_in = None;
+                                            nd.handle_out = None;
+                                            nd.corner_radius = 0.0;
+                                            nd.broken_handles = false;
+                                        }
+                                    }
+                                    nodes_changed = true;
+                                }
+
+                                if ui
+                                    .add(egui::Button::new(RichText::new("Halus").size(11.0)).corner_radius(CornerRadius::same(6)))
+                                    .on_hover_text("Ubah sudut menjadi kurva halus simetris")
+                                    .clicked()
+                                {
+                                    let len_now = ui_state.node_edit_nodes.len();
+                                    for &t_i in &op_targets {
+                                        if t_i < len_now && len_now >= 2 {
+                                            let prev = ui_state.node_edit_nodes[(t_i + len_now - 1) % len_now].pos;
+                                            let next = ui_state.node_edit_nodes[(t_i + 1) % len_now].pos;
+                                            let tx = (next[0] - prev[0]) * 0.18;
+                                            let ty = (next[1] - prev[1]) * 0.18;
+                                            let nd = &mut ui_state.node_edit_nodes[t_i];
+                                            nd.handle_in = Some([-tx, -ty]);
+                                            nd.handle_out = Some([tx, ty]);
+                                            nd.corner_radius = 0.0;
+                                            nd.broken_handles = false;
+                                        }
+                                    }
+                                    nodes_changed = true;
+                                }
+
+                                if ui
+                                    .add(egui::Button::new(RichText::new("Terpisah").size(11.0)).corner_radius(CornerRadius::same(6)))
+                                    .on_hover_text("Pisahkan handle masuk & keluar agar bebas diatur masing-masing")
+                                    .clicked()
+                                {
+                                    let len_now = ui_state.node_edit_nodes.len();
+                                    for &t_i in &op_targets {
+                                        if t_i < len_now && len_now >= 2 {
+                                            let prev = ui_state.node_edit_nodes[(t_i + len_now - 1) % len_now].pos;
+                                            let next = ui_state.node_edit_nodes[(t_i + 1) % len_now].pos;
+                                            let nd = &mut ui_state.node_edit_nodes[t_i];
+                                            if nd.handle_in.is_none() && nd.handle_out.is_none() {
+                                                let tx = (next[0] - prev[0]) * 0.18;
+                                                let ty = (next[1] - prev[1]) * 0.18;
+                                                nd.handle_in = Some([-tx, -ty]);
+                                                nd.handle_out = Some([tx, ty]);
+                                            }
+                                            nd.corner_radius = 0.0;
+                                            nd.broken_handles = true;
+                                        }
+                                    }
+                                    nodes_changed = true;
+                                }
+
+                                ui.separator();
+
+                                let mut sharp_targets: Vec<(usize, f32)> = Vec::new();
+                                for &t_i in &op_targets {
+                                    let mr = node_max_corner_radius(&ui_state.node_edit_nodes, t_i, closed);
+                                    if mr > 1.0 {
+                                        sharp_targets.push((t_i, mr));
+                                    }
+                                }
+                                let max_allowed_r = sharp_targets
+                                    .iter()
+                                    .map(|(_, mr)| *mr)
+                                    .fold(0.0_f32, f32::max);
+                                let mut cur_rad = if sharp_targets.is_empty() {
+                                    0.0
+                                } else {
+                                    sharp_targets
+                                        .iter()
+                                        .map(|(i, _)| ui_state.node_edit_nodes[*i].corner_radius)
+                                        .sum::<f32>()
+                                        / sharp_targets.len() as f32
+                                };
+                                ui.add_enabled_ui(!sharp_targets.is_empty(), |ui| {
+                                    ui.label(RichText::new("Radius").size(11.0).color(theme::MUTED_FOREGROUND));
+                                    let r_resp = ui.add(
+                                        egui::DragValue::new(&mut cur_rad)
+                                            .range(0.0..=max_allowed_r.max(1.0))
+                                            .speed(0.5)
+                                            .suffix(" px")
+                                            .max_decimals(0),
+                                    );
+                                    if r_resp.changed() {
+                                        for (t_i, mr) in &sharp_targets {
+                                            ui_state.node_edit_nodes[*t_i].corner_radius = cur_rad.clamp(0.0, *mr);
+                                        }
+                                        nodes_changed = true;
+                                    }
+                                });
+
+                                ui.separator();
+
+                                let can_del = !ui_state.node_edit_selected.is_empty()
+                                    && ui_state.node_edit_nodes.len() > 2;
+                                ui.add_enabled_ui(can_del, |ui| {
+                                    if ui
+                                        .add(egui::Button::new(RichText::new("Hapus").size(11.0)).corner_radius(CornerRadius::same(6)))
+                                        .clicked()
+                                    {
+                                        let mut to_del = ui_state.node_edit_selected.clone();
+                                        to_del.sort_unstable();
+                                        to_del.dedup();
+                                        for &del_i in to_del.iter().rev() {
+                                            if ui_state.node_edit_nodes.len() > 2 && del_i < ui_state.node_edit_nodes.len() {
+                                                ui_state.node_edit_nodes.remove(del_i);
+                                                nodes_changed = true;
+                                            }
+                                        }
+                                        ui_state.node_edit_selected.clear();
+                                    }
+                                });
+
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new("Selesai").size(11.0).strong().color(Color32::WHITE))
+                                            .fill(theme::FORMA_INK)
+                                            .corner_radius(CornerRadius::same(6)),
+                                    )
+                                    .clicked()
+                                {
+                                    ui_state.active_tool = FormaCanvasTool::Select;
+                                    ui_state.node_edit_layer_id = None;
+                                    ui_state.node_edit_nodes.clear();
+                                    ui_state.node_edit_selected.clear();
+                                }
+                            });
+                        });
+                });
 
             if let Some((hud_pos, label)) = node_hud {
                 let galley =
@@ -2438,7 +2812,7 @@ pub fn show(
                         ui_state.node_edit_layer_id = Some(lid);
                         ui_state.node_edit_nodes = nodes;
                         ui_state.node_edit_closed = closed;
-                        ui_state.node_edit_selected = None;
+                        ui_state.node_edit_selected.clear();
                     }
                 }
             }
@@ -2461,7 +2835,6 @@ pub fn show(
             let is_clipped = layer.style.masks.iter().any(|m| m.mask_node_id.is_some());
             let layer_idx = page.children.iter().position(|l| l.id == sid).unwrap_or(0);
             let can_clip = layer_idx > 0;
-            let can_node_edit = extract_editable_nodes(layer).is_some();
             resp.context_menu(|ui| {
                 if is_clipped {
                     if ui.button("Lepas Clipping Mask").clicked() {
@@ -2475,15 +2848,15 @@ pub fn show(
                     actions.toggle_clipping_mask = Some(sid);
                     ui.close();
                 }
-                if can_node_edit && ui.button("Edit Titik & Sudut (A)").clicked() {
-                    if let Some((nodes, closed)) = extract_editable_nodes(layer) {
+                if let Some((nodes, closed)) = extract_editable_nodes(layer) {
+                    if ui.button("Edit Titik & Sudut (A)").clicked() {
                         ui_state.active_tool = FormaCanvasTool::NodeEdit;
                         ui_state.node_edit_layer_id = Some(sid);
                         ui_state.node_edit_nodes = nodes;
                         ui_state.node_edit_closed = closed;
-                        ui_state.node_edit_selected = None;
+                        ui_state.node_edit_selected.clear();
+                        ui.close();
                     }
-                    ui.close();
                 }
                 ui.separator();
                 if ui.button("Gandakan").clicked() {

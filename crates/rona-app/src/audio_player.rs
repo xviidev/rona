@@ -222,6 +222,7 @@ impl AudioPreviewPlayer {
                     duration_sec: rona_reel::clip_duration(node),
                     in_point_sec: in_pt,
                     speed: speed.max(0.01),
+                    reversed: rona_reel::clip_reversed(node),
                     volume: vol,
                     pan,
                     muted: false,

@@ -41,10 +41,47 @@ pub(crate) struct LineInkSpan {
     bot: f64,
 }
 
+fn text_doc_layout_hash(doc: &ResolvedTextDoc) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    doc.font_family.hash(&mut h);
+    doc.font_size.to_bits().hash(&mut h);
+    doc.font_weight.hash(&mut h);
+    doc.italic.hash(&mut h);
+    (doc.align as u8).hash(&mut h);
+    doc.line_height.to_bits().hash(&mut h);
+    doc.letter_spacing.to_bits().hash(&mut h);
+    doc.max_width.map(f32::to_bits).hash(&mut h);
+    doc.max_height.map(f32::to_bits).hash(&mut h);
+    (doc.overflow as u8).hash(&mut h);
+    doc.text_reveal.to_bits().hash(&mut h);
+    doc.spans.len().hash(&mut h);
+    for s in &doc.spans {
+        s.text.hash(&mut h);
+        s.font_family.hash(&mut h);
+        s.font_size.to_bits().hash(&mut h);
+        s.font_weight.hash(&mut h);
+        s.italic.hash(&mut h);
+        s.scale.to_bits().hash(&mut h);
+        s.active_progress.to_bits().hash(&mut h);
+    }
+    h.finish()
+}
+
+pub(crate) fn cached_text_doc_bounds(doc: &ResolvedTextDoc, fonts: &mut FontRegistry) -> (f64, f64) {
+    let key = text_doc_layout_hash(doc);
+    if let Some(&(_, bw, bh)) = fonts.text_doc_meta_cache.get(&key) {
+        return (bw, bh);
+    }
+    let layout = layout_text_doc_lines(doc, fonts);
+    (layout.block_w, layout.block_h)
+}
+
 pub(crate) fn layout_text_doc_lines<'a>(
     doc: &'a ResolvedTextDoc,
     fonts: &mut FontRegistry,
 ) -> TextDocLayout<'a> {
+    let key = text_doc_layout_hash(doc);
     let max_w = doc.max_width.filter(|w| *w > 1.0).map(|w| w as f64);
     let max_h = doc.max_height.filter(|h| *h > 1.0).map(|h| h as f64);
 
@@ -53,41 +90,70 @@ pub(crate) fn layout_text_doc_lines<'a>(
         match (max_w, max_h) {
             // Single-line / explicit-newline shrink to fit max_width (no word wrap)
             (Some(limit_w), None) => {
+                if let Some(&(cached_scale, _, _)) = fonts.text_doc_meta_cache.get(&key) {
+                    return layout_text_doc_lines_scaled(doc, fonts, cached_scale, None, None);
+                }
+                let mut resolved_scale = 1.0_f32;
                 let mut layout = layout_text_doc_lines_scaled(doc, fonts, 1.0, None, None);
                 if layout.max_line_w > limit_w {
                     let scale1 = ((limit_w / layout.max_line_w) as f32).clamp(min_scale, 1.0);
+                    resolved_scale = scale1;
                     layout = layout_text_doc_lines_scaled(doc, fonts, scale1, None, None);
                     if layout.max_line_w > limit_w * 1.005 && scale1 > min_scale {
                         let scale2 = (scale1 * (limit_w / layout.max_line_w) as f32 * 0.995)
                             .clamp(min_scale, 1.0);
+                        resolved_scale = scale2;
                         layout = layout_text_doc_lines_scaled(doc, fonts, scale2, None, None);
                     }
                 }
+                if fonts.text_doc_meta_cache.len() >= 256 {
+                    fonts.text_doc_meta_cache.clear();
+                }
+                fonts
+                    .text_doc_meta_cache
+                    .insert(key, (resolved_scale, layout.block_w, layout.block_h));
                 return layout;
             }
             // Box shrink: wrap to max_width (if set) and binary-search font scale so height <= max_height
             (opt_w, Some(limit_h)) => {
+                if let Some(&(cached_scale, _, _)) = fonts.text_doc_meta_cache.get(&key) {
+                    return layout_text_doc_lines_scaled(doc, fonts, cached_scale, opt_w, None);
+                }
                 let initial = layout_text_doc_lines_scaled(doc, fonts, 1.0, opt_w, None);
                 let fits = |l: &TextDocLayout<'_>| {
                     l.block_h <= limit_h + 0.5
                         && opt_w.map_or(true, |lw| l.max_line_w <= lw + 0.5)
                 };
                 if fits(&initial) {
+                    if fonts.text_doc_meta_cache.len() >= 256 {
+                        fonts.text_doc_meta_cache.clear();
+                    }
+                    fonts
+                        .text_doc_meta_cache
+                        .insert(key, (1.0, initial.block_w, initial.block_h));
                     return initial;
                 }
                 let mut lo = min_scale;
                 let mut hi = 1.0_f32;
+                let mut best_scale = lo;
                 let mut best = layout_text_doc_lines_scaled(doc, fonts, lo, opt_w, None);
                 for _ in 0..7 {
                     let mid = (lo + hi) * 0.5;
                     let cand = layout_text_doc_lines_scaled(doc, fonts, mid, opt_w, None);
                     if fits(&cand) {
                         lo = mid;
+                        best_scale = mid;
                         best = cand;
                     } else {
                         hi = mid;
                     }
                 }
+                if fonts.text_doc_meta_cache.len() >= 256 {
+                    fonts.text_doc_meta_cache.clear();
+                }
+                fonts
+                    .text_doc_meta_cache
+                    .insert(key, (best_scale, best.block_w, best.block_h));
                 return best;
             }
             (None, None) => {}
@@ -105,7 +171,14 @@ pub(crate) fn layout_text_doc_lines<'a>(
         None
     };
 
-    layout_text_doc_lines_scaled(doc, fonts, 1.0, max_w, max_lines)
+    let layout = layout_text_doc_lines_scaled(doc, fonts, 1.0, max_w, max_lines);
+    if fonts.text_doc_meta_cache.len() >= 256 {
+        fonts.text_doc_meta_cache.clear();
+    }
+    fonts
+        .text_doc_meta_cache
+        .insert(key, (1.0, layout.block_w, layout.block_h));
+    layout
 }
 
 fn layout_text_doc_lines_scaled<'a>(

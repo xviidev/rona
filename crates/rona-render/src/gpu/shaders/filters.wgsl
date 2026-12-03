@@ -1,7 +1,7 @@
 @group(0) @binding(0) var<storage, read_write> pixels: array<u32>;
 @group(0) @binding(1) var<uniform> params: vec4<f32>;
 @group(0) @binding(2) var<uniform> extra: array<vec4<f32>, 4>;
-@group(0) @binding(3) var<storage, read_write> src_copy: array<u32>;
+@group(0) @binding(3) var<storage, read> src_copy: array<u32>;
 
 fn unpack_rgba(p: u32) -> vec4<f32> {
     return vec4<f32>(
@@ -29,7 +29,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.y * w + gid.x;
     let kind = u32(params.z + 0.5);
     let v0 = params.w;
-    var c = unpack_rgba(src_copy[idx]);
+    var c = vec4<f32>(0.0);
+    if (kind != 6u) {
+        c = unpack_rgba(src_copy[idx]);
+    }
 
     if (kind == 1u) { // Brightness
         c = vec4<f32>(c.rgb + vec3<f32>(v0), c.a);

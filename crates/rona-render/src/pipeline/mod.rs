@@ -55,7 +55,9 @@ pub(crate) fn execute_render_plan<'f>(
     // Fast path 1: single unmodified full-frame video skips Vello completely
     if let Some(rgba) = try_plain_single_video_bypass(plan, dw, dh, w, h, bg_hex, &mut frames) {
         if allow_rgba_shortcut {
-            return Ok(BuiltFrame::PreRenderedRgba((*rgba).clone()));
+            return Ok(BuiltFrame::PreRenderedRgba(
+                std::sync::Arc::try_unwrap(rgba).unwrap_or_else(|a| (*a).clone()),
+            ));
         }
         engine.gpu_accum_upload_rgba(&rgba, w, h)?;
         return Ok(BuiltFrame::GpuAccumulated {
@@ -88,25 +90,45 @@ pub(crate) fn execute_render_plan<'f>(
                 plain_fullframe_video_params(first_item, dw, dh, true, true)
             {
                 if let Some(fp) = frames.as_deref_mut() {
-                    if let Some(rgba) = fp.sample_video_frame_fit(aid, media_time, w, h, fit) {
-                        if rgba.len() == (w as usize) * (h as usize) * 4 {
-                            if first_item.filters.is_empty() {
-                                engine.gpu_accum_upload_rgba(&rgba, w, h)?;
+                    let nv12_done = if first_item.filters.is_empty() && w % 4 == 0 && h % 2 == 0 {
+                        if let Some((nv12, bt709, tv_range)) =
+                            fp.sample_video_frame_nv12_fit(aid, media_time, w, h, fit)
+                        {
+                            if nv12.len() >= (w as usize) * (h as usize) * 3 / 2 {
+                                engine.gpu_accum_upload_nv12(&nv12, w, h, bt709, tv_range)?;
+                                base_color_rgba = [0, 0, 0, 0];
+                                gpu_accum_active = true;
+                                skipped_base_video_idx = Some(first_idx);
+                                true
                             } else {
-                                engine.gpu_accum_begin(w, h, base_color_rgba)?;
-                                engine.gpu_accum_upload_filtered_rgba(
-                                    &rgba,
-                                    w,
-                                    h,
-                                    &first_item.filters,
-                                    false,
-                                    first_item.style.blend_mode,
-                                    first_item.opacity.clamp(0.0, 1.0),
-                                )?;
+                                false
                             }
-                            base_color_rgba = [0, 0, 0, 0];
-                            gpu_accum_active = true;
-                            skipped_base_video_idx = Some(first_idx);
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !nv12_done {
+                        if let Some(rgba) = fp.sample_video_frame_fit(aid, media_time, w, h, fit) {
+                            if rgba.len() == (w as usize) * (h as usize) * 4 {
+                                if first_item.filters.is_empty() {
+                                    engine.gpu_accum_upload_rgba(&rgba, w, h)?;
+                                } else {
+                                    engine.gpu_accum_upload_filtered_rgba(
+                                        &rgba,
+                                        w,
+                                        h,
+                                        &first_item.filters,
+                                        true,
+                                        first_item.style.blend_mode,
+                                        first_item.opacity.clamp(0.0, 1.0),
+                                    )?;
+                                }
+                                base_color_rgba = [0, 0, 0, 0];
+                                gpu_accum_active = true;
+                                skipped_base_video_idx = Some(first_idx);
+                            }
                         }
                     }
                 }
@@ -150,7 +172,68 @@ pub(crate) fn execute_render_plan<'f>(
         }
     }
 
+    // Determine if trailing overlay items (logo ComponentRef, subtitles, text, shadows, shapes)
+    // can be cached in VRAM (`overlay_cache_buf`) so static/semi-static overlays skip Vello + blur
+    // on 95%+ of frames with 100% bit-exact Porter-Duff Normal compositing.
+    let overlay_cache_start: Option<usize> = if gpu_accum_active {
+        let start = if let Some(tr_i) = opaque_tr_idx {
+            Some(tr_i + 1)
+        } else {
+            skipped_base_video_idx.map(|i| i + 1)
+        };
+        start.filter(|&s| {
+            let tail = &plan.items[s..];
+            let mut has_visible = false;
+            for it in tail {
+                if it.opacity <= 0.004 || matches!(it.body, ResolvedNodeBody::Empty) {
+                    continue;
+                }
+                has_visible = true;
+                if it.style.blend_mode != BlendMode::Normal {
+                    return false;
+                }
+                if matches!(
+                    it.body,
+                    ResolvedNodeBody::Video { .. }
+                        | ResolvedNodeBody::Transition { .. }
+                        | ResolvedNodeBody::Adjustment
+                        | ResolvedNodeBody::ShaderEffect { .. }
+                ) {
+                    return false;
+                }
+                if it.filters.iter().any(|f| {
+                    matches!(f, rona_core::FilterEffect::Noise { .. } | rona_core::FilterEffect::Shader { .. })
+                }) {
+                    return false;
+                }
+            }
+            has_visible
+        })
+    } else {
+        None
+    };
+
+    let mut capturing_overlay_cache_key: Option<u64> = None;
+
     for (idx, item) in plan.items.iter().enumerate() {
+        if let Some(ov_start) = overlay_cache_start {
+            if idx == ov_start && capturing_overlay_cache_key.is_none() {
+                if scene_has_content {
+                    engine.gpu_accum_composite_vello_scene(&scene, w, h, &[], BlendMode::Normal, 1.0)?;
+                    scene.reset();
+                    scene_has_content = false;
+                }
+                let ov_key = compute_overlay_cache_key(&plan.items[ov_start..], dw, dh, w, h, assets);
+                if engine.gpu_accum_composite_cached_overlay(ov_key, w, h)? {
+                    return Ok(BuiltFrame::GpuAccumulated {
+                        width: w,
+                        height: h,
+                    });
+                }
+                engine.gpu_overlay_cache_begin(w, h)?;
+                capturing_overlay_cache_key = Some(ov_key);
+            }
+        }
         if skipped_base_video_idx == Some(idx) {
             continue;
         }
@@ -201,7 +284,7 @@ pub(crate) fn execute_render_plan<'f>(
                             .bundled_asset(p)
                             .and_then(|b| std::str::from_utf8(b).ok())
                             .map(ToOwned::to_owned)
-                            .or_else(|| std::fs::read_to_string(p).ok())
+                            .or_else(|| engine.read_wgsl_file_cached(p))
                     })
                 });
                 if let Some(src) = wgsl_src.as_deref() {
@@ -420,6 +503,9 @@ pub(crate) fn execute_render_plan<'f>(
         if scene_has_content {
             engine.gpu_accum_composite_vello_scene(&scene, w, h, &[], BlendMode::Normal, 1.0)?;
         }
+        if let Some(ov_key) = capturing_overlay_cache_key {
+            engine.gpu_overlay_cache_finish_and_composite(ov_key, w, h)?;
+        }
         return Ok(BuiltFrame::GpuAccumulated {
             width: w,
             height: h,
@@ -429,4 +515,70 @@ pub(crate) fn execute_render_plan<'f>(
         scene,
         base_color_rgba,
     })
+}
+
+struct OverlayDebugHasher<'a>(&'a mut std::collections::hash_map::DefaultHasher);
+impl std::fmt::Write for OverlayDebugHasher<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        std::hash::Hasher::write(self.0, s.as_bytes());
+        Ok(())
+    }
+}
+
+fn rona_tree_has_anim(node: &rona_core::Rona) -> bool {
+    if !node.anim.is_empty() {
+        return true;
+    }
+    if let rona_core::RonaBody::Text(ref doc) = node.body {
+        if doc.spans.iter().any(|s| s.timing.is_some()) {
+            return true;
+        }
+    }
+    node.children.iter().any(rona_tree_has_anim)
+}
+
+fn compute_overlay_cache_key(
+    items: &[rona_core::RenderItem],
+    dw: u32,
+    dh: u32,
+    w: u32,
+    h: u32,
+    assets: &AssetStore<'_>,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    dw.hash(&mut hasher);
+    dh.hash(&mut hasher);
+    w.hash(&mut hasher);
+    h.hash(&mut hasher);
+    for it in items {
+        if it.opacity <= 0.004 || matches!(it.body, ResolvedNodeBody::Empty) {
+            continue;
+        }
+        use std::fmt::Write as _;
+        it.node_id.hash(&mut hasher);
+        it.world_x.to_bits().hash(&mut hasher);
+        it.world_y.to_bits().hash(&mut hasher);
+        it.scale_x.to_bits().hash(&mut hasher);
+        it.scale_y.to_bits().hash(&mut hasher);
+        it.rotation_deg.to_bits().hash(&mut hasher);
+        it.skew_x.to_bits().hash(&mut hasher);
+        it.skew_y.to_bits().hash(&mut hasher);
+        it.anchor_x.to_bits().hash(&mut hasher);
+        it.anchor_y.to_bits().hash(&mut hasher);
+        it.opacity.to_bits().hash(&mut hasher);
+        let mut dw_h = OverlayDebugHasher(&mut hasher);
+        let _ = write!(dw_h, "{:?}|{:?}|{:?}|{:?}", &it.style, &it.filters, &it.masks, &it.body);
+        if let ResolvedNodeBody::ComponentRef { target_id, .. } = &it.body {
+            let is_animated = assets
+                .find_element(*target_id)
+                .map(|el| rona_tree_has_anim(&el.root))
+                .unwrap_or(true);
+            if is_animated {
+                (it.local_time * 1000.0).round().to_bits().hash(&mut hasher);
+                (it.duration * 1000.0).round().to_bits().hash(&mut hasher);
+            }
+        }
+    }
+    hasher.finish()
 }

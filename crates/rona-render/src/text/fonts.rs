@@ -188,6 +188,7 @@ pub struct FontRegistry {
     font_family_index: HashMap<String, Vec<(u16, bool)>>,
     shape_cache: HashMap<u64, (TextLayoutMetrics, Vec<GpuGlyphRun>)>,
     shape_cache_order: VecDeque<u64>,
+    pub(crate) text_doc_meta_cache: HashMap<u64, (f32, f64, f64)>,
     cached_system_families: Option<Vec<String>>,
 }
 
@@ -245,6 +246,7 @@ impl FontRegistry {
             font_family_index,
             shape_cache: HashMap::new(),
             shape_cache_order: VecDeque::new(),
+            text_doc_meta_cache: HashMap::new(),
             cached_system_families: None,
         }
     }
@@ -252,6 +254,7 @@ impl FontRegistry {
     pub fn clear_caches(&mut self) {
         self.shape_cache.clear();
         self.shape_cache_order.clear();
+        self.text_doc_meta_cache.clear();
         self.font_blob_cache.clear();
         self.font_blob_cache_order.clear();
     }
@@ -263,8 +266,16 @@ impl FontRegistry {
             return;
         }
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        bytes.len().hash(&mut h);
-        bytes.hash(&mut h);
+        let len = bytes.len();
+        len.hash(&mut h);
+        if len <= 1024 {
+            bytes.hash(&mut h);
+        } else {
+            bytes[..256].hash(&mut h);
+            let mid = len / 2;
+            bytes[mid - 128..mid + 128].hash(&mut h);
+            bytes[len - 256..].hash(&mut h);
+        }
         if !self.loaded_font_hashes.insert(h.finish()) {
             return;
         }
@@ -273,6 +284,7 @@ impl FontRegistry {
         self.cached_system_families = None;
         self.shape_cache.clear();
         self.shape_cache_order.clear();
+        self.text_doc_meta_cache.clear();
     }
 
     fn build_font_family_index(font_system: &FontSystem) -> HashMap<String, Vec<(u16, bool)>> {
@@ -608,6 +620,7 @@ impl FontRegistry {
             .unwrap_or(metrics.width.max(1.0));
 
         let mut runs: Vec<GpuGlyphRun> = Vec::new();
+        let mut last_font: Option<(cosmic_text::fontdb::ID, Arc<Vec<u8>>, u32, FontVerticalMetrics)> = None;
         for (line_idx, run) in buffer.layout_runs().enumerate() {
             let extra_w = line_extras.get(line_idx).copied().unwrap_or(0.0);
             let align_dx = if apply_ls {
@@ -621,8 +634,43 @@ impl FontRegistry {
             };
             for (gi, glyph) in run.glyphs.iter().enumerate() {
                 let font_id = glyph.font_id;
-                let (font_bytes, face_index, v_metrics) =
-                    if let Some(cached) = self.font_blob_cache.get(&font_id) {
+                let (font_bytes, face_index, v_metrics) = if let Some((lid, ref lb, lidx, lvm)) = last_font {
+                    if lid == font_id {
+                        (Arc::clone(lb), lidx, lvm)
+                    } else if let Some(cached) = self.font_blob_cache.get(&font_id) {
+                        let entry = (Arc::clone(&cached.0), cached.1, cached.2);
+                        if let Some(pos) = self
+                            .font_blob_cache_order
+                            .iter()
+                            .position(|&id| id == font_id)
+                        {
+                            self.font_blob_cache_order.remove(pos);
+                            self.font_blob_cache_order.push_back(font_id);
+                        }
+                        last_font = Some((font_id, Arc::clone(&entry.0), entry.1, entry.2));
+                        entry
+                    } else if let Some((bytes, idx, vm)) = self
+                        .font_system
+                        .db()
+                        .with_face_data(font_id, |data, idx| {
+                            let vm = parse_sfnt_vertical_metrics(data, idx);
+                            (Arc::new(data.to_vec()), idx, vm)
+                        })
+                    {
+                        if self.font_blob_cache.len() >= FONT_BLOB_CACHE_CAP {
+                            if let Some(old_id) = self.font_blob_cache_order.pop_front() {
+                                self.font_blob_cache.remove(&old_id);
+                            }
+                        }
+                        self.font_blob_cache_order.push_back(font_id);
+                        self.font_blob_cache
+                            .insert(font_id, (Arc::clone(&bytes), idx, vm));
+                        last_font = Some((font_id, Arc::clone(&bytes), idx, vm));
+                        (bytes, idx, vm)
+                    } else {
+                        continue;
+                    }
+                } else if let Some(cached) = self.font_blob_cache.get(&font_id) {
                         let entry = (Arc::clone(&cached.0), cached.1, cached.2);
                         if let Some(pos) = self
                             .font_blob_cache_order
@@ -649,10 +697,14 @@ impl FontRegistry {
                         self.font_blob_cache_order.push_back(font_id);
                         self.font_blob_cache
                             .insert(font_id, (Arc::clone(&bytes), idx, vm));
+                        last_font = Some((font_id, Arc::clone(&bytes), idx, vm));
                         (bytes, idx, vm)
                     } else {
                         continue;
                     };
+                if last_font.is_none() {
+                    last_font = Some((font_id, Arc::clone(&font_bytes), face_index, v_metrics));
+                }
 
                 let ls_off = if apply_ls {
                     gi as f32 * letter_spacing

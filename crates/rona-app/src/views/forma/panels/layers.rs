@@ -111,24 +111,31 @@ pub fn show(ui: &mut egui::Ui, workspace: &FormaWorkspace, actions: &mut FormaAc
                 theme::BORDER
             };
 
-            let indent_px = if is_clipped { 14.0 } else { 0.0 };
+            let indent_px = if is_clipped { 16.0 } else { 0.0 };
+            let alt_down = ui.input(|i| i.modifiers.alt);
             let frame_resp = ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
                 if is_clipped {
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new("↳")
-                            .size(12.0)
-                            .strong()
-                            .color(theme::FORMA_INK),
-                    );
+                    let (conn_rect, _) = ui.allocate_exact_size(Vec2::new(16.0, 26.0), egui::Sense::hover());
+                    let cp = ui.painter();
+                    let cx = conn_rect.min.x + 6.0;
+                    let cy = conn_rect.center().y;
+                    let bot = conn_rect.max.y - 2.0;
+                    let c_stroke = Stroke::new(1.4, theme::FORMA_INK.gamma_multiply(0.8));
+                    cp.line_segment([Pos2::new(cx, cy), Pos2::new(cx, bot)], c_stroke);
+                    cp.line_segment([Pos2::new(cx, cy), Pos2::new(conn_rect.max.x - 3.0, cy)], c_stroke);
+                    cp.line_segment([Pos2::new(cx, bot), Pos2::new(cx - 2.5, bot - 3.0)], c_stroke);
+                    cp.line_segment([Pos2::new(cx, bot), Pos2::new(cx + 2.5, bot - 3.0)], c_stroke);
                 }
                 egui::Frame::NONE
                 .fill(row_fill)
                 .stroke(Stroke::new(1.0, row_stroke))
                 .corner_radius(CornerRadius::same(theme::RADIUS_MD))
-                .inner_margin(Margin::symmetric(8, 6))
+                .inner_margin(Margin::symmetric(8, 5))
                 .show(ui, |ui| {
-                    ui.set_width((avail_w - 18.0 - indent_px).max(136.0));
+                    let inner_card_w = (avail_w - 20.0 - indent_px).max(120.0);
+                    ui.set_min_width(inner_card_w);
+                    ui.set_max_width(inner_card_w);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
 
@@ -144,7 +151,13 @@ pub fn show(ui: &mut egui::Ui, workspace: &FormaWorkspace, actions: &mut FormaAc
                         if badge_resp.hovered() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                         }
-                        if badge_resp.drag_started() {
+                        if badge_resp.clicked() {
+                            if alt_down && (is_clipped || has_below) {
+                                actions.toggle_clipping_mask = Some(lid);
+                            } else {
+                                actions.select_layer = Some(lid);
+                            }
+                        } else if badge_resp.drag_started() {
                             dragging_id = Some(lid);
                             actions.select_layer = Some(lid);
                         }
@@ -185,27 +198,62 @@ pub fn show(ui: &mut egui::Ui, workspace: &FormaWorkspace, actions: &mut FormaAc
                             } else {
                                 theme::HOVER_TEXT
                             };
-                            let painter = ui.painter_at(lbl_rect);
-                            let display_name = if is_mask_source {
-                                format!("{} [MASK]", layer.name)
+                            let badge_reserve = if is_mask_source && lbl_rect.width() > 68.0 {
+                                36.0
                             } else {
-                                layer.name.clone()
+                                0.0
                             };
-                            painter.text(
-                                Pos2::new(lbl_rect.min.x, lbl_rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                &display_name,
-                                egui::FontId::proportional(12.0),
-                                fg,
+                            let text_clip = Rect::from_min_max(
+                                lbl_rect.min,
+                                Pos2::new((lbl_rect.max.x - badge_reserve).max(lbl_rect.min.x + 8.0), lbl_rect.max.y),
                             );
+                            let text_painter = ui.painter_at(text_clip);
+                            let font_id = egui::FontId::proportional(12.0);
+                            let galley = text_painter.layout_no_wrap(layer.name.clone(), font_id, fg);
+                            let text_pos = Pos2::new(
+                                text_clip.min.x,
+                                text_clip.center().y - galley.size().y * 0.5,
+                            );
+                            let text_w = galley.size().x;
+                            text_painter.galley(text_pos, galley, fg);
+                            if is_mask_source {
+                                let uy = (text_pos.y + 14.5).min(text_clip.max.y - 1.0);
+                                text_painter.line_segment(
+                                    [Pos2::new(text_pos.x, uy), Pos2::new((text_pos.x + text_w).min(text_clip.max.x), uy)],
+                                    Stroke::new(1.0, theme::FORMA_INK.gamma_multiply(0.75)),
+                                );
+                                if badge_reserve > 0.0 {
+                                    let b_rect = Rect::from_min_size(
+                                        Pos2::new(lbl_rect.max.x - 32.0, lbl_rect.center().y - 7.0),
+                                        Vec2::new(32.0, 14.0),
+                                    );
+                                    let bp = ui.painter_at(lbl_rect);
+                                    bp.rect_filled(b_rect, CornerRadius::same(4), theme::FORMA_SURFACE);
+                                    bp.text(
+                                        b_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "Mask",
+                                        egui::FontId::proportional(9.0),
+                                        theme::FORMA_INK,
+                                    );
+                                }
+                            }
                             if lbl_resp.hovered() {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                ui.ctx().set_cursor_icon(if alt_down && has_below {
+                                    egui::CursorIcon::Alias
+                                } else {
+                                    egui::CursorIcon::PointingHand
+                                });
                             }
                             if lbl_resp.double_clicked() {
                                 renaming_id = Some(lid);
                                 rename_buf = layer.name.clone();
                             } else if lbl_resp.clicked() {
-                                actions.select_layer = Some(lid);
+                                if alt_down && (is_clipped || has_below) {
+                                    actions.toggle_clipping_mask = Some(lid);
+                                } else {
+                                    actions.select_layer = Some(lid);
+                                }
                             } else if lbl_resp.drag_started() {
                                 dragging_id = Some(lid);
                                 actions.select_layer = Some(lid);
@@ -279,12 +327,9 @@ pub fn show(ui: &mut egui::Ui, workspace: &FormaWorkspace, actions: &mut FormaAc
             });
 
             let row_rect = frame_resp.response.rect;
-            let ctx_resp = ui.interact(
-                row_rect,
-                ui.scope_id().with(("forma_layer_ctx", lid)),
-                egui::Sense::click(),
-            );
-            ctx_resp.context_menu(|ui| {
+            // Pasang context menu pada inner response baris agar klik kiri anak-anaknya tidak terblokir
+            let row_resp = frame_resp.inner;
+            row_resp.context_menu(|ui| {
                 if is_clipped {
                     if ui.button("Lepas Clipping Mask").clicked() {
                         actions.toggle_clipping_mask = Some(lid);

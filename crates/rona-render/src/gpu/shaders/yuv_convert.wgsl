@@ -41,45 +41,44 @@ fn rgba_to_nv12(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = u32(params.x);
     let h = u32(params.y);
     let bt709 = params.z > 0.5;
-    let is_uv = params.w > 0.5;
     let w4 = w >> 2u;
+    let h2 = h >> 1u;
+    if (gid.x >= w4 || gid.y >= h2) { return; }
 
-    if (!is_uv) {
-        if (gid.x >= w4 || gid.y >= h) { return; }
-        let x0 = gid.x << 2u;
-        let row = gid.y * w;
-        let y0 = rgb_to_y(unpack_rgb(px_u32[row + x0]), bt709);
-        let y1 = rgb_to_y(unpack_rgb(px_u32[row + x0 + 1u]), bt709);
-        let y2 = rgb_to_y(unpack_rgb(px_u32[row + x0 + 2u]), bt709);
-        let y3 = rgb_to_y(unpack_rgb(px_u32[row + x0 + 3u]), bt709);
-        nv12_u32[gid.y * w4 + gid.x] = y0 | (y1 << 8u) | (y2 << 16u) | (y3 << 24u);
-    } else {
-        let h2 = h >> 1u;
-        if (gid.x >= w4 || gid.y >= h2) { return; }
-        let x0 = gid.x << 2u;
-        let y_top = gid.y << 1u;
-        let r0 = y_top * w;
-        let r1 = (y_top + 1u) * w;
+    let x0 = gid.x << 2u;
+    let y_top = gid.y << 1u;
+    let r0 = y_top * w;
+    let r1 = (y_top + 1u) * w;
 
-        let avg0 = (
-            unpack_rgb(px_u32[r0 + x0])
-            + unpack_rgb(px_u32[r0 + x0 + 1u])
-            + unpack_rgb(px_u32[r1 + x0])
-            + unpack_rgb(px_u32[r1 + x0 + 1u])
-        ) * 0.25;
-        let avg1 = (
-            unpack_rgb(px_u32[r0 + x0 + 2u])
-            + unpack_rgb(px_u32[r0 + x0 + 3u])
-            + unpack_rgb(px_u32[r1 + x0 + 2u])
-            + unpack_rgb(px_u32[r1 + x0 + 3u])
-        ) * 0.25;
+    let c00 = unpack_rgb(px_u32[r0 + x0]);
+    let c01 = unpack_rgb(px_u32[r0 + x0 + 1u]);
+    let c02 = unpack_rgb(px_u32[r0 + x0 + 2u]);
+    let c03 = unpack_rgb(px_u32[r0 + x0 + 3u]);
 
-        let uv0 = rgb_to_uv(avg0, bt709);
-        let uv1 = rgb_to_uv(avg1, bt709);
-        let y_words = h * w4;
-        nv12_u32[y_words + gid.y * w4 + gid.x] =
-            uv0.x | (uv0.y << 8u) | (uv1.x << 16u) | (uv1.y << 24u);
-    }
+    let c10 = unpack_rgb(px_u32[r1 + x0]);
+    let c11 = unpack_rgb(px_u32[r1 + x0 + 1u]);
+    let c12 = unpack_rgb(px_u32[r1 + x0 + 2u]);
+    let c13 = unpack_rgb(px_u32[r1 + x0 + 3u]);
+
+    let y00 = rgb_to_y(c00, bt709);
+    let y01 = rgb_to_y(c01, bt709);
+    let y02 = rgb_to_y(c02, bt709);
+    let y03 = rgb_to_y(c03, bt709);
+    nv12_u32[y_top * w4 + gid.x] = y00 | (y01 << 8u) | (y02 << 16u) | (y03 << 24u);
+
+    let y10 = rgb_to_y(c10, bt709);
+    let y11 = rgb_to_y(c11, bt709);
+    let y12 = rgb_to_y(c12, bt709);
+    let y13 = rgb_to_y(c13, bt709);
+    nv12_u32[(y_top + 1u) * w4 + gid.x] = y10 | (y11 << 8u) | (y12 << 16u) | (y13 << 24u);
+
+    let avg0 = (c00 + c01 + c10 + c11) * 0.25;
+    let avg1 = (c02 + c03 + c12 + c13) * 0.25;
+    let uv0 = rgb_to_uv(avg0, bt709);
+    let uv1 = rgb_to_uv(avg1, bt709);
+    let y_words = h * w4;
+    nv12_u32[y_words + gid.y * w4 + gid.x] =
+        uv0.x | (uv0.y << 8u) | (uv1.x << 16u) | (uv1.y << 24u);
 }
 
 fn read_u8(byte_idx: u32) -> u32 {

@@ -840,36 +840,56 @@ pub(super) fn show(
                 })
                 .unwrap_or("Tidak Ada");
 
-            select_row(
-                ui,
-                (lid, "forma_mask_node_sel"),
-                "Layer Mask",
-                cur_mask_lbl,
-                |ui| {
-                    if ui.selectable_label(cur_mask_id.is_none(), "Tidak Ada").clicked() {
-                        masks.clear();
-                        mask_changed = true;
-                    }
-                    for (cid, cname) in &candidate_layers {
-                        if ui
-                            .selectable_label(cur_mask_id == Some(*cid), cname.as_str())
-                            .clicked()
-                        {
-                            if let Some(first) = masks.first_mut() {
-                                first.mask_node_id = Some(*cid);
-                            } else {
-                                masks.push(MaskSpec {
-                                    mask_node_id: Some(*cid),
-                                    kind: MaskKind::Alpha,
-                                    mode: MaskCombineMode::Add,
-                                    feather: 0.0,
-                                });
-                            }
+            let cur_layer_pos = workspace
+                .active_page()
+                .and_then(|p| p.children.iter().position(|l| l.id == lid))
+                .unwrap_or(0);
+            let valid_below_ids: std::collections::HashSet<uuid::Uuid> = workspace
+                .active_page()
+                .map(|p| {
+                    p.children
+                        .iter()
+                        .take(cur_layer_pos)
+                        .filter(|l| !l.style.masks.iter().any(|m| m.mask_node_id.is_some()))
+                        .map(|l| l.id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            ui.add_enabled_ui(cur_layer_pos > 0, |ui| {
+                select_row(
+                    ui,
+                    (lid, "forma_mask_node_sel"),
+                    "Clipping Mask",
+                    if cur_layer_pos == 0 { "Layer Terbawah" } else { cur_mask_lbl },
+                    |ui| {
+                        if ui.selectable_label(cur_mask_id.is_none(), "Tidak Ada").clicked() {
+                            masks.clear();
                             mask_changed = true;
                         }
-                    }
-                },
-            );
+                        for (cid, cname) in &candidate_layers {
+                            if !valid_below_ids.contains(cid) {
+                                continue;
+                            }
+                            if ui
+                                .selectable_label(cur_mask_id == Some(*cid), cname.as_str())
+                                .clicked()
+                            {
+                                if let Some(first) = masks.first_mut() {
+                                    first.mask_node_id = Some(*cid);
+                                } else {
+                                    masks.push(MaskSpec {
+                                        mask_node_id: Some(*cid),
+                                        kind: MaskKind::Alpha,
+                                        mode: MaskCombineMode::Add,
+                                        feather: 0.0,
+                                    });
+                                }
+                                mask_changed = true;
+                            }
+                        }
+                    },
+                );
+            });
 
             if let Some(first) = masks.first_mut() {
                 let kind_opts = [

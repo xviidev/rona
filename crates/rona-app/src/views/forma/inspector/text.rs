@@ -34,17 +34,26 @@ pub(super) fn show(
     let mut text_val = rona_core::text_doc_to_markup(&doc);
     let mut changed = false;
 
-    // Kumpulkan daftar parameter InputDef yang tersedia (halaman aktif + root proyek)
+    // Kumpulkan hanya parameter teks/angka/pilihan (bukan Asset/Color/Boolean/List)
+    let is_text_param = |kind: &rona_core::InputKind| {
+        matches!(
+            kind,
+            rona_core::InputKind::Text
+                | rona_core::InputKind::RichText { .. }
+                | rona_core::InputKind::Number { .. }
+                | rona_core::InputKind::Select { .. }
+        )
+    };
     let mut param_chips: Vec<(String, String)> = Vec::new();
     if let Some(page) = workspace.active_page() {
         for inp in &page.inputs {
-            if !param_chips.iter().any(|(k, _)| k == &inp.key) {
+            if is_text_param(&inp.kind) && !param_chips.iter().any(|(k, _)| k == &inp.key) {
                 param_chips.push((inp.key.clone(), inp.label.clone()));
             }
         }
     }
     for inp in &workspace.root.inputs {
-        if !param_chips.iter().any(|(k, _)| k == &inp.key) {
+        if is_text_param(&inp.kind) && !param_chips.iter().any(|(k, _)| k == &inp.key) {
             param_chips.push((inp.key.clone(), inp.label.clone()));
         }
     }
@@ -53,8 +62,33 @@ pub(super) fn show(
         .map(|(k, l)| (k.as_str(), l.as_str()))
         .collect();
 
-    // 1. Isi Teks (mendukung Rich Text + sisip cepat parameter `{{key}}`)
-    let rich_feats = rona_core::RichTextFeatures::default();
+    // 1. Isi Teks: ikuti definisi InputKind bila terikat ke `{{key}}` (RichText -> toolbar aktif; Text biasa -> tanpa toolbar)
+    let bound_key = text_val
+        .trim()
+        .strip_prefix("{{")
+        .and_then(|s| s.strip_suffix("}}"))
+        .map(str::trim);
+    let rich_feats = if let Some(bk) = bound_key {
+        let found_inp = workspace
+            .active_page()
+            .and_then(|p| p.inputs.iter().find(|i| i.key == bk))
+            .or_else(|| workspace.root.inputs.iter().find(|i| i.key == bk));
+        match found_inp.map(|i| &i.kind) {
+            Some(rona_core::InputKind::RichText { features }) => features.clone(),
+            Some(_) => rona_core::RichTextFeatures {
+                bold: false,
+                italic: false,
+                underline: false,
+                strikethrough: false,
+                highlight: false,
+                list: false,
+                color: false,
+            },
+            None => rona_core::RichTextFeatures::default(),
+        }
+    } else {
+        rona_core::RichTextFeatures::default()
+    };
     if rich_text_input_editor_with_params(
         ui,
         ("forma_insp_text_body", lid),

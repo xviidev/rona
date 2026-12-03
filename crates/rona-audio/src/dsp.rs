@@ -243,6 +243,8 @@ pub struct AudioTrackClip {
     pub in_point_sec: f64,
     /// Playback speed multiplier (> 0.0).
     pub speed: f64,
+    /// Play audio clip backwards from end of trimmed range to `in_point_sec`.
+    pub reversed: bool,
     /// Base linear gain (`0.0..=4.0`).
     pub volume: f32,
     /// Stereo pan (`-1.0` = hard left, `0.0` = center, `1.0` = hard right).
@@ -412,7 +414,12 @@ impl MultiTrackMixer {
                 if gain <= 1e-6 {
                     continue;
                 }
-                let media_t = clip.in_point_sec + local_t * speed;
+                let effective_local = if clip.reversed {
+                    (clip.duration_sec - local_t - (1.0 / sr)).max(0.0)
+                } else {
+                    local_t
+                };
+                let media_t = clip.in_point_sec + effective_local * speed;
                 let frame_pos = media_t * buf_sr;
                 let (sl, sr_s) = clip.buffer.sample_linear(frame_pos, clip.loop_media);
                 let (el, er) = eq.process(sl, sr_s);

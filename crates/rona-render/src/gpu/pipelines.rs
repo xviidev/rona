@@ -267,9 +267,9 @@ fn build_4bind_filter(
         "main",
         &[
             storage_entry(0, false),
-            uniform_entry(1, false),
-            uniform_entry(2, false),
-            storage_entry(3, false),
+            uniform_entry(1, true),
+            uniform_entry(2, true),
+            storage_entry(3, true),
         ],
     )
 }
@@ -327,7 +327,7 @@ fn build_transition(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::Comp
             storage_entry(0, false),
             uniform_entry(1, false),
             uniform_entry(2, false),
-            storage_entry(3, false),
+            storage_entry(3, true),
             storage_entry(4, true),
         ],
     )

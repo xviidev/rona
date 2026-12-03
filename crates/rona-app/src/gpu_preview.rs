@@ -148,6 +148,18 @@ impl ZeroCopyGpuPreview {
                 )
         };
 
+        if self.slots.len() >= 32 && slot_name.starts_with("forma_page_thumb_") && !self.slots.contains_key(slot_name) {
+            if let Some(evict_key) = self
+                .slots
+                .keys()
+                .find(|k| k.starts_with("forma_page_thumb_") && k.as_str() != slot_name)
+                .cloned()
+            {
+                if let Some(old_slot) = self.slots.remove(&evict_key) {
+                    self.render_state.renderer.write().free_texture(&old_slot.tex_id);
+                }
+            }
+        }
         self.slots.insert(
             slot_name.to_string(),
             GpuTextureSlot {

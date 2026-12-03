@@ -329,6 +329,8 @@ pub struct FormaPenNode {
     pub handle_out: Option<[f32; 2]>,
     /// Radius sudut per titik (ala Live Corners Illustrator) untuk titik sudut tajam.
     pub corner_radius: f32,
+    /// Jika `true`, handle masuk dan handle keluar bergerak independen (sudut terpisah/asimetris).
+    pub broken_handles: bool,
 }
 
 pub struct FormaUiState {
@@ -347,7 +349,7 @@ pub struct FormaUiState {
     pub node_edit_layer_id: Option<Uuid>,
     pub node_edit_nodes: Vec<FormaPenNode>,
     pub node_edit_closed: bool,
-    pub node_edit_selected: Option<usize>,
+    pub node_edit_selected: Vec<usize>,
     pub export_settings: rona_forma::FormaExportSettings,
 }
 
@@ -367,7 +369,7 @@ impl Default for FormaUiState {
             node_edit_layer_id: None,
             node_edit_nodes: Vec::new(),
             node_edit_closed: true,
-            node_edit_selected: None,
+            node_edit_selected: Vec::new(),
             export_settings: rona_forma::FormaExportSettings::default(),
         }
     }

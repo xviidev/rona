@@ -599,26 +599,124 @@ fn default_line_height() -> f32 {
 }
 
 
-/// Mengecek cepat apakah string mengandung markup rich text yang didukung `parse_rich_text_markup`.
-pub fn has_rich_text_markup(s: &str) -> bool {
-    if s.contains("**")
-        || s.contains("__")
-        || s.contains("~~")
-        || s.contains("==")
-        || s.contains("[color=")
-        || s.contains("[bg=")
-    {
-        return true;
+/// Helper: cari posisi byte penutup delimiter ganda (`**`, `__`, `~~`, `==`) yang valid
+/// (tidak di-escape `\` dan tidak didahului whitespace) mulai dari `after_open`.
+fn find_closing_double(s: &str, delim: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let dlen = delim.len();
+    let mut j = 0;
+    while j + dlen <= bytes.len() {
+        if bytes[j] == b'\\' && j + 1 < bytes.len() {
+            let next_ch = s[j + 1..].chars().next().unwrap();
+            j += 1 + next_ch.len_utf8();
+            continue;
+        }
+        if s[j..].starts_with(delim) && j > 0 {
+            let prev_ch = s[..j].chars().next_back().unwrap();
+            if !prev_ch.is_whitespace() {
+                return Some(j);
+            }
+        }
+        let ch = s[j..].chars().next().unwrap();
+        j += ch.len_utf8();
     }
-    if let Some(first) = s.find('*') {
-        let rest = &s[first + 1..];
-        if let Some(second) = rest.find('*') {
-            if second > 0 && !rest.starts_with(' ') && !rest[..second].ends_with(' ') {
+    None
+}
+
+/// Helper: cari posisi byte penutup bintang tunggal `*` (italic) yang valid mulai dari `after_open`.
+/// Melewati `\*`, pasangan `**` (kecuali `***` di mana salah satu `*` menutup italic),
+/// dan menolak penutup yang didahului whitespace.
+fn find_closing_single_star(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut j = 0;
+    while j < bytes.len() {
+        if bytes[j] == b'\\' && j + 1 < bytes.len() {
+            let next_ch = s[j + 1..].chars().next().unwrap();
+            j += 1 + next_ch.len_utf8();
+            continue;
+        }
+        if bytes[j] == b'*' {
+            let mut run = 1;
+            while j + run < bytes.len() && bytes[j + run] == b'*' {
+                run += 1;
+            }
+            // Run ganjil (1, 3, ...) mengandung satu `*` penutup italic bila tidak didahului spasi
+            if run % 2 == 1 && j > 0 {
+                let prev_ch = s[..j].chars().next_back().unwrap();
+                if !prev_ch.is_whitespace() {
+                    return Some(j);
+                }
+            }
+            j += run;
+            continue;
+        }
+        let ch = s[j..].chars().next().unwrap();
+        j += ch.len_utf8();
+    }
+    None
+}
+
+/// Helper: cek apakah pasangan tag `[color=...]` / `[/color]` atau `[bg=...]` / `[/bg]` valid dan tertutup.
+fn has_paired_tag(s: &str, open_prefix: &str, close_tag: &str) -> bool {
+    let mut cur = s;
+    while let Some(pos) = cur.find(open_prefix) {
+        let after = &cur[pos + open_prefix.len()..];
+        if let Some(br) = after.find(']') {
+            if after[br + 1..].contains(close_tag) {
                 return true;
             }
         }
+        cur = after;
     }
-    s.lines().any(|l| {
+    false
+}
+
+/// Mengecek cepat apakah string mengandung markup rich text berpasangan yang didukung `parse_rich_text_markup`.
+pub fn has_rich_text_markup(s: &str) -> bool {
+    for delim in ["**", "__", "~~", "=="] {
+        let mut cur = s;
+        while let Some(pos) = cur.find(delim) {
+            let after = &cur[pos + delim.len()..];
+            if let Some(first_ch) = after.chars().next() {
+                if !first_ch.is_whitespace() && find_closing_double(after, delim).is_some() {
+                    return true;
+                }
+            }
+            cur = after;
+        }
+    }
+    // Cek *italic* berpasangan (bukan * tunggal tanpa penutup atau **bold**)
+    {
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                let next_ch = s[i + 1..].chars().next().unwrap();
+                i += 1 + next_ch.len_utf8();
+                continue;
+            }
+            if bytes[i] == b'*' {
+                let is_double = i + 1 < bytes.len() && bytes[i + 1] == b'*';
+                if !is_double {
+                    let after = &s[i + 1..];
+                    if let Some(first_ch) = after.chars().next() {
+                        if !first_ch.is_whitespace() && find_closing_single_star(after).is_some() {
+                            return true;
+                        }
+                    }
+                }
+            }
+            let ch = s[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+        }
+    }
+    if has_paired_tag(s, "[color=", "[/color]") || has_paired_tag(s, "[bg=", "[/bg]") {
+        return true;
+    }
+    if s.contains("\\*") || s.contains("\\_") || s.contains("\\~") || s.contains("\\=") || s.contains("\\[") {
+        return true;
+    }
+    s.split('\n').any(|l| {
         let t = l.trim_start();
         t.starts_with("- ") || t.starts_with("* ")
     })
@@ -676,6 +774,7 @@ pub fn text_doc_to_markup(doc: &TextDoc) -> String {
 /// Mengurai markup rich text standar (`**bold**`, `*italic*`, `__underline__`, `~~strike~~`,
 /// `==highlight==`, list `- ` / `* ` / `1. `, serta warna `[color=#HEX]...[/color]` & `[bg=#HEX]...[/bg]`)
 /// menjadi `Vec<TextSpan>` dengan hanya mengaktifkan fitur yang diizinkan di `features`.
+/// Delimiter tanpa penutup (mis. `*`, `2 * 3`, `**tanpa tutup`) dirender apa adanya sebagai teks literal.
 pub fn parse_rich_text_markup(
     markup: &str,
     base: &TextSpan,
@@ -691,10 +790,10 @@ pub fn parse_rich_text_markup(
         bg: Option<String>,
     }
 
-    // Normalisasi baris list (`- item`, `* item`, `1. item`) bila fitur `list` aktif
+    // Normalisasi baris list (`- item`, `* item`) bila fitur `list` aktif (pertahankan trailing newline)
     let normalized: String = if features.list {
         markup
-            .lines()
+            .split('\n')
             .map(|line| {
                 let trimmed = line.trim_start();
                 let indent_len = line.len() - trimmed.len();
@@ -721,6 +820,11 @@ pub fn parse_rich_text_markup(
         color: None,
         bg: base.highlight.clone(),
     };
+    let mut bold_open = false;
+    let mut italic_open = false;
+    let mut underline_open = false;
+    let mut strike_open = false;
+    let mut highlight_open = false;
     let mut color_stack: Vec<Option<String>> = Vec::new();
     let mut bg_stack: Vec<Option<String>> = Vec::new();
     let mut spans: Vec<TextSpan> = Vec::new();
@@ -751,62 +855,199 @@ pub fn parse_rich_text_markup(
     let mut i = 0;
     while i < bytes.len() {
         let rest = &normalized[i..];
+
+        // Escape backslash: \*, \_, \~, \=, \[
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let next_b = bytes[i + 1];
+            if matches!(next_b, b'*' | b'_' | b'~' | b'=' | b'[' | b']' | b'\\') {
+                buf.push(next_b as char);
+                i += 2;
+                continue;
+            }
+        }
+
+        // ***bold+italic*** pembuka / penutup: tangani ** terlebih dahulu bila valid
         if features.bold && rest.starts_with("**") {
-            flush(&mut buf, &ctx, &mut spans);
-            ctx.bold = !ctx.bold;
+            let can_close = bold_open
+                && i > 0
+                && !normalized[..i].chars().next_back().unwrap().is_whitespace();
+            let after = &rest[2..];
+            let can_open = !bold_open
+                && after.chars().next().is_some_and(|c| !c.is_whitespace())
+                && find_closing_double(after, "**").is_some();
+            if can_close {
+                flush(&mut buf, &ctx, &mut spans);
+                bold_open = false;
+                ctx.bold = base.font_weight.is_some_and(|w| w >= 600);
+                i += 2;
+                continue;
+            } else if can_open {
+                flush(&mut buf, &ctx, &mut spans);
+                bold_open = true;
+                ctx.bold = true;
+                i += 2;
+                continue;
+            }
+            // Tidak punya penutup yang valid -> render literal "**" (jangan jatuh ke single `*`)
+            buf.push_str("**");
             i += 2;
-        } else if features.underline && rest.starts_with("__") {
-            flush(&mut buf, &ctx, &mut spans);
-            ctx.underline = !ctx.underline;
+            continue;
+        }
+
+        if features.underline && rest.starts_with("__") {
+            let can_close = underline_open
+                && i > 0
+                && !normalized[..i].chars().next_back().unwrap().is_whitespace();
+            let after = &rest[2..];
+            let can_open = !underline_open
+                && after.chars().next().is_some_and(|c| !c.is_whitespace())
+                && find_closing_double(after, "__").is_some();
+            if can_close {
+                flush(&mut buf, &ctx, &mut spans);
+                underline_open = false;
+                ctx.underline = base.underline;
+                i += 2;
+                continue;
+            } else if can_open {
+                flush(&mut buf, &ctx, &mut spans);
+                underline_open = true;
+                ctx.underline = true;
+                i += 2;
+                continue;
+            }
+            buf.push_str("__");
             i += 2;
-        } else if features.strikethrough && rest.starts_with("~~") {
-            flush(&mut buf, &ctx, &mut spans);
-            ctx.strike = !ctx.strike;
+            continue;
+        }
+
+        if features.strikethrough && rest.starts_with("~~") {
+            let can_close = strike_open
+                && i > 0
+                && !normalized[..i].chars().next_back().unwrap().is_whitespace();
+            let after = &rest[2..];
+            let can_open = !strike_open
+                && after.chars().next().is_some_and(|c| !c.is_whitespace())
+                && find_closing_double(after, "~~").is_some();
+            if can_close {
+                flush(&mut buf, &ctx, &mut spans);
+                strike_open = false;
+                ctx.strike = base.strikethrough;
+                i += 2;
+                continue;
+            } else if can_open {
+                flush(&mut buf, &ctx, &mut spans);
+                strike_open = true;
+                ctx.strike = true;
+                i += 2;
+                continue;
+            }
+            buf.push_str("~~");
             i += 2;
-        } else if features.highlight && rest.starts_with("==") {
-            flush(&mut buf, &ctx, &mut spans);
-            if ctx.bg.is_some() && bg_stack.last().is_some() {
+            continue;
+        }
+
+        if features.highlight && rest.starts_with("==") {
+            let can_close = highlight_open
+                && i > 0
+                && !normalized[..i].chars().next_back().unwrap().is_whitespace();
+            let after = &rest[2..];
+            let can_open = !highlight_open
+                && after.chars().next().is_some_and(|c| !c.is_whitespace())
+                && find_closing_double(after, "==").is_some();
+            if can_close {
+                flush(&mut buf, &ctx, &mut spans);
+                highlight_open = false;
                 ctx.bg = bg_stack.pop().flatten();
-            } else {
+                i += 2;
+                continue;
+            } else if can_open {
+                flush(&mut buf, &ctx, &mut spans);
+                highlight_open = true;
                 bg_stack.push(ctx.bg.clone());
                 ctx.bg = Some("#FFE60055".to_string());
-            }
-            i += 2;
-        } else if features.italic && rest.starts_with('*') {
-            flush(&mut buf, &ctx, &mut spans);
-            ctx.italic = !ctx.italic;
-            i += 1;
-        } else if features.color && rest.starts_with("[color=") {
-            if let Some(end) = rest.find(']') {
-                let hex = rest[7..end].trim().to_string();
-                flush(&mut buf, &ctx, &mut spans);
-                color_stack.push(ctx.color.clone());
-                ctx.color = Some(hex);
-                i += end + 1;
+                i += 2;
                 continue;
+            }
+            buf.push_str("==");
+            i += 2;
+            continue;
+        }
+
+        if features.italic && rest.starts_with('*') {
+            let can_close = italic_open
+                && i > 0
+                && !normalized[..i].chars().next_back().unwrap().is_whitespace();
+            let after = &rest[1..];
+            let can_open = !italic_open
+                && !after.starts_with('*')
+                && after.chars().next().is_some_and(|c| !c.is_whitespace())
+                && find_closing_single_star(after).is_some();
+            if can_close {
+                flush(&mut buf, &ctx, &mut spans);
+                italic_open = false;
+                ctx.italic = base.italic;
+                i += 1;
+                continue;
+            } else if can_open {
+                flush(&mut buf, &ctx, &mut spans);
+                italic_open = true;
+                ctx.italic = true;
+                i += 1;
+                continue;
+            }
+            // Tidak punya penutup yang valid -> render literal '*'
+            buf.push('*');
+            i += 1;
+            continue;
+        }
+
+        if features.color && rest.starts_with("[color=") {
+            if let Some(end) = rest.find(']') {
+                if rest[end + 1..].contains("[/color]") {
+                    let hex = rest[7..end].trim().to_string();
+                    flush(&mut buf, &ctx, &mut spans);
+                    color_stack.push(ctx.color.clone());
+                    ctx.color = Some(hex);
+                    i += end + 1;
+                    continue;
+                }
             }
             buf.push('[');
             i += 1;
-        } else if features.color && rest.starts_with("[/color]") {
+            continue;
+        }
+
+        if features.color && rest.starts_with("[/color]") && !color_stack.is_empty() {
             flush(&mut buf, &ctx, &mut spans);
             ctx.color = color_stack.pop().flatten();
             i += 8;
-        } else if features.color && rest.starts_with("[bg=") {
+            continue;
+        }
+
+        if features.color && rest.starts_with("[bg=") {
             if let Some(end) = rest.find(']') {
-                let hex = rest[4..end].trim().to_string();
-                flush(&mut buf, &ctx, &mut spans);
-                bg_stack.push(ctx.bg.clone());
-                ctx.bg = Some(hex);
-                i += end + 1;
-                continue;
+                if rest[end + 1..].contains("[/bg]") {
+                    let hex = rest[4..end].trim().to_string();
+                    flush(&mut buf, &ctx, &mut spans);
+                    bg_stack.push(ctx.bg.clone());
+                    ctx.bg = Some(hex);
+                    i += end + 1;
+                    continue;
+                }
             }
             buf.push('[');
             i += 1;
-        } else if features.color && rest.starts_with("[/bg]") {
+            continue;
+        }
+
+        if features.color && rest.starts_with("[/bg]") && !bg_stack.is_empty() {
             flush(&mut buf, &ctx, &mut spans);
             ctx.bg = bg_stack.pop().flatten();
             i += 5;
-        } else if let Some(ch) = rest.chars().next() {
+            continue;
+        }
+
+        if let Some(ch) = rest.chars().next() {
             buf.push(ch);
             i += ch.len_utf8();
         } else {

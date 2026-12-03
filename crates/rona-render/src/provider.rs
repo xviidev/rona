@@ -37,6 +37,19 @@ pub trait FrameProvider {
         self.sample_video_frame(asset_id, media_time, width, height)
     }
 
+    /// Optional zero-swscale NV12 upload path: returns `(nv12_bytes, bt709, tv_range)`
+    /// (`width * height * 3 / 2` bytes) for GPU-side NV12 -> RGBA conversion (2.67x less PCIe traffic).
+    fn sample_video_frame_nv12_fit(
+        &mut self,
+        _asset_id: Uuid,
+        _media_time: f64,
+        _width: u32,
+        _height: u32,
+        _fit: MediaFit,
+    ) -> Option<(Arc<Vec<u8>>, bool, bool)> {
+        None
+    }
+
     /// Optional: provides `(source_a, source_b)` for `ResolvedNodeBody::Transition`.
     /// Returning `TransitionSource::Plan` renders each clip 100% GPU-resident into VRAM
     /// without mid-frame CPU readback.

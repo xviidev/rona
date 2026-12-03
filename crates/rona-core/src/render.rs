@@ -540,12 +540,29 @@ pub fn evaluate_batch(
 }
 
 /// Mengevaluasi pohon `Rona` pada waktu global `time` dengan opsi override durasi root (berguna untuk `ComponentRef`).
-fn collect_rich_features_into(node: &Rona, map: &mut HashMap<String, crate::style::RichTextFeatures>) {
+fn collect_rich_features_into(
+    node: &Rona,
+    map: &mut HashMap<String, Option<crate::style::RichTextFeatures>>,
+) {
     for inp in &node.inputs {
-        if let crate::style::InputKind::RichText { features } = &inp.kind {
-            map.insert(inp.key.clone(), features.clone());
+        match &inp.kind {
+            crate::style::InputKind::RichText { features } => {
+                map.insert(inp.key.clone(), Some(features.clone()));
+            }
+            _ => {
+                map.insert(inp.key.clone(), None);
+            }
         }
     }
+}
+
+pub fn evaluate_rona_with_input_defs(
+    root: &Rona,
+    time: f64,
+    inputs: &HashMap<String, Value>,
+    extra_input_defs: &[crate::style::InputDef],
+) -> RenderPlan {
+    evaluate_rona_inner(root, time, None, inputs, extra_input_defs)
 }
 
 pub fn evaluate_rona_with_duration(
@@ -554,7 +571,20 @@ pub fn evaluate_rona_with_duration(
     duration_override: Option<f64>,
     inputs: &HashMap<String, Value>,
 ) -> RenderPlan {
+    evaluate_rona_inner(root, time, duration_override, inputs, &[])
+}
+
+fn evaluate_rona_inner(
+    root: &Rona,
+    time: f64,
+    duration_override: Option<f64>,
+    inputs: &HashMap<String, Value>,
+    extra_input_defs: &[crate::style::InputDef],
+) -> RenderPlan {
     let mut merged_inputs = HashMap::new();
+    for inp in extra_input_defs {
+        merged_inputs.insert(inp.key.clone(), inp.default_value.clone());
+    }
     for inp in &root.inputs {
         merged_inputs.insert(inp.key.clone(), inp.default_value.clone());
     }
@@ -581,6 +611,16 @@ pub fn evaluate_rona_with_duration(
     };
 
     let mut root_rich_features = HashMap::new();
+    for inp in extra_input_defs {
+        match &inp.kind {
+            crate::style::InputKind::RichText { features } => {
+                root_rich_features.insert(inp.key.clone(), Some(features.clone()));
+            }
+            _ => {
+                root_rich_features.insert(inp.key.clone(), None);
+            }
+        }
+    }
     collect_rich_features_into(root, &mut root_rich_features);
     eval_recursive_with_dur(
         root,
@@ -882,7 +922,7 @@ fn eval_recursive(
     parent_local_t: f64,
     parent: &ParentCtx,
     inputs: &HashMap<String, Value>,
-    rich_features: &HashMap<String, crate::style::RichTextFeatures>,
+    rich_features: &HashMap<String, Option<crate::style::RichTextFeatures>>,
     items: &mut Vec<RenderItem>,
     audio_items: &mut Vec<AudioMixItem>,
     blur_animated_nodes: &mut HashSet<Uuid>,
@@ -907,7 +947,7 @@ fn eval_recursive_with_dur(
     duration_override: Option<f64>,
     parent: &ParentCtx,
     inputs: &HashMap<String, Value>,
-    rich_features: &HashMap<String, crate::style::RichTextFeatures>,
+    rich_features: &HashMap<String, Option<crate::style::RichTextFeatures>>,
     items: &mut Vec<RenderItem>,
     audio_items: &mut Vec<AudioMixItem>,
     blur_animated_nodes: &mut HashSet<Uuid>,
@@ -1052,7 +1092,7 @@ fn eval_recursive_with_dur(
         });
     } else {
         let mut local_rich;
-        let eff_rich_body: &HashMap<String, crate::style::RichTextFeatures> = if node.inputs.is_empty() {
+        let eff_rich_body: &HashMap<String, Option<crate::style::RichTextFeatures>> = if node.inputs.is_empty() {
             rich_features
         } else {
             local_rich = rich_features.clone();
@@ -1334,7 +1374,7 @@ fn eval_recursive_with_dur(
         }
     } else {
         let mut local_rich_children;
-        let eff_rich: &HashMap<String, crate::style::RichTextFeatures> = if node.inputs.is_empty() {
+        let eff_rich: &HashMap<String, Option<crate::style::RichTextFeatures>> = if node.inputs.is_empty() {
             rich_features
         } else {
             local_rich_children = rich_features.clone();
@@ -1790,7 +1830,7 @@ fn resolve_body(
     parent_muted: bool,
     bindings: &HashMap<String, String>,
     inputs: &HashMap<String, Value>,
-    rich_features: &HashMap<String, crate::style::RichTextFeatures>,
+    rich_features: &HashMap<String, Option<crate::style::RichTextFeatures>>,
 ) -> ResolvedNodeBody {
     match body {
         RonaBody::Empty | RonaBody::Audio { .. } => ResolvedNodeBody::Empty,
@@ -1907,8 +1947,11 @@ fn resolve_body(
                                     }
                                 }
                             } else if let Some(markup) = val.as_str() {
-                                if let Some(feats) = rich_features.get(key) {
+                                if let Some(Some(feats)) = rich_features.get(key) {
                                     return crate::node::parse_rich_text_markup(markup, sp, feats);
+                                }
+                                if matches!(rich_features.get(key), Some(None)) {
+                                    return vec![sp.clone()];
                                 }
                             }
                         }
@@ -1916,14 +1959,20 @@ fn resolve_body(
                     let raw_text = sp.text.resolve(inputs);
                     let interpolated = interpolate_template(&raw_text, inputs);
                     if crate::node::has_rich_text_markup(&interpolated) {
-                        // Jika span merujuk ke `{{key}}` dengan RichTextFeatures tertentu, pakai itu;
-                        // jika tidak (mis. halaman dievaluasi langsung atau rich text langsung di TextDoc),
-                        // pakai seluruh fitur rich text bawaan.
-                        let feats = rich_features
+                        // Jika span merujuk ke `{{key}}` yang terdaftar di InputDef:
+                        // - `Some(feats)` (InputKind::RichText) -> pakai fitur rich text tersebut
+                        // - `None` (InputKind::Text biasa) -> JANGAN parse sebagai rich text
+                        // Jika tidak terikat ke InputDef apa pun (teks statis) -> pakai fitur bawaan.
+                        if let Some((_, opt_feats)) = rich_features
                             .iter()
                             .find(|(k, _)| raw_text.contains(&format!("{{{{{k}}}}}")))
-                            .map(|(_, f)| f.clone())
-                            .unwrap_or_default();
+                        {
+                            if let Some(feats) = opt_feats {
+                                return crate::node::parse_rich_text_markup(&interpolated, sp, feats);
+                            }
+                            return vec![sp.clone()];
+                        }
+                        let feats = crate::style::RichTextFeatures::default();
                         return crate::node::parse_rich_text_markup(&interpolated, sp, &feats);
                     }
                     vec![sp.clone()]
@@ -3587,6 +3636,58 @@ mod tests {
             }
             other => panic!("expected Text, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_rich_text_unclosed_delimiters_and_plain_text_input() {
+        let base = crate::TextSpan::plain("");
+        let all = crate::style::RichTextFeatures::default();
+
+        // Unclosed `*` & `**` & `[color=...]` must render literally (never swallowed)
+        let s1 = crate::parse_rich_text_markup("Harga *100k dan 2 * 3 = 6", &base, &all);
+        let joined1: String = s1.iter().map(|sp| sp.text.fallback().as_str()).collect();
+        assert_eq!(joined1, "Harga *100k dan 2 * 3 = 6");
+        assert!(s1.iter().all(|sp| !sp.italic));
+
+        let s2 = crate::parse_rich_text_markup("Promo **tanpa tutup dan [color=#FFF]teks", &base, &all);
+        let joined2: String = s2.iter().map(|sp| sp.text.fallback().as_str()).collect();
+        assert_eq!(joined2, "Promo **tanpa tutup dan [color=#FFF]teks");
+        assert!(s2.iter().all(|sp| sp.font_weight.is_none()));
+
+        // Paired `*italic*` and escaped `\*`
+        let s3 = crate::parse_rich_text_markup("Halo *miring* dan \\*bintang\\*", &base, &all);
+        assert!(s3.iter().any(|sp| sp.text.fallback() == "miring" && sp.italic));
+        assert!(s3.iter().any(|sp| sp.text.fallback().contains("*bintang*") && !sp.italic));
+
+        // InputKind::Text must NOT parse rich text markup even if value contains **bold**
+        let node = Rona::new(
+            RonaKind::Text,
+            "PlainTitle",
+            RonaBody::Text(crate::TextDoc {
+                spans: vec![crate::TextSpan::plain("{{title}}")],
+                font_size: 40.0,
+                font_weight: 400,
+                ..Default::default()
+            }),
+        );
+        let page = Rona::new(RonaKind::Page, "Page", RonaBody::Empty).with_child(node);
+        let extra_defs = vec![InputDef {
+            key: "title".to_string(),
+            label: "Judul".to_string(),
+            kind: InputKind::Text,
+            default_value: Value::String("**Tetap Mentah** *bintang*".to_string()),
+            group: None,
+            description: None,
+        }];
+        let mut inputs = HashMap::new();
+        inputs.insert("title".to_string(), Value::String("**Tetap Mentah** *bintang*".to_string()));
+        let plan = evaluate_rona_with_input_defs(&page, 0.0, &inputs, &extra_defs);
+        let plain_item = plan.items.iter().find(|i| i.name == "PlainTitle").unwrap();
+        let ResolvedNodeBody::Text(doc) = &plain_item.body else {
+            panic!("Expected Text body");
+        };
+        assert_eq!(doc.plain_text(), "**Tetap Mentah** *bintang*");
+        assert!(doc.spans.iter().all(|s| !s.italic && s.font_weight < 700));
     }
 
     #[test]

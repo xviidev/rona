@@ -478,18 +478,24 @@ pub fn show(
                 if let Some((_, pw, ph, _, _, _)) = raw_preview_opt {
                     (pw.max(64), ph.max(64))
                 } else {
-                    let w = (full_canvas_rect.width() * ppp)
-                        .round()
-                        .clamp(64.0, (doc_w_f as u32).min(960) as f32) as u32;
-                    let h = ((w as f32 * (doc_h_f / doc_w_f)).round() as u32).max(2);
-                    (w, h)
+                    let max_long = (doc_w_f.max(doc_h_f)).min(960.0);
+                    let target_w = (full_canvas_rect.width() * ppp).clamp(64.0, max_long);
+                    let target_h = target_w * (doc_h_f / doc_w_f);
+                    let scale = if target_h > max_long { max_long / target_h } else { 1.0 };
+                    (
+                        (target_w * scale).round().max(2.0) as u32,
+                        (target_h * scale).round().max(2.0) as u32,
+                    )
                 }
             } else {
-                let w = (full_canvas_rect.width() * ppp)
-                    .round()
-                    .clamp(64.0, (doc_w_f as u32).min(1280) as f32) as u32;
-                let h = ((w as f32 * (doc_h_f / doc_w_f)).round() as u32).max(2);
-                (w, h)
+                let max_long = (doc_w_f.max(doc_h_f)).min(1280.0);
+                let target_w = (full_canvas_rect.width() * ppp).clamp(64.0, max_long);
+                let target_h = target_w * (doc_h_f / doc_w_f);
+                let scale = if target_h > max_long { max_long / target_h } else { 1.0 };
+                (
+                    (target_w * scale).round().max(2.0) as u32,
+                    (target_h * scale).round().max(2.0) as u32,
+                )
             };
             let t_bucket = (workspace.current_time * workspace.fps().max(1) as f64).round() as i64;
             let mut uh = std::collections::hash_map::DefaultHasher::new();
@@ -627,17 +633,17 @@ pub fn show(
     }
 
     let _ = unified_rendered;
-    collect_unified_interactables(
-        workspace,
-        ui_state,
-        full_canvas_rect,
-        doc_w_f,
-        doc_h_f,
-        &mut interactables,
-    );
 
         // Live controller: seleksi + geser + resize dari sudut langsung di canvas (sembunyikan saat play)
         if !workspace.is_playing {
+            collect_unified_interactables(
+                workspace,
+                ui_state,
+                full_canvas_rect,
+                doc_w_f,
+                doc_h_f,
+                &mut interactables,
+            );
             let gizmo_painter = ui.painter_at(viewport_rect);
             handle_live_canvas_controller(
                 ui,

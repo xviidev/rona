@@ -283,40 +283,25 @@ impl GpuEngine {
             }
             ExportFormat::Nv12 { bt709 } => {
                 let bt_flag = if bt709 { 1.0_f32 } else { 0.0_f32 };
-                let y_params: [f32; 4] = [w as f32, h as f32, bt_flag, 0.0];
-                let uv_params: [f32; 4] = [w as f32, h as f32, bt_flag, 1.0];
+                let params: [f32; 4] = [w as f32, h as f32, bt_flag, 0.0];
                 self.queue
-                    .write_buffer(&pool.param_buf, 0, bytemuck::cast_slice(&y_params));
-                self.queue.write_buffer(
-                    &pool.param_buf,
-                    UNIFORM_STRIDE,
-                    bytemuck::cast_slice(&uv_params),
-                );
+                    .write_buffer(&pool.param_buf, 0, bytemuck::cast_slice(&params));
 
-                let (bg_y, bg_uv) = if from_accum {
-                    (&pool.bg_nv12_accum_y, &pool.bg_nv12_accum_uv)
+                let bg = if from_accum {
+                    &pool.bg_nv12_accum
                 } else {
-                    (&pool.bg_nv12_pixel_y, &pool.bg_nv12_pixel_uv)
+                    &pool.bg_nv12_pixel
                 };
                 let w4 = w / 4;
                 let h2 = h / 2;
 
                 {
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("rona_nv12_async_y"),
+                        label: Some("rona_nv12_async_fused"),
                         timestamp_writes: None,
                     });
                     pass.set_pipeline(&self.pipelines.rgba_to_nv12.1);
-                    pass.set_bind_group(0, bg_y, &[]);
-                    pass.dispatch_workgroups((w4 + 7) / 8, (h + 7) / 8, 1);
-                }
-                {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("rona_nv12_async_uv"),
-                        timestamp_writes: None,
-                    });
-                    pass.set_pipeline(&self.pipelines.rgba_to_nv12.1);
-                    pass.set_bind_group(0, bg_uv, &[]);
+                    pass.set_bind_group(0, bg, &[]);
                     pass.dispatch_workgroups((w4 + 7) / 8, (h2 + 7) / 8, 1);
                 }
                 encoder.copy_buffer_to_buffer(
@@ -349,12 +334,6 @@ impl GpuEngine {
 
     /// Waits for the exact `submission_index` in `ticket` and returns the mapped export bytes.
     pub(crate) fn collect_export_async(&self, ticket: AsyncExportTicket) -> Result<Vec<u8>, String> {
-        let guard = self
-            .pool
-            .lock()
-            .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
-        let pool = guard.as_ref().ok_or("GPU surface pool missing")?;
-        let rb = &pool.readback_ring[ticket.slot & 1];
         self.device
             .poll(wgpu::PollType::Wait {
                 submission_index: Some(ticket.submission_index),
@@ -366,6 +345,12 @@ impl GpuEngine {
             .recv()
             .map_err(|e| format!("wgpu async recv error: {e}"))?
             .map_err(|e| format!("wgpu async map_async error: {e:?}"))?;
+        let guard = self
+            .pool
+            .lock()
+            .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
+        let pool = guard.as_ref().ok_or("GPU surface pool missing")?;
+        let rb = &pool.readback_ring[ticket.slot & 1];
         let slice = rb.slice(..ticket.byte_len);
         let data = slice
             .get_mapped_range()

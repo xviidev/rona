@@ -873,6 +873,19 @@ impl RonaApp {
         true
     }
 
+    fn import_forma_images(&mut self, ctx: &egui::Context) {
+        let files = rfd::FileDialog::new()
+            .set_title("Pilih Gambar untuk Forma")
+            .add_filter("Gambar", &["png", "jpg", "jpeg", "webp", "bmp"])
+            .pick_files();
+        if let Some(paths) = files {
+            if paths.is_empty() {
+                return;
+            }
+            self.start_media_import(ctx, paths);
+        }
+    }
+
     fn import_media(&mut self, ctx: &egui::Context) {
         let files = rfd::FileDialog::new()
             .set_title("Pilih Berkas Media (Video, Foto, atau Audio)")
@@ -892,6 +905,12 @@ impl RonaApp {
             if paths.is_empty() {
                 return;
             }
+            self.start_media_import(ctx, paths);
+        }
+    }
+
+    fn start_media_import(&mut self, ctx: &egui::Context, paths: Vec<std::path::PathBuf>) {
+        {
             tracing::info!("Mengimpor {} berkas media secara paralel", paths.len());
             self.status_text = format!("Memuat {} media...", paths.len());
 
@@ -1302,7 +1321,7 @@ impl RonaApp {
             }
         }
         if actions.import_media {
-            self.import_media(ctx);
+            self.import_forma_images(ctx);
         }
         if let Some((name, w, h, hex, rad)) = actions.add_rect {
             self.forma_workspace.push_undo_labeled("Tambah Bentuk");

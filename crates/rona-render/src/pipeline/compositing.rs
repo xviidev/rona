@@ -1324,17 +1324,15 @@ pub(crate) fn draw_item_into_scene<'f>(
             package_rel_path,
             input_overrides,
         } => {
-            let loaded_arc: Option<Arc<RonaPackage>> = if assets.find_element(*target_id).is_some()
-            {
+            let found_el = assets.find_element(*target_id);
+            let loaded_arc: Option<Arc<RonaPackage>> = if found_el.is_some() {
                 None
             } else if let Some(rel) = package_rel_path {
                 cache.load_rona(std::path::Path::new(rel))
             } else {
                 None
             };
-            let loaded_pkg: Option<&RonaPackage> = assets
-                .find_element(*target_id)
-                .or(loaded_arc.as_deref());
+            let loaded_pkg: Option<&RonaPackage> = found_el.or(loaded_arc.as_deref());
             if let Some(el) = loaded_pkg {
                 let cw = el.manifest.canvas.width.max(1) as f64;
                 let ch = el.manifest.canvas.height.max(1) as f64;

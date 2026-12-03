@@ -1,6 +1,6 @@
 use super::cache::VectorCache;
 use crate::text::fonts::FontRegistry;
-use crate::text::layout::layout_text_doc_lines;
+use crate::text::layout::cached_text_doc_bounds;
 use rona_core::{
     parse_hex_rgba, LineCap, LineJoin, Paint, RenderItem, ResolvedNodeBody, RonaPackage, StrokeSpec,
 };
@@ -32,10 +32,7 @@ pub(crate) fn item_local_bounds_size(
                 (bb.width(), bb.height())
             })
             .unwrap_or((0.0, 0.0)),
-        ResolvedNodeBody::Text(doc) => {
-            let layout = layout_text_doc_lines(doc, fonts);
-            (layout.block_w, layout.block_h)
-        }
+        ResolvedNodeBody::Text(doc) => cached_text_doc_bounds(doc, fonts),
         ResolvedNodeBody::ComponentRef {
             target_id,
             package_rel_path,

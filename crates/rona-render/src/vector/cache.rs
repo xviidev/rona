@@ -12,11 +12,20 @@ const MOBILE_CACHE_DIVISOR: usize = 4;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 const MOBILE_CACHE_DIVISOR: usize = 1;
 
+struct LruNode<V> {
+    bytes: usize,
+    value: V,
+    prev: Option<u64>,
+    next: Option<u64>,
+}
+
 pub(crate) struct LruCache<V> {
     max_entries: usize,
     max_bytes: usize,
     pub(crate) total_bytes: usize,
-    entries: Vec<(u64, usize, V)>,
+    map: std::collections::HashMap<u64, LruNode<V>>,
+    head: Option<u64>, // least recently used
+    tail: Option<u64>, // most recently used
 }
 
 impl<V: Clone> LruCache<V> {
@@ -25,37 +34,90 @@ impl<V: Clone> LruCache<V> {
             max_entries: max_entries.max(1),
             max_bytes,
             total_bytes: 0,
-            entries: Vec::new(),
+            map: std::collections::HashMap::new(),
+            head: None,
+            tail: None,
         }
+    }
+
+    fn detach(&mut self, key: u64) -> Option<LruNode<V>> {
+        let node = self.map.remove(&key)?;
+        match node.prev {
+            Some(p) => {
+                if let Some(pn) = self.map.get_mut(&p) {
+                    pn.next = node.next;
+                }
+            }
+            None => self.head = node.next,
+        }
+        match node.next {
+            Some(n) => {
+                if let Some(nn) = self.map.get_mut(&n) {
+                    nn.prev = node.prev;
+                }
+            }
+            None => self.tail = node.prev,
+        }
+        Some(node)
+    }
+
+    fn push_tail(&mut self, key: u64, mut node: LruNode<V>) {
+        node.prev = self.tail;
+        node.next = None;
+        match self.tail {
+            Some(t) => {
+                if let Some(tn) = self.map.get_mut(&t) {
+                    tn.next = Some(key);
+                }
+            }
+            None => self.head = Some(key),
+        }
+        self.tail = Some(key);
+        self.map.insert(key, node);
     }
 
     pub(crate) fn get(&mut self, key: u64) -> Option<V> {
-        let pos = self.entries.iter().position(|(k, _, _)| *k == key)?;
-        if pos + 1 < self.entries.len() {
-            let entry = self.entries.remove(pos);
-            self.entries.push(entry);
+        if self.tail == Some(key) {
+            return self.map.get(&key).map(|n| n.value.clone());
         }
-        self.entries.last().map(|(_, _, v)| v.clone())
+        let node = self.detach(key)?;
+        let val = node.value.clone();
+        self.push_tail(key, node);
+        Some(val)
     }
 
     pub(crate) fn insert(&mut self, key: u64, bytes: usize, value: V) {
-        if let Some(pos) = self.entries.iter().position(|(k, _, _)| *k == key) {
-            let (_, old_bytes, _) = self.entries.remove(pos);
-            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+        if let Some(old) = self.detach(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
         }
-        while !self.entries.is_empty()
-            && (self.entries.len() >= self.max_entries
+        while !self.map.is_empty()
+            && (self.map.len() >= self.max_entries
                 || (self.max_bytes > 0 && self.total_bytes + bytes > self.max_bytes))
         {
-            let (_, evicted_bytes, _) = self.entries.remove(0);
-            self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
+            if let Some(h) = self.head {
+                if let Some(evicted) = self.detach(h) {
+                    self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+                }
+            } else {
+                break;
+            }
         }
         self.total_bytes += bytes;
-        self.entries.push((key, bytes, value));
+        self.push_tail(
+            key,
+            LruNode {
+                bytes,
+                value,
+                prev: None,
+                next: None,
+            },
+        );
     }
 
     pub(crate) fn clear(&mut self) {
-        self.entries.clear();
+        self.map.clear();
+        self.head = None;
+        self.tail = None;
         self.total_bytes = 0;
     }
 }

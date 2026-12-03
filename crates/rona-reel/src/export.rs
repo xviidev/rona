@@ -196,6 +196,7 @@ fn build_atempo_chain(speed: f64) -> String {
 }
 
 fn load_workspace_fonts(workspace: &crate::ReelWorkspace) -> Vec<Vec<u8>> {
+    let mut fallback_reg: Option<rona_render::FontRegistry> = None;
     workspace
         .root
         .fonts
@@ -209,7 +210,8 @@ fn load_workspace_fonts(workspace: &crate::ReelWorkspace) -> Vec<Vec<u8>> {
                     return Some(bytes);
                 }
             }
-            rona_render::FontRegistry::new().load_font_family_bytes(&f.family, f.weight >= 600, f.italic)
+            let reg = fallback_reg.get_or_insert_with(rona_render::FontRegistry::new);
+            reg.load_font_family_bytes(&f.family, f.weight >= 600, f.italic)
         })
         .collect()
 }
@@ -500,7 +502,7 @@ impl ReelFrameProvider {
                 && s.height == height
                 && s.fit_tag == ftag
                 && (s.is_image
-                    || (mt - s.last_mt).abs() <= frame_step * 0.45
+                    || (mt - s.last_mt).abs() <= frame_step * 0.55
                     || (s.eof && mt >= s.last_mt - 0.002))
         });
         if let Some(idx) = exact_idx {
@@ -563,7 +565,7 @@ impl ReelFrameProvider {
                     && s.width == width
                     && s.height == height
                     && s.fit_tag == ftag
-                    && mt < s.last_mt - frame_step * 0.45
+                    && mt < s.last_mt - frame_step * 0.95
             });
             if is_reverse_seek {
                 let win_start = (mt - 1.0 + frame_step).max(0.0);
@@ -594,7 +596,7 @@ impl ReelFrameProvider {
                         }
                     };
                 if let Some(mut reader) = rev_reader {
-                    let max_frames = ((win_dur * fps).ceil() as usize).clamp(1, 40);
+                    let max_frames = ((win_dur * fps).ceil() as usize).clamp(1, (fps.ceil() as usize).max(40) + 4);
                     let mut target_frame: Option<Arc<Vec<u8>>> = None;
                     for i in 0..max_frames {
                         let ft = win_start + i as f64 * frame_step;
@@ -1768,21 +1770,41 @@ impl VideoExporter {
         let empty_props = HashMap::new();
         let empty_store = AssetStore::empty();
 
+        let mut pending: Option<(u32, rona_render::AsyncExportTicket)> = None;
         for frame_idx in 0..total_frames {
             let timestamp = frame_idx as f64 / fps as f64;
             let plan = rona_core::evaluate_rona(root, timestamp, &empty_props);
-            let frame_buffer = render_ctx
-                .render_to_rgba(&plan, None, &empty_store)
+            let next_ticket = render_ctx
+                .submit_export_frame(
+                    &plan,
+                    None,
+                    &empty_store,
+                    rona_render::ExportFormat::Rgba8,
+                )
                 .map_err(|e| {
                     ExportError::ProcessFailed(format!("Gagal render frame {}: {}", frame_idx, e))
                 })?;
 
+            if let Some((prev_idx, prev_ticket)) = pending.replace((frame_idx, next_ticket)) {
+                let frame_buffer = render_ctx.collect_export_frame(prev_ticket).map_err(|e| {
+                    ExportError::ProcessFailed(format!("Gagal readback frame {}: {}", prev_idx, e))
+                })?;
+                stdin
+                    .write_all(&frame_buffer)
+                    .map_err(ExportError::PipeWrite)?;
+                let elapsed = start_time.elapsed().as_secs_f64();
+                progress_cb(prev_idx + 1, total_frames, elapsed);
+            }
+        }
+        if let Some((prev_idx, prev_ticket)) = pending {
+            let frame_buffer = render_ctx.collect_export_frame(prev_ticket).map_err(|e| {
+                ExportError::ProcessFailed(format!("Gagal readback frame {}: {}", prev_idx, e))
+            })?;
             stdin
                 .write_all(&frame_buffer)
                 .map_err(ExportError::PipeWrite)?;
-
             let elapsed = start_time.elapsed().as_secs_f64();
-            progress_cb(frame_idx + 1, total_frames, elapsed);
+            progress_cb(prev_idx + 1, total_frames, elapsed);
         }
 
         // Tutup pipe stdin agar FFmpeg melakukan finalisasi container MP4
@@ -2118,6 +2140,8 @@ impl VideoExporter {
                         .arg("good")
                         .arg("-cpu-used")
                         .arg("4")
+                        .arg("-row-mt")
+                        .arg("1")
                         .arg("-pix_fmt")
                         .arg("yuv420p");
                     add_hd_color_tags(&mut cmd, width, height);
@@ -2895,6 +2919,8 @@ fn export_workspace_ffmpeg_fast<F: Fn(u32, u32, f64)>(
                     .arg("good")
                     .arg("-cpu-used")
                     .arg("4")
+                    .arg("-row-mt")
+                    .arg("1")
                     .arg("-pix_fmt")
                     .arg("yuv420p");
                 add_hd_color_tags(&mut cmd, width, height);
@@ -3267,7 +3293,9 @@ pub fn needs_full_compositor(workspace: &crate::ReelWorkspace) -> bool {
         .children
         .iter()
         .skip(3)
-        .any(|t| !t.children.is_empty())
+        .any(|t| {
+            crate::track_kind(t) != crate::TrackKind::Audio && !t.children.is_empty()
+        })
         || workspace.tracks().iter().any(|t| {
             crate::track_kind(t) == crate::TrackKind::Audio
                 && t.children.iter().any(|c| !matches!(c.body, RonaBody::Audio { .. }))
@@ -3323,7 +3351,22 @@ pub fn needs_full_compositor(workspace: &crate::ReelWorkspace) -> bool {
         || workspace.primary_video_track_idx().and_then(|i| workspace.track(i)).is_some_and(|t| {
             t.children.iter().any(|c| {
                 !c.style.filters.is_empty()
-                    || !c.anim.is_empty()
+                    || c.anim
+                        .in_presets
+                        .iter()
+                        .any(|p| p.kind != rona_core::MotionPresetKind::None)
+                    || c.anim
+                        .out_presets
+                        .iter()
+                        .any(|p| p.kind != rona_core::MotionPresetKind::None)
+                    || c.anim
+                        .loop_presets
+                        .iter()
+                        .any(|p| p.kind != rona_core::MotionPresetKind::None)
+                    || c.anim
+                        .keyframes
+                        .iter()
+                        .any(|k| k.values.keys().any(|prop| !matches!(prop, rona_core::AnimProp::Volume)))
                     || (c.style.opacity - 1.0).abs() > 0.01
                     || matches!(c.body, RonaBody::Transition { .. })
             })

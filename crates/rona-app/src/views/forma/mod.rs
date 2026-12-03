@@ -119,7 +119,7 @@ fn handle_forma_shortcuts(
         ui_state.pen_closing_drag = false;
         ui_state.node_edit_layer_id = None;
         ui_state.node_edit_nodes.clear();
-        ui_state.node_edit_selected = None;
+        ui_state.node_edit_selected.clear();
     }
     if tool_pen {
         ui_state.active_tool = FormaCanvasTool::Pen;

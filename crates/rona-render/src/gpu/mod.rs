@@ -29,6 +29,12 @@ pub(crate) struct GpuEngine {
     pub(crate) noise_seed: AtomicU64,
     pub(crate) readback_count: AtomicU64,
     pub(crate) current_frame_time_bits: std::sync::atomic::AtomicU32,
+    pub(crate) wgsl_file_cache: Mutex<
+        std::collections::HashMap<
+            String,
+            (std::time::Instant, Option<std::time::SystemTime>, String),
+        >,
+    >,
 }
 
 impl GpuEngine {
@@ -92,7 +98,33 @@ impl GpuEngine {
             noise_seed: AtomicU64::new(1),
             readback_count: AtomicU64::new(0),
             current_frame_time_bits: std::sync::atomic::AtomicU32::new(0),
+            wgsl_file_cache: Mutex::new(std::collections::HashMap::new()),
         })
+    }
+
+    pub(crate) fn read_wgsl_file_cached(&self, path: &str) -> Option<String> {
+        let now = std::time::Instant::now();
+        if let Ok(mut cache) = self.wgsl_file_cache.lock() {
+            if let Some((checked, mtime, src)) = cache.get_mut(path) {
+                if now.duration_since(*checked) < std::time::Duration::from_secs(2) {
+                    return Some(src.clone());
+                }
+                let cur_mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+                if cur_mtime == *mtime {
+                    *checked = now;
+                    return Some(src.clone());
+                }
+            }
+        }
+        let src = std::fs::read_to_string(path).ok()?;
+        let cur_mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+        if let Ok(mut cache) = self.wgsl_file_cache.lock() {
+            if cache.len() >= 64 {
+                cache.clear();
+            }
+            cache.insert(path.to_string(), (now, cur_mtime, src.clone()));
+        }
+        Some(src)
     }
 
     pub(crate) fn readback_count(&self) -> u64 {
@@ -278,6 +310,139 @@ impl GpuEngine {
         pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
     }
 
+    /// If `overlay_cache_buf` already holds the rendered overlay for `(key, w, h)`,
+    /// composites it directly onto `accum_buf` in 1 compute pass and returns `Ok(true)`.
+    pub(crate) fn gpu_accum_composite_cached_overlay(
+        &self,
+        key: u64,
+        width: u32,
+        height: u32,
+    ) -> Result<bool, String> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let needed = (w as u64) * (h as u64) * 4;
+        let _op = self.lock_op();
+        self.ensure_pool(needed)?;
+        let guard = self
+            .pool
+            .lock()
+            .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
+        let pool = guard.as_ref().ok_or("GPU surface pool missing")?;
+        if pool.overlay_cache_key != Some((key, w, h)) {
+            return Ok(false);
+        }
+        let Some(ref bg) = pool.bg_composite_overlay else {
+            return Ok(false);
+        };
+        let comp_off = SLOT_COMPOSITE * UNIFORM_STRIDE;
+        let params: [f32; 4] = [w as f32, h as f32, 1.0, 0.0];
+        let clear_col: [f32; 4] = [0.0; 4];
+        self.queue
+            .write_buffer(&pool.param_buf, comp_off, bytemuck::cast_slice(&params));
+        self.queue
+            .write_buffer(&pool.extra_buf, comp_off, bytemuck::cast_slice(&clear_col));
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rona_overlay_cache_hit_enc"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("rona_overlay_cache_hit_pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipelines.composite.1);
+            pass.set_bind_group(0, bg, &[]);
+            pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+        }
+        self.queue.submit(Some(encoder.finish()));
+        Ok(true)
+    }
+
+    /// Saves `accum_buf` -> `tr_save_buf` and clears `accum_buf` to transparent so overlay items
+    /// can be rendered in isolation into `accum_buf` and then cached in `overlay_cache_buf`.
+    pub(crate) fn gpu_overlay_cache_begin(&self, width: u32, height: u32) -> Result<(), String> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let needed = (w as u64) * (h as u64) * 4;
+        let _op = self.lock_op();
+        self.ensure_pool(needed)?;
+        let mut guard = self
+            .pool
+            .lock()
+            .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
+        let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
+        pool.ensure_tr_save_buf(&self.device);
+        pool.ensure_overlay_cache(&self.device, &self.pipelines.composite.0);
+        let save_buf = pool.tr_save_buf.as_ref().unwrap();
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rona_overlay_cache_begin_enc"),
+            });
+        encoder.copy_buffer_to_buffer(&pool.accum_buf, 0, save_buf, 0, needed);
+        encoder.clear_buffer(&pool.accum_buf, 0, Some(needed));
+        self.queue.submit(Some(encoder.finish()));
+        Ok(())
+    }
+
+    /// Captures rendered overlay from `accum_buf` into `overlay_cache_buf`, restores `tr_save_buf`
+    /// back into `accum_buf`, and composites `overlay_cache_buf` over `accum_buf` in 1 encoder.
+    pub(crate) fn gpu_overlay_cache_finish_and_composite(
+        &self,
+        key: u64,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let needed = (w as u64) * (h as u64) * 4;
+        let _op = self.lock_op();
+        self.ensure_pool(needed)?;
+        let mut guard = self
+            .pool
+            .lock()
+            .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
+        let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
+        let ov_buf = pool
+            .overlay_cache_buf
+            .as_ref()
+            .ok_or("overlay_cache_buf missing")?;
+        let save_buf = pool.tr_save_buf.as_ref().ok_or("tr_save_buf missing")?;
+        let bg = pool
+            .bg_composite_overlay
+            .as_ref()
+            .ok_or("bg_composite_overlay missing")?;
+
+        let comp_off = SLOT_COMPOSITE * UNIFORM_STRIDE;
+        let params: [f32; 4] = [w as f32, h as f32, 1.0, 0.0];
+        let clear_col: [f32; 4] = [0.0; 4];
+        self.queue
+            .write_buffer(&pool.param_buf, comp_off, bytemuck::cast_slice(&params));
+        self.queue
+            .write_buffer(&pool.extra_buf, comp_off, bytemuck::cast_slice(&clear_col));
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rona_overlay_cache_finish_enc"),
+            });
+        encoder.copy_buffer_to_buffer(&pool.accum_buf, 0, ov_buf, 0, needed);
+        encoder.copy_buffer_to_buffer(save_buf, 0, &pool.accum_buf, 0, needed);
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("rona_overlay_cache_finish_comp"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipelines.composite.1);
+            pass.set_bind_group(0, bg, &[]);
+            pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+        }
+        pool.overlay_cache_key = Some((key, w, h));
+        self.queue.submit(Some(encoder.finish()));
+        Ok(())
+    }
+
     pub(crate) fn gpu_accum_begin(
         &self,
         width: u32,
@@ -294,18 +459,22 @@ impl GpuEngine {
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
         let pool = guard.as_ref().ok_or("GPU surface pool missing")?;
-        let clear = [
-            base_color_rgba[0] as f32 / 255.0,
-            base_color_rgba[1] as f32 / 255.0,
-            base_color_rgba[2] as f32 / 255.0,
-            base_color_rgba[3] as f32 / 255.0,
-        ];
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("rona_accum_begin_enc"),
             });
-        self.encode_composite_pixel_over_accum(&mut encoder, pool, w, h, 1.0, 99, clear);
+        if base_color_rgba == [0, 0, 0, 0] {
+            encoder.clear_buffer(&pool.accum_buf, 0, Some(needed));
+        } else {
+            let clear = [
+                base_color_rgba[0] as f32 / 255.0,
+                base_color_rgba[1] as f32 / 255.0,
+                base_color_rgba[2] as f32 / 255.0,
+                base_color_rgba[3] as f32 / 255.0,
+            ];
+            self.encode_composite_pixel_over_accum(&mut encoder, pool, w, h, 1.0, 99, clear);
+        }
         self.queue.submit(Some(encoder.finish()));
         Ok(())
     }
@@ -445,15 +614,19 @@ impl GpuEngine {
             });
         encoder.copy_buffer_to_buffer(&pool.accum_buf, 0, &pool.pixel_buf, 0, needed);
         self.encode_filters_in_place(&mut encoder, pool, w, h, needed, filters);
-        self.encode_composite_pixel_over_accum(
-            &mut encoder,
-            pool,
-            w,
-            h,
-            opacity.clamp(0.0, 1.0),
-            Self::blend_mode_to_u32(blend_mode),
-            [0.0; 4],
-        );
+        if opacity >= 0.996 && blend_mode == BlendMode::Normal {
+            encoder.copy_buffer_to_buffer(&pool.pixel_buf, 0, &pool.accum_buf, 0, needed);
+        } else {
+            self.encode_composite_pixel_over_accum(
+                &mut encoder,
+                pool,
+                w,
+                h,
+                opacity.clamp(0.0, 1.0),
+                Self::blend_mode_to_u32(blend_mode),
+                [0.0; 4],
+            );
+        }
         self.queue.submit(Some(encoder.finish()));
         Ok(())
     }

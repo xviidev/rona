@@ -28,7 +28,6 @@ impl GpuEngine {
     }
 
     /// Uploads an NV12 frame and converts it to straight-RGBA8 in `accum_buf` directly on GPU.
-    #[allow(dead_code)]
     pub(crate) fn gpu_accum_upload_nv12(
         &self,
         nv12: &[u8],
@@ -71,28 +70,6 @@ impl GpuEngine {
         self.queue
             .write_buffer(&pool.param_buf, u_off, bytemuck::cast_slice(&params));
 
-        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rona_nv12_to_rgba_bg"),
-            layout: &self.pipelines.nv12_to_rgba.0,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: pool.pixel_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: pool.accum_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &pool.param_buf,
-                        offset: u_off,
-                        size: std::num::NonZeroU64::new(16),
-                    }),
-                },
-            ],
-        });
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -104,7 +81,7 @@ impl GpuEngine {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipelines.nv12_to_rgba.1);
-            pass.set_bind_group(0, &bg, &[]);
+            pass.set_bind_group(0, &pool.bg_nv12_to_rgba, &[]);
             pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
         }
         self.queue.submit(Some(encoder.finish()));

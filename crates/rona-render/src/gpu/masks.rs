@@ -36,7 +36,7 @@ impl GpuEngine {
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
         let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
-        pool.ensure_mask_buffers(&self.device);
+        pool.ensure_mask_buffers(&self.device, &self.pipelines.mask.0);
 
         // 1. Render target scene into pixel_buf and copy to mask_target_buf
         {
@@ -72,44 +72,14 @@ impl GpuEngine {
             self.queue
                 .write_buffer(&pool.extra_buf, init_off, bytemuck::cast_slice(&init_extra));
 
-            let mask_accum_buf = pool.mask_accum_buf.as_ref().unwrap();
-            let init_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("rona_mask_init_bg"),
-                layout: &self.pipelines.mask.0,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: mask_accum_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: pool.pixel_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &pool.param_buf,
-                            offset: init_off,
-                            size: std::num::NonZeroU64::new(16),
-                        }),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &pool.extra_buf,
-                            offset: init_off,
-                            size: std::num::NonZeroU64::new(16),
-                        }),
-                    },
-                ],
-            });
+            let init_bg = pool.bg_mask_init.as_ref().unwrap();
             {
                 let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("rona_mask_init_pass"),
                     timestamp_writes: None,
                 });
                 cpass.set_pipeline(&self.pipelines.mask.1);
-                cpass.set_bind_group(0, &init_bg, &[]);
+                cpass.set_bind_group(0, init_bg, &[]);
                 cpass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
             }
             self.queue.submit(Some(enc.finish()));
@@ -160,44 +130,14 @@ impl GpuEngine {
             self.queue
                 .write_buffer(&pool.extra_buf, comb_off, bytemuck::cast_slice(&comb_extra));
 
-            let mask_accum_buf = pool.mask_accum_buf.as_ref().unwrap();
-            let comb_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("rona_mask_combine_bg"),
-                layout: &self.pipelines.mask.0,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: mask_accum_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: pool.pixel_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &pool.param_buf,
-                            offset: comb_off,
-                            size: std::num::NonZeroU64::new(16),
-                        }),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &pool.extra_buf,
-                            offset: comb_off,
-                            size: std::num::NonZeroU64::new(16),
-                        }),
-                    },
-                ],
-            });
+            let comb_bg = pool.bg_mask_combine.as_ref().unwrap();
             {
                 let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("rona_mask_combine_pass"),
                     timestamp_writes: None,
                 });
                 cpass.set_pipeline(&self.pipelines.mask.1);
-                cpass.set_bind_group(0, &comb_bg, &[]);
+                cpass.set_bind_group(0, comb_bg, &[]);
                 cpass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
             }
             self.queue.submit(Some(enc.finish()));
@@ -208,7 +148,6 @@ impl GpuEngine {
             label: Some("rona_mask_apply_enc"),
         });
         let target_buf = pool.mask_target_buf.as_ref().unwrap();
-        let mask_accum_buf = pool.mask_accum_buf.as_ref().unwrap();
         enc.copy_buffer_to_buffer(target_buf, 0, &pool.pixel_buf, 0, needed);
 
         let apply_off = SLOT_MASK_APPLY * UNIFORM_STRIDE;
@@ -219,43 +158,14 @@ impl GpuEngine {
         self.queue
             .write_buffer(&pool.extra_buf, apply_off, bytemuck::cast_slice(&apply_extra));
 
-        let apply_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rona_mask_apply_bg"),
-            layout: &self.pipelines.mask.0,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: pool.pixel_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: mask_accum_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &pool.param_buf,
-                        offset: apply_off,
-                        size: std::num::NonZeroU64::new(16),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &pool.extra_buf,
-                        offset: apply_off,
-                        size: std::num::NonZeroU64::new(16),
-                    }),
-                },
-            ],
-        });
+        let apply_bg = pool.bg_mask_apply.as_ref().unwrap();
         {
             let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("rona_mask_apply_pass"),
                 timestamp_writes: None,
             });
             cpass.set_pipeline(&self.pipelines.mask.1);
-            cpass.set_bind_group(0, &apply_bg, &[]);
+            cpass.set_bind_group(0, apply_bg, &[]);
             cpass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
         }
 

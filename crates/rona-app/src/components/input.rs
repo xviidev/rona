@@ -556,7 +556,10 @@ pub fn rich_text_input_editor_with_params(
     let sel_id = ed_id.with("sel_range");
     let color_open_id = ed_id.with("color_popup_open");
 
-    let saved_sel = ui.ctx().data(|d| d.get_temp::<(usize, usize)>(sel_id));
+    let live_sel = egui::TextEdit::load_state(ui.ctx(), ed_id)
+        .and_then(|st| st.cursor.char_range())
+        .map(|cr| (usize::from(cr.primary.index), usize::from(cr.secondary.index)));
+    let saved_sel = live_sel.or_else(|| ui.ctx().data(|d| d.get_temp::<(usize, usize)>(sel_id)));
     let chars_snapshot: Vec<char> = value.chars().collect();
     let (sel_lo, sel_hi) = saved_sel
         .map(|(a, b)| (a.min(b).min(chars_snapshot.len()), a.max(b).min(chars_snapshot.len())))
@@ -635,9 +638,13 @@ pub fn rich_text_input_editor_with_params(
             );
         }
 
+        let has_editor_focus = ui.memory(|m| m.has_focus(ed_id));
         egui::Frame::NONE
             .fill(theme::INPUT)
-            .stroke(Stroke::new(1.0, theme::BORDER))
+            .stroke(Stroke::new(
+                if has_editor_focus { 1.4 } else { 1.0 },
+                if has_editor_focus { theme::FORMA_INK } else { theme::BORDER },
+            ))
             .corner_radius(CornerRadius::same(theme::RADIUS_MD))
             .show(ui, |ui| {
                 ui.set_min_width(card_w);
@@ -959,6 +966,20 @@ pub fn rich_text_input_editor_with_params(
                     }
                 }
 
+                if has_editor_focus {
+                    ui.input(|i| {
+                        if i.modifiers.command || i.modifiers.ctrl {
+                            if features.bold && i.key_pressed(egui::Key::B) {
+                                pending = Some(RichAction::ToggleWrap("**", "**", "tebal"));
+                            } else if features.italic && i.key_pressed(egui::Key::I) {
+                                pending = Some(RichAction::ToggleWrap("*", "*", "miring"));
+                            } else if features.underline && i.key_pressed(egui::Key::U) {
+                                pending = Some(RichAction::ToggleWrap("__", "__", "garis bawah"));
+                            }
+                        }
+                    });
+                }
+
                 let mut restore_sel: Option<(usize, usize)> = None;
                 if let Some(act) = pending {
                     let chars: Vec<char> = value.chars().collect();
@@ -966,38 +987,65 @@ pub fn rich_text_input_editor_with_params(
                     let hi = sel_hi.min(chars.len());
                     match act {
                         RichAction::ToggleWrap(open, close, sample) => {
-                            let prefix: String = chars[..lo].iter().collect();
-                            let mid: String = chars[lo..hi].iter().collect();
-                            let suffix: String = chars[hi..].iter().collect();
                             let open_c = open.chars().count();
-                            let close_c = close.chars().count();
                             if lo < hi {
-                                if mid.starts_with(open)
-                                    && mid.ends_with(close)
-                                    && mid.len() >= open.len() + close.len()
-                                {
+                                // Geser spasi di tepi seleksi keluar dari delimiter agar markup valid & posisi seleksi akurat
+                                let mut t_lo = lo;
+                                let mut t_hi = hi;
+                                while t_lo < t_hi && chars[t_lo].is_whitespace() {
+                                    t_lo += 1;
+                                }
+                                while t_hi > t_lo && chars[t_hi - 1].is_whitespace() {
+                                    t_hi -= 1;
+                                }
+                                let (eff_lo, eff_hi) = if t_lo < t_hi { (t_lo, t_hi) } else { (lo, hi) };
+                                let prefix: String = chars[..eff_lo].iter().collect();
+                                let mid: String = chars[eff_lo..eff_hi].iter().collect();
+                                let suffix: String = chars[eff_hi..].iter().collect();
+
+                                let is_single_star = open == "*" && close == "*";
+                                let trailing_stars = prefix.chars().rev().take_while(|&c| c == '*').count();
+                                let leading_stars = suffix.chars().take_while(|&c| c == '*').count();
+                                let mid_lead_stars = mid.chars().take_while(|&c| c == '*').count();
+                                let mid_trail_stars = mid.chars().rev().take_while(|&c| c == '*').count();
+
+                                let mid_already_wrapped = if is_single_star {
+                                    mid.len() >= 2 && mid_lead_stars % 2 == 1 && mid_trail_stars % 2 == 1
+                                } else {
+                                    mid.starts_with(open)
+                                        && mid.ends_with(close)
+                                        && mid.len() >= open.len() + close.len()
+                                };
+                                let edge_already_wrapped = if is_single_star {
+                                    trailing_stars % 2 == 1 && leading_stars % 2 == 1
+                                } else {
+                                    prefix.ends_with(open) && suffix.starts_with(close)
+                                };
+
+                                if mid_already_wrapped {
                                     let inner = &mid[open.len()..mid.len() - close.len()];
                                     let inner_c = inner.chars().count();
                                     *value = format!("{prefix}{inner}{suffix}");
-                                    restore_sel = Some((lo, lo + inner_c));
-                                } else if prefix.ends_with(open) && suffix.starts_with(close) {
+                                    restore_sel = Some((eff_lo, eff_lo + inner_c));
+                                } else if edge_already_wrapped {
                                     let new_prefix = &prefix[..prefix.len() - open.len()];
                                     let new_suffix = &suffix[close.len()..];
                                     let mid_c = mid.chars().count();
                                     *value = format!("{new_prefix}{mid}{new_suffix}");
-                                    let new_lo = lo.saturating_sub(open_c);
+                                    let new_lo = eff_lo.saturating_sub(open_c);
                                     restore_sel = Some((new_lo, new_lo + mid_c));
                                 } else {
                                     let mid_c = mid.chars().count();
                                     *value = format!("{prefix}{open}{mid}{close}{suffix}");
-                                    restore_sel = Some((lo + open_c, lo + open_c + mid_c));
+                                    restore_sel = Some((eff_lo + open_c, eff_lo + open_c + mid_c));
                                 }
                             } else {
+                                let prefix: String = chars[..lo].iter().collect();
+                                let suffix: String = chars[hi..].iter().collect();
                                 let sample_c = sample.chars().count();
                                 *value = format!("{prefix}{open}{sample}{close}{suffix}");
                                 restore_sel = Some((lo + open_c, lo + open_c + sample_c));
                             }
-                            let _ = close_c;
                             changed = true;
                         }
                         RichAction::ApplyColor(hex) => {
@@ -1023,7 +1071,7 @@ pub fn rich_text_input_editor_with_params(
                             } else {
                                 let sample = "teks";
                                 *value = format!("{prefix}{open}{sample}{close}{suffix}");
-                                restore_sel = Some((lo + open_c, lo + open_c + sample.len()));
+                                restore_sel = Some((lo + open_c, lo + open_c + sample.chars().count()));
                             }
                             changed = true;
                         }
@@ -1117,9 +1165,12 @@ pub fn rich_text_input_editor_with_params(
                 }
 
                 // Area TextEdit borderless yang menyatu di dalam kartu
+
                 egui::Frame::NONE
                     .inner_margin(egui::Margin::symmetric(8, 6))
                     .show(ui, |ui| {
+                        ui.visuals_mut().text_cursor.blink = true;
+                        ui.visuals_mut().text_cursor.stroke = Stroke::new(1.6, theme::FORMA_INK);
                         let mut out = egui::TextEdit::multiline(value)
                             .id(ed_id)
                             .frame(egui::Frame::NONE)
@@ -1139,6 +1190,7 @@ pub fn rich_text_input_editor_with_params(
                             out.response.request_focus();
                             ui.ctx().data_mut(|d| d.insert_temp(sel_id, (n_lo, n_hi)));
                         } else if out.response.has_focus() {
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
                             if let Some(cr) = out.cursor_range {
                                 ui.ctx().data_mut(|d| {
                                     d.insert_temp(sel_id, (cr.primary.index, cr.secondary.index))
@@ -1161,7 +1213,7 @@ pub fn rich_text_input_editor_with_params(
 
                     egui::Frame::NONE
                         .fill(theme::CONTROL_BG)
-                        .inner_margin(egui::Margin::symmetric(4, 2))
+                        .inner_margin(egui::Margin::symmetric(6, 5))
                         .corner_radius(CornerRadius {
                             nw: 0,
                             ne: 0,
@@ -1169,38 +1221,31 @@ pub fn rich_text_input_editor_with_params(
                             se: theme::RADIUS_MD,
                         })
                         .show(ui, |ui| {
-                            let strip_w = (card_w - 8.0).max(100.0);
+                            let strip_w = (card_w - 12.0).max(100.0);
+                            ui.set_min_width(strip_w);
                             ui.set_max_width(strip_w);
-                            ui.spacing_mut().scroll = egui::style::ScrollStyle::floating();
-                            ui.spacing_mut().button_padding = Vec2::new(4.0, 0.5);
-                            ui.spacing_mut().interact_size.y = 14.0;
-                            egui::ScrollArea::horizontal()
-                                .id_salt(ed_id.with("param_scroll"))
-                                .max_width(strip_w)
-                                .auto_shrink([false, true])
-                                .scroll_bar_visibility(
-                                    egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
-                                )
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing = Vec2::new(3.0, 0.0);
-                                        for &(key, inp_label) in insert_params {
-                                            let chip_txt = format!("{{{{{key}}}}}");
-                                            let resp = ui.add(
-                                                egui::Button::new(
-                                                    RichText::new(&chip_txt)
-                                                        .size(9.0)
-                                                        .monospace()
-                                                        .color(theme::FORMA_INK),
-                                                )
-                                                .fill(theme::FORMA_SURFACE)
-                                                .stroke(Stroke::new(
-                                                    1.0,
-                                                    theme::FORMA_INK.gamma_multiply(0.4),
-                                                ))
-                                                .corner_radius(CornerRadius::same(3))
-                                                .min_size(Vec2::new(0.0, 15.0)),
-                                            );
+                            ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
+                            ui.spacing_mut().interact_size.y = 18.0;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                                for &(key, inp_label) in insert_params {
+                                    let chip_txt = format!("{{{{{key}}}}}");
+                                    let resp = ui.add(
+                                        egui::Button::new(
+                                            RichText::new(&chip_txt)
+                                                .size(10.0)
+                                                .monospace()
+                                                .color(theme::FORMA_INK),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Extend)
+                                        .fill(theme::FORMA_SURFACE)
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            theme::FORMA_INK.gamma_multiply(0.45),
+                                        ))
+                                        .corner_radius(CornerRadius::same(4))
+                                        .min_size(Vec2::new(0.0, 18.0)),
+                                    );
                                     if resp.hovered() {
                                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                     }
@@ -1229,11 +1274,10 @@ pub fn rich_text_input_editor_with_params(
                                         ui.memory_mut(|m| m.request_focus(ed_id));
                                         ui.ctx()
                                             .data_mut(|d| d.insert_temp(sel_id, (n_pos, n_pos)));
-                                                changed = true;
-                                            }
-                                        }
-                                    });
-                                });
+                                        changed = true;
+                                    }
+                                }
+                            });
                         });
                 }
             });

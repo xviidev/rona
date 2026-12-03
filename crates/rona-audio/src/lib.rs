@@ -86,6 +86,7 @@ mod tests {
             duration_sec: 1.0,
             in_point_sec: 0.0,
             speed: 1.0,
+            reversed: false,
             volume: 1.0,
             pan: 0.0,
             muted: false,
@@ -121,6 +122,7 @@ mod tests {
             duration_sec: 1.0,
             in_point_sec: 0.0,
             speed: 1.0,
+            reversed: false,
             volume: 1.0,
             pan: -0.5,
             muted: false,
@@ -138,6 +140,7 @@ mod tests {
             duration_sec: 1.0,
             in_point_sec: 0.0,
             speed: 1.0,
+            reversed: false,
             volume: 1.0,
             pan: 0.5,
             muted: false,
@@ -156,6 +159,44 @@ mod tests {
     }
 
     #[test]
+    fn mixer_reverses_audio_samples_when_reversed_is_true() {
+        // Linear ramp 0.0 -> 1.0 across 1 second so reverse produces 1.0 -> 0.0
+        let frames = TARGET_SAMPLE_RATE as usize;
+        let mut samples = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let v = i as f32 / frames as f32;
+            samples.push(v);
+            samples.push(v);
+        }
+        let buf = Arc::new(AudioSampleBuffer::from_stereo_f32(TARGET_SAMPLE_RATE, samples));
+        let clip = AudioTrackClip {
+            id: Uuid::new_v4(),
+            buffer: buf,
+            start_sec: 0.0,
+            duration_sec: 1.0,
+            in_point_sec: 0.0,
+            speed: 1.0,
+            reversed: true,
+            volume: 1.0,
+            pan: 0.0,
+            muted: false,
+            loop_media: false,
+            fade_in_sec: 0.0,
+            fade_out_sec: 0.0,
+            fade_curve: CrossfadeCurve::Linear,
+            eq: AudioEq::default(),
+            volume_keyframes: Vec::new(),
+        };
+        let (mixed, _) = render_mixdown_f32(&[clip], 1.0, TARGET_SAMPLE_RATE);
+        let first_val = mixed[0];
+        let last_val = mixed[(frames - 1) * 2];
+        assert!(
+            first_val > 0.9 && last_val < 0.05,
+            "Expected reversed ramp (~1.0 -> ~0.0), got first={first_val}, last={last_val}"
+        );
+    }
+
+    #[test]
     fn offline_wav_export_and_symphonia_roundtrip_work() {
         let buf = sine_buffer(523.25, 0.25, TARGET_SAMPLE_RATE);
         let clip = AudioTrackClip {
@@ -165,6 +206,7 @@ mod tests {
             duration_sec: 0.25,
             in_point_sec: 0.0,
             speed: 1.0,
+            reversed: false,
             volume: 0.8,
             pan: 0.0,
             muted: false,

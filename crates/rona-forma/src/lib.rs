@@ -8,7 +8,7 @@
 pub use rona_files::forma_presets::{builtin_forma_templates, FORMA_TEMPLATE_CATEGORIES};
 pub use rona_render::page_to_svg;
 use rona_core::{
-    evaluate_batch, evaluate_rona, load_rona, save_rona, CanvasSpec, Rona, RonaBody, RonaError,
+    evaluate_batch, load_rona, save_rona, CanvasSpec, Rona, RonaBody, RonaError,
     RonaKind, RonaPackage, RonaTarget,
 };
 use std::collections::HashMap;
@@ -261,6 +261,7 @@ impl FormaWorkspace {
                     .masks
                     .retain(|m| m.mask_node_id != Some(layer_id));
             }
+            Self::sync_clipping_masks(page);
             if self.selected_layer_id == Some(layer_id) {
                 self.selected_layer_id = None;
             }
@@ -337,7 +338,33 @@ impl FormaWorkspace {
         true
     }
 
-    /// Toggle Clipping Mask 1-klik: mengaitkan layer ke layer tepat di bawahnya (atau melepas jika sudah ter-mask).
+    /// Menjaga integritas Clipping Mask ala Photoshop:
+    /// - Layer paling bawah (`idx == 0`) TIDAK PERNAH boleh menjadi clipping mask.
+    /// - Layer yang di-clip selalu mengacu ke layer dasar (unclipped) terdekat di bawahnya.
+    fn sync_clipping_masks(page: &mut Rona) {
+        let mut current_base_id: Option<Uuid> = None;
+        for (idx, layer) in page.children.iter_mut().enumerate() {
+            let has_clip_mask = layer.style.masks.iter().any(|m| m.mask_node_id.is_some());
+            if idx == 0 || !has_clip_mask {
+                if idx == 0 && has_clip_mask {
+                    layer.style.masks.retain(|m| m.mask_node_id.is_none());
+                }
+                current_base_id = Some(layer.id);
+            } else if let Some(base_id) = current_base_id {
+                for m in &mut layer.style.masks {
+                    if m.mask_node_id.is_some() {
+                        m.mask_node_id = Some(base_id);
+                    }
+                }
+            } else {
+                layer.style.masks.retain(|m| m.mask_node_id.is_none());
+                current_base_id = Some(layer.id);
+            }
+        }
+    }
+
+    /// Toggle Clipping Mask 1-klik ala Photoshop: mengaitkan layer ke layer dasar di bawahnya
+    /// (layer terbawah tidak bisa di-clip; melepas jika sudah di-clip).
     pub fn toggle_clipping_mask(&mut self, layer_id: Uuid) -> bool {
         let Some(page) = self.active_page_mut() else {
             return false;
@@ -345,20 +372,26 @@ impl FormaWorkspace {
         let Some(idx) = page.children.iter().position(|l| l.id == layer_id) else {
             return false;
         };
-        if !page.children[idx].style.masks.is_empty() {
-            page.children[idx].style.masks.clear();
+        if page.children[idx].style.masks.iter().any(|m| m.mask_node_id.is_some()) {
+            page.children[idx].style.masks.retain(|m| m.mask_node_id.is_none());
+            Self::sync_clipping_masks(page);
             return true;
         }
         if idx == 0 {
             return false;
         }
-        let below_id = page.children[idx - 1].id;
+        let base_id = (0..idx)
+            .rev()
+            .find(|&k| !page.children[k].style.masks.iter().any(|m| m.mask_node_id.is_some()))
+            .map(|k| page.children[k].id)
+            .unwrap_or(page.children[idx - 1].id);
         page.children[idx].style.masks = vec![rona_core::MaskSpec {
-            mask_node_id: Some(below_id),
+            mask_node_id: Some(base_id),
             kind: rona_core::MaskKind::Alpha,
             mode: rona_core::MaskCombineMode::Add,
             feather: 0.0,
         }];
+        Self::sync_clipping_masks(page);
         true
     }
 
@@ -375,6 +408,7 @@ impl FormaWorkspace {
         }
         let item = page.children.remove(idx);
         page.children.insert(target, item);
+        Self::sync_clipping_masks(page);
         true
     }
 
@@ -690,7 +724,7 @@ pub fn export_active_page_png(
         .map(str::trim)
         .filter(|s| s.starts_with('#'))
         .unwrap_or(bg_hex);
-    let plan = evaluate_rona(page, 0.0, &inputs);
+    let plan = rona_core::evaluate_rona_with_input_defs(page, 0.0, &inputs, &workspace.root.inputs);
     let cfg = rona_render::RenderConfig::new(w, h).with_background(eff_bg);
     let mut render_ctx = rona_render::RenderContext::new_headless(cfg)
         .map_err(|e| format!("Gagal inisialisasi RenderContext headless: {e}"))?;
@@ -727,7 +761,7 @@ pub fn export_page_to_path(
     for (k, v) in &workspace.input_values {
         inputs.insert(k.clone(), v.clone());
     }
-    let plan = evaluate_rona(page, 0.0, &inputs);
+    let plan = rona_core::evaluate_rona_with_input_defs(page, 0.0, &inputs, &workspace.root.inputs);
 
     if settings.format == FormaExportFormat::Svg {
         let svg = rona_render::render_plan_to_svg(w, h, Some(bg_hex), &plan, elements);
