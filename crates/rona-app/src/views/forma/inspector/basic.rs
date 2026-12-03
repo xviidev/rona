@@ -6,7 +6,7 @@ use crate::components::input::{
 use crate::components::panel::panel_section;
 use crate::state::FormaActions;
 use rona_core::{
-    BlendMode, CropRect, DropShadow, FilterEffect, InnerShadow, MaskCombineMode, MaskKind,
+    BlendMode, CropRect, FilterEffect, InnerShadow, MaskCombineMode, MaskKind,
     MaskSpec, Paint, Rona, RonaBody, RonaPlacement, StrokeAlign, StrokeSpec,
 };
 use rona_forma::{layer_bounds, layer_stroke, page_spec, FormaWorkspace};
@@ -110,7 +110,7 @@ pub(super) fn show(
                 pl_changed = true;
             }
 
-            let lock_id = egui::Id::new(("forma_lock_scale", lid));
+            let lock_id = ui.scope_id().with(("forma_lock_scale", lid));
             let mut lock_scale = ui.ctx().data(|d| d.get_temp::<bool>(lock_id).unwrap_or(true));
             if switch_row(ui, (lid, "forma_lock_scale_sw"), "Kunci Rasio", &mut lock_scale) {
                 ui.ctx().data_mut(|d| d.insert_temp(lock_id, lock_scale));

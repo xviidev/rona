@@ -1,0 +1,47 @@
+diff --git a/crates/rona-app/src/views/forma/inspector/basic.rs b/crates/rona-app/src/views/forma/inspector/basic.rs
+index a512555..ca46bf2 100644
+--- a/crates/rona-app/src/views/forma/inspector/basic.rs
++++ b/crates/rona-app/src/views/forma/inspector/basic.rs
+@@ -6,7 +6,7 @@ use crate::components::input::{
+ use crate::components::panel::panel_section;
+ use crate::state::FormaActions;
+ use rona_core::{
+-    BlendMode, CropRect, DropShadow, FilterEffect, InnerShadow, MaskCombineMode, MaskKind,
++    BlendMode, CropRect, FilterEffect, InnerShadow, MaskCombineMode, MaskKind,
+     MaskSpec, Paint, Rona, RonaBody, RonaPlacement, StrokeAlign, StrokeSpec,
+ };
+ use rona_forma::{layer_bounds, layer_stroke, page_spec, FormaWorkspace};
+@@ -110,7 +110,7 @@ pub(super) fn show(
+                 pl_changed = true;
+             }
+ 
+-            let lock_id = egui::Id::new(("forma_lock_scale", lid));
++            let lock_id = ui.scope_id().with(("forma_lock_scale", lid));
+             let mut lock_scale = ui.ctx().data(|d| d.get_temp::<bool>(lock_id).unwrap_or(true));
+             if switch_row(ui, (lid, "forma_lock_scale_sw"), "Kunci Rasio", &mut lock_scale) {
+                 ui.ctx().data_mut(|d| d.insert_temp(lock_id, lock_scale));
+diff --git a/crates/rona-app/src/views/forma/inspector/text.rs b/crates/rona-app/src/views/forma/inspector/text.rs
+index 2f0a54f..92d4e89 100644
+--- a/crates/rona-app/src/views/forma/inspector/text.rs
++++ b/crates/rona-app/src/views/forma/inspector/text.rs
+@@ -12,7 +12,6 @@ use crate::components::typography::{
+ };
+ use crate::state::FormaActions;
+ use crate::theme;
+-use egui::RichText;
+ use rona_core::{
+     Bindable, DropShadow, InnerShadow, Paint, Rona, RonaBody, StrokeAlign, StrokeSpec, TextAlign,
+     TextBackground, TextBackgroundMode, TextOverflow, VerticalAlign,
+diff --git a/crates/rona-app/src/views/forma/panels/content.rs b/crates/rona-app/src/views/forma/panels/content.rs
+index 12ebff1..f2e6e1e 100644
+--- a/crates/rona-app/src/views/forma/panels/content.rs
++++ b/crates/rona-app/src/views/forma/panels/content.rs
+@@ -11,7 +11,7 @@ use rona_core::{AssetKind, InputDef, InputKind};
+ /// Pemilih aset media visual (kartu pratinjau + popover/grid thumbnail + filter jenis media + unggah file).
+ fn show_visual_asset_picker(
+     ui: &mut egui::Ui,
+-    id_salt: impl std::hash::Hash + Copy,
++    id_salt: impl std::hash::Hash + Copy + std::fmt::Debug,
+     field_w: f32,
+     cur_val: &str,
+     media_items: &[MediaItemUi],

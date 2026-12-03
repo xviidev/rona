@@ -12,7 +12,6 @@ use crate::components::typography::{
 };
 use crate::state::FormaActions;
 use crate::theme;
-use egui::RichText;
 use rona_core::{
     Bindable, DropShadow, InnerShadow, Paint, Rona, RonaBody, StrokeAlign, StrokeSpec, TextAlign,
     TextBackground, TextBackgroundMode, TextOverflow, VerticalAlign,

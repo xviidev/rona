@@ -11,7 +11,7 @@ use rona_core::{AssetKind, InputDef, InputKind};
 /// Pemilih aset media visual (kartu pratinjau + popover/grid thumbnail + filter jenis media + unggah file).
 fn show_visual_asset_picker(
     ui: &mut egui::Ui,
-    id_salt: impl std::hash::Hash + Copy,
+    id_salt: impl std::hash::Hash + Copy + std::fmt::Debug,
     field_w: f32,
     cur_val: &str,
     media_items: &[MediaItemUi],
