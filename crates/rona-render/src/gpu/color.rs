@@ -1,5 +1,5 @@
 use super::copy_tex;
-use super::pool::{SLOT_AUX_PARAMS, UNIFORM_STRIDE};
+use super::pool::{upload_nv12_to_yuv_planes, SLOT_AUX_PARAMS, UNIFORM_STRIDE};
 use super::GpuEngine;
 use rona_core::{BlendMode, FilterEffect};
 
@@ -42,6 +42,40 @@ impl VideoQuadParams {
             self.radii[2],
             self.radii[3],
         ]
+    }
+
+    pub(crate) fn identity_fullframe(w: u32, h: u32) -> Self {
+        let wf = w.max(1) as f32;
+        let hf = h.max(1) as f32;
+        Self {
+            inv_a: 1.0,
+            inv_b: 0.0,
+            inv_c: 0.0,
+            inv_d: 1.0,
+            inv_e: -0.5 * wf,
+            inv_f: -0.5 * hf,
+            lbw: wf,
+            lbh: hf,
+            crop: [0.0, 1.0, 0.0, 1.0],
+            radii: [0.0; 4],
+        }
+    }
+
+    pub(crate) fn to_yuv_uniform_words(
+        &self,
+        out_w: u32,
+        out_h: u32,
+        src_w: u32,
+        src_h: u32,
+        bt709: bool,
+        tv_range: bool,
+    ) -> [f32; 24] {
+        let base = self.to_uniform_words(out_w, out_h, src_w, src_h);
+        let mut out = [0.0_f32; 24];
+        out[..20].copy_from_slice(&base);
+        out[20] = if bt709 { 1.0 } else { 0.0 };
+        out[21] = if tv_range { 1.0 } else { 0.0 };
+        out
     }
 }
 
@@ -333,50 +367,31 @@ impl GpuEngine {
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
         let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
 
-        let padded_len = ((nv12_bytes + 3) & !3) as usize;
-        if nv12.len() >= padded_len {
-            self.queue
-                .write_buffer(&pool.nv12_in_buf, 0, &nv12[..padded_len]);
-        } else {
-            let mut padded = vec![0u8; padded_len];
-            padded[..nv12_bytes as usize].copy_from_slice(&nv12[..nv12_bytes as usize]);
-            self.queue.write_buffer(&pool.nv12_in_buf, 0, &padded);
-        }
-
+        upload_nv12_to_yuv_planes(
+            &self.queue,
+            &pool.yuv_y_tex.tex,
+            &pool.yuv_uv_tex.tex,
+            nv12,
+            sw,
+            sh,
+        );
         let aux_off = SLOT_AUX_PARAMS * UNIFORM_STRIDE;
-        let in_params: [f32; 4] = [
-            sw as f32,
-            sh as f32,
-            if bt709 { 1.0 } else { 0.0 },
-            if tv_range { 1.0 } else { 0.0 },
-        ];
-        self.queue
-            .write_buffer(&pool.param_buf, aux_off, bytemuck::cast_slice(&in_params));
-        let vq_words = quad.to_uniform_words(ow, oh, sw, sh);
+        let vq_words = quad.to_yuv_uniform_words(ow, oh, sw, sh, bt709, tv_range);
         self.queue
             .write_buffer(&pool.extra_buf, aux_off, bytemuck::cast_slice(&vq_words));
 
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("rona_video_quad_nv12_enc"),
+                label: Some("rona_video_quad_yuv_enc"),
             });
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("rona_vq_nv12_to_aux_pass"),
+                label: Some("rona_video_quad_yuv_fused_pass"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.pipelines.nv12_to_rgba.1);
-            pass.set_bind_group(0, &pool.bg_nv12_to_aux, &[]);
-            pass.dispatch_workgroups((sw + 7) / 8, (sh + 7) / 8, 1);
-        }
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("rona_video_quad_pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipelines.video_quad.1);
-            pass.set_bind_group(0, &pool.bg_video_quad_aux_to_pixel, &[]);
+            pass.set_pipeline(&self.pipelines.video_quad_yuv.1);
+            pass.set_bind_group(0, &pool.bg_video_quad_yuv_to_pixel, &[]);
             pass.dispatch_workgroups((ow + 7) / 8, (oh + 7) / 8, 1);
         }
         if !filters.is_empty() {

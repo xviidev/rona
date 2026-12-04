@@ -59,6 +59,75 @@ impl TexSurface {
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
         Self { tex, view }
     }
+
+    pub(crate) fn new_sampled_2d(
+        device: &wgpu::Device,
+        label: &'static str,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) -> Self {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            format,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        Self { tex, view }
+    }
+}
+
+/// Uploads packed NV12 bytes directly into 2D `R8Unorm` (Y) and `Rg8Unorm` (UV) textures
+/// (zero staging buffer, zero RGBA unpack pass, hardware bilinear chroma upsampling).
+pub(crate) fn upload_nv12_to_yuv_planes(
+    queue: &wgpu::Queue,
+    y_tex: &wgpu::Texture,
+    uv_tex: &wgpu::Texture,
+    nv12: &[u8],
+    sw: u32,
+    sh: u32,
+) {
+    let y_len = (sw as usize) * (sh as usize);
+    let uv_w = (sw / 2).max(1);
+    let uv_h = (sh / 2).max(1);
+    let uv_len = (sw as usize) * (uv_h as usize);
+    queue.write_texture(
+        y_tex.as_image_copy(),
+        &nv12[..y_len],
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(sw),
+            rows_per_image: Some(sh),
+        },
+        wgpu::Extent3d {
+            width: sw,
+            height: sh,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.write_texture(
+        uv_tex.as_image_copy(),
+        &nv12[y_len..y_len + uv_len],
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(sw),
+            rows_per_image: Some(uv_h),
+        },
+        wgpu::Extent3d {
+            width: uv_w,
+            height: uv_h,
+            depth_or_array_layers: 1,
+        },
+    );
 }
 
 /// Reusable 2D `wgpu::Texture` & readback surface pool owned per `RenderContext`.
@@ -77,6 +146,10 @@ pub(crate) struct GpuSurfacePool {
     pub(crate) tr_save_is_opaque: bool,
     pub(crate) scratch_a: TexSurface,
     pub(crate) scratch_b: TexSurface,
+    pub(crate) yuv_y_tex: TexSurface,
+    pub(crate) yuv_uv_tex: TexSurface,
+    pub(crate) yuv_b_y_tex: Option<TexSurface>,
+    pub(crate) yuv_b_uv_tex: Option<TexSurface>,
     pub(crate) tr_save_tex: Option<TexSurface>,
     pub(crate) mask_accum_a: Option<TexSurface>,
     pub(crate) mask_accum_b: Option<TexSurface>,
@@ -107,10 +180,15 @@ pub(crate) struct GpuSurfacePool {
     pub(crate) bg_nv12_to_accum_a: wgpu::BindGroup,
     pub(crate) bg_nv12_to_accum_b: wgpu::BindGroup,
     pub(crate) bg_nv12_to_pixel: wgpu::BindGroup,
+    #[allow(dead_code)]
     pub(crate) bg_nv12_to_aux: wgpu::BindGroup,
     pub(crate) bg_nv12_to_scratch_a: wgpu::BindGroup,
     pub(crate) bg_nv12_to_scratch_b: wgpu::BindGroup,
+    #[allow(dead_code)]
     pub(crate) bg_video_quad_aux_to_pixel: wgpu::BindGroup,
+    pub(crate) bg_video_quad_yuv_to_pixel: wgpu::BindGroup,
+    pub(crate) bg_yuv_a_to_scratch_a: wgpu::BindGroup,
+    pub(crate) bg_yuv_b_to_scratch_b: Option<wgpu::BindGroup>,
     pub(crate) bg_flt_p2a: wgpu::BindGroup,
     pub(crate) bg_flt_a2p: wgpu::BindGroup,
     pub(crate) bg_ck_p2a: wgpu::BindGroup,
@@ -136,6 +214,8 @@ pub(crate) struct GpuSurfacePool {
     pub(crate) bg_sdf_mask_a2b: Option<wgpu::BindGroup>,
     pub(crate) bg_sdf_mask_b2a: Option<wgpu::BindGroup>,
     pub(crate) bg_video_quad_aux_to_mask_target: Option<wgpu::BindGroup>,
+    pub(crate) bg_video_quad_yuv_to_mask_target: Option<wgpu::BindGroup>,
+    pub(crate) glyph_atlas: Option<super::glyph_atlas::GpuGlyphAtlas>,
 }
 
 impl GpuSurfacePool {
@@ -194,6 +274,8 @@ impl GpuSurfacePool {
         let accum_b = TexSurface::new(device, "rona_accum_b_tex", w, h, rgba8);
         let scratch_a = TexSurface::new(device, "rona_scratch_a_tex", w, h, rgba8);
         let scratch_b = TexSurface::new(device, "rona_scratch_b_tex", w, h, rgba8);
+        let yuv_y_tex = TexSurface::new_sampled_2d(device, "rona_yuv_y_tex", w, h, wgpu::TextureFormat::R8Unorm);
+        let yuv_uv_tex = TexSurface::new_sampled_2d(device, "rona_yuv_uv_tex", (w / 2).max(1), (h / 2).max(1), wgpu::TextureFormat::Rg8Unorm);
 
         let comp_off = SLOT_COMPOSITE * UNIFORM_STRIDE;
         let make_comp_bg = |dst_out: &wgpu::TextureView,
@@ -303,6 +385,56 @@ impl GpuSurfacePool {
         let bg_nv12_to_aux = make_n2r_bg(&aux_tex.view, "rona_n2r_aux_bg");
         let bg_nv12_to_scratch_a = make_n2r_bg(&scratch_a.view, "rona_n2r_scratch_a_bg");
         let bg_nv12_to_scratch_b = make_n2r_bg(&scratch_b.view, "rona_n2r_scratch_b_bg");
+        let make_vq_yuv_bg = |dst: &wgpu::TextureView,
+                              y_v: &wgpu::TextureView,
+                              uv_v: &wgpu::TextureView,
+                              slot: u64,
+                              label: &'static str| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &pipelines.video_quad_yuv.0,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(dst),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&pipelines.linear_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(y_v),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(uv_v),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &extra_buf,
+                            offset: slot * UNIFORM_STRIDE,
+                            size: std::num::NonZeroU64::new(96),
+                        }),
+                    },
+                ],
+            })
+        };
+        let bg_video_quad_yuv_to_pixel = make_vq_yuv_bg(
+            &pixel_tex.view,
+            &yuv_y_tex.view,
+            &yuv_uv_tex.view,
+            SLOT_AUX_PARAMS,
+            "rona_vq_yuv_to_pixel_bg",
+        );
+        let bg_yuv_a_to_scratch_a = make_vq_yuv_bg(
+            &scratch_a.view,
+            &yuv_y_tex.view,
+            &yuv_uv_tex.view,
+            SLOT_TEX_COPY,
+            "rona_yuv_a_to_scratch_a_bg",
+        );
         let bg_video_quad_aux_to_pixel = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("rona_video_quad_aux_to_pixel_bg"),
             layout: &pipelines.video_quad.0,
@@ -445,6 +577,10 @@ impl GpuSurfacePool {
             tr_save_is_opaque: false,
             scratch_a,
             scratch_b,
+            yuv_y_tex,
+            yuv_uv_tex,
+            yuv_b_y_tex: None,
+            yuv_b_uv_tex: None,
             tr_save_tex: None,
             mask_accum_a: None,
             mask_accum_b: None,
@@ -480,6 +616,9 @@ impl GpuSurfacePool {
             bg_nv12_to_scratch_a,
             bg_nv12_to_scratch_b,
             bg_video_quad_aux_to_pixel,
+            bg_video_quad_yuv_to_pixel,
+            bg_yuv_a_to_scratch_a,
+            bg_yuv_b_to_scratch_b: None,
             bg_flt_p2a,
             bg_flt_a2p,
             bg_ck_p2a,
@@ -505,6 +644,8 @@ impl GpuSurfacePool {
             bg_sdf_mask_a2b: None,
             bg_sdf_mask_b2a: None,
             bg_video_quad_aux_to_mask_target: None,
+            bg_video_quad_yuv_to_mask_target: None,
+            glyph_atlas: None,
         }
     }
 
@@ -770,6 +911,72 @@ impl GpuSurfacePool {
         }
     }
 
+    pub(crate) fn ensure_yuv_b_textures(
+        &mut self,
+        device: &wgpu::Device,
+        pipelines: &super::pipelines::BuiltinPipelines,
+    ) {
+        if self.yuv_b_y_tex.is_none() {
+            let yb = TexSurface::new_sampled_2d(
+                device,
+                "rona_yuv_b_y_tex",
+                self.width,
+                self.height,
+                wgpu::TextureFormat::R8Unorm,
+            );
+            let uvb = TexSurface::new_sampled_2d(
+                device,
+                "rona_yuv_b_uv_tex",
+                (self.width / 2).max(1),
+                (self.height / 2).max(1),
+                wgpu::TextureFormat::Rg8Unorm,
+            );
+            let bg_b = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("rona_yuv_b_to_scratch_b_bg"),
+                layout: &pipelines.video_quad_yuv.0,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&self.scratch_b.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&pipelines.linear_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(&yb.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(&uvb.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &self.extra_buf,
+                            offset: SLOT_AUX_PARAMS * UNIFORM_STRIDE,
+                            size: std::num::NonZeroU64::new(96),
+                        }),
+                    },
+                ],
+            });
+            self.yuv_b_y_tex = Some(yb);
+            self.yuv_b_uv_tex = Some(uvb);
+            self.bg_yuv_b_to_scratch_b = Some(bg_b);
+        }
+    }
+
+    pub(crate) fn ensure_glyph_atlas(
+        &mut self,
+        device: &wgpu::Device,
+        pipelines: &super::pipelines::BuiltinPipelines,
+    ) {
+        if self.glyph_atlas.is_none() {
+            self.glyph_atlas = Some(super::glyph_atlas::GpuGlyphAtlas::new(device, pipelines));
+        }
+    }
+
     pub(crate) fn ensure_tr_save_tex(&mut self, device: &wgpu::Device) {
         if self.tr_save_tex.is_none() {
             self.tr_save_tex = Some(TexSurface::new(
@@ -936,6 +1143,37 @@ impl GpuSurfacePool {
             };
             self.bg_sdf_mask_a2b = Some(make_sdf_bg(&mb.view, &ma.view, "rona_cached_sdf_mask_a2b_bg"));
             self.bg_sdf_mask_b2a = Some(make_sdf_bg(&ma.view, &mb.view, "rona_cached_sdf_mask_b2a_bg"));
+            self.bg_video_quad_yuv_to_mask_target =
+                Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("rona_cached_vq_yuv_to_mask_target_bg"),
+                    layout: &pipelines.video_quad_yuv.0,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&mt.view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&pipelines.linear_sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::TextureView(&self.yuv_y_tex.view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::TextureView(&self.yuv_uv_tex.view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &self.extra_buf,
+                                offset: aux_off,
+                                size: std::num::NonZeroU64::new(96),
+                            }),
+                        },
+                    ],
+                }));
             self.bg_video_quad_aux_to_mask_target =
                 Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("rona_cached_vq_aux_to_mask_target_bg"),

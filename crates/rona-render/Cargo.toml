@@ -11,7 +11,8 @@ svg = []
 
 [dependencies]
 rona-core.workspace = true
-cosmic-text.workspace = true
+parley.workspace = true
+skrifa = "0.49"
 wgpu.workspace = true
 vello.workspace = true
 bytemuck.workspace = true
@@ -19,3 +20,6 @@ thiserror.workspace = true
 tracing.workspace = true
 image.workspace = true
 uuid = { workspace = true }
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+parley = { version = "0.14", features = ["system"] }

@@ -721,7 +721,7 @@ pub fn new_transition_clip(
     .with_timing(RonaTiming {
         start: 0.0,
         duration: Some(dur),
-        z_index: 10,
+        z_index: 1,
         ..Default::default()
     })
 }
@@ -1223,6 +1223,11 @@ impl ReelWorkspace {
         let total = self.root.children.len() as i32;
         for (idx, tr) in self.root.children.iter_mut().enumerate() {
             tr.timing.z_index = (total - idx as i32) * 10;
+            for child in &mut tr.children {
+                if matches!(child.body, RonaBody::Transition { .. }) && child.timing.z_index >= 10 {
+                    child.timing.z_index = 1;
+                }
+            }
         }
     }
 
@@ -1675,6 +1680,9 @@ impl ReelWorkspace {
     fn align_track_transitions(visuals: &[Rona], transitions: Vec<Rona>, total_dur: f64) -> Vec<Rona> {
         let mut aligned = Vec::new();
         for mut tr in transitions {
+            if tr.timing.z_index >= 10 {
+                tr.timing.z_index = 1;
+            }
             let (target_a, target_b, tr_dur) = match &tr.body {
                 RonaBody::Transition {
                     target_a,
@@ -2241,6 +2249,55 @@ mod tests {
         assert_eq!(ws.track(1).unwrap().children.len(), 2);
         assert_eq!(ws.selected_clip_id, Some(r));
         assert!(!ws.can_redo());
+    }
+
+    #[test]
+    fn transition_z_index_stays_below_overlay_track() {
+        let mut ws = ReelWorkspace::default();
+        // Track 0 = Text/Overlay (z=30 or 20), Track 1 = Video (z=20 or 10)
+        let v_idx = ws.primary_video_track_idx().expect("video track");
+        let ov_idx = v_idx.saturating_sub(1);
+        let mut legacy_tr = new_transition_clip(
+            "Crossfade",
+            TransitionKind::Crossfade,
+            1.0,
+            0.0,
+            EasingKind::Linear,
+        );
+        assert_eq!(legacy_tr.timing.z_index, 1, "new transitions must have z_index == 1");
+        // Simulate legacy saved project with z_index = 10
+        legacy_tr.timing.z_index = 10;
+        let tr_id = legacy_tr.id;
+        ws.root.children[v_idx].children.push(legacy_tr);
+
+        let ov_node = rona_core::Rona::new(
+            rona_core::RonaKind::Element,
+            "OverlayBox",
+            rona_core::RonaBody::Rect {
+                width: 100.0,
+                height: 40.0,
+                corner_radius: [0.0; 4],
+                fill: Some(rona_core::Bindable::Static(rona_core::Paint::Solid("#FFFFFF".into()))),
+                stroke: None,
+            },
+        )
+        .with_timing(rona_core::RonaTiming {
+            start: 0.0,
+            duration: Some(2.0),
+            z_index: 0,
+            ..Default::default()
+        });
+        let ov_id = ov_node.id;
+        ws.root.children[ov_idx].children.push(ov_node);
+
+        ws.sync_track_z_indices();
+        let plan = rona_core::evaluate_rona(&ws.root, 0.5, &HashMap::new());
+        let tr_pos = plan.items.iter().position(|it| it.node_id == tr_id).expect("transition in plan");
+        let ov_pos = plan.items.iter().position(|it| it.node_id == ov_id).expect("overlay in plan");
+        assert!(
+            tr_pos < ov_pos,
+            "overlay track (pos={ov_pos}) must render AFTER transition (pos={tr_pos}) so transitions never overwrite overlays"
+        );
     }
 
     #[test]

@@ -1,0 +1,530 @@
+From 273ad62713a714ef7353e5a226bb84799cdeefef Mon Sep 17 00:00:00 2001
+From: Rona Dev <dev@rona.local>
+Date: Fri, 4 Dec 2026 07:10:29 +0000
+Subject: [PATCH] fix(rona-render): restore GPU blur on ROI text shadows and
+ translucent/cropped ComponentRef shadows
+
+---
+ crates/rona-render/src/lib.rs                 | 199 ++++++++++++++++++
+ .../rona-render/src/pipeline/compositing.rs   |  79 ++++++-
+ crates/rona-render/src/text/layout.rs         | 133 +++++++++---
+ 3 files changed, 375 insertions(+), 36 deletions(-)
+
+diff --git a/crates/rona-render/src/lib.rs b/crates/rona-render/src/lib.rs
+index a4e0ce3..6440ade 100644
+--- a/crates/rona-render/src/lib.rs
++++ b/crates/rona-render/src/lib.rs
+@@ -1075,6 +1075,205 @@ mod tests {
+         assert!(rgba[(10 * 640 + 10) * 4] < 20, "top-left outside ROI should stay dark");
+     }
+ 
++
++    #[test]
++    fn text_blurred_drop_shadow_is_actually_blurred_in_1080p() {
++        let mut ctx = RenderContext::new_headless(
++            RenderConfig::new(1080, 1920).with_background("#0e1109"),
++        )
++        .expect("headless RenderContext");
++
++        let mut text = rona_core::Rona::new(
++            rona_core::RonaKind::Element,
++            "Judul Besar",
++            rona_core::RonaBody::Text(rona_core::TextDoc {
++                spans: vec![rona_core::TextSpan {
++                    text: rona_core::Bindable::Static("Judul Besar".to_string()),
++                    fill: Some(rona_core::Bindable::Static(rona_core::Paint::Solid(
++                        "#ffffff".to_string(),
++                    ))),
++                    ..Default::default()
++                }],
++                font_size: 110.0,
++                font_weight: 800,
++                ..Default::default()
++            }),
++        );
++        text.style.drop_shadows.push(rona_core::DropShadow {
++            color: "#cc0022".to_string(),
++            offset_x: 0.0,
++            offset_y: 12.0,
++            blur: 20.0,
++            spread: 0.0,
++        });
++
++        let root = rona_core::Rona::new(
++            rona_core::RonaKind::Project,
++            "root",
++            rona_core::RonaBody::Empty,
++        )
++        .with_canvas(rona_core::CanvasSpec {
++            width: 1080,
++            height: 1920,
++            fps: 30,
++            background: None,
++        })
++        .with_child(text);
++
++        let plan = rona_core::evaluate_rona(&root, 0.0, &std::collections::HashMap::new());
++        let rgba = ctx
++            .render_to_rgba(&plan, None, &AssetStore::empty())
++            .expect("render_to_rgba");
++        assert_eq!(rgba.len(), 1080 * 1920 * 4);
++
++        let mut mid_red_pixels = 0usize;
++        let mut distinct_red_levels = std::collections::HashSet::new();
++        for px in rgba.chunks_exact(4) {
++            let (r, g, b) = (px[0], px[1], px[2]);
++            if r > g.saturating_add(12) && r > b.saturating_add(8) && g < 40 {
++                if r >= 25 && r <= 120 {
++                    mid_red_pixels += 1;
++                    distinct_red_levels.insert(r);
++                }
++            }
++        }
++        assert!(
++            mid_red_pixels > 500 && distinct_red_levels.len() >= 25,
++            "Expected soft Gaussian-blurred text shadow in 1080p, got only {} mid-red pixels and {} distinct levels",
++            mid_red_pixels,
++            distinct_red_levels.len()
++        );
++
++        
++    }
++
++    #[test]
++    fn translucent_component_ref_shadow_uses_gpu_silhouette_and_respects_crop() {
++        let mut ctx = RenderContext::new_headless(
++            RenderConfig::new(640, 360).with_background("#0e1109"),
++        )
++        .expect("headless RenderContext");
++
++        let make_path = |name: &str, cl: f32, cr: f32| {
++            let mut n = rona_core::Rona::new(
++                rona_core::RonaKind::Element,
++                name,
++                rona_core::RonaBody::Path {
++                    d: rona_core::Bindable::Static(
++                        "M4 4 L20 4 L20 20 L4 20 Z M40 4 L70 4 L70 20 L40 20 Z".to_string(),
++                    ),
++                    fill: Some(rona_core::Bindable::Static(rona_core::Paint::Solid(
++                        "#ffffff".to_string(),
++                    ))),
++                    stroke: None,
++                    trim_start: 0.0,
++                    trim_end: 1.0,
++                    trim_offset: 0.0,
++                    fill_rule: rona_core::FillRule::NonZero,
++                },
++            );
++            n.style.crop = Some(rona_core::CropRect {
++                left: cl,
++                right: (1.0 - cr).max(0.0),
++                top: 0.0,
++                bottom: 0.0,
++            });
++            n
++        };
++
++        let comp_root = rona_core::Rona::new(
++            rona_core::RonaKind::Project,
++            "comp",
++            rona_core::RonaBody::Empty,
++        )
++        .with_canvas(rona_core::CanvasSpec {
++            width: 75,
++            height: 24,
++            fps: 30,
++            background: None,
++        })
++        .with_child(make_path("icon", 0.0, 0.32))
++        .with_child(make_path("wordmark", 0.5, 0.5));
++
++        let comp_pkg = rona_core::RonaPackage::new(comp_root);
++        let comp_id = comp_pkg.manifest.id;
++
++        let mut comp_ref = rona_core::Rona::new(
++            rona_core::RonaKind::Element,
++            "logo_ref",
++            rona_core::RonaBody::ComponentRef {
++                target_id: comp_id,
++                package_rel_path: None,
++                input_overrides: std::collections::HashMap::new(),
++            },
++        )
++        .with_placement(rona_core::RonaPlacement {
++            width_ratio: Some(300.0 / 640.0),
++            ..Default::default()
++        });
++        comp_ref.style.opacity = 0.65;
++        comp_ref.style.drop_shadows.push(rona_core::DropShadow {
++            color: "#cc0022".to_string(),
++            offset_x: 0.0,
++            offset_y: 8.0,
++            blur: 14.0,
++            spread: 0.0,
++        });
++
++        let root = rona_core::Rona::new(
++            rona_core::RonaKind::Project,
++            "root",
++            rona_core::RonaBody::Empty,
++        )
++        .with_canvas(rona_core::CanvasSpec {
++            width: 640,
++            height: 360,
++            fps: 30,
++            background: None,
++        })
++        .with_child(comp_ref);
++
++        let plan = rona_core::evaluate_rona(&root, 0.0, &std::collections::HashMap::new());
++        let elements = [comp_pkg];
++        let assets = AssetStore::empty().with_elements(&elements);
++        let rgba = ctx
++            .render_to_rgba(&plan, None, &assets)
++            .expect("render_to_rgba");
++
++        
++        let mut icon_shadow_red = 0u8;
++        for y in 182..215 {
++            for x in 275..315 {
++                let idx = (y * 640 + x) * 4;
++                if rgba[idx] > rgba[idx + 1].saturating_add(15) {
++                    icon_shadow_red = icon_shadow_red.max(rgba[idx]);
++                }
++            }
++        }
++        assert!(
++            icon_shadow_red >= 40,
++            "Expected visible blurred red shadow under visible icon, max_r={}",
++            icon_shadow_red
++        );
++
++        let mut wordmark_leaked_red = 0u8;
++        for y in 160..215 {
++            for x in 325..375 {
++                let idx = (y * 640 + x) * 4;
++                if rgba[idx] > rgba[idx + 1].saturating_add(8) {
++                    wordmark_leaked_red = wordmark_leaked_red.max(rgba[idx]);
++                }
++            }
++        }
++        assert_eq!(
++            wordmark_leaked_red, 0,
++            "Cropped-out wordmark leaked red shadow (max_r={})!",
++            wordmark_leaked_red
++        );
++
++        
++    }
++
+     #[test]
+     fn multiscale_pyramid_large_blur_is_smooth_and_untruncated() {
+         let mut ctx = RenderContext::new_headless(RenderConfig::new(256, 256))
+diff --git a/crates/rona-render/src/pipeline/compositing.rs b/crates/rona-render/src/pipeline/compositing.rs
+index 18ec8a2..9860100 100644
+--- a/crates/rona-render/src/pipeline/compositing.rs
++++ b/crates/rona-render/src/pipeline/compositing.rs
+@@ -773,6 +773,16 @@ pub(crate) fn try_composite_text_roi<'f>(
+     let ResolvedNodeBody::Text(ref doc) = item.body else {
+         return Ok(false);
+     };
++    // Never route blurred text shadows through `draw_item_into_scene(..., None)`, which would
++    // disable GPU Gaussian blur and render razor-sharp unblurred shadows.
++    let has_blurred_shadow = item.style.drop_shadows.iter().any(|sh| sh.blur > 0.5)
++        || doc
++            .spans
++            .iter()
++            .any(|sp| sp.drop_shadow.as_ref().is_some_and(|sh| sh.blur > 0.5));
++    if has_blurred_shadow {
++        return Ok(false);
++    }
+     // Fast path 1: 100% GPU Glyph Atlas (1 instanced RenderPass draw call, 0 Vello!)
+     let tr_atlas = build_item_affine(
+         item,
+@@ -1421,7 +1431,25 @@ pub(crate) fn draw_item_into_scene<'f>(
+     };
+ 
+     let eff_blend = item.style.blend_mode;
+-    let needs_layer = eff_blend != BlendMode::Normal || op < 0.996;
++    let comp_handles_own_opacity = matches!(item.body, ResolvedNodeBody::ComponentRef { .. })
++        && eff_blend == BlendMode::Normal
++        && item.masks.is_empty()
++        && gpu_accum.is_some();
++    let text_handles_own_opacity = match &item.body {
++        ResolvedNodeBody::Text(doc) => {
++            eff_blend == BlendMode::Normal
++                && item.masks.is_empty()
++                && gpu_accum.is_some()
++                && (item.style.drop_shadows.iter().any(|sh| sh.blur > 0.5)
++                    || doc
++                        .spans
++                        .iter()
++                        .any(|sp| sp.drop_shadow.as_ref().is_some_and(|sh| sh.blur > 0.5)))
++        }
++        _ => false,
++    };
++    let needs_layer = eff_blend != BlendMode::Normal
++        || (op < 0.996 && !comp_handles_own_opacity && !text_handles_own_opacity);
+     if needs_layer {
+         let clip = Rect::new(0.0, 0.0, out_w as f64, out_h as f64);
+         scene.push_layer(
+@@ -1708,6 +1736,7 @@ pub(crate) fn draw_item_into_scene<'f>(
+             } else {
+                 &mut no_accum
+             };
++            let text_item_op = if text_handles_own_opacity { op } else { 1.0 };
+             draw_text_doc_into_scene(
+                 scene,
+                 tr,
+@@ -1720,6 +1749,7 @@ pub(crate) fn draw_item_into_scene<'f>(
+                 out_h,
+                 sx_scale,
+                 sy_scale,
++                text_item_op,
+                 text_accum,
+             );
+         }
+@@ -2156,7 +2186,28 @@ pub(crate) fn draw_item_into_scene<'f>(
+                                                     continue;
+                                                 }
+                                                 let s_tr = sh_off * sp.sub_tr;
+-                                                let b = sp.path_bounds;
++                                                let sub_cropped = sp.cl > 0.001
++                                                    || sp.cr < 0.999
++                                                    || sp.ct > 0.001
++                                                    || sp.cb < 0.999;
++                                                let b = if sub_cropped {
++                                                    let clip_r = Rect::new(
++                                                        sp.cl * cw,
++                                                        sp.ct * ch,
++                                                        sp.cr * cw,
++                                                        sp.cb * ch,
++                                                    );
++                                                    let ix0 = sp.path_bounds.x0.max(clip_r.x0);
++                                                    let iy0 = sp.path_bounds.y0.max(clip_r.y0);
++                                                    let ix1 = sp.path_bounds.x1.min(clip_r.x1);
++                                                    let iy1 = sp.path_bounds.y1.min(clip_r.y1);
++                                                    if ix1 <= ix0 || iy1 <= iy0 {
++                                                        continue;
++                                                    }
++                                                    Rect::new(ix0, iy0, ix1, iy1)
++                                                } else {
++                                                    sp.path_bounds
++                                                };
+                                                 for (px, py) in [
+                                                     (b.x0, b.y0),
+                                                     (b.x1, b.y0),
+@@ -2193,6 +2244,27 @@ pub(crate) fn draw_item_into_scene<'f>(
+                                                     continue;
+                                                 }
+                                                 let s_tr = roi_shift * sh_off * sp.sub_tr;
++                                                let sub_cropped = sp.cl > 0.001
++                                                    || sp.cr < 0.999
++                                                    || sp.ct > 0.001
++                                                    || sp.cb < 0.999;
++                                                let rel_sub_op = (sp.sop / op.max(0.004)).clamp(0.0, 1.0);
++                                                let push_sh_clip = sub_cropped || rel_sub_op < 0.996;
++                                                if push_sh_clip {
++                                                    let clip_rect = Rect::new(
++                                                        sp.cl * cw,
++                                                        sp.ct * ch,
++                                                        sp.cr * cw,
++                                                        sp.cb * ch,
++                                                    );
++                                                    sh_scene.push_layer(
++                                                        Fill::NonZero,
++                                                        Mix::Normal,
++                                                        rel_sub_op,
++                                                        s_tr,
++                                                        &clip_rect,
++                                                    );
++                                                }
+                                                 if sp.fill.is_some() {
+                                                     sh_scene.fill(sp.vello_rule, s_tr, sh_col, None, sp.path.as_ref());
+                                                 } else if let Some(nat_st) = sp.stroke {
+@@ -2214,6 +2286,9 @@ pub(crate) fn draw_item_into_scene<'f>(
+                                                         sp.path.as_ref(),
+                                                     );
+                                                 }
++                                                if push_sh_clip {
++                                                    sh_scene.pop_layer();
++                                                }
+                                             }
+                                             let blur_ok = if use_roi {
+                                                 engine
+diff --git a/crates/rona-render/src/text/layout.rs b/crates/rona-render/src/text/layout.rs
+index 9d92531..7a33cc1 100644
+--- a/crates/rona-render/src/text/layout.rs
++++ b/crates/rona-render/src/text/layout.rs
+@@ -579,6 +579,7 @@ pub(crate) fn draw_text_doc_into_scene(
+     out_h: u32,
+     sx_scale: f32,
+     sy_scale: f32,
++    item_opacity: f32,
+     gpu_accum: &mut Option<&mut GpuAccumState<'_>>,
+ ) {
+     let layout = layout_text_doc_lines(doc, fonts);
+@@ -946,54 +947,118 @@ pub(crate) fn draw_text_doc_into_scene(
+     }
+ 
+     // Pass 1 (batched blurred shadows): render ALL blurred text shadows across all words into
+-    // a single Vello scene + ONE GPU Gaussian blur pass instead of flushing per-word!
+-    let mut batched_blur_scene: Option<(vello::Scene, f32)> = None;
++    // a single ROI-bounded (or full-canvas) Vello scene + ONE GPU Gaussian blur pass!
++    let item_op = item_opacity.clamp(0.0, 1.0);
+     let can_gpu_blur_batch = !text_cropped && gpu_accum.is_some();
++    let mut max_blur_r = 0.0_f32;
++    let mut sh_min_x = f64::INFINITY;
++    let mut sh_min_y = f64::INFINITY;
++    let mut sh_max_x = f64::NEG_INFINITY;
++    let mut sh_max_y = f64::NEG_INFINITY;
++    let mut has_batched_shadows = false;
+     if can_gpu_blur_batch {
+         for ps in &positioned {
+-            let span_opacity = ps.seg.span.opacity.clamp(0.0, 1.0);
+             let active_sh_slice: &[DropShadow] = match ps.seg.span.drop_shadow.as_ref() {
+                 Some(ash) => std::slice::from_ref(ash),
+                 None => item.style.drop_shadows.as_slice(),
+             };
+             for sh_spec in active_sh_slice {
+-                if sh_spec.blur > 0.5 {
+-                    if let Some([r, g, b, a]) = parse_hex_rgba(&sh_spec.color) {
+-                        let sh_color = Color::from_rgba8(
+-                            r,
+-                            g,
+-                            b,
+-                            ((a as f32) * 0.65 * span_opacity).round() as u8,
+-                        );
+-                        let sh_tr = ps.span_tr
+-                            * Affine::translate((sh_spec.offset_x as f64, sh_spec.offset_y as f64));
+-                        let blur_r =
+-                            (sh_spec.blur * ((sx_scale + sy_scale) * 0.5).max(0.25)).max(0.5);
+-                        let entry = batched_blur_scene
+-                            .get_or_insert_with(|| (vello::Scene::new(), blur_r));
+-                        entry.1 = entry.1.max(blur_r);
+-                        draw_gpu_glyph_runs(&mut entry.0, cache, &ps.seg.runs, sh_tr, sh_color);
++                if sh_spec.blur > 0.5 && parse_hex_rgba(&sh_spec.color).is_some() {
++                    let sh_tr = ps.span_tr
++                        * Affine::translate((sh_spec.offset_x as f64, sh_spec.offset_y as f64));
++                    let blur_r =
++                        (sh_spec.blur * ((sx_scale + sy_scale) * 0.5).max(0.25)).max(0.5);
++                    max_blur_r = max_blur_r.max(blur_r);
++                    has_batched_shadows = true;
++                    let b = ps.seg_bounds;
++                    for (px, py) in [(b.x0, b.y0), (b.x1, b.y0), (b.x0, b.y1), (b.x1, b.y1)] {
++                        let pt = sh_tr * vello::kurbo::Point::new(px, py);
++                        sh_min_x = sh_min_x.min(pt.x);
++                        sh_min_y = sh_min_y.min(pt.y);
++                        sh_max_x = sh_max_x.max(pt.x);
++                        sh_max_y = sh_max_y.max(pt.y);
+                     }
+                 }
+             }
+         }
+     }
+     let mut blurred_shadows_drawn = false;
+-    if let Some((sh_scene, blur_r)) = batched_blur_scene {
++    if has_batched_shadows {
+         if let Some(ga) = gpu_accum.as_deref_mut() {
+-            if ga.flush_scene(engine, scene, out_w, out_h).is_ok()
+-                && engine
+-                    .gpu_accum_composite_vello_scene(
+-                        &sh_scene,
+-                        out_w,
+-                        out_h,
+-                        &[rona_core::FilterEffect::Blur { radius: blur_r }],
+-                        rona_core::BlendMode::Normal,
+-                        1.0,
+-                    )
+-                    .is_ok()
+-            {
+-                blurred_shadows_drawn = true;
++            let pad = (max_blur_r as f64 * 3.25 + 16.0).ceil();
++            let rx0 = ((sh_min_x - pad).floor() as i64).clamp(0, out_w as i64) as u32;
++            let ry0 = ((sh_min_y - pad).floor() as i64).clamp(0, out_h as i64) as u32;
++            let rx1 = ((sh_max_x + pad).ceil() as i64).clamp(0, out_w as i64) as u32;
++            let ry1 = ((sh_max_y + pad).ceil() as i64).clamp(0, out_h as i64) as u32;
++            let rw = rx1.saturating_sub(rx0);
++            let rh = ry1.saturating_sub(ry0);
++            let use_roi = sh_min_x.is_finite()
++                && rw >= 4
++                && rh >= 4
++                && (rw as u64) * (rh as u64) * 2 < (out_w as u64) * (out_h as u64);
++            let roi_shift = if use_roi {
++                Affine::translate((-(rx0 as f64), -(ry0 as f64)))
++            } else {
++                Affine::IDENTITY
++            };
++
++            let mut sh_scene = vello::Scene::new();
++            for ps in &positioned {
++                let span_opacity = ps.seg.span.opacity.clamp(0.0, 1.0);
++                let active_sh_slice: &[DropShadow] = match ps.seg.span.drop_shadow.as_ref() {
++                    Some(ash) => std::slice::from_ref(ash),
++                    None => item.style.drop_shadows.as_slice(),
++                };
++                for sh_spec in active_sh_slice {
++                    if sh_spec.blur > 0.5 {
++                        if let Some([r, g, b, a]) = parse_hex_rgba(&sh_spec.color) {
++                            let sh_color = Color::from_rgba8(
++                                r,
++                                g,
++                                b,
++                                ((a as f32) * 0.65 * span_opacity).round() as u8,
++                            );
++                            let sh_tr = roi_shift
++                                * ps.span_tr
++                                * Affine::translate((
++                                    sh_spec.offset_x as f64,
++                                    sh_spec.offset_y as f64,
++                                ));
++                            draw_gpu_glyph_runs(&mut sh_scene, cache, &ps.seg.runs, sh_tr, sh_color);
++                        }
++                    }
++                }
++            }
++            if ga.flush_scene(engine, scene, out_w, out_h).is_ok() {
++                let ok = if use_roi {
++                    engine
++                        .gpu_accum_composite_vello_scene_roi(
++                            &sh_scene,
++                            out_w,
++                            out_h,
++                            rx0,
++                            ry0,
++                            rw,
++                            rh,
++                            &[rona_core::FilterEffect::Blur { radius: max_blur_r }],
++                            item_op,
++                        )
++                        .is_ok()
++                } else {
++                    engine
++                        .gpu_accum_composite_vello_scene(
++                            &sh_scene,
++                            out_w,
++                            out_h,
++                            &[rona_core::FilterEffect::Blur { radius: max_blur_r }],
++                            rona_core::BlendMode::Normal,
++                            item_op,
++                        )
++                        .is_ok()
++                };
++                if ok {
++                    blurred_shadows_drawn = true;
++                }
+             }
+         }
+     }
+@@ -1012,7 +1077,7 @@ pub(crate) fn draw_text_doc_into_scene(
+             let ink_top = ps.ink_top;
+             let ink_bot = ps.ink_bot;
+ 
+-            let span_opacity = seg.span.opacity.clamp(0.0, 1.0);
++            let span_opacity = (seg.span.opacity * item_op).clamp(0.0, 1.0);
+             let pushed_span_layer = span_opacity < 0.999;
+             if pushed_span_layer {
+                 scene.push_layer(
+-- 
+2.39.5
+

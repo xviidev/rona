@@ -8,7 +8,7 @@ use crate::text::fonts::FontRegistry;
 use crate::vector::cache::VectorCache;
 use compositing::{
     composite_gpu_masked_item, draw_item_into_scene, render_canvas_background,
-    try_composite_gpu_video_quad, GpuAccumState,
+    try_composite_gpu_video_quad, try_composite_text_roi, GpuAccumState,
 };
 use planner::{
     bg_is_plain_black, item_needs_gpu_mask, plain_fullframe_video_params, plan_requires_gpu_graph,
@@ -661,6 +661,29 @@ pub(crate) fn execute_render_plan<'f>(
                             fonts,
                             cache,
                             &[],
+                            op,
+                            &mut scene,
+                            &mut ga,
+                        )?
+                    {
+                        continue;
+                    }
+                    if *ga.active
+                        && capturing_overlay_cache_key.is_none()
+                        && matches!(item.body, ResolvedNodeBody::Text(_))
+                        && try_composite_text_roi(
+                            item,
+                            dw,
+                            dh,
+                            w,
+                            h,
+                            sx_scale,
+                            sy_scale,
+                            assets,
+                            &mut frames,
+                            engine,
+                            fonts,
+                            cache,
                             op,
                             &mut scene,
                             &mut ga,

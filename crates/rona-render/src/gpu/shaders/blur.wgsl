@@ -6,6 +6,12 @@
 @group(0) @binding(5) var dst_rgba_tex: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(6) var blur_sampler: sampler;
 
+fn ign_dither(coord: vec2<u32>) -> f32 {
+    // Interleaved Gradient Noise in [-0.45/255, +0.45/255] to eliminate 8-bit shadow banding
+    let n = fract(52.9829189 * fract(dot(vec2<f32>(coord), vec2<f32>(0.06711056, 0.00583715))));
+    return (n - 0.5) * (0.9 / 255.0);
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = u32(params.x);
@@ -166,14 +172,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         let p = sum / max(w_sum, 1e-6);
         if (op == 8u) {
-            let a = clamp(p.a, 0.0, 1.0);
+            let raw_a = clamp(p.a, 0.0, 1.0);
             var rgb = vec3<f32>(0.0);
-            if (a >= 0.999) {
+            var out_a = raw_a;
+            if (raw_a >= 0.999) {
                 rgb = clamp(p.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
-            } else if (a > 0.002) {
-                rgb = clamp(p.rgb / a, vec3<f32>(0.0), vec3<f32>(1.0));
+            } else if (raw_a > 0.001) {
+                let dither = ign_dither(gid.xy);
+                rgb = clamp(p.rgb / raw_a + vec3<f32>(dither), vec3<f32>(0.0), vec3<f32>(1.0));
+                out_a = clamp(raw_a + dither, 0.0, 1.0);
             }
-            textureStore(dst_rgba_tex, coord, vec4<f32>(rgb, a));
+            textureStore(dst_rgba_tex, coord, vec4<f32>(rgb, out_a));
         } else {
             let orig = textureLoad(src_rgba_tex, coord, 0);
             let glow_rgb = extra[0].rgb;
@@ -209,5 +218,45 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             w_sum = w_sum + wg;
         }
         textureStore(dst_f32_tex, coord, sum / max(w_sum, 1e-6));
+    } else if (op == 11u) {
+        // Premultiplied box downsample from src_rgba_tex (sw x sh in extra[0].xy) -> dst_f32_tex (w x h)
+        let sw = i32(max(extra[0].x, 1.0));
+        let sh = i32(max(extra[0].y, 1.0));
+        let ds = i32(clamp(round(extra[0].z), 2.0, 8.0));
+        let step = select(1, 2, ds >= 8);
+        let base_x = i32(gid.x) * ds;
+        let base_y = i32(gid.y) * ds;
+        var sum = vec4<f32>(0.0);
+        var cnt = 0.0;
+        for (var oy = 0; oy < ds; oy = oy + step) {
+            let sy = clamp(base_y + oy, 0, sh - 1);
+            for (var ox = 0; ox < ds; ox = ox + step) {
+                let sx = clamp(base_x + ox, 0, sw - 1);
+                let c = textureLoad(src_rgba_tex, vec2<i32>(sx, sy), 0);
+                sum = sum + vec4<f32>(c.rgb * c.a, c.a);
+                cnt = cnt + 1.0;
+            }
+        }
+        textureStore(dst_f32_tex, coord, sum / max(cnt, 1.0));
+    } else if (op == 12u) {
+        // Hardware bilinear upsample from premultiplied Rgba16Float src_f32_tex (dw x dh in extra[0].xy)
+        // -> un-premultiply + IGN dithering -> dst_rgba_tex (w x h)
+        let tex_dims_f = vec2<f32>(textureDimensions(src_f32_tex, 0));
+        let dw_f = max(extra[0].x, 1.0);
+        let dh_f = max(extra[0].y, 1.0);
+        let u = clamp(((f32(gid.x) + 0.5) / max(f32(w), 1.0)) * dw_f, 0.5, max(dw_f - 0.5, 0.5)) / max(tex_dims_f.x, 1.0);
+        let v = clamp(((f32(gid.y) + 0.5) / max(f32(h), 1.0)) * dh_f, 0.5, max(dh_f - 0.5, 0.5)) / max(tex_dims_f.y, 1.0);
+        let p = textureSampleLevel(src_f32_tex, blur_sampler, vec2<f32>(u, v), 0.0);
+        let raw_a = clamp(p.a, 0.0, 1.0);
+        var rgb = vec3<f32>(0.0);
+        var out_a = raw_a;
+        if (raw_a >= 0.999) {
+            rgb = clamp(p.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+        } else if (raw_a > 0.001) {
+            let dither = ign_dither(gid.xy);
+            rgb = clamp(p.rgb / raw_a + vec3<f32>(dither), vec3<f32>(0.0), vec3<f32>(1.0));
+            out_a = clamp(raw_a + dither, 0.0, 1.0);
+        }
+        textureStore(dst_rgba_tex, coord, vec4<f32>(rgb, out_a));
     }
 }

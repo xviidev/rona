@@ -1,5 +1,6 @@
 pub(crate) mod color;
 pub(crate) mod filters;
+pub(crate) mod glyph_atlas;
 pub(crate) mod masks;
 pub(crate) mod pipelines;
 pub(crate) mod pool;
@@ -1097,7 +1098,7 @@ impl GpuEngine {
         if !filters.is_empty() {
             self.encode_filters_in_place(&mut encoder, pool, rw, rh, filters);
         }
-        if pool.accum_is_opaque {
+        if pool.accum_is_opaque && filters.is_empty() {
             let clip_w = rw.min(ow.saturating_sub(roi_x));
             let clip_h = rh.min(oh.saturating_sub(roi_y));
             if clip_w > 0 && clip_h > 0 {

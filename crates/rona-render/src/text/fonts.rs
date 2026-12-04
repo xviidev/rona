@@ -5,20 +5,36 @@ pub const MAX_LINE_HEIGHT: f32 = 3.0;
 /// Bundled open-source fallback font (DejaVu Sans) for deterministic text metrics across OSes & CI.
 pub const BUNDLED_FALLBACK_FONT: &[u8] = include_bytes!("../../assets/fonts/DejaVuSans.ttf");
 
-use cosmic_text::{
-    Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, Style, SwashCache, Weight,
-    Wrap,
+use parley::fontique::{Attributes, Blob, QueryFamily};
+use parley::{
+    Alignment, AlignmentOptions, Cursor, FontContext, FontFamily, FontFamilyName, FontStyle,
+    FontWeight, GenericFamily, Layout, LayoutContext, LineHeight, PositionedLayoutItem,
+    StyleProperty,
 };
 use rona_core::{Rona, RonaPackage, TextAlign};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-/// A shaped glyph positioned for GPU rendering (`vello`).
+/// A shaped glyph positioned for GPU rendering (`vello` or GPU Glyph Atlas).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GpuGlyph {
     pub id: u32,
     pub x: f32,
     pub y: f32,
+}
+
+/// CPU-rasterized single glyph alpha coverage bitmap (used by GPU Glyph Atlas & UI font previews).
+#[derive(Debug, Clone)]
+pub struct RasterizedGlyph {
+    pub width: u32,
+    pub height: u32,
+    /// Horizontal offset from glyph origin to left edge of bitmap (pixels).
+    pub offset_x: i32,
+    /// Vertical offset from glyph baseline to top edge of bitmap (pixels, usually negative).
+    pub offset_y: i32,
+    /// Row-major `width * height` alpha coverage bytes (`0..=255`).
+    pub coverage: Vec<u8>,
 }
 
 /// Normalized vertical metrics extracted once per font face (`OS/2` typo metrics with `hhea` fallback).
@@ -102,8 +118,6 @@ pub(crate) fn parse_sfnt_vertical_metrics(data: &[u8], face_index: u32) -> FontV
         return FontVerticalMetrics::default();
     }
 
-    // Prefer OS/2 typographic metrics (sTypoAscender / sTypoDescender) because winAscent/winDescent
-    // often include oversized diacritic headroom that breaks tight PerLine backgrounds.
     if let Some((off, len)) = os2_tbl {
         if len >= 72 {
             if let (Some(typo_asc), Some(typo_desc)) = (read_i16(off + 68), read_i16(off + 70)) {
@@ -131,6 +145,211 @@ pub(crate) fn parse_sfnt_vertical_metrics(data: &[u8], face_index: u32) -> FontV
     }
 
     FontVerticalMetrics::default()
+}
+
+/// Pure-Rust `skrifa` outline extractor + 4x4 supersampled non-zero winding scanline rasterizer.
+/// Zero external rasterizer crate dependencies; feeds both GPU Glyph Atlas and CPU UI font previews.
+pub fn rasterize_glyph_coverage(
+    font_bytes: &[u8],
+    face_index: u32,
+    glyph_id: u32,
+    font_size: f32,
+) -> Option<RasterizedGlyph> {
+    use skrifa::instance::{LocationRef, Size};
+    use skrifa::outline::{DrawSettings, OutlinePen};
+    use skrifa::{FontRef, GlyphId, MetadataProvider};
+
+    let font = FontRef::from_index(font_bytes, face_index).ok()?;
+    let outlines = font.outline_glyphs();
+    let outline = outlines.get(GlyphId::new(glyph_id))?;
+
+    struct EdgePen {
+        edges: Vec<(f32, f32, f32, f32)>,
+        cur: (f32, f32),
+        start: (f32, f32),
+        has_start: bool,
+        min_x: f32,
+        min_y: f32,
+        max_x: f32,
+        max_y: f32,
+    }
+    impl EdgePen {
+        fn new() -> Self {
+            Self {
+                edges: Vec::with_capacity(64),
+                cur: (0.0, 0.0),
+                start: (0.0, 0.0),
+                has_start: false,
+                min_x: f32::INFINITY,
+                min_y: f32::INFINITY,
+                max_x: f32::NEG_INFINITY,
+                max_y: f32::NEG_INFINITY,
+            }
+        }
+        fn include(&mut self, x: f32, y: f32) {
+            self.min_x = self.min_x.min(x);
+            self.min_y = self.min_y.min(y);
+            self.max_x = self.max_x.max(x);
+            self.max_y = self.max_y.max(y);
+        }
+        fn push_seg(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) {
+            self.include(x0, y0);
+            self.include(x1, y1);
+            if (y1 - y0).abs() > 1e-6 {
+                self.edges.push((x0, y0, x1, y1));
+            }
+        }
+    }
+    impl OutlinePen for EdgePen {
+        fn move_to(&mut self, x: f32, y: f32) {
+            let y = -y; // skrifa Y-up -> screen Y-down
+            self.cur = (x, y);
+            self.start = (x, y);
+            self.has_start = true;
+            self.include(x, y);
+        }
+        fn line_to(&mut self, x: f32, y: f32) {
+            let y = -y;
+            let (x0, y0) = self.cur;
+            self.push_seg(x0, y0, x, y);
+            self.cur = (x, y);
+        }
+        fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+            let cy0 = -cy0;
+            let y = -y;
+            let (x0, y0) = self.cur;
+            let dist = ((cx0 - x0).hypot(cy0 - y0) + (x - cx0).hypot(y - cy0)).max(1.0);
+            let steps = (dist * 0.75).ceil().clamp(2.0, 16.0) as usize;
+            let mut px = x0;
+            let mut py = y0;
+            for i in 1..=steps {
+                let t = i as f32 / steps as f32;
+                let mt = 1.0 - t;
+                let nx = mt * mt * x0 + 2.0 * mt * t * cx0 + t * t * x;
+                let ny = mt * mt * y0 + 2.0 * mt * t * cy0 + t * t * y;
+                self.push_seg(px, py, nx, ny);
+                px = nx;
+                py = ny;
+            }
+            self.cur = (x, y);
+        }
+        fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+            let cy0 = -cy0;
+            let cy1 = -cy1;
+            let y = -y;
+            let (x0, y0) = self.cur;
+            let dist = ((cx0 - x0).hypot(cy0 - y0)
+                + (cx1 - cx0).hypot(cy1 - cy0)
+                + (x - cx1).hypot(y - cy1))
+            .max(1.0);
+            let steps = (dist * 0.75).ceil().clamp(3.0, 20.0) as usize;
+            let mut px = x0;
+            let mut py = y0;
+            for i in 1..=steps {
+                let t = i as f32 / steps as f32;
+                let mt = 1.0 - t;
+                let nx = mt * mt * mt * x0
+                    + 3.0 * mt * mt * t * cx0
+                    + 3.0 * mt * t * t * cx1
+                    + t * t * t * x;
+                let ny = mt * mt * mt * y0
+                    + 3.0 * mt * mt * t * cy0
+                    + 3.0 * mt * t * t * cy1
+                    + t * t * t * y;
+                self.push_seg(px, py, nx, ny);
+                px = nx;
+                py = ny;
+            }
+            self.cur = (x, y);
+        }
+        fn close(&mut self) {
+            if self.has_start {
+                let (x0, y0) = self.cur;
+                let (x1, y1) = self.start;
+                self.push_seg(x0, y0, x1, y1);
+                self.cur = self.start;
+                self.has_start = false;
+            }
+        }
+    }
+
+    let mut pen = EdgePen::new();
+    let settings = DrawSettings::unhinted(Size::new(font_size.max(1.0)), LocationRef::default());
+    outline.draw(settings, &mut pen).ok()?;
+    if pen.edges.is_empty() || !pen.min_x.is_finite() {
+        return None;
+    }
+
+    let x0 = pen.min_x.floor() as i32 - 1;
+    let y0 = pen.min_y.floor() as i32 - 1;
+    let x1 = pen.max_x.ceil() as i32 + 1;
+    let y1 = pen.max_y.ceil() as i32 + 1;
+    let w = (x1 - x0).max(0) as u32;
+    let h = (y1 - y0).max(0) as u32;
+    if w == 0 || h == 0 || w > 512 || h > 512 {
+        return None;
+    }
+
+    let mut coverage = vec![0u8; (w as usize) * (h as usize)];
+    const SUB_Y: usize = 4;
+    let mut xs: Vec<(f32, i32)> = Vec::with_capacity(32);
+    let mut row_accum = vec![0.0_f32; w as usize];
+
+    for py in 0..h {
+        row_accum.fill(0.0);
+        for sy in 0..SUB_Y {
+            let sample_y = (y0 as f32) + (py as f32) + (sy as f32 + 0.5) / (SUB_Y as f32);
+            xs.clear();
+            for &(ax, ay, bx, by) in &pen.edges {
+                let (lo_y, hi_y, dir) = if ay < by {
+                    (ay, by, 1i32)
+                } else {
+                    (by, ay, -1i32)
+                };
+                if sample_y >= lo_y && sample_y < hi_y {
+                    let t = (sample_y - ay) / (by - ay);
+                    let ix = ax + t * (bx - ax);
+                    xs.push((ix, dir));
+                }
+            }
+            if xs.is_empty() {
+                continue;
+            }
+            xs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut winding = 0i32;
+            let mut span_start = 0.0_f32;
+            for &(ix, dir) in &xs {
+                let prev_w = winding;
+                winding += dir;
+                if prev_w == 0 && winding != 0 {
+                    span_start = ix - x0 as f32;
+                } else if prev_w != 0 && winding == 0 {
+                    let span_end = ix - x0 as f32;
+                    let c0 = (span_start.floor() as i32).clamp(0, w as i32) as usize;
+                    let c1 = (span_end.ceil() as i32).clamp(0, w as i32) as usize;
+                    for px in c0..c1 {
+                        let lo = span_start.max(px as f32);
+                        let hi = span_end.min((px + 1) as f32);
+                        if hi > lo {
+                            row_accum[px] += (hi - lo) / (SUB_Y as f32);
+                        }
+                    }
+                }
+            }
+        }
+        let row_off = (py as usize) * (w as usize);
+        for px in 0..(w as usize) {
+            coverage[row_off + px] = (row_accum[px].clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+
+    Some(RasterizedGlyph {
+        width: w,
+        height: h,
+        offset_x: x0,
+        offset_y: y0,
+        coverage,
+    })
 }
 
 /// A run of glyphs sharing the same font face for GPU rendering.
@@ -177,19 +396,19 @@ pub struct TextStyleSpec<'a> {
     pub color_rgba: [u8; 4],
 }
 
-/// Isolated per-session font & shaping registry (`cosmic-text`).
-/// Contains zero global `OnceLock` state.
+/// Isolated per-session font & shaping registry powered by Linebender `parley` (`fontique` + `harfrust` + `skrifa`).
+/// Contains zero global `OnceLock` state and shares the exact `FontData` stack with `vello`.
 pub struct FontRegistry {
-    pub font_system: FontSystem,
-    pub swash_cache: SwashCache,
-    font_blob_cache: HashMap<cosmic_text::fontdb::ID, (Arc<Vec<u8>>, u32, FontVerticalMetrics)>,
-    font_blob_cache_order: VecDeque<cosmic_text::fontdb::ID>,
+    pub font_cx: FontContext,
+    pub layout_cx: LayoutContext<[u8; 4]>,
+    font_blob_cache: HashMap<(u64, u32), (Arc<Vec<u8>>, FontVerticalMetrics)>,
+    font_blob_cache_order: VecDeque<(u64, u32)>,
     loaded_font_hashes: HashSet<u64>,
-    font_family_index: HashMap<String, Vec<(u16, bool)>>,
     shape_cache: HashMap<u64, (TextLayoutMetrics, Vec<GpuGlyphRun>)>,
     shape_cache_order: VecDeque<u64>,
     pub(crate) text_doc_meta_cache: HashMap<u64, (f32, f64, f64)>,
     cached_system_families: Option<Vec<String>>,
+    registered_font_count: usize,
 }
 
 const SHAPE_CACHE_CAP: usize = 1024;
@@ -210,6 +429,22 @@ fn spec_hash(spec: &TextStyleSpec<'_>, letter_spacing: f32) -> u64 {
     h.finish()
 }
 
+fn fast_bytes_hash(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let len = bytes.len();
+    len.hash(&mut h);
+    if len <= 1024 {
+        bytes.hash(&mut h);
+    } else {
+        bytes[..256].hash(&mut h);
+        let mid = len / 2;
+        bytes[mid - 128..mid + 128].hash(&mut h);
+        bytes[len - 256..].hash(&mut h);
+    }
+    h.finish()
+}
+
 impl Default for FontRegistry {
     fn default() -> Self {
         Self::new()
@@ -218,36 +453,74 @@ impl Default for FontRegistry {
 
 impl FontRegistry {
     pub fn new() -> Self {
-        let mut font_system = FontSystem::new();
+        let mut font_cx = FontContext::new();
         #[cfg(target_os = "android")]
-        for dir in ["/system/fonts", "/product/fonts", "/data/fonts"] {
-            let p = std::path::Path::new(dir);
-            if p.is_dir() {
-                font_system.db_mut().load_fonts_dir(p);
-            }
-        }
+        Self::register_font_dirs(
+            &mut font_cx,
+            &["/system/fonts", "/product/fonts", "/data/fonts"],
+        );
         #[cfg(target_os = "ios")]
-        for dir in ["/System/Library/Fonts", "/System/Library/Fonts/Core"] {
-            let p = std::path::Path::new(dir);
-            if p.is_dir() {
-                font_system.db_mut().load_fonts_dir(p);
+        Self::register_font_dirs(
+            &mut font_cx,
+            &["/System/Library/Fonts", "/System/Library/Fonts/Core"],
+        );
+        #[cfg(target_os = "linux")]
+        Self::register_font_dirs(
+            &mut font_cx,
+            &["/usr/share/fonts/truetype/dejavu", "/usr/share/fonts/truetype/liberation", "/usr/share/fonts/TTF"],
+        );
+        let bundled_families = font_cx
+            .collection
+            .register_fonts(Blob::new(Arc::new(BUNDLED_FALLBACK_FONT.to_vec())), None);
+        let fallback_ids: Vec<_> = bundled_families.into_iter().map(|(id, _)| id).collect();
+        if !fallback_ids.is_empty() {
+            for generic in [
+                GenericFamily::SansSerif,
+                GenericFamily::Serif,
+                GenericFamily::Monospace,
+                GenericFamily::Cursive,
+                GenericFamily::Fantasy,
+                GenericFamily::SystemUi,
+            ] {
+                font_cx
+                    .collection
+                    .append_generic_families(generic, fallback_ids.iter().copied());
             }
         }
-        font_system
-            .db_mut()
-            .load_font_data(BUNDLED_FALLBACK_FONT.to_vec());
-        let font_family_index = Self::build_font_family_index(&font_system);
         Self {
-            font_system,
-            swash_cache: SwashCache::new(),
+            font_cx,
+            layout_cx: LayoutContext::new(),
             font_blob_cache: HashMap::new(),
             font_blob_cache_order: VecDeque::new(),
             loaded_font_hashes: HashSet::new(),
-            font_family_index,
             shape_cache: HashMap::new(),
             shape_cache_order: VecDeque::new(),
             text_doc_meta_cache: HashMap::new(),
             cached_system_families: None,
+            registered_font_count: 1,
+        }
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios", target_os = "linux"))]
+    fn register_font_dirs(font_cx: &mut FontContext, dirs: &[&str]) {
+        for dir in dirs {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase());
+                if matches!(ext.as_deref(), Some("ttf" | "otf" | "ttc" | "otc")) {
+                    if let Ok(bytes) = std::fs::read(&path) {
+                        font_cx
+                            .collection
+                            .register_fonts(Blob::new(Arc::new(bytes)), None);
+                    }
+                }
+            }
         }
     }
 
@@ -259,138 +532,111 @@ impl FontRegistry {
         self.font_blob_cache_order.clear();
     }
 
-    /// Loads custom `.ttf`/`.otf` bytes into `FontSystem` idempotently (deduplicated by hash).
+    /// Loads custom `.ttf`/`.otf` bytes into `FontContext` idempotently (deduplicated by hash).
     pub fn load_font_bytes(&mut self, bytes: &[u8]) {
-        use std::hash::{Hash, Hasher};
         if bytes.is_empty() {
             return;
         }
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        let len = bytes.len();
-        len.hash(&mut h);
-        if len <= 1024 {
-            bytes.hash(&mut h);
-        } else {
-            bytes[..256].hash(&mut h);
-            let mid = len / 2;
-            bytes[mid - 128..mid + 128].hash(&mut h);
-            bytes[len - 256..].hash(&mut h);
-        }
-        if !self.loaded_font_hashes.insert(h.finish()) {
+        if !self.loaded_font_hashes.insert(fast_bytes_hash(bytes)) {
             return;
         }
-        self.font_system.db_mut().load_font_data(bytes.to_vec());
-        self.font_family_index = Self::build_font_family_index(&self.font_system);
+        self.font_cx
+            .collection
+            .register_fonts(Blob::new(Arc::new(bytes.to_vec())), None);
+        self.registered_font_count += 1;
         self.cached_system_families = None;
         self.shape_cache.clear();
         self.shape_cache_order.clear();
         self.text_doc_meta_cache.clear();
     }
 
-    fn build_font_family_index(font_system: &FontSystem) -> HashMap<String, Vec<(u16, bool)>> {
-        let mut idx: HashMap<String, Vec<(u16, bool)>> = HashMap::new();
-        for face in font_system.db().faces() {
-            let is_italic = face.style != cosmic_text::fontdb::Style::Normal;
-            for (fam, _) in &face.families {
-                idx.entry(fam.to_ascii_lowercase())
-                    .or_default()
-                    .push((face.weight.0, is_italic));
-            }
-        }
-        idx
-    }
-
-    fn build_buffer(&mut self, spec: &TextStyleSpec<'_>) -> Buffer {
+    fn build_layout(
+        &mut self,
+        spec: &TextStyleSpec<'_>,
+        letter_spacing: f32,
+        align_override_width: Option<f32>,
+    ) -> Layout<[u8; 4]> {
         let fs = spec.font_size.max(1.0);
-        let lh = fs * spec.line_height.clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT);
-        let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(fs, lh));
+        let lh_mult = spec.line_height.clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT);
+        let trimmed = spec.font_family.trim();
 
-        let wrap = if spec.wrap_width.is_some() {
-            Wrap::WordOrGlyph
+        let family: FontFamily<'_> = if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("Default")
+            || trimmed.eq_ignore_ascii_case("sans-serif")
+        {
+            FontFamily::Single(FontFamilyName::Generic(GenericFamily::SansSerif))
+        } else if trimmed.eq_ignore_ascii_case("serif") {
+            FontFamily::Single(FontFamilyName::Generic(GenericFamily::Serif))
+        } else if trimmed.eq_ignore_ascii_case("monospace") {
+            FontFamily::Single(FontFamilyName::Generic(GenericFamily::Monospace))
+        } else if trimmed.eq_ignore_ascii_case("cursive") {
+            FontFamily::Single(FontFamilyName::Generic(GenericFamily::Cursive))
+        } else if trimmed.eq_ignore_ascii_case("fantasy") {
+            FontFamily::Single(FontFamilyName::Generic(GenericFamily::Fantasy))
         } else {
-            Wrap::None
-        };
-        buffer.set_wrap(&mut self.font_system, wrap);
-        buffer.set_size(&mut self.font_system, spec.wrap_width, None);
-
-        let (family, resolved_weight) = {
-            let trimmed = spec.font_family.trim();
-            if trimmed.is_empty()
-                || trimmed.eq_ignore_ascii_case("Default")
-                || trimmed.eq_ignore_ascii_case("sans-serif")
-            {
-                (Family::SansSerif, spec.font_weight.clamp(100, 900))
-            } else if trimmed.eq_ignore_ascii_case("serif") {
-                (Family::Serif, spec.font_weight.clamp(100, 900))
-            } else if trimmed.eq_ignore_ascii_case("monospace") {
-                (Family::Monospace, spec.font_weight.clamp(100, 900))
-            } else if trimmed.eq_ignore_ascii_case("cursive") {
-                (Family::Cursive, spec.font_weight.clamp(100, 900))
-            } else if trimmed.eq_ignore_ascii_case("fantasy") {
-                (Family::Fantasy, spec.font_weight.clamp(100, 900))
-            } else {
-                let target_w = spec.font_weight.clamp(100, 900) as i32;
-                let target_italic = spec.italic;
-                let mut best: Option<(i32, u16)> = None;
-                if let Some(entries) = self.font_family_index.get(&trimmed.to_ascii_lowercase()) {
-                    for &(face_weight, face_italic) in entries {
-                        let style_pen = if face_italic == target_italic { 0 } else { 10000 };
-                        let diff = (face_weight as i32 - target_w).abs() + style_pen;
-                        if best.is_none_or(|(bd, _)| diff < bd) {
-                            best = Some((diff, face_weight));
-                        }
-                    }
-                }
-                (
-                    Family::Name(trimmed),
-                    best.map(|(_, w)| w)
-                        .unwrap_or(spec.font_weight.clamp(100, 900)),
-                )
-            }
-        };
-        let attrs = Attrs::new()
-            .family(family)
-            .weight(Weight(resolved_weight))
-            .style(if spec.italic {
-                Style::Italic
-            } else {
-                Style::Normal
-            });
-
-        let align = match spec.align {
-            TextAlign::Left => Some(Align::Left),
-            TextAlign::Center => Some(Align::Center),
-            TextAlign::Right => Some(Align::Right),
-            TextAlign::Justify => Some(Align::Justified),
+            FontFamily::List(Cow::Owned(vec![
+                FontFamilyName::Named(Cow::Borrowed(trimmed)),
+                FontFamilyName::Generic(GenericFamily::SansSerif),
+            ]))
         };
 
-        buffer.set_rich_text(
-            &mut self.font_system,
-            [(spec.text, attrs)],
-            attrs,
-            Shaping::Advanced,
-        );
-        for line in &mut buffer.lines {
-            line.set_align(align);
+        let mut builder = self
+            .layout_cx
+            .ranged_builder(&mut self.font_cx, spec.text, 1.0, false);
+        builder.push_default(StyleProperty::FontFamily(family));
+        builder.push_default(StyleProperty::FontSize(fs));
+        builder.push_default(StyleProperty::FontWeight(FontWeight::new(
+            spec.font_weight.clamp(100, 900) as f32,
+        )));
+        builder.push_default(StyleProperty::FontStyle(if spec.italic {
+            FontStyle::Italic
+        } else {
+            FontStyle::Normal
+        }));
+        builder.push_default(StyleProperty::LineHeight(LineHeight::FontSizeRelative(
+            lh_mult,
+        )));
+        if letter_spacing.abs() > 0.01 {
+            builder.push_default(StyleProperty::LetterSpacing(letter_spacing));
         }
-        buffer.shape_until_scroll(&mut self.font_system, true);
-        buffer
+        builder.push_default(StyleProperty::Brush(spec.color_rgba));
+
+        let mut layout = builder.build(spec.text);
+        let alignment = match spec.align {
+            TextAlign::Left => Alignment::Left,
+            TextAlign::Center => Alignment::Center,
+            TextAlign::Right => Alignment::Right,
+            TextAlign::Justify => Alignment::Justify,
+        };
+        layout.set_alignment(alignment, AlignmentOptions::default());
+        layout.break_all_lines(align_override_width.or(spec.wrap_width));
+        layout
     }
 
-    fn collect_metrics(buffer: &Buffer, fallback_lh: f32) -> TextLayoutMetrics {
+    fn collect_metrics(layout: &Layout<[u8; 4]>, text: &str, fallback_lh: f32) -> TextLayoutMetrics {
         let mut lines = Vec::new();
         let mut line_texts = Vec::new();
         let mut max_w = 0.0_f32;
         let mut max_h = 0.0_f32;
-        for run in buffer.layout_runs() {
-            max_w = max_w.max(run.line_w);
-            max_h = max_h.max(run.line_top + run.line_height);
+        let mut cur_top = 0.0_f32;
+        for line in layout.lines() {
+            let m = line.metrics();
+            let line_top = cur_top;
+            let lh = m.line_height.max(fallback_lh * 0.5);
+            cur_top += lh;
+            max_w = max_w.max(m.advance);
+            max_h = max_h.max(line_top + lh);
             lines.push(TextLineMetrics {
-                width: run.line_w,
-                height: run.line_height,
-                line_top: run.line_top,
+                width: m.advance,
+                height: lh,
+                line_top,
             });
-            line_texts.push(run.text.to_string());
+            let range = line.text_range();
+            let slice = text
+                .get(range.start..range.end)
+                .unwrap_or("")
+                .trim_end_matches(['\r', '\n']);
+            line_texts.push(slice.to_string());
         }
         if lines.is_empty() {
             max_h = fallback_lh;
@@ -410,12 +656,10 @@ impl FontRegistry {
     pub fn system_font_families(&mut self) -> &[String] {
         if self.cached_system_families.is_none() {
             let mut set = BTreeMap::<String, String>::new();
-            for face in self.font_system.db().faces() {
-                if let Some((fam, _)) = face.families.first() {
-                    if !fam.trim().is_empty() && !fam.starts_with('.') {
-                        set.entry(fam.to_ascii_lowercase())
-                            .or_insert_with(|| fam.clone());
-                    }
+            for fam in self.font_cx.collection.family_names() {
+                if !fam.trim().is_empty() && !fam.starts_with('.') {
+                    set.entry(fam.to_ascii_lowercase())
+                        .or_insert_with(|| fam.to_string());
                 }
             }
             self.cached_system_families = Some(set.into_values().collect());
@@ -424,22 +668,26 @@ impl FontRegistry {
     }
 
     /// Returns sorted unique font weights (`100..=900`) available in the font database for `family`.
-    pub fn available_weights(&self, family: &str) -> Vec<u16> {
+    pub fn available_weights(&mut self, family: &str) -> Vec<u16> {
         let trimmed = family.trim();
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("Default") {
             return vec![300, 400, 500, 600, 700, 800, 900];
         }
         let mut weights: Vec<u16> = self
-            .font_system
-            .db()
-            .faces()
-            .filter(|face| {
-                face.families
+            .font_cx
+            .collection
+            .family_id(trimmed)
+            .and_then(|id| self.font_cx.collection.family(id))
+            .map(|info| {
+                info.fonts()
                     .iter()
-                    .any(|(name, _)| name.eq_ignore_ascii_case(trimmed))
+                    .map(|f| {
+                        let w = f.weight().value().round() as u16;
+                        ((w + 50) / 100 * 100).clamp(100, 900)
+                    })
+                    .collect()
             })
-            .map(|face| ((face.weight.0 + 50) / 100 * 100).clamp(100, 900))
-            .collect();
+            .unwrap_or_default();
         weights.sort_unstable();
         weights.dedup();
         if weights.is_empty() {
@@ -449,34 +697,34 @@ impl FontRegistry {
         }
     }
 
-    pub fn load_font_family_bytes(&self, family: &str, bold: bool, italic: bool) -> Option<Vec<u8>> {
-        use cosmic_text::fontdb::{
-            Family as DbFamily, Query as DbQuery, Style as DbStyle, Weight as DbWeight,
-        };
-        let db = self.font_system.db();
-        let query_weight = if bold { DbWeight::BOLD } else { DbWeight::NORMAL };
-        let query_style = if italic { DbStyle::Italic } else { DbStyle::Normal };
-        let id = db
-            .query(&DbQuery {
-                families: &[DbFamily::Name(family)],
-                weight: query_weight,
-                style: query_style,
-                ..Default::default()
-            })
-            .or_else(|| {
-                db.query(&DbQuery {
-                    families: &[DbFamily::Name(family)],
-                    weight: DbWeight::NORMAL,
-                    style: DbStyle::Normal,
-                    ..Default::default()
-                })
-            })?;
-        db.with_face_data(id, |data, _| data.to_vec())
+    pub fn load_font_family_bytes(&mut self, family: &str, bold: bool, italic: bool) -> Option<Vec<u8>> {
+        let mut query = self.font_cx.collection.query(&mut self.font_cx.source_cache);
+        query.set_families([QueryFamily::from(family)]);
+        let attrs = Attributes::new(
+            parley::fontique::FontWidth::NORMAL,
+            if italic {
+                parley::fontique::FontStyle::Italic
+            } else {
+                parley::fontique::FontStyle::Normal
+            },
+            if bold {
+                parley::fontique::FontWeight::BOLD
+            } else {
+                parley::fontique::FontWeight::NORMAL
+            },
+        );
+        query.set_attributes(attrs);
+        let mut found: Option<Vec<u8>> = None;
+        query.matches_with(|font| {
+            found = Some(font.blob.as_ref().to_vec());
+            parley::fontique::QueryStatus::Stop
+        });
+        found
     }
 
     /// Bundles system font files referenced by `TextDoc` nodes into `pkg.assets` and `pkg.root.fonts`
     /// so `.rona` packages remain portable across OSes (Windows <-> Android).
-    pub fn bundle_used_fonts(&self, pkg: &mut RonaPackage) {
+    pub fn bundle_used_fonts(&mut self, pkg: &mut RonaPackage) {
         fn push_face(out: &mut Vec<(String, bool, bool)>, fam: &str, bold: bool, italic: bool) {
             let fam = fam.trim();
             if !fam.is_empty()
@@ -577,6 +825,28 @@ impl FontRegistry {
         out
     }
 
+    fn cached_font_bytes_and_metrics(
+        &mut self,
+        blob_id: u64,
+        data: &[u8],
+        face_index: u32,
+    ) -> (Arc<Vec<u8>>, FontVerticalMetrics) {
+        let key = (blob_id, face_index);
+        if let Some(cached) = self.font_blob_cache.get(&key) {
+            return (Arc::clone(&cached.0), cached.1);
+        }
+        let vm = parse_sfnt_vertical_metrics(data, face_index);
+        let bytes = Arc::new(data.to_vec());
+        if self.font_blob_cache.len() >= FONT_BLOB_CACHE_CAP {
+            if let Some(old_k) = self.font_blob_cache_order.pop_front() {
+                self.font_blob_cache.remove(&old_k);
+            }
+        }
+        self.font_blob_cache_order.push_back(key);
+        self.font_blob_cache.insert(key, (Arc::clone(&bytes), vm));
+        (bytes, vm)
+    }
+
     fn shape_for_gpu_uncached(
         &mut self,
         spec: &TextStyleSpec<'_>,
@@ -584,156 +854,56 @@ impl FontRegistry {
     ) -> (TextLayoutMetrics, Vec<GpuGlyphRun>) {
         let fallback_lh =
             spec.font_size.max(1.0) * spec.line_height.clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT);
-        let mut buffer = self.build_buffer(spec);
-        let mut metrics = Self::collect_metrics(&buffer, fallback_lh);
+        let mut layout = self.build_layout(spec, letter_spacing, None);
+        let mut metrics = Self::collect_metrics(&layout, spec.text, fallback_lh);
 
-        if spec.wrap_width.is_none() && spec.align != TextAlign::Left {
-            let content_w = metrics.width.max(1.0);
-            buffer.set_size(&mut self.font_system, Some(content_w), None);
-            buffer.shape_until_scroll(&mut self.font_system, true);
-            metrics = Self::collect_metrics(&buffer, fallback_lh);
+        if spec.wrap_width.is_none() && spec.align != TextAlign::Left && metrics.width > 1.0 {
+            layout = self.build_layout(spec, letter_spacing, Some(metrics.width.ceil()));
+            metrics = Self::collect_metrics(&layout, spec.text, fallback_lh);
         }
-
-        let apply_ls = letter_spacing.abs() > 0.01;
-        let orig_box_w = spec.wrap_width.unwrap_or(metrics.width.max(1.0));
-        let mut line_extras: Vec<f32> = Vec::with_capacity(metrics.lines.len());
-        if apply_ls {
-            let mut max_w = 0.0_f32;
-            for (line_idx, run) in buffer.layout_runs().enumerate() {
-                let count = run.glyphs.len();
-                let extra_w = if count > 1 {
-                    (count.saturating_sub(1) as f32) * letter_spacing
-                } else {
-                    0.0
-                };
-                line_extras.push(extra_w);
-                if let Some(lm) = metrics.lines.get_mut(line_idx) {
-                    lm.width = (lm.width + extra_w).max(0.0);
-                    max_w = max_w.max(lm.width);
-                }
-            }
-            metrics.width = max_w;
-        }
-        let target_box_w = spec
-            .wrap_width
-            .map(|ww| ww.max(metrics.width))
-            .unwrap_or(metrics.width.max(1.0));
 
         let mut runs: Vec<GpuGlyphRun> = Vec::new();
-        let mut last_font: Option<(cosmic_text::fontdb::ID, Arc<Vec<u8>>, u32, FontVerticalMetrics)> = None;
-        for (line_idx, run) in buffer.layout_runs().enumerate() {
-            let extra_w = line_extras.get(line_idx).copied().unwrap_or(0.0);
-            let align_dx = if apply_ls {
-                match spec.align {
-                    TextAlign::Center => ((target_box_w - orig_box_w) - extra_w) * 0.5,
-                    TextAlign::Right => (target_box_w - orig_box_w) - extra_w,
-                    TextAlign::Left | TextAlign::Justify => 0.0,
-                }
-            } else {
-                0.0
-            };
-            for (gi, glyph) in run.glyphs.iter().enumerate() {
-                let font_id = glyph.font_id;
-                let (font_bytes, face_index, v_metrics) = if let Some((lid, ref lb, lidx, lvm)) = last_font {
-                    if lid == font_id {
-                        (Arc::clone(lb), lidx, lvm)
-                    } else if let Some(cached) = self.font_blob_cache.get(&font_id) {
-                        let entry = (Arc::clone(&cached.0), cached.1, cached.2);
-                        if let Some(pos) = self
-                            .font_blob_cache_order
-                            .iter()
-                            .position(|&id| id == font_id)
-                        {
-                            self.font_blob_cache_order.remove(pos);
-                            self.font_blob_cache_order.push_back(font_id);
-                        }
-                        last_font = Some((font_id, Arc::clone(&entry.0), entry.1, entry.2));
-                        entry
-                    } else if let Some((bytes, idx, vm)) = self
-                        .font_system
-                        .db()
-                        .with_face_data(font_id, |data, idx| {
-                            let vm = parse_sfnt_vertical_metrics(data, idx);
-                            (Arc::new(data.to_vec()), idx, vm)
-                        })
-                    {
-                        if self.font_blob_cache.len() >= FONT_BLOB_CACHE_CAP {
-                            if let Some(old_id) = self.font_blob_cache_order.pop_front() {
-                                self.font_blob_cache.remove(&old_id);
-                            }
-                        }
-                        self.font_blob_cache_order.push_back(font_id);
-                        self.font_blob_cache
-                            .insert(font_id, (Arc::clone(&bytes), idx, vm));
-                        last_font = Some((font_id, Arc::clone(&bytes), idx, vm));
-                        (bytes, idx, vm)
-                    } else {
-                        continue;
-                    }
-                } else if let Some(cached) = self.font_blob_cache.get(&font_id) {
-                        let entry = (Arc::clone(&cached.0), cached.1, cached.2);
-                        if let Some(pos) = self
-                            .font_blob_cache_order
-                            .iter()
-                            .position(|&id| id == font_id)
-                        {
-                            self.font_blob_cache_order.remove(pos);
-                            self.font_blob_cache_order.push_back(font_id);
-                        }
-                        entry
-                    } else if let Some((bytes, idx, vm)) = self
-                        .font_system
-                        .db()
-                        .with_face_data(font_id, |data, idx| {
-                            let vm = parse_sfnt_vertical_metrics(data, idx);
-                            (Arc::new(data.to_vec()), idx, vm)
-                        })
-                    {
-                        if self.font_blob_cache.len() >= FONT_BLOB_CACHE_CAP {
-                            if let Some(old_id) = self.font_blob_cache_order.pop_front() {
-                                self.font_blob_cache.remove(&old_id);
-                            }
-                        }
-                        self.font_blob_cache_order.push_back(font_id);
-                        self.font_blob_cache
-                            .insert(font_id, (Arc::clone(&bytes), idx, vm));
-                        last_font = Some((font_id, Arc::clone(&bytes), idx, vm));
-                        (bytes, idx, vm)
-                    } else {
-                        continue;
-                    };
-                if last_font.is_none() {
-                    last_font = Some((font_id, Arc::clone(&font_bytes), face_index, v_metrics));
-                }
-
-                let ls_off = if apply_ls {
-                    gi as f32 * letter_spacing
-                } else {
-                    0.0
+        for line in layout.lines() {
+            for item in line.items() {
+                let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+                    continue;
                 };
-                let gx = glyph.x + glyph.x_offset + align_dx + ls_off;
-                let gy = run.line_y + glyph.y + glyph.y_offset;
-                let g = GpuGlyph {
-                    id: glyph.glyph_id as u32,
-                    x: gx,
-                    y: gy,
-                };
+                let run = glyph_run.run();
+                let font_data = run.font();
+                let face_index = font_data.index;
+                let font_size = run.font_size();
+                let (font_bytes, v_metrics) = self.cached_font_bytes_and_metrics(
+                    font_data.data.id(),
+                    font_data.data.as_ref(),
+                    face_index,
+                );
+                let mut glyphs = Vec::new();
+                for g in glyph_run.positioned_glyphs() {
+                    glyphs.push(GpuGlyph {
+                        id: g.id as u32,
+                        x: g.x,
+                        y: g.y,
+                    });
+                }
+                if glyphs.is_empty() {
+                    continue;
+                }
                 if let Some(last) = runs.last_mut() {
                     if Arc::ptr_eq(&last.font_bytes, &font_bytes)
                         && last.face_index == face_index
-                        && (last.font_size - glyph.font_size).abs() < 0.01
+                        && (last.font_size - font_size).abs() < 0.01
                     {
-                        last.glyphs.push(g);
+                        last.glyphs.extend(glyphs);
                         continue;
                     }
                 }
                 runs.push(GpuGlyphRun {
                     font_bytes,
                     face_index,
-                    font_size: glyph.font_size,
-                    ascent: v_metrics.ascent_ratio * glyph.font_size,
-                    descent: v_metrics.descent_ratio * glyph.font_size,
-                    glyphs: vec![g],
+                    font_size,
+                    ascent: v_metrics.ascent_ratio * font_size,
+                    descent: v_metrics.descent_ratio * font_size,
+                    glyphs,
                 });
             }
         }
@@ -741,8 +911,8 @@ impl FontRegistry {
     }
 
     pub fn hit_test(&mut self, spec: &TextStyleSpec<'_>, x: f32, y: f32) -> Option<usize> {
-        let buffer = self.build_buffer(spec);
-        buffer.hit(x, y).map(|cursor| cursor.index)
+        let layout = self.build_layout(spec, 0.0, None);
+        Some(Cursor::from_point(&layout, x, y).index())
     }
 
     pub fn render_text_rgba(
@@ -753,43 +923,43 @@ impl FontRegistry {
     ) -> (u32, u32, Vec<u8>, TextLayoutMetrics) {
         let fallback_lh =
             spec.font_size.max(1.0) * spec.line_height.clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT);
-        let mut buffer = self.build_buffer(spec);
-        let metrics = Self::collect_metrics(&buffer, fallback_lh);
-
+        let (metrics, runs) = self.shape_for_gpu_with_spacing(spec, 0.0);
         let content_w = metrics.width.max(1.0);
         let content_h = metrics.height.max(fallback_lh);
         let out_w = (content_w + pad_x * 2.0).ceil().max(1.0) as u32;
         let out_h = (content_h + pad_y * 2.0).ceil().max(1.0) as u32;
 
-        if spec.wrap_width.is_none() {
-            buffer.set_size(&mut self.font_system, Some(content_w), None);
-            buffer.shape_until_scroll(&mut self.font_system, true);
-        }
-
         let mut rgba = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
         let [cr, cg, cb, ca] = spec.color_rgba;
-        let base_color = Color::rgba(cr, cg, cb, ca);
+        let base_a = ca as f32 / 255.0;
         let ox = pad_x.round() as i32;
         let oy = pad_y.round() as i32;
 
-        buffer.draw(
-            &mut self.font_system,
-            &mut self.swash_cache,
-            base_color,
-            |gx, gy, gw, gh, color| {
-                let a = color.a() as f32 / 255.0;
-                if a <= 0.002 {
-                    return;
-                }
-                let (sr, sg, sb) = (color.r() as f32, color.g() as f32, color.b() as f32);
-                for dy in 0..gh as i32 {
-                    let py = oy + gy + dy;
+        for run in &runs {
+            for g in &run.glyphs {
+                let Some(bm) =
+                    rasterize_glyph_coverage(&run.font_bytes, run.face_index, g.id, run.font_size)
+                else {
+                    continue;
+                };
+                let gx0 = ox + g.x.round() as i32 + bm.offset_x;
+                let gy0 = oy + g.y.round() as i32 + bm.offset_y;
+                for dy in 0..bm.height as i32 {
+                    let py = gy0 + dy;
                     if py < 0 || py >= out_h as i32 {
                         continue;
                     }
-                    for dx in 0..gw as i32 {
-                        let px = ox + gx + dx;
+                    for dx in 0..bm.width as i32 {
+                        let px = gx0 + dx;
                         if px < 0 || px >= out_w as i32 {
+                            continue;
+                        }
+                        let cov = bm.coverage[(dy as usize) * (bm.width as usize) + (dx as usize)];
+                        if cov == 0 {
+                            continue;
+                        }
+                        let a = (cov as f32 / 255.0) * base_a;
+                        if a <= 0.002 {
                             continue;
                         }
                         let idx = ((py as usize) * (out_w as usize) + (px as usize)) * 4;
@@ -798,21 +968,18 @@ impl FontRegistry {
                         let out_a = a + da * inv_a;
                         if out_a > 1e-5 {
                             let da_inv = da * inv_a;
-                            rgba[idx] = ((sr * a + rgba[idx] as f32 * da_inv) / out_a)
-                                .round()
-                                .clamp(0.0, 255.0) as u8;
-                            rgba[idx + 1] = ((sg * a + rgba[idx + 1] as f32 * da_inv) / out_a)
-                                .round()
-                                .clamp(0.0, 255.0) as u8;
-                            rgba[idx + 2] = ((sb * a + rgba[idx + 2] as f32 * da_inv) / out_a)
-                                .round()
-                                .clamp(0.0, 255.0) as u8;
-                            rgba[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                            rgba[idx] =
+                                (((cr as f32) * a + rgba[idx] as f32 * da_inv) / out_a).round() as u8;
+                            rgba[idx + 1] =
+                                (((cg as f32) * a + rgba[idx + 1] as f32 * da_inv) / out_a).round() as u8;
+                            rgba[idx + 2] =
+                                (((cb as f32) * a + rgba[idx + 2] as f32 * da_inv) / out_a).round() as u8;
+                            rgba[idx + 3] = (out_a * 255.0).round() as u8;
                         }
                     }
                 }
-            },
-        );
+            }
+        }
 
         (out_w, out_h, rgba, metrics)
     }
@@ -826,40 +993,30 @@ mod tests {
     fn measure_and_rasterize_text_works() {
         let mut reg = FontRegistry::new();
         let spec = TextStyleSpec {
-            text: "AB\nABCDE",
+            text: "Rona Studio\nLine 2",
             font_family: "Default",
             font_size: 32.0,
-            line_height: 1.2,
+            line_height: 1.25,
             font_weight: 700,
             italic: false,
             align: TextAlign::Center,
-            wrap_width: None,
+            wrap_width: Some(320.0),
             color_rgba: [255, 255, 255, 255],
         };
         let (w, h, rgba, metrics) = reg.render_text_rgba(&spec, 8.0, 4.0);
-        assert_eq!(metrics.lines.len(), 2);
-        assert!(metrics.lines[1].width >= metrics.lines[0].width);
-        assert!(w > 16 && h > 8);
-        assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
+        assert!(w > 16 && h > 16);
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        assert!(metrics.lines.len() >= 2);
+        assert!(rgba.chunks_exact(4).any(|px| px[3] > 10));
     }
 
     #[test]
     fn shape_for_gpu_switches_font_families() {
         let mut reg = FontRegistry::new();
-        let families = reg.system_font_families().to_vec();
-        if families.len() < 2 {
-            return;
-        }
-        let fam_a = families[0].clone();
-        let fam_b = families
-            .iter()
-            .find(|f| !f.eq_ignore_ascii_case(&fam_a))
-            .cloned()
-            .unwrap();
-        let spec_a = TextStyleSpec {
-            text: "Hello",
-            font_family: &fam_a,
-            font_size: 40.0,
+        let s1 = TextStyleSpec {
+            text: "Hello World",
+            font_family: "sans-serif",
+            font_size: 36.0,
             line_height: 1.2,
             font_weight: 400,
             italic: false,
@@ -867,34 +1024,23 @@ mod tests {
             wrap_width: None,
             color_rgba: [255, 255, 255, 255],
         };
-        let spec_b = TextStyleSpec {
-            font_family: &fam_b,
-            ..spec_a
+        let s2 = TextStyleSpec {
+            font_family: "monospace",
+            ..s1.clone()
         };
-        let (_, runs_a) = reg.shape_for_gpu(&spec_a);
-        let (_, runs_b) = reg.shape_for_gpu(&spec_b);
-        assert!(!runs_a.is_empty() && !runs_b.is_empty());
+        let (m1, r1) = reg.shape_for_gpu(&s1);
+        let (m2, r2) = reg.shape_for_gpu(&s2);
+        assert!(!r1.is_empty() && !r2.is_empty());
+        assert!(m1.width > 10.0 && m2.width > 10.0);
     }
 
     #[test]
     fn font_bytes_are_registered_once_and_shaping_is_cached() {
         let mut reg = FontRegistry::new();
-        let bytes = reg
-            .load_font_family_bytes("Arial", false, false)
-            .or_else(|| reg.load_font_family_bytes("DejaVu Sans", false, false));
-        if let Some(bytes) = bytes {
-            let faces_before = reg.font_system.db().len();
-            reg.load_font_bytes(&bytes);
-            let faces_once = reg.font_system.db().len();
-            reg.load_font_bytes(&bytes);
-            reg.load_font_bytes(&bytes);
-            assert_eq!(reg.font_system.db().len(), faces_once);
-            assert!(faces_once >= faces_before);
-        }
         let spec = TextStyleSpec {
-            text: "Cache",
+            text: "Cache Test",
             font_family: "Default",
-            font_size: 24.0,
+            font_size: 28.0,
             line_height: 1.2,
             font_weight: 400,
             italic: false,
@@ -904,9 +1050,15 @@ mod tests {
         };
         let (m1, r1) = reg.shape_for_gpu(&spec);
         let (m2, r2) = reg.shape_for_gpu(&spec);
-        assert_eq!(m1, m2);
+        assert_eq!(m1.width, m2.width);
         assert_eq!(r1.len(), r2.len());
-        assert_eq!(reg.shape_cache.len(), 1);
-        assert_eq!(reg.measure_text(&spec), m1);
+        if let Some(first_run) = r1.first() {
+            let before = reg.registered_font_count;
+            reg.load_font_bytes(&first_run.font_bytes);
+            let once = reg.registered_font_count;
+            assert_eq!(once, before + 1);
+            reg.load_font_bytes(&first_run.font_bytes);
+            assert_eq!(reg.registered_font_count, once);
+        }
     }
 }

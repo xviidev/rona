@@ -1,7 +1,8 @@
 use super::color::VideoQuadParams;
 use super::copy_tex;
 use super::pool::{
-    SLOT_AUX_PARAMS, SLOT_MASK_APPLY, SLOT_MASK_COMBINE, SLOT_MASK_INIT, UNIFORM_STRIDE,
+    upload_nv12_to_yuv_planes, SLOT_AUX_PARAMS, SLOT_MASK_APPLY, SLOT_MASK_COMBINE,
+    SLOT_MASK_INIT, UNIFORM_STRIDE,
 };
 use super::GpuEngine;
 use rona_core::{BlendMode, FilterEffect, MaskCombineMode, MaskKind};
@@ -203,51 +204,28 @@ impl GpuEngine {
                 } => {
                     let sw = src_w.max(2);
                     let sh = src_h.max(2);
-                    let nv12_bytes = (sw as u64) * (sh as u64) * 3 / 2;
-                    let padded_len = ((nv12_bytes + 3) & !3) as usize;
-                    if data.len() >= padded_len {
-                        self.queue
-                            .write_buffer(&pool.nv12_in_buf, 0, &data[..padded_len]);
-                    } else {
-                        let mut padded = vec![0u8; padded_len];
-                        padded[..nv12_bytes as usize]
-                            .copy_from_slice(&data[..nv12_bytes as usize]);
-                        self.queue.write_buffer(&pool.nv12_in_buf, 0, &padded);
-                    }
-                    let aux_off = SLOT_AUX_PARAMS * UNIFORM_STRIDE;
-                    let in_params: [f32; 4] = [
-                        sw as f32,
-                        sh as f32,
-                        if bt709 { 1.0 } else { 0.0 },
-                        if tv_range { 1.0 } else { 0.0 },
-                    ];
-                    self.queue.write_buffer(
-                        &pool.param_buf,
-                        aux_off,
-                        bytemuck::cast_slice(&in_params),
+                    upload_nv12_to_yuv_planes(
+                        &self.queue,
+                        &pool.yuv_y_tex.tex,
+                        &pool.yuv_uv_tex.tex,
+                        data,
+                        sw,
+                        sh,
                     );
-                    let vq_words = quad.to_uniform_words(w, h, sw, sh);
+                    let aux_off = SLOT_AUX_PARAMS * UNIFORM_STRIDE;
+                    let vq_words = quad.to_yuv_uniform_words(w, h, sw, sh, bt709, tv_range);
                     self.queue.write_buffer(
                         &pool.extra_buf,
                         aux_off,
                         bytemuck::cast_slice(&vq_words),
                     );
                     {
+                        let bg_vq = pool.bg_video_quad_yuv_to_mask_target.as_ref().unwrap();
                         let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                            label: Some("rona_mask_vq_nv12_to_aux_pass"),
+                            label: Some("rona_mask_vq_yuv_fused_pass"),
                             timestamp_writes: None,
                         });
-                        cpass.set_pipeline(&self.pipelines.nv12_to_rgba.1);
-                        cpass.set_bind_group(0, &pool.bg_nv12_to_aux, &[]);
-                        cpass.dispatch_workgroups((sw + 7) / 8, (sh + 7) / 8, 1);
-                    }
-                    {
-                        let bg_vq = pool.bg_video_quad_aux_to_mask_target.as_ref().unwrap();
-                        let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                            label: Some("rona_mask_vq_target_pass"),
-                            timestamp_writes: None,
-                        });
-                        cpass.set_pipeline(&self.pipelines.video_quad.1);
+                        cpass.set_pipeline(&self.pipelines.video_quad_yuv.1);
                         cpass.set_bind_group(0, bg_vq, &[]);
                         cpass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
                     }

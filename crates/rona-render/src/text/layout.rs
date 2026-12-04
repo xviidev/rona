@@ -579,6 +579,7 @@ pub(crate) fn draw_text_doc_into_scene(
     out_h: u32,
     sx_scale: f32,
     sy_scale: f32,
+    item_opacity: f32,
     gpu_accum: &mut Option<&mut GpuAccumState<'_>>,
 ) {
     let layout = layout_text_doc_lines(doc, fonts);
@@ -946,54 +947,118 @@ pub(crate) fn draw_text_doc_into_scene(
     }
 
     // Pass 1 (batched blurred shadows): render ALL blurred text shadows across all words into
-    // a single Vello scene + ONE GPU Gaussian blur pass instead of flushing per-word!
-    let mut batched_blur_scene: Option<(vello::Scene, f32)> = None;
+    // a single ROI-bounded (or full-canvas) Vello scene + ONE GPU Gaussian blur pass!
+    let item_op = item_opacity.clamp(0.0, 1.0);
     let can_gpu_blur_batch = !text_cropped && gpu_accum.is_some();
+    let mut max_blur_r = 0.0_f32;
+    let mut sh_min_x = f64::INFINITY;
+    let mut sh_min_y = f64::INFINITY;
+    let mut sh_max_x = f64::NEG_INFINITY;
+    let mut sh_max_y = f64::NEG_INFINITY;
+    let mut has_batched_shadows = false;
     if can_gpu_blur_batch {
         for ps in &positioned {
-            let span_opacity = ps.seg.span.opacity.clamp(0.0, 1.0);
             let active_sh_slice: &[DropShadow] = match ps.seg.span.drop_shadow.as_ref() {
                 Some(ash) => std::slice::from_ref(ash),
                 None => item.style.drop_shadows.as_slice(),
             };
             for sh_spec in active_sh_slice {
-                if sh_spec.blur > 0.5 {
-                    if let Some([r, g, b, a]) = parse_hex_rgba(&sh_spec.color) {
-                        let sh_color = Color::from_rgba8(
-                            r,
-                            g,
-                            b,
-                            ((a as f32) * 0.65 * span_opacity).round() as u8,
-                        );
-                        let sh_tr = ps.span_tr
-                            * Affine::translate((sh_spec.offset_x as f64, sh_spec.offset_y as f64));
-                        let blur_r =
-                            (sh_spec.blur * ((sx_scale + sy_scale) * 0.5).max(0.25)).max(0.5);
-                        let entry = batched_blur_scene
-                            .get_or_insert_with(|| (vello::Scene::new(), blur_r));
-                        entry.1 = entry.1.max(blur_r);
-                        draw_gpu_glyph_runs(&mut entry.0, cache, &ps.seg.runs, sh_tr, sh_color);
+                if sh_spec.blur > 0.5 && parse_hex_rgba(&sh_spec.color).is_some() {
+                    let sh_tr = ps.span_tr
+                        * Affine::translate((sh_spec.offset_x as f64, sh_spec.offset_y as f64));
+                    let blur_r =
+                        (sh_spec.blur * ((sx_scale + sy_scale) * 0.5).max(0.25)).max(0.5);
+                    max_blur_r = max_blur_r.max(blur_r);
+                    has_batched_shadows = true;
+                    let b = ps.seg_bounds;
+                    for (px, py) in [(b.x0, b.y0), (b.x1, b.y0), (b.x0, b.y1), (b.x1, b.y1)] {
+                        let pt = sh_tr * vello::kurbo::Point::new(px, py);
+                        sh_min_x = sh_min_x.min(pt.x);
+                        sh_min_y = sh_min_y.min(pt.y);
+                        sh_max_x = sh_max_x.max(pt.x);
+                        sh_max_y = sh_max_y.max(pt.y);
                     }
                 }
             }
         }
     }
     let mut blurred_shadows_drawn = false;
-    if let Some((sh_scene, blur_r)) = batched_blur_scene {
+    if has_batched_shadows {
         if let Some(ga) = gpu_accum.as_deref_mut() {
-            if ga.flush_scene(engine, scene, out_w, out_h).is_ok()
-                && engine
-                    .gpu_accum_composite_vello_scene(
-                        &sh_scene,
-                        out_w,
-                        out_h,
-                        &[rona_core::FilterEffect::Blur { radius: blur_r }],
-                        rona_core::BlendMode::Normal,
-                        1.0,
-                    )
-                    .is_ok()
-            {
-                blurred_shadows_drawn = true;
+            let pad = (max_blur_r as f64 * 3.25 + 16.0).ceil();
+            let rx0 = ((sh_min_x - pad).floor() as i64).clamp(0, out_w as i64) as u32;
+            let ry0 = ((sh_min_y - pad).floor() as i64).clamp(0, out_h as i64) as u32;
+            let rx1 = ((sh_max_x + pad).ceil() as i64).clamp(0, out_w as i64) as u32;
+            let ry1 = ((sh_max_y + pad).ceil() as i64).clamp(0, out_h as i64) as u32;
+            let rw = rx1.saturating_sub(rx0);
+            let rh = ry1.saturating_sub(ry0);
+            let use_roi = sh_min_x.is_finite()
+                && rw >= 4
+                && rh >= 4
+                && (rw as u64) * (rh as u64) * 2 < (out_w as u64) * (out_h as u64);
+            let roi_shift = if use_roi {
+                Affine::translate((-(rx0 as f64), -(ry0 as f64)))
+            } else {
+                Affine::IDENTITY
+            };
+
+            let mut sh_scene = vello::Scene::new();
+            for ps in &positioned {
+                let span_opacity = ps.seg.span.opacity.clamp(0.0, 1.0);
+                let active_sh_slice: &[DropShadow] = match ps.seg.span.drop_shadow.as_ref() {
+                    Some(ash) => std::slice::from_ref(ash),
+                    None => item.style.drop_shadows.as_slice(),
+                };
+                for sh_spec in active_sh_slice {
+                    if sh_spec.blur > 0.5 {
+                        if let Some([r, g, b, a]) = parse_hex_rgba(&sh_spec.color) {
+                            let sh_color = Color::from_rgba8(
+                                r,
+                                g,
+                                b,
+                                ((a as f32) * 0.65 * span_opacity).round() as u8,
+                            );
+                            let sh_tr = roi_shift
+                                * ps.span_tr
+                                * Affine::translate((
+                                    sh_spec.offset_x as f64,
+                                    sh_spec.offset_y as f64,
+                                ));
+                            draw_gpu_glyph_runs(&mut sh_scene, cache, &ps.seg.runs, sh_tr, sh_color);
+                        }
+                    }
+                }
+            }
+            if ga.flush_scene(engine, scene, out_w, out_h).is_ok() {
+                let ok = if use_roi {
+                    engine
+                        .gpu_accum_composite_vello_scene_roi(
+                            &sh_scene,
+                            out_w,
+                            out_h,
+                            rx0,
+                            ry0,
+                            rw,
+                            rh,
+                            &[rona_core::FilterEffect::Blur { radius: max_blur_r }],
+                            item_op,
+                        )
+                        .is_ok()
+                } else {
+                    engine
+                        .gpu_accum_composite_vello_scene(
+                            &sh_scene,
+                            out_w,
+                            out_h,
+                            &[rona_core::FilterEffect::Blur { radius: max_blur_r }],
+                            rona_core::BlendMode::Normal,
+                            item_op,
+                        )
+                        .is_ok()
+                };
+                if ok {
+                    blurred_shadows_drawn = true;
+                }
             }
         }
     }
@@ -1012,7 +1077,7 @@ pub(crate) fn draw_text_doc_into_scene(
             let ink_top = ps.ink_top;
             let ink_bot = ps.ink_bot;
 
-            let span_opacity = seg.span.opacity.clamp(0.0, 1.0);
+            let span_opacity = (seg.span.opacity * item_op).clamp(0.0, 1.0);
             let pushed_span_layer = span_opacity < 0.999;
             if pushed_span_layer {
                 scene.push_layer(
@@ -1243,4 +1308,152 @@ pub(crate) fn draw_gpu_glyph_runs_paint(
             }
         }
     }
+}
+
+/// Attempts to render a `TextDoc` (including animated karaoke spans) directly via the
+/// 100% GPU-resident `GpuGlyphAtlas` (`R8Unorm` shelf-packed texture + 1 instanced draw call),
+/// bypassing Vello completely when the text is axis-aligned, solid-filled, unstroked, and unshadowed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_draw_text_doc_glyph_atlas(
+    item: &RenderItem,
+    doc: &ResolvedTextDoc,
+    tr: Affine,
+    out_w: u32,
+    out_h: u32,
+    opacity: f32,
+    fonts: &mut FontRegistry,
+    engine: &GpuEngine,
+) -> Result<bool, String> {
+    if out_w < 512
+        || !item.masks.is_empty()
+        || !item.filters.is_empty()
+        || item.style.blend_mode != rona_core::BlendMode::Normal
+        || item.style.crop.is_some()
+        || !item.style.strokes.is_empty()
+        || !item.style.drop_shadows.is_empty()
+        || !item.style.inner_shadows.is_empty()
+        || doc.stroke.is_some()
+        || doc.background.is_some()
+    {
+        return Ok(false);
+    }
+    let coeffs = tr.as_coeffs();
+    // Require axis-aligned (no rotation/skew) and positive uniform/near-uniform scale
+    if coeffs[1].abs() > 1e-4 || coeffs[2].abs() > 1e-4 || coeffs[0] <= 1e-3 || coeffs[3] <= 1e-3 {
+        return Ok(false);
+    }
+    if ((coeffs[0] - coeffs[3]).abs() / coeffs[0].max(coeffs[3])) > 0.02 {
+        return Ok(false);
+    }
+    let Paint::Solid(ref base_hex) = doc.fill else {
+        return Ok(false);
+    };
+    let Some(base_rgba) = parse_hex_rgba(base_hex) else {
+        return Ok(false);
+    };
+    for sp in &doc.spans {
+        if sp.stroke.is_some()
+            || sp.drop_shadow.is_some()
+            || sp.background.is_some()
+            || sp.rotation_deg.abs() > 0.05
+        {
+            return Ok(false);
+        }
+        if !matches!(sp.fill, Paint::Solid(_)) {
+            return Ok(false);
+        }
+    }
+
+    let layout = layout_text_doc_lines(doc, fonts);
+    if layout.lines.is_empty() {
+        return Ok(true);
+    }
+    let mw = doc
+        .max_width
+        .filter(|w| *w > 1.0)
+        .map(|w| w as f64)
+        .unwrap_or(layout.max_line_w)
+        .max(1.0);
+    let total_h = layout.block_h.max(1.0);
+    let x0 = -mw * 0.5;
+    let y0 = match doc.vertical_align {
+        VerticalAlign::Top => -total_h * 0.5,
+        VerticalAlign::Middle => -total_h * 0.5,
+        VerticalAlign::Bottom => -total_h * 0.5,
+    };
+
+    let mut cmds: Vec<crate::gpu::glyph_atlas::GlyphAtlasDrawCmd<'_>> = Vec::new();
+    let mut cursor_y = y0;
+    for line in &layout.lines {
+        let line_x0 = match doc.align {
+            TextAlign::Left | TextAlign::Justify => x0,
+            TextAlign::Center => x0 + (mw - line.width) * 0.5,
+            TextAlign::Right => x0 + (mw - line.width),
+        };
+        let mut cursor_x = line_x0;
+        for seg in &line.segments {
+            let baseline_off = ((line.max_font_size - seg.font_size) as f64) * 0.80;
+            let sw = seg.width.max(1.0);
+            let seg_baseline = seg
+                .runs
+                .first()
+                .and_then(|r| r.glyphs.first())
+                .map(|g| g.y as f64)
+                .unwrap_or(seg.font_size as f64 * 0.82);
+            let (seg_asc, seg_desc) = seg_vertical_extents(seg);
+            let ink_top = seg_baseline - seg_asc;
+            let ink_bot = seg_baseline + seg_desc;
+
+            let base_span_tr = tr
+                * Affine::translate((
+                    cursor_x + seg.span.offset_x as f64,
+                    cursor_y + baseline_off + seg.span.offset_y as f64,
+                ));
+            let pop_scale = seg.span.scale.max(0.1) as f64;
+            let span_tr = if (pop_scale - 1.0).abs() > 0.001 {
+                let cx = sw * 0.5;
+                let cy = (ink_top + ink_bot) * 0.5;
+                base_span_tr
+                    * Affine::translate((cx, cy))
+                    * Affine::scale(pop_scale)
+                    * Affine::translate((-cx, -cy))
+            } else {
+                base_span_tr
+            };
+
+            let sc = span_tr.as_coeffs();
+            let eff_scale = ((sc[0].abs() + sc[3].abs()) * 0.5) as f32;
+            let rgba = match &seg.span.fill {
+                Paint::Solid(hex) => parse_hex_rgba(hex).unwrap_or(base_rgba),
+                _ => base_rgba,
+            };
+            let span_op = (opacity * seg.span.opacity).clamp(0.0, 1.0);
+            let color = [
+                rgba[0] as f32 / 255.0,
+                rgba[1] as f32 / 255.0,
+                rgba[2] as f32 / 255.0,
+                (rgba[3] as f32 / 255.0) * span_op,
+            ];
+            for run in &seg.runs {
+                let scaled_fs = run.font_size * eff_scale;
+                for g in &run.glyphs {
+                    let pt = span_tr * vello::kurbo::Point::new(g.x as f64, g.y as f64);
+                    cmds.push(crate::gpu::glyph_atlas::GlyphAtlasDrawCmd {
+                        font_bytes: run.font_bytes.as_slice(),
+                        face_index: run.face_index,
+                        glyph_id: g.id,
+                        font_size: scaled_fs,
+                        x: pt.x as f32,
+                        y: pt.y as f32,
+                        color,
+                    });
+                }
+            }
+            cursor_x += seg.width;
+        }
+        cursor_y += line.height;
+    }
+
+    engine.gpu_accum_draw_glyph_atlas(out_w, out_h, &cmds)?;
+    Ok(true)
 }

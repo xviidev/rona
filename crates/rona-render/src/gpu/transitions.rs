@@ -1,5 +1,6 @@
 use super::copy_tex;
-use super::pool::{SLOT_AUX_PARAMS, SLOT_CUSTOM_TR, SLOT_TRANSITION, UNIFORM_STRIDE};
+use super::color::VideoQuadParams;
+use super::pool::{upload_nv12_to_yuv_planes, SLOT_AUX_PARAMS, SLOT_CUSTOM_TR, SLOT_TEX_COPY, SLOT_TRANSITION, UNIFORM_STRIDE};
 use super::GpuEngine;
 use rona_core::{BlendMode, FilterEffect, TransitionKind};
 
@@ -485,6 +486,135 @@ impl GpuEngine {
             Self::blend_mode_to_u32(blend_mode),
             [0.0; 4],
         );
+        self.queue.submit(Some(encoder.finish()));
+        Ok(())
+    }
+
+    /// Executes a built-in NV12 + NV12 transition in ONE single `CommandEncoder` / `queue.submit()`
+    /// using 2-plane YUV textures (`R8Unorm` + `Rg8Unorm`) for both clip A and clip B
+    /// (cuts transition submits from 3 -> 1 and eliminates `nv12_in_buf` staging copies).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gpu_accum_composite_transition_nv12_batched(
+        &self,
+        nv12_a: &[u8],
+        bt709_a: bool,
+        tv_a: bool,
+        nv12_b: &[u8],
+        bt709_b: bool,
+        tv_b: bool,
+        width: u32,
+        height: u32,
+        kind: TransitionKind,
+        progress: f32,
+        direction_deg: f32,
+        post_filters: &[FilterEffect],
+        blend_mode: BlendMode,
+        opacity: f32,
+    ) -> Result<(), String> {
+        let w = width.max(2);
+        let h = height.max(2);
+        let needed = (w as usize) * (h as usize) * 3 / 2;
+        if nv12_a.len() < needed || nv12_b.len() < needed {
+            return Err("Batched NV12 transition buffer too small".to_string());
+        }
+        let _op = self.lock_op();
+        self.ensure_pool(w, h)?;
+        let mut guard = self
+            .pool
+            .lock()
+            .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
+        let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
+        pool.ensure_yuv_b_textures(&self.device, &self.pipelines);
+
+        upload_nv12_to_yuv_planes(&self.queue, &pool.yuv_y_tex.tex, &pool.yuv_uv_tex.tex, nv12_a, w, h);
+        {
+            let yb = pool.yuv_b_y_tex.as_ref().unwrap();
+            let uvb = pool.yuv_b_uv_tex.as_ref().unwrap();
+            upload_nv12_to_yuv_planes(&self.queue, &yb.tex, &uvb.tex, nv12_b, w, h);
+        }
+
+        let id_quad = VideoQuadParams::identity_fullframe(w, h);
+        let words_a = id_quad.to_yuv_uniform_words(w, h, w, h, bt709_a, tv_a);
+        let words_b = id_quad.to_yuv_uniform_words(w, h, w, h, bt709_b, tv_b);
+        self.queue.write_buffer(
+            &pool.extra_buf,
+            SLOT_TEX_COPY * UNIFORM_STRIDE,
+            bytemuck::cast_slice(&words_a),
+        );
+        self.queue.write_buffer(
+            &pool.extra_buf,
+            SLOT_AUX_PARAMS * UNIFORM_STRIDE,
+            bytemuck::cast_slice(&words_b),
+        );
+
+        let tr_off = SLOT_TRANSITION * UNIFORM_STRIDE;
+        let kind_id: f32 = match kind {
+            TransitionKind::Crossfade | TransitionKind::Blur | TransitionKind::CustomWgsl => 0.0,
+            TransitionKind::DipToBlack => 1.0,
+            TransitionKind::DipToWhite => 2.0,
+            TransitionKind::Wipe => 3.0,
+            TransitionKind::Slide => 4.0,
+            TransitionKind::Push => 5.0,
+            TransitionKind::ZoomIn => 6.0,
+            TransitionKind::ZoomOut => 7.0,
+            TransitionKind::Glitch => 8.0,
+        };
+        let params: [f32; 4] = [w as f32, h as f32, kind_id, progress.clamp(0.0, 1.0)];
+        let mut extra = [0.0_f32; 16];
+        extra[0] = direction_deg;
+        self.queue
+            .write_buffer(&pool.param_buf, tr_off, bytemuck::cast_slice(&params));
+        self.queue
+            .write_buffer(&pool.extra_buf, tr_off, bytemuck::cast_slice(&extra));
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rona_tr_nv12_batched_enc"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("rona_tr_yuv_a_pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipelines.video_quad_yuv.1);
+            pass.set_bind_group(0, &pool.bg_yuv_a_to_scratch_a, &[]);
+            pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+        }
+        {
+            let bg_b = pool.bg_yuv_b_to_scratch_b.as_ref().unwrap();
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("rona_tr_yuv_b_pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipelines.video_quad_yuv.1);
+            pass.set_bind_group(0, bg_b, &[]);
+            pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("rona_tr_batched_pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipelines.transition.1);
+            pass.set_bind_group(0, &pool.bg_transition, &[]);
+            pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+        }
+        if !post_filters.is_empty() {
+            self.encode_filters_in_place(&mut encoder, pool, w, h, post_filters);
+        }
+        let was_opaque = pool.accum_is_opaque;
+        pool.accum_is_opaque = false;
+        self.encode_composite_pixel_over_accum(
+            &mut encoder,
+            pool,
+            w,
+            h,
+            opacity,
+            Self::blend_mode_to_u32(blend_mode),
+            [0.0; 4],
+        );
+        pool.accum_is_opaque = was_opaque;
         self.queue.submit(Some(encoder.finish()));
         Ok(())
     }

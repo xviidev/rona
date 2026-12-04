@@ -4,7 +4,7 @@ use crate::gpu::masks::{GpuMaskLayer, GpuMaskSource, GpuMaskTarget, SdfMaskDesc}
 use crate::gpu::GpuEngine;
 use crate::provider::{AssetStore, FrameProvider};
 use crate::text::fonts::FontRegistry;
-use crate::text::layout::draw_text_doc_into_scene;
+use crate::text::layout::{cached_text_doc_bounds, draw_text_doc_into_scene, try_draw_text_doc_glyph_atlas};
 use crate::vector::cache::{
     draw_static_rgba_into_scene, draw_transient_video_into_scene, map_blend_mode, VectorCache,
 };
@@ -741,6 +741,172 @@ fn try_build_sdf_mask_desc(
     })
 }
 
+/// Renders a single unmasked, unfiltered `Text` overlay inside its tight screen-space
+/// bounding box (ROI) via `gpu_accum_composite_vello_scene_roi`, avoiding full-canvas Vello
+/// rasterization on 720p/1080p/4K frames when the text covers <50% of the canvas.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_composite_text_roi<'f>(
+    item: &RenderItem,
+    doc_w: u32,
+    doc_h: u32,
+    out_w: u32,
+    out_h: u32,
+    sx_scale: f32,
+    sy_scale: f32,
+    assets: &AssetStore<'_>,
+    frames: &mut Option<&mut (dyn FrameProvider + 'f)>,
+    engine: &GpuEngine,
+    fonts: &mut FontRegistry,
+    cache: &mut VectorCache,
+    opacity: f32,
+    scene: &mut vello::Scene,
+    gpu_accum: &mut GpuAccumState<'_>,
+) -> Result<bool, String> {
+    if out_w < 512
+        || !item.masks.is_empty()
+        || !item.filters.is_empty()
+        || item.style.blend_mode != BlendMode::Normal
+        || item.style.crop.is_some()
+    {
+        return Ok(false);
+    }
+    let ResolvedNodeBody::Text(ref doc) = item.body else {
+        return Ok(false);
+    };
+    // Never route blurred text shadows through `draw_item_into_scene(..., None)`, which would
+    // disable GPU Gaussian blur and render razor-sharp unblurred shadows.
+    let has_blurred_shadow = item.style.drop_shadows.iter().any(|sh| sh.blur > 0.5)
+        || doc
+            .spans
+            .iter()
+            .any(|sp| sp.drop_shadow.as_ref().is_some_and(|sh| sh.blur > 0.5));
+    if has_blurred_shadow {
+        return Ok(false);
+    }
+    // Fast path 1: 100% GPU Glyph Atlas (1 instanced RenderPass draw call, 0 Vello!)
+    let tr_atlas = build_item_affine(
+        item,
+        out_w as f64 * 0.5,
+        out_h as f64 * 0.5,
+        sx_scale as f64,
+        sy_scale as f64,
+        doc_w,
+        assets.elements,
+        fonts,
+        cache,
+    );
+    if !*gpu_accum.scene_has_content {
+        if try_draw_text_doc_glyph_atlas(item, doc, tr_atlas, out_w, out_h, opacity, fonts, engine)? {
+            return Ok(true);
+        }
+    }
+    let (bw, bh) = cached_text_doc_bounds(doc, fonts);
+    if bw <= 0.5 || bh <= 0.5 {
+        return Ok(false);
+    }
+    let max_stroke = item
+        .style
+        .strokes
+        .iter()
+        .map(|s| s.width)
+        .fold(0.0_f32, f32::max)
+        .max(doc.stroke.as_ref().map(|s| s.width).unwrap_or(0.0));
+    let max_shadow = item
+        .style
+        .drop_shadows
+        .iter()
+        .map(|sh| sh.blur * 3.0 + sh.offset_x.abs().max(sh.offset_y.abs()) + sh.spread.abs())
+        .fold(0.0_f32, f32::max);
+    let max_span_scale = doc
+        .spans
+        .iter()
+        .map(|sp| sp.scale)
+        .fold(1.0_f32, f32::max)
+        .max(1.0);
+    let bg_pad = doc
+        .background
+        .as_ref()
+        .map(|bg| bg.padding_x.max(bg.padding_y))
+        .unwrap_or(0.0);
+    let pad = (max_stroke * 2.0 + max_shadow + bg_pad + doc.font_size * (0.65 + (max_span_scale - 1.0) * 1.5)) as f64;
+
+    let tr = build_item_affine(
+        item,
+        out_w as f64 * 0.5,
+        out_h as f64 * 0.5,
+        sx_scale as f64,
+        sy_scale as f64,
+        doc_w,
+        assets.elements,
+        fonts,
+        cache,
+    );
+    let hw = bw * 0.5 + pad;
+    let hh = bh * 0.5 + pad;
+    let corners = [
+        tr * Point::new(-hw, -hh),
+        tr * Point::new(hw, -hh),
+        tr * Point::new(hw, hh),
+        tr * Point::new(-hw, hh),
+    ];
+    let min_x = corners.iter().map(|c| c.x).fold(f64::INFINITY, f64::min);
+    let min_y = corners.iter().map(|c| c.y).fold(f64::INFINITY, f64::min);
+    let max_x = corners.iter().map(|c| c.x).fold(f64::NEG_INFINITY, f64::max);
+    let max_y = corners.iter().map(|c| c.y).fold(f64::NEG_INFINITY, f64::max);
+    if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+        return Ok(false);
+    }
+    let rx0 = (min_x.floor() as i64).clamp(0, out_w as i64) as u32;
+    let ry0 = (min_y.floor() as i64).clamp(0, out_h as i64) as u32;
+    let rx1 = (max_x.ceil() as i64).clamp(0, out_w as i64) as u32;
+    let ry1 = (max_y.ceil() as i64).clamp(0, out_h as i64) as u32;
+    if rx1 <= rx0 + 3 || ry1 <= ry0 + 3 {
+        return Ok(false);
+    }
+    let rw = rx1 - rx0;
+    let rh = ry1 - ry0;
+    if (rw as u64) * (rh as u64) >= ((out_w as u64) * (out_h as u64)) / 2 {
+        return Ok(false);
+    }
+
+    gpu_accum.flush_scene(engine, scene, out_w, out_h)?;
+    let roi_parent = Affine::translate((
+        out_w as f64 * 0.5 - rx0 as f64,
+        out_h as f64 * 0.5 - ry0 as f64,
+    )) * Affine::scale_non_uniform(sx_scale as f64, sy_scale as f64);
+    let mut roi_scene = vello::Scene::new();
+    draw_item_into_scene(
+        &mut roi_scene,
+        item,
+        doc_w,
+        doc_h,
+        rw,
+        rh,
+        sx_scale,
+        sy_scale,
+        Some(roi_parent),
+        assets,
+        frames,
+        engine,
+        fonts,
+        cache,
+        1.0,
+        None,
+    );
+    engine.gpu_accum_composite_vello_scene_roi(
+        &roi_scene,
+        out_w,
+        out_h,
+        rx0,
+        ry0,
+        rw,
+        rh,
+        &[],
+        opacity,
+    )?;
+    Ok(true)
+}
+
 /// Composites a masked item 100% GPU-resident in `GpuSurfacePool` (zero mid-frame CPU readbacks).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn composite_gpu_masked_item<'f>(
@@ -1265,7 +1431,25 @@ pub(crate) fn draw_item_into_scene<'f>(
     };
 
     let eff_blend = item.style.blend_mode;
-    let needs_layer = eff_blend != BlendMode::Normal || op < 0.996;
+    let comp_handles_own_opacity = matches!(item.body, ResolvedNodeBody::ComponentRef { .. })
+        && eff_blend == BlendMode::Normal
+        && item.masks.is_empty()
+        && gpu_accum.is_some();
+    let text_handles_own_opacity = match &item.body {
+        ResolvedNodeBody::Text(doc) => {
+            eff_blend == BlendMode::Normal
+                && item.masks.is_empty()
+                && gpu_accum.is_some()
+                && (item.style.drop_shadows.iter().any(|sh| sh.blur > 0.5)
+                    || doc
+                        .spans
+                        .iter()
+                        .any(|sp| sp.drop_shadow.as_ref().is_some_and(|sh| sh.blur > 0.5)))
+        }
+        _ => false,
+    };
+    let needs_layer = eff_blend != BlendMode::Normal
+        || (op < 0.996 && !comp_handles_own_opacity && !text_handles_own_opacity);
     if needs_layer {
         let clip = Rect::new(0.0, 0.0, out_w as f64, out_h as f64);
         scene.push_layer(
@@ -1552,6 +1736,7 @@ pub(crate) fn draw_item_into_scene<'f>(
             } else {
                 &mut no_accum
             };
+            let text_item_op = if text_handles_own_opacity { op } else { 1.0 };
             draw_text_doc_into_scene(
                 scene,
                 tr,
@@ -1564,6 +1749,7 @@ pub(crate) fn draw_item_into_scene<'f>(
                 out_h,
                 sx_scale,
                 sy_scale,
+                text_item_op,
                 text_accum,
             );
         }
@@ -2000,7 +2186,28 @@ pub(crate) fn draw_item_into_scene<'f>(
                                                     continue;
                                                 }
                                                 let s_tr = sh_off * sp.sub_tr;
-                                                let b = sp.path_bounds;
+                                                let sub_cropped = sp.cl > 0.001
+                                                    || sp.cr < 0.999
+                                                    || sp.ct > 0.001
+                                                    || sp.cb < 0.999;
+                                                let b = if sub_cropped {
+                                                    let clip_r = Rect::new(
+                                                        sp.cl * cw,
+                                                        sp.ct * ch,
+                                                        sp.cr * cw,
+                                                        sp.cb * ch,
+                                                    );
+                                                    let ix0 = sp.path_bounds.x0.max(clip_r.x0);
+                                                    let iy0 = sp.path_bounds.y0.max(clip_r.y0);
+                                                    let ix1 = sp.path_bounds.x1.min(clip_r.x1);
+                                                    let iy1 = sp.path_bounds.y1.min(clip_r.y1);
+                                                    if ix1 <= ix0 || iy1 <= iy0 {
+                                                        continue;
+                                                    }
+                                                    Rect::new(ix0, iy0, ix1, iy1)
+                                                } else {
+                                                    sp.path_bounds
+                                                };
                                                 for (px, py) in [
                                                     (b.x0, b.y0),
                                                     (b.x1, b.y0),
@@ -2014,7 +2221,7 @@ pub(crate) fn draw_item_into_scene<'f>(
                                                     max_y = max_y.max(pt.y);
                                                 }
                                             }
-                                            let pad = (blur_r as f64 * 3.0 + sh.spread.abs() as f64 + 6.0).ceil();
+                                            let pad = (blur_r as f64 * 3.25 + sh.spread.abs() as f64 * 1.5 + 8.0).ceil();
                                             let rx0 = ((min_x - pad).floor() as i64).clamp(0, out_w as i64) as u32;
                                             let ry0 = ((min_y - pad).floor() as i64).clamp(0, out_h as i64) as u32;
                                             let rx1 = ((max_x + pad).ceil() as i64).clamp(0, out_w as i64) as u32;
@@ -2037,6 +2244,27 @@ pub(crate) fn draw_item_into_scene<'f>(
                                                     continue;
                                                 }
                                                 let s_tr = roi_shift * sh_off * sp.sub_tr;
+                                                let sub_cropped = sp.cl > 0.001
+                                                    || sp.cr < 0.999
+                                                    || sp.ct > 0.001
+                                                    || sp.cb < 0.999;
+                                                let rel_sub_op = (sp.sop / op.max(0.004)).clamp(0.0, 1.0);
+                                                let push_sh_clip = sub_cropped || rel_sub_op < 0.996;
+                                                if push_sh_clip {
+                                                    let clip_rect = Rect::new(
+                                                        sp.cl * cw,
+                                                        sp.ct * ch,
+                                                        sp.cr * cw,
+                                                        sp.cb * ch,
+                                                    );
+                                                    sh_scene.push_layer(
+                                                        Fill::NonZero,
+                                                        Mix::Normal,
+                                                        rel_sub_op,
+                                                        s_tr,
+                                                        &clip_rect,
+                                                    );
+                                                }
                                                 if sp.fill.is_some() {
                                                     sh_scene.fill(sp.vello_rule, s_tr, sh_col, None, sp.path.as_ref());
                                                 } else if let Some(nat_st) = sp.stroke {
@@ -2057,6 +2285,9 @@ pub(crate) fn draw_item_into_scene<'f>(
                                                         None,
                                                         sp.path.as_ref(),
                                                     );
+                                                }
+                                                if push_sh_clip {
+                                                    sh_scene.pop_layer();
                                                 }
                                             }
                                             let blur_ok = if use_roi {

@@ -1005,6 +1005,306 @@ mod tests {
     }
 
     #[test]
+    fn text_roi_over_nv12_video_renders_correctly() {
+        struct Nv12DarkProvider {
+            aid: uuid::Uuid,
+        }
+        impl FrameProvider for Nv12DarkProvider {
+            fn sample_video_frame(&mut self, _: uuid::Uuid, _: f64, _: u32, _: u32) -> Option<Arc<Vec<u8>>> {
+                None
+            }
+            fn sample_video_frame_nv12_fit(&mut self, aid: uuid::Uuid, _: f64, w: u32, h: u32, _: rona_core::MediaFit) -> Option<(Arc<Vec<u8>>, bool, bool)> {
+                if aid != self.aid { return None; }
+                let y_len = (w * h) as usize;
+                let mut nv12 = vec![16u8; y_len + y_len / 2]; // black video
+                for b in &mut nv12[y_len..] { *b = 128; }
+                Some((Arc::new(nv12), true, true))
+            }
+        }
+
+        let aid = uuid::Uuid::new_v4();
+        let mut ctx = RenderContext::new_headless(RenderConfig::new(640, 360))
+            .expect("headless GPU context");
+        let vid = rona_core::Rona::new(
+            rona_core::RonaKind::Element,
+            "BgVid",
+            rona_core::RonaBody::Video {
+                asset_id: Some(aid),
+                src: rona_core::Bindable::Static("bg.mp4".to_string()),
+                width: 640.0,
+                height: 360.0,
+                fit: rona_core::MediaFit::Cover,
+                in_point: 0.0,
+                speed: 1.0,
+                volume: 1.0,
+                muted: true,
+                reversed: false,
+                freeze_frame: None,
+                loop_media: false,
+            },
+        );
+        let mut doc = rona_core::TextDoc::plain("HELLO ROI");
+        doc.font_size = 42.0;
+        doc.fill = rona_core::Paint::Solid("#FFFFFFFF".to_string());
+        doc.spans[0].timing = Some(rona_core::SpanTiming { start_sec: 0.0, end_sec: 1.0 });
+        let mut txt = rona_core::Rona::new(
+            rona_core::RonaKind::Element,
+            "Subtitle",
+            rona_core::RonaBody::Text(doc),
+        );
+        txt.placement.y = 100.0; // lower third
+        let root = rona_core::Rona::new(rona_core::RonaKind::Page, "Root", rona_core::RonaBody::Empty)
+            .with_child(vid)
+            .with_child(txt);
+        let plan = rona_core::evaluate_rona(&root, 0.5, &std::collections::HashMap::new());
+        let mut prov = Nv12DarkProvider { aid };
+        let rgba = ctx
+            .render_to_rgba(&plan, Some(&mut prov), &AssetStore::empty())
+            .expect("text roi over nv12");
+        // Lower-third band (y in 220..340) must have bright white text pixels; top band (y < 60) stays dark
+        let mut bright_in_roi = 0usize;
+        for y in 220..340 {
+            for x in 100..540 {
+                let off = (y * 640 + x) * 4;
+                if rgba[off] > 200 && rgba[off + 1] > 200 && rgba[off + 2] > 200 {
+                    bright_in_roi += 1;
+                }
+            }
+        }
+        assert!(bright_in_roi > 50, "expected bright subtitle pixels in ROI band, got {bright_in_roi}");
+        assert!(rgba[(10 * 640 + 10) * 4] < 20, "top-left outside ROI should stay dark");
+    }
+
+
+    #[test]
+    fn text_blurred_drop_shadow_is_actually_blurred_in_1080p() {
+        let mut ctx = RenderContext::new_headless(
+            RenderConfig::new(1080, 1920).with_background("#0e1109"),
+        )
+        .expect("headless RenderContext");
+
+        let mut text = rona_core::Rona::new(
+            rona_core::RonaKind::Element,
+            "Judul Besar",
+            rona_core::RonaBody::Text(rona_core::TextDoc {
+                spans: vec![rona_core::TextSpan {
+                    text: rona_core::Bindable::Static("Judul Besar".to_string()),
+                    fill: Some(rona_core::Bindable::Static(rona_core::Paint::Solid(
+                        "#ffffff".to_string(),
+                    ))),
+                    ..Default::default()
+                }],
+                font_size: 110.0,
+                font_weight: 800,
+                ..Default::default()
+            }),
+        );
+        text.style.drop_shadows.push(rona_core::DropShadow {
+            color: "#cc0022".to_string(),
+            offset_x: 0.0,
+            offset_y: 12.0,
+            blur: 20.0,
+            spread: 0.0,
+        });
+
+        let root = rona_core::Rona::new(
+            rona_core::RonaKind::Project,
+            "root",
+            rona_core::RonaBody::Empty,
+        )
+        .with_canvas(rona_core::CanvasSpec {
+            width: 1080,
+            height: 1920,
+            fps: 30,
+            background: None,
+        })
+        .with_child(text);
+
+        let plan = rona_core::evaluate_rona(&root, 0.0, &std::collections::HashMap::new());
+        let rgba = ctx
+            .render_to_rgba(&plan, None, &AssetStore::empty())
+            .expect("render_to_rgba");
+        assert_eq!(rgba.len(), 1080 * 1920 * 4);
+
+        let mut mid_red_pixels = 0usize;
+        let mut distinct_red_levels = std::collections::HashSet::new();
+        for px in rgba.chunks_exact(4) {
+            let (r, g, b) = (px[0], px[1], px[2]);
+            if r > g.saturating_add(12) && r > b.saturating_add(8) && g < 40 {
+                if r >= 25 && r <= 120 {
+                    mid_red_pixels += 1;
+                    distinct_red_levels.insert(r);
+                }
+            }
+        }
+        assert!(
+            mid_red_pixels > 500 && distinct_red_levels.len() >= 25,
+            "Expected soft Gaussian-blurred text shadow in 1080p, got only {} mid-red pixels and {} distinct levels",
+            mid_red_pixels,
+            distinct_red_levels.len()
+        );
+
+        
+    }
+
+    #[test]
+    fn translucent_component_ref_shadow_uses_gpu_silhouette_and_respects_crop() {
+        let mut ctx = RenderContext::new_headless(
+            RenderConfig::new(640, 360).with_background("#0e1109"),
+        )
+        .expect("headless RenderContext");
+
+        let make_path = |name: &str, cl: f32, cr: f32| {
+            let mut n = rona_core::Rona::new(
+                rona_core::RonaKind::Element,
+                name,
+                rona_core::RonaBody::Path {
+                    d: rona_core::Bindable::Static(
+                        "M4 4 L20 4 L20 20 L4 20 Z M40 4 L70 4 L70 20 L40 20 Z".to_string(),
+                    ),
+                    fill: Some(rona_core::Bindable::Static(rona_core::Paint::Solid(
+                        "#ffffff".to_string(),
+                    ))),
+                    stroke: None,
+                    trim_start: 0.0,
+                    trim_end: 1.0,
+                    trim_offset: 0.0,
+                    fill_rule: rona_core::FillRule::NonZero,
+                },
+            );
+            n.style.crop = Some(rona_core::CropRect {
+                left: cl,
+                right: (1.0 - cr).max(0.0),
+                top: 0.0,
+                bottom: 0.0,
+            });
+            n
+        };
+
+        let comp_root = rona_core::Rona::new(
+            rona_core::RonaKind::Project,
+            "comp",
+            rona_core::RonaBody::Empty,
+        )
+        .with_canvas(rona_core::CanvasSpec {
+            width: 75,
+            height: 24,
+            fps: 30,
+            background: None,
+        })
+        .with_child(make_path("icon", 0.0, 0.32))
+        .with_child(make_path("wordmark", 0.5, 0.5));
+
+        let comp_pkg = rona_core::RonaPackage::new(comp_root);
+        let comp_id = comp_pkg.manifest.id;
+
+        let mut comp_ref = rona_core::Rona::new(
+            rona_core::RonaKind::Element,
+            "logo_ref",
+            rona_core::RonaBody::ComponentRef {
+                target_id: comp_id,
+                package_rel_path: None,
+                input_overrides: std::collections::HashMap::new(),
+            },
+        )
+        .with_placement(rona_core::RonaPlacement {
+            width_ratio: Some(300.0 / 640.0),
+            ..Default::default()
+        });
+        comp_ref.style.opacity = 0.65;
+        comp_ref.style.drop_shadows.push(rona_core::DropShadow {
+            color: "#cc0022".to_string(),
+            offset_x: 0.0,
+            offset_y: 8.0,
+            blur: 14.0,
+            spread: 0.0,
+        });
+
+        let root = rona_core::Rona::new(
+            rona_core::RonaKind::Project,
+            "root",
+            rona_core::RonaBody::Empty,
+        )
+        .with_canvas(rona_core::CanvasSpec {
+            width: 640,
+            height: 360,
+            fps: 30,
+            background: None,
+        })
+        .with_child(comp_ref);
+
+        let plan = rona_core::evaluate_rona(&root, 0.0, &std::collections::HashMap::new());
+        let elements = [comp_pkg];
+        let assets = AssetStore::empty().with_elements(&elements);
+        let rgba = ctx
+            .render_to_rgba(&plan, None, &assets)
+            .expect("render_to_rgba");
+
+        
+        let mut icon_shadow_red = 0u8;
+        for y in 182..215 {
+            for x in 275..315 {
+                let idx = (y * 640 + x) * 4;
+                if rgba[idx] > rgba[idx + 1].saturating_add(15) {
+                    icon_shadow_red = icon_shadow_red.max(rgba[idx]);
+                }
+            }
+        }
+        assert!(
+            icon_shadow_red >= 40,
+            "Expected visible blurred red shadow under visible icon, max_r={}",
+            icon_shadow_red
+        );
+
+        let mut wordmark_leaked_red = 0u8;
+        for y in 160..215 {
+            for x in 325..375 {
+                let idx = (y * 640 + x) * 4;
+                if rgba[idx] > rgba[idx + 1].saturating_add(8) {
+                    wordmark_leaked_red = wordmark_leaked_red.max(rgba[idx]);
+                }
+            }
+        }
+        assert_eq!(
+            wordmark_leaked_red, 0,
+            "Cropped-out wordmark leaked red shadow (max_r={})!",
+            wordmark_leaked_red
+        );
+
+        
+    }
+
+    #[test]
+    fn multiscale_pyramid_large_blur_is_smooth_and_untruncated() {
+        let mut ctx = RenderContext::new_headless(RenderConfig::new(256, 256))
+            .expect("headless GPU context");
+        let mut rect = rona_core::Rona::new(
+            rona_core::RonaKind::Element,
+            "LargeBlurBox",
+            rona_core::RonaBody::Rect {
+                width: 48.0,
+                height: 48.0,
+                corner_radius: [8.0; 4],
+                fill: Some(rona_core::Bindable::Static(rona_core::Paint::Solid("#FF2020FF".into()))),
+                stroke: None,
+            },
+        );
+        // radius = 48.0 -> sigma = 36.0 (> 18.0 -> triggers 2x/4x premultiplied Rgba16Float pyramid!)
+        rect.style.filters.push(rona_core::FilterEffect::Blur { radius: 48.0 });
+        let root = rona_core::Rona::new(rona_core::RonaKind::Page, "Root", rona_core::RonaBody::Empty)
+            .with_child(rect);
+        let plan = rona_core::evaluate_rona(&root, 0.0, &std::collections::HashMap::new());
+        let rgba = ctx
+            .render_to_rgba(&plan, None, &AssetStore::empty())
+            .expect("multiscale pyramid blur");
+        let center_a = rgba[(128 * 256 + 128) * 4 + 3];
+        let mid_a = rgba[(128 * 256 + 178) * 4 + 3]; // 50px from center
+        let far_a = rgba[(128 * 256 + 218) * 4 + 3]; // 90px from center (beyond old 64px cap!)
+        assert!(center_a > mid_a && mid_a > far_a, "expected smooth monotonic falloff: center={center_a}, mid={mid_a}, far={far_a}");
+        assert!(far_a > 0, "expected untruncated Gaussian tail at 90px from center, got {far_a}");
+    }
+
+    #[test]
     fn looping_component_ref_does_not_freeze_in_overlay_cache() {
         let mut ctx = RenderContext::new_headless(RenderConfig::new(64, 64))
             .expect("headless GPU context should initialize");
