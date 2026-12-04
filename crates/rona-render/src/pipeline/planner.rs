@@ -16,6 +16,33 @@ pub(crate) fn bg_is_plain_black(plan: &RenderPlan, bg_hex: Option<&str>) -> bool
     }
 }
 
+/// Checks if a `RenderItem` is a video clip eligible for 100% GPU `video_quad.wgsl` rendering
+/// (supports arbitrary position/PiP, scale, rotation, skew, anchor, crop, rounded corners,
+/// opacity, blend modes, filters, and masks — only excludes vector strokes & shadows).
+pub(crate) fn gpu_video_quad_params(item: &RenderItem) -> Option<(Uuid, f32, f32, MediaFit, f64)> {
+    if !item.style.strokes.is_empty()
+        || !item.style.drop_shadows.is_empty()
+        || !item.style.inner_shadows.is_empty()
+    {
+        return None;
+    }
+    let ResolvedNodeBody::Video {
+        asset_id: Some(aid),
+        width: bw,
+        height: bh,
+        fit,
+        media_time,
+        ..
+    } = item.body
+    else {
+        return None;
+    };
+    if bw <= 0.0 || bh <= 0.0 {
+        return None;
+    }
+    Some((aid, bw, bh, fit, media_time))
+}
+
 /// Checks if a `RenderItem` is a full-frame unmodified video eligible for direct GPU upload
 /// (bypassing Vello rasterization). When `allow_filters == true`, filtered full-frame videos
 /// still qualify for direct VRAM upload -> in-place filter chain -> accum.
@@ -171,6 +198,9 @@ pub(crate) fn plan_requires_gpu_graph(plan: &RenderPlan) -> bool {
 pub(crate) fn item_needs_gpu_mask(item: &RenderItem) -> bool {
     if item.masks.is_empty() {
         return false;
+    }
+    if gpu_video_quad_params(item).is_some() {
+        return true;
     }
     item.masks.iter().any(|m| {
         let is_lum = matches!(

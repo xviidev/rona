@@ -1,5 +1,5 @@
 use super::copy_tex;
-use super::pool::{SLOT_CUSTOM_TR, SLOT_TRANSITION, UNIFORM_STRIDE};
+use super::pool::{SLOT_AUX_PARAMS, SLOT_CUSTOM_TR, SLOT_TRANSITION, UNIFORM_STRIDE};
 use super::GpuEngine;
 use rona_core::{BlendMode, FilterEffect, TransitionKind};
 
@@ -16,6 +16,7 @@ impl GpuEngine {
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
         let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
         pool.ensure_tr_save_tex(&self.device);
+        pool.tr_save_is_opaque = pool.accum_is_opaque;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -37,11 +38,12 @@ impl GpuEngine {
         let w = width.max(1);
         let h = height.max(1);
         let _op = self.lock_op();
-        let guard = self
+        let mut guard = self
             .pool
             .lock()
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
-        let pool = guard.as_ref().ok_or("GPU surface pool missing")?;
+        let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
+        pool.accum_is_opaque = pool.tr_save_is_opaque;
         let save_tex = pool.tr_save_tex.as_ref().ok_or("tr_save_tex missing")?;
         let mut encoder = self
             .device
@@ -93,6 +95,74 @@ impl GpuEngine {
                 depth_or_array_layers: 1,
             },
         );
+        Ok(())
+    }
+
+    /// Uploads a raw NV12 transition clip directly into `scratch_a` (is_a=true) or `scratch_b` (is_a=false)
+    /// via GPU `nv12_to_rgba` (2.67x less pipe/PCIe traffic than RGBA).
+    pub(crate) fn gpu_transition_upload_slot_nv12(
+        &self,
+        is_a: bool,
+        nv12: &[u8],
+        width: u32,
+        height: u32,
+        bt709: bool,
+        tv_range: bool,
+    ) -> Result<(), String> {
+        let w = width.max(2);
+        let h = height.max(2);
+        let nv12_bytes = (w as u64) * (h as u64) * 3 / 2;
+        if (nv12.len() as u64) < nv12_bytes {
+            return Err("Transition slot NV12 buffer too small".to_string());
+        }
+        let _op = self.lock_op();
+        self.ensure_pool(w, h)?;
+        let guard = self
+            .pool
+            .lock()
+            .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
+        let pool = guard.as_ref().ok_or("GPU surface pool missing")?;
+
+        let padded_len = ((nv12_bytes + 3) & !3) as usize;
+        if nv12.len() >= padded_len {
+            self.queue
+                .write_buffer(&pool.nv12_in_buf, 0, &nv12[..padded_len]);
+        } else {
+            let mut padded = vec![0u8; padded_len];
+            padded[..nv12_bytes as usize].copy_from_slice(&nv12[..nv12_bytes as usize]);
+            self.queue.write_buffer(&pool.nv12_in_buf, 0, &padded);
+        }
+
+        let aux_off = SLOT_AUX_PARAMS * UNIFORM_STRIDE;
+        let params: [f32; 4] = [
+            w as f32,
+            h as f32,
+            if bt709 { 1.0 } else { 0.0 },
+            if tv_range { 1.0 } else { 0.0 },
+        ];
+        self.queue
+            .write_buffer(&pool.param_buf, aux_off, bytemuck::cast_slice(&params));
+
+        let bg = if is_a {
+            &pool.bg_nv12_to_scratch_a
+        } else {
+            &pool.bg_nv12_to_scratch_b
+        };
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rona_tr_upload_nv12_enc"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("rona_tr_upload_nv12_pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipelines.nv12_to_rgba.1);
+            pass.set_bind_group(0, bg, &[]);
+            pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+        }
+        self.queue.submit(Some(encoder.finish()));
         Ok(())
     }
 
@@ -162,7 +232,7 @@ impl GpuEngine {
     }
 
     /// Uploads raw A/B buffers and executes GPU transition directly into `accum`.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub(crate) fn gpu_accum_composite_transition(
         &self,
         buf_a: &[u8],

@@ -1,5 +1,6 @@
 use super::planner::item_needs_gpu_mask;
-use crate::gpu::masks::GpuMaskLayer;
+use crate::gpu::color::VideoQuadParams;
+use crate::gpu::masks::{GpuMaskLayer, GpuMaskSource, GpuMaskTarget, SdfMaskDesc};
 use crate::gpu::GpuEngine;
 use crate::provider::{AssetStore, FrameProvider};
 use crate::text::fonts::FontRegistry;
@@ -175,6 +176,73 @@ pub(crate) fn render_canvas_background<'f>(
             opacity,
             tint,
         } => {
+            if let Some((aid, media_time, vw, vh, fit)) = plan.items.iter().find_map(|it| match &it.body {
+                ResolvedNodeBody::Video {
+                    asset_id: Some(aid),
+                    width,
+                    height,
+                    fit,
+                    media_time,
+                    ..
+                } => Some((*aid, *media_time, *width, *height, *fit)),
+                _ => None,
+            }) {
+                let vw_u = (vw * sx_scale).round().max(2.0) as u32;
+                let vh_u = (vh * sy_scale).round().max(2.0) as u32;
+                if vw_u % 4 == 0 && vh_u % 2 == 0 {
+                    if let Some((nv12, bt709, tv_range)) = frames
+                        .as_deref_mut()
+                        .and_then(|fp| fp.sample_video_frame_nv12_fit(aid, media_time, vw_u, vh_u, fit))
+                    {
+                        if nv12.len() >= (vw_u as usize) * (vh_u as usize) * 3 / 2 {
+                            let blur_scale = ((sx_scale + sy_scale) * 0.5).max(0.01);
+                            let scaled_blur = (*blur * blur_scale).max(0.0);
+                            let (bw, bh) = if scaled_blur > 0.5 {
+                                blurred_bg_dims(w, h)
+                            } else {
+                                (w, h)
+                            };
+                            let op = opacity.clamp(0.0, 1.0);
+                            if op > 0.004 {
+                                if let Some(ga) = gpu_accum.as_deref_mut() {
+                                    if ga.flush_scene(engine, scene, w, h).is_ok()
+                                        && engine
+                                            .gpu_accum_composite_blurred_nv12(
+                                                &nv12,
+                                                vw_u,
+                                                vh_u,
+                                                bt709,
+                                                tv_range,
+                                                bw,
+                                                bh,
+                                                w,
+                                                h,
+                                                scaled_blur,
+                                                op,
+                                            )
+                                            .is_ok()
+                                    {
+                                        if let Some(tint_hex) = tint {
+                                            if let Some(rgba) = rona_core::parse_hex_rgba(tint_hex) {
+                                                let bg_rect = vello::kurbo::Rect::new(0.0, 0.0, w as f64, h as f64);
+                                                scene.fill(
+                                                    Fill::NonZero,
+                                                    Affine::IDENTITY,
+                                                    Color::from_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]),
+                                                    None,
+                                                    &bg_rect,
+                                                );
+                                                *ga.scene_has_content = true;
+                                            }
+                                        }
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let source_body = plan.items.iter().find_map(|it| match &it.body {
                 ResolvedNodeBody::Video {
                     asset_id,
@@ -362,6 +430,317 @@ fn render_media_bg_item<'f>(
     Ok(())
 }
 
+/// Builds `VideoQuadParams` matching `build_item_affine` + `effective_crop_bounds` + `corner_radius`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_build_video_quad_params(
+    item: &RenderItem,
+    doc_w: u32,
+    out_w: u32,
+    out_h: u32,
+    sx_scale: f32,
+    sy_scale: f32,
+    parent_tr: Option<Affine>,
+    assets: &AssetStore<'_>,
+    fonts: &mut FontRegistry,
+    cache: &mut VectorCache,
+) -> Option<(Uuid, u32, u32, rona_core::MediaFit, f64, VideoQuadParams)> {
+    let (aid, bw, bh, fit, media_time) = super::planner::gpu_video_quad_params(item)?;
+    let tr = if let Some(ptr) = parent_tr {
+        ptr * build_item_affine(
+            item,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            doc_w,
+            assets.elements,
+            fonts,
+            cache,
+        )
+    } else {
+        build_item_affine(
+            item,
+            out_w as f64 * 0.5,
+            out_h as f64 * 0.5,
+            sx_scale as f64,
+            sy_scale as f64,
+            doc_w,
+            assets.elements,
+            fonts,
+            cache,
+        )
+    };
+    let det = tr.determinant();
+    if !det.is_finite() || det.abs() < 1e-10 {
+        return None;
+    }
+    let inv = tr.inverse().as_coeffs();
+    if inv.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let (cl, cr, ct, cb) = effective_crop_bounds(item);
+    let base_w = (bw * sx_scale).round().max(1.0) as u32;
+    let base_h = (bh * sy_scale).round().max(1.0) as u32;
+    Some((
+        aid,
+        base_w,
+        base_h,
+        fit,
+        media_time,
+        VideoQuadParams {
+            inv_a: inv[0] as f32,
+            inv_b: inv[1] as f32,
+            inv_c: inv[2] as f32,
+            inv_d: inv[3] as f32,
+            inv_e: inv[4] as f32,
+            inv_f: inv[5] as f32,
+            lbw: bw,
+            lbh: bh,
+            crop: [cl as f32, cr as f32, ct as f32, cb as f32],
+            radii: item.style.corner_radius,
+        },
+    ))
+}
+
+/// Attempts to composite an unmasked Video item directly on GPU via `video_quad.wgsl`
+/// (from zero-copy `wgpu::TextureView` or NV12), bypassing Vello completely.
+/// Returns `Ok(true)` if rendered on GPU, or `Ok(false)` to fall back to Vello.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_composite_gpu_video_quad<'f>(
+    item: &RenderItem,
+    doc_w: u32,
+    out_w: u32,
+    out_h: u32,
+    sx_scale: f32,
+    sy_scale: f32,
+    parent_tr: Option<Affine>,
+    assets: &AssetStore<'_>,
+    frames: &mut Option<&mut (dyn FrameProvider + 'f)>,
+    engine: &GpuEngine,
+    fonts: &mut FontRegistry,
+    cache: &mut VectorCache,
+    filters: &[FilterEffect],
+    opacity: f32,
+    scene: &mut vello::Scene,
+    gpu_accum: &mut GpuAccumState<'_>,
+) -> Result<bool, String> {
+    if !item.masks.is_empty() {
+        return Ok(false);
+    }
+    let Some((aid, base_w, base_h, fit, media_time, quad)) = try_build_video_quad_params(
+        item, doc_w, out_w, out_h, sx_scale, sy_scale, parent_tr, assets, fonts, cache,
+    ) else {
+        return Ok(false);
+    };
+    let Some(fp) = frames.as_deref_mut() else {
+        return Ok(false);
+    };
+    if let Some((tex_view, src_w, src_h)) =
+        fp.sample_video_texture_fit(aid, media_time, base_w, base_h, fit)
+    {
+        gpu_accum.flush_scene(engine, scene, out_w, out_h)?;
+        engine.gpu_accum_composite_video_quad_texture(
+            &tex_view,
+            src_w,
+            src_h,
+            out_w,
+            out_h,
+            quad,
+            filters,
+            item.style.blend_mode,
+            opacity,
+        )?;
+        return Ok(true);
+    }
+    if base_w % 4 == 0 && base_h % 2 == 0 {
+        if let Some((nv12, bt709, tv_range)) =
+            fp.sample_video_frame_nv12_fit(aid, media_time, base_w, base_h, fit)
+        {
+            if nv12.len() >= (base_w as usize) * (base_h as usize) * 3 / 2 {
+                gpu_accum.flush_scene(engine, scene, out_w, out_h)?;
+                engine.gpu_accum_composite_video_quad_nv12(
+                    &nv12,
+                    base_w,
+                    base_h,
+                    bt709,
+                    tv_range,
+                    out_w,
+                    out_h,
+                    quad,
+                    filters,
+                    item.style.blend_mode,
+                    opacity,
+                )?;
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Attempts to lower a primitive `ResolvedMask` (`Rect`/`RoundedRect`/`Circle`/`Ellipse`/`Polygon` 3..16 verts)
+/// into an Analytic GPU SDF descriptor (`SdfMaskDesc`) — 0 Vello, 0 Gaussian blur pass!
+#[allow(clippy::too_many_arguments)]
+fn try_build_sdf_mask_desc(
+    resolved_mask: &rona_core::ResolvedMask,
+    doc_w: u32,
+    out_w: u32,
+    out_h: u32,
+    sx_scale: f32,
+    sy_scale: f32,
+    parent_tr: Option<Affine>,
+    assets: &AssetStore<'_>,
+    fonts: &mut FontRegistry,
+    cache: &mut VectorCache,
+) -> Option<SdfMaskDesc> {
+    if !matches!(
+        resolved_mask.kind,
+        rona_core::MaskKind::Alpha | rona_core::MaskKind::InvertedAlpha
+    ) {
+        return None;
+    }
+    let m_item = &resolved_mask.item;
+    if !m_item.style.strokes.is_empty()
+        || !m_item.style.drop_shadows.is_empty()
+        || !m_item.style.inner_shadows.is_empty()
+        || !m_item.masks.is_empty()
+        || !m_item
+            .filters
+            .iter()
+            .all(|f| matches!(f, FilterEffect::Blur { .. }))
+    {
+        return None;
+    }
+
+    let solid_fill_alpha = |fill: &Option<Paint>| -> Option<f32> {
+        match fill {
+            Some(Paint::Solid(hex)) => rona_core::parse_hex_rgba(hex).map(|c| c[3] as f32 / 255.0),
+            _ => None,
+        }
+    };
+
+    let (cl, cr, ct, cb) = effective_crop_bounds(m_item);
+    let is_cropped = cl > 0.001 || cr < 0.999 || ct > 0.001 || cb < 0.999;
+
+    let (shape_kind, fill_a, shape_a, shape_b, verts, vert_count) = match &m_item.body {
+        ResolvedNodeBody::Rect {
+            width,
+            height,
+            corner_radius,
+            fill,
+            ..
+        } => {
+            let fa = solid_fill_alpha(fill)?;
+            let rw = *width as f64;
+            let rh = *height as f64;
+            let x0 = -0.5 * rw + cl * rw;
+            let x1 = -0.5 * rw + cr * rw;
+            let y0 = -0.5 * rh + ct * rh;
+            let y1 = -0.5 * rh + cb * rh;
+            let hw = ((x1 - x0) * 0.5).max(0.0) as f32;
+            let hh = ((y1 - y0) * 0.5).max(0.0) as f32;
+            let cx = ((x0 + x1) * 0.5) as f32;
+            let cy = ((y0 + y1) * 0.5) as f32;
+            let mut radii = [0.0_f32; 4];
+            for i in 0..4 {
+                radii[i] = corner_radius[i].max(m_item.style.corner_radius[i]).max(0.0);
+            }
+            (0u32, fa, [hw, hh, cx, cy], radii, [[0.0; 2]; 16], 0u32)
+        }
+        ResolvedNodeBody::Circle { radius, fill, .. } => {
+            if is_cropped {
+                return None;
+            }
+            let fa = solid_fill_alpha(fill)?;
+            (1u32, fa, [radius.max(0.0), 0.0, 0.0, 0.0], [0.0; 4], [[0.0; 2]; 16], 0u32)
+        }
+        ResolvedNodeBody::Ellipse { rx, ry, fill, .. } => {
+            if is_cropped {
+                return None;
+            }
+            let fa = solid_fill_alpha(fill)?;
+            (2u32, fa, [rx.max(0.0), ry.max(0.0), 0.0, 0.0], [0.0; 4], [[0.0; 2]; 16], 0u32)
+        }
+        ResolvedNodeBody::Polygon {
+            sides,
+            radius,
+            inner_radius,
+            corner_rounding,
+            fill,
+            ..
+        } => {
+            let count = (*sides).max(3) as usize;
+            let total = if inner_radius.is_some() { count * 2 } else { count };
+            if is_cropped || *corner_rounding > 0.01 || total < 3 || total > 16 {
+                return None;
+            }
+            let fa = solid_fill_alpha(fill)?;
+            let mut v = [[0.0_f32; 2]; 16];
+            for i in 0..total {
+                let r = if let Some(ir) = inner_radius {
+                    if i % 2 == 0 { *radius } else { *ir }
+                } else {
+                    *radius
+                } as f64;
+                let a = -std::f64::consts::FRAC_PI_2
+                    + (i as f64 / total as f64) * std::f64::consts::TAU;
+                v[i] = [(r * a.cos()) as f32, (r * a.sin()) as f32];
+            }
+            (3u32, fa, [0.0; 4], [0.0; 4], v, total as u32)
+        }
+        _ => return None,
+    };
+
+    let mask_tr = if let Some(ptr) = parent_tr {
+        ptr * build_item_affine(
+            m_item,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            doc_w,
+            assets.elements,
+            fonts,
+            cache,
+        )
+    } else {
+        build_item_affine(
+            m_item,
+            out_w as f64 * 0.5,
+            out_h as f64 * 0.5,
+            sx_scale as f64,
+            sy_scale as f64,
+            doc_w,
+            assets.elements,
+            fonts,
+            cache,
+        )
+    };
+    let det = mask_tr.determinant();
+    if !det.is_finite() || det.abs() < 1e-10 {
+        return None;
+    }
+    let inv = mask_tr.inverse().as_coeffs();
+    if inv.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+
+    Some(SdfMaskDesc {
+        shape_kind,
+        inv_a: inv[0] as f32,
+        inv_b: inv[1] as f32,
+        inv_c: inv[2] as f32,
+        inv_d: inv[3] as f32,
+        inv_e: inv[4] as f32,
+        inv_f: inv[5] as f32,
+        opacity: (m_item.opacity.clamp(0.0, 1.0) * fill_a).clamp(0.0, 1.0),
+        shape_a,
+        shape_b,
+        verts,
+        vert_count,
+    })
+}
+
 /// Composites a masked item 100% GPU-resident in `GpuSurfacePool` (zero mid-frame CPU readbacks).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn composite_gpu_masked_item<'f>(
@@ -384,25 +763,73 @@ pub(crate) fn composite_gpu_masked_item<'f>(
     let mut unmasked = item.clone();
     unmasked.masks.clear();
     unmasked.style.blend_mode = BlendMode::Normal;
-    let mut target_scene = vello::Scene::new();
-    draw_item_into_scene(
-        &mut target_scene,
-        &unmasked,
-        doc_w,
-        doc_h,
-        out_w,
-        out_h,
-        sx_scale,
-        sy_scale,
-        parent_tr,
-        assets,
-        frames,
-        engine,
-        fonts,
-        cache,
-        1.0,
-        None,
-    );
+
+    enum HeldTarget {
+        Nv12FullFrame(Arc<Vec<u8>>, bool, bool),
+        Nv12VideoQuad(Arc<Vec<u8>>, u32, u32, bool, bool, VideoQuadParams),
+        TextureVideoQuad(wgpu::TextureView, u32, u32, VideoQuadParams),
+        Vello(vello::Scene),
+    }
+
+    let held_target = if parent_tr.is_none() && out_w % 4 == 0 && out_h % 2 == 0 {
+        if let Some((nv12, bt709, tv_range)) =
+            super::planner::plain_fullframe_video_params(&unmasked, doc_w, doc_h, true, true)
+                .and_then(|(aid, fit, media_time)| {
+                    frames.as_deref_mut().and_then(|fp| {
+                        fp.sample_video_frame_nv12_fit(aid, media_time, out_w, out_h, fit)
+                    })
+                })
+                .filter(|(nv12, _, _)| nv12.len() >= (out_w as usize) * (out_h as usize) * 3 / 2)
+        {
+            Some(HeldTarget::Nv12FullFrame(nv12, bt709, tv_range))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let held_target = if let Some(ht) = held_target {
+        ht
+    } else if let Some((aid, base_w, base_h, fit, media_time, quad)) = try_build_video_quad_params(
+        &unmasked, doc_w, out_w, out_h, sx_scale, sy_scale, parent_tr, assets, fonts, cache,
+    ) {
+        if let Some((tex_view, src_w, src_h)) = frames
+            .as_deref_mut()
+            .and_then(|fp| fp.sample_video_texture_fit(aid, media_time, base_w, base_h, fit))
+        {
+            HeldTarget::TextureVideoQuad(tex_view, src_w, src_h, quad)
+        } else if base_w % 4 == 0 && base_h % 2 == 0 {
+            if let Some((nv12, bt709, tv_range)) = frames
+                .as_deref_mut()
+                .and_then(|fp| fp.sample_video_frame_nv12_fit(aid, media_time, base_w, base_h, fit))
+                .filter(|(nv12, _, _)| nv12.len() >= (base_w as usize) * (base_h as usize) * 3 / 2)
+            {
+                HeldTarget::Nv12VideoQuad(nv12, base_w, base_h, bt709, tv_range, quad)
+            } else {
+                let mut s = vello::Scene::new();
+                draw_item_into_scene(
+                    &mut s, &unmasked, doc_w, doc_h, out_w, out_h, sx_scale, sy_scale, parent_tr,
+                    assets, frames, engine, fonts, cache, 1.0, None,
+                );
+                HeldTarget::Vello(s)
+            }
+        } else {
+            let mut s = vello::Scene::new();
+            draw_item_into_scene(
+                &mut s, &unmasked, doc_w, doc_h, out_w, out_h, sx_scale, sy_scale, parent_tr,
+                assets, frames, engine, fonts, cache, 1.0, None,
+            );
+            HeldTarget::Vello(s)
+        }
+    } else {
+        let mut s = vello::Scene::new();
+        draw_item_into_scene(
+            &mut s, &unmasked, doc_w, doc_h, out_w, out_h, sx_scale, sy_scale, parent_tr,
+            assets, frames, engine, fonts, cache, 1.0, None,
+        );
+        HeldTarget::Vello(s)
+    };
 
     let blur_scale = ((sx_scale + sy_scale) * 0.5).max(0.01);
     let mut gpu_masks: Vec<GpuMaskLayer> = Vec::with_capacity(item.masks.len());
@@ -417,6 +844,28 @@ pub(crate) fn composite_gpu_masked_item<'f>(
             })
             .fold(resolved_mask.feather.max(0.0), f32::max);
         let scaled_feather = doc_feather * blur_scale;
+
+        if let Some(sdf_desc) = try_build_sdf_mask_desc(
+            resolved_mask,
+            doc_w,
+            out_w,
+            out_h,
+            sx_scale,
+            sy_scale,
+            parent_tr,
+            assets,
+            fonts,
+            cache,
+        ) {
+            gpu_masks.push(GpuMaskLayer {
+                source: GpuMaskSource::Sdf(sdf_desc),
+                kind: resolved_mask.kind,
+                mode: resolved_mask.mode,
+                feather: scaled_feather,
+            });
+            continue;
+        }
+
         let (mw, mh) = if out_w >= 960 && scaled_feather >= 8.0 {
             (
                 (out_w / 4).max(64).min(out_w),
@@ -459,17 +908,41 @@ pub(crate) fn composite_gpu_masked_item<'f>(
             None,
         );
         gpu_masks.push(GpuMaskLayer {
-            scene: mask_scene,
-            width: mw,
-            height: mh,
+            source: GpuMaskSource::Vello {
+                scene: mask_scene,
+                width: mw,
+                height: mh,
+            },
             kind: resolved_mask.kind,
             mode: resolved_mask.mode,
             feather: m_feather,
         });
     }
 
+    let target_ref = match &held_target {
+        HeldTarget::Nv12FullFrame(buf, bt709, tv) => GpuMaskTarget::Nv12FullFrame {
+            data: buf.as_slice(),
+            bt709: *bt709,
+            tv_range: *tv,
+        },
+        HeldTarget::Nv12VideoQuad(buf, sw, sh, bt709, tv, quad) => GpuMaskTarget::Nv12VideoQuad {
+            data: buf.as_slice(),
+            src_w: *sw,
+            src_h: *sh,
+            bt709: *bt709,
+            tv_range: *tv,
+            quad: *quad,
+        },
+        HeldTarget::TextureVideoQuad(view, sw, sh, quad) => GpuMaskTarget::TextureVideoQuad {
+            view,
+            src_w: *sw,
+            src_h: *sh,
+            quad: *quad,
+        },
+        HeldTarget::Vello(scene) => GpuMaskTarget::Vello(scene),
+    };
     engine.gpu_accum_composite_masked_scene(
-        &target_scene,
+        target_ref,
         &gpu_masks,
         out_w,
         out_h,

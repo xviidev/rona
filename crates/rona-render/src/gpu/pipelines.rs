@@ -13,6 +13,8 @@ pub(crate) const BLUR_WGSL: &str = include_str!("shaders/blur.wgsl");
 pub(crate) const MASK_WGSL: &str = include_str!("shaders/mask.wgsl");
 pub(crate) const TRANSITION_WGSL: &str = include_str!("shaders/transition.wgsl");
 pub(crate) const YUV_CONVERT_WGSL: &str = include_str!("shaders/yuv_convert.wgsl");
+pub(crate) const HW_BLEND_WGSL: &str = include_str!("shaders/hw_blend.wgsl");
+pub(crate) const VIDEO_QUAD_WGSL: &str = include_str!("shaders/video_quad.wgsl");
 
 const PIPELINE_CACHE_CAP: usize = 64;
 
@@ -100,10 +102,13 @@ pub(crate) struct BuiltinPipelines {
     pub(crate) lut3d: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     pub(crate) blur: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     pub(crate) mask: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
+    pub(crate) sdf_mask: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
+    pub(crate) video_quad: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     pub(crate) transition: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     pub(crate) rgba_to_nv12: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     pub(crate) nv12_to_rgba: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     pub(crate) nv12_overlay_nv12: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
+    pub(crate) hw_blend: (wgpu::BindGroupLayout, wgpu::RenderPipeline),
     pub(crate) linear_sampler: wgpu::Sampler,
 }
 
@@ -116,6 +121,10 @@ impl BuiltinPipelines {
         let yuv_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rona_yuv_convert_wgsl"),
             source: wgpu::ShaderSource::Wgsl(YUV_CONVERT_WGSL.into()),
+        });
+        let mask_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rona_mask_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(MASK_WGSL.into()),
         });
 
         Self {
@@ -130,11 +139,14 @@ impl BuiltinPipelines {
             chroma_key: build_4bind_filter(device, "rona_chroma_key", CHROMA_KEY_WGSL),
             lut3d: build_4bind_filter(device, "rona_lut3d", LUT3D_WGSL),
             blur: build_blur(device),
-            mask: build_mask(device),
+            mask: build_mask(device, &mask_mod),
+            sdf_mask: build_sdf_mask(device, &mask_mod),
+            video_quad: build_video_quad(device),
             transition: build_transition(device),
             rgba_to_nv12: build_rgba_to_nv12(device, &yuv_mod),
             nv12_to_rgba: build_nv12_to_rgba(device, &yuv_mod),
             nv12_overlay_nv12: build_nv12_overlay_pipe(device, &yuv_mod),
+            hw_blend: build_hw_blend(device),
             linear_sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("rona_linear_sampler"),
                 address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -399,22 +411,22 @@ fn build_blur(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::ComputePip
             tex_2d_entry(0, false),
             uniform_entry(1, true),
             uniform_entry(2, true),
-            tex_2d_entry(3, false),
+            tex_2d_entry(3, true),
             storage_tex_entry(4, wgpu::TextureFormat::Rgba16Float),
             storage_tex_entry(5, wgpu::TextureFormat::Rgba8Unorm),
+            sampler_entry(6),
         ],
     )
 }
 
-fn build_mask(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("rona_mask_wgsl"),
-        source: wgpu::ShaderSource::Wgsl(MASK_WGSL.into()),
-    });
+fn build_mask(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
     finish_compute_pipe(
         device,
         "rona_mask",
-        &module,
+        module,
         "main",
         &[
             storage_tex_entry(0, wgpu::TextureFormat::Rgba8Unorm),
@@ -423,6 +435,42 @@ fn build_mask(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::ComputePip
             sampler_entry(3),
             uniform_entry(4, false),
             uniform_entry(5, false),
+        ],
+    )
+}
+
+fn build_sdf_mask(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
+    finish_compute_pipe(
+        device,
+        "rona_sdf_mask",
+        module,
+        "sdf_mask_combine",
+        &[
+            storage_tex_entry(0, wgpu::TextureFormat::Rgba8Unorm),
+            tex_2d_entry(1, false),
+            uniform_entry(6, false),
+        ],
+    )
+}
+
+fn build_video_quad(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("rona_video_quad_wgsl"),
+        source: wgpu::ShaderSource::Wgsl(VIDEO_QUAD_WGSL.into()),
+    });
+    finish_compute_pipe(
+        device,
+        "rona_video_quad",
+        &module,
+        "main",
+        &[
+            storage_tex_entry(0, wgpu::TextureFormat::Rgba8Unorm),
+            tex_2d_entry(1, true),
+            sampler_entry(2),
+            uniform_entry(3, false),
         ],
     )
 }
@@ -497,6 +545,73 @@ fn build_nv12_overlay_pipe(
             tex_2d_entry(3, false),
         ],
     )
+}
+
+
+fn build_hw_blend(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::RenderPipeline) {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("rona_hw_blend_wgsl"),
+        source: wgpu::ShaderSource::Wgsl(HW_BLEND_WGSL.into()),
+    });
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("rona_hw_blend_bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    });
+    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("rona_hw_blend_pl"),
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("rona_hw_blend_pipe"),
+        layout: Some(&pl),
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("vs_fullscreen"),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("fs_blend"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    (bgl, pipeline)
 }
 
 fn storage_binding_is_read_only(wgsl_source: &str, binding: u32) -> bool {

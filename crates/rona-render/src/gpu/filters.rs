@@ -330,7 +330,7 @@ impl GpuEngine {
         }
 
         if all_passes.iter().any(|p| matches!(p, FilterPass::Gauss { .. })) {
-            pool.ensure_f32_textures(&self.device, &self.pipelines.blur.0);
+            pool.ensure_f32_textures(&self.device, &self.pipelines);
         }
         if all_passes
             .iter()

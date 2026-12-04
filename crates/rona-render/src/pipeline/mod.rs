@@ -7,7 +7,8 @@ use crate::provider::{AssetStore, FrameProvider};
 use crate::text::fonts::FontRegistry;
 use crate::vector::cache::VectorCache;
 use compositing::{
-    composite_gpu_masked_item, draw_item_into_scene, render_canvas_background, GpuAccumState,
+    composite_gpu_masked_item, draw_item_into_scene, render_canvas_background,
+    try_composite_gpu_video_quad, GpuAccumState,
 };
 use planner::{
     bg_is_plain_black, item_needs_gpu_mask, plain_fullframe_video_params, plan_requires_gpu_graph,
@@ -118,12 +119,26 @@ pub(crate) fn execute_render_plan<'f>(
                     };
                     let nv12_done = if tex_done {
                         true
-                    } else if first_item.filters.is_empty() && w % 4 == 0 && h % 2 == 0 {
+                    } else if w % 4 == 0 && h % 2 == 0 {
                         if let Some((nv12, bt709, tv_range)) =
                             fp.sample_video_frame_nv12_fit(aid, media_time, w, h, fit)
                         {
                             if nv12.len() >= (w as usize) * (h as usize) * 3 / 2 {
-                                engine.gpu_accum_upload_nv12(&nv12, w, h, bt709, tv_range)?;
+                                if first_item.filters.is_empty() {
+                                    engine.gpu_accum_upload_nv12(&nv12, w, h, bt709, tv_range)?;
+                                } else {
+                                    engine.gpu_accum_upload_filtered_nv12(
+                                        &nv12,
+                                        w,
+                                        h,
+                                        bt709,
+                                        tv_range,
+                                        &first_item.filters,
+                                        true,
+                                        first_item.style.blend_mode,
+                                        first_item.opacity.clamp(0.0, 1.0),
+                                    )?;
+                                }
                                 base_color_rgba = [0, 0, 0, 0];
                                 gpu_accum_active = true;
                                 skipped_base_video_idx = Some(first_idx);
@@ -507,29 +522,71 @@ pub(crate) fn execute_render_plan<'f>(
                     };
                     ga.flush_scene(engine, &mut scene, w, h)?;
 
-                    // Direct-GPU path for full-frame filtered video (zero Vello, zero CPU readback)
+                    // Direct-GPU path for filtered video: full-frame NV12 -> VideoQuad GPU -> RGBA fallback
                     let mut uploaded_direct = false;
                     if let Some((aid, fit, media_time)) =
                         plain_fullframe_video_params(item, dw, dh, true, false)
                     {
                         if let Some(fp) = frames.as_deref_mut() {
-                            if let Some(rgba) =
-                                fp.sample_video_frame_fit(aid, media_time, w, h, fit)
-                            {
-                                if rgba.len() == (w as usize) * (h as usize) * 4 {
-                                    engine.gpu_accum_upload_filtered_rgba(
-                                        &rgba,
-                                        w,
-                                        h,
-                                        &item.filters,
-                                        false,
-                                        item.style.blend_mode,
-                                        op,
-                                    )?;
-                                    uploaded_direct = true;
+                            if w % 4 == 0 && h % 2 == 0 {
+                                if let Some((nv12, bt709, tv_range)) =
+                                    fp.sample_video_frame_nv12_fit(aid, media_time, w, h, fit)
+                                {
+                                    if nv12.len() >= (w as usize) * (h as usize) * 3 / 2 {
+                                        engine.gpu_accum_upload_filtered_nv12(
+                                            &nv12,
+                                            w,
+                                            h,
+                                            bt709,
+                                            tv_range,
+                                            &item.filters,
+                                            false,
+                                            item.style.blend_mode,
+                                            op,
+                                        )?;
+                                        uploaded_direct = true;
+                                    }
+                                }
+                            }
+                            if !uploaded_direct {
+                                if let Some(rgba) =
+                                    fp.sample_video_frame_fit(aid, media_time, w, h, fit)
+                                {
+                                    if rgba.len() == (w as usize) * (h as usize) * 4 {
+                                        engine.gpu_accum_upload_filtered_rgba(
+                                            &rgba,
+                                            w,
+                                            h,
+                                            &item.filters,
+                                            false,
+                                            item.style.blend_mode,
+                                            op,
+                                        )?;
+                                        uploaded_direct = true;
+                                    }
                                 }
                             }
                         }
+                    }
+                    if !uploaded_direct && item.masks.is_empty() {
+                        uploaded_direct = try_composite_gpu_video_quad(
+                            item,
+                            dw,
+                            w,
+                            h,
+                            sx_scale,
+                            sy_scale,
+                            None,
+                            assets,
+                            &mut frames,
+                            engine,
+                            fonts,
+                            cache,
+                            &item.filters,
+                            op,
+                            &mut scene,
+                            &mut ga,
+                        )?;
                     }
 
                     if !uploaded_direct {
@@ -588,6 +645,29 @@ pub(crate) fn execute_render_plan<'f>(
                         base_color_rgba: &mut base_color_rgba,
                         scene_has_content: &mut scene_has_content,
                     };
+                    if matches!(item.body, ResolvedNodeBody::Video { .. })
+                        && item.masks.is_empty()
+                        && try_composite_gpu_video_quad(
+                            item,
+                            dw,
+                            w,
+                            h,
+                            sx_scale,
+                            sy_scale,
+                            None,
+                            assets,
+                            &mut frames,
+                            engine,
+                            fonts,
+                            cache,
+                            &[],
+                            op,
+                            &mut scene,
+                            &mut ga,
+                        )?
+                    {
+                        continue;
+                    }
                     draw_item_into_scene(
                         &mut scene,
                         item,

@@ -497,6 +497,514 @@ mod tests {
     }
 
     #[test]
+    fn diag_nv12_video_plus_masked_overlay_export_not_black() {
+        let mut ctx = RenderContext::new_headless(RenderConfig::new(64, 64))
+            .expect("headless GPU context");
+        let vid_id = uuid::Uuid::new_v4();
+        let vid = rona_core::Rona::new(
+            rona_core::RonaKind::Clip,
+            "Video",
+            rona_core::RonaBody::Video {
+                asset_id: Some(vid_id),
+                src: rona_core::Bindable::Static(String::new()),
+                width: 64.0,
+                height: 64.0,
+                fit: rona_core::MediaFit::Cover,
+                in_point: 0.0,
+                speed: 1.0,
+                volume: 1.0,
+                muted: true,
+                reversed: false,
+                loop_media: false,
+                freeze_frame: None,
+            },
+        );
+        let mask_shape = rona_core::Rona::new(
+            rona_core::RonaKind::Element,
+            "CircleMask",
+            rona_core::RonaBody::Circle {
+                radius: 16.0,
+                fill: Some(rona_core::Bindable::Static(rona_core::Paint::Solid(
+                    "#FFFFFFFF".to_string(),
+                ))),
+                stroke: None,
+            },
+        );
+        let mask_id = mask_shape.id;
+        let mut overlay = rona_core::Rona::new(
+            rona_core::RonaKind::Element,
+            "Overlay",
+            rona_core::RonaBody::Rect {
+                width: 64.0,
+                height: 64.0,
+                corner_radius: [0.0; 4],
+                fill: Some(rona_core::Bindable::Static(rona_core::Paint::Solid(
+                    "#FF2020".to_string(),
+                ))),
+                stroke: None,
+            },
+        );
+        overlay.style.masks = vec![rona_core::MaskSpec {
+            mask_node_id: Some(mask_id),
+            kind: rona_core::MaskKind::Alpha,
+            mode: rona_core::MaskCombineMode::Add,
+            feather: 4.0,
+        }];
+        let root = rona_core::Rona::new(
+            rona_core::RonaKind::Page,
+            "Root",
+            rona_core::RonaBody::Empty,
+        )
+        .with_child(vid)
+        .with_child(mask_shape)
+        .with_child(overlay);
+
+        // Bright green-ish NV12 frame (Y=180, U=64, V=64)
+        let mut nv12 = vec![180u8; 64 * 64];
+        nv12.extend(std::iter::repeat(64u8).take(64 * 32));
+        let nv12_arc = std::sync::Arc::new(nv12);
+        struct Nv12Prov(std::sync::Arc<Vec<u8>>);
+        impl FrameProvider for Nv12Prov {
+            fn sample_video_frame(&mut self, _: uuid::Uuid, _: f64, _: u32, _: u32) -> Option<std::sync::Arc<Vec<u8>>> { None }
+            fn sample_video_frame_nv12_fit(&mut self, _: uuid::Uuid, _: f64, _: u32, _: u32, _: rona_core::MediaFit) -> Option<(std::sync::Arc<Vec<u8>>, bool, bool)> {
+                Some((std::sync::Arc::clone(&self.0), true, true))
+            }
+        }
+        let mut prov = Nv12Prov(nv12_arc);
+        let plan = rona_core::evaluate_rona(&root, 0.0, &std::collections::HashMap::new());
+        // Frame 0 (overlay_cache miss -> capture + composite)
+        let t0 = ctx.submit_export_frame(&plan, Some(&mut prov), &AssetStore::empty(), ExportFormat::Nv12 { bt709: true }).unwrap();
+        let out0 = ctx.collect_export_frame(t0).unwrap();
+        // Frame 1 (overlay_cache hit -> 1-pass nv12_overlay_nv12!)
+        let t1 = ctx.submit_export_frame(&plan, Some(&mut prov), &AssetStore::empty(), ExportFormat::Nv12 { bt709: true }).unwrap();
+        let out1 = ctx.collect_export_frame(t1).unwrap();
+        assert!(out0[2 * 64 + 2] > 150, "frame 0 corner should show background video, got {}", out0[2 * 64 + 2]);
+        assert!(out1[2 * 64 + 2] > 150, "frame 1 corner should show background video, got {}", out1[2 * 64 + 2]);
+        // Center has red overlay (~Y=63), corner has green bg (~Y=180)
+        assert!(out0[32 * 64 + 32] < 120, "frame 0 center should show red overlay, got {}", out0[32 * 64 + 32]);
+        assert!(out1[32 * 64 + 32] < 120, "frame 1 center should show red overlay, got {}", out1[32 * 64 + 32]);
+    }
+
+    #[test]
+    fn diag_nv12_masked_video_export_not_black() {
+        let mut ctx = RenderContext::new_headless(RenderConfig::new(64, 64))
+            .expect("headless GPU context");
+        let vid_id = uuid::Uuid::new_v4();
+        let mask_shape = rona_core::Rona::new(
+            rona_core::RonaKind::Element,
+            "CircleMask",
+            rona_core::RonaBody::Circle {
+                radius: 20.0,
+                fill: Some(rona_core::Bindable::Static(rona_core::Paint::Solid(
+                    "#FFFFFFFF".to_string(),
+                ))),
+                stroke: None,
+            },
+        );
+        let mask_id = mask_shape.id;
+        let mut vid = rona_core::Rona::new(
+            rona_core::RonaKind::Clip,
+            "Video",
+            rona_core::RonaBody::Video {
+                asset_id: Some(vid_id),
+                src: rona_core::Bindable::Static(String::new()),
+                width: 64.0,
+                height: 64.0,
+                fit: rona_core::MediaFit::Cover,
+                in_point: 0.0,
+                speed: 1.0,
+                volume: 1.0,
+                muted: true,
+                reversed: false,
+                loop_media: false,
+                freeze_frame: None,
+            },
+        );
+        vid.style.masks = vec![rona_core::MaskSpec {
+            mask_node_id: Some(mask_id),
+            kind: rona_core::MaskKind::Alpha,
+            mode: rona_core::MaskCombineMode::Add,
+            feather: 4.0,
+        }];
+        let root = rona_core::Rona::new(
+            rona_core::RonaKind::Page,
+            "Root",
+            rona_core::RonaBody::Empty,
+        )
+        .with_child(mask_shape)
+        .with_child(vid);
+
+        // Bright white NV12 frame (Y=235, UV=128)
+        let mut nv12 = vec![235u8; 64 * 64];
+        nv12.extend(std::iter::repeat(128u8).take(64 * 32));
+        let nv12_arc = std::sync::Arc::new(nv12);
+        struct Nv12Prov(std::sync::Arc<Vec<u8>>);
+        impl FrameProvider for Nv12Prov {
+            fn sample_video_frame(&mut self, _: uuid::Uuid, _: f64, _: u32, _: u32) -> Option<std::sync::Arc<Vec<u8>>> { None }
+            fn sample_video_frame_nv12_fit(&mut self, _: uuid::Uuid, _: f64, _: u32, _: u32, _: rona_core::MediaFit) -> Option<(std::sync::Arc<Vec<u8>>, bool, bool)> {
+                Some((std::sync::Arc::clone(&self.0), true, true))
+            }
+        }
+        let mut prov = Nv12Prov(nv12_arc);
+        let plan = rona_core::evaluate_rona(&root, 0.0, &std::collections::HashMap::new());
+        let ticket = ctx
+            .submit_export_frame(&plan, Some(&mut prov), &AssetStore::empty(), ExportFormat::Nv12 { bt709: true })
+            .expect("submit export");
+        let out = ctx.collect_export_frame(ticket).expect("collect export");
+        let center_y = out[32 * 64 + 32];
+        let corner_y = out[2 * 64 + 2];
+        assert!(center_y > 200, "center Y should be bright white, got {center_y}");
+        assert!(corner_y < 30, "corner Y should be black (masked out), got {corner_y}");
+    }
+
+    #[test]
+    fn gpu_feathered_mask_with_post_filter_does_not_collide_uniforms() {
+        let mut ctx = RenderContext::new_headless(RenderConfig::new(64, 64))
+            .expect("headless GPU context should initialize");
+        let mask_shape = rona_core::Rona::new(
+            rona_core::RonaKind::Element,
+            "CircleMask",
+            rona_core::RonaBody::Circle {
+                radius: 16.0,
+                fill: Some(rona_core::Bindable::Static(rona_core::Paint::Solid(
+                    "#FFFFFFFF".to_string(),
+                ))),
+                stroke: None,
+            },
+        );
+        let mask_id = mask_shape.id;
+        let mut target = rona_core::Rona::new(
+            rona_core::RonaKind::Element,
+            "Target",
+            rona_core::RonaBody::Rect {
+                width: 64.0,
+                height: 64.0,
+                corner_radius: [0.0; 4],
+                fill: Some(rona_core::Bindable::Static(rona_core::Paint::Solid(
+                    "#804020".to_string(),
+                ))),
+                stroke: None,
+            },
+        );
+        target.style.masks = vec![rona_core::MaskSpec {
+            mask_node_id: Some(mask_id),
+            kind: rona_core::MaskKind::Alpha,
+            mode: rona_core::MaskCombineMode::Add,
+            feather: 4.0,
+        }];
+        target
+            .style
+            .filters
+            .push(rona_core::FilterEffect::Brightness { delta: 0.35 });
+        let root = rona_core::Rona::new(
+            rona_core::RonaKind::Page,
+            "Root",
+            rona_core::RonaBody::Empty,
+        )
+        .with_child(mask_shape)
+        .with_child(target);
+        let plan = rona_core::evaluate_rona(&root, 0.0, &std::collections::HashMap::new());
+        let rgba = ctx
+            .render_to_rgba(&plan, None, &AssetStore::empty())
+            .expect("feathered mask + post filter render");
+        let center = (32 * 64 + 32) * 4;
+        let corner = (2 * 64 + 2) * 4;
+        // Center must be brightened (~0x80 + 0.35*255 ≈ 217) and opaque; corner must be masked out (alpha ≈ 0)
+        assert!(
+            rgba[center] >= 195 && rgba[center + 3] >= 240,
+            "expected brightened opaque center, got {:?}",
+            &rgba[center..center + 4]
+        );
+        assert!(
+            rgba[corner + 3] <= 20,
+            "expected transparent masked corner, got {:?}",
+            &rgba[corner..corner + 4]
+        );
+    }
+
+    #[test]
+    fn video_quad_gpu_transform_crop_rounded_corner_works() {
+        struct Nv12CountingProvider {
+            aid: uuid::Uuid,
+            nv12_calls: usize,
+            rgba_calls: usize,
+        }
+        impl FrameProvider for Nv12CountingProvider {
+            fn sample_video_frame(&mut self, _: uuid::Uuid, _: f64, _: u32, _: u32) -> Option<Arc<Vec<u8>>> {
+                self.rgba_calls += 1;
+                None
+            }
+            fn sample_video_frame_fit(&mut self, _: uuid::Uuid, _: f64, _: u32, _: u32, _: rona_core::MediaFit) -> Option<Arc<Vec<u8>>> {
+                self.rgba_calls += 1;
+                None
+            }
+            fn sample_video_frame_nv12_fit(
+                &mut self,
+                asset_id: uuid::Uuid,
+                _media_time: f64,
+                w: u32,
+                h: u32,
+                _fit: rona_core::MediaFit,
+            ) -> Option<(Arc<Vec<u8>>, bool, bool)> {
+                if asset_id != self.aid {
+                    return None;
+                }
+                self.nv12_calls += 1;
+                let y_len = (w * h) as usize;
+                let uv_len = y_len / 2;
+                let mut nv12 = vec![235u8; y_len + uv_len];
+                for b in &mut nv12[y_len..] {
+                    *b = 128; // neutral white
+                }
+                Some((Arc::new(nv12), true, true))
+            }
+        }
+
+        let aid = uuid::Uuid::new_v4();
+        let mut ctx = RenderContext::new_headless(RenderConfig::new(64, 64))
+            .expect("headless GPU context");
+        let mut vid = rona_core::Rona::new(
+            rona_core::RonaKind::Element,
+            "PipVideo",
+            rona_core::RonaBody::Video {
+                asset_id: Some(aid),
+                src: rona_core::Bindable::Static("pip.mp4".to_string()),
+                width: 64.0,
+                height: 64.0,
+                fit: rona_core::MediaFit::Cover,
+                in_point: 0.0,
+                speed: 1.0,
+                volume: 1.0,
+                muted: true,
+                reversed: false,
+                freeze_frame: None,
+                loop_media: false,
+            },
+        );
+        vid.placement.x = 8.0;
+        vid.placement.y = -4.0;
+        vid.placement.scale_x = 0.5;
+        vid.placement.scale_y = 0.5;
+        vid.placement.rotation_deg = 15.0;
+        vid.style.corner_radius = [6.0; 4];
+        vid.style.opacity = 0.9;
+
+        let root = rona_core::Rona::new(rona_core::RonaKind::Page, "Root", rona_core::RonaBody::Empty)
+            .with_child(vid);
+        let plan = rona_core::evaluate_rona(&root, 0.0, &std::collections::HashMap::new());
+        let mut prov = Nv12CountingProvider { aid, nv12_calls: 0, rgba_calls: 0 };
+        let rgba = ctx
+            .render_to_rgba(&plan, Some(&mut prov), &AssetStore::empty())
+            .expect("video quad render");
+        assert!(prov.nv12_calls >= 1, "expected NV12 path to be used");
+        assert_eq!(prov.rgba_calls, 0, "video quad must not fall back to CPU RGBA decode");
+        // PiP center is at (32+8, 32-4) = (40, 28) -> bright white; top-left (2, 2) -> transparent/black
+        let pip_c = (28 * 64 + 40) * 4;
+        let bg_c = (2 * 64 + 2) * 4;
+        assert!(rgba[pip_c] > 200 && rgba[pip_c + 3] > 200, "PiP center should be bright, got {:?}", &rgba[pip_c..pip_c + 4]);
+        assert!(rgba[bg_c + 3] < 20, "background outside PiP should be transparent, got {:?}", &rgba[bg_c..bg_c + 4]);
+    }
+
+    #[test]
+    fn analytic_sdf_mask_rect_circle_ellipse_polygon_feather_works() {
+        struct Nv12WhiteProvider {
+            aid: uuid::Uuid,
+            rgba_calls: usize,
+        }
+        impl FrameProvider for Nv12WhiteProvider {
+            fn sample_video_frame(&mut self, _: uuid::Uuid, _: f64, _: u32, _: u32) -> Option<Arc<Vec<u8>>> {
+                self.rgba_calls += 1;
+                None
+            }
+            fn sample_video_frame_fit(&mut self, _: uuid::Uuid, _: f64, _: u32, _: u32, _: rona_core::MediaFit) -> Option<Arc<Vec<u8>>> {
+                self.rgba_calls += 1;
+                None
+            }
+            fn sample_video_frame_nv12_fit(&mut self, aid: uuid::Uuid, _: f64, w: u32, h: u32, _: rona_core::MediaFit) -> Option<(Arc<Vec<u8>>, bool, bool)> {
+                if aid != self.aid { return None; }
+                let y_len = (w * h) as usize;
+                let mut nv12 = vec![235u8; y_len + y_len / 2];
+                for b in &mut nv12[y_len..] { *b = 128; }
+                Some((Arc::new(nv12), true, true))
+            }
+        }
+
+        let aid = uuid::Uuid::new_v4();
+        let mut ctx = RenderContext::new_headless(RenderConfig::new(64, 64))
+            .expect("headless GPU context");
+        let fill = Some(rona_core::Bindable::Static(rona_core::Paint::Solid("#FFFFFFFF".to_string())));
+
+        let shapes = vec![
+            ("Rect", rona_core::RonaBody::Rect { width: 32.0, height: 32.0, corner_radius: [6.0; 4], fill: fill.clone(), stroke: None }),
+            ("Circle", rona_core::RonaBody::Circle { radius: 16.0, fill: fill.clone(), stroke: None }),
+            ("Ellipse", rona_core::RonaBody::Ellipse { rx: 20.0, ry: 12.0, fill: fill.clone(), stroke: None }),
+            ("Polygon", rona_core::RonaBody::Polygon {
+                sides: 5,
+                radius: 20.0,
+                inner_radius: Some(10.0),
+                corner_rounding: 0.0,
+                fill: fill.clone(),
+                stroke: None,
+            }),
+        ];
+
+        for (label, body) in shapes {
+            for &feather in &[0.0_f32, 6.0_f32] {
+                let mask_node = rona_core::Rona::new(rona_core::RonaKind::Element, label, body.clone());
+                let mask_id = mask_node.id;
+                let mut vid = rona_core::Rona::new(
+                    rona_core::RonaKind::Element,
+                    "MaskedVid",
+                    rona_core::RonaBody::Video {
+                        asset_id: Some(aid),
+                        src: rona_core::Bindable::Static("v.mp4".to_string()),
+                        width: 64.0,
+                        height: 64.0,
+                        fit: rona_core::MediaFit::Cover,
+                        in_point: 0.0,
+                        speed: 1.0,
+                        volume: 1.0,
+                        muted: true,
+                        reversed: false,
+                        freeze_frame: None,
+                        loop_media: false,
+                    },
+                );
+                vid.style.masks = vec![rona_core::MaskSpec {
+                    mask_node_id: Some(mask_id),
+                    kind: rona_core::MaskKind::Alpha,
+                    mode: rona_core::MaskCombineMode::Add,
+                    feather,
+                }];
+                let root = rona_core::Rona::new(rona_core::RonaKind::Page, "Root", rona_core::RonaBody::Empty)
+                    .with_child(mask_node)
+                    .with_child(vid);
+                let plan = rona_core::evaluate_rona(&root, 0.0, &std::collections::HashMap::new());
+                let mut prov = Nv12WhiteProvider { aid, rgba_calls: 0 };
+                let rgba = ctx
+                    .render_to_rgba(&plan, Some(&mut prov), &AssetStore::empty())
+                    .expect("analytic sdf mask render");
+                assert_eq!(prov.rgba_calls, 0, "{label} (feather={feather}) must stay on NV12");
+                let center = (32 * 64 + 32) * 4;
+                let corner = (2 * 64 + 2) * 4;
+                assert!(
+                    rgba[center] > 200 && rgba[center + 3] > 200,
+                    "{label} (feather={feather}) center should be visible, got {:?}",
+                    &rgba[center..center + 4]
+                );
+                assert!(
+                    rgba[corner + 3] < 20,
+                    "{label} (feather={feather}) corner should be masked out, got {:?}",
+                    &rgba[corner..corner + 4]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nv12_filtered_video_and_nv12_transition_work() {
+        struct Nv12FilterAndTrProvider {
+            aid: uuid::Uuid,
+            rgba_calls: usize,
+        }
+        impl FrameProvider for Nv12FilterAndTrProvider {
+            fn sample_video_frame(&mut self, _: uuid::Uuid, _: f64, _: u32, _: u32) -> Option<Arc<Vec<u8>>> {
+                self.rgba_calls += 1;
+                None
+            }
+            fn sample_video_frame_fit(&mut self, _: uuid::Uuid, _: f64, _: u32, _: u32, _: rona_core::MediaFit) -> Option<Arc<Vec<u8>>> {
+                self.rgba_calls += 1;
+                None
+            }
+            fn sample_video_frame_nv12_fit(&mut self, aid: uuid::Uuid, _: f64, w: u32, h: u32, _: rona_core::MediaFit) -> Option<(Arc<Vec<u8>>, bool, bool)> {
+                if aid != self.aid { return None; }
+                let y_len = (w * h) as usize;
+                let mut nv12 = vec![126u8; y_len + y_len / 2]; // mid-gray ~128
+                for b in &mut nv12[y_len..] { *b = 128; }
+                Some((Arc::new(nv12), true, true))
+            }
+            fn sample_transition_sources(
+                &mut self,
+                _: Option<uuid::Uuid>,
+                _: Option<uuid::Uuid>,
+                _: f64,
+                w: u32,
+                h: u32,
+            ) -> Option<(TransitionSource, TransitionSource)> {
+                let y_len = (w * h) as usize;
+                // Clip A: dark gray (Y=40), Clip B: bright white (Y=235)
+                let mut a = vec![40u8; y_len + y_len / 2];
+                for b in &mut a[y_len..] { *b = 128; }
+                let mut b = vec![235u8; y_len + y_len / 2];
+                for x in &mut b[y_len..] { *x = 128; }
+                Some((
+                    TransitionSource::RawNv12 { data: Arc::new(a), bt709: true, tv_range: true },
+                    TransitionSource::RawNv12 { data: Arc::new(b), bt709: true, tv_range: true },
+                ))
+            }
+        }
+
+        let aid = uuid::Uuid::new_v4();
+        let mut ctx = RenderContext::new_headless(RenderConfig::new(64, 64))
+            .expect("headless GPU context");
+
+        // 1. NV12 filtered video
+        let mut vid = rona_core::Rona::new(
+            rona_core::RonaKind::Element,
+            "FilteredNv12",
+            rona_core::RonaBody::Video {
+                asset_id: Some(aid),
+                src: rona_core::Bindable::Static("f.mp4".to_string()),
+                width: 64.0,
+                height: 64.0,
+                fit: rona_core::MediaFit::Cover,
+                in_point: 0.0,
+                speed: 1.0,
+                volume: 1.0,
+                muted: true,
+                reversed: false,
+                freeze_frame: None,
+                loop_media: false,
+            },
+        );
+        vid.style.filters.push(rona_core::FilterEffect::Brightness { delta: 0.35 });
+        let root_f = rona_core::Rona::new(rona_core::RonaKind::Page, "RootF", rona_core::RonaBody::Empty)
+            .with_child(vid);
+        let plan_f = rona_core::evaluate_rona(&root_f, 0.0, &std::collections::HashMap::new());
+        let mut prov = Nv12FilterAndTrProvider { aid, rgba_calls: 0 };
+        let rgba_f = ctx.render_to_rgba(&plan_f, Some(&mut prov), &AssetStore::empty()).expect("filtered nv12");
+        assert_eq!(prov.rgba_calls, 0, "filtered video must stay on NV12");
+        assert!(rgba_f[0] > 180, "brightened mid-gray NV12 should be >180, got {}", rgba_f[0]);
+
+        // 2. RawNv12 transition (Crossfade at progress 0.5 between dark & white -> mid-gray)
+        let tr = rona_core::Rona::new(
+            rona_core::RonaKind::Element,
+            "TrNv12",
+            rona_core::RonaBody::Transition {
+                kind: rona_core::TransitionKind::Crossfade,
+                duration: 1.0,
+                direction_deg: 0.0,
+                target_a: None,
+                target_b: None,
+                easing: Default::default(),
+                custom_wgsl: None,
+                uniforms: Default::default(),
+            },
+        );
+        let root_t = rona_core::Rona::new(rona_core::RonaKind::Page, "RootT", rona_core::RonaBody::Empty)
+            .with_child(tr);
+        let plan_t = rona_core::evaluate_rona(&root_t, 0.5, &std::collections::HashMap::new());
+        let rgba_t = ctx.render_to_rgba(&plan_t, Some(&mut prov), &AssetStore::empty()).expect("nv12 transition");
+        assert_eq!(prov.rgba_calls, 0, "NV12 transition must not touch RGBA");
+        let c = (32 * 64 + 32) * 4;
+        assert!(
+            rgba_t[c] > 100 && rgba_t[c] < 185,
+            "50% crossfade between dark and white NV12 should be mid-gray, got {:?}",
+            &rgba_t[c..c + 4]
+        );
+    }
+
+    #[test]
     fn looping_component_ref_does_not_freeze_in_overlay_cache() {
         let mut ctx = RenderContext::new_headless(RenderConfig::new(64, 64))
             .expect("headless GPU context should initialize");

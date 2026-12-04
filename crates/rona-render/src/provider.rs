@@ -11,6 +11,11 @@ use vello::kurbo::Affine;
 #[derive(Clone)]
 pub enum TransitionSource {
     RawRgba(Arc<Vec<u8>>),
+    RawNv12 {
+        data: Arc<Vec<u8>>,
+        bt709: bool,
+        tv_range: bool,
+    },
     Plan(Box<RenderPlan>),
 }
 

@@ -4,6 +4,7 @@
 @group(0) @binding(3) var src_f32_tex: texture_2d<f32>;
 @group(0) @binding(4) var dst_f32_tex: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(5) var dst_rgba_tex: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(6) var blur_sampler: sampler;
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -119,6 +120,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         textureStore(dst_f32_tex, coord, sum / max(w_sum, 1e-6));
     } else if (op == 8u || op == 9u) {
+        // Hardware-bilinear paired Gaussian taps on premultiplied Rgba16Float (2x fewer texture reads!)
         let sigma = max(select(params.w, extra[0].w, op == 9u), 0.35);
         let r = i32(clamp(ceil(sigma * 2.5), 1.0, 64.0));
         let inv_2sigma2 = 1.0 / (2.0 * sigma * sigma);
@@ -127,18 +129,40 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         var wg = 1.0;
         var sum = textureLoad(src_f32_tex, coord, 0);
         var w_sum = 1.0;
-        let gx = i32(gid.x);
-        let gy = i32(gid.y);
-        let max_y = i32(h) - 1;
-        for (var d = 1; d <= r; d = d + 1) {
+        let tex_dims_f = vec2<f32>(textureDimensions(src_f32_tex, 0));
+        let inv_tw = 1.0 / max(tex_dims_f.x, 1.0);
+        let inv_th = 1.0 / max(tex_dims_f.y, 1.0);
+        let u_x = (f32(gid.x) + 0.5) * inv_tw;
+        let cy = f32(gid.y) + 0.5;
+        let max_y_f = max(f32(h) - 0.5, 0.5);
+        var d = 1;
+        loop {
+            if (d > r) { break; }
             wg = wg * g_step;
             g_step = g_step * g_step2;
-            let sy_pos = clamp(gy + d, 0, max_y);
-            let sy_neg = clamp(gy - d, 0, max_y);
-            let sp = textureLoad(src_f32_tex, vec2<i32>(gx, sy_pos), 0);
-            let sn = textureLoad(src_f32_tex, vec2<i32>(gx, sy_neg), 0);
-            sum = sum + (sp + sn) * wg;
-            w_sum = w_sum + wg * 2.0;
+            let w1 = wg;
+            if (d + 1 <= r) {
+                wg = wg * g_step;
+                g_step = g_step * g_step2;
+                let w2 = wg;
+                let w_pair = w1 + w2;
+                let off = f32(d) + w2 / max(w_pair, 1e-6);
+                let v_pos = clamp(cy + off, 0.5, max_y_f) * inv_th;
+                let v_neg = clamp(cy - off, 0.5, max_y_f) * inv_th;
+                let sp = textureSampleLevel(src_f32_tex, blur_sampler, vec2<f32>(u_x, v_pos), 0.0);
+                let sn = textureSampleLevel(src_f32_tex, blur_sampler, vec2<f32>(u_x, v_neg), 0.0);
+                sum = sum + (sp + sn) * w_pair;
+                w_sum = w_sum + w_pair * 2.0;
+                d = d + 2;
+            } else {
+                let v_pos = clamp(cy + f32(d), 0.5, max_y_f) * inv_th;
+                let v_neg = clamp(cy - f32(d), 0.5, max_y_f) * inv_th;
+                let sp = textureSampleLevel(src_f32_tex, blur_sampler, vec2<f32>(u_x, v_pos), 0.0);
+                let sn = textureSampleLevel(src_f32_tex, blur_sampler, vec2<f32>(u_x, v_neg), 0.0);
+                sum = sum + (sp + sn) * w1;
+                w_sum = w_sum + w1 * 2.0;
+                d = d + 1;
+            }
         }
         let p = sum / max(w_sum, 1e-6);
         if (op == 8u) {

@@ -466,6 +466,38 @@ impl ReelFrameProvider {
         self.sample_shared_internal_ext(aid, media_t, width, height, fit, is_image)
     }
 
+    fn sample_clip_nv12_shared(
+        &mut self,
+        clip_id: uuid::Uuid,
+        timeline_time: f64,
+        width: u32,
+        height: u32,
+    ) -> Option<(Arc<Vec<u8>>, bool, bool)> {
+        if width % 4 != 0 || height % 2 != 0 {
+            return None;
+        }
+        let (aid, start, dur, in_pt, speed, reversed) = *self.clip_meta.get(&clip_id)?;
+        let (fit, is_image) = self
+            .clips_by_id
+            .get(&clip_id)
+            .map(|c| match &c.body {
+                RonaBody::Image { fit, .. } => (*fit, true),
+                RonaBody::Video { fit, .. } => (*fit, false),
+                _ => (rona_core::MediaFit::Contain, false),
+            })
+            .unwrap_or((rona_core::MediaFit::Contain, false));
+        if is_image {
+            return None;
+        }
+        let local_t = (timeline_time - start).clamp(0.0, dur);
+        let media_t = if reversed {
+            (in_pt + (dur - local_t).max(0.0) * speed).max(0.0)
+        } else {
+            in_pt + local_t * speed
+        };
+        self.sample_nv12_shared_internal(aid, media_t, width, height, fit)
+    }
+
     fn sample_shared_internal(
         &mut self,
         asset_id: uuid::Uuid,
@@ -934,6 +966,17 @@ impl FrameProvider for ReelFrameProvider {
                         return Some(TransitionSource::Plan(Box::new(
                             eval_transition_clip_plan(&clip, timeline_time),
                         )));
+                    }
+                }
+                if width % 4 == 0 && height % 2 == 0 {
+                    if let Some((data, bt709, tv_range)) =
+                        fp.sample_clip_nv12_shared(cid, timeline_time, width, height)
+                    {
+                        return Some(TransitionSource::RawNv12 {
+                            data,
+                            bt709,
+                            tv_range,
+                        });
                     }
                 }
                 fp.sample_clip_shared(cid, timeline_time, width, height)
@@ -2509,31 +2552,11 @@ impl VideoExporter {
                             let base_w = (bw * sx_scale).round().max(1.0) as u32;
                             let base_h = (bh * sy_scale).round().max(1.0) as u32;
                             let can_use_nv12 = use_gpu_nv12
-                                && blurred_bg_blur.is_none()
-                                && base_w == width
-                                && base_h == height
-                                && width % 4 == 0
-                                && height % 2 == 0
-                                && item.filters.is_empty()
-                                && item.masks.is_empty()
-                                && item.style.blend_mode == rona_core::BlendMode::Normal
-                                && item.opacity >= 0.996
+                                && base_w % 4 == 0
+                                && base_h % 2 == 0
                                 && item.style.strokes.is_empty()
                                 && item.style.drop_shadows.is_empty()
-                                && item.style.inner_shadows.is_empty()
-                                && item.style.corner_radius.iter().all(|&r| r <= 0.01)
-                                && item.style.crop.is_none_or(|c| {
-                                    c.left <= 0.001 && c.right <= 0.001 && c.top <= 0.001 && c.bottom <= 0.001
-                                })
-                                && (item.transform.scale_x - 1.0).abs() <= 1e-3
-                                && (item.transform.scale_y - 1.0).abs() <= 1e-3
-                                && item.transform.x.abs() <= 0.5
-                                && item.transform.y.abs() <= 0.5
-                                && item.transform.rotation_deg.abs() <= 0.05
-                                && item.transform.skew_x.abs() <= 0.01
-                                && item.transform.skew_y.abs() <= 0.01
-                                && (item.transform.anchor_x - 0.5).abs() <= 0.01
-                                && (item.transform.anchor_y - 0.5).abs() <= 0.01;
+                                && item.style.inner_shadows.is_empty();
                             if can_use_nv12 {
                                 if let Some(nv12_tuple) = frame_provider
                                     .sample_video_frame_nv12_fit(*aid, *media_time, base_w, base_h, *fit)
@@ -2543,6 +2566,9 @@ impl VideoExporter {
                                         (*aid, b, base_w, base_h, fit_tag_of(*fit)),
                                         nv12_tuple,
                                     );
+                                    if blurred_bg_blur.is_some() {
+                                        blurred_bg_populated = true;
+                                    }
                                     prof_nv12_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     continue;
                                 }
@@ -2612,6 +2638,23 @@ impl VideoExporter {
                                                 let base_h = (bh * sy_scale).round().max(1.0) as u32;
                                                 let vb = (media_time.max(0.0) * fps as f64).round() as i64;
                                                 let vkey = (*aid, vb, base_w, base_h, fit_tag_of(*fit));
+                                                let sub_can_nv12 = use_gpu_nv12
+                                                    && base_w % 4 == 0
+                                                    && base_h % 2 == 0
+                                                    && sub_it.style.strokes.is_empty()
+                                                    && sub_it.style.drop_shadows.is_empty()
+                                                    && sub_it.style.inner_shadows.is_empty();
+                                                if sub_can_nv12 && !pre.videos_nv12.contains_key(&vkey) {
+                                                    if let Some(nv12_tuple) = frame_provider
+                                                        .sample_video_frame_nv12_fit(
+                                                            *aid, *media_time, base_w, base_h, *fit,
+                                                        )
+                                                    {
+                                                        pre.videos_nv12.insert(vkey, nv12_tuple);
+                                                        prof_nv12_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                                        continue;
+                                                    }
+                                                }
                                                 if !pre.videos.contains_key(&vkey) {
                                                     if let Some(vbuf) = frame_provider
                                                         .sample_video_frame_fit(
