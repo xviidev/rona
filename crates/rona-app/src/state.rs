@@ -29,10 +29,9 @@ pub enum DockSection {
     Transition,
     Elements,
     Text,
-    Audio,
     Document,
     Effects,
-    Export,
+    Script,
 }
 
 impl DockSection {
@@ -42,10 +41,9 @@ impl DockSection {
             Self::Transition => "Transisi",
             Self::Elements => "Elemen",
             Self::Text => "Teks",
-            Self::Audio => "Audio",
             Self::Document => "Dokumen",
             Self::Effects => "Efek",
-            Self::Export => "Ekspor",
+            Self::Script => "Skrip",
         }
     }
 }
@@ -76,6 +74,7 @@ pub struct ReelUiState {
     pub selected_media_id: Option<Uuid>,
     pub media_search: String,
     pub media_filter: MediaFilter,
+    pub add_media_as_overlay: bool,
     pub elements: Vec<rona_core::RonaPackage>,
     pub user_templates: Vec<rona_files::UserTemplateEntry>,
     pub timeline_px_per_sec: f32,
@@ -93,9 +92,11 @@ pub struct ReelUiState {
     pub keyframe_curve_mode: bool,
     pub transition_boundary: Option<(Uuid, Uuid, f64)>,
     pub export_settings: rona_reel::ExportSettings,
+    pub export_modal_open: bool,
     pub export_in_progress: bool,
     pub export_progress_pct: f32,
     pub export_status: String,
+    pub script_docs_open: bool,
 }
 
 impl Default for ReelUiState {
@@ -107,6 +108,7 @@ impl Default for ReelUiState {
             selected_media_id: None,
             media_search: String::new(),
             media_filter: MediaFilter::All,
+            add_media_as_overlay: false,
             elements: Vec::new(),
             user_templates: Vec::new(),
             timeline_px_per_sec: 56.0,
@@ -124,9 +126,11 @@ impl Default for ReelUiState {
             keyframe_curve_mode: false,
             transition_boundary: None,
             export_settings: rona_reel::ExportSettings::default(),
+            export_modal_open: false,
             export_in_progress: false,
             export_progress_pct: 0.0,
             export_status: String::new(),
+            script_docs_open: false,
         }
     }
 }
@@ -169,6 +173,7 @@ pub struct ReelActions {
     /// Antrean perintah terstruktur `ReelCommand` (Command Pattern) untuk dieksekusi berurutan.
     pub commands: Vec<crate::reel_command::ReelCommand>,
     pub export_video: bool,
+    pub cancel_export: bool,
     pub import_media: bool,
     pub add_clip_asset_id: Option<Uuid>,
     pub remove_media_asset_id: Option<Uuid>,
@@ -257,6 +262,7 @@ pub struct ReelActions {
     pub import_srt_file: Option<(usize, rona_core::CaptionStyle, bool)>,
     /// Mengekspor subtitle aktif di Track 0 ke berkas .srt
     pub export_srt_file: bool,
+    pub set_project_script: Option<Option<String>>,
     /// Menerapkan gaya karaoke baru ke seluruh klip subtitle yang ada di Track 0
     pub restyle_all_subtitles: Option<rona_core::CaptionStyle>,
     pub add_transition_clip: Option<(
@@ -293,6 +299,7 @@ pub enum FormaSection {
     Shapes,
     Layers,
     Projects,
+    Script,
     Export,
 }
 
@@ -306,6 +313,7 @@ impl FormaSection {
             Self::Shapes => "Bentuk",
             Self::Layers => "Lapisan",
             Self::Projects => "Proyek",
+            Self::Script => "Skrip",
             Self::Export => "Ekspor",
         }
     }
@@ -351,6 +359,7 @@ pub struct FormaUiState {
     pub node_edit_closed: bool,
     pub node_edit_selected: Vec<usize>,
     pub export_settings: rona_forma::FormaExportSettings,
+    pub script_docs_open: bool,
 }
 
 impl Default for FormaUiState {
@@ -371,6 +380,7 @@ impl Default for FormaUiState {
             node_edit_closed: true,
             node_edit_selected: Vec::new(),
             export_settings: rona_forma::FormaExportSettings::default(),
+            script_docs_open: false,
         }
     }
 }
@@ -457,4 +467,5 @@ pub struct FormaActions {
     pub delete_page: Option<usize>,
     pub set_forma_input: Option<(String, serde_json::Value)>,
     pub toggle_snap: bool,
+    pub set_project_script: Option<Option<String>>,
 }

@@ -17,6 +17,7 @@ pub enum ReelCommand {
     Undo,
     Redo,
     ExportVideo,
+    CancelExport,
     SaveProjectRona,
     OpenProjectRona(PathBuf),
     NewProject,
@@ -226,6 +227,7 @@ pub enum ReelCommand {
         replace_existing: bool,
     },
     ExportSrtFile,
+    SetProjectScript(Option<String>),
     RestyleAllSubtitles(rona_core::CaptionStyle),
 
     // ── Transisi, Audio & Pengaturan Dokumen ──────────────────────────────
@@ -380,6 +382,7 @@ impl ReelCommand {
             | Self::Undo
             | Self::Redo
             | Self::ExportVideo
+            | Self::CancelExport
             | Self::SaveProjectRona
             | Self::OpenProjectRona(_)
             | Self::NewProject
@@ -396,7 +399,7 @@ impl ReelCommand {
             | Self::DeselectClip
             | Self::OpenTransitionBoundary { .. }
             | Self::ImportSrtFile { .. }
-            | Self::ExportSrtFile
+            | Self::SetProjectScript(_) | Self::ExportSrtFile
             | Self::SaveClipAsTemplate { .. }
             | Self::DeleteUserTemplate(_)
             | Self::RefreshUserTemplates
@@ -901,6 +904,9 @@ impl ReelActions {
         }
         if self.export_video {
             cmds.push(ReelCommand::ExportVideo);
+        }
+        if self.cancel_export {
+            cmds.push(ReelCommand::CancelExport);
         }
 
         cmds

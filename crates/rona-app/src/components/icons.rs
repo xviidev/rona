@@ -28,6 +28,7 @@ pub enum Icon {
     Blend,
     Settings,
     Folder,
+    FileText,
     Video,
     Close,
     Minimize,
@@ -80,6 +81,8 @@ pub enum Icon {
     Grid3x3,
     PenTool,
     MousePointer,
+    Code,
+    HelpCircle,
 }
 
 impl Icon {
@@ -112,6 +115,7 @@ impl Icon {
             Self::Blend => egui::include_image!("../../assets/icons/blend.svg"),
             Self::Settings => egui::include_image!("../../assets/icons/settings-2.svg"),
             Self::Folder => egui::include_image!("../../assets/icons/folder.svg"),
+            Self::FileText => egui::include_image!("../../assets/icons/file-text.svg"),
             Self::Video => egui::include_image!("../../assets/icons/video.svg"),
             Self::Close => egui::include_image!("../../assets/icons/x.svg"),
             Self::Minimize => egui::include_image!("../../assets/icons/minimize-2.svg"),
@@ -167,6 +171,8 @@ impl Icon {
             Self::Grid3x3 => egui::include_image!("../../assets/icons/grid-3x3.svg"),
             Self::PenTool => egui::include_image!("../../assets/icons/pen-tool.svg"),
             Self::MousePointer => egui::include_image!("../../assets/icons/mouse-pointer-2.svg"),
+            Self::Code => egui::include_image!("../../assets/icons/code-xml.svg"),
+            Self::HelpCircle => egui::include_image!("../../assets/icons/circle-help.svg"),
         }
     }
 

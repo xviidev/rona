@@ -1,13 +1,17 @@
-use crate::components::button::{full_width_button, subtle_button};
-use crate::reel_command::ReelCommand;
+use crate::components::button::full_width_button;
 use crate::components::card::media_list_card;
 use crate::components::icons::Icon;
+use crate::components::input::switch_row;
 use crate::components::panel::{panel_content, panel_header_tabs, panel_tab, search_input};
 use crate::state::{MediaFilter, ReelActions, ReelUiState};
 use crate::theme;
 use egui::RichText;
 
 pub fn show(ui: &mut egui::Ui, ui_state: &mut ReelUiState, actions: &mut ReelActions) {
+    let mut overlay_mode = ui_state.add_media_as_overlay;
+    let overlay_for_tabs = overlay_mode;
+    let mut next_filter = ui_state.media_filter;
+
     panel_header_tabs(
         ui,
         "media_filter_tabs",
@@ -29,22 +33,12 @@ pub fn show(ui: &mut egui::Ui, ui_state: &mut ReelUiState, actions: &mut ReelAct
 
             search_input(ui, &mut ui_state.media_search, "Cari aset media...");
 
-            ui.horizontal(|ui| {
-                let proxy_lbl = if ui_state.proxy_mode {
-                    "Proxy: Aktif"
-                } else {
-                    "Proxy: Off"
-                };
-                if subtle_button(ui, proxy_lbl) {
-                    actions.push(ReelCommand::ToggleProxyMode);
-                }
-                if subtle_button(ui, "Buat Proxy") {
-                    actions.push(ReelCommand::GenerateMediaProxies);
-                }
-                if subtle_button(ui, "Hapus Cache") {
-                    actions.push(ReelCommand::ClearProxyCache);
-                }
-            });
+            switch_row(
+                ui,
+                "media_add_as_overlay_sw",
+                "Tambah sebagai Overlay",
+                &mut overlay_mode,
+            );
         },
         |ui| {
             for (target, icon, label) in [
@@ -53,12 +47,21 @@ pub fn show(ui: &mut egui::Ui, ui_state: &mut ReelUiState, actions: &mut ReelAct
                 (MediaFilter::Image, Some(Icon::Scan), "Foto"),
                 (MediaFilter::Audio, Some(Icon::Music), "Audio"),
             ] {
-                if panel_tab(ui, icon, label, ui_state.media_filter == target) {
-                    ui_state.media_filter = target;
-                }
+                let enabled = !(overlay_for_tabs && target == MediaFilter::Audio);
+                ui.add_enabled_ui(enabled, |ui| {
+                    if panel_tab(ui, icon, label, next_filter == target) {
+                        next_filter = target;
+                    }
+                });
             }
         },
     );
+
+    ui_state.add_media_as_overlay = overlay_mode;
+    if ui_state.add_media_as_overlay && next_filter == MediaFilter::Audio {
+        next_filter = MediaFilter::All;
+    }
+    ui_state.media_filter = next_filter;
 
     panel_content(ui, "media_list_scroll", |ui, _| {
         if ui_state.media_items.is_empty() {
@@ -99,27 +102,41 @@ pub fn show(ui: &mut egui::Ui, ui_state: &mut ReelUiState, actions: &mut ReelAct
                 _ => Icon::Folder,
             };
 
-            let res = media_list_card(
-                ui,
-                item.id,
-                ui.available_width(),
-                ui_state.selected_media_id == Some(item.id),
-                item.thumbnail.as_ref(),
-                fallback_icon,
-                &item.title,
-                &item.meta,
-                "Tambahkan ke Timeline",
-                Some("Hapus media (Del)"),
-                item.loading_bg,
-            );
+            let card_enabled =
+                !(ui_state.add_media_as_overlay && item.kind == rona_core::AssetKind::Audio);
+            let add_tooltip = if ui_state.add_media_as_overlay {
+                "Tambahkan sebagai Overlay"
+            } else {
+                "Tambahkan ke Timeline"
+            };
 
-            if res.add_clicked {
-                ui_state.selected_media_id = Some(item.id);
-                actions.add_clip_asset_id = Some(item.id);
-            } else if res.delete_clicked {
-                actions.remove_media_asset_id = Some(item.id);
-            } else if res.clicked {
-                ui_state.selected_media_id = Some(item.id);
+            let res = ui
+                .add_enabled_ui(card_enabled, |ui| {
+                    media_list_card(
+                        ui,
+                        item.id,
+                        ui.available_width(),
+                        ui_state.selected_media_id == Some(item.id),
+                        item.thumbnail.as_ref(),
+                        fallback_icon,
+                        &item.title,
+                        &item.meta,
+                        add_tooltip,
+                        Some("Hapus media (Del)"),
+                        item.loading_bg,
+                    )
+                })
+                .inner;
+
+            if card_enabled {
+                if res.add_clicked {
+                    ui_state.selected_media_id = Some(item.id);
+                    actions.add_clip_asset_id = Some(item.id);
+                } else if res.delete_clicked {
+                    actions.remove_media_asset_id = Some(item.id);
+                } else if res.clicked {
+                    ui_state.selected_media_id = Some(item.id);
+                }
             }
         }
 

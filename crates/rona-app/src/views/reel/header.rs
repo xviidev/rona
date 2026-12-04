@@ -1,7 +1,7 @@
 use crate::components::button::{icon_text_button, symbol_button, ButtonSize};
 use crate::components::header::editor_header;
 use crate::components::icons::Icon;
-use crate::state::ReelActions;
+use crate::state::{ReelActions, ReelUiState};
 use crate::theme;
 use egui::RichText;
 use rona_reel::ReelWorkspace;
@@ -12,7 +12,7 @@ pub fn show(
     status_text: &str,
     export_status: &str,
     is_exporting: bool,
-    export_progress: f32,
+    ui_state: &mut ReelUiState,
     actions: &mut ReelActions,
 ) {
     let canvas_badge = workspace
@@ -51,34 +51,22 @@ pub fn show(
             });
         },
         |ui| {
-            ui.add_enabled_ui(!is_exporting, |ui| {
-                let label = if is_exporting {
-                    "Mengekspor..."
-                } else {
-                    "Ekspor"
-                };
-                if icon_text_button(ui, Icon::Video, label, true, ButtonSize::Medium).clicked() {
-                    actions.export_video = true;
-                }
-            });
-
-            if is_exporting {
-                ui.add_space(8.0);
-                let frac = export_progress.clamp(0.0, 1.0);
-                ui.add(
-                    egui::ProgressBar::new(frac)
-                        .desired_width(140.0)
-                        .desired_height(14.0)
-                        .show_percentage()
-                        .animate(true),
-                );
-                ui.ctx().request_repaint();
+            let label = if is_exporting {
+                let pct = (ui_state.export_progress_pct.clamp(0.0, 1.0) * 100.0).round() as u32;
+                format!("Mengekspor {pct}%")
+            } else {
+                "Ekspor".to_string()
+            };
+            if icon_text_button(ui, Icon::Upload, &label, true, ButtonSize::Medium).clicked() {
+                ui_state.export_modal_open = true;
             }
 
-            let info = if !export_status.is_empty() {
+            let info = if !export_status.is_empty() && !is_exporting {
                 export_status
-            } else {
+            } else if !is_exporting {
                 status_text
+            } else {
+                ""
             };
             if !info.is_empty() {
                 ui.add_space(8.0);

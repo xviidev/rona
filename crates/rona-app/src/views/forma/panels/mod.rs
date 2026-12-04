@@ -30,6 +30,23 @@ pub fn show(
         FormaSection::Shapes => shapes::show(ui, ui_state, actions),
         FormaSection::Layers => layers::show(ui, workspace, actions),
         FormaSection::Projects => projects::show(ui, workspace, actions),
+        FormaSection::Script => {
+            let input_keys: Vec<String> = workspace
+                .root
+                .inputs
+                .iter()
+                .map(|i| i.key.clone())
+                .collect();
+            if let Some(updated) = crate::components::script_editor::show_script_panel(
+                ui,
+                "forma_project_script",
+                workspace.root.script.as_deref(),
+                &input_keys,
+                &mut ui_state.script_docs_open,
+            ) {
+                actions.set_project_script = Some(updated);
+            }
+        }
         FormaSection::Export => export::show(ui, ui_state, workspace, actions),
     }
 }

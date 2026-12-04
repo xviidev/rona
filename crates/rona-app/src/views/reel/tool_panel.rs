@@ -30,9 +30,24 @@ fn show_section_contents(
         DockSection::Transition => panels::transition::show(ui, workspace, actions),
         DockSection::Elements => panels::elements::show(ui, ui_state, actions),
         DockSection::Text => panels::text::show(ui, ui_state, workspace, actions),
-        DockSection::Audio => panels::audio::show(ui, ui_state, workspace, actions),
         DockSection::Document => panels::document::show(ui, workspace, actions),
         DockSection::Effects => panels::clip::show_effects_dock(ui, actions),
-        DockSection::Export => panels::export::show(ui, ui_state, workspace, actions),
+        DockSection::Script => {
+            let input_keys: Vec<String> = workspace
+                .root
+                .inputs
+                .iter()
+                .map(|i| i.key.clone())
+                .collect();
+            if let Some(updated) = crate::components::script_editor::show_script_panel(
+                ui,
+                "reel_project_script",
+                workspace.root.script.as_deref(),
+                &input_keys,
+                &mut ui_state.script_docs_open,
+            ) {
+                actions.set_project_script = Some(updated);
+            }
+        }
     }
 }

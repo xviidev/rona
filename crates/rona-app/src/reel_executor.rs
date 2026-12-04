@@ -121,31 +121,98 @@ impl RonaApp {
                 self.status_text = "Media dihapus dari daftar".into();
             }
             ReelCommand::AddClipAsset(asset_id) => {
-                if let Some(asset) = self.assets.get(&asset_id) {
+                if let Some(asset) = self.assets.get(&asset_id).cloned() {
                     let dur = asset.metadata.duration_seconds.max(3.0);
-                    let (track_idx, clip) = if asset.kind == AssetKind::Audio {
-                        let a_idx = self.workspace.primary_audio_track_idx().unwrap_or_else(|| {
-                            self.workspace.add_track("Audio / Musik", rona_reel::TrackKind::Audio)
-                        });
-                        (
-                            a_idx,
-                            rona_reel::new_audio_clip(asset.name.clone(), Some(asset_id), dur),
-                        )
+                    if self.reel_ui.add_media_as_overlay {
+                        if asset.kind != AssetKind::Audio {
+                            let ov_idx = self.workspace.primary_overlay_track_idx().unwrap_or_else(|| {
+                                self.workspace.add_track("Overlay", rona_reel::TrackKind::Text)
+                            });
+                            let canvas = self.workspace.root.canvas.clone().unwrap_or_default();
+                            let cw = canvas.width.max(1) as f32;
+                            let ch = canvas.height.max(1) as f32;
+                            let mw = (asset.metadata.width.max(1)) as f32;
+                            let mh = (asset.metadata.height.max(1)) as f32;
+                            let target_scale = (cw / mw).min(ch / mh);
+                            let ow = (mw * target_scale).round().clamp(64.0, cw);
+                            let oh = (mh * target_scale).round().clamp(64.0, ch);
+                            let ox = ((cw - ow) * 0.5).round();
+                            let oy = ((ch - oh) * 0.5).round();
+                            let src_str = asset.source_path.to_string_lossy().into_owned();
+
+                            let mut clip = if asset.kind == AssetKind::Image {
+                                rona_core::Rona::new(
+                                    rona_core::RonaKind::Clip,
+                                    asset.name.clone(),
+                                    rona_core::RonaBody::Image {
+                                        asset_id: Some(asset_id),
+                                        src: rona_core::Bindable::Static(src_str),
+                                        width: ow,
+                                        height: oh,
+                                        fit: rona_core::MediaFit::Contain,
+                                        focal_point: [0.5, 0.5],
+                                        corner_radius: [0.0; 4],
+                                    },
+                                )
+                            } else {
+                                let mut vclip = rona_reel::new_video_clip(
+                                    asset.name.clone(),
+                                    Some(asset_id),
+                                    dur,
+                                );
+                                if let rona_core::RonaBody::Video {
+                                    src, width, height, ..
+                                } = &mut vclip.body
+                                {
+                                    *src = rona_core::Bindable::Static(src_str);
+                                    *width = ow;
+                                    *height = oh;
+                                }
+                                vclip
+                            };
+                            clip.timing.start = self.workspace.current_time.max(0.0);
+                            clip.timing.duration = Some(dur);
+                            clip.placement.x = ox;
+                            clip.placement.y = oy;
+                            clip.placement.width = Some(ow);
+                            clip.placement.height = Some(oh);
+                            let clip_id = clip.id;
+                            if let Some(track) = self.workspace.track_mut(ov_idx) {
+                                track.children.push(clip);
+                                self.workspace.recalculate_duration();
+                                self.workspace.selected_track = ov_idx;
+                                self.workspace.selected_clip_id = Some(clip_id);
+                                self.status_text =
+                                    format!("Overlay '{}' ditambahkan ke timeline", asset.name);
+                            }
+                            let t = self.workspace.current_time;
+                            self.render_current_frame(ctx, t);
+                        }
                     } else {
-                        let v_idx = self.workspace.primary_video_track_idx().unwrap_or_else(|| {
-                            self.workspace.add_track("Video Utama", rona_reel::TrackKind::Video)
-                        });
-                        (
-                            v_idx,
-                            rona_reel::new_video_clip(asset.name.clone(), Some(asset_id), dur),
-                        )
-                    };
-                    let clip_id = clip.id;
-                    self.workspace.add_clip(track_idx, clip);
-                    self.workspace.selected_clip_id = Some(clip_id);
-                    self.status_text = format!("Klip '{}' ditambahkan ke timeline", asset.name);
-                    let t = self.workspace.current_time;
-                    self.render_current_frame(ctx, t);
+                        let (track_idx, clip) = if asset.kind == AssetKind::Audio {
+                            let a_idx = self.workspace.primary_audio_track_idx().unwrap_or_else(|| {
+                                self.workspace.add_track("Audio / Musik", rona_reel::TrackKind::Audio)
+                            });
+                            (
+                                a_idx,
+                                rona_reel::new_audio_clip(asset.name.clone(), Some(asset_id), dur),
+                            )
+                        } else {
+                            let v_idx = self.workspace.primary_video_track_idx().unwrap_or_else(|| {
+                                self.workspace.add_track("Video Utama", rona_reel::TrackKind::Video)
+                            });
+                            (
+                                v_idx,
+                                rona_reel::new_video_clip(asset.name.clone(), Some(asset_id), dur),
+                            )
+                        };
+                        let clip_id = clip.id;
+                        self.workspace.add_clip(track_idx, clip);
+                        self.workspace.selected_clip_id = Some(clip_id);
+                        self.status_text = format!("Klip '{}' ditambahkan ke timeline", asset.name);
+                        let t = self.workspace.current_time;
+                        self.render_current_frame(ctx, t);
+                    }
                 }
             }
             ReelCommand::SplitClip => {
@@ -1067,6 +1134,11 @@ impl RonaApp {
                     }
                 }
             }
+            ReelCommand::SetProjectScript(script_opt) => {
+                self.workspace.root.script = script_opt;
+                let t = self.workspace.current_time;
+                self.render_current_frame(ctx, t);
+            }
             ReelCommand::ExportSrtFile => {
                 let srt_text = rona_reel::export_captions_to_srt(&self.workspace);
                 if !srt_text.is_empty() {
@@ -1387,6 +1459,9 @@ impl RonaApp {
             }
             ReelCommand::ExportVideo => {
                 self.start_export(ctx);
+            }
+            ReelCommand::CancelExport => {
+                self.cancel_export();
             }
             ReelCommand::MoveTrack { track_idx, delta } => {
                 if self.workspace.move_track(track_idx, delta).is_some() {

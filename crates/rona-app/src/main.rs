@@ -103,6 +103,8 @@ struct RonaApp {
     preview_rgba: Option<(u32, u32, Arc<Vec<u8>>)>,
     /// Frame video mentah (belum di-mask/filter) + dimensi konten asli untuk `MonitorPreviewFrameProvider` jalur Unified.
     raw_preview_frame: Option<(uuid::Uuid, u32, u32, u32, u32, Arc<Vec<u8>>)>,
+    /// Frame mentah overlay video aktif (asinkron dari `preview_worker`) untuk jalur Unified GPU.
+    raw_overlay_frames: HashMap<Uuid, (u32, u32, u32, u32, Arc<Vec<u8>>)>,
     /// Pasangan frame mentah `(clip_a_id, clip_b_id, pw, ph, rgba_a, rgba_b)` untuk transisi jalur Unified.
     raw_transition_pair: Option<(Uuid, Uuid, u32, u32, Arc<Vec<u8>>, Arc<Vec<u8>>)>,
     gpu_preview: Option<Arc<Mutex<gpu_preview::ZeroCopyGpuPreview>>>,
@@ -144,6 +146,7 @@ impl RonaApp {
             preview_bg_tex_key: None,
             preview_rgba: None,
             raw_preview_frame: None,
+            raw_overlay_frames: HashMap::new(),
             raw_transition_pair: None,
             gpu_preview,
             transition_gpu_rendered: false,
@@ -250,6 +253,7 @@ impl RonaApp {
         self.preview_bg_tex_key = None;
         self.preview_rgba = None;
         self.raw_preview_frame = None;
+        self.raw_overlay_frames.clear();
         self.raw_transition_pair = None;
         if let Some(ref gpu) = self.gpu_preview {
             if let Ok(mut guard) = gpu.lock() {
@@ -387,7 +391,77 @@ impl RonaApp {
         }
     }
 
+    fn collect_active_overlay_video_clips(&self, time: f64) -> Vec<(Uuid, Uuid, f64, f64)> {
+        let mut out = Vec::new();
+        let any_track_solo = self.workspace.root.children.iter().any(|t| t.timing.solo);
+        for track in &self.workspace.root.children {
+            if rona_reel::track_kind(track) == rona_reel::TrackKind::Video {
+                continue;
+            }
+            if !track.timing.visible || (any_track_solo && !track.timing.solo) {
+                continue;
+            }
+            for clip in &track.children {
+                if !clip.timing.visible {
+                    continue;
+                }
+                if matches!(clip.body, rona_core::RonaBody::Video { .. })
+                    && rona_reel::clip_contains_time(clip, time)
+                {
+                    if let Some(asset_id) = rona_reel::clip_asset_id(clip) {
+                        let src_t = rona_reel::clip_source_timestamp(clip, time);
+                        let spd = rona_reel::clip_speed(clip);
+                        out.push((clip.id, asset_id, src_t, spd));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn refresh_overlay_video_frames(&mut self, time: f64) {
+        let active = self.collect_active_overlay_video_clips(time);
+        if active.is_empty() {
+            self.raw_overlay_frames.clear();
+            return;
+        }
+        let (pw, ph, fps) = preview_dims_for_canvas(self.workspace.root.canvas.as_ref());
+        let mut next_map = HashMap::with_capacity(active.len());
+        for (clip_id, asset_id, src_time, _spd) in active {
+            let Some(asset) = self.assets.get(&asset_id).cloned() else {
+                continue;
+            };
+            if asset.kind != AssetKind::Video {
+                continue;
+            }
+            let path = asset.playback_path(self.reel_ui.proxy_mode).to_path_buf();
+            let bucket = (src_time * fps as f64).round() as i64;
+            let streaming = self.workspace.is_playing && self.preview_worker.streams.contains_key(&clip_id);
+            let hit = if streaming {
+                self.preview_worker
+                    .cache
+                    .get_nearest(&path, bucket, pw, ph)
+                    .or_else(|| self.preview_worker.request_for_slot(&path, src_time, fps, pw, ph, true))
+            } else {
+                self.preview_worker
+                    .cache
+                    .get_nearest_within(&path, bucket, pw, ph, 1)
+                    .or_else(|| self.preview_worker.request_for_slot(&path, src_time, fps, pw, ph, true))
+            };
+            if let Some((_, cached)) = hit {
+                next_map.insert(
+                    asset_id,
+                    (pw, ph, asset.metadata.width, asset.metadata.height, cached),
+                );
+            } else if let Some(prev) = self.raw_overlay_frames.get(&asset_id) {
+                next_map.insert(asset_id, prev.clone());
+            }
+        }
+        self.raw_overlay_frames = next_map;
+    }
+
     fn render_current_frame(&mut self, ctx: &egui::Context, time: f64) {
+        self.refresh_overlay_video_frames(time);
         if self.try_render_transition_pair(ctx, time) {
             return;
         }
@@ -1130,6 +1204,17 @@ impl RonaApp {
         });
     }
 
+    fn cancel_export(&mut self) {
+        if !self.is_exporting {
+            return;
+        }
+        rona_reel::request_export_cancel();
+        let msg = "Membatalkan ekspor...".to_string();
+        self.status_text = msg.clone();
+        self.export_status = msg.clone();
+        self.reel_ui.export_status = msg;
+    }
+
     fn poll_export(&mut self) {
         let mut finished = false;
         if let Some(rx) = &self.export_rx {
@@ -1157,10 +1242,15 @@ impl RonaApp {
                                 self.reel_ui.export_progress_pct = 1.0;
                             }
                             Err(e) => {
-                                let err = format!("Gagal: {}", e);
-                                self.status_text = err.clone();
-                                self.export_status = err.clone();
-                                self.reel_ui.export_status = err;
+                                let msg = if e.contains("dibatalkan") {
+                                    self.reel_ui.export_progress_pct = 0.0;
+                                    "Ekspor dibatalkan.".to_string()
+                                } else {
+                                    format!("Gagal: {}", e)
+                                };
+                                self.status_text = msg.clone();
+                                self.export_status = msg.clone();
+                                self.reel_ui.export_status = msg;
                             }
                         }
                     }
@@ -1207,6 +1297,28 @@ impl RonaApp {
         );
 
         if self.workspace.is_playing {
+            if self.workspace.find_active_video_clip(cur).is_none() {
+                let ov_clips = self.collect_active_overlay_video_clips(cur);
+                if !ov_clips.is_empty() {
+                    let mut ov_wanted = Vec::with_capacity(ov_clips.len());
+                    for (ov_cid, ov_aid, ov_st, ov_spd) in ov_clips {
+                        if let Some(ov_asset) = self.assets.get(&ov_aid) {
+                            if ov_asset.kind == AssetKind::Video {
+                                ov_wanted.push((
+                                    ov_cid,
+                                    ov_asset.playback_path(self.reel_ui.proxy_mode).to_path_buf(),
+                                    ov_st,
+                                    ov_spd,
+                                ));
+                            }
+                        }
+                    }
+                    let (pw, ph, fps) =
+                        preview_dims_for_canvas(self.workspace.root.canvas.as_ref());
+                    self.preview_worker.sync_streams(ctx, &ov_wanted, fps, pw, ph);
+                }
+            }
+            self.refresh_overlay_video_frames(cur);
             if !self.try_render_transition_pair(ctx, cur) {
                 self.preview_prev_texture = None;
                 self.preview_prev_tex_key = None;
@@ -1239,6 +1351,18 @@ impl RonaApp {
                                                     }
                                                 }
                                             }
+                                        }
+                                    }
+                                }
+                                for (ov_cid, ov_aid, ov_st, ov_spd) in self.collect_active_overlay_video_clips(cur) {
+                                    if let Some(ov_asset) = self.assets.get(&ov_aid) {
+                                        if ov_asset.kind == AssetKind::Video {
+                                            wanted.push((
+                                                ov_cid,
+                                                ov_asset.playback_path(self.reel_ui.proxy_mode).to_path_buf(),
+                                                ov_st,
+                                                ov_spd,
+                                            ));
                                         }
                                     }
                                 }
@@ -1734,6 +1858,9 @@ impl RonaApp {
                 page.name = name;
             }
         }
+        if let Some(script_opt) = actions.set_project_script {
+            self.forma_workspace.root.script = script_opt;
+        }
         if actions.toggle_snap {
             self.forma_workspace.snap_enabled = !self.forma_workspace.snap_enabled;
         }
@@ -2169,6 +2296,7 @@ impl eframe::App for RonaApp {
             d.insert_temp(egui::Id::unique("rona_asset_paths"), Arc::clone(&asset_paths_arc));
             d.insert_temp(egui::Id::unique("rona_preview_rgba"), self.preview_rgba.clone());
             d.insert_temp(egui::Id::unique("rona_raw_preview_frame"), self.raw_preview_frame.clone());
+            d.insert_temp(egui::Id::unique("rona_raw_overlay_frames"), Arc::new(self.raw_overlay_frames.clone()));
             d.insert_temp(egui::Id::unique("rona_raw_transition_pair"), self.raw_transition_pair.clone());
             d.insert_temp(
                 egui::Id::unique("rona_transition_gpu_rendered"),

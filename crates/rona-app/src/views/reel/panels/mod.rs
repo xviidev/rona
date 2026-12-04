@@ -1,3 +1,4 @@
+#[allow(dead_code)]
 pub mod audio;
 pub mod clip;
 pub mod document;

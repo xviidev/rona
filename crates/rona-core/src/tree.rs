@@ -341,6 +341,8 @@ pub struct Rona {
     pub inputs: Vec<InputDef>,
     #[serde(default)]
     pub bindings: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
     #[serde(default)]
     pub fonts: Vec<FontSpec>,
     #[serde(default)]
@@ -366,6 +368,7 @@ impl Rona {
             body,
             inputs: Vec::new(),
             bindings: HashMap::new(),
+            script: None,
             fonts: Vec::new(),
             canvas: None,
             children: Vec::new(),
@@ -375,6 +378,11 @@ impl Rona {
 
     pub fn with_repeat(mut self, repeat: RepeatSpec) -> Self {
         self.repeat = Some(repeat);
+        self
+    }
+
+    pub fn with_script(mut self, script: impl Into<String>) -> Self {
+        self.script = Some(script.into());
         self
     }
 

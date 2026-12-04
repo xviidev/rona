@@ -2,6 +2,7 @@ use rona_core::{BlendMode, MediaFit, RonaPackage};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant, SystemTime};
 use uuid::Uuid;
 use vello::kurbo::{Affine, BezPath};
@@ -127,9 +128,11 @@ impl<V: Clone> LruCache<V> {
 ///
 /// Transient video frames NEVER enter `static_rgba_blobs`, keeping static images/elements hot.
 pub(crate) struct VectorCache {
+    #[cfg(not(target_arch = "wasm32"))]
     rona_pkgs: LruCache<(Instant, Option<SystemTime>, Arc<RonaPackage>)>,
     static_rgba_blobs: LruCache<Blob<u8>>,
     font_blobs: LruCache<Blob<u8>>,
+    #[cfg(not(target_arch = "wasm32"))]
     disk_images: LruCache<(Instant, u64, Option<SystemTime>, Arc<image::DynamicImage>)>,
     bytes_images: LruCache<Arc<image::DynamicImage>>,
     resized_images: LruCache<Arc<Vec<u8>>>,
@@ -147,9 +150,11 @@ impl VectorCache {
             (((m * 1024 * 1024) as f64 * scale) as usize / MOBILE_CACHE_DIVISOR).max(4 * 1024 * 1024)
         };
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
             rona_pkgs: LruCache::new(64, mb(128)),
             static_rgba_blobs: LruCache::new(64, mb(256)),
             font_blobs: LruCache::new(128, mb(64)),
+            #[cfg(not(target_arch = "wasm32"))]
             disk_images: LruCache::new(32, mb(128)),
             bytes_images: LruCache::new(32, mb(128)),
             resized_images: LruCache::new(48, mb(192)),
@@ -158,15 +163,23 @@ impl VectorCache {
     }
 
     pub(crate) fn clear(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
         self.rona_pkgs.clear();
         self.static_rgba_blobs.clear();
         self.font_blobs.clear();
+        #[cfg(not(target_arch = "wasm32"))]
         self.disk_images.clear();
         self.bytes_images.clear();
         self.resized_images.clear();
         self.svg_paths.clear();
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn load_rona(&mut self, _path: &Path) -> Option<Arc<RonaPackage>> {
+        None
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn load_rona(&mut self, path: &Path) -> Option<Arc<RonaPackage>> {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         path.hash(&mut h);
@@ -243,6 +256,12 @@ impl VectorCache {
         Some(parsed)
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn load_image(&mut self, _asset_id: Uuid, _path: &Path) -> Option<Arc<image::DynamicImage>> {
+        None
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn load_image(&mut self, asset_id: Uuid, path: &Path) -> Option<Arc<image::DynamicImage>> {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         asset_id.hash(&mut hasher);

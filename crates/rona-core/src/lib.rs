@@ -1,15 +1,22 @@
 pub mod anim;
+pub mod app;
 pub mod helpers;
 pub mod node;
 pub mod package;
 pub mod presets;
 pub mod render;
+pub mod script;
 pub mod style;
 pub mod tree;
 
 pub use anim::{
     apply_easing, eval_speed_at, has_speed_ramp, integrate_speed_curve, SpeedRampPreset, eval_animation, eval_keyframes, resolve_loop_time, AnimProp, AnimValue,
     EasingKind, EvalTransform, Keyframe, LoopMode, MotionPreset, MotionPresetKind, RonaAnimation,
+};
+pub use app::{
+    resolve_app_asset, validate_app_package, validate_app_request, AppDisplayMode, AppIpcError,
+    AppIpcRequest, AppIpcResponse, AppPermission, AppSpec, AppWindowSpec, DEFAULT_APP_ENTRY,
+    RONA_BRIDGE_SHIM_JS,
 };
 pub use helpers::{
     build_caption_clips_from_words, new_circle_layer, new_element_layer, new_image_layer, new_page,
@@ -31,6 +38,11 @@ pub use render::{
     evaluate_batch, evaluate_rona, evaluate_rona_with_duration, evaluate_rona_with_input_defs, evaluate_rona_with_packages,
     interpolate_template, AudioMixItem, RenderItem, RenderPlan, ResolvedCanvasBackground,
     ResolvedMask, ResolvedNodeBody, ResolvedTextDoc, ResolvedTextSpan,
+};
+pub use script::{
+    eval_expr, eval_expr_with_host, eval_script, eval_script_with_host, DocumentScriptHost,
+    EmptyScriptHost, ScriptDocInfo, ScriptError, ScriptHost, ScriptLimits, ScriptMediaInfo,
+    ScriptNodeInfo, ScriptOutput, ScriptProgram, ScriptValue,
 };
 pub use serde_json;
 pub use style::{

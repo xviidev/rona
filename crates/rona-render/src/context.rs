@@ -110,8 +110,24 @@ pub struct RenderContext {
 
 impl RenderContext {
     /// Creates an isolated headless `RenderContext` (for export, Forma batch, MCP, CI).
+    /// On `wasm32` / WebGPU, use [`RenderContext::new_headless_async`] or [`RenderContext::from_wgpu`].
     pub fn new_headless(config: RenderConfig) -> Result<Self, RenderError> {
         let engine = GpuEngine::new_headless().map_err(RenderError::GpuUnavailable)?;
+        let cache = VectorCache::new(config.cache_budget_bytes);
+        Ok(Self {
+            engine,
+            fonts: FontRegistry::new(),
+            cache,
+            config,
+            export_slot: 0,
+        })
+    }
+
+    /// Asynchronously creates an isolated headless `RenderContext` (WebGPU/WASM, async runtimes, Android).
+    pub async fn new_headless_async(config: RenderConfig) -> Result<Self, RenderError> {
+        let engine = GpuEngine::new_headless_async()
+            .await
+            .map_err(RenderError::GpuUnavailable)?;
         let cache = VectorCache::new(config.cache_budget_bytes);
         Ok(Self {
             engine,

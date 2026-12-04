@@ -45,6 +45,11 @@ const SECTIONS: &[SectionItem] = &[
         icon: Icon::Folder,
     },
     SectionItem {
+        id: FormaSection::Script,
+        label: "Skrip",
+        icon: Icon::Code,
+    },
+    SectionItem {
         id: FormaSection::Export,
         label: "Ekspor",
         icon: Icon::Upload,

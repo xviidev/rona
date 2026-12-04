@@ -28,6 +28,7 @@ pub enum RonaTarget {
     Still,
     Spark,
     Relay,
+    App,
 }
 
 /// Metadata tingkat paket untuk file `.rona` (Rona File).
@@ -54,6 +55,9 @@ pub struct RonaManifest {
     pub canvas: CanvasSpec,
     #[serde(default)]
     pub duration: Option<f64>,
+    /// Spesifikasi khusus untuk paket `.rona` bertipe `App` (bundel web + izin capability).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<crate::app::AppSpec>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -77,6 +81,7 @@ impl RonaManifest {
             targets: Vec::new(),
             canvas: root.canvas.clone().unwrap_or_default(),
             duration: root.timing.duration.or_else(|| root.effective_duration()),
+            app: None,
             created_at: now,
             updated_at: now,
         }
@@ -90,6 +95,11 @@ impl RonaManifest {
 
     pub fn with_targets(mut self, targets: impl IntoIterator<Item = RonaTarget>) -> Self {
         self.targets = targets.into_iter().collect();
+        self
+    }
+
+    pub fn with_app(mut self, app: crate::app::AppSpec) -> Self {
+        self.app = Some(app);
         self
     }
 }

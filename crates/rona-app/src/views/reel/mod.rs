@@ -184,7 +184,7 @@ pub fn show(
     }
 
     // 1. Header Commandbar
-    header::show(ui, workspace, status_text, export_status, is_exporting, ui_state.export_progress_pct, &mut actions);
+    header::show(ui, workspace, status_text, export_status, is_exporting, ui_state, &mut actions);
 
     // 2. Dock Rail & Left Tool Panel mentok sampai bawah
     dock::show(ui, ui_state);
@@ -230,6 +230,9 @@ pub fn show(
                 &mut actions,
             );
         });
+
+    // 6. Pop-up / Modal Ekspor Video (opsi ekspor + loading tipis + tombol Batal)
+    panels::export::show_modal(ui.ctx(), ui_state, workspace, is_exporting, &mut actions);
 
     actions
 }

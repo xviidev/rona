@@ -7,7 +7,6 @@ pub enum ButtonSize {
     Small,
     #[default]
     Medium,
-    #[allow(dead_code)]
     Large,
 }
 
@@ -51,7 +50,6 @@ fn apply_clean_visuals(
     widgets.active.bg_stroke = Stroke::NONE;
 }
 
-#[allow(dead_code)]
 pub fn primary_button(ui: &mut egui::Ui, label: &str, size: ButtonSize) -> egui::Response {
     let (height, _, font_size, padding) = size.text_metrics();
     ui.scope(|ui| {
@@ -65,6 +63,64 @@ pub fn primary_button(ui: &mut egui::Ui, label: &str, size: ButtonSize) -> egui:
         let btn = egui::Button::new(
             RichText::new(label)
                 .color(theme::PRIMARY_FOREGROUND)
+                .size(font_size)
+                .strong(),
+        )
+        .min_size(Vec2::new(0.0, height))
+        .corner_radius(CornerRadius::same(theme::RADIUS_MD));
+        ui.add(btn)
+    })
+    .inner
+}
+
+
+pub fn secondary_button(ui: &mut egui::Ui, label: &str, size: ButtonSize) -> egui::Response {
+    let (height, _, font_size, padding) = size.text_metrics();
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = padding;
+        let w = &mut ui.visuals_mut().widgets;
+        w.inactive.bg_fill = theme::CARD;
+        w.inactive.weak_bg_fill = theme::CARD;
+        w.inactive.bg_stroke = Stroke::new(1.0, theme::BORDER);
+        w.hovered.bg_fill = theme::CARD_HOVER;
+        w.hovered.weak_bg_fill = theme::CARD_HOVER;
+        w.hovered.bg_stroke = Stroke::new(1.0, theme::BORDER);
+        w.active.bg_fill = theme::ACCENT_ACTIVE;
+        w.active.weak_bg_fill = theme::ACCENT_ACTIVE;
+        w.active.bg_stroke = Stroke::new(1.0, theme::BORDER);
+        let btn = egui::Button::new(
+            RichText::new(label)
+                .color(theme::FOREGROUND)
+                .size(font_size),
+        )
+        .min_size(Vec2::new(0.0, height))
+        .corner_radius(CornerRadius::same(theme::RADIUS_MD));
+        ui.add(btn)
+    })
+    .inner
+}
+
+pub fn danger_button(ui: &mut egui::Ui, label: &str, size: ButtonSize) -> egui::Response {
+    let (height, _, font_size, padding) = size.text_metrics();
+    let bg = Color32::from_rgb(86, 30, 35);
+    let hover = Color32::from_rgb(116, 38, 45);
+    let fg = Color32::from_rgb(255, 220, 224);
+    let border = Color32::from_rgb(148, 52, 60);
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = padding;
+        let w = &mut ui.visuals_mut().widgets;
+        w.inactive.bg_fill = bg;
+        w.inactive.weak_bg_fill = bg;
+        w.inactive.bg_stroke = Stroke::new(1.0, border);
+        w.hovered.bg_fill = hover;
+        w.hovered.weak_bg_fill = hover;
+        w.hovered.bg_stroke = Stroke::new(1.0, border);
+        w.active.bg_fill = hover;
+        w.active.weak_bg_fill = hover;
+        w.active.bg_stroke = Stroke::new(1.0, border);
+        let btn = egui::Button::new(
+            RichText::new(label)
+                .color(fg)
                 .size(font_size)
                 .strong(),
         )

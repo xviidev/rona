@@ -35,19 +35,14 @@ const SECTIONS: &[SectionItem] = &[
         icon: Icon::Type,
     },
     SectionItem {
-        id: DockSection::Audio,
-        label: "Audio",
-        icon: Icon::Music,
-    },
-    SectionItem {
         id: DockSection::Document,
         label: "Dokumen",
-        icon: Icon::Settings,
+        icon: Icon::FileText,
     },
     SectionItem {
-        id: DockSection::Export,
-        label: "Ekspor",
-        icon: Icon::Upload,
+        id: DockSection::Script,
+        label: "Skrip",
+        icon: Icon::Code,
     },
 ];
 

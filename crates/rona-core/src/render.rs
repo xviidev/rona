@@ -509,7 +509,7 @@ pub fn interpolate_template(text: &str, inputs: &HashMap<String, Value>) -> Stri
                 .get(inner.trim())
                 .map(|v| to_title_case(&format_input_value(v)))
         } else {
-            inputs.get(expr).map(format_input_value)
+            inputs.get(expr).map(format_input_value).or_else(|| crate::script::eval_template_expr(expr, inputs))
         };
 
         if let Some(val) = replaced {
@@ -595,13 +595,16 @@ fn evaluate_rona_inner(
     let mut items = Vec::new();
     let mut audio_items = Vec::new();
     let mut blur_animated_nodes = HashSet::new();
+    let root_duration = duration_override
+        .or(root.timing.duration)
+        .or_else(|| root.effective_duration());
+    crate::script::apply_root_script(root, time, root_duration, &mut merged_inputs);
+
     let root_ctx = ParentCtx {
         matrix: Mat2D::identity(),
         opacity: 1.0,
         z_base: 0,
-        duration: duration_override
-            .or(root.timing.duration)
-            .or_else(|| root.effective_duration()),
+        duration: root_duration,
         muted: false,
         canvas_size: None,
         clip_left: 0.0,
@@ -1592,6 +1595,7 @@ fn resolve_binding_f32(
         .get(input_name)
         .and_then(Value::as_f64)
         .map(|n| n as f32)
+        .or_else(|| crate::script::eval_binding_f32(input_name, inputs))
 }
 
 fn resolve_binding_bool(
@@ -1600,7 +1604,10 @@ fn resolve_binding_bool(
     prop: &str,
 ) -> Option<bool> {
     let input_name = bindings.get(prop)?;
-    inputs.get(input_name).and_then(Value::as_bool)
+    inputs
+        .get(input_name)
+        .and_then(Value::as_bool)
+        .or_else(|| crate::script::eval_binding_bool(input_name, inputs))
 }
 
 fn apply_node_bindings(

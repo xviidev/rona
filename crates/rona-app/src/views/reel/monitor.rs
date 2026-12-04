@@ -72,6 +72,8 @@ fn cached_workspace_font_bytes(workspace: &ReelWorkspace) -> Vec<Arc<Vec<u8>>> {
         .collect()
 }
 
+type RawOverlayFramesMap = HashMap<uuid::Uuid, (u32, u32, u32, u32, Arc<Vec<u8>>)>;
+
 struct MonitorPreviewFrameProvider {
     asset_id: uuid::Uuid,
     rgba: Arc<Vec<u8>>,
@@ -82,6 +84,22 @@ struct MonitorPreviewFrameProvider {
     content_w: u32,
     content_h: u32,
     transition_pair: Option<(uuid::Uuid, uuid::Uuid, u32, u32, Arc<Vec<u8>>, Arc<Vec<u8>>)>,
+    overlay_frames: Arc<RawOverlayFramesMap>,
+}
+
+impl MonitorPreviewFrameProvider {
+    fn resolve_source(
+        &self,
+        asset_id: uuid::Uuid,
+    ) -> Option<(u32, u32, u32, u32, &Arc<Vec<u8>>)> {
+        if asset_id == self.asset_id && !self.rgba.is_empty() {
+            return Some((self.w, self.h, self.content_w, self.content_h, &self.rgba));
+        }
+        self.overlay_frames
+            .get(&asset_id)
+            .filter(|(_, _, _, _, buf)| !buf.is_empty())
+            .map(|(w, h, cw, ch, buf)| (*w, *h, *cw, *ch, buf))
+    }
 }
 
 impl rona_render::FrameProvider for MonitorPreviewFrameProvider {
@@ -92,7 +110,7 @@ impl rona_render::FrameProvider for MonitorPreviewFrameProvider {
         _width: u32,
         _height: u32,
     ) -> Option<Arc<Vec<u8>>> {
-        (asset_id == self.asset_id).then(|| Arc::clone(&self.rgba))
+        self.resolve_source(asset_id).map(|(_, _, _, _, buf)| Arc::clone(buf))
     }
 
     fn sample_video_frame_fit(
@@ -103,25 +121,23 @@ impl rona_render::FrameProvider for MonitorPreviewFrameProvider {
         height: u32,
         fit: rona_core::MediaFit,
     ) -> Option<Arc<Vec<u8>>> {
-        if asset_id != self.asset_id {
+        let (src_w_u32, src_h_u32, content_w, content_h, src_rgba) = self.resolve_source(asset_id)?;
+        let sw_u = src_w_u32.max(1) as usize;
+        let sh_u = src_h_u32.max(1) as usize;
+        if src_rgba.len() < sw_u * sh_u * 4 {
             return None;
         }
-        let sw_u = self.w.max(1) as usize;
-        let sh_u = self.h.max(1) as usize;
-        if self.rgba.len() < sw_u * sh_u * 4 {
-            return None;
-        }
-        if width == self.w
-            && height == self.h
+        if width == src_w_u32
+            && height == src_h_u32
             && matches!(fit, rona_core::MediaFit::Contain)
         {
-            return Some(Arc::clone(&self.rgba));
+            return Some(Arc::clone(src_rgba));
         }
 
         // Ambil sub-area aktif (tanpa letterbox padding dari decoder) agar Cover/Fill/None akurat
-        let (act_x, act_y, act_w, act_h) = if self.content_w > 0 && self.content_h > 0 {
-            let mw = self.content_w as f32;
-            let mh = self.content_h as f32;
+        let (act_x, act_y, act_w, act_h) = if content_w > 0 && content_h > 0 {
+            let mw = content_w as f32;
+            let mh = content_h as f32;
             let fit_s = (sw_u as f32 / mw).min(sh_u as f32 / mh);
             let aw = (mw * fit_s).round().clamp(2.0, sw_u as f32) as usize;
             let ah = (mh * fit_s).round().clamp(2.0, sh_u as f32) as usize;
@@ -146,13 +162,13 @@ impl rona_render::FrameProvider for MonitorPreviewFrameProvider {
                 )
             }
             rona_core::MediaFit::None => {
-                let nat_w = if self.content_w > 0 {
-                    self.content_w as f32
+                let nat_w = if content_w > 0 {
+                    content_w as f32
                 } else {
                     src_w
                 };
-                let nat_h = if self.content_h > 0 {
-                    self.content_h as f32
+                let nat_h = if content_h > 0 {
+                    content_h as f32
                 } else {
                     src_h
                 };
@@ -193,7 +209,7 @@ impl rona_render::FrameProvider for MonitorPreviewFrameProvider {
                 let src_col = act_x + sx as usize;
                 let si = (src_row * sw_u + src_col) * 4;
                 let di = (y * dw + x) * 4;
-                out[di..di + 4].copy_from_slice(&self.rgba[si..si + 4]);
+                out[di..di + 4].copy_from_slice(&src_rgba[si..si + 4]);
             }
         }
         Some(Arc::new(out))
@@ -426,6 +442,12 @@ pub fn show(
             )>>(egui::Id::unique("rona_raw_transition_pair"))
         })
         .flatten();
+    let raw_overlay_frames: Arc<RawOverlayFramesMap> = ui
+        .ctx()
+        .data(|d| {
+            d.get_temp::<Arc<RawOverlayFramesMap>>(egui::Id::unique("rona_raw_overlay_frames"))
+        })
+        .unwrap_or_else(|| Arc::new(HashMap::new()));
     let transition_gpu_rendered: bool = ui
         .ctx()
         .data(|d| d.get_temp::<bool>(egui::Id::unique("rona_transition_gpu_rendered")))
@@ -512,6 +534,14 @@ pub fn show(
                 ch.hash(&mut uh);
                 (Arc::as_ptr(prgba) as usize).hash(&mut uh);
             }
+            for (oaid, (opw, oph, ocw, och, ref orgba)) in raw_overlay_frames.iter() {
+                oaid.hash(&mut uh);
+                opw.hash(&mut uh);
+                oph.hash(&mut uh);
+                ocw.hash(&mut uh);
+                och.hash(&mut uh);
+                (Arc::as_ptr(orgba) as usize).hash(&mut uh);
+            }
             if let Some((ca_id, cb_id, tpw, tph, ref ba, ref bb)) = raw_transition_pair_opt {
                 ca_id.hash(&mut uh);
                 cb_id.hash(&mut uh);
@@ -571,25 +601,22 @@ pub fn show(
                     let plan = workspace.evaluate_at(workspace.current_time);
                     let font_bufs = cached_workspace_font_bytes(workspace);
                     let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
-                    let mut frame_prov = if raw_preview_opt.is_some() || raw_transition_pair_opt.is_some() {
-                        let (aid, pw, ph, cw, ch, rgba) = raw_preview_opt
-                            .as_ref()
-                            .map(|(a, w, h, cw, ch, buf)| (*a, *w, *h, *cw, *ch, Arc::clone(buf)))
-                            .unwrap_or_else(|| (uuid::Uuid::nil(), 1, 1, 1, 1, Arc::new(Vec::new())));
-                        Some(MonitorPreviewFrameProvider {
-                            asset_id: aid,
-                            doc_w: doc_w_f as u32,
-                            doc_h: doc_h_f as u32,
-                            w: pw,
-                            h: ph,
-                            content_w: cw,
-                            content_h: ch,
-                            rgba,
-                            transition_pair: raw_transition_pair_opt.clone(),
-                        })
-                    } else {
-                        None
-                    };
+                    let (aid, pw, ph, cw, ch, rgba) = raw_preview_opt
+                        .as_ref()
+                        .map(|(a, w, h, cw, ch, buf)| (*a, *w, *h, *cw, *ch, Arc::clone(buf)))
+                        .unwrap_or_else(|| (uuid::Uuid::nil(), 1, 1, 1, 1, Arc::new(Vec::new())));
+                    let mut frame_prov = Some(MonitorPreviewFrameProvider {
+                        asset_id: aid,
+                        doc_w: doc_w_f as u32,
+                        doc_h: doc_h_f as u32,
+                        w: pw,
+                        h: ph,
+                        content_w: cw,
+                        content_h: ch,
+                        rgba,
+                        transition_pair: raw_transition_pair_opt.clone(),
+                        overlay_frames: Arc::clone(&raw_overlay_frames),
+                    });
                     let bg_override = if plan.background.is_some() {
                         None
                     } else {

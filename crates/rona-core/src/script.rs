@@ -1,0 +1,3533 @@
+//! Rona Mini DSL — sandboxed, 100% pure-Rust scripting & expression engine di dalam `rona-core`.
+//!
+//! Dirancang ringan, deterministik, dan lintas platform (Windows, Linux, macOS, Android, WASM)
+//! tanpa dependensi eksternal maupun perubahan pada `rona-render`.
+//! Lihat `crates/rona-core/dsl.md` untuk dokumentasi lengkap sintaks, tipe data, fungsi bawaan,
+//! dan API `rona.*`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+
+use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
+use serde_json::Value;
+
+use crate::style::{format_rgba_hex, lerp_hex_color};
+use crate::{AssetKind, Rona, RonaBody, SharedAsset};
+
+/// Batas keamanan sandbox agar skrip tidak dapat menyebabkan loop tak berujung atau stack overflow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScriptLimits {
+    pub max_steps: usize,
+    pub max_loop_iters: usize,
+    pub max_depth: usize,
+}
+
+impl Default for ScriptLimits {
+    fn default() -> Self {
+        Self {
+            max_steps: 20_000,
+            max_loop_iters: 2_000,
+            max_depth: 32,
+        }
+    }
+}
+
+/// Nilai runtime di dalam Rona Mini DSL (6 tipe data: Number, String, Bool, Null, List, Map).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScriptValue {
+    Number(f64),
+    String(String),
+    Bool(bool),
+    Null,
+    List(Vec<ScriptValue>),
+    Map(BTreeMap<String, ScriptValue>),
+}
+
+impl ScriptValue {
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Self::Number(_) => "number",
+            Self::String(_) => "string",
+            Self::Bool(_) => "boolean",
+            Self::Null => "null",
+            Self::List(_) => "list",
+            Self::Map(_) => "map",
+        }
+    }
+
+    pub fn is_truthy(&self) -> bool {
+        match self {
+            Self::Bool(b) => *b,
+            Self::Null => false,
+            Self::Number(n) => *n != 0.0 && !n.is_nan(),
+            Self::String(s) => !s.is_empty(),
+            Self::List(v) => !v.is_empty(),
+            Self::Map(m) => !m.is_empty(),
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Number(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn to_display_string(&self) -> String {
+        match self {
+            Self::Null => "null".to_string(),
+            Self::Bool(b) => b.to_string(),
+            Self::Number(n) => {
+                if n.fract() == 0.0 && n.abs() < 1e15 {
+                    format!("{}", *n as i64)
+                } else {
+                    format!("{n}")
+                }
+            }
+            Self::String(s) => s.clone(),
+            Self::List(items) => {
+                let parts: Vec<String> = items.iter().map(|v| v.to_display_string()).collect();
+                format!("[{}]", parts.join(", "))
+            }
+            Self::Map(map) => {
+                let parts: Vec<String> = map
+                    .iter()
+                    .map(|(k, v)| format!("{k}: {}", v.to_display_string()))
+                    .collect();
+                format!("{{{}}}", parts.join(", "))
+            }
+        }
+    }
+
+    pub fn from_json(v: &Value) -> Self {
+        match v {
+            Value::Null => Self::Null,
+            Value::Bool(b) => Self::Bool(*b),
+            Value::Number(n) => Self::Number(n.as_f64().unwrap_or(0.0)),
+            Value::String(s) => Self::String(s.clone()),
+            Value::Array(arr) => Self::List(arr.iter().map(Self::from_json).collect()),
+            Value::Object(obj) => {
+                let mut map = BTreeMap::new();
+                for (k, val) in obj {
+                    map.insert(k.clone(), Self::from_json(val));
+                }
+                Self::Map(map)
+            }
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        match self {
+            Self::Null => Value::Null,
+            Self::Bool(b) => Value::Bool(*b),
+            Self::Number(n) => {
+                if n.fract() == 0.0 && n.is_finite() && n.abs() < 1e15 {
+                    Value::Number(serde_json::Number::from(*n as i64))
+                } else {
+                    serde_json::Number::from_f64(*n)
+                        .map(Value::Number)
+                        .unwrap_or(Value::Null)
+                }
+            }
+            Self::String(s) => Value::String(s.clone()),
+            Self::List(items) => Value::Array(items.iter().map(Self::to_json).collect()),
+            Self::Map(map) => {
+                let mut obj = serde_json::Map::new();
+                for (k, v) in map {
+                    obj.insert(k.clone(), v.to_json());
+                }
+                Value::Object(obj)
+            }
+        }
+    }
+}
+
+/// Error saat lexing, parsing, atau eksekusi Rona Mini DSL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptError {
+    pub message: String,
+    pub line: usize,
+    pub col: usize,
+}
+
+impl ScriptError {
+    pub fn new(message: impl Into<String>, line: usize, col: usize) -> Self {
+        Self {
+            message: message.into(),
+            line,
+            col,
+        }
+    }
+
+    fn runtime(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            line: 0,
+            col: 0,
+        }
+    }
+}
+
+impl fmt::Display for ScriptError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.line > 0 {
+            write!(f, "[baris {}, kolom {}] {}", self.line, self.col, self.message)
+        } else {
+            write!(f, "{}", self.message)
+        }
+    }
+}
+
+impl std::error::Error for ScriptError {}
+
+/// Snapshot metadata media read-only untuk `rona.media()`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptMediaInfo {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub duration: Option<f64>,
+}
+
+impl ScriptMediaInfo {
+    pub fn from_shared_asset(asset: &SharedAsset) -> Self {
+        let kind = match asset.kind {
+            AssetKind::Image => "image",
+            AssetKind::Video => "video",
+            AssetKind::Audio => "audio",
+            AssetKind::Font => "font",
+        };
+        Self {
+            id: asset.id.to_string(),
+            name: asset.name.clone(),
+            kind: kind.to_string(),
+            width: asset.width,
+            height: asset.height,
+            duration: asset.duration_seconds,
+        }
+    }
+
+    pub fn to_script_value(&self) -> ScriptValue {
+        let mut map = BTreeMap::new();
+        map.insert("id".to_string(), ScriptValue::String(self.id.clone()));
+        map.insert("name".to_string(), ScriptValue::String(self.name.clone()));
+        map.insert("kind".to_string(), ScriptValue::String(self.kind.clone()));
+        map.insert(
+            "width".to_string(),
+            self.width
+                .map(|w| ScriptValue::Number(w as f64))
+                .unwrap_or(ScriptValue::Null),
+        );
+        map.insert(
+            "height".to_string(),
+            self.height
+                .map(|h| ScriptValue::Number(h as f64))
+                .unwrap_or(ScriptValue::Null),
+        );
+        map.insert(
+            "duration".to_string(),
+            self.duration
+                .map(ScriptValue::Number)
+                .unwrap_or(ScriptValue::Null),
+        );
+        ScriptValue::Map(map)
+    }
+}
+
+/// Snapshot metadata dokumen read-only untuk `rona.doc()`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptDocInfo {
+    pub width: f64,
+    pub height: f64,
+    pub duration: f64,
+    pub fps: f64,
+    pub title: String,
+}
+
+impl Default for ScriptDocInfo {
+    fn default() -> Self {
+        Self {
+            width: 1920.0,
+            height: 1080.0,
+            duration: 0.0,
+            fps: 30.0,
+            title: String::new(),
+        }
+    }
+}
+
+impl ScriptDocInfo {
+    pub fn to_script_value(&self) -> ScriptValue {
+        let mut map = BTreeMap::new();
+        map.insert("width".to_string(), ScriptValue::Number(self.width));
+        map.insert("height".to_string(), ScriptValue::Number(self.height));
+        map.insert("duration".to_string(), ScriptValue::Number(self.duration));
+        map.insert("fps".to_string(), ScriptValue::Number(self.fps));
+        map.insert("title".to_string(), ScriptValue::String(self.title.clone()));
+        ScriptValue::Map(map)
+    }
+}
+
+/// Snapshot metadata node read-only untuk `rona.node(id_or_name)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptNodeInfo {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub scale_x: f64,
+    pub scale_y: f64,
+    pub rotation: f64,
+    pub start: f64,
+    pub duration: Option<f64>,
+    pub visible: bool,
+    pub locked: bool,
+    pub opacity: f64,
+    pub text: Option<String>,
+    pub fill: Option<String>,
+    pub asset_id: Option<String>,
+    pub children_count: usize,
+}
+
+impl ScriptNodeInfo {
+    pub fn to_script_value(&self) -> ScriptValue {
+        let mut map = BTreeMap::new();
+        map.insert("id".to_string(), ScriptValue::String(self.id.clone()));
+        map.insert("name".to_string(), ScriptValue::String(self.name.clone()));
+        map.insert("kind".to_string(), ScriptValue::String(self.kind.clone()));
+        map.insert("x".to_string(), ScriptValue::Number(self.x));
+        map.insert("y".to_string(), ScriptValue::Number(self.y));
+        map.insert("width".to_string(), ScriptValue::Number(self.width));
+        map.insert("height".to_string(), ScriptValue::Number(self.height));
+        map.insert("scale_x".to_string(), ScriptValue::Number(self.scale_x));
+        map.insert("scale_y".to_string(), ScriptValue::Number(self.scale_y));
+        map.insert("rotation".to_string(), ScriptValue::Number(self.rotation));
+        map.insert("start".to_string(), ScriptValue::Number(self.start));
+        map.insert(
+            "duration".to_string(),
+            self.duration
+                .map(ScriptValue::Number)
+                .unwrap_or(ScriptValue::Null),
+        );
+        map.insert("visible".to_string(), ScriptValue::Bool(self.visible));
+        map.insert("locked".to_string(), ScriptValue::Bool(self.locked));
+        map.insert("opacity".to_string(), ScriptValue::Number(self.opacity));
+        map.insert(
+            "text".to_string(),
+            self.text
+                .clone()
+                .map(ScriptValue::String)
+                .unwrap_or(ScriptValue::Null),
+        );
+        map.insert(
+            "fill".to_string(),
+            self.fill
+                .clone()
+                .map(ScriptValue::String)
+                .unwrap_or(ScriptValue::Null),
+        );
+        map.insert(
+            "asset_id".to_string(),
+            self.asset_id
+                .clone()
+                .map(ScriptValue::String)
+                .unwrap_or(ScriptValue::Null),
+        );
+        map.insert(
+            "children_count".to_string(),
+            ScriptValue::Number(self.children_count as f64),
+        );
+        ScriptValue::Map(map)
+    }
+}
+
+/// Trait provider read-only untuk API `rona.*` di dalam skrip.
+///
+/// Implementasi default (`DocumentScriptHost`) membaca langsung dari pohon `Rona`,
+/// sementara aplikasi seperti `rona-app` atau `rona-reel` dapat menyuntikkan daftar
+/// media proyek aktif tanpa mengubah `rona-render`.
+pub trait ScriptHost {
+    fn media(&self, kind: Option<&str>) -> Vec<ScriptMediaInfo> {
+        let _ = kind;
+        Vec::new()
+    }
+
+    fn doc(&self) -> ScriptDocInfo {
+        ScriptDocInfo::default()
+    }
+
+    fn node(&self, id_or_name: &str) -> Option<ScriptNodeInfo> {
+        let _ = id_or_name;
+        None
+    }
+
+    fn inputs(&self) -> HashMap<String, Value> {
+        HashMap::new()
+    }
+}
+
+/// Host kosong untuk evaluasi skrip/ekspresi mandiri tanpa dokumen.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct EmptyScriptHost;
+
+impl ScriptHost for EmptyScriptHost {}
+
+/// Host read-only bawaan yang dibangun dari pohon `Rona` (dan opsional daftar media tambahan).
+#[derive(Debug, Clone)]
+pub struct DocumentScriptHost {
+    doc_info: ScriptDocInfo,
+    media_list: Vec<ScriptMediaInfo>,
+    nodes_by_id: HashMap<String, ScriptNodeInfo>,
+    nodes_by_name: HashMap<String, ScriptNodeInfo>,
+    inputs_snapshot: HashMap<String, Value>,
+}
+
+impl DocumentScriptHost {
+    pub fn from_rona(
+        root: &Rona,
+        duration: f64,
+        inputs: &HashMap<String, Value>,
+        extra_media: &[ScriptMediaInfo],
+    ) -> Self {
+        let canvas = root.canvas.clone().unwrap_or_default();
+        let doc_info = ScriptDocInfo {
+            width: canvas.width as f64,
+            height: canvas.height as f64,
+            duration,
+            fps: canvas.fps as f64,
+            title: root.name.clone(),
+        };
+
+        let mut media_list: Vec<ScriptMediaInfo> = extra_media.to_vec();
+        let mut seen_ids: std::collections::HashSet<String> =
+            media_list.iter().map(|m| m.id.clone()).collect();
+        let mut nodes_by_id = HashMap::new();
+        let mut nodes_by_name = HashMap::new();
+
+        collect_host_info(
+            root,
+            &mut media_list,
+            &mut seen_ids,
+            &mut nodes_by_id,
+            &mut nodes_by_name,
+        );
+
+        Self {
+            doc_info,
+            media_list,
+            nodes_by_id,
+            nodes_by_name,
+            inputs_snapshot: inputs.clone(),
+        }
+    }
+}
+
+fn collect_host_info(
+    node: &Rona,
+    media_list: &mut Vec<ScriptMediaInfo>,
+    seen_ids: &mut std::collections::HashSet<String>,
+    nodes_by_id: &mut HashMap<String, ScriptNodeInfo>,
+    nodes_by_name: &mut HashMap<String, ScriptNodeInfo>,
+) {
+    let (bw, bh) = match &node.body {
+        RonaBody::Rect { width, height, .. }
+        | RonaBody::Image { width, height, .. }
+        | RonaBody::Video { width, height, .. } => (*width as f64, *height as f64),
+        RonaBody::Circle { radius, .. } | RonaBody::Polygon { radius, .. } => {
+            ((*radius * 2.0) as f64, (*radius * 2.0) as f64)
+        }
+        RonaBody::Ellipse { rx, ry, .. } => ((*rx * 2.0) as f64, (*ry * 2.0) as f64),
+        _ => (
+            node.placement.width.unwrap_or(0.0) as f64,
+            node.placement.height.unwrap_or(0.0) as f64,
+        ),
+    };
+
+    let kind_str = serde_json::to_value(&node.kind)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| format!("{:?}", node.kind).to_ascii_lowercase());
+    let text_val = match &node.body {
+        RonaBody::Text(doc) => Some(
+            doc.spans
+                .iter()
+                .map(|sp| sp.text.fallback().as_str())
+                .collect::<String>(),
+        ),
+        _ => None,
+    };
+    let fill_val = match &node.body {
+        RonaBody::Text(doc) => Some(doc.fill.primary_hex().to_string()),
+        RonaBody::Rect { fill, .. }
+        | RonaBody::Circle { fill, .. }
+        | RonaBody::Ellipse { fill, .. }
+        | RonaBody::Polygon { fill, .. }
+        | RonaBody::Path { fill, .. } => fill
+            .as_ref()
+            .map(|b| b.fallback().primary_hex().to_string()),
+        _ => None,
+    };
+    let asset_id_val = match &node.body {
+        RonaBody::Image { asset_id, .. }
+        | RonaBody::Video { asset_id, .. }
+        | RonaBody::Audio { asset_id, .. } => asset_id.map(|id| id.to_string()),
+        _ => None,
+    };
+
+    let info = ScriptNodeInfo {
+        id: node.id.to_string(),
+        name: node.name.clone(),
+        kind: kind_str,
+        x: node.placement.x as f64,
+        y: node.placement.y as f64,
+        width: bw,
+        height: bh,
+        scale_x: node.placement.scale_x as f64,
+        scale_y: node.placement.scale_y as f64,
+        rotation: node.placement.rotation_deg as f64,
+        start: node.timing.start,
+        duration: node.timing.duration,
+        visible: node.timing.visible,
+        locked: node.timing.locked,
+        opacity: node.style.opacity as f64,
+        text: text_val,
+        fill: fill_val,
+        asset_id: asset_id_val,
+        children_count: node.children.len(),
+    };
+    nodes_by_id.insert(info.id.clone(), info.clone());
+    nodes_by_name.entry(info.name.clone()).or_insert(info);
+
+    match &node.body {
+        RonaBody::Image {
+            asset_id: Some(aid),
+            width,
+            height,
+            ..
+        } => {
+            let id = aid.to_string();
+            if seen_ids.insert(id.clone()) {
+                media_list.push(ScriptMediaInfo {
+                    id,
+                    name: node.name.clone(),
+                    kind: "image".to_string(),
+                    width: Some(*width as u32),
+                    height: Some(*height as u32),
+                    duration: None,
+                });
+            }
+        }
+        RonaBody::Video {
+            asset_id: Some(aid),
+            width,
+            height,
+            ..
+        } => {
+            let id = aid.to_string();
+            if seen_ids.insert(id.clone()) {
+                media_list.push(ScriptMediaInfo {
+                    id,
+                    name: node.name.clone(),
+                    kind: "video".to_string(),
+                    width: Some(*width as u32),
+                    height: Some(*height as u32),
+                    duration: node.timing.duration,
+                });
+            }
+        }
+        RonaBody::Audio {
+            asset_id: Some(aid),
+            ..
+        } => {
+            let id = aid.to_string();
+            if seen_ids.insert(id.clone()) {
+                media_list.push(ScriptMediaInfo {
+                    id,
+                    name: node.name.clone(),
+                    kind: "audio".to_string(),
+                    width: None,
+                    height: None,
+                    duration: node.timing.duration,
+                });
+            }
+        }
+        _ => {}
+    }
+
+    for child in &node.children {
+        collect_host_info(child, media_list, seen_ids, nodes_by_id, nodes_by_name);
+    }
+}
+
+impl ScriptHost for DocumentScriptHost {
+    fn media(&self, kind: Option<&str>) -> Vec<ScriptMediaInfo> {
+        match kind {
+            Some(k) => {
+                let k_low = k.to_ascii_lowercase();
+                self.media_list
+                    .iter()
+                    .filter(|m| m.kind.eq_ignore_ascii_case(&k_low))
+                    .cloned()
+                    .collect()
+            }
+            None => self.media_list.clone(),
+        }
+    }
+
+    fn doc(&self) -> ScriptDocInfo {
+        self.doc_info.clone()
+    }
+
+    fn node(&self, id_or_name: &str) -> Option<ScriptNodeInfo> {
+        self.nodes_by_id
+            .get(id_or_name)
+            .or_else(|| self.nodes_by_name.get(id_or_name))
+            .cloned()
+    }
+
+    fn inputs(&self) -> HashMap<String, Value> {
+        self.inputs_snapshot.clone()
+    }
+}
+
+/// Hasil eksekusi skrip: semua variabel top-level (dalam format JSON) + nilai ekspresi terakhir.
+#[derive(Debug, Clone)]
+pub struct ScriptOutput {
+    pub vars: HashMap<String, Value>,
+    pub value: ScriptValue,
+}
+
+// ---------------------------------------------------------------------------
+// Lexer
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+enum TokenKind {
+    Number(f64),
+    String(String),
+    Ident(String),
+    // Keywords
+    Var,
+    Fn,
+    Return,
+    If,
+    Else,
+    For,
+    In,
+    While,
+    Break,
+    Continue,
+    True,
+    False,
+    Null,
+    And,
+    Or,
+    Not,
+    // Operators & punctuation
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Eq,
+    EqEq,
+    BangEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    SlashEq,
+    Dot,
+    DotDot,
+    DotDotEq,
+    Comma,
+    Colon,
+    Semi,
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Newline,
+    Eof,
+}
+
+#[derive(Debug, Clone)]
+struct Token {
+    kind: TokenKind,
+    line: usize,
+    col: usize,
+}
+
+fn tokenize(src: &str) -> Result<Vec<Token>, ScriptError> {
+    let chars: Vec<char> = src.chars().collect();
+    let mut i = 0;
+    let mut line = 1usize;
+    let mut col = 1usize;
+    let mut tokens = Vec::new();
+
+    while i < chars.len() {
+        let ch = chars[i];
+        match ch {
+            ' ' | '\t' | '\r' => {
+                i += 1;
+                col += 1;
+            }
+            '\n' => {
+                tokens.push(Token {
+                    kind: TokenKind::Newline,
+                    line,
+                    col,
+                });
+                i += 1;
+                line += 1;
+                col = 1;
+            }
+            '/' if i + 1 < chars.len() && chars[i + 1] == '/' => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                    col += 1;
+                }
+            }
+            '/' if i + 1 < chars.len() && chars[i + 1] == '*' => {
+                let start_line = line;
+                let start_col = col;
+                i += 2;
+                col += 2;
+                let mut closed = false;
+                while i + 1 < chars.len() {
+                    if chars[i] == '*' && chars[i + 1] == '/' {
+                        i += 2;
+                        col += 2;
+                        closed = true;
+                        break;
+                    }
+                    if chars[i] == '\n' {
+                        line += 1;
+                        col = 1;
+                    } else {
+                        col += 1;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return Err(ScriptError::new(
+                        "Komentar blok /* tidak ditutup",
+                        start_line,
+                        start_col,
+                    ));
+                }
+            }
+            '"' | '\'' => {
+                let quote = ch;
+                let start_line = line;
+                let start_col = col;
+                i += 1;
+                col += 1;
+                let mut s = String::new();
+                let mut closed = false;
+                while i < chars.len() {
+                    let c = chars[i];
+                    if c == quote {
+                        i += 1;
+                        col += 1;
+                        closed = true;
+                        break;
+                    }
+                    if c == '\\' && i + 1 < chars.len() {
+                        i += 1;
+                        col += 1;
+                        let esc = chars[i];
+                        match esc {
+                            'n' => s.push('\n'),
+                            'r' => s.push('\r'),
+                            't' => s.push('\t'),
+                            '\\' => s.push('\\'),
+                            '"' => s.push('"'),
+                            '\'' => s.push('\''),
+                            other => {
+                                s.push('\\');
+                                s.push(other);
+                            }
+                        }
+                        i += 1;
+                        col += 1;
+                        continue;
+                    }
+                    if c == '\n' {
+                        line += 1;
+                        col = 1;
+                    } else {
+                        col += 1;
+                    }
+                    s.push(c);
+                    i += 1;
+                }
+                if !closed {
+                    return Err(ScriptError::new(
+                        "String tidak ditutup",
+                        start_line,
+                        start_col,
+                    ));
+                }
+                tokens.push(Token {
+                    kind: TokenKind::String(s),
+                    line: start_line,
+                    col: start_col,
+                });
+            }
+            '0'..='9' => {
+                let start_col = col;
+                let start = i;
+                while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '_') {
+                    i += 1;
+                    col += 1;
+                }
+                if i < chars.len()
+                    && chars[i] == '.'
+                    && i + 1 < chars.len()
+                    && chars[i + 1].is_ascii_digit()
+                {
+                    i += 1;
+                    col += 1;
+                    while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '_') {
+                        i += 1;
+                        col += 1;
+                    }
+                }
+                let raw: String = chars[start..i].iter().filter(|&&c| c != '_').collect();
+                let num: f64 = raw.parse().map_err(|_| {
+                    ScriptError::new(format!("Angka tidak valid: {raw}"), line, start_col)
+                })?;
+                tokens.push(Token {
+                    kind: TokenKind::Number(num),
+                    line,
+                    col: start_col,
+                });
+            }
+            c if c.is_ascii_alphabetic() || c == '_' => {
+                let start_col = col;
+                let start = i;
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                    col += 1;
+                }
+                let word: String = chars[start..i].iter().collect();
+                let kind = match word.as_str() {
+                    "var" => TokenKind::Var,
+                    "fn" => TokenKind::Fn,
+                    "return" => TokenKind::Return,
+                    "if" => TokenKind::If,
+                    "else" => TokenKind::Else,
+                    "for" => TokenKind::For,
+                    "in" => TokenKind::In,
+                    "while" => TokenKind::While,
+                    "break" => TokenKind::Break,
+                    "continue" => TokenKind::Continue,
+                    "true" => TokenKind::True,
+                    "false" => TokenKind::False,
+                    "null" => TokenKind::Null,
+                    "and" => TokenKind::And,
+                    "or" => TokenKind::Or,
+                    "not" => TokenKind::Not,
+                    _ => TokenKind::Ident(word),
+                };
+                tokens.push(Token {
+                    kind,
+                    line,
+                    col: start_col,
+                });
+            }
+            '+' => {
+                if i + 1 < chars.len() && chars[i + 1] == '=' {
+                    tokens.push(Token { kind: TokenKind::PlusEq, line, col });
+                    i += 2;
+                    col += 2;
+                } else {
+                    tokens.push(Token { kind: TokenKind::Plus, line, col });
+                    i += 1;
+                    col += 1;
+                }
+            }
+            '-' => {
+                if i + 1 < chars.len() && chars[i + 1] == '=' {
+                    tokens.push(Token { kind: TokenKind::MinusEq, line, col });
+                    i += 2;
+                    col += 2;
+                } else {
+                    tokens.push(Token { kind: TokenKind::Minus, line, col });
+                    i += 1;
+                    col += 1;
+                }
+            }
+            '*' => {
+                if i + 1 < chars.len() && chars[i + 1] == '=' {
+                    tokens.push(Token { kind: TokenKind::StarEq, line, col });
+                    i += 2;
+                    col += 2;
+                } else {
+                    tokens.push(Token { kind: TokenKind::Star, line, col });
+                    i += 1;
+                    col += 1;
+                }
+            }
+            '/' => {
+                if i + 1 < chars.len() && chars[i + 1] == '=' {
+                    tokens.push(Token { kind: TokenKind::SlashEq, line, col });
+                    i += 2;
+                    col += 2;
+                } else {
+                    tokens.push(Token { kind: TokenKind::Slash, line, col });
+                    i += 1;
+                    col += 1;
+                }
+            }
+            '%' => {
+                tokens.push(Token { kind: TokenKind::Percent, line, col });
+                i += 1;
+                col += 1;
+            }
+            '=' => {
+                if i + 1 < chars.len() && chars[i + 1] == '=' {
+                    tokens.push(Token { kind: TokenKind::EqEq, line, col });
+                    i += 2;
+                    col += 2;
+                } else {
+                    tokens.push(Token { kind: TokenKind::Eq, line, col });
+                    i += 1;
+                    col += 1;
+                }
+            }
+            '!' => {
+                if i + 1 < chars.len() && chars[i + 1] == '=' {
+                    tokens.push(Token { kind: TokenKind::BangEq, line, col });
+                    i += 2;
+                    col += 2;
+                } else {
+                    tokens.push(Token { kind: TokenKind::Not, line, col });
+                    i += 1;
+                    col += 1;
+                }
+            }
+            '<' => {
+                if i + 1 < chars.len() && chars[i + 1] == '=' {
+                    tokens.push(Token { kind: TokenKind::LtEq, line, col });
+                    i += 2;
+                    col += 2;
+                } else {
+                    tokens.push(Token { kind: TokenKind::Lt, line, col });
+                    i += 1;
+                    col += 1;
+                }
+            }
+            '>' => {
+                if i + 1 < chars.len() && chars[i + 1] == '=' {
+                    tokens.push(Token { kind: TokenKind::GtEq, line, col });
+                    i += 2;
+                    col += 2;
+                } else {
+                    tokens.push(Token { kind: TokenKind::Gt, line, col });
+                    i += 1;
+                    col += 1;
+                }
+            }
+            '&' if i + 1 < chars.len() && chars[i + 1] == '&' => {
+                tokens.push(Token { kind: TokenKind::And, line, col });
+                i += 2;
+                col += 2;
+            }
+            '|' if i + 1 < chars.len() && chars[i + 1] == '|' => {
+                tokens.push(Token { kind: TokenKind::Or, line, col });
+                i += 2;
+                col += 2;
+            }
+            '.' => {
+                if i + 2 < chars.len() && chars[i + 1] == '.' && chars[i + 2] == '=' {
+                    tokens.push(Token { kind: TokenKind::DotDotEq, line, col });
+                    i += 3;
+                    col += 3;
+                } else if i + 1 < chars.len() && chars[i + 1] == '.' {
+                    tokens.push(Token { kind: TokenKind::DotDot, line, col });
+                    i += 2;
+                    col += 2;
+                } else {
+                    tokens.push(Token { kind: TokenKind::Dot, line, col });
+                    i += 1;
+                    col += 1;
+                }
+            }
+            ',' => {
+                tokens.push(Token { kind: TokenKind::Comma, line, col });
+                i += 1;
+                col += 1;
+            }
+            ':' => {
+                tokens.push(Token { kind: TokenKind::Colon, line, col });
+                i += 1;
+                col += 1;
+            }
+            ';' => {
+                tokens.push(Token { kind: TokenKind::Semi, line, col });
+                i += 1;
+                col += 1;
+            }
+            '(' => {
+                tokens.push(Token { kind: TokenKind::LParen, line, col });
+                i += 1;
+                col += 1;
+            }
+            ')' => {
+                tokens.push(Token { kind: TokenKind::RParen, line, col });
+                i += 1;
+                col += 1;
+            }
+            '{' => {
+                tokens.push(Token { kind: TokenKind::LBrace, line, col });
+                i += 1;
+                col += 1;
+            }
+            '}' => {
+                tokens.push(Token { kind: TokenKind::RBrace, line, col });
+                i += 1;
+                col += 1;
+            }
+            '[' => {
+                tokens.push(Token { kind: TokenKind::LBracket, line, col });
+                i += 1;
+                col += 1;
+            }
+            ']' => {
+                tokens.push(Token { kind: TokenKind::RBracket, line, col });
+                i += 1;
+                col += 1;
+            }
+            other => {
+                return Err(ScriptError::new(
+                    format!("Karakter tidak dikenal: '{other}'"),
+                    line,
+                    col,
+                ));
+            }
+        }
+    }
+
+    tokens.push(Token {
+        kind: TokenKind::Eof,
+        line,
+        col,
+    });
+    Ok(tokens)
+}
+
+// ---------------------------------------------------------------------------
+// AST
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum AssignOp {
+    Assign,
+    AddAssign,
+    SubAssign,
+    MulAssign,
+    DivAssign,
+}
+
+#[derive(Debug, Clone)]
+enum AssignTarget {
+    Var(String),
+    Index {
+        root: String,
+        path: Vec<PathStep>,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum PathStep {
+    Field(String),
+    Index(Expr),
+}
+
+#[derive(Debug, Clone)]
+enum Stmt {
+    VarDecl {
+        name: String,
+        value: Expr,
+    },
+    FnDecl {
+        name: String,
+        params: Vec<String>,
+        body: Vec<Stmt>,
+    },
+    Assign {
+        target: AssignTarget,
+        op: AssignOp,
+        value: Expr,
+    },
+    Return(Option<Expr>),
+    While {
+        cond: Expr,
+        body: Vec<Stmt>,
+    },
+    ForIn {
+        var_name: String,
+        iterable: ForIterable,
+        body: Vec<Stmt>,
+    },
+    Break,
+    Continue,
+    Expr(Expr),
+}
+
+#[derive(Debug, Clone)]
+enum ForIterable {
+    Range {
+        start: Expr,
+        end: Expr,
+        inclusive: bool,
+    },
+    Collection(Expr),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Eq,
+    Neq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    And,
+    Or,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnaryOp {
+    Neg,
+    Not,
+}
+
+#[derive(Debug, Clone)]
+enum Expr {
+    Literal(ScriptValue),
+    Ident(String),
+    List(Vec<Expr>),
+    Map(Vec<(String, Expr)>),
+    Unary {
+        op: UnaryOp,
+        expr: Box<Expr>,
+    },
+    Binary {
+        op: BinOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    If {
+        cond: Box<Expr>,
+        then_block: Vec<Stmt>,
+        else_block: Option<Vec<Stmt>>,
+    },
+    Call {
+        callee: String,
+        args: Vec<Expr>,
+    },
+    MethodCall {
+        object: Box<Expr>,
+        method: String,
+        args: Vec<Expr>,
+    },
+    Member {
+        object: Box<Expr>,
+        field: String,
+    },
+    Index {
+        object: Box<Expr>,
+        index: Box<Expr>,
+    },
+}
+
+/// Program DSL yang sudah di-parse ke AST (dapat di-cache untuk eksekusi 60fps).
+#[derive(Debug, Clone)]
+pub struct ScriptProgram {
+    stmts: Vec<Stmt>,
+}
+
+impl ScriptProgram {
+    pub fn parse(source: &str) -> Result<Self, ScriptError> {
+        let tokens = tokenize(source)?;
+        let mut parser = Parser::new(tokens);
+        let stmts = parser.parse_program()?;
+        Ok(Self { stmts })
+    }
+
+    pub fn parse_expr(source: &str) -> Result<Self, ScriptError> {
+        let tokens = tokenize(source)?;
+        let mut parser = Parser::new(tokens);
+        parser.skip_separators();
+        let expr = parser.parse_expr(0)?;
+        parser.skip_separators();
+        if !matches!(parser.peek().kind, TokenKind::Eof) {
+            let tok = parser.peek();
+            return Err(ScriptError::new(
+                "Token tak terduga di akhir ekspresi",
+                tok.line,
+                tok.col,
+            ));
+        }
+        Ok(Self {
+            stmts: vec![Stmt::Expr(expr)],
+        })
+    }
+
+    pub fn eval(
+        &self,
+        inputs: &HashMap<String, Value>,
+        host: &dyn ScriptHost,
+        limits: ScriptLimits,
+    ) -> Result<ScriptOutput, ScriptError> {
+        let mut vm = Evaluator::new(inputs, host, limits);
+        let value = vm.eval_program(&self.stmts)?;
+        Ok(ScriptOutput {
+            vars: vm.export_top_level_json(),
+            value,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parser
+// ---------------------------------------------------------------------------
+
+struct Parser {
+    tokens: Vec<Token>,
+    pos: usize,
+}
+
+impl Parser {
+    fn new(tokens: Vec<Token>) -> Self {
+        Self { tokens, pos: 0 }
+    }
+
+    fn peek(&self) -> &Token {
+        self.tokens
+            .get(self.pos)
+            .unwrap_or_else(|| self.tokens.last().unwrap())
+    }
+
+    fn peek_offset(&self, offset: usize) -> &Token {
+        self.tokens
+            .get(self.pos + offset)
+            .unwrap_or_else(|| self.tokens.last().unwrap())
+    }
+
+    fn advance(&mut self) -> Token {
+        let tok = self.peek().clone();
+        if self.pos + 1 < self.tokens.len() {
+            self.pos += 1;
+        }
+        tok
+    }
+
+    fn skip_newlines(&mut self) {
+        while matches!(self.peek().kind, TokenKind::Newline) {
+            self.advance();
+        }
+    }
+
+    fn skip_separators(&mut self) {
+        while matches!(self.peek().kind, TokenKind::Newline | TokenKind::Semi) {
+            self.advance();
+        }
+    }
+
+    fn expect(&mut self, expected: TokenKind, msg: &str) -> Result<Token, ScriptError> {
+        if self.peek().kind == expected {
+            Ok(self.advance())
+        } else {
+            let tok = self.peek();
+            Err(ScriptError::new(msg, tok.line, tok.col))
+        }
+    }
+
+    fn parse_program(&mut self) -> Result<Vec<Stmt>, ScriptError> {
+        let mut stmts = Vec::new();
+        self.skip_separators();
+        while !matches!(self.peek().kind, TokenKind::Eof) {
+            stmts.push(self.parse_stmt()?);
+            self.skip_separators();
+        }
+        Ok(stmts)
+    }
+
+    fn parse_block(&mut self) -> Result<Vec<Stmt>, ScriptError> {
+        self.skip_newlines();
+        self.expect(TokenKind::LBrace, "Diharapkan '{' untuk membuka blok")?;
+        let mut stmts = Vec::new();
+        self.skip_separators();
+        while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+            stmts.push(self.parse_stmt()?);
+            self.skip_separators();
+        }
+        self.expect(TokenKind::RBrace, "Diharapkan '}' untuk menutup blok")?;
+        Ok(stmts)
+    }
+
+    fn parse_stmt(&mut self) -> Result<Stmt, ScriptError> {
+        match self.peek().kind {
+            TokenKind::Var => self.parse_var_decl(),
+            TokenKind::Fn => self.parse_fn_decl(),
+            TokenKind::Return => self.parse_return(),
+            TokenKind::While => self.parse_while(),
+            TokenKind::For => self.parse_for_in(),
+            TokenKind::Break => {
+                self.advance();
+                Ok(Stmt::Break)
+            }
+            TokenKind::Continue => {
+                self.advance();
+                Ok(Stmt::Continue)
+            }
+            _ => {
+                let expr = self.parse_expr(0)?;
+                if let Some(op) = self.try_consume_assign_op() {
+                    let target = expr_to_assign_target(expr, self.peek())?;
+                    let value = self.parse_expr(0)?;
+                    Ok(Stmt::Assign { target, op, value })
+                } else {
+                    Ok(Stmt::Expr(expr))
+                }
+            }
+        }
+    }
+
+    fn try_consume_assign_op(&mut self) -> Option<AssignOp> {
+        let op = match self.peek().kind {
+            TokenKind::Eq => AssignOp::Assign,
+            TokenKind::PlusEq => AssignOp::AddAssign,
+            TokenKind::MinusEq => AssignOp::SubAssign,
+            TokenKind::StarEq => AssignOp::MulAssign,
+            TokenKind::SlashEq => AssignOp::DivAssign,
+            _ => return None,
+        };
+        self.advance();
+        Some(op)
+    }
+
+    fn parse_var_decl(&mut self) -> Result<Stmt, ScriptError> {
+        self.advance(); // 'var'
+        let name = match self.advance() {
+            Token {
+                kind: TokenKind::Ident(name),
+                ..
+            } => name,
+            tok => {
+                return Err(ScriptError::new(
+                    "Diharapkan nama variabel setelah 'var'",
+                    tok.line,
+                    tok.col,
+                ))
+            }
+        };
+        self.expect(TokenKind::Eq, "Diharapkan '=' pada deklarasi variabel")?;
+        let value = self.parse_expr(0)?;
+        Ok(Stmt::VarDecl { name, value })
+    }
+
+    fn parse_fn_decl(&mut self) -> Result<Stmt, ScriptError> {
+        self.advance(); // 'fn'
+        let name = match self.advance() {
+            Token {
+                kind: TokenKind::Ident(name),
+                ..
+            } => name,
+            tok => {
+                return Err(ScriptError::new(
+                    "Diharapkan nama fungsi setelah 'fn'",
+                    tok.line,
+                    tok.col,
+                ))
+            }
+        };
+        self.expect(TokenKind::LParen, "Diharapkan '(' setelah nama fungsi")?;
+        let mut params = Vec::new();
+        self.skip_newlines();
+        if !matches!(self.peek().kind, TokenKind::RParen) {
+            loop {
+                self.skip_newlines();
+                match self.advance() {
+                    Token {
+                        kind: TokenKind::Ident(p),
+                        ..
+                    } => params.push(p),
+                    tok => {
+                        return Err(ScriptError::new(
+                            "Diharapkan nama parameter fungsi",
+                            tok.line,
+                            tok.col,
+                        ))
+                    }
+                }
+                self.skip_newlines();
+                if matches!(self.peek().kind, TokenKind::Comma) {
+                    self.advance();
+                    self.skip_newlines();
+                    if matches!(self.peek().kind, TokenKind::RParen) {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        self.expect(TokenKind::RParen, "Diharapkan ')' setelah parameter fungsi")?;
+        let body = self.parse_block()?;
+        Ok(Stmt::FnDecl { name, params, body })
+    }
+
+    fn parse_return(&mut self) -> Result<Stmt, ScriptError> {
+        self.advance(); // 'return'
+        if matches!(
+            self.peek().kind,
+            TokenKind::Newline | TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof
+        ) {
+            Ok(Stmt::Return(None))
+        } else {
+            let expr = self.parse_expr(0)?;
+            Ok(Stmt::Return(Some(expr)))
+        }
+    }
+
+    fn parse_while(&mut self) -> Result<Stmt, ScriptError> {
+        self.advance(); // 'while'
+        let cond = self.parse_optional_paren_cond()?;
+        let body = self.parse_block()?;
+        Ok(Stmt::While { cond, body })
+    }
+
+    fn parse_for_in(&mut self) -> Result<Stmt, ScriptError> {
+        self.advance(); // 'for'
+        let has_paren = if matches!(self.peek().kind, TokenKind::LParen) {
+            self.advance();
+            self.skip_newlines();
+            true
+        } else {
+            false
+        };
+
+        // Optional 'var' inside for header: `for (var item in list)` or `for (item in list)`
+        if matches!(self.peek().kind, TokenKind::Var) {
+            self.advance();
+        }
+
+        let var_name = match self.advance() {
+            Token {
+                kind: TokenKind::Ident(name),
+                ..
+            } => name,
+            tok => {
+                return Err(ScriptError::new(
+                    "Diharapkan nama variabel iterasi pada 'for'",
+                    tok.line,
+                    tok.col,
+                ))
+            }
+        };
+
+        self.expect(TokenKind::In, "Diharapkan 'in' pada loop 'for'")?;
+        let first_expr = self.parse_expr(0)?;
+        let iterable = if matches!(self.peek().kind, TokenKind::DotDot | TokenKind::DotDotEq) {
+            let inclusive = matches!(self.advance().kind, TokenKind::DotDotEq);
+            let end_expr = self.parse_expr(0)?;
+            ForIterable::Range {
+                start: first_expr,
+                end: end_expr,
+                inclusive,
+            }
+        } else {
+            ForIterable::Collection(first_expr)
+        };
+
+        if has_paren {
+            self.skip_newlines();
+            self.expect(TokenKind::RParen, "Diharapkan ')' untuk menutup header 'for'")?;
+        }
+        let body = self.parse_block()?;
+        Ok(Stmt::ForIn {
+            var_name,
+            iterable,
+            body,
+        })
+    }
+
+    fn parse_optional_paren_cond(&mut self) -> Result<Expr, ScriptError> {
+        // Parse expression; if wrapped in `(...)` it naturally parses as grouped expression.
+        self.parse_expr(0)
+    }
+
+    fn parse_if_expr(&mut self) -> Result<Expr, ScriptError> {
+        self.advance(); // 'if'
+        let cond = self.parse_optional_paren_cond()?;
+        let then_block = self.parse_block()?;
+        self.skip_newlines();
+        let else_block = if matches!(self.peek().kind, TokenKind::Else) {
+            self.advance();
+            self.skip_newlines();
+            if matches!(self.peek().kind, TokenKind::If) {
+                let nested_if = self.parse_if_expr()?;
+                Some(vec![Stmt::Expr(nested_if)])
+            } else {
+                Some(self.parse_block()?)
+            }
+        } else {
+            None
+        };
+        Ok(Expr::If {
+            cond: Box::new(cond),
+            then_block,
+            else_block,
+        })
+    }
+
+    fn parse_expr(&mut self, min_prec: u8) -> Result<Expr, ScriptError> {
+        let mut left = self.parse_unary()?;
+        loop {
+            let Some((op, prec)) = binary_op_info(&self.peek().kind) else {
+                break;
+            };
+            if prec < min_prec {
+                break;
+            }
+            self.advance();
+            self.skip_newlines();
+            let right = self.parse_expr(prec + 1)?;
+            left = Expr::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_unary(&mut self) -> Result<Expr, ScriptError> {
+        match self.peek().kind {
+            TokenKind::Minus => {
+                self.advance();
+                let expr = self.parse_unary()?;
+                Ok(Expr::Unary {
+                    op: UnaryOp::Neg,
+                    expr: Box::new(expr),
+                })
+            }
+            TokenKind::Not => {
+                self.advance();
+                let expr = self.parse_unary()?;
+                Ok(Expr::Unary {
+                    op: UnaryOp::Not,
+                    expr: Box::new(expr),
+                })
+            }
+            _ => self.parse_postfix(),
+        }
+    }
+
+    fn parse_postfix(&mut self) -> Result<Expr, ScriptError> {
+        let mut expr = self.parse_primary()?;
+        loop {
+            match self.peek().kind {
+                TokenKind::Dot => {
+                    self.advance();
+                    let field = match self.advance() {
+                        Token {
+                            kind: TokenKind::Ident(f),
+                            ..
+                        } => f,
+                        tok => {
+                            return Err(ScriptError::new(
+                                "Diharapkan nama properti atau method setelah '.'",
+                                tok.line,
+                                tok.col,
+                            ))
+                        }
+                    };
+                    if matches!(self.peek().kind, TokenKind::LParen) {
+                        let args = self.parse_arg_list()?;
+                        expr = Expr::MethodCall {
+                            object: Box::new(expr),
+                            method: field,
+                            args,
+                        };
+                    } else {
+                        expr = Expr::Member {
+                            object: Box::new(expr),
+                            field,
+                        };
+                    }
+                }
+                TokenKind::LBracket => {
+                    self.advance();
+                    self.skip_newlines();
+                    let index = self.parse_expr(0)?;
+                    self.skip_newlines();
+                    self.expect(TokenKind::RBracket, "Diharapkan ']' setelah indeks")?;
+                    expr = Expr::Index {
+                        object: Box::new(expr),
+                        index: Box::new(index),
+                    };
+                }
+                _ => break,
+            }
+        }
+        Ok(expr)
+    }
+
+    fn parse_primary(&mut self) -> Result<Expr, ScriptError> {
+        match self.peek().kind.clone() {
+            TokenKind::Number(n) => {
+                self.advance();
+                Ok(Expr::Literal(ScriptValue::Number(n)))
+            }
+            TokenKind::String(s) => {
+                self.advance();
+                Ok(Expr::Literal(ScriptValue::String(s)))
+            }
+            TokenKind::True => {
+                self.advance();
+                Ok(Expr::Literal(ScriptValue::Bool(true)))
+            }
+            TokenKind::False => {
+                self.advance();
+                Ok(Expr::Literal(ScriptValue::Bool(false)))
+            }
+            TokenKind::Null => {
+                self.advance();
+                Ok(Expr::Literal(ScriptValue::Null))
+            }
+            TokenKind::If => self.parse_if_expr(),
+            TokenKind::Ident(name) => {
+                self.advance();
+                if matches!(self.peek().kind, TokenKind::LParen) {
+                    let args = self.parse_arg_list()?;
+                    Ok(Expr::Call { callee: name, args })
+                } else {
+                    Ok(Expr::Ident(name))
+                }
+            }
+            TokenKind::LParen => {
+                self.advance();
+                self.skip_newlines();
+                let inner = self.parse_expr(0)?;
+                self.skip_newlines();
+                self.expect(TokenKind::RParen, "Diharapkan ')' untuk menutup ekspresi")?;
+                Ok(inner)
+            }
+            TokenKind::LBracket => {
+                self.advance();
+                let mut items = Vec::new();
+                self.skip_newlines();
+                if !matches!(self.peek().kind, TokenKind::RBracket) {
+                    loop {
+                        self.skip_newlines();
+                        items.push(self.parse_expr(0)?);
+                        self.skip_newlines();
+                        if matches!(self.peek().kind, TokenKind::Comma) {
+                            self.advance();
+                            self.skip_newlines();
+                            if matches!(self.peek().kind, TokenKind::RBracket) {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                self.expect(TokenKind::RBracket, "Diharapkan ']' untuk menutup list")?;
+                Ok(Expr::List(items))
+            }
+            TokenKind::LBrace => {
+                self.advance();
+                let mut entries = Vec::new();
+                self.skip_newlines();
+                if !matches!(self.peek().kind, TokenKind::RBrace) {
+                    loop {
+                        self.skip_newlines();
+                        let key = match self.advance() {
+                            Token {
+                                kind: TokenKind::Ident(k),
+                                ..
+                            }
+                            | Token {
+                                kind: TokenKind::String(k),
+                                ..
+                            } => k,
+                            tok => {
+                                return Err(ScriptError::new(
+                                    "Key map harus berupa identifier atau string",
+                                    tok.line,
+                                    tok.col,
+                                ))
+                            }
+                        };
+                        self.skip_newlines();
+                        self.expect(TokenKind::Colon, "Diharapkan ':' setelah key map")?;
+                        self.skip_newlines();
+                        let val = self.parse_expr(0)?;
+                        entries.push((key, val));
+                        self.skip_newlines();
+                        if matches!(self.peek().kind, TokenKind::Comma) {
+                            self.advance();
+                            self.skip_newlines();
+                            if matches!(self.peek().kind, TokenKind::RBrace) {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                self.expect(TokenKind::RBrace, "Diharapkan '}' untuk menutup map")?;
+                Ok(Expr::Map(entries))
+            }
+            _ => {
+                let tok = self.peek();
+                // Avoid unused peek_offset warning
+                let _ = self.peek_offset(0);
+                Err(ScriptError::new(
+                    format!("Token tidak terduga: {:?}", tok.kind),
+                    tok.line,
+                    tok.col,
+                ))
+            }
+        }
+    }
+
+    fn parse_arg_list(&mut self) -> Result<Vec<Expr>, ScriptError> {
+        self.expect(TokenKind::LParen, "Diharapkan '(' untuk daftar argumen")?;
+        let mut args = Vec::new();
+        self.skip_newlines();
+        if !matches!(self.peek().kind, TokenKind::RParen) {
+            loop {
+                self.skip_newlines();
+                args.push(self.parse_expr(0)?);
+                self.skip_newlines();
+                if matches!(self.peek().kind, TokenKind::Comma) {
+                    self.advance();
+                    self.skip_newlines();
+                    if matches!(self.peek().kind, TokenKind::RParen) {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        self.expect(TokenKind::RParen, "Diharapkan ')' untuk menutup argumen")?;
+        Ok(args)
+    }
+}
+
+fn binary_op_info(kind: &TokenKind) -> Option<(BinOp, u8)> {
+    match kind {
+        TokenKind::Or => Some((BinOp::Or, 1)),
+        TokenKind::And => Some((BinOp::And, 2)),
+        TokenKind::EqEq => Some((BinOp::Eq, 3)),
+        TokenKind::BangEq => Some((BinOp::Neq, 3)),
+        TokenKind::Lt => Some((BinOp::Lt, 4)),
+        TokenKind::LtEq => Some((BinOp::LtEq, 4)),
+        TokenKind::Gt => Some((BinOp::Gt, 4)),
+        TokenKind::GtEq => Some((BinOp::GtEq, 4)),
+        TokenKind::Plus => Some((BinOp::Add, 5)),
+        TokenKind::Minus => Some((BinOp::Sub, 5)),
+        TokenKind::Star => Some((BinOp::Mul, 6)),
+        TokenKind::Slash => Some((BinOp::Div, 6)),
+        TokenKind::Percent => Some((BinOp::Mod, 6)),
+        _ => None,
+    }
+}
+
+fn expr_to_assign_target(expr: Expr, tok: &Token) -> Result<AssignTarget, ScriptError> {
+    match expr {
+        Expr::Ident(name) => Ok(AssignTarget::Var(name)),
+        Expr::Member { .. } | Expr::Index { .. } => {
+            let mut steps = Vec::new();
+            let mut cur = expr;
+            loop {
+                match cur {
+                    Expr::Ident(root) => {
+                        steps.reverse();
+                        return Ok(AssignTarget::Index { root, path: steps });
+                    }
+                    Expr::Member { object, field } => {
+                        steps.push(PathStep::Field(field));
+                        cur = *object;
+                    }
+                    Expr::Index { object, index } => {
+                        steps.push(PathStep::Index(*index));
+                        cur = *object;
+                    }
+                    _ => {
+                        return Err(ScriptError::new(
+                            "Target assignment tidak valid",
+                            tok.line,
+                            tok.col,
+                        ));
+                    }
+                }
+            }
+        }
+        _ => Err(ScriptError::new(
+            "Target assignment harus berupa variabel, field map, atau indeks list",
+            tok.line,
+            tok.col,
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Evaluator
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct UserFn {
+    params: Vec<String>,
+    body: Vec<Stmt>,
+}
+
+enum Flow {
+    None(ScriptValue),
+    Break,
+    Continue,
+    Return(ScriptValue),
+}
+
+struct Evaluator<'a> {
+    scopes: Vec<HashMap<String, ScriptValue>>,
+    functions: HashMap<String, UserFn>,
+    host: &'a dyn ScriptHost,
+    limits: ScriptLimits,
+    steps: usize,
+    depth: usize,
+}
+
+impl<'a> Evaluator<'a> {
+    fn new(
+        inputs: &HashMap<String, Value>,
+        host: &'a dyn ScriptHost,
+        limits: ScriptLimits,
+    ) -> Self {
+        let mut root_scope = HashMap::new();
+        for (k, v) in inputs {
+            root_scope.insert(k.clone(), ScriptValue::from_json(v));
+        }
+        Self {
+            scopes: vec![root_scope],
+            functions: HashMap::new(),
+            host,
+            limits,
+            steps: 0,
+            depth: 0,
+        }
+    }
+
+    fn export_top_level_json(&self) -> HashMap<String, Value> {
+        let mut out = HashMap::new();
+        if let Some(root) = self.scopes.first() {
+            for (k, v) in root {
+                out.insert(k.clone(), v.to_json());
+            }
+        }
+        out
+    }
+
+    fn tick(&mut self) -> Result<(), ScriptError> {
+        self.steps += 1;
+        if self.steps > self.limits.max_steps {
+            return Err(ScriptError::runtime(format!(
+                "Batas langkah eksekusi terlampaui ({})",
+                self.limits.max_steps
+            )));
+        }
+        Ok(())
+    }
+
+    fn enter_depth(&mut self) -> Result<(), ScriptError> {
+        self.depth += 1;
+        if self.depth > self.limits.max_depth {
+            return Err(ScriptError::runtime(format!(
+                "Batas kedalaman ekspresi/rekursi terlampaui ({})",
+                self.limits.max_depth
+            )));
+        }
+        Ok(())
+    }
+
+    fn leave_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
+    fn lookup(&self, name: &str) -> Option<ScriptValue> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(v) = scope.get(name) {
+                return Some(v.clone());
+            }
+        }
+        None
+    }
+
+    fn lookup_mut(&mut self, name: &str) -> Option<&mut ScriptValue> {
+        for scope in self.scopes.iter_mut().rev() {
+            if scope.contains_key(name) {
+                return scope.get_mut(name);
+            }
+        }
+        None
+    }
+
+    fn define_var(&mut self, name: String, value: ScriptValue) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name, value);
+        }
+    }
+
+    fn eval_program(&mut self, stmts: &[Stmt]) -> Result<ScriptValue, ScriptError> {
+        // Hoist top-level `fn` declarations so functions can call each other cleanly.
+        for stmt in stmts {
+            if let Stmt::FnDecl { name, params, body } = stmt {
+                self.functions.insert(
+                    name.clone(),
+                    UserFn {
+                        params: params.clone(),
+                        body: body.clone(),
+                    },
+                );
+            }
+        }
+        let mut last = ScriptValue::Null;
+        for stmt in stmts {
+            match self.eval_stmt(stmt)? {
+                Flow::None(v) => last = v,
+                Flow::Return(v) => return Ok(v),
+                Flow::Break => return Err(ScriptError::runtime("'break' di luar loop")),
+                Flow::Continue => return Err(ScriptError::runtime("'continue' di luar loop")),
+            }
+        }
+        Ok(last)
+    }
+
+    fn eval_block(&mut self, stmts: &[Stmt]) -> Result<Flow, ScriptError> {
+        self.scopes.push(HashMap::new());
+        let mut last = ScriptValue::Null;
+        let mut outcome = Flow::None(ScriptValue::Null);
+        for stmt in stmts {
+            match self.eval_stmt(stmt)? {
+                Flow::None(v) => last = v,
+                Flow::Break => {
+                    outcome = Flow::Break;
+                    break;
+                }
+                Flow::Continue => {
+                    outcome = Flow::Continue;
+                    break;
+                }
+                Flow::Return(v) => {
+                    outcome = Flow::Return(v);
+                    break;
+                }
+            }
+        }
+        self.scopes.pop();
+        match outcome {
+            Flow::None(_) => Ok(Flow::None(last)),
+            other => Ok(other),
+        }
+    }
+
+    fn eval_stmt(&mut self, stmt: &Stmt) -> Result<Flow, ScriptError> {
+        self.tick()?;
+        match stmt {
+            Stmt::VarDecl { name, value } => {
+                let v = self.eval_expr(value)?;
+                self.define_var(name.clone(), v.clone());
+                Ok(Flow::None(v))
+            }
+            Stmt::FnDecl { name, params, body } => {
+                self.functions.insert(
+                    name.clone(),
+                    UserFn {
+                        params: params.clone(),
+                        body: body.clone(),
+                    },
+                );
+                Ok(Flow::None(ScriptValue::Null))
+            }
+            Stmt::Assign { target, op, value } => {
+                let rhs = self.eval_expr(value)?;
+                self.apply_assignment(target, op, rhs.clone())?;
+                Ok(Flow::None(rhs))
+            }
+            Stmt::Return(expr_opt) => {
+                let v = match expr_opt {
+                    Some(e) => self.eval_expr(e)?,
+                    None => ScriptValue::Null,
+                };
+                Ok(Flow::Return(v))
+            }
+            Stmt::Break => Ok(Flow::Break),
+            Stmt::Continue => Ok(Flow::Continue),
+            Stmt::While { cond, body } => {
+                let mut iters = 0usize;
+                let mut last = ScriptValue::Null;
+                while self.eval_expr(cond)?.is_truthy() {
+                    iters += 1;
+                    if iters > self.limits.max_loop_iters {
+                        return Err(ScriptError::runtime(format!(
+                            "Batas iterasi loop terlampaui ({})",
+                            self.limits.max_loop_iters
+                        )));
+                    }
+                    match self.eval_block(body)? {
+                        Flow::None(v) => last = v,
+                        Flow::Continue => continue,
+                        Flow::Break => break,
+                        Flow::Return(v) => return Ok(Flow::Return(v)),
+                    }
+                }
+                Ok(Flow::None(last))
+            }
+            Stmt::ForIn {
+                var_name,
+                iterable,
+                body,
+            } => {
+                let items: Vec<ScriptValue> = match iterable {
+                    ForIterable::Range {
+                        start,
+                        end,
+                        inclusive,
+                    } => {
+                        let s = self.eval_expr(start)?.as_f64().ok_or_else(|| {
+                            ScriptError::runtime("Batas awal range 'for' harus berupa number")
+                        })? as i64;
+                        let e = self.eval_expr(end)?.as_f64().ok_or_else(|| {
+                            ScriptError::runtime("Batas akhir range 'for' harus berupa number")
+                        })? as i64;
+                        let end_excl = if *inclusive { e + 1 } else { e };
+                        let count = (end_excl - s).max(0) as usize;
+                        if count > self.limits.max_loop_iters {
+                            return Err(ScriptError::runtime(format!(
+                                "Batas iterasi loop terlampaui ({})",
+                                self.limits.max_loop_iters
+                            )));
+                        }
+                        (s..end_excl).map(|n| ScriptValue::Number(n as f64)).collect()
+                    }
+                    ForIterable::Collection(expr) => match self.eval_expr(expr)? {
+                        ScriptValue::List(list) => list,
+                        ScriptValue::Map(map) => {
+                            map.into_keys().map(ScriptValue::String).collect()
+                        }
+                        other => {
+                            return Err(ScriptError::runtime(format!(
+                                "Loop 'for ... in' hanya mendukung list, map, atau range (ditemukan {})",
+                                other.type_name()
+                            )));
+                        }
+                    },
+                };
+
+                let mut last = ScriptValue::Null;
+                for (iters, item) in items.into_iter().enumerate() {
+                    if iters >= self.limits.max_loop_iters {
+                        return Err(ScriptError::runtime(format!(
+                            "Batas iterasi loop terlampaui ({})",
+                            self.limits.max_loop_iters
+                        )));
+                    }
+                    self.scopes.push(HashMap::new());
+                    self.define_var(var_name.clone(), item);
+                    let mut broke = false;
+                    let mut ret_val = None;
+                    for s in body {
+                        match self.eval_stmt(s)? {
+                            Flow::None(v) => last = v,
+                            Flow::Continue => break,
+                            Flow::Break => {
+                                broke = true;
+                                break;
+                            }
+                            Flow::Return(v) => {
+                                ret_val = Some(v);
+                                break;
+                            }
+                        }
+                    }
+                    self.scopes.pop();
+                    if let Some(v) = ret_val {
+                        return Ok(Flow::Return(v));
+                    }
+                    if broke {
+                        break;
+                    }
+                }
+                Ok(Flow::None(last))
+            }
+            Stmt::Expr(Expr::If {
+                cond,
+                then_block,
+                else_block,
+            }) => {
+                if self.eval_expr(cond)?.is_truthy() {
+                    self.eval_block(then_block)
+                } else if let Some(eb) = else_block {
+                    self.eval_block(eb)
+                } else {
+                    Ok(Flow::None(ScriptValue::Null))
+                }
+            }
+            Stmt::Expr(expr) => {
+                let v = self.eval_expr(expr)?;
+                Ok(Flow::None(v))
+            }
+        }
+    }
+
+    fn apply_assignment(
+        &mut self,
+        target: &AssignTarget,
+        op: &AssignOp,
+        rhs: ScriptValue,
+    ) -> Result<(), ScriptError> {
+        match target {
+            AssignTarget::Var(name) => {
+                if let Some(existing) = self.lookup_mut(name) {
+                    let new_val = compute_assign_op(existing, op, rhs)?;
+                    *existing = new_val;
+                } else if matches!(op, AssignOp::Assign) {
+                    self.define_var(name.clone(), rhs);
+                } else {
+                    return Err(ScriptError::runtime(format!(
+                        "Variabel '{name}' belum dideklarasikan"
+                    )));
+                }
+                Ok(())
+            }
+            AssignTarget::Index { root, path } => {
+                let mut eval_keys = Vec::with_capacity(path.len());
+                for step in path {
+                    match step {
+                        PathStep::Field(f) => eval_keys.push(ScriptValue::String(f.clone())),
+                        PathStep::Index(e) => eval_keys.push(self.eval_expr(e)?),
+                    }
+                }
+                let root_val = self.lookup_mut(root).ok_or_else(|| {
+                    ScriptError::runtime(format!("Variabel '{root}' belum dideklarasikan"))
+                })?;
+                assign_nested(root_val, &eval_keys, op, rhs)
+            }
+        }
+    }
+
+    fn eval_expr(&mut self, expr: &Expr) -> Result<ScriptValue, ScriptError> {
+        self.tick()?;
+        self.enter_depth()?;
+        let res = self.eval_expr_inner(expr);
+        self.leave_depth();
+        res
+    }
+
+    fn eval_expr_inner(&mut self, expr: &Expr) -> Result<ScriptValue, ScriptError> {
+        match expr {
+            Expr::Literal(v) => Ok(v.clone()),
+            Expr::Ident(name) => self.lookup(name).ok_or_else(|| {
+                ScriptError::runtime(format!("Variabel tidak ditemukan: '{name}'"))
+            }),
+            Expr::List(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(self.eval_expr(item)?);
+                }
+                Ok(ScriptValue::List(out))
+            }
+            Expr::Map(entries) => {
+                let mut map = BTreeMap::new();
+                for (k, v_expr) in entries {
+                    let v = self.eval_expr(v_expr)?;
+                    map.insert(k.clone(), v);
+                }
+                Ok(ScriptValue::Map(map))
+            }
+            Expr::Unary { op, expr } => {
+                let v = self.eval_expr(expr)?;
+                match op {
+                    UnaryOp::Neg => match v {
+                        ScriptValue::Number(n) => Ok(ScriptValue::Number(-n)),
+                        other => Err(ScriptError::runtime(format!(
+                            "Operator '-' hanya berlaku untuk number, bukan {}",
+                            other.type_name()
+                        ))),
+                    },
+                    UnaryOp::Not => Ok(ScriptValue::Bool(!v.is_truthy())),
+                }
+            }
+            Expr::Binary { op, left, right } => {
+                // Short-circuit logical ops
+                match op {
+                    BinOp::And => {
+                        let l = self.eval_expr(left)?;
+                        if !l.is_truthy() {
+                            return Ok(ScriptValue::Bool(false));
+                        }
+                        let r = self.eval_expr(right)?;
+                        return Ok(ScriptValue::Bool(r.is_truthy()));
+                    }
+                    BinOp::Or => {
+                        let l = self.eval_expr(left)?;
+                        if l.is_truthy() {
+                            return Ok(ScriptValue::Bool(true));
+                        }
+                        let r = self.eval_expr(right)?;
+                        return Ok(ScriptValue::Bool(r.is_truthy()));
+                    }
+                    _ => {}
+                }
+                let l = self.eval_expr(left)?;
+                let r = self.eval_expr(right)?;
+                eval_binary_op(*op, l, r)
+            }
+            Expr::If {
+                cond,
+                then_block,
+                else_block,
+            } => {
+                if self.eval_expr(cond)?.is_truthy() {
+                    match self.eval_block(then_block)? {
+                        Flow::None(v) => Ok(v),
+                        Flow::Return(v) => Ok(v),
+                        Flow::Break | Flow::Continue => {
+                            Err(ScriptError::runtime("break/continue tidak valid di ekspresi if"))
+                        }
+                    }
+                } else if let Some(eb) = else_block {
+                    match self.eval_block(eb)? {
+                        Flow::None(v) => Ok(v),
+                        Flow::Return(v) => Ok(v),
+                        Flow::Break | Flow::Continue => {
+                            Err(ScriptError::runtime("break/continue tidak valid di ekspresi else"))
+                        }
+                    }
+                } else {
+                    Ok(ScriptValue::Null)
+                }
+            }
+            Expr::Member { object, field } => {
+                let obj = self.eval_expr(object)?;
+                match obj {
+                    ScriptValue::Map(map) => Ok(map.get(field).cloned().unwrap_or(ScriptValue::Null)),
+                    other => Err(ScriptError::runtime(format!(
+                        "Tidak bisa mengakses field '.{field}' pada tipe {}",
+                        other.type_name()
+                    ))),
+                }
+            }
+            Expr::Index { object, index } => {
+                let obj = self.eval_expr(object)?;
+                let idx = self.eval_expr(index)?;
+                match (obj, idx) {
+                    (ScriptValue::List(list), ScriptValue::Number(n)) => {
+                        let i = n as isize;
+                        if i < 0 || (i as usize) >= list.len() {
+                            Ok(ScriptValue::Null)
+                        } else {
+                            Ok(list[i as usize].clone())
+                        }
+                    }
+                    (ScriptValue::Map(map), ScriptValue::String(k)) => {
+                        Ok(map.get(&k).cloned().unwrap_or(ScriptValue::Null))
+                    }
+                    (o, i) => Err(ScriptError::runtime(format!(
+                        "Indeks {} tidak valid untuk tipe {}",
+                        i.type_name(),
+                        o.type_name()
+                    ))),
+                }
+            }
+            Expr::MethodCall {
+                object,
+                method,
+                args,
+            } => {
+                // Namespace API `rona.*`
+                if let Expr::Ident(ns) = object.as_ref() {
+                    if ns == "rona" && self.lookup("rona").is_none() {
+                        let mut eval_args = Vec::with_capacity(args.len());
+                        for a in args {
+                            eval_args.push(self.eval_expr(a)?);
+                        }
+                        return self.call_rona_api(method, &eval_args);
+                    }
+                }
+                Err(ScriptError::runtime(format!(
+                    "Method '.{method}()' tidak dikenal"
+                )))
+            }
+            Expr::Call { callee, args } => {
+                // Special in-place mutator `push(list_var, val)`
+                if callee == "push" {
+                    if args.len() != 2 {
+                        return Err(ScriptError::runtime("push() membutuhkan 2 argumen (list, item)"));
+                    }
+                    let item = self.eval_expr(&args[1])?;
+                    if let Expr::Ident(var_name) = &args[0] {
+                        if let Some(target) = self.lookup_mut(var_name) {
+                            match target {
+                                ScriptValue::List(list) => {
+                                    list.push(item);
+                                    return Ok(ScriptValue::List(list.clone()));
+                                }
+                                other => {
+                                    return Err(ScriptError::runtime(format!(
+                                        "push() hanya berlaku untuk list, bukan {}",
+                                        other.type_name()
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                    let mut list = match self.eval_expr(&args[0])? {
+                        ScriptValue::List(l) => l,
+                        other => {
+                            return Err(ScriptError::runtime(format!(
+                                "push() hanya berlaku untuk list, bukan {}",
+                                other.type_name()
+                            )));
+                        }
+                    };
+                    list.push(item);
+                    return Ok(ScriptValue::List(list));
+                }
+
+                let mut eval_args = Vec::with_capacity(args.len());
+                for a in args {
+                    eval_args.push(self.eval_expr(a)?);
+                }
+
+                if let Some(func) = self.functions.get(callee).cloned() {
+                    return self.call_user_fn(callee, &func, eval_args);
+                }
+                call_builtin(callee, &eval_args)
+            }
+        }
+    }
+
+    fn call_user_fn(
+        &mut self,
+        name: &str,
+        func: &UserFn,
+        args: Vec<ScriptValue>,
+    ) -> Result<ScriptValue, ScriptError> {
+        if args.len() != func.params.len() {
+            return Err(ScriptError::runtime(format!(
+                "Fungsi '{name}' mengharapkan {} argumen, diterima {}",
+                func.params.len(),
+                args.len()
+            )));
+        }
+        self.enter_depth()?;
+        // Function scope sees top-level globals + its own local frame
+        let mut local_frame = HashMap::new();
+        for (p, v) in func.params.iter().zip(args.into_iter()) {
+            local_frame.insert(p.clone(), v);
+        }
+        self.scopes.push(local_frame);
+        let mut result = ScriptValue::Null;
+        for stmt in &func.body {
+            match self.eval_stmt(stmt)? {
+                Flow::None(v) => result = v,
+                Flow::Return(v) => {
+                    result = v;
+                    break;
+                }
+                Flow::Break => {
+                    self.scopes.pop();
+                    self.leave_depth();
+                    return Err(ScriptError::runtime("'break' di luar loop"));
+                }
+                Flow::Continue => {
+                    self.scopes.pop();
+                    self.leave_depth();
+                    return Err(ScriptError::runtime("'continue' di luar loop"));
+                }
+            }
+        }
+        self.scopes.pop();
+        self.leave_depth();
+        Ok(result)
+    }
+
+    fn call_rona_api(
+        &self,
+        method: &str,
+        args: &[ScriptValue],
+    ) -> Result<ScriptValue, ScriptError> {
+        match method {
+            "media" => {
+                let kind_filter = match args.first() {
+                    None | Some(ScriptValue::Null) => None,
+                    Some(ScriptValue::String(s)) => Some(s.as_str()),
+                    Some(other) => {
+                        return Err(ScriptError::runtime(format!(
+                            "rona.media(kind) mengharapkan string, diterima {}",
+                            other.type_name()
+                        )));
+                    }
+                };
+                let items = self
+                    .host
+                    .media(kind_filter)
+                    .into_iter()
+                    .map(|m| m.to_script_value())
+                    .collect();
+                Ok(ScriptValue::List(items))
+            }
+            "doc" => Ok(self.host.doc().to_script_value()),
+            "node" => {
+                let id_or_name = match args.first() {
+                    Some(ScriptValue::String(s)) => s.as_str(),
+                    _ => {
+                        return Err(ScriptError::runtime(
+                            "rona.node(id) membutuhkan 1 argumen string",
+                        ));
+                    }
+                };
+                Ok(self
+                    .host
+                    .node(id_or_name)
+                    .map(|n| n.to_script_value())
+                    .unwrap_or(ScriptValue::Null))
+            }
+            "inputs" => {
+                let mut map = BTreeMap::new();
+                for (k, v) in self.host.inputs() {
+                    map.insert(k, ScriptValue::from_json(&v));
+                }
+                Ok(ScriptValue::Map(map))
+            }
+            _ => Err(ScriptError::runtime(format!(
+                "API rona.{method}() tidak dikenal"
+            ))),
+        }
+    }
+}
+
+fn assign_nested(
+    target: &mut ScriptValue,
+    keys: &[ScriptValue],
+    op: &AssignOp,
+    rhs: ScriptValue,
+) -> Result<(), ScriptError> {
+    if keys.is_empty() {
+        let new_val = compute_assign_op(target, op, rhs)?;
+        *target = new_val;
+        return Ok(());
+    }
+    let key = &keys[0];
+    let rest = &keys[1..];
+    match target {
+        ScriptValue::List(list) => {
+            let idx = key.as_f64().ok_or_else(|| {
+                ScriptError::runtime("Indeks list harus berupa number")
+            })? as isize;
+            if idx < 0 || (idx as usize) >= list.len() {
+                return Err(ScriptError::runtime(format!(
+                    "Indeks list di luar jangkauan: {idx}"
+                )));
+            }
+            assign_nested(&mut list[idx as usize], rest, op, rhs)
+        }
+        ScriptValue::Map(map) => {
+            let k = key.as_str().ok_or_else(|| {
+                ScriptError::runtime("Key map harus berupa string")
+            })?;
+            if rest.is_empty() {
+                let entry = map.entry(k.to_string()).or_insert(ScriptValue::Null);
+                let new_val = compute_assign_op(entry, op, rhs)?;
+                *entry = new_val;
+                Ok(())
+            } else {
+                let child = map.get_mut(k).ok_or_else(|| {
+                    ScriptError::runtime(format!("Key map '{k}' tidak ditemukan"))
+                })?;
+                assign_nested(child, rest, op, rhs)
+            }
+        }
+        other => Err(ScriptError::runtime(format!(
+            "Tidak dapat mengindeks tipe {}",
+            other.type_name()
+        ))),
+    }
+}
+
+fn compute_assign_op(
+    existing: &ScriptValue,
+    op: &AssignOp,
+    rhs: ScriptValue,
+) -> Result<ScriptValue, ScriptError> {
+    match op {
+        AssignOp::Assign => Ok(rhs),
+        AssignOp::AddAssign => eval_binary_op(BinOp::Add, existing.clone(), rhs),
+        AssignOp::SubAssign => eval_binary_op(BinOp::Sub, existing.clone(), rhs),
+        AssignOp::MulAssign => eval_binary_op(BinOp::Mul, existing.clone(), rhs),
+        AssignOp::DivAssign => eval_binary_op(BinOp::Div, existing.clone(), rhs),
+    }
+}
+
+fn eval_binary_op(
+    op: BinOp,
+    left: ScriptValue,
+    right: ScriptValue,
+) -> Result<ScriptValue, ScriptError> {
+    match op {
+        BinOp::Add => match (left, right) {
+            (ScriptValue::Number(a), ScriptValue::Number(b)) => Ok(ScriptValue::Number(a + b)),
+            (ScriptValue::String(a), b) => {
+                Ok(ScriptValue::String(format!("{a}{}", b.to_display_string())))
+            }
+            (a, ScriptValue::String(b)) => {
+                Ok(ScriptValue::String(format!("{}{b}", a.to_display_string())))
+            }
+            (ScriptValue::List(mut a), ScriptValue::List(b)) => {
+                a.extend(b);
+                Ok(ScriptValue::List(a))
+            }
+            (l, r) => Err(ScriptError::runtime(format!(
+                "Operator '+' tidak mendukung {} + {}",
+                l.type_name(),
+                r.type_name()
+            ))),
+        },
+        BinOp::Sub => num_bin_op("-", left, right, |a, b| Ok(a - b)),
+        BinOp::Mul => num_bin_op("*", left, right, |a, b| Ok(a * b)),
+        BinOp::Div => num_bin_op("/", left, right, |a, b| {
+            if b == 0.0 {
+                Err(ScriptError::runtime("Pembagian dengan nol"))
+            } else {
+                Ok(a / b)
+            }
+        }),
+        BinOp::Mod => num_bin_op("%", left, right, |a, b| {
+            if b == 0.0 {
+                Err(ScriptError::runtime("Modulo dengan nol"))
+            } else {
+                Ok(a % b)
+            }
+        }),
+        BinOp::Eq => Ok(ScriptValue::Bool(left == right)),
+        BinOp::Neq => Ok(ScriptValue::Bool(left != right)),
+        BinOp::Lt => cmp_op("<", left, right, |o| o.is_lt()),
+        BinOp::LtEq => cmp_op("<=", left, right, |o| o.is_le()),
+        BinOp::Gt => cmp_op(">", left, right, |o| o.is_gt()),
+        BinOp::GtEq => cmp_op(">=", left, right, |o| o.is_ge()),
+        BinOp::And | BinOp::Or => unreachable!("ditangani short-circuit"),
+    }
+}
+
+fn num_bin_op(
+    sym: &str,
+    left: ScriptValue,
+    right: ScriptValue,
+    f: impl FnOnce(f64, f64) -> Result<f64, ScriptError>,
+) -> Result<ScriptValue, ScriptError> {
+    match (left, right) {
+        (ScriptValue::Number(a), ScriptValue::Number(b)) => Ok(ScriptValue::Number(f(a, b)?)),
+        (l, r) => Err(ScriptError::runtime(format!(
+            "Operator '{sym}' hanya mendukung number, ditemukan {} dan {}",
+            l.type_name(),
+            r.type_name()
+        ))),
+    }
+}
+
+fn cmp_op(
+    sym: &str,
+    left: ScriptValue,
+    right: ScriptValue,
+    pred: impl FnOnce(std::cmp::Ordering) -> bool,
+) -> Result<ScriptValue, ScriptError> {
+    match (left, right) {
+        (ScriptValue::Number(a), ScriptValue::Number(b)) => {
+            let ord = a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal);
+            Ok(ScriptValue::Bool(pred(ord)))
+        }
+        (ScriptValue::String(a), ScriptValue::String(b)) => Ok(ScriptValue::Bool(pred(a.cmp(&b)))),
+        (l, r) => Err(ScriptError::runtime(format!(
+            "Operator '{sym}' tidak mendukung perbandingan {} dan {}",
+            l.type_name(),
+            r.type_name()
+        ))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Built-in Functions
+// ---------------------------------------------------------------------------
+
+fn expect_num(args: &[ScriptValue], idx: usize, fn_name: &str) -> Result<f64, ScriptError> {
+    args.get(idx)
+        .and_then(ScriptValue::as_f64)
+        .ok_or_else(|| ScriptError::runtime(format!("{fn_name}() membutuhkan number pada argumen {}", idx + 1)))
+}
+
+fn expect_str<'a>(args: &'a [ScriptValue], idx: usize, fn_name: &str) -> Result<&'a str, ScriptError> {
+    args.get(idx)
+        .and_then(ScriptValue::as_str)
+        .ok_or_else(|| ScriptError::runtime(format!("{fn_name}() membutuhkan string pada argumen {}", idx + 1)))
+}
+
+fn call_builtin(name: &str, args: &[ScriptValue]) -> Result<ScriptValue, ScriptError> {
+    match name {
+        // Math & Motion
+        "pi" => Ok(ScriptValue::Number(std::f64::consts::PI)),
+        "sin" => Ok(ScriptValue::Number(expect_num(args, 0, "sin")?.sin())),
+        "cos" => Ok(ScriptValue::Number(expect_num(args, 0, "cos")?.cos())),
+        "tan" => Ok(ScriptValue::Number(expect_num(args, 0, "tan")?.tan())),
+        "abs" => Ok(ScriptValue::Number(expect_num(args, 0, "abs")?.abs())),
+        "sqrt" => Ok(ScriptValue::Number(expect_num(args, 0, "sqrt")?.sqrt())),
+        "floor" => Ok(ScriptValue::Number(expect_num(args, 0, "floor")?.floor())),
+        "ceil" => Ok(ScriptValue::Number(expect_num(args, 0, "ceil")?.ceil())),
+        "round" => Ok(ScriptValue::Number(expect_num(args, 0, "round")?.round())),
+        "pow" => {
+            let a = expect_num(args, 0, "pow")?;
+            let b = expect_num(args, 1, "pow")?;
+            Ok(ScriptValue::Number(a.powf(b)))
+        }
+        "min" => {
+            let a = expect_num(args, 0, "min")?;
+            let b = expect_num(args, 1, "min")?;
+            Ok(ScriptValue::Number(a.min(b)))
+        }
+        "max" => {
+            let a = expect_num(args, 0, "max")?;
+            let b = expect_num(args, 1, "max")?;
+            Ok(ScriptValue::Number(a.max(b)))
+        }
+        "clamp" => {
+            let v = expect_num(args, 0, "clamp")?;
+            let lo = expect_num(args, 1, "clamp")?;
+            let hi = expect_num(args, 2, "clamp")?;
+            Ok(ScriptValue::Number(v.clamp(lo, hi)))
+        }
+        "lerp" => {
+            let a = expect_num(args, 0, "lerp")?;
+            let b = expect_num(args, 1, "lerp")?;
+            let t = expect_num(args, 2, "lerp")?;
+            Ok(ScriptValue::Number(a + (b - a) * t))
+        }
+        "remap" => {
+            let v = expect_num(args, 0, "remap")?;
+            let in_min = expect_num(args, 1, "remap")?;
+            let in_max = expect_num(args, 2, "remap")?;
+            let out_min = expect_num(args, 3, "remap")?;
+            let out_max = expect_num(args, 4, "remap")?;
+            let span = in_max - in_min;
+            let t = if span.abs() < f64::EPSILON {
+                0.0
+            } else {
+                (v - in_min) / span
+            };
+            Ok(ScriptValue::Number(out_min + (out_max - out_min) * t))
+        }
+        "ease_in" => {
+            let t = expect_num(args, 0, "ease_in")?.clamp(0.0, 1.0);
+            Ok(ScriptValue::Number(t * t * t))
+        }
+        "ease_out" => {
+            let t = expect_num(args, 0, "ease_out")?.clamp(0.0, 1.0);
+            let inv = 1.0 - t;
+            Ok(ScriptValue::Number(1.0 - inv * inv * inv))
+        }
+        "ease_in_out" => {
+            let t = expect_num(args, 0, "ease_in_out")?.clamp(0.0, 1.0);
+            let res = if t < 0.5 {
+                4.0 * t * t * t
+            } else {
+                1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+            };
+            Ok(ScriptValue::Number(res))
+        }
+
+        // String & Collection
+        "len" => match args.first() {
+            Some(ScriptValue::String(s)) => Ok(ScriptValue::Number(s.chars().count() as f64)),
+            Some(ScriptValue::List(l)) => Ok(ScriptValue::Number(l.len() as f64)),
+            Some(ScriptValue::Map(m)) => Ok(ScriptValue::Number(m.len() as f64)),
+            Some(other) => Err(ScriptError::runtime(format!(
+                "len() tidak mendukung tipe {}",
+                other.type_name()
+            ))),
+            None => Err(ScriptError::runtime("len() membutuhkan 1 argumen")),
+        },
+        "upper" => Ok(ScriptValue::String(
+            args.first()
+                .map(|v| v.to_display_string().to_uppercase())
+                .unwrap_or_default(),
+        )),
+        "lower" => Ok(ScriptValue::String(
+            args.first()
+                .map(|v| v.to_display_string().to_lowercase())
+                .unwrap_or_default(),
+        )),
+        "title" => {
+            let s = args
+                .first()
+                .map(ScriptValue::to_display_string)
+                .unwrap_or_default();
+            Ok(ScriptValue::String(to_title_case(&s)))
+        }
+        "trim" => Ok(ScriptValue::String(
+            args.first()
+                .map(|v| v.to_display_string().trim().to_string())
+                .unwrap_or_default(),
+        )),
+        "replace" => {
+            let s = expect_str(args, 0, "replace")?;
+            let from = expect_str(args, 1, "replace")?;
+            let to = expect_str(args, 2, "replace")?;
+            Ok(ScriptValue::String(s.replace(from, to)))
+        }
+        "contains" => match (args.first(), args.get(1)) {
+            (Some(ScriptValue::String(s)), Some(ScriptValue::String(sub))) => {
+                Ok(ScriptValue::Bool(s.contains(sub.as_str())))
+            }
+            (Some(ScriptValue::List(list)), Some(item)) => {
+                Ok(ScriptValue::Bool(list.iter().any(|x| x == item)))
+            }
+            (Some(ScriptValue::Map(map)), Some(ScriptValue::String(k))) => {
+                Ok(ScriptValue::Bool(map.contains_key(k)))
+            }
+            _ => Err(ScriptError::runtime(
+                "contains() membutuhkan (string, string), (list, item), atau (map, key)",
+            )),
+        },
+        "join" => {
+            let list = match args.first() {
+                Some(ScriptValue::List(l)) => l,
+                _ => return Err(ScriptError::runtime("join() membutuhkan list pada argumen 1")),
+            };
+            let sep = args.get(1).and_then(ScriptValue::as_str).unwrap_or(", ");
+            let parts: Vec<String> = list.iter().map(ScriptValue::to_display_string).collect();
+            Ok(ScriptValue::String(parts.join(sep)))
+        }
+        "keys" => match args.first() {
+            Some(ScriptValue::Map(m)) => Ok(ScriptValue::List(
+                m.keys().cloned().map(ScriptValue::String).collect(),
+            )),
+            _ => Err(ScriptError::runtime("keys() membutuhkan 1 argumen map")),
+        },
+        "values" => match args.first() {
+            Some(ScriptValue::Map(m)) => Ok(ScriptValue::List(m.values().cloned().collect())),
+            _ => Err(ScriptError::runtime("values() membutuhkan 1 argumen map")),
+        },
+        "format_num" => {
+            let n = expect_num(args, 0, "format_num")?;
+            let (decimals, thousand_sep, decimal_sep) = match args.get(1) {
+                Some(ScriptValue::Number(d)) => {
+                    let dec = Some((*d).round().clamp(0.0, 10.0) as usize);
+                    let t_sep = args.get(2).and_then(ScriptValue::as_str).unwrap_or(".");
+                    let default_d = if t_sep == "," { "." } else { "," };
+                    let d_sep = args.get(3).and_then(ScriptValue::as_str).unwrap_or(default_d);
+                    (dec, t_sep, d_sep)
+                }
+                Some(ScriptValue::String(t_sep)) => {
+                    let default_d = if t_sep == "," { "." } else { "," };
+                    let d_sep = args.get(2).and_then(ScriptValue::as_str).unwrap_or(default_d);
+                    let dec = args
+                        .get(3)
+                        .and_then(ScriptValue::as_f64)
+                        .map(|d| d.round().clamp(0.0, 10.0) as usize);
+                    (dec, t_sep.as_str(), d_sep)
+                }
+                _ => (None, ".", ","),
+            };
+            Ok(ScriptValue::String(format_thousands(
+                n,
+                decimals,
+                thousand_sep,
+                decimal_sep,
+            )))
+        }
+
+        // Type conversion
+        "str" => Ok(ScriptValue::String(
+            args.first()
+                .map(ScriptValue::to_display_string)
+                .unwrap_or_default(),
+        )),
+        "num" => match args.first() {
+            Some(ScriptValue::Number(n)) => Ok(ScriptValue::Number(*n)),
+            Some(ScriptValue::Bool(b)) => Ok(ScriptValue::Number(if *b { 1.0 } else { 0.0 })),
+            Some(ScriptValue::String(s)) => s.trim().parse::<f64>().map(ScriptValue::Number).map_err(
+                |_| ScriptError::runtime(format!("Tidak bisa mengubah '{s}' ke number")),
+            ),
+            _ => Err(ScriptError::runtime("num() membutuhkan number, string, atau boolean")),
+        },
+        "bool" => Ok(ScriptValue::Bool(
+            args.first().map(ScriptValue::is_truthy).unwrap_or(false),
+        )),
+        "type_of" => Ok(ScriptValue::String(
+            args.first()
+                .map(|v| v.type_name().to_string())
+                .unwrap_or_else(|| "null".to_string()),
+        )),
+
+        // Color helpers
+        "rgba" => {
+            let r = expect_num(args, 0, "rgba")?.round().clamp(0.0, 255.0) as u8;
+            let g = expect_num(args, 1, "rgba")?.round().clamp(0.0, 255.0) as u8;
+            let b = expect_num(args, 2, "rgba")?.round().clamp(0.0, 255.0) as u8;
+            let a_raw = args.get(3).and_then(ScriptValue::as_f64).unwrap_or(1.0);
+            let a = if a_raw <= 1.0 {
+                (a_raw.clamp(0.0, 1.0) * 255.0).round() as u8
+            } else {
+                a_raw.round().clamp(0.0, 255.0) as u8
+            };
+            Ok(ScriptValue::String(format_rgba_hex([r, g, b, a])))
+        }
+        "mix_color" => {
+            let c1 = expect_str(args, 0, "mix_color")?;
+            let c2 = expect_str(args, 1, "mix_color")?;
+            let t = expect_num(args, 2, "mix_color")?.clamp(0.0, 1.0) as f32;
+            Ok(ScriptValue::String(lerp_hex_color(c1, c2, t)))
+        }
+
+        // Date & Time
+        "now" => Ok(naive_dt_to_map(Local::now().naive_local())),
+        "format_date" => {
+            let val = args
+                .first()
+                .ok_or_else(|| ScriptError::runtime("format_date() membutuhkan argumen tanggal"))?;
+            let dt = parse_script_datetime(val)?;
+            let fmt = args
+                .get(1)
+                .and_then(ScriptValue::as_str)
+                .unwrap_or("DD MMMM YYYY");
+            let custom_names = match args.get(2) {
+                Some(ScriptValue::Map(m)) => Some(m),
+                _ => None,
+            };
+            Ok(ScriptValue::String(format_naive_datetime(
+                dt,
+                fmt,
+                custom_names,
+            )))
+        }
+        "format_time" => {
+            let secs = expect_num(args, 0, "format_time")?.max(0.0).floor() as u64;
+            let h = secs / 3600;
+            let m = (secs % 3600) / 60;
+            let sc = secs % 60;
+            let out = if h > 0 {
+                format!("{h:02}:{m:02}:{sc:02}")
+            } else {
+                format!("{m:02}:{sc:02}")
+            };
+            Ok(ScriptValue::String(out))
+        }
+
+        _ => Err(ScriptError::runtime(format!(
+            "Fungsi tidak dikenal: '{name}'"
+        ))),
+    }
+}
+
+fn to_title_case(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut cap_next = true;
+    for ch in s.chars() {
+        if ch.is_whitespace() || ch == '-' || ch == '_' {
+            cap_next = true;
+            out.push(ch);
+        } else if cap_next {
+            for up in ch.to_uppercase() {
+                out.push(up);
+            }
+            cap_next = false;
+        } else {
+            for lo in ch.to_lowercase() {
+                out.push(lo);
+            }
+        }
+    }
+    out
+}
+
+fn format_thousands(
+    n: f64,
+    decimals: Option<usize>,
+    thousand_sep: &str,
+    decimal_sep: &str,
+) -> String {
+    if !n.is_finite() {
+        return n.to_string();
+    }
+    let neg = n < 0.0;
+    let abs = n.abs();
+
+    let (int_digits, frac_digits) = match decimals {
+        Some(0) => (format!("{:.0}", abs), String::new()),
+        Some(d) => {
+            let formatted = format!("{abs:.d$}");
+            if let Some((i, f)) = formatted.split_once('.') {
+                (i.to_string(), f.to_string())
+            } else {
+                (formatted, String::new())
+            }
+        }
+        None => {
+            let formatted = format!("{abs:.6}");
+            if let Some((i, f)) = formatted.split_once('.') {
+                let trimmed = f.trim_end_matches('0');
+                (i.to_string(), trimmed.to_string())
+            } else {
+                (formatted, String::new())
+            }
+        }
+    };
+
+    let mut grouped = String::with_capacity(int_digits.len() + int_digits.len() / 3 * thousand_sep.len());
+    for (idx, ch) in int_digits.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            for sc in thousand_sep.chars().rev() {
+                grouped.push(sc);
+            }
+        }
+        grouped.push(ch);
+    }
+    let int_str: String = grouped.chars().rev().collect();
+    let prefix = if neg && (int_str != "0" || !frac_digits.is_empty()) {
+        "-"
+    } else {
+        ""
+    };
+    if frac_digits.is_empty() {
+        format!("{prefix}{int_str}")
+    } else {
+        format!("{prefix}{int_str}{decimal_sep}{frac_digits}")
+    }
+}
+
+fn naive_dt_to_map(dt: NaiveDateTime) -> ScriptValue {
+    let mut map = BTreeMap::new();
+    map.insert(
+        "timestamp".to_string(),
+        ScriptValue::Number(dt.and_utc().timestamp() as f64),
+    );
+    map.insert("year".to_string(), ScriptValue::Number(dt.year() as f64));
+    map.insert("month".to_string(), ScriptValue::Number(dt.month() as f64));
+    map.insert("day".to_string(), ScriptValue::Number(dt.day() as f64));
+    map.insert("hour".to_string(), ScriptValue::Number(dt.hour() as f64));
+    map.insert(
+        "minute".to_string(),
+        ScriptValue::Number(dt.minute() as f64),
+    );
+    map.insert(
+        "second".to_string(),
+        ScriptValue::Number(dt.second() as f64),
+    );
+    map.insert(
+        "weekday".to_string(),
+        ScriptValue::Number(dt.weekday().number_from_monday() as f64),
+    );
+    map.insert(
+        "iso".to_string(),
+        ScriptValue::String(dt.format("%Y-%m-%dT%H:%M:%S").to_string()),
+    );
+    ScriptValue::Map(map)
+}
+
+fn parse_script_datetime(val: &ScriptValue) -> Result<NaiveDateTime, ScriptError> {
+    match val {
+        ScriptValue::Number(ts) => Utc
+            .timestamp_opt(*ts as i64, 0)
+            .single()
+            .map(|d| d.naive_utc())
+            .ok_or_else(|| ScriptError::runtime(format!("Timestamp tidak valid: {ts}"))),
+        ScriptValue::Map(map) => {
+            if let Some(ScriptValue::Number(ts)) = map.get("timestamp") {
+                return Utc
+                    .timestamp_opt(*ts as i64, 0)
+                    .single()
+                    .map(|d| d.naive_utc())
+                    .ok_or_else(|| ScriptError::runtime("Timestamp pada map tanggal tidak valid"));
+            }
+            if let Some(ScriptValue::String(iso)) = map.get("iso") {
+                return parse_date_str(iso);
+            }
+            Err(ScriptError::runtime(
+                "Map tanggal harus memiliki field 'timestamp' atau 'iso'",
+            ))
+        }
+        ScriptValue::String(s) => parse_date_str(s),
+        other => Err(ScriptError::runtime(format!(
+            "Tanggal harus berupa string, number (timestamp), atau map tanggal, bukan {}",
+            other.type_name()
+        ))),
+    }
+}
+
+fn parse_date_str(raw: &str) -> Result<NaiveDateTime, ScriptError> {
+    let s = raw.trim();
+    if let Ok(rfc) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Ok(rfc.naive_local());
+    }
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M",
+        "%d/%m/%Y %H:%M:%S",
+        "%d/%m/%Y %H:%M",
+    ] {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(s, fmt) {
+            return Ok(dt);
+        }
+    }
+    for fmt in ["%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y"] {
+        if let Ok(d) = NaiveDate::parse_from_str(s, fmt) {
+            if let Some(dt) = d.and_hms_opt(0, 0, 0) {
+                return Ok(dt);
+            }
+        }
+    }
+    Err(ScriptError::runtime(format!(
+        "Format tanggal tidak dikenali: '{s}' (gunakan YYYY-MM-DD atau YYYY-MM-DD HH:MM:SS)"
+    )))
+}
+
+fn extract_name_at(
+    custom: Option<&BTreeMap<String, ScriptValue>>,
+    key: &str,
+    idx: usize,
+) -> Option<String> {
+    let map = custom?;
+    if let Some(ScriptValue::List(list)) = map.get(key) {
+        if let Some(ScriptValue::String(s)) = list.get(idx) {
+            return Some(s.clone());
+        }
+    }
+    None
+}
+
+fn format_naive_datetime(
+    dt: NaiveDateTime,
+    fmt: &str,
+    custom: Option<&BTreeMap<String, ScriptValue>>,
+) -> String {
+    if fmt.contains('%') {
+        return dt.format(fmt).to_string();
+    }
+    const MONTHS_EN: [&str; 12] = [
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December",
+    ];
+    const DAYS_EN: [&str; 7] = [
+        "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
+    ];
+
+    let m_idx = (dt.month().saturating_sub(1) as usize).min(11);
+    let d_idx = (dt.weekday().num_days_from_monday() as usize).min(6);
+
+    let short_map = custom.and_then(|m| {
+        m.get("short")
+            .or_else(|| m.get("shorts"))
+            .and_then(|v| match v {
+                ScriptValue::Map(sm) => Some(sm),
+                _ => None,
+            })
+    });
+
+    let month_full = extract_name_at(custom, "months", m_idx)
+        .unwrap_or_else(|| MONTHS_EN[m_idx].to_string());
+    let month_short = extract_name_at(short_map, "months", m_idx)
+        .or_else(|| extract_name_at(custom, "months_short", m_idx))
+        .unwrap_or_else(|| month_full.chars().take(3).collect());
+    let day_full = extract_name_at(custom, "days", d_idx)
+        .unwrap_or_else(|| DAYS_EN[d_idx].to_string());
+    let day_short = extract_name_at(short_map, "days", d_idx)
+        .or_else(|| extract_name_at(custom, "days_short", d_idx))
+        .unwrap_or_else(|| day_full.chars().take(3).collect());
+
+    let year = dt.year();
+    let month = dt.month();
+    let day = dt.day();
+    let hour = dt.hour();
+    let minute = dt.minute();
+    let second = dt.second();
+
+    let mut out = String::with_capacity(fmt.len() + 16);
+    let bytes = fmt.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &fmt[i..];
+        if rest.starts_with("YYYY") {
+            out.push_str(&format!("{year:04}"));
+            i += 4;
+        } else if rest.starts_with("YY") {
+            out.push_str(&format!("{:02}", year.rem_euclid(100)));
+            i += 2;
+        } else if rest.starts_with("MMMM") {
+            out.push_str(&month_full);
+            i += 4;
+        } else if rest.starts_with("MMM") {
+            out.push_str(&month_short);
+            i += 3;
+        } else if rest.starts_with("MM") {
+            out.push_str(&format!("{month:02}"));
+            i += 2;
+        } else if rest.starts_with("DDDD") {
+            out.push_str(&day_full);
+            i += 4;
+        } else if rest.starts_with("DDD") {
+            out.push_str(&day_short);
+            i += 3;
+        } else if rest.starts_with("DD") {
+            out.push_str(&format!("{day:02}"));
+            i += 2;
+        } else if rest.starts_with("HH") {
+            out.push_str(&format!("{hour:02}"));
+            i += 2;
+        } else if rest.starts_with("mm") {
+            out.push_str(&format!("{minute:02}"));
+            i += 2;
+        } else if rest.starts_with("ss") {
+            out.push_str(&format!("{second:02}"));
+            i += 2;
+        } else if rest.starts_with('M') {
+            out.push_str(&month.to_string());
+            i += 1;
+        } else if rest.starts_with('D') {
+            out.push_str(&day.to_string());
+            i += 1;
+        } else if rest.starts_with('H') {
+            out.push_str(&hour.to_string());
+            i += 1;
+        } else if rest.starts_with('m') {
+            out.push_str(&minute.to_string());
+            i += 1;
+        } else if rest.starts_with('s') {
+            out.push_str(&second.to_string());
+            i += 1;
+        } else {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Public Convenience Entrypoints
+// ---------------------------------------------------------------------------
+
+/// Mengeksekusi skrip Rona Mini DSL secara mandiri tanpa host dokumen.
+pub fn eval_script(
+    source: &str,
+    inputs: &HashMap<String, Value>,
+) -> Result<ScriptOutput, ScriptError> {
+    eval_script_with_host(source, inputs, &EmptyScriptHost, ScriptLimits::default())
+}
+
+/// Mengeksekusi skrip Rona Mini DSL dengan `ScriptHost` (untuk API `rona.*`) dan `ScriptLimits`.
+pub fn eval_script_with_host(
+    source: &str,
+    inputs: &HashMap<String, Value>,
+    host: &dyn ScriptHost,
+    limits: ScriptLimits,
+) -> Result<ScriptOutput, ScriptError> {
+    let program = ScriptProgram::parse(source)?;
+    program.eval(inputs, host, limits)
+}
+
+/// Mengevaluasi satu ekspresi Rona Mini DSL secara mandiri.
+pub fn eval_expr(
+    source: &str,
+    inputs: &HashMap<String, Value>,
+) -> Result<ScriptValue, ScriptError> {
+    eval_expr_with_host(source, inputs, &EmptyScriptHost, ScriptLimits::default())
+}
+
+/// Mengevaluasi satu ekspresi Rona Mini DSL dengan `ScriptHost`.
+pub fn eval_expr_with_host(
+    source: &str,
+    inputs: &HashMap<String, Value>,
+    host: &dyn ScriptHost,
+    limits: ScriptLimits,
+) -> Result<ScriptValue, ScriptError> {
+    let program = ScriptProgram::parse_expr(source)?;
+    Ok(program.eval(inputs, host, limits)?.value)
+}
+
+
+/// Menyiapkan variabel konteks bawaan (`t`, `duration`, `progress`) dan mengeksekusi
+/// `root.script` (jika ada) secara fail-soft lalu menggabungkan variabel top-level ke `merged_inputs`.
+pub(crate) fn apply_root_script(
+    root: &Rona,
+    time: f64,
+    duration: Option<f64>,
+    merged_inputs: &mut HashMap<String, Value>,
+) {
+    let dur_val = duration.unwrap_or(0.0);
+    let progress_val = if dur_val > 0.0 {
+        (time / dur_val).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    merged_inputs
+        .entry("t".to_string())
+        .or_insert_with(|| Value::from(time));
+    merged_inputs
+        .entry("duration".to_string())
+        .or_insert_with(|| Value::from(dur_val));
+    merged_inputs
+        .entry("progress".to_string())
+        .or_insert_with(|| Value::from(progress_val));
+
+    if let Some(ref script_src) = root.script {
+        let host = DocumentScriptHost::from_rona(root, dur_val, merged_inputs, &[]);
+        if let Ok(out) = eval_script_with_host(
+            script_src,
+            merged_inputs,
+            &host,
+            ScriptLimits::default(),
+        ) {
+            for (k, v) in out.vars {
+                merged_inputs.insert(k, v);
+            }
+        }
+    }
+}
+
+pub(crate) fn eval_template_expr(expr: &str, inputs: &HashMap<String, Value>) -> Option<String> {
+    eval_expr(expr, inputs).ok().map(|v| v.to_display_string())
+}
+
+pub(crate) fn eval_binding_f32(expr: &str, inputs: &HashMap<String, Value>) -> Option<f32> {
+    eval_expr(expr, inputs)
+        .ok()
+        .and_then(|v| v.as_f64())
+        .map(|n| n as f32)
+}
+
+pub(crate) fn eval_binding_bool(expr: &str, inputs: &HashMap<String, Value>) -> Option<bool> {
+    eval_expr(expr, inputs).ok().and_then(|v| v.as_bool())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_var_fn_if_and_string_concat() {
+        let mut inputs = HashMap::new();
+        inputs.insert("harga".into(), json!(40000));
+        inputs.insert("qty".into(), json!(3));
+
+        let src = r#"
+            fn hitung_total(h, q) {
+                var sub = h * q
+                if (sub >= 100000) {
+                    return sub * 0.9
+                }
+                return sub
+            }
+            var total = hitung_total(harga, qty)
+            var label = "Total: Rp " + format_num(total)
+            var ringkas = "Item: " + qty
+        "#;
+
+        let out = eval_script(src, &inputs).expect("script must succeed");
+        assert_eq!(out.vars.get("total"), Some(&json!(108000)));
+        assert_eq!(out.vars.get("label"), Some(&json!("Total: Rp 108.000")));
+        assert_eq!(out.vars.get("ringkas"), Some(&json!("Item: 3")));
+    }
+
+    #[test]
+    fn test_strict_operators_and_dynamic_var() {
+        let inputs = HashMap::new();
+        // Dynamic reassignment null -> string is allowed
+        let out = eval_script(
+            r#"
+            var badge = null
+            if true { badge = "Baru" }
+            var eq_check = ("10" == 10)
+            "#,
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(out.vars.get("badge"), Some(&json!("Baru")));
+        assert_eq!(out.vars.get("eq_check"), Some(&json!(false)));
+
+        // Strict arithmetic rejects string - number
+        let err = eval_expr(r#""10" - 2"#, &inputs).unwrap_err();
+        assert!(err.message.contains("number"));
+    }
+
+    #[test]
+    fn test_for_in_list_map_and_range() {
+        let inputs = HashMap::new();
+        let src = r#"
+            var nums = [10, 20, 30]
+            var sum = 0
+            for (var n in nums) {
+                sum += n
+            }
+
+            var total_range = 0
+            for (var i in 1..=4) {
+                total_range += i
+            }
+
+            var meta = { a: 2, b: 5 }
+            var map_sum = 0
+            for (var k in meta) {
+                map_sum += meta[k]
+            }
+        "#;
+        let out = eval_script(src, &inputs).unwrap();
+        assert_eq!(out.vars.get("sum"), Some(&json!(60)));
+        assert_eq!(out.vars.get("total_range"), Some(&json!(10)));
+        assert_eq!(out.vars.get("map_sum"), Some(&json!(7)));
+    }
+
+    #[test]
+    fn test_rona_host_api_and_push_snapshot() {
+        struct MockHost;
+        impl ScriptHost for MockHost {
+            fn media(&self, kind: Option<&str>) -> Vec<ScriptMediaInfo> {
+                let all = vec![
+                    ScriptMediaInfo {
+                        id: "img-1".into(),
+                        name: "Cover".into(),
+                        kind: "image".into(),
+                        width: Some(1920),
+                        height: Some(1080),
+                        duration: None,
+                    },
+                    ScriptMediaInfo {
+                        id: "vid-1".into(),
+                        name: "Intro".into(),
+                        kind: "video".into(),
+                        width: Some(1920),
+                        height: Some(1080),
+                        duration: Some(5.0),
+                    },
+                ];
+                match kind {
+                    Some(k) => all.into_iter().filter(|m| m.kind == k).collect(),
+                    None => all,
+                }
+            }
+
+            fn doc(&self) -> ScriptDocInfo {
+                ScriptDocInfo {
+                    width: 1080.0,
+                    height: 1920.0,
+                    duration: 10.0,
+                    fps: 30.0,
+                    title: "Promo".into(),
+                }
+            }
+        }
+
+        let inputs = HashMap::new();
+        let src = r#"
+            var semua = rona.media()
+            var gambar = rona.media("image")
+            var doc_w = rona.doc().width
+            var hasil = []
+            for (var m in gambar) {
+                push(hasil, m.name)
+            }
+            var jumlah_semua = len(semua)
+            var nama_pertama = hasil[0]
+        "#;
+        let out = eval_script_with_host(src, &inputs, &MockHost, ScriptLimits::default()).unwrap();
+        assert_eq!(out.vars.get("jumlah_semua"), Some(&json!(2)));
+        assert_eq!(out.vars.get("doc_w"), Some(&json!(1080)));
+        assert_eq!(out.vars.get("nama_pertama"), Some(&json!("Cover")));
+    }
+
+    #[test]
+    fn test_sandbox_loop_limit() {
+        let inputs = HashMap::new();
+        let err = eval_script_with_host(
+            "var x = 0\nwhile (true) { x += 1 }",
+            &inputs,
+            &EmptyScriptHost,
+            ScriptLimits {
+                max_steps: 500,
+                max_loop_iters: 50,
+                max_depth: 16,
+            },
+        )
+        .unwrap_err();
+        assert!(err.message.contains("Batas"));
+    }
+
+    #[test]
+    fn test_color_and_easing_helpers() {
+        let inputs = HashMap::new();
+        let c = eval_expr("rgba(255, 0, 128, 1.0)", &inputs).unwrap();
+        assert_eq!(c, ScriptValue::String("#FF0080".into()));
+        let e = eval_expr("ease_out(0.5)", &inputs).unwrap();
+        assert_eq!(e, ScriptValue::Number(0.875));
+    }
+
+    #[test]
+    fn test_evaluate_rona_with_mini_dsl_script_and_expressions() {
+        let mut root = Rona::new(crate::RonaKind::Project, "Promo", RonaBody::Empty)
+            .with_timing(crate::RonaTiming {
+                start: 0.0,
+                duration: Some(10.0),
+                ..Default::default()
+            })
+            .with_script(
+                r#"
+                fn harga_akhir(h, q) {
+                    var sub = h * q
+                    if (sub >= 100000) { return sub * 0.9 }
+                    return sub
+                }
+                var total = harga_akhir(harga, qty)
+                var label_total = "Rp " + format_num(total)
+                var media_img = rona.media("image")
+                var jumlah_img = len(media_img)
+                var banner_w = rona.node("Banner").width
+                var judul_fill = rona.node("Judul").fill
+                "#,
+            );
+
+        let img_node = crate::helpers::new_image_layer("Banner", uuid::Uuid::new_v4(), 800.0, 600.0);
+        let mut text_node = crate::helpers::new_text_layer(
+            "Judul",
+            "{{label_total}} ({{jumlah_img}} foto {{banner_w}}px {{judul_fill}}, {{qty * 2}} poin)",
+            32.0,
+            "#FFFFFF",
+            600,
+        );
+        text_node
+            .bindings
+            .insert("x".into(), "100 + progress * 200".into());
+        text_node
+            .bindings
+            .insert("visible".into(), "qty > 0 && t >= 0".into());
+
+        root.children.push(img_node);
+        root.children.push(text_node);
+
+        let mut inputs = HashMap::new();
+        inputs.insert("harga".into(), json!(40000));
+        inputs.insert("qty".into(), json!(3));
+
+        let plan = crate::evaluate_rona(&root, 5.0, &inputs);
+        let text_item = plan
+            .items
+            .iter()
+            .find(|it| matches!(it.body, crate::ResolvedNodeBody::Text(_)))
+            .expect("text item should be visible");
+
+        assert!(
+            (text_item.transform.x - 200.0).abs() < 1e-3,
+            "expected x=200.0, got {}",
+            text_item.transform.x
+        );
+        if let crate::ResolvedNodeBody::Text(doc) = &text_item.body {
+            let full: String = doc.spans.iter().map(|s| s.text.as_str()).collect();
+            assert_eq!(full, "Rp 108.000 (1 foto 800px #FFFFFF, 6 poin)");
+        }
+    }
+
+    #[test]
+    fn test_format_num_variants() {
+        let inputs = HashMap::new();
+        assert_eq!(eval_expr("format_num(10000)", &inputs).unwrap(), ScriptValue::String("10.000".into()));
+        assert_eq!(eval_expr("format_num(10000, 1)", &inputs).unwrap(), ScriptValue::String("10.000,0".into()));
+        assert_eq!(eval_expr("format_num(10000, 2)", &inputs).unwrap(), ScriptValue::String("10.000,00".into()));
+        assert_eq!(eval_expr(r#"format_num(10000, 2, ",")"#, &inputs).unwrap(), ScriptValue::String("10,000.00".into()));
+        assert_eq!(eval_expr(r#"format_num(10000, 2, ",", ",")"#, &inputs).unwrap(), ScriptValue::String("10,000,00".into()));
+        assert_eq!(eval_expr(r#"format_num(10000.996, 2, ".", ",")"#, &inputs).unwrap(), ScriptValue::String("10.001,00".into()));
+        assert_eq!(eval_expr(r#"format_num(10000, ",", ".", 1)"#, &inputs).unwrap(), ScriptValue::String("10,000.0".into()));
+    }
+
+    #[test]
+    fn test_datetime_helpers() {
+        let inputs = HashMap::new();
+        // Default English
+        assert_eq!(
+            eval_expr(r#"format_date("2026-12-04")"#, &inputs).unwrap(),
+            ScriptValue::String("04 December 2026".into())
+        );
+        assert_eq!(
+            eval_expr(r#"format_date("2026-12-04 09:05", "DDDD, DD MMM YYYY HH:mm")"#, &inputs).unwrap(),
+            ScriptValue::String("Friday, 04 Dec 2026 09:05".into())
+        );
+        // Custom manual names map
+        let out = eval_script(
+            r#"
+            var id = {
+                months: ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember"],
+                days: ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"],
+                short: {
+                    months: ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"],
+                    days: ["Sen", "Sel", "Rab", "Kam", "Jum", "Sab", "Min"]
+                }
+            }
+            var tgl = format_date("2026-08-04", "DDDD, DD MMMM YYYY (DDD MMM)", id)
+            "#,
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(
+            out.vars.get("tgl"),
+            Some(&json!("Selasa, 04 Agustus 2026 (Sel Agu)"))
+        );
+        assert_eq!(
+            eval_expr("format_time(125)", &inputs).unwrap(),
+            ScriptValue::String("02:05".into())
+        );
+        assert_eq!(
+            eval_expr("format_time(3665)", &inputs).unwrap(),
+            ScriptValue::String("01:01:05".into())
+        );
+        let now_year = eval_expr("now().year", &inputs).unwrap();
+        assert!(now_year.as_f64().unwrap() >= 2024.0);
+    }
+}

@@ -1,44 +1,6 @@
+pub use crate::types::{VideoEncoderCodec, VideoQualityPreset};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum VideoQualityPreset {
-    Draft,
-    Medium,
-    #[default]
-    High,
-    Ultra,
-}
-
-impl VideoQualityPreset {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Draft => "Draft",
-            Self::Medium => "Sedang",
-            Self::High => "Tinggi",
-            Self::Ultra => "Ultra",
-        }
-    }
-
-    pub fn bitrate_multiplier(self) -> f64 {
-        match self {
-            Self::Draft => 0.45,
-            Self::Medium => 0.70,
-            Self::High => 1.0,
-            Self::Ultra => 1.50,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VideoEncoderCodec {
-    AmdAmf,
-    NvidiaNvenc,
-    IntelQsv,
-    MediaFoundation,
-    VideoToolbox,
-    CpuLibx264,
-}
 
 static BEST_CODEC: OnceLock<VideoEncoderCodec> = OnceLock::new();
 
@@ -50,7 +12,7 @@ impl VideoEncoderCodec {
             Self::IntelQsv => "h264_qsv",
             Self::MediaFoundation => "h264_mf",
             Self::VideoToolbox => "h264_videotoolbox",
-            Self::CpuLibx264 => "libx264",
+            Self::AndroidMediaCodec | Self::WebCodecs | Self::CpuLibx264 => "libx264",
         }
     }
 
@@ -62,16 +24,7 @@ impl VideoEncoderCodec {
         }
     }
 
-    pub fn display_name(&self) -> &'static str {
-        match self {
-            Self::AmdAmf => "AMD AMF GPU Acceleration",
-            Self::NvidiaNvenc => "NVIDIA NVENC GPU Acceleration",
-            Self::IntelQsv => "Intel QuickSync GPU Acceleration",
-            Self::MediaFoundation => "Windows MediaFoundation Acceleration",
-            Self::VideoToolbox => "Apple VideoToolbox GPU Acceleration",
-            Self::CpuLibx264 => "CPU Multi-threaded x264",
-        }
-    }
+
 
     /// Tambahkan parameter kualitas & bitrate optimal sesuai encoder agar hasil export tajam
     /// (encoder hardware FFmpeg mengabaikan `-crf` dan memakai bitrate default sangat rendah bila tidak diset).
@@ -182,7 +135,7 @@ impl VideoEncoderCodec {
                     &format!("{target_mbps}M"),
                 ]);
             }
-            Self::CpuLibx264 => {
+            Self::AndroidMediaCodec | Self::WebCodecs | Self::CpuLibx264 => {
                 cmd.args([
                     "-preset",
                     x264_preset,

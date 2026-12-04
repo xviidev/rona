@@ -1,6 +1,8 @@
 use rona_core::{Rona, RonaBody, RonaPackage};
-#[cfg(feature = "ffmpeg-cli")]
-use rona_media::encoder::VideoQualityPreset;
+use rona_media::{
+    MediaBackend, VideoDecodeStream, VideoEncodeConfig, VideoEncodeSink, VideoPixelFormat,
+    VideoQualityPreset,
+};
 #[cfg(feature = "ffmpeg-cli")]
 use rona_media::VideoEncoderCodec;
 use rona_render::{AssetStore, FrameProvider, RenderConfig, RenderContext, TransitionSource};
@@ -10,7 +12,25 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 #[cfg(feature = "ffmpeg-cli")]
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+
+static EXPORT_CANCELLED: AtomicBool = AtomicBool::new(false);
+
+/// Meminta proses ekspor yang sedang berjalan untuk berhenti secepat mungkin.
+pub fn request_export_cancel() {
+    EXPORT_CANCELLED.store(true, Ordering::SeqCst);
+}
+
+/// Mereset penanda pembatalan ekspor sebelum sesi ekspor baru dimulai.
+pub fn reset_export_cancel() {
+    EXPORT_CANCELLED.store(false, Ordering::SeqCst);
+}
+
+/// Mengembalikan `true` bila pengguna telah membatalkan sesi ekspor aktif.
+pub fn is_export_cancelled() -> bool {
+    EXPORT_CANCELLED.load(Ordering::Relaxed)
+}
 use std::time::Instant;
 
 /// Stream dekoder video/gambar per klip (dapat diimplementasikan oleh Android `MediaCodec`,
@@ -18,6 +38,134 @@ use std::time::Instant;
 pub trait ClipDecoderStream: Send {
     /// Mengembalikan frame RGBA8 berikutnya berukuran `width * height * 4` byte, atau `None` jika EOF.
     fn next_frame(&mut self) -> Option<&[u8]>;
+
+    /// Opsional: mengembalikan frame NV12 native (`(data, bt709, tv_range)`) tanpa swscale CPU.
+    fn next_frame_nv12(&mut self) -> Option<(&[u8], bool, bool)> {
+        None
+    }
+}
+
+struct MediaDecodeStreamAdapter {
+    inner: Box<dyn VideoDecodeStream>,
+    last_rgba: Vec<u8>,
+    last_nv12: Vec<u8>,
+}
+
+impl ClipDecoderStream for MediaDecodeStreamAdapter {
+    fn next_frame(&mut self) -> Option<&[u8]> {
+        let frame = self.inner.next_frame()?;
+        let rgba = frame.into_rgba8()?;
+        self.last_rgba.clear();
+        self.last_rgba.extend_from_slice(&rgba);
+        Some(&self.last_rgba)
+    }
+
+    fn next_frame_nv12(&mut self) -> Option<(&[u8], bool, bool)> {
+        let frame = self.inner.next_frame()?;
+        if let VideoPixelFormat::Nv12 { bt709, tv_range } = frame.format {
+            self.last_nv12.clear();
+            self.last_nv12.extend_from_slice(&frame.data);
+            Some((&self.last_nv12, bt709, tv_range))
+        } else {
+            None
+        }
+    }
+}
+
+/// Adapter yang menjembatani implementasi [`rona_media::MediaBackend`] apa pun
+/// (Windows Media Foundation, Android `MediaCodec`, WASM `WebCodecs`) ke [`ClipDecoderBackend`].
+pub struct MediaBackendClipAdapter {
+    backend: Arc<dyn MediaBackend>,
+}
+
+impl MediaBackendClipAdapter {
+    pub fn new(backend: Arc<dyn MediaBackend>) -> Self {
+        Self { backend }
+    }
+}
+
+impl ClipDecoderBackend for MediaBackendClipAdapter {
+    fn open_stream(
+        &self,
+        path: &Path,
+        start_time_secs: f64,
+        _is_image: bool,
+        width: u32,
+        height: u32,
+        fps: u32,
+        fit: rona_core::MediaFit,
+    ) -> Option<Box<dyn ClipDecoderStream>> {
+        let stream = self
+            .backend
+            .open_decode_stream(path, start_time_secs, width, height, fps, fit)
+            .ok()?;
+        Some(Box::new(MediaDecodeStreamAdapter {
+            inner: stream,
+            last_rgba: Vec::new(),
+            last_nv12: Vec::new(),
+        }))
+    }
+
+    fn decode_frame_at(
+        &self,
+        path: &Path,
+        time_secs: f64,
+        width: u32,
+        height: u32,
+    ) -> Option<Vec<u8>> {
+        self.backend
+            .decode_frame_at(path, time_secs, width, height)
+            .ok()
+    }
+}
+
+/// Adapter yang menjembatani [`rona_media::VideoEncodeSink`] ke [`VideoFrameSink`] di `rona-reel`.
+pub struct MediaEncodeSinkAdapter {
+    inner: Box<dyn VideoEncodeSink>,
+    fps: u32,
+    bt709: bool,
+}
+
+impl MediaEncodeSinkAdapter {
+    pub fn new(inner: Box<dyn VideoEncodeSink>, fps: u32, bt709: bool) -> Self {
+        Self {
+            inner,
+            fps: fps.max(1),
+            bt709,
+        }
+    }
+}
+
+impl VideoFrameSink for MediaEncodeSinkAdapter {
+    fn prefers_nv12(&self) -> bool {
+        self.inner.prefers_nv12()
+    }
+
+    fn write_frame(
+        &mut self,
+        frame_index: u32,
+        data: &[u8],
+        is_nv12: bool,
+    ) -> Result<(), ExportError> {
+        let pts_secs = frame_index as f64 / self.fps as f64;
+        let fmt = if is_nv12 {
+            VideoPixelFormat::Nv12 {
+                bt709: self.bt709,
+                tv_range: true,
+            }
+        } else {
+            VideoPixelFormat::Rgba8
+        };
+        self.inner
+            .write_video_frame(frame_index, pts_secs, data, fmt)
+            .map_err(|e| ExportError::ProcessFailed(e.to_string()))
+    }
+
+    fn finish(self: Box<Self>) -> Result<(), ExportError> {
+        self.inner
+            .finish()
+            .map_err(|e| ExportError::ProcessFailed(e.to_string()))
+    }
 }
 
 /// Pabrik dekoder native lintas-platform agar `ReelFrameProvider` tidak bergantung pada FFmpeg CLI.
@@ -1034,6 +1182,8 @@ pub enum ExportError {
     PipeWrite(std::io::Error),
     #[error("Proses encoding FFmpeg gagal dengan status: {0}")]
     ProcessFailed(String),
+    #[error("Ekspor dibatalkan")]
+    Cancelled,
 }
 
 #[derive(Debug, Clone)]
@@ -1044,42 +1194,7 @@ pub struct ExportStats {
     pub encoder_used: &'static str,
 }
 
-#[cfg(feature = "ffmpeg-cli")]
 pub type ExportQuality = VideoQualityPreset;
-
-#[cfg(not(feature = "ffmpeg-cli"))]
-type VideoQualityPreset = ExportQuality;
-
-#[cfg(not(feature = "ffmpeg-cli"))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ExportQuality {
-    Draft,
-    Medium,
-    #[default]
-    High,
-    Ultra,
-}
-
-#[cfg(not(feature = "ffmpeg-cli"))]
-impl ExportQuality {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Draft => "Draft",
-            Self::Medium => "Sedang",
-            Self::High => "Tinggi",
-            Self::Ultra => "Ultra",
-        }
-    }
-
-    pub fn bitrate_multiplier(self) -> f64 {
-        match self {
-            Self::Draft => 0.45,
-            Self::Medium => 0.72,
-            Self::High => 1.0,
-            Self::Ultra => 1.5,
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExportFormat {
@@ -1537,6 +1652,53 @@ fn append_workspace_audio_inputs(
 pub struct VideoExporter;
 
 impl VideoExporter {
+    /// Mengekspor `ReelWorkspace` secara penuh tanpa FFmpeg CLI menggunakan [`rona_media::MediaBackend`]
+    /// native platform (Windows Media Foundation, Android `MediaCodec`, atau Browser `WebCodecs`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_workspace_with_media_backend<P: AsRef<Path>, F: Fn(u32, u32, f64)>(
+        workspace: &crate::ReelWorkspace,
+        asset_paths: &HashMap<uuid::Uuid, PathBuf>,
+        elements: &[RonaPackage],
+        settings: &ExportSettings,
+        output_path: P,
+        backend: Arc<dyn MediaBackend>,
+        progress_cb: F,
+    ) -> Result<ExportStats, ExportError> {
+        let canvas = workspace.root.canvas.clone().unwrap_or_default();
+        let (width, height) = settings
+            .resolution
+            .resolve(canvas.width.max(2), canvas.height.max(2));
+        let fps = settings.fps.resolve(canvas.fps.max(1));
+        let bt709 = is_hd_resolution(width, height);
+
+        let mut encode_cfg = VideoEncodeConfig::new(width, height, fps).with_quality(settings.quality);
+        encode_cfg.bt709 = bt709;
+        if settings.include_audio {
+            encode_cfg = encode_cfg.with_audio(48_000, 2);
+        }
+
+        let raw_sink = backend
+            .open_encode_sink(output_path.as_ref(), &encode_cfg)
+            .map_err(|e| ExportError::ProcessFailed(e.to_string()))?;
+        let encoder_name = raw_sink.encoder_name();
+        let sink = Box::new(MediaEncodeSinkAdapter::new(raw_sink, fps, bt709));
+        let dec_adapter: Arc<dyn ClipDecoderBackend> = Arc::new(MediaBackendClipAdapter::new(backend));
+
+        let mut stats = Self::export_workspace_with_sink(
+            workspace,
+            asset_paths,
+            elements,
+            width,
+            height,
+            fps,
+            Some(dec_adapter),
+            sink,
+            progress_cb,
+        )?;
+        stats.encoder_used = encoder_name;
+        Ok(stats)
+    }
+
     /// Mengekspor `ReelWorkspace` menggunakan pipeline 3-tahap konkuren (`Decode -> GPU Render -> VideoFrameSink`)
     /// tanpa bergantung pada FFmpeg CLI — siap dipakai di Android (`MediaCodec`), Windows (`MediaFoundation`), atau sink kustom.
     #[allow(clippy::too_many_arguments)]
@@ -1551,6 +1713,7 @@ impl VideoExporter {
         mut sink: Box<dyn VideoFrameSink>,
         progress_cb: F,
     ) -> Result<ExportStats, ExportError> {
+        reset_export_cancel();
         let width = align_even_dim(width);
         let height = align_even_dim(height);
         let fps = fps.max(1);
@@ -1652,6 +1815,9 @@ impl VideoExporter {
             let sy_scale = height as f32 / canvas_h.max(1) as f32;
 
             for fi in 0..total_frames {
+                if is_export_cancelled() {
+                    break;
+                }
                 let t = fi as f64 / fps as f64;
                 let plan = rona_core::evaluate_rona(&ws_decode.root, t, &empty_params);
                 let mut pre = PreSampledFrames {
@@ -2183,6 +2349,7 @@ impl VideoExporter {
             .map(|c| c.height.max(1))
             .unwrap_or(height);
 
+        reset_export_cancel();
         let duration = workspace.duration().max(0.1);
         let total_frames = ((duration * fps as f64).ceil() as u32).max(1);
 
@@ -2496,6 +2663,9 @@ impl VideoExporter {
             let sy_scale = height as f32 / canvas_h.max(1) as f32;
 
             for fi in 0..total_frames {
+                if is_export_cancelled() {
+                    break;
+                }
                 let t_dec0 = Instant::now();
                 let t = fi as f64 / fps as f64;
                 // Evaluasi persis seperti Live Preview (`evaluate_rona`) agar `ComponentRef` tetap
@@ -3325,6 +3495,9 @@ fn export_workspace_ffmpeg_fast<F: Fn(u32, u32, f64)>(
             let mut pending: Option<(u32, rona_render::AsyncExportTicket)> = None;
 
             for fi in 0..total_frames {
+                if is_export_cancelled() {
+                    return Err(ExportError::Cancelled);
+                }
                 let t = fi as f64 / fps as f64;
                 let active = track.children.iter().any(|c| crate::clip_contains_time(c, t));
                 if !active {
@@ -3393,6 +3566,12 @@ fn export_workspace_ffmpeg_fast<F: Fn(u32, u32, f64)>(
     if let Some(stdout) = child.stdout.take() {
         let reader = BufReader::new(stdout);
         for line in reader.lines().map_while(Result::ok) {
+            if is_export_cancelled() {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_file(output_path);
+                return Err(ExportError::Cancelled);
+            }
             if let Some(val) = line.strip_prefix("frame=") {
                 if let Ok(cur_frame) = val.trim().parse::<u32>() {
                     let elapsed = start_time.elapsed().as_secs_f64();
@@ -4032,5 +4211,109 @@ mod audio_eq_export_tests {
         assert!(chain.contains("equalizer=f=1000:t=q:w=1.0:g=-2.00"));
         assert!(chain.contains("treble=g=5.50:f=8000"));
         assert!(chain.contains("volume=3.50dB"));
+    }
+}
+
+#[cfg(test)]
+mod stage3_zero_ffmpeg_export_tests {
+    use super::*;
+    use rona_media::backends::wasm_webcodecs::{InMemoryEncodeSink, WebCodecsBackend, WebCodecsBridge};
+    use rona_media::{MemoryVideoFrameQueue, VideoMetadata};
+    use std::sync::Mutex;
+
+    struct TestNativeBridge {
+        sink_log: Arc<Mutex<Vec<(u32, f64, usize, VideoPixelFormat)>>>,
+    }
+
+    impl WebCodecsBridge for TestNativeBridge {
+        fn probe_asset_key(&self, _key: &str) -> Result<VideoMetadata, String> {
+            Ok(VideoMetadata {
+                width: 320,
+                height: 180,
+                duration_seconds: 0.2,
+                fps: 10.0,
+                codec: "avc1".to_string(),
+                file_size_bytes: 0,
+            })
+        }
+
+        fn open_video_decoder(
+            &self,
+            _key: &str,
+            _start_time_secs: f64,
+            _width: u32,
+            _height: u32,
+            _fps: u32,
+        ) -> Result<Box<dyn VideoDecodeStream>, String> {
+            Ok(Box::new(MemoryVideoFrameQueue::new()))
+        }
+
+        fn open_video_encoder(
+            &self,
+            _output_key: &str,
+            config: &VideoEncodeConfig,
+        ) -> Result<Box<dyn VideoEncodeSink>, String> {
+            let (_s, _) = InMemoryEncodeSink::new(config.prefers_nv12);
+            Ok(Box::new(InMemoryEncodeSink {
+                frames_written: Arc::clone(&self.sink_log),
+                prefers_nv12: config.prefers_nv12,
+            }))
+        }
+    }
+
+    #[test]
+    fn export_workspace_with_media_backend_streams_gpu_nv12_without_ffmpeg() {
+        let mut ws = crate::ReelWorkspace::default();
+        ws.root.canvas = Some(rona_core::CanvasSpec {
+            width: 320,
+            height: 180,
+            fps: 10,
+            background: None,
+        });
+        // Add a simple 0.2s vector/text clip so duration = 0.2s (2 frames @ 10fps)
+        let mut rect = rona_core::Rona::new(
+            rona_core::RonaKind::Element,
+            "Card",
+            rona_core::RonaBody::Rect {
+                width: 120.0,
+                height: 60.0,
+                fill: Some(rona_core::Bindable::Static(rona_core::Paint::Solid(
+                    "#ff3355".to_string(),
+                ))),
+                stroke: None,
+                corner_radius: [8.0; 4],
+            },
+        );
+        rect.timing.start = 0.0;
+        rect.timing.duration = Some(0.2);
+        if let Some(track) = ws.root.children.first_mut() {
+            track.children.push(rect);
+        }
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let backend: Arc<dyn MediaBackend> = Arc::new(WebCodecsBackend::new(Arc::new(
+            TestNativeBridge {
+                sink_log: Arc::clone(&log),
+            },
+        )));
+        let settings = ExportSettings::default();
+        let stats = VideoExporter::export_workspace_with_media_backend(
+            &ws,
+            &HashMap::new(),
+            &[],
+            &settings,
+            "virtual://stage3_test.mp4",
+            backend,
+            |_, _, _| {},
+        )
+        .expect("Zero-FFmpeg GPU export via MediaBackend failed");
+
+        assert!(stats.total_frames >= 2);
+        assert_eq!(stats.encoder_used, "WebCodecs / InMemory Sink");
+        let written = log.lock().unwrap();
+        assert_eq!(written.len(), stats.total_frames as usize);
+        // Every frame must be GPU-converted NV12 (320 * 180 * 3 / 2 = 86400 bytes)
+        assert_eq!(written[0].2, 320 * 180 * 3 / 2);
+        assert!(matches!(written[0].3, VideoPixelFormat::Nv12 { .. }));
     }
 }

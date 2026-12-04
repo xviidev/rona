@@ -51,6 +51,7 @@ pub(crate) struct GpuEngine {
     pub(crate) overlay_cache_hits: AtomicU64,
     pub(crate) overlay_cache_misses: AtomicU64,
     pub(crate) current_frame_time_bits: std::sync::atomic::AtomicU32,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) wgsl_file_cache: Mutex<
         std::collections::HashMap<
             String,
@@ -60,23 +61,29 @@ pub(crate) struct GpuEngine {
 }
 
 impl GpuEngine {
-    pub(crate) fn new_headless() -> Result<Self, String> {
+    /// Asynchronous headless GPU initialization — required for WebGPU (`wasm32`) and async runtimes.
+    pub(crate) async fn new_headless_async() -> Result<Self, String> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = block_on_sync(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-            apply_limit_buckets: false,
-        }))
-        .or_else(|_| {
-            block_on_sync(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::LowPower,
+        let adapter = match instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: None,
-                force_fallback_adapter: true,
+                force_fallback_adapter: false,
                 apply_limit_buckets: false,
-            }))
-        })
-        .map_err(|e| format!("No wgpu adapter available: {e:?}"))?;
+            })
+            .await
+        {
+            Ok(a) => a,
+            Err(_) => instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::LowPower,
+                    compatible_surface: None,
+                    force_fallback_adapter: true,
+                    apply_limit_buckets: false,
+                })
+                .await
+                .map_err(|e| format!("No wgpu adapter available: {e:?}"))?,
+        };
 
         let info = adapter.get_info();
         if info.device_type == wgpu::DeviceType::Cpu {
@@ -98,17 +105,30 @@ impl GpuEngine {
             );
         }
 
-        let (device, queue) = block_on_sync(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("rona_render_wgpu"),
-            required_features: wgpu::Features::empty(),
-            required_limits: adapter.limits(),
-            memory_hints: Default::default(),
-            trace: Default::default(),
-            experimental_features: Default::default(),
-        }))
-        .map_err(|e| format!("Failed to create wgpu device: {e:?}"))?;
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("rona_render_wgpu"),
+                required_features: wgpu::Features::empty(),
+                required_limits: adapter.limits(),
+                memory_hints: Default::default(),
+                trace: Default::default(),
+                experimental_features: Default::default(),
+            })
+            .await
+            .map_err(|e| format!("Failed to create wgpu device: {e:?}"))?;
 
         Self::from_device_queue(device, queue)
+    }
+
+    pub(crate) fn new_headless() -> Result<Self, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            return Err("On wasm32/WebGPU, use RenderContext::new_headless_async() or RenderContext::from_wgpu()".to_string());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            block_on_sync(Self::new_headless_async())
+        }
     }
 
     pub(crate) fn from_device_queue(
@@ -142,10 +162,12 @@ impl GpuEngine {
             overlay_cache_hits: AtomicU64::new(0),
             overlay_cache_misses: AtomicU64::new(0),
             current_frame_time_bits: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(not(target_arch = "wasm32"))]
             wgsl_file_cache: Mutex::new(std::collections::HashMap::new()),
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn read_wgsl_file_cached(&self, path: &str) -> Option<String> {
         let now = std::time::Instant::now();
         if let Ok(mut cache) = self.wgsl_file_cache.lock() {
@@ -169,6 +191,11 @@ impl GpuEngine {
             cache.insert(path.to_string(), (now, cur_mtime, src.clone()));
         }
         Some(src)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn read_wgsl_file_cached(&self, _path: &str) -> Option<String> {
+        None
     }
 
     pub(crate) fn readback_count(&self) -> u64 {

@@ -7,7 +7,7 @@ pub mod export;
 pub use export::{
     ClipDecoderBackend, ClipDecoderStream, ExportEncoderPreference, ExportError, ExportFormat,
     ExportFpsPreset, ExportQuality, ExportResolutionPreset, ExportSettings, ExportStats,
-    VideoExporter, VideoFrameSink,
+    is_export_cancelled, request_export_cancel, reset_export_cancel, MediaBackendClipAdapter, MediaEncodeSinkAdapter, VideoExporter, VideoFrameSink,
 };
 
 use std::collections::HashMap;
