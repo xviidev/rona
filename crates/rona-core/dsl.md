@@ -102,14 +102,16 @@ Seluruh API `rona.*` bersifat **read-only snapshot** sehingga aman dipakai di sa
 - `rona.media()` — mengembalikan list seluruh media/aset (`{ id, name, kind, width, height, duration }`).
 - `rona.media(kind)` — memfilter media berdasarkan jenis (`"image"`, `"video"`, `"audio"`, `"font"`).
 - `rona.doc()` — mengembalikan info dokumen (`{ width, height, duration, fps, title }`).
-- `rona.node(id_atau_nama)` — mengembalikan snapshot lengkap node (`{ id, name, kind, x, y, width, height, scale_x, scale_y, rotation, start, duration, visible, locked, opacity, text, fill, asset_id, children_count }`) atau `null` jika tidak ditemukan.
-- `rona.inputs()` — mengembalikan salinan map seluruh input dokumen.
+- `rona.node(id_atau_nama)` — mengembalikan representasi skema penuh `Rona` (`placement`, `style`, `timing`, `anim`, `body`, `layout`, `repeat`, `children`, `extra`, plus alias datar `x`, `y`, `width`, `height`, `visible`, `opacity`) secara lazy.
+- `rona.nodes(kind?)` — mengembalikan list seluruh node pada dokumen/halaman aktif (opsional filter `kind`, mis. `"text"`).
+- `rona.set(id_atau_nama, { x, y, width, height, scale_x, scale_y, rotation, opacity, visible, text, fill, font_size, corner_radius })` — mengubah properti node secara dinamis & non-destruktif saat evaluasi (perubahan langsung terbaca oleh `rona.node()` berikutnya untuk layout relatif berantai).
+- `rona.inputs(key?)` — mengembalikan seluruh map input dokumen, atau nilai satu input jika diberi nama `key`.
 
 ## 6. Fungsi Bawaan
 
-- **Matematika & Motion**: `pi()`, `sin(x)`, `cos(x)`, `tan(x)`, `abs(x)`, `sqrt(x)`, `pow(a, b)`, `floor(x)`, `ceil(x)`, `round(x)`, `min(a, b)`, `max(a, b)`, `clamp(v, lo, hi)`, `lerp(a, b, t)`, `remap(v, in_min, in_max, out_min, out_max)`, `ease_in(t)`, `ease_out(t)`, `ease_in_out(t)`.
+- **Matematika & Motion**: `pi()`, `sin(x)`, `cos(x)`, `tan(x)`, `abs(x)`, `sqrt(x)`, `pow(a, b)`, `floor(x)`, `ceil(x)`, `round(x)`, `min(a, b)`, `max(a, b)`, `clamp(v, lo, hi)`, `lerp(a, b, t)`, `remap(v, in_min, in_max, out_min, out_max)`, `ease(t, kurva)` (`linear`, `ease_in`, `ease_out`, `ease_in_out`, `ease_in_cubic`, `ease_out_cubic`, `ease_in_out_cubic`, `ease_in_back`, `ease_out_back`, `ease_in_out_back`, `ease_out_bounce`, `ease_out_elastic`, `spring`, `hold`), `bezier(t, x1, y1, x2, y2)`, `spring(t, stiffness?, damping?, mass?)`, `steps(t, count, jump_start?)`, `ease_in(t)`, `ease_out(t)`, `ease_in_out(t)`.
 - **String & Koleksi**: `len(x)`, `upper(s)`, `lower(s)`, `title(s)`, `trim(s)`, `replace(s, from, to)`, `contains(col, item)`, `join(list, sep)`, `push(list, item)`, `keys(map)`, `values(map)`, `format_num(n, decimals?, thousand_sep?, decimal_sep?)` (contoh: `format_num(10000, 1)` -> `"10.000,0"`, `format_num(10000, 2, ",", ".")` -> `"10,000.00"`, `format_num(10000, 2, ",", ",")` -> `"10,000,00"`).
-- **Konversi & Inspeksi Tipe**: `str(x)`, `num(x)`, `bool(x)`, `type_of(x)`.
+- **Konversi, Inspeksi & Debug**: `str(x)`, `num(x)`, `bool(x)`, `type_of(x)`, `print(a, b, ...)` (tampil di konsol editor Skrip).
 - **Warna**: `rgba(r, g, b, a)`, `mix_color(c1, c2, t)`.
 - **Tanggal & Waktu**: `now()` (map: `year`, `month`, `day`, `hour`, `minute`, `second`, `weekday`, `iso`), `format_date(val, fmt?, names?)` (default Inggris; token: `YYYY`, `MMMM`, `MMM`, `MM`, `DDDD`, `DDD`, `DD`, `HH`, `mm`, `ss`; opsional map kustom `{ months: [...], days: [...], short: { months: [...], days: [...] } }`), `format_time(detik)` (`"MM:SS"` / `"HH:MM:SS"`).
 

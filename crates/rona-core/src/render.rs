@@ -562,7 +562,18 @@ pub fn evaluate_rona_with_input_defs(
     inputs: &HashMap<String, Value>,
     extra_input_defs: &[crate::style::InputDef],
 ) -> RenderPlan {
-    evaluate_rona_inner(root, time, None, inputs, extra_input_defs)
+    evaluate_rona_inner(root, time, None, inputs, extra_input_defs, None)
+}
+
+/// Mengevaluasi pohon (mis. halaman aktif Forma) dengan `InputDef` dan `script` dari root proyek.
+pub fn evaluate_rona_with_context(
+    root: &Rona,
+    time: f64,
+    inputs: &HashMap<String, Value>,
+    extra_input_defs: &[crate::style::InputDef],
+    extra_script: Option<&str>,
+) -> RenderPlan {
+    evaluate_rona_inner(root, time, None, inputs, extra_input_defs, extra_script)
 }
 
 pub fn evaluate_rona_with_duration(
@@ -571,7 +582,7 @@ pub fn evaluate_rona_with_duration(
     duration_override: Option<f64>,
     inputs: &HashMap<String, Value>,
 ) -> RenderPlan {
-    evaluate_rona_inner(root, time, duration_override, inputs, &[])
+    evaluate_rona_inner(root, time, duration_override, inputs, &[], None)
 }
 
 fn evaluate_rona_inner(
@@ -580,6 +591,7 @@ fn evaluate_rona_inner(
     duration_override: Option<f64>,
     inputs: &HashMap<String, Value>,
     extra_input_defs: &[crate::style::InputDef],
+    extra_script: Option<&str>,
 ) -> RenderPlan {
     let mut merged_inputs = HashMap::new();
     for inp in extra_input_defs {
@@ -598,7 +610,21 @@ fn evaluate_rona_inner(
     let root_duration = duration_override
         .or(root.timing.duration)
         .or_else(|| root.effective_duration());
-    crate::script::apply_root_script(root, time, root_duration, &mut merged_inputs);
+    let script_muts = crate::script::apply_root_script(
+        root,
+        time,
+        root_duration,
+        &mut merged_inputs,
+        extra_script,
+    );
+    let overridden_root = if script_muts.is_empty() {
+        None
+    } else {
+        let mut cloned = root.clone();
+        crate::script::apply_tree_mutations(&mut cloned, &script_muts);
+        Some(cloned)
+    };
+    let root = overridden_root.as_ref().unwrap_or(root);
 
     let root_ctx = ParentCtx {
         matrix: Mat2D::identity(),

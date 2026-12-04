@@ -84,8 +84,10 @@ fn page_visual_hash(
     fonts: &[rona_core::FontSpec],
     asset_paths: &HashMap<Uuid, PathBuf>,
     inputs: &HashMap<String, serde_json::Value>,
+    script: Option<&str>,
 ) -> u64 {
     let mut hasher = DefaultHasher::new();
+    script.hash(&mut hasher);
     page.id.hash(&mut hasher);
     pw.hash(&mut hasher);
     ph.hash(&mut hasher);
@@ -210,6 +212,7 @@ fn resolve_page_thumbnail(
         &workspace.root.fonts,
         asset_paths,
         eff_inputs,
+        workspace.root.script.as_deref(),
     );
 
     if let Some(gpu) = gpu_preview {
@@ -221,7 +224,7 @@ fn resolve_page_thumbnail(
         }
         let font_bufs = font_bufs_opt.get_or_insert_with(|| cached_forma_font_bytes(workspace));
         let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
-        let plan = rona_core::evaluate_rona_with_input_defs(page, 0.0, eff_inputs, &workspace.root.inputs);
+        let plan = rona_core::evaluate_rona_with_context(page, 0.0, eff_inputs, &workspace.root.inputs, workspace.root.script.as_deref());
         let assets_store = rona_render::AssetStore::empty()
             .with_elements(elements)
             .with_asset_paths(asset_paths)
@@ -252,7 +255,7 @@ fn resolve_page_thumbnail(
 
     let font_bufs = font_bufs_opt.get_or_insert_with(|| cached_forma_font_bytes(workspace));
     let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
-    let plan = rona_core::evaluate_rona_with_input_defs(page, 0.0, eff_inputs, &workspace.root.inputs);
+    let plan = rona_core::evaluate_rona_with_context(page, 0.0, eff_inputs, &workspace.root.inputs, workspace.root.script.as_deref());
     let store = rona_render::AssetStore::empty()
         .with_elements(elements)
         .with_asset_paths(asset_paths)
@@ -1422,6 +1425,7 @@ pub fn show(
         &workspace.root.fonts,
         &asset_paths,
         &eff_inputs,
+        workspace.root.script.as_deref(),
     );
     let gpu_preview_opt: Option<Arc<Mutex<crate::gpu_preview::ZeroCopyGpuPreview>>> = ui
         .ctx()
@@ -1439,7 +1443,7 @@ pub fn show(
         }
         let font_bufs = font_bufs_opt.get_or_insert_with(|| cached_forma_font_bytes(workspace));
         let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
-        let plan = rona_core::evaluate_rona_with_input_defs(page, 0.0, &eff_inputs, &workspace.root.inputs);
+        let plan = rona_core::evaluate_rona_with_context(page, 0.0, &eff_inputs, &workspace.root.inputs, workspace.root.script.as_deref());
         let assets_store = rona_render::AssetStore::empty()
             .with_elements(elements)
             .with_asset_paths(&asset_paths)
@@ -1477,7 +1481,7 @@ pub fn show(
         if needs_render {
             let font_bufs = font_bufs_opt.get_or_insert_with(|| cached_forma_font_bytes(workspace));
             let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
-            let plan = rona_core::evaluate_rona_with_input_defs(page, 0.0, &eff_inputs, &workspace.root.inputs);
+            let plan = rona_core::evaluate_rona_with_context(page, 0.0, &eff_inputs, &workspace.root.inputs, workspace.root.script.as_deref());
             let store = rona_render::AssetStore::empty()
                 .with_elements(elements)
                 .with_asset_paths(&asset_paths)

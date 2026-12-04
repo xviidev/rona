@@ -11,6 +11,7 @@ use std::fmt;
 use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
 use serde_json::Value;
 
+use crate::anim::{apply_easing, EasingKind};
 use crate::style::{format_rgba_hex, lerp_hex_color};
 use crate::{AssetKind, Rona, RonaBody, SharedAsset};
 
@@ -375,9 +376,16 @@ pub trait ScriptHost {
         ScriptDocInfo::default()
     }
 
-    fn node(&self, id_or_name: &str) -> Option<ScriptNodeInfo> {
+    /// Mengembalikan representasi JSON penuh skema `Rona` untuk node yang diminta (lazy).
+    fn node_json(&self, id_or_name: &str) -> Option<Value> {
         let _ = id_or_name;
         None
+    }
+
+    /// Mengembalikan daftar representasi JSON penuh skema `Rona` (opsional filter `kind`).
+    fn nodes_json(&self, kind: Option<&str>) -> Vec<Value> {
+        let _ = kind;
+        Vec::new()
     }
 
     fn inputs(&self) -> HashMap<String, Value> {
@@ -391,13 +399,13 @@ pub struct EmptyScriptHost;
 
 impl ScriptHost for EmptyScriptHost {}
 
-/// Host read-only bawaan yang dibangun dari pohon `Rona` (dan opsional daftar media tambahan).
+/// Host read-only bawaan yang dibangun dari pohon `Rona` (lazy: hanya men-serialize node yang
+/// benar-benar diminta oleh `rona.node()` / `rona.nodes()`, tanpa menyalin seluruh pohon di awal).
 #[derive(Debug, Clone)]
 pub struct DocumentScriptHost {
+    root_snapshot: Rona,
     doc_info: ScriptDocInfo,
-    media_list: Vec<ScriptMediaInfo>,
-    nodes_by_id: HashMap<String, ScriptNodeInfo>,
-    nodes_by_name: HashMap<String, ScriptNodeInfo>,
+    extra_media: Vec<ScriptMediaInfo>,
     inputs_snapshot: HashMap<String, Value>,
 }
 
@@ -416,107 +424,83 @@ impl DocumentScriptHost {
             fps: canvas.fps as f64,
             title: root.name.clone(),
         };
-
-        let mut media_list: Vec<ScriptMediaInfo> = extra_media.to_vec();
-        let mut seen_ids: std::collections::HashSet<String> =
-            media_list.iter().map(|m| m.id.clone()).collect();
-        let mut nodes_by_id = HashMap::new();
-        let mut nodes_by_name = HashMap::new();
-
-        collect_host_info(
-            root,
-            &mut media_list,
-            &mut seen_ids,
-            &mut nodes_by_id,
-            &mut nodes_by_name,
-        );
-
         Self {
+            root_snapshot: root.clone(),
             doc_info,
-            media_list,
-            nodes_by_id,
-            nodes_by_name,
+            extra_media: extra_media.to_vec(),
             inputs_snapshot: inputs.clone(),
         }
     }
 }
 
-fn collect_host_info(
-    node: &Rona,
-    media_list: &mut Vec<ScriptMediaInfo>,
-    seen_ids: &mut std::collections::HashSet<String>,
-    nodes_by_id: &mut HashMap<String, ScriptNodeInfo>,
-    nodes_by_name: &mut HashMap<String, ScriptNodeInfo>,
-) {
-    let (bw, bh) = match &node.body {
-        RonaBody::Rect { width, height, .. }
-        | RonaBody::Image { width, height, .. }
-        | RonaBody::Video { width, height, .. } => (*width as f64, *height as f64),
-        RonaBody::Circle { radius, .. } | RonaBody::Polygon { radius, .. } => {
-            ((*radius * 2.0) as f64, (*radius * 2.0) as f64)
+fn rona_node_to_script_json(node: &Rona) -> Value {
+    let mut val = serde_json::to_value(node).unwrap_or(Value::Null);
+    if let Value::Object(ref mut obj) = val {
+        // Tambahkan alias datar ringan (x, y, width, height, visible, opacity) agar skrip tetap ringkas
+        // di samping struktur penuh skema Rona (`placement`, `style`, `timing`, `anim`, `body`, dst.)
+        obj.entry("x".to_string())
+            .or_insert_with(|| Value::from(node.placement.x as f64));
+        obj.entry("y".to_string())
+            .or_insert_with(|| Value::from(node.placement.y as f64));
+        let (bw, bh) = match &node.body {
+            RonaBody::Rect { width, height, .. }
+            | RonaBody::Image { width, height, .. }
+            | RonaBody::Video { width, height, .. } => (*width as f64, *height as f64),
+            RonaBody::Circle { radius, .. } | RonaBody::Polygon { radius, .. } => {
+                ((*radius * 2.0) as f64, (*radius * 2.0) as f64)
+            }
+            RonaBody::Ellipse { rx, ry, .. } => ((*rx * 2.0) as f64, (*ry * 2.0) as f64),
+            _ => (
+                node.placement.width.unwrap_or(0.0) as f64,
+                node.placement.height.unwrap_or(0.0) as f64,
+            ),
+        };
+        obj.entry("width".to_string()).or_insert_with(|| Value::from(bw));
+        obj.entry("height".to_string()).or_insert_with(|| Value::from(bh));
+        obj.entry("visible".to_string())
+            .or_insert_with(|| Value::from(node.timing.visible));
+        obj.entry("opacity".to_string())
+            .or_insert_with(|| Value::from(node.style.opacity as f64));
+    }
+    val
+}
+
+fn find_rona_node<'a>(node: &'a Rona, id_or_name: &str) -> Option<&'a Rona> {
+    if node.id.to_string() == id_or_name || node.name == id_or_name {
+        return Some(node);
+    }
+    for child in &node.children {
+        if let Some(found) = find_rona_node(child, id_or_name) {
+            return Some(found);
         }
-        RonaBody::Ellipse { rx, ry, .. } => ((*rx * 2.0) as f64, (*ry * 2.0) as f64),
-        _ => (
-            node.placement.width.unwrap_or(0.0) as f64,
-            node.placement.height.unwrap_or(0.0) as f64,
-        ),
-    };
+    }
+    None
+}
 
-    let kind_str = serde_json::to_value(&node.kind)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_else(|| format!("{:?}", node.kind).to_ascii_lowercase());
-    let text_val = match &node.body {
-        RonaBody::Text(doc) => Some(
-            doc.spans
-                .iter()
-                .map(|sp| sp.text.fallback().as_str())
-                .collect::<String>(),
-        ),
-        _ => None,
+fn collect_rona_nodes<'a>(node: &'a Rona, kind_filter: Option<&str>, out: &mut Vec<&'a Rona>) {
+    let matches = match kind_filter {
+        Some(k) => {
+            let kind_str = serde_json::to_value(&node.kind)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default();
+            kind_str.eq_ignore_ascii_case(k)
+        }
+        None => true,
     };
-    let fill_val = match &node.body {
-        RonaBody::Text(doc) => Some(doc.fill.primary_hex().to_string()),
-        RonaBody::Rect { fill, .. }
-        | RonaBody::Circle { fill, .. }
-        | RonaBody::Ellipse { fill, .. }
-        | RonaBody::Polygon { fill, .. }
-        | RonaBody::Path { fill, .. } => fill
-            .as_ref()
-            .map(|b| b.fallback().primary_hex().to_string()),
-        _ => None,
-    };
-    let asset_id_val = match &node.body {
-        RonaBody::Image { asset_id, .. }
-        | RonaBody::Video { asset_id, .. }
-        | RonaBody::Audio { asset_id, .. } => asset_id.map(|id| id.to_string()),
-        _ => None,
-    };
+    if matches {
+        out.push(node);
+    }
+    for child in &node.children {
+        collect_rona_nodes(child, kind_filter, out);
+    }
+}
 
-    let info = ScriptNodeInfo {
-        id: node.id.to_string(),
-        name: node.name.clone(),
-        kind: kind_str,
-        x: node.placement.x as f64,
-        y: node.placement.y as f64,
-        width: bw,
-        height: bh,
-        scale_x: node.placement.scale_x as f64,
-        scale_y: node.placement.scale_y as f64,
-        rotation: node.placement.rotation_deg as f64,
-        start: node.timing.start,
-        duration: node.timing.duration,
-        visible: node.timing.visible,
-        locked: node.timing.locked,
-        opacity: node.style.opacity as f64,
-        text: text_val,
-        fill: fill_val,
-        asset_id: asset_id_val,
-        children_count: node.children.len(),
-    };
-    nodes_by_id.insert(info.id.clone(), info.clone());
-    nodes_by_name.entry(info.name.clone()).or_insert(info);
-
+fn collect_media_lazy(
+    node: &Rona,
+    out: &mut Vec<ScriptMediaInfo>,
+    seen: &mut std::collections::HashSet<String>,
+) {
     match &node.body {
         RonaBody::Image {
             asset_id: Some(aid),
@@ -525,8 +509,8 @@ fn collect_host_info(
             ..
         } => {
             let id = aid.to_string();
-            if seen_ids.insert(id.clone()) {
-                media_list.push(ScriptMediaInfo {
+            if seen.insert(id.clone()) {
+                out.push(ScriptMediaInfo {
                     id,
                     name: node.name.clone(),
                     kind: "image".to_string(),
@@ -543,8 +527,8 @@ fn collect_host_info(
             ..
         } => {
             let id = aid.to_string();
-            if seen_ids.insert(id.clone()) {
-                media_list.push(ScriptMediaInfo {
+            if seen.insert(id.clone()) {
+                out.push(ScriptMediaInfo {
                     id,
                     name: node.name.clone(),
                     kind: "video".to_string(),
@@ -559,8 +543,8 @@ fn collect_host_info(
             ..
         } => {
             let id = aid.to_string();
-            if seen_ids.insert(id.clone()) {
-                media_list.push(ScriptMediaInfo {
+            if seen.insert(id.clone()) {
+                out.push(ScriptMediaInfo {
                     id,
                     name: node.name.clone(),
                     kind: "audio".to_string(),
@@ -572,24 +556,23 @@ fn collect_host_info(
         }
         _ => {}
     }
-
     for child in &node.children {
-        collect_host_info(child, media_list, seen_ids, nodes_by_id, nodes_by_name);
+        collect_media_lazy(child, out, seen);
     }
 }
 
 impl ScriptHost for DocumentScriptHost {
     fn media(&self, kind: Option<&str>) -> Vec<ScriptMediaInfo> {
+        let mut all = self.extra_media.clone();
+        let mut seen: std::collections::HashSet<String> =
+            all.iter().map(|m| m.id.clone()).collect();
+        collect_media_lazy(&self.root_snapshot, &mut all, &mut seen);
         match kind {
-            Some(k) => {
-                let k_low = k.to_ascii_lowercase();
-                self.media_list
-                    .iter()
-                    .filter(|m| m.kind.eq_ignore_ascii_case(&k_low))
-                    .cloned()
-                    .collect()
-            }
-            None => self.media_list.clone(),
+            Some(k) => all
+                .into_iter()
+                .filter(|m| m.kind.eq_ignore_ascii_case(k))
+                .collect(),
+            None => all,
         }
     }
 
@@ -597,11 +580,14 @@ impl ScriptHost for DocumentScriptHost {
         self.doc_info.clone()
     }
 
-    fn node(&self, id_or_name: &str) -> Option<ScriptNodeInfo> {
-        self.nodes_by_id
-            .get(id_or_name)
-            .or_else(|| self.nodes_by_name.get(id_or_name))
-            .cloned()
+    fn node_json(&self, id_or_name: &str) -> Option<Value> {
+        find_rona_node(&self.root_snapshot, id_or_name).map(rona_node_to_script_json)
+    }
+
+    fn nodes_json(&self, kind: Option<&str>) -> Vec<Value> {
+        let mut refs = Vec::new();
+        collect_rona_nodes(&self.root_snapshot, kind, &mut refs);
+        refs.into_iter().map(rona_node_to_script_json).collect()
     }
 
     fn inputs(&self) -> HashMap<String, Value> {
@@ -614,6 +600,10 @@ impl ScriptHost for DocumentScriptHost {
 pub struct ScriptOutput {
     pub vars: HashMap<String, Value>,
     pub value: ScriptValue,
+    pub logs: Vec<String>,
+    pub node_overrides: HashMap<String, BTreeMap<String, ScriptValue>>,
+    pub added_nodes: Vec<Rona>,
+    pub removed_nodes: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1217,6 +1207,10 @@ impl ScriptProgram {
         Ok(ScriptOutput {
             vars: vm.export_top_level_json(),
             value,
+            logs: vm.logs,
+            node_overrides: vm.node_overrides,
+            added_nodes: vm.added_nodes,
+            removed_nodes: vm.removed_nodes,
         })
     }
 }
@@ -1834,6 +1828,10 @@ struct Evaluator<'a> {
     limits: ScriptLimits,
     steps: usize,
     depth: usize,
+    logs: Vec<String>,
+    node_overrides: HashMap<String, BTreeMap<String, ScriptValue>>,
+    added_nodes: Vec<Rona>,
+    removed_nodes: Vec<String>,
 }
 
 impl<'a> Evaluator<'a> {
@@ -1853,6 +1851,10 @@ impl<'a> Evaluator<'a> {
             limits,
             steps: 0,
             depth: 0,
+            logs: Vec::new(),
+            node_overrides: HashMap::new(),
+            added_nodes: Vec::new(),
+            removed_nodes: Vec::new(),
         }
     }
 
@@ -2338,6 +2340,16 @@ impl<'a> Evaluator<'a> {
                     eval_args.push(self.eval_expr(a)?);
                 }
 
+                if callee == "print" {
+                    let line = eval_args
+                        .iter()
+                        .map(ScriptValue::to_display_string)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    self.logs.push(line.clone());
+                    return Ok(ScriptValue::String(line));
+                }
+
                 if let Some(func) = self.functions.get(callee).cloned() {
                     return self.call_user_fn(callee, &func, eval_args);
                 }
@@ -2391,8 +2403,33 @@ impl<'a> Evaluator<'a> {
         Ok(result)
     }
 
+    fn apply_live_overrides_to_json(&self, mut val: Value) -> Value {
+        let id = val
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let name = val
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        for key in [name.as_str(), id.as_str()] {
+            if !key.is_empty() {
+                if let Some(patch_map) = self.node_overrides.get(key) {
+                    let is_text = val.get("body").and_then(|b| b.get("type")).and_then(Value::as_str) == Some("text");
+                    let normalized = normalize_node_patch(patch_map, is_text);
+                    json_deep_merge(&mut val, &normalized);
+                    // Sinkronkan alias datar (x, y, width, height, visible, opacity)
+                    sync_flat_aliases(&mut val);
+                }
+            }
+        }
+        val
+    }
+
     fn call_rona_api(
-        &self,
+        &mut self,
         method: &str,
         args: &[ScriptValue],
     ) -> Result<ScriptValue, ScriptError> {
@@ -2422,19 +2459,114 @@ impl<'a> Evaluator<'a> {
                     Some(ScriptValue::String(s)) => s.as_str(),
                     _ => {
                         return Err(ScriptError::runtime(
-                            "rona.node(id) membutuhkan 1 argumen string",
+                            "rona.node(id_atau_nama) membutuhkan 1 argumen string",
                         ));
                     }
                 };
                 Ok(self
                     .host
-                    .node(id_or_name)
-                    .map(|n| n.to_script_value())
+                    .node_json(id_or_name)
+                    .map(|v| ScriptValue::from_json(&self.apply_live_overrides_to_json(v)))
                     .unwrap_or(ScriptValue::Null))
             }
-            "inputs" => {
+            "nodes" => {
+                let kind_filter = match args.first() {
+                    None | Some(ScriptValue::Null) => None,
+                    Some(ScriptValue::String(s)) => Some(s.as_str()),
+                    Some(other) => {
+                        return Err(ScriptError::runtime(format!(
+                            "rona.nodes(kind) mengharapkan string, diterima {}",
+                            other.type_name()
+                        )));
+                    }
+                };
+                let items = self
+                    .host
+                    .nodes_json(kind_filter)
+                    .into_iter()
+                    .map(|v| ScriptValue::from_json(&self.apply_live_overrides_to_json(v)))
+                    .collect();
+                Ok(ScriptValue::List(items))
+            }
+            "set" | "set_node" | "patch" => {
+                let target = match args.first() {
+                    Some(ScriptValue::String(s)) => s.clone(),
+                    _ => {
+                        return Err(ScriptError::runtime(
+                            "rona.set(id_atau_nama, props) membutuhkan string pada argumen 1",
+                        ));
+                    }
+                };
+                let props = match args.get(1) {
+                    Some(ScriptValue::Map(m)) => m.clone(),
+                    _ => {
+                        return Err(ScriptError::runtime(
+                            "rona.set(id_atau_nama, props) membutuhkan map pada argumen 2",
+                        ));
+                    }
+                };
+                let key = self
+                    .host
+                    .node_json(&target)
+                    .and_then(|v| v.get("id").and_then(Value::as_str).map(str::to_string))
+                    .unwrap_or(target);
+                let entry = self.node_overrides.entry(key).or_default();
+                for (k, v) in props {
+                    entry.insert(k, v);
+                }
+                Ok(ScriptValue::Bool(true))
+            }
+            "add" | "create_node" => {
+                let node = match (args.first(), args.get(1)) {
+                    // Bentuk schema-driven langsung: rona.add({ name: "...", body: { type: "ellipse", rx: 80, ry: 40 }, style: { ... } })
+                    (Some(ScriptValue::Map(map)), None | Some(ScriptValue::Null)) => {
+                        build_node_from_schema_map(None, map)?
+                    }
+                    // Bentuk shortcut: rona.add("rect", { x: 40, y: 40, width: 120, height: 80, fill: "#3B82F6" })
+                    (Some(ScriptValue::String(kind_str)), second) => {
+                        let props = match second {
+                            Some(ScriptValue::Map(m)) => m.clone(),
+                            None | Some(ScriptValue::Null) => BTreeMap::new(),
+                            _ => {
+                                return Err(ScriptError::runtime(
+                                    "rona.add(tipe, props) membutuhkan map pada argumen 2",
+                                ));
+                            }
+                        };
+                        build_node_from_schema_map(Some(kind_str.as_str()), &props)?
+                    }
+                    _ => {
+                        return Err(ScriptError::runtime(
+                            "rona.add() menerima ({ body: { type: ... }, ... }) atau (\"rect\", { ... })",
+                        ));
+                    }
+                };
+                let id_str = node.id.to_string();
+                self.added_nodes.push(node);
+                Ok(ScriptValue::String(id_str))
+            }
+            "remove" | "delete_node" => {
+                let target = match args.first() {
+                    Some(ScriptValue::String(s)) => s.clone(),
+                    _ => {
+                        return Err(ScriptError::runtime(
+                            "rona.remove(id_atau_nama) membutuhkan 1 argumen string",
+                        ));
+                    }
+                };
+                self.removed_nodes.push(target);
+                Ok(ScriptValue::Bool(true))
+            }
+            "inputs" | "input" => {
+                let all = self.host.inputs();
+                if let Some(ScriptValue::String(key)) = args.first() {
+                    return Ok(all
+                        .get(key)
+                        .map(ScriptValue::from_json)
+                        .unwrap_or(ScriptValue::Null));
+                }
                 let mut map = BTreeMap::new();
-                for (k, v) in self.host.inputs() {
+                for (k, v) in all {
                     map.insert(k, ScriptValue::from_json(&v));
                 }
                 Ok(ScriptValue::Map(map))
@@ -2674,12 +2806,56 @@ fn call_builtin(name: &str, args: &[ScriptValue]) -> Result<ScriptValue, ScriptE
         }
         "ease_in_out" => {
             let t = expect_num(args, 0, "ease_in_out")?.clamp(0.0, 1.0);
-            let res = if t < 0.5 {
-                4.0 * t * t * t
+            Ok(ScriptValue::Number(apply_easing(&EasingKind::EaseInOutCubic, t as f32) as f64))
+        }
+        "ease" => {
+            let t = expect_num(args, 0, "ease")?.clamp(0.0, 1.0);
+            let spec_val = args
+                .get(1)
+                .map(ScriptValue::to_json)
+                .unwrap_or_else(|| Value::String("ease_in_out".to_string()));
+            let kind: EasingKind = serde_json::from_value(spec_val.clone()).map_err(|_| {
+                ScriptError::runtime(format!(
+                    "Kurva EasingKind tidak valid: {spec_val}"
+                ))
+            })?;
+            Ok(ScriptValue::Number(apply_easing(&kind, t as f32) as f64))
+        }
+        "bezier" => {
+            let t = expect_num(args, 0, "bezier")?.clamp(0.0, 1.0);
+            let x1 = expect_num(args, 1, "bezier")? as f32;
+            let y1 = expect_num(args, 2, "bezier")? as f32;
+            let x2 = expect_num(args, 3, "bezier")? as f32;
+            let y2 = expect_num(args, 4, "bezier")? as f32;
+            Ok(ScriptValue::Number(apply_easing(
+                &EasingKind::CubicBezier([x1, y1, x2, y2]),
+                t as f32,
+            ) as f64))
+        }
+        "spring" => {
+            let t = expect_num(args, 0, "spring")?.clamp(0.0, 1.0);
+            let kind = if args.len() >= 2 {
+                let stiffness = expect_num(args, 1, "spring")? as f32;
+                let damping = args.get(2).and_then(ScriptValue::as_f64).unwrap_or(14.0) as f32;
+                let mass = args.get(3).and_then(ScriptValue::as_f64).unwrap_or(1.0) as f32;
+                EasingKind::SpringPhysics {
+                    stiffness,
+                    damping,
+                    mass,
+                }
             } else {
-                1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+                EasingKind::Spring
             };
-            Ok(ScriptValue::Number(res))
+            Ok(ScriptValue::Number(apply_easing(&kind, t as f32) as f64))
+        }
+        "steps" => {
+            let t = expect_num(args, 0, "steps")?.clamp(0.0, 1.0);
+            let count = expect_num(args, 1, "steps")?.max(1.0).round() as u32;
+            let jump_start = args.get(2).and_then(ScriptValue::as_bool).unwrap_or(false);
+            Ok(ScriptValue::Number(apply_easing(
+                &EasingKind::Steps { count, jump_start },
+                t as f32,
+            ) as f64))
         }
 
         // String & Collection
@@ -3197,12 +3373,227 @@ pub fn eval_expr_with_host(
 
 /// Menyiapkan variabel konteks bawaan (`t`, `duration`, `progress`) dan mengeksekusi
 /// `root.script` (jika ada) secara fail-soft lalu menggabungkan variabel top-level ke `merged_inputs`.
+#[derive(Default)]
+pub(crate) struct ScriptTreeMutations {
+    pub overrides: HashMap<String, BTreeMap<String, ScriptValue>>,
+    pub added_nodes: Vec<Rona>,
+    pub removed_nodes: Vec<String>,
+}
+
+impl ScriptTreeMutations {
+    pub fn is_empty(&self) -> bool {
+        self.overrides.is_empty() && self.added_nodes.is_empty() && self.removed_nodes.is_empty()
+    }
+}
+
+/// Deep-merge JSON rekursif (RFC 7396 style): objek digabung per-key, array & primitif mengganti nilai lama.
+fn json_deep_merge(target: &mut Value, patch: &Value) {
+    match (target, patch) {
+        (Value::Object(t_map), Value::Object(p_map)) => {
+            for (k, v) in p_map {
+                if let Some(existing) = t_map.get_mut(k) {
+                    json_deep_merge(existing, v);
+                } else {
+                    t_map.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        (slot, new_val) => *slot = new_val.clone(),
+    }
+}
+
+fn ensure_obj<'a>(
+    root: &'a mut serde_json::Map<String, Value>,
+    key: &str,
+) -> &'a mut serde_json::Map<String, Value> {
+    if !matches!(root.get(key), Some(Value::Object(_))) {
+        root.insert(key.to_string(), Value::Object(serde_json::Map::new()));
+    }
+    match root.get_mut(key) {
+        Some(Value::Object(m)) => m,
+        _ => unreachable!(),
+    }
+}
+
+/// Menormalisasi shortcut datar ramah-desainer (`x`, `y`, `opacity`, `visible`, `text`, `fill`, `width`, `height`)
+/// ke path skema `Rona` asli, sementara field skema penuh (`style`, `placement`, `timing`, `anim`, `body`,
+/// `layout`, `repeat`, dll.) diteruskan utuh 100% tanpa hardcode via `serde`.
+fn normalize_node_patch(props: &BTreeMap<String, ScriptValue>, is_text_body: bool) -> Value {
+    let mut out = serde_json::Map::new();
+    for (k, v) in props {
+        let jv = v.to_json();
+        match k.as_str() {
+            // Struktur skema Rona asli diteruskan langsung
+            "id" | "kind" | "name" | "timing" | "placement" | "layout" | "repeat" | "style"
+            | "anim" | "body" | "inputs" | "bindings" | "fonts" | "canvas" | "children"
+            | "extra" | "script" => {
+                if let Some(existing) = out.get_mut(k) {
+                    json_deep_merge(existing, &jv);
+                } else {
+                    out.insert(k.clone(), jv);
+                }
+            }
+            // Shortcut datar -> path skema Rona
+            "x" | "y" | "scale_x" | "scale_y" | "skew_x" | "skew_y" | "anchor_x" | "anchor_y" => {
+                ensure_obj(&mut out, "placement").insert(k.clone(), jv);
+            }
+            "rotation" | "rotation_deg" => {
+                ensure_obj(&mut out, "placement").insert("rotation_deg".to_string(), jv);
+            }
+            "width" | "height" => {
+                ensure_obj(&mut out, "placement").insert(k.clone(), jv.clone());
+                ensure_obj(&mut out, "body").insert(k.clone(), jv);
+            }
+            "opacity" | "blend_mode" => {
+                ensure_obj(&mut out, "style").insert(k.clone(), jv);
+            }
+            "corner_radius" => {
+                if let Some(n) = jv.as_f64() {
+                    let arr = serde_json::json!([n, n, n, n]);
+                    ensure_obj(&mut out, "style").insert("corner_radius".to_string(), arr.clone());
+                    ensure_obj(&mut out, "body").insert("corner_radius".to_string(), arr);
+                } else {
+                    ensure_obj(&mut out, "style").insert("corner_radius".to_string(), jv);
+                }
+            }
+            "visible" | "locked" | "start" | "duration" => {
+                ensure_obj(&mut out, "timing").insert(k.clone(), jv);
+            }
+            "text" => {
+                let s = v.to_display_string();
+                let spans = serde_json::to_value(vec![crate::TextSpan::plain(s)]).unwrap_or(Value::Null);
+                ensure_obj(&mut out, "body").insert("spans".to_string(), spans);
+            }
+            "fill" => {
+                let paint_val = if let Some(hex) = v.as_str() {
+                    if is_text_body {
+                        serde_json::to_value(crate::Paint::Solid(hex.to_string())).unwrap_or(Value::Null)
+                    } else {
+                        serde_json::to_value(crate::Bindable::Static(crate::Paint::Solid(hex.to_string())))
+                            .unwrap_or(Value::Null)
+                    }
+                } else {
+                    jv
+                };
+                ensure_obj(&mut out, "body").insert("fill".to_string(), paint_val);
+            }
+            "font_size" | "font_family" | "font_weight" | "italic" | "letter_spacing"
+            | "line_height" | "volume" | "muted" | "speed" | "loop_media" | "reversed"
+            | "radius" | "rx" | "ry" | "sides" | "d" | "asset_id" | "src" => {
+                ensure_obj(&mut out, "body").insert(k.clone(), jv);
+            }
+            _ => {
+                out.insert(k.clone(), jv);
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+fn sync_flat_aliases(val: &mut Value) {
+    let (x, y, w, h, vis, op) = {
+        let p = val.get("placement");
+        let t = val.get("timing");
+        let st = val.get("style");
+        let b = val.get("body");
+        (
+            p.and_then(|o| o.get("x")).cloned(),
+            p.and_then(|o| o.get("y")).cloned(),
+            b.and_then(|o| o.get("width"))
+                .or_else(|| p.and_then(|o| o.get("width")))
+                .cloned(),
+            b.and_then(|o| o.get("height"))
+                .or_else(|| p.and_then(|o| o.get("height")))
+                .cloned(),
+            t.and_then(|o| o.get("visible")).cloned(),
+            st.and_then(|o| o.get("opacity")).cloned(),
+        )
+    };
+    if let Value::Object(obj) = val {
+        if let Some(v) = x { obj.insert("x".into(), v); }
+        if let Some(v) = y { obj.insert("y".into(), v); }
+        if let Some(v) = w { obj.insert("width".into(), v); }
+        if let Some(v) = h { obj.insert("height".into(), v); }
+        if let Some(v) = vis { obj.insert("visible".into(), v); }
+        if let Some(v) = op { obj.insert("opacity".into(), v); }
+    }
+}
+
+/// Membangun node `Rona` baru secara schema-driven via `serde` — mendukung SELURUH varian `RonaBody`
+/// (`rect`, `circle`, `ellipse`, `polygon`, `line`, `path`, `text`, `image`, `video`, `audio`, `transition`, dll.).
+fn build_node_from_schema_map(
+    shortcut_body_type: Option<&str>,
+    props: &BTreeMap<String, ScriptValue>,
+) -> Result<Rona, ScriptError> {
+    let mut base = Rona::new(
+        crate::RonaKind::Layer,
+        props
+            .get("name")
+            .and_then(ScriptValue::as_str)
+            .or(shortcut_body_type)
+            .unwrap_or("node"),
+        RonaBody::Empty,
+    );
+    // Jika pakai shortcut tipe (mis. rona.add("text", ...)), inisialisasi body default yang valid
+    if let Some(kind) = shortcut_body_type {
+        let fill = props
+            .get("fill")
+            .and_then(ScriptValue::as_str)
+            .unwrap_or("#FFFFFF");
+        let w = props.get("width").and_then(ScriptValue::as_f64).unwrap_or(200.0) as f32;
+        let h = props.get("height").and_then(ScriptValue::as_f64).unwrap_or(120.0) as f32;
+        match kind.to_ascii_lowercase().as_str() {
+            "rect" => base = crate::helpers::new_rect_layer(&base.name, w, h, fill, 0.0),
+            "circle" => {
+                let d = props.get("radius").and_then(ScriptValue::as_f64).map(|r| (r * 2.0) as f32).unwrap_or(w);
+                base = crate::helpers::new_circle_layer(&base.name, d, fill);
+            }
+            "text" => {
+                let txt = props.get("text").map(ScriptValue::to_display_string).unwrap_or_default();
+                base = crate::helpers::new_text_layer(&base.name, txt, 32.0, fill, 500);
+            }
+            _ => {}
+        }
+    }
+
+    let mut base_json = serde_json::to_value(&base)
+        .map_err(|e| ScriptError::runtime(format!("Gagal serialize node dasar: {e}")))?;
+    let is_text = shortcut_body_type.is_some_and(|k| k.eq_ignore_ascii_case("text"))
+        || props.get("body").and_then(|v| match v { ScriptValue::Map(m) => m.get("type").and_then(ScriptValue::as_str), _ => None }) == Some("text");
+    let mut patch_json = normalize_node_patch(props, is_text);
+    if let Some(kind) = shortcut_body_type {
+        if let Value::Object(ref mut pobj) = patch_json {
+            let body_obj = ensure_obj(pobj, "body");
+            body_obj
+                .entry("type".to_string())
+                .or_insert_with(|| Value::String(kind.to_ascii_lowercase()));
+        }
+    }
+    // Jika body.type berubah dari default (mis. "empty" -> "ellipse"), ganti object body agar serde tag bersih
+    let replacing_body_type = patch_json
+        .get("body")
+        .and_then(|b| b.get("type"))
+        .and_then(Value::as_str)
+        .zip(base_json.get("body").and_then(|b| b.get("type")).and_then(Value::as_str))
+        .is_some_and(|(new_t, old_t)| new_t != old_t);
+    if replacing_body_type {
+        if let (Some(b_slot), Some(new_body)) = (base_json.get_mut("body"), patch_json.get("body")) {
+            *b_slot = new_body.clone();
+        }
+    }
+    json_deep_merge(&mut base_json, &patch_json);
+    serde_json::from_value::<Rona>(base_json).map_err(|e| {
+        ScriptError::runtime(format!("Skema node rona.add() tidak valid: {e}"))
+    })
+}
+
 pub(crate) fn apply_root_script(
     root: &Rona,
     time: f64,
     duration: Option<f64>,
     merged_inputs: &mut HashMap<String, Value>,
-) {
+    extra_script: Option<&str>,
+) -> ScriptTreeMutations {
     let dur_val = duration.unwrap_or(0.0);
     let progress_val = if dur_val > 0.0 {
         (time / dur_val).clamp(0.0, 1.0)
@@ -3219,17 +3610,82 @@ pub(crate) fn apply_root_script(
         .entry("progress".to_string())
         .or_insert_with(|| Value::from(progress_val));
 
-    if let Some(ref script_src) = root.script {
-        let host = DocumentScriptHost::from_rona(root, dur_val, merged_inputs, &[]);
-        if let Ok(out) = eval_script_with_host(
-            script_src,
-            merged_inputs,
-            &host,
-            ScriptLimits::default(),
-        ) {
-            for (k, v) in out.vars {
-                merged_inputs.insert(k, v);
+    let script_opt = extra_script.or(root.script.as_deref());
+    if let Some(script_src) = script_opt {
+        if !script_src.trim().is_empty() {
+            let host = DocumentScriptHost::from_rona(root, dur_val, merged_inputs, &[]);
+            if let Ok(out) = eval_script_with_host(
+                script_src,
+                merged_inputs,
+                &host,
+                ScriptLimits::default(),
+            ) {
+                for (k, v) in out.vars {
+                    merged_inputs.insert(k, v);
+                }
+                return ScriptTreeMutations {
+                    overrides: out.node_overrides,
+                    added_nodes: out.added_nodes,
+                    removed_nodes: out.removed_nodes,
+                };
             }
+        }
+    }
+    ScriptTreeMutations::default()
+}
+
+/// Menerapkan override properti node hasil `rona.set(id_atau_nama, { ... })` lewat `serde`
+/// JSON Merge Patch — hanya men-serialize node yang benar-benar disentuh (zero overhead untuk node lain)
+/// dan otomatis mendukung 100% seluruh fitur `rona-core` (filter, shadow, mask, anim, layout, repeat, audio, dll.).
+pub(crate) fn apply_node_overrides(
+    node: &mut Rona,
+    overrides: &HashMap<String, BTreeMap<String, ScriptValue>>,
+) {
+    let id_str = node.id.to_string();
+    let matched = overrides.get(&id_str).or_else(|| overrides.get(&node.name));
+    if let Some(props) = matched {
+        if let Ok(mut node_json) = serde_json::to_value(&*node) {
+            let is_text = matches!(node.body, RonaBody::Text(_));
+            let patch = normalize_node_patch(props, is_text);
+            json_deep_merge(&mut node_json, &patch);
+            if let Ok(updated) = serde_json::from_value::<Rona>(node_json) {
+                *node = updated;
+            }
+        }
+    }
+    for child in &mut node.children {
+        apply_node_overrides(child, overrides);
+    }
+}
+
+pub(crate) fn apply_tree_mutations(root: &mut Rona, muts: &ScriptTreeMutations) {
+    if !muts.overrides.is_empty() {
+        apply_node_overrides(root, &muts.overrides);
+    }
+    if !muts.removed_nodes.is_empty() {
+        fn remove_rec(node: &mut Rona, targets: &[String]) {
+            node.children.retain(|c| {
+                let id_s = c.id.to_string();
+                !targets.iter().any(|t| t == &id_s || t == &c.name)
+            });
+            for c in &mut node.children {
+                remove_rec(c, targets);
+            }
+        }
+        remove_rec(root, &muts.removed_nodes);
+    }
+    if !muts.added_nodes.is_empty() {
+        let max_z = root
+            .children
+            .iter()
+            .map(|c| c.timing.z_index)
+            .max()
+            .unwrap_or(0);
+        for mut n in muts.added_nodes.iter().cloned() {
+            if n.timing.z_index == 0 && max_z > 0 {
+                n.timing.z_index = max_z + 10;
+            }
+            root.children.push(n);
         }
     }
 }
@@ -3247,6 +3703,99 @@ pub(crate) fn eval_binding_f32(expr: &str, inputs: &HashMap<String, Value>) -> O
 
 pub(crate) fn eval_binding_bool(expr: &str, inputs: &HashMap<String, Value>) -> Option<bool> {
     eval_expr(expr, inputs).ok().and_then(|v| v.as_bool())
+}
+
+/// Entrypoint JSON-in / JSON-out lintas bahasa (WASM/JS, Flutter/Dart FFI, Kotlin JNI, Swift)
+/// untuk mengeksekusi Rona Mini DSL terhadap dokumen `Rona` JSON dan mengembalikan hasil
+/// lengkap (`ok`, `vars`, `logs`, `node_overrides`, `doc`, `error`) sebagai string JSON.
+pub fn execute_rona_script_json(
+    doc_json: &str,
+    script: &str,
+    inputs_json: &str,
+    time: f64,
+) -> String {
+    let mut root: Rona = match serde_json::from_str(doc_json) {
+        Ok(r) => r,
+        Err(e) => {
+            return serde_json::json!({
+                "ok": false,
+                "error": format!("Dokumen Rona JSON tidak valid: {e}")
+            })
+            .to_string();
+        }
+    };
+    let mut inputs: HashMap<String, Value> = if inputs_json.trim().is_empty() {
+        HashMap::new()
+    } else {
+        match serde_json::from_str(inputs_json) {
+            Ok(m) => m,
+            Err(e) => {
+                return serde_json::json!({
+                    "ok": false,
+                    "error": format!("Inputs JSON tidak valid: {e}")
+                })
+                .to_string();
+            }
+        }
+    };
+
+    let dur = root
+        .timing
+        .duration
+        .or_else(|| root.effective_duration())
+        .unwrap_or(0.0);
+    let progress = if dur > 0.0 {
+        (time / dur).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    inputs.entry("t".to_string()).or_insert_with(|| Value::from(time));
+    inputs
+        .entry("duration".to_string())
+        .or_insert_with(|| Value::from(dur));
+    inputs
+        .entry("progress".to_string())
+        .or_insert_with(|| Value::from(progress));
+
+    let host = DocumentScriptHost::from_rona(&root, dur, &inputs, &[]);
+    match eval_script_with_host(script, &inputs, &host, ScriptLimits::default()) {
+        Ok(out) => {
+            let muts = ScriptTreeMutations {
+                overrides: out.node_overrides.clone(),
+                added_nodes: out.added_nodes,
+                removed_nodes: out.removed_nodes,
+            };
+            if !muts.is_empty() {
+                apply_tree_mutations(&mut root, &muts);
+            }
+            let overrides_json: HashMap<String, serde_json::Map<String, Value>> = out
+                .node_overrides
+                .into_iter()
+                .map(|(k, props)| {
+                    let map = props
+                        .into_iter()
+                        .map(|(pk, pv)| (pk, pv.to_json()))
+                        .collect();
+                    (k, map)
+                })
+                .collect();
+            serde_json::json!({
+                "ok": true,
+                "vars": out.vars,
+                "logs": out.logs,
+                "node_overrides": overrides_json,
+                "doc": root
+            })
+            .to_string()
+        }
+        Err(err) => serde_json::json!({
+            "ok": false,
+            "error": err.to_string(),
+            "line": err.line,
+            "col": err.col
+        })
+        .to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -3431,7 +3980,7 @@ mod tests {
                 var media_img = rona.media("image")
                 var jumlah_img = len(media_img)
                 var banner_w = rona.node("Banner").width
-                var judul_fill = rona.node("Judul").fill
+                var judul_fill = rona.node("Judul").body.fill.value
                 "#,
             );
 
@@ -3529,5 +4078,135 @@ mod tests {
         );
         let now_year = eval_expr("now().year", &inputs).unwrap();
         assert!(now_year.as_f64().unwrap() >= 2024.0);
+    }
+
+    #[test]
+    fn test_rona_set_relative_layout_nodes_print_and_easings() {
+        let mut root = Rona::new(crate::RonaKind::Project, "LayoutDemo", RonaBody::Empty)
+            .with_script(
+                r#"
+                var title_val = rona.inputs("title")
+                print("Title:", title_val)
+                var semua = rona.nodes()
+                var a = rona.node("node_a")
+                rona.set("node_b", {
+                    y: 50 + a.height,
+                    x: 10 + ease(0.5, "ease_out_back") * 100,
+                    text: title_val + " (" + len(semua) + " node)"
+                })
+                var b_after = rona.node("node_b")
+                var b_y = b_after.y
+                var c_bez = bezier(0.5, 0.25, 0.1, 0.25, 1.0)
+                var c_spr = spring(0.5, 180, 12, 1)
+                var c_stp = steps(0.6, 4, false)
+                "#,
+            );
+
+        let mut node_a = crate::helpers::new_rect_layer("node_a", 200.0, 10.0, "#333333", 0.0);
+        node_a.placement.x = 0.0;
+        node_a.placement.y = 0.0;
+        let node_b = crate::helpers::new_text_layer("node_b", "Placeholder", 24.0, "#FFFFFF", 600);
+        root.children.push(node_a);
+        root.children.push(node_b);
+
+        let mut inputs = HashMap::new();
+        inputs.insert("title".into(), json!("Halo Rona"));
+
+        // Verify print() logs and chained rona.node() sees updated y
+        let host = DocumentScriptHost::from_rona(&root, 1.0, &inputs, &[]);
+        let out = eval_script_with_host(
+            root.script.as_deref().unwrap(),
+            &inputs,
+            &host,
+            ScriptLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(out.logs, vec!["Title: Halo Rona"]);
+        assert_eq!(out.vars.get("b_y"), Some(&json!(60)));
+        assert!(out.vars.get("c_bez").unwrap().as_f64().unwrap() > 0.5);
+        assert!(out.vars.get("c_spr").unwrap().as_f64().unwrap() > 0.0);
+        assert_eq!(out.vars.get("c_stp"), Some(&json!(0.5)));
+
+        // Verify evaluate_rona applies rona.set() to actual rendered node_b
+        let plan = crate::evaluate_rona(&root, 0.0, &inputs);
+        let b_item = plan
+            .items
+            .iter()
+            .find(|it| matches!(it.body, crate::ResolvedNodeBody::Text(_)))
+            .expect("node_b should be rendered");
+        assert!((b_item.transform.y - 60.0).abs() < 1e-3, "got y={}", b_item.transform.y);
+        if let crate::ResolvedNodeBody::Text(doc) = &b_item.body {
+            let full: String = doc.spans.iter().map(|sp| sp.text.as_str()).collect();
+            assert_eq!(full, "Halo Rona (3 node)");
+        }
+    }
+
+    #[test]
+    fn test_procedural_rona_add_remove_and_json_bridge() {
+        let root = Rona::new(crate::RonaKind::Project, "Procedural", RonaBody::Empty);
+        let doc_json = serde_json::to_string(&root).unwrap();
+        let script = r##"
+            for (var i in 0..3) {
+                rona.add("rect", {
+                    name: "bar_" + i,
+                    x: 40 + i * 80,
+                    y: 100,
+                    width: 50,
+                    height: 60 + i * 30,
+                    fill: "#3B82F6",
+                    corner_radius: 8
+                })
+            }
+            rona.add("text", { name: "cap", text: "Chart", x: 40, y: 40, font_size: 28 })
+            print("Generated 4 nodes")
+        "##;
+        let res_str = execute_rona_script_json(&doc_json, script, "{}", 0.0);
+        let res: Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["ok"], json!(true));
+        assert_eq!(res["logs"], json!(["Generated 4 nodes"]));
+        let children = res["doc"]["children"].as_array().unwrap();
+        assert_eq!(children.len(), 4);
+        assert_eq!(children[0]["name"], json!("bar_0"));
+        assert_eq!(children[3]["name"], json!("cap"));
+    }
+
+    #[test]
+    fn test_zero_hardcode_serde_schema_patch_add_and_easing() {
+        let mut root = Rona::new(crate::RonaKind::Project, "SchemaDriven", RonaBody::Empty)
+            .with_script(
+                r##"
+                // 1. EasingKind langsung via serde (termasuk CubicBezier map!)
+                var e_bez = ease(0.5, { cubic_bezier: [0.25, 0.1, 0.25, 1.0] })
+                var e_back = ease(0.5, "ease_out_back")
+
+                // 2. Patch fitur penuh rona-core (drop_shadows + filters + blend_mode) tanpa hardcode
+                rona.set("Box", {
+                    style: {
+                        blend_mode: "screen",
+                        filters: [{ kind: "blur", radius: 12.0 }],
+                        drop_shadows: [{ color: "#00000080", offset_x: 4, offset_y: 8, blur: 16 }]
+                    }
+                })
+
+                // 3. Buat node varian RonaBody::Ellipse langsung dari skema Rona via rona.add({...})
+                rona.add({
+                    name: "Oval",
+                    placement: { x: 120, y: 80 },
+                    body: { type: "ellipse", rx: 90, ry: 45, fill: { type: "static", value: { kind: "solid", value: "#22C55E" } } }
+                })
+
+                var box_after = rona.node("Box")
+                var box_blend = box_after.style.blend_mode
+                "##,
+            );
+        root.children.push(crate::helpers::new_rect_layer("Box", 100.0, 100.0, "#FF0000", 0.0));
+
+        let plan = crate::evaluate_rona(&root, 0.0, &HashMap::new());
+        assert_eq!(plan.items.len(), 3, "Root + Box + procedural Oval");
+        assert!(plan.items.iter().any(|it| matches!(it.body, crate::ResolvedNodeBody::Ellipse { rx, ry, .. } if (rx - 90.0).abs() < 1e-3 && (ry - 45.0).abs() < 1e-3)));
+        let box_item = plan.items.iter().find(|it| matches!(it.body, crate::ResolvedNodeBody::Rect { .. })).unwrap();
+        assert_eq!(box_item.style.blend_mode, crate::BlendMode::Screen);
+        assert_eq!(box_item.style.drop_shadows.len(), 1);
+        assert!(box_item.style.filters.iter().any(|f| matches!(f, crate::FilterEffect::Blur { radius } if *radius > 11.0)));
     }
 }

@@ -526,6 +526,7 @@ pub fn show(
             out_w.hash(&mut uh);
             out_h.hash(&mut uh);
             workspace.root.children.len().hash(&mut uh);
+            workspace.root.script.hash(&mut uh);
             if let Some((aid, pw, ph, cw, ch, ref prgba)) = raw_preview_opt {
                 aid.hash(&mut uh);
                 pw.hash(&mut uh);

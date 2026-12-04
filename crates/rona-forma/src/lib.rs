@@ -724,7 +724,7 @@ pub fn export_active_page_png(
         .map(str::trim)
         .filter(|s| s.starts_with('#'))
         .unwrap_or(bg_hex);
-    let plan = rona_core::evaluate_rona_with_input_defs(page, 0.0, &inputs, &workspace.root.inputs);
+    let plan = rona_core::evaluate_rona_with_context(page, 0.0, &inputs, &workspace.root.inputs, workspace.root.script.as_deref());
     let cfg = rona_render::RenderConfig::new(w, h).with_background(eff_bg);
     let mut render_ctx = rona_render::RenderContext::new_headless(cfg)
         .map_err(|e| format!("Gagal inisialisasi RenderContext headless: {e}"))?;
@@ -761,7 +761,7 @@ pub fn export_page_to_path(
     for (k, v) in &workspace.input_values {
         inputs.insert(k.clone(), v.clone());
     }
-    let plan = rona_core::evaluate_rona_with_input_defs(page, 0.0, &inputs, &workspace.root.inputs);
+    let plan = rona_core::evaluate_rona_with_context(page, 0.0, &inputs, &workspace.root.inputs, workspace.root.script.as_deref());
 
     if settings.format == FormaExportFormat::Svg {
         let svg = rona_render::render_plan_to_svg(w, h, Some(bg_hex), &plan, elements);

@@ -39,11 +39,19 @@ fn show_section_contents(
                 .iter()
                 .map(|i| i.key.clone())
                 .collect();
+            let mut live_inputs = std::collections::HashMap::new();
+            for inp in &workspace.root.inputs {
+                live_inputs.insert(inp.key.clone(), inp.default_value.clone());
+            }
             if let Some(updated) = crate::components::script_editor::show_script_panel(
                 ui,
                 "reel_project_script",
                 workspace.root.script.as_deref(),
+                &workspace.root,
+                &live_inputs,
                 &input_keys,
+                workspace.current_time,
+                workspace.duration(),
                 &mut ui_state.script_docs_open,
             ) {
                 actions.set_project_script = Some(updated);

@@ -37,11 +37,23 @@ pub fn show(
                 .iter()
                 .map(|i| i.key.clone())
                 .collect();
+            let mut live_inputs = std::collections::HashMap::new();
+            for inp in &workspace.root.inputs {
+                live_inputs.insert(inp.key.clone(), inp.default_value.clone());
+            }
+            for (k, v) in &workspace.input_values {
+                live_inputs.insert(k.clone(), v.clone());
+            }
+            let eval_root = workspace.active_page().unwrap_or(&workspace.root);
             if let Some(updated) = crate::components::script_editor::show_script_panel(
                 ui,
                 "forma_project_script",
                 workspace.root.script.as_deref(),
+                eval_root,
+                &live_inputs,
                 &input_keys,
+                0.0,
+                0.0,
                 &mut ui_state.script_docs_open,
             ) {
                 actions.set_project_script = Some(updated);

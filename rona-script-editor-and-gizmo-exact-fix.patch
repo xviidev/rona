@@ -1,0 +1,1079 @@
+diff --git a/crates/rona-app/src/components/gizmo.rs b/crates/rona-app/src/components/gizmo.rs
+index 954083c..2ead031 100644
+--- a/crates/rona-app/src/components/gizmo.rs
++++ b/crates/rona-app/src/components/gizmo.rs
+@@ -37,7 +37,11 @@ fn edge_handle(
+     } else {
+         Vec2::new(14.0, 26.0)
+     };
+-    let resp = ui.interact(Rect::from_center_size(center, hit_size), id, Sense::drag());
++    let resp = ui.interact(
++        Rect::from_center_size(center, hit_size),
++        id,
++        if visible { Sense::drag() } else { Sense::hover() },
++    );
+     if !visible {
+         return resp;
+     }
+@@ -121,6 +125,26 @@ pub fn draw_selection_gizmo(
+     rect: Rect,
+     rotation_deg: f32,
+     id_salt: impl std::hash::Hash + std::fmt::Debug,
++) -> GizmoResult {
++    draw_selection_gizmo_with_locks(
++        ui,
++        painter,
++        rect,
++        rotation_deg,
++        rona_core::ScriptTransformLocks::default(),
++        id_salt,
++    )
++}
++
++/// Menggambar kotak seleksi dengan dukungan kunci per-properti dari skrip (`rona.set(...)`)
++/// serta penanda visual ringan (garis aksen cyan + badge `</>`) saat node dikontrol skrip.
++pub fn draw_selection_gizmo_with_locks(
++    ui: &mut egui::Ui,
++    painter: &egui::Painter,
++    rect: Rect,
++    rotation_deg: f32,
++    locks: rona_core::ScriptTransformLocks,
++    id_salt: impl std::hash::Hash + std::fmt::Debug,
+ ) -> GizmoResult {
+     let center = rect.center();
+     let rot_rad = rotation_deg.to_radians();
+@@ -136,6 +160,13 @@ pub fn draw_selection_gizmo(
+     let c_rb = rot_pt(gizmo_rect.right_bottom(), center, sin_r, cos_r);
+     let c_lb = rot_pt(gizmo_rect.left_bottom(), center, sin_r, cos_r);
+ 
++    let script_accent = Color32::from_rgb(0x56, 0xB6, 0xC2);
++    let outline_col = if locks.any_override {
++        script_accent
++    } else {
++        Color32::WHITE
++    };
++
+     let box_pts = [c_lt, c_rt, c_rb, c_lb, c_lt];
+     for pair in box_pts.windows(2) {
+         painter.line_segment(
+@@ -144,12 +175,38 @@ pub fn draw_selection_gizmo(
+         );
+     }
+     for pair in box_pts.windows(2) {
+-        painter.line_segment([pair[0], pair[1]], Stroke::new(1.5, Color32::WHITE));
++        painter.line_segment([pair[0], pair[1]], Stroke::new(1.5, outline_col));
+     }
+ 
+     let base_id = ui.scope_id().with(id_salt);
+-    let show_lr = gizmo_rect.height() >= 48.0;
+-    let show_tb = gizmo_rect.width() >= 48.0;
++    if locks.any_override {
++        let badge_pos = rot_pt(
++            Pos2::new(gizmo_rect.center().x, gizmo_rect.min.y - 16.0),
++            center,
++            sin_r,
++            cos_r,
++        );
++        let badge_rect = Rect::from_center_size(badge_pos, Vec2::new(26.0, 15.0));
++        painter.rect(
++            badge_rect,
++            egui::CornerRadius::same(4),
++            Color32::from_rgba_unmultiplied(14, 18, 26, 220),
++            Stroke::new(1.0, script_accent),
++            egui::StrokeKind::Inside,
++        );
++        painter.text(
++            badge_rect.center(),
++            egui::Align2::CENTER_CENTER,
++            "</>",
++            egui::FontId::monospace(9.5),
++            script_accent,
++        );
++        let badge_resp = ui.interact(badge_rect, base_id.with("script_badge"), Sense::hover());
++        badge_resp.on_hover_text(locks.label_summary());
++    }
++
++    let show_lr = gizmo_rect.height() >= 48.0 && !locks.width;
++    let show_tb = gizmo_rect.width() >= 48.0 && !locks.height;
+     let left_resp = edge_handle(
+         ui,
+         painter,
+@@ -205,16 +262,20 @@ pub fn draw_selection_gizmo(
+         "Hapus",
+         egui::CursorIcon::PointingHand,
+     );
+-    let rotate_resp = corner_handle(
+-        ui,
+-        painter,
+-        c_rt,
+-        base_id.with("rot"),
+-        Sense::drag(),
+-        Icon::RotateCw,
+-        "Putar (seret)",
+-        egui::CursorIcon::Grab,
+-    );
++    let rotate_resp = if locks.rotation {
++        ui.interact(Rect::from_center_size(c_rt, Vec2::ZERO), base_id.with("rot"), Sense::hover())
++    } else {
++        corner_handle(
++            ui,
++            painter,
++            c_rt,
++            base_id.with("rot"),
++            Sense::drag(),
++            Icon::RotateCw,
++            "Putar (seret)",
++            egui::CursorIcon::Grab,
++        )
++    };
+     let dup_resp = corner_handle(
+         ui,
+         painter,
+@@ -225,16 +286,20 @@ pub fn draw_selection_gizmo(
+         "Salin",
+         egui::CursorIcon::PointingHand,
+     );
+-    let resize_resp = corner_handle(
+-        ui,
+-        painter,
+-        c_rb,
+-        base_id.with("res"),
+-        Sense::drag(),
+-        Icon::HandleBottomRight,
+-        "Ubah ukuran (seret)",
+-        egui::CursorIcon::ResizeNwSe,
+-    );
++    let resize_resp = if locks.width || locks.height {
++        ui.interact(Rect::from_center_size(c_rb, Vec2::ZERO), base_id.with("res"), Sense::hover())
++    } else {
++        corner_handle(
++            ui,
++            painter,
++            c_rb,
++            base_id.with("res"),
++            Sense::drag(),
++            Icon::HandleBottomRight,
++            "Ubah ukuran (seret)",
++            egui::CursorIcon::ResizeNwSe,
++        )
++    };
+ 
+     GizmoResult {
+         delete_clicked: del_resp.clicked(),
+diff --git a/crates/rona-app/src/components/script_editor.rs b/crates/rona-app/src/components/script_editor.rs
+index c851861..9970b2f 100644
+--- a/crates/rona-app/src/components/script_editor.rs
++++ b/crates/rona-app/src/components/script_editor.rs
+@@ -1,4 +1,4 @@
+-use crate::components::button::{icon_button, secondary_button, subtle_button, ButtonSize};
++use crate::components::button::{icon_button, secondary_button, ButtonSize};
+ use crate::components::icons::Icon;
+ use crate::theme;
+ use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat};
+@@ -63,22 +63,11 @@ const BUILTINS: &[(&str, &str, &str)] = &[
+     ("mix_color", "mix_color(c1, c2, t)", "Campur dua warna hex"),
+ ];
+ 
+-const RONA_APIS: &[(&str, &str, &str)] = &[
+-    ("rona.node", "rona.node(\"nama\")", "Baca skema penuh node"),
+-    ("rona.nodes", "rona.nodes()", "Daftar seluruh node aktif"),
+-    ("rona.set", "rona.set(\"nama\", { y: 100 })", "Patch properti node (schema-driven)"),
+-    ("rona.add", "rona.add(\"rect\", { x: 40, y: 40, width: 120, height: 80, fill: \"#3B82F6\" })", "Buat node prosedural"),
+-    ("rona.remove", "rona.remove(\"nama\")", "Hapus node saat evaluasi"),
+-    ("rona.inputs", "rona.inputs(\"key\")", "Ambil input proyek"),
+-    ("rona.media", "rona.media()", "Daftar media proyek"),
+-    ("rona.doc", "rona.doc()", "Info dokumen & kanvas"),
+-];
+-
+ const SAMPLE_SCRIPT: &str = r#"// Layout relatif & desain prosedural Rona
+-var semua = rona.nodes()
++var semua = rona.node()
+ print("Total node:", len(semua))
+ 
+-var judul = rona.inputs("title")
++var judul = rona.input("title")
+ if (judul != null) {
+     print("Title:", judul)
+ }
+@@ -472,6 +461,9 @@ pub fn show_script_panel(
+     let ac_open_id = egui::Id::unique((id_salt, "dsl_ac_was_open"));
+     let ac_len_id = egui::Id::unique((id_salt, "dsl_ac_prev_len"));
+     let ac_dismiss_id = egui::Id::unique((id_salt, "dsl_ac_dismissed"));
++    let ac_cursor_id = egui::Id::unique((id_salt, "dsl_ac_last_cursor"));
++    let ac_anchor_id = egui::Id::unique((id_salt, "dsl_ac_last_anchor"));
++    let ac_rect_id = egui::Id::unique((id_salt, "dsl_ac_last_rect"));
+     let editor_id = egui::Id::unique((id_salt, "dsl_code_textedit"));
+     let cur_str = current_script.unwrap_or("");
+ 
+@@ -578,7 +570,7 @@ pub fn show_script_panel(
+ 
+     // Hitung tinggi editor & konsol yang tersambung rapat
+     let total_avail_h = ui.available_height().max(180.0);
+-    let splitter_h = 5.0;
++    let splitter_h = 1.0;
+     let max_console_h = (total_avail_h - 100.0).max(56.0);
+     console_h = console_h.clamp(48.0, max_console_h);
+     let editor_h = (total_avail_h - console_h - splitter_h).max(80.0);
+@@ -660,8 +652,10 @@ pub fn show_script_panel(
+                             );
+                         }
+ 
+-                        // Area TextEdit sejajar dengan nomor baris
+-                        egui::Frame::NONE
++                        // Area TextEdit sejajar dengan nomor baris (lebar & tinggi eksplisit agar fokus/ketik stabil di Reel & Forma)
++                        let code_w = (panel_w - gutter_w - 16.0).max(120.0);
++                        let code_h = (gutter_h - 12.0).max(editor_h - 12.0).max(120.0);
++                        let frame_out = egui::Frame::NONE
+                             .inner_margin(Margin {
+                                 left: 8,
+                                 right: 8,
+@@ -669,11 +663,14 @@ pub fn show_script_panel(
+                                 bottom: 6,
+                             })
+                             .show(ui, |ui| {
++                                ui.set_min_size(Vec2::new(code_w, code_h));
++                                ui.set_max_width(code_w);
+                                 let out = egui::TextEdit::multiline(&mut text)
+                                     .id(editor_id)
+                                     .code_editor()
+                                     .font(FontId::monospace(12.0))
+-                                    .desired_width(f32::INFINITY)
++                                    .desired_width(code_w)
++                                    .min_size(Vec2::new(code_w, code_h))
+                                     .desired_rows(16)
+                                     .lock_focus(true)
+                                     .frame(egui::Frame::NONE)
+@@ -702,31 +699,39 @@ pub fn show_script_panel(
+                                     }
+                                 }
+                             });
++                        if frame_out.response.clicked() {
++                            ui.ctx().memory_mut(|m| m.request_focus(editor_id));
++                        }
+                     });
+                 });
+         });
+ 
+-    // 3. Draggable Horizontal Splitter (geser konsol naik/turun)
+-    let (split_rect, split_resp) =
+-        ui.allocate_exact_size(Vec2::new(panel_w, splitter_h), Sense::drag());
++    // 3. Garis tipis 1px antara Editor & Konsol (tetap bisa di-drag naik/turun)
++    let (split_line_rect, _) =
++        ui.allocate_exact_size(Vec2::new(panel_w, 1.0), Sense::hover());
++    let hit_rect = split_line_rect.expand2(Vec2::new(0.0, 3.0));
++    let split_resp = ui.interact(
++        hit_rect,
++        egui::Id::unique((id_salt, "dsl_console_splitter")),
++        Sense::drag(),
++    );
+     if split_resp.hovered() || split_resp.dragged() {
+         ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+     }
+     if split_resp.dragged() {
+         console_h = (console_h - split_resp.drag_delta().y).clamp(48.0, max_console_h);
+     }
+-    let split_bg = if split_resp.dragged() || split_resp.hovered() {
++    let split_col = if split_resp.dragged() || split_resp.hovered() {
+         theme::PRIMARY
+     } else {
+         theme::BORDER
+     };
+-    ui.painter().rect_filled(split_rect, 0.0, Color32::from_rgb(0x13, 0x16, 0x1F));
+     ui.painter().line_segment(
+         [
+-            Pos2::new(split_rect.min.x, split_rect.center().y),
+-            Pos2::new(split_rect.max.x, split_rect.center().y),
++            Pos2::new(split_line_rect.min.x, split_line_rect.center().y),
++            Pos2::new(split_line_rect.max.x, split_line_rect.center().y),
+         ],
+-        Stroke::new(if split_resp.hovered() || split_resp.dragged() { 2.0 } else { 1.0 }, split_bg),
++        Stroke::new(1.0, split_col),
+     );
+ 
+     // 4. Console Drawer (tersambung langsung, 0 radius)
+@@ -757,7 +762,15 @@ pub fn show_script_panel(
+                 }
+                 if console_state.ran {
+                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+-                        if subtle_button(ui, "Bersihkan") {
++                        if icon_button(
++                            ui,
++                            Icon::Trash,
++                            false,
++                            ButtonSize::Small,
++                            "Bersihkan konsol",
++                        )
++                        .clicked()
++                        {
+                             console_state = RunConsoleState::default();
+                         }
+                     });
+@@ -819,10 +832,35 @@ pub fn show_script_panel(
+                 });
+         });
+ 
+-    // 5. Floating Autocomplete Popup (sudut lancip, simpel ala VS Code/Zed, tanpa teks petunjuk)
++    // 5. Floating Autocomplete Popup (sudut lancip, simpel ala VS Code/Zed, klik & keyboard langsung bekerja)
++    let prev_ac_rect: Option<egui::Rect> = ui.ctx().data(|d| d.get_temp::<Option<egui::Rect>>(ac_rect_id)).flatten();
++    let pointer_over_popup = prev_ac_rect.is_some_and(|r| {
++        ui.ctx().input(|i| {
++            i.pointer
++                .interact_pos()
++                .or_else(|| i.pointer.hover_pos())
++                .is_some_and(|p| r.expand(2.0).contains(p))
++        })
++    });
++    let eff_cursor = cursor_char_opt.or_else(|| {
++        if ac_was_open && pointer_over_popup {
++            ui.ctx().data(|d| d.get_temp::<usize>(ac_cursor_id))
++        } else {
++            None
++        }
++    });
++    let eff_anchor = popup_anchor.or_else(|| {
++        if ac_was_open && pointer_over_popup {
++            ui.ctx().data(|d| d.get_temp::<Pos2>(ac_anchor_id))
++        } else {
++            None
++        }
++    });
++
+     let mut ac_is_open_now = false;
+     let mut ac_len_now = 0usize;
+-    if let (Some(cursor_idx), Some(anchor)) = (cursor_char_opt, popup_anchor) {
++    let mut ac_rect_now: Option<egui::Rect> = None;
++    if let (Some(cursor_idx), Some(anchor)) = (eff_cursor, eff_anchor) {
+         if !ac_dismissed {
+             let mut node_names = Vec::new();
+             collect_node_names(eval_root, &mut node_names);
+@@ -851,6 +889,10 @@ pub fn show_script_panel(
+                 } else {
+                     anchor.y
+                 };
++                ac_rect_now = Some(egui::Rect::from_min_size(
++                    Pos2::new(px, py),
++                    Vec2::new(popup_w + 2.0, popup_h),
++                ));
+ 
+                 egui::Area::new(egui::Id::unique((id_salt, "dsl_ac_popup")))
+                     .order(Order::Foreground)
+@@ -873,6 +915,7 @@ pub fn show_script_panel(
+                                     );
+                                     if resp.hovered() {
+                                         ac_selected = idx;
++                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                     }
+                                     if is_sel {
+                                         ui.painter().rect_filled(
+@@ -901,7 +944,9 @@ pub fn show_script_panel(
+                                         FontId::monospace(11.0),
+                                         Color32::from_rgb(0xE8, 0xEC, 0xF4),
+                                     );
+-                                    if resp.on_hover_text(&item.desc).clicked() {
++                                    let clicked_now = resp.is_pointer_button_down_on() || resp.clicked();
++                                    let _ = resp.on_hover_text(&item.desc);
++                                    if clicked_now {
+                                         chosen = Some(item.insert.clone());
+                                     }
+                                 }
+@@ -921,6 +966,7 @@ pub fn show_script_panel(
+                     ac_is_open_now = false;
+                     ac_len_now = 0;
+                     ac_selected = 0;
++                    ac_rect_now = None;
+                     changed_out = Some(Some(text.clone()));
+                 }
+             }
+@@ -936,6 +982,13 @@ pub fn show_script_panel(
+         d.insert_temp(ac_open_id, ac_is_open_now);
+         d.insert_temp(ac_len_id, ac_len_now);
+         d.insert_temp(ac_dismiss_id, ac_dismissed);
++        if let Some(c) = eff_cursor {
++            d.insert_temp(ac_cursor_id, c);
++        }
++        if let Some(a) = eff_anchor {
++            d.insert_temp(ac_anchor_id, a);
++        }
++        d.insert_temp(ac_rect_id, ac_rect_now);
+         if let Some(ref updated) = changed_out {
+             d.insert_temp(src_hash_id, updated.clone().unwrap_or_default());
+         }
+@@ -1034,20 +1087,23 @@ fn show_dsl_docs_modal(ctx: &egui::Context, open: &mut bool, insert_sample: &mut
+                             doc_heading(ui, "1. Sintaks & Desain Prosedural");
+                             doc_body(
+                                 ui,
+-                                "Gunakan `var`, `fn`, blok `{}`, `if / else`, `for (var n in rona.nodes())`, dan `print(...)`. Semua properti skema `rona-core` (style, filters, drop_shadows, anim, body, layout) bisa dibaca lewat `rona.node()` dan diubah via `rona.set()`.",
++                                "Gunakan `var`, `fn`, blok `{}`, `if / else`, `for (var n in rona.node())`, dan `print(...)`. Semua properti skema `rona-core` (style, filters, drop_shadows, anim, body, layout) bisa dibaca lewat `rona.node()` dan diubah via `rona.set()`.",
+                             );
+ 
+                             doc_heading(ui, "2. API Proyek (rona.*)");
+-                            for (_, sig, desc) in RONA_APIS {
++                            for spec in rona_core::script_completion_catalog()
++                                .into_iter()
++                                .filter(|c| c.kind == "A")
++                            {
+                                 ui.horizontal_wrapped(|ui| {
+                                     ui.label(
+-                                        RichText::new(*sig)
++                                        RichText::new(&spec.signature)
+                                             .monospace()
+                                             .size(11.5)
+                                             .color(Color32::from_rgb(0x56, 0xB6, 0xC2)),
+                                     );
+                                     ui.label(
+-                                        RichText::new(format!("— {desc}"))
++                                        RichText::new(format!("— {}", spec.description))
+                                             .size(11.5)
+                                             .color(theme::MUTED_FOREGROUND),
+                                     );
+diff --git a/crates/rona-app/src/views/forma/canvas.rs b/crates/rona-app/src/views/forma/canvas.rs
+index a4c9c9c..34f2dc4 100644
+--- a/crates/rona-app/src/views/forma/canvas.rs
++++ b/crates/rona-app/src/views/forma/canvas.rs
+@@ -1,5 +1,5 @@
+ ﻿use crate::components::button::{icon_button, symbol_button, ButtonSize, IconButtonSize};
+-use crate::components::gizmo::draw_selection_gizmo;
++use crate::components::gizmo::draw_selection_gizmo_with_locks;
+ use crate::components::icons::Icon;
+ use crate::state::{FormaActions, FormaCanvasTool, FormaPenNode, FormaUiState, MediaItemUi};
+ use crate::theme;
+@@ -1548,8 +1548,22 @@ pub fn show(
+         );
+     }
+ 
++    let (script_page_opt, eff_inputs, script_locks) =
++        if workspace.root.script.is_some() || page.script.is_some() {
++            rona_core::resolve_rona_script_state(
++                page,
++                0.0,
++                &eff_inputs,
++                &workspace.root.inputs,
++                workspace.root.script.as_deref(),
++            )
++        } else {
++            (None, eff_inputs, HashMap::new())
++        };
++    let eval_page = script_page_opt.as_ref().unwrap_or(page);
++
+     let mut bboxes: Vec<(Uuid, egui::Rect, f32, f32, f32, f32, f32)> = Vec::new();
+-    for layer in &page.children {
++    for layer in &eval_page.children {
+         if !layer.timing.visible || layer.timing.locked {
+             continue;
+         }
+@@ -2536,7 +2550,15 @@ pub fn show(
+         if let Some(&(_, srect, px, py, sx, sy, cur_rot)) =
+             bboxes.iter().find(|(id, _, _, _, _, _, _)| *id == sid)
+         {
+-            let gz = draw_selection_gizmo(ui, &painter, srect, cur_rot, ("forma_gizmo", sid));
++            let sel_locks = script_locks.get(&sid).copied().unwrap_or_default();
++            let gz = draw_selection_gizmo_with_locks(
++                ui,
++                &painter,
++                srect,
++                cur_rot,
++                sel_locks,
++                ("forma_gizmo", sid),
++            );
+             if gz.delete_clicked {
+                 actions.delete_layer = Some(sid);
+             }
+@@ -2972,7 +2994,18 @@ pub fn show(
+                             drag.snap_y_guide = Some(guide_y);
+                         }
+                     }
+-                    actions.move_layer_pos = Some((lid, nx, ny));
++                    let drag_locks = script_locks.get(&lid).copied().unwrap_or_default();
++                    if drag_locks.x {
++                        nx = drag.start_x;
++                        drag.snap_x_guide = None;
++                    }
++                    if drag_locks.y {
++                        ny = drag.start_y;
++                        drag.snap_y_guide = None;
++                    }
++                    if !(drag_locks.x && drag_locks.y) {
++                        actions.move_layer_pos = Some((lid, nx, ny));
++                    }
+                     if let Some((_, srect, _, _, _, _, _)) =
+                         bboxes.iter().find(|(id, _, _, _, _, _, _)| *id == lid)
+                     {
+diff --git a/crates/rona-app/src/views/reel/monitor.rs b/crates/rona-app/src/views/reel/monitor.rs
+index 07ef7d9..1cbc9bf 100644
+--- a/crates/rona-app/src/views/reel/monitor.rs
++++ b/crates/rona-app/src/views/reel/monitor.rs
+@@ -1,5 +1,5 @@
+ ﻿use crate::components::button::{icon_button, symbol_button, ButtonSize, IconButtonSize};
+-use crate::components::gizmo::draw_selection_gizmo;
++use crate::components::gizmo::draw_selection_gizmo_with_locks;
+ use crate::components::icons::Icon;
+ use crate::state::{ReelActions, ReelUiState};
+ use crate::theme;
+@@ -864,13 +864,38 @@ fn handle_live_canvas_controller(
+     if ui_state.monitor_gizmo_active {
+     if let Some((t_idx, _c_idx, cid, bbox, scale, pos_x, pos_y)) = selected {
+         if bbox.width() > 2.0 && bbox.height() > 2.0 {
+-            let cur_tf = workspace
+-                .find_clip(cid)
+-                .map(|(_, c)| rona_reel::eval_clip_anim(c, workspace.current_time));
++            let (script_root_for_tf, _, script_locks_sel) = if workspace.root.script.is_some() {
++                rona_core::resolve_rona_script_state(
++                    &workspace.root,
++                    workspace.current_time,
++                    &std::collections::HashMap::new(),
++                    &[],
++                    None,
++                )
++            } else {
++                (None, std::collections::HashMap::new(), std::collections::HashMap::new())
++            };
++            let sel_locks = script_locks_sel.get(&cid).copied().unwrap_or_default();
++            let cur_tf = script_root_for_tf
++                .as_ref()
++                .and_then(|sr| {
++                    sr.children
++                        .iter()
++                        .find_map(|tr| tr.children.iter().find(|c| c.id == cid))
++                })
++                .or_else(|| workspace.find_clip(cid).map(|(_, c)| c))
++                .map(|c| rona_reel::eval_clip_anim(c, workspace.current_time));
+             let cur_rot = cur_tf.as_ref().map(|tf| tf.rotation_deg).unwrap_or(0.0);
+             let cur_sx = cur_tf.as_ref().map(|tf| tf.scale_x).unwrap_or(scale);
+             let cur_sy = cur_tf.as_ref().map(|tf| tf.scale_y).unwrap_or(scale);
+-            let gz = draw_selection_gizmo(ui, painter, bbox, cur_rot, ("reel_gizmo", cid));
++            let gz = draw_selection_gizmo_with_locks(
++                ui,
++                painter,
++                bbox,
++                cur_rot,
++                sel_locks,
++                ("reel_gizmo", cid),
++            );
+             if gz.delete_clicked {
+                 actions.remove_clip = true;
+             }
+@@ -1206,7 +1231,30 @@ fn handle_live_canvas_controller(
+                     if cur_center_y_doc.abs() < 12.0 {
+                         ny -= cur_center_y_doc;
+                     }
+-                    actions.transform_clip = Some((t_idx, cid, drag_state.start_scale, nx, ny));
++                    let drag_locks = if workspace.root.script.is_some() {
++                        rona_core::resolve_rona_script_state(
++                            &workspace.root,
++                            workspace.current_time,
++                            &std::collections::HashMap::new(),
++                            &[],
++                            None,
++                        )
++                        .2
++                        .get(&cid)
++                        .copied()
++                        .unwrap_or_default()
++                    } else {
++                        rona_core::ScriptTransformLocks::default()
++                    };
++                    if drag_locks.x {
++                        nx = drag_state.start_pos_x;
++                    }
++                    if drag_locks.y {
++                        ny = drag_state.start_pos_y;
++                    }
++                    if !(drag_locks.x && drag_locks.y) {
++                        actions.transform_clip = Some((t_idx, cid, drag_state.start_scale, nx, ny));
++                    }
+                 }
+             }
+         }
+@@ -1640,26 +1688,38 @@ fn collect_unified_interactables(
+     interactables: &mut Vec<(usize, usize, uuid::Uuid, egui::Rect, f32, f32, f32)>,
+ ) {
+     let t = workspace.current_time;
++    let (script_root_opt, _) = if workspace.root.script.is_some() {
++        rona_core::resolve_rona_script_tree(
++            &workspace.root,
++            t,
++            &std::collections::HashMap::new(),
++            &[],
++            None,
++        )
++    } else {
++        (None, std::collections::HashMap::new())
++    };
++    let eval_root = script_root_opt.as_ref().unwrap_or(&workspace.root);
+     let px_ratio = full_canvas_rect.width() / doc_w.max(1.0);
+     let py_ratio = full_canvas_rect.height() / doc_h.max(1.0);
+-    let any_track_solo = workspace.root.children.iter().any(|tr| tr.timing.solo);
++    let any_track_solo = eval_root.children.iter().any(|tr| tr.timing.solo);
+     let mut font_bufs_opt: Option<Vec<Arc<Vec<u8>>>> = None;
+ 
+     // Urutan dari bawah ke atas (Track 1 video/media, track tambahan >= 3, lalu Track 0 overlay)
+     // agar hit-test `iter().rev()` memprioritaskan overlay di atas video.
+-    let mut track_order: Vec<usize> = Vec::with_capacity(workspace.root.children.len());
+-    if workspace.root.children.len() > 1 {
++    let mut track_order: Vec<usize> = Vec::with_capacity(eval_root.children.len());
++    if eval_root.children.len() > 1 {
+         track_order.push(1);
+     }
+-    for idx in 3..workspace.root.children.len() {
++    for idx in 3..eval_root.children.len() {
+         track_order.push(idx);
+     }
+-    if !workspace.root.children.is_empty() {
++    if !eval_root.children.is_empty() {
+         track_order.push(0);
+     }
+ 
+     for t_idx in track_order {
+-        let Some(track) = workspace.track(t_idx) else {
++        let Some(track) = eval_root.children.get(t_idx) else {
+             continue;
+         };
+         if !track.timing.visible || (any_track_solo && !track.timing.solo) {
+diff --git a/crates/rona-core/dsl.md b/crates/rona-core/dsl.md
+index 0a9da0c..e729894 100644
+--- a/crates/rona-core/dsl.md
++++ b/crates/rona-core/dsl.md
+@@ -103,9 +103,9 @@ Seluruh API `rona.*` bersifat **read-only snapshot** sehingga aman dipakai di sa
+ - `rona.media(kind)` — memfilter media berdasarkan jenis (`"image"`, `"video"`, `"audio"`, `"font"`).
+ - `rona.doc()` — mengembalikan info dokumen (`{ width, height, duration, fps, title }`).
+ - `rona.node(id_atau_nama)` — mengembalikan representasi skema penuh `Rona` (`placement`, `style`, `timing`, `anim`, `body`, `layout`, `repeat`, `children`, `extra`, plus alias datar `x`, `y`, `width`, `height`, `visible`, `opacity`) secara lazy.
+-- `rona.nodes(kind?)` — mengembalikan list seluruh node pada dokumen/halaman aktif (opsional filter `kind`, mis. `"text"`).
++- `rona.node(kind?)` — mengembalikan list seluruh node pada dokumen/halaman aktif (opsional filter `kind`, mis. `"text"`).
+ - `rona.set(id_atau_nama, { x, y, width, height, scale_x, scale_y, rotation, opacity, visible, text, fill, font_size, corner_radius })` — mengubah properti node secara dinamis & non-destruktif saat evaluasi (perubahan langsung terbaca oleh `rona.node()` berikutnya untuk layout relatif berantai).
+-- `rona.inputs(key?)` — mengembalikan seluruh map input dokumen, atau nilai satu input jika diberi nama `key`.
++- `rona.input(key?)` — mengembalikan seluruh map input dokumen, atau nilai satu input jika diberi nama `key`.
+ 
+ ## 6. Fungsi Bawaan
+ 
+diff --git a/crates/rona-core/src/lib.rs b/crates/rona-core/src/lib.rs
+index 2f66cbe..db5fbc8 100644
+--- a/crates/rona-core/src/lib.rs
++++ b/crates/rona-core/src/lib.rs
+@@ -35,7 +35,7 @@ pub use package::{
+ };
+ pub use presets::{ColorPaletteSpec, CANVAS_PRESETS, COLOR_PALETTES, DEFAULT_FONT_FAMILIES};
+ pub use render::{
+-    evaluate_batch, evaluate_rona, evaluate_rona_with_duration, evaluate_rona_with_context, evaluate_rona_with_input_defs, evaluate_rona_with_packages,
++    evaluate_batch, evaluate_rona, evaluate_rona_with_duration, evaluate_rona_with_context, resolve_rona_script_state, resolve_rona_script_tree, ScriptTransformLocks, evaluate_rona_with_input_defs, evaluate_rona_with_packages,
+     interpolate_template, AudioMixItem, RenderItem, RenderPlan, ResolvedCanvasBackground,
+     ResolvedMask, ResolvedNodeBody, ResolvedTextDoc, ResolvedTextSpan,
+ };
+diff --git a/crates/rona-core/src/render.rs b/crates/rona-core/src/render.rs
+index 20c3554..b54b315 100644
+--- a/crates/rona-core/src/render.rs
++++ b/crates/rona-core/src/render.rs
+@@ -576,6 +576,146 @@ pub fn evaluate_rona_with_context(
+     evaluate_rona_inner(root, time, None, inputs, extra_input_defs, extra_script)
+ }
+ 
++/// Status properti transform yang sedang dikontrol langsung oleh skrip (`rona.set(...)`).
++/// Dipakai oleh gizmo UI agar mengunci per-properti secara presisi (bukan mengunci seluruh node).
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub struct ScriptTransformLocks {
++    pub x: bool,
++    pub y: bool,
++    pub width: bool,
++    pub height: bool,
++    pub rotation: bool,
++    pub any_override: bool,
++}
++
++impl ScriptTransformLocks {
++    pub fn label_summary(self) -> String {
++        let mut parts = Vec::new();
++        if self.x {
++            parts.push("X");
++        }
++        if self.y {
++            parts.push("Y");
++        }
++        if self.width {
++            parts.push("Lebar");
++        }
++        if self.height {
++            parts.push("Tinggi");
++        }
++        if self.rotation {
++            parts.push("Rotasi");
++        }
++        if parts.is_empty() {
++            "Dikontrol skrip".to_string()
++        } else {
++            format!("Dikontrol skrip: {}", parts.join(", "))
++        }
++    }
++}
++
++fn collect_locks_from_props(props: &std::collections::BTreeMap<String, crate::script::ScriptValue>) -> ScriptTransformLocks {
++    let mut locks = ScriptTransformLocks {
++        any_override: !props.is_empty(),
++        ..Default::default()
++    };
++    let mut mark_key = |k: &str| match k {
++        "x" => locks.x = true,
++        "y" => locks.y = true,
++        "width" | "scale_x" | "rx" => locks.width = true,
++        "height" | "scale_y" | "ry" => locks.height = true,
++        "scale" => {
++            locks.width = true;
++            locks.height = true;
++        }
++        "rotation" | "rotation_deg" => locks.rotation = true,
++        _ => {}
++    };
++    for (k, v) in props {
++        mark_key(k.as_str());
++        if matches!(k.as_str(), "placement" | "body") {
++            if let crate::script::ScriptValue::Map(nested) = v {
++                for nk in nested.keys() {
++                    mark_key(nk.as_str());
++                }
++            }
++        }
++    }
++    locks
++}
++
++fn map_script_locks_recursive(
++    node: &Rona,
++    overrides: &HashMap<String, std::collections::BTreeMap<String, crate::script::ScriptValue>>,
++    out: &mut HashMap<uuid::Uuid, ScriptTransformLocks>,
++) {
++    let id_str = node.id.to_string();
++    let props_opt = overrides
++        .get(&id_str)
++        .or_else(|| overrides.get(&node.name));
++    if let Some(props) = props_opt {
++        let locks = collect_locks_from_props(props);
++        if locks.any_override {
++            out.insert(node.id, locks);
++        }
++    }
++    for ch in &node.children {
++        map_script_locks_recursive(ch, overrides, out);
++    }
++}
++
++/// Mengevaluasi skrip proyek terhadap pohon `Rona` untuk kebutuhan UI (posisi/ukuran/rotasi gizmo + kunci per-properti).
++pub fn resolve_rona_script_state(
++    root: &Rona,
++    time: f64,
++    inputs: &HashMap<String, Value>,
++    extra_input_defs: &[crate::style::InputDef],
++    extra_script: Option<&str>,
++) -> (Option<Rona>, HashMap<String, Value>, HashMap<uuid::Uuid, ScriptTransformLocks>) {
++    let mut merged_inputs = HashMap::new();
++    for inp in extra_input_defs {
++        merged_inputs.insert(inp.key.clone(), inp.default_value.clone());
++    }
++    for inp in &root.inputs {
++        merged_inputs.insert(inp.key.clone(), inp.default_value.clone());
++    }
++    for (k, v) in inputs {
++        merged_inputs.insert(k.clone(), v.clone());
++    }
++    let root_duration = root.timing.duration.or_else(|| root.effective_duration());
++    let script_muts = crate::script::apply_root_script(
++        root,
++        time,
++        root_duration,
++        &mut merged_inputs,
++        extra_script,
++    );
++    let mut locks = HashMap::new();
++    if !script_muts.overrides.is_empty() {
++        map_script_locks_recursive(root, &script_muts.overrides, &mut locks);
++    }
++    let overridden_root = if script_muts.is_empty() {
++        None
++    } else {
++        let mut cloned = root.clone();
++        crate::script::apply_tree_mutations(&mut cloned, &script_muts);
++        Some(cloned)
++    };
++    (overridden_root, merged_inputs, locks)
++}
++
++/// Mengevaluasi skrip proyek terhadap pohon `Rona` (tanpa peta kunci per-properti).
++pub fn resolve_rona_script_tree(
++    root: &Rona,
++    time: f64,
++    inputs: &HashMap<String, Value>,
++    extra_input_defs: &[crate::style::InputDef],
++    extra_script: Option<&str>,
++) -> (Option<Rona>, HashMap<String, Value>) {
++    let (tree, merged, _) = resolve_rona_script_state(root, time, inputs, extra_input_defs, extra_script);
++    (tree, merged)
++}
++
+ pub fn evaluate_rona_with_duration(
+     root: &Rona,
+     time: f64,
+diff --git a/crates/rona-core/src/script.rs b/crates/rona-core/src/script.rs
+index 5360112..3861e08 100644
+--- a/crates/rona-core/src/script.rs
++++ b/crates/rona-core/src/script.rs
+@@ -2454,21 +2454,26 @@ impl<'a> Evaluator<'a> {
+                 Ok(ScriptValue::List(items))
+             }
+             "doc" => Ok(self.host.doc().to_script_value()),
+-            "node" => {
+-                let id_or_name = match args.first() {
+-                    Some(ScriptValue::String(s)) => s.as_str(),
+-                    _ => {
+-                        return Err(ScriptError::runtime(
+-                            "rona.node(id_atau_nama) membutuhkan 1 argumen string",
+-                        ));
+-                    }
+-                };
+-                Ok(self
++            "node" => match args.first() {
++                None | Some(ScriptValue::Null) => {
++                    let items = self
++                        .host
++                        .nodes_json(None)
++                        .into_iter()
++                        .map(|v| ScriptValue::from_json(&self.apply_live_overrides_to_json(v)))
++                        .collect();
++                    Ok(ScriptValue::List(items))
++                }
++                Some(ScriptValue::String(id_or_name)) => Ok(self
+                     .host
+                     .node_json(id_or_name)
+                     .map(|v| ScriptValue::from_json(&self.apply_live_overrides_to_json(v)))
+-                    .unwrap_or(ScriptValue::Null))
+-            }
++                    .unwrap_or(ScriptValue::Null)),
++                Some(other) => Err(ScriptError::runtime(format!(
++                    "rona.node(id_atau_nama?) mengharapkan string atau kosong, diterima {}",
++                    other.type_name()
++                ))),
++            },
+             "nodes" => {
+                 let kind_filter = match args.first() {
+                     None | Some(ScriptValue::Null) => None,
+@@ -3675,7 +3680,18 @@ pub(crate) fn apply_tree_mutations(root: &mut Rona, muts: &ScriptTreeMutations)
+         remove_rec(root, &muts.removed_nodes);
+     }
+     if !muts.added_nodes.is_empty() {
+-        root.children.extend(muts.added_nodes.iter().cloned());
++        let max_z = root
++            .children
++            .iter()
++            .map(|c| c.timing.z_index)
++            .max()
++            .unwrap_or(0);
++        for mut n in muts.added_nodes.iter().cloned() {
++            if n.timing.z_index == 0 && max_z > 0 {
++                n.timing.z_index = max_z + 10;
++            }
++            root.children.push(n);
++        }
+     }
+ }
+ 
+@@ -3787,6 +3803,158 @@ pub fn execute_rona_script_json(
+     }
+ }
+ 
++
++/// Item autocomplete dinamis yang disediakan langsung oleh `rona-core` (single source of truth
++/// untuk editor di `rona-app`, WASM/JS, maupun klien native lainnya).
++#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct ScriptCompletionSpec {
++    pub name: String,
++    pub signature: String,
++    pub insert: String,
++    pub kind: String,
++    pub description: String,
++}
++
++/// Mengembalikan katalog lengkap keyword, konteks, API `rona.*`, dan fungsi bawaan langsung dari `rona-core`.
++pub fn script_completion_catalog() -> Vec<ScriptCompletionSpec> {
++    let mut out = Vec::new();
++    let push = |out: &mut Vec<ScriptCompletionSpec>, name: &str, sig: &str, ins: &str, kind: &str, desc: &str| {
++        out.push(ScriptCompletionSpec {
++            name: name.to_string(),
++            signature: sig.to_string(),
++            insert: ins.to_string(),
++            kind: kind.to_string(),
++            description: desc.to_string(),
++        });
++    };
++
++    // API rona.*
++    for &(name, sig, ins, desc) in &[
++        ("rona.node", "rona.node(\"nama\")", "rona.node()", "Ambil 1 node atau rona.node() untuk semua node"),
++        ("rona.set", "rona.set(\"nama\", { y: 100 })", "rona.set(\"\", {  })", "Patch properti node (schema-driven)"),
++        ("rona.add", "rona.add(\"rect\", { x: 40, y: 40, width: 120, height: 80, fill: \"#3B82F6\" })", "rona.add(\"rect\", {  })", "Buat node prosedural"),
++        ("rona.remove", "rona.remove(\"nama\")", "rona.remove(\"\")", "Hapus node saat evaluasi"),
++        ("rona.input", "rona.input(\"key\")", "rona.input()", "Ambil 1 input atau rona.input() untuk semua input"),
++        ("rona.media", "rona.media()", "rona.media()", "Daftar media proyek"),
++        ("rona.doc", "rona.doc()", "rona.doc()", "Info dokumen & kanvas"),
++    ] {
++        push(&mut out, name, sig, ins, "A", desc);
++    }
++
++    // Context globals
++    for &(name, ins, desc) in &[
++        ("t", "t", "Waktu playhead (detik)"),
++        ("duration", "duration", "Durasi dokumen (detik)"),
++        ("progress", "progress", "Progres animasi (0..1)"),
++        ("rona", "rona.", "Namespace API Rona"),
++    ] {
++        push(&mut out, name, name, ins, "V", desc);
++    }
++
++    // Built-in functions
++    for &(name, sig, desc) in &[
++        ("print", "print(a, ...)", "Cetak nilai ke konsol"),
++        ("ease", "ease(t, \"ease_out_back\")", "Seluruh kurva EasingKind Rona"),
++        ("bezier", "bezier(t, x1, y1, x2, y2)", "Kurva Cubic Bezier"),
++        ("spring", "spring(t, stiffness?, damping?, mass?)", "Kurva fisika pegas"),
++        ("steps", "steps(t, count, jump_start?)", "Kurva langkah diskrit"),
++        ("format_num", "format_num(n, dec?, sep?, dec_sep?)", "Format angka fleksibel"),
++        ("now", "now()", "Tanggal & jam lokal"),
++        ("format_date", "format_date(val, fmt?, names?)", "Format tanggal (EN / map kustom)"),
++        ("format_time", "format_time(detik)", "Format durasi ke MM:SS"),
++        ("clamp", "clamp(v, lo, hi)", "Batasi nilai lo..hi"),
++        ("lerp", "lerp(a, b, t)", "Interpolasi linear"),
++        ("remap", "remap(v, i0, i1, o0, o1)", "Petakan rentang nilai"),
++        ("sin", "sin(x)", "Sinus"),
++        ("cos", "cos(x)", "Kosinus"),
++        ("tan", "tan(x)", "Tangen"),
++        ("abs", "abs(x)", "Nilai mutlak"),
++        ("sqrt", "sqrt(x)", "Akar kuadrat"),
++        ("pow", "pow(a, b)", "Pangkat a^b"),
++        ("floor", "floor(x)", "Bulatkan ke bawah"),
++        ("ceil", "ceil(x)", "Bulatkan ke atas"),
++        ("round", "round(x)", "Bulatkan terdekat"),
++        ("min", "min(a, b)", "Nilai terkecil"),
++        ("max", "max(a, b)", "Nilai terbesar"),
++        ("ease_in", "ease_in(t)", "Easing masuk"),
++        ("ease_out", "ease_out(t)", "Easing keluar"),
++        ("ease_in_out", "ease_in_out(t)", "Easing masuk-keluar"),
++        ("pi", "pi()", "Konstanta Pi"),
++        ("len", "len(x)", "Panjang teks/list/map"),
++        ("upper", "upper(s)", "HURUF BESAR"),
++        ("lower", "lower(s)", "huruf kecil"),
++        ("title", "title(s)", "Title Case"),
++        ("trim", "trim(s)", "Hapus spasi tepi"),
++        ("replace", "replace(s, from, to)", "Ganti teks"),
++        ("contains", "contains(col, item)", "Cek isi koleksi"),
++        ("join", "join(list, sep)", "Gabungkan list"),
++        ("push", "push(list, item)", "Tambah item ke list"),
++        ("keys", "keys(map)", "Daftar key map"),
++        ("values", "values(map)", "Daftar value map"),
++        ("str", "str(x)", "Konversi ke string"),
++        ("num", "num(x)", "Konversi ke number"),
++        ("bool", "bool(x)", "Konversi ke boolean"),
++        ("type_of", "type_of(x)", "Nama tipe data"),
++        ("rgba", "rgba(r, g, b, a)", "Warna hex RGBA"),
++        ("mix_color", "mix_color(c1, c2, t)", "Campur dua warna hex"),
++    ] {
++        push(&mut out, name, sig, &format!("{name}()"), "F", desc);
++    }
++
++    // Keywords & literals
++    for &(kw, ins) in &[
++        ("var", "var "),
++        ("fn", "fn nama() {
++    
++}"),
++        ("if", "if () {
++    
++}"),
++        ("else", "else {
++    
++}"),
++        ("for", "for (var item in ) {
++    
++}"),
++        ("in", "in "),
++        ("while", "while () {
++    
++}"),
++        ("return", "return "),
++        ("break", "break"),
++        ("continue", "continue"),
++        ("true", "true"),
++        ("false", "false"),
++        ("null", "null"),
++    ] {
++        push(&mut out, kw, kw, ins, "K", "Keyword");
++    }
++
++    out
++}
++
++/// Mengembalikan daftar nama field nyata dari skema `Rona` pada path tertentu (mis. `""`, `"style"`,
++/// `"placement"`, `"timing"`, `"anim"`, `"body"`) secara dinamis melalui `serde` — otomatis
++/// mengikuti field baru yang ditambahkan ke `rona-core` tanpa hardcode di editor!
++pub fn script_schema_fields_at(path: &str) -> Vec<String> {
++    let sample = crate::helpers::new_rect_layer("sample", 100.0, 100.0, "#FFFFFF", 0.0);
++    let root_val = rona_node_to_script_json(&sample);
++    let mut cur = &root_val;
++    for seg in path.split('.').filter(|s| !s.is_empty()) {
++        if let Some(next) = cur.get(seg) {
++            cur = next;
++        } else {
++            return Vec::new();
++        }
++    }
++    let mut fields: Vec<String> = match cur {
++        Value::Object(map) => map.keys().cloned().collect(),
++        _ => Vec::new(),
++    };
++    fields.sort();
++    fields
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -4198,4 +4366,45 @@ mod tests {
+         assert_eq!(box_item.style.drop_shadows.len(), 1);
+         assert!(box_item.style.filters.iter().any(|f| matches!(f, crate::FilterEffect::Blur { radius } if *radius > 11.0)));
+     }
++
++    #[test]
++    fn rona_input_and_node_unified_api_and_catalog() {
++        let mut root = Rona::new(crate::RonaKind::Group, "Root", RonaBody::Empty);
++        root.children.push(Rona::new(
++            crate::RonaKind::Element,
++            "kotak_a",
++            RonaBody::Rect {
++                width: 100.0,
++                height: 40.0,
++                fill: None,
++                stroke: None,
++                corner_radius: [0.0; 4],
++            },
++        ));
++        let mut inputs = HashMap::new();
++        inputs.insert("title".to_string(), Value::from("Halo"));
++        let host = DocumentScriptHost::from_rona(&root, 5.0, &inputs, &[]);
++        let src = r#"
++            var all_nodes = rona.node()
++            var n_count = len(all_nodes)
++            var single = rona.node("kotak_a")
++            var all_in = rona.input()
++            var t_val = rona.input("title")
++        "#;
++        let out = eval_script_with_host(src, &inputs, &host, ScriptLimits::default()).unwrap();
++        assert_eq!(out.vars.get("n_count").and_then(Value::as_f64), Some(2.0));
++        assert_eq!(out.vars.get("t_val").and_then(Value::as_str), Some("Halo"));
++        assert!(out.vars.get("single").and_then(|v| v.get("name")).and_then(Value::as_str) == Some("kotak_a"));
++        assert_eq!(
++            out.vars.get("all_in").and_then(|v| v.get("title")).and_then(Value::as_str),
++            Some("Halo")
++        );
++
++        let cat = script_completion_catalog();
++        assert!(cat.iter().any(|c| c.name == "rona.input"));
++        assert!(cat.iter().any(|c| c.name == "rona.node"));
++        assert!(!cat.iter().any(|c| c.name == "rona.inputs"));
++        assert!(!cat.iter().any(|c| c.name == "rona.nodes"));
++    }
++
+ }
