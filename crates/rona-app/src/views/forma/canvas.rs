@@ -43,21 +43,9 @@ fn cached_forma_font_bytes(workspace: &FormaWorkspace) -> Vec<Arc<Vec<u8>>> {
                     return Some(arc);
                 }
             }
-            let fam_key = format!("__sys:{}|{}|{}", f.family, f.weight >= 600, f.italic);
-            if let Ok(guard) = cache.lock() {
-                if let Some(bytes) = guard.get(&fam_key) {
-                    return Some(Arc::clone(bytes));
-                }
-            }
-            let bytes = crate::theme::with_shared_font_registry(|reg| reg.load_font_family_bytes(&f.family, f.weight >= 600, f.italic))?;
-            let arc = Arc::new(bytes);
-            if let Ok(mut guard) = cache.lock() {
-                if guard.len() >= 64 {
-                    guard.clear();
-                }
-                guard.insert(fam_key, Arc::clone(&arc));
-            }
-            Some(arc)
+            // Font sistem sudah terdaftar lengkap (semua weight/variable axis) di FontRegistry bawaan;
+            // jangan timpa dengan satu face saja lewat load_font_family_bytes.
+            None
         })
         .collect()
 }
@@ -1579,21 +1567,10 @@ pub fn show(
                     font_bufs_opt.get_or_insert_with(|| cached_forma_font_bytes(workspace));
                 let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
                 let mut eval_doc = doc.clone();
-                let default_rich = rona_core::RichTextFeatures::default();
                 eval_doc.spans = doc
                     .spans
                     .iter()
-                    .flat_map(|sp| {
-                        let raw = sp.text.resolve(&eff_inputs);
-                        let resolved_txt = rona_core::interpolate_template(&raw, &eff_inputs);
-                        if rona_core::has_rich_text_markup(&resolved_txt) {
-                            rona_core::parse_rich_text_markup(&resolved_txt, sp, &default_rich)
-                        } else {
-                            let mut cloned = sp.clone();
-                            cloned.text = rona_core::Bindable::Static(resolved_txt);
-                            vec![cloned]
-                        }
-                    })
+                    .flat_map(|sp| rona_core::expand_text_span_templates(sp, &eff_inputs))
                     .collect();
                 crate::theme::with_shared_font_registry(|reg| {
                     for &b in &font_refs {

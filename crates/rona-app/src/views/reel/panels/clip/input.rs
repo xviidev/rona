@@ -1,5 +1,5 @@
 use crate::components::color_picker::color_picker_field;
-use crate::components::input::{rich_text_input_editor, select_row, switch_row};
+use crate::components::input::{rich_text_spans_editor, select_row, spans_from_input_value, switch_row};
 use crate::components::panel::{empty_state, panel_section};
 use crate::components::slider::stacked_slider_row;
 use crate::state::ReelActions;
@@ -99,22 +99,24 @@ pub(super) fn show(
                     }
                 }
                 InputKind::RichText { features } => {
-                    let mut txt = cur_val.as_str().unwrap_or("").to_string();
+                    let mut spans = spans_from_input_value(cur_val);
                     let w = ui.available_width().max(120.0);
-                    if rich_text_input_editor(
+                    if rich_text_spans_editor(
                         ui,
                         (clip.id, "input_rich", &param.key),
                         &param.label,
-                        &mut txt,
+                        &mut spans,
                         features,
                         w,
                     ) {
-                        actions.set_clip_input = Some((
-                            t_idx,
-                            clip.id,
-                            param.key.clone(),
-                            serde_json::Value::String(txt),
-                        ));
+                        if let Ok(val) = serde_json::to_value(&spans) {
+                            actions.set_clip_input = Some((
+                                t_idx,
+                                clip.id,
+                                param.key.clone(),
+                                val,
+                            ));
+                        }
                     }
                 }
                 InputKind::Text => {

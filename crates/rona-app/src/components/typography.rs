@@ -225,6 +225,7 @@ pub fn font_family_picker(
     egui::ComboBox::from_id_salt(id_salt)
         .width(width.max(140.0))
         .height(320.0)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .selected_text(current_family.as_str())
         .show_ui(ui, |ui| {
             let mut query = ui

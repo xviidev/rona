@@ -2,7 +2,7 @@ use crate::components::button::subtle_button;
 use crate::components::color_picker::{color_picker_field_rgba, paint_picker_field};
 use crate::components::icons::Icon;
 use crate::components::input::{
-    compact_number_row, labeled_row, rich_text_input_editor_with_params, segmented_group,
+    compact_number_row, labeled_row, rich_text_spans_editor, segmented_group,
     select_row, switch_row, UnitPlacement,
 };
 use crate::components::panel::panel_section;
@@ -31,82 +31,18 @@ pub(super) fn show(
 
     let lid = layer.id;
     let mut doc = orig_doc.clone();
-    let mut text_val = rona_core::text_doc_to_markup(&doc);
     let mut changed = false;
 
-    // Kumpulkan hanya parameter teks/angka/pilihan (bukan Asset/Color/Boolean/List)
-    let is_text_param = |kind: &rona_core::InputKind| {
-        matches!(
-            kind,
-            rona_core::InputKind::Text
-                | rona_core::InputKind::RichText { .. }
-                | rona_core::InputKind::Number { .. }
-                | rona_core::InputKind::Select { .. }
-        )
-    };
-    let mut param_chips: Vec<(String, String)> = Vec::new();
-    if let Some(page) = workspace.active_page() {
-        for inp in &page.inputs {
-            if is_text_param(&inp.kind) && !param_chips.iter().any(|(k, _)| k == &inp.key) {
-                param_chips.push((inp.key.clone(), inp.label.clone()));
-            }
-        }
-    }
-    for inp in &workspace.root.inputs {
-        if is_text_param(&inp.kind) && !param_chips.iter().any(|(k, _)| k == &inp.key) {
-            param_chips.push((inp.key.clone(), inp.label.clone()));
-        }
-    }
-    let param_refs: Vec<(&str, &str)> = param_chips
-        .iter()
-        .map(|(k, l)| (k.as_str(), l.as_str()))
-        .collect();
-
-    // 1. Isi Teks: ikuti definisi InputKind bila terikat ke `{{key}}` (RichText -> toolbar aktif; Text biasa -> tanpa toolbar)
-    let bound_key = text_val
-        .trim()
-        .strip_prefix("{{")
-        .and_then(|s| s.strip_suffix("}}"))
-        .map(str::trim);
-    let rich_feats = if let Some(bk) = bound_key {
-        let found_inp = workspace
-            .active_page()
-            .and_then(|p| p.inputs.iter().find(|i| i.key == bk))
-            .or_else(|| workspace.root.inputs.iter().find(|i| i.key == bk));
-        match found_inp.map(|i| &i.kind) {
-            Some(rona_core::InputKind::RichText { features }) => features.clone(),
-            Some(_) => rona_core::RichTextFeatures {
-                bold: false,
-                italic: false,
-                underline: false,
-                strikethrough: false,
-                highlight: false,
-                list: false,
-                color: false,
-            },
-            None => rona_core::RichTextFeatures::default(),
-        }
-    } else {
-        rona_core::RichTextFeatures::default()
-    };
-    if rich_text_input_editor_with_params(
+    // 1. Isi Teks WYSIWYG murni berbasis `Vec<TextSpan>` (0% Markdown)
+    let rich_feats = rona_core::RichTextFeatures::default();
+    if rich_text_spans_editor(
         ui,
         ("forma_insp_text_body", lid),
         "Isi Teks",
-        &mut text_val,
+        &mut doc.spans,
         &rich_feats,
         ui.available_width(),
-        &param_refs,
     ) {
-        let mut sp = doc.spans.first().cloned().unwrap_or_default();
-        sp.fill = None;
-        sp.font_weight = None;
-        sp.italic = false;
-        sp.underline = false;
-        sp.strikethrough = false;
-        sp.highlight = None;
-        sp.text = Bindable::Static(text_val);
-        doc.spans = vec![sp];
         changed = true;
     }
 
@@ -127,6 +63,9 @@ pub(super) fn show(
                     &workspace.root.fonts,
                 ) {
                     doc.font_weight = snap_weight_for_family(&doc.font_family, doc.font_weight);
+                    for sp in &mut doc.spans {
+                        sp.font_family = None;
+                    }
                     changed = true;
                 }
             });
@@ -149,6 +88,9 @@ pub(super) fn show(
                             .clicked()
                         {
                             doc.font_weight = *w;
+                            for sp in &mut doc.spans {
+                                sp.font_weight = None;
+                            }
                             changed = true;
                         }
                     }

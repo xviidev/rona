@@ -244,6 +244,25 @@ pub fn resolve_text_font_family(
 
 /// Persistent UI-side `FontRegistry` shared by `rona-app` so system font discovery
 /// runs once per process instead of rescanning OS font directories on every frame.
+
+/// Mengembalikan `FontFamily` tebal (static Bold) yang pasti tersedia di OS untuk preview WYSIWYG di `egui`.
+pub fn ui_bold_font_family(ctx: &egui::Context) -> egui::FontFamily {
+    for fam in [
+        "Arial",
+        "Segoe UI",
+        "DejaVu Sans",
+        "Liberation Sans",
+        "Noto Sans",
+        "Helvetica Neue",
+    ] {
+        let resolved = resolve_text_font_family(ctx, fam, true);
+        if resolved != egui::FontFamily::Proportional {
+            return resolved;
+        }
+    }
+    egui::FontFamily::Proportional
+}
+
 pub fn with_shared_font_registry<R>(f: impl FnOnce(&mut rona_render::FontRegistry) -> R) -> R {
     static SHARED_FONTS: std::sync::OnceLock<std::sync::Mutex<rona_render::FontRegistry>> =
         std::sync::OnceLock::new();

@@ -1,5 +1,5 @@
 use crate::components::color_picker::color_picker_field;
-use crate::components::input::rich_text_input_editor;
+use crate::components::input::{rich_text_spans_editor, spans_from_input_value};
 use crate::components::panel::{panel_content, panel_section};
 use crate::components::typography::font_family_picker;
 use crate::state::{FormaActions, MediaItemUi};
@@ -452,10 +452,11 @@ pub(crate) fn render_input_control(
 
     match &inp.kind {
         InputKind::RichText { features } => {
-            let mut s = cur_val.as_str().unwrap_or("").to_string();
-            if rich_text_input_editor(ui, ("forma_inp_rich", &inp.key), &inp.label, &mut s, features, field_w) {
-                actions.set_forma_input =
-                    Some((inp.key.clone(), serde_json::Value::String(s)));
+            let mut spans = spans_from_input_value(cur_val);
+            if rich_text_spans_editor(ui, ("forma_inp_rich", &inp.key), &inp.label, &mut spans, features, field_w) {
+                if let Ok(val) = serde_json::to_value(&spans) {
+                    actions.set_forma_input = Some((inp.key.clone(), val));
+                }
             }
         }
         InputKind::Text => {

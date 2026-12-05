@@ -36,7 +36,7 @@ pub use package::{
 pub use presets::{ColorPaletteSpec, CANVAS_PRESETS, COLOR_PALETTES, DEFAULT_FONT_FAMILIES};
 pub use render::{
     evaluate_batch, evaluate_rona, evaluate_rona_with_duration, evaluate_rona_with_context, resolve_rona_script_state, resolve_rona_script_tree, ScriptTransformLocks, evaluate_rona_with_input_defs, evaluate_rona_with_packages,
-    interpolate_template, AudioMixItem, RenderItem, RenderPlan, ResolvedCanvasBackground,
+    expand_text_span_templates, interpolate_template, AudioMixItem, RenderItem, RenderPlan, ResolvedCanvasBackground,
     ResolvedMask, ResolvedNodeBody, ResolvedTextDoc, ResolvedTextSpan,
 };
 pub use script::{

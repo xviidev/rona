@@ -1244,6 +1244,7 @@ pub(crate) fn draw_gpu_glyph_runs(
         scene
             .draw_glyphs(&font)
             .font_size(run.font_size)
+            .normalized_coords(&run.normalized_coords)
             .brush(color)
             .transform(tr)
             .draw(Fill::NonZero, glyphs);
@@ -1274,6 +1275,7 @@ pub(crate) fn draw_gpu_glyph_runs_paint(
                     let builder = scene
                         .draw_glyphs(&font)
                         .font_size(run.font_size)
+                        .normalized_coords(&run.normalized_coords)
                         .brush(color)
                         .transform(tr);
                     if let Some(st) = stroke {
@@ -1297,6 +1299,7 @@ pub(crate) fn draw_gpu_glyph_runs_paint(
                     let builder = scene
                         .draw_glyphs(&font)
                         .font_size(run.font_size)
+                        .normalized_coords(&run.normalized_coords)
                         .brush(&grad)
                         .transform(tr);
                     if let Some(st) = stroke {

@@ -446,6 +446,39 @@ fn format_input_value(val: &Value) -> String {
         Value::Number(n) => n.to_string(),
         Value::Bool(b) => b.to_string(),
         Value::Null => String::new(),
+        Value::Array(arr) => {
+            if !arr.is_empty() && arr.iter().all(|v| v.as_object().is_some_and(|o| o.contains_key("text"))) {
+                let mut out = String::new();
+                for item in arr {
+                    if let Some(obj) = item.as_object() {
+                        if let Some(t) = obj.get("text") {
+                            if let Some(s) = t.as_str() {
+                                out.push_str(s);
+                            } else if let Some(bobj) = t.as_object() {
+                                if let Some(v) = bobj.get("value") {
+                                    if let Some(s) = v.as_str() {
+                                        out.push_str(s);
+                                    } else if let Some(fb) = v.as_object().and_then(|o| o.get("fallback")) {
+                                        out.push_str(&format_input_value(fb));
+                                    } else {
+                                        out.push_str(&format_input_value(v));
+                                    }
+                                } else if let Some(fb) = bobj.get("fallback") {
+                                    out.push_str(&format_input_value(fb));
+                                }
+                            } else {
+                                out.push_str(&format_input_value(t));
+                            }
+                        }
+                    }
+                }
+                return out;
+            }
+            val.to_string()
+        }
+        Value::Object(obj) if obj.get("__rona_span").and_then(Value::as_bool).unwrap_or(false) => {
+            obj.get("text").map(format_input_value).unwrap_or_default()
+        }
         other => other.to_string(),
     }
 }
@@ -473,6 +506,193 @@ fn to_title_case(s: &str) -> String {
 
 /// Menginterpolasi placeholder template `{{key}}`, `{{upper(key)}}`, `{{lower(key)}}`,
 /// dan `{{title(key)}}` dari peta `inputs`. Placeholder yang tidak dikenal dibiarkan utuh.
+
+fn apply_structured_span_obj(obj: &serde_json::Map<String, Value>, base: &crate::TextSpan) -> Option<crate::TextSpan> {
+    if !obj.get("__rona_span").and_then(Value::as_bool).unwrap_or(false) {
+        return None;
+    }
+    let mut sp = base.clone();
+    let txt = obj
+        .get("text")
+        .map(format_input_value)
+        .unwrap_or_default();
+    sp.text = crate::Bindable::Static(txt);
+    if obj.get("bold").and_then(Value::as_bool).unwrap_or(false)
+        || obj.get("strong").and_then(Value::as_bool).unwrap_or(false)
+    {
+        sp.font_weight = Some(700);
+    }
+    if let Some(w) = obj.get("weight").or_else(|| obj.get("font_weight")).and_then(Value::as_u64) {
+        sp.font_weight = Some((w as u16).clamp(100, 900));
+    }
+    if obj.get("italic").and_then(Value::as_bool).unwrap_or(false) {
+        sp.italic = true;
+    }
+    if obj.get("underline").and_then(Value::as_bool).unwrap_or(false) {
+        sp.underline = true;
+    }
+    if obj.get("strike").and_then(Value::as_bool).unwrap_or(false)
+        || obj.get("strikethrough").and_then(Value::as_bool).unwrap_or(false)
+    {
+        sp.strikethrough = true;
+    }
+    if let Some(h) = obj.get("highlight") {
+        if let Some(hex) = h.as_str() {
+            if !hex.trim().is_empty() {
+                sp.highlight = Some(hex.to_string());
+            }
+        } else if h.as_bool() == Some(true) {
+            sp.highlight = Some("#F59E0B55".to_string());
+        }
+    }
+    if let Some(hex) = obj.get("color").or_else(|| obj.get("fill")).and_then(Value::as_str) {
+        if !hex.trim().is_empty() {
+            sp.fill = Some(crate::Bindable::Static(Paint::Solid(hex.to_string())));
+        }
+    }
+    if let Some(sz) = obj.get("size").or_else(|| obj.get("font_size")).and_then(Value::as_f64) {
+        sp.font_size = Some((sz as f32).max(1.0));
+    }
+    if let Some(ff) = obj.get("font").or_else(|| obj.get("font_family")).and_then(Value::as_str) {
+        if !ff.trim().is_empty() {
+            sp.font_family = Some(ff.to_string());
+        }
+    }
+    Some(sp)
+}
+
+fn inherit_base_span_style(cs: &mut crate::TextSpan, base: &crate::TextSpan) {
+    if cs.fill.is_none() {
+        cs.fill = base.fill.clone();
+    }
+    if cs.font_family.is_none() {
+        cs.font_family = base.font_family.clone();
+    }
+    if cs.font_size.is_none() {
+        cs.font_size = base.font_size;
+    }
+    if cs.font_weight.is_none() {
+        cs.font_weight = base.font_weight;
+    }
+    if !cs.italic {
+        cs.italic = base.italic;
+    }
+    if !cs.underline {
+        cs.underline = base.underline;
+    }
+    if !cs.strikethrough {
+        cs.strikethrough = base.strikethrough;
+    }
+    if cs.highlight.is_none() {
+        cs.highlight = base.highlight.clone();
+    }
+}
+
+fn value_to_expanded_spans(val: &Value, base: &crate::TextSpan) -> Option<Vec<crate::TextSpan>> {
+    if let Some(arr) = val.as_array() {
+        if !arr.is_empty() {
+            let mut out = Vec::with_capacity(arr.len());
+            let mut all_ok = true;
+            for item in arr {
+                if let Some(obj) = item.as_object() {
+                    if let Some(sp) = apply_structured_span_obj(obj, base) {
+                        out.push(sp);
+                        continue;
+                    }
+                }
+                if let Ok(mut cs) = serde_json::from_value::<crate::TextSpan>(item.clone()) {
+                    inherit_base_span_style(&mut cs, base);
+                    out.push(cs);
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok && !out.is_empty() {
+                return Some(out);
+            }
+        }
+    }
+    if let Some(obj) = val.as_object() {
+        if let Some(sp) = apply_structured_span_obj(obj, base) {
+            return Some(vec![sp]);
+        }
+    }
+    None
+}
+
+/// Mengekspansi `TextSpan` tanpa parser Markdown:
+/// - Mendukung `Bindable::Input` maupun `{{key}}` bernilai `Vec<TextSpan>` (dari Rich Text WYSIWYG)
+/// - Mendukung ekspresi Rona Script `{{strong(...)}}`, `{{color(...)}}`, `{{span(...)}}` (objek `__rona_span`)
+/// - Teks biasa seperti `*`, `**`, `_`, `[color=...]` selalu dirender literal apa adanya.
+pub fn expand_text_span_templates(
+    sp: &crate::TextSpan,
+    inputs: &HashMap<String, Value>,
+) -> Vec<crate::TextSpan> {
+    if let crate::Bindable::Input { key, .. } = &sp.text {
+        if let Some(val) = inputs.get(key) {
+            if let Some(expanded) = value_to_expanded_spans(val, sp) {
+                return expanded;
+            }
+        }
+    }
+    let raw = sp.text.resolve(inputs);
+    if !raw.contains("{{") {
+        let mut cloned = sp.clone();
+        cloned.text = crate::Bindable::Static(raw);
+        return vec![cloned];
+    }
+
+    let mut out: Vec<crate::TextSpan> = Vec::new();
+    let mut rest = raw.as_str();
+    let mut plain_buf = String::new();
+
+    let flush_plain = |buf: &mut String, out: &mut Vec<crate::TextSpan>, base: &crate::TextSpan| {
+        if !buf.is_empty() {
+            let mut c = base.clone();
+            c.text = crate::Bindable::Static(std::mem::take(buf));
+            out.push(c);
+        }
+    };
+
+    while let Some(start) = rest.find("{{") {
+        plain_buf.push_str(&rest[..start]);
+        let after_open = &rest[start + 2..];
+        let Some(end) = after_open.find("}}") else {
+            plain_buf.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let expr = after_open[..end].trim();
+        let resolved_val = inputs
+            .get(expr)
+            .cloned()
+            .or_else(|| crate::script::eval_template_expr_value(expr, inputs));
+
+        if let Some(val) = resolved_val {
+            if let Some(mut styled_spans) = value_to_expanded_spans(&val, sp) {
+                flush_plain(&mut plain_buf, &mut out, sp);
+                out.append(&mut styled_spans);
+            } else {
+                plain_buf.push_str(&format_input_value(&val));
+            }
+        } else {
+            let single = interpolate_template(&rest[start..start + 2 + end + 2], inputs);
+            plain_buf.push_str(&single);
+        }
+        rest = &after_open[end + 2..];
+    }
+    plain_buf.push_str(rest);
+    flush_plain(&mut plain_buf, &mut out, sp);
+
+    if out.is_empty() {
+        let mut c = sp.clone();
+        c.text = crate::Bindable::Static(String::new());
+        out.push(c);
+    }
+    out
+}
+
 pub fn interpolate_template(text: &str, inputs: &HashMap<String, Value>) -> String {
     if !text.contains("{{") {
         return text.to_string();
@@ -2105,51 +2325,11 @@ fn resolve_body(
                 .unwrap_or(doc.line_height);
             let doc_stroke = apply_stroke_anim(doc.stroke.as_ref(), tr.stroke_width);
 
+            let _ = rich_features;
             let expanded_spans: Vec<crate::TextSpan> = doc
                 .spans
                 .iter()
-                .flat_map(|sp| {
-                    if let crate::Bindable::Input { key, .. } = &sp.text {
-                        if let Some(val) = inputs.get(key) {
-                            if let Some(arr) = val.as_array() {
-                                if let Ok(custom_spans) =
-                                    serde_json::from_value::<Vec<crate::TextSpan>>(Value::Array(arr.clone()))
-                                {
-                                    if !custom_spans.is_empty() {
-                                        return custom_spans;
-                                    }
-                                }
-                            } else if let Some(markup) = val.as_str() {
-                                if let Some(Some(feats)) = rich_features.get(key) {
-                                    return crate::node::parse_rich_text_markup(markup, sp, feats);
-                                }
-                                if matches!(rich_features.get(key), Some(None)) {
-                                    return vec![sp.clone()];
-                                }
-                            }
-                        }
-                    }
-                    let raw_text = sp.text.resolve(inputs);
-                    let interpolated = interpolate_template(&raw_text, inputs);
-                    if crate::node::has_rich_text_markup(&interpolated) {
-                        // Jika span merujuk ke `{{key}}` yang terdaftar di InputDef:
-                        // - `Some(feats)` (InputKind::RichText) -> pakai fitur rich text tersebut
-                        // - `None` (InputKind::Text biasa) -> JANGAN parse sebagai rich text
-                        // Jika tidak terikat ke InputDef apa pun (teks statis) -> pakai fitur bawaan.
-                        if let Some((_, opt_feats)) = rich_features
-                            .iter()
-                            .find(|(k, _)| raw_text.contains(&format!("{{{{{k}}}}}")))
-                        {
-                            if let Some(feats) = opt_feats {
-                                return crate::node::parse_rich_text_markup(&interpolated, sp, feats);
-                            }
-                            return vec![sp.clone()];
-                        }
-                        let feats = crate::style::RichTextFeatures::default();
-                        return crate::node::parse_rich_text_markup(&interpolated, sp, &feats);
-                    }
-                    vec![sp.clone()]
-                })
+                .flat_map(|sp| expand_text_span_templates(sp, inputs))
                 .collect();
 
             let resolved_spans = expanded_spans
@@ -3616,11 +3796,27 @@ mod tests {
             description: None,
         });
         let mut overrides = HashMap::new();
+        let spans_val = vec![
+            TextSpan::plain("• Diskon "),
+            TextSpan {
+                text: crate::Bindable::Static("50%".to_string()),
+                font_weight: Some(700),
+                ..Default::default()
+            },
+            TextSpan {
+                text: crate::Bindable::Static("hari ini".to_string()),
+                highlight: Some("#F59E0B55".to_string()),
+                ..Default::default()
+            },
+            TextSpan {
+                text: crate::Bindable::Static("Gratis".to_string()),
+                fill: Some(crate::Bindable::Static(Paint::Solid("#FF0000".to_string()))),
+                ..Default::default()
+            },
+        ];
         overrides.insert(
             "headline".to_string(),
-            serde_json::json!(
-                "- Diskon **50%** ==hari ini== __tetap__\n1. [color=#FF0000]Gratis[/color]"
-            ),
+            serde_json::to_value(&spans_val).unwrap(),
         );
         let plan = evaluate_rona(&root, 0.0, &overrides);
         let ResolvedNodeBody::Text(doc) = &plan.items[0].body else {
@@ -3629,7 +3825,6 @@ mod tests {
         assert!(doc.spans.iter().any(|s| s.text.contains("• Diskon ")));
         assert!(doc.spans.iter().any(|s| s.text == "50%" && s.font_weight >= 700));
         assert!(doc.spans.iter().any(|s| s.text == "hari ini" && s.highlight.is_some()));
-        assert!(doc.spans.iter().any(|s| s.text.contains("__tetap__") && !s.underline));
         assert!(doc.spans.iter().any(|s| s.text == "Gratis" && s.fill == Paint::Solid("#FF0000".to_string())));
     }
 
@@ -3780,19 +3975,16 @@ mod tests {
             RonaKind::Text,
             "RichTitle",
             RonaBody::Text(crate::TextDoc {
-                spans: vec![crate::TextSpan::plain("{{headline}}")],
+                spans: vec![crate::TextSpan::plain(
+                    r##"Halo {{strong("Dunia")}} {{color("Rona", "#f5b33d")}} 2 * 3 = 6"##,
+                )],
                 font_size: 48.0,
                 font_weight: 400,
                 ..Default::default()
             }),
         );
         let page = Rona::new(RonaKind::Page, "Page", RonaBody::Empty).with_child(node);
-        let mut inputs = HashMap::new();
-        inputs.insert(
-            "headline".to_string(),
-            Value::String("Halo **Dunia** [color=#f5b33d]Rona[/color]".to_string()),
-        );
-        let plan = evaluate_rona(&page, 0.0, &inputs);
+        let plan = evaluate_rona(&page, 0.0, &HashMap::new());
         let item = plan
             .items
             .iter()
@@ -3800,12 +3992,13 @@ mod tests {
             .expect("RichTitle should exist");
         match &item.body {
             ResolvedNodeBody::Text(doc) => {
-                assert_eq!(doc.plain_text(), "Halo Dunia Rona");
+                assert_eq!(doc.plain_text(), "Halo Dunia Rona 2 * 3 = 6");
                 assert!(doc.spans.iter().any(|s| s.text == "Dunia" && s.font_weight >= 700));
                 assert!(doc
                     .spans
                     .iter()
                     .any(|s| s.text == "Rona" && s.fill.primary_hex().eq_ignore_ascii_case("#f5b33d")));
+                assert!(doc.spans.iter().any(|s| s.text.contains("2 * 3 = 6") && !s.italic));
             }
             other => panic!("expected Text, got {other:?}"),
         }
@@ -3911,4 +4104,40 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert!((rows[1].world_y - rows[0].world_y - 100.0).abs() < 1e-4);
     }
+    #[test]
+    fn expand_text_span_templates_upper_and_concat_preserve_rich_input_spans() {
+        let mut inputs = HashMap::new();
+        let mut s1 = crate::TextSpan::plain("halo ");
+        s1.fill = Some(crate::Bindable::Static(crate::Paint::Solid("#EF4444".into())));
+        let mut s2 = crate::TextSpan::plain("dunia");
+        s2.font_weight = Some(700);
+        inputs.insert("title".to_string(), serde_json::to_value(vec![s1, s2]).unwrap());
+
+        let base = crate::TextSpan::plain("{{upper(title)}}");
+        let expanded = expand_text_span_templates(&base, &inputs);
+        assert_eq!(expanded.len(), 2);
+        assert_eq!(expanded[0].text.resolve(&inputs), "HALO ");
+        assert_eq!(
+            expanded[0].fill,
+            Some(crate::Bindable::Static(crate::Paint::Solid("#EF4444".into())))
+        );
+        assert_eq!(expanded[1].text.resolve(&inputs), "DUNIA");
+        assert_eq!(expanded[1].font_weight, Some(700));
+
+        // Plain-string interpolation must never leak raw JSON
+        let plain = interpolate_template("Judul: {{upper(title)}}", &inputs);
+        assert_eq!(plain, "Judul: HALO DUNIA");
+
+        // Concatenation with rich spans preserves both sides
+        let concat_base = crate::TextSpan::plain("{{strong(\"Hi \") + upper(title) + \"!\"}}");
+        let concat_exp = expand_text_span_templates(&concat_base, &inputs);
+        let full: String = concat_exp.iter().map(|s| s.text.resolve(&inputs)).collect();
+        assert_eq!(full, "Hi HALO DUNIA!");
+        assert_eq!(concat_exp[0].font_weight, Some(700));
+        assert_eq!(
+            concat_exp[1].fill,
+            Some(crate::Bindable::Static(crate::Paint::Solid("#EF4444".into())))
+        );
+    }
+
 }

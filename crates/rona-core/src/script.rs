@@ -101,15 +101,29 @@ impl ScriptValue {
             }
             Self::String(s) => s.clone(),
             Self::List(items) => {
-                let parts: Vec<String> = items.iter().map(|v| v.to_display_string()).collect();
-                format!("[{}]", parts.join(", "))
+                if is_rich_span_list(items) {
+                    let mut buf = String::new();
+                    for item in items {
+                        if let Self::Map(m) = item {
+                            buf.push_str(&extract_span_plain_text(m));
+                        }
+                    }
+                    buf
+                } else {
+                    let parts: Vec<String> = items.iter().map(|v| v.to_display_string()).collect();
+                    format!("[{}]", parts.join(", "))
+                }
             }
             Self::Map(map) => {
-                let parts: Vec<String> = map
-                    .iter()
-                    .map(|(k, v)| format!("{k}: {}", v.to_display_string()))
-                    .collect();
-                format!("{{{}}}", parts.join(", "))
+                if map.get("__rona_span").is_some_and(ScriptValue::is_truthy) {
+                    extract_span_plain_text(map)
+                } else {
+                    let parts: Vec<String> = map
+                        .iter()
+                        .map(|(k, v)| format!("{k}: {}", v.to_display_string()))
+                        .collect();
+                    format!("{{{}}}", parts.join(", "))
+                }
             }
         }
     }
@@ -2682,24 +2696,31 @@ fn eval_binary_op(
     right: ScriptValue,
 ) -> Result<ScriptValue, ScriptError> {
     match op {
-        BinOp::Add => match (left, right) {
-            (ScriptValue::Number(a), ScriptValue::Number(b)) => Ok(ScriptValue::Number(a + b)),
-            (ScriptValue::String(a), b) => {
-                Ok(ScriptValue::String(format!("{a}{}", b.to_display_string())))
+        BinOp::Add => {
+            if is_rich_text_value(&left) || is_rich_text_value(&right) {
+                let mut combined = to_rich_span_list(left);
+                combined.extend(to_rich_span_list(right));
+                return Ok(ScriptValue::List(combined));
             }
-            (a, ScriptValue::String(b)) => {
-                Ok(ScriptValue::String(format!("{}{b}", a.to_display_string())))
+            match (left, right) {
+                (ScriptValue::Number(a), ScriptValue::Number(b)) => Ok(ScriptValue::Number(a + b)),
+                (ScriptValue::String(a), b) => {
+                    Ok(ScriptValue::String(format!("{a}{}", b.to_display_string())))
+                }
+                (a, ScriptValue::String(b)) => {
+                    Ok(ScriptValue::String(format!("{}{b}", a.to_display_string())))
+                }
+                (ScriptValue::List(mut a), ScriptValue::List(b)) => {
+                    a.extend(b);
+                    Ok(ScriptValue::List(a))
+                }
+                (l, r) => Err(ScriptError::runtime(format!(
+                    "Operator '+' does not support {} + {}",
+                    l.type_name(),
+                    r.type_name()
+                ))),
             }
-            (ScriptValue::List(mut a), ScriptValue::List(b)) => {
-                a.extend(b);
-                Ok(ScriptValue::List(a))
-            }
-            (l, r) => Err(ScriptError::runtime(format!(
-                "Operator '+' does not support {} + {}",
-                l.type_name(),
-                r.type_name()
-            ))),
-        },
+        }
         BinOp::Sub => num_bin_op("-", left, right, |a, b| Ok(a - b)),
         BinOp::Mul => num_bin_op("*", left, right, |a, b| Ok(a * b)),
         BinOp::Div => num_bin_op("/", left, right, |a, b| {
@@ -2776,6 +2797,168 @@ fn expect_str<'a>(args: &'a [ScriptValue], idx: usize, fn_name: &str) -> Result<
     args.get(idx)
         .and_then(ScriptValue::as_str)
         .ok_or_else(|| ScriptError::runtime(format!("{fn_name}() expects string at argument {}", idx + 1)))
+}
+
+
+fn is_span_map_entry(m: &BTreeMap<String, ScriptValue>) -> bool {
+    if m.get("__rona_span").is_some_and(ScriptValue::is_truthy) {
+        return true;
+    }
+    m.contains_key("text")
+        && (m.contains_key("italic")
+            || m.contains_key("underline")
+            || m.contains_key("strikethrough")
+            || m.contains_key("font_weight")
+            || m.contains_key("fill")
+            || m.contains_key("highlight")
+            || m.contains_key("font_family")
+            || m.contains_key("font_size"))
+}
+
+fn is_rich_span_list(items: &[ScriptValue]) -> bool {
+    !items.is_empty()
+        && items.iter().all(|v| match v {
+            ScriptValue::Map(m) => is_span_map_entry(m),
+            _ => false,
+        })
+}
+
+fn is_rich_text_value(val: &ScriptValue) -> bool {
+    match val {
+        ScriptValue::List(items) => is_rich_span_list(items),
+        ScriptValue::Map(m) => m.get("__rona_span").is_some_and(ScriptValue::is_truthy),
+        _ => false,
+    }
+}
+
+fn extract_span_plain_text(m: &BTreeMap<String, ScriptValue>) -> String {
+    match m.get("text") {
+        Some(ScriptValue::String(s)) => s.clone(),
+        Some(ScriptValue::Map(bind)) => {
+            if let Some(ScriptValue::String(s)) = bind.get("value") {
+                s.clone()
+            } else if let Some(ScriptValue::Map(inner)) = bind.get("value") {
+                inner
+                    .get("fallback")
+                    .map(ScriptValue::to_display_string)
+                    .unwrap_or_default()
+            } else if let Some(fb) = bind.get("fallback") {
+                fb.to_display_string()
+            } else {
+                String::new()
+            }
+        }
+        Some(other) => other.to_display_string(),
+        None => String::new(),
+    }
+}
+
+fn set_span_map_text(m: &mut BTreeMap<String, ScriptValue>, new_txt: String) {
+    if m.get("__rona_span").is_some_and(ScriptValue::is_truthy) {
+        m.insert("text".to_string(), ScriptValue::String(new_txt));
+    } else {
+        let mut bind = BTreeMap::new();
+        bind.insert("type".to_string(), ScriptValue::String("static".to_string()));
+        bind.insert("value".to_string(), ScriptValue::String(new_txt));
+        m.insert("text".to_string(), ScriptValue::Map(bind));
+    }
+}
+
+fn make_bindable_solid_fill_value(hex: &str) -> ScriptValue {
+    let v = serde_json::to_value(crate::Bindable::Static(crate::Paint::Solid(
+        hex.to_string(),
+    )))
+    .unwrap_or(Value::Null);
+    ScriptValue::from_json(&v)
+}
+
+fn to_rich_span_list(val: ScriptValue) -> Vec<ScriptValue> {
+    match val {
+        ScriptValue::List(items) if is_rich_span_list(&items) => items,
+        ScriptValue::Map(m) if m.get("__rona_span").is_some_and(ScriptValue::is_truthy) => {
+            vec![ScriptValue::Map(m)]
+        }
+        other => {
+            let mut m = BTreeMap::new();
+            m.insert("__rona_span".to_string(), ScriptValue::Bool(true));
+            m.insert("text".to_string(), ScriptValue::String(other.to_display_string()));
+            vec![ScriptValue::Map(m)]
+        }
+    }
+}
+
+fn transform_rich_text_value(
+    val: Option<&ScriptValue>,
+    f: impl Fn(&str) -> String,
+) -> ScriptValue {
+    let Some(v) = val else {
+        return ScriptValue::String(String::new());
+    };
+    match v {
+        ScriptValue::List(items) if is_rich_span_list(items) => {
+            let mapped = items
+                .iter()
+                .map(|item| match item {
+                    ScriptValue::Map(m) => {
+                        let mut nm = m.clone();
+                        let cur = extract_span_plain_text(&nm);
+                        set_span_map_text(&mut nm, f(&cur));
+                        ScriptValue::Map(nm)
+                    }
+                    other => other.clone(),
+                })
+                .collect();
+            ScriptValue::List(mapped)
+        }
+        ScriptValue::Map(m) if m.get("__rona_span").is_some_and(ScriptValue::is_truthy) => {
+            let mut nm = m.clone();
+            let cur = extract_span_plain_text(&nm);
+            set_span_map_text(&mut nm, f(&cur));
+            ScriptValue::Map(nm)
+        }
+        other => ScriptValue::String(f(&other.to_display_string())),
+    }
+}
+
+fn apply_style_to_value(
+    val: Option<&ScriptValue>,
+    mutate: impl Fn(&mut BTreeMap<String, ScriptValue>, bool),
+) -> ScriptValue {
+    if let Some(ScriptValue::List(items)) = val {
+        if is_rich_span_list(items) {
+            let mapped = items
+                .iter()
+                .map(|item| match item {
+                    ScriptValue::Map(m) => {
+                        let mut nm = m.clone();
+                        let is_script_span = nm
+                            .get("__rona_span")
+                            .is_some_and(ScriptValue::is_truthy);
+                        mutate(&mut nm, is_script_span);
+                        ScriptValue::Map(nm)
+                    }
+                    other => other.clone(),
+                })
+                .collect();
+            return ScriptValue::List(mapped);
+        }
+    }
+    let mut m = into_span_map(val);
+    mutate(&mut m, true);
+    ScriptValue::Map(m)
+}
+
+fn into_span_map(val: Option<&ScriptValue>) -> BTreeMap<String, ScriptValue> {
+    if let Some(ScriptValue::Map(existing)) = val {
+        if existing.get("__rona_span").is_some_and(ScriptValue::is_truthy) {
+            return existing.clone();
+        }
+    }
+    let mut m = BTreeMap::new();
+    m.insert("__rona_span".to_string(), ScriptValue::Bool(true));
+    let txt = val.map(ScriptValue::to_display_string).unwrap_or_default();
+    m.insert("text".to_string(), ScriptValue::String(txt));
+    m
 }
 
 fn call_builtin(name: &str, args: &[ScriptValue]) -> Result<ScriptValue, ScriptError> {
@@ -2896,6 +3079,9 @@ fn call_builtin(name: &str, args: &[ScriptValue]) -> Result<ScriptValue, ScriptE
 
         // String & Collection
         "len" => match args.first() {
+            Some(v) if is_rich_text_value(v) => {
+                Ok(ScriptValue::Number(v.to_display_string().chars().count() as f64))
+            }
             Some(ScriptValue::String(s)) => Ok(ScriptValue::Number(s.chars().count() as f64)),
             Some(ScriptValue::List(l)) => Ok(ScriptValue::Number(l.len() as f64)),
             Some(ScriptValue::Map(m)) => Ok(ScriptValue::Number(m.len() as f64)),
@@ -2905,35 +3091,41 @@ fn call_builtin(name: &str, args: &[ScriptValue]) -> Result<ScriptValue, ScriptE
             ))),
             None => Err(ScriptError::runtime("len() expects 1 argument")),
         },
-        "upper" => Ok(ScriptValue::String(
-            args.first()
-                .map(|v| v.to_display_string().to_uppercase())
-                .unwrap_or_default(),
-        )),
-        "lower" => Ok(ScriptValue::String(
-            args.first()
-                .map(|v| v.to_display_string().to_lowercase())
-                .unwrap_or_default(),
-        )),
-        "title" => {
-            let s = args
-                .first()
-                .map(ScriptValue::to_display_string)
-                .unwrap_or_default();
-            Ok(ScriptValue::String(to_title_case(&s)))
+        "upper" => Ok(transform_rich_text_value(args.first(), |s| s.to_uppercase())),
+        "lower" => Ok(transform_rich_text_value(args.first(), |s| s.to_lowercase())),
+        "title" => Ok(transform_rich_text_value(args.first(), to_title_case)),
+        "trim" => {
+            if let Some(ScriptValue::List(items)) = args.first() {
+                if is_rich_span_list(items) {
+                    let mut out = items.clone();
+                    if let Some(ScriptValue::Map(first)) = out.first_mut() {
+                        let cur = extract_span_plain_text(first);
+                        set_span_map_text(first, cur.trim_start().to_string());
+                    }
+                    if let Some(ScriptValue::Map(last)) = out.last_mut() {
+                        let cur = extract_span_plain_text(last);
+                        set_span_map_text(last, cur.trim_end().to_string());
+                    }
+                    return Ok(ScriptValue::List(out));
+                }
+            }
+            Ok(transform_rich_text_value(args.first(), |s| s.trim().to_string()))
         }
-        "trim" => Ok(ScriptValue::String(
-            args.first()
-                .map(|v| v.to_display_string().trim().to_string())
-                .unwrap_or_default(),
-        )),
         "replace" => {
-            let s = expect_str(args, 0, "replace")?;
             let from = expect_str(args, 1, "replace")?;
             let to = expect_str(args, 2, "replace")?;
+            if let Some(v) = args.first() {
+                if is_rich_text_value(v) {
+                    return Ok(transform_rich_text_value(Some(v), |s| s.replace(from, to)));
+                }
+            }
+            let s = expect_str(args, 0, "replace")?;
             Ok(ScriptValue::String(s.replace(from, to)))
         }
         "contains" => match (args.first(), args.get(1)) {
+            (Some(v), Some(ScriptValue::String(sub))) if is_rich_text_value(v) => {
+                Ok(ScriptValue::Bool(v.to_display_string().contains(sub.as_str())))
+            }
             (Some(ScriptValue::String(s)), Some(ScriptValue::String(sub))) => {
                 Ok(ScriptValue::Bool(s.contains(sub.as_str())))
             }
@@ -3037,58 +3229,82 @@ fn call_builtin(name: &str, args: &[ScriptValue]) -> Result<ScriptValue, ScriptE
             let t = expect_num(args, 2, "mix_color")?.clamp(0.0, 1.0) as f32;
             Ok(ScriptValue::String(lerp_hex_color(c1, c2, t)))
         }
-        "strong" | "bold" => {
-            let s = args.first().map(ScriptValue::to_display_string).unwrap_or_default();
-            Ok(ScriptValue::String(format!("**{s}**")))
-        }
-        "italic" => {
-            let s = args.first().map(ScriptValue::to_display_string).unwrap_or_default();
-            Ok(ScriptValue::String(format!("*{s}*")))
-        }
-        "underline" => {
-            let s = args.first().map(ScriptValue::to_display_string).unwrap_or_default();
-            Ok(ScriptValue::String(format!("__{s}__")))
-        }
-        "strike" => {
-            let s = args.first().map(ScriptValue::to_display_string).unwrap_or_default();
-            Ok(ScriptValue::String(format!("~~{s}~~")))
-        }
+        "strong" | "bold" => Ok(apply_style_to_value(args.first(), |m, is_script| {
+            if is_script {
+                m.insert("bold".to_string(), ScriptValue::Bool(true));
+            } else {
+                m.insert("font_weight".to_string(), ScriptValue::Number(700.0));
+            }
+        })),
+        "italic" => Ok(apply_style_to_value(args.first(), |m, _| {
+            m.insert("italic".to_string(), ScriptValue::Bool(true));
+        })),
+        "underline" => Ok(apply_style_to_value(args.first(), |m, _| {
+            m.insert("underline".to_string(), ScriptValue::Bool(true));
+        })),
+        "strike" => Ok(apply_style_to_value(args.first(), |m, is_script| {
+            let key = if is_script { "strike" } else { "strikethrough" };
+            m.insert(key.to_string(), ScriptValue::Bool(true));
+        })),
         "highlight" => {
-            let s = args.first().map(ScriptValue::to_display_string).unwrap_or_default();
-            Ok(ScriptValue::String(format!("=={s}==")))
+            let bg = args
+                .get(1)
+                .and_then(|v| match v {
+                    ScriptValue::String(s) if !s.trim().is_empty() => Some(s.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| "#F59E0B55".to_string());
+            Ok(apply_style_to_value(args.first(), |m, _| {
+                m.insert("highlight".to_string(), ScriptValue::String(bg.clone()));
+            }))
         }
         "color" => {
-            let s = args.first().map(ScriptValue::to_display_string).unwrap_or_default();
-            let hex = expect_str(args, 1, "color")?;
-            Ok(ScriptValue::String(format!("[color={hex}]{s}[/color]")))
+            let hex = expect_str(args, 1, "color")?.to_string();
+            Ok(apply_style_to_value(args.first(), |m, is_script| {
+                if is_script {
+                    m.insert("color".to_string(), ScriptValue::String(hex.clone()));
+                } else {
+                    m.insert("fill".to_string(), make_bindable_solid_fill_value(&hex));
+                }
+            }))
         }
         "span" => {
-            let mut out = args.first().map(ScriptValue::to_display_string).unwrap_or_default();
-            if let Some(ScriptValue::Map(opts)) = args.get(1) {
-                if opts.get("bold").is_some_and(ScriptValue::is_truthy)
-                    || opts.get("strong").is_some_and(ScriptValue::is_truthy)
-                {
-                    out = format!("**{out}**");
-                }
-                if opts.get("italic").is_some_and(ScriptValue::is_truthy) {
-                    out = format!("*{out}*");
-                }
-                if opts.get("underline").is_some_and(ScriptValue::is_truthy) {
-                    out = format!("__{out}__");
-                }
-                if opts.get("strike").is_some_and(ScriptValue::is_truthy) {
-                    out = format!("~~{out}~~");
-                }
-                if opts.get("highlight").is_some_and(ScriptValue::is_truthy) {
-                    out = format!("=={out}==");
-                }
-                if let Some(ScriptValue::String(hex)) = opts.get("color") {
-                    if !hex.trim().is_empty() {
-                        out = format!("[color={hex}]{out}[/color]");
+            let opts_opt = match args.get(1) {
+                Some(ScriptValue::Map(opts)) => Some(opts.clone()),
+                _ => None,
+            };
+            Ok(apply_style_to_value(args.first(), |m, is_script| {
+                if let Some(ref opts) = opts_opt {
+                    for (k, v) in opts {
+                        if k == "__rona_span" || k == "text" {
+                            continue;
+                        }
+                        if !is_script {
+                            match k.as_str() {
+                                "bold" | "strong" if v.is_truthy() => {
+                                    m.insert("font_weight".to_string(), ScriptValue::Number(700.0));
+                                }
+                                "weight" => {
+                                    m.insert("font_weight".to_string(), v.clone());
+                                }
+                                "strike" => {
+                                    m.insert("strikethrough".to_string(), v.clone());
+                                }
+                                "color" => {
+                                    if let Some(hex) = v.as_str() {
+                                        m.insert("fill".to_string(), make_bindable_solid_fill_value(hex));
+                                    }
+                                }
+                                _ => {
+                                    m.insert(k.clone(), v.clone());
+                                }
+                            }
+                        } else {
+                            m.insert(k.clone(), v.clone());
+                        }
                     }
                 }
-            }
-            Ok(ScriptValue::String(out))
+            }))
         }
 
         // Date & Time
@@ -3781,6 +3997,10 @@ pub(crate) fn apply_tree_mutations(root: &mut Rona, muts: &ScriptTreeMutations) 
 
 pub(crate) fn eval_template_expr(expr: &str, inputs: &HashMap<String, Value>) -> Option<String> {
     eval_expr(expr, inputs).ok().map(|v| v.to_display_string())
+}
+
+pub(crate) fn eval_template_expr_value(expr: &str, inputs: &HashMap<String, Value>) -> Option<Value> {
+    eval_expr(expr, inputs).ok().map(|v| v.to_json())
 }
 
 pub(crate) fn eval_binding_f32(expr: &str, inputs: &HashMap<String, Value>) -> Option<f32> {
@@ -4717,23 +4937,19 @@ mod tests {
         let out = eval_script(
             r##"
                 var a = strong("Halo")
-                var b = italic("Rona")
+                var b = italic(strong("Rona"))
                 var c = color("Promo", "#EF4444")
                 var d = span("Diskon", { bold: true, color: "#3B82F6" })
             "##,
             &HashMap::new(),
         )
         .unwrap();
-        assert_eq!(out.vars.get("a").and_then(Value::as_str), Some("**Halo**"));
-        assert_eq!(out.vars.get("b").and_then(Value::as_str), Some("*Rona*"));
-        assert_eq!(
-            out.vars.get("c").and_then(Value::as_str),
-            Some("[color=#EF4444]Promo[/color]")
-        );
-        assert_eq!(
-            out.vars.get("d").and_then(Value::as_str),
-            Some("[color=#3B82F6]**Diskon**[/color]")
-        );
+        assert_eq!(out.vars.get("a").and_then(|v| v.get("text")).and_then(Value::as_str), Some("Halo"));
+        assert_eq!(out.vars.get("a").and_then(|v| v.get("bold")).and_then(Value::as_bool), Some(true));
+        assert_eq!(out.vars.get("b").and_then(|v| v.get("italic")).and_then(Value::as_bool), Some(true));
+        assert_eq!(out.vars.get("b").and_then(|v| v.get("bold")).and_then(Value::as_bool), Some(true));
+        assert_eq!(out.vars.get("c").and_then(|v| v.get("color")).and_then(Value::as_str), Some("#EF4444"));
+        assert_eq!(out.vars.get("d").and_then(|v| v.get("color")).and_then(Value::as_str), Some("#3B82F6"));
     }
 
 }

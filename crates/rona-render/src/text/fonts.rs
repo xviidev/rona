@@ -358,6 +358,8 @@ pub struct GpuGlyphRun {
     pub font_bytes: Arc<Vec<u8>>,
     pub face_index: u32,
     pub font_size: f32,
+    /// Normalized variation axis coordinates (e.g. variable font `wght` axis) for Vello GPU rendering.
+    pub normalized_coords: Vec<i16>,
     /// Positive pixel ascent above baseline for this face at `font_size`.
     pub ascent: f32,
     /// Positive pixel descent below baseline for this face at `font_size`.
@@ -673,21 +675,36 @@ impl FontRegistry {
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("Default") {
             return vec![300, 400, 500, 600, 700, 800, 900];
         }
-        let mut weights: Vec<u16> = self
+        let mut weights: Vec<u16> = Vec::new();
+        if let Some(info) = self
             .font_cx
             .collection
             .family_id(trimmed)
             .and_then(|id| self.font_cx.collection.family(id))
-            .map(|info| {
-                info.fonts()
-                    .iter()
-                    .map(|f| {
-                        let w = f.weight().value().round() as u16;
-                        ((w + 50) / 100 * 100).clamp(100, 900)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        {
+            for f in info.fonts() {
+                let mut added_var = false;
+                if let Some(blob) = f.load(Some(&mut self.font_cx.source_cache)) {
+                    if let Ok(fref) = skrifa::FontRef::from_index(blob.data(), f.index()) {
+                        use skrifa::MetadataProvider;
+                        if let Some(axis) = fref.axes().get_by_tag(skrifa::Tag::new(b"wght")) {
+                            let lo = ((axis.min_value().round() as i32 + 50) / 100 * 100).clamp(100, 900) as u16;
+                            let hi = ((axis.max_value().round() as i32 + 50) / 100 * 100).clamp(100, 900) as u16;
+                            let mut w = lo;
+                            while w <= hi {
+                                weights.push(w);
+                                w += 100;
+                            }
+                            added_var = true;
+                        }
+                    }
+                }
+                if !added_var {
+                    let w = f.weight().value().round() as u16;
+                    weights.push(((w + 50) / 100 * 100).clamp(100, 900));
+                }
+            }
+        }
         weights.sort_unstable();
         weights.dedup();
         if weights.is_empty() {
@@ -872,6 +889,7 @@ impl FontRegistry {
                 let font_data = run.font();
                 let face_index = font_data.index;
                 let font_size = run.font_size();
+                let normalized_coords: Vec<i16> = run.normalized_coords().iter().map(|c| c.to_bits()).collect();
                 let (font_bytes, v_metrics) = self.cached_font_bytes_and_metrics(
                     font_data.data.id(),
                     font_data.data.as_ref(),
@@ -892,6 +910,7 @@ impl FontRegistry {
                     if Arc::ptr_eq(&last.font_bytes, &font_bytes)
                         && last.face_index == face_index
                         && (last.font_size - font_size).abs() < 0.01
+                        && last.normalized_coords == normalized_coords
                     {
                         last.glyphs.extend(glyphs);
                         continue;
@@ -901,6 +920,7 @@ impl FontRegistry {
                     font_bytes,
                     face_index,
                     font_size,
+                    normalized_coords,
                     ascent: v_metrics.ascent_ratio * font_size,
                     descent: v_metrics.descent_ratio * font_size,
                     glyphs,

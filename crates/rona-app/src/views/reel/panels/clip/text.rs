@@ -677,6 +677,9 @@ pub(super) fn show(
                         &workspace.root.fonts,
                     ) {
                         doc.font_weight = snap_weight_for_family(&doc.font_family, doc.font_weight);
+                        for sp in &mut doc.spans {
+                            sp.font_family = None;
+                        }
                         changed = true;
                     }
                 });
@@ -700,6 +703,9 @@ pub(super) fn show(
                                 .clicked()
                             {
                                 doc.font_weight = *w;
+                                for sp in &mut doc.spans {
+                                    sp.font_weight = None;
+                                }
                                 changed = true;
                             }
                         }
