@@ -1,7 +1,6 @@
 use crate::reel_command::ReelCommand;
 use crate::state::{ActiveTool, ReelActions};
 use rona_core::AssetKind;
-use rona_media::MediaManager;
 use crate::RonaApp;
 use eframe::egui;
 use rona_reel::ReelWorkspace;
@@ -65,6 +64,21 @@ impl RonaApp {
             }
             ReelCommand::ImportMedia => {
                 self.import_media(ctx);
+            }
+            ReelCommand::PasteMedia => {
+                match crate::components::clipboard_media::read_clipboard_media() {
+                    Ok(crate::components::clipboard_media::ClipboardMediaPayload::ImageFile(p))
+                    | Ok(crate::components::clipboard_media::ClipboardMediaPayload::MediaFile(p)) => {
+                        self.start_media_import(ctx, vec![p]);
+                    }
+                    Ok(_) => {
+                        self.status_text =
+                            "Clipboard berisi vektor/JSON — tempel di Forma untuk mengimpor.".into();
+                    }
+                    Err(e) => {
+                        self.status_text = e;
+                    }
+                }
             }
             ReelCommand::RefreshElements => {
                 self.reel_ui.elements = rona_files::load_all_elements();
@@ -1048,9 +1062,9 @@ impl RonaApp {
                 if let Some(track) = self.workspace.track_mut(track_idx) {
                     if let Some(clip) = track.children.iter_mut().find(|c| c.id == clip_id) {
                         clip.name = name;
-                        clip.timing.visible = visible;
-                        clip.timing.locked = locked;
-                        clip.timing.solo = solo;
+                        clip.visible = visible;
+                        clip.locked = locked;
+                        let _ = solo;
                         match &mut clip.body {
                             rona_core::RonaBody::Video {
                                 fit, loop_media, ..
@@ -1619,7 +1633,7 @@ impl RonaApp {
             } => {
                 if let Some(track) = self.workspace.track_mut(track_idx) {
                     if let Some(clip) = track.children.iter_mut().find(|c| c.id == clip_id) {
-                        clip.style.audio_eq = eq;
+                        clip.audio.eq = eq;
                     }
                 }
             }
@@ -1737,66 +1751,6 @@ impl RonaApp {
                     }
                 } else {
                     let _ = track_idx;
-                }
-                let cur_t = self.workspace.current_time;
-                self.render_current_frame(ctx, cur_t);
-            }
-            ReelCommand::ToggleProxyMode => {
-                self.reel_ui.proxy_mode = !self.reel_ui.proxy_mode;
-                self.status_text = if self.reel_ui.proxy_mode {
-                    format!(
-                        "Mode Proxy Preview aktif ({}) — Ekspor tetap resolusi penuh",
-                        self.reel_ui.proxy_quality.label()
-                    )
-                } else {
-                    "Mode Proxy Preview nonaktif (menggunakan media asli)".into()
-                };
-                let cur_t = self.workspace.current_time;
-                self.render_current_frame(ctx, cur_t);
-            }
-            ReelCommand::GenerateMediaProxies => {
-                let cache = rona_media::ProxyCache::default_cache();
-                let quality = self.reel_ui.proxy_quality;
-                let mut created = 0usize;
-                let mut failed = 0usize;
-                for asset in self.assets.values_mut() {
-                    if asset.kind == AssetKind::Video {
-                        match MediaManager::ensure_proxy(asset, &cache, quality) {
-                            Ok(_) => created += 1,
-                            Err(_) => failed += 1,
-                        }
-                    }
-                }
-                if created > 0 {
-                    self.reel_ui.proxy_mode = true;
-                }
-                self.status_text = if failed == 0 {
-                    format!(
-                        "Proxy {} siap untuk {} video (mode Proxy aktif)",
-                        quality.tag(),
-                        created
-                    )
-                } else {
-                    format!(
-                        "Proxy dibuat: {created} berhasil, {failed} gagal"
-                    )
-                };
-                let cur_t = self.workspace.current_time;
-                self.render_current_frame(ctx, cur_t);
-            }
-            ReelCommand::ClearProxyCache => {
-                let cache = rona_media::ProxyCache::default_cache();
-                match cache.clear_cache() {
-                    Ok(removed) => {
-                        for asset in self.assets.values_mut() {
-                            asset.proxy_path = None;
-                        }
-                        self.status_text =
-                            format!("Cache proxy dibersihkan ({removed} berkas dihapus)");
-                    }
-                    Err(e) => {
-                        self.status_text = format!("Gagal membersihkan cache proxy: {e}");
-                    }
                 }
                 let cur_t = self.workspace.current_time;
                 self.render_current_frame(ctx, cur_t);

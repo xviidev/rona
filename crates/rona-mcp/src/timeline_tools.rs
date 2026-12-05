@@ -185,24 +185,23 @@ impl RonaMcpSession {
         };
 
         let mut track = Rona::new(RonaKind::Group, name.clone(), RonaBody::Empty);
-        track.timing.z_index = args
+        track.placement.z_index = args
             .get("z_index")
             .and_then(Value::as_i64)
             .map(|z| z as i32)
             .unwrap_or(default_z);
-        track.timing.visible = args
+        track.visible = args
             .get("visible")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        track.timing.locked = args
+        track.locked = args
             .get("locked")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        track.timing.solo = args.get("solo").and_then(Value::as_bool).unwrap_or(false);
-        track.timing.muted = args.get("muted").and_then(Value::as_bool).unwrap_or(false);
+        track.audio.muted = args.get("muted").and_then(Value::as_bool).unwrap_or(false);
 
         let track_id = track.id;
-        let z_index = track.timing.z_index;
+        let z_index = track.placement.z_index;
 
         let parent = self
             .root
@@ -242,29 +241,25 @@ impl RonaMcpSession {
             node.name = name.to_string();
         }
         if let Some(v) = args.get("visible").and_then(Value::as_bool) {
-            node.timing.visible = v;
+            node.visible = v;
         }
         if let Some(l) = args.get("locked").and_then(Value::as_bool) {
-            node.timing.locked = l;
-        }
-        if let Some(s) = args.get("solo").and_then(Value::as_bool) {
-            node.timing.solo = s;
+            node.locked = l;
         }
         if let Some(m) = args.get("muted").and_then(Value::as_bool) {
-            node.timing.muted = m;
+            node.audio.muted = m;
         }
         if let Some(z) = args.get("z_index").and_then(Value::as_i64) {
-            node.timing.z_index = z as i32;
+            node.placement.z_index = z as i32;
         }
 
         Ok(json!({
             "track_id": node.id.to_string(),
             "name": node.name,
-            "visible": node.timing.visible,
-            "locked": node.timing.locked,
-            "solo": node.timing.solo,
-            "muted": node.timing.muted,
-            "z_index": node.timing.z_index,
+            "visible": node.visible,
+            "locked": node.locked,
+            "muted": node.audio.muted,
+            "z_index": node.placement.z_index,
         }))
     }
 
@@ -307,7 +302,7 @@ impl RonaMcpSession {
         let mut clip = Rona::new(RonaKind::Clip, name.clone(), RonaBody::Adjustment);
         clip.timing.start = start;
         clip.timing.duration = Some(duration);
-        clip.timing.z_index = z_index;
+        clip.placement.z_index = z_index;
         clip.style.filters = filters;
 
         let node_id = clip.id;
@@ -491,7 +486,7 @@ impl RonaMcpSession {
         let comp_dur = (max_end - min_start).max(0.1);
         let z_index = extracted
             .iter()
-            .map(|c| c.timing.z_index)
+            .map(|c| c.placement.z_index)
             .max()
             .unwrap_or(0);
 
@@ -510,7 +505,7 @@ impl RonaMcpSession {
         let mut compound = Rona::new(RonaKind::Group, name.clone(), RonaBody::Empty);
         compound.timing.start = min_start;
         compound.timing.duration = Some(comp_dur);
-        compound.timing.z_index = z_index;
+        compound.placement.z_index = z_index;
         compound.children = extracted;
 
         let compound_id = compound.id;

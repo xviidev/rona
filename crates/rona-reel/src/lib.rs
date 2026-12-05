@@ -93,12 +93,8 @@ impl Default for ReelWorkspace {
 }
 
 pub fn make_track(name: impl Into<String>, kind: TrackKind, z_index: i32) -> Rona {
-    let mut layer = Rona::new(RonaKind::Layer, name, RonaBody::Empty).with_timing(RonaTiming {
-        start: 0.0,
-        duration: None,
-        z_index,
-        ..Default::default()
-    });
+    let mut layer = Rona::new(RonaKind::Layer, name, RonaBody::Empty);
+    layer.placement.z_index = z_index;
     set_track_kind(&mut layer, kind);
     layer
 }
@@ -612,7 +608,7 @@ pub fn clip_volume(clip: &Rona) -> f32 {
 
 #[inline]
 pub fn clip_muted(clip: &Rona) -> bool {
-    if clip.timing.muted {
+    if clip.audio.muted {
         return true;
     }
     match &clip.body {
@@ -657,7 +653,7 @@ pub fn set_clip_volume(clip: &mut Rona, val: f32) {
 }
 
 pub fn set_clip_muted(clip: &mut Rona, val: bool) {
-    clip.timing.muted = val;
+    clip.audio.muted = val;
     match &mut clip.body {
         RonaBody::Video { muted, .. } | RonaBody::Audio { muted, .. } => *muted = val,
         _ => {}
@@ -725,7 +721,6 @@ pub fn new_transition_clip(
     .with_timing(RonaTiming {
         start: 0.0,
         duration: Some(dur),
-        z_index: 1,
         ..Default::default()
     })
 }
@@ -747,13 +742,12 @@ pub fn active_transition_info_at(
     workspace: &ReelWorkspace,
     time: f64,
 ) -> Option<ActiveTransitionInfo> {
-    let any_track_solo = workspace.root.children.iter().any(|t| t.timing.solo);
     let video_track = workspace.primary_video_track_idx().and_then(|i| workspace.track(i))?;
-    if !video_track.timing.visible || (any_track_solo && !video_track.timing.solo) {
+    if !video_track.visible {
         return None;
     }
     for clip in &video_track.children {
-        if !clip.timing.visible {
+        if !clip.visible {
             continue;
         }
         if let RonaBody::Transition {
@@ -1226,10 +1220,10 @@ impl ReelWorkspace {
     pub fn sync_track_z_indices(&mut self) {
         let total = self.root.children.len() as i32;
         for (idx, tr) in self.root.children.iter_mut().enumerate() {
-            tr.timing.z_index = (total - idx as i32) * 10;
+            tr.placement.z_index = (total - idx as i32) * 10;
             for child in &mut tr.children {
-                if matches!(child.body, RonaBody::Transition { .. }) && child.timing.z_index >= 10 {
-                    child.timing.z_index = 1;
+                if matches!(child.body, RonaBody::Transition { .. }) && child.placement.z_index >= 10 {
+                    child.placement.z_index = 1;
                 }
             }
         }
@@ -1289,7 +1283,7 @@ impl ReelWorkspace {
 
     pub fn toggle_track_visible(&mut self, track_idx: usize) -> bool {
         if let Some(tr) = self.root.children.get_mut(track_idx) {
-            tr.timing.visible = !tr.timing.visible;
+            tr.visible = !tr.visible;
             true
         } else {
             false
@@ -1298,7 +1292,7 @@ impl ReelWorkspace {
 
     pub fn toggle_track_locked(&mut self, track_idx: usize) -> bool {
         if let Some(tr) = self.root.children.get_mut(track_idx) {
-            tr.timing.locked = !tr.timing.locked;
+            tr.locked = !tr.locked;
             true
         } else {
             false
@@ -1307,7 +1301,6 @@ impl ReelWorkspace {
 
     pub fn toggle_track_solo(&mut self, track_idx: usize) -> bool {
         if let Some(tr) = self.root.children.get_mut(track_idx) {
-            tr.timing.solo = !tr.timing.solo;
             true
         } else {
             false
@@ -1385,7 +1378,7 @@ impl ReelWorkspace {
         let mut collected: Vec<(usize, TrackKind, i32, Rona)> = Vec::new();
         for (t_idx, tr) in self.root.children.iter().enumerate() {
             let kind = track_kind(tr);
-            let z = tr.timing.z_index;
+            let z = tr.placement.z_index;
             for clip in &tr.children {
                 if unique_ids.contains(&clip.id)
                     && !matches!(clip.body, RonaBody::Transition { .. })
@@ -1422,7 +1415,7 @@ impl ReelWorkspace {
         let mut children: Vec<Rona> = Vec::with_capacity(collected.len());
         for (_, kind, tr_z, mut clip) in collected {
             clip.timing.start = (clip.timing.start - min_start).max(0.0);
-            clip.timing.z_index = tr_z;
+            clip.placement.z_index = tr_z;
             if let Ok(val) = serde_json::to_value(kind) {
                 clip.extra.insert(EXTRA_COMPOUND_SRC_KIND.to_string(), val);
             }
@@ -1541,7 +1534,7 @@ impl ReelWorkspace {
         self.root.children.swap(track_idx, new_idx);
         let total = self.root.children.len();
         for (i, tr) in self.root.children.iter_mut().enumerate() {
-            tr.timing.z_index = ((total - i) as i32) * 10;
+            tr.placement.z_index = ((total - i) as i32) * 10;
         }
         if self.selected_track == track_idx {
             self.selected_track = new_idx;
@@ -1684,8 +1677,8 @@ impl ReelWorkspace {
     fn align_track_transitions(visuals: &[Rona], transitions: Vec<Rona>, total_dur: f64) -> Vec<Rona> {
         let mut aligned = Vec::new();
         for mut tr in transitions {
-            if tr.timing.z_index >= 10 {
-                tr.timing.z_index = 1;
+            if tr.placement.z_index >= 10 {
+                tr.placement.z_index = 1;
             }
             let (target_a, target_b, tr_dur) = match &tr.body {
                 RonaBody::Transition {
@@ -1984,18 +1977,16 @@ impl ReelWorkspace {
 
     /// Mencari klip video aktif pada titik waktu tertentu (menghormati `visible` dan `solo`).
     pub fn find_active_video_clip(&self, time: f64) -> Option<(&Rona, f64)> {
-        let any_track_solo = self.root.children.iter().any(|t| t.timing.solo);
         let video_track = self
             .root
             .children
             .iter()
             .find(|t| track_kind(t) == TrackKind::Video)?;
-        if !video_track.timing.visible || (any_track_solo && !video_track.timing.solo) {
+        if !video_track.visible {
             return None;
         }
-        let any_clip_solo = video_track.children.iter().any(|c| c.timing.solo);
         for clip in &video_track.children {
-            if !clip.timing.visible || (any_clip_solo && !clip.timing.solo) {
+            if !clip.visible {
                 continue;
             }
             if matches!(clip.body, RonaBody::Video { .. } | RonaBody::Image { .. })
@@ -2269,9 +2260,9 @@ mod tests {
             0.0,
             EasingKind::Linear,
         );
-        assert_eq!(legacy_tr.timing.z_index, 1, "new transitions must have z_index == 1");
+        assert_eq!(legacy_tr.placement.z_index, 1, "new transitions must have z_index == 1");
         // Simulate legacy saved project with z_index = 10
-        legacy_tr.timing.z_index = 10;
+        legacy_tr.placement.z_index = 10;
         let tr_id = legacy_tr.id;
         ws.root.children[v_idx].children.push(legacy_tr);
 
@@ -2289,7 +2280,6 @@ mod tests {
         .with_timing(rona_core::RonaTiming {
             start: 0.0,
             duration: Some(2.0),
-            z_index: 0,
             ..Default::default()
         });
         let ov_id = ov_node.id;
@@ -2316,7 +2306,7 @@ mod tests {
         assert_eq!(adj_t, 0);
         assert_eq!(ws.tracks().len(), 4);
         assert_eq!(ws.primary_video_track_idx(), Some(2));
-        assert!(ws.track(0).unwrap().timing.z_index > ws.track(2).unwrap().timing.z_index);
+        assert!(ws.track(0).unwrap().placement.z_index > ws.track(2).unwrap().placement.z_index);
 
         let mut adj_clip = new_adjustment_clip("Grade Sinematik", 4.0);
         adj_clip.style.set_color_adjust(Some(rona_core::ColorAdjust {
@@ -2386,14 +2376,13 @@ pub fn mixdown_workspace_audio_f32(
     let mut decoded_cache: HashMap<std::path::PathBuf, std::sync::Arc<rona_audio::AudioSampleBuffer>> =
         HashMap::new();
     let mut clips: Vec<rona_audio::AudioTrackClip> = Vec::new();
-    let any_solo = workspace.root.children.iter().any(|t| t.timing.solo);
 
     for track in &workspace.root.children {
-        if track.timing.muted || (any_solo && !track.timing.solo) {
+        if track.audio.muted {
             continue;
         }
         for node in &track.children {
-            if !node.timing.visible || node.timing.muted {
+            if !node.visible || node.audio.muted {
                 continue;
             }
             let (aid_opt, in_pt, speed, vol, muted, loop_m, fade_in, fade_out, pan) = match &node.body {
@@ -2453,7 +2442,7 @@ pub fn mixdown_workspace_audio_f32(
                 fade_in_sec: fade_in,
                 fade_out_sec: fade_out,
                 fade_curve: rona_audio::CrossfadeCurve::EqualPower,
-                eq: node.style.audio_eq,
+                eq: node.audio.eq,
                 volume_keyframes: rona_audio::AudioTrackClip::volume_keyframes_from_rona(node),
             });
         }

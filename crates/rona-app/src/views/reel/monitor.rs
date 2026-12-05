@@ -577,13 +577,12 @@ pub fn show(
             let cur_t = workspace.current_time;
             for track in &workspace.root.children {
                 track.id.hash(&mut uh);
-                track.timing.visible.hash(&mut uh);
-                track.timing.solo.hash(&mut uh);
-                if !track.timing.visible {
+                track.visible.hash(&mut uh);
+                if !track.visible {
                     continue;
                 }
                 for c in &track.children {
-                    if !c.timing.visible {
+                    if !c.visible {
                         continue;
                     }
                     let dur = rona_reel::clip_duration(c);
@@ -591,7 +590,6 @@ pub fn show(
                         continue;
                     }
                     c.id.hash(&mut uh);
-                    c.timing.solo.hash(&mut uh);
                     c.timing.start.to_bits().hash(&mut uh);
                     c.timing.duration.map(f64::to_bits).hash(&mut uh);
                     let _ = serde_json::to_writer(HashWriter(&mut uh), &c.placement);
@@ -1712,7 +1710,6 @@ fn collect_unified_interactables(
     let eval_root = script_root_opt.as_ref().unwrap_or(&workspace.root);
     let px_ratio = full_canvas_rect.width() / doc_w.max(1.0);
     let py_ratio = full_canvas_rect.height() / doc_h.max(1.0);
-    let any_track_solo = eval_root.children.iter().any(|tr| tr.timing.solo);
     let mut font_bufs_opt: Option<Vec<Arc<Vec<u8>>>> = None;
 
     // Urutan dari bawah ke atas (Track 1 video/media, track tambahan >= 3, lalu Track 0 overlay)
@@ -1732,13 +1729,12 @@ fn collect_unified_interactables(
         let Some(track) = eval_root.children.get(t_idx) else {
             continue;
         };
-        if !track.timing.visible || (any_track_solo && !track.timing.solo) {
+        if !track.visible {
             continue;
         }
-        let any_clip_solo = track.children.iter().any(|c| c.timing.solo);
 
         for (c_idx, clip) in track.children.iter().enumerate() {
-            if !clip.timing.visible || (any_clip_solo && !clip.timing.solo) {
+            if !clip.visible {
                 continue;
             }
             if rona_reel::is_compound_clip(clip)

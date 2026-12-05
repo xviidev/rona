@@ -24,6 +24,7 @@ pub enum ReelCommand {
 
     // ── Media & Pustaka Elemen ────────────────────────────────────────────
     ImportMedia,
+    PasteMedia,
     RefreshElements,
     ImportElementRnef,
     RemoveMediaAsset(Uuid),
@@ -344,9 +345,6 @@ pub enum ReelCommand {
     },
 
     // ── Proxy Preview Cache ───────────────────────────────────────────────
-    ToggleProxyMode,
-    GenerateMediaProxies,
-    ClearProxyCache,
 }
 
 /// Spesifikasi pencatatan riwayat Undo untuk satu `ReelCommand`.
@@ -388,6 +386,7 @@ impl ReelCommand {
             | Self::OpenProjectRona(_)
             | Self::NewProject
             | Self::ImportMedia
+            | Self::PasteMedia
             | Self::RefreshElements
             | Self::ImportElementRnef
             | Self::RemoveMediaAsset(_)
@@ -403,10 +402,7 @@ impl ReelCommand {
             | Self::SetProjectScript(_) | Self::SetProjectInput(_, _) | Self::ExportSrtFile
             | Self::SaveClipAsTemplate { .. }
             | Self::DeleteUserTemplate(_)
-            | Self::RefreshUserTemplates
-            | Self::ToggleProxyMode
-            | Self::GenerateMediaProxies
-            | Self::ClearProxyCache => None,
+            | Self::RefreshUserTemplates => None,
 
             // Aksi diskrit (1 klik = 1 langkah Undo)
             Self::AddElement(_) => discrete("Tambah Elemen"),
@@ -536,6 +532,9 @@ impl ReelActions {
 
         if self.import_media {
             cmds.push(ReelCommand::ImportMedia);
+        }
+        if self.paste_media {
+            cmds.push(ReelCommand::PasteMedia);
         }
         if self.refresh_elements {
             cmds.push(ReelCommand::RefreshElements);

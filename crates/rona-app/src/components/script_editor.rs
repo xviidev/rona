@@ -92,6 +92,100 @@ struct RunConsoleState {
     added_count: usize,
 }
 
+/// Syntax highlighter JSON/nilai untuk output `print()` di Konsol Skrip.
+fn highlight_console_output(text: &str) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    let font = egui::FontId::monospace(11.0);
+    let col_key = Color32::from_rgb(0x61, 0xAF, 0xEF);
+    let col_str = Color32::from_rgb(0x98, 0xC3, 0x79);
+    let col_num = Color32::from_rgb(0xD1, 0x9A, 0x66);
+    let col_kw = Color32::from_rgb(0xC6, 0x78, 0xDD);
+    let col_punct = Color32::from_rgb(0x8B, 0x94, 0x9E);
+    let col_plain = Color32::from_rgb(0xE2, 0xE6, 0xEE);
+
+    let push = |job: &mut LayoutJob, slice: &str, col: Color32| {
+        if !slice.is_empty() {
+            job.append(
+                slice,
+                0.0,
+                TextFormat {
+                    font_id: font.clone(),
+                    color: col,
+                    ..Default::default()
+                },
+            );
+        }
+    };
+
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b == b'"' {
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            let mut look = i;
+            while look < len && bytes[look].is_ascii_whitespace() {
+                look += 1;
+            }
+            let col = if look < len && bytes[look] == b':' {
+                col_key
+            } else {
+                col_str
+            };
+            push(&mut job, &text[start..i], col);
+        } else if b.is_ascii_digit()
+            || (b == b'-' && i + 1 < len && bytes[i + 1].is_ascii_digit())
+        {
+            let start = i;
+            i += 1;
+            while i < len
+                && (bytes[i].is_ascii_digit()
+                    || bytes[i] == b'.'
+                    || bytes[i] == b'e'
+                    || bytes[i] == b'E'
+                    || bytes[i] == b'+'
+                    || bytes[i] == b'-')
+            {
+                i += 1;
+            }
+            push(&mut job, &text[start..i], col_num);
+        } else if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &text[start..i];
+            let col = if matches!(word, "true" | "false" | "null") {
+                col_kw
+            } else {
+                col_plain
+            };
+            push(&mut job, word, col);
+        } else if matches!(b, b'{' | b'}' | b'[' | b']' | b':' | b',') {
+            push(&mut job, &text[i..i + 1], col_punct);
+            i += 1;
+        } else {
+            let start = i;
+            let ch_len = text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+            i += ch_len;
+            push(&mut job, &text[start..i], col_plain);
+        }
+    }
+    job
+}
+
 fn highlight_rona_dsl(text: &str, wrap_width: f32) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap_width;
@@ -318,18 +412,48 @@ fn detect_object_literal_path(before: &str) -> Option<String> {
             continue;
         }
         if b == b'{' {
-            // Cek apakah sebelum `{` ada `key:` (nested map) atau `rona.set(` / `rona.add(`
+            // Cek apakah sebelum `{` ada `key:` (nested map) atau argumen langsung dari `rona.set(` / `rona.add(`
             let pre = before[..i].trim_end();
             if let Some(before_colon) = pre.strip_suffix(':') {
-                let key_part = before_colon.trim_end();
-                let k_start = key_part
-                    .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                    .map(|p| p + 1)
-                    .unwrap_or(0);
-                let key_name = &key_part[k_start..];
-                stack.push(key_name.to_string());
-            } else if pre.contains("rona.set(") || pre.contains("rona.add(") {
-                stack.push(String::new());
+                if !stack.is_empty() && !stack.iter().any(|s| s == "__block__") {
+                    let key_part = before_colon.trim_end();
+                    let k_start = key_part
+                        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .map(|p| p + 1)
+                        .unwrap_or(0);
+                    let key_name = &key_part[k_start..];
+                    stack.push(key_name.to_string());
+                } else {
+                    stack.push("__block__".to_string());
+                }
+            } else if pre.ends_with(',') || pre.ends_with('(') {
+                // Temukan `(` pembuka terdekat untuk argumen ini tanpa melewati `;` atau `}`
+                let mut depth = 0i32;
+                let mut is_rona_call = false;
+                let pre_bytes = pre.as_bytes();
+                let mut j = pre_bytes.len();
+                while j > 0 {
+                    j -= 1;
+                    let c = pre_bytes[j];
+                    if c == b')' {
+                        depth += 1;
+                    } else if c == b'(' {
+                        if depth == 0 {
+                            let callee = pre[..j].trim_end();
+                            is_rona_call =
+                                callee.ends_with("rona.set") || callee.ends_with("rona.add");
+                            break;
+                        }
+                        depth -= 1;
+                    } else if depth == 0 && (c == b';' || c == b'}') {
+                        break;
+                    }
+                }
+                if is_rona_call {
+                    stack.push(String::new());
+                } else {
+                    stack.push("__block__".to_string());
+                }
             } else {
                 stack.push("__block__".to_string());
             }
@@ -357,6 +481,14 @@ fn collect_completions(
     node_names: &[String],
 ) -> Vec<CompletionItem> {
     let before = &text[..start_b];
+    // Jangan memicu autocomplete saat kursor tepat di depan kata yang sudah ada (mis. indentasi `    |contoh`)
+    if prefix.is_empty() {
+        if let Some(next_ch) = text[start_b..].chars().next() {
+            if next_ch.is_ascii_alphanumeric() || next_ch == '_' {
+                return Vec::new();
+            }
+        }
+    }
     if before.ends_with("rona.node(\"")
         || before.ends_with("rona.set(\"")
         || before.ends_with("rona.remove(\"")
@@ -1180,15 +1312,7 @@ pub fn show_script_panel(
                         );
                     } else if console_state.ran {
                         for line in &console_state.logs {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(line)
-                                        .monospace()
-                                        .size(11.0)
-                                        .color(Color32::from_rgb(0xE2, 0xE6, 0xEE)),
-                                )
-                                .selectable(true),
-                            );
+                            ui.add(egui::Label::new(highlight_console_output(line)).selectable(true));
                         }
                         if console_adv {
                             let status_txt = format!(

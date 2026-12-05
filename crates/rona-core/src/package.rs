@@ -241,10 +241,65 @@ pub fn save_rona(path: &Path, pkg: &RonaPackage) -> Result<(), RonaError> {
 }
 
 /// Migrasi bertahap JSON pohon `Rona` dari versi skema lama ke `CURRENT_SCHEMA_VERSION`.
+fn migrate_legacy_node_fields(node: &mut serde_json::Value) {
+    let Some(obj) = node.as_object_mut() else {
+        return;
+    };
+    let (vis, lck, zi, muted) = if let Some(timing) = obj.get_mut("timing").and_then(|v| v.as_object_mut()) {
+        let _ = timing.remove("solo");
+        (
+            timing.remove("visible"),
+            timing.remove("locked"),
+            timing.remove("z_index"),
+            timing.remove("muted"),
+        )
+    } else {
+        (None, None, None, None)
+    };
+    let eq = obj
+        .get_mut("style")
+        .and_then(|v| v.as_object_mut())
+        .and_then(|st| st.remove("audio_eq"));
+
+    if let Some(v) = vis {
+        obj.entry("visible".to_string()).or_insert(v);
+    }
+    if let Some(v) = lck {
+        obj.entry("locked".to_string()).or_insert(v);
+    }
+    if let Some(v) = zi {
+        let pl = obj
+            .entry("placement".to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        if let Some(pl_obj) = pl.as_object_mut() {
+            pl_obj.entry("z_index".to_string()).or_insert(v);
+        }
+    }
+    if muted.is_some() || eq.is_some() {
+        let aud = obj
+            .entry("audio".to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        if let Some(aud_obj) = aud.as_object_mut() {
+            if let Some(v) = muted {
+                aud_obj.entry("muted".to_string()).or_insert(v);
+            }
+            if let Some(v) = eq {
+                aud_obj.entry("eq".to_string()).or_insert(v);
+            }
+        }
+    }
+    if let Some(children) = obj.get_mut("children").and_then(|v| v.as_array_mut()) {
+        for ch in children {
+            migrate_legacy_node_fields(ch);
+        }
+    }
+}
+
 pub fn migrate_rona_value(
     from_version: u32,
     root_val: &mut serde_json::Value,
 ) -> Result<(), RonaError> {
+    migrate_legacy_node_fields(root_val);
     if from_version > CURRENT_SCHEMA_VERSION {
         return Err(RonaError::InvalidPackage(format!(
             "Versi skema .rona ({}) tidak didukung (maks {})",

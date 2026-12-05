@@ -1,3 +1,4 @@
+pub mod clipboard_media;
 pub mod button;
 pub mod card;
 pub mod color_picker;

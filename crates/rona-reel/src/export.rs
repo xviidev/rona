@@ -1429,11 +1429,11 @@ fn append_clip_audio_input(
     filter_parts: &mut Vec<String>,
     audio_labels: &mut Vec<String>,
 ) {
-    if !clip.timing.visible || clip.timing.muted {
+    if !clip.visible || clip.audio.muted {
         return;
     }
 
-    let combined_eq = parent_eq.combine(clip.style.audio_eq);
+    let combined_eq = parent_eq.combine(clip.audio.eq);
 
     // Telusuri Compound Clip (`RonaKind::Group`) secara rekursif agar audio anak ikut diekspor
     if crate::is_compound_clip(clip) {
@@ -1605,27 +1605,19 @@ fn append_workspace_audio_inputs(
     input_idx: &mut usize,
     filter_parts: &mut Vec<String>,
 ) -> bool {
-    let any_track_solo = workspace.root.children.iter().any(|t| t.timing.solo);
     let mut audio_labels: Vec<String> = Vec::new();
 
     for track in &workspace.root.children {
-        if !track.timing.visible || track.timing.muted {
+        if !track.visible || track.audio.muted {
             continue;
         }
-        if any_track_solo && !track.timing.solo {
-            continue;
-        }
-        let any_clip_solo = track.children.iter().any(|c| c.timing.solo);
 
         for clip in &track.children {
-            if any_clip_solo && !clip.timing.solo {
-                continue;
-            }
             append_clip_audio_input(
                 cmd,
                 clip,
                 0.0,
-                track.style.audio_eq,
+                track.audio.eq,
                 asset_paths,
                 input_idx,
                 filter_parts,
@@ -3286,7 +3278,7 @@ fn export_workspace_ffmpeg_fast<F: Fn(u32, u32, f64)>(
         let font_refs: Vec<&[u8]> = font_bufs.iter().map(|v| v.as_slice()).collect();
         let empty_params = HashMap::new();
         let mut sorted_overlays = overlay_clips.clone();
-        sorted_overlays.sort_by_key(|c| c.timing.z_index);
+        sorted_overlays.sort_by_key(|c| c.placement.z_index);
         let mut ov_ctx = RenderContext::new_headless(RenderConfig::scaled(canvas_w, canvas_h, width, height))
             .map_err(|e| ExportError::ProcessFailed(format!("Gagal inisialisasi GPU RenderContext overlay: {e}")))?;
         let ov_store = AssetStore::empty()
@@ -3995,7 +3987,7 @@ pub fn needs_full_compositor(workspace: &crate::ReelWorkspace) -> bool {
         .root
         .children
         .iter()
-        .any(|t| (!t.timing.visible || t.timing.solo) && !t.children.is_empty());
+        .any(|t| !t.visible && !t.children.is_empty());
 
     has_custom_canvas_bg
         || has_extra_tracks
@@ -4021,8 +4013,7 @@ pub fn needs_full_compositor(workspace: &crate::ReelWorkspace) -> bool {
                     || c.placement.skew_y.abs() > 0.01
                     || (c.placement.anchor_x - 0.5).abs() > 0.01
                     || (c.placement.anchor_y - 0.5).abs() > 0.01
-                    || !c.timing.visible
-                    || c.timing.solo
+                    || !c.visible
                     || matches!(
                         &c.body,
                         RonaBody::Video {

@@ -421,9 +421,6 @@ pub fn eval_node_timing(
     parent_duration: Option<f64>,
     parent_local_t: f64,
 ) -> Option<(f64, f64)> {
-    if !timing.visible {
-        return None;
-    }
     if parent_local_t < timing.start {
         return None;
     }
@@ -1357,11 +1354,12 @@ fn eval_recursive_with_dur(
     };
 
     let mut timing_eff = node.timing.clone();
+    let mut visible_eff = node.visible;
     if let Some(d) = duration_override {
         timing_eff.duration = Some(d);
     }
     if let Some(vis) = resolve_binding_bool(&node.bindings, eff_inputs, "visible") {
-        timing_eff.visible = vis;
+        visible_eff = vis;
     }
     let Some((local_t, eff_dur)) = eval_node_timing(&timing_eff, parent.duration, parent_local_t)
     else {
@@ -1406,8 +1404,8 @@ fn eval_recursive_with_dur(
         text_reveal: 1.0,
         ..Default::default()
     };
-    apply_node_bindings(&node.bindings, eff_inputs, &mut base_tr, &mut timing_eff.visible);
-    if !timing_eff.visible {
+    apply_node_bindings(&node.bindings, eff_inputs, &mut base_tr, &mut visible_eff);
+    if !visible_eff {
         return;
     }
 
@@ -1444,8 +1442,8 @@ fn eval_recursive_with_dur(
             world_mat.decompose()
         };
     let world_opacity = (parent.opacity * tr.opacity).clamp(0.0, 1.0);
-    let z_index = parent.z_base + node.timing.z_index;
-    let muted = parent.muted || node.timing.muted;
+    let z_index = parent.z_base + node.placement.z_index;
+    let muted = parent.muted || node.audio.muted;
 
     if let RonaBody::Audio {
         asset_id,
@@ -1668,7 +1666,6 @@ fn eval_recursive_with_dur(
         clip_bottom: cb,
     };
 
-    let has_solo = node.children.iter().any(|c| c.timing.solo);
     if let Some(ref rep) = node.repeat {
         if let Some(arr) = eff_inputs.get(&rep.input_key).and_then(Value::as_array) {
             let max_n = if rep.limit == 0 { arr.len() } else { rep.limit.min(arr.len()) };
@@ -1711,8 +1708,8 @@ fn eval_recursive_with_dur(
             .iter()
             .filter(|c| {
                 let vis = resolve_binding_bool(&c.bindings, eff_inputs, "visible")
-                    .unwrap_or(c.timing.visible);
-                vis && (!has_solo || c.timing.solo)
+                    .unwrap_or(c.visible);
+                vis
             })
             .collect();
         let mut layout_memo: HashMap<Uuid, (f32, f32)> = HashMap::new();
@@ -1771,9 +1768,6 @@ fn eval_recursive_with_dur(
             &local_rich_children
         };
         for child in &node.children {
-            if has_solo && !child.timing.solo {
-                continue;
-            }
             eval_recursive(child, local_t, &child_ctx, eff_inputs, eff_rich, items, audio_items, blur_animated_nodes);
         }
     }
@@ -1906,12 +1900,11 @@ fn node_local_layout_size_memo(
         .filter(|l| l.direction != LayoutDirection::None)
     {
         let [pad_top, pad_right, pad_bottom, pad_left] = layout.padding;
-        let has_solo = node.children.iter().any(|c| c.timing.solo);
-        let mut count = 0usize;
+            let mut count = 0usize;
         let mut sum_main = 0.0_f32;
         let mut max_cross = 0.0_f32;
         for child in &node.children {
-            if !child.timing.visible || (has_solo && !child.timing.solo) {
+            if !child.visible {
                 continue;
             }
             let (cw, ch) = node_layout_size_memo(child, memo);
@@ -2857,7 +2850,6 @@ mod tests {
             },
         )
         .with_timing(RonaTiming {
-            solo: true,
             duration: Some(20.0),
             ..Default::default()
         })
@@ -2866,8 +2858,7 @@ mod tests {
             ..Default::default()
         });
 
-        let mut parent_solo = parent_layer;
-        parent_solo.timing.solo = true;
+        let parent_solo = parent_layer;
 
         let rich = Rona::new(
             RonaKind::Text,
@@ -2884,7 +2875,6 @@ mod tests {
             }),
         )
         .with_timing(RonaTiming {
-            solo: true,
             ..Default::default()
         })
         .with_anim(RonaAnimation {
@@ -2892,9 +2882,11 @@ mod tests {
             ..Default::default()
         });
 
+        let mut hidden_sibling = muted_sibling;
+        hidden_sibling.visible = false;
         let root = Rona::new(RonaKind::Project, "Root", RonaBody::Empty)
             .with_child(parent_solo)
-            .with_child(muted_sibling)
+            .with_child(hidden_sibling)
             .with_child(solo_layer)
             .with_child(rich);
 

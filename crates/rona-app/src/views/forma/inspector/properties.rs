@@ -152,8 +152,8 @@ pub(super) fn show(
 ) {
     let lid = layer.id;
     let mut name = layer.name.clone();
-    let mut visible = layer.timing.visible;
-    let mut locked = layer.timing.locked;
+    let mut visible = layer.visible;
+    let mut locked = layer.locked;
     let mut meta_changed = false;
 
     panel_title(ui, "Identitas Node");

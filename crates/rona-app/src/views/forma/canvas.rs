@@ -93,7 +93,7 @@ fn page_visual_hash(
     page.children.len().hash(&mut hasher);
     for layer in &page.children {
         layer.id.hash(&mut hasher);
-        layer.timing.visible.hash(&mut hasher);
+        layer.visible.hash(&mut hasher);
         layer.placement.x.to_bits().hash(&mut hasher);
         layer.placement.y.to_bits().hash(&mut hasher);
         layer.placement.scale_x.to_bits().hash(&mut hasher);
@@ -328,29 +328,6 @@ pub fn show_page_strip(
                             ui_state.active_tool = FormaCanvasTool::Select;
                             ui_state.pen_nodes.clear();
                             ui_state.pen_redo_nodes.clear();
-                        }
-                        if icon_button(
-                            ui,
-                            Icon::PenTool,
-                            ui_state.active_tool == FormaCanvasTool::Pen,
-                            IconButtonSize::Medium,
-                            "Pen Tool — gambar path vektor (P)",
-                        )
-                        .clicked()
-                        {
-                            if ui_state.active_tool == FormaCanvasTool::Pen {
-                                ui_state.active_tool = FormaCanvasTool::Select;
-                                ui_state.pen_nodes.clear();
-                                ui_state.pen_redo_nodes.clear();
-                                ui_state.pen_closing_drag = false;
-                            } else {
-                                ui_state.active_tool = FormaCanvasTool::Pen;
-                                ui_state.pen_redo_nodes.clear();
-                                ui_state.pen_closing_drag = false;
-                                ui_state.node_edit_layer_id = None;
-                                ui_state.node_edit_nodes.clear();
-                                actions.deselect_layer = true;
-                            }
                         }
                         if icon_button(
                             ui,
@@ -1552,7 +1529,7 @@ pub fn show(
 
     let mut bboxes: Vec<(Uuid, egui::Rect, f32, f32, f32, f32, f32)> = Vec::new();
     for layer in &eval_page.children {
-        if !layer.timing.visible || layer.timing.locked {
+        if !layer.visible || layer.locked {
             continue;
         }
         let op = layer.style.opacity.clamp(0.0, 1.0);
@@ -2511,7 +2488,7 @@ pub fn show(
 
     let selected_locked = workspace
         .selected_layer()
-        .is_some_and(|l| l.timing.locked);
+        .is_some_and(|l| l.locked);
     if !is_pen_mode && !is_node_edit_mode {
     if !ui.ctx().egui_wants_keyboard_input()
         && workspace.selected_layer_id.is_some()
@@ -2867,7 +2844,7 @@ pub fn show(
                     ui.close();
                 }
                 if ui
-                    .button(if layer.timing.locked {
+                    .button(if layer.locked {
                         "Buka Kunci"
                     } else {
                         "Kunci Lapisan"
@@ -2877,8 +2854,8 @@ pub fn show(
                     actions.set_layer_meta = Some((
                         sid,
                         layer.name.clone(),
-                        layer.timing.visible,
-                        !layer.timing.locked,
+                        layer.visible,
+                        !layer.locked,
                     ));
                     ui.close();
                 }

@@ -452,7 +452,7 @@ impl RonaMcpSession {
         let clip_count = clips.len();
 
         let mut track = Rona::new(RonaKind::Group, track_name, RonaBody::Empty);
-        track.timing.z_index = args
+        track.placement.z_index = args
             .get("z_index")
             .and_then(Value::as_i64)
             .unwrap_or(100) as i32;
@@ -527,7 +527,7 @@ impl RonaMcpSession {
             node.timing.duration = Some(dur.max(0.05));
         }
         if let Some(z) = args.get("z_index").and_then(Value::as_i64) {
-            node.timing.z_index = z as i32;
+            node.placement.z_index = z as i32;
         }
         if let Some(inputs_val) = args.get("inputs") {
             node.inputs = serde_json::from_value::<Vec<InputDef>>(inputs_val.clone())

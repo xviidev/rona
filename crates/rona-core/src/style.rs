@@ -568,8 +568,6 @@ pub struct RonaStyle {
     pub crop: Option<CropRect>,
     #[serde(default)]
     pub masks: Vec<MaskSpec>,
-    #[serde(default, skip_serializing_if = "AudioEq::is_neutral")]
-    pub audio_eq: AudioEq,
 }
 
 impl Default for RonaStyle {
@@ -586,7 +584,6 @@ impl Default for RonaStyle {
             clip_content: false,
             crop: None,
             masks: Vec::new(),
-            audio_eq: AudioEq::default(),
         }
     }
 }

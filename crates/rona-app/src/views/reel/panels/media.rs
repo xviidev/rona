@@ -18,18 +18,22 @@ pub fn show(ui: &mut egui::Ui, ui_state: &mut ReelUiState, actions: &mut ReelAct
         |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
 
-            if full_width_button(
-                ui,
-                Some(Icon::Upload),
-                "Impor Media",
-                true,
-                ui.available_width(),
-                34.0,
-            )
-            .clicked()
-            {
-                actions.import_media = true;
-            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let paste_w = 36.0;
+                let main_w = (ui.available_width() - paste_w - 6.0).max(80.0);
+                if full_width_button(ui, Some(Icon::Upload), "Impor Media", true, main_w, 34.0)
+                    .clicked()
+                {
+                    actions.import_media = true;
+                }
+                if full_width_button(ui, Some(Icon::Copy), "", false, paste_w, 34.0)
+                    .on_hover_text("Tempel gambar atau path media dari clipboard")
+                    .clicked()
+                {
+                    actions.paste_media = true;
+                }
+            });
 
             search_input(ui, &mut ui_state.media_search, "Cari aset media...");
 

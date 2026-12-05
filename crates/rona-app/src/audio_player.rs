@@ -165,15 +165,13 @@ impl AudioPreviewPlayer {
             return;
         }
 
-        let any_solo = workspace.root.children.iter().any(|t| t.timing.solo);
         let mut active_clips: Vec<AudioTrackClip> = Vec::new();
         for track in &workspace.root.children {
-            if !track.timing.visible || track.timing.muted || (any_solo && !track.timing.solo) {
+            if !track.visible || track.audio.muted {
                 continue;
             }
-            let any_clip_solo = track.children.iter().any(|c| c.timing.solo);
             for node in &track.children {
-                if !node.timing.visible || node.timing.muted || (any_clip_solo && !node.timing.solo) {
+                if !node.visible || node.audio.muted {
                     continue;
                 }
                 let (aid_opt, in_pt, speed, vol, muted, loop_m, fade_in, fade_out, pan) =
@@ -230,7 +228,7 @@ impl AudioPreviewPlayer {
                     fade_in_sec: fade_in,
                     fade_out_sec: fade_out,
                     fade_curve: CrossfadeCurve::EqualPower,
-                    eq: node.style.audio_eq,
+                    eq: node.audio.eq,
                     volume_keyframes: AudioTrackClip::volume_keyframes_from_rona(node),
                 });
             }

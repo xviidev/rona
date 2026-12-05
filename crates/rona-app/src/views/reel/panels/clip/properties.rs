@@ -285,14 +285,13 @@ pub(super) fn show(
     info_row(
         ui,
         "Visibilitas",
-        if clip.timing.visible { "Tampil" } else { "Tersembunyi" },
+        if clip.visible { "Tampil" } else { "Tersembunyi" },
     );
     info_row(
         ui,
         "Kunci",
-        if clip.timing.locked { "Terkunci" } else { "Terbuka" },
+        if clip.locked { "Terkunci" } else { "Terbuka" },
     );
-    info_row(ui, "Solo", if clip.timing.solo { "Aktif" } else { "Tidak" });
     info_row(
         ui,
         "Keyframe",

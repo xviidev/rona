@@ -7,7 +7,8 @@ use crate::views::forma::panels::parse_hex;
 use egui::{Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
 use rona_core::{RonaBody, RonaPackage};
 use rona_files::forma_presets::{builtin_forma_templates, FORMA_TEMPLATE_CATEGORIES};
-use rona_forma::{layer_bounds, layer_fill_hex, page_spec, FormaWorkspace, COLOR_PALETTES};
+use crate::components::color_picker::color_picker_field;
+use rona_forma::{layer_bounds, layer_fill_hex, page_spec, FormaWorkspace, CANVAS_PRESETS, COLOR_PALETTES};
 
 fn cached_forma_templates() -> &'static [RonaPackage] {
     static CACHE: std::sync::OnceLock<Vec<RonaPackage>> = std::sync::OnceLock::new();
@@ -109,8 +110,11 @@ pub fn show(ui: &mut egui::Ui, workspace: &FormaWorkspace, actions: &mut FormaAc
         if panel_tab(ui, Some(Icon::LayoutTemplate), "Template", tab == 0) {
             tab = 0;
         }
-        if panel_tab(ui, Some(Icon::Palette), "Palet Warna", tab == 1) {
+        if panel_tab(ui, Some(Icon::Palette), "Palet", tab == 1) {
             tab = 1;
+        }
+        if panel_tab(ui, Some(Icon::Scan), "Kanvas", tab == 2) {
+            tab = 2;
         }
     });
     ui.ctx().data_mut(|d| d.insert_temp(tab_id, tab));
@@ -242,7 +246,7 @@ pub fn show(ui: &mut egui::Ui, workspace: &FormaWorkspace, actions: &mut FormaAc
                     }
                 });
             }
-        } else {
+        } else if tab == 1 {
             let cur_bg = workspace
                 .active_page()
                 .map(|p| page_spec(p).2.to_ascii_lowercase())
@@ -342,6 +346,53 @@ pub fn show(ui: &mut egui::Ui, workspace: &FormaWorkspace, actions: &mut FormaAc
                         }
                     }
                 });
+            }
+        } else if let Some(page) = workspace.active_page() {
+            let (pw, ph, bg_hex) = page_spec(page);
+            ui.spacing_mut().item_spacing.y = 8.0;
+            if let Some(picked_bg) =
+                color_picker_field(ui, ("forma_design_page_bg", page.id), "Warna Latar", bg_hex)
+            {
+                actions.set_page_spec = Some((pw, ph, picked_bg));
+            }
+
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new("Preset Ukuran Kanvas")
+                    .size(11.0)
+                    .color(theme::MUTED_FOREGROUND),
+            );
+            ui.spacing_mut().item_spacing.y = 5.0;
+            for &(label, w, h) in CANVAS_PRESETS {
+                let active = w == pw && h == ph;
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(label).size(11.5).color(if active {
+                                theme::FORMA_INK
+                            } else {
+                                theme::FOREGROUND
+                            }),
+                        )
+                        .fill(if active {
+                            theme::FORMA_SURFACE
+                        } else {
+                            theme::INPUT
+                        })
+                        .stroke(Stroke::new(
+                            1.0,
+                            if active {
+                                theme::FORMA_INK
+                            } else {
+                                theme::BORDER
+                            },
+                        ))
+                        .min_size(Vec2::new(avail_w, 30.0)),
+                    )
+                    .clicked()
+                {
+                    actions.set_page_spec = Some((w, h, bg_hex.to_string()));
+                }
             }
         }
     });

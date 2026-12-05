@@ -148,11 +148,11 @@ fn handle_forma_shortcuts(
             actions.set_layer_meta = Some((
                 lid,
                 layer.name.clone(),
-                layer.timing.visible,
-                !layer.timing.locked,
+                layer.visible,
+                !layer.locked,
             ));
         }
-        if !layer.timing.locked {
+        if !layer.locked {
             if delete_sel {
                 actions.delete_layer = Some(lid);
             }

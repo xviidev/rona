@@ -9,6 +9,9 @@ use rona_forma::FormaWorkspace;
 use uuid::Uuid;
 
 fn layer_badge_style(layer: &Rona) -> (Icon, Color32, Color32) {
+    if layer.kind == rona_core::RonaKind::Group || !layer.children.is_empty() {
+        return (Icon::Group, theme::FORMA_INK, theme::FORMA_SURFACE);
+    }
     match &layer.body {
         RonaBody::Text(_) => (Icon::Type, theme::FORMA_INK, theme::FORMA_SURFACE),
         RonaBody::Image { .. } => (Icon::Scan, theme::STILL_INK, theme::STILL_SURFACE),
@@ -180,8 +183,8 @@ pub fn show(ui: &mut egui::Ui, workspace: &FormaWorkspace, actions: &mut FormaAc
                                     actions.set_layer_meta = Some((
                                         lid,
                                         trimmed,
-                                        layer.timing.visible,
-                                        layer.timing.locked,
+                                        layer.visible,
+                                        layer.locked,
                                     ));
                                 }
                                 renaming_id = None;
@@ -191,7 +194,7 @@ pub fn show(ui: &mut egui::Ui, workspace: &FormaWorkspace, actions: &mut FormaAc
                                 Vec2::new(name_w, 22.0),
                                 egui::Sense::click_and_drag(),
                             );
-                            let fg = if !layer.timing.visible {
+                            let fg = if !layer.visible {
                                 theme::SUBTLE_FOREGROUND
                             } else if selected {
                                 theme::FOREGROUND
@@ -267,6 +270,18 @@ pub fn show(ui: &mut egui::Ui, workspace: &FormaWorkspace, actions: &mut FormaAc
                             {
                                 actions.delete_layer = Some(lid);
                             }
+                            if !layer.children.is_empty()
+                                && icon_button(
+                                    ui,
+                                    Icon::Ungroup,
+                                    false,
+                                    IconButtonSize::Small,
+                                    "Pisahkan Grup",
+                                )
+                                .clicked()
+                            {
+                                actions.ungroup_layer = Some(lid);
+                            }
                             if icon_button(
                                 ui,
                                 Icon::Copy,
@@ -280,14 +295,14 @@ pub fn show(ui: &mut egui::Ui, workspace: &FormaWorkspace, actions: &mut FormaAc
                             }
                             if icon_button(
                                 ui,
-                                if layer.timing.locked {
+                                if layer.locked {
                                     Icon::Lock
                                 } else {
                                     Icon::LockOpen
                                 },
-                                layer.timing.locked,
+                                layer.locked,
                                 IconButtonSize::Small,
-                                if layer.timing.locked {
+                                if layer.locked {
                                     "Buka kunci"
                                 } else {
                                     "Kunci lapisan"
@@ -298,20 +313,20 @@ pub fn show(ui: &mut egui::Ui, workspace: &FormaWorkspace, actions: &mut FormaAc
                                 actions.set_layer_meta = Some((
                                     lid,
                                     layer.name.clone(),
-                                    layer.timing.visible,
-                                    !layer.timing.locked,
+                                    layer.visible,
+                                    !layer.locked,
                                 ));
                             }
                             if icon_button(
                                 ui,
-                                if layer.timing.visible {
+                                if layer.visible {
                                     Icon::Eye
                                 } else {
                                     Icon::EyeOff
                                 },
-                                !layer.timing.visible,
+                                !layer.visible,
                                 IconButtonSize::Small,
-                                if layer.timing.visible {
+                                if layer.visible {
                                     "Sembunyikan"
                                 } else {
                                     "Tampilkan"
@@ -348,7 +363,7 @@ pub fn show(ui: &mut egui::Ui, workspace: &FormaWorkspace, actions: &mut FormaAc
                     ui.close();
                 }
                 if ui
-                    .button(if layer.timing.locked {
+                    .button(if layer.locked {
                         "Buka Kunci"
                     } else {
                         "Kunci Lapisan"
@@ -358,13 +373,13 @@ pub fn show(ui: &mut egui::Ui, workspace: &FormaWorkspace, actions: &mut FormaAc
                     actions.set_layer_meta = Some((
                         lid,
                         layer.name.clone(),
-                        layer.timing.visible,
-                        !layer.timing.locked,
+                        layer.visible,
+                        !layer.locked,
                     ));
                     ui.close();
                 }
                 if ui
-                    .button(if layer.timing.visible {
+                    .button(if layer.visible {
                         "Sembunyikan"
                     } else {
                         "Tampilkan"
@@ -382,6 +397,81 @@ pub fn show(ui: &mut egui::Ui, workspace: &FormaWorkspace, actions: &mut FormaAc
             });
 
             row_rects.push((lid, vis_idx, row_rect));
+            if !layer.children.is_empty() {
+                let exp_id = ui.scope_id().with(("forma_grp_exp", lid));
+                let mut expanded = ui.ctx().data(|d| d.get_temp::<bool>(exp_id).unwrap_or(true));
+                if frame_resp.response.double_clicked() {
+                    expanded = !expanded;
+                    ui.ctx().data_mut(|d| d.insert_temp(exp_id, expanded));
+                }
+                if expanded {
+                    for ch in layer.children.iter().rev() {
+                        let ch_id = ch.id;
+                        let ch_sel = workspace.selected_layer_id == Some(ch_id);
+                        let (ch_ic, ch_ink, ch_surf) = layer_badge_style(ch);
+                        ui.horizontal(|ui| {
+                            ui.add_space(18.0);
+                            egui::Frame::NONE
+                                .fill(if ch_sel {
+                                    theme::FORMA_SURFACE
+                                } else {
+                                    theme::INPUT
+                                })
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if ch_sel {
+                                        theme::FORMA_INK
+                                    } else {
+                                        theme::BORDER
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(theme::RADIUS_SM))
+                                .inner_margin(Margin::symmetric(6, 4))
+                                .show(ui, |ui| {
+                                    let cw = (avail_w - 38.0).max(100.0);
+                                    ui.set_min_width(cw);
+                                    ui.set_max_width(cw);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        let (br, _) = ui.allocate_exact_size(
+                                            Vec2::splat(18.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            br,
+                                            CornerRadius::same(3),
+                                            ch_surf,
+                                        );
+                                        ch_ic.image(11.0, ch_ink).paint_at(
+                                            ui,
+                                            Rect::from_center_size(br.center(), Vec2::splat(11.0)),
+                                        );
+                                        let r = ui.add_sized(
+                                            Vec2::new((cw - 32.0).max(40.0), 18.0),
+                                            egui::Label::new(
+                                                RichText::new(&ch.name)
+                                                    .size(11.0)
+                                                    .color(if ch_sel {
+                                                        theme::FORMA_INK
+                                                    } else {
+                                                        theme::FOREGROUND
+                                                    }),
+                                            )
+                                            .truncate()
+                                            .sense(egui::Sense::click()),
+                                        );
+                                        if r.hovered() {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if r.clicked() {
+                                            actions.select_layer = Some(ch_id);
+                                        }
+                                    });
+                                });
+                        });
+                    }
+                }
+            }
         }
 
         if let (Some(drag_lid), Some(pos)) = (dragging_id, pointer_pos) {

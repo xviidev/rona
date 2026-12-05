@@ -151,40 +151,35 @@ fn default_font_weight() -> u16 {
     400
 }
 
-/// Waktu & visibilitas node di timeline relatif terhadap parent-nya.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Waktu murni node di timeline relatif terhadap parent-nya.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct RonaTiming {
     #[serde(default)]
     pub start: f64,
     #[serde(default)]
     pub duration: Option<f64>,
-    #[serde(default)]
-    pub z_index: i32,
-    #[serde(default = "default_true")]
-    pub visible: bool,
-    #[serde(default)]
-    pub locked: bool,
-    #[serde(default)]
-    pub solo: bool,
-    #[serde(default)]
+}
+
+/// Properti audio node (mute & equalizer).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct RonaAudio {
+    #[serde(default, skip_serializing_if = "is_false")]
     pub muted: bool,
+    #[serde(default, skip_serializing_if = "crate::AudioEq::is_neutral")]
+    pub eq: crate::AudioEq,
 }
 
-fn default_true() -> bool {
-    true
-}
-
-impl Default for RonaTiming {
-    fn default() -> Self {
-        Self {
-            start: 0.0,
-            duration: None,
-            z_index: 0,
-            visible: true,
-            locked: false,
-            solo: false,
-            muted: false,
-        }
+impl RonaAudio {
+    pub fn is_default(&self) -> bool {
+        !self.muted && self.eq.is_neutral()
     }
 }
 
@@ -195,6 +190,8 @@ pub struct RonaPlacement {
     pub x: f32,
     #[serde(default)]
     pub y: f32,
+    #[serde(default)]
+    pub z_index: i32,
     #[serde(default = "default_one")]
     pub scale_x: f32,
     #[serde(default = "default_one")]
@@ -250,6 +247,7 @@ impl Default for RonaPlacement {
         Self {
             x: 0.0,
             y: 0.0,
+            z_index: 0,
             scale_x: 1.0,
             scale_y: 1.0,
             rotation_deg: 0.0,
@@ -323,6 +321,10 @@ pub struct Rona {
     #[serde(default)]
     pub kind: RonaKind,
     pub name: String,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub locked: bool,
     #[serde(default)]
     pub timing: RonaTiming,
     #[serde(default)]
@@ -333,6 +335,8 @@ pub struct Rona {
     pub repeat: Option<RepeatSpec>,
     #[serde(default)]
     pub style: RonaStyle,
+    #[serde(default, skip_serializing_if = "RonaAudio::is_default")]
+    pub audio: RonaAudio,
     #[serde(default)]
     pub anim: RonaAnimation,
     #[serde(default)]
@@ -359,11 +363,14 @@ impl Rona {
             id: Uuid::new_v4(),
             kind,
             name: name.into(),
+            visible: true,
+            locked: false,
             timing: RonaTiming::default(),
             placement: RonaPlacement::default(),
             layout: None,
             repeat: None,
             style: RonaStyle::default(),
+            audio: RonaAudio::default(),
             anim: RonaAnimation::default(),
             body,
             inputs: Vec::new(),

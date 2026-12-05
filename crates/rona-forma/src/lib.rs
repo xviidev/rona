@@ -1,4 +1,6 @@
-﻿pub use rona_core::{
+﻿pub mod import;
+pub use import::svg_to_rona;
+pub use rona_core::{
     new_circle_layer, new_element_layer, new_image_layer, new_page, new_polygon_layer,
     new_rect_layer, new_text_layer, node_bounds as layer_bounds, node_fill_hex as layer_fill_hex,
     node_stroke as layer_stroke, page_spec, set_node_fill_hex as set_layer_fill_hex,
@@ -221,16 +223,66 @@ impl FormaWorkspace {
     }
 
     pub fn selected_layer(&self) -> Option<&Rona> {
+        fn find_rec(nodes: &[Rona], id: Uuid) -> Option<&Rona> {
+            for n in nodes {
+                if n.id == id {
+                    return Some(n);
+                }
+                if let Some(hit) = find_rec(&n.children, id) {
+                    return Some(hit);
+                }
+            }
+            None
+        }
         let id = self.selected_layer_id?;
-        self.active_page()?.children.iter().find(|l| l.id == id)
+        find_rec(&self.active_page()?.children, id)
     }
 
     pub fn selected_layer_mut(&mut self) -> Option<&mut Rona> {
+        fn find_mut_rec(nodes: &mut [Rona], id: Uuid) -> Option<&mut Rona> {
+            for n in nodes {
+                if n.id == id {
+                    return Some(n);
+                }
+                if let Some(hit) = find_mut_rec(&mut n.children, id) {
+                    return Some(hit);
+                }
+            }
+            None
+        }
         let id = self.selected_layer_id?;
-        self.active_page_mut()?
-            .children
-            .iter_mut()
-            .find(|l| l.id == id)
+        find_mut_rec(&mut self.active_page_mut()?.children, id)
+    }
+
+    /// Memisahkan grup (`RonaKind::Group`) menjadi layer-layer terpisah pada halaman aktif.
+    pub fn ungroup_layer(&mut self, group_id: Uuid) -> bool {
+        let Some(page) = self.active_page_mut() else {
+            return false;
+        };
+        let Some(pos) = page.children.iter().position(|l| l.id == group_id) else {
+            return false;
+        };
+        if page.children[pos].children.is_empty() {
+            return false;
+        }
+        let grp = page.children.remove(pos);
+        let gx = grp.placement.x;
+        let gy = grp.placement.y;
+        let gsx = grp.placement.scale_x;
+        let gsy = grp.placement.scale_y;
+        let mut first_id = None;
+        for (offset, mut ch) in grp.children.into_iter().enumerate() {
+            ch.placement.x = gx + ch.placement.x * gsx;
+            ch.placement.y = gy + ch.placement.y * gsy;
+            ch.placement.scale_x *= gsx;
+            ch.placement.scale_y *= gsy;
+            if first_id.is_none() {
+                first_id = Some(ch.id);
+            }
+            page.children.insert(pos + offset, ch);
+        }
+        self.selected_layer_id = first_id;
+        true
     }
 
     pub fn duplicate_layer(&mut self, layer_id: Uuid) -> Option<Uuid> {
@@ -417,7 +469,7 @@ impl FormaWorkspace {
             return false;
         };
         if let Some(layer) = page.children.iter_mut().find(|l| l.id == layer_id) {
-            layer.timing.visible = !layer.timing.visible;
+            layer.visible = !layer.visible;
             true
         } else {
             false

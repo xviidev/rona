@@ -1,26 +1,78 @@
-use crate::components::color_picker::color_picker_field;
-use crate::components::input::{rich_text_spans_editor, spans_from_input_value};
-use crate::components::panel::{panel_content, panel_section};
 use crate::components::typography::font_family_picker;
+use crate::components::color_picker::color_picker_field;
+use crate::components::icons::Icon;
+use crate::components::input::{rich_text_spans_editor, spans_from_input_value};
+use crate::components::panel::{empty_state, panel_content};
 use crate::state::{FormaActions, MediaItemUi};
 use crate::theme;
-use crate::components::icons::Icon;
 use egui::{CornerRadius, Margin, RichText, Stroke, Vec2};
 use rona_core::{AssetKind, InputDef, InputKind};
+use rona_forma::FormaWorkspace;
 
-/// Pemilih aset media visual (kartu pratinjau + popover/grid thumbnail + filter jenis media + unggah file).
+enum PickerOutcome {
+    Selected(String),
+    PickFile,
+    PasteClipboard,
+}
+
+fn picker_icon_btn(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    active: bool,
+    tip: &str,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(24.0, 22.0), egui::Sense::click());
+    let hov = resp.hovered();
+    let fill = if active {
+        theme::FORMA_SURFACE
+    } else if hov {
+        theme::HOVER_SURFACE
+    } else {
+        theme::INPUT
+    };
+    let stroke = if active {
+        Stroke::new(1.0, theme::FORMA_INK)
+    } else if hov {
+        Stroke::new(1.0, theme::BORDER_HOVER)
+    } else {
+        Stroke::new(1.0, theme::BORDER)
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(theme::RADIUS_SM),
+        fill,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    let fg = if active {
+        theme::FORMA_INK
+    } else if hov {
+        egui::Color32::WHITE
+    } else {
+        theme::MUTED_FOREGROUND
+    };
+    icon.image(13.0, fg).paint_at(
+        ui,
+        egui::Rect::from_center_size(rect.center(), Vec2::splat(13.0)),
+    );
+    if hov {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.on_hover_text(tip)
+}
+
+/// Pemilih aset media visual: kartu ringkas dengan tombol ikon-only (Galeri, File, Tempel, Hapus)
+/// dan daftar aset bergaya list (identik dengan panel Aset).
 fn show_visual_asset_picker(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash + Copy + std::fmt::Debug,
     field_w: f32,
     cur_val: &str,
     media_items: &[MediaItemUi],
-) -> Option<String> {
-    let mut picked: Option<String> = None;
+) -> Option<PickerOutcome> {
+    let mut outcome: Option<PickerOutcome> = None;
     let open_id = ui.scope_id().with(("forma_asset_picker_open", id_salt));
-    let filter_id = ui.scope_id().with(("forma_asset_picker_filter", id_salt));
     let mut is_open = ui.ctx().data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
-    let mut filter_idx = ui.ctx().data(|d| d.get_temp::<u8>(filter_id).unwrap_or(0));
 
     let matched_item = media_items
         .iter()
@@ -39,7 +91,6 @@ fn show_visual_asset_picker(
             }
         });
 
-    // Kartu ringkas pratinjau media aktif
     egui::Frame::NONE
         .fill(theme::CARD)
         .stroke(Stroke::new(
@@ -75,14 +126,16 @@ fn show_visual_asset_picker(
                         egui::Rect::from_center_size(thumb_rect.center(), Vec2::splat(15.0));
                     ic.image(15.0, theme::MUTED_FOREGROUND).paint_at(ui, ic_rect);
                 }
-                if thumb_resp.on_hover_text("Buka galeri media").clicked() {
+                if thumb_resp.on_hover_text("Buka daftar aset").clicked() {
                     is_open = !is_open;
                 }
 
                 // Nama media
+                let btn_count = if cur_val.is_empty() { 3.0 } else { 4.0 };
+                let right_reserved = btn_count * 27.0 + 4.0;
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    let max_lbl_w = (ui.available_width() - 92.0).max(40.0);
+                    let max_lbl_w = (ui.available_width() - right_reserved).max(36.0);
                     let lbl_resp = ui.add_sized(
                         Vec2::new(max_lbl_w, 16.0),
                         egui::Label::new(
@@ -103,7 +156,7 @@ fn show_visual_asset_picker(
                     let sub_lbl = matched_item
                         .map(|m| m.meta.as_str())
                         .unwrap_or(if cur_val.is_empty() {
-                            "Klik Galeri atau Unggah"
+                            "Pilih, unggah, atau tempel"
                         } else {
                             "File lokal"
                         });
@@ -118,62 +171,44 @@ fn show_visual_asset_picker(
                     );
                 });
 
+                // Tombol aksi ikon-only (kanan ke kiri)
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
                     if !cur_val.is_empty()
-                        && ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("×").size(11.0).color(theme::MUTED_FOREGROUND),
-                                )
-                                .fill(theme::INPUT)
-                                .min_size(Vec2::new(20.0, 22.0)),
-                            )
-                            .on_hover_text("Kosongkan media")
-                            .clicked()
+                        && picker_icon_btn(ui, Icon::Close, false, "Kosongkan media").clicked()
                     {
-                        picked = Some(String::new());
+                        outcome = Some(PickerOutcome::Selected(String::new()));
                     }
-
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("File").size(10.0).color(theme::FOREGROUND),
-                            )
-                            .fill(theme::INPUT)
-                            .min_size(Vec2::new(32.0, 22.0)),
-                        )
-                        .on_hover_text("Pilih file langsung dari komputer")
+                    if picker_icon_btn(ui, Icon::Copy, false, "Tempel gambar dari clipboard")
                         .clicked()
                     {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .set_title("Pilih Gambar")
-                            .add_filter("Gambar", &["png", "jpg", "jpeg", "webp", "bmp"])
-                            .pick_file()
-                        {
-                            picked = Some(path.to_string_lossy().into_owned());
-                            is_open = false;
-                        }
+                        outcome = Some(PickerOutcome::PasteClipboard);
+                        is_open = false;
                     }
-
-                    let gal_resp = ui.add(
-                        egui::Button::new(
-                            RichText::new(if is_open { "Tutup" } else { "Galeri" })
-                                .size(10.0)
-                                .color(theme::FORMA_INK),
-                        )
-                        .fill(theme::FORMA_SURFACE)
-                        .stroke(Stroke::new(1.0, theme::FORMA_INK.gamma_multiply(0.45)))
-                        .min_size(Vec2::new(40.0, 22.0)),
-                    );
-                    if gal_resp.clicked() {
+                    if picker_icon_btn(ui, Icon::Folder, false, "Pilih file dari komputer")
+                        .clicked()
+                    {
+                        outcome = Some(PickerOutcome::PickFile);
+                        is_open = false;
+                    }
+                    if picker_icon_btn(
+                        ui,
+                        Icon::Layers,
+                        is_open,
+                        if is_open {
+                            "Tutup daftar aset"
+                        } else {
+                            "Pilih dari daftar aset proyek"
+                        },
+                    )
+                    .clicked()
+                    {
                         is_open = !is_open;
                     }
                 });
             });
 
             if is_open {
-                let _ = &mut filter_idx;
                 ui.add_space(6.0);
                 let filtered: Vec<&MediaItemUi> = media_items
                     .iter()
@@ -182,99 +217,122 @@ fn show_visual_asset_picker(
 
                 if filtered.is_empty() {
                     ui.label(
-                        RichText::new("Belum ada gambar di proyek. Klik File untuk memilih gambar dari disk.")
+                        RichText::new("Belum ada gambar di proyek. Klik ikon Folder atau Tempel.")
                             .size(10.0)
                             .color(theme::MUTED_FOREGROUND),
                     );
                 } else {
                     egui::ScrollArea::vertical()
-                        .id_salt(("forma_asset_grid", id_salt))
-                        .max_height(156.0)
+                        .id_salt(("forma_asset_list", id_salt))
+                        .max_height(176.0)
                         .show(ui, |ui| {
-                            let grid_w = (field_w - 22.0).max(116.0);
-                            let card_w = ((grid_w - 6.0) * 0.5).max(54.0);
-                            for row in filtered.chunks(2) {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    for item in row {
-                                        let id_str = item.id.to_string();
-                                        let is_sel = cur_val == id_str || cur_val == item.title;
-                                        let (rect, resp) = ui.allocate_exact_size(
-                                            Vec2::new(card_w, 64.0),
-                                            egui::Sense::click(),
-                                        );
-                                        ui.painter().rect(
-                                            rect,
-                                            CornerRadius::same(theme::RADIUS_SM),
-                                            if is_sel {
-                                                theme::FORMA_SURFACE
-                                            } else {
-                                                theme::INPUT
-                                            },
-                                            Stroke::new(
-                                                if is_sel { 1.5 } else { 1.0 },
-                                                if is_sel {
-                                                    theme::FORMA_INK
-                                                } else if resp.hovered() {
-                                                    theme::MUTED_FOREGROUND
-                                                } else {
-                                                    theme::BORDER
-                                                },
-                                            ),
-                                            egui::StrokeKind::Inside,
-                                        );
-                                        let img_rect = egui::Rect::from_min_max(
-                                            rect.min + Vec2::new(3.0, 3.0),
-                                            egui::Pos2::new(rect.max.x - 3.0, rect.max.y - 18.0),
-                                        );
-                                        if let Some(tex) = item.thumbnail.as_ref() {
-                                            let tex_size = tex.size_vec2();
-                                            let target_aspect = img_rect.width() / img_rect.height().max(1.0);
-                                            let src_aspect = (tex_size.x / tex_size.y.max(1.0)).max(0.01);
-                                            let uv = if src_aspect > target_aspect {
-                                                let w = target_aspect / src_aspect;
-                                                let x0 = (1.0 - w) * 0.5;
-                                                egui::Rect::from_min_max(egui::pos2(x0, 0.0), egui::pos2(x0 + w, 1.0))
-                                            } else {
-                                                let h = src_aspect / target_aspect;
-                                                let y0 = (1.0 - h) * 0.5;
-                                                egui::Rect::from_min_max(egui::pos2(0.0, y0), egui::pos2(1.0, y0 + h))
-                                            };
-                                            egui::Image::new((tex.id(), img_rect.size()))
-                                                .uv(uv)
-                                                .corner_radius(CornerRadius::same(3))
-                                                .paint_at(ui, img_rect);
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            let row_w = (field_w - 22.0).max(116.0);
+                            for item in filtered {
+                                let id_str = item.id.to_string();
+                                let is_sel = cur_val == id_str || cur_val == item.title;
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(row_w, 44.0),
+                                    egui::Sense::click(),
+                                );
+                                let hov = resp.hovered();
+                                ui.painter().rect(
+                                    rect,
+                                    CornerRadius::same(theme::RADIUS_SM),
+                                    if is_sel {
+                                        theme::FORMA_SURFACE
+                                    } else if hov {
+                                        theme::CARD_HOVER
+                                    } else {
+                                        theme::INPUT
+                                    },
+                                    Stroke::new(
+                                        if is_sel { 1.4 } else { 1.0 },
+                                        if is_sel {
+                                            theme::FORMA_INK
+                                        } else if hov {
+                                            theme::BORDER_HOVER
                                         } else {
-                                            let ic = match item.kind {
-                                                AssetKind::Video => Icon::Film,
-                                                AssetKind::Audio => Icon::Music,
-                                                _ => Icon::Scan,
-                                            };
-                                            let ic_r = egui::Rect::from_center_size(
-                                                img_rect.center(),
-                                                Vec2::splat(16.0),
-                                            );
-                                            ic.image(16.0, theme::MUTED_FOREGROUND)
-                                                .paint_at(ui, ic_r);
-                                        }
-                                        let lbl_rect = egui::Rect::from_min_max(
-                                            egui::Pos2::new(rect.min.x + 4.0, rect.max.y - 16.0),
-                                            egui::Pos2::new(rect.max.x - 4.0, rect.max.y - 2.0),
-                                        );
-                                        ui.painter_at(lbl_rect).text(
-                                            lbl_rect.left_center(),
-                                            egui::Align2::LEFT_CENTER,
-                                            &item.title,
-                                            egui::FontId::proportional(9.5),
-                                            theme::FOREGROUND,
-                                        );
-                                        if resp.on_hover_text(&item.title).clicked() {
-                                            picked = Some(id_str);
-                                            is_open = false;
-                                        }
-                                    }
-                                });
-                                ui.add_space(5.0);
+                                            theme::BORDER
+                                        },
+                                    ),
+                                    egui::StrokeKind::Inside,
+                                );
+
+                                // Thumbnail 34x34 di kiri baris
+                                let th_rect = egui::Rect::from_min_size(
+                                    rect.min + Vec2::new(5.0, 5.0),
+                                    Vec2::splat(34.0),
+                                );
+                                ui.painter().rect_filled(
+                                    th_rect,
+                                    CornerRadius::same(4),
+                                    theme::CARD,
+                                );
+                                if let Some(tex) = item.thumbnail.as_ref() {
+                                    let tex_size = tex.size_vec2();
+                                    let src_aspect = (tex_size.x / tex_size.y.max(1.0)).max(0.01);
+                                    let uv = if src_aspect > 1.0 {
+                                        let w = 1.0 / src_aspect;
+                                        let x0 = (1.0 - w) * 0.5;
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(x0, 0.0),
+                                            egui::pos2(x0 + w, 1.0),
+                                        )
+                                    } else {
+                                        let h = src_aspect;
+                                        let y0 = (1.0 - h) * 0.5;
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(0.0, y0),
+                                            egui::pos2(1.0, y0 + h),
+                                        )
+                                    };
+                                    egui::Image::new((tex.id(), th_rect.size()))
+                                        .uv(uv)
+                                        .corner_radius(CornerRadius::same(4))
+                                        .paint_at(ui, th_rect);
+                                } else {
+                                    let ic_r = egui::Rect::from_center_size(
+                                        th_rect.center(),
+                                        Vec2::splat(15.0),
+                                    );
+                                    Icon::Scan
+                                        .image(15.0, theme::MUTED_FOREGROUND)
+                                        .paint_at(ui, ic_r);
+                                }
+
+                                // Judul + metadata
+                                let txt_rect = egui::Rect::from_min_max(
+                                    egui::Pos2::new(th_rect.max.x + 8.0, rect.min.y + 4.0),
+                                    egui::Pos2::new(rect.max.x - 8.0, rect.max.y - 4.0),
+                                );
+                                let p_txt = ui.painter_at(txt_rect);
+                                p_txt.text(
+                                    egui::Pos2::new(txt_rect.min.x, txt_rect.min.y + 10.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    &item.title,
+                                    egui::FontId::proportional(11.0),
+                                    if is_sel {
+                                        theme::FORMA_INK
+                                    } else {
+                                        theme::FOREGROUND
+                                    },
+                                );
+                                p_txt.text(
+                                    egui::Pos2::new(txt_rect.min.x, txt_rect.min.y + 26.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    &item.meta,
+                                    egui::FontId::proportional(9.5),
+                                    theme::MUTED_FOREGROUND,
+                                );
+
+                                if hov {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if resp.on_hover_text(&item.title).clicked() {
+                                    outcome = Some(PickerOutcome::Selected(id_str));
+                                    is_open = false;
+                                }
                             }
                         });
                 }
@@ -283,11 +341,9 @@ fn show_visual_asset_picker(
 
     ui.ctx().data_mut(|d| {
         d.insert_temp(open_id, is_open);
-        d.insert_temp(filter_id, filter_idx);
     });
-    picked
+    outcome
 }
-use rona_forma::{page_spec, FormaWorkspace, CANVAS_PRESETS};
 
 pub fn show(
     ui: &mut egui::Ui,
@@ -298,10 +354,8 @@ pub fn show(
     let Some(page) = workspace.active_page() else {
         return;
     };
-    let (pw, ph, bg_hex) = page_spec(page);
 
     panel_content(ui, ("forma_content_scroll", page.id), |ui, avail_w| {
-        // 1. Auto-Generated Data Form Panel from `InputDef` (active page + workspace root + virtual script inputs)
         let mut script_declared =
             rona_core::extract_script_declared_inputs(page, workspace.root.script.as_deref());
         for def in &mut script_declared {
@@ -326,104 +380,30 @@ pub fn show(
             }
         }
 
-        if !all_inputs.is_empty() {
-            let eff_inputs = workspace.effective_inputs();
-            let mut group_order: Vec<&str> = Vec::new();
-            for inp in &all_inputs {
-                let g = inp
-                    .group
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("Data Template");
-                if !group_order.contains(&g) {
-                    group_order.push(g);
-                }
-            }
-
-            for group_name in group_order {
-                panel_section(
-                    ui,
-                    ("forma_inp_grp", group_name),
-                    group_name,
-                    true,
-                    |_| {},
-                    |ui| {
-                        for inp in all_inputs.iter().copied().filter(|i| {
-                            i.group
-                                .as_deref()
-                                .filter(|s| !s.trim().is_empty())
-                                .unwrap_or("Data Template")
-                                == group_name
-                        }) {
-                            let cur_val = eff_inputs
-                                .get(&inp.key)
-                                .unwrap_or(&inp.default_value);
-                            render_input_control(
-                                ui,
-                                avail_w + 28.0,
-                                workspace,
-                                media_items,
-                                inp,
-                                cur_val,
-                                actions,
-                            );
-                        }
-                    },
-                );
-            }
+        if all_inputs.is_empty() {
+            empty_state(
+                ui,
+                avail_w,
+                "Belum Ada Konten",
+                Some("Pilih template atau deklarasikan rona.input(...) di Skrip untuk mengisi konten di sini."),
+            );
+            return;
         }
 
-        // 2. Pengaturan Halaman (Warna Latar & Preset Ukuran Kanvas)
-        panel_section(
-            ui,
-            (page.id, "forma_content_page_spec"),
-            "Pengaturan Halaman",
-            true,
-            |_| {},
-            |ui| {
-                if let Some(picked_bg) =
-                    color_picker_field(ui, "forma_page_bg", "Warna Latar", bg_hex)
-                {
-                    actions.set_page_spec = Some((pw, ph, picked_bg));
-                }
-
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("Preset Ukuran Kanvas")
-                        .size(11.5)
-                        .color(theme::MUTED_FOREGROUND),
-                );
-                for &(label, w, h) in CANVAS_PRESETS {
-                    let active = w == pw && h == ph;
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new(label).size(11.5).color(if active {
-                                theme::FORMA_INK
-                            } else {
-                                theme::FOREGROUND
-                            }))
-                            .fill(if active {
-                                theme::FORMA_SURFACE
-                            } else {
-                                theme::INPUT
-                            })
-                            .stroke(Stroke::new(
-                                1.0,
-                                if active {
-                                    theme::FORMA_INK
-                                } else {
-                                    theme::BORDER
-                                },
-                            ))
-                            .min_size(Vec2::new(avail_w, 28.0)),
-                        )
-                        .clicked()
-                    {
-                        actions.set_page_spec = Some((w, h, bg_hex.to_string()));
-                    }
-                }
-            },
-        );
+        let eff_inputs = workspace.effective_inputs();
+        ui.spacing_mut().item_spacing.y = 10.0;
+        for inp in all_inputs {
+            let cur_val = eff_inputs.get(&inp.key).unwrap_or(&inp.default_value);
+            render_input_control(
+                ui,
+                avail_w + 28.0,
+                workspace,
+                media_items,
+                inp,
+                cur_val,
+                actions,
+            );
+        }
     });
 }
 
@@ -561,17 +541,26 @@ pub(crate) fn render_input_control(
         InputKind::Asset => {
             show_label(ui);
             let cur_s = cur_val.as_str().unwrap_or("");
-            if let Some(new_val) = show_visual_asset_picker(
+            match show_visual_asset_picker(
                 ui,
                 ("forma_inp_asset", inp.key.as_str()),
                 field_w,
                 cur_s,
                 media_items,
             ) {
-                actions.set_forma_input = Some((
-                    inp.key.clone(),
-                    serde_json::Value::String(new_val),
-                ));
+                Some(PickerOutcome::Selected(new_val)) => {
+                    actions.set_forma_input = Some((
+                        inp.key.clone(),
+                        serde_json::Value::String(new_val),
+                    ));
+                }
+                Some(PickerOutcome::PickFile) => {
+                    actions.pick_input_image = Some(inp.key.clone());
+                }
+                Some(PickerOutcome::PasteClipboard) => {
+                    actions.paste_input_image = Some(inp.key.clone());
+                }
+                None => {}
             }
         }
         InputKind::Font => {
@@ -683,15 +672,44 @@ pub(crate) fn render_input_control(
                                             .color(theme::MUTED_FOREGROUND),
                                     );
                                     let cur_p = entry.as_str().unwrap_or("");
-                                    if let Some(new_val) = show_visual_asset_picker(
+                                    match show_visual_asset_picker(
                                         ui,
                                         ("forma_list_asset", inp.key.as_str(), idx, field.key.as_str()),
                                         (field_w - 14.0).max(120.0),
                                         cur_p,
                                         media_items,
                                     ) {
-                                        *entry = serde_json::Value::String(new_val);
-                                        list_changed = true;
+                                        Some(PickerOutcome::Selected(new_val)) => {
+                                            *entry = serde_json::Value::String(new_val);
+                                            list_changed = true;
+                                        }
+                                        Some(PickerOutcome::PasteClipboard) => {
+                                            if let Ok(
+                                                crate::components::clipboard_media::ClipboardMediaPayload::ImageFile(p),
+                                            ) = crate::components::clipboard_media::read_clipboard_media()
+                                            {
+                                                *entry = serde_json::Value::String(
+                                                    p.to_string_lossy().into_owned(),
+                                                );
+                                                list_changed = true;
+                                            }
+                                        }
+                                        Some(PickerOutcome::PickFile) => {
+                                            if let Some(path) = rfd::FileDialog::new()
+                                                .set_title("Pilih Gambar")
+                                                .add_filter(
+                                                    "Gambar",
+                                                    &["png", "jpg", "jpeg", "webp", "bmp"],
+                                                )
+                                                .pick_file()
+                                            {
+                                                *entry = serde_json::Value::String(
+                                                    path.to_string_lossy().into_owned(),
+                                                );
+                                                list_changed = true;
+                                            }
+                                        }
+                                        None => {}
                                     }
                                 }
                                 _ => {

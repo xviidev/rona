@@ -106,26 +106,31 @@ fn regular_polygon_points(center: Pos2, radius: f32, sides: u32) -> Vec<Pos2> {
 }
 
 pub fn show(ui: &mut egui::Ui, ui_state: &mut FormaUiState, actions: &mut FormaActions) {
-    let is_pen = ui_state.active_tool == FormaCanvasTool::Pen;
     panel_header(ui, |ui| {
-        let w = ui.available_width();
-        let lbl = if is_pen {
-            "Pen Tool Aktif (P) — Selesai"
-        } else {
-            "Gambar Path dengan Pen Tool (P)"
-        };
-        if full_width_button(ui, Some(Icon::PenTool), lbl, is_pen, w, 32.0).clicked() {
-            if is_pen {
-                ui_state.active_tool = FormaCanvasTool::Select;
-                ui_state.pen_nodes.clear();
-                ui_state.pen_redo_nodes.clear();
-            } else {
-                ui_state.active_tool = FormaCanvasTool::Pen;
-                ui_state.pen_nodes.clear();
-                ui_state.pen_redo_nodes.clear();
-                actions.deselect_layer = true;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let paste_w = 34.0;
+            let main_w = (ui.available_width() - paste_w - 6.0).max(80.0);
+            if full_width_button(
+                ui,
+                Some(Icon::Upload),
+                "Impor SVG",
+                true,
+                main_w,
+                32.0,
+            )
+            .on_hover_text("Impor file .svg menjadi shape asli dalam grup")
+            .clicked()
+            {
+                actions.import_vector_file = true;
             }
-        }
+            if full_width_button(ui, Some(Icon::Copy), "", false, paste_w, 32.0)
+                .on_hover_text("Tempel SVG dari clipboard menjadi shape dalam grup")
+                .clicked()
+            {
+                actions.paste_vector_clipboard = true;
+            }
+        });
     });
 
     panel_content(ui, "forma_shapes_scroll", |ui, avail_w| {

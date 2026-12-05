@@ -321,7 +321,7 @@ pub(super) fn show(
         true,
         |_| {},
         |ui| {
-            let mut eq = clip.style.audio_eq;
+            let mut eq = clip.audio.eq;
             let mut eq_changed = false;
             if stacked_slider_row(ui, "Gain", &mut eq.gain_db, -18.0..=18.0, " dB", 1) {
                 eq_changed = true;

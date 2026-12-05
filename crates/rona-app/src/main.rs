@@ -393,16 +393,15 @@ impl RonaApp {
 
     fn collect_active_overlay_video_clips(&self, time: f64) -> Vec<(Uuid, Uuid, f64, f64)> {
         let mut out = Vec::new();
-        let any_track_solo = self.workspace.root.children.iter().any(|t| t.timing.solo);
         for track in &self.workspace.root.children {
             if rona_reel::track_kind(track) == rona_reel::TrackKind::Video {
                 continue;
             }
-            if !track.timing.visible || (any_track_solo && !track.timing.solo) {
+            if !track.visible {
                 continue;
             }
             for clip in &track.children {
-                if !clip.timing.visible {
+                if !clip.visible {
                     continue;
                 }
                 if matches!(clip.body, rona_core::RonaBody::Video { .. })
@@ -434,7 +433,7 @@ impl RonaApp {
             if asset.kind != AssetKind::Video {
                 continue;
             }
-            let path = asset.playback_path(self.reel_ui.proxy_mode).to_path_buf();
+            let path = asset.source_path.clone();
             let bucket = (src_time * fps as f64).round() as i64;
             let streaming = self.workspace.is_playing && self.preview_worker.streams.contains_key(&clip_id);
             let hit = if streaming {
@@ -483,14 +482,14 @@ impl RonaApp {
                     let hit = if streaming {
                         self.preview_worker
                             .cache
-                            .get_nearest_within(asset.playback_path(self.reel_ui.proxy_mode), bucket, pw, ph, PLAYBACK_STALE_BUCKETS)
+                            .get_nearest_within(&asset.source_path, bucket, pw, ph, PLAYBACK_STALE_BUCKETS)
                     } else {
                         self.preview_worker
                             .cache
-                            .get_nearest_within(asset.playback_path(self.reel_ui.proxy_mode), bucket, pw, ph, 1)
+                            .get_nearest_within(&asset.source_path, bucket, pw, ph, 1)
                             .or_else(|| {
                                 self.preview_worker
-                                    .request_for_slot(asset.playback_path(self.reel_ui.proxy_mode), req_t, fps, pw, ph, true)
+                                    .request_for_slot(&asset.source_path, req_t, fps, pw, ph, true)
                             })
                     };
                     if let Some((hit_b, cached)) = hit {
@@ -806,10 +805,10 @@ impl RonaApp {
         if self.workspace.is_playing {
             let mut wanted = Vec::with_capacity(2);
             if let Some((cid, ref asset, st, true)) = slot_a {
-                wanted.push((cid, asset.playback_path(self.reel_ui.proxy_mode).to_path_buf(), st, rona_reel::clip_speed(&ca)));
+                wanted.push((cid, asset.source_path.clone(), st, rona_reel::clip_speed(&ca)));
             }
             if let Some((cid, ref asset, st, true)) = slot_b {
-                wanted.push((cid, asset.playback_path(self.reel_ui.proxy_mode).to_path_buf(), st, rona_reel::clip_speed(&cb)));
+                wanted.push((cid, asset.source_path.clone(), st, rona_reel::clip_speed(&cb)));
             }
             self.preview_worker.sync_streams(ctx, &wanted, fps, pw, ph);
         }
@@ -824,9 +823,9 @@ impl RonaApp {
             if streaming {
                 worker
                     .cache
-                    .get_nearest(asset.playback_path(self.reel_ui.proxy_mode), bucket, pw, ph)
+                    .get_nearest(&asset.source_path, bucket, pw, ph)
             } else {
-                worker.request_for_slot(asset.playback_path(self.reel_ui.proxy_mode), *src_t, fps, pw, ph, true)
+                worker.request_for_slot(&asset.source_path, *src_t, fps, pw, ph, true)
             }
         };
 
@@ -1306,7 +1305,7 @@ impl RonaApp {
                             if ov_asset.kind == AssetKind::Video {
                                 ov_wanted.push((
                                     ov_cid,
-                                    ov_asset.playback_path(self.reel_ui.proxy_mode).to_path_buf(),
+                                    ov_asset.source_path.clone(),
                                     ov_st,
                                     ov_spd,
                                 ));
@@ -1327,7 +1326,7 @@ impl RonaApp {
                         if let Some(asset) = self.assets.get(&asset_id).cloned() {
                             if asset.kind == AssetKind::Video && !rona_reel::clip_reversed(clip) {
                                 let spd = rona_reel::clip_speed(clip);
-                                let mut wanted = vec![(clip.id, asset.playback_path(self.reel_ui.proxy_mode).to_path_buf(), src_time, spd)];
+                                let mut wanted = vec![(clip.id, asset.source_path.clone(), src_time, spd)];
                                 // Pre-warm stream klip berikutnya saat mendekati transisi/cut
                                 if let Some(track) = self.workspace.primary_video_track_idx().and_then(|i| self.workspace.track(i)) {
                                     let cur_end = clip.timing.start + rona_reel::clip_duration(clip);
@@ -1344,7 +1343,7 @@ impl RonaApp {
                                                     if nasset.kind == AssetKind::Video {
                                                         wanted.push((
                                                             next_clip.id,
-                                                            nasset.playback_path(self.reel_ui.proxy_mode).to_path_buf(),
+                                                            nasset.source_path.clone(),
                                                             rona_reel::clip_in_point(next_clip).max(0.0),
                                                             rona_reel::clip_speed(next_clip),
                                                         ));
@@ -1359,7 +1358,7 @@ impl RonaApp {
                                         if ov_asset.kind == AssetKind::Video {
                                             wanted.push((
                                                 ov_cid,
-                                                ov_asset.playback_path(self.reel_ui.proxy_mode).to_path_buf(),
+                                                ov_asset.source_path.clone(),
                                                 ov_st,
                                                 ov_spd,
                                             ));
@@ -1373,7 +1372,7 @@ impl RonaApp {
                                 if let Some((b_hit, cached)) = self
                                     .preview_worker
                                     .cache
-                                    .get_nearest(asset.playback_path(self.reel_ui.proxy_mode), bucket, pw, ph)
+                                    .get_nearest(&asset.source_path, bucket, pw, ph)
                                 {
                                     let clip_owned = clip.clone();
                                     self.apply_cached_frame_to_preview(
@@ -1394,7 +1393,7 @@ impl RonaApp {
                                 let req_t = if asset.kind == AssetKind::Image { 0.0 } else { src_time };
                                 if let Some((b_hit, bytes)) = self
                                     .preview_worker
-                                    .request_for_slot(asset.playback_path(self.reel_ui.proxy_mode), req_t, fps, pw, ph, true)
+                                    .request_for_slot(&asset.source_path, req_t, fps, pw, ph, true)
                                 {
                                     let clip_owned = clip.clone();
                                     self.apply_cached_frame_to_preview(
@@ -1446,6 +1445,98 @@ impl RonaApp {
         }
         if actions.import_media {
             self.import_forma_images(ctx);
+        }
+        if actions.paste_media {
+            match crate::components::clipboard_media::read_clipboard_media() {
+                Ok(crate::components::clipboard_media::ClipboardMediaPayload::ImageFile(p)) => {
+                    self.start_media_import(ctx, vec![p]);
+                }
+                Ok(crate::components::clipboard_media::ClipboardMediaPayload::Svg(svg)) => {
+                    match rona_forma::svg_to_rona(&svg, "Tempelan SVG") {
+                        Ok(node) => {
+                            self.forma_workspace.push_undo_labeled("Tempel SVG");
+                            self.forma_workspace.add_layer(node);
+                            self.status_text = "SVG dari clipboard berhasil ditambahkan ke kanvas.".into();
+                        }
+                        Err(e) => self.status_text = e,
+                    }
+                }
+                Ok(_) => {
+                    self.status_text = "Clipboard tidak berisi gambar untuk Forma.".into();
+                }
+                Err(e) => self.status_text = e,
+            }
+        }
+        if let Some(key) = actions.pick_input_image {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("Pilih Gambar")
+                .add_filter("Gambar", &["png", "jpg", "jpeg", "webp", "bmp"])
+                .pick_file()
+            {
+                let path_str = path.to_string_lossy().into_owned();
+                self.start_media_import(ctx, vec![path]);
+                self.forma_workspace.push_undo_labeled("Ubah Gambar Konten");
+                self.forma_workspace
+                    .set_input_value(key, serde_json::Value::String(path_str));
+            }
+        }
+        if let Some(key) = actions.paste_input_image {
+            match crate::components::clipboard_media::read_clipboard_media() {
+                Ok(crate::components::clipboard_media::ClipboardMediaPayload::ImageFile(path)) => {
+                    let path_str = path.to_string_lossy().into_owned();
+                    self.start_media_import(ctx, vec![path]);
+                    self.forma_workspace.push_undo_labeled("Tempel Gambar Konten");
+                    self.forma_workspace
+                        .set_input_value(key, serde_json::Value::String(path_str));
+                    self.status_text = "Gambar dari clipboard berhasil ditempel.".into();
+                }
+                Ok(_) => {
+                    self.status_text = "Clipboard tidak berisi gambar raster.".into();
+                }
+                Err(e) => self.status_text = e,
+            }
+        }
+        if actions.import_vector_file {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("Impor SVG ke Bentuk Forma")
+                .add_filter("SVG", &["svg"])
+                .pick_file()
+            {
+                let stem = crate::components::clipboard_media::clipboard_file_stem(&path);
+                match std::fs::read_to_string(&path) {
+                    Ok(content) => match rona_forma::svg_to_rona(&content, stem) {
+                        Ok(node) => {
+                            self.forma_workspace.push_undo_labeled("Impor SVG");
+                            self.forma_workspace.add_layer(node);
+                            self.status_text = format!("SVG berhasil diimpor: {}", path.display());
+                        }
+                        Err(e) => self.status_text = e,
+                    },
+                    Err(e) => self.status_text = format!("Gagal membaca file SVG: {e}"),
+                }
+            }
+        }
+        if actions.paste_vector_clipboard {
+            match crate::components::clipboard_media::read_clipboard_media() {
+                Ok(crate::components::clipboard_media::ClipboardMediaPayload::Svg(svg)) => {
+                    match rona_forma::svg_to_rona(&svg, "Tempelan SVG") {
+                        Ok(node) => {
+                            self.forma_workspace.push_undo_labeled("Tempel SVG");
+                            self.forma_workspace.add_layer(node);
+                            self.status_text = "SVG dari clipboard berhasil diimpor ke kanvas.".into();
+                        }
+                        Err(e) => self.status_text = e,
+                    }
+                }
+                Ok(crate::components::clipboard_media::ClipboardMediaPayload::ImageFile(p)) => {
+                    self.start_media_import(ctx, vec![p]);
+                    self.status_text = "Gambar dari clipboard ditambahkan ke Aset.".into();
+                }
+                Ok(_) => {
+                    self.status_text = "Clipboard tidak berisi SVG.".into();
+                }
+                Err(e) => self.status_text = e,
+            }
         }
         if let Some((name, w, h, hex, rad)) = actions.add_rect {
             self.forma_workspace.push_undo_labeled("Tambah Bentuk");
@@ -1625,6 +1716,10 @@ impl RonaApp {
                     layer.placement.rotation_deg = 0.0;
                 }
             }
+        }
+        if let Some(gid) = actions.ungroup_layer {
+            self.forma_workspace.push_undo_labeled("Pisahkan Grup");
+            self.forma_workspace.ungroup_layer(gid);
         }
         if let Some(lid) = actions.duplicate_layer {
             self.forma_workspace.push_undo_labeled("Gandakan Lapisan");
@@ -1847,8 +1942,8 @@ impl RonaApp {
             if let Some(page) = self.forma_workspace.active_page_mut() {
                 if let Some(layer) = page.children.iter_mut().find(|l| l.id == lid) {
                     layer.name = name;
-                    layer.timing.visible = visible;
-                    layer.timing.locked = locked;
+                    layer.visible = visible;
+                    layer.locked = locked;
                 }
             }
         }
@@ -2285,11 +2380,10 @@ impl eframe::App for RonaApp {
         }
 
         // Publikasikan peta path aset & buffer preview aktif ke egui::Context agar monitor & canvas Forma selalu sinkron
-        let use_proxy = self.reel_ui.proxy_mode;
         let asset_paths_arc: Arc<HashMap<Uuid, PathBuf>> = Arc::new(
             self.assets
                 .iter()
-                .map(|(id, asset)| (*id, asset.playback_path(use_proxy).to_path_buf()))
+                .map(|(id, asset)| (*id, asset.source_path.clone()))
                 .collect(),
         );
         ctx.data_mut(|d| {

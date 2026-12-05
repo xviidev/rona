@@ -52,7 +52,7 @@ pub use style::{
 };
 pub use tree::{
     CanvasBackground, CanvasSpec, FontSpec, LayoutAlign, LayoutDirection, LayoutSpec, RepeatSpec,
-    Rona, RonaKind, RonaPlacement, RonaTiming,
+    Rona, RonaAudio, RonaKind, RonaPlacement, RonaTiming,
 };
 
 use serde::{Deserialize, Serialize};

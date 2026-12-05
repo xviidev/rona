@@ -27,10 +27,22 @@ pub fn show(
 
     if tab == 0 {
         panel_header(ui, |ui| {
-            let w = ui.available_width();
-            if full_width_button(ui, Some(Icon::Upload), "Impor Gambar", true, w, 32.0).clicked() {
-                actions.import_media = true;
-            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let paste_w = 34.0;
+                let main_w = (ui.available_width() - paste_w - 6.0).max(80.0);
+                if full_width_button(ui, Some(Icon::Upload), "Impor Gambar", true, main_w, 32.0)
+                    .clicked()
+                {
+                    actions.import_media = true;
+                }
+                if full_width_button(ui, Some(Icon::Copy), "", false, paste_w, 32.0)
+                    .on_hover_text("Tempel gambar atau SVG dari clipboard")
+                    .clicked()
+                {
+                    actions.paste_media = true;
+                }
+            });
         });
 
         panel_content(ui, "forma_assets_imgs_scroll", |ui, avail_w| {

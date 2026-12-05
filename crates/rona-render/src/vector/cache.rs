@@ -378,6 +378,11 @@ impl VectorCache {
 
         let resized = if rw == sw && rh == sh {
             img.to_rgba8()
+        } else if sw > rw.saturating_mul(2) && sh > rh.saturating_mul(2) {
+            let mid_w = (rw.saturating_mul(2)).min(sw);
+            let mid_h = (rh.saturating_mul(2)).min(sh);
+            let pre = image::imageops::resize(img, mid_w, mid_h, image::imageops::FilterType::Nearest);
+            image::imageops::resize(&pre, rw, rh, image::imageops::FilterType::Triangle)
         } else {
             image::imageops::resize(img, rw, rh, image::imageops::FilterType::Triangle)
         };

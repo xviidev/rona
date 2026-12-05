@@ -486,7 +486,7 @@ fn rona_node_to_script_json(node: &Rona) -> Value {
         obj.entry("width".to_string()).or_insert_with(|| Value::from(bw));
         obj.entry("height".to_string()).or_insert_with(|| Value::from(bh));
         obj.entry("visible".to_string())
-            .or_insert_with(|| Value::from(node.timing.visible));
+            .or_insert_with(|| Value::from(node.visible));
         obj.entry("opacity".to_string())
             .or_insert_with(|| Value::from(node.style.opacity as f64));
     }
@@ -3983,12 +3983,12 @@ pub(crate) fn apply_tree_mutations(root: &mut Rona, muts: &ScriptTreeMutations) 
         let max_z = root
             .children
             .iter()
-            .map(|c| c.timing.z_index)
+            .map(|c| c.placement.z_index)
             .max()
             .unwrap_or(0);
         for mut n in muts.added_nodes.iter().cloned() {
-            if n.timing.z_index == 0 && max_z > 0 {
-                n.timing.z_index = max_z + 10;
+            if n.placement.z_index == 0 && max_z > 0 {
+                n.placement.z_index = max_z + 10;
             }
             root.children.push(n);
         }

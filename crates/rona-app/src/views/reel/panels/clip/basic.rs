@@ -475,9 +475,9 @@ pub(super) fn show(
                         t_idx,
                         clip.id,
                         clip.name.clone(),
-                        clip.timing.visible,
-                        clip.timing.locked,
-                        clip.timing.solo,
+                        clip.visible,
+                        clip.locked,
+                        false,
                         fit_opt,
                         loop_opt,
                     ));

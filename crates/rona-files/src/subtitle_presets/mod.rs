@@ -223,7 +223,6 @@ fn make_subtitle_template(
     root.timing = RonaTiming {
         start: 0.0,
         duration: Some(3.0),
-        visible: true,
         ..Default::default()
     };
     root.placement = RonaPlacement {
