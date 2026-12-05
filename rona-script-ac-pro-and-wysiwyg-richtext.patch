@@ -1,0 +1,733 @@
+From 16dfd751f26ca7b28f1e93e9cf6efebd2784f7bb Mon Sep 17 00:00:00 2001
+From: Rona Dev <dev@rona.local>
+Date: Sat, 5 Dec 2026 00:20:10 +0000
+Subject: [PATCH] feat(dsl,app): rich context-aware autocomplete (rona.add,
+ ease, media, input spec, local vars/fns), hover-safe keyboard nav, Rona
+ Script text helpers, and WYSIWYG rich text
+
+---
+ crates/rona-app/src/components/input.rs       | 319 +++++++++++++-----
+ .../rona-app/src/components/script_editor.rs  | 216 +++++++++++-
+ crates/rona-core/src/script.rs                |  85 +++++
+ 3 files changed, 541 insertions(+), 79 deletions(-)
+
+diff --git a/crates/rona-app/src/components/input.rs b/crates/rona-app/src/components/input.rs
+index 23d9645..25590b1 100644
+--- a/crates/rona-app/src/components/input.rs
++++ b/crates/rona-app/src/components/input.rs
+@@ -529,6 +529,240 @@ pub fn segmented_group(
+ /// Editor rich text berbasis Markdown standar (`**bold**`, `*italic*`, `__u__`, `~~s~~`, `==highlight==`,
+ /// list `- ` / `1. `) dan tag warna (`[color=#HEX]...[/color]`), dengan tombol toolbar Lucide
+ /// yang hanya aktif sesuai `features`.
++
++fn parse_hex_color32_opt(hex: &str) -> Option<Color32> {
++    let rgba = rona_core::parse_hex_rgba(hex)?;
++    Some(Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3]))
++}
++
++/// Layouter WYSIWYG untuk Rich Text di egui:
++/// merender teks tebal, miring, garis bawah, coret, sorotan, warna, dan ekspresi `{{...}}`
++/// secara visual langsung di dalam TextEdit sambil menyembunyikan simbol markup
++/// (mempertahankan 1:1 indeks karakter agar kursor & seleksi tetap presisi).
++fn layout_wysiwyg_rich_text(
++    ctx: &egui::Context,
++    text: &str,
++    wrap_width: f32,
++) -> egui::text::LayoutJob {
++    use egui::text::{LayoutJob, TextFormat};
++    let mut job = LayoutJob::default();
++    job.wrap.max_width = wrap_width;
++
++    let normal_fam = egui::FontFamily::Proportional;
++    let bold_fam = theme::resolve_text_font_family(ctx, "Inter", true);
++    let base_size = 12.5_f32;
++    let hidden_fmt = TextFormat {
++        font_id: egui::FontId::new(0.5, normal_fam.clone()),
++        color: Color32::TRANSPARENT,
++        ..Default::default()
++    };
++
++    let mut bold = false;
++    let mut italic = false;
++    let mut underline = false;
++    let mut strike = false;
++    let mut highlight = false;
++    let mut color_stack: Vec<Color32> = Vec::new();
++
++    let make_fmt = |bold: bool,
++                    italic: bool,
++                    underline: bool,
++                    strike: bool,
++                    highlight: bool,
++                    col_opt: Option<Color32>|
++     -> TextFormat {
++        let col = col_opt.unwrap_or(if bold { Color32::WHITE } else { theme::FOREGROUND });
++        TextFormat {
++            font_id: egui::FontId::new(
++                base_size,
++                if bold { bold_fam.clone() } else { normal_fam.clone() },
++            ),
++            color: col,
++            italics: italic,
++            underline: if underline {
++                Stroke::new(1.0, col)
++            } else {
++                Stroke::NONE
++            },
++            strikethrough: if strike {
++                Stroke::new(1.0, col)
++            } else {
++                Stroke::NONE
++            },
++            background: if highlight {
++                Color32::from_rgba_unmultiplied(0xF5, 0x9E, 0x0B, 72)
++            } else {
++                Color32::TRANSPARENT
++            },
++            ..Default::default()
++        }
++    };
++
++    let bytes = text.as_bytes();
++    let mut i = 0usize;
++    let mut plain_start = 0usize;
++
++    let flush_plain = |job: &mut LayoutJob,
++                       s: usize,
++                       e: usize,
++                       bold: bool,
++                       italic: bool,
++                       underline: bool,
++                       strike: bool,
++                       highlight: bool,
++                       col_opt: Option<Color32>| {
++        if e > s {
++            job.append(
++                &text[s..e],
++                0.0,
++                make_fmt(bold, italic, underline, strike, highlight, col_opt),
++            );
++        }
++    };
++
++    while i < bytes.len() {
++        let rest = &text[i..];
++
++        // Ekspresi Rona Script `{{...}}` — tampilkan sebagai chip teks cyan yang rapi
++        if rest.starts_with("{{") {
++            if let Some(end_rel) = rest[2..].find("}}") {
++                flush_plain(
++                    &mut job,
++                    plain_start,
++                    i,
++                    bold,
++                    italic,
++                    underline,
++                    strike,
++                    highlight,
++                    color_stack.last().copied(),
++                );
++                let end = i + 2 + end_rel + 2;
++                let expr_fmt = TextFormat {
++                    font_id: egui::FontId::monospace(11.5),
++                    color: Color32::from_rgb(0x56, 0xB6, 0xC2),
++                    background: Color32::from_rgba_unmultiplied(0x56, 0xB6, 0xC2, 28),
++                    ..Default::default()
++                };
++                job.append(&text[i..end], 0.0, expr_fmt);
++                i = end;
++                plain_start = i;
++                continue;
++            }
++        }
++
++        // `[color=#HEX]` & `[/color]`
++        if rest.starts_with("[color=") {
++            if let Some(br) = rest.find(']') {
++                let hex = &rest[7..br];
++                if let Some(col) = parse_hex_color32_opt(hex) {
++                    if rest[br + 1..].contains("[/color]") {
++                        flush_plain(
++                            &mut job,
++                            plain_start,
++                            i,
++                            bold,
++                            italic,
++                            underline,
++                            strike,
++                            highlight,
++                            color_stack.last().copied(),
++                        );
++                        job.append(&text[i..i + br + 1], 0.0, hidden_fmt.clone());
++                        color_stack.push(col);
++                        i += br + 1;
++                        plain_start = i;
++                        continue;
++                    }
++                }
++            }
++        }
++        if rest.starts_with("[/color]") && !color_stack.is_empty() {
++            flush_plain(
++                &mut job,
++                plain_start,
++                i,
++                bold,
++                italic,
++                underline,
++                strike,
++                highlight,
++                color_stack.last().copied(),
++            );
++            job.append(&text[i..i + 8], 0.0, hidden_fmt.clone());
++            color_stack.pop();
++            i += 8;
++            plain_start = i;
++            continue;
++        }
++
++        // Delimiter 2 karakter: **, __, ~~, ==
++        let mut matched_delim: Option<(usize, &str)> = None;
++        for d in ["**", "__", "~~", "=="] {
++            if rest.starts_with(d) {
++                let is_open = match d {
++                    "**" => bold,
++                    "__" => underline,
++                    "~~" => strike,
++                    "==" => highlight,
++                    _ => false,
++                };
++                if is_open || rest[2..].contains(d) {
++                    matched_delim = Some((2, d));
++                    break;
++                }
++            }
++        }
++        if matched_delim.is_none() && rest.starts_with('*') && !rest.starts_with("**") {
++            if italic || rest[1..].contains('*') {
++                matched_delim = Some((1, "*"));
++            }
++        }
++
++        if let Some((len, d)) = matched_delim {
++            flush_plain(
++                &mut job,
++                plain_start,
++                i,
++                bold,
++                italic,
++                underline,
++                strike,
++                highlight,
++                color_stack.last().copied(),
++            );
++            job.append(&text[i..i + len], 0.0, hidden_fmt.clone());
++            match d {
++                "**" => bold = !bold,
++                "*" => italic = !italic,
++                "__" => underline = !underline,
++                "~~" => strike = !strike,
++                "==" => highlight = !highlight,
++                _ => {}
++            }
++            i += len;
++            plain_start = i;
++            continue;
++        }
++
++        let ch_len = rest.chars().next().map(char::len_utf8).unwrap_or(1);
++        i += ch_len;
++    }
++
++    flush_plain(
++        &mut job,
++        plain_start,
++        bytes.len(),
++        bold,
++        italic,
++        underline,
++        strike,
++        highlight,
++        color_stack.last().copied(),
++    );
++    job
++}
++
+ pub fn rich_text_input_editor(
+     ui: &mut egui::Ui,
+     id_salt: impl std::hash::Hash + std::fmt::Debug,
+@@ -549,7 +783,7 @@ pub fn rich_text_input_editor_with_params(
+     value: &mut String,
+     features: &rona_core::RichTextFeatures,
+     width: f32,
+-    insert_params: &[(&str, &str)],
++    _insert_params: &[(&str, &str)],
+ ) -> bool {
+     let mut changed = false;
+     let ed_id = ui.scope_id().with(("rona_rich_ed", id_salt));
+@@ -1171,9 +1405,15 @@ pub fn rich_text_input_editor_with_params(
+                     .show(ui, |ui| {
+                         ui.visuals_mut().text_cursor.blink = true;
+                         ui.visuals_mut().text_cursor.stroke = Stroke::new(1.6, theme::FORMA_INK);
++                        let mut wysiwyg_layouter =
++                            |ui: &egui::Ui, string: &dyn egui::TextBuffer, wrap_width: f32| {
++                                let job = layout_wysiwyg_rich_text(ui.ctx(), string.as_str(), wrap_width);
++                                ui.fonts_mut(|f| f.layout_job(job))
++                            };
+                         let mut out = egui::TextEdit::multiline(value)
+                             .id(ed_id)
+                             .frame(egui::Frame::NONE)
++                            .layouter(&mut wysiwyg_layouter)
+                             .hint_text("Ketik teks di sini...")
+                             .desired_rows(3)
+                             .desired_width((card_w - 16.0).max(100.0))
+@@ -1203,83 +1443,6 @@ pub fn rich_text_input_editor_with_params(
+                         }
+                     });
+ 
+-                // Daftar chip parameter `{{key}}` (khusus Forma Text Inspector)
+-                if !insert_params.is_empty() {
+-                    let (div_rect, _) = ui.allocate_exact_size(
+-                        Vec2::new(card_w, 1.0),
+-                        egui::Sense::hover(),
+-                    );
+-                    ui.painter().rect_filled(div_rect, 0.0, theme::BORDER);
+-
+-                    egui::Frame::NONE
+-                        .fill(theme::CONTROL_BG)
+-                        .inner_margin(egui::Margin::symmetric(6, 5))
+-                        .corner_radius(CornerRadius {
+-                            nw: 0,
+-                            ne: 0,
+-                            sw: theme::RADIUS_MD,
+-                            se: theme::RADIUS_MD,
+-                        })
+-                        .show(ui, |ui| {
+-                            let strip_w = (card_w - 12.0).max(100.0);
+-                            ui.set_min_width(strip_w);
+-                            ui.set_max_width(strip_w);
+-                            ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
+-                            ui.spacing_mut().interact_size.y = 18.0;
+-                            ui.horizontal_wrapped(|ui| {
+-                                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+-                                for &(key, inp_label) in insert_params {
+-                                    let chip_txt = format!("{{{{{key}}}}}");
+-                                    let resp = ui.add(
+-                                        egui::Button::new(
+-                                            RichText::new(&chip_txt)
+-                                                .size(10.0)
+-                                                .monospace()
+-                                                .color(theme::FORMA_INK),
+-                                        )
+-                                        .wrap_mode(egui::TextWrapMode::Extend)
+-                                        .fill(theme::FORMA_SURFACE)
+-                                        .stroke(Stroke::new(
+-                                            1.0,
+-                                            theme::FORMA_INK.gamma_multiply(0.45),
+-                                        ))
+-                                        .corner_radius(CornerRadius::same(4))
+-                                        .min_size(Vec2::new(0.0, 18.0)),
+-                                    );
+-                                    if resp.hovered() {
+-                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+-                                    }
+-                                    if resp
+-                                        .on_hover_text(format!("Sisipkan {chip_txt} ({inp_label})"))
+-                                        .clicked()
+-                                    {
+-                                        let chars: Vec<char> = value.chars().collect();
+-                                        let lo = sel_lo.min(chars.len());
+-                                        let hi = sel_hi.min(chars.len());
+-                                        let prefix: String = chars[..lo].iter().collect();
+-                                        let suffix: String = chars[hi..].iter().collect();
+-                                        let tok_c = chip_txt.chars().count();
+-                                        *value = format!("{prefix}{chip_txt}{suffix}");
+-                                        let n_pos = lo + tok_c;
+-                                        if let Some(mut state) =
+-                                            egui::TextEdit::load_state(ui.ctx(), ed_id)
+-                                        {
+-                                            state.cursor.set_char_range(Some(
+-                                                egui::text::CCursorRange::one(
+-                                                    egui::text::CCursor::new(n_pos),
+-                                                ),
+-                                            ));
+-                                            state.store(ui.ctx(), ed_id);
+-                                        }
+-                                        ui.memory_mut(|m| m.request_focus(ed_id));
+-                                        ui.ctx()
+-                                            .data_mut(|d| d.insert_temp(sel_id, (n_pos, n_pos)));
+-                                        changed = true;
+-                                    }
+-                                }
+-                            });
+-                        });
+-                }
+             });
+     });
+ 
+diff --git a/crates/rona-app/src/components/script_editor.rs b/crates/rona-app/src/components/script_editor.rs
+index 1ebb224..017825b 100644
+--- a/crates/rona-app/src/components/script_editor.rs
++++ b/crates/rona-app/src/components/script_editor.rs
+@@ -247,6 +247,35 @@ fn current_prefix_bounds(text: &str, cursor_char_idx: usize) -> (usize, usize, S
+     (start_byte, end_byte, text[start_byte..end_byte].to_string())
+ }
+ 
++
++/// Memindai deklarasi `var <nama>` dan `fn <nama>(...)` lokal di skrip aktif untuk autocomplete.
++fn collect_local_symbols(text: &str) -> Vec<(String, &'static str, String)> {
++    let mut out: Vec<(String, &'static str, String)> = Vec::new();
++    for line in text.lines() {
++        let t = line.trim();
++        if let Some(rest) = t.strip_prefix("var ") {
++            let name: String = rest
++                .trim_start()
++                .chars()
++                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
++                .collect();
++            if !name.is_empty() && !out.iter().any(|(n, _, _)| n == &name) {
++                out.push((name.clone(), "V", name));
++            }
++        } else if let Some(rest) = t.strip_prefix("fn ") {
++            let name: String = rest
++                .trim_start()
++                .chars()
++                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
++                .collect();
++            if !name.is_empty() && !out.iter().any(|(n, _, _)| n == &name) {
++                out.push((name.clone(), "F", format!("{name}()")));
++            }
++        }
++    }
++    out
++}
++
+ fn collect_node_names(node: &rona_core::Rona, out: &mut Vec<String>) {
+     if !node.name.is_empty() && !out.contains(&node.name) {
+         out.push(node.name.clone());
+@@ -360,6 +389,169 @@ fn collect_completions(
+             .collect();
+     }
+ 
++    // Autocomplete tipe node untuk `rona.add("...")`
++    if before.ends_with("rona.add(\"") || before.ends_with("rona.create_node(\"") {
++        let low = prefix.to_ascii_lowercase();
++        return [
++            ("rect", "Persegi / Rectangle"),
++            ("circle", "Lingkaran / Circle"),
++            ("ellipse", "Elips / Ellipse"),
++            ("text", "Teks / TextDoc"),
++            ("image", "Gambar / Image"),
++            ("path", "Path Vektor SVG"),
++            ("polygon", "Poligon / Bintang"),
++            ("group", "Grup / Container"),
++            ("video", "Video Klip"),
++            ("audio", "Audio Klip"),
++            ("shader_effect", "Efek Shader WGSL"),
++            ("adjustment", "Adjustment Layer"),
++            ("component_ref", "Elemen .rona"),
++        ]
++        .iter()
++        .filter(|(k, _)| low.is_empty() || k.starts_with(&low))
++        .take(10)
++        .map(|(k, desc)| CompletionItem {
++            label: (*k).to_string(),
++            insert: (*k).to_string(),
++            kind: "T",
++            desc: (*desc).to_string(),
++        })
++        .collect();
++    }
++
++    // Autocomplete tipe media untuk `rona.media("...")`
++    if before.ends_with("rona.media(\"") {
++        let low = prefix.to_ascii_lowercase();
++        return [
++            ("video", "Filter media video"),
++            ("image", "Filter media gambar"),
++            ("audio", "Filter media audio"),
++            ("font", "Filter aset font"),
++            ("element", "Filter elemen .rona"),
++        ]
++        .iter()
++        .filter(|(k, _)| low.is_empty() || k.starts_with(&low))
++        .map(|(k, desc)| CompletionItem {
++            label: (*k).to_string(),
++            insert: (*k).to_string(),
++            kind: "T",
++            desc: (*desc).to_string(),
++        })
++        .collect();
++    }
++
++    // Autocomplete kurva EasingKind untuk `ease(t, "...")`
++    if let Some(last_ease) = before.rfind("ease(") {
++        let tail = &before[last_ease..];
++        if !tail.contains(')') && tail.ends_with('"') && tail.contains(',') {
++            let low = prefix.to_ascii_lowercase();
++            return [
++                ("linear", "Linear konstan"),
++                ("ease_in", "Percepat di awal"),
++                ("ease_out", "Perlambat di akhir"),
++                ("ease_in_out", "Halus awal & akhir"),
++                ("ease_in_cubic", "Kubik masuk"),
++                ("ease_out_cubic", "Kubik keluar"),
++                ("ease_in_out_cubic", "Kubik masuk-keluar"),
++                ("ease_in_back", "Tarik mundur di awal"),
++                ("ease_out_back", "Overshoot halus di akhir"),
++                ("ease_in_out_back", "Overshoot awal & akhir"),
++                ("ease_out_bounce", "Memantul di akhir"),
++                ("ease_out_elastic", "Elastis memantul"),
++                ("spring", "Kurva pegas"),
++                ("hold", "Tahan nilai konstan"),
++            ]
++            .iter()
++            .filter(|(k, _)| low.is_empty() || k.starts_with(&low))
++            .take(10)
++            .map(|(k, desc)| CompletionItem {
++                label: (*k).to_string(),
++                insert: (*k).to_string(),
++                kind: "E",
++                desc: (*desc).to_string(),
++            })
++            .collect();
++        }
++    }
++
++    // Autocomplete `type: "..."` di dalam spec `rona.input("key", { type: "..." })`
++    let before_trim = before.trim_end();
++    if before_trim.ends_with("type: \"") || before_trim.ends_with("type:\"") {
++        let low = prefix.to_ascii_lowercase();
++        return [
++            ("text", "Input teks"),
++            ("number", "Slider angka (min, max, step)"),
++            ("color", "Pemilih warna hex"),
++            ("boolean", "Saklar aktif/nonaktif"),
++            ("select", "Dropdown pilihan (options)"),
++            ("duration", "Durasi detik"),
++            ("asset", "Pemilih aset media"),
++            ("font", "Pemilih font"),
++        ]
++        .iter()
++        .filter(|(k, _)| low.is_empty() || k.starts_with(&low))
++        .map(|(k, desc)| CompletionItem {
++            label: (*k).to_string(),
++            insert: (*k).to_string(),
++            kind: "T",
++            desc: (*desc).to_string(),
++        })
++        .collect();
++    }
++
++    // Autocomplete key spec di dalam `rona.input("key", { ... })` dan `span(s, { ... })`
++    if before_trim.ends_with('{') || before_trim.ends_with(',') {
++        let low = prefix.to_ascii_lowercase();
++        if let Some(pos) = before.rfind("rona.input(") {
++            let tail = &before[pos..];
++            if !tail.contains(')') && tail.contains('{') {
++                return [
++                    ("label", "Label tampilan UI"),
++                    ("type", "Tipe input (number, color, text, boolean, select)"),
++                    ("default", "Nilai default"),
++                    ("min", "Batas minimum angka"),
++                    ("max", "Batas maksimum angka"),
++                    ("step", "Langkah perubahan slider"),
++                    ("options", "Daftar opsi untuk type select"),
++                    ("group", "Nama grup panel"),
++                    ("description", "Deskripsi singkat"),
++                ]
++                .iter()
++                .filter(|(k, _)| low.is_empty() || k.starts_with(&low))
++                .take(8)
++                .map(|(k, desc)| CompletionItem {
++                    label: (*k).to_string(),
++                    insert: format!("{k}: "),
++                    kind: "P",
++                    desc: (*desc).to_string(),
++                })
++                .collect();
++            }
++        }
++        if let Some(pos) = before.rfind("span(") {
++            let tail = &before[pos..];
++            if !tail.contains(')') && tail.contains('{') {
++                return [
++                    ("bold", "Tebal (true/false)"),
++                    ("italic", "Miring (true/false)"),
++                    ("underline", "Garis bawah (true/false)"),
++                    ("strike", "Coret (true/false)"),
++                    ("highlight", "Sorotan (true/false)"),
++                    ("color", "Warna hex (#RRGGBB)"),
++                ]
++                .iter()
++                .filter(|(k, _)| low.is_empty() || k.starts_with(&low))
++                .map(|(k, desc)| CompletionItem {
++                    label: (*k).to_string(),
++                    insert: format!("{k}: "),
++                    kind: "P",
++                    desc: (*desc).to_string(),
++                })
++                .collect();
++            }
++        }
++    }
++
+     if let Some(obj_path) = detect_object_literal_path(before) {
+         let low = prefix.to_ascii_lowercase();
+         let mut fields = rona_core::script_schema_fields_at(&obj_path);
+@@ -456,6 +648,24 @@ fn collect_completions(
+         }
+     }
+ 
++    for (sym, kind, ins) in collect_local_symbols(text) {
++        if sym.to_ascii_lowercase().starts_with(&low)
++            && sym != prefix
++            && !out.iter().any(|c| c.label == sym)
++        {
++            out.push(CompletionItem {
++                label: sym,
++                insert: ins,
++                kind,
++                desc: if kind == "F" {
++                    "Fungsi lokal".to_string()
++                } else {
++                    "Variabel lokal".to_string()
++                },
++            });
++        }
++    }
++
+     for spec in catalog {
+         if spec.kind == "A" {
+             continue;
+@@ -1082,6 +1292,8 @@ pub fn show_script_panel(
+                                 ui.set_min_width(popup_w);
+                                 ui.set_max_width(popup_w);
+                                 ui.spacing_mut().item_spacing = Vec2::ZERO;
++                                let pointer_moved =
++                                    ui.ctx().input(|i| i.pointer.delta().length_sq() > 0.25);
+                                 for (idx, item) in items.iter().enumerate() {
+                                     let is_sel = idx == ac_selected;
+                                     let (row_rect, resp) = ui.allocate_exact_size(
+@@ -1089,7 +1301,9 @@ pub fn show_script_panel(
+                                         Sense::click(),
+                                     );
+                                     if resp.hovered() {
+-                                        ac_selected = idx;
++                                        if pointer_moved {
++                                            ac_selected = idx;
++                                        }
+                                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                     }
+                                     if is_sel {
+diff --git a/crates/rona-core/src/script.rs b/crates/rona-core/src/script.rs
+index 79e8ac4..c6b66d8 100644
+--- a/crates/rona-core/src/script.rs
++++ b/crates/rona-core/src/script.rs
+@@ -3037,6 +3037,59 @@ fn call_builtin(name: &str, args: &[ScriptValue]) -> Result<ScriptValue, ScriptE
+             let t = expect_num(args, 2, "mix_color")?.clamp(0.0, 1.0) as f32;
+             Ok(ScriptValue::String(lerp_hex_color(c1, c2, t)))
+         }
++        "strong" | "bold" => {
++            let s = args.first().map(ScriptValue::to_display_string).unwrap_or_default();
++            Ok(ScriptValue::String(format!("**{s}**")))
++        }
++        "italic" => {
++            let s = args.first().map(ScriptValue::to_display_string).unwrap_or_default();
++            Ok(ScriptValue::String(format!("*{s}*")))
++        }
++        "underline" => {
++            let s = args.first().map(ScriptValue::to_display_string).unwrap_or_default();
++            Ok(ScriptValue::String(format!("__{s}__")))
++        }
++        "strike" => {
++            let s = args.first().map(ScriptValue::to_display_string).unwrap_or_default();
++            Ok(ScriptValue::String(format!("~~{s}~~")))
++        }
++        "highlight" => {
++            let s = args.first().map(ScriptValue::to_display_string).unwrap_or_default();
++            Ok(ScriptValue::String(format!("=={s}==")))
++        }
++        "color" => {
++            let s = args.first().map(ScriptValue::to_display_string).unwrap_or_default();
++            let hex = expect_str(args, 1, "color")?;
++            Ok(ScriptValue::String(format!("[color={hex}]{s}[/color]")))
++        }
++        "span" => {
++            let mut out = args.first().map(ScriptValue::to_display_string).unwrap_or_default();
++            if let Some(ScriptValue::Map(opts)) = args.get(1) {
++                if opts.get("bold").is_some_and(ScriptValue::is_truthy)
++                    || opts.get("strong").is_some_and(ScriptValue::is_truthy)
++                {
++                    out = format!("**{out}**");
++                }
++                if opts.get("italic").is_some_and(ScriptValue::is_truthy) {
++                    out = format!("*{out}*");
++                }
++                if opts.get("underline").is_some_and(ScriptValue::is_truthy) {
++                    out = format!("__{out}__");
++                }
++                if opts.get("strike").is_some_and(ScriptValue::is_truthy) {
++                    out = format!("~~{out}~~");
++                }
++                if opts.get("highlight").is_some_and(ScriptValue::is_truthy) {
++                    out = format!("=={out}==");
++                }
++                if let Some(ScriptValue::String(hex)) = opts.get("color") {
++                    if !hex.trim().is_empty() {
++                        out = format!("[color={hex}]{out}[/color]");
++                    }
++                }
++            }
++            Ok(ScriptValue::String(out))
++        }
+ 
+         // Date & Time
+         "now" => Ok(naive_dt_to_map(Local::now().naive_local())),
+@@ -4113,6 +4166,13 @@ pub fn script_completion_catalog() -> Vec<ScriptCompletionSpec> {
+         ("type_of", "type_of(x)", "Nama tipe data"),
+         ("rgba", "rgba(r, g, b, a)", "Warna hex RGBA"),
+         ("mix_color", "mix_color(c1, c2, t)", "Campur dua warna hex"),
++        ("strong", "strong(s)", "Format teks tebal (bold)"),
++        ("italic", "italic(s)", "Format teks miring (italic)"),
++        ("underline", "underline(s)", "Format garis bawah"),
++        ("strike", "strike(s)", "Format coret (strikethrough)"),
++        ("highlight", "highlight(s)", "Format sorotan teks"),
++        ("color", "color(s, hex)", "Format warna teks hex"),
++        ("span", "span(s, { bold, italic, color })", "Format teks multi-gaya"),
+     ] {
+         push(&mut out, name, sig, &format!("{name}()"), "F", desc);
+     }
+@@ -4651,4 +4711,29 @@ mod tests {
+         assert_eq!(out.vars.get("total").and_then(Value::as_f64), Some(121.5));
+     }
+ 
++
++    #[test]
++    fn text_formatting_script_helpers_work() {
++        let out = eval_script(
++            r##"
++                var a = strong("Halo")
++                var b = italic("Rona")
++                var c = color("Promo", "#EF4444")
++                var d = span("Diskon", { bold: true, color: "#3B82F6" })
++            "##,
++            &HashMap::new(),
++        )
++        .unwrap();
++        assert_eq!(out.vars.get("a").and_then(Value::as_str), Some("**Halo**"));
++        assert_eq!(out.vars.get("b").and_then(Value::as_str), Some("*Rona*"));
++        assert_eq!(
++            out.vars.get("c").and_then(Value::as_str),
++            Some("[color=#EF4444]Promo[/color]")
++        );
++        assert_eq!(
++            out.vars.get("d").and_then(Value::as_str),
++            Some("[color=#3B82F6]**Diskon**[/color]")
++        );
++    }
++
+ }
+-- 
+2.39.5
+

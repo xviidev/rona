@@ -43,6 +43,9 @@ fn show_section_contents(
             for inp in &workspace.root.inputs {
                 live_inputs.insert(inp.key.clone(), inp.default_value.clone());
             }
+            for (k, v) in &workspace.input_values {
+                live_inputs.insert(k.clone(), v.clone());
+            }
             if let Some(updated) = crate::components::script_editor::show_script_panel(
                 ui,
                 "reel_project_script",

@@ -1,5 +1,5 @@
 ﻿use crate::components::button::{icon_button, symbol_button, ButtonSize, IconButtonSize};
-use crate::components::gizmo::draw_selection_gizmo;
+use crate::components::gizmo::draw_selection_gizmo_with_locks;
 use crate::components::icons::Icon;
 use crate::state::{ReelActions, ReelUiState};
 use crate::theme;
@@ -527,6 +527,16 @@ pub fn show(
             out_h.hash(&mut uh);
             workspace.root.children.len().hash(&mut uh);
             workspace.root.script.hash(&mut uh);
+            if !workspace.input_values.is_empty() {
+                let mut keys: Vec<&String> = workspace.input_values.keys().collect();
+                keys.sort();
+                for k in keys {
+                    k.hash(&mut uh);
+                    if let Some(v) = workspace.input_values.get(k) {
+                        v.to_string().hash(&mut uh);
+                    }
+                }
+            }
             if let Some((aid, pw, ph, cw, ch, ref prgba)) = raw_preview_opt {
                 aid.hash(&mut uh);
                 pw.hash(&mut uh);
@@ -864,13 +874,38 @@ fn handle_live_canvas_controller(
     if ui_state.monitor_gizmo_active {
     if let Some((t_idx, _c_idx, cid, bbox, scale, pos_x, pos_y)) = selected {
         if bbox.width() > 2.0 && bbox.height() > 2.0 {
-            let cur_tf = workspace
-                .find_clip(cid)
-                .map(|(_, c)| rona_reel::eval_clip_anim(c, workspace.current_time));
+            let (script_root_for_tf, _, script_locks_sel) = if workspace.root.script.is_some() {
+                rona_core::resolve_rona_script_state(
+                    &workspace.root,
+                    workspace.current_time,
+                    &workspace.input_values,
+                    &[],
+                    None,
+                )
+            } else {
+                (None, std::collections::HashMap::new(), std::collections::HashMap::new())
+            };
+            let sel_locks = script_locks_sel.get(&cid).copied().unwrap_or_default();
+            let cur_tf = script_root_for_tf
+                .as_ref()
+                .and_then(|sr| {
+                    sr.children
+                        .iter()
+                        .find_map(|tr| tr.children.iter().find(|c| c.id == cid))
+                })
+                .or_else(|| workspace.find_clip(cid).map(|(_, c)| c))
+                .map(|c| rona_reel::eval_clip_anim(c, workspace.current_time));
             let cur_rot = cur_tf.as_ref().map(|tf| tf.rotation_deg).unwrap_or(0.0);
             let cur_sx = cur_tf.as_ref().map(|tf| tf.scale_x).unwrap_or(scale);
             let cur_sy = cur_tf.as_ref().map(|tf| tf.scale_y).unwrap_or(scale);
-            let gz = draw_selection_gizmo(ui, painter, bbox, cur_rot, ("reel_gizmo", cid));
+            let gz = draw_selection_gizmo_with_locks(
+                ui,
+                painter,
+                bbox,
+                cur_rot,
+                sel_locks,
+                ("reel_gizmo", cid),
+            );
             if gz.delete_clicked {
                 actions.remove_clip = true;
             }
@@ -1206,7 +1241,30 @@ fn handle_live_canvas_controller(
                     if cur_center_y_doc.abs() < 12.0 {
                         ny -= cur_center_y_doc;
                     }
-                    actions.transform_clip = Some((t_idx, cid, drag_state.start_scale, nx, ny));
+                    let drag_locks = if workspace.root.script.is_some() {
+                        rona_core::resolve_rona_script_state(
+                            &workspace.root,
+                            workspace.current_time,
+                            &std::collections::HashMap::new(),
+                            &[],
+                            None,
+                        )
+                        .2
+                        .get(&cid)
+                        .copied()
+                        .unwrap_or_default()
+                    } else {
+                        rona_core::ScriptTransformLocks::default()
+                    };
+                    if drag_locks.x {
+                        nx = drag_state.start_pos_x;
+                    }
+                    if drag_locks.y {
+                        ny = drag_state.start_pos_y;
+                    }
+                    if !(drag_locks.x && drag_locks.y) {
+                        actions.transform_clip = Some((t_idx, cid, drag_state.start_scale, nx, ny));
+                    }
                 }
             }
         }
@@ -1640,26 +1698,38 @@ fn collect_unified_interactables(
     interactables: &mut Vec<(usize, usize, uuid::Uuid, egui::Rect, f32, f32, f32)>,
 ) {
     let t = workspace.current_time;
+    let (script_root_opt, _) = if workspace.root.script.is_some() {
+        rona_core::resolve_rona_script_tree(
+            &workspace.root,
+            t,
+            &std::collections::HashMap::new(),
+            &[],
+            None,
+        )
+    } else {
+        (None, std::collections::HashMap::new())
+    };
+    let eval_root = script_root_opt.as_ref().unwrap_or(&workspace.root);
     let px_ratio = full_canvas_rect.width() / doc_w.max(1.0);
     let py_ratio = full_canvas_rect.height() / doc_h.max(1.0);
-    let any_track_solo = workspace.root.children.iter().any(|tr| tr.timing.solo);
+    let any_track_solo = eval_root.children.iter().any(|tr| tr.timing.solo);
     let mut font_bufs_opt: Option<Vec<Arc<Vec<u8>>>> = None;
 
     // Urutan dari bawah ke atas (Track 1 video/media, track tambahan >= 3, lalu Track 0 overlay)
     // agar hit-test `iter().rev()` memprioritaskan overlay di atas video.
-    let mut track_order: Vec<usize> = Vec::with_capacity(workspace.root.children.len());
-    if workspace.root.children.len() > 1 {
+    let mut track_order: Vec<usize> = Vec::with_capacity(eval_root.children.len());
+    if eval_root.children.len() > 1 {
         track_order.push(1);
     }
-    for idx in 3..workspace.root.children.len() {
+    for idx in 3..eval_root.children.len() {
         track_order.push(idx);
     }
-    if !workspace.root.children.is_empty() {
+    if !eval_root.children.is_empty() {
         track_order.push(0);
     }
 
     for t_idx in track_order {
-        let Some(track) = workspace.track(t_idx) else {
+        let Some(track) = eval_root.children.get(t_idx) else {
             continue;
         };
         if !track.timing.visible || (any_track_solo && !track.timing.solo) {

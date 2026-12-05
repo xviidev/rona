@@ -1,4 +1,4 @@
-use crate::components::button::{icon_button, secondary_button, subtle_button, ButtonSize};
+use crate::components::button::{icon_button, secondary_button, ButtonSize};
 use crate::components::icons::Icon;
 use crate::theme;
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat};
@@ -63,22 +63,11 @@ const BUILTINS: &[(&str, &str, &str)] = &[
     ("mix_color", "mix_color(c1, c2, t)", "Campur dua warna hex"),
 ];
 
-const RONA_APIS: &[(&str, &str, &str)] = &[
-    ("rona.node", "rona.node(\"nama\")", "Baca skema penuh node"),
-    ("rona.nodes", "rona.nodes()", "Daftar seluruh node aktif"),
-    ("rona.set", "rona.set(\"nama\", { y: 100 })", "Patch properti node (schema-driven)"),
-    ("rona.add", "rona.add(\"rect\", { x: 40, y: 40, width: 120, height: 80, fill: \"#3B82F6\" })", "Buat node prosedural"),
-    ("rona.remove", "rona.remove(\"nama\")", "Hapus node saat evaluasi"),
-    ("rona.inputs", "rona.inputs(\"key\")", "Ambil input proyek"),
-    ("rona.media", "rona.media()", "Daftar media proyek"),
-    ("rona.doc", "rona.doc()", "Info dokumen & kanvas"),
-];
-
 const SAMPLE_SCRIPT: &str = r#"// Layout relatif & desain prosedural Rona
-var semua = rona.nodes()
+var semua = rona.node()
 print("Total node:", len(semua))
 
-var judul = rona.inputs("title")
+var judul = rona.input("title")
 if (judul != null) {
     print("Title:", judul)
 }
@@ -258,6 +247,35 @@ fn current_prefix_bounds(text: &str, cursor_char_idx: usize) -> (usize, usize, S
     (start_byte, end_byte, text[start_byte..end_byte].to_string())
 }
 
+
+/// Memindai deklarasi `var <nama>` dan `fn <nama>(...)` lokal di skrip aktif untuk autocomplete.
+fn collect_local_symbols(text: &str) -> Vec<(String, &'static str, String)> {
+    let mut out: Vec<(String, &'static str, String)> = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("var ") {
+            let name: String = rest
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() && !out.iter().any(|(n, _, _)| n == &name) {
+                out.push((name.clone(), "V", name));
+            }
+        } else if let Some(rest) = t.strip_prefix("fn ") {
+            let name: String = rest
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() && !out.iter().any(|(n, _, _)| n == &name) {
+                out.push((name.clone(), "F", format!("{name}()")));
+            }
+        }
+    }
+    out
+}
+
 fn collect_node_names(node: &rona_core::Rona, out: &mut Vec<String>) {
     if !node.name.is_empty() && !out.contains(&node.name) {
         out.push(node.name.clone());
@@ -265,6 +283,70 @@ fn collect_node_names(node: &rona_core::Rona, out: &mut Vec<String>) {
     for c in &node.children {
         collect_node_names(c, out);
     }
+}
+
+
+/// Mendeteksi apakah kursor sedang berada di posisi key dalam objek literal `{ ... }`
+/// milik `rona.set(...)` atau `rona.add(...)`, lalu mengembalikan path skema aktif
+/// (`""`, `"style"`, `"placement"`, `"body"`, `"timing"`, `"anim"`).
+fn detect_object_literal_path(before: &str) -> Option<String> {
+    let trimmed = before.trim_end();
+    // Hanya aktif jika berada tepat setelah `{` atau `,` (posisi key, bukan setelah `:`)
+    if !(trimmed.ends_with('{') || trimmed.ends_with(',')) {
+        return None;
+    }
+    let bytes = before.as_bytes();
+    let mut stack: Vec<String> = Vec::new();
+    let mut in_str: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_str {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_str = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_str = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'{' {
+            // Cek apakah sebelum `{` ada `key:` (nested map) atau `rona.set(` / `rona.add(`
+            let pre = before[..i].trim_end();
+            if let Some(before_colon) = pre.strip_suffix(':') {
+                let key_part = before_colon.trim_end();
+                let k_start = key_part
+                    .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .map(|p| p + 1)
+                    .unwrap_or(0);
+                let key_name = &key_part[k_start..];
+                stack.push(key_name.to_string());
+            } else if pre.contains("rona.set(") || pre.contains("rona.add(") {
+                stack.push(String::new());
+            } else {
+                stack.push("__block__".to_string());
+            }
+        } else if b == b'}' {
+            stack.pop();
+        }
+        i += 1;
+    }
+    if stack.is_empty() || stack.iter().any(|s| s == "__block__") {
+        return None;
+    }
+    let path_parts: Vec<&str> = stack
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .collect();
+    Some(path_parts.join("."))
 }
 
 fn collect_completions(
@@ -307,22 +389,248 @@ fn collect_completions(
             .collect();
     }
 
+    // Autocomplete tipe node untuk `rona.add("...")`
+    if before.ends_with("rona.add(\"") || before.ends_with("rona.create_node(\"") {
+        let low = prefix.to_ascii_lowercase();
+        return [
+            ("rect", "Persegi / Rectangle"),
+            ("circle", "Lingkaran / Circle"),
+            ("ellipse", "Elips / Ellipse"),
+            ("text", "Teks / TextDoc"),
+            ("image", "Gambar / Image"),
+            ("path", "Path Vektor SVG"),
+            ("polygon", "Poligon / Bintang"),
+            ("group", "Grup / Container"),
+            ("video", "Video Klip"),
+            ("audio", "Audio Klip"),
+            ("shader_effect", "Efek Shader WGSL"),
+            ("adjustment", "Adjustment Layer"),
+            ("component_ref", "Elemen .rona"),
+        ]
+        .iter()
+        .filter(|(k, _)| low.is_empty() || k.starts_with(&low))
+        .take(10)
+        .map(|(k, desc)| CompletionItem {
+            label: (*k).to_string(),
+            insert: (*k).to_string(),
+            kind: "T",
+            desc: (*desc).to_string(),
+        })
+        .collect();
+    }
+
+    // Autocomplete tipe media untuk `rona.media("...")`
+    if before.ends_with("rona.media(\"") {
+        let low = prefix.to_ascii_lowercase();
+        return [
+            ("video", "Filter media video"),
+            ("image", "Filter media gambar"),
+            ("audio", "Filter media audio"),
+            ("font", "Filter aset font"),
+            ("element", "Filter elemen .rona"),
+        ]
+        .iter()
+        .filter(|(k, _)| low.is_empty() || k.starts_with(&low))
+        .map(|(k, desc)| CompletionItem {
+            label: (*k).to_string(),
+            insert: (*k).to_string(),
+            kind: "T",
+            desc: (*desc).to_string(),
+        })
+        .collect();
+    }
+
+    // Autocomplete kurva EasingKind untuk `ease(t, "...")`
+    if let Some(last_ease) = before.rfind("ease(") {
+        let tail = &before[last_ease..];
+        if !tail.contains(')') && tail.ends_with('"') && tail.contains(',') {
+            let low = prefix.to_ascii_lowercase();
+            return [
+                ("linear", "Linear konstan"),
+                ("ease_in", "Percepat di awal"),
+                ("ease_out", "Perlambat di akhir"),
+                ("ease_in_out", "Halus awal & akhir"),
+                ("ease_in_cubic", "Kubik masuk"),
+                ("ease_out_cubic", "Kubik keluar"),
+                ("ease_in_out_cubic", "Kubik masuk-keluar"),
+                ("ease_in_back", "Tarik mundur di awal"),
+                ("ease_out_back", "Overshoot halus di akhir"),
+                ("ease_in_out_back", "Overshoot awal & akhir"),
+                ("ease_out_bounce", "Memantul di akhir"),
+                ("ease_out_elastic", "Elastis memantul"),
+                ("spring", "Kurva pegas"),
+                ("hold", "Tahan nilai konstan"),
+            ]
+            .iter()
+            .filter(|(k, _)| low.is_empty() || k.starts_with(&low))
+            .take(10)
+            .map(|(k, desc)| CompletionItem {
+                label: (*k).to_string(),
+                insert: (*k).to_string(),
+                kind: "E",
+                desc: (*desc).to_string(),
+            })
+            .collect();
+        }
+    }
+
+    // Autocomplete `type: "..."` di dalam spec `rona.input("key", { type: "..." })`
+    let before_trim = before.trim_end();
+    if before_trim.ends_with("type: \"") || before_trim.ends_with("type:\"") {
+        let low = prefix.to_ascii_lowercase();
+        return [
+            ("text", "Input teks"),
+            ("number", "Slider angka (min, max, step)"),
+            ("color", "Pemilih warna hex"),
+            ("boolean", "Saklar aktif/nonaktif"),
+            ("select", "Dropdown pilihan (options)"),
+            ("duration", "Durasi detik"),
+            ("asset", "Pemilih aset media"),
+            ("font", "Pemilih font"),
+        ]
+        .iter()
+        .filter(|(k, _)| low.is_empty() || k.starts_with(&low))
+        .map(|(k, desc)| CompletionItem {
+            label: (*k).to_string(),
+            insert: (*k).to_string(),
+            kind: "T",
+            desc: (*desc).to_string(),
+        })
+        .collect();
+    }
+
+    // Autocomplete key spec di dalam `rona.input("key", { ... })` dan `span(s, { ... })`
+    if before_trim.ends_with('{') || before_trim.ends_with(',') {
+        let low = prefix.to_ascii_lowercase();
+        if let Some(pos) = before.rfind("rona.input(") {
+            let tail = &before[pos..];
+            if !tail.contains(')') && tail.contains('{') {
+                return [
+                    ("label", "Label tampilan UI"),
+                    ("type", "Tipe input (number, color, text, boolean, select)"),
+                    ("default", "Nilai default"),
+                    ("min", "Batas minimum angka"),
+                    ("max", "Batas maksimum angka"),
+                    ("step", "Langkah perubahan slider"),
+                    ("options", "Daftar opsi untuk type select"),
+                    ("group", "Nama grup panel"),
+                    ("description", "Deskripsi singkat"),
+                ]
+                .iter()
+                .filter(|(k, _)| low.is_empty() || k.starts_with(&low))
+                .take(8)
+                .map(|(k, desc)| CompletionItem {
+                    label: (*k).to_string(),
+                    insert: format!("{k}: "),
+                    kind: "P",
+                    desc: (*desc).to_string(),
+                })
+                .collect();
+            }
+        }
+        if let Some(pos) = before.rfind("span(") {
+            let tail = &before[pos..];
+            if !tail.contains(')') && tail.contains('{') {
+                return [
+                    ("bold", "Tebal (true/false)"),
+                    ("italic", "Miring (true/false)"),
+                    ("underline", "Garis bawah (true/false)"),
+                    ("strike", "Coret (true/false)"),
+                    ("highlight", "Sorotan (true/false)"),
+                    ("color", "Warna hex (#RRGGBB)"),
+                ]
+                .iter()
+                .filter(|(k, _)| low.is_empty() || k.starts_with(&low))
+                .map(|(k, desc)| CompletionItem {
+                    label: (*k).to_string(),
+                    insert: format!("{k}: "),
+                    kind: "P",
+                    desc: (*desc).to_string(),
+                })
+                .collect();
+            }
+        }
+    }
+
+    if let Some(obj_path) = detect_object_literal_path(before) {
+        let low = prefix.to_ascii_lowercase();
+        let mut fields = rona_core::script_schema_fields_at(&obj_path);
+        if obj_path.is_empty() {
+            for shortcut in [
+                "x", "y", "width", "height", "scale_x", "scale_y", "rotation_deg", "opacity",
+                "visible", "fill", "text",
+            ] {
+                if !fields.iter().any(|f| f == shortcut) {
+                    fields.push(shortcut.to_string());
+                }
+            }
+            fields.sort();
+        }
+        let matched: Vec<CompletionItem> = fields
+            .into_iter()
+            .filter(|f| low.is_empty() || f.to_ascii_lowercase().starts_with(&low))
+            .take(8)
+            .map(|f| CompletionItem {
+                label: f.clone(),
+                insert: format!("{f}: "),
+                kind: "P",
+                desc: if obj_path.is_empty() {
+                    "Properti node Rona".to_string()
+                } else {
+                    format!("Field skema Rona ({obj_path})")
+                },
+            })
+            .collect();
+        if !matched.is_empty() {
+            return matched;
+        }
+    }
+
     if prefix.is_empty() {
         return Vec::new();
     }
     let low = prefix.to_ascii_lowercase();
+
+    // Dynamic schema field completion untuk akses properti node (mis. `a.` / `a.style.` / `a.placement.`)
+    if let Some((lhs, field_prefix)) = prefix.rsplit_once('.') {
+        if !lhs.eq_ignore_ascii_case("rona") {
+            let schema_path = match lhs.split_once('.') {
+                Some((_, rest)) => rest,
+                None => "",
+            };
+            let f_low = field_prefix.to_ascii_lowercase();
+            let fields = rona_core::script_schema_fields_at(schema_path);
+            let matched: Vec<CompletionItem> = fields
+                .into_iter()
+                .filter(|f| f_low.is_empty() || f.to_ascii_lowercase().starts_with(&f_low))
+                .take(8)
+                .map(|f| CompletionItem {
+                    label: f.clone(),
+                    insert: format!("{lhs}.{f}"),
+                    kind: "P",
+                    desc: format!("Field skema Rona ({schema_path})"),
+                })
+                .collect();
+            if !matched.is_empty() {
+                return matched;
+            }
+        }
+    }
+
     let mut out = Vec::new();
+    let catalog = rona_core::script_completion_catalog();
 
     if low.starts_with("rona.") || low == "rona" {
-        for (name, sig, desc) in RONA_APIS {
-            if name.to_ascii_lowercase().starts_with(&low)
-                || sig.to_ascii_lowercase().starts_with(&low)
+        for spec in catalog {
+            if spec.kind == "A"
+                && (spec.name.to_ascii_lowercase().starts_with(&low)
+                    || spec.signature.to_ascii_lowercase().starts_with(&low))
             {
                 out.push(CompletionItem {
-                    label: (*name).to_string(),
-                    insert: (*sig).to_string(),
+                    label: spec.name,
+                    insert: spec.insert,
                     kind: "A",
-                    desc: (*desc).to_string(),
+                    desc: spec.description,
                 });
             }
         }
@@ -340,53 +648,40 @@ fn collect_completions(
         }
     }
 
-    for &(ctx_var, desc) in &[
-        ("t", "Waktu (detik)"),
-        ("duration", "Durasi (detik)"),
-        ("progress", "Progres (0..1)"),
-        ("rona", "API Rona"),
-    ] {
-        if ctx_var.starts_with(&low) && ctx_var != prefix {
+    for (sym, kind, ins) in collect_local_symbols(text) {
+        if sym.to_ascii_lowercase().starts_with(&low)
+            && sym != prefix
+            && !out.iter().any(|c| c.label == sym)
+        {
             out.push(CompletionItem {
-                label: ctx_var.to_string(),
-                insert: if ctx_var == "rona" {
-                    "rona.".to_string()
+                label: sym,
+                insert: ins,
+                kind,
+                desc: if kind == "F" {
+                    "Fungsi lokal".to_string()
                 } else {
-                    ctx_var.to_string()
+                    "Variabel lokal".to_string()
                 },
-                kind: "V",
-                desc: desc.to_string(),
             });
         }
     }
 
-    for &(name, sig, desc) in BUILTINS {
-        if name.starts_with(&low) {
-            out.push(CompletionItem {
-                label: sig.to_string(),
-                insert: format!("{name}()"),
-                kind: "F",
-                desc: desc.to_string(),
-            });
+    for spec in catalog {
+        if spec.kind == "A" {
+            continue;
         }
-    }
-
-    for &kw in KEYWORDS.iter().chain(LITERALS.iter()) {
-        if kw.starts_with(&low) && kw != prefix {
-            let insert = match kw {
-                "var" => "var ".to_string(),
-                "fn" => "fn nama() {\n    \n}".to_string(),
-                "if" => "if () {\n    \n}".to_string(),
-                "for" => "for (var item in ) {\n    \n}".to_string(),
-                "while" => "while () {\n    \n}".to_string(),
-                "return" => "return ".to_string(),
-                _ => kw.to_string(),
+        if spec.name.to_ascii_lowercase().starts_with(&low) && spec.name != prefix {
+            let k: &'static str = match spec.kind.as_str() {
+                "V" => "V",
+                "F" => "F",
+                "K" => "K",
+                _ => "P",
             };
             out.push(CompletionItem {
-                label: kw.to_string(),
-                insert,
-                kind: "K",
-                desc: "Keyword".to_string(),
+                label: spec.signature,
+                insert: spec.insert,
+                kind: k,
+                desc: spec.description,
             });
         }
     }
@@ -470,10 +765,14 @@ pub fn show_script_panel(
     let src_hash_id = egui::Id::unique((id_salt, "dsl_script_src_hash"));
     let console_id = egui::Id::unique((id_salt, "dsl_console_state"));
     let console_h_id = egui::Id::unique((id_salt, "dsl_console_height"));
+    let console_adv_id = egui::Id::unique((id_salt, "dsl_console_advanced"));
     let ac_sel_id = egui::Id::unique((id_salt, "dsl_ac_selected"));
     let ac_open_id = egui::Id::unique((id_salt, "dsl_ac_was_open"));
     let ac_len_id = egui::Id::unique((id_salt, "dsl_ac_prev_len"));
     let ac_dismiss_id = egui::Id::unique((id_salt, "dsl_ac_dismissed"));
+    let ac_cursor_id = egui::Id::unique((id_salt, "dsl_ac_last_cursor"));
+    let ac_anchor_id = egui::Id::unique((id_salt, "dsl_ac_last_anchor"));
+    let ac_rect_id = egui::Id::unique((id_salt, "dsl_ac_last_rect"));
     let editor_id = egui::Id::unique((id_salt, "dsl_code_textedit"));
     let cur_str = current_script.unwrap_or("");
 
@@ -497,6 +796,10 @@ pub fn show_script_panel(
         .ctx()
         .data(|d| d.get_temp::<f32>(console_h_id))
         .unwrap_or(120.0);
+    let mut console_adv: bool = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(console_adv_id))
+        .unwrap_or(false);
     let mut ac_selected: usize = ui
         .ctx()
         .data(|d| d.get_temp::<usize>(ac_sel_id))
@@ -523,31 +826,29 @@ pub fn show_script_panel(
 
     ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-    // 1. Top Toolbar (flush, tanpa radius)
+    // 1. Minimal Top Bar: status dot sejajar vertikal di tengah + ikon putih Play & ?
     egui::Frame::NONE
-        .fill(Color32::from_rgb(0x16, 0x19, 0x22))
-        .inner_margin(Margin::symmetric(10, 6))
+        .fill(Color32::from_rgb(0x13, 0x16, 0x1E))
+        .inner_margin(Margin::symmetric(8, 4))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let dot_col = if text.trim().is_empty() {
-                    theme::SUBTLE_FOREGROUND
-                } else if parse_res.is_ok() {
-                    Color32::from_rgb(0x4A, 0xDE, 0x80)
-                } else {
-                    Color32::from_rgb(0xF8, 0x71, 0x71)
-                };
-                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                ui.painter().circle_filled(dot_rect.center(), 3.5, dot_col);
-                ui.label(
-                    RichText::new("script.rona")
-                        .monospace()
-                        .size(11.5)
-                        .color(theme::FOREGROUND),
-                );
+            let bar_w = ui.available_width();
+            ui.allocate_ui_with_layout(
+                Vec2::new(bar_w, 24.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let dot_col = if text.trim().is_empty() {
+                        theme::SUBTLE_FOREGROUND
+                    } else if parse_res.is_ok() {
+                        Color32::from_rgb(0x4A, 0xDE, 0x80)
+                    } else {
+                        Color32::from_rgb(0xF8, 0x71, 0x71)
+                    };
+                    let (dot_rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 24.0), Sense::hover());
+                    ui.painter().circle_filled(dot_rect.center(), 3.5, dot_col);
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     if icon_button(
                         ui,
                         Icon::HelpCircle,
@@ -559,23 +860,15 @@ pub fn show_script_panel(
                     {
                         *docs_open = !*docs_open;
                     }
-                    if subtle_button(ui, "Contoh") {
-                        text = SAMPLE_SCRIPT.to_string();
-                        changed_out = Some(Some(text.clone()));
-                        console_state =
-                            execute_script_preview(&text, eval_root, live_inputs, time, duration);
-                    }
-                    let run_btn = egui::Button::image_and_text(
-                        Icon::Play.image(11.0, Color32::from_rgb(0x0E, 0x1A, 0x12)),
-                        RichText::new("Jalankan")
-                            .size(11.0)
-                            .strong()
-                            .color(Color32::from_rgb(0x0E, 0x1A, 0x12)),
+                    if icon_button(
+                        ui,
+                        Icon::Play,
+                        false,
+                        ButtonSize::Small,
+                        "Jalankan skrip",
                     )
-                    .fill(Color32::from_rgb(0x4A, 0xDE, 0x80))
-                    .corner_radius(CornerRadius::same(4))
-                    .min_size(Vec2::new(0.0, 22.0));
-                    if ui.add(run_btn).clicked() {
+                    .clicked()
+                    {
                         console_state =
                             execute_script_preview(&text, eval_root, live_inputs, time, duration);
                         changed_out = Some(if text.trim().is_empty() {
@@ -584,8 +877,9 @@ pub fn show_script_panel(
                             Some(text.clone())
                         });
                     }
-                });
-            });
+                    });
+                },
+            );
         });
 
     // 1px hairline under toolbar
@@ -594,7 +888,7 @@ pub fn show_script_panel(
 
     // Hitung tinggi editor & konsol yang tersambung rapat
     let total_avail_h = ui.available_height().max(180.0);
-    let splitter_h = 5.0;
+    let splitter_h = 1.0;
     let max_console_h = (total_avail_h - 100.0).max(56.0);
     console_h = console_h.clamp(48.0, max_console_h);
     let editor_h = (total_avail_h - console_h - splitter_h).max(80.0);
@@ -643,14 +937,15 @@ pub fn show_script_panel(
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.horizontal_top(|ui| {
-                        let gutter_w = 34.0;
-                        let line_count =
-                            (text.lines().count().max(1) + usize::from(text.ends_with('\n')))
-                                .max(16);
+                        let gutter_w = 36.0;
+                        let actual_lines =
+                            text.lines().count().max(1) + usize::from(text.ends_with('\n'));
                         let line_h = ui.fonts_mut(|f| f.row_height(&FontId::monospace(12.0)));
-                        let gutter_h = (line_count as f32 * line_h + 12.0).max(editor_h);
+                        let min_visible_lines = (editor_h / line_h).ceil() as usize;
+                        let line_count = actual_lines.max(min_visible_lines).max(16);
+                        let gutter_h = (line_count as f32 * line_h + 24.0).max(editor_h);
 
-                        // Gutter nomor baris rata kanan
+                        // Gutter nomor baris mepet kanan & rata kanan, garis pemisah penuh tanpa putus
                         let (gutter_rect, _) =
                             ui.allocate_exact_size(Vec2::new(gutter_w, gutter_h), Sense::hover());
                         let gp = ui.painter_at(gutter_rect);
@@ -664,10 +959,10 @@ pub fn show_script_panel(
                         );
                         let font = FontId::monospace(12.0);
                         let num_col = Color32::from_rgb(0x4B, 0x52, 0x63);
-                        for idx in 0..line_count {
+                        for idx in 0..actual_lines {
                             let y = gutter_rect.min.y + 6.0 + idx as f32 * line_h;
                             gp.text(
-                                Pos2::new(gutter_rect.max.x - 8.0, y),
+                                Pos2::new(gutter_rect.max.x - 6.0, y),
                                 Align2::RIGHT_TOP,
                                 (idx + 1).to_string(),
                                 font.clone(),
@@ -675,8 +970,10 @@ pub fn show_script_panel(
                             );
                         }
 
-                        // Area TextEdit sejajar dengan nomor baris
-                        egui::Frame::NONE
+                        // Area TextEdit sejajar dengan nomor baris (lebar & tinggi eksplisit agar fokus/ketik stabil di Reel & Forma)
+                        let code_w = (panel_w - gutter_w - 16.0).max(120.0);
+                        let code_h = (gutter_h - 12.0).max(editor_h - 12.0).max(120.0);
+                        let frame_out = egui::Frame::NONE
                             .inner_margin(Margin {
                                 left: 8,
                                 right: 8,
@@ -684,11 +981,15 @@ pub fn show_script_panel(
                                 bottom: 6,
                             })
                             .show(ui, |ui| {
+                                ui.set_min_size(Vec2::new(code_w, code_h));
+                                ui.set_max_width(code_w);
+                                let prev_text_len_chars = text.chars().count();
                                 let out = egui::TextEdit::multiline(&mut text)
                                     .id(editor_id)
                                     .code_editor()
                                     .font(FontId::monospace(12.0))
-                                    .desired_width(f32::INFINITY)
+                                    .desired_width(code_w)
+                                    .min_size(Vec2::new(code_w, code_h))
                                     .desired_rows(16)
                                     .lock_focus(true)
                                     .frame(egui::Frame::NONE)
@@ -697,6 +998,60 @@ pub fn show_script_panel(
                                     .show(ui);
 
                                 if out.response.changed() {
+                                    // Auto-close pasangan kurung & kutip ({}, (), [], "", '') + skip-over
+                                    if let Some(range) = out.cursor_range {
+                                        let cur_idx: usize = range.primary.index.into();
+                                        let prev_chars = prev_text_len_chars;
+                                        let now_chars = text.chars().count();
+                                        if now_chars == prev_chars + 1 && cur_idx > 0 {
+                                            let chars_vec: Vec<char> = text.chars().collect();
+                                            let typed = chars_vec[cur_idx - 1];
+                                            let next_ch = chars_vec.get(cur_idx).copied();
+                                            let pair = match typed {
+                                                '{' => Some('}'),
+                                                '(' => Some(')'),
+                                                '[' => Some(']'),
+                                                '"' => Some('"'),
+                                                '\'' => Some('\''),
+                                                _ => None,
+                                            };
+                                            if let Some(close_ch) = pair {
+                                                // Skip-over jika mengetik kutip penutup tepat di depan kutip yg sama
+                                                if (typed == '"' || typed == '\'') && next_ch == Some(typed) {
+                                                    let byte_pos = text
+                                                        .char_indices()
+                                                        .nth(cur_idx)
+                                                        .map(|(b, _)| b)
+                                                        .unwrap_or(text.len());
+                                                    text.remove(byte_pos);
+                                                } else {
+                                                    let byte_pos = text
+                                                        .char_indices()
+                                                        .nth(cur_idx)
+                                                        .map(|(b, _)| b)
+                                                        .unwrap_or(text.len());
+                                                    text.insert(byte_pos, close_ch);
+                                                    if let Some(mut st) =
+                                                        egui::TextEdit::load_state(ui.ctx(), editor_id)
+                                                    {
+                                                        st.cursor.set_char_range(Some(
+                                                            CCursorRange::one(CCursor::new(cur_idx)),
+                                                        ));
+                                                        st.store(ui.ctx(), editor_id);
+                                                    }
+                                                }
+                                            } else if matches!(typed, '}' | ')' | ']')
+                                                && next_ch == Some(typed)
+                                            {
+                                                let byte_pos = text
+                                                    .char_indices()
+                                                    .nth(cur_idx)
+                                                    .map(|(b, _)| b)
+                                                    .unwrap_or(text.len());
+                                                text.remove(byte_pos);
+                                            }
+                                        }
+                                    }
                                     ac_dismissed = false;
                                     ac_selected = 0;
                                     changed_out = Some(if text.trim().is_empty() {
@@ -717,34 +1072,42 @@ pub fn show_script_panel(
                                     }
                                 }
                             });
+                        if frame_out.response.clicked() {
+                            ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+                        }
                     });
                 });
         });
 
-    // 3. Draggable Horizontal Splitter (geser konsol naik/turun)
-    let (split_rect, split_resp) =
-        ui.allocate_exact_size(Vec2::new(panel_w, splitter_h), Sense::drag());
+    // 3. Garis tipis 1px antara Editor & Konsol (tetap bisa di-drag naik/turun)
+    let (split_line_rect, _) =
+        ui.allocate_exact_size(Vec2::new(panel_w, 1.0), Sense::hover());
+    let hit_rect = split_line_rect.expand2(Vec2::new(0.0, 3.0));
+    let split_resp = ui.interact(
+        hit_rect,
+        egui::Id::unique((id_salt, "dsl_console_splitter")),
+        Sense::drag(),
+    );
     if split_resp.hovered() || split_resp.dragged() {
         ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
     }
     if split_resp.dragged() {
         console_h = (console_h - split_resp.drag_delta().y).clamp(48.0, max_console_h);
     }
-    let split_bg = if split_resp.dragged() || split_resp.hovered() {
+    let split_col = if split_resp.dragged() || split_resp.hovered() {
         theme::PRIMARY
     } else {
         theme::BORDER
     };
-    ui.painter().rect_filled(split_rect, 0.0, Color32::from_rgb(0x13, 0x16, 0x1F));
     ui.painter().line_segment(
         [
-            Pos2::new(split_rect.min.x, split_rect.center().y),
-            Pos2::new(split_rect.max.x, split_rect.center().y),
+            Pos2::new(split_line_rect.min.x, split_line_rect.center().y),
+            Pos2::new(split_line_rect.max.x, split_line_rect.center().y),
         ],
-        Stroke::new(if split_resp.hovered() || split_resp.dragged() { 2.0 } else { 1.0 }, split_bg),
+        Stroke::new(1.0, split_col),
     );
 
-    // 4. Console Drawer (tersambung langsung, 0 radius)
+    // 4. Console Drawer (tersambung langsung, 0 radius; default hanya Error + print() pretty-print)
     egui::Frame::NONE
         .fill(Color32::from_rgb(0x0B, 0x0D, 0x12))
         .corner_radius(CornerRadius::ZERO)
@@ -760,84 +1123,129 @@ pub fn show_script_panel(
                         .strong()
                         .color(theme::SUBTLE_FOREGROUND),
                 );
-                if console_state.overrides_count > 0 || console_state.added_count > 0 {
-                    ui.label(
-                        RichText::new(format!(
-                            "· {} ubah · {} baru",
-                            console_state.overrides_count, console_state.added_count
-                        ))
-                        .size(10.0)
-                        .color(Color32::from_rgb(0x56, 0xB6, 0xC2)),
-                    );
-                }
-                if console_state.ran {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if subtle_button(ui, "Bersihkan") {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if console_state.ran {
+                        if icon_button(
+                            ui,
+                            Icon::Trash,
+                            false,
+                            ButtonSize::Small,
+                            "Bersihkan konsol",
+                        )
+                        .clicked()
+                        {
                             console_state = RunConsoleState::default();
                         }
-                    });
-                }
+                    }
+                    if icon_button(
+                        ui,
+                        Icon::Info,
+                        console_adv,
+                        ButtonSize::Small,
+                        "Log lanjutan (variabel & status node)",
+                    )
+                    .clicked()
+                    {
+                        console_adv = !console_adv;
+                    }
+                });
             });
             ui.add_space(4.0);
-            egui::ScrollArea::vertical()
+            egui::ScrollArea::both()
                 .id_salt((id_salt, "dsl_console_scroll"))
                 .max_height((console_h - 36.0).max(24.0))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
                     if let Err(ref err) = parse_res {
-                        ui.label(
-                            RichText::new(format!("✖ {err}"))
-                                .monospace()
-                                .size(11.0)
-                                .color(Color32::from_rgb(0xF8, 0x71, 0x71)),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Error: {err}"))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(0xF8, 0x71, 0x71)),
+                            )
+                            .selectable(true),
                         );
                     } else if let Some(ref err) = console_state.error {
-                        ui.label(
-                            RichText::new(format!("✖ {err}"))
-                                .monospace()
-                                .size(11.0)
-                                .color(Color32::from_rgb(0xF8, 0x71, 0x71)),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Error: {err}"))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(0xF8, 0x71, 0x71)),
+                            )
+                            .selectable(true),
                         );
                     } else if console_state.ran {
-                        if console_state.logs.is_empty() && console_state.vars_preview.is_empty() {
-                            ui.label(
-                                RichText::new("✓ OK")
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(Color32::from_rgb(0x4A, 0xDE, 0x80)),
-                            );
-                        }
                         for line in &console_state.logs {
-                            ui.label(
-                                RichText::new(format!("> {line}"))
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(Color32::from_rgb(0xE2, 0xE6, 0xEE)),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(line)
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(Color32::from_rgb(0xE2, 0xE6, 0xEE)),
+                                )
+                                .selectable(true),
                             );
                         }
-                        if !console_state.vars_preview.is_empty() {
-                            let summary = console_state
-                                .vars_preview
-                                .iter()
-                                .take(6)
-                                .map(|(k, v)| format!("{k}={v}"))
-                                .collect::<Vec<_>>()
-                                .join("  ");
+                        if console_adv {
+                            let status_txt = format!(
+                                "OK · {} node diubah · {} node baru",
+                                console_state.overrides_count, console_state.added_count
+                            );
                             ui.label(
-                                RichText::new(summary)
+                                RichText::new(status_txt)
                                     .monospace()
                                     .size(10.5)
-                                    .color(Color32::from_rgb(0x7C, 0x86, 0x9B)),
+                                    .color(Color32::from_rgb(0x56, 0xB6, 0xC2)),
                             );
+                            for (k, v) in &console_state.vars_preview {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("{k} = {v}"))
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(Color32::from_rgb(0x7C, 0x86, 0x9B)),
+                                    )
+                                    .selectable(true),
+                                );
+                            }
                         }
                     }
                 });
         });
 
-    // 5. Floating Autocomplete Popup (sudut lancip, simpel ala VS Code/Zed, tanpa teks petunjuk)
+    // 5. Floating Autocomplete Popup (sudut lancip, simpel ala VS Code/Zed, klik & keyboard langsung bekerja)
+    let prev_ac_rect: Option<egui::Rect> = ui.ctx().data(|d| d.get_temp::<Option<egui::Rect>>(ac_rect_id)).flatten();
+    let pointer_over_popup = prev_ac_rect.is_some_and(|r| {
+        ui.ctx().input(|i| {
+            i.pointer
+                .interact_pos()
+                .or_else(|| i.pointer.hover_pos())
+                .is_some_and(|p| r.expand(2.0).contains(p))
+        })
+    });
+    let eff_cursor = cursor_char_opt.or_else(|| {
+        if ac_was_open && pointer_over_popup {
+            ui.ctx().data(|d| d.get_temp::<usize>(ac_cursor_id))
+        } else {
+            None
+        }
+    });
+    let eff_anchor = popup_anchor.or_else(|| {
+        if ac_was_open && pointer_over_popup {
+            ui.ctx().data(|d| d.get_temp::<Pos2>(ac_anchor_id))
+        } else {
+            None
+        }
+    });
+
     let mut ac_is_open_now = false;
     let mut ac_len_now = 0usize;
-    if let (Some(cursor_idx), Some(anchor)) = (cursor_char_opt, popup_anchor) {
+    let mut ac_rect_now: Option<egui::Rect> = None;
+    if let (Some(cursor_idx), Some(anchor)) = (eff_cursor, eff_anchor) {
         if !ac_dismissed {
             let mut node_names = Vec::new();
             collect_node_names(eval_root, &mut node_names);
@@ -866,6 +1274,10 @@ pub fn show_script_panel(
                 } else {
                     anchor.y
                 };
+                ac_rect_now = Some(egui::Rect::from_min_size(
+                    Pos2::new(px, py),
+                    Vec2::new(popup_w + 2.0, popup_h),
+                ));
 
                 egui::Area::new(egui::Id::unique((id_salt, "dsl_ac_popup")))
                     .order(Order::Foreground)
@@ -880,6 +1292,8 @@ pub fn show_script_panel(
                                 ui.set_min_width(popup_w);
                                 ui.set_max_width(popup_w);
                                 ui.spacing_mut().item_spacing = Vec2::ZERO;
+                                let pointer_moved =
+                                    ui.ctx().input(|i| i.pointer.delta().length_sq() > 0.25);
                                 for (idx, item) in items.iter().enumerate() {
                                     let is_sel = idx == ac_selected;
                                     let (row_rect, resp) = ui.allocate_exact_size(
@@ -887,7 +1301,10 @@ pub fn show_script_panel(
                                         Sense::click(),
                                     );
                                     if resp.hovered() {
-                                        ac_selected = idx;
+                                        if pointer_moved {
+                                            ac_selected = idx;
+                                        }
+                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                                     }
                                     if is_sel {
                                         ui.painter().rect_filled(
@@ -916,7 +1333,9 @@ pub fn show_script_panel(
                                         FontId::monospace(11.0),
                                         Color32::from_rgb(0xE8, 0xEC, 0xF4),
                                     );
-                                    if resp.on_hover_text(&item.desc).clicked() {
+                                    let clicked_now = resp.is_pointer_button_down_on() || resp.clicked();
+                                    let _ = resp.on_hover_text(&item.desc);
+                                    if clicked_now {
                                         chosen = Some(item.insert.clone());
                                     }
                                 }
@@ -936,6 +1355,7 @@ pub fn show_script_panel(
                     ac_is_open_now = false;
                     ac_len_now = 0;
                     ac_selected = 0;
+                    ac_rect_now = None;
                     changed_out = Some(Some(text.clone()));
                 }
             }
@@ -947,10 +1367,18 @@ pub fn show_script_panel(
         d.insert_temp(buf_id, text.clone());
         d.insert_temp(console_id, console_state);
         d.insert_temp(console_h_id, console_h);
+        d.insert_temp(console_adv_id, console_adv);
         d.insert_temp(ac_sel_id, ac_selected);
         d.insert_temp(ac_open_id, ac_is_open_now);
         d.insert_temp(ac_len_id, ac_len_now);
         d.insert_temp(ac_dismiss_id, ac_dismissed);
+        if let Some(c) = eff_cursor {
+            d.insert_temp(ac_cursor_id, c);
+        }
+        if let Some(a) = eff_anchor {
+            d.insert_temp(ac_anchor_id, a);
+        }
+        d.insert_temp(ac_rect_id, ac_rect_now);
         if let Some(ref updated) = changed_out {
             d.insert_temp(src_hash_id, updated.clone().unwrap_or_default());
         }
@@ -1049,20 +1477,23 @@ fn show_dsl_docs_modal(ctx: &egui::Context, open: &mut bool, insert_sample: &mut
                             doc_heading(ui, "1. Sintaks & Desain Prosedural");
                             doc_body(
                                 ui,
-                                "Gunakan `var`, `fn`, blok `{}`, `if / else`, `for (var n in rona.nodes())`, dan `print(...)`. Semua properti skema `rona-core` (style, filters, drop_shadows, anim, body, layout) bisa dibaca lewat `rona.node()` dan diubah via `rona.set()`.",
+                                "Gunakan `var`, `fn`, blok `{}`, `if / else`, `for (var n in rona.node())`, dan `print(...)`. Semua properti skema `rona-core` (style, filters, drop_shadows, anim, body, layout) bisa dibaca lewat `rona.node()` dan diubah via `rona.set()`.",
                             );
 
                             doc_heading(ui, "2. API Proyek (rona.*)");
-                            for (_, sig, desc) in RONA_APIS {
+                            for spec in rona_core::script_completion_catalog()
+                                .into_iter()
+                                .filter(|c| c.kind == "A")
+                            {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(
-                                        RichText::new(*sig)
+                                        RichText::new(&spec.signature)
                                             .monospace()
                                             .size(11.5)
                                             .color(Color32::from_rgb(0x56, 0xB6, 0xC2)),
                                     );
                                     ui.label(
-                                        RichText::new(format!("— {desc}"))
+                                        RichText::new(format!("— {}", spec.description))
                                             .size(11.5)
                                             .color(theme::MUTED_FOREGROUND),
                                     );

@@ -228,6 +228,7 @@ pub enum ReelCommand {
     },
     ExportSrtFile,
     SetProjectScript(Option<String>),
+    SetProjectInput(String, serde_json::Value),
     RestyleAllSubtitles(rona_core::CaptionStyle),
 
     // ── Transisi, Audio & Pengaturan Dokumen ──────────────────────────────
@@ -399,7 +400,7 @@ impl ReelCommand {
             | Self::DeselectClip
             | Self::OpenTransitionBoundary { .. }
             | Self::ImportSrtFile { .. }
-            | Self::SetProjectScript(_) | Self::ExportSrtFile
+            | Self::SetProjectScript(_) | Self::SetProjectInput(_, _) | Self::ExportSrtFile
             | Self::SaveClipAsTemplate { .. }
             | Self::DeleteUserTemplate(_)
             | Self::RefreshUserTemplates
@@ -828,6 +829,12 @@ impl ReelActions {
         }
         if self.export_srt_file {
             cmds.push(ReelCommand::ExportSrtFile);
+        }
+        if let Some(script_opt) = self.set_project_script {
+            cmds.push(ReelCommand::SetProjectScript(script_opt));
+        }
+        if let Some((k, v)) = self.set_project_input {
+            cmds.push(ReelCommand::SetProjectInput(k, v));
         }
         if let Some(cap_style) = self.restyle_all_subtitles {
             cmds.push(ReelCommand::RestyleAllSubtitles(cap_style));

@@ -263,6 +263,7 @@ pub struct ReelActions {
     /// Mengekspor subtitle aktif di Track 0 ke berkas .srt
     pub export_srt_file: bool,
     pub set_project_script: Option<Option<String>>,
+    pub set_project_input: Option<(String, serde_json::Value)>,
     /// Menerapkan gaya karaoke baru ke seluruh klip subtitle yang ada di Track 0
     pub restyle_all_subtitles: Option<rona_core::CaptionStyle>,
     pub add_transition_clip: Option<(

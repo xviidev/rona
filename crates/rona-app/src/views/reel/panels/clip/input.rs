@@ -34,7 +34,13 @@ pub(super) fn show(
         return;
     };
 
-    if pkg.root.inputs.is_empty() {
+    let mut elem_inputs = pkg.root.inputs.clone();
+    for def in rona_core::extract_script_declared_inputs(&pkg.root, None) {
+        if !elem_inputs.iter().any(|existing| existing.key == def.key) {
+            elem_inputs.push(def);
+        }
+    }
+    if elem_inputs.is_empty() {
         empty_state(
             ui,
             avail_w,
@@ -45,7 +51,7 @@ pub(super) fn show(
     }
 
     panel_section(ui, (clip.id, "sec_elem_params"), "Input Elemen (.rona)", true, |_| {}, |ui| {
-        for param in &pkg.root.inputs {
+        for param in &elem_inputs {
             let cur_val = input_overrides
                 .get(&param.key)
                 .unwrap_or(&param.default_value);

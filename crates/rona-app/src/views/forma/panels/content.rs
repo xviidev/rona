@@ -301,7 +301,14 @@ pub fn show(
     let (pw, ph, bg_hex) = page_spec(page);
 
     panel_content(ui, ("forma_content_scroll", page.id), |ui, avail_w| {
-        // 1. Auto-Generated Data Form Panel from `InputDef` (active page + workspace root)
+        // 1. Auto-Generated Data Form Panel from `InputDef` (active page + workspace root + virtual script inputs)
+        let mut script_declared =
+            rona_core::extract_script_declared_inputs(page, workspace.root.script.as_deref());
+        for def in &mut script_declared {
+            if def.group.is_none() {
+                def.group = Some("Input Skrip".to_string());
+            }
+        }
         let mut all_inputs: Vec<&InputDef> = Vec::new();
         for inp in &page.inputs {
             if !all_inputs.iter().any(|existing| existing.key == inp.key) {
@@ -309,6 +316,11 @@ pub fn show(
             }
         }
         for inp in &workspace.root.inputs {
+            if !all_inputs.iter().any(|existing| existing.key == inp.key) {
+                all_inputs.push(inp);
+            }
+        }
+        for inp in &script_declared {
             if !all_inputs.iter().any(|existing| existing.key == inp.key) {
                 all_inputs.push(inp);
             }

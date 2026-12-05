@@ -49,6 +49,9 @@ pub struct ReelWorkspace {
     /// Aset tertanam dari arsip `.rona` (font, gambar, shader WGSL) yang dimuat di memori.
     #[serde(skip)]
     pub bundled_assets: HashMap<String, Vec<u8>>,
+    /// Nilai input proyek Reel (termasuk input virtual dari skrip `rona.input(...)`).
+    #[serde(default)]
+    pub input_values: HashMap<String, serde_json::Value>,
     /// Tumpukan riwayat Undo/Redo proyek Reel (tidak disimpan ke file `.rona`).
     #[serde(skip)]
     pub history: ReelHistory,
@@ -83,6 +86,7 @@ impl Default for ReelWorkspace {
             selected_track: 1, // Track video utama default
             selected_clip_id: None,
             bundled_assets: HashMap::new(),
+            input_values: HashMap::new(),
             history: ReelHistory::default(),
         }
     }
@@ -2006,7 +2010,7 @@ impl ReelWorkspace {
 
     /// Mengevaluasi seluruh proyek Reel pada waktu `time` via `rona_core::evaluate_rona`.
     pub fn evaluate_at(&self, time: f64) -> RenderPlan {
-        evaluate_rona(&self.root, time, &HashMap::new())
+        evaluate_rona(&self.root, time, &self.input_values)
     }
 
     /// Menyimpan proyek Reel langsung ke file `.rona`.
@@ -2031,6 +2035,7 @@ impl ReelWorkspace {
             selected_track: 1,
             selected_clip_id: None,
             bundled_assets: pkg.assets,
+            input_values: HashMap::new(),
             history: ReelHistory::default(),
         })
     }

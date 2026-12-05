@@ -1,7 +1,8 @@
 use crate::components::color_picker::color_picker_field;
 use crate::components::input::{
-    compact_number_row, segmented_group, select_row, UnitPlacement,
+    compact_number_row, segmented_group, select_row, switch_row, UnitPlacement,
 };
+use crate::components::slider::stacked_slider_row;
 use crate::components::panel::{panel_content, panel_section};
 use crate::state::ReelActions;
 use crate::theme;
@@ -120,6 +121,103 @@ pub fn show(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut ReelActi
                 changed = true;
             }
         });
+
+        let mut virtual_inputs = workspace.root.inputs.clone();
+        for def in rona_core::extract_script_declared_inputs(&workspace.root, None) {
+            if !virtual_inputs.iter().any(|existing| existing.key == def.key) {
+                virtual_inputs.push(def);
+            }
+        }
+        if !virtual_inputs.is_empty() {
+            panel_section(ui, "doc_sec_script_inputs", "Input Skrip", true, |_| {}, |ui| {
+                for param in &virtual_inputs {
+                    let cur_val = workspace
+                        .input_values
+                        .get(&param.key)
+                        .unwrap_or(&param.default_value);
+                    match &param.kind {
+                        rona_core::InputKind::Color => {
+                            let hex = cur_val.as_str().unwrap_or("#FFFFFF");
+                            if let Some(new_hex) = color_picker_field(
+                                ui,
+                                ("reel_proj_inp_col", &param.key),
+                                &param.label,
+                                hex,
+                            ) {
+                                actions.set_project_input =
+                                    Some((param.key.clone(), serde_json::Value::String(new_hex)));
+                            }
+                        }
+                        rona_core::InputKind::Number { min, max, .. } => {
+                            let mut v = cur_val.as_f64().unwrap_or(*min) as f32;
+                            if stacked_slider_row(
+                                ui,
+                                &param.label,
+                                &mut v,
+                                (*min as f32)..=(*max as f32),
+                                "",
+                                2,
+                            ) {
+                                actions.set_project_input =
+                                    Some((param.key.clone(), serde_json::json!(v)));
+                            }
+                        }
+                        rona_core::InputKind::Duration => {
+                            let mut v = cur_val.as_f64().unwrap_or(1.0) as f32;
+                            if stacked_slider_row(ui, &param.label, &mut v, 0.1..=60.0, " dtk", 2) {
+                                actions.set_project_input =
+                                    Some((param.key.clone(), serde_json::json!(v)));
+                            }
+                        }
+                        rona_core::InputKind::Boolean => {
+                            let mut b = cur_val.as_bool().unwrap_or(false);
+                            if switch_row(ui, ("reel_proj_inp_bool", &param.key), &param.label, &mut b) {
+                                actions.set_project_input =
+                                    Some((param.key.clone(), serde_json::Value::Bool(b)));
+                            }
+                        }
+                        rona_core::InputKind::Select { options } => {
+                            let cur = cur_val.as_str().unwrap_or("");
+                            select_row(
+                                ui,
+                                ("reel_proj_inp_sel", &param.key),
+                                &param.label,
+                                cur,
+                                |ui| {
+                                    for opt in options {
+                                        if ui.selectable_label(cur == opt, opt).clicked() {
+                                            actions.set_project_input = Some((
+                                                param.key.clone(),
+                                                serde_json::Value::String(opt.clone()),
+                                            ));
+                                        }
+                                    }
+                                },
+                            );
+                        }
+                        _ => {
+                            ui.label(
+                                RichText::new(&param.label)
+                                    .size(11.0)
+                                    .color(theme::MUTED_FOREGROUND),
+                            );
+                            let mut s = cur_val.as_str().unwrap_or("").to_string();
+                            if ui
+                                .add_sized(
+                                    egui::vec2(ui.available_width(), 26.0),
+                                    egui::TextEdit::singleline(&mut s)
+                                        .id_salt(("reel_proj_inp_txt", &param.key)),
+                                )
+                                .changed()
+                            {
+                                actions.set_project_input =
+                                    Some((param.key.clone(), serde_json::Value::String(s)));
+                            }
+                        }
+                    }
+                }
+            });
+        }
     });
 
     if changed {

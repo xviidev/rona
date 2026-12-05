@@ -1140,6 +1140,12 @@ impl RonaApp {
                 self.render_current_frame(ctx, t);
                 ctx.request_repaint();
             }
+            ReelCommand::SetProjectInput(key, val) => {
+                self.workspace.input_values.insert(key, val);
+                let t = self.workspace.current_time;
+                self.render_current_frame(ctx, t);
+                ctx.request_repaint();
+            }
             ReelCommand::ExportSrtFile => {
                 let srt_text = rona_reel::export_captions_to_srt(&self.workspace);
                 if !srt_text.is_empty() {

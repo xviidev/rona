@@ -37,7 +37,11 @@ fn edge_handle(
     } else {
         Vec2::new(14.0, 26.0)
     };
-    let resp = ui.interact(Rect::from_center_size(center, hit_size), id, Sense::drag());
+    let resp = ui.interact(
+        Rect::from_center_size(center, hit_size),
+        id,
+        if visible { Sense::drag() } else { Sense::hover() },
+    );
     if !visible {
         return resp;
     }
@@ -122,6 +126,26 @@ pub fn draw_selection_gizmo(
     rotation_deg: f32,
     id_salt: impl std::hash::Hash + std::fmt::Debug,
 ) -> GizmoResult {
+    draw_selection_gizmo_with_locks(
+        ui,
+        painter,
+        rect,
+        rotation_deg,
+        rona_core::ScriptTransformLocks::default(),
+        id_salt,
+    )
+}
+
+/// Menggambar kotak seleksi dengan dukungan kunci per-properti dari skrip (`rona.set(...)`)
+/// serta penanda visual ringan (garis aksen cyan + badge `</>`) saat node dikontrol skrip.
+pub fn draw_selection_gizmo_with_locks(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    rect: Rect,
+    rotation_deg: f32,
+    locks: rona_core::ScriptTransformLocks,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+) -> GizmoResult {
     let center = rect.center();
     let rot_rad = rotation_deg.to_radians();
     let (sin_r, cos_r) = rot_rad.sin_cos();
@@ -136,6 +160,13 @@ pub fn draw_selection_gizmo(
     let c_rb = rot_pt(gizmo_rect.right_bottom(), center, sin_r, cos_r);
     let c_lb = rot_pt(gizmo_rect.left_bottom(), center, sin_r, cos_r);
 
+    let script_accent = Color32::from_rgb(0x56, 0xB6, 0xC2);
+    let outline_col = if locks.any_override {
+        script_accent
+    } else {
+        Color32::WHITE
+    };
+
     let box_pts = [c_lt, c_rt, c_rb, c_lb, c_lt];
     for pair in box_pts.windows(2) {
         painter.line_segment(
@@ -144,12 +175,13 @@ pub fn draw_selection_gizmo(
         );
     }
     for pair in box_pts.windows(2) {
-        painter.line_segment([pair[0], pair[1]], Stroke::new(1.5, Color32::WHITE));
+        painter.line_segment([pair[0], pair[1]], Stroke::new(1.5, outline_col));
     }
 
     let base_id = ui.scope_id().with(id_salt);
-    let show_lr = gizmo_rect.height() >= 48.0;
-    let show_tb = gizmo_rect.width() >= 48.0;
+
+    let show_lr = gizmo_rect.height() >= 48.0 && !locks.width;
+    let show_tb = gizmo_rect.width() >= 48.0 && !locks.height;
     let left_resp = edge_handle(
         ui,
         painter,
@@ -205,16 +237,20 @@ pub fn draw_selection_gizmo(
         "Hapus",
         egui::CursorIcon::PointingHand,
     );
-    let rotate_resp = corner_handle(
-        ui,
-        painter,
-        c_rt,
-        base_id.with("rot"),
-        Sense::drag(),
-        Icon::RotateCw,
-        "Putar (seret)",
-        egui::CursorIcon::Grab,
-    );
+    let rotate_resp = if locks.rotation {
+        ui.interact(Rect::from_center_size(c_rt, Vec2::ZERO), base_id.with("rot"), Sense::hover())
+    } else {
+        corner_handle(
+            ui,
+            painter,
+            c_rt,
+            base_id.with("rot"),
+            Sense::drag(),
+            Icon::RotateCw,
+            "Putar (seret)",
+            egui::CursorIcon::Grab,
+        )
+    };
     let dup_resp = corner_handle(
         ui,
         painter,
@@ -225,16 +261,20 @@ pub fn draw_selection_gizmo(
         "Salin",
         egui::CursorIcon::PointingHand,
     );
-    let resize_resp = corner_handle(
-        ui,
-        painter,
-        c_rb,
-        base_id.with("res"),
-        Sense::drag(),
-        Icon::HandleBottomRight,
-        "Ubah ukuran (seret)",
-        egui::CursorIcon::ResizeNwSe,
-    );
+    let resize_resp = if locks.width || locks.height {
+        ui.interact(Rect::from_center_size(c_rb, Vec2::ZERO), base_id.with("res"), Sense::hover())
+    } else {
+        corner_handle(
+            ui,
+            painter,
+            c_rb,
+            base_id.with("res"),
+            Sense::drag(),
+            Icon::HandleBottomRight,
+            "Ubah ukuran (seret)",
+            egui::CursorIcon::ResizeNwSe,
+        )
+    };
 
     GizmoResult {
         delete_clicked: del_resp.clicked(),

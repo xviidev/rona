@@ -529,6 +529,240 @@ pub fn segmented_group(
 /// Editor rich text berbasis Markdown standar (`**bold**`, `*italic*`, `__u__`, `~~s~~`, `==highlight==`,
 /// list `- ` / `1. `) dan tag warna (`[color=#HEX]...[/color]`), dengan tombol toolbar Lucide
 /// yang hanya aktif sesuai `features`.
+
+fn parse_hex_color32_opt(hex: &str) -> Option<Color32> {
+    let rgba = rona_core::parse_hex_rgba(hex)?;
+    Some(Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3]))
+}
+
+/// Layouter WYSIWYG untuk Rich Text di egui:
+/// merender teks tebal, miring, garis bawah, coret, sorotan, warna, dan ekspresi `{{...}}`
+/// secara visual langsung di dalam TextEdit sambil menyembunyikan simbol markup
+/// (mempertahankan 1:1 indeks karakter agar kursor & seleksi tetap presisi).
+fn layout_wysiwyg_rich_text(
+    ctx: &egui::Context,
+    text: &str,
+    wrap_width: f32,
+) -> egui::text::LayoutJob {
+    use egui::text::{LayoutJob, TextFormat};
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = wrap_width;
+
+    let normal_fam = egui::FontFamily::Proportional;
+    let bold_fam = theme::resolve_text_font_family(ctx, "Inter", true);
+    let base_size = 12.5_f32;
+    let hidden_fmt = TextFormat {
+        font_id: egui::FontId::new(0.5, normal_fam.clone()),
+        color: Color32::TRANSPARENT,
+        ..Default::default()
+    };
+
+    let mut bold = false;
+    let mut italic = false;
+    let mut underline = false;
+    let mut strike = false;
+    let mut highlight = false;
+    let mut color_stack: Vec<Color32> = Vec::new();
+
+    let make_fmt = |bold: bool,
+                    italic: bool,
+                    underline: bool,
+                    strike: bool,
+                    highlight: bool,
+                    col_opt: Option<Color32>|
+     -> TextFormat {
+        let col = col_opt.unwrap_or(if bold { Color32::WHITE } else { theme::FOREGROUND });
+        TextFormat {
+            font_id: egui::FontId::new(
+                base_size,
+                if bold { bold_fam.clone() } else { normal_fam.clone() },
+            ),
+            color: col,
+            italics: italic,
+            underline: if underline {
+                Stroke::new(1.0, col)
+            } else {
+                Stroke::NONE
+            },
+            strikethrough: if strike {
+                Stroke::new(1.0, col)
+            } else {
+                Stroke::NONE
+            },
+            background: if highlight {
+                Color32::from_rgba_unmultiplied(0xF5, 0x9E, 0x0B, 72)
+            } else {
+                Color32::TRANSPARENT
+            },
+            ..Default::default()
+        }
+    };
+
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut plain_start = 0usize;
+
+    let flush_plain = |job: &mut LayoutJob,
+                       s: usize,
+                       e: usize,
+                       bold: bool,
+                       italic: bool,
+                       underline: bool,
+                       strike: bool,
+                       highlight: bool,
+                       col_opt: Option<Color32>| {
+        if e > s {
+            job.append(
+                &text[s..e],
+                0.0,
+                make_fmt(bold, italic, underline, strike, highlight, col_opt),
+            );
+        }
+    };
+
+    while i < bytes.len() {
+        let rest = &text[i..];
+
+        // Ekspresi Rona Script `{{...}}` — tampilkan sebagai chip teks cyan yang rapi
+        if rest.starts_with("{{") {
+            if let Some(end_rel) = rest[2..].find("}}") {
+                flush_plain(
+                    &mut job,
+                    plain_start,
+                    i,
+                    bold,
+                    italic,
+                    underline,
+                    strike,
+                    highlight,
+                    color_stack.last().copied(),
+                );
+                let end = i + 2 + end_rel + 2;
+                let expr_fmt = TextFormat {
+                    font_id: egui::FontId::monospace(11.5),
+                    color: Color32::from_rgb(0x56, 0xB6, 0xC2),
+                    background: Color32::from_rgba_unmultiplied(0x56, 0xB6, 0xC2, 28),
+                    ..Default::default()
+                };
+                job.append(&text[i..end], 0.0, expr_fmt);
+                i = end;
+                plain_start = i;
+                continue;
+            }
+        }
+
+        // `[color=#HEX]` & `[/color]`
+        if rest.starts_with("[color=") {
+            if let Some(br) = rest.find(']') {
+                let hex = &rest[7..br];
+                if let Some(col) = parse_hex_color32_opt(hex) {
+                    if rest[br + 1..].contains("[/color]") {
+                        flush_plain(
+                            &mut job,
+                            plain_start,
+                            i,
+                            bold,
+                            italic,
+                            underline,
+                            strike,
+                            highlight,
+                            color_stack.last().copied(),
+                        );
+                        job.append(&text[i..i + br + 1], 0.0, hidden_fmt.clone());
+                        color_stack.push(col);
+                        i += br + 1;
+                        plain_start = i;
+                        continue;
+                    }
+                }
+            }
+        }
+        if rest.starts_with("[/color]") && !color_stack.is_empty() {
+            flush_plain(
+                &mut job,
+                plain_start,
+                i,
+                bold,
+                italic,
+                underline,
+                strike,
+                highlight,
+                color_stack.last().copied(),
+            );
+            job.append(&text[i..i + 8], 0.0, hidden_fmt.clone());
+            color_stack.pop();
+            i += 8;
+            plain_start = i;
+            continue;
+        }
+
+        // Delimiter 2 karakter: **, __, ~~, ==
+        let mut matched_delim: Option<(usize, &str)> = None;
+        for d in ["**", "__", "~~", "=="] {
+            if rest.starts_with(d) {
+                let is_open = match d {
+                    "**" => bold,
+                    "__" => underline,
+                    "~~" => strike,
+                    "==" => highlight,
+                    _ => false,
+                };
+                if is_open || rest[2..].contains(d) {
+                    matched_delim = Some((2, d));
+                    break;
+                }
+            }
+        }
+        if matched_delim.is_none() && rest.starts_with('*') && !rest.starts_with("**") {
+            if italic || rest[1..].contains('*') {
+                matched_delim = Some((1, "*"));
+            }
+        }
+
+        if let Some((len, d)) = matched_delim {
+            flush_plain(
+                &mut job,
+                plain_start,
+                i,
+                bold,
+                italic,
+                underline,
+                strike,
+                highlight,
+                color_stack.last().copied(),
+            );
+            job.append(&text[i..i + len], 0.0, hidden_fmt.clone());
+            match d {
+                "**" => bold = !bold,
+                "*" => italic = !italic,
+                "__" => underline = !underline,
+                "~~" => strike = !strike,
+                "==" => highlight = !highlight,
+                _ => {}
+            }
+            i += len;
+            plain_start = i;
+            continue;
+        }
+
+        let ch_len = rest.chars().next().map(char::len_utf8).unwrap_or(1);
+        i += ch_len;
+    }
+
+    flush_plain(
+        &mut job,
+        plain_start,
+        bytes.len(),
+        bold,
+        italic,
+        underline,
+        strike,
+        highlight,
+        color_stack.last().copied(),
+    );
+    job
+}
+
 pub fn rich_text_input_editor(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash + std::fmt::Debug,
@@ -549,7 +783,7 @@ pub fn rich_text_input_editor_with_params(
     value: &mut String,
     features: &rona_core::RichTextFeatures,
     width: f32,
-    insert_params: &[(&str, &str)],
+    _insert_params: &[(&str, &str)],
 ) -> bool {
     let mut changed = false;
     let ed_id = ui.scope_id().with(("rona_rich_ed", id_salt));
@@ -1171,9 +1405,15 @@ pub fn rich_text_input_editor_with_params(
                     .show(ui, |ui| {
                         ui.visuals_mut().text_cursor.blink = true;
                         ui.visuals_mut().text_cursor.stroke = Stroke::new(1.6, theme::FORMA_INK);
+                        let mut wysiwyg_layouter =
+                            |ui: &egui::Ui, string: &dyn egui::TextBuffer, wrap_width: f32| {
+                                let job = layout_wysiwyg_rich_text(ui.ctx(), string.as_str(), wrap_width);
+                                ui.fonts_mut(|f| f.layout_job(job))
+                            };
                         let mut out = egui::TextEdit::multiline(value)
                             .id(ed_id)
                             .frame(egui::Frame::NONE)
+                            .layouter(&mut wysiwyg_layouter)
                             .hint_text("Ketik teks di sini...")
                             .desired_rows(3)
                             .desired_width((card_w - 16.0).max(100.0))
@@ -1203,83 +1443,6 @@ pub fn rich_text_input_editor_with_params(
                         }
                     });
 
-                // Daftar chip parameter `{{key}}` (khusus Forma Text Inspector)
-                if !insert_params.is_empty() {
-                    let (div_rect, _) = ui.allocate_exact_size(
-                        Vec2::new(card_w, 1.0),
-                        egui::Sense::hover(),
-                    );
-                    ui.painter().rect_filled(div_rect, 0.0, theme::BORDER);
-
-                    egui::Frame::NONE
-                        .fill(theme::CONTROL_BG)
-                        .inner_margin(egui::Margin::symmetric(6, 5))
-                        .corner_radius(CornerRadius {
-                            nw: 0,
-                            ne: 0,
-                            sw: theme::RADIUS_MD,
-                            se: theme::RADIUS_MD,
-                        })
-                        .show(ui, |ui| {
-                            let strip_w = (card_w - 12.0).max(100.0);
-                            ui.set_min_width(strip_w);
-                            ui.set_max_width(strip_w);
-                            ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
-                            ui.spacing_mut().interact_size.y = 18.0;
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                                for &(key, inp_label) in insert_params {
-                                    let chip_txt = format!("{{{{{key}}}}}");
-                                    let resp = ui.add(
-                                        egui::Button::new(
-                                            RichText::new(&chip_txt)
-                                                .size(10.0)
-                                                .monospace()
-                                                .color(theme::FORMA_INK),
-                                        )
-                                        .wrap_mode(egui::TextWrapMode::Extend)
-                                        .fill(theme::FORMA_SURFACE)
-                                        .stroke(Stroke::new(
-                                            1.0,
-                                            theme::FORMA_INK.gamma_multiply(0.45),
-                                        ))
-                                        .corner_radius(CornerRadius::same(4))
-                                        .min_size(Vec2::new(0.0, 18.0)),
-                                    );
-                                    if resp.hovered() {
-                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                    }
-                                    if resp
-                                        .on_hover_text(format!("Sisipkan {chip_txt} ({inp_label})"))
-                                        .clicked()
-                                    {
-                                        let chars: Vec<char> = value.chars().collect();
-                                        let lo = sel_lo.min(chars.len());
-                                        let hi = sel_hi.min(chars.len());
-                                        let prefix: String = chars[..lo].iter().collect();
-                                        let suffix: String = chars[hi..].iter().collect();
-                                        let tok_c = chip_txt.chars().count();
-                                        *value = format!("{prefix}{chip_txt}{suffix}");
-                                        let n_pos = lo + tok_c;
-                                        if let Some(mut state) =
-                                            egui::TextEdit::load_state(ui.ctx(), ed_id)
-                                        {
-                                            state.cursor.set_char_range(Some(
-                                                egui::text::CCursorRange::one(
-                                                    egui::text::CCursor::new(n_pos),
-                                                ),
-                                            ));
-                                            state.store(ui.ctx(), ed_id);
-                                        }
-                                        ui.memory_mut(|m| m.request_focus(ed_id));
-                                        ui.ctx()
-                                            .data_mut(|d| d.insert_temp(sel_id, (n_pos, n_pos)));
-                                        changed = true;
-                                    }
-                                }
-                            });
-                        });
-                }
             });
     });
 

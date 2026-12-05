@@ -103,9 +103,9 @@ Seluruh API `rona.*` bersifat **read-only snapshot** sehingga aman dipakai di sa
 - `rona.media(kind)` — memfilter media berdasarkan jenis (`"image"`, `"video"`, `"audio"`, `"font"`).
 - `rona.doc()` — mengembalikan info dokumen (`{ width, height, duration, fps, title }`).
 - `rona.node(id_atau_nama)` — mengembalikan representasi skema penuh `Rona` (`placement`, `style`, `timing`, `anim`, `body`, `layout`, `repeat`, `children`, `extra`, plus alias datar `x`, `y`, `width`, `height`, `visible`, `opacity`) secara lazy.
-- `rona.nodes(kind?)` — mengembalikan list seluruh node pada dokumen/halaman aktif (opsional filter `kind`, mis. `"text"`).
+- `rona.node(kind?)` — mengembalikan list seluruh node pada dokumen/halaman aktif (opsional filter `kind`, mis. `"text"`).
 - `rona.set(id_atau_nama, { x, y, width, height, scale_x, scale_y, rotation, opacity, visible, text, fill, font_size, corner_radius })` — mengubah properti node secara dinamis & non-destruktif saat evaluasi (perubahan langsung terbaca oleh `rona.node()` berikutnya untuk layout relatif berantai).
-- `rona.inputs(key?)` — mengembalikan seluruh map input dokumen, atau nilai satu input jika diberi nama `key`.
+- `rona.input(key?)` — mengembalikan seluruh map input dokumen, atau nilai satu input jika diberi nama `key`.
 
 ## 6. Fungsi Bawaan
 

@@ -1,5 +1,5 @@
 ﻿use crate::components::button::{icon_button, symbol_button, ButtonSize, IconButtonSize};
-use crate::components::gizmo::draw_selection_gizmo;
+use crate::components::gizmo::draw_selection_gizmo_with_locks;
 use crate::components::icons::Icon;
 use crate::state::{FormaActions, FormaCanvasTool, FormaPenNode, FormaUiState, MediaItemUi};
 use crate::theme;
@@ -1548,8 +1548,22 @@ pub fn show(
         );
     }
 
+    let (script_page_opt, eff_inputs, script_locks) =
+        if workspace.root.script.is_some() || page.script.is_some() {
+            rona_core::resolve_rona_script_state(
+                page,
+                0.0,
+                &eff_inputs,
+                &workspace.root.inputs,
+                workspace.root.script.as_deref(),
+            )
+        } else {
+            (None, eff_inputs, HashMap::new())
+        };
+    let eval_page = script_page_opt.as_ref().unwrap_or(page);
+
     let mut bboxes: Vec<(Uuid, egui::Rect, f32, f32, f32, f32, f32)> = Vec::new();
-    for layer in &page.children {
+    for layer in &eval_page.children {
         if !layer.timing.visible || layer.timing.locked {
             continue;
         }
@@ -2536,7 +2550,15 @@ pub fn show(
         if let Some(&(_, srect, px, py, sx, sy, cur_rot)) =
             bboxes.iter().find(|(id, _, _, _, _, _, _)| *id == sid)
         {
-            let gz = draw_selection_gizmo(ui, &painter, srect, cur_rot, ("forma_gizmo", sid));
+            let sel_locks = script_locks.get(&sid).copied().unwrap_or_default();
+            let gz = draw_selection_gizmo_with_locks(
+                ui,
+                &painter,
+                srect,
+                cur_rot,
+                sel_locks,
+                ("forma_gizmo", sid),
+            );
             if gz.delete_clicked {
                 actions.delete_layer = Some(sid);
             }
@@ -2972,7 +2994,18 @@ pub fn show(
                             drag.snap_y_guide = Some(guide_y);
                         }
                     }
-                    actions.move_layer_pos = Some((lid, nx, ny));
+                    let drag_locks = script_locks.get(&lid).copied().unwrap_or_default();
+                    if drag_locks.x {
+                        nx = drag.start_x;
+                        drag.snap_x_guide = None;
+                    }
+                    if drag_locks.y {
+                        ny = drag.start_y;
+                        drag.snap_y_guide = None;
+                    }
+                    if !(drag_locks.x && drag_locks.y) {
+                        actions.move_layer_pos = Some((lid, nx, ny));
+                    }
                     if let Some((_, srect, _, _, _, _, _)) =
                         bboxes.iter().find(|(id, _, _, _, _, _, _)| *id == lid)
                     {

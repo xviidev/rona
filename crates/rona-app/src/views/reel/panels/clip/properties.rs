@@ -1,5 +1,6 @@
 use crate::components::panel::panel_title;
-use crate::components::button::{subtle_button, symbol_button, ButtonSize};
+use crate::components::button::{icon_button, subtle_button, symbol_button, ButtonSize};
+use crate::components::icons::Icon;
 use crate::reel_command::ReelCommand;
 use crate::state::{ReelActions, ReelUiState};
 use crate::theme;
@@ -48,6 +49,80 @@ fn info_row(ui: &mut egui::Ui, label: &str, value: &str) {
                         .truncate(),
                     )
                     .on_hover_text(value);
+                },
+            );
+        },
+    );
+}
+
+
+fn copyable_id_row(ui: &mut egui::Ui, label: &str, full_id: &str) {
+    let row_w = ui.available_width();
+    let label_w = 92.0_f32.min(row_w * 0.40);
+    let val_w = (row_w - label_w - 8.0).max(60.0);
+    let copied_id = egui::Id::unique(("prop_id_copied_ts", full_id));
+    let now = ui.ctx().input(|i| i.time);
+    let copied_recently = ui
+        .ctx()
+        .data(|d| d.get_temp::<f64>(copied_id))
+        .is_some_and(|ts| now - ts < 1.5);
+
+    ui.allocate_ui_with_layout(
+        Vec2::new(row_w, 24.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_width(row_w);
+            ui.set_max_width(row_w);
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.allocate_ui_with_layout(
+                Vec2::new(label_w, 24.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_width(label_w);
+                    ui.set_max_width(label_w);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(label)
+                                .size(11.5)
+                                .color(theme::MUTED_FOREGROUND),
+                        )
+                        .truncate(),
+                    );
+                },
+            );
+            ui.allocate_ui_with_layout(
+                Vec2::new(val_w, 24.0),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    ui.set_min_width(val_w);
+                    ui.set_max_width(val_w);
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let tip = if copied_recently {
+                        "ID disalin!"
+                    } else {
+                        "Salin ID lengkap untuk skrip"
+                    };
+                    if icon_button(ui, Icon::Copy, copied_recently, ButtonSize::Small, tip)
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(full_id.to_string());
+                        ui.ctx().data_mut(|d| d.insert_temp(copied_id, now));
+                    }
+                    let short_id = if full_id.len() > 13 {
+                        format!("{}…", &full_id[..13])
+                    } else {
+                        full_id.to_string()
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(short_id)
+                                .monospace()
+                                .size(11.0)
+                                .color(theme::FOREGROUND),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(full_id);
                 },
             );
         },
@@ -109,6 +184,7 @@ pub(super) fn show(
     ui.spacing_mut().item_spacing.y = 6.0;
 
     info_row(ui, "Nama", &clip.name);
+    copyable_id_row(ui, "ID Node", &clip.id.to_string());
     info_row(ui, "Tipe", clip_type);
     info_row(ui, "Track", track_label);
 
@@ -222,7 +298,6 @@ pub(super) fn show(
         "Keyframe",
         &format!("{}", clip.anim.keyframes.len()),
     );
-    info_row(ui, "ID Klip", &clip.id.to_string()[..8]);
 
     if is_compound {
         ui.add_space(10.0);

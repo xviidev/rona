@@ -576,6 +576,146 @@ pub fn evaluate_rona_with_context(
     evaluate_rona_inner(root, time, None, inputs, extra_input_defs, extra_script)
 }
 
+/// Status properti transform yang sedang dikontrol langsung oleh skrip (`rona.set(...)`).
+/// Dipakai oleh gizmo UI agar mengunci per-properti secara presisi (bukan mengunci seluruh node).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScriptTransformLocks {
+    pub x: bool,
+    pub y: bool,
+    pub width: bool,
+    pub height: bool,
+    pub rotation: bool,
+    pub any_override: bool,
+}
+
+impl ScriptTransformLocks {
+    pub fn label_summary(self) -> String {
+        let mut parts = Vec::new();
+        if self.x {
+            parts.push("X");
+        }
+        if self.y {
+            parts.push("Y");
+        }
+        if self.width {
+            parts.push("Lebar");
+        }
+        if self.height {
+            parts.push("Tinggi");
+        }
+        if self.rotation {
+            parts.push("Rotasi");
+        }
+        if parts.is_empty() {
+            "Dikontrol skrip".to_string()
+        } else {
+            format!("Dikontrol skrip: {}", parts.join(", "))
+        }
+    }
+}
+
+fn collect_locks_from_props(props: &std::collections::BTreeMap<String, crate::script::ScriptValue>) -> ScriptTransformLocks {
+    let mut locks = ScriptTransformLocks {
+        any_override: !props.is_empty(),
+        ..Default::default()
+    };
+    let mut mark_key = |k: &str| match k {
+        "x" => locks.x = true,
+        "y" => locks.y = true,
+        "width" | "scale_x" | "rx" => locks.width = true,
+        "height" | "scale_y" | "ry" => locks.height = true,
+        "scale" => {
+            locks.width = true;
+            locks.height = true;
+        }
+        "rotation" | "rotation_deg" => locks.rotation = true,
+        _ => {}
+    };
+    for (k, v) in props {
+        mark_key(k.as_str());
+        if matches!(k.as_str(), "placement" | "body") {
+            if let crate::script::ScriptValue::Map(nested) = v {
+                for nk in nested.keys() {
+                    mark_key(nk.as_str());
+                }
+            }
+        }
+    }
+    locks
+}
+
+fn map_script_locks_recursive(
+    node: &Rona,
+    overrides: &HashMap<String, std::collections::BTreeMap<String, crate::script::ScriptValue>>,
+    out: &mut HashMap<uuid::Uuid, ScriptTransformLocks>,
+) {
+    let id_str = node.id.to_string();
+    let props_opt = overrides
+        .get(&id_str)
+        .or_else(|| overrides.get(&node.name));
+    if let Some(props) = props_opt {
+        let locks = collect_locks_from_props(props);
+        if locks.any_override {
+            out.insert(node.id, locks);
+        }
+    }
+    for ch in &node.children {
+        map_script_locks_recursive(ch, overrides, out);
+    }
+}
+
+/// Mengevaluasi skrip proyek terhadap pohon `Rona` untuk kebutuhan UI (posisi/ukuran/rotasi gizmo + kunci per-properti).
+pub fn resolve_rona_script_state(
+    root: &Rona,
+    time: f64,
+    inputs: &HashMap<String, Value>,
+    extra_input_defs: &[crate::style::InputDef],
+    extra_script: Option<&str>,
+) -> (Option<Rona>, HashMap<String, Value>, HashMap<uuid::Uuid, ScriptTransformLocks>) {
+    let mut merged_inputs = HashMap::new();
+    for inp in extra_input_defs {
+        merged_inputs.insert(inp.key.clone(), inp.default_value.clone());
+    }
+    for inp in &root.inputs {
+        merged_inputs.insert(inp.key.clone(), inp.default_value.clone());
+    }
+    for (k, v) in inputs {
+        merged_inputs.insert(k.clone(), v.clone());
+    }
+    let root_duration = root.timing.duration.or_else(|| root.effective_duration());
+    let script_muts = crate::script::apply_root_script(
+        root,
+        time,
+        root_duration,
+        &mut merged_inputs,
+        extra_script,
+    );
+    let mut locks = HashMap::new();
+    if !script_muts.overrides.is_empty() {
+        map_script_locks_recursive(root, &script_muts.overrides, &mut locks);
+    }
+    let overridden_root = if script_muts.is_empty() {
+        None
+    } else {
+        let mut cloned = root.clone();
+        crate::script::apply_tree_mutations(&mut cloned, &script_muts);
+        Some(cloned)
+    };
+    (overridden_root, merged_inputs, locks)
+}
+
+/// Mengevaluasi skrip proyek terhadap pohon `Rona` (tanpa peta kunci per-properti).
+pub fn resolve_rona_script_tree(
+    root: &Rona,
+    time: f64,
+    inputs: &HashMap<String, Value>,
+    extra_input_defs: &[crate::style::InputDef],
+    extra_script: Option<&str>,
+) -> (Option<Rona>, HashMap<String, Value>) {
+    let (tree, merged, _) = resolve_rona_script_state(root, time, inputs, extra_input_defs, extra_script);
+    (tree, merged)
+}
+
 pub fn evaluate_rona_with_duration(
     root: &Rona,
     time: f64,
