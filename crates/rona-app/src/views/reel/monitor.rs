@@ -1859,8 +1859,6 @@ mod unified_gizmo_tests {
                 fit: rona_core::MediaFit::Contain,
                 in_point: 0.0,
                 speed: 1.0,
-                volume: 1.0,
-                muted: false,
                 freeze_frame: None,
                 loop_media: false,
                 reversed: false,

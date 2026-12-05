@@ -477,8 +477,20 @@ pub struct ReelFrameProvider {
     streams: Vec<StreamSlot>,
     asset_dims: HashMap<uuid::Uuid, Option<(u32, u32)>>,
     recent_frames: Vec<((uuid::Uuid, u32, u32, u8, i64), Arc<Vec<u8>>)>,
+    reverse_frames: HashMap<(uuid::Uuid, u32, u32, u8, i64), Arc<Vec<u8>>>,
+    reverse_order: std::collections::VecDeque<(uuid::Uuid, u32, u32, u8, i64)>,
     free_nv12_bufs: Vec<Vec<u8>>,
     use_seq: u64,
+    diag_nv12_reopens: u64,
+    diag_rgba_reopens: u64,
+    diag_fwd_hits: u64,
+    diag_exact_hits: u64,
+    diag_recent_hits: u64,
+    diag_rev_hits: u64,
+    diag_skip_scale_yes: u64,
+    diag_skip_scale_no: u64,
+    diag_open_us: u64,
+    diag_read_us: u64,
 }
 
 impl ReelFrameProvider {
@@ -498,8 +510,20 @@ impl ReelFrameProvider {
             streams: Vec::new(),
             asset_dims: HashMap::new(),
             recent_frames: Vec::new(),
+            reverse_frames: HashMap::new(),
+            reverse_order: std::collections::VecDeque::new(),
             free_nv12_bufs: Vec::new(),
             use_seq: 0,
+            diag_nv12_reopens: 0,
+            diag_rgba_reopens: 0,
+            diag_fwd_hits: 0,
+            diag_exact_hits: 0,
+            diag_recent_hits: 0,
+            diag_rev_hits: 0,
+            diag_skip_scale_yes: 0,
+            diag_skip_scale_no: 0,
+            diag_open_us: 0,
+            diag_read_us: 0,
         }
     }
 
@@ -586,6 +610,25 @@ impl ReelFrameProvider {
         self.recent_frames.push((key, buf));
     }
 
+    fn cache_reverse(
+        &mut self,
+        key: (uuid::Uuid, u32, u32, u8, i64),
+        buf: Arc<Vec<u8>>,
+    ) {
+        if let Some(existing) = self.reverse_frames.get_mut(&key) {
+            *existing = buf;
+            return;
+        }
+        const MAX_REVERSE_CACHE_FRAMES: usize = 64;
+        while self.reverse_order.len() >= MAX_REVERSE_CACHE_FRAMES {
+            if let Some(old_k) = self.reverse_order.pop_front() {
+                self.reverse_frames.remove(&old_k);
+            }
+        }
+        self.reverse_order.push_back(key);
+        self.reverse_frames.insert(key, buf);
+    }
+
     fn sample_clip_shared(
         &mut self,
         clip_id: uuid::Uuid,
@@ -611,7 +654,7 @@ impl ReelFrameProvider {
         } else {
             in_pt + local_t * speed
         };
-        self.sample_shared_internal_ext(aid, media_t, width, height, fit, is_image)
+        self.sample_shared_internal_ext(aid, media_t, width, height, fit, is_image, reversed)
     }
 
     fn sample_clip_nv12_shared(
@@ -643,7 +686,7 @@ impl ReelFrameProvider {
         } else {
             in_pt + local_t * speed
         };
-        self.sample_nv12_shared_internal(aid, media_t, width, height, fit)
+        self.sample_nv12_shared_internal(aid, media_t, width, height, fit, reversed)
     }
 
     fn sample_shared_internal(
@@ -659,7 +702,7 @@ impl ReelFrameProvider {
             .get(&asset_id)
             .map(|p| is_image_path(p))
             .unwrap_or(false);
-        self.sample_shared_internal_ext(asset_id, media_time, width, height, fit, is_img)
+        self.sample_shared_internal_ext(asset_id, media_time, width, height, fit, is_img, false)
     }
 
     fn sample_shared_internal_ext(
@@ -670,6 +713,7 @@ impl ReelFrameProvider {
         height: u32,
         fit: rona_core::MediaFit,
         is_image_hint: bool,
+        is_reversed_hint: bool,
     ) -> Option<Arc<Vec<u8>>> {
         let mt = if is_image_hint { 0.0 } else { media_time.max(0.0) };
         let fps = self.fps.max(1) as f64;
@@ -678,6 +722,9 @@ impl ReelFrameProvider {
         let ftag = fit_tag_of(fit);
         let rkey = (asset_id, width, height, ftag, bucket);
 
+        if let Some(cached) = self.reverse_frames.get(&rkey) {
+            return Some(Arc::clone(cached));
+        }
         if let Some((_, cached)) = self.recent_frames.iter().find(|(k, _)| *k == rkey) {
             return Some(Arc::clone(cached));
         }
@@ -749,15 +796,18 @@ impl ReelFrameProvider {
         let is_image = is_image_hint || is_image_path(&path);
 
         if !is_image {
-            let is_reverse_seek = self.streams.iter().any(|s| {
-                s.asset_id == asset_id
-                    && s.width == width
-                    && s.height == height
-                    && s.fit_tag == ftag
-                    && mt < s.last_mt - frame_step * 0.95
-            });
+            let is_reverse_seek = is_reversed_hint
+                || self.streams.iter().any(|s| {
+                    s.asset_id == asset_id
+                        && s.width == width
+                        && s.height == height
+                        && s.fit_tag == ftag
+                        && mt < s.last_mt - frame_step * 0.95
+                        && (s.last_mt - mt) <= frame_step * 16.0
+                });
             if is_reverse_seek {
-                let win_start = (mt - 1.0 + frame_step).max(0.0);
+                let win_sec = (56.0 / fps).clamp(1.0, 2.0);
+                let win_start = (mt - win_sec + frame_step).max(0.0);
                 let win_dur = (mt - win_start + frame_step * 2.0).max(frame_step * 2.0);
                 let rev_reader: Option<Box<dyn ClipDecoderStream>> =
                     if let Some(ref backend) = self.decoder_backend {
@@ -785,7 +835,7 @@ impl ReelFrameProvider {
                         }
                     };
                 if let Some(mut reader) = rev_reader {
-                    let max_frames = ((win_dur * fps).ceil() as usize).clamp(1, (fps.ceil() as usize).max(40) + 4);
+                    let max_frames = ((win_dur * fps).ceil() as usize).clamp(1, 62);
                     let mut target_frame: Option<Arc<Vec<u8>>> = None;
                     for i in 0..max_frames {
                         let ft = win_start + i as f64 * frame_step;
@@ -794,7 +844,7 @@ impl ReelFrameProvider {
                         };
                         let arc = Arc::new(raw.to_vec());
                         let f_bucket = (ft * fps).round() as i64;
-                        self.cache_recent(
+                        self.cache_reverse(
                             (asset_id, width, height, ftag, f_bucket),
                             Arc::clone(&arc),
                         );
@@ -809,6 +859,20 @@ impl ReelFrameProvider {
             }
         }
 
+        if !is_image {
+            self.diag_rgba_reopens += 1;
+            if self.diag_rgba_reopens <= 8 {
+                tracing::info!(
+                    "[export-diag] RGBA open #{}: file={:?} mt={:.3}s req={}x{} rev_hint={}",
+                    self.diag_rgba_reopens,
+                    path.file_name().unwrap_or_default(),
+                    mt,
+                    width,
+                    height,
+                    is_reversed_hint
+                );
+            }
+        }
         let opened_reader: Option<Box<dyn ClipDecoderStream>> = if let Some(ref backend) = self.decoder_backend {
             backend.open_stream(&path, mt, is_image, width, height, self.fps, fit)
         } else {
@@ -892,10 +956,11 @@ impl ReelFrameProvider {
         width: u32,
         height: u32,
         fit: rona_core::MediaFit,
+        is_reversed_hint: bool,
     ) -> Option<(Arc<Vec<u8>>, bool, bool)> {
         #[cfg(not(feature = "ffmpeg-cli"))]
         {
-            let _ = (asset_id, media_time, width, height, fit);
+            let _ = (asset_id, media_time, width, height, fit, is_reversed_hint);
             return None;
         }
         #[cfg(feature = "ffmpeg-cli")]
@@ -915,7 +980,12 @@ impl ReelFrameProvider {
             let bt709 = is_hd_resolution(width, height);
             let rkey = (asset_id, width, height, ftag, bucket);
 
+            if let Some(cached) = self.reverse_frames.get(&rkey) {
+                self.diag_rev_hits += 1;
+                return Some((Arc::clone(cached), bt709, true));
+            }
             if let Some((_, cached)) = self.recent_frames.iter().find(|(k, _)| *k == rkey) {
+                self.diag_recent_hits += 1;
                 return Some((Arc::clone(cached), bt709, true));
             }
 
@@ -931,6 +1001,7 @@ impl ReelFrameProvider {
                         || (s.eof && mt >= s.last_mt - 0.002))
             });
             if let Some(idx) = exact_idx {
+                self.diag_exact_hits += 1;
                 self.streams[idx].last_used = seq;
                 let frame = Arc::clone(&self.streams[idx].last_frame);
                 self.cache_recent(rkey, Arc::clone(&frame));
@@ -954,6 +1025,8 @@ impl ReelFrameProvider {
                 .map(|(i, _)| i);
 
             if let Some(idx) = forward_idx {
+                self.diag_fwd_hits += 1;
+                let t_rd0 = Instant::now();
                 let slot = &mut self.streams[idx];
                 slot.last_used = seq;
                 let steps = (((mt - slot.last_mt) / frame_step).round() as usize).max(1);
@@ -997,6 +1070,7 @@ impl ReelFrameProvider {
                     }
                 }
                 let frame = Arc::clone(&slot.last_frame);
+                self.diag_read_us += t_rd0.elapsed().as_micros() as u64;
                 self.cache_recent(rkey, Arc::clone(&frame));
                 return Some((frame, bt709, true));
             }
@@ -1007,12 +1081,101 @@ impl ReelFrameProvider {
                     .map(|m| (m.width, m.height))
             });
             let skip_scale = src_dims == Some((width, height));
+            if skip_scale {
+                self.diag_skip_scale_yes += 1;
+            } else {
+                self.diag_skip_scale_no += 1;
+            }
+            let t_op0 = Instant::now();
+            self.diag_nv12_reopens += 1;
+            if self.diag_nv12_reopens <= 8 {
+                let last_mt_opt = self
+                    .streams
+                    .iter()
+                    .find(|s| s.asset_id == asset_id && s.width == width && s.height == height && s.fit_tag == ftag)
+                    .map(|s| (s.last_mt, s.eof));
+                tracing::info!(
+                    "[export-diag] NV12 open #{}: file={:?} mt={:.3}s req={}x{} src={:?} skip_scale={} rev_hint={} prev_slot={:?}",
+                    self.diag_nv12_reopens,
+                    path.file_name().unwrap_or_default(),
+                    mt,
+                    width,
+                    height,
+                    src_dims,
+                    skip_scale,
+                    is_reversed_hint,
+                    last_mt_opt
+                );
+            }
+            let is_reverse_seek = is_reversed_hint
+                || self.streams.iter().any(|s| {
+                    s.asset_id == asset_id
+                        && s.width == width
+                        && s.height == height
+                        && s.fit_tag == ftag
+                        && mt < s.last_mt - frame_step * 0.95
+                        && (s.last_mt - mt) <= frame_step * 16.0
+                });
+            if is_reverse_seek {
+                let win_sec = (56.0 / fps).clamp(1.0, 2.0);
+                let win_start = (mt - win_sec + frame_step).max(0.0);
+                let win_dur = (mt - win_start + frame_step * 2.0).max(frame_step * 2.0);
+                if let Some((mut reader, first_vec)) =
+                    ClipFrameReader::open_with_fit_nv12_verified(
+                        &path,
+                        win_start,
+                        Some(win_dur),
+                        1.0,
+                        false,
+                        width,
+                        height,
+                        self.fps,
+                        fit,
+                        skip_scale,
+                    )
+                {
+                    let max_frames = ((win_dur * fps).ceil() as usize).clamp(1, 62);
+                    let mut target_frame: Option<Arc<Vec<u8>>> = None;
+                    let mut first_opt = Some(first_vec);
+                    for i in 0..max_frames {
+                        let ft = win_start + i as f64 * frame_step;
+                        let frame_vec = if let Some(fv) = first_opt.take() {
+                            fv
+                        } else if let Some(raw) = reader.next_frame() {
+                            raw.to_vec()
+                        } else {
+                            break;
+                        };
+                        let arc = Arc::new(frame_vec);
+                        let f_bucket = (ft * fps).round() as i64;
+                        self.cache_reverse(
+                            (asset_id, width, height, ftag, f_bucket),
+                            Arc::clone(&arc),
+                        );
+                        if (ft - mt).abs() <= frame_step * 0.6 || f_bucket == bucket {
+                            target_frame = Some(arc);
+                        }
+                    }
+                    if let Some(found) = target_frame {
+                        self.diag_open_us += t_op0.elapsed().as_micros() as u64;
+                        return Some((found, bt709, true));
+                    }
+                }
+            }
             if let Some((reader, first_vec)) =
                 ClipFrameReader::open_with_fit_nv12_verified(&path, mt, None, 1.0, false, width, height, self.fps, fit, skip_scale)
             {
                 {
                     let frame = Arc::new(first_vec);
-                    if self.streams.len() >= 6 {
+                    if let Some(stale_idx) = self.streams.iter().position(|s| {
+                        s.asset_id == asset_id
+                            && s.width == width
+                            && s.height == height
+                            && s.fit_tag == ftag
+                            && (s.eof || (s.last_mt - mt).abs() > frame_step * 16.0)
+                    }) {
+                        self.streams.remove(stale_idx);
+                    } else if self.streams.len() >= 6 {
                         if let Some(lru_idx) = self
                             .streams
                             .iter()
@@ -1037,6 +1200,7 @@ impl ReelFrameProvider {
                         last_used: seq,
                         reader: Box::new(reader),
                     });
+                    self.diag_open_us += t_op0.elapsed().as_micros() as u64;
                     self.cache_recent(rkey, Arc::clone(&frame));
                     return Some((frame, bt709, true));
                 }
@@ -1082,7 +1246,7 @@ impl FrameProvider for ReelFrameProvider {
         height: u32,
         fit: rona_core::MediaFit,
     ) -> Option<(Arc<Vec<u8>>, bool, bool)> {
-        self.sample_nv12_shared_internal(asset_id, media_time, width, height, fit)
+        self.sample_nv12_shared_internal(asset_id, media_time, width, height, fit, false)
     }
 
     fn sample_transition_sources(
@@ -1464,20 +1628,19 @@ fn append_clip_audio_input(
             asset_id,
             in_point,
             speed,
-            volume,
-            muted,
-            fade_in,
-            fade_out,
-            pan,
             loop_media,
             ..
         } => {
+            let volume = &clip.audio.volume;
+            let fade_in = &clip.audio.fade_in;
+            let fade_out = &clip.audio.fade_out;
+            let pan = &clip.audio.pan;
             let has_vol_kf = clip
                 .anim
                 .keyframes
                 .iter()
                 .any(|kf| kf.get_f32(&rona_core::AnimProp::Volume).is_some());
-            if *muted || (*volume <= 0.001 && !has_vol_kf) {
+            if clip.audio.muted || (*volume <= 0.001 && !has_vol_kf) {
                 return;
             }
             let Some(aid) = asset_id else {
@@ -1538,18 +1701,17 @@ fn append_clip_audio_input(
             asset_id,
             in_point,
             speed,
-            volume,
-            muted,
             reversed,
             loop_media,
             ..
         } => {
+            let volume = &clip.audio.volume;
             let has_vol_kf = clip
                 .anim
                 .keyframes
                 .iter()
                 .any(|kf| kf.get_f32(&rona_core::AnimProp::Volume).is_some());
-            if *muted || (*volume <= 0.001 && !has_vol_kf) {
+            if clip.audio.muted || (*volume <= 0.001 && !has_vol_kf) {
                 return;
             }
             let Some(aid) = asset_id else {
@@ -2397,6 +2559,14 @@ impl VideoExporter {
         }
 
         let needs_cpu_video_compositor = needs_full_compositor(workspace);
+        if needs_cpu_video_compositor {
+            tracing::info!(
+                "[export-diag] Routing ke Headless GPU Compositor | alasan: {}",
+                describe_full_compositor_reasons(workspace)
+            );
+        } else {
+            tracing::info!("[export-diag] Routing ke Jalur Cepat FFmpeg");
+        }
 
         if !needs_cpu_video_compositor {
             return export_workspace_ffmpeg_fast(
@@ -2619,6 +2789,7 @@ impl VideoExporter {
 
         // Instrumentasi waktu per tahap (mikrodetik) agar bottleneck ekspor terukur pasti di log
         let prof_decode_us = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let prof_eval_us = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let prof_submit_us = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let prof_collect_us = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let prof_write_us = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -2640,6 +2811,7 @@ impl VideoExporter {
 
         // Tahap 1: Thread Decode (evaluasi timeline + pre-sampling frame video/transisi/background)
         let prof_decode_c = Arc::clone(&prof_decode_us);
+        let prof_eval_c = Arc::clone(&prof_eval_us);
         let prof_nv12_c = Arc::clone(&prof_nv12_frames);
         let decode_handle = std::thread::spawn(move || {
             let mut frame_provider = ReelFrameProvider::new(assets_decode)
@@ -2662,7 +2834,9 @@ impl VideoExporter {
                 let t = fi as f64 / fps as f64;
                 // Evaluasi persis seperti Live Preview (`evaluate_rona`) agar `ComponentRef` tetap
                 // dirender dengan centering `(-cw/2, -ch/2)`, clip/wipe ruang komponen, dan durasi aslinya.
+                let t_ev0 = Instant::now();
                 let plan = rona_core::evaluate_rona(&ws_decode.root, t, &empty_params);
+                prof_eval_c.fetch_add(t_ev0.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
                 let mut pre = PreSampledFrames {
                     fps: fps as f64,
                     videos: HashMap::new(),
@@ -2838,14 +3012,33 @@ impl VideoExporter {
                     }
                 }
 
+                let frame_dec_us = t_dec0.elapsed().as_micros() as u64;
                 prof_decode_c.fetch_add(
-                    t_dec0.elapsed().as_micros() as u64,
+                    frame_dec_us,
                     std::sync::atomic::Ordering::Relaxed,
                 );
                 if render_tx.send((fi, plan, pre)).is_err() {
                     break;
                 }
             }
+            let nf_d = total_frames.max(1) as f64;
+            let eval_ms = prof_eval_c.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0 / nf_d;
+            let dec_ms = prof_decode_c.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0 / nf_d;
+            tracing::info!(
+                "[export-diag] Decode detail: eval={:.2}ms/f, video_sample={:.2}ms/f | reopens(nv12={}, rgba={}) | hits(fwd={}, exact={}, recent={}, rev_cache={}) | open_total={:.2}s, read_total={:.2}s | skip_scale(yes={}, no={})",
+                eval_ms,
+                (dec_ms - eval_ms).max(0.0),
+                frame_provider.diag_nv12_reopens,
+                frame_provider.diag_rgba_reopens,
+                frame_provider.diag_fwd_hits,
+                frame_provider.diag_exact_hits,
+                frame_provider.diag_recent_hits,
+                frame_provider.diag_rev_hits,
+                frame_provider.diag_open_us as f64 / 1_000_000.0,
+                frame_provider.diag_read_us as f64 / 1_000_000.0,
+                frame_provider.diag_skip_scale_yes,
+                frame_provider.diag_skip_scale_no
+            );
         });
 
         // Tahap 2: Thread Render (GPU compositing via render_plan_rgba_scaled_with_custom)
@@ -3961,6 +4154,72 @@ impl Drop for ClipFrameReader {
     }
 }
 
+fn describe_full_compositor_reasons(workspace: &crate::ReelWorkspace) -> String {
+    let mut reasons: Vec<&'static str> = Vec::new();
+    if let Some(bg) = workspace.root.canvas.as_ref().and_then(|c| c.background.as_ref()) {
+        match bg {
+            rona_core::CanvasBackground::BlurredSource { .. } => reasons.push("bg_blur"),
+            rona_core::CanvasBackground::Image { .. } => reasons.push("bg_image"),
+            rona_core::CanvasBackground::Video { .. } => reasons.push("bg_video"),
+            rona_core::CanvasBackground::Paint(p) => {
+                if rona_core::parse_hex_rgba(&p.primary_hex())
+                    .is_none_or(|c| c[0] != 0 || c[1] != 0 || c[2] != 0)
+                {
+                    reasons.push("bg_non_black");
+                }
+            }
+        }
+    }
+    if workspace.root.children.iter().skip(3).any(|t| crate::track_kind(t) != crate::TrackKind::Audio && !t.children.is_empty()) {
+        reasons.push("extra_tracks");
+    }
+    if workspace.root.children.iter().any(|t| !t.visible && !t.children.is_empty()) {
+        reasons.push("hidden_track");
+    }
+    for c in workspace.root.children.iter().flat_map(|t| &t.children) {
+        if matches!(c.body, RonaBody::ShaderEffect { .. } | RonaBody::Adjustment) {
+            reasons.push("shader_or_adj");
+        }
+        if crate::is_compound_clip(c) {
+            reasons.push("compound_clip");
+        }
+        if !c.style.filters.is_empty() {
+            reasons.push("filters");
+        }
+        if !c.style.masks.is_empty() {
+            reasons.push("masks");
+        }
+        if !c.style.drop_shadows.is_empty() || !c.style.inner_shadows.is_empty() {
+            reasons.push("shadows");
+        }
+        if !c.style.strokes.is_empty() {
+            reasons.push("strokes");
+        }
+        if c.style.corner_radius.iter().any(|&r| r > 0.01) {
+            reasons.push("corner_radius");
+        }
+        if c.style.crop.is_some_and(|cr| cr.left > 0.001 || cr.right > 0.001 || cr.top > 0.001 || cr.bottom > 0.001) {
+            reasons.push("crop");
+        }
+        if matches!(&c.body, RonaBody::Video { fit, freeze_frame, loop_media, .. } if *fit != rona_core::MediaFit::Contain || freeze_frame.is_some() || *loop_media) {
+            reasons.push("video_fit_or_freeze_or_loop");
+        }
+        if matches!(c.body, RonaBody::Transition { .. }) {
+            reasons.push("transition");
+        }
+    }
+    if workspace.root.script.as_ref().is_some_and(|s| !s.trim().is_empty()) {
+        reasons.push("has_root_script");
+    }
+    reasons.sort_unstable();
+    reasons.dedup();
+    if reasons.is_empty() {
+        "other_clip_prop".to_string()
+    } else {
+        reasons.join(", ")
+    }
+}
+
 /// Menentukan apakah workspace wajib memakai kompositor penuh `rona-render` (vs jalur cepat FFmpeg).
 pub fn needs_full_compositor(workspace: &crate::ReelWorkspace) -> bool {
     let has_custom_canvas_bg = workspace.root.canvas.as_ref().is_some_and(|c| match &c.background {
@@ -4073,8 +4332,6 @@ mod tests {
                 height: 1920.0,
                 in_point: 0.0,
                 speed: 1.0,
-                volume: 1.0,
-                muted: false,
                 reversed: false,
                 fit: rona_core::MediaFit::Contain,
                 freeze_frame: None,
@@ -4105,8 +4362,6 @@ mod tests {
                 fit: MediaFit::Contain,
                 in_point: 0.0,
                 speed: 1.0,
-                volume: 1.0,
-                muted: false,
                 loop_media: false,
                 reversed: false,
                 freeze_frame: None,

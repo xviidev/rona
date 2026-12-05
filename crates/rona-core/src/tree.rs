@@ -168,18 +168,63 @@ pub struct RonaTiming {
     pub duration: Option<f64>,
 }
 
-/// Properti audio node (mute & equalizer).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+fn default_audio_volume() -> f32 {
+    1.0
+}
+
+fn is_default_audio_volume(v: &f32) -> bool {
+    (*v - 1.0).abs() <= f32::EPSILON
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
+}
+
+/// Properti audio node (mute, volume, fade, pan, equalizer) — satu pintu untuk Track, Group, Video, dan Audio.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct RonaAudio {
     #[serde(default, skip_serializing_if = "is_false")]
     pub muted: bool,
+    #[serde(
+        default = "default_audio_volume",
+        skip_serializing_if = "is_default_audio_volume"
+    )]
+    pub volume: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub fade_in: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub fade_out: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub pan: f32,
     #[serde(default, skip_serializing_if = "crate::AudioEq::is_neutral")]
     pub eq: crate::AudioEq,
 }
 
+impl Default for RonaAudio {
+    fn default() -> Self {
+        Self {
+            muted: false,
+            volume: 1.0,
+            fade_in: 0.0,
+            fade_out: 0.0,
+            pan: 0.0,
+            eq: crate::AudioEq::default(),
+        }
+    }
+}
+
 impl RonaAudio {
     pub fn is_default(&self) -> bool {
-        !self.muted && self.eq.is_neutral()
+        !self.muted
+            && is_default_audio_volume(&self.volume)
+            && self.fade_in == 0.0
+            && self.fade_out == 0.0
+            && self.pan == 0.0
+            && self.eq.is_neutral()
     }
 }
 

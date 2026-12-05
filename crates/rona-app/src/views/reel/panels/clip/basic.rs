@@ -267,10 +267,10 @@ pub(super) fn show(
                 }
             });
 
-            if let RonaBody::Video { muted, reversed, .. } = &clip.body {
+            if let RonaBody::Video { reversed, .. } = &clip.body {
                 let mut rev = *reversed;
                 if switch_row(ui, (clip.id, "basic_video_rev_sw"), "Putar Mundur (Reverse)", &mut rev) {
-                    actions.toggle_clip_flags = Some((t_idx, clip.id, *muted, rev));
+                    actions.toggle_clip_flags = Some((t_idx, clip.id, clip.audio.muted, rev));
                 }
             }
 

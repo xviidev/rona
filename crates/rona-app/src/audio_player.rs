@@ -174,38 +174,28 @@ impl AudioPreviewPlayer {
                 if !node.visible || node.audio.muted {
                     continue;
                 }
-                let (aid_opt, in_pt, speed, vol, muted, loop_m, fade_in, fade_out, pan) =
-                    match &node.body {
-                        RonaBody::Audio {
-                            asset_id,
-                            in_point,
-                            speed,
-                            volume,
-                            muted,
-                            loop_media,
-                            fade_in,
-                            fade_out,
-                            pan,
-                            ..
-                        } => (
-                            *asset_id, *in_point, *speed, *volume, *muted, *loop_media, *fade_in,
-                            *fade_out, *pan,
-                        ),
-                        RonaBody::Video {
-                            asset_id,
-                            in_point,
-                            speed,
-                            volume,
-                            muted,
-                            loop_media,
-                            ..
-                        } => (
-                            *asset_id, *in_point, *speed, *volume, *muted, *loop_media, 0.0, 0.0,
-                            0.0,
-                        ),
-                        _ => continue,
-                    };
-                if muted || vol <= 0.0001 {
+                let (aid_opt, in_pt, speed, loop_m) = match &node.body {
+                    RonaBody::Audio {
+                        asset_id,
+                        in_point,
+                        speed,
+                        loop_media,
+                        ..
+                    }
+                    | RonaBody::Video {
+                        asset_id,
+                        in_point,
+                        speed,
+                        loop_media,
+                        ..
+                    } => (*asset_id, *in_point, *speed, *loop_media),
+                    _ => continue,
+                };
+                let vol = node.audio.volume;
+                let fade_in = node.audio.fade_in;
+                let fade_out = node.audio.fade_out;
+                let pan = node.audio.pan;
+                if node.audio.muted || vol <= 0.0001 {
                     continue;
                 }
                 let Some(aid) = aid_opt else { continue };

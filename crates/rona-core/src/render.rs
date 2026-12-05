@@ -1450,20 +1450,15 @@ fn eval_recursive_with_dur(
         src,
         in_point,
         speed,
-        volume,
-        muted: body_muted,
-        fade_in,
-        fade_out,
-        pan,
         loop_media,
     } = &node.body
     {
-        let mut gain = tr.volume.unwrap_or(*volume);
-        if *fade_in > 0.0 && local_t < *fade_in {
-            gain *= (local_t / *fade_in).clamp(0.0, 1.0) as f32;
+        let mut gain = tr.volume.unwrap_or(node.audio.volume);
+        if node.audio.fade_in > 0.0 && local_t < node.audio.fade_in {
+            gain *= (local_t / node.audio.fade_in).clamp(0.0, 1.0) as f32;
         }
-        if *fade_out > 0.0 && eff_dur > 0.0 && local_t > (eff_dur - *fade_out) {
-            gain *= ((eff_dur - local_t) / *fade_out).clamp(0.0, 1.0) as f32;
+        if node.audio.fade_out > 0.0 && eff_dur > 0.0 && local_t > (eff_dur - node.audio.fade_out) {
+            gain *= ((eff_dur - local_t) / node.audio.fade_out).clamp(0.0, 1.0) as f32;
         }
         audio_items.push(AudioMixItem {
             node_id: node.id,
@@ -1473,8 +1468,8 @@ fn eval_recursive_with_dur(
             media_time: (*in_point + local_t * (*speed)).max(0.0),
             speed: *speed,
             volume: gain,
-            pan: tr.pan.unwrap_or(*pan),
-            muted: muted || *body_muted,
+            pan: tr.pan.unwrap_or(node.audio.pan),
+            muted,
             loop_media: *loop_media,
         });
     } else {
@@ -1489,6 +1484,7 @@ fn eval_recursive_with_dur(
         let resolved_body = resolve_body(
             &node.body,
             &node.placement,
+            &node.audio,
             &node.anim,
             &tr,
             local_t,
@@ -2209,6 +2205,7 @@ fn fade_paint_alpha(paint: &Paint, alpha_scale: f32) -> Paint {
 fn resolve_body(
     body: &RonaBody,
     placement: &crate::RonaPlacement,
+    audio: &crate::RonaAudio,
     anim: &crate::anim::RonaAnimation,
     tr: &EvalTransform,
     local_t: f64,
@@ -2493,8 +2490,6 @@ fn resolve_body(
             fit,
             in_point,
             speed,
-            volume,
-            muted,
             reversed,
             loop_media,
             freeze_frame,
@@ -2537,8 +2532,8 @@ fn resolve_body(
                 fit: *fit,
                 media_time,
                 speed: inst_speed,
-                volume: tr.volume.unwrap_or(*volume),
-                muted: parent_muted || *muted,
+                volume: tr.volume.unwrap_or(audio.volume),
+                muted: parent_muted || audio.muted,
             }
         }
         RonaBody::Transition {
@@ -2717,7 +2712,7 @@ mod tests {
             ..Default::default()
         }));
 
-        let audio_node = Rona::new(
+        let mut audio_node = Rona::new(
             RonaKind::Audio,
             "BGM",
             RonaBody::Audio {
@@ -2725,14 +2720,11 @@ mod tests {
                 src: Bindable::Static("bgm.mp3".into()),
                 in_point: 2.0,
                 speed: 1.0,
-                volume: 0.8,
-                muted: false,
-                fade_in: 1.0,
-                fade_out: 0.0,
-                pan: 0.0,
                 loop_media: true,
             },
         );
+        audio_node.audio.volume = 0.8;
+        audio_node.audio.fade_in = 1.0;
 
         let mut root = Rona::new(RonaKind::Template, "Template Teks", RonaBody::Empty)
             .with_timing(RonaTiming {

@@ -464,31 +464,22 @@ impl DocumentScriptHost {
 fn rona_node_to_script_json(node: &Rona) -> Value {
     let mut val = serde_json::to_value(node).unwrap_or(Value::Null);
     if let Value::Object(ref mut obj) = val {
-        // Tambahkan alias datar ringan (x, y, width, height, visible, opacity) agar skrip tetap ringkas
-        // di samping struktur penuh skema Rona (`placement`, `style`, `timing`, `anim`, `body`, dst.)
-        obj.entry("x".to_string())
-            .or_insert_with(|| Value::from(node.placement.x as f64));
-        obj.entry("y".to_string())
-            .or_insert_with(|| Value::from(node.placement.y as f64));
-        let (bw, bh) = match &node.body {
-            RonaBody::Rect { width, height, .. }
-            | RonaBody::Image { width, height, .. }
-            | RonaBody::Video { width, height, .. } => (*width as f64, *height as f64),
-            RonaBody::Circle { radius, .. } | RonaBody::Polygon { radius, .. } => {
-                ((*radius * 2.0) as f64, (*radius * 2.0) as f64)
-            }
-            RonaBody::Ellipse { rx, ry, .. } => ((*rx * 2.0) as f64, (*ry * 2.0) as f64),
-            _ => (
-                node.placement.width.unwrap_or(0.0) as f64,
-                node.placement.height.unwrap_or(0.0) as f64,
-            ),
-        };
-        obj.entry("width".to_string()).or_insert_with(|| Value::from(bw));
-        obj.entry("height".to_string()).or_insert_with(|| Value::from(bh));
+        // Pure Rona Tree: pastikan field yang memakai skip_serializing_if (locked, audio)
+        // tetap tampil lengkap di skrip tanpa menyuntikkan alias datar palsu.
         obj.entry("visible".to_string())
             .or_insert_with(|| Value::from(node.visible));
-        obj.entry("opacity".to_string())
-            .or_insert_with(|| Value::from(node.style.opacity as f64));
+        obj.entry("locked".to_string())
+            .or_insert_with(|| Value::from(node.locked));
+        let eq_val = serde_json::to_value(&node.audio.eq).unwrap_or(Value::Null);
+        let audio_full = serde_json::json!({
+            "muted": node.audio.muted,
+            "volume": node.audio.volume,
+            "fade_in": node.audio.fade_in,
+            "fade_out": node.audio.fade_out,
+            "pan": node.audio.pan,
+            "eq": eq_val,
+        });
+        obj.insert("audio".to_string(), audio_full);
     }
     val
 }
@@ -2498,11 +2489,8 @@ impl<'a> Evaluator<'a> {
         for key in [name.as_str(), id.as_str()] {
             if !key.is_empty() {
                 if let Some(patch_map) = self.node_overrides.get(key) {
-                    let is_text = val.get("body").and_then(|b| b.get("type")).and_then(Value::as_str) == Some("text");
-                    let normalized = normalize_node_patch(patch_map, is_text);
+                    let normalized = normalize_node_patch(patch_map);
                     json_deep_merge(&mut val, &normalized);
-                    // Sinkronkan alias datar (x, y, width, height, visible, opacity)
-                    sync_flat_aliases(&mut val);
                 }
             }
         }
@@ -2589,8 +2577,7 @@ impl<'a> Evaluator<'a> {
                     }
                 };
                 let key = self
-                    .host
-                    .node_json(&target)
+                    .live_node_json(&target)
                     .and_then(|v| v.get("id").and_then(Value::as_str).map(str::to_string))
                     .unwrap_or(target);
                 let entry = self.node_overrides.entry(key).or_default();
@@ -3767,109 +3754,15 @@ fn ensure_obj<'a>(
 /// Menormalisasi shortcut datar ramah-desainer (`x`, `y`, `opacity`, `visible`, `text`, `fill`, `width`, `height`)
 /// ke path skema `Rona` asli, sementara field skema penuh (`style`, `placement`, `timing`, `anim`, `body`,
 /// `layout`, `repeat`, dll.) diteruskan utuh 100% tanpa hardcode via `serde`.
-fn normalize_node_patch(props: &BTreeMap<String, ScriptValue>, is_text_body: bool) -> Value {
+/// Pure Rona Tree patch: meneruskan objek map skrip apa adanya ke skema `Rona`
+/// tanpa alias datar palsu. Semua path (placement, style, timing, audio, body, visible, locked)
+/// mengikuti 1-to-1 struktur JSON `Rona`.
+fn normalize_node_patch(props: &BTreeMap<String, ScriptValue>) -> Value {
     let mut out = serde_json::Map::new();
     for (k, v) in props {
-        let jv = v.to_json();
-        match k.as_str() {
-            // Struktur skema Rona asli diteruskan langsung
-            "id" | "kind" | "name" | "visible" | "locked" | "timing" | "placement" | "layout"
-            | "repeat" | "style" | "audio" | "anim" | "body" | "inputs" | "bindings" | "fonts"
-            | "canvas" | "children" | "extra" | "script" => {
-                if let Some(existing) = out.get_mut(k) {
-                    json_deep_merge(existing, &jv);
-                } else {
-                    out.insert(k.clone(), jv);
-                }
-            }
-            // Shortcut datar -> path skema Rona
-            "x" | "y" | "z_index" | "scale_x" | "scale_y" | "skew_x" | "skew_y" | "anchor_x"
-            | "anchor_y" => {
-                ensure_obj(&mut out, "placement").insert(k.clone(), jv);
-            }
-            "rotation" | "rotation_deg" => {
-                ensure_obj(&mut out, "placement").insert("rotation_deg".to_string(), jv);
-            }
-            "width" | "height" => {
-                ensure_obj(&mut out, "placement").insert(k.clone(), jv.clone());
-                ensure_obj(&mut out, "body").insert(k.clone(), jv);
-            }
-            "opacity" | "blend_mode" => {
-                ensure_obj(&mut out, "style").insert(k.clone(), jv);
-            }
-            "corner_radius" => {
-                if let Some(n) = jv.as_f64() {
-                    let arr = serde_json::json!([n, n, n, n]);
-                    ensure_obj(&mut out, "style").insert("corner_radius".to_string(), arr.clone());
-                    ensure_obj(&mut out, "body").insert("corner_radius".to_string(), arr);
-                } else {
-                    ensure_obj(&mut out, "style").insert("corner_radius".to_string(), jv);
-                }
-            }
-            "start" | "duration" => {
-                ensure_obj(&mut out, "timing").insert(k.clone(), jv);
-            }
-            "muted" => {
-                ensure_obj(&mut out, "audio").insert("muted".to_string(), jv);
-            }
-            "text" => {
-                let s = v.to_display_string();
-                let spans = serde_json::to_value(vec![crate::TextSpan::plain(s)]).unwrap_or(Value::Null);
-                ensure_obj(&mut out, "body").insert("spans".to_string(), spans);
-            }
-            "fill" => {
-                let paint_val = if let Some(hex) = v.as_str() {
-                    if is_text_body {
-                        serde_json::to_value(crate::Paint::Solid(hex.to_string())).unwrap_or(Value::Null)
-                    } else {
-                        serde_json::to_value(crate::Bindable::Static(crate::Paint::Solid(hex.to_string())))
-                            .unwrap_or(Value::Null)
-                    }
-                } else {
-                    jv
-                };
-                ensure_obj(&mut out, "body").insert("fill".to_string(), paint_val);
-            }
-            "font_size" | "font_family" | "font_weight" | "italic" | "letter_spacing"
-            | "line_height" | "volume" | "speed" | "loop_media" | "reversed"
-            | "radius" | "rx" | "ry" | "sides" | "d" | "asset_id" | "src" => {
-                ensure_obj(&mut out, "body").insert(k.clone(), jv);
-            }
-            _ => {
-                out.insert(k.clone(), jv);
-            }
-        }
+        out.insert(k.clone(), v.to_json());
     }
     Value::Object(out)
-}
-
-fn sync_flat_aliases(val: &mut Value) {
-    let (x, y, w, h, vis, op) = {
-        let p = val.get("placement");
-        let t = val.get("timing");
-        let st = val.get("style");
-        let b = val.get("body");
-        (
-            p.and_then(|o| o.get("x")).cloned(),
-            p.and_then(|o| o.get("y")).cloned(),
-            b.and_then(|o| o.get("width"))
-                .or_else(|| p.and_then(|o| o.get("width")))
-                .cloned(),
-            b.and_then(|o| o.get("height"))
-                .or_else(|| p.and_then(|o| o.get("height")))
-                .cloned(),
-            t.and_then(|o| o.get("visible")).cloned(),
-            st.and_then(|o| o.get("opacity")).cloned(),
-        )
-    };
-    if let Value::Object(obj) = val {
-        if let Some(v) = x { obj.insert("x".into(), v); }
-        if let Some(v) = y { obj.insert("y".into(), v); }
-        if let Some(v) = w { obj.insert("width".into(), v); }
-        if let Some(v) = h { obj.insert("height".into(), v); }
-        if let Some(v) = vis { obj.insert("visible".into(), v); }
-        if let Some(v) = op { obj.insert("opacity".into(), v); }
-    }
 }
 
 /// Membangun node `Rona` baru secara schema-driven via `serde` — mendukung SELURUH varian `RonaBody`
@@ -3887,33 +3780,19 @@ fn build_node_from_schema_map(
             .unwrap_or("node"),
         RonaBody::Empty,
     );
-    // Jika pakai shortcut tipe (mis. rona.add("text", ...)), inisialisasi body default yang valid
+    // Inisialisasi body default yang valid saat memakai bentuk `rona.add("rect", { ... })`
     if let Some(kind) = shortcut_body_type {
-        let fill = props
-            .get("fill")
-            .and_then(ScriptValue::as_str)
-            .unwrap_or("#FFFFFF");
-        let w = props.get("width").and_then(ScriptValue::as_f64).unwrap_or(200.0) as f32;
-        let h = props.get("height").and_then(ScriptValue::as_f64).unwrap_or(120.0) as f32;
         match kind.to_ascii_lowercase().as_str() {
-            "rect" => base = crate::helpers::new_rect_layer(&base.name, w, h, fill, 0.0),
-            "circle" => {
-                let d = props.get("radius").and_then(ScriptValue::as_f64).map(|r| (r * 2.0) as f32).unwrap_or(w);
-                base = crate::helpers::new_circle_layer(&base.name, d, fill);
-            }
-            "text" => {
-                let txt = props.get("text").map(ScriptValue::to_display_string).unwrap_or_default();
-                base = crate::helpers::new_text_layer(&base.name, txt, 32.0, fill, 500);
-            }
+            "rect" => base = crate::helpers::new_rect_layer(&base.name, 200.0, 120.0, "#FFFFFF", 0.0),
+            "circle" => base = crate::helpers::new_circle_layer(&base.name, 120.0, "#FFFFFF"),
+            "text" => base = crate::helpers::new_text_layer(&base.name, "", 32.0, "#FFFFFF", 500),
             _ => {}
         }
     }
 
     let mut base_json = serde_json::to_value(&base)
         .map_err(|e| ScriptError::runtime(format!("Failed to serialize base node: {e}")))?;
-    let is_text = shortcut_body_type.is_some_and(|k| k.eq_ignore_ascii_case("text"))
-        || props.get("body").and_then(|v| match v { ScriptValue::Map(m) => m.get("type").and_then(ScriptValue::as_str), _ => None }) == Some("text");
-    let mut patch_json = normalize_node_patch(props, is_text);
+    let mut patch_json = normalize_node_patch(props);
     if let Some(kind) = shortcut_body_type {
         if let Value::Object(ref mut pobj) = patch_json {
             let body_obj = ensure_obj(pobj, "body");
@@ -3998,8 +3877,7 @@ pub(crate) fn apply_node_overrides(
     let matched = overrides.get(&id_str).or_else(|| overrides.get(&node.name));
     if let Some(props) = matched {
         if let Ok(mut node_json) = serde_json::to_value(&*node) {
-            let is_text = matches!(node.body, RonaBody::Text(_));
-            let patch = normalize_node_patch(props, is_text);
+            let patch = normalize_node_patch(props);
             json_deep_merge(&mut node_json, &patch);
             if let Ok(updated) = serde_json::from_value::<Rona>(node_json) {
                 *node = updated;
@@ -4379,8 +4257,8 @@ pub fn script_completion_catalog() -> Vec<ScriptCompletionSpec> {
     // API rona.*
     for &(name, sig, ins, desc) in &[
         ("rona.node", "rona.node(\"nama\")", "rona.node()", "Ambil 1 node atau rona.node() untuk semua node"),
-        ("rona.set", "rona.set(\"nama\", { y: 100 })", "rona.set(\"\", {  })", "Patch properti node (schema-driven)"),
-        ("rona.add", "rona.add(\"rect\", { x: 40, y: 40, width: 120, height: 80, fill: \"#3B82F6\" })", "rona.add(\"rect\", {  })", "Buat node prosedural"),
+        ("rona.set", "rona.set(\"nama\", { placement: { y: 100 } })", "rona.set(\"\", {  })", "Patch properti node (Pure Rona Tree)"),
+        ("rona.add", "rona.add(\"rect\", { placement: { x: 40, y: 40 }, body: { width: 120, height: 80 } })", "rona.add(\"rect\", {  })", "Buat node prosedural (Pure Rona Tree)"),
         ("rona.remove", "rona.remove(\"nama\")", "rona.remove(\"\")", "Hapus node saat evaluasi"),
         ("rona.input", "rona.input(\"key\")", "rona.input()", "Ambil 1 input atau rona.input() untuk semua input"),
         ("rona.media", "rona.media()", "rona.media()", "Daftar media proyek"),
@@ -4693,7 +4571,7 @@ mod tests {
                 var label_total = "Rp " + format_num(total)
                 var media_img = rona.media("image")
                 var jumlah_img = len(media_img)
-                var banner_w = rona.node("Banner").width
+                var banner_w = rona.node("Banner").body.width
                 var judul_fill = rona.node("Judul").body.fill.value
                 "#,
             );
@@ -4804,12 +4682,16 @@ mod tests {
                 var semua = rona.nodes()
                 var a = rona.node("node_a")
                 rona.set("node_b", {
-                    y: 50 + a.height,
-                    x: 10 + ease(0.5, "ease_out_back") * 100,
-                    text: title_val + " (" + len(semua) + " node)"
+                    placement: {
+                        y: 50 + a.body.height,
+                        x: 10 + ease(0.5, "ease_out_back") * 100
+                    },
+                    body: {
+                        spans: [{ text: { type: "static", value: title_val + " (" + len(semua) + " node)" } }]
+                    }
                 })
                 var b_after = rona.node("node_b")
-                var b_y = b_after.y
+                var b_y = b_after.placement.y
                 var c_bez = bezier(0.5, 0.25, 0.1, 0.25, 1.0)
                 var c_spr = spring(0.5, 180, 12, 1)
                 var c_stp = steps(0.6, 4, false)
@@ -4863,15 +4745,20 @@ mod tests {
             for (var i in 0..3) {
                 rona.add("rect", {
                     name: "bar_" + i,
-                    x: 40 + i * 80,
-                    y: 100,
-                    width: 50,
-                    height: 60 + i * 30,
-                    fill: "#3B82F6",
-                    corner_radius: 8
+                    placement: { x: 40 + i * 80, y: 100 },
+                    body: {
+                        width: 50,
+                        height: 60 + i * 30,
+                        fill: { type: "static", value: { kind: "solid", value: "#3B82F6" } },
+                        corner_radius: [8, 8, 8, 8]
+                    }
                 })
             }
-            rona.add("text", { name: "cap", text: "Chart", x: 40, y: 40, font_size: 28 })
+            rona.add("text", {
+                name: "cap",
+                placement: { x: 40, y: 40 },
+                body: { spans: [{ text: { type: "static", value: "Chart" } }], font_size: 28 }
+            })
             print("Generated 4 nodes")
         "##;
         let res_str = execute_rona_script_json(&doc_json, script, "{}", 0.0);
@@ -5030,7 +4917,7 @@ mod tests {
         );
         root.children.push(kotak);
         root.script = Some(
-            r#"rona.set("Kotak", { visible: false, locked: true, z_index: 5, muted: true })"#
+            r#"rona.set("Kotak", { visible: false, locked: true, placement: { z_index: 5 }, audio: { muted: true, volume: 0.5 } })"#
                 .to_string(),
         );
 
@@ -5044,6 +4931,7 @@ mod tests {
         assert!(node.locked);
         assert_eq!(node.placement.z_index, 5);
         assert!(node.audio.muted);
+        assert!((node.audio.volume - 0.5).abs() < 1e-5);
 
         let plan = crate::evaluate_rona(&root, 0.0, &HashMap::new());
         assert!(
@@ -5101,5 +4989,73 @@ mod tests {
         assert!(!box1.visible);
         assert_eq!(box1.placement.x, 42.0);
         assert!(mutated.children.iter().all(|c| c.name != "Box_2"));
+    }
+
+    #[test]
+    fn rona_node_json_is_pure_rona_tree_and_legacy_body_audio_migrates() {
+        let mut root = Rona::new(crate::RonaKind::Project, "PureDoc", RonaBody::Empty);
+        let vid = Rona::new(
+            crate::RonaKind::Clip,
+            "Clip1",
+            RonaBody::Video {
+                asset_id: None,
+                src: crate::Bindable::Static("a.mp4".into()),
+                width: 1080.0,
+                height: 1920.0,
+                fit: crate::MediaFit::Contain,
+                in_point: 0.0,
+                speed: 1.0,
+                reversed: false,
+                loop_media: false,
+                freeze_frame: None,
+            },
+        );
+        root.children.push(vid);
+
+        let host = DocumentScriptHost::from_rona(&root, 5.0, &HashMap::new(), &[]);
+        let script = r#"
+            var v = rona.node("Clip1")
+            var has_fake_x = v.x != null
+            var has_fake_w = v.width != null
+            var has_fake_op = v.opacity != null
+            var has_body_muted = v.body.muted != null
+            var locked_val = v.locked
+            var audio_vol = v.audio.volume
+            var audio_muted = v.audio.muted
+        "#;
+        let out = eval_script_with_host(script, &HashMap::new(), &host, ScriptLimits::default()).unwrap();
+        assert_eq!(out.vars.get("has_fake_x").and_then(Value::as_bool), Some(false));
+        assert_eq!(out.vars.get("has_fake_w").and_then(Value::as_bool), Some(false));
+        assert_eq!(out.vars.get("has_fake_op").and_then(Value::as_bool), Some(false));
+        assert_eq!(out.vars.get("has_body_muted").and_then(Value::as_bool), Some(false));
+        assert_eq!(out.vars.get("locked_val").and_then(Value::as_bool), Some(false));
+        assert_eq!(out.vars.get("audio_vol").and_then(Value::as_f64), Some(1.0));
+        assert_eq!(out.vars.get("audio_muted").and_then(Value::as_bool), Some(false));
+
+        // Verify legacy body.{muted, volume, fade_in, fade_out, pan} migration -> node.audio
+        let mut legacy = serde_json::json!({
+            "id": uuid::Uuid::new_v4(),
+            "kind": "clip",
+            "name": "OldAudio",
+            "body": {
+                "type": "audio",
+                "src": { "type": "static", "value": "bgm.mp3" },
+                "in_point": 0.0,
+                "speed": 1.0,
+                "volume": 0.4,
+                "muted": true,
+                "fade_in": 1.5,
+                "fade_out": 2.0,
+                "pan": -0.5,
+                "loop_media": false
+            }
+        });
+        crate::package::migrate_rona_value(1, &mut legacy).unwrap();
+        let migrated: Rona = serde_json::from_value(legacy).unwrap();
+        assert!(migrated.audio.muted);
+        assert!((migrated.audio.volume - 0.4).abs() < 1e-5);
+        assert!((migrated.audio.fade_in - 1.5).abs() < 1e-5);
+        assert!((migrated.audio.fade_out - 2.0).abs() < 1e-5);
+        assert!((migrated.audio.pan - (-0.5)).abs() < 1e-5);
     }
 }

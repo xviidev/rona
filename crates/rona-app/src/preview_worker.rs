@@ -740,8 +740,6 @@ pub(crate) fn render_blurred_bg_preview(
             in_point: 0.0,
             freeze_frame: None,
             speed: 1.0,
-            volume: 0.0,
-            muted: true,
             loop_media: false,
             reversed: false,
         },

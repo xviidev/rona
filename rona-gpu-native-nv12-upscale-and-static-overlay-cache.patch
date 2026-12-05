@@ -1,0 +1,352 @@
+From f5a552c6a841d05cc312d8d90f786898eb9e1dab Mon Sep 17 00:00:00 2001
+From: Rona Dev <dev@rona.local>
+Date: Sat, 5 Dec 2026 09:43:31 +0000
+Subject: [PATCH] perf(render,reel): GPU-native NV12 bilinear upscale (skip CPU
+ swscale) and cache static overlay prefix during animating subtitles
+
+---
+ crates/rona-reel/src/export.rs                |  71 +++++++++++
+ .../rona-render/src/pipeline/compositing.rs   |  29 +++++
+ crates/rona-render/src/pipeline/mod.rs        | 111 ++++++++++++++----
+ crates/rona-render/src/provider.rs            |  14 +++
+ 4 files changed, 204 insertions(+), 21 deletions(-)
+
+diff --git a/crates/rona-reel/src/export.rs b/crates/rona-reel/src/export.rs
+index a1e18ac..2e02070 100644
+--- a/crates/rona-reel/src/export.rs
++++ b/crates/rona-reel/src/export.rs
+@@ -949,6 +949,44 @@ impl ReelFrameProvider {
+     }
+     /// Membaca frame video langsung dalam format NV12 (3,11 MB untuk 1080p vs 8,29 MB RGBA)
+     /// tanpa swscale CPU YUV->RGBA di dekoder FFmpeg.
++    /// Mengembalikan resolusi asli `(sw, sh)` jika video sumber lebih kecil dari kanvas
++    /// dan rasio aspeknya cocok (atau `Fill`), sehingga FFmpeg bisa melewati CPU `swscale`
++    /// (`skip_scale = true`) dan GPU `video_quad_yuv` melakukan bilinear upscale gratis.
++    fn native_nv12_dims(
++        &mut self,
++        asset_id: uuid::Uuid,
++        req_w: u32,
++        req_h: u32,
++        fit: rona_core::MediaFit,
++    ) -> Option<(u32, u32)> {
++        if self.decoder_backend.is_some() {
++            return None;
++        }
++        let path = self.asset_paths.get(&asset_id)?.clone();
++        if is_image_path(&path) {
++            return None;
++        }
++        let src_dims = *self.asset_dims.entry(asset_id).or_insert_with(|| {
++            rona_media::VideoProbe::probe_video(&path)
++                .ok()
++                .map(|m| (m.width, m.height))
++        });
++        let (sw, sh) = src_dims?;
++        if sw == 0 || sh == 0 || sw % 4 != 0 || sh % 2 != 0 {
++            return None;
++        }
++        if sw > req_w || sh > req_h || (sw == req_w && sh == req_h) {
++            return None;
++        }
++        let aspect_ok = fit == rona_core::MediaFit::Fill
++            || ((sw as f32 / sh as f32) - (req_w as f32 / req_h as f32)).abs() < 0.02;
++        if aspect_ok {
++            Some((sw, sh))
++        } else {
++            None
++        }
++    }
++
+     fn sample_nv12_shared_internal(
+         &mut self,
+         asset_id: uuid::Uuid,
+@@ -2727,6 +2765,7 @@ impl VideoExporter {
+             fps: f64,
+             videos: HashMap<(uuid::Uuid, i64, u32, u32, u8), Arc<Vec<u8>>>,
+             videos_nv12: HashMap<(uuid::Uuid, i64, u32, u32, u8), (Arc<Vec<u8>>, bool, bool)>,
++            videos_nv12_native: HashMap<(uuid::Uuid, i64, u32, u32, u8), (Arc<Vec<u8>>, u32, u32, bool, bool)>,
+             transitions: HashMap<
+                 (Option<uuid::Uuid>, Option<uuid::Uuid>, i64),
+                 (TransitionSource, TransitionSource),
+@@ -2774,6 +2813,19 @@ impl VideoExporter {
+                     .get(&(asset_id, b, width, height, fit_tag_of(fit)))
+                     .cloned()
+             }
++            fn sample_video_frame_nv12_native(
++                &mut self,
++                asset_id: uuid::Uuid,
++                media_time: f64,
++                req_width: u32,
++                req_height: u32,
++                fit: rona_core::MediaFit,
++            ) -> Option<(Arc<Vec<u8>>, u32, u32, bool, bool)> {
++                let b = (media_time.max(0.0) * self.fps).round() as i64;
++                self.videos_nv12_native
++                    .get(&(asset_id, b, req_width, req_height, fit_tag_of(fit)))
++                    .cloned()
++            }
+             fn sample_transition_sources(
+                 &mut self,
+                 target_a: Option<uuid::Uuid>,
+@@ -2841,6 +2893,7 @@ impl VideoExporter {
+                     fps: fps as f64,
+                     videos: HashMap::new(),
+                     videos_nv12: HashMap::new(),
++                    videos_nv12_native: HashMap::new(),
+                     transitions: HashMap::new(),
+                 };
+ 
+@@ -2894,6 +2947,24 @@ impl VideoExporter {
+                                 && item.style.drop_shadows.is_empty()
+                                 && item.style.inner_shadows.is_empty();
+                             if can_use_nv12 {
++                                if let Some((sw, sh)) =
++                                    frame_provider.native_nv12_dims(*aid, base_w, base_h, *fit)
++                                {
++                                    if let Some((nv12_buf, bt709, tv_range)) = frame_provider
++                                        .sample_video_frame_nv12_fit(*aid, *media_time, sw, sh, *fit)
++                                    {
++                                        let b = (media_time.max(0.0) * fps as f64).round() as i64;
++                                        pre.videos_nv12_native.insert(
++                                            (*aid, b, base_w, base_h, fit_tag_of(*fit)),
++                                            (nv12_buf, sw, sh, bt709, tv_range),
++                                        );
++                                        if blurred_bg_blur.is_some() {
++                                            blurred_bg_populated = true;
++                                        }
++                                        prof_nv12_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                                        continue;
++                                    }
++                                }
+                                 if let Some(nv12_tuple) = frame_provider
+                                     .sample_video_frame_nv12_fit(*aid, *media_time, base_w, base_h, *fit)
+                                 {
+diff --git a/crates/rona-render/src/pipeline/compositing.rs b/crates/rona-render/src/pipeline/compositing.rs
+index 9860100..b49ce0b 100644
+--- a/crates/rona-render/src/pipeline/compositing.rs
++++ b/crates/rona-render/src/pipeline/compositing.rs
+@@ -552,6 +552,27 @@ pub(crate) fn try_composite_gpu_video_quad<'f>(
+         )?;
+         return Ok(true);
+     }
++    if let Some((nv12, sw, sh, bt709, tv_range)) =
++        fp.sample_video_frame_nv12_native(aid, media_time, base_w, base_h, fit)
++    {
++        if sw % 4 == 0 && sh % 2 == 0 && nv12.len() >= (sw as usize) * (sh as usize) * 3 / 2 {
++            gpu_accum.flush_scene(engine, scene, out_w, out_h)?;
++            engine.gpu_accum_composite_video_quad_nv12(
++                &nv12,
++                sw,
++                sh,
++                bt709,
++                tv_range,
++                out_w,
++                out_h,
++                quad,
++                filters,
++                item.style.blend_mode,
++                opacity,
++            )?;
++            return Ok(true);
++        }
++    }
+     if base_w % 4 == 0 && base_h % 2 == 0 {
+         if let Some((nv12, bt709, tv_range)) =
+             fp.sample_video_frame_nv12_fit(aid, media_time, base_w, base_h, fit)
+@@ -965,6 +986,14 @@ pub(crate) fn composite_gpu_masked_item<'f>(
+             .and_then(|fp| fp.sample_video_texture_fit(aid, media_time, base_w, base_h, fit))
+         {
+             HeldTarget::TextureVideoQuad(tex_view, src_w, src_h, quad)
++        } else if let Some((nv12, sw, sh, bt709, tv_range)) = frames
++            .as_deref_mut()
++            .and_then(|fp| fp.sample_video_frame_nv12_native(aid, media_time, base_w, base_h, fit))
++            .filter(|(nv12, sw, sh, _, _)| {
++                sw % 4 == 0 && sh % 2 == 0 && nv12.len() >= (*sw as usize) * (*sh as usize) * 3 / 2
++            })
++        {
++            HeldTarget::Nv12VideoQuad(nv12, sw, sh, bt709, tv_range, quad)
+         } else if base_w % 4 == 0 && base_h % 2 == 0 {
+             if let Some((nv12, bt709, tv_range)) = frames
+                 .as_deref_mut()
+diff --git a/crates/rona-render/src/pipeline/mod.rs b/crates/rona-render/src/pipeline/mod.rs
+index f4b17f7..0c59c19 100644
+--- a/crates/rona-render/src/pipeline/mod.rs
++++ b/crates/rona-render/src/pipeline/mod.rs
+@@ -152,7 +152,11 @@ pub(crate) fn execute_render_plan<'f>(
+                     } else {
+                         false
+                     };
+-                    if !nv12_done {
++                    let has_native_nv12 = !nv12_done
++                        && fp
++                            .sample_video_frame_nv12_native(aid, media_time, w, h, fit)
++                            .is_some();
++                    if !nv12_done && !has_native_nv12 {
+                         if let Some(rgba) = fp.sample_video_frame_fit(aid, media_time, w, h, fit) {
+                             if rgba.len() == (w as usize) * (h as usize) * 4 {
+                                 if first_item.filters.is_empty() {
+@@ -228,7 +232,7 @@ pub(crate) fn execute_render_plan<'f>(
+                     | ResolvedNodeBody::ShaderEffect { .. }
+             )
+     });
+-    let overlay_cache_start: Option<usize> = {
++    let overlay_candidate_start: Option<usize> = {
+         let start = if let Some(tr_i) = opaque_tr_idx {
+             Some(tr_i + 1)
+         } else if let Some(v_i) = skipped_base_video_idx {
+@@ -262,27 +266,57 @@ pub(crate) fn execute_render_plan<'f>(
+                     return false;
+                 }
+             }
+-            // Jangan tangkap ke overlay_cache saat overlay sendiri sedang beranimasi frame-by-frame
+-            // (hemat 2x queue.submit + 33MB copy VRAM per frame animasi!)
+-            let is_animating_now = tail.iter().any(|it| {
+-                if it.opacity <= 0.004 {
+-                    return false;
+-                }
+-                match &it.body {
+-                    ResolvedNodeBody::ComponentRef { target_id, .. } => assets
+-                        .find_element(*target_id)
+-                        .is_some_and(|el| rona_tree_is_animating_at(&el.root, it.local_time, it.duration)),
+-                    ResolvedNodeBody::Text(doc) => doc
+-                        .spans
+-                        .iter()
+-                        .any(|sp| sp.active_progress > 0.001 && sp.active_progress < 0.999),
+-                    _ => false,
+-                }
+-            });
+-            has_visible && !is_animating_now
++            has_visible
+         })
+     };
+-    if overlay_cache_start.is_some() && !gpu_accum_active {
++    let item_is_animating = |it: &rona_core::RenderItem| -> bool {
++        if it.opacity <= 0.004 {
++            return false;
++        }
++        match &it.body {
++            ResolvedNodeBody::ComponentRef { target_id, .. } => assets
++                .find_element(*target_id)
++                .is_some_and(|el| rona_tree_is_animating_at(&el.root, it.local_time, it.duration)),
++            ResolvedNodeBody::Text(doc) => doc
++                .spans
++                .iter()
++                .any(|sp| sp.active_progress > 0.001 && sp.active_progress < 0.999),
++            _ => false,
++        }
++    };
++    let mut overlay_cache_start: Option<usize> = None;
++    let mut static_prefix_only: Option<(usize, usize)> = None;
++    if let Some(s) = overlay_candidate_start {
++        let tail = &plan.items[s..];
++        let is_animating_now = tail.iter().any(item_is_animating);
++        if !is_animating_now {
++            overlay_cache_start = Some(s);
++        } else {
++            let mut dyn_split = plan.items.len();
++            while dyn_split > s {
++                let prev = &plan.items[dyn_split - 1];
++                if prev.opacity <= 0.004 || matches!(prev.body, ResolvedNodeBody::Empty) {
++                    dyn_split -= 1;
++                    continue;
++                }
++                if matches!(prev.body, ResolvedNodeBody::Text(_)) {
++                    dyn_split -= 1;
++                } else {
++                    break;
++                }
++            }
++            if dyn_split > s
++                && dyn_split < plan.items.len()
++                && plan.items[s..dyn_split]
++                    .iter()
++                    .any(|it| it.opacity > 0.004 && !matches!(it.body, ResolvedNodeBody::Empty))
++                && !plan.items[s..dyn_split].iter().any(item_is_animating)
++            {
++                static_prefix_only = Some((s, dyn_split));
++            }
++        }
++    }
++    if (overlay_cache_start.is_some() || static_prefix_only.is_some()) && !gpu_accum_active {
+         gpu_accum_active = true;
+         if skipped_base_video_idx.is_none() {
+             engine.gpu_accum_begin(w, h, base_color_rgba)?;
+@@ -293,8 +327,20 @@ pub(crate) fn execute_render_plan<'f>(
+     let mut capturing_overlay_cache_key: Option<u64> = None;
+     let mut skip_static_until: Option<usize> = None;
+     let mut save_static_at: Option<(usize, u64)> = None;
++    let mut finish_static_prefix_at: Option<(usize, u64)> = None;
+ 
+     for (idx, item) in plan.items.iter().enumerate() {
++        if let Some((split_idx, st_key)) = finish_static_prefix_at {
++            if idx == split_idx {
++                if scene_has_content {
++                    engine.gpu_accum_composite_vello_scene(&scene, w, h, &[], BlendMode::Normal, 1.0)?;
++                    scene.reset();
++                    scene_has_content = false;
++                }
++                engine.gpu_overlay_cache_finish_and_composite(st_key, w, h)?;
++                finish_static_prefix_at = None;
++            }
++        }
+         if let Some((split_idx, st_key)) = save_static_at {
+             if idx == split_idx {
+                 if scene_has_content {
+@@ -306,6 +352,29 @@ pub(crate) fn execute_render_plan<'f>(
+                 save_static_at = None;
+             }
+         }
++        if let Some((st_start, dyn_split)) = static_prefix_only {
++            if idx == st_start && finish_static_prefix_at.is_none() {
++                if scene_has_content {
++                    engine.gpu_accum_composite_vello_scene(&scene, w, h, &[], BlendMode::Normal, 1.0)?;
++                    scene.reset();
++                    scene_has_content = false;
++                }
++                let st_key = compute_overlay_cache_key(
++                    &plan.items[st_start..dyn_split],
++                    dw,
++                    dh,
++                    w,
++                    h,
++                    assets,
++                );
++                if engine.gpu_accum_composite_cached_overlay(st_key, w, h)? {
++                    skip_static_until = Some(dyn_split);
++                } else {
++                    engine.gpu_overlay_cache_begin(w, h)?;
++                    finish_static_prefix_at = Some((dyn_split, st_key));
++                }
++            }
++        }
+         if let Some(ov_start) = overlay_cache_start {
+             if idx == ov_start && capturing_overlay_cache_key.is_none() {
+                 if scene_has_content {
+diff --git a/crates/rona-render/src/provider.rs b/crates/rona-render/src/provider.rs
+index 7ea4278..460502c 100644
+--- a/crates/rona-render/src/provider.rs
++++ b/crates/rona-render/src/provider.rs
+@@ -55,6 +55,20 @@ pub trait FrameProvider {
+         None
+     }
+ 
++    /// Optional native-resolution NV12 video frame `(nv12, src_w, src_h, bt709, tv_range)`
++    /// so GPU shaders (`video_quad_yuv`) can bilinear-upscale smaller sources (e.g. 720p -> 1080p)
++    /// without CPU `swscale` in FFmpeg.
++    fn sample_video_frame_nv12_native(
++        &mut self,
++        _asset_id: Uuid,
++        _media_time: f64,
++        _req_width: u32,
++        _req_height: u32,
++        _fit: MediaFit,
++    ) -> Option<(Arc<Vec<u8>>, u32, u32, bool, bool)> {
++        None
++    }
++
+     /// Optional zero-copy GPU texture input path (e.g. Android `MediaCodec` `AHardwareBuffer` -> Vulkan -> `wgpu::TextureView`,
+     /// or desktop hardware decoder surface): returns `(texture_view, src_width, src_height)` with ZERO CPU byte copies.
+     fn sample_video_texture_fit(
+-- 
+2.39.5
+

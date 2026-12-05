@@ -546,8 +546,6 @@ pub fn new_video_clip(name: impl Into<String>, asset_id: Option<Uuid>, duration:
             fit: Default::default(),
             in_point: 0.0,
             speed: 1.0,
-            volume: 1.0,
-            muted: false,
             reversed: false,
             loop_media: false,
             freeze_frame: None,
@@ -570,11 +568,6 @@ pub fn new_audio_clip(name: impl Into<String>, asset_id: Option<Uuid>, duration:
             src: Bindable::Static(String::new()),
             in_point: 0.0,
             speed: 1.0,
-            volume: 1.0,
-            muted: false,
-            fade_in: 0.0,
-            fade_out: 0.0,
-            pan: 0.0,
             loop_media: false,
         },
     )
@@ -672,21 +665,12 @@ pub fn clip_speed(clip: &Rona) -> f64 {
 
 #[inline]
 pub fn clip_volume(clip: &Rona) -> f32 {
-    match &clip.body {
-        RonaBody::Video { volume, .. } | RonaBody::Audio { volume, .. } => *volume,
-        _ => 1.0,
-    }
+    clip.audio.volume
 }
 
 #[inline]
 pub fn clip_muted(clip: &Rona) -> bool {
-    if clip.audio.muted {
-        return true;
-    }
-    match &clip.body {
-        RonaBody::Video { muted, .. } | RonaBody::Audio { muted, .. } => *muted,
-        _ => false,
-    }
+    clip.audio.muted
 }
 
 #[inline]
@@ -716,20 +700,11 @@ pub fn set_clip_speed(clip: &mut Rona, val: f64) {
 }
 
 pub fn set_clip_volume(clip: &mut Rona, val: f32) {
-    match &mut clip.body {
-        RonaBody::Video { volume, .. } | RonaBody::Audio { volume, .. } => {
-            *volume = val.clamp(0.0, 2.0);
-        }
-        _ => {}
-    }
+    clip.audio.volume = val.clamp(0.0, 2.0);
 }
 
 pub fn set_clip_muted(clip: &mut Rona, val: bool) {
     clip.audio.muted = val;
-    match &mut clip.body {
-        RonaBody::Video { muted, .. } | RonaBody::Audio { muted, .. } => *muted = val,
-        _ => {}
-    }
 }
 
 pub fn set_clip_reversed(clip: &mut Rona, val: bool) {
@@ -738,33 +713,15 @@ pub fn set_clip_reversed(clip: &mut Rona, val: bool) {
     }
 }
 
-/// Mengambil `(fade_in, fade_out, pan)` dari klip audio.
+/// Mengambil `(fade_in, fade_out, pan)` dari `node.audio`.
 pub fn clip_audio_params(clip: &Rona) -> (f64, f64, f32) {
-    if let RonaBody::Audio {
-        fade_in,
-        fade_out,
-        pan,
-        ..
-    } = &clip.body
-    {
-        (*fade_in, *fade_out, *pan)
-    } else {
-        (0.0, 0.0, 0.0)
-    }
+    (clip.audio.fade_in, clip.audio.fade_out, clip.audio.pan)
 }
 
 pub fn set_audio_fade_and_pan(clip: &mut Rona, fade_in_val: f64, fade_out_val: f64, pan_val: f32) {
-    if let RonaBody::Audio {
-        fade_in,
-        fade_out,
-        pan,
-        ..
-    } = &mut clip.body
-    {
-        *fade_in = fade_in_val.max(0.0);
-        *fade_out = fade_out_val.max(0.0);
-        *pan = pan_val.clamp(-1.0, 1.0);
-    }
+    clip.audio.fade_in = fade_in_val.max(0.0);
+    clip.audio.fade_out = fade_out_val.max(0.0);
+    clip.audio.pan = pan_val.clamp(-1.0, 1.0);
 }
 
 /// Membuat node transisi berbasis `Rona`.
@@ -2483,33 +2440,28 @@ pub fn mixdown_workspace_audio_f32(
             if !node.visible || node.audio.muted {
                 continue;
             }
-            let (aid_opt, in_pt, speed, vol, muted, loop_m, fade_in, fade_out, pan) = match &node.body {
+            let (aid_opt, in_pt, speed, loop_m) = match &node.body {
                 RonaBody::Audio {
                     asset_id,
                     in_point,
                     speed,
-                    volume,
-                    muted,
                     loop_media,
-                    fade_in,
-                    fade_out,
-                    pan,
                     ..
-                } => (
-                    *asset_id, *in_point, *speed, *volume, *muted, *loop_media, *fade_in, *fade_out, *pan,
-                ),
-                RonaBody::Video {
+                }
+                | RonaBody::Video {
                     asset_id,
                     in_point,
                     speed,
-                    volume,
-                    muted,
                     loop_media,
                     ..
-                } => (*asset_id, *in_point, *speed, *volume, *muted, *loop_media, 0.0, 0.0, 0.0),
+                } => (*asset_id, *in_point, *speed, *loop_media),
                 _ => continue,
             };
-            if muted || vol <= 0.0001 {
+            let vol = node.audio.volume;
+            let fade_in = node.audio.fade_in;
+            let fade_out = node.audio.fade_out;
+            let pan = node.audio.pan;
+            if vol <= 0.0001 {
                 continue;
             }
             let Some(aid) = aid_opt else { continue };

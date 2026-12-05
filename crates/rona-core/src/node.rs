@@ -457,7 +457,7 @@ pub enum RonaBody {
         corner_radius: [f32; 4],
     },
 
-    /// Klip video dengan trim in-point, kecepatan, volume, dan reverse.
+    /// Klip video murni sumber & playback (properti suara ada di `node.audio`).
     Video {
         #[serde(default)]
         asset_id: Option<Uuid>,
@@ -470,10 +470,6 @@ pub enum RonaBody {
         in_point: f64,
         #[serde(default = "default_speed")]
         speed: f64,
-        #[serde(default = "default_one")]
-        volume: f32,
-        #[serde(default)]
-        muted: bool,
         #[serde(default)]
         reversed: bool,
         #[serde(default)]
@@ -482,7 +478,7 @@ pub enum RonaBody {
         freeze_frame: Option<f64>,
     },
 
-    /// Klip audio murni (musik latar, SFX, voiceover).
+    /// Klip audio murni sumber & playback (properti suara ada di `node.audio`).
     Audio {
         #[serde(default)]
         asset_id: Option<Uuid>,
@@ -491,16 +487,6 @@ pub enum RonaBody {
         in_point: f64,
         #[serde(default = "default_speed")]
         speed: f64,
-        #[serde(default = "default_one")]
-        volume: f32,
-        #[serde(default)]
-        muted: bool,
-        #[serde(default)]
-        fade_in: f64,
-        #[serde(default)]
-        fade_out: f64,
-        #[serde(default)]
-        pan: f32,
         #[serde(default)]
         loop_media: bool,
     },

@@ -207,8 +207,6 @@ pub(super) fn show(
             height,
             fit,
             speed,
-            volume,
-            muted,
             loop_media,
             ..
         } => {
@@ -221,10 +219,10 @@ pub(super) fn show(
             }
             info_row(ui, "Mode Fit", fit_label(*fit));
             info_row(ui, "Kecepatan", &format!("{:.2}x", speed));
-            let audio_lbl = if *muted {
+            let audio_lbl = if clip.audio.muted {
                 "Dibisukan".to_string()
             } else {
-                format!("{}%", (volume * 100.0).round() as i32)
+                format!("{}%", (clip.audio.volume * 100.0).round() as i32)
             };
             info_row(ui, "Audio", &audio_lbl);
             info_row(ui, "Loop Video", if *loop_media { "Aktif" } else { "Nonaktif" });
@@ -248,8 +246,6 @@ pub(super) fn show(
         RonaBody::Audio {
             src,
             speed,
-            volume,
-            muted,
             ..
         } => {
             let src_val = match src { rona_core::Bindable::Static(s) => s.as_str(), rona_core::Bindable::Input { fallback, .. } => fallback.as_str() };
@@ -257,10 +253,10 @@ pub(super) fn show(
                 info_row(ui, "Sumber", src_val);
             }
             info_row(ui, "Kecepatan", &format!("{:.2}x", speed));
-            let vol_lbl = if *muted {
+            let vol_lbl = if clip.audio.muted {
                 "Dibisukan".to_string()
             } else {
-                format!("{}%", (volume * 100.0).round() as i32)
+                format!("{}%", (clip.audio.volume * 100.0).round() as i32)
             };
             info_row(ui, "Volume", &vol_lbl);
         }

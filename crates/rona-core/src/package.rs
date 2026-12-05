@@ -260,6 +260,23 @@ fn migrate_legacy_node_fields(node: &mut serde_json::Value) {
         .get_mut("style")
         .and_then(|v| v.as_object_mut())
         .and_then(|st| st.remove("audio_eq"));
+    let (body_muted, body_vol, body_fade_in, body_fade_out, body_pan) =
+        if let Some(body) = obj.get_mut("body").and_then(|v| v.as_object_mut()) {
+            let btype = body.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if btype == "video" || btype == "audio" {
+                (
+                    body.remove("muted"),
+                    body.remove("volume"),
+                    body.remove("fade_in"),
+                    body.remove("fade_out"),
+                    body.remove("pan"),
+                )
+            } else {
+                (None, None, None, None, None)
+            }
+        } else {
+            (None, None, None, None, None)
+        };
 
     if let Some(v) = vis {
         obj.entry("visible".to_string()).or_insert(v);
@@ -275,13 +292,32 @@ fn migrate_legacy_node_fields(node: &mut serde_json::Value) {
             pl_obj.entry("z_index".to_string()).or_insert(v);
         }
     }
-    if muted.is_some() || eq.is_some() {
+    if muted.is_some()
+        || eq.is_some()
+        || body_muted.is_some()
+        || body_vol.is_some()
+        || body_fade_in.is_some()
+        || body_fade_out.is_some()
+        || body_pan.is_some()
+    {
         let aud = obj
             .entry("audio".to_string())
             .or_insert_with(|| serde_json::json!({}));
         if let Some(aud_obj) = aud.as_object_mut() {
-            if let Some(v) = muted {
+            if let Some(v) = muted.or(body_muted) {
                 aud_obj.entry("muted".to_string()).or_insert(v);
+            }
+            if let Some(v) = body_vol {
+                aud_obj.entry("volume".to_string()).or_insert(v);
+            }
+            if let Some(v) = body_fade_in {
+                aud_obj.entry("fade_in".to_string()).or_insert(v);
+            }
+            if let Some(v) = body_fade_out {
+                aud_obj.entry("fade_out".to_string()).or_insert(v);
+            }
+            if let Some(v) = body_pan {
+                aud_obj.entry("pan".to_string()).or_insert(v);
             }
             if let Some(v) = eq {
                 aud_obj.entry("eq".to_string()).or_insert(v);
