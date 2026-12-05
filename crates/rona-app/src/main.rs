@@ -4,6 +4,7 @@ mod gpu_preview;
 mod preview_worker;
 mod reel_command;
 mod reel_executor;
+mod recent_projects;
 mod state;
 mod theme;
 mod views;
@@ -91,6 +92,9 @@ struct RonaApp {
     active_tool: ActiveTool,
     workspace: ReelWorkspace,
     forma_workspace: FormaWorkspace,
+    forma_project_path: Option<PathBuf>,
+    reel_project_path: Option<PathBuf>,
+    project_library: recent_projects::ProjectLibraryState,
     assets: HashMap<Uuid, RealMediaAsset>,
     reel_ui: ReelUiState,
     forma_ui: FormaUiState,
@@ -135,6 +139,9 @@ impl RonaApp {
             active_tool: ActiveTool::Launcher,
             workspace: ReelWorkspace::default(),
             forma_workspace: FormaWorkspace::default(),
+            forma_project_path: None,
+            reel_project_path: None,
+            project_library: recent_projects::ProjectLibraryState::load_initial(),
             assets: HashMap::new(),
             reel_ui,
             forma_ui: FormaUiState::default(),
@@ -946,6 +953,312 @@ impl RonaApp {
         true
     }
 
+    pub(crate) fn save_forma_project(&mut self, force_dialog: bool, targets: Vec<rona_core::RonaTarget>) {
+        let target_path = if !force_dialog {
+            self.forma_project_path.clone()
+        } else {
+            None
+        }
+        .or_else(|| {
+            let default_dir = rona_core::default_rona_dir();
+            let _ = std::fs::create_dir_all(&default_dir);
+            let title = if targets.is_empty() {
+                "Simpan Proyek Rona Universal (.rona)"
+            } else {
+                "Simpan Proyek Forma (.rona)"
+            };
+            rfd::FileDialog::new()
+                .set_title(title)
+                .set_directory(&default_dir)
+                .set_file_name(format!("{}.rona", self.forma_workspace.root.name))
+                .add_filter("Rona Project", &["rona"])
+                .save_file()
+        });
+        let Some(path) = target_path else {
+            return;
+        };
+        let asset_paths: HashMap<Uuid, PathBuf> = self
+            .assets
+            .iter()
+            .map(|(id, a)| (*id, a.source_path.clone()))
+            .collect();
+        match self
+            .forma_workspace
+            .save_rona_with_assets(&path, targets, &asset_paths)
+        {
+            Ok(manifest) => {
+                self.forma_project_path = Some(path.clone());
+                self.project_library.record_opened(&path, &manifest);
+                self.project_library.refresh_library();
+                self.status_text = format!(
+                    "Proyek '{}' disimpan ke {:?}",
+                    manifest.name,
+                    path.file_name().unwrap_or_default()
+                );
+            }
+            Err(e) => self.status_text = format!("Gagal menyimpan .rona: {e}"),
+        }
+    }
+
+    pub(crate) fn save_reel_project(&mut self, force_dialog: bool, targets: Vec<rona_core::RonaTarget>) {
+        let target_path = if !force_dialog {
+            self.reel_project_path.clone()
+        } else {
+            None
+        }
+        .or_else(|| {
+            let default_dir = rona_core::default_rona_dir();
+            let _ = std::fs::create_dir_all(&default_dir);
+            let title = if targets.is_empty() {
+                "Simpan Proyek Rona Universal (.rona)"
+            } else {
+                "Simpan Proyek Reel (.rona)"
+            };
+            rfd::FileDialog::new()
+                .set_title(title)
+                .set_directory(&default_dir)
+                .set_file_name(format!("{}.rona", self.workspace.root.name))
+                .add_filter("Rona Project", &["rona"])
+                .save_file()
+        });
+        let Some(path) = target_path else {
+            return;
+        };
+        let asset_paths: HashMap<Uuid, PathBuf> = self
+            .assets
+            .iter()
+            .map(|(id, a)| (*id, a.source_path.clone()))
+            .collect();
+        match self
+            .workspace
+            .save_rona_with_assets(&path, targets, &asset_paths)
+        {
+            Ok(manifest) => {
+                self.reel_project_path = Some(path.clone());
+                self.project_library.record_opened(&path, &manifest);
+                self.project_library.refresh_library();
+                self.status_text = format!(
+                    "Proyek '{}' disimpan ke {:?}",
+                    manifest.name,
+                    path.file_name().unwrap_or_default()
+                );
+            }
+            Err(e) => self.status_text = format!("Gagal menyimpan .rona: {e}"),
+        }
+    }
+
+    fn unpack_bundled_pkg_assets(
+        &mut self,
+        ctx: &egui::Context,
+        pkg: &rona_core::RonaPackage,
+        root: &mut rona_core::Rona,
+        input_values: &mut HashMap<String, serde_json::Value>,
+    ) {
+        if pkg.assets.is_empty() {
+            return;
+        }
+        let unpack_dir = std::env::temp_dir()
+            .join("rona_unpacked")
+            .join(pkg.manifest.id.to_string());
+        let _ = std::fs::create_dir_all(&unpack_dir);
+
+        let mut rel_to_disk: HashMap<String, (Option<Uuid>, PathBuf)> = HashMap::new();
+        for (rel, bytes) in &pkg.assets {
+            let fname = std::path::Path::new(rel)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("asset.bin");
+            let dest = unpack_dir.join(fname);
+            let need_write = std::fs::metadata(&dest)
+                .map(|m| m.len() != bytes.len() as u64)
+                .unwrap_or(true);
+            if need_write && std::fs::write(&dest, bytes).is_err() {
+                continue;
+            }
+            let parsed_id = std::path::Path::new(fname)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| Uuid::parse_str(s).ok());
+            rel_to_disk.insert(rel.clone(), (parsed_id, dest.clone()));
+
+            if let Ok(mut asset) = MediaManager::import_real_media(&dest, None) {
+                if let Some(id) = parsed_id {
+                    asset.id = id;
+                }
+                let asset_id = asset.id;
+                if !self.assets.contains_key(&asset_id) {
+                    let thumb_tex = if asset.kind != AssetKind::Audio {
+                        let (tw, th) = fit_thumb_dims(
+                            asset.metadata.width,
+                            asset.metadata.height,
+                            160,
+                        );
+                        VideoDecoder::decode_frame_at(&dest, 0.0, tw, th)
+                            .ok()
+                            .map(|rgba| {
+                                let ci = egui::ColorImage::from_rgba_unmultiplied(
+                                    [tw as usize, th as usize],
+                                    &rgba,
+                                );
+                                ctx.load_texture(
+                                    format!("bundle_thumb_{asset_id}"),
+                                    ci,
+                                    egui::TextureOptions::LINEAR,
+                                )
+                            })
+                    } else {
+                        None
+                    };
+                    let meta = if asset.kind == AssetKind::Image {
+                        format!("{}×{}", asset.metadata.width, asset.metadata.height)
+                    } else {
+                        format!(
+                            "{}×{} · {:.1}s",
+                            asset.metadata.width, asset.metadata.height, asset.metadata.duration_seconds
+                        )
+                    };
+                    self.reel_ui.media_items.push(crate::state::MediaItemUi {
+                        id: asset_id,
+                        title: asset.name.clone(),
+                        meta,
+                        kind: asset.kind,
+                        duration_secs: asset.metadata.duration_seconds,
+                        thumbnail: thumb_tex,
+                        peaks: Vec::new(),
+                        loading_bg: false,
+                    });
+                    self.assets.insert(asset_id, asset);
+                }
+            }
+        }
+
+        fn remap_tree(
+            node: &mut rona_core::Rona,
+            map: &HashMap<String, (Option<Uuid>, PathBuf)>,
+        ) {
+            let remap_bind = |aid: &mut Option<Uuid>, src: &mut rona_core::Bindable<String>| {
+                let s = src.fallback().to_string();
+                if let Some((parsed_id, disk)) = map.get(&s) {
+                    if aid.is_none() {
+                        *aid = *parsed_id;
+                    }
+                    *src = rona_core::Bindable::Static(disk.to_string_lossy().into_owned());
+                }
+            };
+            match &mut node.body {
+                rona_core::RonaBody::Image { asset_id, src, .. }
+                | rona_core::RonaBody::Video { asset_id, src, .. }
+                | rona_core::RonaBody::Audio { asset_id, src, .. } => {
+                    remap_bind(asset_id, src);
+                }
+                _ => {}
+            }
+            if let Some(bg) = node.canvas.as_mut().and_then(|c| c.background.as_mut()) {
+                match bg {
+                    rona_core::CanvasBackground::Image { asset_id, src, .. }
+                    | rona_core::CanvasBackground::Video { asset_id, src, .. } => {
+                        remap_bind(asset_id, src);
+                    }
+                    _ => {}
+                }
+            }
+            for inp in &mut node.inputs {
+                if let Some(s) = inp.default_value.as_str() {
+                    if let Some((parsed_id, disk)) = map.get(s) {
+                        let repl = parsed_id
+                            .map(|id| id.to_string())
+                            .unwrap_or_else(|| disk.to_string_lossy().into_owned());
+                        inp.default_value = serde_json::Value::String(repl);
+                    }
+                }
+            }
+            for ch in &mut node.children {
+                remap_tree(ch, map);
+            }
+        }
+
+        remap_tree(root, &rel_to_disk);
+        for val in input_values.values_mut() {
+            if let Some(s) = val.as_str() {
+                if let Some((parsed_id, disk)) = rel_to_disk.get(s) {
+                    let repl = parsed_id
+                        .map(|id| id.to_string())
+                        .unwrap_or_else(|| disk.to_string_lossy().into_owned());
+                    *val = serde_json::Value::String(repl);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn open_rona_project_auto(
+        &mut self,
+        ctx: &egui::Context,
+        path: PathBuf,
+        preferred_tool: ActiveTool,
+    ) {
+        let pkg = match rona_core::load_rona(&path) {
+            Ok(p) => p,
+            Err(e) => {
+                self.status_text = format!("Gagal membuka .rona: {e}");
+                return;
+            }
+        };
+        let target = recent_projects::RecentTarget::from_manifest(&pkg.manifest);
+        let dest = match target {
+            recent_projects::RecentTarget::Forma => ActiveTool::Forma,
+            recent_projects::RecentTarget::Reel => ActiveTool::Reel,
+            recent_projects::RecentTarget::Universal => match preferred_tool {
+                ActiveTool::Forma => ActiveTool::Forma,
+                ActiveTool::Reel => ActiveTool::Reel,
+                _ => {
+                    let has_track = pkg
+                        .root
+                        .children
+                        .iter()
+                        .any(|c| c.extra.contains_key("track_kind"));
+                    if has_track {
+                        ActiveTool::Reel
+                    } else {
+                        ActiveTool::Forma
+                    }
+                }
+            },
+        };
+        let manifest = pkg.manifest.clone();
+        match dest {
+            ActiveTool::Forma => match FormaWorkspace::load_rona(&path) {
+                Ok(mut ws) => {
+                    self.unpack_bundled_pkg_assets(ctx, &pkg, &mut ws.root, &mut ws.input_values);
+                    self.forma_workspace = ws;
+                    self.forma_project_path = Some(path.clone());
+                    let root_clone = self.forma_workspace.root.clone();
+                    self.repopulate_assets_from_rona(ctx, &root_clone);
+                    self.project_library.record_opened(&path, &manifest);
+                    self.active_tool = ActiveTool::Forma;
+                    self.status_text = format!("Proyek Forma '{}' dibuka", manifest.name);
+                }
+                Err(e) => self.status_text = format!("Gagal membuka proyek Forma: {e}"),
+            },
+            ActiveTool::Reel => match ReelWorkspace::load_rona(&path) {
+                Ok(mut ws) => {
+                    self.reset_preview_and_audio();
+                    self.unpack_bundled_pkg_assets(ctx, &pkg, &mut ws.root, &mut ws.input_values);
+                    self.workspace = ws;
+                    self.reel_project_path = Some(path.clone());
+                    let root_clone = self.workspace.root.clone();
+                    self.repopulate_assets_from_rona(ctx, &root_clone);
+                    let cur_t = self.workspace.current_time;
+                    self.render_current_frame(ctx, cur_t);
+                    self.project_library.record_opened(&path, &manifest);
+                    self.active_tool = ActiveTool::Reel;
+                    self.status_text = format!("Proyek Reel '{}' dibuka", manifest.name);
+                }
+                Err(e) => self.status_text = format!("Gagal membuka proyek Reel: {e}"),
+            },
+            _ => {}
+        }
+    }
+
     fn import_forma_images(&mut self, ctx: &egui::Context) {
         let files = rfd::FileDialog::new()
             .set_title("Pilih Gambar untuk Forma")
@@ -1431,7 +1744,19 @@ impl RonaApp {
         }
         if actions.new_project {
             self.forma_workspace = FormaWorkspace::default();
+            self.forma_project_path = None;
             self.status_text = "Proyek Forma baru dibuat".into();
+        }
+        if let Some(name) = actions.rename_project {
+            self.forma_workspace.root.name = name;
+        }
+        if actions.refresh_projects {
+            self.project_library.reload_recent();
+            self.project_library.refresh_library();
+            self.status_text = format!(
+                "Pustaka proyek disegarkan ({} berkas)",
+                self.project_library.library.len()
+            );
         }
         if let Some(tpl_id) = actions.apply_template {
             if self.forma_workspace.apply_template(&tpl_id) {
@@ -1995,37 +2320,27 @@ impl RonaApp {
             self.forma_workspace.delete_page(idx);
         }
         if actions.save_rona {
-            if let Some(path) = rfd::FileDialog::new()
-                .set_file_name(format!("{}.rona", self.forma_workspace.root.name))
-                .add_filter("Rona File", &["rona"])
-                .save_file()
-            {
-                match self.forma_workspace.save_rona(&path) {
-                    Ok(()) => {
-                        self.status_text = format!(
-                            "Forma disimpan ke {:?}",
-                            path.file_name().unwrap_or_default()
-                        )
-                    }
-                    Err(e) => self.status_text = format!("Gagal menyimpan .rona: {e}"),
-                }
-            }
+            self.save_forma_project(false, vec![rona_core::RonaTarget::Forma]);
+        }
+        if actions.save_rona_as {
+            self.save_forma_project(true, vec![rona_core::RonaTarget::Forma]);
+        }
+        if actions.save_rona_universal {
+            self.save_forma_project(true, Vec::new());
         }
         if actions.open_rona {
+            let default_dir = rona_core::default_rona_dir();
             if let Some(path) = rfd::FileDialog::new()
+                .set_title("Buka Proyek Rona (.rona)")
+                .set_directory(&default_dir)
                 .add_filter("Rona File", &["rona"])
                 .pick_file()
             {
-                match FormaWorkspace::load_rona(&path) {
-                    Ok(ws) => {
-                        self.forma_workspace = ws;
-                        let root_clone = self.forma_workspace.root.clone();
-                        self.repopulate_assets_from_rona(ctx, &root_clone);
-                        self.status_text = "Proyek Forma dibuka".into();
-                    }
-                    Err(e) => self.status_text = format!("Gagal membuka .rona: {e}"),
-                }
+                self.open_rona_project_auto(ctx, path, ActiveTool::Forma);
             }
+        }
+        if let Some(path) = actions.open_rona_path {
+            self.open_rona_project_auto(ctx, path, ActiveTool::Forma);
         }
         if actions.run_export {
             let settings = self.forma_ui.export_settings;
@@ -2409,6 +2724,8 @@ impl eframe::App for RonaApp {
                 &self.forma_workspace,
                 &self.reel_ui.media_items,
                 &self.reel_ui.elements,
+                self.forma_project_path.as_deref(),
+                &self.project_library,
             );
             self.handle_forma_actions(&ctx, actions);
             return;
@@ -2426,6 +2743,8 @@ impl eframe::App for RonaApp {
                 self.preview_texture.as_ref(),
                 self.preview_prev_texture.as_ref(),
                 self.preview_bg_texture.as_ref(),
+                self.reel_project_path.as_deref(),
+                &self.project_library,
             );
             self.handle_reel_actions(&ctx, actions);
             return;
@@ -2437,8 +2756,29 @@ impl eframe::App for RonaApp {
             .frame(egui::Frame::NONE.fill(theme::BG))
             .show(ui, |ui| match self.active_tool {
                 ActiveTool::Launcher => {
-                    if let Some(tool) = views::launcher::show(ui) {
-                        self.active_tool = tool;
+                    if let Some(act) = views::launcher::show(ui, &self.project_library) {
+                        match act {
+                            views::launcher::LauncherAction::OpenTool(tool) => {
+                                self.active_tool = tool;
+                            }
+                            views::launcher::LauncherAction::OpenProject(path) => {
+                                self.open_rona_project_auto(&ctx, path, ActiveTool::Launcher);
+                            }
+                            views::launcher::LauncherAction::BrowseOpenProject => {
+                                let default_dir = rona_core::default_rona_dir();
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_title("Buka Proyek Rona (.rona)")
+                                    .set_directory(&default_dir)
+                                    .add_filter("Rona Project", &["rona"])
+                                    .pick_file()
+                                {
+                                    self.open_rona_project_auto(&ctx, path, ActiveTool::Launcher);
+                                }
+                            }
+                            views::launcher::LauncherAction::RemoveRecent(path) => {
+                                self.project_library.remove_recent(&path);
+                            }
+                        }
                     }
                 }
                 ActiveTool::Forma => {}

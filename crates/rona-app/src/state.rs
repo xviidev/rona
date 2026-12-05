@@ -1,5 +1,12 @@
 ﻿use uuid::Uuid;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EditorMode {
+    Normal,
+    #[default]
+    Advanced,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTool {
     Launcher,
@@ -25,6 +32,7 @@ impl ActiveTool {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DockSection {
+    Templates,
     Media,
     Transition,
     Elements,
@@ -32,11 +40,13 @@ pub enum DockSection {
     Document,
     Effects,
     Script,
+    Projects,
 }
 
 impl DockSection {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Templates => "Templat",
             Self::Media => "Media",
             Self::Transition => "Transisi",
             Self::Elements => "Elemen",
@@ -44,6 +54,7 @@ impl DockSection {
             Self::Document => "Dokumen",
             Self::Effects => "Efek",
             Self::Script => "Skrip",
+            Self::Projects => "Proyek",
         }
     }
 }
@@ -68,6 +79,7 @@ pub struct MediaItemUi {
 }
 
 pub struct ReelUiState {
+    pub editor_mode: EditorMode,
     pub active_section: DockSection,
     pub tool_panel_open: bool,
     pub media_items: Vec<MediaItemUi>,
@@ -100,7 +112,8 @@ pub struct ReelUiState {
 impl Default for ReelUiState {
     fn default() -> Self {
         Self {
-            active_section: DockSection::Media,
+            editor_mode: EditorMode::Advanced,
+            active_section: DockSection::Templates,
             tool_panel_open: true,
             media_items: Vec::new(),
             selected_media_id: None,
@@ -284,7 +297,12 @@ pub struct ReelActions {
     pub set_audio_fade_pan: Option<(usize, Uuid, f64, f64, f32)>,
     pub update_document_settings: Option<(String, u32, u32, u32, Option<String>)>,
     pub save_project_rona: bool,
+    pub save_project_rona_as: bool,
+    pub save_project_rona_universal: bool,
+    pub open_project_rona_dialog: bool,
     pub open_project_rona: Option<std::path::PathBuf>,
+    pub rename_project: Option<String>,
+    pub refresh_projects: bool,
     pub new_project: bool,
 }
 
@@ -304,7 +322,7 @@ pub enum FormaSection {
 impl FormaSection {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Templates => "Desain",
+            Self::Templates => "Templat",
             Self::Content => "Konten",
             Self::Assets => "Aset",
             Self::Text => "Teks",
@@ -340,6 +358,7 @@ pub struct FormaPenNode {
 }
 
 pub struct FormaUiState {
+    pub editor_mode: EditorMode,
     pub active_section: FormaSection,
     pub panel_open: bool,
     pub canvas_zoom: f32,
@@ -363,6 +382,7 @@ pub struct FormaUiState {
 impl Default for FormaUiState {
     fn default() -> Self {
         Self {
+            editor_mode: EditorMode::Advanced,
             active_section: FormaSection::Templates,
             panel_open: true,
             canvas_zoom: 1.0,
@@ -391,7 +411,12 @@ pub struct FormaActions {
     pub export_png: bool,
     pub run_export: bool,
     pub save_rona: bool,
+    pub save_rona_as: bool,
+    pub save_rona_universal: bool,
     pub open_rona: bool,
+    pub open_rona_path: Option<std::path::PathBuf>,
+    pub rename_project: Option<String>,
+    pub refresh_projects: bool,
     pub new_project: bool,
     pub import_media: bool,
     pub paste_media: bool,

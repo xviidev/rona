@@ -1,3 +1,4 @@
+pub mod templates;
 #[allow(dead_code)]
 pub mod audio;
 pub mod clip;

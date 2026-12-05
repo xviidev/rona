@@ -1514,7 +1514,7 @@ pub fn show(
     }
 
     let (script_page_opt, eff_inputs, script_locks) =
-        if workspace.root.script.is_some() || page.script.is_some() {
+        if workspace.root.script.as_deref().is_some_and(|s| !s.trim().is_empty()) || page.script.as_deref().is_some_and(|s| !s.trim().is_empty()) {
             rona_core::resolve_rona_script_state(
                 page,
                 0.0,

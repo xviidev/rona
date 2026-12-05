@@ -143,6 +143,48 @@ fn handle_reel_shortcuts(
     }
 }
 
+fn editor_mode_switch(ui: &mut egui::Ui, mode: &mut crate::state::EditorMode) -> bool {
+    let mut changed = false;
+    egui::Frame::NONE
+        .fill(theme::INPUT)
+        .stroke(egui::Stroke::new(1.0, theme::BORDER))
+        .corner_radius(egui::CornerRadius::same(theme::RADIUS_SM))
+        .inner_margin(egui::Margin::same(2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (target, lbl) in [
+                    (crate::state::EditorMode::Normal, "Normal"),
+                    (crate::state::EditorMode::Advanced, "Advanced"),
+                ] {
+                    let active = *mode == target;
+                    let resp = ui.add(
+                        egui::Button::new(
+                            egui::RichText::new(lbl).size(11.0).color(if active {
+                                theme::FOREGROUND
+                            } else {
+                                theme::MUTED_FOREGROUND
+                            }),
+                        )
+                        .fill(if active {
+                            theme::CARD_HOVER
+                        } else {
+                            egui::Color32::TRANSPARENT
+                        })
+                        .stroke(egui::Stroke::NONE)
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .min_size(egui::Vec2::new(58.0, 22.0)),
+                    );
+                    if resp.clicked() && !active {
+                        *mode = target;
+                        changed = true;
+                    }
+                }
+            });
+        });
+    changed
+}
+
 pub fn show(
     ui: &mut egui::Ui,
     _project_title: &str,
@@ -154,6 +196,8 @@ pub fn show(
     preview_texture: Option<&egui::TextureHandle>,
     preview_prev_texture: Option<&egui::TextureHandle>,
     preview_bg_texture: Option<&egui::TextureHandle>,
+    current_path: Option<&std::path::Path>,
+    projects: &crate::recent_projects::ProjectLibraryState,
 ) -> ReelActions {
     let mut actions = ReelActions::default();
 
@@ -189,28 +233,30 @@ pub fn show(
     // 2. Dock Rail & Left Tool Panel mentok sampai bawah
     dock::show(ui, ui_state);
     if ui_state.tool_panel_open {
-        tool_panel::show(ui, ui_state, workspace, &mut actions);
+        tool_panel::show(ui, ui_state, workspace, current_path, projects, &mut actions);
     }
 
     // 3. Timeline penuh di bagian bawah (sebelum Right Panel agar Right Panel berhenti di atas Timeline)
     let max_tl_h = timeline::content_height(ui.ctx(), ui_state, workspace).max(160.0);
     let default_tl_h = max_tl_h.min(220.0);
-    let tl_resp = egui::Panel::bottom("reel_timeline")
-        .default_size(default_tl_h)
-        .size_range(130.0..=max_tl_h)
-        .resizable(true)
-        .show_separator_line(false)
-        .frame(egui::Frame::NONE.fill(theme::SIDEBAR).inner_margin(Margin::same(0)))
-        .show(ui, |ui| {
-            timeline::show(ui, ui_state, workspace, &mut actions);
-        });
-    theme::draw_panel_border(ui.ctx(), &tl_resp.response, theme::EdgeSide::Top);
+    if ui_state.editor_mode == crate::state::EditorMode::Advanced {
+        let tl_resp = egui::Panel::bottom("reel_timeline")
+            .default_size(default_tl_h)
+            .size_range(130.0..=max_tl_h)
+            .resizable(true)
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE.fill(theme::SIDEBAR).inner_margin(Margin::same(0)))
+            .show(ui, |ui| {
+                timeline::show(ui, ui_state, workspace, &mut actions);
+            });
+        theme::draw_panel_border(ui.ctx(), &tl_resp.response, theme::EdgeSide::Top);
 
-    // 4. Right Inspector Panel (berhenti tepat di atas bar timeline, judul sesuai tipe bar aktif)
-    let inspector_title = panels::clip::panel_title_for_selection(workspace, ui_state);
-    panel_right(ui, "reel_inspector_panel", inspector_title, 300.0, |ui| {
-        panels::clip::show(ui, ui_state, workspace, &mut actions);
-    });
+        // 4. Right Inspector Panel (berhenti tepat di atas bar timeline, judul sesuai tipe bar aktif)
+        let inspector_title = panels::clip::panel_title_for_selection(workspace, ui_state);
+        panel_right(ui, "reel_inspector_panel", inspector_title, 300.0, |ui| {
+            panels::clip::show(ui, ui_state, workspace, &mut actions);
+        });
+    }
 
     // 5. Center Monitor
     egui::CentralPanel::default()

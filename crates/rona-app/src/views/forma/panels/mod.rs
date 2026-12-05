@@ -20,6 +20,8 @@ pub fn show(
     workspace: &FormaWorkspace,
     media_items: &[MediaItemUi],
     elements: &[RonaPackage],
+    current_path: Option<&std::path::Path>,
+    projects: &crate::recent_projects::ProjectLibraryState,
     actions: &mut FormaActions,
 ) {
     match ui_state.active_section {
@@ -29,7 +31,7 @@ pub fn show(
         FormaSection::Text => text::show(ui, actions),
         FormaSection::Shapes => shapes::show(ui, ui_state, actions),
         FormaSection::Layers => layers::show(ui, workspace, actions),
-        FormaSection::Projects => projects::show(ui, workspace, actions),
+        FormaSection::Projects => projects::show(ui, workspace, current_path, projects, actions),
         FormaSection::Script => {
             let input_keys: Vec<String> = workspace
                 .root

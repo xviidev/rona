@@ -11,7 +11,7 @@ pub use export::{
 };
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rona_core::{
     apply_easing, eval_animation, evaluate_rona, load_rona as core_load_rona, parse_hex_rgba,
@@ -89,6 +89,78 @@ impl Default for ReelWorkspace {
             input_values: HashMap::new(),
             history: ReelHistory::default(),
         }
+    }
+}
+
+
+fn bundle_media_tree_assets(
+    node: &mut Rona,
+    asset_paths: &HashMap<Uuid, PathBuf>,
+    pkg_assets: &mut HashMap<String, Vec<u8>>,
+) {
+    let mut bundle_ref = |aid: &mut Option<Uuid>, src: &mut rona_core::Bindable<String>| {
+        let src_str = src.fallback().to_string();
+        let disk_path: Option<PathBuf> = aid
+            .and_then(|id| asset_paths.get(&id).cloned())
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let p = PathBuf::from(&src_str);
+                if p.is_file() { Some(p) } else { None }
+            });
+        let Some(path) = disk_path else {
+            return;
+        };
+        let id = aid.unwrap_or_else(Uuid::new_v4);
+        *aid = Some(id);
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+            .unwrap_or_else(|| "bin".to_string());
+        let rel = format!("assets/{id}.{ext}");
+        if !pkg_assets.contains_key(&rel) {
+            if let Ok(bytes) = std::fs::read(&path) {
+                pkg_assets.insert(rel.clone(), bytes);
+            } else {
+                return;
+            }
+        }
+        *src = rona_core::Bindable::Static(rel);
+    };
+
+    match &mut node.body {
+        RonaBody::Image { asset_id, src, .. }
+        | RonaBody::Video { asset_id, src, .. }
+        | RonaBody::Audio { asset_id, src, .. } => {
+            bundle_ref(asset_id, src);
+        }
+        _ => {}
+    }
+    if let Some(bg) = node.canvas.as_mut().and_then(|c| c.background.as_mut()) {
+        match bg {
+            rona_core::CanvasBackground::Image { asset_id, src, .. }
+            | rona_core::CanvasBackground::Video { asset_id, src, .. } => {
+                bundle_ref(asset_id, src);
+            }
+            _ => {}
+        }
+    }
+    for inp in &mut node.inputs {
+        if inp.kind == rona_core::InputKind::Asset {
+            if let Some(s) = inp.default_value.as_str() {
+                let mut aid = Uuid::parse_str(s).ok();
+                let mut bind = rona_core::Bindable::Static(s.to_string());
+                bundle_ref(&mut aid, &mut bind);
+                let new_s = bind.fallback().to_string();
+                if new_s.starts_with("assets/") {
+                    inp.default_value = serde_json::Value::String(new_s);
+                }
+            }
+        }
+    }
+    for ch in &mut node.children {
+        bundle_media_tree_assets(ch, asset_paths, pkg_assets);
     }
 }
 
@@ -2006,13 +2078,39 @@ impl ReelWorkspace {
 
     /// Menyimpan proyek Reel langsung ke file `.rona`.
     pub fn save_rona(&self, path: &Path) -> Result<(), RonaError> {
-        let mut pkg = RonaPackage::new(self.root.clone());
-        pkg.manifest.targets = vec![RonaTarget::Reel];
+        self.save_rona_with_targets(path, vec![RonaTarget::Reel])
+            .map(|_| ())
+    }
+
+    pub fn save_rona_with_targets(
+        &self,
+        path: &Path,
+        targets: Vec<RonaTarget>,
+    ) -> Result<rona_core::RonaManifest, RonaError> {
+        self.save_rona_with_assets(path, targets, &HashMap::new())
+    }
+
+    pub fn save_rona_with_assets(
+        &self,
+        path: &Path,
+        targets: Vec<RonaTarget>,
+        asset_paths: &HashMap<Uuid, PathBuf>,
+    ) -> Result<rona_core::RonaManifest, RonaError> {
+        let mut save_root = self.root.clone();
+        for inp in &mut save_root.inputs {
+            if let Some(v) = self.input_values.get(&inp.key) {
+                inp.default_value = v.clone();
+            }
+        }
+        let mut pkg = RonaPackage::new(save_root);
+        pkg.manifest.targets = targets;
         for (k, v) in &self.bundled_assets {
             pkg.assets.insert(k.clone(), v.clone());
         }
+        bundle_media_tree_assets(&mut pkg.root, asset_paths, &mut pkg.assets);
         rona_render::FontRegistry::new().bundle_used_fonts(&mut pkg);
-        core_save_rona(path, &pkg)
+        core_save_rona(path, &pkg)?;
+        Ok(pkg.manifest)
     }
 
     /// Memuat proyek Reel dari file `.rona`.

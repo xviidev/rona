@@ -2437,6 +2437,53 @@ impl<'a> Evaluator<'a> {
         Ok(result)
     }
 
+    fn is_removed_json_node(&self, val: &Value) -> bool {
+        if self.removed_nodes.is_empty() {
+            return false;
+        }
+        let id = val.get("id").and_then(Value::as_str).unwrap_or("");
+        let name = val.get("name").and_then(Value::as_str).unwrap_or("");
+        self.removed_nodes
+            .iter()
+            .any(|t| (!id.is_empty() && t == id) || (!name.is_empty() && t == name))
+    }
+
+    fn live_nodes_json(&self, kind_filter: Option<&str>) -> Vec<Value> {
+        let mut out: Vec<Value> = self
+            .host
+            .nodes_json(kind_filter)
+            .into_iter()
+            .filter(|v| !self.is_removed_json_node(v))
+            .map(|v| self.apply_live_overrides_to_json(v))
+            .collect();
+        for added in &self.added_nodes {
+            let mut refs = Vec::new();
+            collect_rona_nodes(added, kind_filter, &mut refs);
+            for node_ref in refs {
+                let v = rona_node_to_script_json(node_ref);
+                if !self.is_removed_json_node(&v) {
+                    out.push(self.apply_live_overrides_to_json(v));
+                }
+            }
+        }
+        out
+    }
+
+    fn live_node_json(&self, id_or_name: &str) -> Option<Value> {
+        for added in self.added_nodes.iter().rev() {
+            if let Some(found) = find_rona_node(added, id_or_name) {
+                let v = rona_node_to_script_json(found);
+                if !self.is_removed_json_node(&v) {
+                    return Some(self.apply_live_overrides_to_json(v));
+                }
+            }
+        }
+        self.host
+            .node_json(id_or_name)
+            .filter(|v| !self.is_removed_json_node(v))
+            .map(|v| self.apply_live_overrides_to_json(v))
+    }
+
     fn apply_live_overrides_to_json(&self, mut val: Value) -> Value {
         let id = val
             .get("id")
@@ -2491,17 +2538,15 @@ impl<'a> Evaluator<'a> {
             "node" => match args.first() {
                 None | Some(ScriptValue::Null) => {
                     let items = self
-                        .host
-                        .nodes_json(None)
+                        .live_nodes_json(None)
                         .into_iter()
-                        .map(|v| ScriptValue::from_json(&self.apply_live_overrides_to_json(v)))
+                        .map(|v| ScriptValue::from_json(&v))
                         .collect();
                     Ok(ScriptValue::List(items))
                 }
                 Some(ScriptValue::String(id_or_name)) => Ok(self
-                    .host
-                    .node_json(id_or_name)
-                    .map(|v| ScriptValue::from_json(&self.apply_live_overrides_to_json(v)))
+                    .live_node_json(id_or_name)
+                    .map(|v| ScriptValue::from_json(&v))
                     .unwrap_or(ScriptValue::Null)),
                 Some(other) => Err(ScriptError::runtime(format!(
                     "rona.node(id_or_name?) expects string or no argument, got {}",
@@ -2520,10 +2565,9 @@ impl<'a> Evaluator<'a> {
                     }
                 };
                 let items = self
-                    .host
-                    .nodes_json(kind_filter)
+                    .live_nodes_json(kind_filter)
                     .into_iter()
-                    .map(|v| ScriptValue::from_json(&self.apply_live_overrides_to_json(v)))
+                    .map(|v| ScriptValue::from_json(&v))
                     .collect();
                 Ok(ScriptValue::List(items))
             }
@@ -3729,9 +3773,9 @@ fn normalize_node_patch(props: &BTreeMap<String, ScriptValue>, is_text_body: boo
         let jv = v.to_json();
         match k.as_str() {
             // Struktur skema Rona asli diteruskan langsung
-            "id" | "kind" | "name" | "timing" | "placement" | "layout" | "repeat" | "style"
-            | "anim" | "body" | "inputs" | "bindings" | "fonts" | "canvas" | "children"
-            | "extra" | "script" => {
+            "id" | "kind" | "name" | "visible" | "locked" | "timing" | "placement" | "layout"
+            | "repeat" | "style" | "audio" | "anim" | "body" | "inputs" | "bindings" | "fonts"
+            | "canvas" | "children" | "extra" | "script" => {
                 if let Some(existing) = out.get_mut(k) {
                     json_deep_merge(existing, &jv);
                 } else {
@@ -3739,7 +3783,8 @@ fn normalize_node_patch(props: &BTreeMap<String, ScriptValue>, is_text_body: boo
                 }
             }
             // Shortcut datar -> path skema Rona
-            "x" | "y" | "scale_x" | "scale_y" | "skew_x" | "skew_y" | "anchor_x" | "anchor_y" => {
+            "x" | "y" | "z_index" | "scale_x" | "scale_y" | "skew_x" | "skew_y" | "anchor_x"
+            | "anchor_y" => {
                 ensure_obj(&mut out, "placement").insert(k.clone(), jv);
             }
             "rotation" | "rotation_deg" => {
@@ -3761,8 +3806,11 @@ fn normalize_node_patch(props: &BTreeMap<String, ScriptValue>, is_text_body: boo
                     ensure_obj(&mut out, "style").insert("corner_radius".to_string(), jv);
                 }
             }
-            "visible" | "locked" | "start" | "duration" => {
+            "start" | "duration" => {
                 ensure_obj(&mut out, "timing").insert(k.clone(), jv);
+            }
+            "muted" => {
+                ensure_obj(&mut out, "audio").insert("muted".to_string(), jv);
             }
             "text" => {
                 let s = v.to_display_string();
@@ -3783,7 +3831,7 @@ fn normalize_node_patch(props: &BTreeMap<String, ScriptValue>, is_text_body: boo
                 ensure_obj(&mut out, "body").insert("fill".to_string(), paint_val);
             }
             "font_size" | "font_family" | "font_weight" | "italic" | "letter_spacing"
-            | "line_height" | "volume" | "muted" | "speed" | "loop_media" | "reversed"
+            | "line_height" | "volume" | "speed" | "loop_media" | "reversed"
             | "radius" | "rx" | "ry" | "sides" | "d" | "asset_id" | "src" => {
                 ensure_obj(&mut out, "body").insert(k.clone(), jv);
             }
@@ -3987,6 +4035,17 @@ pub(crate) fn apply_tree_mutations(root: &mut Rona, muts: &ScriptTreeMutations) 
             .max()
             .unwrap_or(0);
         for mut n in muts.added_nodes.iter().cloned() {
+            let id_s = n.id.to_string();
+            if muts
+                .removed_nodes
+                .iter()
+                .any(|t| t == &id_s || t == &n.name)
+            {
+                continue;
+            }
+            if !muts.overrides.is_empty() {
+                apply_node_overrides(&mut n, &muts.overrides);
+            }
             if n.placement.z_index == 0 && max_z > 0 {
                 n.placement.z_index = max_z + 10;
             }
@@ -4433,7 +4492,9 @@ pub fn script_completion_catalog() -> Vec<ScriptCompletionSpec> {
 /// `"placement"`, `"timing"`, `"anim"`, `"body"`) secara dinamis melalui `serde` — otomatis
 /// mengikuti field baru yang ditambahkan ke `rona-core` tanpa hardcode di editor!
 pub fn script_schema_fields_at(path: &str) -> Vec<String> {
-    let sample = crate::helpers::new_rect_layer("sample", 100.0, 100.0, "#FFFFFF", 0.0);
+    let mut sample = crate::helpers::new_rect_layer("sample", 100.0, 100.0, "#FFFFFF", 0.0);
+    sample.locked = true;
+    sample.audio.muted = true;
     let root_val = rona_node_to_script_json(&sample);
     let mut cur = &root_val;
     for seg in path.split('.').filter(|s| !s.is_empty()) {
@@ -4952,4 +5013,93 @@ mod tests {
         assert_eq!(out.vars.get("d").and_then(|v| v.get("color")).and_then(Value::as_str), Some("#3B82F6"));
     }
 
+
+    #[test]
+    fn rona_set_visible_locked_z_index_and_muted_work_with_new_schema() {
+        let mut root = Rona::new(crate::RonaKind::Project, "Doc", RonaBody::Empty);
+        let kotak = Rona::new(
+            crate::RonaKind::Layer,
+            "Kotak",
+            RonaBody::Rect {
+                width: 100.0,
+                height: 100.0,
+                corner_radius: [0.0; 4],
+                fill: Some(crate::Bindable::Static(crate::Paint::Solid("#FFFFFF".into()))),
+                stroke: None,
+            },
+        );
+        root.children.push(kotak);
+        root.script = Some(
+            r#"rona.set("Kotak", { visible: false, locked: true, z_index: 5, muted: true })"#
+                .to_string(),
+        );
+
+        let mut merged = HashMap::new();
+        let muts = apply_root_script(&root, 0.0, Some(5.0), &mut merged, None);
+        let mut mutated = root.clone();
+        apply_tree_mutations(&mut mutated, &muts);
+
+        let node = &mutated.children[0];
+        assert!(!node.visible);
+        assert!(node.locked);
+        assert_eq!(node.placement.z_index, 5);
+        assert!(node.audio.muted);
+
+        let plan = crate::evaluate_rona(&root, 0.0, &HashMap::new());
+        assert!(
+            !plan.items.iter().any(|i| i.name == "Kotak"),
+            "Kotak with visible: false from rona.set must be hidden in RenderPlan"
+        );
+    }
+
+    #[test]
+    fn rona_node_sees_newly_added_nodes_and_supports_rona_set() {
+        let mut root = Rona::new(crate::RonaKind::Project, "Doc", RonaBody::Empty);
+        let script = r#"
+            var ids = []
+            for (var item in 1..5) {
+                var id = rona.add("rect", {
+                    name: "Box_" + str(item),
+                    placement: { y: item * 200 - 500 }
+                })
+                ids = ids + [id]
+            }
+            rona.set(ids[0], { visible: false, placement: { x: 42 } })
+            var all_nodes = rona.node()
+            var count_all = len(all_nodes)
+            var fetched = rona.node(ids[0])
+            var fetched_x = fetched.placement.x
+            var fetched_vis = fetched.visible
+            var by_name = rona.node("Box_3")
+            var by_name_y = by_name.placement.y
+            rona.remove(ids[1])
+            var count_after_remove = len(rona.node())
+        "#;
+
+        let host = DocumentScriptHost::from_rona(&root, 5.0, &HashMap::new(), &[]);
+        let out = eval_script_with_host(script, &HashMap::new(), &host, ScriptLimits::default()).unwrap();
+
+        // 1 root ("Doc") + 4 added rects (1..5 is exclusive of 5)
+        assert_eq!(out.vars.get("count_all").and_then(Value::as_f64), Some(5.0));
+        assert_eq!(out.vars.get("fetched_x").and_then(Value::as_f64), Some(42.0));
+        assert_eq!(out.vars.get("fetched_vis").and_then(Value::as_bool), Some(false));
+        assert_eq!(out.vars.get("by_name_y").and_then(Value::as_f64), Some(100.0));
+        assert_eq!(
+            out.vars.get("count_after_remove").and_then(Value::as_f64),
+            Some(4.0)
+        );
+
+        root.script = Some(script.to_string());
+        let mut merged = HashMap::new();
+        let muts = apply_root_script(&root, 0.0, Some(5.0), &mut merged, None);
+        let mut mutated = root.clone();
+        apply_tree_mutations(&mut mutated, &muts);
+
+        // 4 added - 1 removed = 3 children
+        assert_eq!(mutated.children.len(), 3);
+        let box1 = mutated.children.iter().find(|c| c.name == "Box_1").unwrap();
+        assert!(!box1.visible);
+        assert_eq!(box1.placement.x, 42.0);
+        assert!(mutated.children.iter().all(|c| c.name != "Box_2"));
+    }
 }

@@ -188,6 +188,48 @@ fn handle_forma_shortcuts(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn editor_mode_switch(ui: &mut egui::Ui, mode: &mut crate::state::EditorMode) -> bool {
+    let mut changed = false;
+    egui::Frame::NONE
+        .fill(theme::INPUT)
+        .stroke(egui::Stroke::new(1.0, theme::BORDER))
+        .corner_radius(egui::CornerRadius::same(theme::RADIUS_SM))
+        .inner_margin(egui::Margin::same(2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (target, lbl) in [
+                    (crate::state::EditorMode::Normal, "Normal"),
+                    (crate::state::EditorMode::Advanced, "Advanced"),
+                ] {
+                    let active = *mode == target;
+                    let resp = ui.add(
+                        egui::Button::new(
+                            RichText::new(lbl).size(11.0).color(if active {
+                                theme::FOREGROUND
+                            } else {
+                                theme::MUTED_FOREGROUND
+                            }),
+                        )
+                        .fill(if active {
+                            theme::CARD_HOVER
+                        } else {
+                            egui::Color32::TRANSPARENT
+                        })
+                        .stroke(egui::Stroke::NONE)
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .min_size(egui::Vec2::new(58.0, 22.0)),
+                    );
+                    if resp.clicked() && !active {
+                        *mode = target;
+                        changed = true;
+                    }
+                }
+            });
+        });
+    changed
+}
+
 pub fn show(
     ui: &mut egui::Ui,
     status_text: &str,
@@ -195,6 +237,8 @@ pub fn show(
     workspace: &FormaWorkspace,
     media_items: &[MediaItemUi],
     elements: &[RonaPackage],
+    current_path: Option<&std::path::Path>,
+    projects: &crate::recent_projects::ProjectLibraryState,
 ) -> FormaActions {
     let mut actions = FormaActions::default();
 
@@ -264,6 +308,20 @@ pub fn show(
                     }
                 }
             });
+            ui.add_space(10.0);
+            if editor_mode_switch(ui, &mut ui_state.editor_mode)
+                && ui_state.editor_mode == crate::state::EditorMode::Normal
+                && !matches!(
+                    ui_state.active_section,
+                    crate::state::FormaSection::Templates
+                        | crate::state::FormaSection::Content
+                        | crate::state::FormaSection::Export
+                        | crate::state::FormaSection::Projects
+                )
+            {
+                ui_state.active_section = crate::state::FormaSection::Content;
+                ui_state.panel_open = true;
+            }
         },
         |ui| {
             if icon_text_button(ui, Icon::Upload, &export_btn_lbl, true, ButtonSize::Medium)
@@ -311,7 +369,7 @@ pub fn show(
     if ui_state.panel_open {
         let mut close = false;
         panel(ui, "forma_tool_panel", title, &mut close, |ui| {
-            panels::show(ui, ui_state, workspace, media_items, elements, &mut actions);
+            panels::show(ui, ui_state, workspace, media_items, elements, current_path, projects, &mut actions);
         });
         if close {
             ui_state.panel_open = false;
@@ -321,11 +379,13 @@ pub fn show(
     // 3. Bottom Page Strip (sebelum Right Inspector agar Right Panel berhenti tepat di atasnya)
     canvas::show_page_strip(ui, ui_state, workspace, elements, &mut actions);
 
-    // 4. Right Inspector Panel kontekstual (300px, seragam dengan Reel)
-    let inspector_title = inspector::panel_title_for_selection(workspace);
-    panel_right(ui, "forma_inspector_panel", inspector_title, 300.0, |ui| {
-        inspector::show(ui, workspace, media_items, &mut actions);
-    });
+    // 4. Right Inspector Panel kontekstual (hanya tampil di Mode Advanced)
+    if ui_state.editor_mode == crate::state::EditorMode::Advanced {
+        let inspector_title = inspector::panel_title_for_selection(workspace);
+        panel_right(ui, "forma_inspector_panel", inspector_title, 300.0, |ui| {
+            inspector::show(ui, workspace, media_items, &mut actions);
+        });
+    }
 
     // 5. Center Interactive Canvas
     egui::CentralPanel::default()

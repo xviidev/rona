@@ -19,6 +19,11 @@ pub enum ReelCommand {
     ExportVideo,
     CancelExport,
     SaveProjectRona,
+    SaveProjectRonaAs,
+    SaveProjectRonaUniversal,
+    OpenProjectRonaDialog,
+    RenameProject(String),
+    RefreshProjects,
     OpenProjectRona(PathBuf),
     NewProject,
 
@@ -383,6 +388,11 @@ impl ReelCommand {
             | Self::ExportVideo
             | Self::CancelExport
             | Self::SaveProjectRona
+            | Self::SaveProjectRonaAs
+            | Self::SaveProjectRonaUniversal
+            | Self::OpenProjectRonaDialog
+            | Self::RefreshProjects
+            | Self::RenameProject(_)
             | Self::OpenProjectRona(_)
             | Self::NewProject
             | Self::ImportMedia
@@ -880,6 +890,21 @@ impl ReelActions {
         }
         if self.save_project_rona {
             cmds.push(ReelCommand::SaveProjectRona);
+        }
+        if self.save_project_rona_as {
+            cmds.push(ReelCommand::SaveProjectRonaAs);
+        }
+        if self.save_project_rona_universal {
+            cmds.push(ReelCommand::SaveProjectRonaUniversal);
+        }
+        if self.open_project_rona_dialog {
+            cmds.push(ReelCommand::OpenProjectRonaDialog);
+        }
+        if let Some(name) = self.rename_project {
+            cmds.push(ReelCommand::RenameProject(name));
+        }
+        if self.refresh_projects {
+            cmds.push(ReelCommand::RefreshProjects);
         }
         if let Some(path) = self.open_project_rona {
             cmds.push(ReelCommand::OpenProjectRona(path));

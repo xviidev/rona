@@ -1305,44 +1305,44 @@ impl RonaApp {
                 self.render_current_frame(ctx, cur_t);
             }
             ReelCommand::SaveProjectRona => {
+                self.save_reel_project(false, vec![rona_core::RonaTarget::Reel]);
+            }
+            ReelCommand::SaveProjectRonaAs => {
+                self.save_reel_project(true, vec![rona_core::RonaTarget::Reel]);
+            }
+            ReelCommand::SaveProjectRonaUniversal => {
+                self.save_reel_project(true, Vec::new());
+            }
+            ReelCommand::OpenProjectRonaDialog => {
                 let default_dir = rona_core::default_rona_dir();
-                let _ = std::fs::create_dir_all(&default_dir);
                 if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Simpan Proyek Rona (.rona)")
+                    .set_title("Buka Proyek Rona (.rona)")
                     .set_directory(&default_dir)
-                    .set_file_name(format!("{}.rona", self.workspace.root.name))
                     .add_filter("Rona Project", &["rona"])
-                    .save_file()
+                    .pick_file()
                 {
-                    match self.workspace.save_rona(&path) {
-                        Ok(()) => {
-                            self.status_text = format!(
-                                "Proyek disimpan ke {:?}",
-                                path.file_name().unwrap_or_default()
-                            )
-                        }
-                        Err(e) => self.status_text = format!("Gagal menyimpan .rona: {e}"),
-                    }
+                    self.open_rona_project_auto(ctx, path, crate::state::ActiveTool::Reel);
                 }
             }
             ReelCommand::OpenProjectRona(path) => {
-                match ReelWorkspace::load_rona(&path) {
-                    Ok(ws) => {
-                        self.reset_preview_and_audio();
-                        self.workspace = ws;
-                        let root_clone = self.workspace.root.clone();
-                        self.repopulate_assets_from_rona(ctx, &root_clone);
-                        let cur_t = self.workspace.current_time;
-                        self.render_current_frame(ctx, cur_t);
-                        self.status_text = format!("Proyek '{}' dibuka", self.workspace.root.name);
-                    }
-                    Err(e) => self.status_text = format!("Gagal membuka .rona: {e}"),
-                }
+                self.open_rona_project_auto(ctx, path, crate::state::ActiveTool::Reel);
+            }
+            ReelCommand::RenameProject(name) => {
+                self.workspace.root.name = name;
+            }
+            ReelCommand::RefreshProjects => {
+                self.project_library.reload_recent();
+                self.project_library.refresh_library();
+                self.status_text = format!(
+                    "Pustaka proyek disegarkan ({} berkas)",
+                    self.project_library.library.len()
+                );
             }
             ReelCommand::NewProject => {
                 self.reset_preview_and_audio();
                 self.workspace = ReelWorkspace::default();
-                self.status_text = "Proyek Rona baru dibuat".into();
+                self.reel_project_path = None;
+                self.status_text = "Proyek Reel baru dibuat".into();
             }
             ReelCommand::AddTextPreset(pkg) => {
                 let (cw, ch) = self
