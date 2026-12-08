@@ -1,6 +1,6 @@
 use crate::components::dock::{dock, dock_button, toggle_dock_section};
 use crate::components::icons::Icon;
-use crate::state::{EditorMode, FormaSection, FormaUiState};
+use crate::state::{FormaSection, FormaUiState};
 
 struct SectionItem {
     id: FormaSection,
@@ -11,66 +11,49 @@ struct SectionItem {
 const SECTIONS: &[SectionItem] = &[
     SectionItem {
         id: FormaSection::Templates,
-        label: "Templat",
-        icon: Icon::Clapperboard,
+        label: "Template",
+        icon: Icon::Template,
     },
     SectionItem {
-        id: FormaSection::Content,
-        label: "Konten",
-        icon: Icon::Settings,
+        id: FormaSection::Layers,
+        label: "Layer",
+        icon: Icon::Layers,
     },
     SectionItem {
         id: FormaSection::Assets,
-        label: "Aset",
-        icon: Icon::Film,
+        label: "Assets",
+        icon: Icon::Assets,
     },
     SectionItem {
         id: FormaSection::Text,
         label: "Teks",
-        icon: Icon::Type,
+        icon: Icon::Text,
     },
     SectionItem {
-        id: FormaSection::Shapes,
-        label: "Bentuk",
-        icon: Icon::Shapes,
+        id: FormaSection::Brand,
+        label: "Brand",
+        icon: Icon::Brand,
     },
     SectionItem {
-        id: FormaSection::Layers,
-        label: "Lapisan",
-        icon: Icon::Layers,
+        id: FormaSection::Data,
+        label: "Data",
+        icon: Icon::Data,
+    },
+    SectionItem {
+        id: FormaSection::Script,
+        label: "Script",
+        icon: Icon::Script,
     },
     SectionItem {
         id: FormaSection::Projects,
         label: "Proyek",
-        icon: Icon::Folder,
-    },
-    SectionItem {
-        id: FormaSection::Script,
-        label: "Skrip",
-        icon: Icon::Code,
-    },
-    SectionItem {
-        id: FormaSection::Export,
-        label: "Ekspor",
-        icon: Icon::Upload,
+        icon: Icon::Projects,
     },
 ];
 
 pub fn show(ui: &mut egui::Ui, ui_state: &mut FormaUiState) {
-    let is_normal = ui_state.editor_mode == EditorMode::Normal;
     dock(ui, "forma_dock", |ui| {
         for sec in SECTIONS {
-            if is_normal
-                && !matches!(
-                    sec.id,
-                    FormaSection::Templates
-                        | FormaSection::Content
-                        | FormaSection::Export
-                        | FormaSection::Projects
-                )
-            {
-                continue;
-            }
             let active = ui_state.panel_open && ui_state.active_section == sec.id;
             if dock_button(ui, sec.icon, sec.label, active) {
                 toggle_dock_section(&mut ui_state.panel_open, &mut ui_state.active_section, sec.id);

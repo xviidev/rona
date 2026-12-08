@@ -63,12 +63,12 @@ pub fn show(ui: &mut egui::Ui, ui_state: &ReelUiState, workspace: &ReelWorkspace
         .data(|d| d.get_temp::<LeftTextTab>(tab_id).unwrap_or_default());
 
     panel_tabs(ui, "text_panel_tabs", |ui| {
-        if panel_tab(ui, Some(Icon::Type), "Teks", active_tab == LeftTextTab::Text) {
+        if panel_tab(ui, Some(Icon::Text), "Teks", active_tab == LeftTextTab::Text) {
             active_tab = LeftTextTab::Text;
         }
         if panel_tab(
             ui,
-            Some(Icon::Captions),
+            Some(Icon::Subtitle),
             "Subtitle",
             active_tab == LeftTextTab::Subtitle,
         ) {
@@ -266,7 +266,7 @@ fn show_subtitle_tab(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut
                 .add_sized(
                     Vec2::new(cols[0].available_width(), 28.0),
                     egui::Button::image_and_text(
-                        Icon::Upload.image(12.0, theme::FOREGROUND),
+                        Icon::Export.image(12.0, theme::FOREGROUND),
                         RichText::new("Impor Subtitle")
                             .size(11.0)
                             .color(theme::FOREGROUND),
@@ -288,7 +288,7 @@ fn show_subtitle_tab(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut
                     .add_sized(
                         Vec2::new(ui.available_width(), 28.0),
                         egui::Button::image_and_text(
-                            Icon::Download.image(12.0, theme::FOREGROUND),
+                            Icon::Save.image(12.0, theme::FOREGROUND),
                             RichText::new("Ekspor .SRT")
                                 .size(11.0)
                                 .color(theme::FOREGROUND),
@@ -386,7 +386,7 @@ fn show_subtitle_tab(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut
                                 |ui| {
                                     if icon_button(
                                         ui,
-                                        Icon::Trash,
+                                        Icon::Delete,
                                         false,
                                         IconButtonSize::Small,
                                         "Hapus subtitle ini",

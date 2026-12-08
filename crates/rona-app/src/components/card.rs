@@ -307,7 +307,7 @@ pub fn media_list_card(
                 let mut del_ui = ui.new_child(egui::UiBuilder::new().max_rect(del_rect));
                 Some(icon_button(
                     &mut del_ui,
-                    Icon::Trash,
+                    Icon::Delete,
                     false,
                     ButtonSize::Medium,
                     del_tip,

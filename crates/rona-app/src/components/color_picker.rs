@@ -291,7 +291,7 @@ fn color_picker_field_inner(
 
                     if icon_button_bg(
                         ui,
-                        Icon::Eyedrop,
+                        Icon::Eyedropper,
                         drop_state.active,
                         ButtonSize::Medium,
                         theme::BG,

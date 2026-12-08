@@ -1,16 +1,6 @@
-<!-- @license lucide-static - ISC -->
-<svg
-  xmlns="http://www.w3.org/2000/svg"
-  width="24"
-  height="24"
-  viewBox="0 0 24 24"
-  fill="none"
-  stroke="#ffffff"
-  stroke-width="2"
-  stroke-linecap="round"
-  stroke-linejoin="round"
->
-  <path d="M15 12H3" />
-  <path d="M17 18H3" />
-  <path d="M21 6H3" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" color="#ffffff" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M3 3H21"></path>
+    <path d="M3 9H11"></path>
+    <path d="M3 15H21"></path>
+    <path d="M3 21H11"></path>
 </svg>

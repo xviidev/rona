@@ -57,8 +57,8 @@ pub fn show(
             } else {
                 "Ekspor".to_string()
             };
-            if icon_text_button(ui, Icon::Upload, &label, true, ButtonSize::Medium).clicked() {
-                ui_state.export_modal_open = true;
+            if icon_text_button(ui, Icon::Export, &label, true, ButtonSize::Medium).clicked() {
+                ui_state.export_modal_open = !ui_state.export_modal_open;
             }
 
             let info = if !export_status.is_empty() && !is_exporting {
@@ -79,3 +79,4 @@ pub fn show(
         },
     );
 }
+

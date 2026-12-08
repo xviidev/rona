@@ -494,6 +494,9 @@ pub struct MaskSpec {
     pub mode: MaskCombineMode,
     #[serde(default)]
     pub feather: f32,
+    /// Jika `true`, node sumber mask tetap dirender sebagai layer dasar di bawahnya (ala Clipping Mask Photoshop/Forma).
+    #[serde(default)]
+    pub keep_mask_visible: bool,
 }
 
 /// Pemotongan tepi ternormalisasi (0.0 .. 1.0).

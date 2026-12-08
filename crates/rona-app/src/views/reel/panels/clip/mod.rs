@@ -55,20 +55,20 @@ impl InspectorTab {
         match self {
             Self::Teks => {
                 if is_subtitle {
-                    Icon::Captions
+                    Icon::Subtitle
                 } else {
-                    Icon::Type
+                    Icon::Text
                 }
             }
-            Self::Template => Icon::LayoutTemplate,
-            Self::Dasar => Icon::SlidersHorizontal,
-            Self::Mask => Icon::CircleDashed,
-            Self::Input => Icon::Settings,
+            Self::Template => Icon::Template,
+            Self::Dasar => Icon::Basic,
+            Self::Mask => Icon::Mask,
+            Self::Input => Icon::Input,
             Self::Adjust => Icon::Palette,
-            Self::Efek => Icon::Sparkles,
-            Self::Suara => Icon::Volume2,
-            Self::Animasi => Icon::CirclePlay,
-            Self::Properti => Icon::Info,
+            Self::Efek => Icon::Effect,
+            Self::Suara => Icon::Audio,
+            Self::Animasi => Icon::Animate,
+            Self::Properti => Icon::Properties,
         }
     }
 }
@@ -86,7 +86,7 @@ pub fn panel_title_for_selection(
         .selected_clip_id
         .and_then(|id| workspace.find_clip(id))
     else {
-        return "Properti";
+        return "Dokumen";
     };
 
     if rona_reel::is_compound_clip(clip) {
@@ -206,17 +206,7 @@ pub fn show(
     }
 
     let Some((t_idx, clip)) = found else {
-        egui::Frame::NONE
-            .inner_margin(Margin::symmetric(14, 12))
-            .show(ui, |ui| {
-                let avail_w = ui.available_width().max(180.0);
-                empty_state(
-                    ui,
-                    avail_w,
-                    "Belum Ada Klip Terpilih",
-                    Some("Klik bar klip di timeline atau klik elemen/video di canvas untuk mengedit properti."),
-                );
-            });
+        crate::views::reel::panels::document::show_settings(ui, workspace, actions);
         return;
     };
 

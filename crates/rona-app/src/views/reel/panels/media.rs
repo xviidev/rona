@@ -22,7 +22,7 @@ pub fn show(ui: &mut egui::Ui, ui_state: &mut ReelUiState, actions: &mut ReelAct
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let paste_w = 36.0;
                 let main_w = (ui.available_width() - paste_w - 6.0).max(80.0);
-                if full_width_button(ui, Some(Icon::Upload), "Impor Media", true, main_w, 34.0)
+                if full_width_button(ui, Some(Icon::Export), "Impor Media", true, main_w, 34.0)
                     .clicked()
                 {
                     actions.import_media = true;
@@ -48,7 +48,7 @@ pub fn show(ui: &mut egui::Ui, ui_state: &mut ReelUiState, actions: &mut ReelAct
             for (target, icon, label) in [
                 (MediaFilter::All, None, "Semua"),
                 (MediaFilter::Video, Some(Icon::Film), "Video"),
-                (MediaFilter::Image, Some(Icon::Scan), "Foto"),
+                (MediaFilter::Image, Some(Icon::Canvas), "Foto"),
                 (MediaFilter::Audio, Some(Icon::Music), "Audio"),
             ] {
                 let enabled = !(overlay_for_tabs && target == MediaFilter::Audio);
@@ -101,9 +101,9 @@ pub fn show(ui: &mut egui::Ui, ui_state: &mut ReelUiState, actions: &mut ReelAct
 
             let fallback_icon = match item.kind {
                 rona_core::AssetKind::Video => Icon::Film,
-                rona_core::AssetKind::Image => Icon::Scan,
+                rona_core::AssetKind::Image => Icon::Canvas,
                 rona_core::AssetKind::Audio => Icon::Music,
-                _ => Icon::Folder,
+                _ => Icon::Open,
             };
 
             let card_enabled =

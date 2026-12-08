@@ -31,5 +31,6 @@ pub fn build() -> RonaPackage {
         ),
     );
     pkg.manifest.targets = vec![RonaTarget::Reel];
+    pkg.manifest.tags.push("brand".to_string());
     pkg
 }

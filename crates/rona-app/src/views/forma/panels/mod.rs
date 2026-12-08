@@ -1,4 +1,5 @@
 pub mod assets;
+pub mod brand;
 pub mod content;
 pub mod export;
 pub mod layers;
@@ -12,8 +13,7 @@ use crate::state::{FormaActions, FormaSection, FormaUiState, MediaItemUi};
 use rona_core::RonaPackage;
 use rona_forma::FormaWorkspace;
 
-/// Dispatcher panel kiri Forma — seragam dengan `views/reel/tool_panel.rs`:
-/// tiap panel mengelola `panel_tabs`, `panel_header`, `panel_footer`, dan `panel_content` secara mandiri.
+/// Dispatcher panel kiri Forma — 7 panel standar (Template, File, Assets, Brand, Script, Data, Proyek).
 pub fn show(
     ui: &mut egui::Ui,
     ui_state: &mut FormaUiState,
@@ -26,11 +26,11 @@ pub fn show(
 ) {
     match ui_state.active_section {
         FormaSection::Templates => templates::show(ui, workspace, actions),
-        FormaSection::Content => content::show(ui, workspace, media_items, actions),
+        FormaSection::Layers => layers::show(ui, workspace, actions),
         FormaSection::Assets => assets::show(ui, media_items, elements, actions),
         FormaSection::Text => text::show(ui, actions),
-        FormaSection::Shapes => shapes::show(ui, ui_state, actions),
-        FormaSection::Layers => layers::show(ui, workspace, actions),
+        FormaSection::Brand => brand::show(ui, workspace, elements, actions),
+        FormaSection::Data => content::show(ui, workspace, media_items, actions),
         FormaSection::Projects => projects::show(ui, workspace, current_path, projects, actions),
         FormaSection::Script => {
             let input_keys: Vec<String> = workspace
@@ -61,6 +61,5 @@ pub fn show(
                 actions.set_project_script = Some(updated);
             }
         }
-        FormaSection::Export => export::show(ui, ui_state, workspace, actions),
     }
 }

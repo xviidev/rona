@@ -331,7 +331,70 @@ pub fn new_element_layer(name: impl Into<String>, element_id: Uuid, size: f32) -
     })
 }
 
+/// Menghitung kotak batas lokal `(min_x, min_y, max_x, max_y)` seluruh anak dalam sebuah Group
+/// (memperhitungkan posisi, skala, dan rotasi masing-masing anak secara rekursif).
+pub fn group_local_bounds(node: &Rona) -> Option<(f32, f32, f32, f32)> {
+    if node.children.is_empty() {
+        return None;
+    }
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut any = false;
+    for ch in &node.children {
+        if !ch.visible {
+            continue;
+        }
+        let (lcx, lcy, hw, hh) = if matches!(ch.body, RonaBody::Empty) && !ch.children.is_empty() {
+            if let Some((cmin_x, cmin_y, cmax_x, cmax_y)) = group_local_bounds(ch) {
+                (
+                    (cmin_x + cmax_x) * 0.5,
+                    (cmin_y + cmax_y) * 0.5,
+                    (cmax_x - cmin_x) * 0.5,
+                    (cmax_y - cmin_y) * 0.5,
+                )
+            } else {
+                continue;
+            }
+        } else {
+            let (bw, bh) = node_bounds(ch);
+            (0.0, 0.0, bw * 0.5, bh * 0.5)
+        };
+        let sx = ch.placement.scale_x;
+        let sy = ch.placement.scale_y;
+        let (sin_r, cos_r) = ch.placement.rotation_deg.to_radians().sin_cos();
+        let corners = [
+            (lcx - hw, lcy - hh),
+            (lcx + hw, lcy - hh),
+            (lcx + hw, lcy + hh),
+            (lcx - hw, lcy + hh),
+        ];
+        for (lx, ly) in corners {
+            let ex = lx * sx;
+            let ey = ly * sy;
+            let wx = ch.placement.x + ex * cos_r - ey * sin_r;
+            let wy = ch.placement.y + ex * sin_r + ey * cos_r;
+            min_x = min_x.min(wx);
+            min_y = min_y.min(wy);
+            max_x = max_x.max(wx);
+            max_y = max_y.max(wy);
+            any = true;
+        }
+    }
+    if any {
+        Some((min_x, min_y, max_x, max_y))
+    } else {
+        None
+    }
+}
+
 pub fn node_bounds(node: &Rona) -> (f32, f32) {
+    if matches!(node.body, RonaBody::Empty) && !node.children.is_empty() {
+        if let Some((min_x, min_y, max_x, max_y)) = group_local_bounds(node) {
+            return ((max_x - min_x).max(16.0), (max_y - min_y).max(16.0));
+        }
+    }
     match &node.body {
         RonaBody::Rect { width, height, .. } => (*width, *height),
         RonaBody::Circle { radius, .. } => (radius * 2.0, radius * 2.0),

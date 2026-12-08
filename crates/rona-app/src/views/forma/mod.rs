@@ -7,7 +7,7 @@ use crate::components::button::{icon_button, icon_text_button, symbol_button, Bu
 use crate::components::header::editor_header;
 use crate::components::icons::Icon;
 use crate::components::panel::{panel, panel_right};
-use crate::state::{FormaActions, FormaCanvasTool, FormaUiState, MediaItemUi};
+use crate::state::{FormaActions, FormaUiState, MediaItemUi};
 use crate::theme;
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke};
 use rona_core::RonaPackage;
@@ -32,8 +32,8 @@ fn handle_forma_shortcuts(
         fit_canvas,
         zoom_in,
         zoom_out,
-        tool_select,
-        tool_pen,
+        group_sel,
+        ungroup_sel,
         deselect,
         delete_sel,
         duplicate_sel,
@@ -60,8 +60,8 @@ fn handle_forma_shortcuts(
             cmd && !alt && i.key_pressed(egui::Key::Num0),
             cmd && !alt && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)),
             cmd && !alt && i.key_pressed(egui::Key::Minus),
-            bare && i.key_pressed(egui::Key::V),
-            bare && i.key_pressed(egui::Key::P),
+            cmd && !shift && !alt && i.key_pressed(egui::Key::G),
+            cmd && shift && !alt && i.key_pressed(egui::Key::G),
             no_cmd_alt && i.key_pressed(egui::Key::Escape),
             no_cmd_alt && (i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)),
             cmd && !shift && !alt && i.key_pressed(egui::Key::D),
@@ -76,26 +76,11 @@ fn handle_forma_shortcuts(
         )
     });
 
-    let pen_active = ui_state.active_tool == FormaCanvasTool::Pen;
-    let pen_has_history = !ui_state.pen_nodes.is_empty() || !ui_state.pen_redo_nodes.is_empty();
-
     if undo {
-        if pen_active && pen_has_history {
-            if let Some(node) = ui_state.pen_nodes.pop() {
-                ui_state.pen_redo_nodes.push(node);
-            }
-        } else {
-            actions.undo = true;
-        }
+        actions.undo = true;
     }
     if redo {
-        if pen_active && pen_has_history {
-            if let Some(node) = ui_state.pen_redo_nodes.pop() {
-                ui_state.pen_nodes.push(node);
-            }
-        } else {
-            actions.redo = true;
-        }
+        actions.redo = true;
     }
     if save {
         actions.save_rona = true;
@@ -110,39 +95,77 @@ fn handle_forma_shortcuts(
     if zoom_out {
         ui_state.canvas_zoom = (ui_state.canvas_zoom - 0.15).max(0.25);
     }
-    let tool_node_edit = !ui.ctx().egui_wants_keyboard_input()
-        && ui.input(|i| !i.modifiers.ctrl && !i.modifiers.command && i.key_pressed(egui::Key::A));
-    if tool_select {
-        ui_state.active_tool = FormaCanvasTool::Select;
-        ui_state.pen_nodes.clear();
-        ui_state.pen_redo_nodes.clear();
-        ui_state.pen_closing_drag = false;
-        ui_state.node_edit_layer_id = None;
-        ui_state.node_edit_nodes.clear();
-        ui_state.node_edit_selected.clear();
-    }
-    if tool_pen {
-        ui_state.active_tool = FormaCanvasTool::Pen;
-        ui_state.pen_closing_drag = false;
-        ui_state.node_edit_layer_id = None;
-        ui_state.node_edit_nodes.clear();
-        actions.deselect_layer = true;
-    }
-    if tool_node_edit && workspace.selected_layer_id.is_some() {
-        ui_state.active_tool = FormaCanvasTool::NodeEdit;
-        ui_state.pen_nodes.clear();
-        ui_state.pen_redo_nodes.clear();
-    }
-    if ui_state.active_tool == FormaCanvasTool::Pen
-        || ui_state.active_tool == FormaCanvasTool::NodeEdit
-    {
-        return;
-    }
+
     if deselect {
         actions.deselect_layer = true;
     }
 
-    if let Some(layer) = workspace.selected_layer() {
+    let sel_ids = workspace.selected_ids();
+    if group_sel && sel_ids.len() >= 2 {
+        actions.group_layers = Some(sel_ids.clone());
+    }
+    if ungroup_sel {
+        if let Some(layer) = workspace.selected_layer() {
+            if !layer.children.is_empty() {
+                actions.ungroup_layer = Some(layer.id);
+            }
+        }
+    }
+
+    if sel_ids.len() >= 2 {
+        if let Some(page) = workspace.active_page() {
+            let unlocked_ids: Vec<uuid::Uuid> = sel_ids
+                .iter()
+                .copied()
+                .filter(|id| {
+                    page.children
+                        .iter()
+                        .find(|l| l.id == *id)
+                        .is_some_and(|l| !l.locked)
+                })
+                .collect();
+            if !unlocked_ids.is_empty() {
+                if delete_sel {
+                    actions.delete_layers = Some(unlocked_ids.clone());
+                }
+                if duplicate_sel {
+                    actions.duplicate_layers = Some(unlocked_ids.clone());
+                }
+                let step = if shift_held { 10.0 } else { 1.0 };
+                let mut dx = 0.0_f32;
+                let mut dy = 0.0_f32;
+                if nudge_l {
+                    dx -= step;
+                }
+                if nudge_r {
+                    dx += step;
+                }
+                if nudge_u {
+                    dy -= step;
+                }
+                if nudge_d {
+                    dy += step;
+                }
+                if dx.abs() > 0.0 || dy.abs() > 0.0 {
+                    let batch = unlocked_ids
+                        .iter()
+                        .filter_map(|id| page.children.iter().find(|l| l.id == *id))
+                        .map(|l| {
+                            (
+                                l.id,
+                                l.placement.x + dx,
+                                l.placement.y + dy,
+                                l.placement.scale_x,
+                                l.placement.scale_y,
+                                l.placement.rotation_deg,
+                            )
+                        })
+                        .collect();
+                    actions.transform_layers_batch = Some(batch);
+                }
+            }
+        }
+    } else if let Some(layer) = workspace.selected_layer() {
         let lid = layer.id;
         if toggle_lock {
             actions.set_layer_meta = Some((
@@ -187,49 +210,6 @@ fn handle_forma_shortcuts(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn editor_mode_switch(ui: &mut egui::Ui, mode: &mut crate::state::EditorMode) -> bool {
-    let mut changed = false;
-    egui::Frame::NONE
-        .fill(theme::INPUT)
-        .stroke(egui::Stroke::new(1.0, theme::BORDER))
-        .corner_radius(egui::CornerRadius::same(theme::RADIUS_SM))
-        .inner_margin(egui::Margin::same(2))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                for (target, lbl) in [
-                    (crate::state::EditorMode::Normal, "Normal"),
-                    (crate::state::EditorMode::Advanced, "Advanced"),
-                ] {
-                    let active = *mode == target;
-                    let resp = ui.add(
-                        egui::Button::new(
-                            RichText::new(lbl).size(11.0).color(if active {
-                                theme::FOREGROUND
-                            } else {
-                                theme::MUTED_FOREGROUND
-                            }),
-                        )
-                        .fill(if active {
-                            theme::CARD_HOVER
-                        } else {
-                            egui::Color32::TRANSPARENT
-                        })
-                        .stroke(egui::Stroke::NONE)
-                        .corner_radius(egui::CornerRadius::same(4))
-                        .min_size(egui::Vec2::new(58.0, 22.0)),
-                    );
-                    if resp.clicked() && !active {
-                        *mode = target;
-                        changed = true;
-                    }
-                }
-            });
-        });
-    changed
-}
-
 pub fn show(
     ui: &mut egui::Ui,
     status_text: &str,
@@ -249,35 +229,17 @@ pub fn show(
         let (pw, ph, _) = page_spec(page);
         format!("{}×{}", pw, ph)
     });
-    let pen_undo_scope = ui_state.active_tool == FormaCanvasTool::Pen
-        && (!ui_state.pen_nodes.is_empty() || !ui_state.pen_redo_nodes.is_empty());
-    let can_undo = if pen_undo_scope {
-        !ui_state.pen_nodes.is_empty()
-    } else {
-        workspace.can_undo()
-    };
-    let can_redo = if pen_undo_scope {
-        !ui_state.pen_redo_nodes.is_empty()
-    } else {
-        workspace.can_redo()
-    };
-    let undo_tooltip = if pen_undo_scope {
-        "Urungkan titik Pen (Ctrl+Z)".to_string()
-    } else {
-        workspace
-            .undo_label()
-            .map(|lbl| format!("Urungkan: {lbl} (Ctrl+Z)"))
-            .unwrap_or_else(|| "Urungkan (Ctrl+Z)".to_string())
-    };
-    let redo_tooltip = if pen_undo_scope {
-        "Ulangi titik Pen (Ctrl+Y)".to_string()
-    } else {
-        workspace
-            .redo_label()
-            .map(|lbl| format!("Ulangi: {lbl} (Ctrl+Y)"))
-            .unwrap_or_else(|| "Ulangi (Ctrl+Y)".to_string())
-    };
-    let export_btn_lbl = format!("Ekspor {}", ui_state.export_settings.format.label());
+    let can_undo = workspace.can_undo();
+    let can_redo = workspace.can_redo();
+    let undo_tooltip = workspace
+        .undo_label()
+        .map(|lbl| format!("Urungkan: {lbl} (Ctrl+Z)"))
+        .unwrap_or_else(|| "Urungkan (Ctrl+Z)".to_string());
+    let redo_tooltip = workspace
+        .redo_label()
+        .map(|lbl| format!("Ulangi: {lbl} (Ctrl+Y)"))
+        .unwrap_or_else(|| "Ulangi (Ctrl+Y)".to_string());
+    let export_btn_lbl = "Ekspor";
     editor_header(
         ui,
         "forma_header",
@@ -288,50 +250,24 @@ pub fn show(
             ui.add_space(4.0);
             ui.add_enabled_ui(can_undo, |ui| {
                 if symbol_button(ui, "↶", false, ButtonSize::Small, &undo_tooltip).clicked() {
-                    if pen_undo_scope {
-                        if let Some(node) = ui_state.pen_nodes.pop() {
-                            ui_state.pen_redo_nodes.push(node);
-                        }
-                    } else {
-                        actions.undo = true;
-                    }
+                    actions.undo = true;
                 }
             });
             ui.add_enabled_ui(can_redo, |ui| {
                 if symbol_button(ui, "↷", false, ButtonSize::Small, &redo_tooltip).clicked() {
-                    if pen_undo_scope {
-                        if let Some(node) = ui_state.pen_redo_nodes.pop() {
-                            ui_state.pen_nodes.push(node);
-                        }
-                    } else {
-                        actions.redo = true;
-                    }
+                    actions.redo = true;
                 }
             });
-            ui.add_space(10.0);
-            if editor_mode_switch(ui, &mut ui_state.editor_mode)
-                && ui_state.editor_mode == crate::state::EditorMode::Normal
-                && !matches!(
-                    ui_state.active_section,
-                    crate::state::FormaSection::Templates
-                        | crate::state::FormaSection::Content
-                        | crate::state::FormaSection::Export
-                        | crate::state::FormaSection::Projects
-                )
-            {
-                ui_state.active_section = crate::state::FormaSection::Content;
-                ui_state.panel_open = true;
-            }
         },
         |ui| {
-            if icon_text_button(ui, Icon::Upload, &export_btn_lbl, true, ButtonSize::Medium)
+            if icon_text_button(ui, Icon::Export, export_btn_lbl, true, ButtonSize::Medium)
                 .clicked()
             {
-                actions.run_export = true;
+                ui_state.export_panel_open = !ui_state.export_panel_open;
             }
             if icon_button(
                 ui,
-                Icon::Download,
+                Icon::Save,
                 false,
                 IconButtonSize::Medium,
                 "Simpan proyek (.rona)",
@@ -342,7 +278,7 @@ pub fn show(
             }
             if icon_button(
                 ui,
-                Icon::Folder,
+                Icon::Open,
                 false,
                 IconButtonSize::Medium,
                 "Buka proyek (.rona)",
@@ -379,13 +315,19 @@ pub fn show(
     // 3. Bottom Page Strip (sebelum Right Inspector agar Right Panel berhenti tepat di atasnya)
     canvas::show_page_strip(ui, ui_state, workspace, elements, &mut actions);
 
-    // 4. Right Inspector Panel kontekstual (hanya tampil di Mode Advanced)
-    if ui_state.editor_mode == crate::state::EditorMode::Advanced {
-        let inspector_title = inspector::panel_title_for_selection(workspace);
-        panel_right(ui, "forma_inspector_panel", inspector_title, 300.0, |ui| {
+    // 4. Right Panel kontekstual (Ekspor atau Inspector)
+    let right_title = if ui_state.export_panel_open {
+        "Ekspor"
+    } else {
+        inspector::panel_title_for_selection(workspace)
+    };
+    panel_right(ui, "forma_inspector_panel", right_title, 300.0, |ui| {
+        if ui_state.export_panel_open {
+            panels::export::show(ui, ui_state, workspace, &mut actions);
+        } else {
             inspector::show(ui, workspace, media_items, &mut actions);
-        });
-    }
+        }
+    });
 
     // 5. Center Interactive Canvas
     egui::CentralPanel::default()

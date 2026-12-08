@@ -413,6 +413,7 @@ struct ParentCtx {
     clip_right: f32,
     clip_top: f32,
     clip_bottom: f32,
+    inherited_masks: Vec<crate::MaskSpec>,
 }
 
 /// Mengecek apakah node aktif pada `parent_local_t`, dan mengembalikan `(node_local_t, effective_duration)`.
@@ -994,6 +995,7 @@ fn evaluate_rona_inner(
         clip_right: 1.0,
         clip_top: 0.0,
         clip_bottom: 1.0,
+        inherited_masks: Vec::new(),
     };
 
     let mut root_rich_features = HashMap::new();
@@ -1032,6 +1034,7 @@ fn evaluate_rona_inner(
             .map(|it| (it.node_id, it.clone()))
             .collect();
         let mut used_mask_ids: HashSet<Uuid> = HashSet::new();
+        let mut keep_visible_mask_ids: HashSet<Uuid> = HashSet::new();
         for item in &mut items {
             if item.style.masks.is_empty() {
                 continue;
@@ -1061,12 +1064,19 @@ fn evaluate_rona_inner(
                                 feather,
                                 item: Box::new(mask_item.clone()),
                             });
-                            used_mask_ids.insert(mask_id);
+                            if mask_spec.keep_mask_visible {
+                                keep_visible_mask_ids.insert(mask_id);
+                            } else {
+                                used_mask_ids.insert(mask_id);
+                            }
                         }
                     }
                 }
             }
             item.masks = resolved_list;
+        }
+        for keep_id in &keep_visible_mask_ids {
+            used_mask_ids.remove(keep_id);
         }
         if !used_mask_ids.is_empty() {
             items.retain(|it| !used_mask_ids.contains(&it.node_id));
@@ -1618,6 +1628,15 @@ fn eval_recursive_with_dur(
         if let Some(r) = tr.corner_radius {
             resolved_style.corner_radius = [r.max(0.0); 4];
         }
+        if !parent.inherited_masks.is_empty() {
+            let mut merged_masks = parent.inherited_masks.clone();
+            for m in resolved_style.masks {
+                if !merged_masks.iter().any(|em| em.mask_node_id == m.mask_node_id) {
+                    merged_masks.push(m);
+                }
+            }
+            resolved_style.masks = merged_masks;
+        }
 
         items.push(RenderItem {
             node_id: node.id,
@@ -1649,6 +1668,12 @@ fn eval_recursive_with_dur(
         .as_ref()
         .map(|c| (c.width.max(1) as f32, c.height.max(1) as f32))
         .or(parent.canvas_size);
+    let mut child_masks = parent.inherited_masks.clone();
+    for m in &node.style.masks {
+        if !child_masks.iter().any(|em| em.mask_node_id == m.mask_node_id) {
+            child_masks.push(m.clone());
+        }
+    }
     let child_ctx = ParentCtx {
         matrix: world_mat,
         opacity: world_opacity,
@@ -1660,6 +1685,7 @@ fn eval_recursive_with_dur(
         clip_right: cr,
         clip_top: ct,
         clip_bottom: cb,
+        inherited_masks: child_masks,
     };
 
     if let Some(ref rep) = node.repeat {
@@ -3094,6 +3120,7 @@ mod tests {
             kind: MaskKind::Alpha,
             mode: MaskCombineMode::Add,
             feather: 8.0,
+            keep_mask_visible: false,
         });
         let mask_rect2 = Rona::new(
             RonaKind::Element,
@@ -3112,6 +3139,7 @@ mod tests {
             kind: MaskKind::Alpha,
             mode: MaskCombineMode::Subtract,
             feather: 2.0,
+            keep_mask_visible: false,
         });
         let target_rect = Rona::new(
             RonaKind::Element,
@@ -3482,6 +3510,7 @@ mod tests {
             kind: MaskKind::Alpha,
             mode: MaskCombineMode::Add,
             feather: 12.0,
+            keep_mask_visible: false,
         });
 
         let target = Rona::new(
@@ -3580,6 +3609,7 @@ mod tests {
             kind: MaskKind::Alpha,
             mode: MaskCombineMode::Add,
             feather: 4.0,
+            keep_mask_visible: false,
         });
         let masked_layer = Rona::new(RonaKind::Layer, "MaskedLayer", RonaBody::Empty)
             .with_style(masked_style);

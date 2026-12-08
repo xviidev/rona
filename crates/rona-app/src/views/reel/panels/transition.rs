@@ -1,8 +1,9 @@
 use crate::components::card::preview_grid_card;
-use crate::components::panel::panel_content;
+use crate::components::panel::{panel_content, panel_footer};
+use crate::components::slider::stacked_slider_row;
 use crate::state::ReelActions;
 use crate::theme;
-use egui::{Color32, CornerRadius, Pos2, Stroke, Vec2};
+use egui::{Color32, CornerRadius, Pos2, RichText, Stroke, Vec2};
 use rona_core::{EasingKind, RonaBody, TransitionKind};
 use rona_reel::ReelWorkspace;
 
@@ -23,44 +24,101 @@ fn transition_spec(pkg: &rona_core::RonaPackage) -> (TransitionKind, f32) {
     }
 }
 
-/// Panel kiri Transisi: murni daftar grid transisi saja, dengan kartu pertama "Tidak Ada".
-pub fn show(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut ReelActions) {
+/// Panel kanan Transisi terpadu: daftar grid transisi di atas + kontrol Durasi/Arah/WGSL sebagai `panel_footer`.
+pub fn show(
+    ui: &mut egui::Ui,
+    has_boundary: bool,
+    workspace: &ReelWorkspace,
+    actions: &mut ReelActions,
+) {
     let transitions = cached_transitions();
-    let has_active_video = workspace
-        .find_active_video_clip(workspace.current_time)
-        .is_some();
+    let has_active_video = has_boundary
+        || workspace
+            .find_active_video_clip(workspace.current_time)
+            .is_some();
 
-    let active_tr = workspace
+    let active_clip = workspace
         .selected_clip_id
         .and_then(|id| workspace.find_clip(id))
-        .and_then(|(t_idx, c)| match &c.body {
-            RonaBody::Transition {
-                kind,
-                direction_deg,
-                ..
-            } => Some((t_idx, c.id, *kind, *direction_deg)),
-            _ => None,
-        })
-        .or_else(|| {
-            let t = workspace.current_time;
-            workspace.primary_video_track_idx().and_then(|i| workspace.track(i)).and_then(|track| {
-                track.children.iter().find_map(|c| {
-                    if let RonaBody::Transition {
-                        kind,
-                        duration,
-                        direction_deg,
-                        ..
-                    } = &c.body
+        .filter(|(_, c)| matches!(c.body, RonaBody::Transition { .. }));
+
+    let active_tr = active_clip.and_then(|(t_idx, c)| match &c.body {
+        RonaBody::Transition {
+            kind,
+            direction_deg,
+            ..
+        } => Some((t_idx, c.id, *kind, *direction_deg)),
+        _ => None,
+    });
+
+    // Kontrol Transisi disematkan sebagai panel_footer di bagian bawah Panel Kanan
+    if let Some((t_idx, clip)) = active_clip {
+        if let RonaBody::Transition {
+            kind,
+            duration,
+            direction_deg,
+            easing,
+            custom_wgsl,
+            ..
+        } = &clip.body
+        {
+            panel_footer(ui, ("transition_controls_footer", clip.id), |ui| {
+                let mut cur_dur = *duration as f32;
+                let mut cur_dir = *direction_deg;
+                let mut cur_wgsl = custom_wgsl.clone().unwrap_or_default();
+                let mut changed = false;
+
+                if stacked_slider_row(ui, "Durasi", &mut cur_dur, 0.15..=4.0, " dtk", 2) {
+                    changed = true;
+                }
+
+                if matches!(
+                    kind,
+                    TransitionKind::Wipe | TransitionKind::Slide | TransitionKind::Push
+                ) && stacked_slider_row(ui, "Arah", &mut cur_dir, 0.0..=360.0, "°", 0)
+                {
+                    changed = true;
+                }
+
+                if *kind == TransitionKind::CustomWgsl {
+                    ui.label(
+                        RichText::new("Shader WGSL Kustom")
+                            .size(10.5)
+                            .color(theme::MUTED_FOREGROUND),
+                    );
+                    if ui
+                        .add(
+                            egui::TextEdit::multiline(&mut cur_wgsl)
+                                .code_editor()
+                                .desired_rows(5)
+                                .desired_width(ui.available_width()),
+                        )
+                        .changed()
                     {
-                        let dur = c.timing.duration.unwrap_or(*duration).max(0.01);
-                        if t >= c.timing.start && t <= c.timing.start + dur {
-                            return Some((1usize, c.id, *kind, *direction_deg));
-                        }
+                        changed = true;
                     }
-                    None
-                })
-            })
-        });
+                }
+
+                if changed {
+                    let wgsl_opt =
+                        if *kind == TransitionKind::CustomWgsl && !cur_wgsl.trim().is_empty() {
+                            Some(cur_wgsl)
+                        } else {
+                            None
+                        };
+                    actions.update_transition_clip = Some((
+                        t_idx,
+                        clip.id,
+                        *kind,
+                        cur_dur as f64,
+                        cur_dir,
+                        easing.clone(),
+                        wgsl_opt,
+                    ));
+                }
+            });
+        }
+    }
 
     enum GridEntry<'a> {
         None,

@@ -790,28 +790,35 @@ pub(super) fn show(
         }
     }
 
-    // 5. Section Mask & Clipping
+    // 5. Section Clipping Mask (ala Photoshop/Figma: layer di atas terpotong oleh bentuk layer dasar di bawahnya)
     let mut clip_content = layer.style.clip_content;
     let mut masks = layer.style.masks.clone();
     let mut mask_changed = false;
     let mut reset_mask = false;
-    let has_mask = clip_content || !masks.is_empty();
+    let is_clipped = masks.iter().any(|m| m.mask_node_id.is_some());
+    let supports_clip_content =
+        matches!(layer.body, RonaBody::ComponentRef { .. }) || !layer.children.is_empty();
+    let has_mask = (supports_clip_content && clip_content) || is_clipped;
 
-    let candidate_layers: Vec<(uuid::Uuid, String)> = workspace
+    let cur_layer_pos = workspace
         .active_page()
-        .map(|p| {
-            p.children
-                .iter()
-                .filter(|l| l.id != lid)
-                .map(|l| (l.id, l.name.clone()))
-                .collect()
-        })
-        .unwrap_or_default();
+        .and_then(|p| p.children.iter().position(|l| l.id == lid))
+        .unwrap_or(0);
+    let target_base_layer: Option<(uuid::Uuid, String)> = workspace.active_page().and_then(|p| {
+        if cur_layer_pos == 0 {
+            return None;
+        }
+        (0..cur_layer_pos)
+            .rev()
+            .find(|&k| !p.children[k].style.masks.iter().any(|m| m.mask_node_id.is_some()))
+            .or_else(|| Some(cur_layer_pos - 1))
+            .map(|k| (p.children[k].id, p.children[k].name.clone()))
+    });
 
     panel_section(
         ui,
         (lid, "forma_sec_mask"),
-        "Mask & Clipping",
+        "Clipping Mask",
         has_mask,
         |ui| {
             ui.add_enabled_ui(has_mask, |ui| {
@@ -821,112 +828,82 @@ pub(super) fn show(
             });
         },
         |ui| {
-            if switch_row(
-                ui,
-                (lid, "forma_clip_content_sw"),
-                "Potong Isi (Clip)",
-                &mut clip_content,
-            ) {
+            if supports_clip_content
+                && switch_row(
+                    ui,
+                    (lid, "forma_clip_content_sw"),
+                    "Potong Isi Grup/Elemen",
+                    &mut clip_content,
+                )
+            {
                 mask_changed = true;
             }
 
-            let cur_mask_id = masks.first().and_then(|m| m.mask_node_id);
-            let cur_mask_lbl = cur_mask_id
-                .and_then(|mid| {
-                    candidate_layers
-                        .iter()
-                        .find(|(id, _)| *id == mid)
-                        .map(|(_, n)| n.as_str())
-                })
-                .unwrap_or("Tidak Ada");
-
-            let cur_layer_pos = workspace
-                .active_page()
-                .and_then(|p| p.children.iter().position(|l| l.id == lid))
-                .unwrap_or(0);
-            let valid_below_ids: std::collections::HashSet<uuid::Uuid> = workspace
-                .active_page()
-                .map(|p| {
-                    p.children
-                        .iter()
-                        .take(cur_layer_pos)
-                        .filter(|l| !l.style.masks.iter().any(|m| m.mask_node_id.is_some()))
-                        .map(|l| l.id)
-                        .collect()
-                })
-                .unwrap_or_default();
-            ui.add_enabled_ui(cur_layer_pos > 0, |ui| {
-                select_row(
+            if let Some((base_id, base_name)) = &target_base_layer {
+                let mut enabled = is_clipped;
+                if switch_row(
                     ui,
-                    (lid, "forma_mask_node_sel"),
-                    "Clipping Mask",
-                    if cur_layer_pos == 0 { "Layer Terbawah" } else { cur_mask_lbl },
-                    |ui| {
-                        if ui.selectable_label(cur_mask_id.is_none(), "Tidak Ada").clicked() {
-                            masks.clear();
-                            mask_changed = true;
-                        }
-                        for (cid, cname) in &candidate_layers {
-                            if !valid_below_ids.contains(cid) {
-                                continue;
-                            }
-                            if ui
-                                .selectable_label(cur_mask_id == Some(*cid), cname.as_str())
-                                .clicked()
-                            {
-                                if let Some(first) = masks.first_mut() {
-                                    first.mask_node_id = Some(*cid);
-                                } else {
-                                    masks.push(MaskSpec {
-                                        mask_node_id: Some(*cid),
-                                        kind: MaskKind::Alpha,
-                                        mode: MaskCombineMode::Add,
-                                        feather: 0.0,
-                                    });
-                                }
-                                mask_changed = true;
-                            }
-                        }
-                    },
+                    (lid, "forma_clip_mask_sw"),
+                    "Kaitkan ke Objek Bawah",
+                    &mut enabled,
+                ) {
+                    if enabled {
+                        masks = vec![MaskSpec {
+                            mask_node_id: Some(*base_id),
+                            kind: MaskKind::Alpha,
+                            mode: MaskCombineMode::Add,
+                            feather: 0.0,
+                            keep_mask_visible: true,
+                        }];
+                    } else {
+                        masks.clear();
+                    }
+                    mask_changed = true;
+                }
+                ui.label(
+                    egui::RichText::new(if enabled {
+                        format!("Terpotong mengikuti bentuk '{}'", base_name)
+                    } else {
+                        format!("Target bentuk dasar: '{}'", base_name)
+                    })
+                    .size(10.5)
+                    .color(crate::theme::MUTED_FOREGROUND),
                 );
-            });
+            } else {
+                ui.label(
+                    egui::RichText::new(
+                        "Objek paling bawah tidak dapat di-clip. Pindahkan objek ini ke atas bentuk/objek lain untuk memakai Clipping Mask.",
+                    )
+                    .size(10.5)
+                    .color(crate::theme::MUTED_FOREGROUND),
+                );
+            }
 
             if let Some(first) = masks.first_mut() {
+                if switch_row(
+                    ui,
+                    (lid, "forma_mask_keep_vis"),
+                    "Tampilkan Objek Dasar",
+                    &mut first.keep_mask_visible,
+                ) {
+                    mask_changed = true;
+                }
+
                 let kind_opts = [
-                    (MaskKind::Alpha, "Alpha"),
-                    (MaskKind::Luminance, "Luminance"),
+                    (MaskKind::Alpha, "Alpha (Normal)"),
                     (MaskKind::InvertedAlpha, "Alpha Terbalik"),
+                    (MaskKind::Luminance, "Luminance"),
                     (MaskKind::InvertedLuminance, "Luminance Terbalik"),
                 ];
                 let cur_kind_lbl = kind_opts
                     .iter()
                     .find(|(k, _)| *k == first.kind)
                     .map(|(_, l)| *l)
-                    .unwrap_or("Alpha");
+                    .unwrap_or("Alpha (Normal)");
                 select_row(ui, (lid, "forma_mask_kind_sel"), "Jenis", cur_kind_lbl, |ui| {
                     for (k, lbl) in kind_opts {
                         if ui.selectable_label(first.kind == k, lbl).clicked() {
                             first.kind = k;
-                            mask_changed = true;
-                        }
-                    }
-                });
-
-                let mode_opts = [
-                    (MaskCombineMode::Add, "Tambah"),
-                    (MaskCombineMode::Subtract, "Kurang"),
-                    (MaskCombineMode::Intersect, "Irisan"),
-                    (MaskCombineMode::Exclude, "Kecuali"),
-                ];
-                let cur_mode_lbl = mode_opts
-                    .iter()
-                    .find(|(m, _)| *m == first.mode)
-                    .map(|(_, l)| *l)
-                    .unwrap_or("Tambah");
-                select_row(ui, (lid, "forma_mask_mode_sel"), "Mode", cur_mode_lbl, |ui| {
-                    for (m, lbl) in mode_opts {
-                        if ui.selectable_label(first.mode == m, lbl).clicked() {
-                            first.mode = m;
                             mask_changed = true;
                         }
                     }

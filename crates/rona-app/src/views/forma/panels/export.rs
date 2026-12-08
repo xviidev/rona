@@ -29,7 +29,7 @@ pub fn show(
     // Footer sticky di bawah (identik dengan panel Ekspor Reel)
     panel_footer(ui, "forma_export_footer", |ui| {
         let w = ui.available_width();
-        if full_width_button(ui, Some(Icon::Upload), &btn_label, true, w, 34.0).clicked() {
+        if full_width_button(ui, Some(Icon::Export), &btn_label, true, w, 34.0).clicked() {
             actions.run_export = true;
         }
     });

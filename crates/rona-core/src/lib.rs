@@ -20,7 +20,7 @@ pub use app::{
 };
 pub use helpers::{
     build_caption_clips_from_words, new_circle_layer, new_element_layer, new_image_layer, new_page,
-    new_polygon_layer, new_rect_layer, new_text_layer, node_bounds, node_fill_hex, node_stroke,
+    group_local_bounds, new_polygon_layer, new_rect_layer, new_text_layer, node_bounds, node_fill_hex, node_stroke,
     page_spec, set_node_fill_hex, set_node_stroke, CaptionStyle, WordTimestamp,
 };
 pub use node::{

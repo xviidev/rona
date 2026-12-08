@@ -27,7 +27,7 @@ const MAIN_APPS: &[AppCardSpec<ActiveTool>] = &[
         id: ActiveTool::Reel,
         title: "Reel",
         description: "Video editor timeline native",
-        icon: Icon::Clapperboard,
+        icon: Icon::Reel,
         surface: theme::REEL_SURFACE,
         ink: theme::REEL_INK,
     },
@@ -38,7 +38,7 @@ const TOOLS: &[AppCardSpec<ActiveTool>] = &[
         id: ActiveTool::Spark,
         title: "Spark",
         description: "Prompt foto dan video AI",
-        icon: Icon::Sparkles,
+        icon: Icon::Effect,
         surface: theme::SPARK_SURFACE,
         ink: theme::SPARK_INK,
     },
@@ -46,7 +46,7 @@ const TOOLS: &[AppCardSpec<ActiveTool>] = &[
         id: ActiveTool::Still,
         title: "Still",
         description: "Ambil gambar presisi dari video",
-        icon: Icon::Scan,
+        icon: Icon::Canvas,
         surface: theme::STILL_SURFACE,
         ink: theme::STILL_INK,
     },
@@ -54,7 +54,7 @@ const TOOLS: &[AppCardSpec<ActiveTool>] = &[
         id: ActiveTool::Relay,
         title: "Relay",
         description: "Kirim teks antarperangkat",
-        icon: Icon::ArrowLeftRight,
+        icon: Icon::Relay,
         surface: theme::RELAY_SURFACE,
         ink: theme::RELAY_INK,
     },
@@ -103,8 +103,8 @@ fn render_card_section(
 fn target_badge_style(target: RecentTarget) -> (Icon, egui::Color32, egui::Color32) {
     match target {
         RecentTarget::Forma => (Icon::Layers, theme::FORMA_INK, theme::FORMA_SURFACE),
-        RecentTarget::Reel => (Icon::Clapperboard, theme::REEL_INK, theme::REEL_SURFACE),
-        RecentTarget::Universal => (Icon::Folder, theme::SPARK_INK, theme::SPARK_SURFACE),
+        RecentTarget::Reel => (Icon::Reel, theme::REEL_INK, theme::REEL_SURFACE),
+        RecentTarget::Universal => (Icon::Projects, theme::SPARK_INK, theme::SPARK_SURFACE),
     }
 }
 
@@ -128,7 +128,7 @@ fn render_recent_section(
             );
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if icon_text_button(ui, Icon::Folder, "Buka .rona", false, ButtonSize::Small)
+            if icon_text_button(ui, Icon::Open, "Buka .rona", false, ButtonSize::Small)
                 .on_hover_text("Buka file proyek .rona dari komputer")
                 .clicked()
             {

@@ -118,7 +118,7 @@ fn corner_handle(
 /// - Kiri Atas: Hapus (`Icon::Close`)
 /// - Kanan Atas: Putar (`Icon::RotateCw`, drag)
 /// - Kiri Bawah: Salin (`Icon::Copy`)
-/// - Kanan Bawah: Ubah Ukuran (`Icon::HandelBottomRight`, drag)
+/// - Kanan Bawah: Ubah Ukuran (`Icon::HandleBottomRight`, drag)
 pub fn draw_selection_gizmo(
     ui: &mut egui::Ui,
     painter: &egui::Painter,

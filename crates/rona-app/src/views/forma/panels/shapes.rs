@@ -1,7 +1,7 @@
 use crate::components::button::full_width_button;
 use crate::components::icons::Icon;
 use crate::components::panel::{panel_content, panel_header};
-use crate::state::{FormaActions, FormaCanvasTool, FormaUiState};
+use crate::state::FormaActions;
 use crate::theme;
 use crate::views::forma::panels::parse_hex;
 use egui::{Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
@@ -105,7 +105,7 @@ fn regular_polygon_points(center: Pos2, radius: f32, sides: u32) -> Vec<Pos2> {
     pts
 }
 
-pub fn show(ui: &mut egui::Ui, ui_state: &mut FormaUiState, actions: &mut FormaActions) {
+pub fn show(ui: &mut egui::Ui, actions: &mut FormaActions) {
     panel_header(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -113,7 +113,7 @@ pub fn show(ui: &mut egui::Ui, ui_state: &mut FormaUiState, actions: &mut FormaA
             let main_w = (ui.available_width() - paste_w - 6.0).max(80.0);
             if full_width_button(
                 ui,
-                Some(Icon::Upload),
+                Some(Icon::Export),
                 "Impor SVG",
                 true,
                 main_w,
@@ -220,7 +220,6 @@ pub fn show(ui: &mut egui::Ui, ui_state: &mut FormaUiState, actions: &mut FormaA
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
                     if resp.clicked() {
-                        ui_state.active_tool = FormaCanvasTool::Select;
                         match item.preview {
                             ShapePreview::Rect(_) | ShapePreview::Pill | ShapePreview::Line => {
                                 actions.add_rect = Some((

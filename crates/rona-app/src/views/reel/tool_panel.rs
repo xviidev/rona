@@ -1,9 +1,9 @@
 use crate::components::panel::panel;
 use crate::recent_projects::ProjectLibraryState;
 use crate::state::{DockSection, ReelActions, ReelUiState};
-use std::path::Path;
 use crate::views::reel::panels;
 use rona_reel::ReelWorkspace;
+use std::path::Path;
 
 pub fn show(
     ui: &mut egui::Ui,
@@ -32,14 +32,14 @@ fn show_section_contents(
     actions: &mut ReelActions,
 ) {
     match ui_state.active_section {
-        DockSection::Templates => panels::templates::show(ui, projects, actions),
-        DockSection::Media => panels::media::show(ui, ui_state, actions),
-        DockSection::Transition => panels::transition::show(ui, workspace, actions),
-        DockSection::Elements => panels::elements::show(ui, ui_state, actions),
+        DockSection::Templates => panels::templates::show(ui, ui_state, workspace, projects, actions),
+        DockSection::Assets => panels::assets::show(ui, ui_state, workspace, actions),
         DockSection::Text => panels::text::show(ui, ui_state, workspace, actions),
-        DockSection::Document => panels::document::show(ui, workspace, actions),
-        DockSection::Effects => panels::clip::show_effects_dock(ui, actions),
-        DockSection::Projects => panels::projects::show(ui, workspace, current_path, projects, actions),
+        DockSection::Brand => panels::brand::show(ui, ui_state, workspace, actions),
+        DockSection::Data => panels::document::show_data(ui, ui_state, workspace, actions),
+        DockSection::Projects => {
+            panels::projects::show(ui, workspace, current_path, projects, actions)
+        }
         DockSection::Script => {
             let input_keys: Vec<String> = workspace
                 .root

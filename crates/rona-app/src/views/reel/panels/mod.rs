@@ -1,9 +1,10 @@
+pub mod assets;
+pub mod brand;
 pub mod templates;
 #[allow(dead_code)]
 pub mod audio;
 pub mod clip;
 pub mod document;
-pub mod elements;
 pub mod export;
 pub mod mask;
 pub mod media;

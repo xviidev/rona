@@ -41,7 +41,7 @@ const NAV_ITEMS: &[NavItem] = &[
     NavItem {
         id: ActiveTool::Launcher,
         label: "Beranda",
-        icon: Icon::House,
+        icon: Icon::Home,
     },
     NavItem {
         id: ActiveTool::Forma,
@@ -51,22 +51,22 @@ const NAV_ITEMS: &[NavItem] = &[
     NavItem {
         id: ActiveTool::Reel,
         label: "Reel",
-        icon: Icon::Clapperboard,
+        icon: Icon::Reel,
     },
     NavItem {
         id: ActiveTool::Spark,
         label: "Spark",
-        icon: Icon::Sparkles,
+        icon: Icon::Effect,
     },
     NavItem {
         id: ActiveTool::Still,
         label: "Still",
-        icon: Icon::Scan,
+        icon: Icon::Canvas,
     },
     NavItem {
         id: ActiveTool::Relay,
         label: "Relay",
-        icon: Icon::ArrowLeftRight,
+        icon: Icon::Relay,
     },
 ];
 
@@ -1944,10 +1944,33 @@ impl RonaApp {
             }
         }
         if let Some(lid) = actions.select_layer {
-            self.forma_workspace.selected_layer_id = Some(lid);
+            self.forma_workspace.select_single(lid);
+        }
+        if let Some(lid) = actions.toggle_select_layer {
+            self.forma_workspace.toggle_select(lid);
+        }
+        if let Some(ids) = actions.select_layers {
+            self.forma_workspace.select_layers(ids);
         }
         if actions.deselect_layer {
-            self.forma_workspace.selected_layer_id = None;
+            self.forma_workspace.clear_selection();
+        }
+        if let Some(batch) = actions.transform_layers_batch {
+            if !batch.is_empty() {
+                self.forma_workspace
+                    .push_undo_coalesced("Transformasi Multi-Lapisan", "multi_tf");
+                if let Some(page) = self.forma_workspace.active_page_mut() {
+                    for (lid, x, y, sx, sy, rot) in batch {
+                        if let Some(layer) = page.children.iter_mut().find(|l| l.id == lid) {
+                            layer.placement.x = x;
+                            layer.placement.y = y;
+                            layer.placement.scale_x = sx;
+                            layer.placement.scale_y = sy;
+                            layer.placement.rotation_deg = rot;
+                        }
+                    }
+                }
+            }
         }
         if let Some((lid, x, y)) = actions.move_layer_pos {
             let changed = self
@@ -2042,6 +2065,12 @@ impl RonaApp {
                 }
             }
         }
+        if let Some(ids) = actions.group_layers {
+            if ids.len() >= 2 {
+                self.forma_workspace.push_undo_labeled("Grupkan Lapisan");
+                self.forma_workspace.group_layers(&ids);
+            }
+        }
         if let Some(gid) = actions.ungroup_layer {
             self.forma_workspace.push_undo_labeled("Pisahkan Grup");
             self.forma_workspace.ungroup_layer(gid);
@@ -2050,9 +2079,21 @@ impl RonaApp {
             self.forma_workspace.push_undo_labeled("Gandakan Lapisan");
             self.forma_workspace.duplicate_layer(lid);
         }
+        if let Some(ids) = actions.duplicate_layers {
+            if !ids.is_empty() {
+                self.forma_workspace.push_undo_labeled("Gandakan Lapisan");
+                self.forma_workspace.duplicate_layers(&ids);
+            }
+        }
         if let Some(lid) = actions.delete_layer {
             self.forma_workspace.push_undo_labeled("Hapus Lapisan");
             self.forma_workspace.delete_layer(lid);
+        }
+        if let Some(ids) = actions.delete_layers {
+            if !ids.is_empty() {
+                self.forma_workspace.push_undo_labeled("Hapus Lapisan");
+                self.forma_workspace.delete_layers(&ids);
+            }
         }
         if let Some((lid, delta)) = actions.reorder_layer {
             self.forma_workspace.push_undo_labeled("Urutkan Lapisan");
@@ -2170,10 +2211,17 @@ impl RonaApp {
                     layer.style.masks = masks;
                 }
             }
+            self.forma_workspace.sync_active_clipping_masks();
         }
         if let Some(lid) = actions.toggle_clipping_mask {
             self.forma_workspace.push_undo_labeled("Clipping Mask");
             self.forma_workspace.toggle_clipping_mask(lid);
+        }
+        if let Some(ids) = actions.mask_layers {
+            if ids.len() >= 2 {
+                self.forma_workspace.push_undo_labeled("Clipping Mask Multi-Objek");
+                self.forma_workspace.mask_selected_layers(&ids);
+            }
         }
         if let Some((lid, fill_paint, opacity, blend, corner_rad, crop)) =
             actions.set_layer_appearance
@@ -2596,7 +2644,7 @@ impl RonaApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if icon_text_button(
                             ui,
-                            Icon::Upload,
+                            Icon::Export,
                             "Impor Proyek",
                             false,
                             ButtonSize::Medium,

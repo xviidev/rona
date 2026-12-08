@@ -24,14 +24,14 @@ pub fn show(
         } else {
             "Simpan Proyek Forma (.rona)"
         };
-        if full_width_button(ui, Some(Icon::Download), save_lbl, true, w, 32.0).clicked() {
+        if full_width_button(ui, Some(Icon::Save), save_lbl, true, w, 32.0).clicked() {
             actions.save_rona = true;
         }
         ui.columns(2, |cols| {
             let cw = cols[0].available_width();
             if cols[0]
                 .add_sized(Vec2::new(cw, 28.0), |ui: &mut egui::Ui| {
-                    icon_text_button(ui, Icon::Folder, "Buka .rona", false, ButtonSize::Small)
+                    icon_text_button(ui, Icon::Open, "Buka .rona", false, ButtonSize::Small)
                 })
                 .on_hover_text("Buka file proyek .rona dari komputer")
                 .clicked()
@@ -97,7 +97,7 @@ pub fn show(
                         .add_sized(Vec2::new(cw, 26.0), |ui: &mut egui::Ui| {
                             icon_text_button(
                                 ui,
-                                Icon::Download,
+                                Icon::Save,
                                 "Simpan sbg...",
                                 false,
                                 ButtonSize::Small,
@@ -113,7 +113,7 @@ pub fn show(
                         .add_sized(Vec2::new(cw1, 26.0), |ui: &mut egui::Ui| {
                             icon_text_button(
                                 ui,
-                                Icon::Sparkles,
+                                Icon::Projects,
                                 "Rona Universal",
                                 false,
                                 ButtonSize::Small,
@@ -169,9 +169,9 @@ pub fn show(
                     let (icon, ink, surf) = match item.target {
                         RecentTarget::Forma => (Icon::Layers, theme::FORMA_INK, theme::FORMA_SURFACE),
                         RecentTarget::Universal => {
-                            (Icon::Folder, theme::SPARK_INK, theme::SPARK_SURFACE)
+                            (Icon::Projects, theme::SPARK_INK, theme::SPARK_SURFACE)
                         }
-                        RecentTarget::Reel => (Icon::Clapperboard, theme::REEL_INK, theme::REEL_SURFACE),
+                        RecentTarget::Reel => (Icon::Reel, theme::REEL_INK, theme::REEL_SURFACE),
                     };
                     let meta = format!(
                         "{} · {}×{}",

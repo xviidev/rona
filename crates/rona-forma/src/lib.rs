@@ -1,8 +1,9 @@
 ﻿pub mod import;
 pub use import::svg_to_rona;
 pub use rona_core::{
-    new_circle_layer, new_element_layer, new_image_layer, new_page, new_polygon_layer,
-    new_rect_layer, new_text_layer, node_bounds as layer_bounds, node_fill_hex as layer_fill_hex,
+    group_local_bounds, new_circle_layer, new_element_layer, new_image_layer, new_page,
+    new_polygon_layer, new_rect_layer, new_text_layer, node_bounds as layer_bounds,
+    node_fill_hex as layer_fill_hex,
     node_stroke as layer_stroke, page_spec, set_node_fill_hex as set_layer_fill_hex,
     set_node_stroke as set_layer_stroke, ColorPaletteSpec, InputDef, InputKind, TextDoc, TextSpan,
     CANVAS_PRESETS, COLOR_PALETTES,
@@ -181,6 +182,7 @@ pub struct FormaWorkspace {
     pub root: Rona,
     pub active_page_idx: usize,
     pub selected_layer_id: Option<Uuid>,
+    pub selected_layer_ids: Vec<Uuid>,
     pub snap_enabled: bool,
     pub input_values: HashMap<String, serde_json::Value>,
     pub undo_stack: Vec<Rona>,
@@ -201,6 +203,7 @@ impl Default for FormaWorkspace {
             root,
             active_page_idx: 0,
             selected_layer_id: None,
+            selected_layer_ids: Vec::new(),
             snap_enabled: true,
             input_values,
             undo_stack: Vec::new(),
@@ -237,6 +240,7 @@ impl FormaWorkspace {
         self.root.children.push(page);
         self.active_page_idx = self.root.children.len().saturating_sub(1);
         self.selected_layer_id = None;
+        self.selected_layer_ids.clear();
         id
     }
 
@@ -253,6 +257,7 @@ impl FormaWorkspace {
         self.root.children.insert(insert_idx, dup);
         self.active_page_idx = insert_idx;
         self.selected_layer_id = None;
+        self.selected_layer_ids.clear();
         Some(id)
     }
 
@@ -265,6 +270,7 @@ impl FormaWorkspace {
             self.active_page_idx = self.root.children.len() - 1;
         }
         self.selected_layer_id = None;
+        self.selected_layer_ids.clear();
         true
     }
 
@@ -291,6 +297,7 @@ impl FormaWorkspace {
         let page = self.active_page_mut()?;
         page.children.push(layer);
         self.selected_layer_id = Some(id);
+        self.selected_layer_ids = vec![id];
         Some(id)
     }
 
@@ -326,6 +333,163 @@ impl FormaWorkspace {
         find_mut_rec(&mut self.active_page_mut()?.children, id)
     }
 
+    pub fn select_single(&mut self, id: Uuid) {
+        self.selected_layer_id = Some(id);
+        self.selected_layer_ids = vec![id];
+    }
+
+    pub fn toggle_select(&mut self, id: Uuid) {
+        if let Some(pos) = self.selected_layer_ids.iter().position(|&x| x == id) {
+            self.selected_layer_ids.remove(pos);
+            self.selected_layer_id = self.selected_layer_ids.last().copied();
+        } else {
+            if let Some(primary) = self.selected_layer_id {
+                if !self.selected_layer_ids.contains(&primary) {
+                    self.selected_layer_ids.push(primary);
+                }
+            }
+            self.selected_layer_ids.push(id);
+            self.selected_layer_id = Some(id);
+        }
+    }
+
+    pub fn select_layers(&mut self, ids: Vec<Uuid>) {
+        let mut uniq = Vec::with_capacity(ids.len());
+        for id in ids {
+            if !uniq.contains(&id) {
+                uniq.push(id);
+            }
+        }
+        self.selected_layer_id = uniq.last().copied();
+        self.selected_layer_ids = uniq;
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected_layer_id = None;
+        self.selected_layer_ids.clear();
+    }
+
+    pub fn selected_ids(&self) -> Vec<Uuid> {
+        let mut out: Vec<Uuid> = Vec::new();
+        if let Some(page) = self.active_page() {
+            for &id in &self.selected_layer_ids {
+                if page.children.iter().any(|l| l.id == id) && !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+            if out.is_empty() {
+                if let Some(sid) = self.selected_layer_id {
+                    out.push(sid);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn is_layer_selected(&self, id: Uuid) -> bool {
+        self.selected_layer_id == Some(id) || self.selected_layer_ids.contains(&id)
+    }
+
+    /// Menggabungkan >= 2 layer tingkat atas terpilih menjadi satu `RonaKind::Group`.
+    pub fn group_layers(&mut self, ids: &[Uuid]) -> Option<Uuid> {
+        let page = self.active_page_mut()?;
+        let mut indices: Vec<usize> = page
+            .children
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, l)| ids.contains(&l.id).then_some(idx))
+            .collect();
+        if indices.len() < 2 {
+            return None;
+        }
+        indices.sort_unstable();
+
+        // Hitung pusat kotak batas gabungan seluruh layer yang akan digrupkan
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for &idx in &indices {
+            let l = &page.children[idx];
+            let (lcx, lcy, hw, hh) = if matches!(l.body, RonaBody::Empty) && !l.children.is_empty()
+            {
+                if let Some((c0, c1, c2, c3)) = group_local_bounds(l) {
+                    (
+                        (c0 + c2) * 0.5,
+                        (c1 + c3) * 0.5,
+                        (c2 - c0) * 0.5,
+                        (c3 - c1) * 0.5,
+                    )
+                } else {
+                    (0.0, 0.0, 50.0, 50.0)
+                }
+            } else {
+                let (bw, bh) = layer_bounds(l);
+                (0.0, 0.0, bw * 0.5, bh * 0.5)
+            };
+            let (sin_r, cos_r) = l.placement.rotation_deg.to_radians().sin_cos();
+            for (lx, ly) in [
+                (lcx - hw, lcy - hh),
+                (lcx + hw, lcy - hh),
+                (lcx + hw, lcy + hh),
+                (lcx - hw, lcy + hh),
+            ] {
+                let ex = lx * l.placement.scale_x;
+                let ey = ly * l.placement.scale_y;
+                let wx = l.placement.x + ex * cos_r - ey * sin_r;
+                let wy = l.placement.y + ex * sin_r + ey * cos_r;
+                min_x = min_x.min(wx);
+                min_y = min_y.min(wy);
+                max_x = max_x.max(wx);
+                max_y = max_y.max(wy);
+            }
+        }
+        let cx = if min_x.is_finite() && max_x.is_finite() {
+            (min_x + max_x) * 0.5
+        } else {
+            0.0
+        };
+        let cy = if min_y.is_finite() && max_y.is_finite() {
+            (min_y + max_y) * 0.5
+        } else {
+            0.0
+        };
+
+        let insert_pos = *indices.last().unwrap() + 1 - indices.len();
+        let mut extracted: Vec<Rona> = Vec::with_capacity(indices.len());
+        for &idx in indices.iter().rev() {
+            extracted.push(page.children.remove(idx));
+        }
+        extracted.reverse();
+
+        let grouped_ids: std::collections::HashSet<Uuid> = extracted.iter().map(|l| l.id).collect();
+        for ch in &mut extracted {
+            ch.placement.x -= cx;
+            ch.placement.y -= cy;
+            ch.style.masks.retain(|m| {
+                m.mask_node_id
+                    .is_some_and(|mid| grouped_ids.contains(&mid))
+            });
+        }
+        for sibling in &mut page.children {
+            sibling.style.masks.retain(|m| {
+                m.mask_node_id
+                    .is_none_or(|mid| !grouped_ids.contains(&mid))
+            });
+        }
+
+        let mut grp = Rona::new(RonaKind::Group, "Grup", RonaBody::Empty);
+        grp.placement.x = cx;
+        grp.placement.y = cy;
+        grp.children = extracted;
+        let gid = grp.id;
+        let clamped_pos = insert_pos.min(page.children.len());
+        page.children.insert(clamped_pos, grp);
+        Self::sync_clipping_masks(page);
+        self.select_single(gid);
+        Some(gid)
+    }
+
     /// Memisahkan grup (`RonaKind::Group`) menjadi layer-layer terpisah pada halaman aktif.
     pub fn ungroup_layer(&mut self, group_id: Uuid) -> bool {
         let Some(page) = self.active_page_mut() else {
@@ -342,19 +506,84 @@ impl FormaWorkspace {
         let gy = grp.placement.y;
         let gsx = grp.placement.scale_x;
         let gsy = grp.placement.scale_y;
-        let mut first_id = None;
+        let grot = grp.placement.rotation_deg;
+        let (sin_r, cos_r) = grot.to_radians().sin_cos();
+        let mut restored_ids = Vec::with_capacity(grp.children.len());
         for (offset, mut ch) in grp.children.into_iter().enumerate() {
-            ch.placement.x = gx + ch.placement.x * gsx;
-            ch.placement.y = gy + ch.placement.y * gsy;
+            let lx = ch.placement.x * gsx;
+            let ly = ch.placement.y * gsy;
+            ch.placement.x = gx + lx * cos_r - ly * sin_r;
+            ch.placement.y = gy + lx * sin_r + ly * cos_r;
             ch.placement.scale_x *= gsx;
             ch.placement.scale_y *= gsy;
-            if first_id.is_none() {
-                first_id = Some(ch.id);
-            }
+            ch.placement.rotation_deg += grot;
+            restored_ids.push(ch.id);
             page.children.insert(pos + offset, ch);
         }
-        self.selected_layer_id = first_id;
+        Self::sync_clipping_masks(page);
+        self.select_layers(restored_ids);
         true
+    }
+
+    pub fn duplicate_layers(&mut self, ids: &[Uuid]) -> Vec<Uuid> {
+        let Some(page) = self.active_page_mut() else {
+            return Vec::new();
+        };
+        let mut indices: Vec<usize> = page
+            .children
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| ids.contains(&l.id).then_some(i))
+            .collect();
+        if indices.is_empty() {
+            return Vec::new();
+        }
+        indices.sort_unstable();
+        let mut insert_at = *indices.last().unwrap() + 1;
+        let mut new_ids = Vec::with_capacity(indices.len());
+        for &idx in &indices {
+            let mut dup = page.children[idx].clone();
+            dup.id = Uuid::new_v4();
+            dup.name = format!("{} (Salinan)", dup.name);
+            dup.placement.x += 24.0;
+            dup.placement.y += 24.0;
+            let nid = dup.id;
+            page.children.insert(insert_at, dup);
+            insert_at += 1;
+            new_ids.push(nid);
+        }
+        self.select_layers(new_ids.clone());
+        new_ids
+    }
+
+    pub fn delete_layers(&mut self, ids: &[Uuid]) -> bool {
+        let Some(page) = self.active_page_mut() else {
+            return false;
+        };
+        let before = page.children.len();
+        page.children.retain(|l| !ids.contains(&l.id));
+        if page.children.len() != before {
+            for sibling in &mut page.children {
+                sibling
+                    .style
+                    .masks
+                    .retain(|m| m.mask_node_id.is_none_or(|mid| !ids.contains(&mid)));
+            }
+            Self::sync_clipping_masks(page);
+            self.selected_layer_ids.retain(|id| !ids.contains(id));
+            if self.selected_layer_id.is_some_and(|id| ids.contains(&id)) {
+                self.selected_layer_id = self.selected_layer_ids.last().copied();
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn sync_active_clipping_masks(&mut self) {
+        if let Some(page) = self.active_page_mut() {
+            Self::sync_clipping_masks(page);
+        }
     }
 
     pub fn duplicate_layer(&mut self, layer_id: Uuid) -> Option<Uuid> {
@@ -368,17 +597,28 @@ impl FormaWorkspace {
         let new_id = dup.id;
         page.children.insert(pos + 1, dup);
         self.selected_layer_id = Some(new_id);
+        self.selected_layer_ids = vec![new_id];
         Some(new_id)
     }
 
     pub fn delete_layer(&mut self, layer_id: Uuid) -> bool {
+        fn remove_rec(nodes: &mut Vec<Rona>, target_id: Uuid) -> bool {
+            let before = nodes.len();
+            nodes.retain(|l| l.id != target_id);
+            if nodes.len() != before {
+                return true;
+            }
+            for n in nodes.iter_mut() {
+                if remove_rec(&mut n.children, target_id) {
+                    return true;
+                }
+            }
+            false
+        }
         let Some(page) = self.active_page_mut() else {
             return false;
         };
-        let before = page.children.len();
-        page.children.retain(|l| l.id != layer_id);
-        if page.children.len() != before {
-            // Bersihkan referensi clipping mask yang menunjuk ke layer yang dihapus
+        if remove_rec(&mut page.children, layer_id) {
             for sibling in &mut page.children {
                 sibling
                     .style
@@ -386,13 +626,61 @@ impl FormaWorkspace {
                     .retain(|m| m.mask_node_id != Some(layer_id));
             }
             Self::sync_clipping_masks(page);
+            self.selected_layer_ids.retain(|id| *id != layer_id);
             if self.selected_layer_id == Some(layer_id) {
-                self.selected_layer_id = None;
+                self.selected_layer_id = self.selected_layer_ids.last().copied();
             }
             true
         } else {
             false
         }
+    }
+
+    /// Menjadikan elemen terbawah dari daftar `ids` (>=2 elemen) sebagai dasar Clipping Mask,
+    /// lalu menyusun & mengaitkan seluruh elemen terpilih lainnya tepat di atasnya.
+    pub fn mask_selected_layers(&mut self, ids: &[Uuid]) -> bool {
+        let Some(page) = self.active_page_mut() else {
+            return false;
+        };
+        let mut indices: Vec<usize> = page
+            .children
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, l)| ids.contains(&l.id).then_some(idx))
+            .collect();
+        if indices.len() < 2 {
+            return false;
+        }
+        indices.sort_unstable();
+        let base_idx = indices[0];
+        let base_id = page.children[base_idx].id;
+        page.children[base_idx]
+            .style
+            .masks
+            .retain(|m| m.mask_node_id.is_none());
+
+        let mut upper: Vec<Rona> = Vec::with_capacity(indices.len() - 1);
+        for &idx in indices[1..].iter().rev() {
+            upper.push(page.children.remove(idx));
+        }
+        upper.reverse();
+        let insert_base = page
+            .children
+            .iter()
+            .position(|l| l.id == base_id)
+            .unwrap_or(0);
+        for (off, mut item) in upper.into_iter().enumerate() {
+            item.style.masks = vec![rona_core::MaskSpec {
+                mask_node_id: Some(base_id),
+                kind: rona_core::MaskKind::Alpha,
+                mode: rona_core::MaskCombineMode::Add,
+                feather: 0.0,
+                keep_mask_visible: true,
+            }];
+            page.children.insert(insert_base + 1 + off, item);
+        }
+        Self::sync_clipping_masks(page);
+        true
     }
 
     /// Mengatur dimensi geometri nyata layer (Rect/Image/Ellipse/Circle/Polygon → `body`, Text → `placement`).
@@ -514,6 +802,7 @@ impl FormaWorkspace {
             kind: rona_core::MaskKind::Alpha,
             mode: rona_core::MaskCombineMode::Add,
             feather: 0.0,
+            keep_mask_visible: true,
         }];
         Self::sync_clipping_masks(page);
         true
@@ -537,15 +826,22 @@ impl FormaWorkspace {
     }
 
     pub fn toggle_layer_visible(&mut self, layer_id: Uuid) -> bool {
+        fn toggle_rec(nodes: &mut [Rona], target_id: Uuid) -> bool {
+            for n in nodes.iter_mut() {
+                if n.id == target_id {
+                    n.visible = !n.visible;
+                    return true;
+                }
+                if toggle_rec(&mut n.children, target_id) {
+                    return true;
+                }
+            }
+            false
+        }
         let Some(page) = self.active_page_mut() else {
             return false;
         };
-        if let Some(layer) = page.children.iter_mut().find(|l| l.id == layer_id) {
-            layer.visible = !layer.visible;
-            true
-        } else {
-            false
-        }
+        toggle_rec(&mut page.children, layer_id)
     }
 
     pub fn push_undo_labeled(&mut self, label: impl Into<String>) {
@@ -632,6 +928,7 @@ impl FormaWorkspace {
                 .is_some_and(|p| p.children.iter().any(|l| l.id == sid));
             if !exists {
                 self.selected_layer_id = None;
+        self.selected_layer_ids.clear();
             }
         }
         true
@@ -658,6 +955,7 @@ impl FormaWorkspace {
                 .is_some_and(|p| p.children.iter().any(|l| l.id == sid));
             if !exists {
                 self.selected_layer_id = None;
+        self.selected_layer_ids.clear();
             }
         }
         true
@@ -711,6 +1009,7 @@ impl FormaWorkspace {
             }
         }
         self.selected_layer_id = None;
+        self.selected_layer_ids.clear();
         true
     }
 
@@ -787,6 +1086,7 @@ impl FormaWorkspace {
             root,
             active_page_idx: 0,
             selected_layer_id: None,
+            selected_layer_ids: Vec::new(),
             snap_enabled: true,
             input_values,
             undo_stack: Vec::new(),

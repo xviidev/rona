@@ -294,6 +294,8 @@ pub enum ReelCommand {
         name: String,
         category: rona_files::UserTemplateCategory,
     },
+    SaveProjectAsTemplate(String),
+    ApplyReelTemplate(rona_core::RonaPackage),
     DeleteUserTemplate(PathBuf),
     #[allow(dead_code)]
     RefreshUserTemplates,
@@ -411,10 +413,12 @@ impl ReelCommand {
             | Self::ImportSrtFile { .. }
             | Self::SetProjectScript(_) | Self::SetProjectInput(_, _) | Self::ExportSrtFile
             | Self::SaveClipAsTemplate { .. }
+            | Self::SaveProjectAsTemplate(_)
             | Self::DeleteUserTemplate(_)
             | Self::RefreshUserTemplates => None,
 
             // Aksi diskrit (1 klik = 1 langkah Undo)
+            Self::ApplyReelTemplate(_) => discrete("Terapkan Template"),
             Self::AddElement(_) => discrete("Tambah Elemen"),
             Self::AddClipAsset(_) => discrete("Tambah Klip Media"),
             Self::SplitClip => discrete("Potong Klip"),

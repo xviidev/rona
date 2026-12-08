@@ -1,6 +1,6 @@
 use crate::components::dock::{dock, dock_button, toggle_dock_section};
 use crate::components::icons::Icon;
-use crate::state::{DockSection, EditorMode, ReelUiState};
+use crate::state::{DockSection, ReelUiState};
 
 struct SectionItem {
     id: DockSection,
@@ -11,73 +11,46 @@ struct SectionItem {
 const SECTIONS: &[SectionItem] = &[
     SectionItem {
         id: DockSection::Templates,
-        label: "Templat",
-        icon: Icon::LayoutTemplate,
+        label: "Template",
+        icon: Icon::Template,
     },
     SectionItem {
-        id: DockSection::Media,
-        label: "Media",
-        icon: Icon::Film,
-    },
-    SectionItem {
-        id: DockSection::Transition,
-        label: "Transisi",
-        icon: Icon::Blend,
-    },
-    SectionItem {
-        id: DockSection::Effects,
-        label: "Efek",
-        icon: Icon::Sparkles,
-    },
-    SectionItem {
-        id: DockSection::Elements,
-        label: "Elemen",
-        icon: Icon::Shapes,
+        id: DockSection::Assets,
+        label: "Assets",
+        icon: Icon::Assets,
     },
     SectionItem {
         id: DockSection::Text,
         label: "Teks",
-        icon: Icon::Type,
+        icon: Icon::Text,
     },
     SectionItem {
-        id: DockSection::Document,
-        label: "Dokumen",
-        icon: Icon::FileText,
+        id: DockSection::Brand,
+        label: "Brand",
+        icon: Icon::Brand,
+    },
+    SectionItem {
+        id: DockSection::Data,
+        label: "Data",
+        icon: Icon::Data,
     },
     SectionItem {
         id: DockSection::Script,
-        label: "Skrip",
-        icon: Icon::Code,
+        label: "Script",
+        icon: Icon::Script,
     },
     SectionItem {
         id: DockSection::Projects,
         label: "Proyek",
-        icon: Icon::Folder,
+        icon: Icon::Projects,
     },
 ];
 
 pub fn show(ui: &mut egui::Ui, ui_state: &mut ReelUiState) {
-    let is_normal = ui_state.editor_mode == EditorMode::Normal;
     dock(ui, "reel_dock", |ui| {
         for sec in SECTIONS {
-            if is_normal
-                && !matches!(
-                    sec.id,
-                    DockSection::Templates
-                        | DockSection::Document
-                        | DockSection::Media
-                        | DockSection::Projects
-                )
-            {
-                continue;
-            }
-            let lbl = if is_normal && sec.id == DockSection::Document {
-                "Konten"
-            } else {
-                sec.label
-            };
             let active = ui_state.tool_panel_open && ui_state.active_section == sec.id;
-            if dock_button(ui, sec.icon, lbl, active) {
+            if dock_button(ui, sec.icon, sec.label, active) {
                 toggle_dock_section(
                     &mut ui_state.tool_panel_open,
                     &mut ui_state.active_section,

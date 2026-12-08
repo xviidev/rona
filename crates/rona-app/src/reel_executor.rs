@@ -485,9 +485,18 @@ impl RonaApp {
             ReelCommand::SelectClip { track_idx, clip_idx: _clip_idx, clip_id } => {
                 self.workspace.selected_track = track_idx;
                 self.workspace.selected_clip_id = Some(clip_id);
+                self.reel_ui.export_modal_open = false;
+                let is_tr = self
+                    .workspace
+                    .find_clip(clip_id)
+                    .is_some_and(|(_, c)| matches!(c.body, rona_core::RonaBody::Transition { .. }));
+                if !is_tr {
+                    self.reel_ui.transition_boundary = None;
+                }
             }
             ReelCommand::DeselectClip => {
                 self.workspace.selected_clip_id = None;
+                self.reel_ui.transition_boundary = None;
             }
             ReelCommand::TransformClip { track_idx, clip_id, scale, pos_x, pos_y } => {
                 let cur_t = self.workspace.current_time;
@@ -802,6 +811,7 @@ impl RonaApp {
                                 kind: rona_core::MaskKind::Alpha,
                                 mode: rona_core::MaskCombineMode::Add,
                                 feather: 0.0,
+                                keep_mask_visible: false,
                             });
                             self.reel_ui.selected_mask_id = Some(mask_id);
                             self.reel_ui.mask_gizmo_active = true;
@@ -964,6 +974,7 @@ impl RonaApp {
                                     kind,
                                     mode: mp.mode,
                                     feather: 0.0,
+                                    keep_mask_visible: false,
                                 });
                             }
                             self.reel_ui.selected_mask_id = Some(resolved_id);
@@ -1102,11 +1113,12 @@ impl RonaApp {
             ReelCommand::OpenTransitionBoundary { left_clip_id: clip_a_id, right_clip_id: clip_b_id, boundary_time: cut_time, existing_transition_id: existing_tr_id } => {
                 self.workspace.current_time = cut_time;
                 self.reel_ui.transition_boundary = Some((clip_a_id, clip_b_id, cut_time));
-                self.reel_ui.active_section = crate::state::DockSection::Transition;
-                self.reel_ui.tool_panel_open = true;
+                self.reel_ui.export_modal_open = false;
                 if let Some(tid) = existing_tr_id {
                     self.workspace.selected_track = 1;
                     self.workspace.selected_clip_id = Some(tid);
+                } else {
+                    self.workspace.selected_clip_id = None;
                 }
                 self.render_current_frame(ctx, cut_time);
             }
@@ -1567,6 +1579,46 @@ impl RonaApp {
                     }
                 }
             }
+            ReelCommand::SaveProjectAsTemplate(name) => {
+                match rona_files::save_reel_project_template(
+                    &name,
+                    &self.workspace.root,
+                    &self.workspace.input_values,
+                    &self.workspace.bundled_assets,
+                ) {
+                    Ok(entry) => {
+                        self.reel_ui.user_templates = rona_files::load_user_templates(None);
+                        self.status_text = format!(
+                            "Template Reel '{}' disimpan ke pustaka",
+                            entry.package.manifest.name
+                        );
+                    }
+                    Err(e) => {
+                        self.status_text = format!("Gagal menyimpan template Reel: {e}");
+                    }
+                }
+            }
+            ReelCommand::ApplyReelTemplate(pkg) => {
+                let mut new_root = pkg.root.clone();
+                new_root.id = Uuid::new_v4();
+                let mut defaults = std::collections::HashMap::new();
+                for inp in &new_root.inputs {
+                    defaults.insert(inp.key.clone(), inp.default_value.clone());
+                }
+                self.workspace.root = new_root;
+                self.workspace.input_values = defaults;
+                self.workspace.bundled_assets = pkg.assets.clone();
+                self.workspace.current_time = 0.0;
+                self.workspace.is_playing = false;
+                self.workspace.selected_clip_id = None;
+                self.reel_ui.selected_clip_ids.clear();
+                self.reel_ui.monitor_gizmo_active = false;
+                self.reel_ui.mask_gizmo_active = false;
+                self.reel_project_path = None;
+                self.workspace.recalculate_duration();
+                self.render_current_frame(ctx, 0.0);
+                self.status_text = format!("Template '{}' diterapkan", pkg.manifest.name);
+            }
             ReelCommand::DeleteUserTemplate(path) => {
                 match rona_files::delete_user_template(&path) {
                     Ok(()) => {
@@ -1698,6 +1750,7 @@ impl RonaApp {
                                 kind,
                                 mode,
                                 feather: feather.max(0.0),
+                                keep_mask_visible: false,
                             });
                         }
                     }

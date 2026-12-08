@@ -33,10 +33,10 @@ impl FormaInspectorTab {
 
     fn icon(self) -> Icon {
         match self {
-            Self::Teks => Icon::Type,
-            Self::Dasar => Icon::SlidersHorizontal,
+            Self::Teks => Icon::Text,
+            Self::Dasar => Icon::Basic,
             Self::Adjust => Icon::Palette,
-            Self::Properti => Icon::Info,
+            Self::Properti => Icon::Properties,
         }
     }
 }
@@ -45,6 +45,9 @@ pub fn panel_title_for_selection(workspace: &FormaWorkspace) -> &'static str {
     let Some(layer) = workspace.selected_layer() else {
         return "Halaman";
     };
+    if layer.kind == rona_core::RonaKind::Group || !layer.children.is_empty() {
+        return "Grup";
+    }
     match &layer.body {
         RonaBody::Text(_) => "Teks",
         RonaBody::Image { .. } => "Gambar",
@@ -54,7 +57,7 @@ pub fn panel_title_for_selection(workspace: &FormaWorkspace) -> &'static str {
         | RonaBody::Polygon { .. } => "Bentuk",
         RonaBody::Path { .. } => "Path",
         RonaBody::ComponentRef { .. } => "Elemen",
-        _ => "Lapisan",
+        _ => "Objek",
     }
 }
 

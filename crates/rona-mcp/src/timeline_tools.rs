@@ -630,6 +630,7 @@ impl RonaMcpSession {
             kind,
             mode: MaskCombineMode::Add,
             feather,
+            keep_mask_visible: false,
         };
         node.style.masks = vec![spec];
 

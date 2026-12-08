@@ -120,7 +120,7 @@ fn show_visual_asset_picker(
                     let ic = match matched_item.map(|m| m.kind) {
                         Some(AssetKind::Video) => Icon::Film,
                         Some(AssetKind::Audio) => Icon::Music,
-                        _ => Icon::Scan,
+                        _ => Icon::Canvas,
                     };
                     let ic_rect =
                         egui::Rect::from_center_size(thumb_rect.center(), Vec2::splat(15.0));
@@ -185,7 +185,7 @@ fn show_visual_asset_picker(
                         outcome = Some(PickerOutcome::PasteClipboard);
                         is_open = false;
                     }
-                    if picker_icon_btn(ui, Icon::Folder, false, "Pilih file dari komputer")
+                    if picker_icon_btn(ui, Icon::Open, false, "Pilih file dari komputer")
                         .clicked()
                     {
                         outcome = Some(PickerOutcome::PickFile);
@@ -296,7 +296,7 @@ fn show_visual_asset_picker(
                                         th_rect.center(),
                                         Vec2::splat(15.0),
                                     );
-                                    Icon::Scan
+                                    Icon::Canvas
                                         .image(15.0, theme::MUTED_FOREGROUND)
                                         .paint_at(ui, ic_r);
                                 }

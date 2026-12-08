@@ -13,6 +13,7 @@ pub enum UserTemplateCategory {
     Subtitle,
     Adjustment,
     Element,
+    Reel,
 }
 
 impl UserTemplateCategory {
@@ -22,6 +23,7 @@ impl UserTemplateCategory {
             Self::Subtitle => "subtitle",
             Self::Adjustment => "adjustment",
             Self::Element => "element",
+            Self::Reel => "reel",
         }
     }
 
@@ -30,7 +32,13 @@ impl UserTemplateCategory {
     }
 
     pub fn all() -> &'static [Self] {
-        &[Self::Text, Self::Subtitle, Self::Adjustment, Self::Element]
+        &[
+            Self::Text,
+            Self::Subtitle,
+            Self::Adjustment,
+            Self::Element,
+            Self::Reel,
+        ]
     }
 }
 
@@ -141,6 +149,7 @@ pub fn load_user_templates_in(
             UserTemplateCategory::Subtitle => &UserTemplateCategory::Subtitle,
             UserTemplateCategory::Adjustment => &UserTemplateCategory::Adjustment,
             UserTemplateCategory::Element => &UserTemplateCategory::Element,
+            UserTemplateCategory::Reel => &UserTemplateCategory::Reel,
         }),
         None => UserTemplateCategory::all(),
     };
@@ -177,6 +186,61 @@ pub fn load_user_templates(category: Option<UserTemplateCategory>) -> Vec<UserTe
         return Vec::new();
     };
     load_user_templates_in(&base_dir, category)
+}
+
+/// Menyimpan seluruh proyek Reel (`root: &Rona`) sebagai template `.rona` siap pakai ulang di `templates/reel/`.
+pub fn save_reel_project_template(
+    name: &str,
+    root: &Rona,
+    input_values: &std::collections::HashMap<String, serde_json::Value>,
+    bundled_assets: &std::collections::HashMap<String, Vec<u8>>,
+) -> Result<UserTemplateEntry, RonaError> {
+    let base_dir = default_templates_dir().ok_or_else(|| {
+        RonaError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "Direktori template pengguna tidak tersedia",
+        ))
+    })?;
+    let clean_name = name.trim();
+    let final_name = if clean_name.is_empty() {
+        if root.name.trim().is_empty() {
+            "Template Reel"
+        } else {
+            root.name.trim()
+        }
+    } else {
+        clean_name
+    };
+    let cat_dir = base_dir.join(UserTemplateCategory::Reel.folder_name());
+    std::fs::create_dir_all(&cat_dir)?;
+
+    let mut save_root = root.clone();
+    save_root.name = final_name.to_string();
+    for inp in &mut save_root.inputs {
+        if let Some(v) = input_values.get(&inp.key) {
+            inp.default_value = v.clone();
+        }
+    }
+    let mut pkg = RonaPackage::new(save_root);
+    pkg.manifest.name = final_name.to_string();
+    pkg.manifest.targets = vec![RonaTarget::Reel];
+    pkg.manifest.duration = root.timing.duration;
+    if let Some(ref c) = root.canvas {
+        pkg.manifest.canvas = c.clone();
+    }
+    pkg.manifest.tags = vec!["user-template".to_string(), "reel".to_string()];
+    pkg.assets = bundled_assets.clone();
+
+    let slug = sanitize_slug(final_name);
+    let short_id = &pkg.manifest.id.to_string()[..8];
+    let path = cat_dir.join(format!("{slug}_{short_id}.rona"));
+    save_rona(&path, &pkg)?;
+
+    Ok(UserTemplateEntry {
+        category: UserTemplateCategory::Reel,
+        path,
+        package: pkg,
+    })
 }
 
 /// Menghapus berkas template `.rona` pengguna dari disk.

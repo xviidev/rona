@@ -189,8 +189,8 @@ fn compute_track_layouts(
             let kind = rona_reel::track_kind(track);
             let is_primary_video = primary_video_idx == Some(track_idx);
             let (icon, lane_h, stackable) = match kind {
-                TrackKind::Text => (Icon::Layers, 34.0_f32, true),
-                TrackKind::Adjustment => (Icon::Sparkles, 32.0_f32, true),
+                TrackKind::Text => (Icon::Text, 34.0_f32, true),
+                TrackKind::Adjustment => (Icon::Effect, 32.0_f32, true),
                 TrackKind::Video => (Icon::Film, if is_primary_video { 48.0 } else { 38.0 }, !is_primary_video),
                 TrackKind::Audio => (Icon::Music, 34.0_f32, true),
             };
@@ -333,7 +333,7 @@ pub fn show(
 
                     if icon_button(
                         ui,
-                        Icon::Trash,
+                        Icon::Delete,
                         false,
                         IconButtonSize::Medium,
                         "Hapus klip terpilih (Del)",
@@ -381,7 +381,7 @@ pub fn show(
                         };
                         icon_button(
                             ui,
-                            Icon::Spline,
+                            Icon::Curve,
                             can_ease && ui_state.keyframe_curve_mode,
                             IconButtonSize::Medium,
                             tip,
@@ -395,7 +395,7 @@ pub fn show(
                 ui.add_space(6.0);
                 if icon_button(
                     ui,
-                    Icon::Sparkles,
+                    Icon::Effect,
                     false,
                     IconButtonSize::Medium,
                     "Tambah Adjustment Layer di playhead",
@@ -512,7 +512,7 @@ pub fn show(
                     };
                     if icon_button(
                         ui,
-                        Icon::SquarePen,
+                        Icon::Edit,
                         in_group_edit,
                         IconButtonSize::Medium,
                         edit_tip,
@@ -816,7 +816,7 @@ pub fn show(
                         let base_x = h_rect.max.x - 6.0 - (btn_w * 2.0 + gap);
                         let base_y = row_y - btn_h * 0.5;
                         let vis_icon = if tl.kind == TrackKind::Audio {
-                            if tl.visible { Icon::Volume2 } else { Icon::VolumeX }
+                            if tl.visible { Icon::Audio } else { Icon::Mute }
                         } else if tl.visible {
                             Icon::Eye
                         } else {

@@ -329,7 +329,7 @@ pub fn show_mask_tab(
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if icon_button(
                                 ui,
-                                Icon::Trash,
+                                Icon::Delete,
                                 false,
                                 ButtonSize::Small,
                                 "Hapus mask ini",

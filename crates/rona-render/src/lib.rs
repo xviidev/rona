@@ -183,12 +183,14 @@ mod tests {
                 kind: MaskKind::Luminance,
                 mode: MaskCombineMode::Add,
                 feather: 6.0,
+                keep_mask_visible: false,
             },
             MaskSpec {
                 mask_node_id: Some(mask2_id),
                 kind: MaskKind::Alpha,
                 mode: MaskCombineMode::Subtract,
                 feather: 2.0,
+                keep_mask_visible: false,
             },
         ];
 
@@ -545,6 +547,7 @@ mod tests {
             kind: rona_core::MaskKind::Alpha,
             mode: rona_core::MaskCombineMode::Add,
             feather: 4.0,
+            keep_mask_visible: false,
         }];
         let root = rona_core::Rona::new(
             rona_core::RonaKind::Page,
@@ -619,6 +622,7 @@ mod tests {
             kind: rona_core::MaskKind::Alpha,
             mode: rona_core::MaskCombineMode::Add,
             feather: 4.0,
+            keep_mask_visible: false,
         }];
         let root = rona_core::Rona::new(
             rona_core::RonaKind::Page,
@@ -685,6 +689,7 @@ mod tests {
             kind: rona_core::MaskKind::Alpha,
             mode: rona_core::MaskCombineMode::Add,
             feather: 4.0,
+            keep_mask_visible: false,
         }];
         target
             .style
@@ -865,6 +870,7 @@ mod tests {
                     kind: rona_core::MaskKind::Alpha,
                     mode: rona_core::MaskCombineMode::Add,
                     feather,
+                    keep_mask_visible: false,
                 }];
                 let root = rona_core::Rona::new(rona_core::RonaKind::Page, "Root", rona_core::RonaBody::Empty)
                     .with_child(mask_node)

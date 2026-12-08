@@ -1,12 +1,5 @@
 ﻿use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum EditorMode {
-    Normal,
-    #[default]
-    Advanced,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTool {
     Launcher,
@@ -33,27 +26,23 @@ impl ActiveTool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DockSection {
     Templates,
-    Media,
-    Transition,
-    Elements,
+    Assets,
     Text,
-    Document,
-    Effects,
+    Brand,
     Script,
+    Data,
     Projects,
 }
 
 impl DockSection {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Templates => "Templat",
-            Self::Media => "Media",
-            Self::Transition => "Transisi",
-            Self::Elements => "Elemen",
+            Self::Templates => "Template",
+            Self::Assets => "Assets",
             Self::Text => "Teks",
-            Self::Document => "Dokumen",
-            Self::Effects => "Efek",
-            Self::Script => "Skrip",
+            Self::Brand => "Brand",
+            Self::Script => "Script",
+            Self::Data => "Data",
             Self::Projects => "Proyek",
         }
     }
@@ -79,7 +68,6 @@ pub struct MediaItemUi {
 }
 
 pub struct ReelUiState {
-    pub editor_mode: EditorMode,
     pub active_section: DockSection,
     pub tool_panel_open: bool,
     pub media_items: Vec<MediaItemUi>,
@@ -112,7 +100,6 @@ pub struct ReelUiState {
 impl Default for ReelUiState {
     fn default() -> Self {
         Self {
-            editor_mode: EditorMode::Advanced,
             active_section: DockSection::Templates,
             tool_panel_open: true,
             media_items: Vec::new(),
@@ -309,72 +296,37 @@ pub struct ReelActions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormaSection {
     Templates,
-    Content,
+    Layers,
     Assets,
     Text,
-    Shapes,
-    Layers,
-    Projects,
+    Brand,
     Script,
-    Export,
+    Data,
+    Projects,
 }
 
 impl FormaSection {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Templates => "Templat",
-            Self::Content => "Konten",
-            Self::Assets => "Aset",
+            Self::Templates => "Template",
+            Self::Layers => "Layer",
+            Self::Assets => "Assets",
             Self::Text => "Teks",
-            Self::Shapes => "Bentuk",
-            Self::Layers => "Lapisan",
+            Self::Brand => "Brand",
+            Self::Script => "Script",
+            Self::Data => "Data",
             Self::Projects => "Proyek",
-            Self::Script => "Skrip",
-            Self::Export => "Ekspor",
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum FormaCanvasTool {
-    #[default]
-    Select,
-    Pen,
-    NodeEdit,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct FormaPenNode {
-    /// Koordinat titik jangkar relatif terhadap pusat kanvas (px).
-    pub pos: [f32; 2],
-    /// Handle masuk (cubic Bezier) relatif terhadap `pos` — independen agar sudut lancip tidak meluruskan kurva sebelumnya.
-    pub handle_in: Option<[f32; 2]>,
-    /// Handle keluar (cubic Bezier) relatif terhadap `pos`.
-    pub handle_out: Option<[f32; 2]>,
-    /// Radius sudut per titik (ala Live Corners Illustrator) untuk titik sudut tajam.
-    pub corner_radius: f32,
-    /// Jika `true`, handle masuk dan handle keluar bergerak independen (sudut terpisah/asimetris).
-    pub broken_handles: bool,
-}
-
 pub struct FormaUiState {
-    pub editor_mode: EditorMode,
     pub active_section: FormaSection,
     pub panel_open: bool,
+    pub export_panel_open: bool,
     pub canvas_zoom: f32,
     pub canvas_pan: egui::Vec2,
     pub show_grid: bool,
-    pub active_tool: FormaCanvasTool,
-    pub pen_nodes: Vec<FormaPenNode>,
-    pub pen_redo_nodes: Vec<FormaPenNode>,
-    pub pen_sharp_mode: bool,
-    /// Sedang menahan drag pada titik awal untuk mengatur kurva penutup path sebelum dilepas.
-    pub pen_closing_drag: bool,
-    /// ID layer yang sedang diedit titik/kurvanya dalam mode `NodeEdit`.
-    pub node_edit_layer_id: Option<Uuid>,
-    pub node_edit_nodes: Vec<FormaPenNode>,
-    pub node_edit_closed: bool,
-    pub node_edit_selected: Vec<usize>,
     pub export_settings: rona_forma::FormaExportSettings,
     pub script_docs_open: bool,
 }
@@ -382,21 +334,12 @@ pub struct FormaUiState {
 impl Default for FormaUiState {
     fn default() -> Self {
         Self {
-            editor_mode: EditorMode::Advanced,
             active_section: FormaSection::Templates,
             panel_open: true,
+            export_panel_open: false,
             canvas_zoom: 1.0,
             canvas_pan: egui::Vec2::ZERO,
             show_grid: false,
-            active_tool: FormaCanvasTool::Select,
-            pen_nodes: Vec::new(),
-            pen_redo_nodes: Vec::new(),
-            pen_sharp_mode: false,
-            pen_closing_drag: false,
-            node_edit_layer_id: None,
-            node_edit_nodes: Vec::new(),
-            node_edit_closed: true,
-            node_edit_selected: Vec::new(),
             export_settings: rona_forma::FormaExportSettings::default(),
             script_docs_open: false,
         }
@@ -435,12 +378,19 @@ pub struct FormaActions {
     pub add_image: Option<Uuid>,
     pub add_element: Option<Uuid>,
     pub select_layer: Option<Uuid>,
+    pub toggle_select_layer: Option<Uuid>,
+    pub select_layers: Option<Vec<Uuid>>,
     pub deselect_layer: bool,
     pub move_layer_pos: Option<(Uuid, f32, f32)>,
     pub resize_layer: Option<(Uuid, f32, f32)>,
+    /// Batch transformasi multi-seleksi: `(id, x, y, scale_x, scale_y, rotation_deg)`
+    pub transform_layers_batch: Option<Vec<(Uuid, f32, f32, f32, f32, f32)>>,
     pub duplicate_layer: Option<Uuid>,
+    pub duplicate_layers: Option<Vec<Uuid>>,
+    pub group_layers: Option<Vec<Uuid>>,
     pub ungroup_layer: Option<Uuid>,
     pub delete_layer: Option<Uuid>,
+    pub delete_layers: Option<Vec<Uuid>>,
     pub reorder_layer: Option<(Uuid, isize)>,
     pub toggle_layer_visible: Option<Uuid>,
     /// `(layer_id, fill_hex, opacity, rot_deg, corner_radius, stroke_opt)`
@@ -478,6 +428,7 @@ pub struct FormaActions {
     pub set_layer_masks: Option<(Uuid, bool, Vec<rona_core::MaskSpec>)>,
     /// Toggle Clipping Mask 1-klik dengan layer tepat di bawahnya.
     pub toggle_clipping_mask: Option<Uuid>,
+    pub mask_layers: Option<Vec<Uuid>>,
     /// `(layer_id, width_opt, height_opt)` — mengubah dimensi geometri nyata layer.
     pub set_layer_geometry_size: Option<(Uuid, Option<f32>, Option<f32>)>,
     /// `(layer_id, svg_d, cx, cy, w, h)` — memperbarui path hasil edit titik/kurva (atau konversi shape -> path).

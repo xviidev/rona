@@ -224,6 +224,7 @@ pub(crate) fn build_element_package(
     manifest.schema_version = BUILTIN_RONA_VERSION;
     manifest.description = description.to_string();
     manifest.category = "Logo".to_string();
+    manifest.tags = vec!["brand".to_string(), "logo".to_string()];
 
     RonaPackage {
         manifest,

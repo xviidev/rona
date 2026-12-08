@@ -143,48 +143,6 @@ fn handle_reel_shortcuts(
     }
 }
 
-fn editor_mode_switch(ui: &mut egui::Ui, mode: &mut crate::state::EditorMode) -> bool {
-    let mut changed = false;
-    egui::Frame::NONE
-        .fill(theme::INPUT)
-        .stroke(egui::Stroke::new(1.0, theme::BORDER))
-        .corner_radius(egui::CornerRadius::same(theme::RADIUS_SM))
-        .inner_margin(egui::Margin::same(2))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                for (target, lbl) in [
-                    (crate::state::EditorMode::Normal, "Normal"),
-                    (crate::state::EditorMode::Advanced, "Advanced"),
-                ] {
-                    let active = *mode == target;
-                    let resp = ui.add(
-                        egui::Button::new(
-                            egui::RichText::new(lbl).size(11.0).color(if active {
-                                theme::FOREGROUND
-                            } else {
-                                theme::MUTED_FOREGROUND
-                            }),
-                        )
-                        .fill(if active {
-                            theme::CARD_HOVER
-                        } else {
-                            egui::Color32::TRANSPARENT
-                        })
-                        .stroke(egui::Stroke::NONE)
-                        .corner_radius(egui::CornerRadius::same(4))
-                        .min_size(egui::Vec2::new(58.0, 22.0)),
-                    );
-                    if resp.clicked() && !active {
-                        *mode = target;
-                        changed = true;
-                    }
-                }
-            });
-        });
-    changed
-}
-
 pub fn show(
     ui: &mut egui::Ui,
     _project_title: &str,
@@ -239,24 +197,41 @@ pub fn show(
     // 3. Timeline penuh di bagian bawah (sebelum Right Panel agar Right Panel berhenti di atas Timeline)
     let max_tl_h = timeline::content_height(ui.ctx(), ui_state, workspace).max(160.0);
     let default_tl_h = max_tl_h.min(220.0);
-    if ui_state.editor_mode == crate::state::EditorMode::Advanced {
-        let tl_resp = egui::Panel::bottom("reel_timeline")
-            .default_size(default_tl_h)
-            .size_range(130.0..=max_tl_h)
-            .resizable(true)
-            .show_separator_line(false)
-            .frame(egui::Frame::NONE.fill(theme::SIDEBAR).inner_margin(Margin::same(0)))
-            .show(ui, |ui| {
-                timeline::show(ui, ui_state, workspace, &mut actions);
-            });
-        theme::draw_panel_border(ui.ctx(), &tl_resp.response, theme::EdgeSide::Top);
-
-        // 4. Right Inspector Panel (berhenti tepat di atas bar timeline, judul sesuai tipe bar aktif)
-        let inspector_title = panels::clip::panel_title_for_selection(workspace, ui_state);
-        panel_right(ui, "reel_inspector_panel", inspector_title, 300.0, |ui| {
-            panels::clip::show(ui, ui_state, workspace, &mut actions);
+    let tl_resp = egui::Panel::bottom("reel_timeline")
+        .default_size(default_tl_h)
+        .size_range(130.0..=max_tl_h)
+        .resizable(true)
+        .show_separator_line(false)
+        .frame(egui::Frame::NONE.fill(theme::SIDEBAR).inner_margin(Margin::same(0)))
+        .show(ui, |ui| {
+            timeline::show(ui, ui_state, workspace, &mut actions);
         });
-    }
+    theme::draw_panel_border(ui.ctx(), &tl_resp.response, theme::EdgeSide::Top);
+
+    // 4. Right Panel kontekstual: Ekspor, Transisi terpadu (daftar + kontrol footer), atau Inspector Klip/Dokumen
+    let selected_is_transition = workspace
+        .selected_clip_id
+        .and_then(|id| workspace.find_clip(id))
+        .is_some_and(|(_, c)| matches!(c.body, rona_core::RonaBody::Transition { .. }));
+    let show_transition_panel = !ui_state.export_modal_open
+        && !ui_state.keyframe_curve_mode
+        && (selected_is_transition || ui_state.transition_boundary.is_some());
+    let inspector_title = if ui_state.export_modal_open {
+        "Ekspor"
+    } else if show_transition_panel {
+        "Transisi"
+    } else {
+        panels::clip::panel_title_for_selection(workspace, ui_state)
+    };
+    panel_right(ui, "reel_inspector_panel", inspector_title, 300.0, |ui| {
+        if ui_state.export_modal_open {
+            panels::export::show_panel(ui, ui_state, workspace, is_exporting, &mut actions);
+        } else if show_transition_panel {
+            panels::transition::show(ui, ui_state.transition_boundary.is_some(), workspace, &mut actions);
+        } else {
+            panels::clip::show(ui, ui_state, workspace, &mut actions);
+        }
+    });
 
     // 5. Center Monitor
     egui::CentralPanel::default()
@@ -277,8 +252,6 @@ pub fn show(
             );
         });
 
-    // 6. Pop-up / Modal Ekspor Video (opsi ekspor + loading tipis + tombol Batal)
-    panels::export::show_modal(ui.ctx(), ui_state, workspace, is_exporting, &mut actions);
 
     actions
 }

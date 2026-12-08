@@ -396,6 +396,7 @@ impl RonaMcpSession {
                 kind,
                 mode,
                 feather,
+                keep_mask_visible: false,
             }
         };
 

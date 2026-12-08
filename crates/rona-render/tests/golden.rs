@@ -583,6 +583,7 @@ fn golden_06_masks_alpha_inverted_luminance_feathered() {
         kind: MaskKind::Alpha,
         mode: MaskCombineMode::Add,
         feather: 0.0,
+        keep_mask_visible: false,
     });
     let alpha_target = Rona::new(
         RonaKind::Element,
@@ -620,6 +621,7 @@ fn golden_06_masks_alpha_inverted_luminance_feathered() {
         kind: MaskKind::InvertedAlpha,
         mode: MaskCombineMode::Add,
         feather: 0.0,
+        keep_mask_visible: false,
     });
     let inv_target = Rona::new(
         RonaKind::Element,
@@ -672,6 +674,7 @@ fn golden_06_masks_alpha_inverted_luminance_feathered() {
         kind: MaskKind::Luminance,
         mode: MaskCombineMode::Add,
         feather: 6.0,
+        keep_mask_visible: false,
     });
     let lum_target = Rona::new(
         RonaKind::Element,
@@ -1164,6 +1167,7 @@ fn golden_12_mask_feather_keyframe_animation() {
         kind: MaskKind::Alpha,
         mode: MaskCombineMode::Add,
         feather: 0.0,
+        keep_mask_visible: false,
     });
 
     let target = Rona::new(

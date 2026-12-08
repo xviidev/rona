@@ -983,7 +983,7 @@ pub fn show_script_panel(
                     ui.spacing_mut().item_spacing.x = 4.0;
                     if icon_button(
                         ui,
-                        Icon::HelpCircle,
+                        Icon::Help,
                         *docs_open,
                         ButtonSize::Small,
                         "Dokumentasi Rona Mini DSL",
@@ -1260,7 +1260,7 @@ pub fn show_script_panel(
                     if console_state.ran {
                         if icon_button(
                             ui,
-                            Icon::Trash,
+                            Icon::Delete,
                             false,
                             ButtonSize::Small,
                             "Bersihkan konsol",
@@ -1272,7 +1272,7 @@ pub fn show_script_panel(
                     }
                     if icon_button(
                         ui,
-                        Icon::Info,
+                        Icon::Properties,
                         console_adv,
                         ButtonSize::Small,
                         "Log lanjutan (variabel & status node)",

@@ -270,6 +270,7 @@ impl rona_render::FrameProvider for MonitorPreviewFrameProvider {
 #[derive(Default, Clone, Copy)]
 struct CanvasDragState {
     active_clip: Option<(usize, uuid::Uuid)>,
+    is_panning: bool,
     is_resize: bool,
     resize_axis: u8, // 0 = uniform corner, 1 = left/right (scale_x), 2 = top/bottom (scale_y)
     is_rotate: bool,
@@ -359,28 +360,26 @@ pub fn show(
         ui_state.mask_gizmo_active = false;
     }
 
-    // Geser area kerja saat mouse klik kiri ditahan di luar kanvas (atau drag tengah)
-    let pan_resp = ui.interact(
-        viewport_rect,
-        ui.scope_id().with("preview_viewport_pan"),
-        egui::Sense::click_and_drag(),
-    );
-    if pan_resp.clicked() {
-        ui_state.monitor_gizmo_active = false;
-        ui_state.mask_gizmo_active = false;
-        actions.deselect_clip = true;
-    }
-    if pan_resp.dragged() {
-        ui_state.preview_pan += pan_resp.drag_delta();
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-    } else if ui.rect_contains_pointer(viewport_rect)
+    // Geser area kerja saat drag tengah atau saat pemutaran berlangsung
+    if ui.rect_contains_pointer(viewport_rect)
         && ui.input(|i| i.pointer.middle_down())
         && ui_state.preview_zoom > 1.0
     {
         ui_state.preview_pan += ui.input(|i| i.pointer.delta());
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-    } else if pan_resp.hovered() && ui_state.preview_zoom > 1.0 {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    }
+    if workspace.is_playing {
+        let pan_resp = ui.interact(
+            viewport_rect,
+            ui.scope_id().with("preview_viewport_pan"),
+            egui::Sense::click_and_drag(),
+        );
+        if pan_resp.dragged() {
+            ui_state.preview_pan += pan_resp.drag_delta();
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if pan_resp.hovered() && ui_state.preview_zoom > 1.0 {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
     }
 
     let zoom = ui_state.preview_zoom.clamp(0.25, 5.0);
@@ -684,6 +683,7 @@ pub fn show(
             handle_live_canvas_controller(
                 ui,
                 &gizmo_painter,
+                viewport_rect,
                 full_canvas_rect,
                 workspace,
                 ui_state,
@@ -802,7 +802,7 @@ pub fn show(
                             let fs_icon = if ui_state.preview_fullscreen {
                                 Icon::Minimize
                             } else {
-                                Icon::Scan
+                                Icon::Canvas
                             };
                             if icon_button(
                                 ui,
@@ -835,6 +835,7 @@ fn format_timecode(secs: f64) -> String {
 fn handle_live_canvas_controller(
     ui: &mut egui::Ui,
     painter: &egui::Painter,
+    viewport_rect: egui::Rect,
     canvas_rect: egui::Rect,
     workspace: &ReelWorkspace,
     ui_state: &mut ReelUiState,
@@ -860,7 +861,7 @@ fn handle_live_canvas_controller(
             .copied()
     });
 
-    let resp = ui.interact(canvas_rect, drag_id, egui::Sense::click_and_drag());
+    let resp = ui.interact(viewport_rect, drag_id, egui::Sense::click_and_drag());
     let hover_pos = resp.hover_pos();
     let doc_canvas = workspace.root.canvas.as_ref();
     let doc_w = doc_canvas.map(|c| c.width.max(1) as f32).unwrap_or(1080.0);
@@ -915,6 +916,7 @@ fn handle_live_canvas_controller(
                     let ang = (pos.y - bbox.center().y).atan2(pos.x - bbox.center().x);
                     drag_state = CanvasDragState {
                         active_clip: Some((t_idx, cid)),
+                        is_panning: false,
                         is_resize: false,
                         resize_axis: 0,
                         is_rotate: true,
@@ -958,6 +960,7 @@ fn handle_live_canvas_controller(
                 if let Some(pos) = gz.resize_resp.interact_pointer_pos() {
                     drag_state = CanvasDragState {
                         active_clip: Some((t_idx, cid)),
+                        is_panning: false,
                         is_resize: true,
                         resize_axis: 0,
                         is_rotate: false,
@@ -1011,6 +1014,7 @@ fn handle_live_canvas_controller(
                         .max(8.0);
                         drag_state = CanvasDragState {
                             active_clip: Some((t_idx, cid)),
+                            is_panning: false,
                             is_resize: true,
                             resize_axis: axis,
                             is_rotate: false,
@@ -1183,6 +1187,7 @@ fn handle_live_canvas_controller(
                 ui_state.mask_gizmo_active = false;
                 drag_state = CanvasDragState {
                     active_clip: Some((t_idx, cid)),
+                    is_panning: false,
                     is_resize: false,
                     resize_axis: 0,
                     is_rotate: false,
@@ -1195,6 +1200,11 @@ fn handle_live_canvas_controller(
                     start_angle: 0.0,
                     anchor_center: bbox.center(),
                     start_dist: 1.0,
+                };
+            } else {
+                drag_state = CanvasDragState {
+                    is_panning: true,
+                    ..Default::default()
                 };
             }
         }
@@ -1221,7 +1231,12 @@ fn handle_live_canvas_controller(
     }
 
     if resp.dragged() {
-        if let Some((t_idx, cid)) = drag_state.active_clip {
+        if drag_state.is_panning {
+            if ui_state.preview_zoom > 1.0 {
+                ui_state.preview_pan += resp.drag_delta();
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
+        } else if let Some((t_idx, cid)) = drag_state.active_clip {
             if !drag_state.is_resize && !drag_state.is_rotate {
                 if let (Some(origin), Some(cur)) = (
                     ui.input(|i| i.pointer.press_origin()),
@@ -1270,6 +1285,7 @@ fn handle_live_canvas_controller(
 
     if resp.drag_stopped() {
         drag_state.active_clip = None;
+        drag_state.is_panning = false;
         drag_state.is_resize = false;
         drag_state.is_rotate = false;
     }
@@ -1870,6 +1886,7 @@ mod unified_gizmo_tests {
             kind: rona_core::MaskKind::Alpha,
             mode: rona_core::MaskCombineMode::default(),
             feather: 0.0,
+            keep_mask_visible: false,
         });
         let cid = clip.id;
         ws.root.children[1].children.push(clip);
