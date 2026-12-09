@@ -146,7 +146,7 @@ pub(super) fn show(
             .unwrap_or_else(|| clip.name.trim_start_matches("[Sub] ").to_string())
     });
     ui.label(
-        egui::RichText::new("Simpan ke Pustaka (.rona)")
+        egui::RichText::new("Simpan ke Pustaka")
             .size(11.0)
             .color(theme::MUTED_FOREGROUND),
     );

@@ -82,11 +82,11 @@ impl RonaApp {
             }
             ReelCommand::RefreshElements => {
                 self.reel_ui.elements = rona_files::load_all_elements();
-                self.status_text = format!("{} elemen .rona dimuat", self.reel_ui.elements.len());
+                self.status_text = format!("{} elemen dimuat", self.reel_ui.elements.len());
             }
             ReelCommand::ImportElementRnef => {
                 if let Some(files) = rfd::FileDialog::new()
-                    .set_title("Pilih File Elemen Rona (.rona)")
+                    .set_title("Pilih File Elemen")
                     .add_filter("Rona File", &["rona"])
                     .pick_files()
                 {
@@ -99,7 +99,7 @@ impl RonaApp {
                         }
                     }
                     self.reel_ui.elements = rona_files::load_all_elements();
-                    self.status_text = format!("{} elemen .rona tersedia", self.reel_ui.elements.len());
+                    self.status_text = format!("{} elemen tersedia", self.reel_ui.elements.len());
                 }
             }
             ReelCommand::AddElement(el_id) => {
@@ -1328,7 +1328,7 @@ impl RonaApp {
             ReelCommand::OpenProjectRonaDialog => {
                 let default_dir = rona_core::default_rona_dir();
                 if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Buka Proyek Rona (.rona)")
+                    .set_title("Buka Proyek")
                     .set_directory(&default_dir)
                     .add_filter("Rona Project", &["rona"])
                     .pick_file()
@@ -1569,12 +1569,12 @@ impl RonaApp {
                         Ok(entry) => {
                             self.reel_ui.user_templates = rona_files::load_user_templates(None);
                             self.status_text = format!(
-                                "Template '{}' disimpan ke pustaka .rona",
+                                "Template '{}' disimpan ke pustaka",
                                 entry.package.manifest.name
                             );
                         }
                         Err(e) => {
-                            self.status_text = format!("Gagal menyimpan template .rona: {e}");
+                            self.status_text = format!("Gagal menyimpan template: {e}");
                         }
                     }
                 }
@@ -1633,7 +1633,7 @@ impl RonaApp {
             ReelCommand::RefreshUserTemplates => {
                 self.reel_ui.user_templates = rona_files::load_user_templates(None);
                 self.status_text = format!(
-                    "{} template .rona pengguna dimuat",
+                    "{} template pengguna dimuat",
                     self.reel_ui.user_templates.len()
                 );
             }

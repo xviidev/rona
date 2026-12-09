@@ -1,4 +1,4 @@
-use crate::components::button::full_width_button;
+use crate::components::button::{full_width_button, icon_button_bg, ButtonSize};
 use crate::components::card::media_list_card;
 use crate::components::icons::Icon;
 use crate::components::input::switch_row;
@@ -20,16 +20,22 @@ pub fn show(ui: &mut egui::Ui, ui_state: &mut ReelUiState, actions: &mut ReelAct
 
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                let paste_w = 36.0;
-                let main_w = (ui.available_width() - paste_w - 6.0).max(80.0);
-                if full_width_button(ui, Some(Icon::Export), "Impor Media", true, main_w, 34.0)
+                let (btn_h, _) = ButtonSize::Medium.square_dimensions();
+                let main_w = (ui.available_width() - btn_h - 6.0).max(100.0);
+                if full_width_button(ui, Some(Icon::Import), "Impor Media", true, main_w, btn_h)
                     .clicked()
                 {
                     actions.import_media = true;
                 }
-                if full_width_button(ui, Some(Icon::Copy), "", false, paste_w, 34.0)
-                    .on_hover_text("Tempel gambar atau path media dari clipboard")
-                    .clicked()
+                if icon_button_bg(
+                    ui,
+                    Icon::Paste,
+                    false,
+                    ButtonSize::Medium,
+                    theme::CONTROL_BG,
+                    "Tempel gambar atau path media dari clipboard",
+                )
+                .clicked()
                 {
                     actions.paste_media = true;
                 }
@@ -47,8 +53,8 @@ pub fn show(ui: &mut egui::Ui, ui_state: &mut ReelUiState, actions: &mut ReelAct
         |ui| {
             for (target, icon, label) in [
                 (MediaFilter::All, None, "Semua"),
-                (MediaFilter::Video, Some(Icon::Film), "Video"),
-                (MediaFilter::Image, Some(Icon::Canvas), "Foto"),
+                (MediaFilter::Video, Some(Icon::Video), "Video"),
+                (MediaFilter::Image, Some(Icon::Image), "Foto"),
                 (MediaFilter::Audio, Some(Icon::Music), "Audio"),
             ] {
                 let enabled = !(overlay_for_tabs && target == MediaFilter::Audio);
@@ -100,8 +106,8 @@ pub fn show(ui: &mut egui::Ui, ui_state: &mut ReelUiState, actions: &mut ReelAct
             shown += 1;
 
             let fallback_icon = match item.kind {
-                rona_core::AssetKind::Video => Icon::Film,
-                rona_core::AssetKind::Image => Icon::Canvas,
+                rona_core::AssetKind::Video => Icon::Video,
+                rona_core::AssetKind::Image => Icon::Image,
                 rona_core::AssetKind::Audio => Icon::Music,
                 _ => Icon::Open,
             };

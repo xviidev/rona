@@ -537,7 +537,7 @@ fn collect_completions(
             ("audio", "Audio Klip"),
             ("shader_effect", "Efek Shader WGSL"),
             ("adjustment", "Adjustment Layer"),
-            ("component_ref", "Elemen .rona"),
+            ("component_ref", "Elemen"),
         ]
         .iter()
         .filter(|(k, _)| low.is_empty() || k.starts_with(&low))
@@ -559,7 +559,7 @@ fn collect_completions(
             ("image", "Filter media gambar"),
             ("audio", "Filter media audio"),
             ("font", "Filter aset font"),
-            ("element", "Filter elemen .rona"),
+            ("element", "Filter elemen"),
         ]
         .iter()
         .filter(|(k, _)| low.is_empty() || k.starts_with(&low))

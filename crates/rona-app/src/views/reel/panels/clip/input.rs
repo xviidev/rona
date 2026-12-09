@@ -29,7 +29,7 @@ pub(super) fn show(
             ui,
             avail_w,
             "Elemen Tidak Ditemukan",
-            Some("Paket .rona untuk elemen ini tidak tersedia di folder elemen."),
+            Some("Paket untuk elemen ini tidak tersedia di folder elemen."),
         );
         return;
     };
@@ -45,12 +45,12 @@ pub(super) fn show(
             ui,
             avail_w,
             "Tidak Ada Input",
-            Some("Elemen .rona ini tidak mendefinisikan input kustom."),
+            Some("Elemen ini tidak mendefinisikan input kustom."),
         );
         return;
     }
 
-    panel_section(ui, (clip.id, "sec_elem_params"), "Input Elemen (.rona)", true, |_| {}, |ui| {
+    panel_section(ui, (clip.id, "sec_elem_params"), "Input Elemen", true, |_| {}, |ui| {
         for param in &elem_inputs {
             let cur_val = input_overrides
                 .get(&param.key)

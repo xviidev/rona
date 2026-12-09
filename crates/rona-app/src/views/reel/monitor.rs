@@ -802,7 +802,7 @@ pub fn show(
                             let fs_icon = if ui_state.preview_fullscreen {
                                 Icon::Minimize
                             } else {
-                                Icon::Canvas
+                                Icon::Maximize
                             };
                             if icon_button(
                                 ui,

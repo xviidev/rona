@@ -191,7 +191,7 @@ pub fn show_settings(
     panel_content(ui, "document_panel_scroll", |ui, _avail_w| {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
 
-        panel_section(ui, "doc_sec_identity", "Identitas Dokumen (.rona)", true, |_| {}, |ui| {
+        panel_section(ui, "doc_sec_identity", "Identitas Dokumen", true, |_| {}, |ui| {
             ui.label(
                 RichText::new("Nama Proyek")
                     .size(11.0)

@@ -17,7 +17,7 @@ fn layer_kind_label(layer: &Rona) -> &'static str {
         RonaBody::Ellipse { .. } => "Elips",
         RonaBody::Polygon { .. } => "Poligon",
         RonaBody::Path { .. } => "Path Vektor",
-        RonaBody::ComponentRef { .. } => "Elemen .rona",
+        RonaBody::ComponentRef { .. } => "Elemen",
         _ => "Lapisan",
     }
 }

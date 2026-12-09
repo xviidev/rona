@@ -1,9 +1,8 @@
 use crate::components::button::full_width_button;
-use crate::components::card::list_row_card;
+use crate::components::card::{element_preview_texture, media_list_card};
 use crate::components::icons::Icon;
 use crate::components::panel::{empty_state, panel_content, panel_header, panel_tab, panel_tabs};
 use crate::state::{ReelActions, ReelUiState};
-use crate::theme;
 use crate::views::forma::panels::brand::is_brand_package;
 use crate::views::reel::panels::{clip, media};
 use rona_core::{RonaPackage, RonaTarget};
@@ -19,10 +18,10 @@ pub fn show(
     let mut tab = ui.ctx().data(|d| d.get_temp::<usize>(tab_id).unwrap_or(0));
 
     panel_tabs(ui, "reel_assets_tabs", |ui| {
-        if panel_tab(ui, Some(Icon::Film), "Media", tab == 0) {
+        if panel_tab(ui, Some(Icon::Media), "Media", tab == 0) {
             tab = 0;
         }
-        if panel_tab(ui, Some(Icon::Assets), "Elemen", tab == 1) {
+        if panel_tab(ui, Some(Icon::Element), "Elemen", tab == 1) {
             tab = 1;
         }
         if panel_tab(ui, Some(Icon::Effect), "Efek", tab == 2) {
@@ -44,7 +43,7 @@ pub fn show(
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
                     let w = ui.available_width();
-                    if full_width_button(ui, Some(Icon::Export), "Impor .rona", true, w, 30.0)
+                    if full_width_button(ui, Some(Icon::Import), "Impor Elemen", true, w, 30.0)
                         .clicked()
                     {
                         actions.import_element_rnef = true;
@@ -78,32 +77,28 @@ pub fn show(
                     .collect();
 
                 if items.is_empty() {
-                    empty_state(
-                        ui,
-                        avail_w,
-                        "Belum Ada Elemen Non-Brand",
-                        Some("Elemen .rona untuk Reel (selain yang bertag 'brand') akan tampil di sini."),
-                    );
+                    empty_state(ui, avail_w, "Belum Ada Elemen", None);
                     return;
                 }
 
                 ui.spacing_mut().item_spacing.y = 6.0;
-                let row_w = (avail_w - 4.0).max(160.0);
                 for el in items {
                     let m = &el.manifest;
-                    let meta = format!("{} · .rona", m.category);
-                    if list_row_card(
+                    let thumb = element_preview_texture(ui.ctx(), el);
+                    let res = media_list_card(
                         ui,
-                        row_w,
-                        56.0,
-                        Icon::Assets,
-                        theme::REEL_INK,
-                        theme::REEL_SURFACE,
+                        ("reel_el", m.id),
+                        avail_w,
+                        false,
+                        thumb.as_ref(),
+                        Icon::Element,
                         &m.name,
-                        &meta,
-                        Some(Icon::Plus),
-                        Some(&m.description),
-                    ) {
+                        &m.category,
+                        "Tambahkan ke timeline",
+                        None,
+                        false,
+                    );
+                    if res.clicked || res.add_clicked {
                         actions.add_element_id = Some(m.id);
                     }
                 }

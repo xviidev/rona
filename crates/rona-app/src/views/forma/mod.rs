@@ -3,7 +3,7 @@ pub mod dock;
 pub mod inspector;
 pub mod panels;
 
-use crate::components::button::{icon_button, icon_text_button, symbol_button, ButtonSize, IconButtonSize};
+use crate::components::button::{icon_text_button, symbol_button, ButtonSize};
 use crate::components::header::editor_header;
 use crate::components::icons::Icon;
 use crate::components::panel::{panel, panel_right};
@@ -11,7 +11,7 @@ use crate::state::{FormaActions, FormaUiState, MediaItemUi};
 use crate::theme;
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke};
 use rona_core::RonaPackage;
-use rona_forma::{page_spec, FormaWorkspace};
+use rona_forma::FormaWorkspace;
 
 /// Tangani shortcut keyboard editor grafis untuk ruang kerja Forma.
 /// Dipanggil hanya saat tidak ada field teks `egui` yang sedang aktif.
@@ -50,7 +50,7 @@ fn handle_forma_shortcuts(
         let alt = i.modifiers.alt;
         let shift = i.modifiers.shift;
         let no_cmd_alt = !cmd && !alt;
-        let bare = !cmd && !alt && !shift;
+        let _bare = !cmd && !alt && !shift;
 
         (
             cmd && !shift && !alt && i.key_pressed(egui::Key::Z),
@@ -70,8 +70,10 @@ fn handle_forma_shortcuts(
             no_cmd_alt && i.key_pressed(egui::Key::ArrowRight),
             no_cmd_alt && i.key_pressed(egui::Key::ArrowUp),
             no_cmd_alt && i.key_pressed(egui::Key::ArrowDown),
-            no_cmd_alt && i.key_pressed(egui::Key::OpenBracket),
-            no_cmd_alt && i.key_pressed(egui::Key::CloseBracket),
+            (!alt && i.key_pressed(egui::Key::OpenBracket))
+                || (cmd && !alt && i.key_pressed(egui::Key::ArrowDown)),
+            (!alt && i.key_pressed(egui::Key::CloseBracket))
+                || (cmd && !alt && i.key_pressed(egui::Key::ArrowUp)),
             shift,
         )
     });
@@ -183,10 +185,12 @@ fn handle_forma_shortcuts(
                 actions.duplicate_layer = Some(lid);
             }
             if order_down {
-                actions.reorder_layer = Some((lid, -1));
+                let delta = if shift_held { -10_000 } else { -1 };
+                actions.reorder_layer = Some((lid, delta));
             }
             if order_up {
-                actions.reorder_layer = Some((lid, 1));
+                let delta = if shift_held { 10_000 } else { 1 };
+                actions.reorder_layer = Some((lid, delta));
             }
             let step = if shift_held { 10.0 } else { 1.0 };
             let mut dx = 0.0_f32;
@@ -224,11 +228,8 @@ pub fn show(
 
     handle_forma_shortcuts(ui, ui_state, workspace, &mut actions);
 
-    // 1. Header Commandbar (seragam dengan Reel lewat components::header::editor_header)
-    let size_badge = workspace.active_page().map(|page| {
-        let (pw, ph, _) = page_spec(page);
-        format!("{}×{}", pw, ph)
-    });
+    // 1. Header Commandbar ringkas (seragam dengan Reel lewat components::header::editor_header)
+    let _ = status_text;
     let can_undo = workspace.can_undo();
     let can_redo = workspace.can_redo();
     let undo_tooltip = workspace
@@ -239,12 +240,11 @@ pub fn show(
         .redo_label()
         .map(|lbl| format!("Ulangi: {lbl} (Ctrl+Y)"))
         .unwrap_or_else(|| "Ulangi (Ctrl+Y)".to_string());
-    let export_btn_lbl = "Ekspor";
     editor_header(
         ui,
         "forma_header",
+        Icon::Forma,
         "Forma",
-        size_badge.as_deref(),
         &mut actions.go_home,
         |ui| {
             ui.add_space(4.0);
@@ -260,40 +260,8 @@ pub fn show(
             });
         },
         |ui| {
-            if icon_text_button(ui, Icon::Export, export_btn_lbl, true, ButtonSize::Medium)
-                .clicked()
-            {
+            if icon_text_button(ui, Icon::Export, "Ekspor", true, ButtonSize::Medium).clicked() {
                 ui_state.export_panel_open = !ui_state.export_panel_open;
-            }
-            if icon_button(
-                ui,
-                Icon::Save,
-                false,
-                IconButtonSize::Medium,
-                "Simpan proyek (.rona)",
-            )
-            .clicked()
-            {
-                actions.save_rona = true;
-            }
-            if icon_button(
-                ui,
-                Icon::Open,
-                false,
-                IconButtonSize::Medium,
-                "Buka proyek (.rona)",
-            )
-            .clicked()
-            {
-                actions.open_rona = true;
-            }
-            if !status_text.is_empty() {
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(status_text)
-                        .size(11.5)
-                        .color(theme::MUTED_FOREGROUND),
-                );
             }
         },
     );

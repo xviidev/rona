@@ -2,26 +2,37 @@ use egui::{Color32, Image, ImageSource, Vec2};
 
 #[derive(Debug, Clone, Copy)]
 pub enum Icon {
-    // Navigasi & Workspace
+    // Navigasi & Aplikasi
+    Rona,
     Home,
-    Layers,
+    Forma,
     Reel,
-    Effect,
-    Canvas,
-    Relay,
     // Dock & Panel
     Template,
+    Layers,
     Assets,
     Text,
     Brand,
     Data,
     Script,
     Projects,
+    // Sub-tab & Kategori Aset
+    Media,
+    Video,
+    Image,
+    Music,
+    Shapes,
+    Element,
+    Logo,
+    Font,
+    Palette,
+    Canvas,
     // Inspector & Tool Spesifik
     Basic,
     Mask,
     Input,
-    Palette,
+    Adjust,
+    Effect,
     Audio,
     Mute,
     Animate,
@@ -31,33 +42,33 @@ pub enum Icon {
     TransitionFade,
     Curve,
     // File & Aksi Umum
+    Import,
     Export,
     Save,
     Open,
     Plus,
     Copy,
+    Paste,
     Delete,
     Edit,
+    Refresh,
     Search,
     Help,
-    // Media & Playback
+    // Playback & Timeline
     Play,
     Pause,
     SkipBack,
     SkipForward,
     Repeat,
     Scissors,
-    Film,
-    Music,
-    // Elemen, Bentuk & Kanvas
-    Shapes,
+    // Kanvas & Objek
     Path,
     Group,
     Ungroup,
     Magnet,
     Grid,
     Eyedropper,
-    RotateCw,
+    Rotate,
     HandleBottomRight,
     // Visibility & Lock
     Eye,
@@ -84,35 +95,51 @@ pub enum Icon {
     ArrowLeft,
     ArrowRight,
     ChevronDown,
+    ChevronRight,
     Close,
     Minimize,
-    #[allow(dead_code)]
     Maximize,
+    // Kontrol Window Kustom (Frameless)
+    WindowMinimize,
+    WindowMaximize,
+    WindowRestore,
+    WindowClose,
 }
 
 impl Icon {
     pub fn source(self) -> ImageSource<'static> {
         match self {
-            // Navigasi & Workspace
+            // Navigasi & Aplikasi
+            Self::Rona => egui::include_image!("../../assets/icons/rona.svg"),
             Self::Home => egui::include_image!("../../assets/icons/home.svg"),
-            Self::Layers => egui::include_image!("../../assets/icons/layers.svg"),
+            Self::Forma => egui::include_image!("../../assets/icons/forma.svg"),
             Self::Reel => egui::include_image!("../../assets/icons/reel.svg"),
-            Self::Effect => egui::include_image!("../../assets/icons/effect.svg"),
-            Self::Canvas => egui::include_image!("../../assets/icons/canvas.svg"),
-            Self::Relay => egui::include_image!("../../assets/icons/relay.svg"),
             // Dock & Panel
             Self::Template => egui::include_image!("../../assets/icons/template.svg"),
+            Self::Layers => egui::include_image!("../../assets/icons/layers.svg"),
             Self::Assets => egui::include_image!("../../assets/icons/assets.svg"),
             Self::Text => egui::include_image!("../../assets/icons/text.svg"),
             Self::Brand => egui::include_image!("../../assets/icons/brand.svg"),
             Self::Data => egui::include_image!("../../assets/icons/data.svg"),
             Self::Script => egui::include_image!("../../assets/icons/script.svg"),
             Self::Projects => egui::include_image!("../../assets/icons/projects.svg"),
+            // Sub-tab & Kategori Aset
+            Self::Media => egui::include_image!("../../assets/icons/media.svg"),
+            Self::Video => egui::include_image!("../../assets/icons/video.svg"),
+            Self::Image => egui::include_image!("../../assets/icons/image.svg"),
+            Self::Music => egui::include_image!("../../assets/icons/music.svg"),
+            Self::Shapes => egui::include_image!("../../assets/icons/shapes.svg"),
+            Self::Element => egui::include_image!("../../assets/icons/element.svg"),
+            Self::Logo => egui::include_image!("../../assets/icons/logo.svg"),
+            Self::Font => egui::include_image!("../../assets/icons/font.svg"),
+            Self::Palette => egui::include_image!("../../assets/icons/palette.svg"),
+            Self::Canvas => egui::include_image!("../../assets/icons/canvas.svg"),
             // Inspector & Tool Spesifik
             Self::Basic => egui::include_image!("../../assets/icons/basic.svg"),
             Self::Mask => egui::include_image!("../../assets/icons/mask.svg"),
             Self::Input => egui::include_image!("../../assets/icons/input.svg"),
-            Self::Palette => egui::include_image!("../../assets/icons/palette.svg"),
+            Self::Adjust => egui::include_image!("../../assets/icons/adjust.svg"),
+            Self::Effect => egui::include_image!("../../assets/icons/effect.svg"),
             Self::Audio => egui::include_image!("../../assets/icons/audio.svg"),
             Self::Mute => egui::include_image!("../../assets/icons/mute.svg"),
             Self::Animate => egui::include_image!("../../assets/icons/animate.svg"),
@@ -124,33 +151,33 @@ impl Icon {
             }
             Self::Curve => egui::include_image!("../../assets/icons/curve.svg"),
             // File & Aksi Umum
+            Self::Import => egui::include_image!("../../assets/icons/import.svg"),
             Self::Export => egui::include_image!("../../assets/icons/export.svg"),
             Self::Save => egui::include_image!("../../assets/icons/save.svg"),
             Self::Open => egui::include_image!("../../assets/icons/open.svg"),
             Self::Plus => egui::include_image!("../../assets/icons/plus.svg"),
             Self::Copy => egui::include_image!("../../assets/icons/copy.svg"),
+            Self::Paste => egui::include_image!("../../assets/icons/paste.svg"),
             Self::Delete => egui::include_image!("../../assets/icons/delete.svg"),
             Self::Edit => egui::include_image!("../../assets/icons/edit.svg"),
+            Self::Refresh => egui::include_image!("../../assets/icons/refresh.svg"),
             Self::Search => egui::include_image!("../../assets/icons/search.svg"),
             Self::Help => egui::include_image!("../../assets/icons/help.svg"),
-            // Media & Playback
+            // Playback & Timeline
             Self::Play => egui::include_image!("../../assets/icons/play.svg"),
             Self::Pause => egui::include_image!("../../assets/icons/pause.svg"),
             Self::SkipBack => egui::include_image!("../../assets/icons/skip-back.svg"),
             Self::SkipForward => egui::include_image!("../../assets/icons/skip-forward.svg"),
             Self::Repeat => egui::include_image!("../../assets/icons/repeat.svg"),
             Self::Scissors => egui::include_image!("../../assets/icons/scissors.svg"),
-            Self::Film => egui::include_image!("../../assets/icons/film.svg"),
-            Self::Music => egui::include_image!("../../assets/icons/music.svg"),
-            // Elemen, Bentuk & Kanvas
-            Self::Shapes => egui::include_image!("../../assets/icons/shapes.svg"),
+            // Kanvas & Objek
             Self::Path => egui::include_image!("../../assets/icons/path.svg"),
             Self::Group => egui::include_image!("../../assets/icons/group.svg"),
             Self::Ungroup => egui::include_image!("../../assets/icons/ungroup.svg"),
             Self::Magnet => egui::include_image!("../../assets/icons/magnet.svg"),
             Self::Grid => egui::include_image!("../../assets/icons/grid.svg"),
             Self::Eyedropper => egui::include_image!("../../assets/icons/eyedropper.svg"),
-            Self::RotateCw => egui::include_image!("../../assets/icons/rotate-cw.svg"),
+            Self::Rotate => egui::include_image!("../../assets/icons/rotate.svg"),
             Self::HandleBottomRight => {
                 egui::include_image!("../../assets/icons/handle-bottom-right.svg")
             }
@@ -179,9 +206,21 @@ impl Icon {
             Self::ArrowLeft => egui::include_image!("../../assets/icons/arrow-left.svg"),
             Self::ArrowRight => egui::include_image!("../../assets/icons/arrow-right.svg"),
             Self::ChevronDown => egui::include_image!("../../assets/icons/chevron-down.svg"),
+            Self::ChevronRight => egui::include_image!("../../assets/icons/chevron-right.svg"),
             Self::Close => egui::include_image!("../../assets/icons/close.svg"),
             Self::Minimize => egui::include_image!("../../assets/icons/minimize.svg"),
             Self::Maximize => egui::include_image!("../../assets/icons/maximize.svg"),
+            // Kontrol Window Kustom (Frameless)
+            Self::WindowMinimize => {
+                egui::include_image!("../../assets/icons/window-minimize.svg")
+            }
+            Self::WindowMaximize => {
+                egui::include_image!("../../assets/icons/window-maximize.svg")
+            }
+            Self::WindowRestore => {
+                egui::include_image!("../../assets/icons/window-restore.svg")
+            }
+            Self::WindowClose => egui::include_image!("../../assets/icons/window-close.svg"),
         }
     }
 

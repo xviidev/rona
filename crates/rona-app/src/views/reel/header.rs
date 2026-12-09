@@ -2,26 +2,17 @@ use crate::components::button::{icon_text_button, symbol_button, ButtonSize};
 use crate::components::header::editor_header;
 use crate::components::icons::Icon;
 use crate::state::{ReelActions, ReelUiState};
-use crate::theme;
-use egui::RichText;
 use rona_reel::ReelWorkspace;
 
 pub fn show(
     ui: &mut egui::Ui,
     workspace: &ReelWorkspace,
-    status_text: &str,
-    export_status: &str,
+    _status_text: &str,
+    _export_status: &str,
     is_exporting: bool,
     ui_state: &mut ReelUiState,
     actions: &mut ReelActions,
 ) {
-    let canvas_badge = workspace
-        .root
-        .canvas
-        .as_ref()
-        .map(|c| format!("{}×{} {} fps", c.width, c.height, c.fps))
-        .unwrap_or_else(|| "1080×1920 30 fps".to_string());
-
     let undo_tooltip = workspace
         .undo_label()
         .map(|lbl| format!("Urungkan: {lbl} (Ctrl+Z)"))
@@ -34,8 +25,8 @@ pub fn show(
     editor_header(
         ui,
         "reel_header",
+        Icon::Reel,
         "Reel",
-        Some(canvas_badge.as_str()),
         &mut actions.go_home,
         |ui| {
             ui.add_space(4.0);
@@ -60,23 +51,6 @@ pub fn show(
             if icon_text_button(ui, Icon::Export, &label, true, ButtonSize::Medium).clicked() {
                 ui_state.export_modal_open = !ui_state.export_modal_open;
             }
-
-            let info = if !export_status.is_empty() && !is_exporting {
-                export_status
-            } else if !is_exporting {
-                status_text
-            } else {
-                ""
-            };
-            if !info.is_empty() {
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(info)
-                        .size(12.0)
-                        .color(theme::MUTED_FOREGROUND),
-                );
-            }
         },
     );
 }
-

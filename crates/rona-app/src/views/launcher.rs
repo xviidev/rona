@@ -19,7 +19,7 @@ const MAIN_APPS: &[AppCardSpec<ActiveTool>] = &[
         id: ActiveTool::Forma,
         title: "Forma",
         description: "Banner & desain promosi",
-        icon: Icon::Layers,
+        icon: Icon::Forma,
         surface: theme::FORMA_SURFACE,
         ink: theme::FORMA_INK,
     },
@@ -30,33 +30,6 @@ const MAIN_APPS: &[AppCardSpec<ActiveTool>] = &[
         icon: Icon::Reel,
         surface: theme::REEL_SURFACE,
         ink: theme::REEL_INK,
-    },
-];
-
-const TOOLS: &[AppCardSpec<ActiveTool>] = &[
-    AppCardSpec {
-        id: ActiveTool::Spark,
-        title: "Spark",
-        description: "Prompt foto dan video AI",
-        icon: Icon::Effect,
-        surface: theme::SPARK_SURFACE,
-        ink: theme::SPARK_INK,
-    },
-    AppCardSpec {
-        id: ActiveTool::Still,
-        title: "Still",
-        description: "Ambil gambar presisi dari video",
-        icon: Icon::Canvas,
-        surface: theme::STILL_SURFACE,
-        ink: theme::STILL_INK,
-    },
-    AppCardSpec {
-        id: ActiveTool::Relay,
-        title: "Relay",
-        description: "Kirim teks antarperangkat",
-        icon: Icon::Relay,
-        surface: theme::RELAY_SURFACE,
-        ink: theme::RELAY_INK,
     },
 ];
 
@@ -102,9 +75,9 @@ fn render_card_section(
 
 fn target_badge_style(target: RecentTarget) -> (Icon, egui::Color32, egui::Color32) {
     match target {
-        RecentTarget::Forma => (Icon::Layers, theme::FORMA_INK, theme::FORMA_SURFACE),
+        RecentTarget::Forma => (Icon::Forma, theme::FORMA_INK, theme::FORMA_SURFACE),
         RecentTarget::Reel => (Icon::Reel, theme::REEL_INK, theme::REEL_SURFACE),
-        RecentTarget::Universal => (Icon::Projects, theme::SPARK_INK, theme::SPARK_SURFACE),
+        RecentTarget::Universal => (Icon::Rona, theme::SPARK_INK, theme::SPARK_SURFACE),
     }
 }
 
@@ -128,8 +101,8 @@ fn render_recent_section(
             );
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if icon_text_button(ui, Icon::Open, "Buka .rona", false, ButtonSize::Small)
-                .on_hover_text("Buka file proyek .rona dari komputer")
+            if icon_text_button(ui, Icon::Open, "Buka Proyek", false, ButtonSize::Small)
+                .on_hover_text("Buka file proyek dari komputer")
                 .clicked()
             {
                 *action = Some(LauncherAction::BrowseOpenProject);
@@ -149,7 +122,7 @@ fn render_recent_section(
                 ui.set_min_width((ui.available_width() - 28.0).max(200.0));
                 ui.label(
                     RichText::new(
-                        "Belum ada proyek terbaru. Simpan proyek .rona di Forma atau Reel agar muncul di sini.",
+                        "Belum ada proyek terbaru. Simpan proyek di Forma atau Reel agar muncul di sini.",
                     )
                     .size(12.0)
                     .color(theme::MUTED_FOREGROUND),
@@ -272,12 +245,16 @@ pub fn show(ui: &mut egui::Ui, projects: &ProjectLibraryState) -> Option<Launche
             })
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
-                ui.label(
-                    RichText::new("Evetry Rona")
-                        .size(28.0)
-                        .strong()
-                        .color(theme::FOREGROUND),
-                );
+                ui.horizontal(|ui| {
+                    ui.add(Icon::Rona.image(28.0, theme::FOREGROUND));
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Evetry Rona")
+                            .size(28.0)
+                            .strong()
+                            .color(theme::FOREGROUND),
+                    );
+                });
                 ui.label(
                     RichText::new(
                         "Ruang kerja aplikasi kreatif native berbasis Rust, egui, dan GPU acceleration.",
@@ -294,9 +271,7 @@ pub fn show(ui: &mut egui::Ui, projects: &ProjectLibraryState) -> Option<Launche
 
                 render_recent_section(ui, projects, &mut action);
 
-                ui.add_space(18.0);
 
-                render_card_section(ui, "Alat", TOOLS, &mut action);
             });
     });
 

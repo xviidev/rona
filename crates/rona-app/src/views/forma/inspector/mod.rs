@@ -35,7 +35,7 @@ impl FormaInspectorTab {
         match self {
             Self::Teks => Icon::Text,
             Self::Dasar => Icon::Basic,
-            Self::Adjust => Icon::Palette,
+            Self::Adjust => Icon::Adjust,
             Self::Properti => Icon::Properties,
         }
     }

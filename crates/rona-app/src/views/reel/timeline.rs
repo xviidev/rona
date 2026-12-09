@@ -190,8 +190,8 @@ fn compute_track_layouts(
             let is_primary_video = primary_video_idx == Some(track_idx);
             let (icon, lane_h, stackable) = match kind {
                 TrackKind::Text => (Icon::Text, 34.0_f32, true),
-                TrackKind::Adjustment => (Icon::Effect, 32.0_f32, true),
-                TrackKind::Video => (Icon::Film, if is_primary_video { 48.0 } else { 38.0 }, !is_primary_video),
+                TrackKind::Adjustment => (Icon::Adjust, 32.0_f32, true),
+                TrackKind::Video => (Icon::Video, if is_primary_video { 48.0 } else { 38.0 }, !is_primary_video),
                 TrackKind::Audio => (Icon::Music, 34.0_f32, true),
             };
             let mut clip_lanes = HashMap::new();
@@ -395,7 +395,7 @@ pub fn show(
                 ui.add_space(6.0);
                 if icon_button(
                     ui,
-                    Icon::Effect,
+                    Icon::Adjust,
                     false,
                     IconButtonSize::Medium,
                     "Tambah Adjustment Layer di playhead",
@@ -2267,7 +2267,7 @@ fn draw_compact_video_card(
         let cp = painter.with_clip_rect(rect.shrink(1.0));
         cp.image(tex.id(), rect.shrink(1.0), uv, Color32::WHITE);
     } else {
-        Icon::Film.image(16.0, theme::REEL_INK).paint_at(
+        Icon::Video.image(16.0, theme::REEL_INK).paint_at(
             ui,
             egui::Rect::from_center_size(rect.center(), Vec2::splat(16.0)),
         );

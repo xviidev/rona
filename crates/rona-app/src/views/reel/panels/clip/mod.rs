@@ -14,10 +14,10 @@ pub use curve::{active_curve_target, CurveTarget};
 pub use shader::show_effects_dock;
 
 use crate::components::icons::Icon;
-use crate::components::panel::{empty_state, panel_content, panel_footer, panel_tab, panel_tabs};
+use crate::components::panel::{panel_content, panel_footer, panel_tab, panel_tabs};
 use crate::state::{ReelActions, ReelUiState};
 use crate::theme;
-use egui::{CornerRadius, Margin, RichText, Stroke, Vec2};
+use egui::{CornerRadius, RichText, Stroke, Vec2};
 use rona_core::{Rona, RonaBody};
 use rona_reel::ReelWorkspace;
 
@@ -64,7 +64,7 @@ impl InspectorTab {
             Self::Dasar => Icon::Basic,
             Self::Mask => Icon::Mask,
             Self::Input => Icon::Input,
-            Self::Adjust => Icon::Palette,
+            Self::Adjust => Icon::Adjust,
             Self::Efek => Icon::Effect,
             Self::Suara => Icon::Audio,
             Self::Animasi => Icon::Animate,
@@ -295,7 +295,7 @@ pub fn show(
                     ui.add(
                         egui::TextEdit::singleline(&mut preset_name)
                             .desired_width(input_w)
-                            .hint_text("Nama preset .rona..."),
+                            .hint_text("Nama preset..."),
                     );
                     if crate::components::button::primary_button(
                         ui,

@@ -97,7 +97,7 @@ fn show_text_templates_tab(ui: &mut egui::Ui, ui_state: &ReelUiState, actions: &
 
         if !user_text_tpls.is_empty() {
             ui.label(
-                RichText::new("Template Saya (.rona)")
+                RichText::new("Template Saya")
                     .size(11.0)
                     .color(theme::MUTED_FOREGROUND),
             );
@@ -266,7 +266,7 @@ fn show_subtitle_tab(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut
                 .add_sized(
                     Vec2::new(cols[0].available_width(), 28.0),
                     egui::Button::image_and_text(
-                        Icon::Export.image(12.0, theme::FOREGROUND),
+                        Icon::Import.image(12.0, theme::FOREGROUND),
                         RichText::new("Impor Subtitle")
                             .size(11.0)
                             .color(theme::FOREGROUND),
@@ -288,7 +288,7 @@ fn show_subtitle_tab(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut
                     .add_sized(
                         Vec2::new(ui.available_width(), 28.0),
                         egui::Button::image_and_text(
-                            Icon::Save.image(12.0, theme::FOREGROUND),
+                            Icon::Export.image(12.0, theme::FOREGROUND),
                             RichText::new("Ekspor .SRT")
                                 .size(11.0)
                                 .color(theme::FOREGROUND),

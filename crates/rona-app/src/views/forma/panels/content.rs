@@ -118,9 +118,9 @@ fn show_visual_asset_picker(
                         .paint_at(ui, thumb_rect);
                 } else {
                     let ic = match matched_item.map(|m| m.kind) {
-                        Some(AssetKind::Video) => Icon::Film,
+                        Some(AssetKind::Video) => Icon::Video,
                         Some(AssetKind::Audio) => Icon::Music,
-                        _ => Icon::Canvas,
+                        _ => Icon::Image,
                     };
                     let ic_rect =
                         egui::Rect::from_center_size(thumb_rect.center(), Vec2::splat(15.0));
@@ -179,7 +179,7 @@ fn show_visual_asset_picker(
                     {
                         outcome = Some(PickerOutcome::Selected(String::new()));
                     }
-                    if picker_icon_btn(ui, Icon::Copy, false, "Tempel gambar dari clipboard")
+                    if picker_icon_btn(ui, Icon::Paste, false, "Tempel gambar dari clipboard")
                         .clicked()
                     {
                         outcome = Some(PickerOutcome::PasteClipboard);
@@ -193,7 +193,7 @@ fn show_visual_asset_picker(
                     }
                     if picker_icon_btn(
                         ui,
-                        Icon::Layers,
+                        Icon::Assets,
                         is_open,
                         if is_open {
                             "Tutup daftar aset"
@@ -296,7 +296,7 @@ fn show_visual_asset_picker(
                                         th_rect.center(),
                                         Vec2::splat(15.0),
                                     );
-                                    Icon::Canvas
+                                    Icon::Image
                                         .image(15.0, theme::MUTED_FOREGROUND)
                                         .paint_at(ui, ic_r);
                                 }

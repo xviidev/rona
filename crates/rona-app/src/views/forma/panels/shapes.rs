@@ -1,6 +1,4 @@
-use crate::components::button::full_width_button;
-use crate::components::icons::Icon;
-use crate::components::panel::{panel_content, panel_header};
+
 use crate::state::FormaActions;
 use crate::theme;
 use crate::views::forma::panels::parse_hex;
@@ -105,40 +103,37 @@ fn regular_polygon_points(center: Pos2, radius: f32, sides: u32) -> Vec<Pos2> {
     pts
 }
 
-pub fn show(ui: &mut egui::Ui, actions: &mut FormaActions) {
-    panel_header(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let paste_w = 34.0;
-            let main_w = (ui.available_width() - paste_w - 6.0).max(80.0);
-            if full_width_button(
-                ui,
-                Some(Icon::Export),
-                "Impor SVG",
-                true,
-                main_w,
-                32.0,
-            )
-            .on_hover_text("Impor file .svg menjadi shape asli dalam grup")
-            .clicked()
-            {
-                actions.import_vector_file = true;
-            }
-            if full_width_button(ui, Some(Icon::Copy), "", false, paste_w, 32.0)
-                .on_hover_text("Tempel SVG dari clipboard menjadi shape dalam grup")
-                .clicked()
-            {
-                actions.paste_vector_clipboard = true;
-            }
-        });
-    });
+/// Menampilkan grid bentuk dasar yang bisa difilter lewat kata kunci pencarian.
+/// Mengembalikan `true` jika minimal ada satu bentuk yang tampil.
+pub fn show_grid(
+    ui: &mut egui::Ui,
+    avail_w: f32,
+    query: &str,
+    actions: &mut FormaActions,
+) -> bool {
+    let q = query.trim().to_ascii_lowercase();
+    let items: Vec<&ShapeCatalogItem> = SHAPE_CATALOG
+        .iter()
+        .filter(|it| q.is_empty() || it.label.to_ascii_lowercase().contains(&q))
+        .collect();
+    if items.is_empty() {
+        return false;
+    }
 
-    panel_content(ui, "forma_shapes_scroll", |ui, avail_w| {
-        let gap = 8.0;
-        let card_w = ((avail_w - gap) * 0.5).floor().max(100.0);
-        let card_h = 90.0;
+    ui.label(
+        egui::RichText::new("Bentuk Dasar")
+            .size(11.0)
+            .strong()
+            .color(theme::MUTED_FOREGROUND),
+    );
+    ui.add_space(6.0);
 
-        for pair in SHAPE_CATALOG.chunks(2) {
+    let gap = 8.0;
+    let card_w = ((avail_w - gap) * 0.5).floor().max(100.0);
+    let card_h = 86.0;
+
+    ui.spacing_mut().item_spacing.y = gap;
+    for pair in items.chunks(2) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for item in pair {
@@ -243,5 +238,5 @@ pub fn show(ui: &mut egui::Ui, actions: &mut FormaActions) {
                 }
             });
         }
-    });
+    true
 }

@@ -4,7 +4,7 @@ pub mod evetry_logo;
 use rona_core::{
     AnimProp, Bindable, CanvasSpec, EasingKind, FillRule, InputDef, InputKind, Keyframe, LoopMode,
     Paint, Rona, RonaAnimation, RonaBody, RonaKind, RonaManifest, RonaPackage, RonaPlacement,
-    RonaStyle, RonaTiming,
+    RonaStyle, RonaTarget, RonaTiming,
 };
 use uuid::Uuid;
 
@@ -14,6 +14,8 @@ pub fn all_builtin() -> Vec<(&'static str, fn() -> RonaPackage)> {
     vec![
         ("evetry-logo.rona", evetry_logo::build),
         ("caseflip-animated.rona", caseflip_logo::build),
+        ("evetry-logo-forma.rona", evetry_logo::build_static),
+        ("caseflip-logo-forma.rona", caseflip_logo::build_static),
     ]
 }
 
@@ -225,6 +227,65 @@ pub(crate) fn build_element_package(
     manifest.description = description.to_string();
     manifest.category = "Logo".to_string();
     manifest.tags = vec!["brand".to_string(), "logo".to_string()];
+
+    RonaPackage {
+        manifest,
+        root,
+        assets: Default::default(),
+        thumbnail_png: None,
+    }
+}
+
+/// Membangun paket logo vektor statis (tanpa animasi) khusus target Forma.
+pub(crate) fn build_static_logo_package(
+    id: Uuid,
+    name: &str,
+    description: &str,
+    path_d: &str,
+    canvas_w: u32,
+    canvas_h: u32,
+    placement: RonaPlacement,
+) -> RonaPackage {
+    let path_node = Rona::new(
+        RonaKind::Element,
+        name,
+        RonaBody::Path {
+            d: Bindable::Static(path_d.to_string()),
+            fill: Some(Bindable::input("color", Paint::Solid("#ffffff".to_string()))),
+            stroke: None,
+            trim_start: 0.0,
+            trim_end: 1.0,
+            trim_offset: 0.0,
+            fill_rule: FillRule::NonZero,
+        },
+    )
+    .with_placement(RonaPlacement::default());
+
+    let mut root = Rona::new(RonaKind::Element, name, RonaBody::Empty)
+        .with_placement(placement)
+        .with_canvas(CanvasSpec {
+            width: canvas_w,
+            height: canvas_h,
+            fps: 30,
+            background: None,
+        })
+        .with_children(vec![path_node]);
+    root.id = id;
+    root.inputs.push(InputDef {
+        key: "color".to_string(),
+        label: "Warna Logo".to_string(),
+        kind: InputKind::Color,
+        default_value: serde_json::Value::String("#ffffff".to_string()),
+        group: None,
+        description: None,
+    });
+
+    let mut manifest = RonaManifest::from_root(&root);
+    manifest.schema_version = BUILTIN_RONA_VERSION;
+    manifest.description = description.to_string();
+    manifest.category = "Logo".to_string();
+    manifest.tags = vec!["brand".to_string(), "logo".to_string()];
+    manifest.targets = vec![RonaTarget::Forma];
 
     RonaPackage {
         manifest,

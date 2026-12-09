@@ -46,27 +46,12 @@ const NAV_ITEMS: &[NavItem] = &[
     NavItem {
         id: ActiveTool::Forma,
         label: "Forma",
-        icon: Icon::Layers,
+        icon: Icon::Forma,
     },
     NavItem {
         id: ActiveTool::Reel,
         label: "Reel",
         icon: Icon::Reel,
-    },
-    NavItem {
-        id: ActiveTool::Spark,
-        label: "Spark",
-        icon: Icon::Effect,
-    },
-    NavItem {
-        id: ActiveTool::Still,
-        label: "Still",
-        icon: Icon::Canvas,
-    },
-    NavItem {
-        id: ActiveTool::Relay,
-        label: "Relay",
-        icon: Icon::Relay,
     },
 ];
 
@@ -963,9 +948,9 @@ impl RonaApp {
             let default_dir = rona_core::default_rona_dir();
             let _ = std::fs::create_dir_all(&default_dir);
             let title = if targets.is_empty() {
-                "Simpan Proyek Rona Universal (.rona)"
+                "Simpan Proyek Universal"
             } else {
-                "Simpan Proyek Forma (.rona)"
+                "Simpan Proyek Forma"
             };
             rfd::FileDialog::new()
                 .set_title(title)
@@ -996,7 +981,7 @@ impl RonaApp {
                     path.file_name().unwrap_or_default()
                 );
             }
-            Err(e) => self.status_text = format!("Gagal menyimpan .rona: {e}"),
+            Err(e) => self.status_text = format!("Gagal menyimpan proyek: {e}"),
         }
     }
 
@@ -1010,9 +995,9 @@ impl RonaApp {
             let default_dir = rona_core::default_rona_dir();
             let _ = std::fs::create_dir_all(&default_dir);
             let title = if targets.is_empty() {
-                "Simpan Proyek Rona Universal (.rona)"
+                "Simpan Proyek Universal"
             } else {
-                "Simpan Proyek Reel (.rona)"
+                "Simpan Proyek Reel"
             };
             rfd::FileDialog::new()
                 .set_title(title)
@@ -1043,7 +1028,7 @@ impl RonaApp {
                     path.file_name().unwrap_or_default()
                 );
             }
-            Err(e) => self.status_text = format!("Gagal menyimpan .rona: {e}"),
+            Err(e) => self.status_text = format!("Gagal menyimpan proyek: {e}"),
         }
     }
 
@@ -1199,7 +1184,7 @@ impl RonaApp {
         let pkg = match rona_core::load_rona(&path) {
             Ok(p) => p,
             Err(e) => {
-                self.status_text = format!("Gagal membuka .rona: {e}");
+                self.status_text = format!("Gagal membuka proyek: {e}");
                 return;
             }
         };
@@ -2099,6 +2084,14 @@ impl RonaApp {
             self.forma_workspace.push_undo_labeled("Urutkan Lapisan");
             self.forma_workspace.move_layer_order(lid, delta);
         }
+        if let Some((lid, gid)) = actions.add_layer_to_group {
+            self.forma_workspace.push_undo_labeled("Masukkan ke Grup");
+            self.forma_workspace.add_layer_to_group(lid, gid);
+        }
+        if let Some((lid, mid)) = actions.clip_layer_to_mask {
+            self.forma_workspace.push_undo_labeled("Masukkan ke Clipping Mask");
+            self.forma_workspace.clip_layer_to_mask(lid, mid);
+        }
         if let Some(lid) = actions.toggle_layer_visible {
             self.forma_workspace.push_undo();
             self.forma_workspace.toggle_layer_visible(lid);
@@ -2379,7 +2372,7 @@ impl RonaApp {
         if actions.open_rona {
             let default_dir = rona_core::default_rona_dir();
             if let Some(path) = rfd::FileDialog::new()
-                .set_title("Buka Proyek Rona (.rona)")
+                .set_title("Buka Proyek")
                 .set_directory(&default_dir)
                 .add_filter("Rona File", &["rona"])
                 .pick_file()
@@ -2502,13 +2495,10 @@ impl RonaApp {
                         egui::CornerRadius::same(theme::RADIUS_MD),
                         theme::PRIMARY,
                     );
-                    ui.painter().text(
-                        badge_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "R",
-                        egui::FontId::proportional(14.0),
-                        theme::PRIMARY_FOREGROUND,
-                    );
+                    let icon_rect = egui::Rect::from_center_size(badge_rect.center(), egui::vec2(16.0, 16.0));
+                    Icon::Rona
+                        .image(16.0, theme::PRIMARY_FOREGROUND)
+                        .paint_at(ui, icon_rect);
                     ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new("Evetry Rona")
@@ -2525,24 +2515,6 @@ impl RonaApp {
                         ui.add_space(14.0);
                         ui.label(
                             egui::RichText::new("APLIKASI")
-                                .size(11.0)
-                                .strong()
-                                .color(theme::SUBTLE_FOREGROUND),
-                        );
-                        ui.add_space(4.0);
-                    } else if item.id == ActiveTool::Spark {
-                        ui.add_space(14.0);
-                        ui.label(
-                            egui::RichText::new("ALAT")
-                                .size(11.0)
-                                .strong()
-                                .color(theme::SUBTLE_FOREGROUND),
-                        );
-                        ui.add_space(4.0);
-                    } else if item.id == ActiveTool::Spark {
-                        ui.add_space(14.0);
-                        ui.label(
-                            egui::RichText::new("ALAT")
                                 .size(11.0)
                                 .strong()
                                 .color(theme::SUBTLE_FOREGROUND),
@@ -2607,21 +2579,30 @@ impl RonaApp {
     fn show_global_topbar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let resp = egui::Panel::top("global_topbar")
-            .exact_size(56.0)
+            .exact_size(48.0)
             .show_separator_line(false)
             .frame(
                 egui::Frame::NONE
                     .fill(theme::SIDEBAR)
-                    .inner_margin(egui::Margin::symmetric(24, 10)),
+                    .inner_margin(egui::Margin {
+                        left: 16,
+                        right: 10,
+                        top: 6,
+                        bottom: 6,
+                    }),
             )
             .show(ui, |ui| {
+                components::header::attach_titlebar_drag(ui, "global_topbar_drag");
                 ui.horizontal_centered(|ui| {
+                    ui.add(Icon::Rona.image(18.0, theme::FOREGROUND));
+                    ui.add_space(4.0);
                     if ui
                         .add(
                             egui::Label::new(
-                                egui::RichText::new("Lab")
-                                    .size(13.0)
-                                    .color(theme::MUTED_FOREGROUND),
+                                egui::RichText::new("Rona")
+                                    .size(13.5)
+                                    .strong()
+                                    .color(theme::FOREGROUND),
                             )
                             .sense(egui::Sense::click()),
                         )
@@ -2637,14 +2618,14 @@ impl RonaApp {
                     ui.label(
                         egui::RichText::new(self.active_tool.studio_title())
                             .size(13.0)
-                            .strong()
-                            .color(theme::FOREGROUND),
+                            .color(theme::MUTED_FOREGROUND),
                     );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        components::header::window_controls(ui);
                         if icon_text_button(
                             ui,
-                            Icon::Export,
+                            Icon::Import,
                             "Impor Proyek",
                             false,
                             ButtonSize::Medium,
@@ -2652,7 +2633,7 @@ impl RonaApp {
                         .clicked()
                         {
                             if let Some(path) = rfd::FileDialog::new()
-                                .set_title("Impor Proyek Rona (.rona)")
+                                .set_title("Impor Proyek")
                                 .add_filter("Rona Project", &["rona"])
                                 .pick_file()
                             {
@@ -2681,7 +2662,7 @@ impl RonaApp {
                                         }
                                         Err(e) => {
                                             self.status_text =
-                                                format!("Gagal membuka .rona: {e}");
+                                                format!("Gagal membuka proyek: {e}");
                                         }
                                     }
                                 } else {
@@ -2701,7 +2682,7 @@ impl RonaApp {
                                         }
                                         Err(e) => {
                                             self.status_text =
-                                                format!("Gagal membuka .rona: {e}");
+                                                format!("Gagal membuka proyek: {e}");
                                         }
                                     }
                                 }
@@ -2731,6 +2712,7 @@ impl RonaApp {
 impl eframe::App for RonaApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        components::header::handle_frameless_resize(&ctx);
         self.poll_import(&ctx);
         self.poll_preview(&ctx);
         self.poll_export();
@@ -2815,7 +2797,7 @@ impl eframe::App for RonaApp {
                             views::launcher::LauncherAction::BrowseOpenProject => {
                                 let default_dir = rona_core::default_rona_dir();
                                 if let Some(path) = rfd::FileDialog::new()
-                                    .set_title("Buka Proyek Rona (.rona)")
+                                    .set_title("Buka Proyek")
                                     .set_directory(&default_dir)
                                     .add_filter("Rona Project", &["rona"])
                                     .pick_file()
@@ -2830,9 +2812,6 @@ impl eframe::App for RonaApp {
                     }
                 }
                 ActiveTool::Forma => {}
-                ActiveTool::Spark => views::spark::show(ui),
-                ActiveTool::Still => views::still::show(ui),
-                ActiveTool::Relay => views::relay::show(ui),
                 ActiveTool::Reel => {}
             });
     }
@@ -2906,6 +2885,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Evetry Rona")
+            .with_decorations(false)
             .with_inner_size([1240.0, 780.0])
             .with_min_inner_size([960.0, 620.0]),
         ..Default::default()

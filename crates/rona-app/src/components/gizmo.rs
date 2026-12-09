@@ -116,7 +116,7 @@ fn corner_handle(
 
 /// Menggambar kotak seleksi bergaya CapCut yang mengikuti rotasi & otomatis mendorong sudut keluar saat kecil:
 /// - Kiri Atas: Hapus (`Icon::Close`)
-/// - Kanan Atas: Putar (`Icon::RotateCw`, drag)
+/// - Kanan Atas: Putar (`Icon::Rotate`, drag)
 /// - Kiri Bawah: Salin (`Icon::Copy`)
 /// - Kanan Bawah: Ubah Ukuran (`Icon::HandleBottomRight`, drag)
 pub fn draw_selection_gizmo(
@@ -246,7 +246,7 @@ pub fn draw_selection_gizmo_with_locks(
             c_rt,
             base_id.with("rot"),
             Sense::drag(),
-            Icon::RotateCw,
+            Icon::Rotate,
             "Putar (seret)",
             egui::CursorIcon::Grab,
         )

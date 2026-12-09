@@ -808,21 +808,115 @@ impl FormaWorkspace {
         true
     }
 
+    /// Memindahkan layer top-level `layer_id` masuk ke dalam grup `group_id`.
+    pub fn add_layer_to_group(&mut self, layer_id: Uuid, group_id: Uuid) -> bool {
+        if layer_id == group_id {
+            return false;
+        }
+        let Some(page) = self.active_page_mut() else {
+            return false;
+        };
+        let Some(src_idx) = page.children.iter().position(|l| l.id == layer_id) else {
+            return false;
+        };
+        let Some(grp_pos) = page.children.iter().position(|l| l.id == group_id) else {
+            return false;
+        };
+        let grp_is_group = page.children[grp_pos].kind == RonaKind::Group
+            || !page.children[grp_pos].children.is_empty();
+        if !grp_is_group {
+            return false;
+        }
+        let mut item = page.children.remove(src_idx);
+        item.style.masks.retain(|m| m.mask_node_id.is_none());
+        let Some(grp) = page.children.iter_mut().find(|l| l.id == group_id) else {
+            return false;
+        };
+        item.placement.x -= grp.placement.x;
+        item.placement.y -= grp.placement.y;
+        grp.children.push(item);
+        Self::sync_clipping_masks(page);
+        self.select_single(layer_id);
+        true
+    }
+
+    /// Mengaitkan layer `layer_id` agar masuk sebagai anak Clipping Mask milik `mask_id`.
+    pub fn clip_layer_to_mask(&mut self, layer_id: Uuid, mask_id: Uuid) -> bool {
+        if layer_id == mask_id {
+            return false;
+        }
+        let Some(page) = self.active_page_mut() else {
+            return false;
+        };
+        let Some(src_idx) = page.children.iter().position(|l| l.id == layer_id) else {
+            return false;
+        };
+        if !page.children.iter().any(|l| l.id == mask_id) {
+            return false;
+        }
+        let mut item = page.children.remove(src_idx);
+        let Some(base_idx) = page.children.iter().position(|l| l.id == mask_id) else {
+            return false;
+        };
+        // Pastikan layer induk mask bersih dari mask induk lain
+        page.children[base_idx]
+            .style
+            .masks
+            .retain(|m| m.mask_node_id.is_none());
+        // Sisipkan di atas seluruh anak yang sudah ter-clip pada `mask_id`
+        let mut insert_idx = base_idx + 1;
+        while insert_idx < page.children.len()
+            && page.children[insert_idx]
+                .style
+                .masks
+                .iter()
+                .any(|m| m.mask_node_id == Some(mask_id))
+        {
+            insert_idx += 1;
+        }
+        item.style.masks = vec![rona_core::MaskSpec {
+            mask_node_id: Some(mask_id),
+            kind: rona_core::MaskKind::Alpha,
+            mode: rona_core::MaskCombineMode::Add,
+            feather: 0.0,
+            keep_mask_visible: true,
+        }];
+        page.children.insert(insert_idx, item);
+        Self::sync_clipping_masks(page);
+        self.select_single(layer_id);
+        true
+    }
+
     pub fn move_layer_order(&mut self, layer_id: Uuid, delta: isize) -> bool {
         let Some(page) = self.active_page_mut() else {
             return false;
         };
-        let Some(idx) = page.children.iter().position(|l| l.id == layer_id) else {
-            return false;
-        };
-        let target = (idx as isize + delta).clamp(0, page.children.len() as isize - 1) as usize;
-        if target == idx {
-            return false;
+        if let Some(idx) = page.children.iter().position(|l| l.id == layer_id) {
+            let target =
+                (idx as isize + delta).clamp(0, page.children.len() as isize - 1) as usize;
+            if target == idx {
+                return false;
+            }
+            let item = page.children.remove(idx);
+            page.children.insert(target, item);
+            Self::sync_clipping_masks(page);
+            return true;
         }
-        let item = page.children.remove(idx);
-        page.children.insert(target, item);
-        Self::sync_clipping_masks(page);
-        true
+        // Dukung juga naik/turun urutan layer anak di dalam grup
+        for grp in &mut page.children {
+            if let Some(cidx) = grp.children.iter().position(|c| c.id == layer_id) {
+                let target =
+                    (cidx as isize + delta).clamp(0, grp.children.len() as isize - 1) as usize;
+                if target == cidx {
+                    return false;
+                }
+                let item = grp.children.remove(cidx);
+                grp.children.insert(target, item);
+                Self::sync_clipping_masks(page);
+                return true;
+            }
+        }
+        false
     }
 
     pub fn toggle_layer_visible(&mut self, layer_id: Uuid) -> bool {
@@ -1408,5 +1502,32 @@ mod tests {
         assert_eq!(doc0.plain_text(), "Alya - Rona Academy");
         let doc1 = first_text(&plans[1]).expect("Expected ResolvedNodeBody::Text");
         assert_eq!(doc1.plain_text(), "Budi - Rona Academy");
+    }
+
+    #[test]
+    fn drag_layer_into_group_and_mask_and_move_order() {
+        let mut ws = FormaWorkspace::default();
+        let a = ws.add_layer(new_rect_layer("Kotak A", 100.0, 100.0, "#ff0000", 0.0)).unwrap();
+        let b = ws.add_layer(new_rect_layer("Kotak B", 120.0, 120.0, "#00ff00", 0.0)).unwrap();
+        let c = ws.add_layer(new_rect_layer("Kotak C", 80.0, 80.0, "#0000ff", 0.0)).unwrap();
+        let d = ws.add_layer(new_rect_layer("Kotak D", 60.0, 60.0, "#ffff00", 0.0)).unwrap();
+
+        let grp = ws.group_layers(&[a, b]).expect("group_layers should succeed");
+        assert!(ws.add_layer_to_group(c, grp), "add_layer_to_group should move layer into group");
+        let grp_node = ws.active_page().unwrap().children.iter().find(|n| n.id == grp).unwrap();
+        assert_eq!(grp_node.children.len(), 3);
+        assert!(grp_node.children.iter().any(|ch| ch.id == c));
+
+        // Move child layer order inside group
+        let before_idx = grp_node.children.iter().position(|ch| ch.id == a).unwrap();
+        assert!(ws.move_layer_order(a, 1));
+        let grp_node2 = ws.active_page().unwrap().children.iter().find(|n| n.id == grp).unwrap();
+        let after_idx = grp_node2.children.iter().position(|ch| ch.id == a).unwrap();
+        assert_eq!(after_idx, before_idx + 1);
+
+        // Clip layer d onto grp as clipping mask
+        assert!(ws.clip_layer_to_mask(d, grp), "clip_layer_to_mask should attach mask_node_id");
+        let d_node = ws.active_page().unwrap().children.iter().find(|n| n.id == d).unwrap();
+        assert!(d_node.style.masks.iter().any(|m| m.mask_node_id == Some(grp)));
     }
 }

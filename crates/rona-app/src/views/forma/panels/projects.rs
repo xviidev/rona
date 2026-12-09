@@ -20,9 +20,9 @@ pub fn show(
         ui.spacing_mut().item_spacing.y = 6.0;
         let w = ui.available_width();
         let save_lbl = if current_path.is_some() {
-            "Simpan Proyek (.rona)"
+            "Simpan Proyek"
         } else {
-            "Simpan Proyek Forma (.rona)"
+            "Simpan Proyek Forma"
         };
         if full_width_button(ui, Some(Icon::Save), save_lbl, true, w, 32.0).clicked() {
             actions.save_rona = true;
@@ -31,9 +31,9 @@ pub fn show(
             let cw = cols[0].available_width();
             if cols[0]
                 .add_sized(Vec2::new(cw, 28.0), |ui: &mut egui::Ui| {
-                    icon_text_button(ui, Icon::Open, "Buka .rona", false, ButtonSize::Small)
+                    icon_text_button(ui, Icon::Open, "Buka Proyek", false, ButtonSize::Small)
                 })
-                .on_hover_text("Buka file proyek .rona dari komputer")
+                .on_hover_text("Buka file proyek dari komputer")
                 .clicked()
             {
                 actions.open_rona = true;
@@ -103,7 +103,7 @@ pub fn show(
                                 ButtonSize::Small,
                             )
                         })
-                        .on_hover_text("Simpan salinan proyek Forma (.rona) ke lokasi baru")
+                        .on_hover_text("Simpan salinan proyek Forma ke lokasi baru")
                         .clicked()
                     {
                         actions.save_rona_as = true;
@@ -113,14 +113,14 @@ pub fn show(
                         .add_sized(Vec2::new(cw1, 26.0), |ui: &mut egui::Ui| {
                             icon_text_button(
                                 ui,
-                                Icon::Projects,
+                                Icon::Rona,
                                 "Rona Universal",
                                 false,
                                 ButtonSize::Small,
                             )
                         })
                         .on_hover_text(
-                            "Simpan sebagai proyek .rona universal (dapat dibuka di Forma & Reel)",
+                            "Simpan sebagai proyek universal (dapat dibuka di Forma & Reel)",
                         )
                         .clicked()
                     {
@@ -133,12 +133,12 @@ pub fn show(
         panel_section(
             ui,
             "forma_proj_library",
-            "Pustaka Proyek (.rona)",
+            "Pustaka Proyek",
             true,
             |ui| {
                 if icon_button(
                     ui,
-                    Icon::RotateCw,
+                    Icon::Refresh,
                     false,
                     IconButtonSize::Small,
                     "Segarkan daftar pustaka proyek",
@@ -159,7 +159,7 @@ pub fn show(
                         ui,
                         avail_w,
                         "Pustaka Kosong",
-                        Some("Simpan proyek .rona ke Documents/Rona/Library agar tampil di sini."),
+                        Some("Simpan proyek ke Documents/Rona/Library agar tampil di sini."),
                     );
                     return;
                 }
@@ -167,9 +167,9 @@ pub fn show(
                 let row_w = (avail_w - 4.0).max(160.0);
                 for item in items {
                     let (icon, ink, surf) = match item.target {
-                        RecentTarget::Forma => (Icon::Layers, theme::FORMA_INK, theme::FORMA_SURFACE),
+                        RecentTarget::Forma => (Icon::Forma, theme::FORMA_INK, theme::FORMA_SURFACE),
                         RecentTarget::Universal => {
-                            (Icon::Projects, theme::SPARK_INK, theme::SPARK_SURFACE)
+                            (Icon::Rona, theme::SPARK_INK, theme::SPARK_SURFACE)
                         }
                         RecentTarget::Reel => (Icon::Reel, theme::REEL_INK, theme::REEL_SURFACE),
                     };

@@ -1,4 +1,4 @@
-use crate::components::card::list_row_card;
+use crate::components::card::{element_preview_texture, media_list_card};
 use crate::components::icons::Icon;
 use crate::components::panel::{empty_state, panel_content, panel_tab, panel_tabs};
 use crate::state::FormaActions;
@@ -26,13 +26,13 @@ pub fn show(
     let mut tab = ui.ctx().data(|d| d.get_temp::<usize>(tab_id).unwrap_or(0));
 
     panel_tabs(ui, "forma_brand_tabs", |ui| {
-        if panel_tab(ui, Some(Icon::Brand), "Logo", tab == 0) {
+        if panel_tab(ui, Some(Icon::Logo), "Logo", tab == 0) {
             tab = 0;
         }
         if panel_tab(ui, Some(Icon::Palette), "Warna", tab == 1) {
             tab = 1;
         }
-        if panel_tab(ui, Some(Icon::Text), "Font", tab == 2) {
+        if panel_tab(ui, Some(Icon::Font), "Font", tab == 2) {
             tab = 2;
         }
     });
@@ -45,31 +45,27 @@ pub fn show(
                 .filter(|el| el.manifest.supports_target(RonaTarget::Forma) && is_brand_package(el))
                 .collect();
             if brand_els.is_empty() {
-                empty_state(
-                    ui,
-                    avail_w,
-                    "Belum Ada Aset Brand",
-                    Some("Beri tag 'brand' pada berkas .rona (mis. logo) agar tampil di sini."),
-                );
+                empty_state(ui, avail_w, "Belum Ada Logo", None);
                 return;
             }
             ui.spacing_mut().item_spacing.y = 6.0;
-            let row_w = (avail_w - 4.0).max(160.0);
             for el in brand_els {
                 let m = &el.manifest;
-                let meta = format!("{} · .rona", m.category);
-                if list_row_card(
+                let thumb = element_preview_texture(ui.ctx(), el);
+                let res = media_list_card(
                     ui,
-                    row_w,
-                    56.0,
-                    Icon::Brand,
-                    theme::FORMA_INK,
-                    theme::FORMA_SURFACE,
+                    ("forma_brand", m.id),
+                    avail_w,
+                    false,
+                    thumb.as_ref(),
+                    Icon::Logo,
                     &m.name,
-                    &meta,
-                    Some(Icon::Plus),
-                    Some(&m.description),
-                ) {
+                    &m.category,
+                    "Tambahkan ke halaman",
+                    None,
+                    false,
+                );
+                if res.clicked || res.add_clicked {
                     actions.add_element = Some(m.id);
                 }
             }
@@ -149,12 +145,7 @@ pub fn show(
             }
         } else {
             if workspace.root.fonts.is_empty() {
-                empty_state(
-                    ui,
-                    avail_w,
-                    "Belum Ada Font Brand",
-                    Some("Font yang dipakai pada template atau teks proyek akan terdaftar otomatis di sini."),
-                );
+                empty_state(ui, avail_w, "Belum Ada Font", None);
                 return;
             }
             ui.spacing_mut().item_spacing.y = 6.0;

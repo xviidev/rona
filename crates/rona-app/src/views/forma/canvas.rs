@@ -374,7 +374,7 @@ pub fn show_page_strip(
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if icon_button(
                                 ui,
-                                Icon::Maximize,
+                                Icon::Canvas,
                                 false,
                                 IconButtonSize::Medium,
                                 "Paskan ke layar (Ctrl+0)",

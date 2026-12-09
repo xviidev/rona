@@ -4,10 +4,7 @@
 pub enum ActiveTool {
     Launcher,
     Forma,
-    Spark,
     Reel,
-    Still,
-    Relay,
 }
 
 impl ActiveTool {
@@ -15,10 +12,7 @@ impl ActiveTool {
         match self {
             Self::Launcher => "Beranda",
             Self::Forma => "Forma Studio",
-            Self::Spark => "Spark Studio",
             Self::Reel => "Editor",
-            Self::Still => "Still Studio",
-            Self::Relay => "Relay Hub",
         }
     }
 }
@@ -392,6 +386,8 @@ pub struct FormaActions {
     pub delete_layer: Option<Uuid>,
     pub delete_layers: Option<Vec<Uuid>>,
     pub reorder_layer: Option<(Uuid, isize)>,
+    pub add_layer_to_group: Option<(Uuid, Uuid)>,
+    pub clip_layer_to_mask: Option<(Uuid, Uuid)>,
     pub toggle_layer_visible: Option<Uuid>,
     /// `(layer_id, fill_hex, opacity, rot_deg, corner_radius, stroke_opt)`
     pub update_layer_style: Option<(
