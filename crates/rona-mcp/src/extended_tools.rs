@@ -30,13 +30,13 @@ pub(crate) fn extended_tool_schemas() -> Vec<McpTool> {
         },
         McpTool {
             name: "run_rona_script".to_string(),
-            description: "Executes standard Rona Script (rona.doc.set, rona.node.add, rona.node(...), rona.asset.list, rona.input.add, etc.) directly against the active project. A single call can create/update multiple nodes, configure canvas settings, or persist reactive fn init()/fn render() animations.".to_string(),
+            description: "Executes standard Rona Script (rona.doc.set, rona.node.add, rona.node(...), rona.asset.list, rona.input.add, etc.) directly against the active project. Prefer declarative native node `anim` (`in_presets`, `out_presets`, `loop_presets`, `keyframes`) with `persist_script: false` for standard component animations; only set `persist_script: true` for procedural/reactive fn init()/fn render() scripts.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "script": { "type": "string", "description": "Standard Rona Script source code to execute on the active project." },
                     "time": { "type": "number", "description": "Evaluation timestamp in seconds (default: 0.0)." },
-                    "persist_script": { "type": "boolean", "description": "If true, persist this script on the project root (for reactive fn init()/fn render() animations). Default: false (apply one-shot mutations only)." }
+                    "persist_script": { "type": "boolean", "description": "Default: false (recommended for creating/updating nodes and native declarative `anim` presets/keyframes). Set true ONLY when persisting procedural/reactive fn init()/fn render() scripts." }
                 },
                 "required": ["script"]
             }),
@@ -283,7 +283,7 @@ impl RonaMcpSession {
                     "Declare variables ONLY with `var` (never `let` or `const`).",
                     "Loops: use `while (i < n) { ... }` or `for (var item in list) { ... }` (NO C-style `for (var i = 0; ...)`).",
                     "Math: use top-level `sin(x)`, `cos(x)`, `pi`, `sqrt(x)`, `pow(a, b)`, `lerp(a, b, t)` (NO `Math.*`).",
-                    "Top-level statements run directly, or define `fn init() { ... }` and `fn render() { ... }` with `persist_script: true`."
+                    "Prefer native declarative `anim` (`in_presets`, `out_presets`, `loop_presets`, `keyframes`) on nodes with `persist_script: false`; use `fn init()/fn render()` with `persist_script: true` ONLY for procedural/reactive animations."
                 ],
                 "node_examples": [
                     "rona.node.add(\"star\", { name: \"Star\", x: 540, y: 540, sides: 5, radius: 120, inner_radius: 50, fill: \"#FFD700\" });",
@@ -293,7 +293,7 @@ impl RonaMcpSession {
                     "rona.node.add(\"ellipse\", { name: \"Oval\", x: 200, y: 200, rx: 120, ry: 60, fill: \"#C084FC\" });",
                     "rona.node.add(\"path\", { name: \"Arrow\", x: 200, y: 200, d: \"M 0 0 L 100 50 L 0 100 Z\", fill: \"#4ADE80\" });",
                     "rona.node.add(\"text\", { name: \"Title\", x: 100, y: 100, text: \"Hello\", font_size: 48, fill: \"#FFFFFF\" });",
-                    "rona.node(\"Title\").set({ x: 200, fill: \"#FBBF24\" });",
+                    "rona.node(\"Title\").set({ x: 200, fill: \"#FBBF24\", anim: { in_presets: [{ kind: \"slide_in\", duration: 0.45, easing: \"ease_out_cubic\", direction_deg: 90 }] } });",
                     "rona.doc.set({ width: 1080, height: 1920, fps: 30, background: \"#111114\" });"
                 ]
             }

@@ -3,17 +3,15 @@ use crate::components::button::{
 };
 use crate::components::icons::Icon;
 use crate::components::input::{
-    compact_number_row, labeled_row, segmented_group, select_row, switch_row, UnitPlacement,
+    compact_number_row, labeled_row, select_row, switch_row, UnitPlacement,
 };
 use crate::components::panel::{
     panel_content, panel_footer, panel_right_closable, panel_section, panel_tab, panel_tabs,
 };
 use crate::settings::{
     clear_cache_dir, default_base_url_for_provider, dir_size_stats, format_bytes, AppSettings,
-    ProviderEntry, ProviderKind,
+    ProviderEntry,
 };
-use rona_ai::OnnxExecutionProvider;
-use std::path::Path;
 use crate::theme;
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use std::sync::mpsc::{self, Receiver};
@@ -50,14 +48,10 @@ pub(crate) struct ProviderDraft {
     pub edit_index: Option<usize>,
     pub id: String,
     pub name: String,
-    pub kind: ProviderKind,
     pub base_url: String,
     pub models_url: String,
     pub api_key: String,
     pub custom_headers: String,
-    pub model_path: String,
-    pub onnx_ep: OnnxExecutionProvider,
-    pub runner_path: String,
     pub models_text: String,
     pub show_key: bool,
 }
@@ -68,14 +62,10 @@ impl ProviderDraft {
             edit_index: None,
             id: String::new(),
             name: String::new(),
-            kind: ProviderKind::Cloud,
             base_url: String::new(),
             models_url: String::new(),
             api_key: String::new(),
             custom_headers: String::new(),
-            model_path: String::new(),
-            onnx_ep: OnnxExecutionProvider::Auto,
-            runner_path: String::new(),
             models_text: String::new(),
             show_key: false,
         }
@@ -86,14 +76,10 @@ impl ProviderDraft {
             edit_index: Some(index),
             id: entry.id.clone(),
             name: entry.name.clone(),
-            kind: entry.kind,
             base_url: entry.base_url.clone(),
             models_url: entry.models_url.clone(),
             api_key: entry.api_key.clone(),
             custom_headers: entry.custom_headers.clone(),
-            model_path: entry.model_path.clone(),
-            onnx_ep: entry.onnx_ep,
-            runner_path: entry.runner_path.clone(),
             models_text: entry.models.join("\n"),
             show_key: false,
         }
@@ -105,17 +91,11 @@ impl ProviderDraft {
             return;
         }
         self.name = preset.to_string();
-        if lower.contains("onnx") || lower == "lokal" {
-            self.kind = ProviderKind::Local;
+        let def_url = default_base_url_for_provider(preset);
+        if !def_url.is_empty() {
+            self.base_url = def_url.to_string();
+        } else if lower.contains("assembly") {
             self.base_url.clear();
-        } else {
-            self.kind = ProviderKind::Cloud;
-            let def_url = default_base_url_for_provider(preset);
-            if !def_url.is_empty() {
-                self.base_url = def_url.to_string();
-            } else if lower.contains("assembly") {
-                self.base_url.clear();
-            }
         }
     }
 }
@@ -446,11 +426,10 @@ fn show_ai_tab(
     }
 
     // =========================================================================
-    // 1. DAFTAR PROVIDER (Cloud & Lokal ONNX)
+    // 1. DAFTAR PROVIDER (Cloud)
     // =========================================================================
     let total_providers = settings.providers.len();
     let mut fetch_req: Option<(Option<String>, String, String, String, String)> = None;
-    let mut onnx_scan_idx: Option<usize> = None;
 
     panel_section(
         ui,
@@ -547,19 +526,6 @@ fn show_ai_tab(
                                         }
                                         if fetching_this {
                                             ui.spinner();
-                                        } else if prov.kind == ProviderKind::Local {
-                                            if !prov.model_path.trim().is_empty()
-                                                && icon_button(
-                                                    ui,
-                                                    Icon::Refresh,
-                                                    false,
-                                                    ButtonSize::Small,
-                                                    "Pindai model ONNX di folder",
-                                                )
-                                                .clicked()
-                                            {
-                                                onnx_scan_idx = Some(idx);
-                                            }
                                         } else if !prov.effective_base_url().is_empty()
                                             && icon_button(
                                                 ui,
@@ -583,12 +549,7 @@ fn show_ai_tab(
                             });
 
                             let status_txt = if active { "Aktif" } else { "Nonaktif" };
-                            let sub = format!(
-                                "{} · {} · {} model",
-                                prov.kind.label(),
-                                status_txt,
-                                prov.models.len()
-                            );
+                            let sub = format!("{} · {} model", status_txt, prov.models.len());
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(sub)
@@ -614,23 +575,6 @@ fn show_ai_tab(
             }
         },
     );
-
-    if let Some(idx) = onnx_scan_idx {
-        if let Some(prov) = settings.providers.get_mut(idx) {
-            let found = rona_ai::scan_onnx_models(Path::new(prov.model_path.trim()));
-            if found.is_empty() {
-                state.feedback = Some((false, "Tidak ditemukan file .onnx di path tersebut".to_string()));
-            } else {
-                let count = found.len();
-                for m in found {
-                    if !prov.models.iter().any(|x| x == &m) {
-                        prov.models.push(m);
-                    }
-                }
-                state.feedback = Some((true, format!("{count} model ONNX ditemukan")));
-            }
-        }
-    }
 
     if let Some((pid, base_url, models_url, api_key, headers)) = fetch_req {
         state.start_fetch_models(ui.ctx(), pid, base_url, models_url, api_key, headers);
@@ -816,7 +760,7 @@ fn show_ai_tab(
     );
 }
 
-/// Halaman penuh panel AI untuk menambah atau mengedit Provider (Cloud, Lokal, atau ONNX).
+/// Halaman penuh panel AI untuk menambah atau mengedit Provider Cloud.
 fn show_provider_editor(
     ui: &mut egui::Ui,
     state: &mut SettingsModalState,
@@ -856,7 +800,6 @@ fn show_provider_editor(
 
         let presets = [
             "Custom",
-            "Lokal (ONNX)",
             "OpenAI",
             "Gemini",
             "Groq",
@@ -879,189 +822,82 @@ fn show_provider_editor(
 
         text_field(ui, "Nama Provider", &mut draft.name, "Nama provider");
 
-        ui.label(
-            RichText::new("Tipe Provider")
-                .size(11.0)
-                .color(theme::MUTED_FOREGROUND),
+        text_field(ui, "Base URL", &mut draft.base_url, "https://...");
+
+        secret_field(
+            ui,
+            "API Key",
+            &mut draft.api_key,
+            &mut draft.show_key,
+            "API Key (kosong = nonaktif)",
         );
-        let kind_items = [
-            (None, "Cloud", draft.kind == ProviderKind::Cloud),
-            (None, "Lokal (ONNX)", draft.kind == ProviderKind::Local),
-        ];
-        if let Some(idx) = segmented_group(ui, "prov_kind_seg", &kind_items) {
-            draft.kind = if idx == 0 {
-                ProviderKind::Cloud
-            } else {
-                ProviderKind::Local
-            };
-        }
 
-        if draft.kind == ProviderKind::Local {
-            dir_field(ui, "Folder / File Model (.onnx)", &mut draft.model_path);
+        text_field(
+            ui,
+            "Model Source URL (Opsional)",
+            &mut draft.models_url,
+            "Opsional (default: <Base URL>/models)",
+        );
 
-            let ep_label = draft.onnx_ep.label();
-            select_row(ui, "prov_onnx_ep", "Eksekusi", ep_label, |ui| {
-                for ep in [
-                    OnnxExecutionProvider::Auto,
-                    OnnxExecutionProvider::Cpu,
-                    OnnxExecutionProvider::DirectMl,
-                ] {
-                    if ui
-                        .selectable_label(draft.onnx_ep == ep, ep.label())
-                        .clicked()
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Daftar Model (1 per baris)")
+                    .size(11.0)
+                    .color(theme::MUTED_FOREGROUND),
+            );
+            ui.with_layout(
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    if is_fetching_draft {
+                        ui.spinner();
+                    } else if icon_button(
+                        ui,
+                        Icon::Refresh,
+                        false,
+                        ButtonSize::Small,
+                        "Muat model dari endpoint (/models)",
+                    )
+                    .clicked()
                     {
-                        draft.onnx_ep = ep;
-                    }
-                }
-            });
-
-            text_field(
-                ui,
-                "Path Runner (Opsional)",
-                &mut draft.runner_path,
-                "Opsional (kosongkan untuk default)",
-            );
-
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Daftar Model (1 per baris)")
-                        .size(11.0)
-                        .color(theme::MUTED_FOREGROUND),
-                );
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        if icon_button(
-                            ui,
-                            Icon::Refresh,
-                            false,
-                            ButtonSize::Small,
-                            "Pindai file/folder .onnx",
-                        )
-                        .clicked()
-                        {
-                            let found = rona_ai::scan_onnx_models(Path::new(draft.model_path.trim()));
-                            if found.is_empty() {
-                                state.feedback = Some((
-                                    false,
-                                    "Tidak ditemukan file .onnx di path tersebut".to_string(),
-                                ));
+                        fetch_req = Some((
+                            None,
+                            if draft.base_url.trim().is_empty() {
+                                default_base_url_for_provider(&draft.name).to_string()
                             } else {
-                                let count = found.len();
-                                let mut existing = parse_model_lines(&draft.models_text);
-                                for m in found {
-                                    if !existing.iter().any(|x| x == &m) {
-                                        existing.push(m);
-                                    }
-                                }
-                                draft.models_text = existing.join("\n");
-                                state.feedback =
-                                    Some((true, format!("{count} model ONNX ditemukan")));
-                            }
-                        }
-                    },
+                                draft.base_url.clone()
+                            },
+                            draft.models_url.clone(),
+                            draft.api_key.clone(),
+                            draft.custom_headers.clone(),
+                        ));
+                    }
+                },
+            );
+        });
+        egui::Frame::NONE
+            .fill(theme::INPUT)
+            .stroke(Stroke::new(1.0, theme::BORDER))
+            .corner_radius(CornerRadius::same(theme::RADIUS_SM))
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut draft.models_text)
+                        .frame(egui::Frame::NONE)
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(
+                            RichText::new("Satu nama model per baris")
+                                .color(theme::SUBTLE_FOREGROUND),
+                        ),
                 );
             });
-            egui::Frame::NONE
-                .fill(theme::INPUT)
-                .stroke(Stroke::new(1.0, theme::BORDER))
-                .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-                .inner_margin(Margin::same(8))
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::multiline(&mut draft.models_text)
-                            .frame(egui::Frame::NONE)
-                            .desired_rows(3)
-                            .desired_width(f32::INFINITY)
-                            .hint_text(
-                                RichText::new("Satu nama model per baris")
-                                    .color(theme::SUBTLE_FOREGROUND),
-                            ),
-                    );
-                });
-        } else {
-            text_field(
-                ui,
-                "Base URL",
-                &mut draft.base_url,
-                "https://...",
-            );
 
-            secret_field(
-                ui,
-                "API Key",
-                &mut draft.api_key,
-                &mut draft.show_key,
-                "API Key (kosong = nonaktif)",
-            );
-
-            text_field(
-                ui,
-                "Model Source URL (Opsional)",
-                &mut draft.models_url,
-                "Opsional (default: <Base URL>/models)",
-            );
-
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Daftar Model (1 per baris)")
-                        .size(11.0)
-                        .color(theme::MUTED_FOREGROUND),
-                );
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        if is_fetching_draft {
-                            ui.spinner();
-                        } else if icon_button(
-                            ui,
-                            Icon::Refresh,
-                            false,
-                            ButtonSize::Small,
-                            "Muat model dari endpoint (/models)",
-                        )
-                        .clicked()
-                        {
-                            fetch_req = Some((
-                                None,
-                                if draft.base_url.trim().is_empty() {
-                                    default_base_url_for_provider(&draft.name).to_string()
-                                } else {
-                                    draft.base_url.clone()
-                                },
-                                draft.models_url.clone(),
-                                draft.api_key.clone(),
-                                draft.custom_headers.clone(),
-                            ));
-                        }
-                    },
-                );
-            });
-            egui::Frame::NONE
-                .fill(theme::INPUT)
-                .stroke(Stroke::new(1.0, theme::BORDER))
-                .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-                .inner_margin(Margin::same(8))
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::multiline(&mut draft.models_text)
-                            .frame(egui::Frame::NONE)
-                            .desired_rows(3)
-                            .desired_width(f32::INFINITY)
-                            .hint_text(
-                                RichText::new("Satu nama model per baris")
-                                    .color(theme::SUBTLE_FOREGROUND),
-                            ),
-                    );
-                });
-
-            multiline_field(
-                ui,
-                "Custom Header (Opsional)",
-                &mut draft.custom_headers,
-                "Nama-Header: nilai (1 per baris)",
-            );
-        }
+        multiline_field(
+            ui,
+            "Custom Header (Opsional)",
+            &mut draft.custom_headers,
+            "Nama-Header: nilai (1 per baris)",
+        );
 
     }
 
@@ -1210,21 +1046,13 @@ fn validate_and_save_provider(
         }
     }
 
-    if draft.kind == ProviderKind::Local && draft.model_path.trim().is_empty() {
-        return Err("Folder atau file model ONNX wajib diisi.".to_string());
-    }
-
     let entry = ProviderEntry {
         id: id.clone(),
         name: name.clone(),
-        kind: draft.kind,
         base_url: draft.base_url.trim().to_string(),
         models_url: draft.models_url.trim().to_string(),
         api_key: draft.api_key.trim().to_string(),
         custom_headers: draft.custom_headers,
-        model_path: draft.model_path.trim().to_string(),
-        onnx_ep: draft.onnx_ep,
-        runner_path: draft.runner_path.trim().to_string(),
         models: parse_model_lines(&draft.models_text),
     };
 

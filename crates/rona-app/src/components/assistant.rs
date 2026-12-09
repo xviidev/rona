@@ -30,7 +30,7 @@ pub struct ChatEntry {
     pub text: String,
 }
 
-pub struct RonaMakeCompleted {
+pub struct AssistantCompleted {
     pub updated_root: Rona,
     pub mutated: bool,
     pub generated_assets: Vec<(String, PathBuf)>,
@@ -39,7 +39,7 @@ pub struct RonaMakeCompleted {
     pub summary: String,
 }
 
-enum MakeWorkerEvent {
+enum AssistantWorkerEvent {
     Status(String),
     ToolExecuted {
         name: String,
@@ -47,11 +47,11 @@ enum MakeWorkerEvent {
         detail: String,
     },
     AssistantReply(String),
-    Completed(RonaMakeCompleted),
+    Completed(AssistantCompleted),
     Error(String),
 }
 
-pub struct RonaMakeState {
+pub struct AssistantState {
     pub open: bool,
     pub prompt_input: String,
     pub history: Vec<ChatEntry>,
@@ -59,11 +59,12 @@ pub struct RonaMakeState {
     pub conversation: Vec<LlmMessage>,
     pub is_running: bool,
     pub live_status: String,
-    rx: Option<Receiver<MakeWorkerEvent>>,
+    rx: Option<Receiver<AssistantWorkerEvent>>,
     cancel_flag: Option<Arc<AtomicBool>>,
+    markdown_cache: egui_commonmark::CommonMarkCache,
 }
 
-impl Default for RonaMakeState {
+impl Default for AssistantState {
     fn default() -> Self {
         Self {
             open: false,
@@ -74,31 +75,32 @@ impl Default for RonaMakeState {
             live_status: String::new(),
             rx: None,
             cancel_flag: None,
+            markdown_cache: egui_commonmark::CommonMarkCache::default(),
         }
     }
 }
 
-pub struct RonaMakeUiOutput {
-    pub completed: Option<RonaMakeCompleted>,
+pub struct AssistantUiOutput {
+    pub completed: Option<AssistantCompleted>,
     pub open_settings_requested: bool,
 }
 
-impl RonaMakeState {
+impl AssistantState {
     pub fn reset_session(&mut self) {
         self.history.clear();
         self.conversation.clear();
     }
 
-    pub fn poll_worker(&mut self) -> Option<RonaMakeCompleted> {
+    pub fn poll_worker(&mut self) -> Option<AssistantCompleted> {
         let mut completed = None;
         let mut done = false;
         if let Some(rx) = &self.rx {
             while let Ok(ev) = rx.try_recv() {
                 match ev {
-                    MakeWorkerEvent::Status(s) => {
+                    AssistantWorkerEvent::Status(s) => {
                         self.live_status = s;
                     }
-                    MakeWorkerEvent::ToolExecuted { name, ok, detail } => {
+                    AssistantWorkerEvent::ToolExecuted { name, ok, detail } => {
                         self.history.push(ChatEntry {
                             role: ChatRole::Tool {
                                 name,
@@ -108,18 +110,18 @@ impl RonaMakeState {
                             text: detail,
                         });
                     }
-                    MakeWorkerEvent::AssistantReply(msg) => {
+                    AssistantWorkerEvent::AssistantReply(msg) => {
                         self.history.push(ChatEntry {
                             role: ChatRole::Assistant,
                             text: msg,
                         });
                     }
-                    MakeWorkerEvent::Completed(res) => {
+                    AssistantWorkerEvent::Completed(res) => {
                         self.conversation = res.updated_conversation.clone();
                         completed = Some(res);
                         done = true;
                     }
-                    MakeWorkerEvent::Error(err) => {
+                    AssistantWorkerEvent::Error(err) => {
                         self.history.push(ChatEntry {
                             role: ChatRole::Error,
                             text: err,
@@ -214,6 +216,11 @@ impl RonaMakeState {
                    * Text: `rona.node.add(\"text\", {{ name: \"Title\", x: 100, y: 100, text: \"Hello\", font_size: 48, font_weight: 700, fill: \"#FFFFFF\" }});`\n\
                  - Updating/removing: `rona.node(\"Title\").set({{ x: 200, fill: \"#FBBF24\" }});` / `rona.node(\"Title\").remove();`\n\
                  - Canvas/doc: `rona.doc.set({{ width: 1080, height: 1920, fps: 30, background: \"#111114\" }});`\n\
+                 - ANIMATION RULES (IMPORTANT):\n\
+                   * For standard component animations (fade, slide, pop, zoom, lower thirds, cards, titles), ALWAYS use native declarative `anim` on the node with `persist_script: false` so users can edit them in the Inspector/Timeline:\n\
+                     - Presets: `anim: {{ in_presets: [{{ kind: \"slide_in\", duration: 0.45, delay: 0.0, easing: \"ease_out_cubic\", direction_deg: 90 }}], out_presets: [{{ kind: \"fade_out\", duration: 0.3 }}], loop_presets: [{{ kind: \"float\", duration: 2.0 }}] }}` (kinds: `fade_in`, `fade_out`, `pop_in`, `pop_out`, `slide_in`, `slide_out`, `zoom_in`, `zoom_out`, `blur_in`, `blur_out`, `wipe_in`, `wipe_out`, `flip_in`, `flip_out`, `typewriter`, `pulse`, `float`, `shake`, `spin`, `bounce`, `glitch`, `swing`, `jello`).\n\
+                     - Keyframes: `anim: {{ keyframes: [{{ time: 0.0, easing: \"ease_out_cubic\", values: {{ opacity: 0.0, y: 140 }} }}, {{ time: 0.5, values: {{ opacity: 1.0, y: 100 }} }}] }}`.\n\
+                   * Use persistent `fn init() / fn render()` scripts (`persist_script: true`) ONLY when the user explicitly requests a script or needs procedural/math-driven/reactive animation (e.g. trigonometric orbits, particles, dynamic expressions).\n\
                  - Use `get_rona_api` to inspect existing nodes/canvas, `edit_clip` for timeline clips, `auto_subtitle` for captions, `generate_image_asset` for AI images.\n\
                  Always execute directly via tools and reply concisely in the user's language."
             );
@@ -248,19 +255,19 @@ impl RonaMakeState {
 
             for step in 1..=max_steps {
                 if cancel.load(Ordering::Relaxed) {
-                    let _ = tx.send(MakeWorkerEvent::Error("Dibatalkan oleh pengguna.".to_string()));
+                    let _ = tx.send(AssistantWorkerEvent::Error("Dibatalkan oleh pengguna.".to_string()));
                     ctx_clone.request_repaint();
                     return;
                 }
 
                 let _ = step;
-                let _ = tx.send(MakeWorkerEvent::Status("Berpikir...".to_string()));
+                let _ = tx.send(AssistantWorkerEvent::Status("Berpikir...".to_string()));
                 ctx_clone.request_repaint();
 
                 let turn = match client.chat_with_tools(&messages, &tools) {
                     Ok(t) => t,
                     Err(e) => {
-                        let _ = tx.send(MakeWorkerEvent::Error(format!("Gagal menghubungi LLM: {e}")));
+                        let _ = tx.send(AssistantWorkerEvent::Error(format!("Gagal menghubungi LLM: {e}")));
                         ctx_clone.request_repaint();
                         return;
                     }
@@ -269,7 +276,7 @@ impl RonaMakeState {
                 if turn.tool_calls.is_empty() {
                     final_text = turn.content.unwrap_or_else(|| "Selesai.".to_string());
                     messages.push(LlmMessage::assistant(Some(final_text.clone()), None));
-                    let _ = tx.send(MakeWorkerEvent::AssistantReply(final_text.clone()));
+                    let _ = tx.send(AssistantWorkerEvent::AssistantReply(final_text.clone()));
                     break;
                 }
 
@@ -280,14 +287,14 @@ impl RonaMakeState {
 
                 for call in turn.tool_calls {
                     if cancel.load(Ordering::Relaxed) {
-                        let _ = tx.send(MakeWorkerEvent::Error(
+                        let _ = tx.send(AssistantWorkerEvent::Error(
                             "Dibatalkan oleh pengguna.".to_string(),
                         ));
                         ctx_clone.request_repaint();
                         return;
                     }
 
-                    let _ = tx.send(MakeWorkerEvent::Status("Berpikir...".to_string()));
+                    let _ = tx.send(AssistantWorkerEvent::Status("Berpikir...".to_string()));
                     ctx_clone.request_repaint();
 
                     let is_destructive = call.name == "remove_node"
@@ -335,7 +342,7 @@ impl RonaMakeState {
                         payload_str.clone()
                     };
 
-                    let _ = tx.send(MakeWorkerEvent::ToolExecuted {
+                    let _ = tx.send(AssistantWorkerEvent::ToolExecuted {
                         name: call.name.clone(),
                         ok,
                         detail,
@@ -348,10 +355,10 @@ impl RonaMakeState {
 
             if final_text.is_empty() {
                 final_text = "Eksekusi Rona Assistant selesai.".to_string();
-                let _ = tx.send(MakeWorkerEvent::AssistantReply(final_text.clone()));
+                let _ = tx.send(AssistantWorkerEvent::AssistantReply(final_text.clone()));
             }
 
-            let _ = tx.send(MakeWorkerEvent::Completed(RonaMakeCompleted {
+            let _ = tx.send(AssistantWorkerEvent::Completed(AssistantCompleted {
                 updated_root: session.root,
                 mutated,
                 generated_assets: session.generated_assets,
@@ -367,11 +374,11 @@ impl RonaMakeState {
 /// Dipakai langsung di dalam slot panel kanan Forma & Reel (300px).
 pub fn show_panel_contents(
     ui: &mut egui::Ui,
-    state: &mut RonaMakeState,
+    state: &mut AssistantState,
     active_root: &Rona,
     studio_name: &str,
     settings: &AppSettings,
-) -> RonaMakeUiOutput {
+) -> AssistantUiOutput {
     let ctx = ui.ctx().clone();
     let completed = state.poll_worker();
     let mut open_settings_requested = false;
@@ -380,65 +387,70 @@ pub fn show_panel_contents(
 
     // 1. Header ringkas (status model + tombol reset & pengaturan)
     panel_header(ui, |ui| {
-        ui.horizontal(|ui| {
-            let (dot_color, pill_text) = if llm_ready {
-                (theme::STILL_INK, settings.active_chat_model_label())
-            } else {
-                (theme::RELAY_INK, "Atur API Key".to_string())
-            };
-            let (dot, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
-            ui.painter().circle_filled(dot.center(), 3.0, dot_color);
+        const ROW_H: f32 = 24.0;
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), ROW_H),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                let (dot_color, pill_text) = if llm_ready {
+                    (theme::STILL_INK, settings.active_chat_model_label())
+                } else {
+                    (theme::RELAY_INK, "Atur API Key".to_string())
+                };
+                let (dot, _) = ui.allocate_exact_size(Vec2::new(6.0, ROW_H), Sense::hover());
+                ui.painter().circle_filled(dot.center(), 3.0, dot_color);
 
-            let max_label_w = (ui.available_width() - 62.0).max(80.0);
-            ui.allocate_ui_with_layout(
-                Vec2::new(max_label_w, 20.0),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    let resp = ui.add(
-                        egui::Label::new(
-                            RichText::new(pill_text)
-                                .size(11.5)
-                                .color(theme::MUTED_FOREGROUND),
-                        )
-                        .truncate()
-                        .sense(Sense::click()),
-                    );
-                    if resp.hovered() {
-                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    }
-                    if resp.clicked() {
-                        open_settings_requested = true;
-                    }
-                },
-            );
+                let max_label_w = (ui.available_width() - 62.0).max(80.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(max_label_w, ROW_H),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        let resp = ui.add(
+                            egui::Label::new(
+                                RichText::new(pill_text)
+                                    .size(11.5)
+                                    .color(theme::MUTED_FOREGROUND),
+                            )
+                            .truncate()
+                            .sense(Sense::click()),
+                        );
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            open_settings_requested = true;
+                        }
+                    },
+                );
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if icon_button(
-                    ui,
-                    Icon::Settings,
-                    false,
-                    ButtonSize::Small,
-                    "Pengaturan LLM",
-                )
-                .clicked()
-                {
-                    open_settings_requested = true;
-                }
-                if !state.is_running && !state.history.is_empty() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if icon_button(
                         ui,
-                        Icon::Refresh,
+                        Icon::Settings,
                         false,
                         ButtonSize::Small,
-                        "Percakapan baru",
+                        "Pengaturan LLM",
                     )
                     .clicked()
                     {
-                        state.reset_session();
+                        open_settings_requested = true;
                     }
-                }
-            });
-        });
+                    if !state.is_running && !state.history.is_empty() {
+                        if icon_button(
+                            ui,
+                            Icon::Refresh,
+                            false,
+                            ButtonSize::Small,
+                            "Percakapan baru",
+                        )
+                        .clicked()
+                        {
+                            state.reset_session();
+                        }
+                    }
+                });
+            },
+        );
     });
 
     // 2. Footer composer sticky (dipanggil sebelum panel_content)
@@ -505,7 +517,12 @@ pub fn show_panel_contents(
             show_empty_state(ui, studio_name, &mut pending_prompt);
         } else {
             for entry in &mut state.history {
-                render_chat_entry(ui, entry, settings.mcp.log_tool_calls);
+                render_chat_entry(
+                    ui,
+                    entry,
+                    settings.mcp.log_tool_calls,
+                    &mut state.markdown_cache,
+                );
             }
         }
 
@@ -535,7 +552,7 @@ pub fn show_panel_contents(
         state.start_prompt(&ctx, prompt, active_root.clone(), studio_name, settings);
     }
 
-    RonaMakeUiOutput {
+    AssistantUiOutput {
         completed,
         open_settings_requested,
     }
@@ -615,7 +632,12 @@ fn show_empty_state(
     }
 }
 
-fn render_chat_entry(ui: &mut egui::Ui, entry: &mut ChatEntry, show_tools: bool) {
+fn render_chat_entry(
+    ui: &mut egui::Ui,
+    entry: &mut ChatEntry,
+    show_tools: bool,
+    markdown_cache: &mut egui_commonmark::CommonMarkCache,
+) {
     let w = ui.available_width();
     match &mut entry.role {
         ChatRole::User => {
@@ -642,10 +664,11 @@ fn render_chat_entry(ui: &mut egui::Ui, entry: &mut ChatEntry, show_tools: bool)
                 .inner_margin(Margin::symmetric(12, 9))
                 .show(ui, |ui| {
                     ui.set_max_width((w * 0.94).max(180.0));
-                    ui.label(
-                        RichText::new(&entry.text)
-                            .size(12.0)
-                            .color(theme::FOREGROUND),
+                    ui.visuals_mut().override_text_color = Some(theme::FOREGROUND);
+                    egui_commonmark::CommonMarkViewer::new().show(
+                        ui,
+                        markdown_cache,
+                        &entry.text,
                     );
                 });
         }

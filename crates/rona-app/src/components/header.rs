@@ -175,7 +175,7 @@ pub fn window_controls(ui: &mut egui::Ui) {
         )
         .clicked()
         {
-            ctx.data_mut(|d| d.insert_temp(Id::unique("rona_toggle_make"), true));
+            ctx.data_mut(|d| d.insert_temp(Id::unique("rona_toggle_assistant"), true));
         }
     }
     ui.add_space(4.0);

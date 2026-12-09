@@ -18,6 +18,7 @@ rona-reel.workspace = true
 eframe.workspace = true
 egui.workspace = true
 egui_extras.workspace = true
+egui_commonmark.workspace = true
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }

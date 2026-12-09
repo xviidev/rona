@@ -1,5 +1,5 @@
 use crate::components::button::{icon_text_button, ButtonSize};
-use crate::components::card::{app_card, AppCardSpec};
+use crate::components::card::{app_card, AppCardClick, AppCardSpec};
 use crate::components::icons::Icon;
 use crate::recent_projects::{shorten_display_path, ProjectLibraryState, RecentTarget};
 use crate::state::ActiveTool;
@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 pub enum LauncherAction {
     OpenTool(ActiveTool),
+    NewDocument(ActiveTool),
     OpenProject(PathBuf),
     BrowseOpenProject,
     RemoveRecent(PathBuf),
@@ -64,8 +65,12 @@ fn render_card_section(
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for item in row {
-                if app_card(ui, item, card_w) {
-                    *action = Some(LauncherAction::OpenTool(item.id));
+                match app_card(ui, item, card_w) {
+                    AppCardClick::Open => *action = Some(LauncherAction::OpenTool(item.id)),
+                    AppCardClick::NewDocument => {
+                        *action = Some(LauncherAction::NewDocument(item.id))
+                    }
+                    AppCardClick::None => {}
                 }
             }
         });

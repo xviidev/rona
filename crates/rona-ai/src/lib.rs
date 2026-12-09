@@ -1,6 +1,5 @@
 pub mod audio_extract;
 pub mod cloud;
-pub mod onnx;
 pub mod providers;
 
 use std::collections::HashMap;
@@ -20,7 +19,6 @@ pub use providers::{
     analyze_pcm_speech_ranges, parse_whisper_json, SilenceCutProvider, WebhookAiProvider,
     WhisperCliProvider,
 };
-pub use onnx::{scan_onnx_models, OnnxExecutionProvider, OnnxSpeechProvider, OnnxTranscriberProvider};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AiError {

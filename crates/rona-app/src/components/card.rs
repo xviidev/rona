@@ -12,13 +12,40 @@ pub struct AppCardSpec<T: Copy> {
     pub ink: Color32,
 }
 
-/// Kartu aplikasi mengikuti `ui/views/app-card.slint` (min-height 140px, tombol "Buka ... ->" di kanan bawah).
-pub fn app_card<T: Copy>(ui: &mut egui::Ui, spec: &AppCardSpec<T>, width: f32) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppCardClick {
+    None,
+    Open,
+    NewDocument,
+}
+
+/// Kartu aplikasi mengikuti `ui/views/app-card.slint` (min-height 140px, tombol "+ Dokumen Baru" & "Buka ... ->" di kanan bawah).
+pub fn app_card<T: Copy>(ui: &mut egui::Ui, spec: &AppCardSpec<T>, width: f32) -> AppCardClick {
     let desired_size = Vec2::new(width, 140.0);
     let (rect, resp) = ui.allocate_exact_size(desired_size, egui::Sense::click());
 
-    let hovered = resp.hovered();
-    let hover_t = ui.ctx().animate_bool(resp.id, hovered);
+    // Footer kanan bawah: "+ Dokumen Baru" dan "Buka <Title> ->"
+    let btn_h = 30.0;
+    let open_w = 104.0;
+    let new_w = 116.0;
+    let btn_gap = 8.0;
+    let btn_y = rect.max.y - 20.0 - btn_h;
+    let open_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.max.x - 20.0 - open_w, btn_y),
+        egui::vec2(open_w, btn_h),
+    );
+    let new_rect = egui::Rect::from_min_size(
+        egui::pos2(open_rect.min.x - btn_gap - new_w, btn_y),
+        egui::vec2(new_w, btn_h),
+    );
+    let new_resp = ui.interact(
+        new_rect,
+        ui.make_persistent_id(("app_card_new_doc", spec.title)),
+        egui::Sense::click(),
+    );
+    let new_hovered = new_resp.hovered();
+    let card_hovered = resp.hovered() || new_hovered;
+    let hover_t = ui.ctx().animate_bool(resp.id, card_hovered);
     let border = theme::lerp_color(theme::BORDER, theme::BORDER_HOVER, hover_t);
 
     let painter = ui.painter_at(rect);
@@ -59,46 +86,84 @@ pub fn app_card<T: Copy>(ui: &mut egui::Ui, spec: &AppCardSpec<T>, width: f32) -
         theme::MUTED_FOREGROUND,
     );
 
-    // Footer kanan bawah: Tombol outline "Buka <Title> ->"
-    let btn_label = format!("Buka {}", spec.title);
-    let btn_w = 104.0;
-    let btn_h = 30.0;
-    let btn_rect = egui::Rect::from_min_size(
-        egui::pos2(rect.max.x - 20.0 - btn_w, rect.max.y - 20.0 - btn_h),
-        egui::vec2(btn_w, btn_h),
+    // Tombol "+ Dokumen Baru"
+    let new_bg = if new_hovered {
+        theme::PRIMARY
+    } else {
+        theme::INPUT
+    };
+    let new_fg = if new_hovered {
+        theme::PRIMARY_FOREGROUND
+    } else {
+        theme::FOREGROUND
+    };
+    let new_border = if new_hovered {
+        theme::PRIMARY
+    } else {
+        border
+    };
+    painter.rect(
+        new_rect,
+        CornerRadius::same(theme::RADIUS_MD),
+        new_bg,
+        Stroke::new(1.0, new_border),
+        egui::StrokeKind::Inside,
     );
-    let btn_bg = if hovered {
+    Icon::Plus.image(12.0, new_fg).paint_at(
+        ui,
+        egui::Rect::from_center_size(
+            egui::pos2(new_rect.min.x + 14.0, new_rect.center().y),
+            Vec2::splat(12.0),
+        ),
+    );
+    painter.text(
+        egui::pos2(new_rect.min.x + 25.0, new_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        "Dokumen Baru",
+        egui::FontId::proportional(12.0),
+        new_fg,
+    );
+
+    // Tombol outline "Buka <Title> ->"
+    let btn_label = format!("Buka {}", spec.title);
+    let open_bg = if resp.hovered() && !new_hovered {
         theme::CARD_HOVER
     } else {
         theme::INPUT
     };
     painter.rect(
-        btn_rect,
+        open_rect,
         CornerRadius::same(theme::RADIUS_MD),
-        btn_bg,
+        open_bg,
         Stroke::new(1.0, border),
         egui::StrokeKind::Inside,
     );
     painter.text(
-        egui::pos2(btn_rect.min.x + 12.0, btn_rect.center().y),
+        egui::pos2(open_rect.min.x + 12.0, open_rect.center().y),
         egui::Align2::LEFT_CENTER,
         &btn_label,
         egui::FontId::proportional(12.0),
         theme::FOREGROUND,
     );
     let arrow_rect = egui::Rect::from_center_size(
-        egui::pos2(btn_rect.max.x - 16.0, btn_rect.center().y),
+        egui::pos2(open_rect.max.x - 16.0, open_rect.center().y),
         Vec2::splat(13.0),
     );
     Icon::ArrowRight
         .image(13.0, theme::MUTED_FOREGROUND)
         .paint_at(ui, arrow_rect);
 
-    if hovered {
+    if card_hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 
-    resp.clicked()
+    if new_resp.on_hover_text(format!("Buat dokumen {} baru", spec.title)).clicked() {
+        AppCardClick::NewDocument
+    } else if resp.clicked() {
+        AppCardClick::Open
+    } else {
+        AppCardClick::None
+    }
 }
 
 /// Baris daftar interaktif standar di dalam panel:

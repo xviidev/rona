@@ -1,7 +1,6 @@
 use rona_ai::{
-    AiRegistry, AssemblyAiProvider, OnnxExecutionProvider, OnnxSpeechProvider,
-    OnnxTranscriberProvider, OpenAiCompatLlmClient, OpenAiImageProvider, OpenAiSpeechProvider,
-    OpenAiWhisperProvider,
+    AiRegistry, AssemblyAiProvider, OpenAiCompatLlmClient, OpenAiImageProvider,
+    OpenAiSpeechProvider, OpenAiWhisperProvider,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -32,36 +31,12 @@ impl Default for StorageSettings {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ProviderKind {
-    Cloud,
-    #[serde(alias = "onnx")]
-    Local,
-}
-
-impl Default for ProviderKind {
-    fn default() -> Self {
-        Self::Cloud
-    }
-}
-
-impl ProviderKind {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Cloud => "Cloud",
-            Self::Local => "Lokal (ONNX)",
-        }
-    }
-}
-
-/// Satu entri provider AI di Daftar Provider (disimpan sekali, dipakai bersama oleh semua fitur).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Satu entri provider AI Cloud di Daftar Provider (disimpan sekali, dipakai bersama oleh semua fitur).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ProviderEntry {
     pub id: String,
     pub name: String,
-    pub kind: ProviderKind,
     #[serde(rename = "baseUrl", alias = "base_url")]
     pub base_url: String,
     #[serde(rename = "modelsUrl", alias = "models_url")]
@@ -70,31 +45,7 @@ pub struct ProviderEntry {
     pub api_key: String,
     #[serde(rename = "customHeaders", alias = "custom_headers")]
     pub custom_headers: String,
-    #[serde(rename = "modelPath", alias = "model_path")]
-    pub model_path: String,
-    #[serde(rename = "onnxEp", alias = "onnx_ep")]
-    pub onnx_ep: OnnxExecutionProvider,
-    #[serde(rename = "runnerPath", alias = "runner_path")]
-    pub runner_path: String,
     pub models: Vec<String>,
-}
-
-impl Default for ProviderEntry {
-    fn default() -> Self {
-        Self {
-            id: String::new(),
-            name: String::new(),
-            kind: ProviderKind::Cloud,
-            base_url: String::new(),
-            models_url: String::new(),
-            api_key: String::new(),
-            custom_headers: String::new(),
-            model_path: String::new(),
-            onnx_ep: OnnxExecutionProvider::Auto,
-            runner_path: String::new(),
-            models: Vec::new(),
-        }
-    }
 }
 
 impl ProviderEntry {
@@ -110,16 +61,10 @@ impl ProviderEntry {
         self.name.trim().to_ascii_lowercase().contains("assembly")
     }
 
-    /// Provider aktif bila:
-    /// - Lokal (ONNX): path folder/file model `.onnx` terisi dan ada di disk
-    /// - Cloud: API Key wajib terisi (atau endpoint lokal) dan Base URL tersedia
+    /// Provider aktif bila API Key terisi (atau endpoint lokal) dan Base URL tersedia.
     pub fn is_active(&self) -> bool {
         if self.name.trim().is_empty() {
             return false;
-        }
-        if self.kind == ProviderKind::Local {
-            let mp = self.model_path.trim();
-            return !mp.is_empty() && Path::new(mp).exists();
         }
         let key_ok = !self.api_key.trim().is_empty();
         if self.is_assembly_ai() {
@@ -365,7 +310,6 @@ impl AppSettings {
             self.providers.push(ProviderEntry {
                 id: id.clone(),
                 name,
-                kind: ProviderKind::Cloud,
                 base_url: self.llm.base_url.clone(),
                 models_url: String::new(),
                 api_key: self.llm.api_key.clone(),
@@ -384,7 +328,6 @@ impl AppSettings {
             self.providers.push(ProviderEntry {
                 id: id.clone(),
                 name: if is_loc { "Lokal".to_string() } else { "Transcriber".to_string() },
-                kind: ProviderKind::Cloud,
                 base_url: self.stt.whisper_base_url.clone(),
                 models_url: String::new(),
                 api_key: self.stt.whisper_api_key.clone(),
@@ -403,7 +346,6 @@ impl AppSettings {
             self.providers.push(ProviderEntry {
                 id: id.clone(),
                 name: "AssemblyAI".to_string(),
-                kind: ProviderKind::Cloud,
                 base_url: String::new(),
                 models_url: String::new(),
                 api_key: self.stt.assemblyai_api_key.clone(),
@@ -497,10 +439,6 @@ impl AppSettings {
         if !p.is_active() {
             return false;
         }
-        if p.kind == ProviderKind::Local {
-            return !self.stt.model.trim().is_empty()
-                || Path::new(p.model_path.trim()).is_file();
-        }
         if p.is_assembly_ai() {
             return true;
         }
@@ -513,10 +451,6 @@ impl AppSettings {
         };
         if !p.is_active() {
             return false;
-        }
-        if p.kind == ProviderKind::Local {
-            return !self.speech.model.trim().is_empty()
-                || Path::new(p.model_path.trim()).is_file();
         }
         !p.effective_base_url().is_empty() && !self.speech.model.trim().is_empty()
     }
@@ -532,9 +466,6 @@ impl AppSettings {
 
     pub fn preferred_stt_provider_id(&self) -> &'static str {
         if let Some(p) = self.find_provider(&self.stt.provider_id) {
-            if p.kind == ProviderKind::Local {
-                return "onnx_transcriber";
-            }
             if p.is_assembly_ai() {
                 return "assemblyai";
             }
@@ -552,17 +483,7 @@ impl AppSettings {
 
         if self.is_stt_active() {
             if let Some(p) = self.find_provider(&self.stt.provider_id) {
-                if p.kind == ProviderKind::Local {
-                    let runner = (!p.runner_path.trim().is_empty())
-                        .then(|| PathBuf::from(p.runner_path.trim()));
-                    reg.register(Arc::new(OnnxTranscriberProvider::new(
-                        p.model_path.trim(),
-                        self.stt.model.trim(),
-                        lang_opt.clone(),
-                        p.onnx_ep,
-                        runner,
-                    )));
-                } else if p.is_assembly_ai() {
+                if p.is_assembly_ai() {
                     reg.register(Arc::new(AssemblyAiProvider::new(
                         p.api_key.trim().to_string(),
                         lang_opt.clone(),
@@ -597,33 +518,21 @@ impl AppSettings {
 
         if self.is_speech_active() {
             if let Some(p) = self.find_provider(&self.speech.provider_id) {
-                if p.kind == ProviderKind::Local {
-                    let runner = (!p.runner_path.trim().is_empty())
-                        .then(|| PathBuf::from(p.runner_path.trim()));
-                    reg.register(Arc::new(OnnxSpeechProvider::new(
-                        p.model_path.trim(),
-                        self.speech.model.trim(),
-                        self.speech.speed,
-                        p.onnx_ep,
-                        runner,
-                    )));
+                let voice = if self.speech.voice.trim().is_empty() {
+                    "alloy"
                 } else {
-                    let voice = if self.speech.voice.trim().is_empty() {
-                        "alloy"
-                    } else {
-                        self.speech.voice.trim()
-                    };
-                    reg.register(Arc::new(
-                        OpenAiSpeechProvider::new(
-                            p.effective_base_url(),
-                            p.api_key.trim().to_string(),
-                            self.speech.model.trim().to_string(),
-                            voice.to_string(),
-                            self.speech.speed,
-                        )
-                        .with_headers(rona_ai::parse_custom_headers(&p.custom_headers)),
-                    ));
-                }
+                    self.speech.voice.trim()
+                };
+                reg.register(Arc::new(
+                    OpenAiSpeechProvider::new(
+                        p.effective_base_url(),
+                        p.api_key.trim().to_string(),
+                        self.speech.model.trim().to_string(),
+                        voice.to_string(),
+                        self.speech.speed,
+                    )
+                    .with_headers(rona_ai::parse_custom_headers(&p.custom_headers)),
+                ));
             }
         }
 
@@ -742,7 +651,6 @@ mod tests {
         s.providers.push(ProviderEntry {
             id: "openai".to_string(),
             name: "OpenAI".to_string(),
-            kind: ProviderKind::Cloud,
             base_url: "https://api.openai.com/v1".to_string(),
             models_url: String::new(),
             api_key: "sk-test-123".to_string(),
@@ -753,7 +661,6 @@ mod tests {
         s.providers.push(ProviderEntry {
             id: "ollama".to_string(),
             name: "Ollama Lokal".to_string(),
-            kind: ProviderKind::Cloud,
             base_url: "http://127.0.0.1:11434/v1".to_string(),
             models_url: String::new(),
             api_key: String::new(),
@@ -776,41 +683,4 @@ mod tests {
         assert!(back.build_llm_client().is_ok());
     }
 
-    #[test]
-    fn onnx_provider_activates_and_registers() {
-        let dir = std::env::temp_dir().join(format!("rona_settings_onnx_{}", std::process::id()));
-        let sub = dir.join("moonshine-tiny");
-        std::fs::create_dir_all(&sub).expect("create onnx temp dir");
-        std::fs::write(sub.join("encoder.onnx"), b"onnx").expect("write dummy onnx");
-
-        let mut s = AppSettings::default();
-        s.providers.push(ProviderEntry {
-            id: "onnx-local".to_string(),
-            name: "ONNX Lokal".to_string(),
-            kind: ProviderKind::Local,
-            model_path: dir.to_string_lossy().to_string(),
-            onnx_ep: OnnxExecutionProvider::Auto,
-            models: vec!["moonshine-tiny".to_string()],
-            ..Default::default()
-        });
-        s.stt.provider_id = "onnx-local".to_string();
-        s.stt.model = "moonshine-tiny".to_string();
-        s.speech.provider_id = "onnx-local".to_string();
-        s.speech.model = "moonshine-tiny".to_string();
-
-        assert!(s.providers[0].is_active());
-        assert!(s.is_stt_active());
-        assert!(s.is_speech_active());
-        assert_eq!(s.preferred_stt_provider_id(), "onnx_transcriber");
-
-        let reg = s.build_ai_registry();
-        assert!(reg.get("onnx_transcriber").is_some());
-        assert!(reg.get("onnx_speech").is_some());
-
-        let json = serde_json::to_string(&s).expect("serialize onnx");
-        let back: AppSettings = serde_json::from_str(&json).expect("deserialize onnx");
-        assert_eq!(back.providers[0].kind, ProviderKind::Local);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }
