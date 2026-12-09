@@ -6,3 +6,4 @@
 *.slint.log
 .rona_cache/
 rona_export_reel.mp4
+/dist

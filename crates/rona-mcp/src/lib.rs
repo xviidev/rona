@@ -1,3 +1,4 @@
+mod extended_tools;
 mod timeline_tools;
 
 use std::collections::HashMap;
@@ -45,6 +46,9 @@ pub struct RonaMcpSession {
     pub root: Rona,
     pub inputs: HashMap<String, Value>,
     pub ai: AiRegistry,
+    pub asset_output_dir: Option<std::path::PathBuf>,
+    pub preferred_stt_provider: Option<String>,
+    pub generated_assets: Vec<(String, std::path::PathBuf)>,
 }
 
 impl RonaMcpSession {
@@ -54,6 +58,9 @@ impl RonaMcpSession {
             root,
             inputs: HashMap::new(),
             ai: AiRegistry::with_defaults(),
+            asset_output_dir: None,
+            preferred_stt_provider: None,
+            generated_assets: Vec::new(),
         }
     }
 
@@ -63,6 +70,9 @@ impl RonaMcpSession {
             root,
             inputs: HashMap::new(),
             ai,
+            asset_output_dir: None,
+            preferred_stt_provider: None,
+            generated_assets: Vec::new(),
         }
     }
 
@@ -103,6 +113,16 @@ impl RonaMcpSession {
             "set_track_matte" => self.tool_set_track_matte(&args),
             "update_shader_uniforms" => self.tool_update_shader_uniforms(&args),
             "render_preview_frame" => self.tool_render_preview_frame(&args),
+            "get_rona_api" => self.tool_get_rona_api(&args),
+            "run_rona_script" => self.tool_run_rona_script(&args),
+            "update_node" => self.tool_update_node(&args),
+            "edit_clip" => self.tool_edit_clip(&args),
+            "set_doc_settings" => self.tool_set_doc_settings(&args),
+            "get_script" => self.tool_get_script(&args),
+            "set_script" => self.tool_set_script(&args),
+            "list_assets" => self.tool_list_assets(),
+            "generate_image_asset" => self.tool_generate_image_asset(&args),
+            "auto_subtitle" => self.tool_auto_subtitle(&args),
             _ => Err(format!("Unknown MCP tool: '{tool_name}'")),
         }
     }
@@ -1308,6 +1328,7 @@ impl RonaMcpServer {
             },
         ];
         tools.extend(timeline_tools::timeline_tool_schemas());
+        tools.extend(extended_tools::extended_tool_schemas());
         tools
     }
 

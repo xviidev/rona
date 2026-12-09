@@ -1,3 +1,5 @@
+pub mod audio_extract;
+pub mod cloud;
 pub mod providers;
 
 use std::collections::HashMap;
@@ -8,6 +10,11 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub use audio_extract::{extract_audio_to_wav_16k_mono, write_wav_16bit_mono};
+pub use cloud::{
+    decode_base64, AssemblyAiProvider, LlmMessage, LlmToolCall, LlmTurnResponse,
+    OpenAiCompatLlmClient, OpenAiImageProvider, OpenAiWhisperProvider,
+};
 pub use providers::{
     analyze_pcm_speech_ranges, parse_whisper_json, SilenceCutProvider, WebhookAiProvider,
     WhisperCliProvider,

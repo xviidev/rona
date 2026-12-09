@@ -7,6 +7,7 @@ mod preview_worker;
 mod reel_command;
 mod reel_executor;
 mod recent_projects;
+mod settings;
 mod state;
 mod theme;
 mod views;
@@ -109,6 +110,9 @@ struct RonaApp {
     export_rx: Option<Receiver<ExportEvent>>,
     import_rx: Option<Receiver<ImportEvent>>,
     last_play_tick: Instant,
+    app_settings: settings::AppSettings,
+    settings_modal: views::settings_view::SettingsModalState,
+    rona_make: components::rona_make::RonaMakeState,
 }
 
 impl RonaApp {
@@ -122,6 +126,9 @@ impl RonaApp {
             .clone()
             .and_then(gpu_preview::ZeroCopyGpuPreview::new)
             .map(|p| Arc::new(Mutex::new(p)));
+
+        let app_settings = settings::AppSettings::load();
+        app_settings.apply_runtime_preferences();
 
         Self {
             active_tool: ActiveTool::Launcher,
@@ -154,6 +161,9 @@ impl RonaApp {
             export_rx: None,
             import_rx: None,
             last_play_tick: Instant::now(),
+            app_settings,
+            settings_modal: views::settings_view::SettingsModalState::default(),
+            rona_make: components::rona_make::RonaMakeState::default(),
         }
     }
 
@@ -2788,6 +2798,93 @@ impl RonaApp {
             .collect();
         rona_core::set_project_assets(list);
     }
+
+    fn show_global_overlays(&mut self, ctx: &egui::Context) {
+        // Shortcut Ctrl+, (Pengaturan) dan Ctrl+K (Rona Make)
+        // Penting: panggil egui_wants_keyboard_input() DI LUAR ctx.input(...) agar tidak deadlock RwLock.
+        let wants_kb = ctx.egui_wants_keyboard_input();
+        let (toggle_settings_key, toggle_make_key) = if wants_kb {
+            (false, false)
+        } else {
+            ctx.input(|i| {
+                (
+                    i.modifiers.command && i.key_pressed(egui::Key::Comma),
+                    i.modifiers.command && i.key_pressed(egui::Key::K),
+                )
+            })
+        };
+        let toggle_settings_btn = ctx.data_mut(|d| {
+            d.remove_temp::<bool>(egui::Id::unique("rona_toggle_settings"))
+                .unwrap_or(false)
+        });
+        let toggle_make_btn = ctx.data_mut(|d| {
+            d.remove_temp::<bool>(egui::Id::unique("rona_toggle_make"))
+                .unwrap_or(false)
+        });
+
+        if toggle_settings_key || toggle_settings_btn {
+            if self.settings_modal.open {
+                self.settings_modal.open = false;
+            } else {
+                self.settings_modal.open_modal(&self.app_settings);
+            }
+        }
+        if toggle_make_key || toggle_make_btn {
+            self.rona_make.open = !self.rona_make.open;
+        }
+
+        // Panel sisi kanan Rona Make AI Agent
+        let (active_root_ref, studio_name) = match self.active_tool {
+            ActiveTool::Forma => (&self.forma_workspace.root, "Forma"),
+            ActiveTool::Reel => (&self.workspace.root, "Reel"),
+            ActiveTool::Launcher => (&self.workspace.root, "Studio"),
+        };
+        let make_out = components::rona_make::show_drawer(
+            ctx,
+            &mut self.rona_make,
+            active_root_ref,
+            studio_name,
+            &self.app_settings,
+        );
+        if make_out.open_settings_requested {
+            self.settings_modal.open_modal(&self.app_settings);
+            self.settings_modal.active_tab = views::settings_view::SettingsTab::Llm;
+        }
+        if let Some(done) = make_out.completed {
+            if done.mutated {
+                match self.active_tool {
+                    ActiveTool::Forma => {
+                        self.forma_workspace.push_undo_labeled("Rona Make AI");
+                        self.forma_workspace.root = done.updated_root;
+                        let root_clone = self.forma_workspace.root.clone();
+                        self.repopulate_assets_from_rona(ctx, &root_clone);
+                    }
+                    ActiveTool::Reel | ActiveTool::Launcher => {
+                        self.workspace.push_undo("Rona Make AI");
+                        self.workspace.root = done.updated_root;
+                        let root_clone = self.workspace.root.clone();
+                        self.repopulate_assets_from_rona(ctx, &root_clone);
+                        let cur_t = self.workspace.current_time;
+                        self.render_current_frame(ctx, cur_t);
+                    }
+                }
+                if !done.generated_assets.is_empty() {
+                    self.status_text = format!(
+                        "Rona Make selesai ({} aset AI ditambahkan)",
+                        done.generated_assets.len()
+                    );
+                } else {
+                    self.status_text = "Perubahan Rona Make diterapkan (Ctrl+Z untuk Undo)".into();
+                }
+            }
+        }
+
+        // Modal Pengaturan Aplikasi & AI
+        if views::settings_view::show(ctx, &mut self.settings_modal, &mut self.app_settings) {
+            self.status_text = "Pengaturan disimpan".into();
+        }
+    }
+
 }
 
 impl eframe::App for RonaApp {
@@ -2840,6 +2937,7 @@ impl eframe::App for RonaApp {
                 &self.project_library,
             );
             self.handle_forma_actions(&ctx, actions);
+            self.show_global_overlays(&ctx);
             return;
         }
 
@@ -2859,6 +2957,7 @@ impl eframe::App for RonaApp {
                 &self.project_library,
             );
             self.handle_reel_actions(&ctx, actions);
+            self.show_global_overlays(&ctx);
             return;
         }
 
@@ -2896,6 +2995,7 @@ impl eframe::App for RonaApp {
                 ActiveTool::Forma => {}
                 ActiveTool::Reel => {}
             });
+        self.show_global_overlays(&ctx);
     }
 }
 
@@ -2956,8 +3056,42 @@ fn main() -> eframe::Result {
         .with(tracing_subscriber::fmt::layer())
         .init();
 
+    let cli_args: Vec<String> = std::env::args().collect();
+    if cli_args.iter().any(|a| a == "--mcp-stdio") {
+        let project_arg = cli_args
+            .iter()
+            .skip(1)
+            .find(|a| !a.starts_with('-'))
+            .map(PathBuf::from);
+        let app_settings = settings::AppSettings::load();
+        app_settings.apply_runtime_preferences();
+
+        let root = if let Some(ref path) = project_arg {
+            rona_core::load_rona(path)
+                .map(|pkg| pkg.root)
+                .unwrap_or_else(|e| {
+                    eprintln!("Gagal memuat {}: {e}, membuat proyek baru.", path.display());
+                    rona_mcp::RonaMcpSession::default_project("MCP Session", 1920, 1080, 30).root
+                })
+        } else {
+            rona_mcp::RonaMcpSession::default_project("MCP Session", 1920, 1080, 30).root
+        };
+
+        let mut session = rona_mcp::RonaMcpSession::with_ai_registry(
+            root,
+            app_settings.build_ai_registry(),
+        );
+        session.asset_output_dir = Some(app_settings.generated_assets_dir());
+        session.preferred_stt_provider = Some(app_settings.preferred_stt_provider_id().to_string());
+
+        if let Err(e) = session.serve_stdio() {
+            eprintln!("Rona MCP stdio error: {e}");
+        }
+        return Ok(());
+    }
+
     tracing::info!("Memulai Rona (egui) — Studio Kreatif & Otomasi Konten Native");
-    let mcp_tools = RonaMcpServer::list_tools();
+    let mcp_tools = RonaMcpServer::standard_tools();
     tracing::info!(
         "MCP Server siap dengan {} tools untuk integrasi AI",
         mcp_tools.len()

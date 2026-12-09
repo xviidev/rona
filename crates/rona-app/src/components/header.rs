@@ -118,6 +118,31 @@ pub fn window_controls(ui: &mut egui::Ui) {
 
     // Pemisah tipis antara kontrol window dan tombol aksi editor
     ui.add_space(4.0);
+
+    if win_ctrl_btn(
+        ui,
+        Icon::Properties,
+        "Pengaturan Aplikasi & AI (Ctrl+,)",
+        theme::CONTROL_BG,
+        theme::FOREGROUND,
+    )
+    .clicked()
+    {
+        ctx.data_mut(|d| d.insert_temp(Id::unique("rona_toggle_settings"), true));
+    }
+
+    if win_ctrl_btn(
+        ui,
+        Icon::Beautify,
+        "Rona Make AI Agent (Ctrl+K)",
+        theme::FORMA_SURFACE,
+        theme::FORMA_INK,
+    )
+    .clicked()
+    {
+        ctx.data_mut(|d| d.insert_temp(Id::unique("rona_toggle_make"), true));
+    }
+    ui.add_space(4.0);
     let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(1.0, 18.0), Sense::hover());
     ui.painter()
         .rect_filled(sep_rect, CornerRadius::ZERO, theme::BORDER);

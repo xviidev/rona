@@ -11,6 +11,7 @@ rona-files.workspace = true
 rona-render.workspace = true
 rona-audio.workspace = true
 rona-media.workspace = true
+rona-ai.workspace = true
 rona-mcp.workspace = true
 rona-forma.workspace = true
 rona-reel.workspace = true
