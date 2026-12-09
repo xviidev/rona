@@ -1,7 +1,7 @@
 mod dock;
 mod header;
 mod monitor;
-mod panels;
+pub(crate) mod panels;
 mod timeline;
 mod tool_panel;
 

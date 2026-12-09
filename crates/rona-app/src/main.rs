@@ -1898,6 +1898,28 @@ impl RonaApp {
             self.forma_workspace
                 .add_layer(rona_forma::new_text_layer(name, text, size, hex, weight));
         }
+        if let Some(pkg) = actions.add_text_preset {
+            self.forma_workspace.push_undo_labeled("Tambah Teks");
+            let (pw, _ph) = self
+                .forma_workspace
+                .active_page()
+                .map(|p| {
+                    let (w, h, _) = rona_forma::page_spec(p);
+                    (w as f32, h as f32)
+                })
+                .unwrap_or((1080.0, 1080.0));
+            let mut layer = pkg.root.clone_with_new_ids();
+            layer.kind = rona_core::RonaKind::Text;
+            layer.name = pkg.manifest.name.clone();
+            layer.timing = Default::default();
+            layer.anim = Default::default();
+            layer.placement.x = 0.0;
+            layer.placement.y = 0.0;
+            layer.placement.anchor_x = 0.5;
+            layer.placement.anchor_y = 0.5;
+            layer.placement.width = Some((pw * 0.8).clamp(320.0, 860.0));
+            self.forma_workspace.add_layer(layer);
+        }
         if let Some(asset_id) = actions.add_image {
             if let Some(asset) = self.assets.get(&asset_id) {
                 self.forma_workspace.push_undo();
@@ -2321,6 +2343,19 @@ impl RonaApp {
         }
         if let Some(script_opt) = actions.set_project_script {
             self.forma_workspace.root.script = script_opt;
+        }
+        if actions.run_script_init {
+            self.forma_workspace.push_undo();
+            if let Ok(res) = rona_core::run_script_init_force(&mut self.forma_workspace.root) {
+                if res.ran {
+                    for def in &self.forma_workspace.root.inputs {
+                        self.forma_workspace
+                            .input_values
+                            .entry(def.key.clone())
+                            .or_insert_with(|| def.default_value.clone());
+                    }
+                }
+            }
         }
         if actions.toggle_snap {
             self.forma_workspace.snap_enabled = !self.forma_workspace.snap_enabled;

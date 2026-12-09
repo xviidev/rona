@@ -653,6 +653,11 @@ impl FormaWorkspace {
         }
         indices.sort_unstable();
         let base_idx = indices[0];
+        if page.children[base_idx].kind == RonaKind::Group
+            || !page.children[base_idx].children.is_empty()
+        {
+            return false;
+        }
         let base_id = page.children[base_idx].id;
         page.children[base_idx]
             .style
@@ -675,7 +680,7 @@ impl FormaWorkspace {
                 kind: rona_core::MaskKind::Alpha,
                 mode: rona_core::MaskCombineMode::Add,
                 feather: 0.0,
-                keep_mask_visible: true,
+                keep_mask_visible: false,
             }];
             page.children.insert(insert_base + 1 + off, item);
         }
@@ -775,8 +780,11 @@ impl FormaWorkspace {
         }
     }
 
-    /// Toggle Clipping Mask 1-klik ala Photoshop: mengaitkan layer ke layer dasar di bawahnya
-    /// (layer terbawah tidak bisa di-clip; melepas jika sudah di-clip).
+    /// Toggle Clipping Mask 1-klik:
+    /// - Jika `layer_id` sedang menjadi anak ter-clip -> lepas dari mask induknya.
+    /// - Jika `layer_id` sedang menjadi induk mask (ada layer yang ter-clip padanya) -> lepas semua anak mask-nya.
+    /// - Jika `layer_id` layer biasa dan ada layer di bawahnya -> jadikan `layer_id` sebagai
+    ///   induk Clipping Mask bagi layer tepat di bawahnya.
     pub fn toggle_clipping_mask(&mut self, layer_id: Uuid) -> bool {
         let Some(page) = self.active_page_mut() else {
             return false;
@@ -784,31 +792,80 @@ impl FormaWorkspace {
         let Some(idx) = page.children.iter().position(|l| l.id == layer_id) else {
             return false;
         };
+        // 1. Jika layer ini adalah anak ter-clip -> lepas dari mask induknya
         if page.children[idx].style.masks.iter().any(|m| m.mask_node_id.is_some()) {
             page.children[idx].style.masks.retain(|m| m.mask_node_id.is_none());
             Self::sync_clipping_masks(page);
             return true;
         }
-        if idx == 0 {
+        // 2. Jika layer ini sedang menjadi induk mask -> lepas semua anak yang ter-clip padanya
+        let has_clipped_children = page.children.iter().any(|l| {
+            l.style
+                .masks
+                .iter()
+                .any(|m| m.mask_node_id == Some(layer_id))
+        });
+        if has_clipped_children {
+            for l in &mut page.children {
+                l.style
+                    .masks
+                    .retain(|m| m.mask_node_id != Some(layer_id));
+            }
+            Self::sync_clipping_masks(page);
+            return true;
+        }
+        // 3. Jadikan `layer_id` sebagai induk Clipping Mask untuk layer tepat di bawahnya (`idx - 1`)
+        // Grup tidak diperbolehkan menjadi Clipping Mask.
+        if idx == 0
+            || page.children[idx].kind == RonaKind::Group
+            || !page.children[idx].children.is_empty()
+        {
             return false;
         }
-        let base_id = (0..idx)
-            .rev()
-            .find(|&k| !page.children[k].style.masks.iter().any(|m| m.mask_node_id.is_some()))
-            .map(|k| page.children[k].id)
-            .unwrap_or(page.children[idx - 1].id);
+        let target_idx = idx - 1;
+        // Tukar posisi agar induk mask berada di bawah target dalam urutan render (bawah->atas),
+        // sehingga target tampil ter-clip di atas bentuk mask dan tidak tertutup oleh fill mask.
+        page.children.swap(target_idx, idx);
         page.children[idx].style.masks = vec![rona_core::MaskSpec {
-            mask_node_id: Some(base_id),
+            mask_node_id: Some(layer_id),
             kind: rona_core::MaskKind::Alpha,
             mode: rona_core::MaskCombineMode::Add,
             feather: 0.0,
-            keep_mask_visible: true,
+            keep_mask_visible: false,
         }];
         Self::sync_clipping_masks(page);
         true
     }
 
-    /// Memindahkan layer top-level `layer_id` masuk ke dalam grup `group_id`.
+    fn find_group_mut_with_offset<'a>(
+        nodes: &'a mut [Rona],
+        group_id: Uuid,
+        acc_x: f32,
+        acc_y: f32,
+    ) -> Option<(&'a mut Rona, f32, f32)> {
+        for node in nodes {
+            let nx = acc_x + node.placement.x;
+            let ny = acc_y + node.placement.y;
+            if node.id == group_id {
+                let is_group = node.kind == RonaKind::Group || !node.children.is_empty();
+                return if is_group {
+                    Some((node, nx, ny))
+                } else {
+                    None
+                };
+            }
+            if !node.children.is_empty() {
+                if let Some(found) =
+                    Self::find_group_mut_with_offset(&mut node.children, group_id, nx, ny)
+                {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    /// Memindahkan layer top-level `layer_id` masuk ke dalam grup `group_id` (termasuk grup bersarang).
     pub fn add_layer_to_group(&mut self, layer_id: Uuid, group_id: Uuid) -> bool {
         if layer_id == group_id {
             return false;
@@ -819,21 +876,25 @@ impl FormaWorkspace {
         let Some(src_idx) = page.children.iter().position(|l| l.id == layer_id) else {
             return false;
         };
-        let Some(grp_pos) = page.children.iter().position(|l| l.id == group_id) else {
+        fn contains_id(node: &Rona, target: Uuid) -> bool {
+            node.id == target || node.children.iter().any(|c| contains_id(c, target))
+        }
+        if contains_id(&page.children[src_idx], group_id) {
             return false;
-        };
-        let grp_is_group = page.children[grp_pos].kind == RonaKind::Group
-            || !page.children[grp_pos].children.is_empty();
-        if !grp_is_group {
+        }
+        if Self::find_group_mut_with_offset(&mut page.children, group_id, 0.0, 0.0).is_none() {
             return false;
         }
         let mut item = page.children.remove(src_idx);
         item.style.masks.retain(|m| m.mask_node_id.is_none());
-        let Some(grp) = page.children.iter_mut().find(|l| l.id == group_id) else {
+        let Some((grp, gx, gy)) =
+            Self::find_group_mut_with_offset(&mut page.children, group_id, 0.0, 0.0)
+        else {
+            page.children.insert(src_idx, item);
             return false;
         };
-        item.placement.x -= grp.placement.x;
-        item.placement.y -= grp.placement.y;
+        item.placement.x -= gx;
+        item.placement.y -= gy;
         grp.children.push(item);
         Self::sync_clipping_masks(page);
         self.select_single(layer_id);
@@ -851,19 +912,21 @@ impl FormaWorkspace {
         let Some(src_idx) = page.children.iter().position(|l| l.id == layer_id) else {
             return false;
         };
-        if !page.children.iter().any(|l| l.id == mask_id) {
+        let Some(mask_cand) = page.children.iter().find(|l| l.id == mask_id) else {
+            return false;
+        };
+        // Grup tidak diperbolehkan menjadi Clipping Mask
+        if mask_cand.kind == RonaKind::Group || !mask_cand.children.is_empty() {
             return false;
         }
         let mut item = page.children.remove(src_idx);
         let Some(base_idx) = page.children.iter().position(|l| l.id == mask_id) else {
             return false;
         };
-        // Pastikan layer induk mask bersih dari mask induk lain
         page.children[base_idx]
             .style
             .masks
             .retain(|m| m.mask_node_id.is_none());
-        // Sisipkan di atas seluruh anak yang sudah ter-clip pada `mask_id`
         let mut insert_idx = base_idx + 1;
         while insert_idx < page.children.len()
             && page.children[insert_idx]
@@ -879,7 +942,7 @@ impl FormaWorkspace {
             kind: rona_core::MaskKind::Alpha,
             mode: rona_core::MaskCombineMode::Add,
             feather: 0.0,
-            keep_mask_visible: true,
+            keep_mask_visible: false,
         }];
         page.children.insert(insert_idx, item);
         Self::sync_clipping_masks(page);
@@ -887,36 +950,35 @@ impl FormaWorkspace {
         true
     }
 
-    pub fn move_layer_order(&mut self, layer_id: Uuid, delta: isize) -> bool {
-        let Some(page) = self.active_page_mut() else {
-            return false;
-        };
-        if let Some(idx) = page.children.iter().position(|l| l.id == layer_id) {
-            let target =
-                (idx as isize + delta).clamp(0, page.children.len() as isize - 1) as usize;
+    fn move_order_recursive(nodes: &mut Vec<Rona>, layer_id: Uuid, delta: isize) -> bool {
+        if let Some(idx) = nodes.iter().position(|l| l.id == layer_id) {
+            let target = (idx as isize + delta).clamp(0, nodes.len() as isize - 1) as usize;
             if target == idx {
                 return false;
             }
-            let item = page.children.remove(idx);
-            page.children.insert(target, item);
-            Self::sync_clipping_masks(page);
+            let item = nodes.remove(idx);
+            nodes.insert(target, item);
             return true;
         }
-        // Dukung juga naik/turun urutan layer anak di dalam grup
-        for grp in &mut page.children {
-            if let Some(cidx) = grp.children.iter().position(|c| c.id == layer_id) {
-                let target =
-                    (cidx as isize + delta).clamp(0, grp.children.len() as isize - 1) as usize;
-                if target == cidx {
-                    return false;
-                }
-                let item = grp.children.remove(cidx);
-                grp.children.insert(target, item);
-                Self::sync_clipping_masks(page);
+        for node in nodes.iter_mut() {
+            if !node.children.is_empty()
+                && Self::move_order_recursive(&mut node.children, layer_id, delta)
+            {
                 return true;
             }
         }
         false
+    }
+
+    pub fn move_layer_order(&mut self, layer_id: Uuid, delta: isize) -> bool {
+        let Some(page) = self.active_page_mut() else {
+            return false;
+        };
+        let moved = Self::move_order_recursive(&mut page.children, layer_id, delta);
+        if moved {
+            Self::sync_clipping_masks(page);
+        }
+        moved
     }
 
     pub fn toggle_layer_visible(&mut self, layer_id: Uuid) -> bool {
@@ -1174,6 +1236,10 @@ impl FormaWorkspace {
             let (w, h, bg) = page_spec(&root);
             let page = new_page("Halaman #1", w, h, bg);
             root.children.push(page);
+        }
+        let _ = rona_core::run_script_init(&mut root);
+        for page in &mut root.children {
+            let _ = rona_core::run_script_init(page);
         }
         let input_values = collect_default_inputs(&root, 0);
         Ok(Self {
@@ -1525,9 +1591,21 @@ mod tests {
         let after_idx = grp_node2.children.iter().position(|ch| ch.id == a).unwrap();
         assert_eq!(after_idx, before_idx + 1);
 
-        // Clip layer d onto grp as clipping mask
-        assert!(ws.clip_layer_to_mask(d, grp), "clip_layer_to_mask should attach mask_node_id");
-        let d_node = ws.active_page().unwrap().children.iter().find(|n| n.id == d).unwrap();
-        assert!(d_node.style.masks.iter().any(|m| m.mask_node_id == Some(grp)));
+        // Grup tidak boleh dijadikan Clipping Mask
+        assert!(!ws.clip_layer_to_mask(d, grp), "Group must NOT be usable as a clipping mask");
+        assert!(!ws.toggle_clipping_mask(grp), "Group must NOT toggle into a clipping mask");
+
+        // Toggle clipping mask on top non-group layer `top` makes `top` the mask parent for `below`
+        let below = ws.add_layer(new_rect_layer("Target Bawah", 100.0, 100.0, "#111111", 0.0)).unwrap();
+        let top = ws.add_layer(new_rect_layer("Mask Atas", 80.0, 80.0, "#ffffff", 0.0)).unwrap();
+        assert!(ws.toggle_clipping_mask(top), "toggle_clipping_mask on top should make top mask for below");
+        let below_node = ws.active_page().unwrap().children.iter().find(|n| n.id == below).unwrap();
+        assert!(below_node.style.masks.iter().any(|m| m.mask_node_id == Some(top) && !m.keep_mask_visible));
+        // Dragging another layer `d` onto mask parent `top` clips `d` to `top` too
+        assert!(ws.clip_layer_to_mask(d, top));
+        // Toggle again on mask parent `top` releases `below`
+        assert!(ws.toggle_clipping_mask(top));
+        let below_node2 = ws.active_page().unwrap().children.iter().find(|n| n.id == below).unwrap();
+        assert!(below_node2.style.masks.is_empty());
     }
 }

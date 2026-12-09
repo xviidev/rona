@@ -2073,8 +2073,10 @@ impl ReelWorkspace {
     /// Memuat proyek Reel dari file `.rona`.
     pub fn load_rona(path: &Path) -> Result<Self, RonaError> {
         let pkg = core_load_rona(path)?;
+        let mut root = pkg.root;
+        let _ = rona_core::run_script_init(&mut root);
         Ok(Self {
-            root: pkg.root,
+            root,
             current_time: 0.0,
             is_playing: false,
             is_looping: false,

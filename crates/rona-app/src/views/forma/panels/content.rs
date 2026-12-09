@@ -1,8 +1,9 @@
 use crate::components::typography::font_family_picker;
 use crate::components::color_picker::color_picker_field;
 use crate::components::icons::Icon;
-use crate::components::input::{rich_text_spans_editor, spans_from_input_value};
-use crate::components::panel::{empty_state, panel_content};
+use crate::components::input::{rich_text_spans_editor, select_row, spans_from_input_value, switch_row};
+use crate::components::panel::{empty_state, panel_content, panel_section};
+use crate::components::slider::stacked_slider_row;
 use crate::state::{FormaActions, MediaItemUi};
 use crate::theme;
 use egui::{CornerRadius, Margin, RichText, Stroke, Vec2};
@@ -391,17 +392,40 @@ pub fn show(
         }
 
         let eff_inputs = workspace.effective_inputs();
-        ui.spacing_mut().item_spacing.y = 10.0;
-        for inp in all_inputs {
-            let cur_val = eff_inputs.get(&inp.key).unwrap_or(&inp.default_value);
-            render_input_control(
+        let mut group_order: Vec<&str> = Vec::new();
+        for inp in &all_inputs {
+            let g = inp.group.as_deref().unwrap_or("Umum");
+            if !group_order.contains(&g) {
+                group_order.push(g);
+            }
+        }
+        for grp_name in group_order {
+            let grp_inputs: Vec<&InputDef> = all_inputs
+                .iter()
+                .copied()
+                .filter(|inp| inp.group.as_deref().unwrap_or("Umum") == grp_name)
+                .collect();
+            panel_section(
                 ui,
-                avail_w + 28.0,
-                workspace,
-                media_items,
-                inp,
-                cur_val,
-                actions,
+                ("forma_data_grp", page.id, grp_name),
+                grp_name,
+                true,
+                |_| {},
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    for inp in grp_inputs {
+                        let cur_val = eff_inputs.get(&inp.key).unwrap_or(&inp.default_value);
+                        render_input_control(
+                            ui,
+                            avail_w + 16.0,
+                            workspace,
+                            media_items,
+                            inp,
+                            cur_val,
+                            actions,
+                        );
+                    }
+                },
             );
         }
     });
@@ -471,47 +495,34 @@ pub(crate) fn render_input_control(
             }
         }
         InputKind::Number { min, max, step } => {
-            let mut v = cur_val.as_f64().unwrap_or(*min);
-            ui.horizontal(|ui| {
-                show_label(ui);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let resp = ui.add(
-                        egui::DragValue::new(&mut v)
-                            .range(*min..=*max)
-                            .speed((*step).max(0.01)),
-                    );
-                    if resp.changed() {
-                        actions.set_forma_input = Some((inp.key.clone(), serde_json::json!(v)));
-                    }
-                });
-            });
+            let mut v = cur_val.as_f64().unwrap_or(*min) as f32;
+            let decimals = if *step >= 1.0 {
+                0
+            } else if *step >= 0.1 {
+                1
+            } else {
+                2
+            };
+            if stacked_slider_row(
+                ui,
+                &inp.label,
+                &mut v,
+                (*min as f32)..=(*max as f32),
+                "",
+                decimals,
+            ) {
+                actions.set_forma_input = Some((inp.key.clone(), serde_json::json!(v)));
+            }
         }
         InputKind::Duration => {
-            let mut v = cur_val.as_f64().unwrap_or(1.0);
-            ui.horizontal(|ui| {
-                show_label(ui);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let resp = ui.add(
-                        egui::DragValue::new(&mut v)
-                            .range(0.0..=3600.0)
-                            .speed(0.1)
-                            .suffix(" dtk"),
-                    );
-                    if resp.changed() {
-                        actions.set_forma_input = Some((inp.key.clone(), serde_json::json!(v)));
-                    }
-                });
-            });
+            let mut v = cur_val.as_f64().unwrap_or(1.0) as f32;
+            if stacked_slider_row(ui, &inp.label, &mut v, 0.1..=60.0, " dtk", 2) {
+                actions.set_forma_input = Some((inp.key.clone(), serde_json::json!(v)));
+            }
         }
         InputKind::Boolean => {
             let mut b = cur_val.as_bool().unwrap_or(false);
-            let resp = ui.checkbox(&mut b, &inp.label);
-            if let Some(ref desc) = inp.description {
-                if !desc.trim().is_empty() {
-                    resp.clone().on_hover_text(desc);
-                }
-            }
-            if resp.changed() {
+            if switch_row(ui, ("forma_inp_bool", &inp.key), &inp.label, &mut b) {
                 actions.set_forma_input = Some((inp.key.clone(), serde_json::Value::Bool(b)));
             }
         }
@@ -519,23 +530,15 @@ pub(crate) fn render_input_control(
             let cur_s = cur_val
                 .as_str()
                 .unwrap_or_else(|| options.first().map(|s| s.as_str()).unwrap_or(""));
-            ui.horizontal(|ui| {
-                show_label(ui);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    egui::ComboBox::from_id_salt(("forma_inp_sel", &inp.key))
-                        .width((field_w * 0.58).max(110.0))
-                        .selected_text(cur_s)
-                        .show_ui(ui, |ui| {
-                            for opt in options {
-                                if ui.selectable_label(cur_s == opt, opt).clicked() {
-                                    actions.set_forma_input = Some((
-                                        inp.key.clone(),
-                                        serde_json::Value::String(opt.clone()),
-                                    ));
-                                }
-                            }
-                        });
-                });
+            select_row(ui, ("forma_inp_sel", &inp.key), &inp.label, cur_s, |ui| {
+                for opt in options {
+                    if ui.selectable_label(cur_s == opt, opt).clicked() {
+                        actions.set_forma_input = Some((
+                            inp.key.clone(),
+                            serde_json::Value::String(opt.clone()),
+                        ));
+                    }
+                }
             });
         }
         InputKind::Asset => {

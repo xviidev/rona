@@ -1236,6 +1236,36 @@ impl ScriptProgram {
             declared_inputs: vm.declared_inputs,
         })
     }
+
+    pub fn has_fn(&self, name: &str) -> bool {
+        self.stmts
+            .iter()
+            .any(|st| matches!(st, Stmt::FnDecl { name: n, .. } if n == name))
+    }
+
+    /// Menjalankan fungsi entrypoint tertentu (`"main"` atau `"init"`).
+    /// Hanya mendeklarasikan `fn` dan `var` top-level, lalu mengeksekusi isi fungsi `entry`
+    /// pada scope root agar variabel hasil `main()` tetap tersedia untuk binding `{{var}}`.
+    /// Jika fungsi `entry` tidak didefinisikan, mengembalikan `ScriptOutput` kosong.
+    pub fn eval_entry(
+        &self,
+        entry: &str,
+        inputs: &HashMap<String, Value>,
+        host: &dyn ScriptHost,
+        limits: ScriptLimits,
+    ) -> Result<ScriptOutput, ScriptError> {
+        let mut vm = Evaluator::new(inputs, host, limits);
+        let value = vm.eval_program_entry(&self.stmts, entry)?;
+        Ok(ScriptOutput {
+            vars: vm.export_top_level_json(),
+            value,
+            logs: vm.logs,
+            node_overrides: vm.node_overrides,
+            added_nodes: vm.added_nodes,
+            removed_nodes: vm.removed_nodes,
+            declared_inputs: vm.declared_inputs,
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1865,6 +1895,7 @@ impl<'a> Evaluator<'a> {
         limits: ScriptLimits,
     ) -> Self {
         let mut root_scope = HashMap::new();
+        root_scope.insert("pi".to_string(), ScriptValue::Number(std::f64::consts::PI));
         for (k, v) in inputs {
             root_scope.insert(k.clone(), ScriptValue::from_json(v));
         }
@@ -1963,6 +1994,49 @@ impl<'a> Evaluator<'a> {
                 Flow::Return(v) => return Ok(v),
                 Flow::Break => return Err(ScriptError::runtime("'break' used outside of a loop")),
                 Flow::Continue => return Err(ScriptError::runtime("'continue' used outside of a loop")),
+            }
+        }
+        Ok(last)
+    }
+
+    fn eval_program_entry(
+        &mut self,
+        stmts: &[Stmt],
+        entry: &str,
+    ) -> Result<ScriptValue, ScriptError> {
+        let mut entry_body: Option<Vec<Stmt>> = None;
+        for stmt in stmts {
+            if let Stmt::FnDecl { name, params, body } = stmt {
+                self.functions.insert(
+                    name.clone(),
+                    UserFn {
+                        params: params.clone(),
+                        body: body.clone(),
+                    },
+                );
+                if name == entry {
+                    entry_body = Some(body.clone());
+                }
+            }
+        }
+        let Some(body) = entry_body else {
+            return Ok(ScriptValue::Null);
+        };
+        // Evaluasi deklarasi `var` top-level sebagai konstanta/variabel bersama
+        for stmt in stmts {
+            if matches!(stmt, Stmt::VarDecl { .. }) {
+                self.eval_stmt(stmt)?;
+            }
+        }
+        let mut last = ScriptValue::Null;
+        for stmt in &body {
+            match self.eval_stmt(stmt)? {
+                Flow::None(v) => last = v,
+                Flow::Return(v) => return Ok(v),
+                Flow::Break => return Err(ScriptError::runtime("'break' used outside of a loop")),
+                Flow::Continue => {
+                    return Err(ScriptError::runtime("'continue' used outside of a loop"))
+                }
             }
         }
         Ok(last)
@@ -2320,6 +2394,19 @@ impl<'a> Evaluator<'a> {
                         return self.call_rona_api(method, &eval_args);
                     }
                 }
+                // Method pada Input Handle: `rona.input("key").define({ ... })`
+                let recv = self.eval_expr(object)?;
+                if let ScriptValue::Map(ref map) = recv {
+                    if matches!(map.get("__rona_input__"), Some(ScriptValue::Bool(true))) {
+                        if let Some(ScriptValue::String(key)) = map.get("key") {
+                            let mut eval_args = Vec::with_capacity(args.len());
+                            for a in args {
+                                eval_args.push(self.eval_expr(a)?);
+                            }
+                            return self.call_input_handle_method(key, method, &eval_args);
+                        }
+                    }
+                }
                 Err(ScriptError::runtime(format!(
                     "Unknown method '.{method}()'"
                 )))
@@ -2630,21 +2717,27 @@ impl<'a> Evaluator<'a> {
             "inputs" | "input" => {
                 let all = self.host.inputs();
                 if let Some(ScriptValue::String(key)) = args.first() {
+                    // Alias kompatibilitas 2 argumen: `rona.input("key", { ... })`
                     if let Some(spec_arg) = args.get(1) {
                         let def = build_declared_input_def(key, spec_arg);
                         let fallback_val = ScriptValue::from_json(&def.default_value);
-                        if !self.declared_inputs.iter().any(|d| d.key == def.key) {
-                            self.declared_inputs.push(def);
+                        if let Some(existing) = self.declared_inputs.iter_mut().find(|d| d.key == def.key) {
+                            *existing = def.clone();
+                        } else {
+                            self.declared_inputs.push(def.clone());
                         }
                         return Ok(all
                             .get(key)
                             .map(ScriptValue::from_json)
                             .unwrap_or(fallback_val));
                     }
-                    return Ok(all
+                    let declared = self.declared_inputs.iter().find(|d| d.key == *key);
+                    let val = all
                         .get(key)
                         .map(ScriptValue::from_json)
-                        .unwrap_or(ScriptValue::Null));
+                        .or_else(|| declared.map(|d| ScriptValue::from_json(&d.default_value)))
+                        .unwrap_or(ScriptValue::Null);
+                    return Ok(make_input_handle(key, val, declared));
                 }
                 let mut map = BTreeMap::new();
                 for (k, v) in all {
@@ -2657,6 +2750,76 @@ impl<'a> Evaluator<'a> {
             ))),
         }
     }
+
+    fn call_input_handle_method(
+        &mut self,
+        key: &str,
+        method: &str,
+        args: &[ScriptValue],
+    ) -> Result<ScriptValue, ScriptError> {
+        match method {
+            "define" => {
+                let spec_arg = args.first().ok_or_else(|| {
+                    ScriptError::runtime("rona.input(key).define() requires a spec object or default value")
+                })?;
+                let def = build_declared_input_def(key, spec_arg);
+                if let Some(existing) = self.declared_inputs.iter_mut().find(|d| d.key == def.key) {
+                    *existing = def.clone();
+                } else {
+                    self.declared_inputs.push(def.clone());
+                }
+                let all = self.host.inputs();
+                let val = all
+                    .get(key)
+                    .map(ScriptValue::from_json)
+                    .unwrap_or_else(|| ScriptValue::from_json(&def.default_value));
+                Ok(make_input_handle(key, val, Some(&def)))
+            }
+            _ => Err(ScriptError::runtime(format!(
+                "Unknown method '.{method}()' on rona.input(\"{key}\")"
+            ))),
+        }
+    }
+}
+
+fn input_kind_label(kind: &crate::style::InputKind) -> &'static str {
+    match kind {
+        crate::style::InputKind::Text => "text",
+        crate::style::InputKind::RichText { .. } => "rich_text",
+        crate::style::InputKind::Color => "color",
+        crate::style::InputKind::Number { .. } => "number",
+        crate::style::InputKind::Boolean => "boolean",
+        crate::style::InputKind::Duration => "duration",
+        crate::style::InputKind::Select { .. } => "select",
+        crate::style::InputKind::Asset => "asset",
+        crate::style::InputKind::Font => "font",
+        crate::style::InputKind::Vec2 => "vec2",
+        crate::style::InputKind::List { .. } => "list",
+    }
+}
+
+fn make_input_handle(
+    key: &str,
+    val: ScriptValue,
+    def: Option<&crate::style::InputDef>,
+) -> ScriptValue {
+    let mut handle = BTreeMap::new();
+    handle.insert("__rona_input__".to_string(), ScriptValue::Bool(true));
+    handle.insert("key".to_string(), ScriptValue::String(key.to_string()));
+    handle.insert("value".to_string(), val);
+    if let Some(d) = def {
+        handle.insert("default".to_string(), ScriptValue::from_json(&d.default_value));
+        handle.insert("label".to_string(), ScriptValue::String(d.label.clone()));
+        handle.insert(
+            "type".to_string(),
+            ScriptValue::String(input_kind_label(&d.kind).to_string()),
+        );
+    } else {
+        handle.insert("default".to_string(), ScriptValue::Null);
+        handle.insert("label".to_string(), ScriptValue::String(title_case_key(key)));
+        handle.insert("type".to_string(), ScriptValue::String("text".to_string()));
+    }
+    ScriptValue::Map(handle)
 }
 
 fn assign_nested(
@@ -3289,7 +3452,7 @@ fn call_builtin(name: &str, args: &[ScriptValue]) -> Result<ScriptValue, ScriptE
                 m.insert("highlight".to_string(), ScriptValue::String(bg.clone()));
             }))
         }
-        "color" => {
+        "text_color" | "color" => {
             let hex = expect_str(args, 1, "color")?.to_string();
             Ok(apply_style_to_value(args.first(), |m, is_script| {
                 if is_script {
@@ -3687,6 +3850,105 @@ pub fn eval_script_with_host(
     program.eval(inputs, host, limits)
 }
 
+/// Menjalankan fungsi entrypoint tertentu (`"main"` atau `"init"`) dari skrip Rona.
+pub fn eval_script_entry_with_host(
+    source: &str,
+    entry: &str,
+    inputs: &HashMap<String, Value>,
+    host: &dyn ScriptHost,
+    limits: ScriptLimits,
+) -> Result<ScriptOutput, ScriptError> {
+    let program = ScriptProgram::parse(source)?;
+    program.eval_entry(entry, inputs, host, limits)
+}
+
+/// Hasil eksekusi satu-kali `fn init()` pada dokumen `Rona`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScriptInitResult {
+    pub ran: bool,
+    pub already_initialized: bool,
+    pub inputs_registered: usize,
+    pub mutations_applied: bool,
+    pub logs: Vec<String>,
+}
+
+fn run_script_init_impl(root: &mut Rona, force: bool) -> Result<ScriptInitResult, ScriptError> {
+    if !force && root.script_initialized {
+        return Ok(ScriptInitResult {
+            already_initialized: true,
+            ..Default::default()
+        });
+    }
+    let Some(script_src) = root.script.clone() else {
+        return Ok(ScriptInitResult::default());
+    };
+    if script_src.trim().is_empty() {
+        return Ok(ScriptInitResult::default());
+    }
+    let program = ScriptProgram::parse(&script_src)?;
+    if !program.has_fn("init") {
+        return Ok(ScriptInitResult::default());
+    }
+
+    let dur = root
+        .timing
+        .duration
+        .or_else(|| root.effective_duration())
+        .unwrap_or(0.0);
+    let mut env = HashMap::new();
+    for inp in &root.inputs {
+        env.insert(inp.key.clone(), inp.default_value.clone());
+    }
+    env.entry("t".to_string()).or_insert_with(|| Value::from(0.0));
+    env.entry("duration".to_string())
+        .or_insert_with(|| Value::from(dur));
+    env.entry("progress".to_string())
+        .or_insert_with(|| Value::from(0.0));
+
+    let host = DocumentScriptHost::from_rona(root, dur, &env, &[]);
+    let out = program.eval_entry("init", &env, &host, ScriptLimits::default())?;
+
+    let mut inputs_registered = 0usize;
+    for def in out.declared_inputs {
+        if let Some(existing) = root.inputs.iter_mut().find(|i| i.key == def.key) {
+            *existing = def;
+        } else {
+            root.inputs.push(def);
+        }
+        inputs_registered += 1;
+    }
+
+    let muts = ScriptTreeMutations {
+        overrides: out.node_overrides,
+        added_nodes: out.added_nodes,
+        removed_nodes: out.removed_nodes,
+    };
+    let mutations_applied = !muts.is_empty();
+    if mutations_applied {
+        apply_tree_mutations(root, &muts);
+    }
+    root.script_initialized = true;
+
+    Ok(ScriptInitResult {
+        ran: true,
+        already_initialized: false,
+        inputs_registered,
+        mutations_applied,
+        logs: out.logs,
+    })
+}
+
+/// Menjalankan `fn init()` satu kali saat dokumen pertama kali dibuka.
+/// Mutasi node dan deklarasi `rona.input(...)` di dalam `init()` disimpan permanen ke `root`.
+pub fn run_script_init(root: &mut Rona) -> Result<ScriptInitResult, ScriptError> {
+    run_script_init_impl(root, false)
+}
+
+/// Menjalankan ulang `fn init()` secara paksa (mis. saat pengguna mengedit & menjalankan skrip di editor).
+pub fn run_script_init_force(root: &mut Rona) -> Result<ScriptInitResult, ScriptError> {
+    run_script_init_impl(root, true)
+}
+
 /// Mengevaluasi satu ekspresi Rona Mini DSL secara mandiri.
 pub fn eval_expr(
     source: &str,
@@ -3845,9 +4107,22 @@ pub(crate) fn apply_root_script(
     let script_opt = extra_script.or(root.script.as_deref());
     if let Some(script_src) = script_opt {
         if !script_src.trim().is_empty() {
+            let entry = ScriptProgram::parse(script_src)
+                .ok()
+                .and_then(|p| {
+                    if p.has_fn("render") {
+                        Some("render")
+                    } else if p.has_fn("main") {
+                        Some("main")
+                    } else {
+                        None
+                    }
+                });
             let host = DocumentScriptHost::from_rona(root, dur_val, merged_inputs, &[]);
-            if let Ok(out) = eval_script_with_host(
+            if let Some(ep) = entry {
+            if let Ok(out) = eval_script_entry_with_host(
                 script_src,
+                ep,
                 merged_inputs,
                 &host,
                 ScriptLimits::default(),
@@ -3860,6 +4135,7 @@ pub(crate) fn apply_root_script(
                     added_nodes: out.added_nodes,
                     removed_nodes: out.removed_nodes,
                 };
+            }
             }
         }
     }
@@ -4003,8 +4279,29 @@ pub fn execute_rona_script_json(
         .entry("progress".to_string())
         .or_insert_with(|| Value::from(progress));
 
+    if !root.script_initialized {
+        root.script = Some(script.to_string());
+        if let Err(err) = run_script_init(&mut root) {
+            return serde_json::json!({
+                "ok": false,
+                "error": err.to_string(),
+                "line": err.line,
+                "col": err.col
+            })
+            .to_string();
+        }
+        for inp in &root.inputs {
+            inputs
+                .entry(inp.key.clone())
+                .or_insert_with(|| inp.default_value.clone());
+        }
+    }
+    let entry = ScriptProgram::parse(script)
+        .ok()
+        .map(|p| if p.has_fn("render") { "render" } else { "main" })
+        .unwrap_or("render");
     let host = DocumentScriptHost::from_rona(&root, dur, &inputs, &[]);
-    match eval_script_with_host(script, &inputs, &host, ScriptLimits::default()) {
+    match eval_script_entry_with_host(script, entry, &inputs, &host, ScriptLimits::default()) {
         Ok(out) => {
             let muts = ScriptTreeMutations {
                 overrides: out.node_overrides.clone(),
@@ -4140,6 +4437,13 @@ fn build_declared_input_def(key: &str, spec: &ScriptValue) -> crate::style::Inpu
             Some("duration") => crate::style::InputKind::Duration,
             Some("asset" | "image" | "media") => crate::style::InputKind::Asset,
             Some("font") => crate::style::InputKind::Font,
+            Some("rich_text" | "richtext") => crate::style::InputKind::RichText {
+                features: crate::style::RichTextFeatures::default(),
+            },
+            Some("vec2") => crate::style::InputKind::Vec2,
+            Some("list") => crate::style::InputKind::List {
+                item_fields: Vec::new(),
+            },
             Some("select") => {
                 let options = m
                     .get("options")
@@ -4231,10 +4535,23 @@ pub fn extract_script_declared_inputs(
         let Some(src) = src_opt.map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
         };
-        if let Ok(res) = eval_script_with_host(src, &env, &host, ScriptLimits::default()) {
-            for def in res.declared_inputs {
-                if !out_defs.iter().any(|d: &crate::style::InputDef| d.key == def.key) {
-                    out_defs.push(def);
+        if let Ok(prog) = ScriptProgram::parse(src) {
+            let entry = if prog.has_fn("init") {
+                Some("init")
+            } else if prog.has_fn("render") {
+                Some("render")
+            } else if prog.has_fn("main") {
+                Some("main")
+            } else {
+                None
+            };
+            if let Some(ep) = entry {
+                if let Ok(res) = prog.eval_entry(ep, &env, &host, ScriptLimits::default()) {
+                    for def in res.declared_inputs {
+                        if !out_defs.iter().any(|d: &crate::style::InputDef| d.key == def.key) {
+                            out_defs.push(def);
+                        }
+                    }
                 }
             }
         }
@@ -4260,7 +4577,8 @@ pub fn script_completion_catalog() -> Vec<ScriptCompletionSpec> {
         ("rona.set", "rona.set(\"nama\", { placement: { y: 100 } })", "rona.set(\"\", {  })", "Patch properti node (Pure Rona Tree)"),
         ("rona.add", "rona.add(\"rect\", { placement: { x: 40, y: 40 }, body: { width: 120, height: 80 } })", "rona.add(\"rect\", {  })", "Buat node prosedural (Pure Rona Tree)"),
         ("rona.remove", "rona.remove(\"nama\")", "rona.remove(\"\")", "Hapus node saat evaluasi"),
-        ("rona.input", "rona.input(\"key\")", "rona.input()", "Ambil 1 input atau rona.input() untuk semua input"),
+        ("rona.input", "rona.input(\"key\").value", "rona.input(\"$0\").value", "Ambil handle input & baca nilainya (.value)"),
+        ("rona.input.define", "rona.input(\"key\").define({ label, type, default })", "rona.input(\"$0\").define({\n    label: \"\",\n    type: \"text\",\n    default: \"\"\n})", "Deklarasikan skema input baru di dalam fn init()"),
         ("rona.media", "rona.media()", "rona.media()", "Daftar media proyek"),
         ("rona.doc", "rona.doc()", "rona.doc()", "Info dokumen & kanvas"),
     ] {
@@ -4272,6 +4590,7 @@ pub fn script_completion_catalog() -> Vec<ScriptCompletionSpec> {
         ("t", "t", "Waktu playhead (detik)"),
         ("duration", "duration", "Durasi dokumen (detik)"),
         ("progress", "progress", "Progres animasi (0..1)"),
+        ("pi", "pi", "Konstanta matematika Pi (3.14159...)"),
         ("rona", "rona.", "Namespace API Rona"),
     ] {
         push(&mut out, name, name, ins, "V", desc);
@@ -4305,7 +4624,6 @@ pub fn script_completion_catalog() -> Vec<ScriptCompletionSpec> {
         ("ease_in", "ease_in(t)", "Easing masuk"),
         ("ease_out", "ease_out(t)", "Easing keluar"),
         ("ease_in_out", "ease_in_out(t)", "Easing masuk-keluar"),
-        ("pi", "pi()", "Konstanta Pi"),
         ("len", "len(x)", "Panjang teks/list/map"),
         ("upper", "upper(s)", "HURUF BESAR"),
         ("lower", "lower(s)", "huruf kecil"),
@@ -4323,12 +4641,12 @@ pub fn script_completion_catalog() -> Vec<ScriptCompletionSpec> {
         ("type_of", "type_of(x)", "Nama tipe data"),
         ("rgba", "rgba(r, g, b, a)", "Warna hex RGBA"),
         ("mix_color", "mix_color(c1, c2, t)", "Campur dua warna hex"),
-        ("strong", "strong(s)", "Format teks tebal (bold)"),
+        ("bold", "bold(s)", "Format teks tebal (bold)"),
         ("italic", "italic(s)", "Format teks miring (italic)"),
         ("underline", "underline(s)", "Format garis bawah"),
         ("strike", "strike(s)", "Format coret (strikethrough)"),
         ("highlight", "highlight(s)", "Format sorotan teks"),
-        ("color", "color(s, hex)", "Format warna teks hex"),
+        ("text_color", "text_color(s, hex)", "Format warna teks rich-text (hex)"),
         ("span", "span(s, { bold, italic, color })", "Format teks multi-gaya"),
     ] {
         push(&mut out, name, sig, &format!("{name}()"), "F", desc);
@@ -4567,12 +4885,14 @@ mod tests {
                     if (sub >= 100000) { return sub * 0.9 }
                     return sub
                 }
-                var total = harga_akhir(harga, qty)
-                var label_total = "Rp " + format_num(total)
-                var media_img = rona.media("image")
-                var jumlah_img = len(media_img)
-                var banner_w = rona.node("Banner").body.width
-                var judul_fill = rona.node("Judul").body.fill.value
+                fn main() {
+                    var total = harga_akhir(harga, qty)
+                    var label_total = "Rp " + format_num(total)
+                    var media_img = rona.media("image")
+                    var jumlah_img = len(media_img)
+                    var banner_w = rona.node("Banner").body.width
+                    var judul_fill = rona.node("Judul").body.fill.value
+                }
                 "#,
             );
 
@@ -4677,7 +4997,8 @@ mod tests {
         let mut root = Rona::new(crate::RonaKind::Project, "LayoutDemo", RonaBody::Empty)
             .with_script(
                 r#"
-                var title_val = rona.inputs("title")
+                fn main() {
+                var title_val = rona.input("title").value
                 print("Title:", title_val)
                 var semua = rona.nodes()
                 var a = rona.node("node_a")
@@ -4695,6 +5016,7 @@ mod tests {
                 var c_bez = bezier(0.5, 0.25, 0.1, 0.25, 1.0)
                 var c_spr = spring(0.5, 180, 12, 1)
                 var c_stp = steps(0.6, 4, false)
+                }
                 "#,
             );
 
@@ -4710,8 +5032,9 @@ mod tests {
 
         // Verify print() logs and chained rona.node() sees updated y
         let host = DocumentScriptHost::from_rona(&root, 1.0, &inputs, &[]);
-        let out = eval_script_with_host(
+        let out = eval_script_entry_with_host(
             root.script.as_deref().unwrap(),
+            "main",
             &inputs,
             &host,
             ScriptLimits::default(),
@@ -4742,6 +5065,7 @@ mod tests {
         let root = Rona::new(crate::RonaKind::Project, "Procedural", RonaBody::Empty);
         let doc_json = serde_json::to_string(&root).unwrap();
         let script = r##"
+            fn main() {
             for (var i in 0..3) {
                 rona.add("rect", {
                     name: "bar_" + i,
@@ -4760,6 +5084,7 @@ mod tests {
                 body: { spans: [{ text: { type: "static", value: "Chart" } }], font_size: 28 }
             })
             print("Generated 4 nodes")
+            }
         "##;
         let res_str = execute_rona_script_json(&doc_json, script, "{}", 0.0);
         let res: Value = serde_json::from_str(&res_str).unwrap();
@@ -4776,6 +5101,7 @@ mod tests {
         let mut root = Rona::new(crate::RonaKind::Project, "SchemaDriven", RonaBody::Empty)
             .with_script(
                 r##"
+                fn main() {
                 // 1. EasingKind langsung via serde (termasuk CubicBezier map!)
                 var e_bez = ease(0.5, { cubic_bezier: [0.25, 0.1, 0.25, 1.0] })
                 var e_back = ease(0.5, "ease_out_back")
@@ -4798,6 +5124,7 @@ mod tests {
 
                 var box_after = rona.node("Box")
                 var box_blend = box_after.style.blend_mode
+                }
                 "##,
             );
         root.children.push(crate::helpers::new_rect_layer("Box", 100.0, 100.0, "#FF0000", 0.0));
@@ -4833,7 +5160,7 @@ mod tests {
             var n_count = len(all_nodes)
             var single = rona.node("kotak_a")
             var all_in = rona.input()
-            var t_val = rona.input("title")
+            var t_val = rona.input("title").value
         "#;
         let out = eval_script_with_host(src, &inputs, &host, ScriptLimits::default()).unwrap();
         assert_eq!(out.vars.get("n_count").and_then(Value::as_f64), Some(2.0));
@@ -4856,10 +5183,16 @@ mod tests {
     fn script_declared_inputs_are_virtual_and_respect_overrides() {
         let mut root = Rona::new(crate::RonaKind::Group, "Root", RonaBody::Empty);
         let src = r##"
-            var gap = rona.input("gap", 50)
-            var accent = rona.input("accent", "#3B82F6")
-            var speed = rona.input("speed", { label: "Kecepatan", min: 0.1, max: 5.0, default: 1.5 })
-            var total = gap + speed
+            fn init() {
+                rona.input("gap", 50)
+                rona.input("accent", "#3B82F6")
+                rona.input("speed", { label: "Kecepatan", min: 0.1, max: 5.0, default: 1.5 })
+            }
+            fn main() {
+                var gap = rona.input("gap", 50)
+                var speed = rona.input("speed", 1.5)
+                var total = gap + speed
+            }
         "##;
         root.script = Some(src.to_string());
 
@@ -4875,7 +5208,7 @@ mod tests {
         let mut overrides = HashMap::new();
         overrides.insert("gap".to_string(), Value::from(120.0));
         let host = DocumentScriptHost::from_rona(&root, 0.0, &overrides, &[]);
-        let out = eval_script_with_host(src, &overrides, &host, ScriptLimits::default()).unwrap();
+        let out = eval_script_entry_with_host(src, "main", &overrides, &host, ScriptLimits::default()).unwrap();
         assert_eq!(out.vars.get("total").and_then(Value::as_f64), Some(121.5));
     }
 
@@ -4917,7 +5250,7 @@ mod tests {
         );
         root.children.push(kotak);
         root.script = Some(
-            r#"rona.set("Kotak", { visible: false, locked: true, placement: { z_index: 5 }, audio: { muted: true, volume: 0.5 } })"#
+            r#"fn main() { rona.set("Kotak", { visible: false, locked: true, placement: { z_index: 5 }, audio: { muted: true, volume: 0.5 } }) }"#
                 .to_string(),
         );
 
@@ -4944,6 +5277,7 @@ mod tests {
     fn rona_node_sees_newly_added_nodes_and_supports_rona_set() {
         let mut root = Rona::new(crate::RonaKind::Project, "Doc", RonaBody::Empty);
         let script = r#"
+            fn main() {
             var ids = []
             for (var item in 1..5) {
                 var id = rona.add("rect", {
@@ -4962,10 +5296,11 @@ mod tests {
             var by_name_y = by_name.placement.y
             rona.remove(ids[1])
             var count_after_remove = len(rona.node())
+            }
         "#;
 
         let host = DocumentScriptHost::from_rona(&root, 5.0, &HashMap::new(), &[]);
-        let out = eval_script_with_host(script, &HashMap::new(), &host, ScriptLimits::default()).unwrap();
+        let out = eval_script_entry_with_host(script, "main", &HashMap::new(), &host, ScriptLimits::default()).unwrap();
 
         // 1 root ("Doc") + 4 added rects (1..5 is exclusive of 5)
         assert_eq!(out.vars.get("count_all").and_then(Value::as_f64), Some(5.0));
@@ -5014,16 +5349,18 @@ mod tests {
 
         let host = DocumentScriptHost::from_rona(&root, 5.0, &HashMap::new(), &[]);
         let script = r#"
-            var v = rona.node("Clip1")
-            var has_fake_x = v.x != null
-            var has_fake_w = v.width != null
-            var has_fake_op = v.opacity != null
-            var has_body_muted = v.body.muted != null
-            var locked_val = v.locked
-            var audio_vol = v.audio.volume
-            var audio_muted = v.audio.muted
+            fn main() {
+                var v = rona.node("Clip1")
+                var has_fake_x = v.x != null
+                var has_fake_w = v.width != null
+                var has_fake_op = v.opacity != null
+                var has_body_muted = v.body.muted != null
+                var locked_val = v.locked
+                var audio_vol = v.audio.volume
+                var audio_muted = v.audio.muted
+            }
         "#;
-        let out = eval_script_with_host(script, &HashMap::new(), &host, ScriptLimits::default()).unwrap();
+        let out = eval_script_entry_with_host(script, "main", &HashMap::new(), &host, ScriptLimits::default()).unwrap();
         assert_eq!(out.vars.get("has_fake_x").and_then(Value::as_bool), Some(false));
         assert_eq!(out.vars.get("has_fake_w").and_then(Value::as_bool), Some(false));
         assert_eq!(out.vars.get("has_fake_op").and_then(Value::as_bool), Some(false));
@@ -5057,5 +5394,54 @@ mod tests {
         assert!((migrated.audio.fade_in - 1.5).abs() < 1e-5);
         assert!((migrated.audio.fade_out - 2.0).abs() < 1e-5);
         assert!((migrated.audio.pan - (-0.5)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_script_init_runs_once_mutates_permanently_and_main_runs_per_eval() {
+        let mut root = Rona::new(crate::RonaKind::Project, "InitDemo", RonaBody::Empty).with_script(
+            r##"
+            // Pernyataan di luar fn main() tidak boleh dieksekusi oleh evaluate_rona
+            rona.add("rect", { name: "StrayRect" })
+
+            fn init() {
+                rona.input("judul").define({ label: "Judul", default: "Halo Init", group: "Konten" })
+                rona.add("rect", { name: "PermanentCard", placement: { x: 20, y: 30 } })
+            }
+
+            fn main() {
+                var j = rona.input("judul")
+                rona.set("PermanentCard", { placement: { x: 100 } })
+            }
+            "##,
+        );
+
+        // 1. Pertama kali dokumen dibuka -> init() berjalan sekali dan mengubah root permanen
+        let r1 = run_script_init(&mut root).expect("init must succeed");
+        assert!(r1.ran);
+        assert!(!r1.already_initialized);
+        assert_eq!(r1.inputs_registered, 1);
+        assert!(r1.mutations_applied);
+        assert!(root.script_initialized);
+        assert_eq!(root.inputs.len(), 1);
+        assert_eq!(root.inputs[0].key, "judul");
+        assert_eq!(root.inputs[0].group.as_deref(), Some("Konten"));
+        assert_eq!(root.children.len(), 1);
+        assert_eq!(root.children[0].name, "PermanentCard");
+
+        // 2. Dipanggil lagi -> tidak berjalan dua kali (anak tidak terduplikasi!)
+        let r2 = run_script_init(&mut root).expect("second init must be no-op");
+        assert!(!r2.ran);
+        assert!(r2.already_initialized);
+        assert_eq!(root.children.len(), 1);
+
+        // 3. evaluate_rona hanya menjalankan fn main() (StrayRect tidak pernah ditambahkan)
+        let plan = crate::evaluate_rona(&root, 0.0, &HashMap::new());
+        assert!(!plan.items.iter().any(|it| it.name == "StrayRect"));
+        let card = plan
+            .items
+            .iter()
+            .find(|it| it.name == "PermanentCard")
+            .expect("PermanentCard should exist");
+        assert!((card.transform.x - 100.0).abs() < 1e-3);
     }
 }

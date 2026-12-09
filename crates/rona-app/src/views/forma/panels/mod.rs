@@ -47,7 +47,7 @@ pub fn show(
                 live_inputs.insert(k.clone(), v.clone());
             }
             let eval_root = workspace.active_page().unwrap_or(&workspace.root);
-            if let Some(updated) = crate::components::script_editor::show_script_panel(
+            let res = crate::components::script_editor::show_script_panel(
                 ui,
                 "forma_project_script",
                 workspace.root.script.as_deref(),
@@ -57,8 +57,12 @@ pub fn show(
                 0.0,
                 0.0,
                 &mut ui_state.script_docs_open,
-            ) {
+            );
+            if let Some(updated) = res.updated_script {
                 actions.set_project_script = Some(updated);
+            }
+            if res.run_init_requested {
+                actions.run_script_init = true;
             }
         }
     }

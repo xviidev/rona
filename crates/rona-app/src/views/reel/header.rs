@@ -1,4 +1,4 @@
-use crate::components::button::{icon_text_button, symbol_button, ButtonSize};
+use crate::components::button::{icon_button, icon_text_button, ButtonSize};
 use crate::components::header::editor_header;
 use crate::components::icons::Icon;
 use crate::state::{ReelActions, ReelUiState};
@@ -31,12 +31,12 @@ pub fn show(
         |ui| {
             ui.add_space(4.0);
             ui.add_enabled_ui(workspace.can_undo(), |ui| {
-                if symbol_button(ui, "↶", false, ButtonSize::Small, &undo_tooltip).clicked() {
+                if icon_button(ui, Icon::Undo, false, ButtonSize::Small, &undo_tooltip).clicked() {
                     actions.undo = true;
                 }
             });
             ui.add_enabled_ui(workspace.can_redo(), |ui| {
-                if symbol_button(ui, "↷", false, ButtonSize::Small, &redo_tooltip).clicked() {
+                if icon_button(ui, Icon::Redo, false, ButtonSize::Small, &redo_tooltip).clicked() {
                     actions.redo = true;
                 }
             });

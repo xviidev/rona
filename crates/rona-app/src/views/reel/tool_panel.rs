@@ -54,7 +54,7 @@ fn show_section_contents(
             for (k, v) in &workspace.input_values {
                 live_inputs.insert(k.clone(), v.clone());
             }
-            if let Some(updated) = crate::components::script_editor::show_script_panel(
+            let res = crate::components::script_editor::show_script_panel(
                 ui,
                 "reel_project_script",
                 workspace.root.script.as_deref(),
@@ -64,8 +64,12 @@ fn show_section_contents(
                 workspace.current_time,
                 workspace.duration(),
                 &mut ui_state.script_docs_open,
-            ) {
+            );
+            if let Some(updated) = res.updated_script {
                 actions.set_project_script = Some(updated);
+            }
+            if res.run_init_requested {
+                actions.run_script_init = true;
             }
         }
     }

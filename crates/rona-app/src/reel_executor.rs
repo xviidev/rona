@@ -1166,6 +1166,21 @@ impl RonaApp {
                 self.render_current_frame(ctx, t);
                 ctx.request_repaint();
             }
+            ReelCommand::RunScriptInit => {
+                if let Ok(res) = rona_core::run_script_init_force(&mut self.workspace.root) {
+                    if res.ran {
+                        for def in &self.workspace.root.inputs {
+                            self.workspace
+                                .input_values
+                                .entry(def.key.clone())
+                                .or_insert_with(|| def.default_value.clone());
+                        }
+                    }
+                }
+                let t = self.workspace.current_time;
+                self.render_current_frame(ctx, t);
+                ctx.request_repaint();
+            }
             ReelCommand::SetProjectInput(key, val) => {
                 self.workspace.input_values.insert(key, val);
                 let t = self.workspace.current_time;

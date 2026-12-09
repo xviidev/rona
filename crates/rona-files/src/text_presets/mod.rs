@@ -1,7 +1,8 @@
 use rona_core::{
     Bindable, CanvasSpec, DropShadow, EasingKind, InputDef, InputKind, MotionPreset,
     MotionPresetKind, Paint, Rona, RonaAnimation, RonaBody, RonaKind, RonaManifest, RonaPackage,
-    RonaStyle, RonaTiming, StrokeSpec, TextAlign, TextBackground, TextDoc, TextSpan,
+    RonaPlacement, RonaStyle, RonaTarget, RonaTiming, StrokeSpec, TextAlign, TextBackground,
+    TextDoc, TextSpan,
 };
 
 /// Kumpulan template teks `.rona` bawaan (statis maupun animasi ala CapCut).
@@ -191,6 +192,160 @@ fn make_text_template(
     let mut manifest = RonaManifest::from_root(&root);
     manifest.description = description.to_string();
     manifest.category = "Text".to_string();
+    manifest.targets = vec![RonaTarget::Reel];
+
+    RonaPackage {
+        manifest,
+        root,
+        assets: Default::default(),
+        thumbnail_png: None,
+    }
+}
+
+/// Kumpulan preset teks statis khusus Forma (tanpa animasi/timing Reel, penempatan terpusat di kanvas Forma).
+pub fn builtin_forma_text_presets() -> Vec<RonaPackage> {
+    vec![
+        make_forma_text_preset(
+            "Judul Utama",
+            "Bold · 72 px",
+            "Judul Utama",
+            "Inter",
+            72.0,
+            800,
+            false,
+            "#ffffff",
+            None,
+            None,
+            None,
+        ),
+        make_forma_text_preset(
+            "Subjudul",
+            "SemiBold · 44 px",
+            "Subjudul Desain",
+            "Inter",
+            44.0,
+            600,
+            false,
+            "#e4e4e7",
+            None,
+            None,
+            None,
+        ),
+        make_forma_text_preset(
+            "Paragraf",
+            "Regular · 28 px",
+            "Tulis isi paragraf di sini",
+            "Inter",
+            28.0,
+            400,
+            false,
+            "#d4d4d8",
+            None,
+            None,
+            None,
+        ),
+        make_forma_text_preset(
+            "Label Pil",
+            "Bold · 32 px · Pil Kuning",
+            "PROMO BARU",
+            "Inter",
+            32.0,
+            800,
+            false,
+            "#0c0c0f",
+            Some("#fbbf24"),
+            None,
+            None,
+        ),
+        make_forma_text_preset(
+            "Judul Outline",
+            "Black · 64 px · Garis Pinggir",
+            "TEKS TEBAL",
+            "Inter",
+            64.0,
+            900,
+            false,
+            "#ffffff",
+            None,
+            Some("#0c0c0f"),
+            Some(DropShadow::default()),
+        ),
+        make_forma_text_preset(
+            "Kutipan",
+            "Italic · 36 px · Latar Gelap",
+            "“Desain yang baik berbicara sendiri.”",
+            "Inter",
+            36.0,
+            500,
+            true,
+            "#f4f4f5",
+            Some("#18181b"),
+            None,
+            None,
+        ),
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_forma_text_preset(
+    name: &str,
+    description: &str,
+    default_text: &str,
+    font_family: &str,
+    font_size: f32,
+    font_weight: u16,
+    italic: bool,
+    color: &str,
+    bg_color: Option<&str>,
+    stroke_color: Option<&str>,
+    shadow: Option<DropShadow>,
+) -> RonaPackage {
+    let root = Rona::new(
+        RonaKind::Text,
+        name,
+        RonaBody::Text(TextDoc {
+            spans: vec![TextSpan::plain(default_text)],
+            font_family: font_family.to_string(),
+            font_size,
+            font_weight,
+            italic,
+            fill: Paint::Solid(color.to_string()),
+            stroke: stroke_color.map(|sc| StrokeSpec {
+                paint: Paint::Solid(sc.to_string()),
+                width: 6.0,
+                ..Default::default()
+            }),
+            align: TextAlign::Center,
+            vertical_align: rona_core::VerticalAlign::Middle,
+            line_height: 1.2,
+            letter_spacing: 0.0,
+            overflow: rona_core::TextOverflow::Wrap,
+            background: bg_color.map(|bg| TextBackground {
+                paint: Paint::Solid(bg.to_string()),
+                padding_x: 16.0,
+                padding_y: 8.0,
+                corner_radius: 12.0,
+                mode: Default::default(),
+            }),
+        }),
+    )
+    .with_placement(RonaPlacement {
+        x: 0.0,
+        y: 0.0,
+        anchor_x: 0.5,
+        anchor_y: 0.5,
+        width: Some(860.0),
+        ..Default::default()
+    })
+    .with_style(RonaStyle {
+        drop_shadows: shadow.into_iter().collect(),
+        ..Default::default()
+    });
+
+    let mut manifest = RonaManifest::from_root(&root);
+    manifest.description = description.to_string();
+    manifest.category = "Text".to_string();
+    manifest.targets = vec![RonaTarget::Forma];
 
     RonaPackage {
         manifest,

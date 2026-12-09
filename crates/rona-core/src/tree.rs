@@ -392,6 +392,8 @@ pub struct Rona {
     pub bindings: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub script_initialized: bool,
     #[serde(default)]
     pub fonts: Vec<FontSpec>,
     #[serde(default)]
@@ -421,6 +423,7 @@ impl Rona {
             inputs: Vec::new(),
             bindings: HashMap::new(),
             script: None,
+            script_initialized: false,
             fonts: Vec::new(),
             canvas: None,
             children: Vec::new(),

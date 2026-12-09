@@ -4,12 +4,14 @@ Rona Mini DSL adalah bahasa skrip dan ekspresi ringan yang tertanam 100% pure Ru
 
 ## 1. Di Mana DSL Bisa Dipakai
 
-1. **Skrip Dokumen (`Rona.script`)**
-   Dijalankan sekali setiap evaluasi/frame (`evaluate_rona`). Semua variabel top-level yang dideklarasikan dengan `var` otomatis digabungkan ke `inputs` sehingga bisa dipakai oleh seluruh node di bawahnya.
+1. **Skrip Dokumen (`Rona.script`) — Siklus Hidup `fn init()` & `fn render()`**
+   - `fn init()` berjalan **sekali** saat dokumen dibuka (atau saat tombol **Jalankan** ditekan). Cocok untuk inisialisasi permanen data dokumen dan mendaftarkan input via `rona.input("key").define({ ... })`.
+   - `fn render()` berjalan otomatis setiap evaluasi/frame (`evaluate_rona`) secara dinamis dan non-destruktif untuk layout relatif, animasi, dan pemetaan nilai `rona.input("key").value`. Semua variabel yang dideklarasikan di dalam `fn render()` tetap tersedia untuk binding `{{var}}`. *(Nama lama `fn main()` tetap didukung sebagai fallback kompatibilitas).*
+   - Kode top-level di luar `fn init()` / `fn render()` tidak dijalankan otomatis saat render sistem, tetapi tetap dieksekusi di konsol editor saat menekan tombol **Jalankan** untuk eksperimen cepat.
 2. **Binding Properti Node (`node.bindings`)**
    Selain nama input polos (`"judul"`), binding properti (`x`, `y`, `opacity`, `visible`, `scale_x`, dll.) mendukung ekspresi langsung seperti `"540 + sin(t * 3) * 18"` atau `"stok > 0 && tampil_badge"`.
-3. **Template Teks (`{{ ... }}`)**
-   Node teks tetap menggunakan sintaks `{{ ... }}`. Placeholder polos (`{{nama}}`, `{{upper(nama)}}`) berjalan lewat fast-path, sementara ekspresi kompleks (`{{format_num(harga * qty)}}`, `{{if (stok > 0) { "Tersedia" } else { "Habis" }}}`) dievaluasi oleh DSL.
+3. **Template Teks & Rich Text (`{{ ... }}`)**
+   Node teks menggunakan sintaks `{{ ... }}`. Placeholder polos (`{{nama}}`, `{{upper(nama)}}`) berjalan lewat fast-path, sementara ekspresi kompleks (`{{format_num(harga * qty)}}`, `{{bold("Promo")}}`, `{{text_color("Rona", "#f5b33d")}}`, `{{if (stok > 0) { "Tersedia" } else { "Habis" }}}`) dievaluasi oleh DSL.
 
 ## 2. Sintaks Dasar
 
@@ -32,12 +34,18 @@ if (harga > 40000) {
 
 ### Fungsi (`fn`)
 ```text
-fn hitung_total(harga, qty) {
-    var sub = harga * qty
-    if (sub >= 100000) {
-        return sub * 0.9
-    }
-    return sub
+fn init() {
+    rona.input("title").define({
+        label: "Judul Utama",
+        type: "text",
+        default: "Halo Rona",
+        group: "Konten"
+    })
+}
+
+fn render() {
+    var judul = rona.input("title").value
+    rona.set("node_a", { text: upper(judul) })
 }
 ```
 
@@ -93,24 +101,25 @@ Saat dijalankan melalui `evaluate_rona`, variabel berikut otomatis tersedia:
 - `t` — waktu evaluasi saat ini dalam detik (`number`).
 - `duration` — durasi efektif dokumen dalam detik (`number`).
 - `progress` — progres animasi ternormalisasi `0.0..=1.0` (`number`).
-- Seluruh `inputs` dokumen dapat diakses langsung sebagai variabel global.
+- `pi` — konstanta matematika $\pi$ (`3.141592653589793`).
+- Seluruh `inputs` dokumen juga dapat diakses via `rona.input("key").value` maupun langsung sebagai variabel global.
 
 ## 5. API Rona (`rona.*`)
 
-Seluruh API `rona.*` bersifat **read-only snapshot** sehingga aman dipakai di sandbox dan tidak pernah memutasi dokumen asli.
-
-- `rona.media()` — mengembalikan list seluruh media/aset (`{ id, name, kind, width, height, duration }`).
-- `rona.media(kind)` — memfilter media berdasarkan jenis (`"image"`, `"video"`, `"audio"`, `"font"`).
+- `rona.input("key")` — mengembalikan **Input Handle** dengan properti `.value`, `.default`, `.label`, `.type`, serta method `.define({ label, type, default, group, description, min, max, step, options })` untuk mendaftarkan skema input di dalam `fn init()`.
+  - Tipe input yang didukung: `"text"`, `"rich_text"`, `"number"`, `"boolean"`, `"color"`, `"media"`, `"choice"`, `"vec2"`, `"list"`.
+  - Memanggil `rona.input()` tanpa argumen mengembalikan map seluruh nilai input saat ini.
+- `rona.media(kind?)` — mengembalikan list seluruh media/aset (`{ id, name, kind, width, height, duration }`), opsional filter `"image"`, `"video"`, `"audio"`, `"font"`.
 - `rona.doc()` — mengembalikan info dokumen (`{ width, height, duration, fps, title }`).
 - `rona.node(id_atau_nama)` — mengembalikan representasi skema penuh `Rona` (`placement`, `style`, `timing`, `anim`, `body`, `layout`, `repeat`, `children`, `extra`, plus alias datar `x`, `y`, `width`, `height`, `visible`, `opacity`) secara lazy.
 - `rona.node(kind?)` — mengembalikan list seluruh node pada dokumen/halaman aktif (opsional filter `kind`, mis. `"text"`).
-- `rona.set(id_atau_nama, { x, y, width, height, scale_x, scale_y, rotation, opacity, visible, text, fill, font_size, corner_radius })` — mengubah properti node secara dinamis & non-destruktif saat evaluasi (perubahan langsung terbaca oleh `rona.node()` berikutnya untuk layout relatif berantai).
-- `rona.input(key?)` — mengembalikan seluruh map input dokumen, atau nilai satu input jika diberi nama `key`.
+- `rona.set(id_atau_nama, { x, y, width, height, scale_x, scale_y, rotation, opacity, visible, text, fill, font_size, corner_radius })` — mengubah properti node secara dinamis & non-destruktif saat `fn render()`, atau permanen saat `fn init()`.
 
 ## 6. Fungsi Bawaan
 
-- **Matematika & Motion**: `pi()`, `sin(x)`, `cos(x)`, `tan(x)`, `abs(x)`, `sqrt(x)`, `pow(a, b)`, `floor(x)`, `ceil(x)`, `round(x)`, `min(a, b)`, `max(a, b)`, `clamp(v, lo, hi)`, `lerp(a, b, t)`, `remap(v, in_min, in_max, out_min, out_max)`, `ease(t, kurva)` (`linear`, `ease_in`, `ease_out`, `ease_in_out`, `ease_in_cubic`, `ease_out_cubic`, `ease_in_out_cubic`, `ease_in_back`, `ease_out_back`, `ease_in_out_back`, `ease_out_bounce`, `ease_out_elastic`, `spring`, `hold`), `bezier(t, x1, y1, x2, y2)`, `spring(t, stiffness?, damping?, mass?)`, `steps(t, count, jump_start?)`, `ease_in(t)`, `ease_out(t)`, `ease_in_out(t)`.
-- **String & Koleksi**: `len(x)`, `upper(s)`, `lower(s)`, `title(s)`, `trim(s)`, `replace(s, from, to)`, `contains(col, item)`, `join(list, sep)`, `push(list, item)`, `keys(map)`, `values(map)`, `format_num(n, decimals?, thousand_sep?, decimal_sep?)` (contoh: `format_num(10000, 1)` -> `"10.000,0"`, `format_num(10000, 2, ",", ".")` -> `"10,000.00"`, `format_num(10000, 2, ",", ",")` -> `"10,000,00"`).
+- **Matematika & Motion**: `pi` (konstanta, alias `pi()`), `sin(x)`, `cos(x)`, `tan(x)`, `abs(x)`, `sqrt(x)`, `pow(a, b)`, `floor(x)`, `ceil(x)`, `round(x)`, `min(a, b)`, `max(a, b)`, `clamp(v, lo, hi)`, `lerp(a, b, t)`, `remap(v, in_min, in_max, out_min, out_max)`, `ease(t, kurva)` (`linear`, `ease_in`, `ease_out`, `ease_in_out`, `ease_in_cubic`, `ease_out_cubic`, `ease_in_out_cubic`, `ease_in_back`, `ease_out_back`, `ease_in_out_back`, `ease_out_bounce`, `ease_out_elastic`, `spring`, `hold`), `bezier(t, x1, y1, x2, y2)`, `spring(t, stiffness?, damping?, mass?)`, `steps(t, count, jump_start?)`, `ease_in(t)`, `ease_out(t)`, `ease_in_out(t)`.
+- **String & Koleksi**: `len(x)`, `upper(s)`, `lower(s)`, `title(s)`, `trim(s)`, `replace(s, from, to)`, `contains(col, item)`, `join(list, sep)`, `push(list, item)`, `keys(map)`, `values(map)`, `format_num(n, decimals?, thousand_sep?, decimal_sep?)` (contoh: `format_num(10000, 1)` -> `"10.000,0"`, `format_num(10000, 2, ",", ".")` -> `"10,000.00"`).
+- **Rich Text (Template `{{...}}` & Skrip)**: `bold(s)`, `italic(s)`, `underline(s)`, `strike(s)`, `text_color(s, hex)`, `highlight(s, hex)`, `span(s, { bold, italic, underline, strike, color, highlight, size, weight })`. *(Alias kompatibilitas `strong(s)` dan `color(s, hex)` tetap didukung).*
 - **Konversi, Inspeksi & Debug**: `str(x)`, `num(x)`, `bool(x)`, `type_of(x)`, `print(a, b, ...)` (tampil di konsol editor Skrip).
 - **Warna**: `rgba(r, g, b, a)`, `mix_color(c1, c2, t)`.
 - **Tanggal & Waktu**: `now()` (map: `year`, `month`, `day`, `hour`, `minute`, `second`, `weekday`, `iso`), `format_date(val, fmt?, names?)` (default Inggris; token: `YYYY`, `MMMM`, `MMM`, `MM`, `DDDD`, `DDD`, `DD`, `HH`, `mm`, `ss`; opsional map kustom `{ months: [...], days: [...], short: { months: [...], days: [...] } }`), `format_time(detik)` (`"MM:SS"` / `"HH:MM:SS"`).

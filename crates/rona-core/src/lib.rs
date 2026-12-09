@@ -40,7 +40,7 @@ pub use render::{
     ResolvedMask, ResolvedNodeBody, ResolvedTextDoc, ResolvedTextSpan,
 };
 pub use script::{
-    eval_expr, eval_expr_with_host, eval_script, eval_script_with_host, execute_rona_script_json, extract_script_declared_inputs, script_completion_catalog, script_schema_fields_at, ScriptCompletionSpec, DocumentScriptHost,
+    eval_expr, eval_expr_with_host, eval_script, eval_script_entry_with_host, eval_script_with_host, execute_rona_script_json, run_script_init, run_script_init_force, ScriptInitResult, extract_script_declared_inputs, script_completion_catalog, script_schema_fields_at, ScriptCompletionSpec, DocumentScriptHost,
     EmptyScriptHost, ScriptDocInfo, ScriptError, ScriptHost, ScriptLimits, ScriptMediaInfo,
     ScriptNodeInfo, ScriptOutput, ScriptProgram, ScriptValue,
 };

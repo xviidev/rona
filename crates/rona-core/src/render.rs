@@ -621,7 +621,7 @@ fn value_to_expanded_spans(val: &Value, base: &crate::TextSpan) -> Option<Vec<cr
 
 /// Mengekspansi `TextSpan` tanpa parser Markdown:
 /// - Mendukung `Bindable::Input` maupun `{{key}}` bernilai `Vec<TextSpan>` (dari Rich Text WYSIWYG)
-/// - Mendukung ekspresi Rona Script `{{strong(...)}}`, `{{color(...)}}`, `{{span(...)}}` (objek `__rona_span`)
+/// - Mendukung ekspresi Rona Script `{{bold(...)}}`, `{{text_color(...)}}`, `{{span(...)}}` (objek `__rona_span`, alias `strong`/`color` tetap didukung)
 /// - Teks biasa seperti `*`, `**`, `_`, `[color=...]` selalu dirender literal apa adanya.
 pub fn expand_text_span_templates(
     sp: &crate::TextSpan,
@@ -3990,7 +3990,7 @@ mod tests {
             "RichTitle",
             RonaBody::Text(crate::TextDoc {
                 spans: vec![crate::TextSpan::plain(
-                    r##"Halo {{strong("Dunia")}} {{color("Rona", "#f5b33d")}} 2 * 3 = 6"##,
+                    r##"Halo {{bold("Dunia")}} {{text_color("Rona", "#f5b33d")}} 2 * 3 = 6"##,
                 )],
                 font_size: 48.0,
                 font_weight: 400,

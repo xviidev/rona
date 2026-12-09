@@ -254,6 +254,7 @@ pub struct ReelActions {
     /// Mengekspor subtitle aktif di Track 0 ke berkas .srt
     pub export_srt_file: bool,
     pub set_project_script: Option<Option<String>>,
+    pub run_script_init: bool,
     pub set_project_input: Option<(String, serde_json::Value)>,
     /// Menerapkan gaya karaoke baru ke seluruh klip subtitle yang ada di Track 0
     pub restyle_all_subtitles: Option<rona_core::CaptionStyle>,
@@ -369,6 +370,7 @@ pub struct FormaActions {
     /// `(name, svg_d, cx, cy, width, height, fill_hex_opt, stroke_hex, stroke_width)`
     pub add_path: Option<(String, String, f32, f32, f32, f32, Option<String>, String, f32)>,
     pub add_text: Option<(String, String, f32, &'static str, u16)>,
+    pub add_text_preset: Option<rona_core::RonaPackage>,
     pub add_image: Option<Uuid>,
     pub add_element: Option<Uuid>,
     pub select_layer: Option<Uuid>,
@@ -444,4 +446,5 @@ pub struct FormaActions {
     pub set_forma_input: Option<(String, serde_json::Value)>,
     pub toggle_snap: bool,
     pub set_project_script: Option<Option<String>>,
+    pub run_script_init: bool,
 }

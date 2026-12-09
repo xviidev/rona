@@ -25,9 +25,6 @@ pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 pub enum RonaTarget {
     Reel,
     Forma,
-    Still,
-    Spark,
-    Relay,
     App,
 }
 
@@ -138,14 +135,24 @@ pub fn default_rona_dir() -> PathBuf {
 pub fn default_elements_dir() -> Option<PathBuf> {
     std::env::var_os("APPDATA")
         .or_else(|| std::env::var_os("HOME"))
-        .map(|b| PathBuf::from(b).join("Evetry").join("Rona").join("elements"))
+        .map(|b| {
+            PathBuf::from(b)
+                .join("Evetry")
+                .join("Rona")
+                .join("elements")
+        })
 }
 
 /// Direktori default pustaka template `.rona` buatan pengguna (`%APPDATA%/Evetry/Rona/templates`).
 pub fn default_templates_dir() -> Option<PathBuf> {
     std::env::var_os("APPDATA")
         .or_else(|| std::env::var_os("HOME"))
-        .map(|b| PathBuf::from(b).join("Evetry").join("Rona").join("templates"))
+        .map(|b| {
+            PathBuf::from(b)
+                .join("Evetry")
+                .join("Rona")
+                .join("templates")
+        })
 }
 
 fn is_safe_rel_path(path: &str) -> bool {
@@ -203,9 +210,7 @@ pub fn save_rona(path: &Path, pkg: &RonaPackage) -> Result<(), RonaError> {
 
     let tmp_name = format!(
         ".{}.{}.tmp",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("rona"),
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("rona"),
         Uuid::new_v4()
     );
     let tmp_path = match path.parent() {
@@ -245,17 +250,18 @@ fn migrate_legacy_node_fields(node: &mut serde_json::Value) {
     let Some(obj) = node.as_object_mut() else {
         return;
     };
-    let (vis, lck, zi, muted) = if let Some(timing) = obj.get_mut("timing").and_then(|v| v.as_object_mut()) {
-        let _ = timing.remove("solo");
-        (
-            timing.remove("visible"),
-            timing.remove("locked"),
-            timing.remove("z_index"),
-            timing.remove("muted"),
-        )
-    } else {
-        (None, None, None, None)
-    };
+    let (vis, lck, zi, muted) =
+        if let Some(timing) = obj.get_mut("timing").and_then(|v| v.as_object_mut()) {
+            let _ = timing.remove("solo");
+            (
+                timing.remove("visible"),
+                timing.remove("locked"),
+                timing.remove("z_index"),
+                timing.remove("muted"),
+            )
+        } else {
+            (None, None, None, None)
+        };
     let eq = obj
         .get_mut("style")
         .and_then(|v| v.as_object_mut())
@@ -529,6 +535,9 @@ mod tests {
             loaded.assets.get("fonts/inter.ttf").map(Vec::as_slice),
             Some(b"font-bytes".as_slice())
         );
-        assert_eq!(loaded.thumbnail_png.as_deref(), Some(&[0x89, b'P', b'N', b'G'][..]));
+        assert_eq!(
+            loaded.thumbnail_png.as_deref(),
+            Some(&[0x89, b'P', b'N', b'G'][..])
+        );
     }
 }

@@ -345,6 +345,54 @@ pub fn show_page_strip(
                                 actions.ungroup_layer = ungroup_target;
                             }
                         });
+                        let (mask_target, mask_active, mask_tip) = workspace
+                            .active_page()
+                            .and_then(|page| {
+                                let sel = workspace.selected_layer()?;
+                                let idx = page.children.iter().position(|l| l.id == sel.id)?;
+                                let is_group = sel.kind == rona_core::RonaKind::Group
+                                    || !sel.children.is_empty();
+                                let is_clipped = sel
+                                    .style
+                                    .masks
+                                    .iter()
+                                    .any(|m| m.mask_node_id.is_some());
+                                let is_mask_parent = page.children.iter().any(|l| {
+                                    l.style
+                                        .masks
+                                        .iter()
+                                        .any(|m| m.mask_node_id == Some(sel.id))
+                                });
+                                if is_clipped {
+                                    Some((Some(sel.id), true, "Lepas dari Clipping Mask"))
+                                } else if is_mask_parent {
+                                    Some((Some(sel.id), true, "Lepas Clipping Mask"))
+                                } else if is_group {
+                                    Some((None, false, "Grup tidak dapat dijadikan Clipping Mask"))
+                                } else if idx > 0 {
+                                    Some((
+                                        Some(sel.id),
+                                        false,
+                                        "Jadikan Clipping Mask untuk objek di bawahnya",
+                                    ))
+                                } else {
+                                    Some((None, false, "Pilih objek di atas objek lain untuk Clipping Mask"))
+                                }
+                            })
+                            .unwrap_or((None, false, "Clipping Mask"));
+                        ui.add_enabled_ui(mask_target.is_some(), |ui| {
+                            if icon_button(
+                                ui,
+                                Icon::Mask,
+                                mask_active,
+                                IconButtonSize::Medium,
+                                mask_tip,
+                            )
+                            .clicked()
+                            {
+                                actions.toggle_clipping_mask = mask_target;
+                            }
+                        });
 
                         ui.add_space(6.0);
 

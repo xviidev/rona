@@ -96,9 +96,14 @@ pub enum Icon {
     ArrowRight,
     ChevronDown,
     ChevronRight,
+    Undo,
+    Redo,
     Close,
     Minimize,
     Maximize,
+    // Editor Skrip
+    WrapText,
+    Beautify,
     // Kontrol Window Kustom (Frameless)
     WindowMinimize,
     WindowMaximize,
@@ -207,9 +212,14 @@ impl Icon {
             Self::ArrowRight => egui::include_image!("../../assets/icons/arrow-right.svg"),
             Self::ChevronDown => egui::include_image!("../../assets/icons/chevron-down.svg"),
             Self::ChevronRight => egui::include_image!("../../assets/icons/chevron-right.svg"),
+            Self::Undo => egui::include_image!("../../assets/icons/undo.svg"),
+            Self::Redo => egui::include_image!("../../assets/icons/redo.svg"),
             Self::Close => egui::include_image!("../../assets/icons/close.svg"),
             Self::Minimize => egui::include_image!("../../assets/icons/minimize.svg"),
             Self::Maximize => egui::include_image!("../../assets/icons/maximize.svg"),
+            // Editor Skrip
+            Self::WrapText => egui::include_image!("../../assets/icons/wrap-text.svg"),
+            Self::Beautify => egui::include_image!("../../assets/icons/beautify.svg"),
             // Kontrol Window Kustom (Frameless)
             Self::WindowMinimize => {
                 egui::include_image!("../../assets/icons/window-minimize.svg")

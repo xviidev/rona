@@ -234,6 +234,7 @@ pub enum ReelCommand {
     },
     ExportSrtFile,
     SetProjectScript(Option<String>),
+    RunScriptInit,
     SetProjectInput(String, serde_json::Value),
     RestyleAllSubtitles(rona_core::CaptionStyle),
 
@@ -411,7 +412,7 @@ impl ReelCommand {
             | Self::DeselectClip
             | Self::OpenTransitionBoundary { .. }
             | Self::ImportSrtFile { .. }
-            | Self::SetProjectScript(_) | Self::SetProjectInput(_, _) | Self::ExportSrtFile
+            | Self::SetProjectScript(_) | Self::RunScriptInit | Self::SetProjectInput(_, _) | Self::ExportSrtFile
             | Self::SaveClipAsTemplate { .. }
             | Self::SaveProjectAsTemplate(_)
             | Self::DeleteUserTemplate(_)
@@ -845,6 +846,9 @@ impl ReelActions {
         }
         if let Some(script_opt) = self.set_project_script {
             cmds.push(ReelCommand::SetProjectScript(script_opt));
+        }
+        if self.run_script_init {
+            cmds.push(ReelCommand::RunScriptInit);
         }
         if let Some((k, v)) = self.set_project_input {
             cmds.push(ReelCommand::SetProjectInput(k, v));
