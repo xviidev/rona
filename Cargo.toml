@@ -9,10 +9,6 @@ members = [
     "crates/rona-ai",
     "crates/rona-mcp",
     "crates/rona-forma",
-    "crates/rona-reel",
-    "crates/rona-spark",
-    "crates/rona-still",
-    "crates/rona-relay",
     "crates/rona-app",
 ]
 
@@ -33,9 +29,6 @@ rona-ai = { path = "crates/rona-ai" }
 rona-mcp = { path = "crates/rona-mcp" }
 rona-forma = { path = "crates/rona-forma" }
 rona-reel = { path = "crates/rona-reel" }
-rona-spark = { path = "crates/rona-spark" }
-rona-still = { path = "crates/rona-still" }
-rona-relay = { path = "crates/rona-relay" }
 
 # Data & Serialisasi
 serde = { version = "1.0", features = ["derive"] }
@@ -94,5 +87,4 @@ opt-level = 2
 [profile.release]
 opt-level = 3
 lto = "thin"
-codegen-units = 1
 strip = "symbols"

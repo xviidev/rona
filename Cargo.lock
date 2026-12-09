@@ -3732,19 +3732,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rona-relay"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "rona-core",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tracing",
- "uuid",
-]
-
-[[package]]
 name = "rona-render"
 version = "0.1.0"
 dependencies = [
@@ -3758,30 +3745,6 @@ dependencies = [
  "uuid",
  "vello",
  "wgpu",
-]
-
-[[package]]
-name = "rona-spark"
-version = "0.1.0"
-dependencies = [
- "rona-core",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "rona-still"
-version = "0.1.0"
-dependencies = [
- "rona-core",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tracing",
- "uuid",
 ]
 
 [[package]]

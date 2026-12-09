@@ -15,7 +15,8 @@ param(
     [switch]$SkipTests,
     [switch]$NoZip,
     [switch]$CreateShortcut,
-    [string]$FfmpegDir = ""
+    [string]$FfmpegDir = "",
+    [int]$Jobs = 0
 )
 
 $ErrorActionPreference = "Stop"
@@ -53,8 +54,23 @@ if (-not $SkipTests) {
 }
 
 # 4. Build biner release teroptimasi (tanpa jendela konsol hitam di Windows)
-Write-Host "[3/5] Mengompilasi rona-app (--release)..." -ForegroundColor Yellow
-& cargo build --release -p rona-app
+if ($Jobs -le 0) {
+    $TotalRamGb = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 1)
+    if ($TotalRamGb -le 10) {
+        $Jobs = 2
+    } elseif ($TotalRamGb -le 18) {
+        $Jobs = 4
+    }
+}
+
+$BuildArgs = @("build", "--release", "-p", "rona-app")
+if ($Jobs -gt 0) {
+    $BuildArgs += @("-j", "$Jobs")
+    Write-Host "[3/5] Mengompilasi rona-app (--release, -j $Jobs)..." -ForegroundColor Yellow
+} else {
+    Write-Host "[3/5] Mengompilasi rona-app (--release)..." -ForegroundColor Yellow
+}
+& cargo @BuildArgs
 if ($LASTEXITCODE -ne 0) {
     throw "Cargo release build gagal."
 }
