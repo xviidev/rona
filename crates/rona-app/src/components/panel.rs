@@ -54,6 +54,39 @@ pub fn panel_right(
     theme::draw_panel_border(ui.ctx(), &resp.response, theme::EdgeSide::Left);
 }
 
+/// Kontainer Panel kanan standar dengan tombol tutup `x` di header 48px.
+pub fn panel_right_closable(
+    ui: &mut egui::Ui,
+    id: &'static str,
+    title: &str,
+    width: f32,
+    on_close: &mut bool,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let resp = egui::Panel::right(id)
+        .exact_size(width)
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(egui::Frame::NONE.fill(theme::SIDEBAR).inner_margin(Margin::same(0)))
+        .show(ui, |ui| {
+            let fixed_rect = egui::Rect::from_min_size(
+                ui.max_rect().min,
+                Vec2::new(width, ui.available_height()),
+            );
+            let mut child_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(fixed_rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            child_ui.set_clip_rect(fixed_rect);
+            child_ui.set_min_width(width);
+            child_ui.set_max_width(width);
+            panel_body(&mut child_ui, title, Some(on_close), add_contents);
+            ui.allocate_rect(fixed_rect, egui::Sense::hover());
+        });
+    theme::draw_panel_border(ui.ctx(), &resp.response, theme::EdgeSide::Left);
+}
+
 /// Isi Panel standar dengan header 48px dan tombol tutup `x` opsional.
 pub fn panel_body(
     ui: &mut egui::Ui,

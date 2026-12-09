@@ -5,7 +5,7 @@ pub(crate) mod panels;
 mod timeline;
 mod tool_panel;
 
-use crate::components::panel::panel_right;
+use crate::components::panel::{panel_right, panel_right_closable};
 use crate::reel_command::ReelCommand;
 use crate::state::{ReelActions, ReelUiState};
 use crate::theme;
@@ -156,6 +156,9 @@ pub fn show(
     preview_bg_texture: Option<&egui::TextureHandle>,
     current_path: Option<&std::path::Path>,
     projects: &crate::recent_projects::ProjectLibraryState,
+    right_override_title: Option<&str>,
+    right_override_close: &mut bool,
+    mut render_right_override: impl FnMut(&mut egui::Ui),
 ) -> ReelActions {
     let mut actions = ReelActions::default();
 
@@ -223,15 +226,28 @@ pub fn show(
     } else {
         panels::clip::panel_title_for_selection(workspace, ui_state)
     };
-    panel_right(ui, "reel_inspector_panel", inspector_title, 300.0, |ui| {
-        if ui_state.export_modal_open {
-            panels::export::show_panel(ui, ui_state, workspace, is_exporting, &mut actions);
-        } else if show_transition_panel {
-            panels::transition::show(ui, ui_state.transition_boundary.is_some(), workspace, &mut actions);
-        } else {
-            panels::clip::show(ui, ui_state, workspace, &mut actions);
-        }
-    });
+    if let Some(title) = right_override_title {
+        panel_right_closable(
+            ui,
+            "reel_inspector_panel",
+            title,
+            300.0,
+            right_override_close,
+            |ui| {
+                render_right_override(ui);
+            },
+        );
+    } else {
+        panel_right(ui, "reel_inspector_panel", inspector_title, 300.0, |ui| {
+            if ui_state.export_modal_open {
+                panels::export::show_panel(ui, ui_state, workspace, is_exporting, &mut actions);
+            } else if show_transition_panel {
+                panels::transition::show(ui, ui_state.transition_boundary.is_some(), workspace, &mut actions);
+            } else {
+                panels::clip::show(ui, ui_state, workspace, &mut actions);
+            }
+        });
+    }
 
     // 5. Center Monitor
     egui::CentralPanel::default()

@@ -6,7 +6,7 @@ pub mod panels;
 use crate::components::button::{icon_button, icon_text_button, ButtonSize};
 use crate::components::header::editor_header;
 use crate::components::icons::Icon;
-use crate::components::panel::{panel, panel_right};
+use crate::components::panel::{panel, panel_right, panel_right_closable};
 use crate::state::{FormaActions, FormaUiState, MediaItemUi};
 use crate::theme;
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke};
@@ -223,6 +223,9 @@ pub fn show(
     elements: &[RonaPackage],
     current_path: Option<&std::path::Path>,
     projects: &crate::recent_projects::ProjectLibraryState,
+    right_override_title: Option<&str>,
+    right_override_close: &mut bool,
+    mut render_right_override: impl FnMut(&mut egui::Ui),
 ) -> FormaActions {
     let mut actions = FormaActions::default();
 
@@ -283,19 +286,32 @@ pub fn show(
     // 3. Bottom Page Strip (sebelum Right Inspector agar Right Panel berhenti tepat di atasnya)
     canvas::show_page_strip(ui, ui_state, workspace, elements, &mut actions);
 
-    // 4. Right Panel kontekstual (Ekspor atau Inspector)
-    let right_title = if ui_state.export_panel_open {
-        "Ekspor"
+    // 4. Right Panel kontekstual (Pengaturan, Rona Assistant, Ekspor, atau Inspector)
+    if let Some(title) = right_override_title {
+        panel_right_closable(
+            ui,
+            "forma_inspector_panel",
+            title,
+            300.0,
+            right_override_close,
+            |ui| {
+                render_right_override(ui);
+            },
+        );
     } else {
-        inspector::panel_title_for_selection(workspace)
-    };
-    panel_right(ui, "forma_inspector_panel", right_title, 300.0, |ui| {
-        if ui_state.export_panel_open {
-            panels::export::show(ui, ui_state, workspace, &mut actions);
+        let right_title = if ui_state.export_panel_open {
+            "Ekspor"
         } else {
-            inspector::show(ui, workspace, media_items, &mut actions);
-        }
-    });
+            inspector::panel_title_for_selection(workspace)
+        };
+        panel_right(ui, "forma_inspector_panel", right_title, 300.0, |ui| {
+            if ui_state.export_panel_open {
+                panels::export::show(ui, ui_state, workspace, &mut actions);
+            } else {
+                inspector::show(ui, workspace, media_items, &mut actions);
+            }
+        });
+    }
 
     // 5. Center Interactive Canvas
     egui::CentralPanel::default()

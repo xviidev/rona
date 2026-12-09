@@ -1,7 +1,9 @@
+use crate::components::button::{danger_button, icon_button, icon_text_button, ButtonSize};
 use crate::components::icons::Icon;
+use crate::components::panel::{panel_content, panel_footer, panel_header};
 use crate::settings::AppSettings;
 use crate::theme;
-use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
+use egui::{Color32, CornerRadius, CursorIcon, Margin, RichText, Sense, Stroke, Vec2};
 use rona_ai::LlmMessage;
 use rona_core::Rona;
 use rona_mcp::{RonaMcpServer, RonaMcpSession};
@@ -14,7 +16,11 @@ use std::sync::Arc;
 pub enum ChatRole {
     User,
     Assistant,
-    Tool { name: String, ok: bool },
+    Tool {
+        name: String,
+        ok: bool,
+        expanded: bool,
+    },
     Error,
 }
 
@@ -28,6 +34,7 @@ pub struct RonaMakeCompleted {
     pub updated_root: Rona,
     pub mutated: bool,
     pub generated_assets: Vec<(String, PathBuf)>,
+    pub updated_conversation: Vec<LlmMessage>,
     #[allow(dead_code)]
     pub summary: String,
 }
@@ -37,7 +44,7 @@ enum MakeWorkerEvent {
     ToolExecuted {
         name: String,
         ok: bool,
-        preview: String,
+        detail: String,
     },
     AssistantReply(String),
     Completed(RonaMakeCompleted),
@@ -48,6 +55,8 @@ pub struct RonaMakeState {
     pub open: bool,
     pub prompt_input: String,
     pub history: Vec<ChatEntry>,
+    /// Memori percakapan multi-turn agar instruksi lanjutan ("perbesar 2x", "ganti warna") nyambung.
+    pub conversation: Vec<LlmMessage>,
     pub is_running: bool,
     pub live_status: String,
     rx: Option<Receiver<MakeWorkerEvent>>,
@@ -59,10 +68,8 @@ impl Default for RonaMakeState {
         Self {
             open: false,
             prompt_input: String::new(),
-            history: vec![ChatEntry {
-                role: ChatRole::Assistant,
-                text: "Halo! Saya Rona Make. Minta saya membuat node, mengatur klip timeline, membuat Auto Subtitle, menghasilkan gambar AI, atau menulis script Rona langsung ke proyekmu.".to_string(),
-            }],
+            history: Vec::new(),
+            conversation: Vec::new(),
             is_running: false,
             live_status: String::new(),
             rx: None,
@@ -77,6 +84,11 @@ pub struct RonaMakeUiOutput {
 }
 
 impl RonaMakeState {
+    pub fn reset_session(&mut self) {
+        self.history.clear();
+        self.conversation.clear();
+    }
+
     pub fn poll_worker(&mut self) -> Option<RonaMakeCompleted> {
         let mut completed = None;
         let mut done = false;
@@ -86,10 +98,14 @@ impl RonaMakeState {
                     MakeWorkerEvent::Status(s) => {
                         self.live_status = s;
                     }
-                    MakeWorkerEvent::ToolExecuted { name, ok, preview } => {
+                    MakeWorkerEvent::ToolExecuted { name, ok, detail } => {
                         self.history.push(ChatEntry {
-                            role: ChatRole::Tool { name, ok },
-                            text: preview,
+                            role: ChatRole::Tool {
+                                name,
+                                ok,
+                                expanded: !ok,
+                            },
+                            text: detail,
                         });
                     }
                     MakeWorkerEvent::AssistantReply(msg) => {
@@ -99,6 +115,7 @@ impl RonaMakeState {
                         });
                     }
                     MakeWorkerEvent::Completed(res) => {
+                        self.conversation = res.updated_conversation.clone();
                         completed = Some(res);
                         done = true;
                     }
@@ -171,6 +188,7 @@ impl RonaMakeState {
         let extra_sys = settings.llm.system_prompt_extra.clone();
         let allow_destructive = settings.mcp.allow_destructive_tools;
         let studio = studio_name.to_string();
+        let prior_messages = self.conversation.clone();
         let ctx_clone = ctx.clone();
 
         std::thread::spawn(move || {
@@ -180,22 +198,51 @@ impl RonaMakeState {
 
             let tools = RonaMcpServer::openai_tools();
             let mut sys_prompt = format!(
-                "You are Rona Make, the built-in AI agent inside Rona ({studio}). \
-                 You are connected to the Rona MCP Server powered by the standard Rona Script API: \
-                 1) Call `get_rona_api` when you need the active project structure or exact Rona Script API signatures (`rona.doc`, `rona.node`, `rona.input`, `rona.asset`). \
-                 2) Use `run_rona_script` with standard Rona Script syntax to create, update, or remove nodes, configure canvas/styles/text, or write reactive animations (`persist_script: true`) in a single clean call. \
-                 3) Use `edit_clip` for timeline clip operations (move/trim/split/delete), `auto_subtitle` for speech-to-text captions, and `generate_image_asset` for AI-generated images. \
-                 Always execute requested changes directly via tools rather than only giving advice, and reply concisely in the user's language."
+                "You are Rona Assistant, the built-in AI agent inside Rona ({studio}). \
+                 You edit the active project via the Rona MCP Server (standard Rona Script API).\n\
+                 STRICT RONA SCRIPT RULES (do NOT use JavaScript syntax):\n\
+                 - Variables: ONLY `var x = 10;` (NEVER `let` or `const`).\n\
+                 - Loops: `while (i < n) {{ ... }}` or `for (var item in list) {{ ... }}` (NEVER `for (var i = 0; ...)`).\n\
+                 - Math: top-level `sin(x)`, `cos(x)`, `pi`, `sqrt(x)`, `pow(a, b)`, `lerp(a, b, t)` (NEVER `Math.*`).\n\
+                 - Adding nodes (`rona.node.add(type, props)`):\n\
+                   * Star: `rona.node.add(\"star\", {{ name: \"Star\", x: 540, y: 540, sides: 5, radius: 120, inner_radius: 50, fill: \"#FFD700\", stroke: \"#FFF\", stroke_width: 2 }});`\n\
+                   * Polygon: `rona.node.add(\"polygon\", {{ name: \"Hex\", x: 300, y: 300, sides: 6, radius: 100, fill: \"#4F46E5\" }});`\n\
+                   * Rect: `rona.node.add(\"rect\", {{ name: \"Card\", x: 100, y: 100, width: 400, height: 200, corner_radius: 16, fill: \"#18181C\" }});`\n\
+                   * Circle: `rona.node.add(\"circle\", {{ name: \"Dot\", x: 200, y: 200, radius: 60, fill: \"#38BDF8\" }});`\n\
+                   * Ellipse: `rona.node.add(\"ellipse\", {{ name: \"Oval\", x: 200, y: 200, rx: 120, ry: 60, fill: \"#C084FC\" }});`\n\
+                   * SVG Path: `rona.node.add(\"path\", {{ name: \"Shape\", x: 200, y: 200, d: \"M 0 0 L 100 50 L 0 100 Z\", fill: \"#4ADE80\" }});`\n\
+                   * Text: `rona.node.add(\"text\", {{ name: \"Title\", x: 100, y: 100, text: \"Hello\", font_size: 48, font_weight: 700, fill: \"#FFFFFF\" }});`\n\
+                 - Updating/removing: `rona.node(\"Title\").set({{ x: 200, fill: \"#FBBF24\" }});` / `rona.node(\"Title\").remove();`\n\
+                 - Canvas/doc: `rona.doc.set({{ width: 1080, height: 1920, fps: 30, background: \"#111114\" }});`\n\
+                 - Use `get_rona_api` to inspect existing nodes/canvas, `edit_clip` for timeline clips, `auto_subtitle` for captions, `generate_image_asset` for AI images.\n\
+                 Always execute directly via tools and reply concisely in the user's language."
             );
             if !extra_sys.trim().is_empty() {
                 sys_prompt.push_str("\n\nAdditional user instructions:\n");
                 sys_prompt.push_str(extra_sys.trim());
             }
 
-            let mut messages = vec![
-                LlmMessage::system(sys_prompt),
-                LlmMessage::user(prompt),
-            ];
+            let mut messages = if prior_messages.is_empty() {
+                vec![LlmMessage::system(sys_prompt)]
+            } else {
+                let mut m = prior_messages;
+                if let Some(first) = m.first_mut() {
+                    if first.role == "system" {
+                        first.content = Some(sys_prompt);
+                    }
+                }
+                // Jaga konteks tetap ringkas agar hemat token & bebas limit
+                if m.len() > 24 {
+                    let tail_start = m.len() - 20;
+                    let sys = m[0].clone();
+                    let mut trimmed = vec![sys];
+                    trimmed.extend_from_slice(&m[tail_start..]);
+                    m = trimmed;
+                }
+                m
+            };
+            messages.push(LlmMessage::user(prompt));
+
             let mut mutated = false;
             let mut final_text = String::new();
 
@@ -206,9 +253,8 @@ impl RonaMakeState {
                     return;
                 }
 
-                let _ = tx.send(MakeWorkerEvent::Status(format!(
-                    "Langkah {step}/{max_steps}: Meminta keputusan LLM..."
-                )));
+                let _ = step;
+                let _ = tx.send(MakeWorkerEvent::Status("Berpikir...".to_string()));
                 ctx_clone.request_repaint();
 
                 let turn = match client.chat_with_tools(&messages, &tools) {
@@ -222,6 +268,7 @@ impl RonaMakeState {
 
                 if turn.tool_calls.is_empty() {
                     final_text = turn.content.unwrap_or_else(|| "Selesai.".to_string());
+                    messages.push(LlmMessage::assistant(Some(final_text.clone()), None));
                     let _ = tx.send(MakeWorkerEvent::AssistantReply(final_text.clone()));
                     break;
                 }
@@ -240,10 +287,7 @@ impl RonaMakeState {
                         return;
                     }
 
-                    let _ = tx.send(MakeWorkerEvent::Status(format!(
-                        "Menjalankan MCP tool: {}...",
-                        call.name
-                    )));
+                    let _ = tx.send(MakeWorkerEvent::Status("Berpikir...".to_string()));
                     ctx_clone.request_repaint();
 
                     let is_destructive = call.name == "remove_node"
@@ -255,7 +299,7 @@ impl RonaMakeState {
                                 == Some("delete"));
 
                     let tool_result = if is_destructive && !allow_destructive {
-                        Err("Tool destruktif dinonaktifkan di Pengaturan -> MCP Server.".to_string())
+                        Err("Destructive tools are disabled in Settings -> MCP Server.".to_string())
                     } else {
                         session.execute_tool(&call.name, call.arguments.clone())
                     };
@@ -264,7 +308,8 @@ impl RonaMakeState {
                         Ok(val) => {
                             if !matches!(
                                 call.name.as_str(),
-                                "get_rona_api" | "inspect_project"
+                                "get_rona_api"
+                                    | "inspect_project"
                                     | "list_ai_providers"
                                     | "list_assets"
                                     | "get_script"
@@ -276,15 +321,24 @@ impl RonaMakeState {
                         Err(e) => (false, serde_json::json!({ "error": e }).to_string()),
                     };
 
-                    let preview = if payload_str.len() > 140 {
-                        format!("{}...", &payload_str[..140])
+                    let detail = if let Some(script_src) =
+                        call.arguments.get("script").and_then(|v| v.as_str())
+                    {
+                        if ok {
+                            script_src.trim().to_string()
+                        } else {
+                            format!("{}\n\nError: {}", script_src.trim(), payload_str)
+                        }
+                    } else if payload_str.len() > 260 {
+                        format!("{}...", &payload_str[..260])
                     } else {
                         payload_str.clone()
                     };
+
                     let _ = tx.send(MakeWorkerEvent::ToolExecuted {
                         name: call.name.clone(),
                         ok,
-                        preview,
+                        detail,
                     });
                     ctx_clone.request_repaint();
 
@@ -293,7 +347,7 @@ impl RonaMakeState {
             }
 
             if final_text.is_empty() {
-                final_text = "Eksekusi Rona Make selesai.".to_string();
+                final_text = "Eksekusi Rona Assistant selesai.".to_string();
                 let _ = tx.send(MakeWorkerEvent::AssistantReply(final_text.clone()));
             }
 
@@ -301,6 +355,7 @@ impl RonaMakeState {
                 updated_root: session.root,
                 mutated,
                 generated_assets: session.generated_assets,
+                updated_conversation: messages,
                 summary: final_text,
             }));
             ctx_clone.request_repaint();
@@ -308,311 +363,365 @@ impl RonaMakeState {
     }
 }
 
-/// Menampilkan panel sisi kanan Rona Make AI Agent.
-pub fn show_drawer(
-    ctx: &egui::Context,
+/// Isi panel Rona Assistant menggunakan komponen native (`panel_header`, `panel_footer`, `panel_content`).
+/// Dipakai langsung di dalam slot panel kanan Forma & Reel (300px).
+pub fn show_panel_contents(
+    ui: &mut egui::Ui,
     state: &mut RonaMakeState,
     active_root: &Rona,
     studio_name: &str,
     settings: &AppSettings,
 ) -> RonaMakeUiOutput {
+    let ctx = ui.ctx().clone();
     let completed = state.poll_worker();
     let mut open_settings_requested = false;
-
-    if !state.open {
-        return RonaMakeUiOutput {
-            completed,
-            open_settings_requested,
-        };
-    }
-
     let mut pending_prompt: Option<String> = None;
+    let llm_ready = settings.build_llm_client().is_ok();
 
-    let vp_h = (ctx.viewport_rect().height() - 64.0).max(400.0);
-    egui::Window::new("Rona Make")
-        .id(egui::Id::unique("rona_make_drawer"))
-        .title_bar(false)
-        .collapsible(false)
-        .resizable(true)
-        .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-10.0, 52.0))
-        .default_size(Vec2::new(370.0, vp_h))
-        .min_size(Vec2::new(310.0, 360.0))
-        .max_size(Vec2::new(540.0, vp_h))
-        .frame(
-            egui::Frame::NONE
-                .fill(theme::SIDEBAR)
-                .stroke(Stroke::new(1.0, theme::BORDER_HOVER))
-                .corner_radius(CornerRadius::same(theme::RADIUS_LG))
-                .inner_margin(Margin::same(12)),
-        )
-        .show(ctx, |ui| {
-            // Header Drawer
-            ui.horizontal(|ui| {
-                ui.add(Icon::Beautify.image(17.0, theme::FORMA_INK));
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("Rona Make")
-                        .size(14.5)
-                        .strong()
-                        .color(theme::FOREGROUND),
-                );
-                egui::Frame::NONE
-                    .fill(theme::FORMA_SURFACE)
-                    .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-                    .inner_margin(Margin::symmetric(6, 2))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new("MCP Agent")
-                                .size(10.0)
-                                .strong()
-                                .color(theme::FORMA_INK),
-                        );
-                    });
+    // 1. Header ringkas (status model + tombol reset & pengaturan)
+    panel_header(ui, |ui| {
+        ui.horizontal(|ui| {
+            let (dot_color, pill_text) = if llm_ready {
+                (theme::STILL_INK, settings.active_chat_model_label())
+            } else {
+                (theme::RELAY_INK, "Atur API Key".to_string())
+            };
+            let (dot, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
+            ui.painter().circle_filled(dot.center(), 3.0, dot_color);
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("×").size(15.0).color(theme::MUTED_FOREGROUND),
-                            )
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE),
+            let max_label_w = (ui.available_width() - 62.0).max(80.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(max_label_w, 20.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    let resp = ui.add(
+                        egui::Label::new(
+                            RichText::new(pill_text)
+                                .size(11.5)
+                                .color(theme::MUTED_FOREGROUND),
                         )
-                        .clicked()
-                    {
-                        state.open = false;
+                        .truncate()
+                        .sense(Sense::click()),
+                    );
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Atur AI").size(11.0).color(theme::SPARK_INK),
-                            )
-                            .fill(theme::SPARK_SURFACE)
-                            .corner_radius(CornerRadius::same(theme::RADIUS_SM)),
-                        )
-                        .clicked()
-                    {
+                    if resp.clicked() {
                         open_settings_requested = true;
                     }
-                });
-            });
-
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(format!(
-                    "Model: {}  •  STT: {}",
-                    settings.llm.model,
-                    settings.preferred_stt_provider_id()
-                ))
-                .size(10.5)
-                .color(theme::SUBTLE_FOREGROUND),
+                },
             );
-            ui.add_space(6.0);
 
-            // Tombol Aksi Cepat
-            ui.horizontal_wrapped(|ui| {
-                let quick_actions = [
-                    ("Auto Subtitle", "Jalankan auto_subtitle pada klip video/audio utama proyek ini dan tambahkan track subtitle ke timeline."),
-                    ("Gambar AI", "Buat satu gambar latar belakang sinematik 1024x1024 dengan generate_image_asset lalu pasang ke kanvas proyek."),
-                    ("Inspeksi & API", "Panggil get_rona_api untuk menginspeksi proyek ini dan jelaskan ringkasan layer/klip yang ada."),
-                    ("Lower Third", "Gunakan run_rona_script dengan API standar Rona Script untuk menambahkan lower third modern di bagian bawah kanvas."),
-                ];
-                for (label, prompt) in quick_actions {
-                    if ui
-                        .add_enabled(
-                            !state.is_running,
-                            egui::Button::new(
-                                RichText::new(label).size(11.0).color(theme::FOREGROUND),
-                            )
-                            .fill(theme::CARD_HOVER)
-                            .stroke(Stroke::new(1.0, theme::BORDER))
-                            .corner_radius(CornerRadius::same(theme::RADIUS_SM)),
-                        )
-                        .clicked()
-                    {
-                        pending_prompt = Some(prompt.to_string());
-                    }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icon_button(
+                    ui,
+                    Icon::Settings,
+                    false,
+                    ButtonSize::Small,
+                    "Pengaturan LLM",
+                )
+                .clicked()
+                {
+                    open_settings_requested = true;
                 }
-            });
-
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(6.0);
-
-            // Riwayat Chat & Jejak Tool MCP
-            let input_area_h = 110.0;
-            let scroll_h = (ui.available_height() - input_area_h).max(120.0);
-            egui::ScrollArea::vertical()
-                .max_height(scroll_h)
-                .stick_to_bottom(true)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    for entry in &state.history {
-                        match &entry.role {
-                            ChatRole::User => {
-                                egui::Frame::NONE
-                                    .fill(theme::PRIMARY)
-                                    .corner_radius(CornerRadius::same(theme::RADIUS_MD))
-                                    .inner_margin(Margin::same(9))
-                                    .show(ui, |ui| {
-                                        ui.set_max_width(ui.available_width() - 8.0);
-                                        ui.label(
-                                            RichText::new(&entry.text)
-                                                .size(12.0)
-                                                .color(theme::PRIMARY_FOREGROUND),
-                                        );
-                                    });
-                            }
-                            ChatRole::Assistant => {
-                                egui::Frame::NONE
-                                    .fill(theme::CARD)
-                                    .stroke(Stroke::new(1.0, theme::BORDER))
-                                    .corner_radius(CornerRadius::same(theme::RADIUS_MD))
-                                    .inner_margin(Margin::same(9))
-                                    .show(ui, |ui| {
-                                        ui.set_max_width(ui.available_width() - 8.0);
-                                        ui.label(
-                                            RichText::new(&entry.text)
-                                                .size(12.0)
-                                                .color(theme::FOREGROUND),
-                                        );
-                                    });
-                            }
-                            ChatRole::Tool { name, ok } => {
-                                if settings.mcp.log_tool_calls {
-                                    let badge_color = if *ok {
-                                        theme::STILL_INK
-                                    } else {
-                                        Color32::from_rgb(0xf8, 0x71, 0x71)
-                                    };
-                                    egui::Frame::NONE
-                                        .fill(theme::INPUT)
-                                        .stroke(Stroke::new(1.0, theme::BORDER))
-                                        .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-                                        .inner_margin(Margin::symmetric(8, 5))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new(if *ok { "✓" } else { "✗" })
-                                                        .size(11.0)
-                                                        .strong()
-                                                        .color(badge_color),
-                                                );
-                                                ui.label(
-                                                    RichText::new(name)
-                                                        .monospace()
-                                                        .size(11.0)
-                                                        .color(theme::SPARK_INK),
-                                                );
-                                            });
-                                            ui.label(
-                                                RichText::new(&entry.text)
-                                                    .size(10.5)
-                                                    .color(theme::MUTED_FOREGROUND),
-                                            );
-                                        });
-                                }
-                            }
-                            ChatRole::Error => {
-                                egui::Frame::NONE
-                                    .fill(Color32::from_rgb(0x2c, 0x16, 0x1a))
-                                    .stroke(Stroke::new(1.0, Color32::from_rgb(0x99, 0x1b, 0x1b)))
-                                    .corner_radius(CornerRadius::same(theme::RADIUS_SM))
-                                    .inner_margin(Margin::same(8))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(&entry.text)
-                                                .size(11.5)
-                                                .color(Color32::from_rgb(0xfc, 0xa5, 0xa5)),
-                                        );
-                                    });
-                            }
-                        }
-                        ui.add_space(6.0);
-                    }
-                });
-
-            ui.add_space(6.0);
-            if state.is_running && !state.live_status.is_empty() {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(
-                        RichText::new(&state.live_status)
-                            .size(11.0)
-                            .color(theme::SPARK_INK),
-                    );
-                });
-                ui.add_space(4.0);
-            }
-
-            // Input Prompt + Kirim / Batalkan
-            let resp = ui.add(
-                egui::TextEdit::multiline(&mut state.prompt_input)
-                    .desired_rows(2)
-                    .desired_width(ui.available_width())
-                    .hint_text("Perintahkan Rona Make... (Ctrl+Enter untuk kirim)"),
-            );
-            let ctrl_enter = resp.has_focus()
-                && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
-
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        !state.is_running,
-                        egui::Button::new(RichText::new("Bersihkan").size(11.5))
-                            .fill(theme::CONTROL_BG)
-                            .corner_radius(CornerRadius::same(theme::RADIUS_SM)),
+                if !state.is_running && !state.history.is_empty() {
+                    if icon_button(
+                        ui,
+                        Icon::Refresh,
+                        false,
+                        ButtonSize::Small,
+                        "Percakapan baru",
                     )
                     .clicked()
-                {
-                    state.history.truncate(1);
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if state.is_running {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("Batalkan").size(12.0).color(Color32::WHITE),
-                                )
-                                .fill(Color32::from_rgb(0xb9, 0x1c, 0x1c))
-                                .corner_radius(CornerRadius::same(theme::RADIUS_SM)),
-                            )
-                            .clicked()
-                        {
-                            state.cancel();
-                        }
-                    } else if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Jalankan")
-                                    .size(12.0)
-                                    .strong()
-                                    .color(theme::PRIMARY_FOREGROUND),
-                            )
-                            .fill(theme::PRIMARY)
-                            .min_size(Vec2::new(88.0, 28.0))
-                            .corner_radius(CornerRadius::same(theme::RADIUS_SM)),
-                        )
-                        .clicked()
-                        || ctrl_enter
                     {
-                        let p = std::mem::take(&mut state.prompt_input);
-                        if !p.trim().is_empty() {
-                            pending_prompt = Some(p);
-                        }
+                        state.reset_session();
                     }
-                });
+                }
             });
         });
+    });
+
+    // 2. Footer composer sticky (dipanggil sebelum panel_content)
+    panel_footer(ui, "rona_assistant_composer", |ui| {
+        egui::Frame::NONE
+            .fill(theme::INPUT)
+            .stroke(Stroke::new(1.0, theme::BORDER))
+            .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                let resp = ui.add(
+                    egui::TextEdit::multiline(&mut state.prompt_input)
+                        .frame(egui::Frame::NONE)
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(
+                            RichText::new("Tulis perintah...")
+                                .color(theme::SUBTLE_FOREGROUND),
+                        ),
+                );
+                let ctrl_enter = resp.has_focus()
+                    && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Ctrl+Enter")
+                            .size(10.0)
+                            .color(theme::SUBTLE_FOREGROUND),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if state.is_running {
+                            if danger_button(ui, "Stop", ButtonSize::Small).clicked() {
+                                state.cancel();
+                            }
+                        } else {
+                            let can_send = !state.prompt_input.trim().is_empty();
+                            if ui
+                                .add_enabled_ui(can_send, |ui| {
+                                    icon_text_button(
+                                        ui,
+                                        Icon::Send,
+                                        "Kirim",
+                                        true,
+                                        ButtonSize::Small,
+                                    )
+                                })
+                                .inner
+                                .clicked()
+                                || (ctrl_enter && can_send)
+                            {
+                                let p = std::mem::take(&mut state.prompt_input);
+                                pending_prompt = Some(p);
+                            }
+                        }
+                    });
+                });
+            });
+    });
+
+    // 3. Area chat scrollable native
+    panel_content(ui, "rona_assistant_chat", |ui, _avail_w| {
+        if state.history.is_empty() {
+            show_empty_state(ui, studio_name, &mut pending_prompt);
+        } else {
+            for entry in &mut state.history {
+                render_chat_entry(ui, entry, settings.mcp.log_tool_calls);
+            }
+        }
+
+        if state.is_running && !state.live_status.is_empty() {
+            egui::Frame::NONE
+                .fill(theme::CARD)
+                .stroke(Stroke::new(1.0, theme::BORDER))
+                .corner_radius(CornerRadius::same(theme::RADIUS_SM))
+                .inner_margin(Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&state.live_status)
+                                    .size(11.0)
+                                    .color(theme::SPARK_INK),
+                            )
+                            .truncate(),
+                        );
+                    });
+                });
+        }
+    });
 
     if let Some(prompt) = pending_prompt {
-        state.start_prompt(ctx, prompt, active_root.clone(), studio_name, settings);
+        state.start_prompt(&ctx, prompt, active_root.clone(), studio_name, settings);
     }
 
     RonaMakeUiOutput {
         completed,
         open_settings_requested,
+    }
+}
+
+fn show_empty_state(
+    ui: &mut egui::Ui,
+    _studio_name: &str,
+    pending_prompt: &mut Option<String>,
+) {
+    ui.add_space(6.0);
+    let starters = [
+        (
+            Icon::Shapes,
+            theme::RELAY_INK,
+            theme::RELAY_SURFACE,
+            "Buat Bintang Emas",
+            "Buat bintang emas 5 sudut di tengah kanvas (x: 0, y: 0) dengan stroke putih tipis.",
+        ),
+        (
+            Icon::Subtitle,
+            theme::STILL_INK,
+            theme::STILL_SURFACE,
+            "Auto Subtitle",
+            "Jalankan auto_subtitle pada klip utama proyek ini dan tambahkan track subtitle.",
+        ),
+        (
+            Icon::Image,
+            theme::SPARK_INK,
+            theme::SPARK_SURFACE,
+            "Generate Gambar AI",
+            "Buat gambar latar belakang sinematik gelap 1024x1024 dengan generate_image_asset lalu pasang ke kanvas.",
+        ),
+        (
+            Icon::Text,
+            theme::FORMA_INK,
+            theme::FORMA_SURFACE,
+            "Lower Third Modern",
+            "Buat lower third modern di bagian bawah kanvas berisi kartu gelap membulat dan teks judul putih tebal.",
+        ),
+    ];
+
+    for (icon, ink, surface, title, prompt) in starters {
+        let w = ui.available_width();
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 36.0), Sense::click());
+        let hovered = resp.hovered();
+        if hovered {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(theme::RADIUS_SM),
+            if hovered { theme::CARD_HOVER } else { theme::CARD },
+            Stroke::new(
+                1.0,
+                if hovered { theme::BORDER_HOVER } else { theme::BORDER },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        let badge = egui::Rect::from_min_size(rect.min + Vec2::new(8.0, 6.0), Vec2::splat(24.0));
+        ui.painter()
+            .rect_filled(badge, CornerRadius::same(theme::RADIUS_SM), surface);
+        icon.image(13.0, ink).paint_at(
+            ui,
+            egui::Rect::from_center_size(badge.center(), Vec2::splat(13.0)),
+        );
+        ui.painter().text(
+            egui::pos2(badge.max.x + 8.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            title,
+            egui::FontId::proportional(12.0),
+            theme::FOREGROUND,
+        );
+        if resp.clicked() {
+            *pending_prompt = Some(prompt.to_string());
+        }
+    }
+}
+
+fn render_chat_entry(ui: &mut egui::Ui, entry: &mut ChatEntry, show_tools: bool) {
+    let w = ui.available_width();
+    match &mut entry.role {
+        ChatRole::User => {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                egui::Frame::NONE
+                    .fill(theme::PRIMARY)
+                    .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_max_width((w * 0.84).max(160.0));
+                        ui.label(
+                            RichText::new(&entry.text)
+                                .size(12.0)
+                                .color(theme::PRIMARY_FOREGROUND),
+                        );
+                    });
+            });
+        }
+        ChatRole::Assistant => {
+            egui::Frame::NONE
+                .fill(theme::CARD)
+                .stroke(Stroke::new(1.0, theme::BORDER))
+                .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+                .inner_margin(Margin::symmetric(12, 9))
+                .show(ui, |ui| {
+                    ui.set_max_width((w * 0.94).max(180.0));
+                    ui.label(
+                        RichText::new(&entry.text)
+                            .size(12.0)
+                            .color(theme::FOREGROUND),
+                    );
+                });
+        }
+        ChatRole::Tool { name, ok, expanded } => {
+            if !show_tools {
+                return;
+            }
+            let (badge_bg, badge_fg, symbol) = if *ok {
+                (theme::STILL_SURFACE, theme::STILL_INK, "✓")
+            } else {
+                (
+                    Color32::from_rgb(0x32, 0x18, 0x1c),
+                    Color32::from_rgb(0xf8, 0x71, 0x71),
+                    "✗",
+                )
+            };
+            egui::Frame::NONE
+                .fill(theme::INPUT)
+                .stroke(Stroke::new(1.0, theme::BORDER))
+                .corner_radius(CornerRadius::same(theme::RADIUS_SM))
+                .inner_margin(Margin::symmetric(9, 6))
+                .show(ui, |ui| {
+                    ui.set_width((w - 18.0).max(160.0));
+                    let header = ui.horizontal(|ui| {
+                        egui::Frame::NONE
+                            .fill(badge_bg)
+                            .corner_radius(CornerRadius::same(3))
+                            .inner_margin(Margin::symmetric(5, 1))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(symbol).size(10.5).strong().color(badge_fg),
+                                );
+                            });
+                        ui.add(Icon::Mcp.image(12.0, theme::SPARK_INK));
+                        ui.label(
+                            RichText::new(name.as_str())
+                                .monospace()
+                                .size(11.0)
+                                .color(theme::SPARK_INK),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(if *expanded { "Sembunyikan" } else { "Detail" })
+                                    .size(10.0)
+                                    .color(theme::SUBTLE_FOREGROUND),
+                            );
+                        });
+                    });
+                    if header.response.interact(Sense::click()).clicked() {
+                        *expanded = !*expanded;
+                    }
+                    if *expanded {
+                        ui.add_space(5.0);
+                        ui.label(
+                            RichText::new(&entry.text)
+                                .monospace()
+                                .size(10.5)
+                                .color(theme::MUTED_FOREGROUND),
+                        );
+                    }
+                });
+        }
+        ChatRole::Error => {
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(0x2c, 0x16, 0x1a))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(0x7f, 0x1d, 0x1d)))
+                .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+                .inner_margin(Margin::symmetric(12, 9))
+                .show(ui, |ui| {
+                    ui.set_max_width((w * 0.94).max(180.0));
+                    ui.label(
+                        RichText::new(&entry.text)
+                            .size(11.5)
+                            .color(Color32::from_rgb(0xfc, 0xa5, 0xa5)),
+                    );
+                });
+        }
     }
 }

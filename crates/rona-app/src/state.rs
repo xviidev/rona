@@ -249,6 +249,8 @@ pub struct ReelActions {
     pub update_text_clip: Option<(usize, Uuid, String, rona_core::RonaBody)>,
     /// Membuat klip subtitle karaoke dari teks/SRT/VTT/ASS: (input, start_sec, dur_sec, max_words, style, replace_existing)
     pub generate_subtitles: Option<(String, f64, f64, usize, rona_core::CaptionStyle, bool)>,
+    /// Membuat subtitle otomatis menggunakan AI Transcriber pada klip video/audio aktif: (max_words, style, replace_existing)
+    pub auto_subtitle_ai: Option<(usize, rona_core::CaptionStyle, bool)>,
     /// Membuka dialog impor berkas .srt / .vtt / .ass: (max_words, style, replace_existing)
     pub import_srt_file: Option<(usize, rona_core::CaptionStyle, bool)>,
     /// Mengekspor subtitle aktif di Track 0 ke berkas .srt

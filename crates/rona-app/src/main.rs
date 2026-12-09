@@ -109,6 +109,7 @@ struct RonaApp {
     is_exporting: bool,
     export_rx: Option<Receiver<ExportEvent>>,
     import_rx: Option<Receiver<ImportEvent>>,
+    pub(crate) ai_subtitle_rx: Option<Receiver<Result<(String, f64, usize, rona_core::CaptionStyle, bool), String>>>,
     last_play_tick: Instant,
     app_settings: settings::AppSettings,
     settings_modal: views::settings_view::SettingsModalState,
@@ -160,6 +161,7 @@ impl RonaApp {
             is_exporting: false,
             export_rx: None,
             import_rx: None,
+            ai_subtitle_rx: None,
             last_play_tick: Instant::now(),
             app_settings,
             settings_modal: views::settings_view::SettingsModalState::default(),
@@ -1525,6 +1527,47 @@ impl RonaApp {
         self.reel_ui.export_status = msg;
     }
 
+    fn poll_ai_subtitle(&mut self, ctx: &egui::Context) {
+        let mut finished = None;
+        if let Some(rx) = &self.ai_subtitle_rx {
+            if let Ok(res) = rx.try_recv() {
+                finished = Some(res);
+            }
+        }
+        if let Some(res) = finished {
+            self.ai_subtitle_rx = None;
+            match res {
+                Ok((srt_text, dur_sec, max_words, style, replace_existing)) => {
+                    self.execute_reel_command(
+                        ctx,
+                        reel_command::ReelCommand::GenerateSubtitles {
+                            input: srt_text,
+                            start_sec: 0.0,
+                            dur_sec,
+                            max_words,
+                            style,
+                            replace_existing,
+                        },
+                    );
+                    self.status_text = "Subtitle AI berhasil dibuat".into();
+                }
+                Err(err) => {
+                    self.status_text = format!("Subtitle AI gagal: {err}");
+                }
+            }
+        }
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::unique("rona_ai_subtitle_busy"),
+                self.ai_subtitle_rx.is_some(),
+            );
+            d.insert_temp(
+                egui::Id::unique("rona_ai_subtitle_active"),
+                self.app_settings.is_stt_active(),
+            );
+        });
+    }
+
     fn poll_export(&mut self) {
         let mut finished = false;
         if let Some(rx) = &self.export_rx {
@@ -2799,8 +2842,8 @@ impl RonaApp {
         rona_core::set_project_assets(list);
     }
 
-    fn show_global_overlays(&mut self, ctx: &egui::Context) {
-        // Shortcut Ctrl+, (Pengaturan) dan Ctrl+K (Rona Make)
+    fn handle_global_panel_toggles(&mut self, ctx: &egui::Context) {
+        // Shortcut Ctrl+, (Pengaturan) dan Ctrl+K (Rona Assistant)
         // Penting: panggil egui_wants_keyboard_input() DI LUAR ctx.input(...) agar tidak deadlock RwLock.
         let wants_kb = ctx.egui_wants_keyboard_input();
         let (toggle_settings_key, toggle_make_key) = if wants_kb {
@@ -2822,45 +2865,57 @@ impl RonaApp {
                 .unwrap_or(false)
         });
 
+        let in_editor = matches!(self.active_tool, ActiveTool::Forma | ActiveTool::Reel);
+        if !in_editor {
+            self.rona_make.open = false;
+        }
+
         if toggle_settings_key || toggle_settings_btn {
             if self.settings_modal.open {
                 self.settings_modal.open = false;
             } else {
+                self.rona_make.open = false;
                 self.settings_modal.open_modal(&self.app_settings);
             }
         }
-        if toggle_make_key || toggle_make_btn {
-            self.rona_make.open = !self.rona_make.open;
+        if in_editor && (toggle_make_key || toggle_make_btn) {
+            if self.rona_make.open {
+                self.rona_make.open = false;
+            } else {
+                self.settings_modal.open = false;
+                self.rona_make.open = true;
+            }
         }
 
-        // Panel sisi kanan Rona Make AI Agent
-        let (active_root_ref, studio_name) = match self.active_tool {
-            ActiveTool::Forma => (&self.forma_workspace.root, "Forma"),
-            ActiveTool::Reel => (&self.workspace.root, "Reel"),
-            ActiveTool::Launcher => (&self.workspace.root, "Studio"),
-        };
-        let make_out = components::rona_make::show_drawer(
-            ctx,
-            &mut self.rona_make,
-            active_root_ref,
-            studio_name,
-            &self.app_settings,
-        );
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::unique("rona_in_editor"), in_editor);
+            d.insert_temp(egui::Id::unique("rona_settings_open"), self.settings_modal.open);
+            d.insert_temp(egui::Id::unique("rona_assistant_open"), self.rona_make.open);
+        });
+    }
+
+    fn apply_global_panel_outputs(
+        &mut self,
+        ctx: &egui::Context,
+        make_out: components::rona_make::RonaMakeUiOutput,
+        settings_saved: bool,
+    ) {
         if make_out.open_settings_requested {
+            self.rona_make.open = false;
             self.settings_modal.open_modal(&self.app_settings);
-            self.settings_modal.active_tab = views::settings_view::SettingsTab::Llm;
+            self.settings_modal.active_tab = views::settings_view::SettingsTab::Ai;
         }
         if let Some(done) = make_out.completed {
             if done.mutated {
                 match self.active_tool {
                     ActiveTool::Forma => {
-                        self.forma_workspace.push_undo_labeled("Rona Make AI");
+                        self.forma_workspace.push_undo_labeled("Rona Assistant");
                         self.forma_workspace.root = done.updated_root;
                         let root_clone = self.forma_workspace.root.clone();
                         self.repopulate_assets_from_rona(ctx, &root_clone);
                     }
                     ActiveTool::Reel | ActiveTool::Launcher => {
-                        self.workspace.push_undo("Rona Make AI");
+                        self.workspace.push_undo("Rona Assistant");
                         self.workspace.root = done.updated_root;
                         let root_clone = self.workspace.root.clone();
                         self.repopulate_assets_from_rona(ctx, &root_clone);
@@ -2870,17 +2925,15 @@ impl RonaApp {
                 }
                 if !done.generated_assets.is_empty() {
                     self.status_text = format!(
-                        "Rona Make selesai ({} aset AI ditambahkan)",
+                        "Rona Assistant selesai ({} aset AI ditambahkan)",
                         done.generated_assets.len()
                     );
                 } else {
-                    self.status_text = "Perubahan Rona Make diterapkan (Ctrl+Z untuk Undo)".into();
+                    self.status_text = "Perubahan Rona Assistant diterapkan (Ctrl+Z untuk Undo)".into();
                 }
             }
         }
-
-        // Modal Pengaturan Aplikasi & AI
-        if views::settings_view::show(ctx, &mut self.settings_modal, &mut self.app_settings) {
+        if settings_saved {
             self.status_text = "Pengaturan disimpan".into();
         }
     }
@@ -2895,6 +2948,7 @@ impl eframe::App for RonaApp {
         self.sync_script_project_assets();
         self.poll_preview(&ctx);
         self.poll_export();
+        self.poll_ai_subtitle(&ctx);
         if self.active_tool == ActiveTool::Reel {
             self.tick_playback(&ctx);
         } else if self.workspace.is_playing {
@@ -2925,7 +2979,26 @@ impl eframe::App for RonaApp {
             }
         });
 
+        self.handle_global_panel_toggles(&ctx);
+
         if self.active_tool == ActiveTool::Forma {
+            let override_title = if self.settings_modal.open {
+                Some("Pengaturan")
+            } else if self.rona_make.open {
+                Some("Rona Assistant")
+            } else {
+                None
+            };
+            let mut override_close = false;
+            let mut make_out = components::rona_make::RonaMakeUiOutput {
+                completed: if !self.rona_make.open {
+                    self.rona_make.poll_worker()
+                } else {
+                    None
+                },
+                open_settings_requested: false,
+            };
+            let mut settings_saved = false;
             let actions = views::forma::show(
                 ui,
                 &self.status_text,
@@ -2935,13 +3008,53 @@ impl eframe::App for RonaApp {
                 &self.reel_ui.elements,
                 self.forma_project_path.as_deref(),
                 &self.project_library,
+                override_title,
+                &mut override_close,
+                |ui| {
+                    if self.settings_modal.open {
+                        settings_saved = views::settings_view::show_panel_contents(
+                            ui,
+                            &mut self.settings_modal,
+                            &mut self.app_settings,
+                        );
+                    } else if self.rona_make.open {
+                        make_out = components::rona_make::show_panel_contents(
+                            ui,
+                            &mut self.rona_make,
+                            &self.forma_workspace.root,
+                            "Forma",
+                            &self.app_settings,
+                        );
+                    }
+                },
             );
+            if override_close {
+                self.settings_modal.open = false;
+                self.rona_make.open = false;
+            }
             self.handle_forma_actions(&ctx, actions);
-            self.show_global_overlays(&ctx);
+            self.apply_global_panel_outputs(&ctx, make_out, settings_saved);
             return;
         }
 
         if self.active_tool == ActiveTool::Reel {
+            let override_title = if self.settings_modal.open {
+                Some("Pengaturan")
+            } else if self.rona_make.open {
+                Some("Rona Assistant")
+            } else {
+                None
+            };
+            let mut override_close = false;
+            let mut make_out = components::rona_make::RonaMakeUiOutput {
+                completed: if !self.rona_make.open {
+                    self.rona_make.poll_worker()
+                } else {
+                    None
+                },
+                open_settings_requested: false,
+            };
+            let mut settings_saved = false;
             let actions = views::reel::show(
                 ui,
                 &self.workspace.root.name,
@@ -2955,13 +3068,45 @@ impl eframe::App for RonaApp {
                 self.preview_bg_texture.as_ref(),
                 self.reel_project_path.as_deref(),
                 &self.project_library,
+                override_title,
+                &mut override_close,
+                |ui| {
+                    if self.settings_modal.open {
+                        settings_saved = views::settings_view::show_panel_contents(
+                            ui,
+                            &mut self.settings_modal,
+                            &mut self.app_settings,
+                        );
+                    } else if self.rona_make.open {
+                        make_out = components::rona_make::show_panel_contents(
+                            ui,
+                            &mut self.rona_make,
+                            &self.workspace.root,
+                            "Reel",
+                            &self.app_settings,
+                        );
+                    }
+                },
             );
+            if override_close {
+                self.settings_modal.open = false;
+                self.rona_make.open = false;
+            }
             self.handle_reel_actions(&ctx, actions);
-            self.show_global_overlays(&ctx);
+            self.apply_global_panel_outputs(&ctx, make_out, settings_saved);
             return;
         }
 
         self.show_global_topbar(ui);
+        let make_out = components::rona_make::RonaMakeUiOutput {
+            completed: self.rona_make.poll_worker(),
+            open_settings_requested: false,
+        };
+        let settings_saved = views::settings_view::show_home_panel(
+            ui,
+            &mut self.settings_modal,
+            &mut self.app_settings,
+        );
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme::BG))
@@ -2995,7 +3140,7 @@ impl eframe::App for RonaApp {
                 ActiveTool::Forma => {}
                 ActiveTool::Reel => {}
             });
-        self.show_global_overlays(&ctx);
+        self.apply_global_panel_outputs(&ctx, make_out, settings_saved);
     }
 }
 
@@ -3084,7 +3229,7 @@ fn main() -> eframe::Result {
         session.asset_output_dir = Some(app_settings.generated_assets_dir());
         session.preferred_stt_provider = Some(app_settings.preferred_stt_provider_id().to_string());
 
-        if let Err(e) = session.serve_stdio() {
+        if let Err(e) = session.serve_stdio_with_path(project_arg.as_deref()) {
             eprintln!("Rona MCP stdio error: {e}");
         }
         return Ok(());

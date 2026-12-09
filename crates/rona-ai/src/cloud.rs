@@ -441,6 +441,7 @@ pub struct OpenAiWhisperProvider {
     pub api_key: String,
     pub model: String,
     pub default_language: Option<String>,
+    pub custom_headers: Vec<(String, String)>,
 }
 
 impl OpenAiWhisperProvider {
@@ -455,7 +456,13 @@ impl OpenAiWhisperProvider {
             api_key: api_key.into(),
             model: model.into(),
             default_language,
+            custom_headers: Vec::new(),
         }
+    }
+
+    pub fn with_headers(mut self, headers: Vec<(String, String)>) -> Self {
+        self.custom_headers = headers;
+        self
     }
 }
 
@@ -525,6 +532,11 @@ impl AiProvider for OpenAiWhisperProvider {
         if !self.api_key.trim().is_empty() {
             cmd.arg("-H")
                 .arg(format!("Authorization: Bearer {}", self.api_key.trim()));
+        }
+        for (k, v) in &self.custom_headers {
+            if !k.trim().is_empty() && !v.trim().is_empty() {
+                cmd.arg("-H").arg(format!("{}: {}", k.trim(), v.trim()));
+            }
         }
 
         cmd.arg("-F")
@@ -624,6 +636,7 @@ pub struct OpenAiImageProvider {
     pub api_key: String,
     pub model: String,
     pub default_size: String,
+    pub custom_headers: Vec<(String, String)>,
 }
 
 impl OpenAiImageProvider {
@@ -638,7 +651,13 @@ impl OpenAiImageProvider {
             api_key: api_key.into(),
             model: model.into(),
             default_size: default_size.into(),
+            custom_headers: Vec::new(),
         }
+    }
+
+    pub fn with_headers(mut self, headers: Vec<(String, String)>) -> Self {
+        self.custom_headers = headers;
+        self
     }
 }
 
@@ -695,9 +714,14 @@ impl AiProvider for OpenAiImageProvider {
             .unwrap_or(self.default_size.as_str());
 
         let url = format!("{}/images/generations", self.base_url.trim_end_matches('/'));
-        let mut headers = Vec::new();
+        let mut headers: Vec<(&str, String)> = Vec::new();
         if !self.api_key.trim().is_empty() {
             headers.push(("Authorization", format!("Bearer {}", self.api_key.trim())));
+        }
+        for (k, v) in &self.custom_headers {
+            if !k.trim().is_empty() && !v.trim().is_empty() {
+                headers.push((k.trim(), v.trim().to_string()));
+            }
         }
 
         let body = json!({
@@ -756,7 +780,7 @@ impl AiProvider for OpenAiImageProvider {
 }
 
 // ============================================================================
-// 4. OpenAI-Compatible LLM Client (Rona Make Tool-Calling Agent)
+// 4. OpenAI-Compatible LLM Client (Rona Assistant Tool-Calling Agent)
 // ============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -828,6 +852,7 @@ pub struct OpenAiCompatLlmClient {
     pub api_key: String,
     pub model: String,
     pub temperature: f32,
+    pub custom_headers: Vec<(String, String)>,
 }
 
 impl OpenAiCompatLlmClient {
@@ -842,7 +867,13 @@ impl OpenAiCompatLlmClient {
             api_key: api_key.into(),
             model: model.into(),
             temperature,
+            custom_headers: Vec::new(),
         }
+    }
+
+    pub fn with_headers(mut self, headers: Vec<(String, String)>) -> Self {
+        self.custom_headers = headers;
+        self
     }
 
     pub fn test_connection(&self) -> Result<String, AiError> {
@@ -850,9 +881,14 @@ impl OpenAiCompatLlmClient {
             return Err(AiError::InvalidRequest("Base URL LLM belum diisi.".into()));
         }
         let url = format!("{}/models", self.base_url.trim_end_matches('/'));
-        let mut headers = Vec::new();
+        let mut headers: Vec<(&str, String)> = Vec::new();
         if !self.api_key.trim().is_empty() {
             headers.push(("Authorization", format!("Bearer {}", self.api_key.trim())));
+        }
+        for (k, v) in &self.custom_headers {
+            if !k.trim().is_empty() && !v.trim().is_empty() {
+                headers.push((k.trim(), v.trim().to_string()));
+            }
         }
         match curl_json_request("GET", &url, &headers, None, 20) {
             Ok(val) => {
@@ -891,9 +927,14 @@ impl OpenAiCompatLlmClient {
             ));
         }
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
-        let mut headers = Vec::new();
+        let mut headers: Vec<(&str, String)> = Vec::new();
         if !self.api_key.trim().is_empty() {
             headers.push(("Authorization", format!("Bearer {}", self.api_key.trim())));
+        }
+        for (k, v) in &self.custom_headers {
+            if !k.trim().is_empty() && !v.trim().is_empty() {
+                headers.push((k.trim(), v.trim().to_string()));
+            }
         }
 
         let mut body = json!({
@@ -906,7 +947,29 @@ impl OpenAiCompatLlmClient {
             body["tool_choice"] = json!("auto");
         }
 
-        let resp = curl_json_request("POST", &url, &headers, Some(&body), 120)?;
+        let mut last_err = None;
+        let mut resp_opt = None;
+        for attempt in 0..3u64 {
+            match curl_json_request("POST", &url, &headers, Some(&body), 120) {
+                Ok(r) => {
+                    resp_opt = Some(r);
+                    break;
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    if (msg.contains("429") || msg.contains("rate_limit") || msg.contains("Rate limit")) && attempt < 2 {
+                        std::thread::sleep(std::time::Duration::from_secs(3 * (attempt + 1)));
+                        last_err = Some(e);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        let resp = match resp_opt {
+            Some(r) => r,
+            None => return Err(last_err.unwrap_or_else(|| AiError::ExecutionFailed("LLM request failed".into()))),
+        };
         let msg = resp
             .get("choices")
             .and_then(Value::as_array)
@@ -963,6 +1026,257 @@ impl OpenAiCompatLlmClient {
             content,
             tool_calls,
             raw_tool_calls,
+        })
+    }
+}
+
+
+/// Mengambil daftar model dari endpoint `/models` OpenAI-compatible
+/// (mendukung format `{ "data": [{ "id": "..." }] }` maupun array JSON langsung).
+/// Mem-parse string custom headers (format `Nama-Header: nilai`, satu per baris).
+pub fn parse_custom_headers(raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if !key.is_empty() && !val.is_empty() {
+                out.push((key.to_string(), val.to_string()));
+            }
+        }
+    }
+    out
+}
+
+pub fn fetch_models_list(
+    base_url: &str,
+    models_url: Option<&str>,
+    api_key: &str,
+    custom_headers: &[(String, String)],
+) -> Result<Vec<String>, AiError> {
+    let custom = models_url.map(str::trim).unwrap_or("");
+    let url = if !custom.is_empty() {
+        custom.to_string()
+    } else {
+        let base = base_url.trim().trim_end_matches('/');
+        if base.is_empty() {
+            return Err(AiError::InvalidRequest("Base URL belum diisi.".into()));
+        }
+        format!("{base}/models")
+    };
+    let mut headers: Vec<(&str, String)> = Vec::new();
+    if !api_key.trim().is_empty() {
+        headers.push(("Authorization", format!("Bearer {}", api_key.trim())));
+    }
+    for (k, v) in custom_headers {
+        if !k.trim().is_empty() && !v.trim().is_empty() {
+            headers.push((k.trim(), v.trim().to_string()));
+        }
+    }
+    let val = curl_json_request("GET", &url, &headers, None, 20)?;
+    let arr = val
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| val.get("models").and_then(Value::as_array))
+        .or_else(|| val.as_array())
+        .ok_or_else(|| AiError::ExecutionFailed("Format respons /models tidak dikenali.".into()))?;
+
+    let mut out = Vec::new();
+    for item in arr {
+        if let Some(id) = item.as_str() {
+            let t = id.trim();
+            if !t.is_empty() && !out.iter().any(|x| x == t) {
+                out.push(t.to_string());
+            }
+        } else if let Some(id) = item
+            .get("id")
+            .or_else(|| item.get("name"))
+            .and_then(Value::as_str)
+        {
+            let t = id.trim().trim_start_matches("models/");
+            if !t.is_empty() && !out.iter().any(|x| x == t) {
+                out.push(t.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// 5. OpenAI-Compatible Speech Provider (/audio/speech)
+// ============================================================================
+
+pub struct OpenAiSpeechProvider {
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub voice: String,
+    pub speed: f32,
+    pub custom_headers: Vec<(String, String)>,
+}
+
+impl OpenAiSpeechProvider {
+    pub fn new(
+        base_url: impl Into<String>,
+        api_key: impl Into<String>,
+        model: impl Into<String>,
+        voice: impl Into<String>,
+        speed: f32,
+    ) -> Self {
+        Self {
+            base_url: base_url.into(),
+            api_key: api_key.into(),
+            model: model.into(),
+            voice: voice.into(),
+            speed,
+            custom_headers: Vec::new(),
+        }
+    }
+
+    pub fn with_headers(mut self, headers: Vec<(String, String)>) -> Self {
+        self.custom_headers = headers;
+        self
+    }
+}
+
+impl AiProvider for OpenAiSpeechProvider {
+    fn info(&self) -> AiProviderInfo {
+        AiProviderInfo {
+            id: "openai_speech".to_string(),
+            name: "Speech (OpenAI-Compatible)".to_string(),
+            description: "Konversi teks ke suara melalui endpoint /audio/speech OpenAI-compatible."
+                .to_string(),
+            capabilities: vec![AiCapability::TextToSpeech],
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "prompt": { "type": "string" },
+                    "voice": { "type": "string" },
+                    "model": { "type": "string" },
+                    "speed": { "type": "number" }
+                },
+                "required": ["prompt"]
+            }),
+            is_local: false,
+        }
+    }
+
+    fn execute(
+        &self,
+        req: &AiRequest,
+        cancel: &AtomicBool,
+        on_progress: ProgressCallback<'_>,
+    ) -> Result<AiOutput, AiError> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(AiError::Cancelled);
+        }
+        let text = req
+            .prompt
+            .as_deref()
+            .or_else(|| req.params.get("text").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| AiError::InvalidRequest("Teks untuk Speech tidak boleh kosong.".into()))?;
+
+        let model = req
+            .params
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| self.model.trim());
+        let voice = req
+            .params
+            .get("voice")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| self.voice.trim());
+        let speed = req
+            .params
+            .get("speed")
+            .and_then(Value::as_f64)
+            .map(|s| s as f32)
+            .unwrap_or(self.speed)
+            .clamp(0.25, 4.0);
+
+        on_progress(AiProgress {
+            fraction: 0.2,
+            stage: "Menghasilkan audio speech...".to_string(),
+        });
+
+        let url = format!("{}/audio/speech", self.base_url.trim_end_matches('/'));
+        let body = json!({
+            "model": if model.is_empty() { "tts-1" } else { model },
+            "input": text,
+            "voice": if voice.is_empty() { "alloy" } else { voice },
+            "response_format": "wav",
+            "speed": speed
+        });
+        let bytes_body = serde_json::to_vec(&body)?;
+
+        let mut cmd = build_curl_cmd();
+        cmd.arg("-sS")
+            .arg("--max-time")
+            .arg("60")
+            .arg("-X")
+            .arg("POST")
+            .arg("-H")
+            .arg("Content-Type: application/json");
+        if !self.api_key.trim().is_empty() {
+            cmd.arg("-H")
+                .arg(format!("Authorization: Bearer {}", self.api_key.trim()));
+        }
+        for (k, v) in &self.custom_headers {
+            if !k.trim().is_empty() && !v.trim().is_empty() {
+                cmd.arg("-H").arg(format!("{}: {}", k.trim(), v.trim()));
+            }
+        }
+        cmd.arg("--data-binary")
+            .arg("@-")
+            .arg(&url)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd.spawn().map_err(|e| {
+            AiError::ProviderUnavailable(format!("Gagal menjalankan curl untuk {url}: {e}"))
+        })?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(&bytes_body)?;
+        }
+        let output = child.wait_with_output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(AiError::ExecutionFailed(format!(
+                "Speech request ke {url} gagal: {}",
+                stderr.trim()
+            )));
+        }
+        if output.stdout.is_empty() {
+            return Err(AiError::ExecutionFailed(
+                "Endpoint speech mengembalikan respons kosong.".into(),
+            ));
+        }
+
+        on_progress(AiProgress {
+            fraction: 1.0,
+            stage: "Selesai".to_string(),
+        });
+
+        Ok(AiOutput::MediaAsset {
+            kind: rona_core::AssetKind::Audio,
+            filename: "speech.wav".to_string(),
+            bytes: output.stdout,
+            metadata: json!({
+                "model": model,
+                "voice": voice,
+                "speed": speed,
+            }),
         })
     }
 }

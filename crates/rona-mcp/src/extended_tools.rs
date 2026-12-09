@@ -278,7 +278,25 @@ impl RonaMcpSession {
             "ok": true,
             "api_count": api_entries.len(),
             "rona_script_api": api_entries,
-            "notes": "Use `run_rona_script` with the standard Rona Script API above (rona.doc, rona.node, rona.input, rona.asset) to create/update nodes, styles, and project settings."
+            "rona_script_guide": {
+                "syntax_rules": [
+                    "Declare variables ONLY with `var` (never `let` or `const`).",
+                    "Loops: use `while (i < n) { ... }` or `for (var item in list) { ... }` (NO C-style `for (var i = 0; ...)`).",
+                    "Math: use top-level `sin(x)`, `cos(x)`, `pi`, `sqrt(x)`, `pow(a, b)`, `lerp(a, b, t)` (NO `Math.*`).",
+                    "Top-level statements run directly, or define `fn init() { ... }` and `fn render() { ... }` with `persist_script: true`."
+                ],
+                "node_examples": [
+                    "rona.node.add(\"star\", { name: \"Star\", x: 540, y: 540, sides: 5, radius: 120, inner_radius: 50, fill: \"#FFD700\" });",
+                    "rona.node.add(\"polygon\", { name: \"Hex\", x: 300, y: 300, sides: 6, radius: 100, fill: \"#4F46E5\" });",
+                    "rona.node.add(\"rect\", { name: \"Card\", x: 100, y: 100, width: 400, height: 200, corner_radius: 16, fill: \"#18181C\" });",
+                    "rona.node.add(\"circle\", { name: \"Dot\", x: 200, y: 200, radius: 60, fill: \"#38BDF8\" });",
+                    "rona.node.add(\"ellipse\", { name: \"Oval\", x: 200, y: 200, rx: 120, ry: 60, fill: \"#C084FC\" });",
+                    "rona.node.add(\"path\", { name: \"Arrow\", x: 200, y: 200, d: \"M 0 0 L 100 50 L 0 100 Z\", fill: \"#4ADE80\" });",
+                    "rona.node.add(\"text\", { name: \"Title\", x: 100, y: 100, text: \"Hello\", font_size: 48, fill: \"#FFFFFF\" });",
+                    "rona.node(\"Title\").set({ x: 200, fill: \"#FBBF24\" });",
+                    "rona.doc.set({ width: 1080, height: 1920, fps: 30, background: \"#111114\" });"
+                ]
+            }
         });
 
         if include_project {
@@ -352,8 +370,18 @@ impl RonaMcpSession {
             }
             Ok(_) => script.to_string(),
             Err(e) => {
+                let mut hint = String::new();
+                if script.contains("let ") || script.contains("const ") {
+                    hint.push_str(" Hint: Rona Script only uses `var`, never `let` or `const`.");
+                }
+                if script.contains("Math.") {
+                    hint.push_str(" Hint: use top-level `sin()`, `cos()`, `pi`, `sqrt()`, `pow()`, never `Math.*`.");
+                }
+                if script.contains("for (") && script.contains(";") {
+                    hint.push_str(" Hint: use `while (i < n) { ... }` or `for (var x in list) { ... }` instead of C-style `for`.");
+                }
                 return Err(format!(
-                    "Rona Script syntax error (line {}, col {}): {}",
+                    "Rona Script syntax error (line {}, col {}): {}{hint}",
                     e.line, e.col, e.message
                 ));
             }
@@ -968,6 +996,11 @@ impl RonaMcpSession {
 
     /// Menjalankan server MCP standar JSON-RPC 2.0 via stdio (untuk Claude Desktop, Cursor, VS Code).
     pub fn serve_stdio(&mut self) -> io::Result<()> {
+        self.serve_stdio_with_path(None)
+    }
+
+    /// Menjalankan server MCP stdio dengan auto-save otomatis ke file `.rona` setiap kali ada mutasi.
+    pub fn serve_stdio_with_path(&mut self, project_path: Option<&std::path::Path>) -> io::Result<()> {
         let stdin = io::stdin();
         let mut stdout = io::stdout();
 
@@ -996,6 +1029,16 @@ impl RonaMcpSession {
                 continue;
             }
 
+            let should_autosave = project_path.is_some()
+                && req.method == "tools/call"
+                && !matches!(
+                    req.params
+                        .as_ref()
+                        .and_then(|p| p.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                    "get_rona_api" | "inspect_project" | "list_ai_providers" | "list_assets" | "get_script"
+                );
             let resp = match req.method.as_str() {
                 "initialize" => McpResponse {
                     jsonrpc: "2.0".to_string(),
@@ -1027,6 +1070,12 @@ impl RonaMcpSession {
                 _ => RonaMcpServer::handle_request_with_session(self, req),
             };
 
+            if should_autosave && resp.error.is_none() {
+                if let Some(path) = project_path {
+                    let pkg = rona_core::RonaPackage::new(self.root.clone());
+                    let _ = rona_core::save_rona(path, &pkg);
+                }
+            }
             writeln!(stdout, "{}", serde_json::to_string(&resp).unwrap_or_default())?;
             stdout.flush()?;
         }
@@ -1180,5 +1229,36 @@ mod extended_tests {
             )
             .expect("split failed");
         assert!(split_res["right_clip_id"].as_str().is_some());
+    }
+
+    #[test]
+    fn run_rona_script_creates_star_polygon_ellipse_and_path() {
+        let mut session = RonaMcpSession::default_project("Shapes", 1080, 1080, 30);
+        let res = session
+            .execute_tool(
+                "run_rona_script",
+                json!({
+                    "script": r##"
+                        rona.node.add("star", { name: "Bintang", x: 540, y: 540, sides: 5, radius: 120, inner_radius: 50, fill: "#FFD700" });
+                        rona.node.add("polygon", { name: "Hex", x: 200, y: 200, sides: 6, radius: 80, fill: "#4F46E5" });
+                        rona.node.add("ellipse", { name: "Oval", x: 300, y: 300, rx: 90, ry: 45, fill: "#C084FC" });
+                        rona.node.add("path", { name: "Tri", x: 400, y: 400, d: "M 0 0 L 80 0 L 40 70 Z", fill: "#4ADE80" });
+                    "##
+                }),
+            )
+            .expect("run_rona_script shapes failed");
+        assert_eq!(res["ok"], true);
+        let star = session.root.children.iter().find(|n| n.name == "Bintang").expect("Bintang missing");
+        match &star.body {
+            RonaBody::Polygon { sides, radius, inner_radius, .. } => {
+                assert_eq!(*sides, 5);
+                assert_eq!(*radius, 120.0);
+                assert_eq!(*inner_radius, Some(50.0));
+            }
+            other => panic!("Expected Polygon for star, got {other:?}"),
+        }
+        assert!(session.root.children.iter().any(|n| n.name == "Hex"));
+        assert!(session.root.children.iter().any(|n| n.name == "Oval"));
+        assert!(session.root.children.iter().any(|n| n.name == "Tri"));
     }
 }

@@ -304,6 +304,61 @@ fn show_subtitle_tab(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut
             });
         });
 
+        let (ai_sub_busy, ai_sub_active) = ui.ctx().data(|d| {
+            (
+                d.get_temp::<bool>(egui::Id::unique("rona_ai_subtitle_busy"))
+                    .unwrap_or(false),
+                d.get_temp::<bool>(egui::Id::unique("rona_ai_subtitle_active"))
+                    .unwrap_or(false),
+            )
+        });
+        if ai_sub_busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    RichText::new("Membuat subtitle AI...")
+                        .size(11.0)
+                        .color(theme::SPARK_INK),
+                );
+            });
+        } else {
+            let btn_resp = ui
+                .add_enabled_ui(ai_sub_active, |ui| {
+                    ui.add_sized(
+                        Vec2::new(ui.available_width(), 28.0),
+                        egui::Button::image_and_text(
+                            Icon::Ai.image(
+                                13.0,
+                                if ai_sub_active {
+                                    theme::FORMA_INK
+                                } else {
+                                    theme::SUBTLE_FOREGROUND
+                                },
+                            ),
+                            RichText::new("Buat Subtitle AI").size(11.5).color(
+                                if ai_sub_active {
+                                    theme::FOREGROUND
+                                } else {
+                                    theme::MUTED_FOREGROUND
+                                },
+                            ),
+                        )
+                        .fill(theme::CARD)
+                        .stroke(Stroke::new(1.0, theme::BORDER))
+                        .corner_radius(CornerRadius::same(theme::RADIUS_SM)),
+                    )
+                })
+                .inner
+                .on_disabled_hover_text("Nonaktif — atur API Key Transcriber di Pengaturan");
+            if ai_sub_active && btn_resp.clicked() {
+                actions.auto_subtitle_ai = Some((
+                    draft.max_words,
+                    default_subtitle_style(cw, ch),
+                    draft.replace_existing,
+                ));
+            }
+        }
+
         ui.label(
             RichText::new("Tempel naskah atau isi SRT / VTT / ASS:")
                 .size(10.5)

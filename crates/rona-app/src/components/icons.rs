@@ -104,6 +104,11 @@ pub enum Icon {
     // Editor Skrip
     WrapText,
     Beautify,
+    // AI, Pengaturan & MCP
+    Ai,
+    Settings,
+    Mcp,
+    Send,
     // Kontrol Window Kustom (Frameless)
     WindowMinimize,
     WindowMaximize,
@@ -220,6 +225,11 @@ impl Icon {
             // Editor Skrip
             Self::WrapText => egui::include_image!("../../assets/icons/wrap-text.svg"),
             Self::Beautify => egui::include_image!("../../assets/icons/beautify.svg"),
+            // AI, Pengaturan & MCP
+            Self::Ai => egui::include_image!("../../assets/icons/ai.svg"),
+            Self::Settings => egui::include_image!("../../assets/icons/settings.svg"),
+            Self::Mcp => egui::include_image!("../../assets/icons/mcp.svg"),
+            Self::Send => egui::include_image!("../../assets/icons/send.svg"),
             // Kontrol Window Kustom (Frameless)
             Self::WindowMinimize => {
                 egui::include_image!("../../assets/icons/window-minimize.svg")

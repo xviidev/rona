@@ -1,7 +1,10 @@
 use crate::components::button::{icon_button, ButtonSize};
 use crate::components::icons::Icon;
 use crate::theme;
-use egui::{Color32, CornerRadius, CursorIcon, Id, Margin, PointerButton, ResizeDirection, RichText, Sense, Vec2, ViewportCommand};
+use egui::{
+    Color32, CornerRadius, CursorIcon, Id, Margin, PointerButton, ResizeDirection, RichText, Sense,
+    Vec2, ViewportCommand,
+};
 
 /// Menangani resize tepi & sudut untuk window frameless (`with_decorations(false)`).
 pub fn handle_frameless_resize(ctx: &egui::Context) {
@@ -46,7 +49,8 @@ pub fn attach_titlebar_drag(ui: &mut egui::Ui, id: &'static str) {
     let resp = ui.interact(rect, Id::new(id), Sense::click_and_drag());
     if resp.double_clicked() {
         let is_max = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
-        ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!is_max));
+        ui.ctx()
+            .send_viewport_cmd(ViewportCommand::Maximized(!is_max));
     } else if resp.drag_started_by(PointerButton::Primary) {
         ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
     }
@@ -119,28 +123,60 @@ pub fn window_controls(ui: &mut egui::Ui) {
     // Pemisah tipis antara kontrol window dan tombol aksi editor
     ui.add_space(4.0);
 
+    let settings_active = ctx.data(|d| {
+        d.get_temp::<bool>(Id::unique("rona_settings_open"))
+            .unwrap_or(false)
+    });
+    let in_editor = ctx.data(|d| {
+        d.get_temp::<bool>(Id::unique("rona_in_editor"))
+            .unwrap_or(false)
+    });
+    let assistant_active = in_editor
+        && ctx.data(|d| {
+            d.get_temp::<bool>(Id::unique("rona_assistant_open"))
+                .unwrap_or(false)
+        });
+
     if win_ctrl_btn(
         ui,
-        Icon::Properties,
-        "Pengaturan Aplikasi & AI (Ctrl+,)",
-        theme::CONTROL_BG,
-        theme::FOREGROUND,
+        Icon::Settings,
+        "Pengaturan (Ctrl+,)",
+        if settings_active {
+            theme::PRIMARY.gamma_multiply(0.18)
+        } else {
+            theme::CONTROL_BG
+        },
+        if settings_active {
+            theme::PRIMARY
+        } else {
+            theme::FOREGROUND
+        },
     )
     .clicked()
     {
         ctx.data_mut(|d| d.insert_temp(Id::unique("rona_toggle_settings"), true));
     }
 
-    if win_ctrl_btn(
-        ui,
-        Icon::Beautify,
-        "Rona Make AI Agent (Ctrl+K)",
-        theme::FORMA_SURFACE,
-        theme::FORMA_INK,
-    )
-    .clicked()
-    {
-        ctx.data_mut(|d| d.insert_temp(Id::unique("rona_toggle_make"), true));
+    if in_editor {
+        if win_ctrl_btn(
+            ui,
+            Icon::Ai,
+            "Rona Assistant (Ctrl+K)",
+            if assistant_active {
+                theme::FORMA_SURFACE
+            } else {
+                theme::CONTROL_BG
+            },
+            if assistant_active {
+                theme::FORMA_INK
+            } else {
+                theme::FOREGROUND
+            },
+        )
+        .clicked()
+        {
+            ctx.data_mut(|d| d.insert_temp(Id::unique("rona_toggle_make"), true));
+        }
     }
     ui.add_space(4.0);
     let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(1.0, 18.0), Sense::hover());
@@ -163,20 +199,16 @@ pub fn editor_header(
     let resp = egui::Panel::top(id)
         .exact_size(48.0)
         .show_separator_line(false)
-        .frame(
-            egui::Frame::NONE
-                .fill(theme::SIDEBAR)
-                .inner_margin(Margin {
-                    left: 12,
-                    right: 10,
-                    top: 6,
-                    bottom: 6,
-                }),
-        )
+        .frame(egui::Frame::NONE.fill(theme::SIDEBAR).inner_margin(Margin {
+            left: 12,
+            right: 10,
+            top: 6,
+            bottom: 6,
+        }))
         .show(ui, |ui| {
             attach_titlebar_drag(ui, id);
             ui.horizontal_centered(|ui| {
-                if icon_button(ui, Icon::Home, false, ButtonSize::Medium, "Beranda").clicked() {
+                if icon_button(ui, Icon::Rona, false, ButtonSize::Medium, "Beranda").clicked() {
                     *go_home = true;
                 }
 

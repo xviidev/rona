@@ -4399,7 +4399,95 @@ fn apply_flat_node_shortcuts(node: &mut Rona, props: &BTreeMap<String, ScriptVal
             *corner_radius = [rf; 4];
         }
     }
-    if let Some(hex) = props.get("fill").and_then(ScriptValue::as_str) {
+    if let Some(sides_v) = props.get("sides").or_else(|| props.get("points")).and_then(ScriptValue::as_f64) {
+        if let RonaBody::Polygon { sides, .. } = &mut node.body {
+            *sides = (sides_v.round() as u32).max(3);
+        }
+    }
+    if let Some(r_v) = props.get("radius").and_then(ScriptValue::as_f64) {
+        let rf = (r_v as f32).max(1.0);
+        match &mut node.body {
+            RonaBody::Circle { radius, .. } | RonaBody::Polygon { radius, .. } => *radius = rf,
+            RonaBody::Ellipse { rx, ry, .. } => {
+                *rx = rf;
+                *ry = rf;
+            }
+            _ => {}
+        }
+    }
+    if let Some(ir_v) = props.get("inner_radius").and_then(ScriptValue::as_f64) {
+        if let RonaBody::Polygon { inner_radius, .. } = &mut node.body {
+            *inner_radius = if ir_v > 0.0 { Some(ir_v as f32) } else { None };
+        }
+    }
+    if let Some(cr_v) = props.get("corner_rounding").and_then(ScriptValue::as_f64) {
+        if let RonaBody::Polygon { corner_rounding, .. } = &mut node.body {
+            *corner_rounding = (cr_v as f32).max(0.0);
+        }
+    }
+    if let Some(rx_v) = props.get("rx").and_then(ScriptValue::as_f64) {
+        if let RonaBody::Ellipse { rx, .. } = &mut node.body {
+            *rx = (rx_v as f32).max(1.0);
+        }
+    }
+    if let Some(ry_v) = props.get("ry").and_then(ScriptValue::as_f64) {
+        if let RonaBody::Ellipse { ry, .. } = &mut node.body {
+            *ry = (ry_v as f32).max(1.0);
+        }
+    }
+    if let Some(d_str) = props.get("d").and_then(ScriptValue::as_str) {
+        if let RonaBody::Path { d, .. } = &mut node.body {
+            *d = crate::Bindable::Static(d_str.to_string());
+        }
+    }
+    if let Some(x1_v) = props.get("x1").and_then(ScriptValue::as_f64) {
+        if let RonaBody::Line { x1, .. } = &mut node.body { *x1 = x1_v as f32; }
+    }
+    if let Some(y1_v) = props.get("y1").and_then(ScriptValue::as_f64) {
+        if let RonaBody::Line { y1, .. } = &mut node.body { *y1 = y1_v as f32; }
+    }
+    if let Some(x2_v) = props.get("x2").and_then(ScriptValue::as_f64) {
+        if let RonaBody::Line { x2, .. } = &mut node.body { *x2 = x2_v as f32; }
+    }
+    if let Some(y2_v) = props.get("y2").and_then(ScriptValue::as_f64) {
+        if let RonaBody::Line { y2, .. } = &mut node.body { *y2 = y2_v as f32; }
+    }
+    if let Some(fs_v) = props.get("font_size").or_else(|| props.get("size")).and_then(ScriptValue::as_f64) {
+        if let RonaBody::Text(doc) = &mut node.body {
+            for span in &mut doc.spans {
+                span.font_size = Some((fs_v as f32).max(4.0));
+            }
+        }
+    }
+    if let Some(stroke_hex) = props.get("stroke").and_then(ScriptValue::as_str) {
+        let sw = props
+            .get("stroke_width")
+            .and_then(ScriptValue::as_f64)
+            .map(|v| (v as f32).max(0.5))
+            .unwrap_or(2.0);
+        let spec = crate::StrokeSpec {
+            paint: crate::Paint::Solid(stroke_hex.to_string()),
+            width: sw,
+            ..Default::default()
+        };
+        match &mut node.body {
+            RonaBody::Rect { stroke, .. }
+            | RonaBody::Circle { stroke, .. }
+            | RonaBody::Ellipse { stroke, .. }
+            | RonaBody::Polygon { stroke, .. }
+            | RonaBody::Path { stroke, .. } => *stroke = Some(spec),
+            RonaBody::Line { stroke, .. } => *stroke = spec,
+            _ => {}
+        }
+    }
+    if let Some(fw) = props.get("font_weight").and_then(ScriptValue::as_f64) {
+        if let RonaBody::Text(doc) = &mut node.body {
+            for span in &mut doc.spans {
+                span.font_weight = Some((fw.round() as u16).clamp(100, 900));
+            }
+        }
+    }
+    if let Some(hex) = props.get("fill").or_else(|| props.get("color")).and_then(ScriptValue::as_str) {
         let paint = Some(crate::Bindable::Static(crate::Paint::Solid(hex.to_string())));
         match &mut node.body {
             RonaBody::Rect { fill, .. }
@@ -4445,11 +4533,70 @@ fn build_node_from_schema_map(
     );
     // Inisialisasi body/kind default yang valid saat memakai bentuk `rona.node.add("rect", { ... })` / `rona.node.add("group", { ... })`
     let is_group_shortcut = shortcut_body_type.is_some_and(|k| k.eq_ignore_ascii_case("group"));
+    let normalized_body_type = shortcut_body_type.map(|k| match k.to_ascii_lowercase().as_str() {
+        "star" => "polygon".to_string(),
+        other => other.to_string(),
+    });
     if let Some(kind) = shortcut_body_type {
         match kind.to_ascii_lowercase().as_str() {
             "group" => base = Rona::new(crate::RonaKind::Group, &base.name, RonaBody::Empty),
             "rect" => base = crate::helpers::new_rect_layer(&base.name, 200.0, 120.0, "#FFFFFF", 0.0),
             "circle" => base = crate::helpers::new_circle_layer(&base.name, 120.0, "#FFFFFF"),
+            "ellipse" => {
+                base = Rona::new(
+                    crate::RonaKind::Layer,
+                    &base.name,
+                    RonaBody::Ellipse {
+                        rx: 100.0,
+                        ry: 60.0,
+                        fill: Some(crate::Bindable::Static(crate::Paint::Solid("#FFFFFF".into()))),
+                        stroke: None,
+                    },
+                );
+            }
+            "polygon" => base = crate::helpers::new_polygon_layer(&base.name, 5, 160.0, "#FFFFFF"),
+            "star" => {
+                base = Rona::new(
+                    crate::RonaKind::Layer,
+                    &base.name,
+                    RonaBody::Polygon {
+                        sides: 5,
+                        radius: 80.0,
+                        inner_radius: Some(36.0),
+                        corner_rounding: 0.0,
+                        fill: Some(crate::Bindable::Static(crate::Paint::Solid("#FFD700".into()))),
+                        stroke: None,
+                    },
+                );
+            }
+            "line" => {
+                base = Rona::new(
+                    crate::RonaKind::Layer,
+                    &base.name,
+                    RonaBody::Line {
+                        x1: 0.0,
+                        y1: 0.0,
+                        x2: 200.0,
+                        y2: 0.0,
+                        stroke: crate::StrokeSpec::default(),
+                    },
+                );
+            }
+            "path" => {
+                base = Rona::new(
+                    crate::RonaKind::Layer,
+                    &base.name,
+                    RonaBody::Path {
+                        d: crate::Bindable::Static(String::new()),
+                        fill: Some(crate::Bindable::Static(crate::Paint::Solid("#FFFFFF".into()))),
+                        stroke: None,
+                        trim_start: 0.0,
+                        trim_end: 1.0,
+                        trim_offset: 0.0,
+                        fill_rule: crate::FillRule::NonZero,
+                    },
+                );
+            }
             "text" => base = crate::helpers::new_text_layer(&base.name, "", 32.0, "#FFFFFF", 500),
             _ => {}
         }
@@ -4458,13 +4605,13 @@ fn build_node_from_schema_map(
     let mut base_json = serde_json::to_value(&base)
         .map_err(|e| ScriptError::runtime(format!("Failed to serialize base node: {e}")))?;
     let mut patch_json = normalize_node_patch(props);
-    if let Some(kind) = shortcut_body_type {
+    if let Some(ref kind) = normalized_body_type {
         if !is_group_shortcut {
             if let Value::Object(ref mut pobj) = patch_json {
                 let body_obj = ensure_obj(pobj, "body");
                 body_obj
                     .entry("type".to_string())
-                    .or_insert_with(|| Value::String(kind.to_ascii_lowercase()));
+                    .or_insert_with(|| Value::String(kind.clone()));
             }
         }
     }

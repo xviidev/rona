@@ -1,5 +1,6 @@
 pub mod audio_extract;
 pub mod cloud;
+pub mod onnx;
 pub mod providers;
 
 use std::collections::HashMap;
@@ -12,13 +13,14 @@ use uuid::Uuid;
 
 pub use audio_extract::{extract_audio_to_wav_16k_mono, write_wav_16bit_mono};
 pub use cloud::{
-    decode_base64, AssemblyAiProvider, LlmMessage, LlmToolCall, LlmTurnResponse,
-    OpenAiCompatLlmClient, OpenAiImageProvider, OpenAiWhisperProvider,
+    decode_base64, fetch_models_list, parse_custom_headers, AssemblyAiProvider, LlmMessage, LlmToolCall, LlmTurnResponse,
+    OpenAiCompatLlmClient, OpenAiImageProvider, OpenAiSpeechProvider, OpenAiWhisperProvider,
 };
 pub use providers::{
     analyze_pcm_speech_ranges, parse_whisper_json, SilenceCutProvider, WebhookAiProvider,
     WhisperCliProvider,
 };
+pub use onnx::{scan_onnx_models, OnnxExecutionProvider, OnnxSpeechProvider, OnnxTranscriberProvider};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AiError {

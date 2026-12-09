@@ -8,10 +8,97 @@ use std::time::Instant;
 use uuid::Uuid;
 
 impl RonaApp {
-    pub(crate) fn handle_reel_actions(&mut self, ctx: &egui::Context, actions: ReelActions) {
+    pub(crate) fn handle_reel_actions(&mut self, ctx: &egui::Context, mut actions: ReelActions) {
+        if let Some((max_words, style, replace_existing)) = actions.auto_subtitle_ai.take() {
+            self.start_ai_subtitle(ctx, max_words, style, replace_existing);
+        }
         for cmd in actions.into_commands() {
             self.execute_reel_command(ctx, cmd);
         }
+    }
+
+    fn start_ai_subtitle(
+        &mut self,
+        ctx: &egui::Context,
+        max_words: usize,
+        style: rona_core::CaptionStyle,
+        replace_existing: bool,
+    ) {
+        if self.ai_subtitle_rx.is_some() {
+            return;
+        }
+        if !self.app_settings.is_stt_active() {
+            self.status_text = "Transcriber belum aktif — isi API Key di Pengaturan.".into();
+            return;
+        }
+        // Cari file video/audio dari klip terpilih atau klip media pertama di timeline
+        let selected_media = self
+            .workspace
+            .selected_clip_id
+            .and_then(|id| self.workspace.find_clip(id))
+            .and_then(|(_, clip)| match &clip.body {
+                rona_core::RonaBody::Video { asset_id, .. }
+                | rona_core::RonaBody::Audio { asset_id, .. } => asset_id
+                    .as_ref()
+                    .and_then(|aid| self.assets.get(aid))
+                    .map(|a| (a.source_path.clone(), rona_reel::clip_duration(clip))),
+                _ => None,
+            });
+        let fallback_media = selected_media.or_else(|| {
+            self.workspace.tracks().iter().find_map(|tr| {
+                tr.children.iter().find_map(|clip| match &clip.body {
+                    rona_core::RonaBody::Video { asset_id, .. }
+                    | rona_core::RonaBody::Audio { asset_id, .. } => asset_id
+                        .as_ref()
+                        .and_then(|aid| self.assets.get(aid))
+                        .map(|a| (a.source_path.clone(), rona_reel::clip_duration(clip))),
+                    _ => None,
+                })
+            })
+        });
+
+        let Some((audio_path, clip_dur)) = fallback_media else {
+            self.status_text = "Tidak ada klip video/audio di timeline untuk ditranskripsi.".into();
+            return;
+        };
+
+        let registry = self.app_settings.build_ai_registry();
+        let provider_id = self.app_settings.preferred_stt_provider_id().to_string();
+        let language = self.app_settings.stt.language.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.ai_subtitle_rx = Some(rx);
+        self.status_text = "Membuat subtitle dengan AI Transcriber...".into();
+        let ctx_clone = ctx.clone();
+
+        std::thread::spawn(move || {
+            let req = rona_ai::AiRequest {
+                capability: rona_ai::AiCapability::SpeechToText,
+                provider_id: Some(provider_id),
+                prompt: None,
+                params: serde_json::json!({
+                    "audio_path": audio_path.to_string_lossy(),
+                    "language": if language.trim().is_empty() { "auto" } else { language.trim() },
+                }),
+                inputs: vec![rona_ai::AiMediaInput::FilePath(audio_path)],
+            };
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let res = registry
+                .execute(&req, &cancel, &|_| {})
+                .map_err(|e| e.to_string())
+                .and_then(|out| match out {
+                    rona_ai::AiOutput::Transcript { words, full_text } => {
+                        let srt = transcript_to_srt(&words, &full_text, max_words);
+                        if srt.trim().is_empty() {
+                            Err("Transkrip kosong.".to_string())
+                        } else {
+                            Ok((srt, clip_dur.max(1.0), max_words, style, replace_existing))
+                        }
+                    }
+                    _ => Err("Provider tidak mengembalikan transkrip.".to_string()),
+                });
+            let _ = tx.send(res);
+            ctx_clone.request_repaint();
+        });
     }
 
     fn sync_ui_after_history_restore(&mut self) {
@@ -34,7 +121,7 @@ impl RonaApp {
         }
     }
 
-    fn execute_reel_command(&mut self, ctx: &egui::Context, cmd: ReelCommand) {
+    pub(crate) fn execute_reel_command(&mut self, ctx: &egui::Context, cmd: ReelCommand) {
         if let Some(spec) = cmd.undo_spec() {
             if let Some(key) = spec.coalesce_key {
                 self.workspace.push_undo_coalesced(spec.label, &key);
@@ -1950,4 +2037,53 @@ fn build_mask_shape_body(
         }
         crate::state::MaskShapeKind::None => ("__mask_none", rona_core::RonaBody::Empty),
     }
+}
+
+fn fmt_srt_ts(sec: f64) -> String {
+    let ms_total = (sec.max(0.0) * 1000.0).round() as u64;
+    let ms = ms_total % 1000;
+    let s = (ms_total / 1000) % 60;
+    let m = (ms_total / 60_000) % 60;
+    let h = ms_total / 3_600_000;
+    format!("{h:02}:{m:02}:{s:02},{ms:03}")
+}
+
+fn transcript_to_srt(
+    words: &[rona_ai::AiTranscriptWord],
+    full_text: &str,
+    max_words: usize,
+) -> String {
+    if words.is_empty() {
+        return full_text.trim().to_string();
+    }
+    let chunk_size = max_words.max(1);
+    let mut out = String::new();
+    for (idx, chunk) in words.chunks(chunk_size).enumerate() {
+        let start = chunk.first().map(|w| w.start_sec).unwrap_or(0.0);
+        let end = chunk
+            .last()
+            .map(|w| w.end_sec.max(start + 0.15))
+            .unwrap_or(start + 0.5);
+        let line: String = chunk
+            .iter()
+            .map(|w| w.word.trim())
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if line.is_empty() {
+            continue;
+        }
+        out.push_str(&format!(
+            "{}
+{} --> {}
+{}
+
+",
+            idx + 1,
+            fmt_srt_ts(start),
+            fmt_srt_ts(end),
+            line
+        ));
+    }
+    out
 }
