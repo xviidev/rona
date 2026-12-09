@@ -161,6 +161,10 @@ struct FormaDragState {
     marquee_cur: Option<Pos2>,
     is_resize: bool,
     resize_axis: u8,
+    /// Arah sisi yang ditarik: `-1.0` (kiri/atas), `+1.0` (kanan/bawah), `0.0` (sudut)
+    resize_edge_sign: f32,
+    /// Setengah ukuran awal layer pada layar (px) sepanjang sumbu resize
+    start_half_screen: f32,
     is_rotate: bool,
     start_x: f32,
     start_y: f32,
@@ -771,6 +775,43 @@ pub fn show_page_strip(
     theme::draw_panel_border(ui.ctx(), &page_bar.response, theme::EdgeSide::Top);
 }
 
+fn collect_forma_snap_targets(
+    pw: f32,
+    ph: f32,
+    scale_px: f32,
+    bboxes: &[(Uuid, egui::Rect, f32, f32, f32, f32, f32)],
+    exclude_ids: &[Uuid],
+) -> (Vec<f32>, Vec<f32>) {
+    let half_pw = pw * 0.5;
+    let half_ph = ph * 0.5;
+    let mut targets_x = vec![0.0_f32, -half_pw, half_pw];
+    let mut targets_y = vec![0.0_f32, -half_ph, half_ph];
+    let inv_s = 1.0 / scale_px.max(0.01);
+    for &(oid, orect, ox, oy, _, _, _) in bboxes {
+        if exclude_ids.contains(&oid) {
+            continue;
+        }
+        let ohw = orect.width() * inv_s * 0.5;
+        let ohh = orect.height() * inv_s * 0.5;
+        targets_x.extend([ox, ox - ohw, ox + ohw]);
+        targets_y.extend([oy, oy - ohh, oy + ohh]);
+    }
+    (targets_x, targets_y)
+}
+
+fn snap_coord_1d(raw: f32, targets: &[f32], threshold: f32) -> Option<f32> {
+    let mut best_err = threshold + 1.0;
+    let mut best_target = None;
+    for &t in targets {
+        let err = (raw - t).abs();
+        if err < best_err {
+            best_err = err;
+            best_target = Some(t);
+        }
+    }
+    best_target
+}
+
 pub fn show(
     ui: &mut egui::Ui,
     ui_state: &mut FormaUiState,
@@ -1282,6 +1323,8 @@ pub fn show(
                             marquee_cur: None,
                             is_resize: false,
                             resize_axis: 0,
+                                resize_edge_sign: 0.0,
+                                start_half_screen: 0.0,
                             is_rotate: true,
                             start_x: ucenter_canvas[0],
                             start_y: ucenter_canvas[1],
@@ -1354,6 +1397,8 @@ pub fn show(
                             marquee_cur: None,
                             is_resize: true,
                             resize_axis: 0,
+                                resize_edge_sign: 0.0,
+                                start_half_screen: 0.0,
                             is_rotate: false,
                             start_x: ucenter_canvas[0],
                             start_y: ucenter_canvas[1],
@@ -1371,9 +1416,57 @@ pub fn show(
                 }
                 if gz.resize_resp.dragged() && drag.is_multi && drag.is_resize && drag.resize_axis == 0 {
                     if let Some(pos) = gz.resize_resp.interact_pointer_pos() {
-                        let ratio = (pos.distance(drag.anchor_center).max(4.0) / drag.start_dist)
+                        let mut ratio = (pos.distance(drag.anchor_center).max(4.0) / drag.start_dist)
                             .clamp(0.1, 8.0);
                         let [cx, cy] = drag.multi_center_canvas;
+                        drag.snap_x_guide = None;
+                        drag.snap_y_guide = None;
+                        let bypass_snap = ui.input(|i| i.modifiers.alt);
+                        if workspace.snap_enabled && !bypass_snap {
+                            let threshold = (8.0 / scale_px.max(0.25)).clamp(4.0, 14.0);
+                            let excl: Vec<Uuid> = drag.multi_items.iter().map(|it| it.0).collect();
+                            let (txs, tys) = collect_forma_snap_targets(pw as f32, ph as f32, scale_px, &bboxes, &excl);
+                            let [hw0, hh0] = drag.multi_half_size_canvas;
+                            let mut best_err = threshold + 1.0;
+                            let mut best_ratio = None;
+                            let mut best_gx = None;
+                            let mut best_gy = None;
+                            if hw0 > 1.0 {
+                                for sign in [-1.0_f32, 1.0_f32] {
+                                    let edge = cx + sign * hw0 * ratio;
+                                    if let Some(t) = snap_coord_1d(edge, &txs, threshold) {
+                                        let err = (edge - t).abs();
+                                        let cand = ((t - cx) * sign / hw0).clamp(0.1, 8.0);
+                                        if err < best_err && cand > 0.1 {
+                                            best_err = err;
+                                            best_ratio = Some(cand);
+                                            best_gx = Some(t);
+                                            best_gy = None;
+                                        }
+                                    }
+                                }
+                            }
+                            if hh0 > 1.0 {
+                                for sign in [-1.0_f32, 1.0_f32] {
+                                    let edge = cy + sign * hh0 * ratio;
+                                    if let Some(t) = snap_coord_1d(edge, &tys, threshold) {
+                                        let err = (edge - t).abs();
+                                        let cand = ((t - cy) * sign / hh0).clamp(0.1, 8.0);
+                                        if err < best_err && cand > 0.1 {
+                                            best_err = err;
+                                            best_ratio = Some(cand);
+                                            best_gx = None;
+                                            best_gy = Some(t);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(r) = best_ratio {
+                                ratio = r;
+                                drag.snap_x_guide = best_gx;
+                                drag.snap_y_guide = best_gy;
+                            }
+                        }
                         let batch = drag
                             .multi_items
                             .iter()
@@ -1402,11 +1495,11 @@ pub fn show(
                     drag = FormaDragState::default();
                 }
 
-                for (edge_resp, axis) in [
-                    (&gz.left_resp, 1_u8),
-                    (&gz.right_resp, 1_u8),
-                    (&gz.top_resp, 2_u8),
-                    (&gz.bottom_resp, 2_u8),
+                for (edge_resp, axis, edge_sign) in [
+                    (&gz.left_resp, 1_u8, -1.0_f32),
+                    (&gz.right_resp, 1_u8, 1.0_f32),
+                    (&gz.top_resp, 2_u8, -1.0_f32),
+                    (&gz.bottom_resp, 2_u8, 1.0_f32),
                 ] {
                     if edge_resp.drag_started() {
                         if let Some(pos) = edge_resp.interact_pointer_pos() {
@@ -1425,6 +1518,8 @@ pub fn show(
                                 marquee_cur: None,
                                 is_resize: true,
                                 resize_axis: axis,
+                                resize_edge_sign: 0.0,
+                                start_half_screen: 0.0,
                                 is_rotate: false,
                                 start_x: ucenter_canvas[0],
                                 start_y: ucenter_canvas[1],
@@ -1447,8 +1542,36 @@ pub fn show(
                             } else {
                                 (pos.y - drag.anchor_center.y).abs().max(4.0)
                             };
-                            let ratio = (cur / drag.start_dist).clamp(0.1, 8.0);
+                            let mut ratio = (cur / drag.start_dist).clamp(0.1, 8.0);
                             let [cx, cy] = drag.multi_center_canvas;
+                            drag.snap_x_guide = None;
+                            drag.snap_y_guide = None;
+                            let bypass_snap = ui.input(|i| i.modifiers.alt);
+                            if workspace.snap_enabled && !bypass_snap {
+                                let threshold = (8.0 / scale_px.max(0.25)).clamp(4.0, 14.0);
+                                let excl: Vec<Uuid> = drag.multi_items.iter().map(|it| it.0).collect();
+                                let (txs, tys) = collect_forma_snap_targets(pw as f32, ph as f32, scale_px, &bboxes, &excl);
+                                let [hw0, hh0] = drag.multi_half_size_canvas;
+                                if axis == 1 && hw0 > 1.0 {
+                                    let raw_edge = cx + edge_sign * hw0 * ratio;
+                                    if let Some(tx) = snap_coord_1d(raw_edge, &txs, threshold) {
+                                        let cand = ((tx - cx) * edge_sign / hw0).clamp(0.1, 8.0);
+                                        if cand > 0.1 {
+                                            ratio = cand;
+                                            drag.snap_x_guide = Some(tx);
+                                        }
+                                    }
+                                } else if axis == 2 && hh0 > 1.0 {
+                                    let raw_edge = cy + edge_sign * hh0 * ratio;
+                                    if let Some(ty) = snap_coord_1d(raw_edge, &tys, threshold) {
+                                        let cand = ((ty - cy) * edge_sign / hh0).clamp(0.1, 8.0);
+                                        if cand > 0.1 {
+                                            ratio = cand;
+                                            drag.snap_y_guide = Some(ty);
+                                        }
+                                    }
+                                }
+                            }
                             let (rx, ry) = if axis == 1 { (ratio, 1.0) } else { (1.0, ratio) };
                             let batch = drag
                                 .multi_items
@@ -1517,6 +1640,8 @@ pub fn show(
                                 marquee_cur: None,
                                 is_resize: false,
                                 resize_axis: 0,
+                                resize_edge_sign: 0.0,
+                                start_half_screen: 0.0,
                                 is_rotate: true,
                                 start_x: px,
                                 start_y: py,
@@ -1572,17 +1697,22 @@ pub fn show(
                                 is_multi: false,
                                 multi_items: Vec::new(),
                                 multi_center_canvas: [0.0, 0.0],
-                                multi_half_size_canvas: [0.0, 0.0],
+                                multi_half_size_canvas: [
+                                    srect.width() / scale_px.max(0.01) * 0.5,
+                                    srect.height() / scale_px.max(0.01) * 0.5,
+                                ],
                                 marquee_start: None,
                                 marquee_cur: None,
                                 is_resize: true,
                                 resize_axis: 0,
+                                resize_edge_sign: 0.0,
+                                start_half_screen: 0.0,
                                 is_rotate: false,
                                 start_x: px,
                                 start_y: py,
                                 start_sx: sx,
                                 start_sy: sy,
-                                start_rot: 0.0,
+                                start_rot: cur_rot,
                                 start_angle: 0.0,
                                 anchor_center: srect.center(),
                                 start_dist: pos.distance(srect.center()).max(8.0),
@@ -1594,8 +1724,55 @@ pub fn show(
                     }
                     if gz.resize_resp.dragged() && !drag.is_multi && drag.is_resize && drag.resize_axis == 0 {
                         if let Some(pos) = gz.resize_resp.interact_pointer_pos() {
-                            let ratio = (pos.distance(drag.anchor_center).max(4.0) / drag.start_dist)
+                            let mut ratio = (pos.distance(drag.anchor_center).max(4.0) / drag.start_dist)
                                 .clamp(0.1, 8.0);
+                            drag.snap_x_guide = None;
+                            drag.snap_y_guide = None;
+                            let bypass_snap = ui.input(|i| i.modifiers.alt);
+                            if workspace.snap_enabled && !bypass_snap && drag.start_rot.abs() < 0.5 {
+                                let threshold = (8.0 / scale_px.max(0.25)).clamp(4.0, 14.0);
+                                let (txs, tys) = collect_forma_snap_targets(pw as f32, ph as f32, scale_px, &bboxes, &[sid]);
+                                let [hw0, hh0] = drag.multi_half_size_canvas;
+                                let mut best_err = threshold + 1.0;
+                                let mut best_ratio = None;
+                                let mut best_gx = None;
+                                let mut best_gy = None;
+                                if hw0 > 1.0 {
+                                    for sign in [-1.0_f32, 1.0_f32] {
+                                        let edge = drag.start_x + sign * hw0 * ratio;
+                                        if let Some(t) = snap_coord_1d(edge, &txs, threshold) {
+                                            let err = (edge - t).abs();
+                                            let cand = ((t - drag.start_x) * sign / hw0).clamp(0.1, 8.0);
+                                            if err < best_err && cand > 0.1 {
+                                                best_err = err;
+                                                best_ratio = Some(cand);
+                                                best_gx = Some(t);
+                                                best_gy = None;
+                                            }
+                                        }
+                                    }
+                                }
+                                if hh0 > 1.0 {
+                                    for sign in [-1.0_f32, 1.0_f32] {
+                                        let edge = drag.start_y + sign * hh0 * ratio;
+                                        if let Some(t) = snap_coord_1d(edge, &tys, threshold) {
+                                            let err = (edge - t).abs();
+                                            let cand = ((t - drag.start_y) * sign / hh0).clamp(0.1, 8.0);
+                                            if err < best_err && cand > 0.1 {
+                                                best_err = err;
+                                                best_ratio = Some(cand);
+                                                best_gx = None;
+                                                best_gy = Some(t);
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(r) = best_ratio {
+                                    ratio = r;
+                                    drag.snap_x_guide = best_gx;
+                                    drag.snap_y_guide = best_gy;
+                                }
+                            }
                             let nsx = drag.start_sx * ratio;
                             let nsy = drag.start_sy * ratio;
                             actions.resize_layer = Some((sid, nsx, nsy));
@@ -1612,11 +1789,11 @@ pub fn show(
                         drag = FormaDragState::default();
                     }
 
-                    for (edge_resp, axis) in [
-                        (&gz.left_resp, 1_u8),
-                        (&gz.right_resp, 1_u8),
-                        (&gz.top_resp, 2_u8),
-                        (&gz.bottom_resp, 2_u8),
+                    for (edge_resp, axis, edge_sign) in [
+                        (&gz.left_resp, 1_u8, -1.0_f32),
+                        (&gz.right_resp, 1_u8, 1.0_f32),
+                        (&gz.top_resp, 2_u8, -1.0_f32),
+                        (&gz.bottom_resp, 2_u8, 1.0_f32),
                     ] {
                         if edge_resp.drag_started() {
                             if let Some(pos) = edge_resp.interact_pointer_pos() {
@@ -1627,6 +1804,11 @@ pub fn show(
                                     axis == 1,
                                 )
                                 .max(8.0);
+                                let half_screen = if axis == 1 {
+                                    (srect.width() * 0.5).max(8.0)
+                                } else {
+                                    (srect.height() * 0.5).max(8.0)
+                                };
                                 drag = FormaDragState {
                                     layer_id: Some(sid),
                                     is_multi: false,
@@ -1637,6 +1819,8 @@ pub fn show(
                                     marquee_cur: None,
                                     is_resize: true,
                                     resize_axis: axis,
+                                    resize_edge_sign: edge_sign,
+                                    start_half_screen: half_screen,
                                     is_rotate: false,
                                     start_x: px,
                                     start_y: py,
@@ -1652,15 +1836,59 @@ pub fn show(
                                 };
                             }
                         }
-                        if edge_resp.dragged() && !drag.is_multi && drag.is_resize && drag.resize_axis == axis {
+                        if edge_resp.dragged()
+                            && !drag.is_multi
+                            && drag.is_resize
+                            && drag.resize_axis == axis
+                            && (drag.resize_edge_sign - edge_sign).abs() < 0.1
+                        {
                             if let Some(pos) = edge_resp.interact_pointer_pos() {
-                                let cur = crate::components::gizmo::rotated_axis_dist(
-                                    pos,
-                                    drag.anchor_center,
-                                    drag.start_rot,
-                                    axis == 1,
-                                )
-                                .max(4.0);
+                                // Default: sisi berlawanan tetap diam (anchor di sisi lawan).
+                                // Tahan Ctrl / Shift untuk menarik simetris dari tengah; Alt untuk bypass snap.
+                                let symmetric = ui.input(|i| {
+                                    i.modifiers.ctrl
+                                        || i.modifiers.command
+                                        || i.modifiers.shift
+                                });
+                                let bypass_snap = ui.input(|i| i.modifiers.alt);
+                                drag.snap_x_guide = None;
+                                drag.snap_y_guide = None;
+                                let rad = drag.start_rot.to_radians();
+                                let (cos_r, sin_r) = (rad.cos(), rad.sin());
+                                let (ux, uy) = if axis == 1 {
+                                    (cos_r, sin_r)
+                                } else {
+                                    (-sin_r, cos_r)
+                                };
+                                let mut proj = (pos.x - drag.anchor_center.x) * ux
+                                    + (pos.y - drag.anchor_center.y) * uy;
+                                if workspace.snap_enabled && !bypass_snap && drag.start_rot.abs() < 0.5 {
+                                    let threshold = (8.0 / scale_px.max(0.25)).clamp(4.0, 14.0);
+                                    let (txs, tys) = collect_forma_snap_targets(
+                                        pw as f32,
+                                        ph as f32,
+                                        scale_px,
+                                        &bboxes,
+                                        &[sid],
+                                    );
+                                    let s_px = scale_px.max(0.01);
+                                    if axis == 1 {
+                                        let raw_edge_x = drag.start_x + proj / s_px;
+                                        if let Some(tx) = snap_coord_1d(raw_edge_x, &txs, threshold) {
+                                            proj = (tx - drag.start_x) * s_px;
+                                            drag.snap_x_guide = Some(tx);
+                                        }
+                                    } else {
+                                        let raw_edge_y = drag.start_y + proj / s_px;
+                                        if let Some(ty) = snap_coord_1d(raw_edge_y, &tys, threshold) {
+                                            proj = (ty - drag.start_y) * s_px;
+                                            drag.snap_y_guide = Some(ty);
+                                        }
+                                    }
+                                }
+                                let half0 = drag.start_half_screen.max(8.0);
+                                let full0 = half0 * 2.0;
+
                                 let sel_layer = page.children.iter().find(|l| l.id == sid);
                                 let supports_geom_resize = sel_layer.is_some_and(|l| {
                                     matches!(
@@ -1680,8 +1908,29 @@ pub fn show(
                                         drag.start_sy.abs()
                                     }
                                     .max(0.05);
-                                    let new_dim = ((cur * 2.0) / (scale_px.max(0.01) * axis_scale))
-                                        .clamp(16.0, 4000.0);
+                                    let px_to_geo = (scale_px.max(0.01) * axis_scale).max(1e-4);
+                                    let min_screen = 16.0 * px_to_geo;
+                                    let raw_screen_dim = if symmetric {
+                                        (proj * edge_sign * 2.0).max(min_screen)
+                                    } else {
+                                        let opp = -edge_sign * half0;
+                                        ((proj - opp) * edge_sign).max(min_screen)
+                                    };
+                                    let new_dim = (raw_screen_dim / px_to_geo).clamp(16.0, 4000.0);
+                                    let actual_screen_dim = new_dim * px_to_geo;
+                                    let (new_x, new_y) = if symmetric {
+                                        (drag.start_x, drag.start_y)
+                                    } else {
+                                        let delta_screen = actual_screen_dim - full0;
+                                        let delta_canvas =
+                                            (delta_screen / scale_px.max(0.01)) * 0.5 * edge_sign;
+                                        (
+                                            drag.start_x + delta_canvas * ux,
+                                            drag.start_y + delta_canvas * uy,
+                                        )
+                                    };
+                                    actions.move_layer_pos = Some((sid, new_x, new_y));
+                                    let sym_tag = if symmetric { " (simetris)" } else { "" };
                                     if axis == 1 {
                                         let cur_h = sel_layer.and_then(|l| l.placement.height);
                                         let h_arg = if sel_layer
@@ -1698,7 +1947,7 @@ pub fn show(
                                                 srect.center().x,
                                                 (srect.bottom() + 20.0).min(viewport_rect.bottom() - 14.0),
                                             ),
-                                            format!("W: {:.0} px", new_dim),
+                                            format!("W: {:.0} px{sym_tag}", new_dim),
                                         ));
                                     } else {
                                         let cur_w = sel_layer.and_then(|l| l.placement.width);
@@ -1716,23 +1965,47 @@ pub fn show(
                                                 srect.center().x,
                                                 (srect.bottom() + 20.0).min(viewport_rect.bottom() - 14.0),
                                             ),
-                                            format!("H: {:.0} px", new_dim),
+                                            format!("H: {:.0} px{sym_tag}", new_dim),
                                         ));
                                     }
                                 } else {
-                                    let ratio = (cur / drag.start_dist).clamp(0.1, 8.0);
+                                    let raw_screen_dim = if symmetric {
+                                        (proj * edge_sign * 2.0).max(8.0)
+                                    } else {
+                                        let opp = -edge_sign * half0;
+                                        ((proj - opp) * edge_sign).max(8.0)
+                                    };
+                                    let ratio = (raw_screen_dim / full0).clamp(0.1, 8.0);
+                                    let actual_screen_dim = full0 * ratio;
+                                    let (new_x, new_y) = if symmetric {
+                                        (drag.start_x, drag.start_y)
+                                    } else {
+                                        let delta_screen = actual_screen_dim - full0;
+                                        let delta_canvas =
+                                            (delta_screen / scale_px.max(0.01)) * 0.5 * edge_sign;
+                                        (
+                                            drag.start_x + delta_canvas * ux,
+                                            drag.start_y + delta_canvas * uy,
+                                        )
+                                    };
+                                    actions.move_layer_pos = Some((sid, new_x, new_y));
                                     let (nsx, nsy) = if axis == 1 {
                                         (drag.start_sx * ratio, drag.start_sy)
                                     } else {
                                         (drag.start_sx, drag.start_sy * ratio)
                                     };
                                     actions.resize_layer = Some((sid, nsx, nsy));
+                                    let sym_tag = if symmetric { " (simetris)" } else { "" };
                                     hud_badge = Some((
                                         Pos2::new(
                                             srect.center().x,
                                             (srect.bottom() + 20.0).min(viewport_rect.bottom() - 14.0),
                                         ),
-                                        format!("{:.0}% × {:.0}%", nsx.abs() * 100.0, nsy.abs() * 100.0),
+                                        format!(
+                                            "{:.0}% × {:.0}%{sym_tag}",
+                                            nsx.abs() * 100.0,
+                                            nsy.abs() * 100.0
+                                        ),
                                     ));
                                 }
                             }
@@ -1778,6 +2051,8 @@ pub fn show(
                             marquee_cur: None,
                             is_resize: false,
                             resize_axis: 0,
+                                resize_edge_sign: 0.0,
+                                start_half_screen: 0.0,
                             is_rotate: false,
                             start_x: ucx,
                             start_y: ucy,
@@ -1804,6 +2079,8 @@ pub fn show(
                         marquee_cur: None,
                         is_resize: false,
                         resize_axis: 0,
+                                resize_edge_sign: 0.0,
+                                start_half_screen: 0.0,
                         is_rotate: false,
                         start_x: px,
                         start_y: py,
@@ -2136,8 +2413,8 @@ pub fn show(
             drag = FormaDragState::default();
         }
 
-        // Gambar garis bantu Smart Snap saat menggeser layer tunggal maupun multi-seleksi
-        if (drag.layer_id.is_some() || drag.is_multi) && !drag.is_resize && !drag.is_rotate {
+        // Gambar garis bantu Smart Snap saat menggeser maupun melebarkan layer tunggal & multi-seleksi
+        if (drag.layer_id.is_some() || drag.is_multi) && !drag.is_rotate {
             let guide_stroke = Stroke::new(1.0, theme::FORMA_INK);
             if let Some(gx) = drag.snap_x_guide {
                 let sx = canvas_rect.center().x + gx * scale_px;

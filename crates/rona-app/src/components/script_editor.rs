@@ -71,9 +71,22 @@ const BUILTINS: &[(&str, &str, &str)] = &[
 ];
 
 const SAMPLE_SCRIPT: &str = r#"// fn init() berjalan sekali saat dokumen dibuka:
-// permanen mengubah data dokumen & mendaftarkan skema input.
+// permanen mengatur paket, kanvas, node awal, & skema input.
 fn init() {
-    rona.input("title").define({
+    rona.package.set({
+        name: "Template Promo",
+        author: "Rona",
+        category: "Social",
+        targets: ["forma", "reel"]
+    })
+
+    rona.doc.set({
+        width: 1080,
+        height: 1920,
+        fps: 30
+    })
+
+    rona.input.add("title", {
         label: "Judul Utama",
         type: "text",
         default: "Halo Rona",
@@ -83,8 +96,9 @@ fn init() {
 
 // fn render() berjalan otomatis setiap evaluasi / frame secara dinamis.
 fn render() {
-    var semua = rona.node()
-    print("Total node:", len(semua))
+    var semua = rona.node.list()
+    var aset = rona.asset.list()
+    print("Node:", len(semua), "| Aset:", len(aset))
 
     var judul = rona.input("title").value
     if (judul != null) {
@@ -94,7 +108,7 @@ fn render() {
     // Contoh posisi relatif antar node:
     // var a = rona.node("node_a")
     // if (a != null) {
-    //     rona.set("node_b", { placement: { y: a.placement.y + 50 } })
+    //     rona.node("node_b").set({ x: a.x, y: a.y + 80 })
     // }
 
     var geser = ease(progress, "ease_out_back") * 120
@@ -347,7 +361,7 @@ fn current_prefix_bounds(text: &str, cursor_char_idx: usize) -> (usize, usize, S
     let mut start_char = clamped;
     while start_char > 0 {
         let ch = char_indices[start_char - 1].1;
-        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
             start_char -= 1;
         } else {
             break;
@@ -400,21 +414,336 @@ fn collect_node_names(node: &rona_core::Rona, out: &mut Vec<String>) {
 }
 
 
-/// Mendeteksi apakah kursor sedang berada di posisi key dalam objek literal `{ ... }`
-/// milik `rona.set(...)` atau `rona.add(...)`, lalu mengembalikan path skema aktif
-/// (`""`, `"style"`, `"placement"`, `"body"`, `"timing"`, `"anim"`).
-fn detect_object_literal_path(before: &str) -> Option<String> {
-    let trimmed = before.trim_end();
-    // Hanya aktif jika berada tepat setelah `{` atau `,` (posisi key, bukan setelah `:`)
-    if !(trimmed.ends_with('{') || trimmed.ends_with(',')) {
+/// Cek apakah posisi byte `before.len()` berada di dalam komentar `//` atau `/* ... */`.
+fn is_inside_comment(before: &str) -> bool {
+    let bytes = before.as_bytes();
+    let mut i = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut in_block_comment = false;
+    let mut in_line_comment = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    in_line_comment || in_block_comment
+}
+
+/// Jika `before` berakhir di dalam string literal yang belum ditutup, kembalikan
+/// indeks byte karakter kutip pembukanya (`"` atau `'`).
+fn open_string_quote_pos(before: &str) -> Option<usize> {
+    let bytes = before.as_bytes();
+    let mut i = 0usize;
+    let mut in_quote: Option<(u8, usize)> = None;
+    let mut in_block_comment = false;
+    let mut in_line_comment = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some((q, _)) = in_quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_quote = Some((b, i));
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    in_quote.map(|(_, pos)| pos)
+}
+
+/// Deteksi fungsi top-level yang melingkupi kursor (`Some("init")` atau `Some("render")`).
+fn detect_enclosing_fn(before: &str) -> Option<&'static str> {
+    let bytes = before.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut current_fn: Option<&'static str> = None;
+    let mut in_quote: Option<u8> = None;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'{' {
+            if depth == 0 {
+                let header = before[..i].trim_end();
+                if let Some(paren_pos) = header.rfind('(') {
+                    let fn_sig = header[..paren_pos].trim_end();
+                    if fn_sig.ends_with("fn init") {
+                        current_fn = Some("init");
+                    } else if fn_sig.ends_with("fn render") {
+                        current_fn = Some("render");
+                    } else {
+                        current_fn = None;
+                    }
+                }
+            }
+            depth += 1;
+        } else if b == b'}' {
+            depth -= 1;
+            if depth <= 0 {
+                depth = 0;
+                current_fn = None;
+            }
+        }
+        i += 1;
+    }
+    if depth > 0 {
+        current_fn
+    } else {
+        None
+    }
+}
+
+/// Ekstrak nama token kanonik dari `CompletionItem` untuk deteksi exact-match.
+fn canonical_completion_token(item: &CompletionItem) -> &str {
+    let base = item
+        .label
+        .split('(')
+        .next()
+        .unwrap_or(&item.label)
+        .split(' ')
+        .next()
+        .unwrap_or(&item.label);
+    base.rsplit('.').next().unwrap_or(base)
+}
+
+/// Auto-hide popup jika user sudah selesai mengetik token yang cocok persis
+/// (mis. `rona.input("k").value`, `type: "text"`, `rona.doc.width`), kecuali jika
+/// dipicu manual dengan `Ctrl+Space`.
+fn finalize_completions(
+    items: Vec<CompletionItem>,
+    prefix: &str,
+    force_show: bool,
+) -> Vec<CompletionItem> {
+    if force_show || items.is_empty() || prefix.is_empty() {
+        return items;
+    }
+    let last_seg = prefix.rsplit('.').next().unwrap_or(prefix);
+    if last_seg.is_empty() {
+        return items;
+    }
+    if items.len() == 1 {
+        let tok = canonical_completion_token(&items[0]);
+        if tok.eq_ignore_ascii_case(last_seg) || items[0].label.eq_ignore_ascii_case(prefix) {
+            return Vec::new();
+        }
+    }
+    items
+}
+
+/// Jenis objek literal yang sedang diisi key-nya oleh kursor.
+enum ObjectContext<'a> {
+    PackageSet(&'a str),
+    DocSet(&'a str),
+    InputDefine(&'a str),
+    SpanStyle(&'a str),
+    NodeProps { path: String, body: &'a str },
+}
+
+/// Temukan nama callee yang membungkus `(` pembuka terdekat di `pre` (sebelum `{`).
+fn find_enclosing_callee(pre: &str) -> Option<&str> {
+    let bytes = pre.as_bytes();
+    let mut j = bytes.len();
+    let mut depth = 0i32;
+    let mut in_quote: Option<u8> = None;
+    while j > 0 {
+        j -= 1;
+        let c = bytes[j];
+        if let Some(q) = in_quote {
+            if c == q && (j == 0 || bytes[j - 1] != b'\\') {
+                in_quote = None;
+            }
+            continue;
+        }
+        if c == b'"' || c == b'\'' {
+            in_quote = Some(c);
+            continue;
+        }
+        if c == b')' {
+            depth += 1;
+        } else if c == b'(' {
+            if depth == 0 {
+                return Some(pre[..j].trim_end());
+            }
+            depth -= 1;
+        } else if depth == 0 && (c == b';' || c == b'}') {
+            return None;
+        }
+    }
+    None
+}
+
+/// Cek apakah `callee` adalah pemanggilan method pada handle node (`rona.node(...).set`,
+/// `rona.node.add`, atau rantai `.add` / `.set`).
+fn is_node_props_callee(callee: &str) -> bool {
+    callee.ends_with("rona.node.add")
+        || (callee.ends_with(".set")
+            && !callee.ends_with("rona.doc.set")
+            && !callee.ends_with("rona.package.set")
+            && !callee.contains("rona.input("))
+        || (callee.ends_with(".add") && !callee.ends_with("rona.input.add"))
+}
+
+/// Deteksi konteks objek literal `{ ... }` yang sedang diedit kursor (posisi key).
+fn detect_object_context(before: &str) -> Option<ObjectContext<'_>> {
+    // Jangan munculkan saran key jika baru saja mengetik `:` (sedang menunggu value)
+    let before_trim = before.trim_end();
+    if before_trim.ends_with(':') {
         return None;
     }
+
     let bytes = before.as_bytes();
-    let mut stack: Vec<String> = Vec::new();
+    #[derive(Clone)]
+    enum Frame {
+        Block,
+        PackageSet(usize),
+        DocSet(usize),
+        InputDefine(usize),
+        SpanStyle(usize),
+        NodeRoot(usize),
+        NodeNested(String, usize),
+    }
+
+    let mut stack: Vec<Frame> = Vec::new();
     let mut in_str: Option<u8> = None;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
         if let Some(q) = in_str {
             if b == b'\\' && i + 1 < bytes.len() {
                 i += 2;
@@ -426,75 +755,118 @@ fn detect_object_literal_path(before: &str) -> Option<String> {
             i += 1;
             continue;
         }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            in_block_comment = true;
+            i += 2;
+            continue;
+        }
         if b == b'"' || b == b'\'' {
             in_str = Some(b);
             i += 1;
             continue;
         }
         if b == b'{' {
-            // Cek apakah sebelum `{` ada `key:` (nested map) atau argumen langsung dari `rona.set(` / `rona.add(`
             let pre = before[..i].trim_end();
             if let Some(before_colon) = pre.strip_suffix(':') {
-                if !stack.is_empty() && !stack.iter().any(|s| s == "__block__") {
+                let is_node_stack = matches!(
+                    stack.last(),
+                    Some(Frame::NodeRoot(_) | Frame::NodeNested(_, _))
+                );
+                if is_node_stack {
                     let key_part = before_colon.trim_end();
                     let k_start = key_part
                         .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                         .map(|p| p + 1)
                         .unwrap_or(0);
-                    let key_name = &key_part[k_start..];
-                    stack.push(key_name.to_string());
+                    let key_name = key_part[k_start..].to_string();
+                    stack.push(Frame::NodeNested(key_name, i + 1));
                 } else {
-                    stack.push("__block__".to_string());
+                    stack.push(Frame::Block);
                 }
-            } else if pre.ends_with(',') || pre.ends_with('(') {
-                // Temukan `(` pembuka terdekat untuk argumen ini tanpa melewati `;` atau `}`
-                let mut depth = 0i32;
-                let mut is_rona_call = false;
-                let pre_bytes = pre.as_bytes();
-                let mut j = pre_bytes.len();
-                while j > 0 {
-                    j -= 1;
-                    let c = pre_bytes[j];
-                    if c == b')' {
-                        depth += 1;
-                    } else if c == b'(' {
-                        if depth == 0 {
-                            let callee = pre[..j].trim_end();
-                            is_rona_call =
-                                callee.ends_with("rona.set") || callee.ends_with("rona.add");
-                            break;
-                        }
-                        depth -= 1;
-                    } else if depth == 0 && (c == b';' || c == b'}') {
-                        break;
+            } else if pre.ends_with('(') || pre.ends_with(',') {
+                if let Some(callee) = find_enclosing_callee(pre) {
+                    if callee.ends_with("rona.package.set") {
+                        stack.push(Frame::PackageSet(i + 1));
+                    } else if callee.ends_with("rona.doc.set") {
+                        stack.push(Frame::DocSet(i + 1));
+                    } else if callee.ends_with("rona.input.add")
+                        || (callee.ends_with(".set") && callee.contains("rona.input("))
+                    {
+                        stack.push(Frame::InputDefine(i + 1));
+                    } else if callee.ends_with("span") {
+                        stack.push(Frame::SpanStyle(i + 1));
+                    } else if is_node_props_callee(callee) {
+                        stack.push(Frame::NodeRoot(i + 1));
+                    } else {
+                        stack.push(Frame::Block);
                     }
-                }
-                if is_rona_call {
-                    stack.push(String::new());
                 } else {
-                    stack.push("__block__".to_string());
+                    stack.push(Frame::Block);
                 }
             } else {
-                stack.push("__block__".to_string());
+                stack.push(Frame::Block);
             }
         } else if b == b'}' {
             stack.pop();
         }
         i += 1;
     }
-    if stack.is_empty() || stack.iter().any(|s| s == "__block__") {
+
+    if in_str.is_some() {
         return None;
     }
-    let path_parts: Vec<&str> = stack
-        .iter()
-        .map(String::as_str)
-        .filter(|s| !s.is_empty())
-        .collect();
-    Some(path_parts.join("."))
+
+    // Pastikan kita berada di posisi key (setelah `{`, `,`, atau baris baru di dalam objek), bukan setelah value tanpa koma
+    let body_start = match stack.last()? {
+        Frame::Block => return None,
+        Frame::PackageSet(s)
+        | Frame::DocSet(s)
+        | Frame::InputDefine(s)
+        | Frame::SpanStyle(s)
+        | Frame::NodeRoot(s)
+        | Frame::NodeNested(_, s) => *s,
+    };
+    let body = &before[body_start..];
+    let body_trim = body.trim_end();
+    let expecting_key = body_trim.is_empty()
+        || body_trim.ends_with(',')
+        || body.ends_with('\n')
+        || body.ends_with("\n    ")
+        || body.ends_with("\n        ");
+    if !expecting_key {
+        return None;
+    }
+
+    match stack.last()? {
+        Frame::PackageSet(_) => Some(ObjectContext::PackageSet(body)),
+        Frame::DocSet(_) => Some(ObjectContext::DocSet(body)),
+        Frame::InputDefine(_) => Some(ObjectContext::InputDefine(body)),
+        Frame::SpanStyle(_) => Some(ObjectContext::SpanStyle(body)),
+        Frame::NodeRoot(_) | Frame::NodeNested(_, _) => {
+            let mut parts: Vec<&str> = Vec::new();
+            for fr in stack.iter().rev() {
+                match fr {
+                    Frame::NodeNested(k, _) => parts.push(k.as_str()),
+                    Frame::NodeRoot(_) => break,
+                    _ => break,
+                }
+            }
+            parts.reverse();
+            Some(ObjectContext::NodeProps {
+                path: parts.join("."),
+                body,
+            })
+        }
+        Frame::Block => None,
+    }
 }
 
-/// Ekstrak seluruh key yang dideklarasikan lewat `rona.input("key", ...)` atau `rona.input('key', ...)`
-/// langsung dari teks skrip saat ini agar langsung muncul di autocomplete `fn main()`.
+/// Ekstrak seluruh key yang dideklarasikan lewat `rona.input("key")` di teks skrip.
 fn collect_script_input_keys(text: &str) -> Vec<String> {
     let mut keys = Vec::new();
     let bytes = text.as_bytes();
@@ -503,8 +875,8 @@ fn collect_script_input_keys(text: &str) -> Vec<String> {
     while i + needle.len() < bytes.len() {
         if &bytes[i..i + needle.len()] == needle {
             let mut j = i + needle.len();
-            if j < bytes.len() && bytes[j] == b's' {
-                j += 1;
+            if j + 4 <= bytes.len() && &bytes[j..j + 4] == b".add" {
+                j += 4;
             }
             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                 j += 1;
@@ -537,113 +909,948 @@ fn collect_script_input_keys(text: &str) -> Vec<String> {
     keys
 }
 
-/// Cek apakah kursor berada di dalam string argumen pertama `rona.input("...|` atau `rona.input('...|`.
-fn is_inside_rona_input_key_arg(before: &str) -> bool {
-    let trim = before.trim_end_matches(|c: char| c != '"' && c != '\'');
-    if !(before.ends_with('"') || before.ends_with('\'')) {
-        return false;
-    }
-    let without_quote = &trim[..trim.len().saturating_sub(1)];
-    let before_paren = without_quote.trim_end();
-    if let Some(rest) = before_paren.strip_suffix('(') {
-        let fn_name = rest.trim_end();
-        return fn_name.ends_with("rona.input") || fn_name.ends_with("rona.inputs");
-    }
-    false
+/// Tipe ekspresi dinamis hasil inferensi statis dari kode skrip Rona DSL.
+/// Digunakan sebagai satu pintu tunggal autocomplete akses `.` sehingga tidak pernah
+/// memberi saran palsu untuk variabel, handle, map literal, list, atau nilai primitif.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ExprType {
+    RonaRoot,
+    Package,
+    Doc,
+    NodeNs,
+    InputNs,
+    AssetNs,
+    NodeHandle,
+    NodeSchemaPath(String),
+    InputHandle,
+    AssetInfo,
+    InputListMap,
+    ListOf(Box<ExprType>),
+    ObjectKeys(Vec<String>),
+    Primitive,
+    Unknown,
 }
 
-/// Cek apakah kursor berada tepat setelah `rona.input("key").` (untuk menyarankan `.value`, `.define({...})`, dll.).
-fn is_after_rona_input_dot(before: &str) -> bool {
-    let Some(before_dot) = before.strip_suffix('.') else {
-        return false;
-    };
-    let trimmed = before_dot.trim_end();
-    if !trimmed.ends_with(')') {
-        return false;
-    }
-    let Some(pos) = trimmed.rfind("rona.input(") else {
-        return false;
-    };
-    let inside = &trimmed[pos + "rona.input(".len()..trimmed.len() - 1];
-    !inside.contains(')') && !inside.trim().is_empty()
-}
-
-/// Cek apakah kursor berada di dalam objek spesifikasi `rona.input("key").define({ ... })`
-/// atau `rona.input("key", { ... })` dan kembalikan potongan isi objek sebelum kursor.
-fn detect_rona_input_spec_body(before: &str) -> Option<&str> {
-    let tail = if let Some(def_pos) = before.rfind(".define(") {
-        let before_def = &before[..def_pos];
-        if before_def.contains("rona.input(") {
-            &before[def_pos + ".define(".len()..]
-        } else {
-            return None;
+/// Ekstrak nama-nama node yang baru dibuat lewat `rona.node.add(..., { name: "..." })`
+/// atau `.add(..., { name: "..." })` di dalam teks skrip agar dinamis muncul di `rona.node("...")`.
+fn extract_script_created_node_names(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 5 < bytes.len() {
+        if bytes[i..].starts_with(b"name:") || bytes[i..].starts_with(b"name :") {
+            let prev_ok = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if prev_ok {
+                let mut j = i + 4;
+                while j < bytes.len() && (bytes[j].is_ascii_whitespace() || bytes[j] == b':') {
+                    j += 1;
+                }
+                if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                    let q = bytes[j];
+                    j += 1;
+                    let start = j;
+                    while j < bytes.len() && bytes[j] != q {
+                        if bytes[j] == b'\\' {
+                            j += 1;
+                        }
+                        j += 1;
+                    }
+                    if j < bytes.len() {
+                        let nm = text[start..j].trim();
+                        if !nm.is_empty() && !out.iter().any(|x| x == nm) {
+                            out.push(nm.to_string());
+                        }
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
         }
-    } else if let Some(pos) = before.rfind("rona.input(") {
-        &before[pos + "rona.input(".len()..]
-    } else {
-        return None;
-    };
+        i += 1;
+    }
+    out
+}
 
-    let mut paren_depth: i32 = 1;
-    let mut brace_depth: i32 = 0;
-    let mut brace_start: Option<usize> = None;
-    let mut in_quote: Option<u8> = None;
-    let bytes = tail.as_bytes();
+/// Ekstrak key level-atas dari objek literal `{ a: 1, b: "x" }`.
+fn extract_object_literal_keys(expr: &str) -> Option<Vec<String>> {
+    let t = expr.trim();
+    if !(t.starts_with('{') && t.ends_with('}')) {
+        return None;
+    }
+    let inner = &t[1..t.len() - 1];
+    let bytes = inner.as_bytes();
+    let mut keys = Vec::new();
+    let mut depth = 0i32;
+    let mut in_str: Option<u8> = None;
+    let mut seg_start = 0usize;
     let mut i = 0usize;
+    let push_seg = |seg: &str, out: &mut Vec<String>| {
+        if let Some((k, _)) = seg.split_once(':') {
+            let key = k.trim().trim_matches('"').trim_matches('\'');
+            if !key.is_empty()
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !out.iter().any(|x| x == key)
+            {
+                out.push(key.to_string());
+            }
+        }
+    };
     while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = in_quote {
-            if b == b'\\' {
+        let c = bytes[i];
+        if let Some(q) = in_str {
+            if c == b'\\' {
                 i += 2;
                 continue;
             }
-            if b == q {
-                in_quote = None;
+            if c == q {
+                in_str = None;
             }
             i += 1;
             continue;
         }
-        if b == b'"' || b == b'\'' {
-            in_quote = Some(b);
-        } else if b == b'(' {
-            paren_depth += 1;
-        } else if b == b')' {
-            paren_depth -= 1;
-            if paren_depth <= 0 {
-                return None;
+        match c {
+            b'"' | b'\'' => in_str = Some(c),
+            b'{' | b'(' | b'[' => depth += 1,
+            b'}' | b')' | b']' => depth -= 1,
+            b',' | b'\n' if depth == 0 => {
+                push_seg(&inner[seg_start..i], &mut keys);
+                seg_start = i + 1;
             }
-        } else if b == b'{' && paren_depth == 1 {
-            brace_depth += 1;
-            if brace_depth == 1 && brace_start.is_none() {
-                brace_start = Some(i + 1);
-            }
-        } else if b == b'}' && paren_depth == 1 {
-            brace_depth -= 1;
+            _ => {}
         }
         i += 1;
     }
-    if paren_depth == 1 && brace_depth == 1 && in_quote.is_none() {
-        brace_start.map(|s| &tail[s..])
+    if seg_start < inner.len() {
+        push_seg(&inner[seg_start..], &mut keys);
+    }
+    Some(keys)
+}
+
+/// Memecah rantai ekspresi member/call/index dari kiri ke kanan (menghormati `()`, `[]`, `{}`).
+enum ChainStep<'a> {
+    Ident(&'a str),
+    Call(&'a str),
+    Index,
+}
+
+fn parse_expr_chain(expr: &str) -> Option<Vec<ChainStep<'_>>> {
+    let s = expr.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut steps = Vec::new();
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let c = bytes[i];
+        if c == b'.' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if start == i {
+                return None;
+            }
+            steps.push(ChainStep::Ident(&s[start..i]));
+        } else if c == b'(' || c == b'[' {
+            let open = c;
+            let close = if c == b'(' { b')' } else { b']' };
+            let inner_start = i + 1;
+            let mut depth = 1i32;
+            let mut in_str: Option<u8> = None;
+            i += 1;
+            while i < bytes.len() && depth > 0 {
+                let ch = bytes[i];
+                if let Some(q) = in_str {
+                    if ch == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if ch == q {
+                        in_str = None;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if ch == b'"' || ch == b'\'' {
+                    in_str = Some(ch);
+                } else if ch == open {
+                    depth += 1;
+                } else if ch == close {
+                    depth -= 1;
+                }
+                i += 1;
+            }
+            if depth != 0 {
+                return None;
+            }
+            if open == b'(' {
+                steps.push(ChainStep::Call(s[inner_start..i - 1].trim()));
+            } else {
+                steps.push(ChainStep::Index);
+            }
+        } else if steps.is_empty() && (c.is_ascii_alphabetic() || c == b'_') {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            steps.push(ChainStep::Ident(&s[start..i]));
+        } else {
+            return None;
+        }
+    }
+    if steps.is_empty() {
+        None
+    } else {
+        Some(steps)
+    }
+}
+
+/// Inferensi tipe ekspresi Rona DSL secara dinamis berdasarkan `env` variabel yang terlihat.
+fn infer_expr_type(expr: &str, env: &std::collections::HashMap<String, ExprType>) -> ExprType {
+    let t = expr.trim();
+    if t.is_empty() {
+        return ExprType::Unknown;
+    }
+    // Literal primitif (string, angka, boolean, null)
+    if (t.starts_with('"') && t.ends_with('"'))
+        || (t.starts_with('\'') && t.ends_with('\''))
+        || t == "true"
+        || t == "false"
+        || t == "null"
+        || t.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit() || (c == '-' && t.len() > 1))
+    {
+        return ExprType::Primitive;
+    }
+    if let Some(keys) = extract_object_literal_keys(t) {
+        return ExprType::ObjectKeys(keys);
+    }
+    if t.starts_with('[') && t.ends_with(']') {
+        return ExprType::ListOf(Box::new(ExprType::Unknown));
+    }
+
+    let Some(steps) = parse_expr_chain(t) else {
+        return ExprType::Unknown;
+    };
+
+    let mut cur = match steps.first() {
+        Some(ChainStep::Ident("rona")) => ExprType::RonaRoot,
+        Some(ChainStep::Ident(name)) => {
+            if let Some(ty) = env.get(*name) {
+                ty.clone()
+            } else if matches!(*name, "t" | "duration" | "progress" | "pi") {
+                ExprType::Primitive
+            } else {
+                ExprType::Unknown
+            }
+        }
+        _ => return ExprType::Unknown,
+    };
+
+    let mut idx = 1usize;
+    while idx < steps.len() {
+        match &steps[idx] {
+            ChainStep::Ident(member) => {
+                // Cek apakah member ini langsung dipanggil sebagai method `.member(...)`
+                let next_call = match steps.get(idx + 1) {
+                    Some(ChainStep::Call(arg)) => Some(*arg),
+                    _ => None,
+                };
+                if let Some(_arg) = next_call {
+                    cur = match (&cur, *member) {
+                        (ExprType::RonaRoot, "node") => ExprType::NodeHandle,
+                        (ExprType::RonaRoot, "input") => ExprType::InputHandle,
+                        (ExprType::RonaRoot, "asset") => ExprType::AssetInfo,
+                        (ExprType::Package, "set") => ExprType::Package,
+                        (ExprType::Doc, "set") => ExprType::Doc,
+                        (ExprType::NodeNs, "add") => ExprType::NodeHandle,
+                        (ExprType::NodeNs, "list") => ExprType::ListOf(Box::new(ExprType::NodeHandle)),
+                        (ExprType::InputNs, "add") => ExprType::InputHandle,
+                        (ExprType::InputNs, "list") => ExprType::InputListMap,
+                        (ExprType::AssetNs, "list") => ExprType::ListOf(Box::new(ExprType::AssetInfo)),
+                        (ExprType::NodeHandle, "set") | (ExprType::NodeHandle, "add") => {
+                            ExprType::NodeHandle
+                        }
+                        (ExprType::NodeHandle, "remove") => ExprType::Primitive,
+                        (ExprType::InputHandle, "set") => ExprType::InputHandle,
+                        (ExprType::InputHandle, "remove") => ExprType::Primitive,
+                        _ => ExprType::Unknown,
+                    };
+                    idx += 2;
+                    continue;
+                }
+                // Akses properti biasa `.member`
+                cur = match (&cur, *member) {
+                    (ExprType::RonaRoot, "package") => ExprType::Package,
+                    (ExprType::RonaRoot, "doc") => ExprType::Doc,
+                    (ExprType::RonaRoot, "node") => ExprType::NodeNs,
+                    (ExprType::RonaRoot, "input") => ExprType::InputNs,
+                    (ExprType::RonaRoot, "asset") => ExprType::AssetNs,
+                    (ExprType::Package, "tags" | "targets") => {
+                        ExprType::ListOf(Box::new(ExprType::Primitive))
+                    }
+                    (ExprType::Package, _)
+                    | (ExprType::Doc, _)
+                    | (ExprType::InputHandle, _)
+                    | (ExprType::AssetInfo, _)
+                    | (ExprType::InputListMap, _) => ExprType::Primitive,
+                    (ExprType::NodeHandle, "children") => {
+                        ExprType::ListOf(Box::new(ExprType::NodeHandle))
+                    }
+                    (ExprType::NodeHandle, m) => {
+                        let sub = rona_core::script_schema_fields_at(m);
+                        if !sub.is_empty() {
+                            ExprType::NodeSchemaPath((*m).to_string())
+                        } else {
+                            ExprType::Primitive
+                        }
+                    }
+                    (ExprType::NodeSchemaPath(path), m) => {
+                        let next_path = format!("{path}.{m}");
+                        let sub = rona_core::script_schema_fields_at(&next_path);
+                        if !sub.is_empty() {
+                            ExprType::NodeSchemaPath(next_path)
+                        } else {
+                            ExprType::Primitive
+                        }
+                    }
+                    _ => ExprType::Unknown,
+                };
+                idx += 1;
+            }
+            ChainStep::Call(_) => {
+                // Pemanggilan fungsi biasa `foo(...)` bukan method
+                cur = match cur {
+                    ExprType::NodeNs => ExprType::NodeHandle,
+                    ExprType::InputNs => ExprType::InputHandle,
+                    ExprType::AssetNs => ExprType::AssetInfo,
+                    _ => ExprType::Unknown,
+                };
+                idx += 1;
+            }
+            ChainStep::Index => {
+                cur = match cur {
+                    ExprType::ListOf(inner) => *inner,
+                    _ => ExprType::Unknown,
+                };
+                idx += 1;
+            }
+        }
+    }
+    cur
+}
+
+/// Memindai seluruh variabel lokal (`var x = ...`), loop (`for (var n in ...)`),
+/// serta parameter fungsi yang melingkupi posisi kursor untuk inferensi tipe dinamis.
+fn infer_script_env(before: &str) -> (std::collections::HashMap<String, ExprType>, Vec<String>) {
+    let mut env = std::collections::HashMap::new();
+    let mut fn_params = Vec::new();
+    let lines: Vec<&str> = before.lines().collect();
+    for line in &lines {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("var ") {
+            if let Some((lhs, rhs)) = rest.split_once('=') {
+                let name = lhs.trim();
+                if !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    let ty = infer_expr_type(rhs.trim_end_matches(';').trim(), &env);
+                    env.insert(name.to_string(), ty);
+                }
+            }
+        } else if let Some(rest) = t.strip_prefix("for") {
+            let r = rest.trim_start();
+            if let Some(inner) = r.strip_prefix('(') {
+                if let Some((hdr, _)) = inner.split_once(')') {
+                    if let Some((var_part, iter_part)) = hdr.split_once(" in ") {
+                        let vname = var_part.trim().strip_prefix("var ").unwrap_or(var_part.trim()).trim();
+                        if !vname.is_empty()
+                            && vname
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        {
+                            let iter_ty = infer_expr_type(iter_part.trim(), &env);
+                            let elem_ty = match iter_ty {
+                                ExprType::ListOf(inner_ty) => *inner_ty,
+                                _ => ExprType::Unknown,
+                            };
+                            env.insert(vname.to_string(), elem_ty);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Ekstrak parameter dari fungsi `fn foo(a, b) {` terakhir yang masih terbuka di `before`
+    if let Some(fn_pos) = before.rfind("fn ") {
+        let after_fn = &before[fn_pos + 3..];
+        if let Some(open_p) = after_fn.find('(') {
+            if let Some(close_p) = after_fn[open_p + 1..].find(')') {
+                let params_str = &after_fn[open_p + 1..open_p + 1 + close_p];
+                let after_close = &after_fn[open_p + 1 + close_p + 1..];
+                // Pastikan kurung kurawal fungsi masih terbuka (kursor di dalam tubuh fungsi)
+                let opens = after_close.bytes().filter(|&b| b == b'{').count();
+                let closes = after_close.bytes().filter(|&b| b == b'}').count();
+                if opens > closes {
+                    for p in params_str.split(',') {
+                        let pname = p.trim();
+                        if !pname.is_empty()
+                            && pname
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        {
+                            fn_params.push(pname.to_string());
+                            env.entry(pname.to_string()).or_insert(ExprType::Unknown);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (env, fn_params)
+}
+
+/// Mengekstrak teks ekspresi lengkap tepat di sebelah kiri tanda `.` terakhir pada `before`.
+/// Mengembalikan `None` jika `before` tidak diakhiri `.` atau jika `.` adalah bagian dari angka desimal (`0.5`).
+fn extract_dot_receiver(before: &str) -> Option<&str> {
+    let trimmed = before.strip_suffix('.')?;
+    let t = trimmed.trim_end();
+    if t.is_empty() {
+        return None;
+    }
+    let bytes = t.as_bytes();
+    let last = *bytes.last()?;
+    // Abaikan angka desimal seperti `0.` atau `12.`
+    if last.is_ascii_digit() {
+        let mut k = bytes.len();
+        while k > 0 && bytes[k - 1].is_ascii_digit() {
+            k -= 1;
+        }
+        if k == 0 || !(bytes[k - 1].is_ascii_alphabetic() || bytes[k - 1] == b'_') {
+            return None;
+        }
+    }
+    // Jalan mundur melewati rantai ident / `.` / `(...)` / `[...]`
+    let mut i = bytes.len();
+    let mut paren_depth = 0i32;
+    let mut bracket_depth = 0i32;
+    let mut in_str: Option<u8> = None;
+    while i > 0 {
+        i -= 1;
+        let c = bytes[i];
+        if let Some(q) = in_str {
+            if c == q && (i == 0 || bytes[i - 1] != b'\\') {
+                in_str = None;
+            }
+            continue;
+        }
+        if paren_depth > 0 || bracket_depth > 0 {
+            if c == b'"' || c == b'\'' {
+                in_str = Some(c);
+            } else if c == b')' {
+                paren_depth += 1;
+            } else if c == b'(' {
+                paren_depth -= 1;
+            } else if c == b']' {
+                bracket_depth += 1;
+            } else if c == b'[' {
+                bracket_depth -= 1;
+            }
+            continue;
+        }
+        match c {
+            b')' => paren_depth += 1,
+            b']' => bracket_depth += 1,
+            b'.' | b'_' => {}
+            _ if c.is_ascii_alphanumeric() => {}
+            _ => {
+                i += 1;
+                break;
+            }
+        }
+    }
+    if paren_depth != 0 || bracket_depth != 0 {
+        return None;
+    }
+    let expr = t[i..].trim();
+    if expr.is_empty() {
+        None
+    } else {
+        Some(expr)
+    }
+}
+
+/// Cek apakah kursor sedang mengetik nama deklarasi baru (`var na|`, `fn my_f|`, atau parameter `fn f(a, b|)`).
+fn is_declaration_name_position(before: &str) -> bool {
+    let t = before.trim_end();
+    if t.ends_with("var")
+        && before.ends_with(|c: char| c.is_ascii_whitespace())
+        && (t.len() == 3 || !t.as_bytes()[t.len() - 4].is_ascii_alphanumeric())
+    {
+        return true;
+    }
+    false
+}
+
+/// Menghasilkan daftar completion 100% nyata untuk tipe ekspresi `ty` setelah tanda `.`.
+fn completions_for_expr_type(
+    ty: &ExprType,
+    prefix: &str,
+    before: &str,
+    text: &str,
+    input_keys: &[String],
+) -> Vec<CompletionItem> {
+    let low = prefix.to_ascii_lowercase();
+    let matches_prefix = |lbl: &str| low.is_empty() || lbl.to_ascii_lowercase().starts_with(&low);
+
+    match ty {
+        ExprType::RonaRoot => [
+            (
+                "package",
+                "package.",
+                "A",
+                "Metadata paket/template (.ronapkg): name, author, category, tags, targets, set({...})",
+            ),
+            (
+                "doc",
+                "doc.",
+                "A",
+                "Properti dokumen & kanvas: width, height, fps, duration, title, background, set({...})",
+            ),
+            (
+                "node",
+                "node",
+                "A",
+                "Akses & ubah node: rona.node(\"id\").set({...}), rona.node.add(kind, props), rona.node.list()",
+            ),
+            (
+                "input",
+                "input",
+                "A",
+                "Input dokumen: rona.input.add(\"key\", {...}), rona.input(\"key\").value / .set / .remove, .list()",
+            ),
+            (
+                "asset",
+                "asset",
+                "A",
+                "Aset media proyek (termasuk yang belum jadi node): rona.asset(\"nama\"), rona.asset.list(kind?)",
+            ),
+        ]
+        .iter()
+        .filter(|(lbl, _, _, _)| matches_prefix(lbl))
+        .map(|(lbl, ins, kind, desc)| CompletionItem {
+            label: (*lbl).to_string(),
+            insert: (*ins).to_string(),
+            kind,
+            desc: (*desc).to_string(),
+        })
+        .collect(),
+
+        ExprType::Package => [
+            (
+                "set({ ... })",
+                "set({\n    name: \"$0\",\n    author: \"\",\n    category: \"\",\n    targets: [\"forma\"]\n})",
+                "F",
+                "Atur metadata paket .ronapkg (permanen saat fn init()).",
+            ),
+            ("id", "id", "P", "ID paket saat ini"),
+            ("name", "name", "P", "Nama paket/template"),
+            ("description", "description", "P", "Deskripsi paket"),
+            ("author", "author", "P", "Pembuat / studio paket"),
+            ("category", "category", "P", "Kategori paket"),
+            ("tags", "tags", "P", "Daftar tag paket"),
+            ("targets", "targets", "P", "Target modul (forma, reel, app)"),
+            ("kind", "kind", "P", "Jenis paket (template, element, preset)"),
+            ("schema_version", "schema_version", "P", "Versi skema Rona"),
+        ]
+        .iter()
+        .filter(|(lbl, _, _, _)| matches_prefix(lbl))
+        .map(|(lbl, ins, kind, desc)| CompletionItem {
+            label: (*lbl).to_string(),
+            insert: (*ins).to_string(),
+            kind,
+            desc: (*desc).to_string(),
+        })
+        .collect(),
+
+        ExprType::Doc => [
+            (
+                "set({ ... })",
+                "set({\n    width: $0,\n    height: 1080\n})",
+                "F",
+                "Ubah ukuran kanvas, fps, durasi, judul, atau warna background.",
+            ),
+            ("width", "width", "P", "Lebar kanvas dokumen (px)"),
+            ("height", "height", "P", "Tinggi kanvas dokumen (px)"),
+            ("fps", "fps", "P", "Frame rate dokumen"),
+            ("duration", "duration", "P", "Durasi dokumen (detik)"),
+            ("title", "title", "P", "Judul dokumen"),
+            ("background", "background", "P", "Warna latar belakang kanvas (#RRGGBB)"),
+        ]
+        .iter()
+        .filter(|(lbl, _, _, _)| matches_prefix(lbl))
+        .map(|(lbl, ins, kind, desc)| CompletionItem {
+            label: (*lbl).to_string(),
+            insert: (*ins).to_string(),
+            kind,
+            desc: (*desc).to_string(),
+        })
+        .collect(),
+
+        ExprType::NodeNs => [
+            (
+                "add(kind, props)",
+                "add(\"$0\", {\n    name: \"\",\n    x: 0,\n    y: 0\n})",
+                "F",
+                "Buat node baru di root dokumen dan kembalikan Node Handle (chainable).",
+            ),
+            (
+                "list(kind?)",
+                "list($0)",
+                "F",
+                "Daftar seluruh node dokumen (opsional filter kind, mis. \"text\").",
+            ),
+        ]
+        .iter()
+        .filter(|(lbl, _, _, _)| matches_prefix(lbl))
+        .map(|(lbl, ins, kind, desc)| CompletionItem {
+            label: (*lbl).to_string(),
+            insert: (*ins).to_string(),
+            kind,
+            desc: (*desc).to_string(),
+        })
+        .collect(),
+
+        ExprType::InputNs => [
+            (
+                "add(key, spec)",
+                "add(\"$0\", {\n    label: \"\",\n    type: \"text\",\n    default: \"\"\n})",
+                "F",
+                "Tambahkan / daftarkan skema input dokumen di fn init() (simetris dengan rona.node.add).",
+            ),
+            (
+                "list()",
+                "list()",
+                "F",
+                "Daftar seluruh nilai input dokumen saat ini dalam bentuk map { key: value }.",
+            ),
+        ]
+        .iter()
+        .filter(|(lbl, _, _, _)| matches_prefix(lbl))
+        .map(|(lbl, ins, kind, desc)| CompletionItem {
+            label: (*lbl).to_string(),
+            insert: (*ins).to_string(),
+            kind,
+            desc: (*desc).to_string(),
+        })
+        .collect(),
+
+        ExprType::AssetNs => [(
+            "list(kind?)",
+            "list($0)",
+            "F",
+            "Daftar aset media proyek (termasuk yang belum jadi node; opsional filter kind).",
+        )]
+        .iter()
+        .filter(|(lbl, _, _, _)| matches_prefix(lbl))
+        .map(|(lbl, ins, kind, desc)| CompletionItem {
+            label: (*lbl).to_string(),
+            insert: (*ins).to_string(),
+            kind,
+            desc: (*desc).to_string(),
+        })
+        .collect(),
+
+        ExprType::InputHandle => {
+            let in_init = detect_enclosing_fn(before) == Some("init");
+            let mut rows: Vec<(&str, &str, &'static str, &str)> = vec![
+                (
+                    "value",
+                    "value",
+                    "P",
+                    "Baca nilai aktif input saat ini (atau default jika belum diubah).",
+                ),
+                (
+                    "set({ ... })",
+                    "set({\n    label: \"$0\",\n    type: \"text\",\n    default: \"\"\n})",
+                    "F",
+                    "Ubah spesifikasi/metadata input (label, type, default, group).",
+                ),
+                (
+                    "remove()",
+                    "remove()",
+                    "F",
+                    "Hapus input ini dari daftar skema input dokumen.",
+                ),
+                ("key", "key", "P", "Key unik input"),
+                ("default", "default", "P", "Nilai default input yang didefinisikan."),
+                ("label", "label", "P", "Label tampilan input di panel Data."),
+                ("type", "type", "P", "Tipe input (text, number, color, boolean, select, ...)."),
+            ];
+            if in_init {
+                rows.swap(0, 1);
+            }
+            rows.into_iter()
+                .filter(|(lbl, _, _, _)| matches_prefix(lbl))
+                .map(|(lbl, ins, kind, desc)| CompletionItem {
+                    label: lbl.to_string(),
+                    insert: ins.to_string(),
+                    kind,
+                    desc: desc.to_string(),
+                })
+                .collect()
+        }
+
+        ExprType::NodeHandle => {
+            // HANYA method nyata + field skema Rona aktual (ZERO properti palsu!)
+            let mut out: Vec<CompletionItem> = Vec::new();
+            for &(lbl, ins, kind, desc) in &[
+                (
+                    "set({ ... })",
+                    "set({ $0 })",
+                    "F",
+                    "Ubah properti node (chainable; permanen di fn init(), dinamis di fn render()).",
+                ),
+                (
+                    "add(kind, props)",
+                    "add(\"$0\", { })",
+                    "F",
+                    "Tambahkan node anak langsung ke dalam node ini.",
+                ),
+                (
+                    "remove()",
+                    "remove()",
+                    "F",
+                    "Hapus node ini (permanen di fn init(), sembunyikan di fn render()).",
+                ),
+            ] {
+                if matches_prefix(lbl) {
+                    out.push(CompletionItem {
+                        label: lbl.to_string(),
+                        insert: ins.to_string(),
+                        kind,
+                        desc: desc.to_string(),
+                    });
+                }
+            }
+            let priority_fields = [
+                ("placement", "Posisi, skala, rotasi, dan ukuran node (.x, .y, .scale_x, ...)"),
+                ("style", "Gaya visual node (.opacity, .fills, .strokes, .corner_radius, ...)"),
+                ("body", "Konten node (.text, .width, .height, .fill, .asset_id, ...)"),
+                ("timing", "Waktu mulai & durasi node di timeline (.start, .duration)"),
+                ("visible", "Visibilitas node (true/false)"),
+                ("locked", "Status kunci edit node (true/false)"),
+                ("name", "Nama node di dokumen"),
+                ("id", "UUID unik node"),
+                ("kind", "Jenis node (element, track, page, project, ...)"),
+                ("children", "Daftar node anak (List<Node>)"),
+                ("audio", "Pengaturan audio node (.muted, .volume, .pan, ...)"),
+                ("anim", "Keyframe animasi node"),
+            ];
+            let schema_fields = rona_core::script_schema_fields_at("");
+            for &(fname, desc) in &priority_fields {
+                if schema_fields.iter().any(|f| f == fname) && matches_prefix(fname) {
+                    out.push(CompletionItem {
+                        label: fname.to_string(),
+                        insert: fname.to_string(),
+                        kind: "P",
+                        desc: desc.to_string(),
+                    });
+                }
+            }
+            for f in schema_fields {
+                if f.starts_with("__") || out.iter().any(|c| c.label == f) {
+                    continue;
+                }
+                if matches_prefix(&f) {
+                    out.push(CompletionItem {
+                        label: f.clone(),
+                        insert: f,
+                        kind: "P",
+                        desc: "Field skema node Rona".to_string(),
+                    });
+                }
+            }
+            out.truncate(20);
+            out
+        }
+
+        ExprType::NodeSchemaPath(path) => {
+            let schema_fields = rona_core::script_schema_fields_at(path);
+            let priority: &[&str] = match path.as_str() {
+                "placement" => &[
+                    "x",
+                    "y",
+                    "width",
+                    "height",
+                    "scale_x",
+                    "scale_y",
+                    "rotation_deg",
+                    "z_index",
+                    "anchor_x",
+                    "anchor_y",
+                    "skew_x",
+                    "skew_y",
+                ],
+                "style" => &[
+                    "opacity",
+                    "fills",
+                    "strokes",
+                    "corner_radius",
+                    "shadows",
+                    "blend_mode",
+                    "effects",
+                ],
+                "timing" => &["start", "duration", "trim_in", "trim_out", "speed"],
+                "audio" => &["muted", "volume", "pan", "fade_in", "fade_out", "eq"],
+                _ => &[],
+            };
+            let mut out = Vec::new();
+            for &pf in priority {
+                if schema_fields.iter().any(|f| f == pf) && matches_prefix(pf) {
+                    out.push(CompletionItem {
+                        label: pf.to_string(),
+                        insert: pf.to_string(),
+                        kind: "P",
+                        desc: format!("Field skema Rona ({path})"),
+                    });
+                }
+            }
+            for f in schema_fields {
+                if f.starts_with("__") || out.iter().any(|c| c.label == f) {
+                    continue;
+                }
+                if matches_prefix(&f) {
+                    out.push(CompletionItem {
+                        label: f.clone(),
+                        insert: f,
+                        kind: "P",
+                        desc: format!("Field skema Rona ({path})"),
+                    });
+                }
+            }
+            out.truncate(24);
+            out
+        }
+
+        ExprType::AssetInfo => [
+            ("id", "id", "P", "ID unik aset media"),
+            ("name", "name", "P", "Nama file / judul aset"),
+            ("kind", "kind", "P", "Jenis aset (image, video, audio, font, element)"),
+            ("width", "width", "P", "Lebar piksel asli aset"),
+            ("height", "height", "P", "Tinggi piksel asli aset"),
+            ("duration", "duration", "P", "Durasi aset dalam detik"),
+        ]
+        .iter()
+        .filter(|(lbl, _, _, _)| matches_prefix(lbl))
+        .map(|(lbl, ins, kind, desc)| CompletionItem {
+            label: (*lbl).to_string(),
+            insert: (*ins).to_string(),
+            kind,
+            desc: (*desc).to_string(),
+        })
+        .collect(),
+
+        ExprType::InputListMap => {
+            let mut all_keys: Vec<String> = input_keys.to_vec();
+            for k in collect_script_input_keys(text) {
+                if !all_keys.iter().any(|x| x == &k) {
+                    all_keys.push(k);
+                }
+            }
+            all_keys
+                .into_iter()
+                .filter(|k| matches_prefix(k))
+                .take(10)
+                .map(|k| CompletionItem {
+                    label: k.clone(),
+                    insert: k,
+                    kind: "I",
+                    desc: "Nilai input dari rona.input.list()".to_string(),
+                })
+                .collect()
+        }
+
+        ExprType::ObjectKeys(keys) => keys
+            .iter()
+            .filter(|k| matches_prefix(k))
+            .take(10)
+            .map(|k| CompletionItem {
+                label: k.clone(),
+                insert: k.clone(),
+                kind: "P",
+                desc: "Properti objek lokal".to_string(),
+            })
+            .collect(),
+
+        // Primitif, List, dan tipe tak dikenal -> ZERO saran palsu!
+        ExprType::ListOf(_) | ExprType::Primitive | ExprType::Unknown => Vec::new(),
+    }
+}
+
+/// Mendeteksi jenis node (argumen string pertama) jika sedang berada di dalam `rona.node.add("rect", { ... })`.
+fn detect_add_node_kind(before: &str) -> Option<&str> {
+    let open_brace = before.rfind('{')?;
+    let pre = before[..open_brace].trim_end();
+    let before_comma = pre.strip_suffix(',')?.trim_end();
+    let q = *before_comma.as_bytes().last()?;
+    if q != b'"' && q != b'\'' {
+        return None;
+    }
+    let body = &before_comma[..before_comma.len() - 1];
+    let q_start = body.rfind(q as char)?;
+    let kind_str = body[q_start + 1..].trim();
+    let before_str = body[..q_start].trim_end();
+    if before_str.ends_with("add(") {
+        Some(kind_str)
     } else {
         None
     }
 }
 
-fn is_inside_input_type_string(before: &str) -> bool {
-    let Some(quote) = before.as_bytes().last().copied() else {
-        return false;
+fn filter_object_keys(
+    body: &str,
+    specs: &[(&str, &str, &str)],
+    prefix: &str,
+    limit: usize,
+) -> Vec<CompletionItem> {
+    let low = prefix.to_ascii_lowercase();
+    let has_key = |k: &str| {
+        body.contains(&format!("{k}:")) || body.contains(&format!("{k} :"))
     };
-    if quote != b'"' && quote != b'\'' {
-        return false;
-    }
-    let before_q = before[..before.len() - 1].trim_end();
-    let Some(before_colon) = before_q.strip_suffix(':') else {
-        return false;
-    };
-    let key = before_colon.trim_end();
-    key.ends_with("type") || key.ends_with("kind")
+    specs
+        .iter()
+        .filter(|(k, _, _)| !has_key(k) && (low.is_empty() || k.starts_with(&low)))
+        .take(limit)
+        .map(|(k, ins, desc)| CompletionItem {
+            label: (*k).to_string(),
+            insert: (*ins).to_string(),
+            kind: "P",
+            desc: (*desc).to_string(),
+        })
+        .collect()
 }
 
+#[cfg(test)]
 fn collect_completions(
     text: &str,
     start_b: usize,
@@ -651,354 +1858,443 @@ fn collect_completions(
     input_keys: &[String],
     node_names: &[String],
 ) -> Vec<CompletionItem> {
+    collect_completions_with_options(text, start_b, prefix, input_keys, node_names, false)
+}
+
+fn collect_completions_with_options(
+    text: &str,
+    start_b: usize,
+    prefix: &str,
+    input_keys: &[String],
+    node_names: &[String],
+    force_show: bool,
+) -> Vec<CompletionItem> {
     let before = &text[..start_b];
-    // Jangan memicu autocomplete saat kursor tepat di depan kata yang sudah ada (mis. indentasi `    |contoh`)
-    if prefix.is_empty() {
+
+    // 1. Jangan pernah munculkan autocomplete di dalam komentar `//` atau `/* ... */`
+    if is_inside_comment(before) {
+        return Vec::new();
+    }
+
+    // 2. Jangan munculkan autocomplete saat kursor tepat di depan kata yang sudah ada (mis. indentasi)
+    if !force_show && prefix.is_empty() {
         if let Some(next_ch) = text[start_b..].chars().next() {
             if next_ch.is_ascii_alphanumeric() || next_ch == '_' {
                 return Vec::new();
             }
         }
     }
-    if before.ends_with("rona.node(\"")
-        || before.ends_with("rona.set(\"")
-        || before.ends_with("rona.remove(\"")
-    {
-        let low = prefix.to_ascii_lowercase();
-        return node_names
-            .iter()
-            .filter(|n| low.is_empty() || n.to_ascii_lowercase().starts_with(&low))
-            .take(8)
-            .map(|n| CompletionItem {
-                label: n.clone(),
-                insert: n.clone(),
-                kind: "N",
-                desc: "Node".to_string(),
-            })
-            .collect();
+
+    // 2b. Jangan munculkan autocomplete saat mengetik angka literal (`123`, `0.5`) atau nama variabel baru (`var x`)
+    if !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_digit()) {
+        return Vec::new();
     }
-    if is_inside_rona_input_key_arg(before) {
-        let low = prefix.to_ascii_lowercase();
-        let mut merged_keys: Vec<String> = input_keys.to_vec();
-        for k in collect_script_input_keys(text) {
-            if !merged_keys.iter().any(|existing| existing == &k) {
-                merged_keys.push(k);
+    if !force_show && is_declaration_name_position(before) {
+        return Vec::new();
+    }
+
+    let low = prefix.to_ascii_lowercase();
+
+    // 3. Konteks di dalam string literal yang belum ditutup
+    if let Some(q_pos) = open_string_quote_pos(before) {
+        let before_q = before[..q_pos].trim_end();
+
+        // 3a. `rona.node("...")` -> daftar nama node di dokumen + node yang dibuat di skrip
+        if let Some(pre_paren) = before_q.strip_suffix('(') {
+            let callee = pre_paren.trim_end();
+            if callee.ends_with("rona.node") {
+                let mut all_nodes: Vec<String> = node_names.to_vec();
+                for sn in extract_script_created_node_names(text) {
+                    if !all_nodes.iter().any(|x| x == &sn) {
+                        all_nodes.push(sn);
+                    }
+                }
+                let items: Vec<CompletionItem> = all_nodes
+                    .into_iter()
+                    .filter(|n| low.is_empty() || n.to_ascii_lowercase().starts_with(&low))
+                    .take(10)
+                    .map(|n| CompletionItem {
+                        label: n.clone(),
+                        insert: n,
+                        kind: "N",
+                        desc: "Nama node di dokumen/skrip".to_string(),
+                    })
+                    .collect();
+                return finalize_completions(items, prefix, force_show);
             }
-        }
-        return merged_keys
-            .into_iter()
-            .filter(|k| low.is_empty() || k.to_ascii_lowercase().starts_with(&low))
-            .take(10)
-            .map(|k| CompletionItem {
-                label: k.clone(),
-                insert: k,
-                kind: "I",
-                desc: "Input dokumen / fn init()".to_string(),
-            })
-            .collect();
-    }
 
-    // Autocomplete properti & method pada Input Handle: `rona.input("key").`
-    if is_after_rona_input_dot(before) {
-        let low = prefix.to_ascii_lowercase();
-        return [
-            (
-                "value",
-                "value",
-                "P",
-                "Baca nilai aktif input saat ini (atau default jika belum diubah).",
-            ),
-            (
-                "define({ ... })",
-                "define({\n    label: \"$0\",\n    type: \"text\",\n    default: \"\"\n})",
-                "F",
-                "Deklarasikan skema input (label, type, default, group) di dalam fn init().",
-            ),
-            ("default", "default", "P", "Nilai default input yang didefinisikan."),
-            ("label", "label", "P", "Label tampilan input di panel Data."),
-            ("type", "type", "P", "Tipe input (text, number, color, boolean, select, ...)."),
-        ]
-        .iter()
-        .filter(|(lbl, _, _, _)| low.is_empty() || lbl.to_ascii_lowercase().starts_with(&low))
-        .map(|(lbl, ins, kind, desc)| CompletionItem {
-            label: (*lbl).to_string(),
-            insert: (*ins).to_string(),
-            kind,
-            desc: (*desc).to_string(),
-        })
-        .collect();
-    }
-
-    // Autocomplete tipe node untuk `rona.add("...")`
-    if before.ends_with("rona.add(\"") || before.ends_with("rona.create_node(\"") {
-        let low = prefix.to_ascii_lowercase();
-        return [
-            ("rect", "Persegi / Rectangle"),
-            ("circle", "Lingkaran / Circle"),
-            ("ellipse", "Elips / Ellipse"),
-            ("text", "Teks / TextDoc"),
-            ("image", "Gambar / Image"),
-            ("path", "Path Vektor SVG"),
-            ("polygon", "Poligon / Bintang"),
-            ("group", "Grup / Container"),
-            ("video", "Video Klip"),
-            ("audio", "Audio Klip"),
-            ("shader_effect", "Efek Shader WGSL"),
-            ("adjustment", "Adjustment Layer"),
-            ("component_ref", "Elemen"),
-        ]
-        .iter()
-        .filter(|(k, _)| low.is_empty() || k.starts_with(&low))
-        .take(10)
-        .map(|(k, desc)| CompletionItem {
-            label: (*k).to_string(),
-            insert: (*k).to_string(),
-            kind: "T",
-            desc: (*desc).to_string(),
-        })
-        .collect();
-    }
-
-    // Autocomplete tipe media untuk `rona.media("...")`
-    if before.ends_with("rona.media(\"") {
-        let low = prefix.to_ascii_lowercase();
-        return [
-            ("video", "Filter media video"),
-            ("image", "Filter media gambar"),
-            ("audio", "Filter media audio"),
-            ("font", "Filter aset font"),
-            ("element", "Filter elemen"),
-        ]
-        .iter()
-        .filter(|(k, _)| low.is_empty() || k.starts_with(&low))
-        .map(|(k, desc)| CompletionItem {
-            label: (*k).to_string(),
-            insert: (*k).to_string(),
-            kind: "T",
-            desc: (*desc).to_string(),
-        })
-        .collect();
-    }
-
-    // Autocomplete kurva EasingKind untuk `ease(t, "...")`
-    if let Some(last_ease) = before.rfind("ease(") {
-        let tail = &before[last_ease..];
-        if !tail.contains(')') && tail.ends_with('"') && tail.contains(',') {
-            let low = prefix.to_ascii_lowercase();
-            return [
-                ("linear", "Linear konstan"),
-                ("ease_in", "Percepat di awal"),
-                ("ease_out", "Perlambat di akhir"),
-                ("ease_in_out", "Halus awal & akhir"),
-                ("ease_in_cubic", "Kubik masuk"),
-                ("ease_out_cubic", "Kubik keluar"),
-                ("ease_in_out_cubic", "Kubik masuk-keluar"),
-                ("ease_in_back", "Tarik mundur di awal"),
-                ("ease_out_back", "Overshoot halus di akhir"),
-                ("ease_in_out_back", "Overshoot awal & akhir"),
-                ("ease_out_bounce", "Memantul di akhir"),
-                ("ease_out_elastic", "Elastis memantul"),
-                ("spring", "Kurva pegas"),
-                ("hold", "Tahan nilai konstan"),
-            ]
-            .iter()
-            .filter(|(k, _)| low.is_empty() || k.starts_with(&low))
-            .take(10)
-            .map(|(k, desc)| CompletionItem {
-                label: (*k).to_string(),
-                insert: (*k).to_string(),
-                kind: "E",
-                desc: (*desc).to_string(),
-            })
-            .collect();
-        }
-    }
-
-    // Autocomplete `type: "..."` / `kind: "..."` di dalam spec `rona.input("key", { type: "..." })`
-    let before_trim = before.trim_end();
-    if is_inside_input_type_string(before) {
-        let low = prefix.to_ascii_lowercase();
-        return [
-            ("text", "Input teks satu/banyak baris"),
-            ("rich_text", "Input teks kaya (bold/italic/warna)"),
-            ("number", "Slider angka (min, max, step)"),
-            ("color", "Pemilih warna hex"),
-            ("boolean", "Saklar aktif/nonaktif"),
-            ("select", "Dropdown pilihan (options)"),
-            ("duration", "Durasi detik"),
-            ("asset", "Pemilih aset media"),
-            ("font", "Pemilih font"),
-            ("vec2", "Pasangan koordinat [x, y]"),
-            ("list", "Daftar item dinamis"),
-        ]
-        .iter()
-        .filter(|(k, _)| low.is_empty() || k.starts_with(&low))
-        .take(10)
-        .map(|(k, desc)| CompletionItem {
-            label: (*k).to_string(),
-            insert: (*k).to_string(),
-            kind: "T",
-            desc: (*desc).to_string(),
-        })
-        .collect();
-    }
-
-    // Autocomplete key spec di dalam `rona.input("key", { ... })` (bekerja baik setelah `{`, `,`, maupun baris baru)
-    if let Some(spec_body) = detect_rona_input_spec_body(before) {
-        let body_trim = spec_body.trim_end();
-        let expecting_key = body_trim.is_empty()
-            || body_trim.ends_with(',')
-            || spec_body.ends_with('\n')
-            || spec_body.ends_with("\n    ")
-            || (!body_trim.ends_with(':') && !prefix.is_empty());
-        if expecting_key {
-            let low = prefix.to_ascii_lowercase();
-            let has_key = |k: &str| {
-                spec_body.contains(&format!("{k}:")) || spec_body.contains(&format!("{k} :"))
-            };
-            let specs: &[(&str, &str, &str)] = &[
-                ("label", "label: \"$0\"", "Label tampilan UI di panel Data"),
-                ("type", "type: \"$0\"", "Tipe input (text, number, color, boolean, select, ...)"),
-                ("default", "default: $0", "Nilai default input"),
-                ("group", "group: \"$0\"", "Nama grup section di panel Data"),
-                ("description", "description: \"$0\"", "Tooltip deskripsi singkat"),
-                ("min", "min: $0", "Batas minimum (untuk type number)"),
-                ("max", "max: $0", "Batas maksimum (untuk type number)"),
-                ("step", "step: $0", "Langkah perubahan slider"),
-                ("options", "options: [\"$0\"]", "Daftar pilihan (untuk type select)"),
-            ];
-            let matched: Vec<CompletionItem> = specs
-                .iter()
-                .filter(|(k, _, _)| !has_key(k) && (low.is_empty() || k.starts_with(&low)))
-                .take(9)
-                .map(|(k, ins, desc)| CompletionItem {
-                    label: (*k).to_string(),
-                    insert: (*ins).to_string(),
-                    kind: "P",
-                    desc: (*desc).to_string(),
-                })
-                .collect();
-            if !matched.is_empty() {
-                return matched;
-            }
-        }
-    }
-
-    // Autocomplete key spec di dalam `span(s, { ... })`
-    if before_trim.ends_with('{') || before_trim.ends_with(',') {
-        let low = prefix.to_ascii_lowercase();
-        if let Some(pos) = before.rfind("span(") {
-            let tail = &before[pos..];
-            if !tail.contains(')') && tail.contains('{') {
-                return [
-                    ("bold", "Tebal (true/false)"),
-                    ("italic", "Miring (true/false)"),
-                    ("underline", "Garis bawah (true/false)"),
-                    ("strike", "Coret (true/false)"),
-                    ("highlight", "Sorotan (true/false)"),
-                    ("color", "Warna hex (#RRGGBB)"),
+            // 3b. `rona.node.add("...")`, `node_handle.add("...")`, `rona.node.list("...")` -> jenis node
+            if callee.ends_with("rona.node.add")
+                || callee.ends_with("rona.node.list")
+                || (callee.ends_with(".add")
+                    && !callee.ends_with("rona.input.add")
+                    && {
+                        let (env, _) = infer_script_env(before);
+                        let recv = callee.strip_suffix(".add").unwrap_or("").trim_end();
+                        infer_expr_type(recv, &env) == ExprType::NodeHandle
+                    })
+            {
+                let items: Vec<CompletionItem> = [
+                    ("rect", "Bentuk persegi panjang (fill, corner_radius)"),
+                    ("circle", "Bentuk lingkaran / elips"),
+                    ("text", "Layer teks (text, font_size, fill)"),
+                    ("image", "Layer gambar dari aset proyek (asset_id)"),
+                    ("video", "Layer video dari aset proyek (asset_id)"),
+                    ("audio", "Layer audio dari aset proyek (asset_id)"),
+                    ("path", "Bentuk jalur vektor SVG (d, fill, stroke)"),
+                    ("group", "Grup kontainer untuk mengelompokkan beberapa node"),
                 ]
                 .iter()
                 .filter(|(k, _)| low.is_empty() || k.starts_with(&low))
-                .map(|(k, desc)| CompletionItem {
+                .map(|(k, d)| CompletionItem {
                     label: (*k).to_string(),
-                    insert: format!("{k}: "),
-                    kind: "P",
-                    desc: (*desc).to_string(),
+                    insert: (*k).to_string(),
+                    kind: "T",
+                    desc: (*d).to_string(),
                 })
                 .collect();
+                return finalize_completions(items, prefix, force_show);
+            }
+
+            // 3c. `rona.input("...")` / `rona.input.add("...")` -> daftar input dokumen & deklarasi di skrip
+            if callee.ends_with("rona.input") || callee.ends_with("rona.input.add") {
+                let mut all_keys: Vec<String> = input_keys.to_vec();
+                for sk in collect_script_input_keys(text) {
+                    if !all_keys.iter().any(|x| x == &sk) {
+                        all_keys.push(sk);
+                    }
+                }
+                let items: Vec<CompletionItem> = all_keys
+                    .into_iter()
+                    .filter(|k| low.is_empty() || k.to_ascii_lowercase().starts_with(&low))
+                    .take(10)
+                    .map(|k| CompletionItem {
+                        label: k.clone(),
+                        insert: k,
+                        kind: "I",
+                        desc: "Key input dokumen".to_string(),
+                    })
+                    .collect();
+                return finalize_completions(items, prefix, force_show);
+            }
+
+            // 3d. `rona.asset("...")` -> daftar aset proyek aktif (termasuk yang belum jadi node)
+            if callee.ends_with("rona.asset") {
+                let live_assets = rona_core::get_project_assets();
+                let items: Vec<CompletionItem> = live_assets
+                    .into_iter()
+                    .filter(|a| {
+                        low.is_empty()
+                            || a.name.to_ascii_lowercase().starts_with(&low)
+                            || a.id.to_ascii_lowercase().starts_with(&low)
+                    })
+                    .take(10)
+                    .map(|a| {
+                        let meta = match (a.width, a.height, a.duration) {
+                            (Some(w), Some(h), Some(d)) => format!("{} · {}x{} · {:.1}s", a.kind, w, h, d),
+                            (Some(w), Some(h), None) => format!("{} · {}x{}", a.kind, w, h),
+                            (_, _, Some(d)) => format!("{} · {:.1}s", a.kind, d),
+                            _ => a.kind.clone(),
+                        };
+                        CompletionItem {
+                            label: a.name.clone(),
+                            insert: a.name,
+                            kind: "N",
+                            desc: format!("Aset proyek ({meta})"),
+                        }
+                    })
+                    .collect();
+                return finalize_completions(items, prefix, force_show);
+            }
+
+            // 3e. `rona.asset.list("...")` -> filter tipe aset
+            if callee.ends_with("rona.asset.list") {
+                let items: Vec<CompletionItem> = [
+                    ("image", "Filter hanya aset gambar"),
+                    ("video", "Filter hanya aset video"),
+                    ("audio", "Filter hanya aset audio"),
+                    ("font", "Filter hanya aset font"),
+                    ("element", "Filter hanya aset elemen/komponen"),
+                ]
+                .iter()
+                .filter(|(k, _)| low.is_empty() || k.starts_with(&low))
+                .map(|(k, d)| CompletionItem {
+                    label: (*k).to_string(),
+                    insert: (*k).to_string(),
+                    kind: "T",
+                    desc: (*d).to_string(),
+                })
+                .collect();
+                return finalize_completions(items, prefix, force_show);
             }
         }
-    }
 
-    if let Some(obj_path) = detect_object_literal_path(before) {
-        let low = prefix.to_ascii_lowercase();
-        let mut fields = rona_core::script_schema_fields_at(&obj_path);
-        if obj_path.is_empty() {
-            for shortcut in [
-                "x", "y", "width", "height", "scale_x", "scale_y", "rotation_deg", "opacity",
-                "visible", "fill", "text",
-            ] {
-                if !fields.iter().any(|f| f == shortcut) {
-                    fields.push(shortcut.to_string());
+        // 3f. `ease(t, "...")` -> daftar kurva EasingKind nyata
+        if before_q.ends_with(',') {
+            if let Some(open_p) = before_q.rfind('(') {
+                let callee = before_q[..open_p].trim_end();
+                if callee.ends_with("ease")
+                    && (callee.len() == 4
+                        || !callee.as_bytes()[callee.len() - 5].is_ascii_alphanumeric())
+                {
+                    let items: Vec<CompletionItem> = [
+                        ("linear", "Kecepatan konstan"),
+                        ("ease_in", "Pelan di awal, cepat di akhir"),
+                        ("ease_out", "Cepat di awal, pelan di akhir"),
+                        ("ease_in_out", "Halus di awal dan akhir"),
+                        ("ease_in_cubic", "Kubik masuk"),
+                        ("ease_out_cubic", "Kubik keluar (natural)"),
+                        ("ease_in_out_cubic", "Kubik masuk-keluar"),
+                        ("ease_out_back", "Memantul sedikit melewati target"),
+                        ("ease_out_bounce", "Efek pantulan bola"),
+                        ("ease_out_elastic", "Efek pegas elastis"),
+                    ]
+                    .iter()
+                    .filter(|(k, _)| low.is_empty() || k.starts_with(&low))
+                    .map(|(k, d)| CompletionItem {
+                        label: (*k).to_string(),
+                        insert: (*k).to_string(),
+                        kind: "E",
+                        desc: (*d).to_string(),
+                    })
+                    .collect();
+                    return finalize_completions(items, prefix, force_show);
                 }
             }
-            fields.sort();
         }
-        let matched: Vec<CompletionItem> = fields
-            .into_iter()
-            .filter(|f| low.is_empty() || f.to_ascii_lowercase().starts_with(&low))
-            .take(8)
-            .map(|f| CompletionItem {
-                label: f.clone(),
-                insert: format!("{f}: "),
-                kind: "P",
-                desc: if obj_path.is_empty() {
-                    "Properti node Rona".to_string()
-                } else {
-                    format!("Field skema Rona ({obj_path})")
-                },
-            })
-            .collect();
-        if !matched.is_empty() {
-            return matched;
-        }
-    }
 
-    if prefix.is_empty() {
-        return Vec::new();
-    }
-    let low = prefix.to_ascii_lowercase();
-
-    // Dynamic schema field completion untuk akses properti node (mis. `a.` / `a.style.` / `a.placement.`)
-    if let Some((lhs, field_prefix)) = prefix.rsplit_once('.') {
-        if !lhs.eq_ignore_ascii_case("rona") {
-            let schema_path = match lhs.split_once('.') {
-                Some((_, rest)) => rest,
-                None => "",
-            };
-            let f_low = field_prefix.to_ascii_lowercase();
-            let fields = rona_core::script_schema_fields_at(schema_path);
-            let matched: Vec<CompletionItem> = fields
-                .into_iter()
-                .filter(|f| f_low.is_empty() || f.to_ascii_lowercase().starts_with(&f_low))
-                .take(8)
-                .map(|f| CompletionItem {
-                    label: f.clone(),
-                    insert: format!("{lhs}.{f}"),
-                    kind: "P",
-                    desc: format!("Field skema Rona ({schema_path})"),
+        // 3g. `targets: ["..."]` di dalam `rona.package.set({ ... })`
+        if before_q.ends_with('[') || before_q.ends_with(',') {
+            let pre_arr = before_q
+                .rfind('[')
+                .map(|p| before_q[..p].trim_end())
+                .unwrap_or("");
+            if pre_arr.ends_with("targets:") || pre_arr.ends_with("targets :") {
+                let items: Vec<CompletionItem> = [
+                    ("forma", "Modul desain & presentasi Rona Forma"),
+                    ("reel", "Modul editor video Rona Reel"),
+                    ("app", "Modul aplikasi / dashboard Rona"),
+                ]
+                .iter()
+                .filter(|(k, _)| low.is_empty() || k.starts_with(&low))
+                .map(|(k, d)| CompletionItem {
+                    label: (*k).to_string(),
+                    insert: (*k).to_string(),
+                    kind: "T",
+                    desc: (*d).to_string(),
                 })
                 .collect();
-            if !matched.is_empty() {
-                return matched;
+                return finalize_completions(items, prefix, force_show);
             }
         }
+
+        // 3h. `type: "..."` / `kind: "..."` di dalam `rona.input` atau `rona.package.set({ ... })`
+        if let Some(pre_colon) = before_q.strip_suffix(':') {
+            let key_name = pre_colon.trim_end();
+            if key_name.ends_with("kind") {
+                let in_package = before_q.rfind("rona.package.set(").is_some_and(|p| {
+                    let tail = &before_q[p..];
+                    tail.bytes().filter(|&b| b == b'{').count()
+                        > tail.bytes().filter(|&b| b == b'}').count()
+                });
+                if in_package {
+                    let items: Vec<CompletionItem> = [
+                        ("template", "Template proyek lengkap"),
+                        ("element", "Elemen / komponen reusable"),
+                        ("preset", "Preset gaya / teks / transisi"),
+                    ]
+                    .iter()
+                    .filter(|(k, _)| low.is_empty() || k.starts_with(&low))
+                    .map(|(k, d)| CompletionItem {
+                        label: (*k).to_string(),
+                        insert: (*k).to_string(),
+                        kind: "T",
+                        desc: (*d).to_string(),
+                    })
+                    .collect();
+                    return finalize_completions(items, prefix, force_show);
+                }
+            } else if key_name.ends_with("type") {
+                let items: Vec<CompletionItem> = [
+                    ("text", "Input teks satu baris"),
+                    ("rich_text", "Input teks dengan gaya bold/italic/warna"),
+                    ("number", "Input angka / slider"),
+                    ("color", "Input pemilih warna hex (#RRGGBB)"),
+                    ("boolean", "Input sakelar true / false"),
+                    ("select", "Input dropdown pilihan (pakai options: [...])"),
+                    ("duration", "Input durasi waktu (detik)"),
+                    ("asset", "Input pemilih aset media proyek"),
+                    ("font", "Input pemilih font"),
+                    ("vec2", "Input koordinat [x, y]"),
+                    ("list", "Input daftar item"),
+                ]
+                .iter()
+                .filter(|(k, _)| low.is_empty() || k.starts_with(&low))
+                .map(|(k, d)| CompletionItem {
+                    label: (*k).to_string(),
+                    insert: (*k).to_string(),
+                    kind: "T",
+                    desc: (*d).to_string(),
+                })
+                .collect();
+                return finalize_completions(items, prefix, force_show);
+            }
+        }
+
+        // Di dalam string biasa lainnya: jangan tampilkan autocomplete
+        return Vec::new();
+    }
+
+    // 4. SATU PINTU TUNGGAL untuk semua akses titik (`.`) via inferensi tipe dinamis:
+    //    `rona.*`, `rona.input("k").`, `rona.node("a").placement.`, `var_lokal.`, `list[0].`, `obj_lit.`
+    //    Jika receiver bertipe Primitive / Unknown / List -> mengembalikan Vec::new() (ZERO saran palsu!).
+    if before.ends_with('.') {
+        let Some(recv_expr) = extract_dot_receiver(before) else {
+            return Vec::new();
+        };
+        let (env, _) = infer_script_env(before);
+        let recv_ty = infer_expr_type(recv_expr, &env);
+        let items = completions_for_expr_type(&recv_ty, prefix, before, text, input_keys);
+        return finalize_completions(items, prefix, force_show);
+    }
+
+    // 5. Autocomplete key di dalam objek literal `{ ... }`
+    if let Some(obj_ctx) = detect_object_context(before) {
+        let matched = match obj_ctx {
+            ObjectContext::PackageSet(body) => filter_object_keys(
+                body,
+                &[
+                    ("name", "name: \"$0\"", "Nama tampilan paket/template (.ronapkg)"),
+                    ("description", "description: \"$0\"", "Deskripsi singkat paket"),
+                    ("author", "author: \"$0\"", "Nama pembuat / studio"),
+                    ("category", "category: \"$0\"", "Kategori paket (mis. Social, Promo, Broadcast)"),
+                    ("tags", "tags: [\"$0\"]", "Daftar tag pencarian"),
+                    ("targets", "targets: [\"$0\"]", "Target modul Rona (\"forma\", \"reel\", \"app\")"),
+                    ("kind", "kind: \"$0\"", "Jenis paket (template, element, preset)"),
+                ],
+                prefix,
+                8,
+            ),
+            ObjectContext::DocSet(body) => filter_object_keys(
+                body,
+                &[
+                    ("width", "width: $0", "Lebar kanvas dalam piksel"),
+                    ("height", "height: $0", "Tinggi kanvas dalam piksel"),
+                    ("fps", "fps: $0", "Frame rate dokumen (mis. 30, 60)"),
+                    ("duration", "duration: $0", "Durasi dokumen dalam detik"),
+                    ("title", "title: \"$0\"", "Judul dokumen"),
+                    ("background", "background: \"$0\"", "Warna latar belakang kanvas (#RRGGBB)"),
+                ],
+                prefix,
+                8,
+            ),
+            ObjectContext::InputDefine(body) => filter_object_keys(
+                body,
+                &[
+                    ("label", "label: \"$0\"", "Label tampilan UI di panel Data"),
+                    ("type", "type: \"$0\"", "Tipe input (text, number, color, boolean, select, ...)"),
+                    ("default", "default: $0", "Nilai default input"),
+                    ("group", "group: \"$0\"", "Nama grup section di panel Data"),
+                    ("description", "description: \"$0\"", "Tooltip deskripsi singkat"),
+                    ("min", "min: $0", "Batas minimum (untuk type number)"),
+                    ("max", "max: $0", "Batas maksimum (untuk type number)"),
+                    ("step", "step: $0", "Langkah perubahan slider"),
+                    ("options", "options: [\"$0\"]", "Daftar pilihan (untuk type select)"),
+                ],
+                prefix,
+                9,
+            ),
+            ObjectContext::SpanStyle(body) => filter_object_keys(
+                body,
+                &[
+                    ("bold", "bold: $0", "Tebal (true/false)"),
+                    ("italic", "italic: $0", "Miring (true/false)"),
+                    ("underline", "underline: $0", "Garis bawah (true/false)"),
+                    ("strike", "strike: $0", "Coret (true/false)"),
+                    ("highlight", "highlight: \"$0\"", "Warna sorotan hex (#RRGGBB)"),
+                    ("color", "color: \"$0\"", "Warna teks hex (#RRGGBB)"),
+                ],
+                prefix,
+                8,
+            ),
+            ObjectContext::NodeProps { path, body } => {
+                let has_key = |k: &str| {
+                    body.contains(&format!("{k}:")) || body.contains(&format!("{k} :"))
+                };
+                let mut fields = rona_core::script_schema_fields_at(&path);
+                if path.is_empty() {
+                    let add_kind = detect_add_node_kind(before);
+                    let mut shortcuts: Vec<&str> = vec![
+                        "name",
+                        "x",
+                        "y",
+                        "width",
+                        "height",
+                        "scale_x",
+                        "scale_y",
+                        "rotation_deg",
+                        "opacity",
+                        "visible",
+                    ];
+                    match add_kind {
+                        Some("text") => {
+                            shortcuts.extend(["text", "fill"]);
+                        }
+                        Some("image" | "video" | "audio") => {
+                            shortcuts.push("asset_id");
+                        }
+                        Some("rect" | "circle" | "ellipse" | "path") => {
+                            shortcuts.push("fill");
+                        }
+                        Some(_) => {}
+                        None => {
+                            // Pada `.set({ ... })`, seluruh shortcut datar valid
+                            shortcuts.extend(["fill", "text", "asset_id"]);
+                        }
+                    }
+                    for shortcut in shortcuts {
+                        if !fields.iter().any(|f| f == shortcut) {
+                            fields.push(shortcut.to_string());
+                        }
+                    }
+                    fields.sort();
+                }
+                fields
+                    .into_iter()
+                    .filter(|f| {
+                        !f.starts_with("__")
+                            && !has_key(f)
+                            && (low.is_empty() || f.to_ascii_lowercase().starts_with(&low))
+                    })
+                    .take(9)
+                    .map(|f| CompletionItem {
+                        label: f.clone(),
+                        insert: format!("{f}: "),
+                        kind: "P",
+                        desc: if path.is_empty() {
+                            "Properti node Rona".to_string()
+                        } else {
+                            format!("Field skema Rona ({path})")
+                        },
+                    })
+                    .collect()
+            }
+        };
+        if !matched.is_empty() {
+            return finalize_completions(matched, prefix, force_show);
+        }
+    }
+
+    if prefix.is_empty() && !force_show {
+        return Vec::new();
     }
 
     let mut out = Vec::new();
-    let catalog = rona_core::script_completion_catalog();
+    let before_trim = before.trim_end();
 
-    if low.starts_with("rona.") || low == "rona" {
-        for spec in catalog {
-            if spec.kind == "A"
-                && (spec.name.to_ascii_lowercase().starts_with(&low)
-                    || spec.signature.to_ascii_lowercase().starts_with(&low))
-            {
-                out.push(CompletionItem {
-                    label: spec.name,
-                    insert: spec.insert,
-                    kind: "A",
-                    desc: spec.description,
-                });
-            }
-        }
-        return out;
-    }
-
-    // Autocomplete `init()` / `render()` tepat setelah kata kunci `fn `
-    let after_fn_kw = before_trim.ends_with("fn")
-        && before.ends_with(|c: char| c.is_ascii_whitespace());
+    // 6. Autocomplete `init()` / `render()` tepat setelah kata kunci `fn `
+    let after_fn_kw =
+        before_trim.ends_with("fn") && before.ends_with(|c: char| c.is_ascii_whitespace());
     if after_fn_kw {
         for &(name, ins, desc) in &[
             (
@@ -1012,7 +2308,7 @@ fn collect_completions(
                 "Fungsi render (berjalan setiap evaluasi / frame secara dinamis & non-destruktif).",
             ),
         ] {
-            if name.starts_with(&low) {
+            if low.is_empty() || name.starts_with(&low) {
                 out.push(CompletionItem {
                     label: name.to_string(),
                     insert: ins.to_string(),
@@ -1021,18 +2317,16 @@ fn collect_completions(
                 });
             }
         }
-        if !out.is_empty() {
-            return out;
-        }
+        return finalize_completions(out, prefix, force_show);
     }
 
-    // Snippet `fn init()` dan `fn render()` saat mengetik `fn`, `init`, atau `render`
+    // 7. Snippet `fn init()` dan `fn render()` saat mengetik `fn`, `init`, atau `render`
     for &(trigger, label, ins, desc) in &[
         (
             "init",
             "fn init() { ... }",
             "fn init() {\n    $0\n}",
-            "Fungsi inisialisasi: jalan sekali saat dokumen dibuka, permanen mengubah data & mendaftarkan rona.input(\"key\").define({...}).",
+            "Fungsi inisialisasi: jalan sekali saat dokumen dibuka, permanen mengubah data & mendaftarkan rona.input.add(\"key\", {...}).",
         ),
         (
             "render",
@@ -1041,7 +2335,7 @@ fn collect_completions(
             "Fungsi render: dipanggil otomatis sistem setiap evaluasi / frame untuk layout relatif & animasi.",
         ),
     ] {
-        if "fn".starts_with(&low) || trigger.starts_with(&low) {
+        if !low.is_empty() && ("fn".starts_with(&low) || trigger.starts_with(&low)) {
             out.push(CompletionItem {
                 label: label.to_string(),
                 insert: ins.to_string(),
@@ -1051,40 +2345,73 @@ fn collect_completions(
         }
     }
 
-    for key in input_keys {
-        if key.to_ascii_lowercase().starts_with(&low) && key != prefix {
+    // 8. Parameter fungsi aktif & variabel/fungsi lokal (dengan info tipe hasil inferensi!)
+    let (env, fn_params) = infer_script_env(before);
+    for p in fn_params {
+        if (low.is_empty() || p.to_ascii_lowercase().starts_with(&low))
+            && p != prefix
+            && !out.iter().any(|c| c.label == p)
+        {
             out.push(CompletionItem {
-                label: key.clone(),
-                insert: key.clone(),
-                kind: "I",
-                desc: "Input".to_string(),
+                label: p.clone(),
+                insert: p,
+                kind: "V",
+                desc: "Parameter fungsi aktif".to_string(),
             });
         }
     }
 
     for (sym, kind, ins) in collect_local_symbols(text) {
-        if sym.to_ascii_lowercase().starts_with(&low)
+        if (low.is_empty() || sym.to_ascii_lowercase().starts_with(&low))
             && sym != prefix
             && !out.iter().any(|c| c.label == sym)
         {
+            let desc = if kind == "F" {
+                "Fungsi lokal".to_string()
+            } else {
+                match env.get(&sym) {
+                    Some(ExprType::NodeHandle) => "Variabel lokal (Node Handle)".to_string(),
+                    Some(ExprType::InputHandle) => "Variabel lokal (Input Handle)".to_string(),
+                    Some(ExprType::AssetInfo) => "Variabel lokal (Asset)".to_string(),
+                    Some(ExprType::Doc) => "Variabel lokal (Doc)".to_string(),
+                    Some(ExprType::Package) => "Variabel lokal (Package)".to_string(),
+                    Some(ExprType::ObjectKeys(_)) => "Variabel lokal (Objek)".to_string(),
+                    Some(ExprType::ListOf(_)) => "Variabel lokal (List)".to_string(),
+                    _ => "Variabel lokal".to_string(),
+                }
+            };
             out.push(CompletionItem {
                 label: sym,
                 insert: ins,
                 kind,
-                desc: if kind == "F" {
-                    "Fungsi lokal".to_string()
-                } else {
-                    "Variabel lokal".to_string()
-                },
+                desc,
             });
         }
     }
 
+    // 9. Input dokumen & fungsi/global bawaan katalog Rona
+    for key in input_keys {
+        if (low.is_empty() || key.to_ascii_lowercase().starts_with(&low))
+            && key != prefix
+            && !out.iter().any(|c| c.label == *key)
+        {
+            out.push(CompletionItem {
+                label: key.clone(),
+                insert: key.clone(),
+                kind: "I",
+                desc: "Input dokumen".to_string(),
+            });
+        }
+    }
+
+    let catalog = rona_core::script_completion_catalog();
     for spec in catalog {
         if spec.kind == "A" {
             continue;
         }
-        if spec.name.to_ascii_lowercase().starts_with(&low) && spec.name != prefix {
+        if (low.is_empty() || spec.name.to_ascii_lowercase().starts_with(&low))
+            && spec.name != prefix
+        {
             let k: &'static str = match spec.kind.as_str() {
                 "V" => "V",
                 "F" => "F",
@@ -1100,8 +2427,8 @@ fn collect_completions(
         }
     }
 
-    out.truncate(8);
-    out
+    out.truncate(9);
+    finalize_completions(out, prefix, force_show)
 }
 
 /// Hasil interaksi panel editor skrip.
@@ -1111,14 +2438,17 @@ pub struct ScriptPanelResult {
     pub run_init_requested: bool,
 }
 
-/// Formatter / beautifier deterministik untuk Rona Mini DSL.
-/// Menjaga string literal & komentar baris tetap utuh sambil merapikan indentasi blok `{ ... }`.
+/// Formatter / beautifier deterministik & struktural untuk Rona Mini DSL.
+/// - Memecah properti object literal multi-key (mis. `type: "select", options: [""],`) ke baris terpisah.
+/// - Menjaga string literal (`"..."`, `'...'`), komentar baris (`//`), dan komentar blok (`/* ... */`) utuh.
+/// - Merapikan spasi operator, `:`, `,`, dan indentasi blok `{ ... }` / `[ ... ]` secara idempoten.
 pub fn beautify_rona_script(src: &str) -> String {
+    let expanded = expand_structured_lines(&src.replace("\r\n", "\n"));
     let mut out_lines: Vec<String> = Vec::new();
     let mut indent: usize = 0;
     let mut blank_streak: usize = 0;
 
-    for raw_line in src.replace("\r\n", "\n").lines() {
+    for raw_line in expanded.lines() {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
             if !out_lines.is_empty() && blank_streak == 0 {
@@ -1152,6 +2482,301 @@ pub fn beautify_rona_script(src: &str) -> String {
     out_lines.join("\n")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BraceScopeKind {
+    Block,
+    Object { multi_line: bool },
+    Array { multi_line: bool },
+    Paren,
+}
+
+fn analyze_brace_span(chars: &[char], open_idx: usize, close_ch: char) -> (usize, bool, bool, usize, bool) {
+    let open_ch = chars[open_idx];
+    let mut i = open_idx + 1;
+    let mut depth = 1usize;
+    let mut in_quote: Option<char> = None;
+    let mut top_commas = 0usize;
+    let mut has_newline = false;
+    let mut has_nested_brace = false;
+    let mut has_non_ws = false;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = in_quote {
+            if c == '\\' && i + 1 < chars.len() {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            has_newline = true;
+            continue;
+        }
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                if chars[i] == '\n' {
+                    has_newline = true;
+                }
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            in_quote = Some(c);
+            has_non_ws = true;
+            i += 1;
+            continue;
+        }
+        if c == '\n' {
+            has_newline = true;
+            i += 1;
+            continue;
+        }
+        if !c.is_whitespace() && !(depth == 1 && c == close_ch) {
+            has_non_ws = true;
+        }
+        if c == open_ch || c == '{' || c == '[' || c == '(' {
+            if c == '{' {
+                has_nested_brace = true;
+            }
+            depth += 1;
+        } else if c == close_ch || c == '}' || c == ']' || c == ')' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return (top_commas, has_newline, has_nested_brace, i - open_idx, !has_non_ws);
+            }
+        } else if c == ',' && depth == 1 {
+            top_commas += 1;
+        }
+        i += 1;
+    }
+    (top_commas, has_newline, has_nested_brace, chars.len().saturating_sub(open_idx), !has_non_ws)
+}
+
+fn is_object_literal_open(out: &str) -> bool {
+    let trimmed = out.trim_end();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(last) = trimmed.chars().last() {
+        if matches!(last, '(' | ',' | ':' | '=' | '[' | '{') {
+            return true;
+        }
+    }
+    // `return { ... }`
+    let last_word: String = trimmed
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    last_word == "return"
+}
+
+fn skip_same_line_ws(chars: &[char], mut idx: usize) -> usize {
+    while idx < chars.len() && (chars[idx] == ' ' || chars[idx] == '\t') {
+        idx += 1;
+    }
+    idx
+}
+
+fn expand_structured_lines(src: &str) -> String {
+    let chars: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len() + 64);
+    let mut stack: Vec<BraceScopeKind> = Vec::new();
+    let mut i = 0usize;
+    let mut in_quote: Option<char> = None;
+
+    while i < chars.len() {
+        let c = chars[i];
+
+        if let Some(q) = in_quote {
+            out.push(c);
+            if c == '\\' && i + 1 < chars.len() {
+                i += 1;
+                out.push(chars[i]);
+            } else if c == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+
+        // Line comment: preserve verbatim to end of line
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            while i < chars.len() && chars[i] != '\n' {
+                out.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+
+        // Block comment: preserve verbatim
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            out.push('/');
+            out.push('*');
+            i += 2;
+            while i < chars.len() {
+                out.push(chars[i]);
+                if chars[i] == '*' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                    i += 1;
+                    out.push('/');
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        if c == '"' || c == '\'' {
+            in_quote = Some(c);
+            out.push(c);
+            i += 1;
+            continue;
+        }
+
+        match c {
+            '{' => {
+                let is_obj = is_object_literal_open(&out);
+                let (top_commas, has_nl, has_nested_brace, span_len, is_empty) =
+                    analyze_brace_span(&chars, i, '}');
+                if is_obj {
+                    let multi = !is_empty && (top_commas >= 1 || has_nl || has_nested_brace || span_len > 60);
+                    out.push('{');
+                    stack.push(BraceScopeKind::Object { multi_line: multi });
+                    i += 1;
+                    if is_empty {
+                        // Collapse `{   }` -> `{}`
+                        let next_i = skip_same_line_ws(&chars, i);
+                        if next_i < chars.len() && chars[next_i] == '}' {
+                            out.push('}');
+                            stack.pop();
+                            i = next_i + 1;
+                        }
+                    } else if multi {
+                        let next_i = skip_same_line_ws(&chars, i);
+                        let trailing_cmt = next_i + 1 < chars.len()
+                            && chars[next_i] == '/'
+                            && chars[next_i + 1] == '/';
+                        if !trailing_cmt && (next_i >= chars.len() || chars[next_i] != '\n') {
+                            out.push('\n');
+                            i = next_i;
+                        }
+                    }
+                } else {
+                    out.push('{');
+                    stack.push(BraceScopeKind::Block);
+                    i += 1;
+                    if !is_empty {
+                        let next_i = skip_same_line_ws(&chars, i);
+                        let trailing_cmt = next_i + 1 < chars.len()
+                            && chars[next_i] == '/'
+                            && chars[next_i + 1] == '/';
+                        if !trailing_cmt && next_i < chars.len() && chars[next_i] != '\n' {
+                            out.push('\n');
+                            i = next_i;
+                        }
+                    }
+                }
+            }
+            '}' => {
+                let scope = stack.pop();
+                let should_break_before = match scope {
+                    Some(BraceScopeKind::Object { multi_line: false }) => false,
+                    _ => {
+                        let trimmed_tail = out.trim_end_matches([' ', '\t']);
+                        !trimmed_tail.ends_with('\n') && !trimmed_tail.ends_with('{') && !trimmed_tail.is_empty()
+                    }
+                };
+                if should_break_before {
+                    out.push('\n');
+                }
+                out.push('}');
+                i += 1;
+            }
+            '[' => {
+                let (_, has_nl, has_nested_brace, span_len, is_empty) =
+                    analyze_brace_span(&chars, i, ']');
+                let multi = !is_empty && (has_nl || has_nested_brace || span_len > 72);
+                out.push('[');
+                stack.push(BraceScopeKind::Array { multi_line: multi });
+                i += 1;
+                if multi {
+                    let next_i = skip_same_line_ws(&chars, i);
+                    let trailing_cmt = next_i + 1 < chars.len()
+                        && chars[next_i] == '/'
+                        && chars[next_i + 1] == '/';
+                    if !trailing_cmt && next_i < chars.len() && chars[next_i] != '\n' {
+                        out.push('\n');
+                        i = next_i;
+                    }
+                }
+            }
+            ']' => {
+                let scope = stack.pop();
+                if matches!(scope, Some(BraceScopeKind::Array { multi_line: true })) {
+                    let trimmed_tail = out.trim_end_matches([' ', '\t']);
+                    if !trimmed_tail.ends_with('\n') && !trimmed_tail.ends_with('[') {
+                        out.push('\n');
+                    }
+                }
+                out.push(']');
+                i += 1;
+            }
+            '(' => {
+                out.push('(');
+                stack.push(BraceScopeKind::Paren);
+                i += 1;
+            }
+            ')' => {
+                if matches!(stack.last(), Some(BraceScopeKind::Paren)) {
+                    stack.pop();
+                }
+                out.push(')');
+                i += 1;
+            }
+            ',' => {
+                out.push(',');
+                i += 1;
+                let break_after_comma = matches!(
+                    stack.last(),
+                    Some(BraceScopeKind::Object { multi_line: true })
+                        | Some(BraceScopeKind::Array { multi_line: true })
+                );
+                if break_after_comma {
+                    let next_i = skip_same_line_ws(&chars, i);
+                    let trailing_cmt = next_i + 1 < chars.len()
+                        && chars[next_i] == '/'
+                        && chars[next_i + 1] == '/';
+                    if !trailing_cmt && next_i < chars.len() && chars[next_i] != '\n' {
+                        out.push('\n');
+                        i = next_i;
+                    }
+                }
+            }
+            _ => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+
+    out
+}
+
 fn count_brackets_outside_strings(line: &str) -> (usize, usize) {
     let chars: Vec<char> = line.chars().collect();
     let mut i = 0usize;
@@ -1174,6 +2799,14 @@ fn count_brackets_outside_strings(line: &str) -> (usize, usize) {
         if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
             break;
         }
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
+            continue;
+        }
         if c == '"' || c == '\'' {
             in_quote = Some(c);
             i += 1;
@@ -1191,9 +2824,21 @@ fn count_brackets_outside_strings(line: &str) -> (usize, usize) {
 
 fn normalize_line_spacing(line: &str) -> String {
     let chars: Vec<char> = line.chars().collect();
-    let mut out = String::with_capacity(line.len() + 4);
+    let mut out = String::with_capacity(line.len() + 8);
     let mut i = 0usize;
     let mut in_quote: Option<char> = None;
+
+    let trim_trailing_spaces = |buf: &mut String| {
+        while buf.ends_with(' ') || buf.ends_with('\t') {
+            buf.pop();
+        }
+    };
+    let ensure_single_space = |buf: &mut String| {
+        if !buf.is_empty() && !buf.ends_with(' ') && !buf.ends_with('(') && !buf.ends_with('[') && !buf.ends_with('{') {
+            buf.push(' ');
+        }
+    };
+
     while i < chars.len() {
         let c = chars[i];
         if let Some(q) = in_quote {
@@ -1208,15 +2853,61 @@ fn normalize_line_spacing(line: &str) -> String {
             continue;
         }
         if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            if !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
             for &rc in &chars[i..] {
                 out.push(rc);
             }
             break;
         }
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            out.push('/');
+            out.push('*');
+            i += 2;
+            while i < chars.len() {
+                out.push(chars[i]);
+                if chars[i] == '*' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                    i += 1;
+                    out.push('/');
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
         if c == '"' || c == '\'' {
             in_quote = Some(c);
             out.push(c);
             i += 1;
+            continue;
+        }
+        if c == ' ' || c == '\t' {
+            if !out.is_empty() && !out.ends_with(' ') && !out.ends_with('(') && !out.ends_with('[') {
+                out.push(' ');
+            }
+            i += 1;
+            continue;
+        }
+        if c == ',' {
+            trim_trailing_spaces(&mut out);
+            out.push(',');
+            let next_i = skip_same_line_ws(&chars, i + 1);
+            if next_i < chars.len() && !matches!(chars[next_i], ')' | ']' | '}') {
+                out.push(' ');
+            }
+            i = next_i;
+            continue;
+        }
+        if c == ':' {
+            trim_trailing_spaces(&mut out);
+            out.push(':');
+            let next_i = skip_same_line_ws(&chars, i + 1);
+            if next_i < chars.len() {
+                out.push(' ');
+            }
+            i = next_i;
             continue;
         }
         if c == '{' {
@@ -1226,9 +2917,96 @@ fn normalize_line_spacing(line: &str) -> String {
                 }
             }
             out.push('{');
+            let next_i = skip_same_line_ws(&chars, i + 1);
+            if next_i < chars.len() && chars[next_i] != '}' {
+                // Single-line object `{ key: val }` gets a single inner space
+                out.push(' ');
+            }
+            i = next_i;
+            continue;
+        }
+        if c == '}' {
+            let trimmed_out = out.trim_end();
+            if trimmed_out.ends_with('{') {
+                trim_trailing_spaces(&mut out);
+                out.push('}');
+            } else if !trimmed_out.is_empty() {
+                ensure_single_space(&mut out);
+                out.push('}');
+            } else {
+                out.push('}');
+            }
             i += 1;
             continue;
         }
+        if c == ')' || c == ']' {
+            trim_trailing_spaces(&mut out);
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        // Two-char binary operators
+        if i + 1 < chars.len() {
+            let pair = (c, chars[i + 1]);
+            if matches!(
+                pair,
+                ('=', '=')
+                    | ('!', '=')
+                    | ('<', '=')
+                    | ('>', '=')
+                    | ('&', '&')
+                    | ('|', '|')
+                    | ('+', '=')
+                    | ('-', '=')
+                    | ('*', '=')
+                    | ('/', '=')
+            ) {
+                trim_trailing_spaces(&mut out);
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push(c);
+                out.push(chars[i + 1]);
+                let next_i = skip_same_line_ws(&chars, i + 2);
+                if next_i < chars.len() {
+                    out.push(' ');
+                }
+                i = next_i;
+                continue;
+            }
+        }
+        // Single-char binary operators (`=`, `+`, `*`, `/`, `<`, `>`, and binary `-`)
+        if matches!(c, '=' | '+' | '*' | '/' | '<' | '>') {
+            trim_trailing_spaces(&mut out);
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push(c);
+            let next_i = skip_same_line_ws(&chars, i + 1);
+            if next_i < chars.len() {
+                out.push(' ');
+            }
+            i = next_i;
+            continue;
+        }
+        if c == '-' {
+            let prev_non_ws = out.trim_end().chars().last();
+            let is_binary = prev_non_ws.is_some_and(|p| {
+                p.is_ascii_alphanumeric() || p == '_' || p == ')' || p == ']' || p == '"' || p == '\''
+            });
+            if is_binary {
+                trim_trailing_spaces(&mut out);
+                out.push(' ');
+                out.push('-');
+                let next_i = skip_same_line_ws(&chars, i + 1);
+                if next_i < chars.len() {
+                    out.push(' ');
+                }
+                i = next_i;
+                continue;
+            }
+        }
+
         out.push(c);
         i += 1;
     }
@@ -1339,15 +3117,9 @@ fn execute_script_preview(
         }
     }
 
-    // 2) Jika fn render() (atau legacy fn main()) didefinisikan, jalankan juga preview render-nya.
-    let render_entry = if prog.has_fn("render") {
-        Some("render")
-    } else if prog.has_fn("main") {
-        Some("main")
-    } else {
-        None
-    };
-    if let Some(ep) = render_entry {
+    // 2) Jika fn render() didefinisikan, jalankan juga preview render-nya.
+    if prog.has_fn("render") {
+        let ep = "render";
         let host = rona_core::DocumentScriptHost::from_rona(&preview_root, duration, &env, &[]);
         match rona_core::eval_script_entry_with_host(
             src,
@@ -1405,6 +3177,24 @@ fn execute_script_preview(
 /// - Editor & konsol tersambung tanpa radius dengan handle drag untuk mengubah tinggi konsol
 /// - Tombol **Jalankan** + konsol output `print()` & tombol `?` Dokumentasi
 #[allow(clippy::too_many_arguments)]
+/// Hitung posisi `(line, col)` berbasis 1-indexed dari indeks karakter kursor.
+fn cursor_line_col(text: &str, char_idx: usize) -> (usize, usize) {
+    let mut line = 1usize;
+    let mut col = 1usize;
+    for (i, ch) in text.chars().enumerate() {
+        if i >= char_idx {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
+}
+
 pub fn show_script_panel(
     ui: &mut egui::Ui,
     id_salt: &str,
@@ -1448,7 +3238,7 @@ pub fn show_script_panel(
         .ctx()
         .data(|d| d.get_temp::<RunConsoleState>(console_id))
         .unwrap_or_default();
-    let mut console_h: f32 = ui
+    let console_h: f32 = ui
         .ctx()
         .data(|d| d.get_temp::<f32>(console_h_id))
         .unwrap_or(120.0);
@@ -1548,16 +3338,50 @@ pub fn show_script_panel(
     let (tb_line, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
     ui.painter().rect_filled(tb_line, 0.0, theme::BORDER);
 
-    // Hitung tinggi editor & konsol yang tersambung rapat
-    let total_avail_h = ui.available_height().max(180.0);
-    let splitter_h = 1.0;
-    let max_console_h = (total_avail_h - 100.0).max(56.0);
-    console_h = console_h.clamp(48.0, max_console_h);
-    let editor_h = (total_avail_h - console_h - splitter_h).max(80.0);
+    // Alokasikan seluruh sisa panel dalam 1 Rect absolut lalu bagi eksak ke 4 zona
+    // (editor, splitter, konsol, footer) agar footer menempel mati di dasar panel (0px goyang).
+    let body_rect = ui.available_rect_before_wrap();
+    let panel_w = body_rect.width().max(120.0);
+    let total_avail_h = body_rect.height().floor().max(180.0);
+    let locked_body_rect = egui::Rect::from_min_size(body_rect.min, Vec2::new(panel_w, total_avail_h));
+    ui.allocate_rect(locked_body_rect, Sense::hover());
 
-    // Konsumsi tombol autocomplete (Up, Down, Enter, Tab, Esc) SEBELUM TextEdit memakannya!
+    let splitter_h = 1.0_f32;
+    let footer_h = 27.0_f32; // 1px hairline + 22px isi + 4px margin vertikal
+    let min_console_h = 56.0_f32;
+    let max_console_h = (total_avail_h - footer_h - splitter_h - 96.0)
+        .floor()
+        .max(min_console_h);
+    let cur_console_h = console_h.round().clamp(min_console_h, max_console_h);
+    let mut next_console_h = cur_console_h;
+    let editor_h = (total_avail_h - cur_console_h - splitter_h - footer_h).max(40.0);
+
+    let editor_rect = egui::Rect::from_min_size(locked_body_rect.min, Vec2::new(panel_w, editor_h));
+    let split_line_rect = egui::Rect::from_min_size(
+        Pos2::new(locked_body_rect.min.x, editor_rect.max.y),
+        Vec2::new(panel_w, splitter_h),
+    );
+    let console_rect = egui::Rect::from_min_size(
+        Pos2::new(locked_body_rect.min.x, split_line_rect.max.y),
+        Vec2::new(panel_w, cur_console_h),
+    );
+    let footer_rect = egui::Rect::from_min_max(
+        Pos2::new(locked_body_rect.min.x, console_rect.max.y),
+        Pos2::new(locked_body_rect.max.x, locked_body_rect.max.y),
+    );
+
+    // Konsumsi tombol autocomplete (Ctrl+Space, Up, Down, Enter, Tab, Esc) SEBELUM TextEdit memakannya!
     let mut key_accept = false;
+    let mut ac_force_open = false;
     let has_focus_prev = ui.ctx().memory(|m| m.has_focus(editor_id));
+    if has_focus_prev {
+        ui.ctx().input_mut(|i| {
+            if i.consume_key(Modifiers::CTRL, egui::Key::Space) {
+                ac_dismissed = false;
+                ac_force_open = true;
+            }
+        });
+    }
     if has_focus_prev && ac_was_open && ac_prev_len > 0 && !ac_dismissed {
         ui.ctx().input_mut(|i| {
             if i.consume_key(Modifiers::NONE, egui::Key::ArrowDown) {
@@ -1590,16 +3414,24 @@ pub fn show_script_panel(
     };
 
     let mut cursor_char_opt: Option<usize> = None;
+    let mut status_cursor_char: Option<usize> = None;
+    let mut status_sel_len: usize = 0;
     let mut popup_anchor: Option<Pos2> = None;
-    let panel_w = ui.available_width();
 
-    let editor_frame_resp = egui::Frame::NONE
-        .fill(Color32::from_rgb(0x0F, 0x11, 0x17))
-        .corner_radius(CornerRadius::ZERO)
-        .show(ui, |ui| {
-            ui.set_min_size(Vec2::new(panel_w, editor_h));
-            ui.set_max_width(panel_w);
-            ui.set_max_height(editor_h);
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(editor_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+        |ui| {
+            ui.set_clip_rect(editor_rect);
+            ui.set_min_size(editor_rect.size());
+            ui.set_max_size(editor_rect.size());
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(0x0F, 0x11, 0x17))
+                .corner_radius(CornerRadius::ZERO)
+                .show(ui, |ui| {
+                    ui.set_min_size(Vec2::new(panel_w, editor_h));
+                    ui.set_max_size(Vec2::new(panel_w, editor_h));
             let scroll = if word_wrap {
                 egui::ScrollArea::vertical()
             } else {
@@ -1684,7 +3516,7 @@ pub fn show_script_panel(
                                     .lock_focus(true)
                                     .frame(egui::Frame::NONE)
                                     .layouter(&mut layouter)
-                                    .hint_text("fn init() {\n    rona.input(\"title\").define({ label: \"Judul\", type: \"text\", default: \"Halo\" })\n}\n\nfn render() {\n    var judul = rona.input(\"title\").value\n    rona.set(\"node_a\", { text: judul })\n}")
+                                    .hint_text("fn init() {\n    rona.input.add(\"title\", { label: \"Judul\", type: \"text\", default: \"Halo\" })\n}\n\nfn render() {\n    var judul = rona.input(\"title\").value\n    rona.node(\"node_a\").set({ text: judul })\n}")
                                     .show(ui);
 
                                 if out.response.changed() {
@@ -1750,10 +3582,13 @@ pub fn show_script_panel(
                                         Some(text.clone())
                                     });
                                 }
-                                if out.response.has_focus() {
-                                    if let Some(range) = out.cursor_range {
-                                        let idx: usize = range.primary.index.into();
-                                        cursor_char_opt = Some(idx);
+                                if let Some(range) = out.cursor_range {
+                                    let p_idx: usize = range.primary.index.into();
+                                    let s_idx: usize = range.secondary.index.into();
+                                    status_cursor_char = Some(p_idx);
+                                    status_sel_len = p_idx.abs_diff(s_idx);
+                                    if out.response.has_focus() {
+                                        cursor_char_opt = Some(p_idx);
                                         let pos_in_galley = out.galley.pos_from_cursor(range.primary);
                                         popup_anchor = Some(
                                             out.galley_pos
@@ -1767,71 +3602,11 @@ pub fn show_script_panel(
                         }
                     });
                 });
-        });
-
-    // Tombol melayang di sudut kanan bawah editor: Word Wrap & Beautifier
-    let editor_rect = editor_frame_resp.response.rect;
-    let fab_size = Vec2::new(62.0, 30.0);
-    let fab_rect = egui::Rect::from_min_size(
-        Pos2::new(
-            (editor_rect.max.x - fab_size.x - 10.0).max(editor_rect.min.x + 4.0),
-            (editor_rect.max.y - fab_size.y - 10.0).max(editor_rect.min.y + 4.0),
-        ),
-        fab_size,
-    );
-    ui.scope_builder(
-        egui::UiBuilder::new()
-            .max_rect(fab_rect)
-            .layout(egui::Layout::right_to_left(egui::Align::Center)),
-        |ui| {
-            egui::Frame::NONE
-                .fill(Color32::from_rgba_unmultiplied(0x18, 0x1B, 0x24, 238))
-                .stroke(Stroke::new(1.0, theme::BORDER))
-                .corner_radius(CornerRadius::same(theme::RADIUS_MD))
-                .inner_margin(Margin::symmetric(4, 3))
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    if icon_button(
-                        ui,
-                        Icon::Beautify,
-                        false,
-                        ButtonSize::Small,
-                        "Rapikan kode (Beautifier)",
-                    )
-                    .clicked()
-                    {
-                        let formatted = beautify_rona_script(&text);
-                        if formatted != text {
-                            text = formatted;
-                            changed_out = Some(if text.trim().is_empty() {
-                                None
-                            } else {
-                                Some(text.clone())
-                            });
-                        }
-                    }
-                    if icon_button(
-                        ui,
-                        Icon::WrapText,
-                        word_wrap,
-                        ButtonSize::Small,
-                        if word_wrap {
-                            "Word Wrap: Aktif (klik untuk scroll horizontal)"
-                        } else {
-                            "Word Wrap: Nonaktif (klik untuk bungkus baris)"
-                        },
-                    )
-                    .clicked()
-                    {
-                        word_wrap = !word_wrap;
-                    }
                 });
         },
     );
 
-    // 3. Garis tipis 1px antara Editor & Konsol (tetap bisa di-drag naik/turun)
-    let (split_line_rect, _) =
-        ui.allocate_exact_size(Vec2::new(panel_w, 1.0), Sense::hover());
+    // 3. Garis tipis 1px antara Editor & Konsol (drag hanya update next_console_h utk frame berikutnya)
     let hit_rect = split_line_rect.expand2(Vec2::new(0.0, 3.0));
     let split_resp = ui.interact(
         hit_rect,
@@ -1842,7 +3617,8 @@ pub fn show_script_panel(
         ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
     }
     if split_resp.dragged() {
-        console_h = (console_h - split_resp.drag_delta().y).clamp(48.0, max_console_h);
+        next_console_h = (cur_console_h - split_resp.drag_delta().y).clamp(min_console_h, max_console_h);
+        ui.ctx().request_repaint();
     }
     let split_col = if split_resp.dragged() || split_resp.hovered() {
         theme::PRIMARY
@@ -1857,14 +3633,23 @@ pub fn show_script_panel(
         Stroke::new(1.0, split_col),
     );
 
-    // 4. Console Drawer (tersambung langsung, 0 radius; default hanya Error + print() pretty-print)
-    egui::Frame::NONE
-        .fill(Color32::from_rgb(0x0B, 0x0D, 0x12))
-        .corner_radius(CornerRadius::ZERO)
-        .inner_margin(Margin::symmetric(10, 6))
-        .show(ui, |ui| {
-            ui.set_min_size(Vec2::new(panel_w - 20.0, (console_h - 12.0).max(32.0)));
-            ui.set_max_height((console_h - 12.0).max(32.0));
+    // 4. Console Drawer (terklip presisi di console_rect dengan tinggi tetap cur_console_h)
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(console_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+        |ui| {
+            ui.set_clip_rect(console_rect);
+            ui.set_min_size(console_rect.size());
+            ui.set_max_size(console_rect.size());
+            let inner_h = (cur_console_h - 12.0).max(32.0);
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(0x0B, 0x0D, 0x12))
+                .corner_radius(CornerRadius::ZERO)
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.set_min_size(Vec2::new((panel_w - 20.0).max(40.0), inner_h));
+                    ui.set_max_size(Vec2::new((panel_w - 20.0).max(40.0), inner_h));
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.label(
@@ -1904,7 +3689,7 @@ pub fn show_script_panel(
             ui.add_space(4.0);
             egui::ScrollArea::both()
                 .id_salt((id_salt, "dsl_console_scroll"))
-                .max_height((console_h - 36.0).max(24.0))
+                .max_height((cur_console_h - 36.0).max(24.0))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
@@ -1957,7 +3742,156 @@ pub fn show_script_panel(
                         }
                     }
                 });
+                });
+        },
+    );
+
+    // 4b. Footer Status Bar: terkunci absolut di footer_rect (dasar panel) sehingga mustahil goyang
+    let resolved_cursor_char = status_cursor_char.or_else(|| {
+        egui::TextEdit::load_state(ui.ctx(), editor_id)
+            .and_then(|st| st.cursor.char_range())
+            .map(|r| {
+                let p: usize = r.primary.index.into();
+                let s: usize = r.secondary.index.into();
+                status_sel_len = p.abs_diff(s);
+                p
+            })
+    });
+    let (cur_line, cur_col) = resolved_cursor_char
+        .map(|idx| cursor_line_col(&text, idx))
+        .unwrap_or((1, 1));
+    let total_lines = text.lines().count().max(1) + usize::from(text.ends_with('\n'));
+    let total_chars = text.chars().count();
+    let active_err: Option<&str> = match &parse_res {
+        Err(e) => Some(e.message.as_str()),
+        Ok(()) => console_state.error.as_deref(),
+    };
+
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(footer_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+        |ui| {
+            ui.set_clip_rect(footer_rect);
+            let ft_line = egui::Rect::from_min_size(footer_rect.min, Vec2::new(panel_w, 1.0));
+            ui.painter().rect_filled(ft_line, 0.0, theme::BORDER);
+            let bar_rect = egui::Rect::from_min_max(
+                Pos2::new(footer_rect.min.x, footer_rect.min.y + 1.0),
+                footer_rect.max,
+            );
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(bar_rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                |ui| {
+    egui::Frame::NONE
+        .fill(Color32::from_rgb(0x13, 0x16, 0x1E))
+        .corner_radius(CornerRadius::ZERO)
+        .inner_margin(Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            let bar_w = (panel_w - 16.0).max(80.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(bar_w, 22.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let mut pos_label = format!("Ln {cur_line}, Col {cur_col}");
+                    if status_sel_len > 0 {
+                        pos_label.push_str(&format!(" ({status_sel_len} sel)"));
+                    }
+                    ui.label(
+                        RichText::new(pos_label)
+                            .monospace()
+                            .size(10.5)
+                            .color(Color32::from_rgb(0xC8, 0xD0, 0xE0)),
+                    )
+                    .on_hover_text("Posisi baris & kolom kursor saat ini");
+
+                    ui.label(
+                        RichText::new("·")
+                            .size(10.5)
+                            .color(theme::SUBTLE_FOREGROUND),
+                    );
+                    ui.label(
+                        RichText::new(format!("{total_lines} baris"))
+                            .monospace()
+                            .size(10.5)
+                            .color(theme::MUTED_FOREGROUND),
+                    )
+                    .on_hover_text(format!("{total_lines} baris · {total_chars} karakter"));
+
+                    if let Some(err_msg) = active_err {
+                        ui.label(
+                            RichText::new("·")
+                                .size(10.5)
+                                .color(theme::SUBTLE_FOREGROUND),
+                        );
+                        ui.label(
+                            RichText::new("1 err")
+                                .monospace()
+                                .size(10.5)
+                                .color(Color32::from_rgb(0xF8, 0x71, 0x71)),
+                        )
+                        .on_hover_text(err_msg);
+                    } else if bar_w >= 290.0 {
+                        ui.label(
+                            RichText::new("·")
+                                .size(10.5)
+                                .color(theme::SUBTLE_FOREGROUND),
+                        );
+                        ui.label(
+                            RichText::new(format!("{total_chars} kar"))
+                                .monospace()
+                                .size(10.5)
+                                .color(theme::SUBTLE_FOREGROUND),
+                        );
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if icon_button(
+                            ui,
+                            Icon::Beautify,
+                            false,
+                            ButtonSize::Small,
+                            "Rapikan kode (Beautifier)",
+                        )
+                        .clicked()
+                        {
+                            let formatted = beautify_rona_script(&text);
+                            if formatted != text {
+                                text = formatted;
+                                changed_out = Some(if text.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(text.clone())
+                                });
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                        if icon_button(
+                            ui,
+                            Icon::WrapText,
+                            word_wrap,
+                            ButtonSize::Small,
+                            if word_wrap {
+                                "Word Wrap: Aktif (klik untuk scroll horizontal)"
+                            } else {
+                                "Word Wrap: Nonaktif (klik untuk bungkus baris)"
+                            },
+                        )
+                        .clicked()
+                        {
+                            word_wrap = !word_wrap;
+                        }
+                    });
+                },
+            );
         });
+                },
+            );
+        },
+    );
 
     // 5. Floating Autocomplete Popup (sudut lancip, simpel ala VS Code/Zed, klik & keyboard langsung bekerja)
     let prev_ac_rect: Option<egui::Rect> = ui.ctx().data(|d| d.get_temp::<Option<egui::Rect>>(ac_rect_id)).flatten();
@@ -1992,7 +3926,7 @@ pub fn show_script_panel(
             let mut node_names = Vec::new();
             collect_node_names(eval_root, &mut node_names);
             let (start_b, end_b, prefix) = current_prefix_bounds(&text, cursor_idx);
-            let items = collect_completions(&text, start_b, &prefix, input_keys, &node_names);
+            let items = collect_completions_with_options(&text, start_b, &prefix, input_keys, &node_names, ac_force_open);
             if !items.is_empty() {
                 ac_is_open_now = true;
                 ac_len_now = items.len();
@@ -2172,7 +4106,7 @@ pub fn show_script_panel(
         d.insert_temp(buf_id, text.clone());
         d.insert_temp(wrap_id, word_wrap);
         d.insert_temp(console_id, console_state);
-        d.insert_temp(console_h_id, console_h);
+        d.insert_temp(console_h_id, next_console_h);
         d.insert_temp(console_adv_id, console_adv);
         d.insert_temp(ac_sel_id, ac_selected);
         d.insert_temp(ac_open_id, ac_is_open_now);
@@ -2286,10 +4220,10 @@ fn show_dsl_docs_modal(ctx: &egui::Context, open: &mut bool, insert_sample: &mut
                             doc_heading(ui, "1. Siklus Hidup Skrip: fn init() & fn render()");
                             doc_body(
                                 ui,
-                                "• `fn init()` berjalan SEKALI saat dokumen dibuka (atau saat tombol Jalankan diklik) — permanen mengubah data dokumen dan mendaftarkan input via `rona.input(\"key\").define({ label, type, default, group })`.\n• `fn render()` dipanggil otomatis oleh sistem setiap evaluasi / frame secara dinamis (non-destruktif); baca nilai input dengan `rona.input(\"key\").value`.\n• Kode top-level di luar `init`/`render` tidak dipanggil saat render, tetapi tetap bisa dijalankan langsung di konsol editor untuk uji coba cepat.",
+                                "• `fn init()` berjalan SEKALI saat dokumen dibuka (atau saat tombol Jalankan diklik) — permanen mengatur metadata paket (`rona.package.set`), kanvas (`rona.doc.set`), node (`rona.node`), dan skema input (`rona.input.add(\"key\", {...})`).\n• `fn render()` dipanggil otomatis setiap evaluasi / frame secara dinamis (non-destruktif); baca input via `rona.input(\"key\").value` dan ubah node via `rona.node(\"id\").set({...})`.\n• Tekan `Ctrl+Space` kapan saja untuk memicu autocomplete secara manual.",
                             );
 
-                            doc_heading(ui, "2. API Proyek (rona.*)");
+                            doc_heading(ui, "2. API 5 Namespace (rona.*)");
                             for spec in rona_core::script_completion_catalog()
                                 .into_iter()
                                 .filter(|c| c.kind == "A")
@@ -2379,16 +4313,16 @@ mod tests {
 
     #[test]
     fn beautify_indents_nested_blocks_and_preserves_strings() {
-        let messy = "fn init(){\nrona.input(\"title\", {\nlabel: \"Halo {dunia}\",\ndefault: \"OK\"\n})\n}\n\n\nfn main(){\nvar x = 1\nif (x > 0){\nprint(\"ok\")\n} else {\nprint(\"no\")\n}\n}";
+        let messy = "fn init(){\nrona.input.add(\"title\", {\nlabel: \"Halo {dunia}\",\ndefault: \"OK\"\n})\n}\n\n\nfn render(){\nvar x = 1\nif (x > 0){\nprint(\"ok\")\n} else {\nprint(\"no\")\n}\n}";
         let expected = "\
 fn init() {
-    rona.input(\"title\", {
+    rona.input.add(\"title\", {
         label: \"Halo {dunia}\",
         default: \"OK\"
     })
 }
 
-fn main() {
+fn render() {
     var x = 1
     if (x > 0) {
         print(\"ok\")
@@ -2397,42 +4331,158 @@ fn main() {
     }
 }";
         assert_eq!(beautify_rona_script(messy), expected);
+
+        let double_key = r#"rona.input.add("", {
+    label: "Test",
+    type: "select", options: [""],
+    default: ""
+})"#;
+        let expected_double_key = r#"rona.input.add("", {
+    label: "Test",
+    type: "select",
+    options: [""],
+    default: ""
+})"#;
+        let once = beautify_rona_script(double_key);
+        assert_eq!(once, expected_double_key);
+        assert_eq!(beautify_rona_script(&once), expected_double_key, "beautifier must be idempotent");
+
+        let inline_obj = r#"fn init(){rona.input.add("k",{label:"Test",type:"select",options:["a","b"],default:"a"})}"#;
+        let expected_inline = r#"fn init() {
+    rona.input.add("k", {
+        label: "Test",
+        type: "select",
+        options: ["a", "b"],
+        default: "a"
+    })
+}"#;
+        assert_eq!(beautify_rona_script(inline_obj), expected_inline);
     }
 
     #[test]
-    fn autocomplete_suggests_init_render_and_rona_input_handle_smartly() {
-        use super::collect_completions;
+    fn autocomplete_5ns_exact_match_autohide_comments_and_scope_order() {
+        use super::{collect_completions, collect_completions_with_options, current_prefix_bounds};
+
+        let run_at_end = |src: &str, inputs: &[String], nodes: &[String]| {
+            let (sb, _, pref) = current_prefix_bounds(src, src.chars().count());
+            collect_completions(src, sb, &pref, inputs, nodes)
+        };
 
         // 1. Typing `fn`, `init`, `render` suggests fn init() / fn render() snippets
-        let items_fn = collect_completions("fn", 0, "fn", &[], &[]);
+        let items_fn = run_at_end("fn", &[], &[]);
         assert!(items_fn.iter().any(|i| i.label == "fn init() { ... }"));
         assert!(items_fn.iter().any(|i| i.label == "fn render() { ... }"));
 
-        let items_after_fn = collect_completions("fn re", 3, "re", &[], &[]);
+        let items_after_fn = run_at_end("fn re", &[], &[]);
         assert!(items_after_fn.iter().any(|i| i.label == "render()"));
 
-        // 2. Typing `rona.input("title").` suggests `.value` and `.define({ ... })`
-        let dot_src = "fn render() {\n    var x = rona.input(\"title\").";
-        let items_dot = collect_completions(dot_src, dot_src.len(), "", &[], &[]);
-        assert!(items_dot.iter().any(|i| i.label == "value"));
-        assert!(items_dot.iter().any(|i| i.label.starts_with("define")));
+        // 2. Typing `rona.` suggests exactly the 5 clean namespaces
+        let items_rona = run_at_end("rona.", &[], &[]);
+        let labels: Vec<&str> = items_rona.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, vec!["package", "doc", "node", "input", "asset"]);
 
-        // 3. Keys declared via rona.input("...").define(...) in fn init() autocomplete in fn render()
-        let script = "fn init() {\n    rona.input(\"judul_promo\").define({ label: \"Judul\", type: \"text\" })\n}\nfn render() {\n    var x = rona.input(\"ju";
-        let start_b = script.len() - 2;
-        let items_key = collect_completions(script, start_b, "ju", &[], &[]);
-        assert!(items_key.iter().any(|i| i.label == "judul_promo"));
+        // 3. Scope-aware ordering on `rona.input("title").`:
+        let items_init = run_at_end("fn init() {\n    rona.input(\"title\").", &[], &[]);
+        assert_eq!(items_init[0].label, "set({ ... })");
+        let items_render = run_at_end("fn render() {\n    var x = rona.input(\"title\").", &[], &[]);
+        assert_eq!(items_render[0].label, "value");
 
-        // 4. Inside rona.input("k").define({ ... }) suggests remaining spec fields & omits existing ones
-        let spec_src = "fn init() {\n    rona.input(\"k\").define({\n        label: \"Judul\",\n        ";
-        let items_spec = collect_completions(spec_src, spec_src.len(), "", &[], &[]);
-        assert!(!items_spec.iter().any(|i| i.label == "label"));
-        assert!(items_spec.iter().any(|i| i.label == "type"));
-        assert!(items_spec.iter().any(|i| i.label == "group"));
+        // 4. Exact-match auto-hide + Ctrl+Space force_show
+        let done_val = "fn render() {\n    var x = rona.input(\"title\").value";
+        let (sb_v, _, pref_v) = current_prefix_bounds(done_val, done_val.chars().count());
+        assert!(collect_completions(done_val, sb_v, &pref_v, &[], &[]).is_empty());
+        assert!(!collect_completions_with_options(done_val, sb_v, &pref_v, &[], &[], true).is_empty());
 
-        // 5. Inside type: "..." suggests all input types
-        let type_src = "fn init() {\n    rona.input(\"k\").define({ type: \"ri";
-        let items_type = collect_completions(type_src, type_src.len() - 2, "ri", &[], &[]);
-        assert!(items_type.iter().any(|i| i.label == "rich_text"));
+        let done_type = "fn init() {\n    rona.input.add(\"k\", { type: \"text";
+        assert!(run_at_end(done_type, &[], &[]).is_empty());
+
+        // 5. Suppressed inside line & block comments, decimal numbers, and `var ` declarations
+        assert!(run_at_end("// rona.input(\"title\").", &[], &[]).is_empty());
+        let block_cmt = "/* rona.doc. */";
+        assert!(collect_completions(block_cmt, 12, "", &[], &[]).is_empty());
+        assert!(run_at_end("var x = 0.", &[], &[]).is_empty(), "decimal 0. must not trigger autocomplete");
+        assert!(run_at_end("var x = 123", &[], &[]).is_empty(), "number literal must not trigger autocomplete");
+        assert!(run_at_end("var ", &[], &[]).is_empty(), "new var name must not trigger autocomplete");
+
+        // 6. Node Handle ONLY suggests real methods & real Rona schema fields (NO fake top-level x/y/opacity!)
+        let items_node = run_at_end("fn render() {\n    rona.node(\"hero\").", &[], &["hero".into()]);
+        assert!(items_node.iter().any(|i| i.label == "set({ ... })"));
+        assert!(items_node.iter().any(|i| i.label == "placement"));
+        assert!(items_node.iter().any(|i| i.label == "style"));
+        assert!(!items_node.iter().any(|i| i.label == "x"), "Node handle must not suggest fake top-level .x");
+        assert!(!items_node.iter().any(|i| i.label == "opacity"), "Node handle must not suggest fake top-level .opacity");
+
+        // Nested schema path `rona.node("hero").placement.` DOES suggest real `x` & `y`
+        let items_place = run_at_end("fn render() {\n    rona.node(\"hero\").placement.", &[], &["hero".into()]);
+        assert!(items_place.iter().any(|i| i.label == "x"));
+        assert!(items_place.iter().any(|i| i.label == "y"));
+
+        // 7. Dynamic type inference for local variables, loops, list indexing, and object literals!
+        let var_inp = "fn render() {\n    var j = rona.input(\"title\")\n    j.";
+        let items_var_inp = run_at_end(var_inp, &[], &[]);
+        assert!(items_var_inp.iter().any(|i| i.label == "value"));
+        assert!(!items_var_inp.iter().any(|i| i.label == "placement"));
+
+        let var_asset = "fn render() {\n    var a = rona.asset(\"clip.mp4\")\n    a.";
+        let items_var_asset = run_at_end(var_asset, &[], &[]);
+        assert!(items_var_asset.iter().any(|i| i.label == "duration"));
+        assert!(!items_var_asset.iter().any(|i| i.label == "placement"));
+
+        let var_prim = "fn render() {\n    var s = rona.input(\"title\").value\n    s.";
+        assert!(run_at_end(var_prim, &[], &[]).is_empty(), "primitive var must never suggest Node fields");
+
+        let var_num = "fn render() {\n    var n = 42\n    n.";
+        assert!(run_at_end(var_num, &[], &[]).is_empty(), "number var must never suggest Node fields");
+
+        let var_obj = "fn render() {\n    var cfg = { warna: \"#fff\", ukuran: 24 }\n    cfg.";
+        let items_obj = run_at_end(var_obj, &[], &[]);
+        assert!(items_obj.iter().any(|i| i.label == "warna"));
+        assert!(items_obj.iter().any(|i| i.label == "ukuran"));
+        assert!(!items_obj.iter().any(|i| i.label == "placement"));
+
+        let for_nodes = "fn render() {\n    var semua = rona.node.list()\n    for (var item in semua) {\n        item.";
+        let items_for = run_at_end(for_nodes, &[], &[]);
+        assert!(items_for.iter().any(|i| i.label == "set({ ... })"));
+
+        let list_idx = "fn render() {\n    rona.asset.list()[0].";
+        let items_idx = run_at_end(list_idx, &[], &[]);
+        assert!(items_idx.iter().any(|i| i.label == "duration"));
+
+        // 8. Post-`()` chains: exact return types & zero fake suggestions
+        let inp_add_dot = run_at_end("fn init() {\n    rona.input.add(\"title\", {}).", &[], &[]);
+        assert!(inp_add_dot.iter().any(|i| i.label == "value"));
+        assert!(!inp_add_dot.iter().any(|i| i.label == "placement"));
+
+        let inp_set_dot = run_at_end("fn init() {\n    rona.input(\"title\").set({}).", &[], &[]);
+        assert!(inp_set_dot.iter().any(|i| i.label == "value"));
+        assert!(!inp_set_dot.iter().any(|i| i.label == "placement"));
+
+        let doc_set_dot = run_at_end("fn init() {\n    rona.doc.set({}).", &[], &[]);
+        assert!(doc_set_dot.iter().any(|i| i.label == "width"));
+        assert!(!doc_set_dot.iter().any(|i| i.label == "placement"));
+
+        let rem_dot = run_at_end("fn render() {\n    rona.node(\"hero\").remove().", &[], &[]);
+        assert!(rem_dot.is_empty(), "remove() returns Bool, not a handle");
+
+        let unknown_fn_dot = run_at_end("fn render() {\n    foo().", &[], &[]);
+        assert!(unknown_fn_dot.is_empty(), "unknown foo(). must not suggest Node");
+
+        // 9. Dynamic script-created nodes appear in `rona.node("...")`
+        let dyn_node = "fn init() {\n    rona.node.add(\"rect\", { name: \"kartu_promo\" })\n    rona.node(\"kar";
+        let items_dyn_node = run_at_end(dyn_node, &[], &[]);
+        assert!(items_dyn_node.iter().any(|i| i.label == "kartu_promo"));
+
+        // 10. Live project assets appear in `rona.asset("...")`
+        rona_core::set_project_assets(vec![rona_core::ScriptAssetInfo {
+            id: "a1".into(),
+            name: "logo_rona.png".into(),
+            kind: "image".into(),
+            width: Some(512),
+            height: Some(512),
+            duration: None,
+        }]);
+        let items_asset = run_at_end("fn render() {\n    var a = rona.asset(\"lo", &[], &[]);
+        assert!(items_asset.iter().any(|i| i.label == "logo_rona.png"));
+        rona_core::set_project_assets(Vec::new());
     }
 }

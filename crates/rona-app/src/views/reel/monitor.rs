@@ -194,21 +194,42 @@ impl rona_render::FrameProvider for MonitorPreviewFrameProvider {
             }
         };
 
+        if act_x == 0
+            && act_y == 0
+            && act_w == sw_u
+            && act_h == sh_u
+            && dw == sw_u
+            && dh == sh_u
+            && !matches!(fit, rona_core::MediaFit::None)
+        {
+            return Some(Arc::clone(src_rgba));
+        }
+        let inv_sx = 1.0 / scale_x;
+        let inv_sy = 1.0 / scale_y;
+        let sx_lut: Vec<i32> = (0..dw)
+            .map(|x| {
+                let sx = ((x as f32 - ox) * inv_sx).round() as i32;
+                if sx >= 0 && sx < act_w as i32 {
+                    (act_x + sx as usize) as i32
+                } else {
+                    -1
+                }
+            })
+            .collect();
         let mut out = vec![0u8; dw * dh * 4];
         for y in 0..dh {
-            let sy = ((y as f32 - oy) / scale_y).round() as i32;
+            let sy = ((y as f32 - oy) * inv_sy).round() as i32;
             if sy < 0 || sy >= act_h as i32 {
                 continue;
             }
-            let src_row = act_y + sy as usize;
-            for x in 0..dw {
-                let sx = ((x as f32 - ox) / scale_x).round() as i32;
-                if sx < 0 || sx >= act_w as i32 {
+            let row_off = (act_y + sy as usize) * sw_u;
+            let dst_row = y * dw;
+            for (x, &src_col) in sx_lut.iter().enumerate() {
+                if src_col < 0 {
                     continue;
                 }
-                let src_col = act_x + sx as usize;
-                let si = (src_row * sw_u + src_col) * 4;
-                let di = (y * dw + x) * 4;
+                let si = (row_off + src_col as usize) * 4;
+                let di = (dst_row + x) * 4;
                 out[di..di + 4].copy_from_slice(&src_rgba[si..si + 4]);
             }
         }
@@ -1901,5 +1922,33 @@ mod unified_gizmo_tests {
         assert_eq!(interactables[0].2, cid);
         assert!(interactables[0].3.width() > 200.0);
         assert!(interactables[0].3.height() > 400.0);
+    }
+
+    #[test]
+    fn script_init_added_rect_in_reel_renders_in_overlay_track_and_is_gizmo_controllable() {
+        let mut ws = ReelWorkspace::default();
+        ws.root.script = Some(
+            r##"
+            fn init() {
+                rona.node.add("rect", { name: "kotak_script", x: 0, y: 0, width: 320, height: 180, fill: "#3B82F6" })
+            }
+            "##
+            .to_string(),
+        );
+        let init_res = rona_core::run_script_init_force(&mut ws.root).expect("init should pass");
+        assert!(init_res.ran);
+        assert_eq!(ws.root.children[0].children.len(), 1);
+        let rect_id = ws.root.children[0].children[0].id;
+
+        let ui_state = ReelUiState::default();
+        let canvas_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(540.0, 960.0));
+        let mut interactables = Vec::new();
+        collect_unified_interactables(&ws, &ui_state, canvas_rect, 1080.0, 1920.0, &mut interactables);
+
+        assert_eq!(interactables.len(), 1);
+        assert_eq!(interactables[0].0, 0, "rect harus berada di Track 0 (Overlay)");
+        assert_eq!(interactables[0].2, rect_id);
+        assert!(interactables[0].3.width() > 100.0);
+        assert!(interactables[0].3.height() > 60.0);
     }
 }

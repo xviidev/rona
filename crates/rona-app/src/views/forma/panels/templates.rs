@@ -5,13 +5,10 @@ use crate::components::panel::{panel_content, panel_header, panel_tab, panel_tab
 use crate::state::FormaActions;
 use crate::theme;
 use crate::views::forma::panels::parse_hex;
-use egui::{Color32, ColorImage, CornerRadius, Pos2, Rect, Stroke, TextureHandle, TextureOptions, Vec2};
+use egui::{Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
 use rona_core::{RonaBody, RonaPackage};
 use rona_files::forma_presets::{builtin_forma_templates, FORMA_TEMPLATE_CATEGORIES};
 use rona_forma::{layer_bounds, layer_fill_hex, page_spec, FormaWorkspace, CANVAS_PRESETS, COLOR_PALETTES};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use uuid::Uuid;
 
 fn cached_forma_templates() -> &'static [RonaPackage] {
     static CACHE: std::sync::OnceLock<Vec<RonaPackage>> = std::sync::OnceLock::new();
@@ -49,76 +46,10 @@ fn resolve_forma_template_preview(
     bg_hex: &str,
 ) -> Option<egui::TextureId> {
     let (tw, th) = tpl_thumb_render_size(pw, ph);
-    let key = pkg.manifest.id;
-    let slot_name = format!("forma_tpl_prev_{key}");
-
-    let gpu_preview_opt: Option<Arc<Mutex<crate::gpu_preview::ZeroCopyGpuPreview>>> = ctx.data(|d| {
-        d.get_temp::<Arc<Mutex<crate::gpu_preview::ZeroCopyGpuPreview>>>(egui::Id::unique(
-            "rona_zero_copy_gpu",
-        ))
-    });
-    if let Some(gpu) = gpu_preview_opt {
-        if let Ok(guard) = gpu.lock() {
-            if let Some((tex_id, _, _)) = guard.get_cached_slot(&slot_name, 1, tw, th) {
-                return Some(tex_id);
-            }
-        }
-        let mut defaults = HashMap::new();
-        for inp in &pkg.root.inputs {
-            defaults.insert(inp.key.clone(), inp.default_value.clone());
-        }
-        let plan = rona_core::evaluate_rona(&pkg.root, 0.0, &defaults);
-        let store = rona_render::AssetStore::empty().with_bundled_assets(&pkg.assets);
-        if let Ok(mut guard) = gpu.lock() {
-            if let Some((tex_id, _, _)) = guard.render_plan_slot(
-                &slot_name,
-                1,
-                &plan,
-                pw,
-                ph,
-                tw,
-                th,
-                Some(bg_hex),
-                &store,
-                None,
-            ) {
-                return Some(tex_id);
-            }
-        }
-    }
-
-    let cache_id = egui::Id::unique("forma_tpl_live_preview_fb_cache");
-    if let Some(existing) = ctx.data(|d| {
-        d.get_temp::<HashMap<Uuid, Option<TextureHandle>>>(cache_id)
-            .and_then(|m| m.get(&key).cloned())
-    }) {
-        return existing.map(|t| t.id());
-    }
-
-    let mut defaults = HashMap::new();
-    for inp in &pkg.root.inputs {
-        defaults.insert(inp.key.clone(), inp.default_value.clone());
-    }
-    let plan = rona_core::evaluate_rona(&pkg.root, 0.0, &defaults);
-    let store = rona_render::AssetStore::empty().with_bundled_assets(&pkg.assets);
-    let cfg = rona_render::RenderConfig::scaled(pw, ph, tw, th).with_background(bg_hex);
-    let handle_opt = rona_render::RenderContext::new_headless(cfg)
-        .and_then(|mut rctx| rctx.render_to_rgba(&plan, None, &store))
-        .ok()
-        .filter(|rgba| rgba.len() == (tw * th * 4) as usize)
-        .map(|rgba| {
-            let img = ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], &rgba);
-            ctx.load_texture(format!("forma_tpl_fb_{key}"), img, TextureOptions::LINEAR)
-        });
-    let tid = handle_opt.as_ref().map(|t| t.id());
-    ctx.data_mut(|d| {
-        let mut map = d
-            .get_temp::<HashMap<Uuid, Option<TextureHandle>>>(cache_id)
-            .unwrap_or_default();
-        map.insert(key, handle_opt);
-        d.insert_temp(cache_id, map);
-    });
-    tid
+    crate::components::package_preview::request_template_preview_texture(
+        ctx, "forma", pkg, pw, ph, tw, th, 0.0, bg_hex,
+    )
+    .map(|t| t.id())
 }
 
 fn draw_template_miniature_fallback(

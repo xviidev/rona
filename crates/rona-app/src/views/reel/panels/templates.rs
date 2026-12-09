@@ -7,14 +7,11 @@ use crate::reel_command::ReelCommand;
 use crate::state::{ReelActions, ReelUiState};
 use crate::theme;
 use egui::{
-    Color32, ColorImage, CornerRadius, Pos2, Rect, RichText, Stroke, TextureHandle, TextureOptions,
+    Color32, CornerRadius, Pos2, Rect, RichText, Stroke,
     Vec2,
 };
 use rona_core::RonaPackage;
 use rona_reel::ReelWorkspace;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use uuid::Uuid;
 
 struct ReelCanvasPreset {
     name: &'static str,
@@ -101,81 +98,15 @@ fn resolve_reel_template_preview(
     bg_hex: &str,
 ) -> Option<egui::TextureId> {
     let (tw, th) = reel_tpl_thumb_size(pw, ph);
-    let key = pkg.manifest.id;
-    let slot_name = format!("reel_tpl_prev_{key}");
     let sample_t = pkg
         .manifest
         .duration
         .map(|d| (d * 0.2).clamp(0.4, 1.5))
         .unwrap_or(1.0);
-
-    let gpu_preview_opt: Option<Arc<Mutex<crate::gpu_preview::ZeroCopyGpuPreview>>> = ctx.data(|d| {
-        d.get_temp::<Arc<Mutex<crate::gpu_preview::ZeroCopyGpuPreview>>>(egui::Id::unique(
-            "rona_zero_copy_gpu",
-        ))
-    });
-    if let Some(gpu) = gpu_preview_opt {
-        if let Ok(guard) = gpu.lock() {
-            if let Some((tex_id, _, _)) = guard.get_cached_slot(&slot_name, 1, tw, th) {
-                return Some(tex_id);
-            }
-        }
-        let mut defaults = HashMap::new();
-        for inp in &pkg.root.inputs {
-            defaults.insert(inp.key.clone(), inp.default_value.clone());
-        }
-        let plan = rona_core::evaluate_rona(&pkg.root, sample_t, &defaults);
-        let store = rona_render::AssetStore::empty().with_bundled_assets(&pkg.assets);
-        if let Ok(mut guard) = gpu.lock() {
-            if let Some((tex_id, _, _)) = guard.render_plan_slot(
-                &slot_name,
-                1,
-                &plan,
-                pw,
-                ph,
-                tw,
-                th,
-                Some(bg_hex),
-                &store,
-                None,
-            ) {
-                return Some(tex_id);
-            }
-        }
-    }
-
-    let cache_id = egui::Id::unique("reel_tpl_live_preview_fb_cache");
-    if let Some(existing) = ctx.data(|d| {
-        d.get_temp::<HashMap<Uuid, Option<TextureHandle>>>(cache_id)
-            .and_then(|m| m.get(&key).cloned())
-    }) {
-        return existing.map(|t| t.id());
-    }
-
-    let mut defaults = HashMap::new();
-    for inp in &pkg.root.inputs {
-        defaults.insert(inp.key.clone(), inp.default_value.clone());
-    }
-    let plan = rona_core::evaluate_rona(&pkg.root, sample_t, &defaults);
-    let store = rona_render::AssetStore::empty().with_bundled_assets(&pkg.assets);
-    let cfg = rona_render::RenderConfig::scaled(pw, ph, tw, th).with_background(bg_hex);
-    let handle_opt = rona_render::RenderContext::new_headless(cfg)
-        .and_then(|mut rctx| rctx.render_to_rgba(&plan, None, &store))
-        .ok()
-        .filter(|rgba| rgba.len() == (tw * th * 4) as usize)
-        .map(|rgba| {
-            let img = ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], &rgba);
-            ctx.load_texture(format!("reel_tpl_fb_{key}"), img, TextureOptions::LINEAR)
-        });
-    let tid = handle_opt.as_ref().map(|t| t.id());
-    ctx.data_mut(|d| {
-        let mut map = d
-            .get_temp::<HashMap<Uuid, Option<TextureHandle>>>(cache_id)
-            .unwrap_or_default();
-        map.insert(key, handle_opt);
-        d.insert_temp(cache_id, map);
-    });
-    tid
+    crate::components::package_preview::request_template_preview_texture(
+        ctx, "reel", pkg, pw, ph, tw, th, sample_t, bg_hex,
+    )
+    .map(|t| t.id())
 }
 
 fn draw_reel_template_card(

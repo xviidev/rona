@@ -5,8 +5,8 @@ Rona Mini DSL adalah bahasa skrip dan ekspresi ringan yang tertanam 100% pure Ru
 ## 1. Di Mana DSL Bisa Dipakai
 
 1. **Skrip Dokumen (`Rona.script`) — Siklus Hidup `fn init()` & `fn render()`**
-   - `fn init()` berjalan **sekali** saat dokumen dibuka (atau saat tombol **Jalankan** ditekan). Cocok untuk inisialisasi permanen data dokumen dan mendaftarkan input via `rona.input("key").define({ ... })`.
-   - `fn render()` berjalan otomatis setiap evaluasi/frame (`evaluate_rona`) secara dinamis dan non-destruktif untuk layout relatif, animasi, dan pemetaan nilai `rona.input("key").value`. Semua variabel yang dideklarasikan di dalam `fn render()` tetap tersedia untuk binding `{{var}}`. *(Nama lama `fn main()` tetap didukung sebagai fallback kompatibilitas).*
+   - `fn init()` berjalan **sekali** saat dokumen dibuka (atau saat tombol **Jalankan** ditekan). Cocok untuk mengatur metadata paket (`rona.package.set`), ukuran/pengaturan kanvas (`rona.doc.set`), inisialisasi node permanen (`rona.node`), dan mendaftarkan skema input (`rona.input.add("key", { ... })`).
+   - `fn render()` berjalan otomatis setiap evaluasi/frame (`evaluate_rona`) secara dinamis dan non-destruktif untuk layout relatif, animasi, dan pemetaan nilai `rona.input("key").value`. Semua variabel yang dideklarasikan di dalam `fn render()` tetap tersedia untuk binding `{{var}}`.
    - Kode top-level di luar `fn init()` / `fn render()` tidak dijalankan otomatis saat render sistem, tetapi tetap dieksekusi di konsol editor saat menekan tombol **Jalankan** untuk eksperimen cepat.
 2. **Binding Properti Node (`node.bindings`)**
    Selain nama input polos (`"judul"`), binding properti (`x`, `y`, `opacity`, `visible`, `scale_x`, dll.) mendukung ekspresi langsung seperti `"540 + sin(t * 3) * 18"` atau `"stok > 0 && tampil_badge"`.
@@ -20,6 +20,7 @@ Rona Mini DSL adalah bahasa skrip dan ekspresi ringan yang tertanam 100% pure Ru
 - **Komentar**: `// satu baris` dan `/* multi baris */`.
 - **Kurung kondisi/loop**: `(...)` pada `if`, `while`, dan `for` bersifat opsional (`if (x > 0) { ... }` dan `if x > 0 { ... }` sama-sama valid).
 - **Keyword (11 + literal)**: `var`, `fn`, `return`, `if`, `else`, `for`, `in`, `while`, `break`, `continue`, serta literal `true`, `false`, `null`. Operator logika mendukung `&&`/`and`, `||`/`or`, dan `!`/`not`.
+- **Editor**: tekan `Ctrl+Space` kapan saja untuk memicu autocomplete secara manual.
 
 ### Variabel (`var`)
 Semua variabel bersifat **dinamis** dan **mutable** dengan **value semantics** (assign `var b = a` menyalin nilai).
@@ -32,10 +33,25 @@ if (harga > 40000) {
 }
 ```
 
-### Fungsi (`fn`)
+### Contoh Lengkap (`fn init()` & `fn render()`)
 ```text
 fn init() {
-    rona.input("title").define({
+    rona.package.set({
+        name: "Template Promo",
+        author: "Rona",
+        category: "Social",
+        tags: ["promo", "vertical"],
+        targets: ["forma", "reel"]
+    })
+
+    rona.doc.set({
+        width: 1080,
+        height: 1920,
+        fps: 30,
+        background: "#0f1117"
+    })
+
+    rona.input.add("title", {
         label: "Judul Utama",
         type: "text",
         default: "Halo Rona",
@@ -45,7 +61,10 @@ fn init() {
 
 fn render() {
     var judul = rona.input("title").value
-    rona.set("node_a", { text: upper(judul) })
+    var hero = rona.node("hero")
+    if (hero != null) {
+        rona.node("sub").set({ x: hero.x, y: hero.y + 80, text: upper(judul) })
+    }
 }
 ```
 
@@ -102,24 +121,47 @@ Saat dijalankan melalui `evaluate_rona`, variabel berikut otomatis tersedia:
 - `duration` — durasi efektif dokumen dalam detik (`number`).
 - `progress` — progres animasi ternormalisasi `0.0..=1.0` (`number`).
 - `pi` — konstanta matematika $\pi$ (`3.141592653589793`).
-- Seluruh `inputs` dokumen juga dapat diakses via `rona.input("key").value` maupun langsung sebagai variabel global.
+- Seluruh `inputs` dokumen dapat diakses via `rona.input("key").value` maupun langsung sebagai variabel global.
 
-## 5. API Rona (`rona.*`)
+## 5. API 5 Namespace (`rona.*`)
 
-- `rona.input("key")` — mengembalikan **Input Handle** dengan properti `.value`, `.default`, `.label`, `.type`, serta method `.define({ label, type, default, group, description, min, max, step, options })` untuk mendaftarkan skema input di dalam `fn init()`.
-  - Tipe input yang didukung: `"text"`, `"rich_text"`, `"number"`, `"boolean"`, `"color"`, `"media"`, `"choice"`, `"vec2"`, `"list"`.
-  - Memanggil `rona.input()` tanpa argumen mengembalikan map seluruh nilai input saat ini.
-- `rona.media(kind?)` — mengembalikan list seluruh media/aset (`{ id, name, kind, width, height, duration }`), opsional filter `"image"`, `"video"`, `"audio"`, `"font"`.
-- `rona.doc()` — mengembalikan info dokumen (`{ width, height, duration, fps, title }`).
-- `rona.node(id_atau_nama)` — mengembalikan representasi skema penuh `Rona` (`placement`, `style`, `timing`, `anim`, `body`, `layout`, `repeat`, `children`, `extra`, plus alias datar `x`, `y`, `width`, `height`, `visible`, `opacity`) secara lazy.
-- `rona.node(kind?)` — mengembalikan list seluruh node pada dokumen/halaman aktif (opsional filter `kind`, mis. `"text"`).
-- `rona.set(id_atau_nama, { x, y, width, height, scale_x, scale_y, rotation, opacity, visible, text, fill, font_size, corner_radius })` — mengubah properti node secara dinamis & non-destruktif saat `fn render()`, atau permanen saat `fn init()`.
+Seluruh API proyek terorganisasi rapi dalam 5 namespace seragam tanpa alias warisan:
+
+### `rona.package` — Metadata Paket & Template (`.ronapkg`)
+- Properti baca langsung: `rona.package.id`, `.name`, `.description`, `.author`, `.category`, `.tags`, `.targets`, `.kind`, `.schema_version`.
+- `rona.package.set({ name, description, author, category, tags, targets, kind })` — mengatur metadata paket (otomatis terbaca oleh `RonaManifest::from_root` saat ekspor `.ronapkg`).
+
+### `rona.doc` — Dokumen & Kanvas
+- Properti baca langsung: `rona.doc.width`, `.height`, `.fps`, `.duration`, `.title`, `.background`.
+- `rona.doc.set({ width, height, fps, duration, title, background })` — mengubah pengaturan kanvas secara permanen di `fn init()`, atau dinamis per-frame di `fn render()`.
+
+### `rona.node` — Node & Hierarki
+- `rona.node("id_atau_nama")` — mengembalikan **Node Handle** dengan seluruh properti skema `Rona` (`x`, `y`, `width`, `height`, `opacity`, `visible`, `placement`, `style`, `body`, `timing`, `anim`, `children`, dll.) serta method:
+  - `.set({ ... })` — mengubah properti node (**chainable**; permanen di `fn init()`, dinamis di `fn render()`).
+  - `.add(kind, props)` — menambahkan node anak langsung ke dalam node tersebut (mengembalikan Node Handle anak).
+  - `.remove()` — menghapus node (permanen di `fn init()`, menyembunyikan di `fn render()`).
+- `rona.node.add(kind, props)` — membuat node baru di root dokumen (mendukung `"rect"`, `"circle"`, `"ellipse"`, `"text"`, `"image"`, `"path"`, `"polygon"`, `"group"`, `"video"`, `"audio"`, `"shader_effect"`, `"adjustment"`, `"component_ref"`).
+- `rona.node.list(kind?)` — mengembalikan list seluruh node dokumen (opsional filter `kind`, mis. `"text"`).
+
+### `rona.input` — Skema & Nilai Input
+- `rona.input.add("key", { label, type, default, group, description, min, max, step, options })` — menambahkan/mendaftarkan skema input baru di dalam `fn init()` (simetris dengan `rona.node.add`).
+  - Tipe input yang didukung: `"text"`, `"rich_text"`, `"number"`, `"boolean"`, `"color"`, `"select"`, `"duration"`, `"asset"`, `"font"`, `"vec2"`, `"list"`.
+- `rona.input("key")` — mengembalikan **Input Handle** dengan:
+  - `.value`, `.default`, `.label`, `.type` — membaca nilai aktif dan metadata input.
+  - `.set({ ... })` — mengubah spesifikasi/metadata input.
+  - `.remove()` — menghapus input dari dokumen.
+- `rona.input.list()` — mengembalikan daftar seluruh input yang tersedia pada dokumen.
+
+### `rona.asset` — Aset Media Proyek
+- Terhubung langsung ke seluruh aset yang sudah diimpor ke proyek Rona — **termasuk aset yang belum diletakkan sebagai node di kanvas/timeline**.
+- `rona.asset("id_atau_nama")` — mengembalikan objek `{ id, name, kind, width, height, duration }` atau `null`.
+- `rona.asset.list(kind?)` — mengembalikan list seluruh aset proyek (opsional filter `"image"`, `"video"`, `"audio"`, `"font"`, `"element"`).
 
 ## 6. Fungsi Bawaan
 
-- **Matematika & Motion**: `pi` (konstanta, alias `pi()`), `sin(x)`, `cos(x)`, `tan(x)`, `abs(x)`, `sqrt(x)`, `pow(a, b)`, `floor(x)`, `ceil(x)`, `round(x)`, `min(a, b)`, `max(a, b)`, `clamp(v, lo, hi)`, `lerp(a, b, t)`, `remap(v, in_min, in_max, out_min, out_max)`, `ease(t, kurva)` (`linear`, `ease_in`, `ease_out`, `ease_in_out`, `ease_in_cubic`, `ease_out_cubic`, `ease_in_out_cubic`, `ease_in_back`, `ease_out_back`, `ease_in_out_back`, `ease_out_bounce`, `ease_out_elastic`, `spring`, `hold`), `bezier(t, x1, y1, x2, y2)`, `spring(t, stiffness?, damping?, mass?)`, `steps(t, count, jump_start?)`, `ease_in(t)`, `ease_out(t)`, `ease_in_out(t)`.
+- **Matematika & Motion**: `pi`, `sin(x)`, `cos(x)`, `tan(x)`, `abs(x)`, `sqrt(x)`, `pow(a, b)`, `floor(x)`, `ceil(x)`, `round(x)`, `min(a, b)`, `max(a, b)`, `clamp(v, lo, hi)`, `lerp(a, b, t)`, `remap(v, in_min, in_max, out_min, out_max)`, `ease(t, kurva)` (`linear`, `ease_in`, `ease_out`, `ease_in_out`, `ease_in_cubic`, `ease_out_cubic`, `ease_in_out_cubic`, `ease_in_back`, `ease_out_back`, `ease_in_out_back`, `ease_out_bounce`, `ease_out_elastic`, `spring`, `hold`), `bezier(t, x1, y1, x2, y2)`, `spring(t, stiffness?, damping?, mass?)`, `steps(t, count, jump_start?)`, `ease_in(t)`, `ease_out(t)`, `ease_in_out(t)`.
 - **String & Koleksi**: `len(x)`, `upper(s)`, `lower(s)`, `title(s)`, `trim(s)`, `replace(s, from, to)`, `contains(col, item)`, `join(list, sep)`, `push(list, item)`, `keys(map)`, `values(map)`, `format_num(n, decimals?, thousand_sep?, decimal_sep?)` (contoh: `format_num(10000, 1)` -> `"10.000,0"`, `format_num(10000, 2, ",", ".")` -> `"10,000.00"`).
-- **Rich Text (Template `{{...}}` & Skrip)**: `bold(s)`, `italic(s)`, `underline(s)`, `strike(s)`, `text_color(s, hex)`, `highlight(s, hex)`, `span(s, { bold, italic, underline, strike, color, highlight, size, weight })`. *(Alias kompatibilitas `strong(s)` dan `color(s, hex)` tetap didukung).*
+- **Rich Text (Template `{{...}}` & Skrip)**: `bold(s)`, `italic(s)`, `underline(s)`, `strike(s)`, `text_color(s, hex)`, `highlight(s, hex)`, `span(s, { bold, italic, underline, strike, color, highlight, size, weight })`.
 - **Konversi, Inspeksi & Debug**: `str(x)`, `num(x)`, `bool(x)`, `type_of(x)`, `print(a, b, ...)` (tampil di konsol editor Skrip).
 - **Warna**: `rgba(r, g, b, a)`, `mix_color(c1, c2, t)`.
 - **Tanggal & Waktu**: `now()` (map: `year`, `month`, `day`, `hour`, `minute`, `second`, `weekday`, `iso`), `format_date(val, fmt?, names?)` (default Inggris; token: `YYYY`, `MMMM`, `MMM`, `MM`, `DDDD`, `DDD`, `DD`, `HH`, `mm`, `ss`; opsional map kustom `{ months: [...], days: [...], short: { months: [...], days: [...] } }`), `format_time(detik)` (`"MM:SS"` / `"HH:MM:SS"`).

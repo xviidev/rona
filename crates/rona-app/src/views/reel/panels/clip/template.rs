@@ -5,13 +5,11 @@ use crate::reel_command::ReelCommand;
 use crate::state::{ReelActions, ReelUiState};
 use crate::theme;
 use crate::views::reel::panels::text::draw_text_template_thumb;
-use egui::{Color32, ColorImage, CornerRadius, Rect, TextureHandle, TextureOptions, Vec2};
+use egui::{Color32, CornerRadius, Rect, TextureHandle, Vec2};
 use rona_core::{
     Bindable, Rona, RonaBody, RonaPackage, RonaPlacement, SpanTiming, TextAlign, TextSpan,
 };
 use rona_reel::ReelWorkspace;
-use std::collections::HashMap;
-use uuid::Uuid;
 
 const SUBTITLE_SAMPLE_WORDS: &[&str] = &["Lazy", "fox", "jumps", "over", "the", "brown", "dog"];
 const SUBTITLE_WORD_STEP_SEC: f64 = 0.4;
@@ -77,44 +75,25 @@ fn get_or_render_subtitle_preview_tex(
     pkg: &RonaPackage,
     word_idx: usize,
 ) -> Option<TextureHandle> {
-    let cache_id = egui::Id::unique("rona_subtitle_tpl_real_preview_cache");
-    let key = (pkg.manifest.id, word_idx);
-    if let Some(existing) = ctx.data(|d| {
-        d.get_temp::<HashMap<(Uuid, usize), Option<TextureHandle>>>(cache_id)
-            .and_then(|m| m.get(&key).cloned())
-    }) {
-        return existing;
-    }
-
-    let preview_root = build_subtitle_preview_rona(pkg);
     let sample_t = word_idx as f64 * SUBTITLE_WORD_STEP_SEC + SUBTITLE_WORD_STEP_SEC * 0.5;
-    let out_w: u32 = 260;
-    let out_h: u32 = 118;
-    let plan = rona_core::evaluate_rona(&preview_root, sample_t, &HashMap::new());
-    let cfg = rona_render::RenderConfig::scaled(520, 236, out_w, out_h).with_background("#14151B");
-    let rendered = rona_render::RenderContext::new_headless(cfg)
-        .and_then(|mut ctx| ctx.render_to_rgba(&plan, None, &rona_render::AssetStore::empty()));
-
-    let handle_opt = match rendered {
-        Ok(rgba) if rgba.len() == (out_w * out_h * 4) as usize => {
-            let img = ColorImage::from_rgba_unmultiplied([out_w as usize, out_h as usize], &rgba);
-            Some(ctx.load_texture(
-                format!("sub_tpl_prev_{}_{}", pkg.manifest.id, word_idx),
-                img,
-                TextureOptions::LINEAR,
-            ))
-        }
-        _ => None,
+    let thumb = if word_idx == 0 {
+        pkg.thumbnail_png.as_deref()
+    } else {
+        None
     };
-
-    ctx.data_mut(|d| {
-        let mut map = d
-            .get_temp::<HashMap<(Uuid, usize), Option<TextureHandle>>>(cache_id)
-            .unwrap_or_default();
-        map.insert(key, handle_opt.clone());
-        d.insert_temp(cache_id, map);
-    });
-    handle_opt
+    crate::components::package_preview::request_subtitle_preview_texture(
+        ctx,
+        pkg.manifest.id,
+        word_idx,
+        thumb,
+        || build_subtitle_preview_rona(pkg),
+        520,
+        236,
+        260,
+        118,
+        sample_t,
+        "#14151B",
+    )
 }
 
 /// Tab Template di panel kanan: menampilkan daftar grid template `.rona` (dari `rona-files`)

@@ -16,20 +16,28 @@ impl VideoDecoder {
             "scale={}:{}:force_original_aspect_ratio=decrease,format=rgba,pad={}:{}:(ow-iw)/2:(oh-ih)/2:color=0x00000000",
             target_width, target_height, target_width, target_height
         );
-        let mut child = Command::new("ffmpeg")
-            .arg("-probesize").arg("32768")
+        let mut cmd = Command::new("ffmpeg");
+        cmd.arg("-probesize").arg("32768")
             .arg("-analyzeduration").arg("0")
             .arg("-fflags").arg("+nobuffer")
+            .arg("-threads").arg("2")
             .arg("-ss").arg(format!("{:.3}", timestamp_sec.max(0.0)))
             .arg("-i").arg(video_path.as_ref())
+            .arg("-an").arg("-sn").arg("-dn")
             .arg("-vframes").arg("1")
             .arg("-vf").arg(&vf)
             .arg("-f").arg("rawvideo")
             .arg("-pix_fmt").arg("rgba")
             .arg("-")
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = cmd.spawn()?;
 
         let mut stdout = match child.stdout.take() {
             Some(s) => s,

@@ -7,6 +7,7 @@ pub mod gizmo;
 pub mod header;
 pub mod icons;
 pub mod input;
+pub mod package_preview;
 pub mod panel;
 pub mod slider;
 pub mod typography;

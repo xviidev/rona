@@ -10,8 +10,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-const PREVIEW_CACHE_CAP: usize = 240;
-pub(crate) const PLAYBACK_STALE_BUCKETS: i64 = 3;
+const PREVIEW_CACHE_CAP: usize = 320;
+pub(crate) const PLAYBACK_STALE_BUCKETS: i64 = 8;
 
 /// Menghitung dimensi preview `(pw, ph, fps)` proporsional terhadap rasio aspek kanvas (sisi terpanjang <= 720px, genap).
 pub(crate) fn preview_dims_for_canvas(canvas: Option<&rona_core::CanvasSpec>) -> (u32, u32, u32) {
@@ -30,23 +30,32 @@ pub(crate) type DecodeReq = (PathBuf, i64, f64, u32, u32);
 pub(crate) type DecodeResp = (PathBuf, i64, u32, u32, Option<Arc<Vec<u8>>>);
 
 pub(crate) struct PreviewFrameCache {
-    map: HashMap<PathBuf, HashMap<(i64, u32, u32), Arc<Vec<u8>>>>,
-    order: VecDeque<FrameCacheKey>,
+    map: HashMap<PathBuf, HashMap<(i64, u32, u32), (Arc<Vec<u8>>, std::sync::atomic::AtomicU64)>>,
+    len: usize,
+    clock: std::sync::atomic::AtomicU64,
 }
 
 impl PreviewFrameCache {
     pub(crate) fn new() -> Self {
         Self {
             map: HashMap::new(),
-            order: VecDeque::with_capacity(PREVIEW_CACHE_CAP),
+            len: 0,
+            clock: std::sync::atomic::AtomicU64::new(1),
         }
+    }
+
+    fn next_stamp(&self) -> u64 {
+        self.clock.fetch_add(1, Ordering::Relaxed)
     }
 
     pub(crate) fn get(&self, path: &PathBuf, bucket: i64, pw: u32, ph: u32) -> Option<(i64, Arc<Vec<u8>>)> {
         self.map
             .get(path)
             .and_then(|inner| inner.get(&(bucket, pw, ph)))
-            .map(|b| (bucket, Arc::clone(b)))
+            .map(|(b, used)| {
+                used.store(self.next_stamp(), Ordering::Relaxed);
+                (bucket, Arc::clone(b))
+            })
     }
 
     pub(crate) fn get_nearest(
@@ -83,26 +92,48 @@ impl PreviewFrameCache {
 
     pub(crate) fn insert(&mut self, path: PathBuf, bucket: i64, pw: u32, ph: u32, bytes: Arc<Vec<u8>>) {
         let sub = (bucket, pw, ph);
-        if self.map.get(&path).is_some_and(|m| m.contains_key(&sub)) {
-            return;
+        let stamp = self.next_stamp();
+        if let Some(inner) = self.map.get_mut(&path) {
+            if let Some(entry) = inner.get_mut(&sub) {
+                entry.0 = bytes;
+                entry.1.store(stamp, Ordering::Relaxed);
+                return;
+            }
         }
-        if self.order.len() >= PREVIEW_CACHE_CAP {
-            if let Some((op, ob, ow, oh)) = self.order.pop_front() {
+        if self.len >= PREVIEW_CACHE_CAP {
+            // Evict least-recently-used frame so active playhead & read-ahead frames stay hot
+            let mut lru_key: Option<(PathBuf, (i64, u32, u32))> = None;
+            let mut lru_stamp = u64::MAX;
+            for (p, inner) in &self.map {
+                for (&k, (_, used)) in inner {
+                    let s = used.load(Ordering::Relaxed);
+                    if s < lru_stamp {
+                        lru_stamp = s;
+                        lru_key = Some((p.clone(), k));
+                    }
+                }
+            }
+            if let Some((op, osub)) = lru_key {
                 if let Some(inner) = self.map.get_mut(&op) {
-                    inner.remove(&(ob, ow, oh));
+                    if inner.remove(&osub).is_some() {
+                        self.len = self.len.saturating_sub(1);
+                    }
                     if inner.is_empty() {
                         self.map.remove(&op);
                     }
                 }
             }
         }
-        self.order.push_back((path.clone(), bucket, pw, ph));
-        self.map.entry(path).or_default().insert(sub, bytes);
+        self.map
+            .entry(path)
+            .or_default()
+            .insert(sub, (bytes, std::sync::atomic::AtomicU64::new(stamp)));
+        self.len += 1;
     }
 
     pub(crate) fn clear(&mut self) {
         self.map.clear();
-        self.order.clear();
+        self.len = 0;
     }
 }
 
@@ -116,6 +147,7 @@ pub(crate) struct PreviewStreamSlot {
     paused: Arc<AtomicBool>,
     pause_cv: Arc<(Mutex<()>, Condvar)>,
     last_bucket: Arc<AtomicI64>,
+    target_bucket: Arc<AtomicI64>,
     paused_since: Option<Instant>,
 }
 
@@ -235,13 +267,15 @@ impl PreviewWorker {
                     if slot.pw == pw && slot.ph == ph && slot.fps == fps =>
                 {
                     let target_bucket = (*src_time * fps.max(1) as f64).round() as i64;
+                    slot.target_bucket.store(target_bucket, Ordering::Relaxed);
                     let cur_bucket = slot.last_bucket.load(Ordering::Relaxed);
                     if slot.paused.load(Ordering::Relaxed) {
                         // Keep warm stream if user resumed near the paused position (instant 0ms resume)
                         (cur_bucket - target_bucket).abs() <= max_resume_drift
                     } else {
-                        // Active playing stream: restart only if user jumped far (> 1.5s)
-                        (cur_bucket - target_bucket).abs() <= (fps.max(1) as i64 * 2)
+                        // Active playing stream: allow healthy read-ahead (+3s) and cold-start catch-up (-2s)
+                        let diff = cur_bucket - target_bucket;
+                        diff >= -(fps.max(1) as i64 * 2) && diff <= (fps.max(1) as i64 * 3)
                     }
                 }
                 _ => false,
@@ -312,6 +346,7 @@ impl PreviewWorker {
         let fps = fps.clamp(1, 120);
         let start_bucket = (src_time * fps as f64).round() as i64;
         let last_bucket = Arc::new(AtomicI64::new(start_bucket));
+        let target_bucket = Arc::new(AtomicI64::new(start_bucket));
         self.streams.insert(
             clip_id,
             PreviewStreamSlot {
@@ -324,6 +359,7 @@ impl PreviewWorker {
                 paused: paused.clone(),
                 pause_cv: pause_cv.clone(),
                 last_bucket: last_bucket.clone(),
+                target_bucket: target_bucket.clone(),
                 paused_since: None,
             },
         );
@@ -348,10 +384,15 @@ impl PreviewWorker {
                 .arg("0")
                 .arg("-fflags")
                 .arg("+nobuffer")
+                .arg("-threads")
+                .arg("2")
                 .arg("-ss")
                 .arg(format!("{:.3}", src_time.max(0.0)))
                 .arg("-i")
                 .arg(&path)
+                .arg("-an")
+                .arg("-sn")
+                .arg("-dn")
                 .arg("-vf")
                 .arg(&vf)
                 .arg("-f")
@@ -380,21 +421,18 @@ impl PreviewWorker {
 
             let frame_size = (pw as usize) * (ph as usize) * 4;
             let mut frame_idx: i64 = 0;
-            let fps_f = fps as f64;
-            let mut stream_t0: Option<Instant> = None;
-            let mut paused_accum = Duration::ZERO;
+            // Playhead-driven read-ahead buffer (~0.6–1.0s ahead of playhead) so cold-start
+            // lag never causes permanent drift or repeated FFmpeg restarts.
+            let readahead_frames = ((fps as f64 * spd).round() as i64).clamp(18, 45);
+            let mut sent_any = false;
             while !stop.load(Ordering::Relaxed) {
                 if paused.load(Ordering::Relaxed) {
-                    let p_start = Instant::now();
                     let (ref lock, ref cv) = *pause_cv;
                     let mut g = lock.lock().unwrap();
                     while paused.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
                         g = cv.wait_timeout(g, Duration::from_millis(100)).unwrap().0;
                     }
                     drop(g);
-                    if stream_t0.is_some() {
-                        paused_accum += p_start.elapsed();
-                    }
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
@@ -403,39 +441,36 @@ impl PreviewWorker {
                 if stdout.read_exact(&mut buf).is_err() {
                     break;
                 }
-                let t0 = *stream_t0.get_or_insert_with(Instant::now);
-                let target_t = Duration::from_secs_f64((frame_idx - 4).max(0) as f64 / fps_f);
-                while !stop.load(Ordering::Relaxed) {
-                    if paused.load(Ordering::Relaxed) {
-                        let p_start = Instant::now();
-                        let (ref lock, ref cv) = *pause_cv;
-                        let mut g = lock.lock().unwrap();
-                        while paused.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
-                            g = cv.wait_timeout(g, Duration::from_millis(100)).unwrap().0;
-                        }
-                        drop(g);
-                        paused_accum += p_start.elapsed();
-                        continue;
-                    }
-                    let elapsed = t0.elapsed().saturating_sub(paused_accum);
-                    if elapsed >= target_t {
-                        break;
-                    }
-                    std::thread::sleep((target_t - elapsed).min(Duration::from_millis(8)));
-                }
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
                 let out_bucket = start_bucket + (frame_idx as f64 * spd).round() as i64;
                 last_bucket.store(out_bucket, Ordering::Relaxed);
+                frame_idx += 1;
+
+                let tgt = target_bucket.load(Ordering::Relaxed);
+                // Fast catch-up: if behind playhead during cold-start, emit first frame immediately
+                // and otherwise fast-forward without sleeping until within 2 frames of playhead.
+                if out_bucket < tgt - 2 && sent_any {
+                    continue;
+                }
+
                 if tx
                     .send((path.clone(), out_bucket, pw, ph, Some(Arc::new(buf))))
                     .is_err()
                 {
                     break;
                 }
-                frame_idx += 1;
-                ctx.request_repaint();
+                sent_any = true;
+                if out_bucket <= tgt + 3 {
+                    ctx.request_repaint();
+                }
+
+                // Only throttle once we have built a healthy read-ahead buffer ahead of playhead.
+                while !stop.load(Ordering::Relaxed) && !paused.load(Ordering::Relaxed) {
+                    let cur_tgt = target_bucket.load(Ordering::Relaxed);
+                    if out_bucket < cur_tgt + readahead_frames {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(4));
+                }
             }
 
             let _ = child.kill();
@@ -573,20 +608,41 @@ impl rona_render::FrameProvider for SingleFrameProvider {
                 )
             }
         };
+        if act_x == 0
+            && act_y == 0
+            && act_w == sw_u
+            && act_h == sh_u
+            && w == sw_u
+            && h == sh_u
+            && !matches!(fit, rona_core::MediaFit::None)
+        {
+            return Some(self.rgba.clone());
+        }
+        let inv_sx = 1.0 / scale_x;
+        let inv_sy = 1.0 / scale_y;
+        let sx_lut: Vec<i32> = (0..w)
+            .map(|x| {
+                let sx = ((x as f32 - ox) * inv_sx).round() as i32;
+                if sx >= 0 && sx < act_w as i32 {
+                    (act_x + sx as usize) as i32
+                } else {
+                    -1
+                }
+            })
+            .collect();
         for y in 0..h {
-            let sy = ((y as f32 - oy) / scale_y).round() as i32;
+            let sy = ((y as f32 - oy) * inv_sy).round() as i32;
             if sy < 0 || sy >= act_h as i32 {
                 continue;
             }
-            let src_row = act_y + sy as usize;
-            for x in 0..w {
-                let sx = ((x as f32 - ox) / scale_x).round() as i32;
-                if sx < 0 || sx >= act_w as i32 {
+            let row_off = (act_y + sy as usize) * sw_u;
+            let dst_row = y * w;
+            for (x, &src_col) in sx_lut.iter().enumerate() {
+                if src_col < 0 {
                     continue;
                 }
-                let src_col = act_x + sx as usize;
-                let si = (src_row * sw_u + src_col) * 4;
-                let di = (y * w + x) * 4;
+                let si = (row_off + src_col as usize) * 4;
+                let di = (dst_row + x) * 4;
                 out[di..di + 4].copy_from_slice(&self.rgba[si..si + 4]);
             }
         }
@@ -866,4 +922,38 @@ fn with_worker_render_ctx<T>(
             res
         }
     })
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_frame_cache_lru_preserves_hot_playhead_frames() {
+        let mut cache = PreviewFrameCache::new();
+        let path = PathBuf::from("clip.mp4");
+        let hot_bytes = Arc::new(vec![42u8; 16]);
+        cache.insert(path.clone(), 0, 2, 2, Arc::clone(&hot_bytes));
+        for b in 1..PREVIEW_CACHE_CAP as i64 {
+            cache.insert(path.clone(), b, 2, 2, Arc::new(vec![b as u8; 16]));
+        }
+        // Touch bucket 0 so it becomes most-recently-used before triggering eviction
+        assert!(cache.get(&path, 0, 2, 2).is_some());
+        cache.insert(path.clone(), 999, 2, 2, Arc::new(vec![99u8; 16]));
+        // Bucket 0 must survive while untouched bucket 1 is evicted
+        assert!(cache.get(&path, 0, 2, 2).is_some());
+        assert!(cache.get(&path, 1, 2, 2).is_none());
+        assert!(cache.get(&path, 999, 2, 2).is_some());
+    }
+
+    #[test]
+    fn preview_frame_cache_get_nearest_finds_close_bucket() {
+        let mut cache = PreviewFrameCache::new();
+        let path = PathBuf::from("clip.mp4");
+        cache.insert(path.clone(), 10, 2, 2, Arc::new(vec![7u8; 16]));
+        let hit = cache.get_nearest(&path, 14, 2, 2).expect("nearest within stale window");
+        assert_eq!(hit.0, 10);
+        assert!(cache.get_nearest_within(&path, 25, 2, 2, 5).is_none());
+    }
 }

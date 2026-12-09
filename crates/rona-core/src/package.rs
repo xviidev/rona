@@ -19,6 +19,9 @@ pub const RONA_EXTENSION: &str = "rona";
 /// Versi skema dokumen `.rona` saat ini untuk migrasi kompatibilitas mundur.
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
+/// Key internal pada `Rona.extra` untuk menyimpan override manifest hasil `rona.package.set({...})`.
+pub const SCRIPT_PACKAGE_MANIFEST_KEY: &str = "__rona_package_manifest";
+
 /// Aplikasi / tool tujuan yang dapat menggunakan paket `.rona`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -66,7 +69,7 @@ fn default_schema_version() -> u32 {
 impl RonaManifest {
     pub fn from_root(root: &Rona) -> Self {
         let now = Utc::now().timestamp();
-        Self {
+        let mut manifest = Self {
             schema_version: CURRENT_SCHEMA_VERSION,
             id: root.id,
             kind: root.kind.clone(),
@@ -81,7 +84,45 @@ impl RonaManifest {
             app: None,
             created_at: now,
             updated_at: now,
+        };
+        if let Some(serde_json::Value::Object(obj)) = root.extra.get(SCRIPT_PACKAGE_MANIFEST_KEY) {
+            if let Some(s) = obj.get("name").and_then(|v| v.as_str()) {
+                manifest.name = s.to_string();
+            }
+            if let Some(s) = obj.get("description").and_then(|v| v.as_str()) {
+                manifest.description = s.to_string();
+            }
+            if let Some(s) = obj.get("author").and_then(|v| v.as_str()) {
+                manifest.author = s.to_string();
+            }
+            if let Some(s) = obj.get("category").and_then(|v| v.as_str()) {
+                manifest.category = s.to_string();
+            }
+            if let Some(arr) = obj.get("tags").and_then(|v| v.as_array()) {
+                manifest.tags = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+            }
+            if let Some(arr) = obj.get("targets").and_then(|v| v.as_array()) {
+                manifest.targets = arr
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .filter_map(|s| match s.to_ascii_lowercase().as_str() {
+                        "reel" => Some(RonaTarget::Reel),
+                        "forma" => Some(RonaTarget::Forma),
+                        "app" => Some(RonaTarget::App),
+                        _ => None,
+                    })
+                    .collect();
+            }
+            if let Some(k_val) = obj.get("kind") {
+                if let Ok(k) = serde_json::from_value::<RonaKind>(k_val.clone()) {
+                    manifest.kind = k;
+                }
+            }
         }
+        manifest
     }
 
     /// Memeriksa apakah paket ini ditujukan untuk `target`.

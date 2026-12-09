@@ -621,7 +621,7 @@ fn value_to_expanded_spans(val: &Value, base: &crate::TextSpan) -> Option<Vec<cr
 
 /// Mengekspansi `TextSpan` tanpa parser Markdown:
 /// - Mendukung `Bindable::Input` maupun `{{key}}` bernilai `Vec<TextSpan>` (dari Rich Text WYSIWYG)
-/// - Mendukung ekspresi Rona Script `{{bold(...)}}`, `{{text_color(...)}}`, `{{span(...)}}` (objek `__rona_span`, alias `strong`/`color` tetap didukung)
+/// - Mendukung ekspresi Rona Script `{{bold(...)}}`, `{{text_color(...)}}`, `{{span(...)}}` (objek `__rona_span`)
 /// - Teks biasa seperti `*`, `**`, `_`, `[color=...]` selalu dirender literal apa adanya.
 pub fn expand_text_span_templates(
     sp: &crate::TextSpan,
@@ -4143,7 +4143,7 @@ mod tests {
         assert_eq!(plain, "Judul: HALO DUNIA");
 
         // Concatenation with rich spans preserves both sides
-        let concat_base = crate::TextSpan::plain("{{strong(\"Hi \") + upper(title) + \"!\"}}");
+        let concat_base = crate::TextSpan::plain("{{bold(\"Hi \") + upper(title) + \"!\"}}");
         let concat_exp = expand_text_span_templates(&concat_base, &inputs);
         let full: String = concat_exp.iter().map(|s| s.text.resolve(&inputs)).collect();
         assert_eq!(full, "Hi HALO DUNIA!");

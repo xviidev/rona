@@ -41,7 +41,7 @@ pub use render::{
 };
 pub use script::{
     eval_expr, eval_expr_with_host, eval_script, eval_script_entry_with_host, eval_script_with_host, execute_rona_script_json, run_script_init, run_script_init_force, ScriptInitResult, extract_script_declared_inputs, script_completion_catalog, script_schema_fields_at, ScriptCompletionSpec, DocumentScriptHost,
-    EmptyScriptHost, ScriptDocInfo, ScriptError, ScriptHost, ScriptLimits, ScriptMediaInfo,
+    EmptyScriptHost, ScriptAssetInfo, ScriptDocInfo, ScriptError, ScriptHost, ScriptLimits, ScriptPackageInfo, get_project_assets, set_project_assets,
     ScriptNodeInfo, ScriptOutput, ScriptProgram, ScriptValue,
 };
 pub use serde_json;

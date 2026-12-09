@@ -1,4 +1,6 @@
-﻿mod audio_player;
+﻿#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod audio_player;
 mod components;
 mod gpu_preview;
 mod preview_worker;
@@ -81,6 +83,7 @@ struct RonaApp {
     reel_project_path: Option<PathBuf>,
     project_library: recent_projects::ProjectLibraryState,
     assets: HashMap<Uuid, RealMediaAsset>,
+    synced_script_assets_sig: u64,
     reel_ui: ReelUiState,
     forma_ui: FormaUiState,
     preview_texture: Option<egui::TextureHandle>,
@@ -128,6 +131,7 @@ impl RonaApp {
             reel_project_path: None,
             project_library: recent_projects::ProjectLibraryState::load_initial(),
             assets: HashMap::new(),
+            synced_script_assets_sig: 0,
             reel_ui,
             forma_ui: FormaUiState::default(),
             preview_texture: None,
@@ -432,7 +436,6 @@ impl RonaApp {
                 self.preview_worker
                     .cache
                     .get_nearest(&path, bucket, pw, ph)
-                    .or_else(|| self.preview_worker.request_for_slot(&path, src_time, fps, pw, ph, true))
             } else {
                 self.preview_worker
                     .cache
@@ -1566,7 +1569,7 @@ impl RonaApp {
             return;
         }
 
-        let dt = self.last_play_tick.elapsed().as_secs_f64();
+        let dt = self.last_play_tick.elapsed().as_secs_f64().min(0.1);
         self.last_play_tick = Instant::now();
 
         let mut cur = self.workspace.current_time + dt;
@@ -1615,7 +1618,6 @@ impl RonaApp {
                     self.preview_worker.sync_streams(ctx, &ov_wanted, fps, pw, ph);
                 }
             }
-            self.refresh_overlay_video_frames(cur);
             if !self.try_render_transition_pair(ctx, cur) {
                 self.preview_prev_texture = None;
                 self.preview_prev_tex_key = None;
@@ -1671,6 +1673,15 @@ impl RonaApp {
                                     .preview_worker
                                     .cache
                                     .get_nearest(&asset.source_path, bucket, pw, ph)
+                                    .or_else(|| {
+                                        self.preview_worker.cache.get_nearest_within(
+                                            &asset.source_path,
+                                            bucket,
+                                            pw,
+                                            ph,
+                                            16,
+                                        )
+                                    })
                                 {
                                     let clip_owned = clip.clone();
                                     self.apply_cached_frame_to_preview(
@@ -1712,6 +1723,7 @@ impl RonaApp {
                     self.preview_worker.stop_stream();
                 }
             }
+            self.refresh_overlay_video_frames(cur);
         }
 
         ctx.request_repaint_after(Duration::from_millis(16));
@@ -2744,11 +2756,46 @@ impl RonaApp {
     }
 }
 
+impl RonaApp {
+    /// Sinkronkan daftar aset ter-import (`self.assets`) ke `rona_core::set_project_assets`
+    /// agar `rona.asset.list()` dan `rona.asset("nama")` langsung mengenali aset sebelum jadi node.
+    fn sync_script_project_assets(&mut self) {
+        use std::hash::{Hash, Hasher};
+        let mut keys: Vec<Uuid> = self.assets.keys().copied().collect();
+        keys.sort();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        keys.len().hash(&mut hasher);
+        for id in &keys {
+            id.hash(&mut hasher);
+            if let Some(a) = self.assets.get(id) {
+                a.name.hash(&mut hasher);
+                a.metadata.width.hash(&mut hasher);
+                a.metadata.height.hash(&mut hasher);
+            }
+        }
+        let sig = hasher.finish();
+        if sig == self.synced_script_assets_sig {
+            return;
+        }
+        self.synced_script_assets_sig = sig;
+        let list: Vec<rona_core::ScriptAssetInfo> = keys
+            .iter()
+            .filter_map(|id| self.assets.get(id))
+            .map(|real| {
+                let shared = MediaManager::to_shared_asset(real);
+                rona_core::ScriptAssetInfo::from_shared_asset(&shared)
+            })
+            .collect();
+        rona_core::set_project_assets(list);
+    }
+}
+
 impl eframe::App for RonaApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         components::header::handle_frameless_resize(&ctx);
         self.poll_import(&ctx);
+        self.sync_script_project_assets();
         self.poll_preview(&ctx);
         self.poll_export();
         if self.active_tool == ActiveTool::Reel {

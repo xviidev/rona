@@ -450,83 +450,11 @@ pub fn preview_grid_card(
     resp
 }
 
-/// Render dan cache pratinjau langsung (`108x108` aspect-fit) untuk paket elemen/logo `.rona`
-/// agar tampil utuh tanpa terpotong di dalam `media_list_card`.
+/// Render dan cache pratinjau langsung (`108x108` aspect-fit) secara asinkron (non-blocking)
+/// untuk paket elemen/logo `.ronapkg` agar tampil utuh, terpusat, dan tidak memblokir UI.
 pub fn element_preview_texture(
     ctx: &egui::Context,
     pkg: &rona_core::RonaPackage,
 ) -> Option<egui::TextureHandle> {
-    use std::collections::HashMap;
-    use uuid::Uuid;
-
-    let key = pkg.manifest.id;
-    let cache_id = egui::Id::unique("rona_element_preview_cache");
-    if let Some(existing) = ctx.data(|d| {
-        d.get_temp::<HashMap<Uuid, Option<egui::TextureHandle>>>(cache_id)
-            .and_then(|m| m.get(&key).cloned())
-    }) {
-        return existing;
-    }
-
-    let (cw, ch) = pkg
-        .root
-        .canvas
-        .as_ref()
-        .map(|c| (c.width.max(1), c.height.max(1)))
-        .unwrap_or((128, 128));
-
-    const SIDE: usize = 108;
-    const INNER: f32 = 90.0;
-    let scale = (INNER / cw.max(ch) as f32).min(4.0);
-    let rw = (cw as f32 * scale).round().clamp(16.0, INNER) as u32;
-    let rh = (ch as f32 * scale).round().clamp(16.0, INNER) as u32;
-
-    let mut defaults = HashMap::new();
-    for inp in &pkg.root.inputs {
-        defaults.insert(inp.key.clone(), inp.default_value.clone());
-    }
-    let sample_t = pkg
-        .root
-        .timing
-        .duration
-        .map(|d| (d * 0.5).clamp(0.0, 2.0))
-        .unwrap_or(1.0);
-    let plan = rona_core::evaluate_rona(&pkg.root, sample_t, &defaults);
-    let store = rona_render::AssetStore::empty().with_bundled_assets(&pkg.assets);
-    let cfg = rona_render::RenderConfig::scaled(cw, ch, rw, rh).with_background("#1c1c22");
-
-    let handle_opt = rona_render::RenderContext::new_headless(cfg)
-        .and_then(|mut rctx| rctx.render_to_rgba(&plan, None, &store))
-        .ok()
-        .filter(|rgba| rgba.len() == (rw * rh * 4) as usize)
-        .map(|rgba| {
-            let mut img = egui::ColorImage::filled([SIDE, SIDE], Color32::from_rgb(0x1c, 0x1c, 0x22));
-            let ox = (SIDE - rw as usize) / 2;
-            let oy = (SIDE - rh as usize) / 2;
-            for y in 0..rh as usize {
-                for x in 0..rw as usize {
-                    let i = (y * rw as usize + x) * 4;
-                    img[(ox + x, oy + y)] = Color32::from_rgba_unmultiplied(
-                        rgba[i],
-                        rgba[i + 1],
-                        rgba[i + 2],
-                        rgba[i + 3],
-                    );
-                }
-            }
-            ctx.load_texture(
-                format!("rona_el_prev_{key}"),
-                img,
-                egui::TextureOptions::LINEAR,
-            )
-        });
-
-    ctx.data_mut(|d| {
-        let mut map = d
-            .get_temp::<HashMap<Uuid, Option<egui::TextureHandle>>>(cache_id)
-            .unwrap_or_default();
-        map.insert(key, handle_opt.clone());
-        d.insert_temp(cache_id, map);
-    });
-    handle_opt
+    crate::components::package_preview::request_element_preview_texture(ctx, pkg)
 }
