@@ -2964,12 +2964,17 @@ fn main() -> eframe::Result {
     );
     let _ = std::any::type_name::<rona_core::RonaPackage>();
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Evetry Rona")
+        .with_decorations(false)
+        .with_inner_size([1240.0, 780.0])
+        .with_min_inner_size([960.0, 620.0]);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Evetry Rona")
-            .with_decorations(false)
-            .with_inner_size([1240.0, 780.0])
-            .with_min_inner_size([960.0, 620.0]),
+        viewport,
         ..Default::default()
     };
 
@@ -2985,3 +2990,13 @@ fn main() -> eframe::Result {
     )
 }
 
+fn load_app_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../assets/rona-icon.png");
+    let img = image::load_from_memory(bytes).ok()?.into_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}

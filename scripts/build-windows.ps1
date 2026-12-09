@@ -146,6 +146,7 @@ if ($CreateShortcut) {
     $Shortcut = $WshShell.CreateShortcut($ShortcutPath)
     $Shortcut.TargetPath = $OutExe
     $Shortcut.WorkingDirectory = $AppDir
+    $Shortcut.IconLocation = "$OutExe,0"
     $Shortcut.Description = "Rona Desktop Studio v$Version"
     $Shortcut.Save()
     Write-Host "      + Shortcut dibuat di Desktop: $ShortcutPath" -ForegroundColor Green
