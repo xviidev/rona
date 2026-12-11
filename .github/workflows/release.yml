@@ -28,7 +28,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: C:\ffmpeg
-          key: ffmpeg-win64-lgpl-shared-v1
+          key: ffmpeg-n9.1-win64-lgpl-shared-v1
 
       - name: Setup FFmpeg SDK & LLVM
         shell: pwsh
@@ -38,7 +38,7 @@ jobs:
           if (-not (Test-Path (Join-Path $ffmpegRoot "include"))) {
             $zipPath = Join-Path $env:RUNNER_TEMP "ffmpeg.zip"
             $extractDir = Join-Path $env:RUNNER_TEMP "ffmpeg-extract"
-            Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl-shared.zip" -OutFile $zipPath
+            Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-lgpl-shared.zip" -OutFile $zipPath
             Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
             $inner = Get-ChildItem -Path $extractDir -Directory | Select-Object -First 1
             if (Test-Path $ffmpegRoot) { Remove-Item -Recurse -Force $ffmpegRoot }
