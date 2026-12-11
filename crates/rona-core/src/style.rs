@@ -691,7 +691,10 @@ pub enum InputKind {
     Select {
         options: Vec<String>,
     },
-    Asset,
+    Asset {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        kinds: Vec<String>,
+    },
     Font,
     Vec2,
     Duration,
@@ -700,6 +703,27 @@ pub enum InputKind {
         #[serde(default)]
         item_fields: Vec<InputDef>,
     },
+}
+
+
+impl InputKind {
+    pub fn asset_matches(&self, asset_kind: crate::AssetKind) -> bool {
+        match self {
+            Self::Asset { kinds } => {
+                if kinds.is_empty() {
+                    return true;
+                }
+                let tag = match asset_kind {
+                    crate::AssetKind::Image => "image",
+                    crate::AssetKind::Video => "video",
+                    crate::AssetKind::Audio => "audio",
+                    crate::AssetKind::Font => "font",
+                };
+                kinds.iter().any(|k| k.eq_ignore_ascii_case(tag))
+            }
+            _ => false,
+        }
+    }
 }
 
 fn default_step() -> f64 {

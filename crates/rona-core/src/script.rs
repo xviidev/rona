@@ -3082,7 +3082,7 @@ fn input_kind_label(kind: &crate::style::InputKind) -> &'static str {
         crate::style::InputKind::Boolean => "boolean",
         crate::style::InputKind::Duration => "duration",
         crate::style::InputKind::Select { .. } => "select",
-        crate::style::InputKind::Asset => "asset",
+        crate::style::InputKind::Asset { .. } => "asset",
         crate::style::InputKind::Font => "font",
         crate::style::InputKind::Vec2 => "vec2",
         crate::style::InputKind::List { .. } => "list",
@@ -4656,6 +4656,43 @@ fn infer_input_kind_from_value(v: &ScriptValue) -> crate::style::InputKind {
     }
 }
 
+fn parse_asset_kinds(m: &BTreeMap<String, ScriptValue>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_kind = |raw: &str| {
+        let low = raw.trim().to_ascii_lowercase();
+        let norm = match low.as_str() {
+            "image" | "img" | "photo" => "image",
+            "video" | "vid" => "video",
+            "audio" | "sound" | "music" => "audio",
+            "font" => "font",
+            _ => return,
+        };
+        if !out.iter().any(|k: &String| k == norm) {
+            out.push(norm.to_string());
+        }
+    };
+    if let Some(v) = m.get("kinds") {
+        match v {
+            ScriptValue::List(items) => {
+                for it in items {
+                    push_kind(&it.to_display_string());
+                }
+            }
+            ScriptValue::String(s) => {
+                for part in s.split(',') {
+                    push_kind(part);
+                }
+            }
+            _ => {}
+        }
+    } else if m.contains_key("type") {
+        if let Some(ScriptValue::String(s)) = m.get("kind") {
+            push_kind(s);
+        }
+    }
+    out
+}
+
 fn build_declared_input_def(key: &str, spec: &ScriptValue) -> crate::style::InputDef {
     let default_label = title_case_key(key);
     if let ScriptValue::Map(m) = spec {
@@ -4690,7 +4727,39 @@ fn build_declared_input_def(key: &str, spec: &ScriptValue) -> crate::style::Inpu
             Some("color") => crate::style::InputKind::Color,
             Some("bool" | "boolean") => crate::style::InputKind::Boolean,
             Some("duration") => crate::style::InputKind::Duration,
-            Some("asset" | "image" | "media") => crate::style::InputKind::Asset,
+            Some("asset" | "media") => crate::style::InputKind::Asset {
+                kinds: parse_asset_kinds(m),
+            },
+            Some("image") => {
+                let explicit = parse_asset_kinds(m);
+                crate::style::InputKind::Asset {
+                    kinds: if explicit.is_empty() {
+                        vec!["image".to_string()]
+                    } else {
+                        explicit
+                    },
+                }
+            }
+            Some("video") => {
+                let explicit = parse_asset_kinds(m);
+                crate::style::InputKind::Asset {
+                    kinds: if explicit.is_empty() {
+                        vec!["video".to_string()]
+                    } else {
+                        explicit
+                    },
+                }
+            }
+            Some("audio") => {
+                let explicit = parse_asset_kinds(m);
+                crate::style::InputKind::Asset {
+                    kinds: if explicit.is_empty() {
+                        vec!["audio".to_string()]
+                    } else {
+                        explicit
+                    },
+                }
+            }
             Some("font") => crate::style::InputKind::Font,
             Some("rich_text" | "richtext") => crate::style::InputKind::RichText {
                 features: crate::style::RichTextFeatures::default(),

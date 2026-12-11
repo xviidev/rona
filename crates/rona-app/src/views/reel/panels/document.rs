@@ -1,7 +1,8 @@
 use crate::components::color_picker::color_picker_field;
 use crate::components::input::{
     compact_number_row, rich_text_spans_editor, segmented_group, select_row,
-    spans_from_input_value, switch_row, UnitPlacement,
+    spans_from_input_value, switch_row, vec2_row, visual_asset_picker, AssetPickerOutcome,
+    UnitPlacement,
 };
 use crate::components::panel::{empty_state, panel_content, panel_section};
 use crate::components::slider::stacked_slider_row;
@@ -119,36 +120,30 @@ fn show_template_inputs_body(
                     },
                 );
             }
-            rona_core::InputKind::Asset => {
+            rona_core::InputKind::Asset { kinds } => {
+                show_label(ui);
                 let cur = cur_val.as_str().unwrap_or("");
-                let cur_label = ui_state
-                    .media_items
-                    .iter()
-                    .find(|m| m.id.to_string() == cur || m.title == cur)
-                    .map(|m| m.title.as_str())
-                    .unwrap_or(if cur.is_empty() { "Belum dipilih" } else { cur });
-                select_row(
+                match visual_asset_picker(
                     ui,
-                    ("reel_proj_inp_asset", &param.key),
-                    &param.label,
-                    cur_label,
-                    |ui| {
-                        if ui.selectable_label(cur.is_empty(), "Kosong").clicked() {
-                            actions.set_project_input =
-                                Some((param.key.clone(), serde_json::Value::String(String::new())));
-                        }
-                        for item in &ui_state.media_items {
-                            let id_s = item.id.to_string();
-                            if ui
-                                .selectable_label(cur == id_s, &item.title)
-                                .clicked()
-                            {
-                                actions.set_project_input =
-                                    Some((param.key.clone(), serde_json::Value::String(id_s)));
-                            }
-                        }
-                    },
-                );
+                    ("reel_proj_inp_asset", param.key.as_str()),
+                    cur,
+                    &ui_state.media_items,
+                    kinds,
+                ) {
+                    Some(AssetPickerOutcome::Selected(new_val)) => {
+                        actions.set_project_input = Some((
+                            param.key.clone(),
+                            serde_json::Value::String(new_val),
+                        ));
+                    }
+                    Some(AssetPickerOutcome::PickFile) => {
+                        actions.pick_project_asset = Some((param.key.clone(), kinds.clone()));
+                    }
+                    Some(AssetPickerOutcome::PasteClipboard) => {
+                        actions.paste_project_asset = Some(param.key.clone());
+                    }
+                    None => {}
+                }
             }
             rona_core::InputKind::Font => {
                 show_label(ui);
@@ -175,17 +170,10 @@ fn show_template_inputs_body(
                     .and_then(|a| a.get(1))
                     .and_then(|v| v.as_f64())
                     .unwrap_or(0.0);
-                ui.horizontal(|ui| {
-                    show_label(ui);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let ry = ui.add(egui::DragValue::new(&mut y).prefix("Y ").speed(1.0));
-                        let rx = ui.add(egui::DragValue::new(&mut x).prefix("X ").speed(1.0));
-                        if rx.changed() || ry.changed() {
-                            actions.set_project_input =
-                                Some((param.key.clone(), serde_json::json!([x, y])));
-                        }
-                    });
-                });
+                if vec2_row(ui, &param.label, &mut x, &mut y) {
+                    actions.set_project_input =
+                        Some((param.key.clone(), serde_json::json!([x, y])));
+                }
             }
             rona_core::InputKind::List { item_fields } => {
                 show_label(ui);

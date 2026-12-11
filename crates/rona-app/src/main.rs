@@ -1850,12 +1850,8 @@ impl RonaApp {
                 Err(e) => self.status_text = e,
             }
         }
-        if let Some(key) = actions.pick_input_image {
-            if let Some(path) = rfd::FileDialog::new()
-                .set_title("Pilih Gambar")
-                .add_filter("Gambar", &["png", "jpg", "jpeg", "webp", "bmp"])
-                .pick_file()
-            {
+        if let Some((key, kinds)) = actions.pick_input_image {
+            if let Some(path) = crate::components::input::pick_asset_file_dialog(&kinds) {
                 let path_str = path.to_string_lossy().into_owned();
                 self.start_media_import(ctx, vec![path]);
                 self.forma_workspace.push_undo_labeled("Ubah Gambar Konten");

@@ -258,6 +258,8 @@ pub struct ReelActions {
     pub set_project_script: Option<Option<String>>,
     pub run_script_init: bool,
     pub set_project_input: Option<(String, serde_json::Value)>,
+    pub pick_project_asset: Option<(String, Vec<String>)>,
+    pub paste_project_asset: Option<String>,
     /// Menerapkan gaya karaoke baru ke seluruh klip subtitle yang ada di Track 0
     pub restyle_all_subtitles: Option<rona_core::CaptionStyle>,
     pub add_transition_clip: Option<(
@@ -360,7 +362,7 @@ pub struct FormaActions {
     pub new_project: bool,
     pub import_media: bool,
     pub paste_media: bool,
-    pub pick_input_image: Option<String>,
+    pub pick_input_image: Option<(String, Vec<String>)>,
     pub paste_input_image: Option<String>,
     pub import_vector_file: bool,
     pub paste_vector_clipboard: bool,

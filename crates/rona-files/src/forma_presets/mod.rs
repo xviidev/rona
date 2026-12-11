@@ -274,7 +274,7 @@ fn input_asset(key: &str, label: &str, group: &str) -> InputDef {
     InputDef {
         key: key.to_string(),
         label: label.to_string(),
-        kind: InputKind::Asset,
+        kind: InputKind::Asset { kinds: vec!["image".to_string()] },
         group: Some(group.to_string()),
         default_value: serde_json::Value::String(String::new()),
         description: None,

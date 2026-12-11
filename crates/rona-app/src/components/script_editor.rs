@@ -2123,10 +2123,31 @@ fn collect_completions_with_options(
                     ("boolean", "Input sakelar true / false"),
                     ("select", "Input dropdown pilihan (pakai options: [...])"),
                     ("duration", "Input durasi waktu (detik)"),
-                    ("asset", "Input pemilih aset media proyek"),
+                    ("asset", "Input pemilih semua aset media proyek"),
+                    ("image", "Input pemilih aset gambar"),
+                    ("video", "Input pemilih aset video"),
+                    ("audio", "Input pemilih aset audio"),
+                    ("media", "Input pemilih semua aset media proyek"),
                     ("font", "Input pemilih font"),
                     ("vec2", "Input koordinat [x, y]"),
                     ("list", "Input daftar item"),
+                ]
+                .iter()
+                .filter(|(k, _)| low.is_empty() || k.starts_with(&low))
+                .map(|(k, d)| CompletionItem {
+                    label: (*k).to_string(),
+                    insert: (*k).to_string(),
+                    kind: "T",
+                    desc: (*d).to_string(),
+                })
+                .collect();
+                return finalize_completions(items, prefix, force_show);
+            } else if key_name.ends_with("kinds") || key_name.ends_with("kind") {
+                let items: Vec<CompletionItem> = [
+                    ("image", "Hanya aset gambar (PNG, JPG, WebP)"),
+                    ("video", "Hanya aset video (MP4, MOV, WebM)"),
+                    ("audio", "Hanya aset audio (MP3, WAV, M4A)"),
+                    ("font", "Hanya aset font (TTF, OTF)"),
                 ]
                 .iter()
                 .filter(|(k, _)| low.is_empty() || k.starts_with(&low))
@@ -2200,9 +2221,10 @@ fn collect_completions_with_options(
                     ("max", "max: $0", "Batas maksimum (untuk type number)"),
                     ("step", "step: $0", "Langkah perubahan slider"),
                     ("options", "options: [\"$0\"]", "Daftar pilihan (untuk type select)"),
+                    ("kinds", "kinds: [\"$0\"]", "Filter tipe aset (image, video, audio, font)"),
                 ],
                 prefix,
-                9,
+                10,
             ),
             ObjectContext::SpanStyle(body) => filter_object_keys(
                 body,
@@ -2943,6 +2965,23 @@ fn normalize_line_spacing(line: &str) -> String {
             trim_trailing_spaces(&mut out);
             out.push(c);
             i += 1;
+            continue;
+        }
+        // Range operators `..=` and `..` (tanpa spasi di sekitar titik/sama dengan)
+        if c == '.' && i + 1 < chars.len() && chars[i + 1] == '.' {
+            trim_trailing_spaces(&mut out);
+            out.push_str("..");
+            let mut next_idx = skip_same_line_ws(&chars, i + 2);
+            if next_idx < chars.len() && chars[next_idx] == '=' {
+                out.push('=');
+                next_idx = skip_same_line_ws(&chars, next_idx + 1);
+            } else {
+                next_idx = i + 2;
+                while next_idx < chars.len() && (chars[next_idx] == ' ' || chars[next_idx] == '\t') {
+                    next_idx += 1;
+                }
+            }
+            i = next_idx;
             continue;
         }
         // Two-char binary operators
@@ -4331,6 +4370,10 @@ fn render() {
     }
 }";
         assert_eq!(beautify_rona_script(messy), expected);
+        let range_src = "fn render() { for (var item in 1..=total_clip) { print(item) } for (var j in 0 .. 5) { print(j) } }";
+        let range_out = beautify_rona_script(range_src);
+        assert!(range_out.contains("1..=total_clip"), "inclusive range must not split `..=` with spaces: {range_out}");
+        assert!(range_out.contains("0..5"), "exclusive range must stay compact: {range_out}");
 
         let double_key = r#"rona.input.add("", {
     label: "Test",

@@ -9,6 +9,27 @@ use uuid::Uuid;
 
 impl RonaApp {
     pub(crate) fn handle_reel_actions(&mut self, ctx: &egui::Context, mut actions: ReelActions) {
+        if let Some((key, kinds)) = actions.pick_project_asset.take() {
+            if let Some(path) = crate::components::input::pick_asset_file_dialog(&kinds) {
+                let path_str = path.to_string_lossy().into_owned();
+                self.start_media_import(ctx, vec![path]);
+                actions.set_project_input = Some((key, serde_json::Value::String(path_str)));
+            }
+        }
+        if let Some(key) = actions.paste_project_asset.take() {
+            match crate::components::clipboard_media::read_clipboard_media() {
+                Ok(crate::components::clipboard_media::ClipboardMediaPayload::ImageFile(path)) => {
+                    let path_str = path.to_string_lossy().into_owned();
+                    self.start_media_import(ctx, vec![path]);
+                    actions.set_project_input = Some((key, serde_json::Value::String(path_str)));
+                    self.status_text = "Gambar dari clipboard berhasil ditempel.".into();
+                }
+                Ok(_) => {
+                    self.status_text = "Clipboard tidak berisi gambar raster.".into();
+                }
+                Err(e) => self.status_text = e,
+            }
+        }
         if let Some((max_words, style, replace_existing, language)) = actions.auto_subtitle_ai.take() {
             self.start_ai_subtitle(ctx, max_words, style, replace_existing, language);
         }

@@ -73,7 +73,7 @@ fn bundle_media_tree_assets(
         }
     }
     for inp in &mut node.inputs {
-        if inp.kind == rona_core::InputKind::Asset {
+        if matches!(inp.kind, rona_core::InputKind::Asset { .. }) {
             if let Some(s) = inp.default_value.as_str() {
                 let mut aid = Uuid::parse_str(s).ok();
                 let mut bind = rona_core::Bindable::Static(s.to_string());
