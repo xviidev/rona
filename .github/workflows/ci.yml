@@ -29,6 +29,39 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y mesa-vulkan-drivers
 
+      - name: Cache FFmpeg SDK (Windows)
+        if: runner.os == 'Windows'
+        id: cache-ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: C:\ffmpeg
+          key: ffmpeg-win64-lgpl-shared-v1
+
+      - name: Setup FFmpeg SDK & LLVM (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ffmpegRoot = "C:\ffmpeg"
+          if (-not (Test-Path (Join-Path $ffmpegRoot "include"))) {
+            $zipPath = Join-Path $env:RUNNER_TEMP "ffmpeg.zip"
+            $extractDir = Join-Path $env:RUNNER_TEMP "ffmpeg-extract"
+            Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl-shared.zip" -OutFile $zipPath
+            Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+            $inner = Get-ChildItem -Path $extractDir -Directory | Select-Object -First 1
+            if (Test-Path $ffmpegRoot) { Remove-Item -Recurse -Force $ffmpegRoot }
+            Move-Item -Path $inner.FullName -Destination $ffmpegRoot
+            Remove-Item -Force $zipPath
+            Remove-Item -Recurse -Force $extractDir
+          }
+          "FFMPEG_DIR=$ffmpegRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          (Join-Path $ffmpegRoot "bin") | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+          if (-not (Test-Path "C:\Program Files\LLVM\bin\libclang.dll")) {
+            choco install llvm --no-progress -y
+          }
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
       - name: Check workspace
         run: cargo check --workspace
 
