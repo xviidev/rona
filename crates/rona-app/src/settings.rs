@@ -13,8 +13,7 @@ pub struct StorageSettings {
     pub exports_dir: String,
     pub cache_dir: String,
     pub packages_dir: String,
-    pub prefer_native_media_backend: bool,
-    pub ffmpeg_path: String,
+    pub hardware_accel: rona_media::HardwareAccelPreference,
 }
 
 impl Default for StorageSettings {
@@ -25,8 +24,7 @@ impl Default for StorageSettings {
             exports_dir: root.join("Exports").to_string_lossy().to_string(),
             cache_dir: root.join("Cache").to_string_lossy().to_string(),
             packages_dir: root.join("Packages").to_string_lossy().to_string(),
-            prefer_native_media_backend: true,
-            ffmpeg_path: String::new(),
+            hardware_accel: rona_media::HardwareAccelPreference::Auto,
         }
     }
 }
@@ -84,6 +82,8 @@ pub fn default_base_url_for_provider(provider: &str) -> &'static str {
         "groq" => "https://api.groq.com/openai/v1",
         "openrouter" => "https://openrouter.ai/api/v1",
         "deepseek" => "https://api.deepseek.com/v1",
+        "assemblyai" | "assembly ai" => "https://api.assemblyai.com/v2",
+        "deepgram" => "https://api.deepgram.com/v1",
         "ollama" | "ollama lokal" => "http://127.0.0.1:11434/v1",
         "lm studio" | "lmstudio" => "http://127.0.0.1:1234/v1",
         _ => "",
@@ -96,10 +96,17 @@ pub struct LlmSettings {
     #[serde(rename = "providerId", alias = "provider_id")]
     pub provider_id: String,
     pub model: String,
-    pub temperature: f32,
     pub max_steps: usize,
     pub system_prompt_extra: String,
+    #[serde(default = "rona_ai::HttpEndpointSpec::default_chat")]
+    pub http: rona_ai::HttpEndpointSpec,
     // Legacy fields untuk migrasi otomatis
+    #[serde(default, skip_serializing)]
+    pub endpoint_path: String,
+    #[serde(default, skip_serializing)]
+    pub temperature: Option<f32>,
+    #[serde(default, skip_serializing)]
+    pub extra_body: String,
     #[serde(default, skip_serializing)]
     pub preset: String,
     #[serde(default, skip_serializing)]
@@ -115,9 +122,12 @@ impl Default for LlmSettings {
         Self {
             provider_id: String::new(),
             model: String::new(),
-            temperature: 0.25,
             max_steps: 10,
             system_prompt_extra: String::new(),
+            http: rona_ai::HttpEndpointSpec::default_chat(),
+            endpoint_path: String::new(),
+            temperature: None,
+            extra_body: String::new(),
             preset: String::new(),
             base_url: String::new(),
             api_key: String::new(),
@@ -133,7 +143,15 @@ pub struct SttSettings {
     pub provider_id: String,
     pub model: String,
     pub language: String,
+    #[serde(default = "rona_ai::HttpEndpointSpec::default_stt_whisper")]
+    pub http: rona_ai::HttpEndpointSpec,
     // Legacy fields untuk migrasi otomatis
+    #[serde(default, skip_serializing)]
+    pub endpoint_path: String,
+    #[serde(default, skip_serializing)]
+    pub extra_params: String,
+    #[serde(default, skip_serializing)]
+    pub response_mapping: String,
     #[serde(default, skip_serializing)]
     pub assemblyai_api_key: String,
     #[serde(default, skip_serializing)]
@@ -152,6 +170,10 @@ impl Default for SttSettings {
             provider_id: String::new(),
             model: String::new(),
             language: "id".to_string(),
+            http: rona_ai::HttpEndpointSpec::default_stt_whisper(),
+            endpoint_path: String::new(),
+            extra_params: String::new(),
+            response_mapping: String::new(),
             assemblyai_api_key: String::new(),
             whisper_base_url: String::new(),
             whisper_api_key: String::new(),
@@ -169,7 +191,13 @@ pub struct SpeechSettings {
     pub model: String,
     pub voice: String,
     pub speed: f32,
+    #[serde(default = "rona_ai::HttpEndpointSpec::default_speech")]
+    pub http: rona_ai::HttpEndpointSpec,
     // Legacy fields untuk migrasi otomatis
+    #[serde(default, skip_serializing)]
+    pub endpoint_path: String,
+    #[serde(default, skip_serializing)]
+    pub extra_body: String,
     #[serde(default, skip_serializing)]
     pub base_url: String,
     #[serde(default, skip_serializing)]
@@ -185,6 +213,9 @@ impl Default for SpeechSettings {
             model: String::new(),
             voice: String::new(),
             speed: 1.0,
+            http: rona_ai::HttpEndpointSpec::default_speech(),
+            endpoint_path: String::new(),
+            extra_body: String::new(),
             base_url: String::new(),
             api_key: String::new(),
             custom_headers: String::new(),
@@ -198,7 +229,13 @@ pub struct ImageGenSettings {
     #[serde(rename = "providerId", alias = "provider_id")]
     pub provider_id: String,
     pub model: String,
+    #[serde(default = "rona_ai::HttpEndpointSpec::default_image")]
+    pub http: rona_ai::HttpEndpointSpec,
     // Legacy fields untuk migrasi otomatis
+    #[serde(default, skip_serializing)]
+    pub endpoint_path: String,
+    #[serde(default, skip_serializing)]
+    pub extra_body: String,
     #[serde(default, skip_serializing)]
     pub base_url: String,
     #[serde(default, skip_serializing)]
@@ -212,6 +249,9 @@ impl Default for ImageGenSettings {
         Self {
             provider_id: String::new(),
             model: String::new(),
+            http: rona_ai::HttpEndpointSpec::default_image(),
+            endpoint_path: String::new(),
+            extra_body: String::new(),
             base_url: String::new(),
             api_key: String::new(),
             custom_headers: String::new(),
@@ -289,8 +329,37 @@ impl AppSettings {
         Self::default()
     }
 
-    /// Migrasi otomatis konfigurasi lama ke `providers` bila daftar provider masih kosong.
+    /// Migrasi otomatis konfigurasi lama ke `providers` dan `http: HttpEndpointSpec`.
     fn migrate_legacy_if_needed(&mut self) {
+        // Migrasi field HTTP lama ke `http: HttpEndpointSpec`
+        if !self.llm.endpoint_path.trim().is_empty() {
+            self.llm.http.endpoint_path = std::mem::take(&mut self.llm.endpoint_path);
+        }
+        if !self.llm.extra_body.trim().is_empty() {
+            self.llm.http.body_json = std::mem::take(&mut self.llm.extra_body);
+        }
+        if !self.stt.endpoint_path.trim().is_empty() {
+            self.stt.http.endpoint_path = std::mem::take(&mut self.stt.endpoint_path);
+        }
+        if !self.stt.extra_params.trim().is_empty() {
+            self.stt.http.body_json = std::mem::take(&mut self.stt.extra_params);
+        }
+        if !self.stt.response_mapping.trim().is_empty() {
+            self.stt.http.response_mapping = std::mem::take(&mut self.stt.response_mapping);
+        }
+        if !self.speech.endpoint_path.trim().is_empty() {
+            self.speech.http.endpoint_path = std::mem::take(&mut self.speech.endpoint_path);
+        }
+        if !self.speech.extra_body.trim().is_empty() {
+            self.speech.http.body_json = std::mem::take(&mut self.speech.extra_body);
+        }
+        if !self.image_gen.endpoint_path.trim().is_empty() {
+            self.image_gen.http.endpoint_path = std::mem::take(&mut self.image_gen.endpoint_path);
+        }
+        if !self.image_gen.extra_body.trim().is_empty() {
+            self.image_gen.http.body_json = std::mem::take(&mut self.image_gen.extra_body);
+        }
+
         if !self.providers.is_empty() {
             return;
         }
@@ -378,13 +447,7 @@ impl AppSettings {
         let assets = self.generated_assets_dir();
         let _ = std::fs::create_dir_all(&assets);
         std::env::set_var("RONA_CACHE_DIR", &cache);
-        std::env::set_var(
-            "RONA_MEDIA_NATIVE",
-            if self.storage.prefer_native_media_backend { "1" } else { "0" },
-        );
-        if !self.storage.ffmpeg_path.trim().is_empty() {
-            std::env::set_var("RONA_FFMPEG_PATH", self.storage.ffmpeg_path.trim());
-        }
+        rona_media::set_hardware_accel_preference(self.storage.hardware_accel);
     }
 
     pub fn cache_dir_path(&self) -> PathBuf {
@@ -496,7 +559,8 @@ impl AppSettings {
                             self.stt.model.trim().to_string(),
                             lang_opt,
                         )
-                        .with_headers(rona_ai::parse_custom_headers(&p.custom_headers)),
+                        .with_headers(rona_ai::parse_custom_headers(&p.custom_headers))
+                        .with_http_spec(&self.stt.http),
                     ));
                 }
             }
@@ -511,7 +575,8 @@ impl AppSettings {
                         self.image_gen.model.trim().to_string(),
                         "1024x1024".to_string(),
                     )
-                    .with_headers(rona_ai::parse_custom_headers(&p.custom_headers)),
+                    .with_headers(rona_ai::parse_custom_headers(&p.custom_headers))
+                    .with_http_spec(&self.image_gen.http),
                 ));
             }
         }
@@ -531,7 +596,8 @@ impl AppSettings {
                         voice.to_string(),
                         self.speech.speed,
                     )
-                    .with_headers(rona_ai::parse_custom_headers(&p.custom_headers)),
+                    .with_headers(rona_ai::parse_custom_headers(&p.custom_headers))
+                    .with_http_spec(&self.speech.http),
                 ));
             }
         }
@@ -557,13 +623,19 @@ impl AppSettings {
         if model.is_empty() {
             return Err("Model Chat belum dipilih di Pengaturan > AI.".to_string());
         }
+        let legacy_temp = if self.llm.http.body_json.trim().is_empty() {
+            self.llm.temperature
+        } else {
+            None
+        };
         Ok(OpenAiCompatLlmClient::new(
             base,
             p.api_key.trim().to_string(),
             model.to_string(),
-            self.llm.temperature,
+            legacy_temp,
         )
-        .with_headers(rona_ai::parse_custom_headers(&p.custom_headers)))
+        .with_headers(rona_ai::parse_custom_headers(&p.custom_headers))
+        .with_http_spec(&self.llm.http))
     }
 }
 

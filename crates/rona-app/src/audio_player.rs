@@ -123,7 +123,7 @@ impl AudioPreviewPlayer {
             std::thread::spawn(move || {
                 let decoded_opt = match decode_file_to_48k_stereo(&p) {
                     Ok(buf) if !buf.samples.is_empty() => Some(buf),
-                    _ => decode_with_ffmpeg_fallback(&p),
+                    _ => decode_with_media_backend(&p),
                 };
                 match decoded_opt {
                     Some(buf) => {
@@ -301,36 +301,13 @@ fn audio_feeder_loop(state: Arc<Mutex<SharedPlaybackState>>, shutdown: Arc<Atomi
     output.clock().set_playing(false);
 }
 
-fn decode_with_ffmpeg_fallback(path: &Path) -> Option<AudioSampleBuffer> {
-    let mut cmd = std::process::Command::new("ffmpeg");
-    cmd.arg("-v")
-        .arg("error")
-        .arg("-i")
-        .arg(path)
-        .arg("-vn")
-        .arg("-f")
-        .arg("f32le")
-        .arg("-ac")
-        .arg("2")
-        .arg("-ar")
-        .arg(TARGET_SAMPLE_RATE.to_string())
-        .arg("pipe:1")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    let output = cmd.output().ok()?;
-    if output.stdout.len() < 8 {
+fn decode_with_media_backend(path: &Path) -> Option<AudioSampleBuffer> {
+    let backend = rona_media::active_backend()?;
+    let pcm = backend
+        .decode_audio_pcm(path, TARGET_SAMPLE_RATE, 2)
+        .ok()?;
+    if pcm.samples.len() < 2 {
         return None;
     }
-    let samples: Vec<f32> = output
-        .stdout
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .collect();
-    Some(AudioSampleBuffer::from_stereo_f32(TARGET_SAMPLE_RATE, samples))
+    Some(AudioSampleBuffer::from_stereo_f32(pcm.sample_rate, pcm.samples))
 }

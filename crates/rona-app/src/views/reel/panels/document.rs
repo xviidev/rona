@@ -341,7 +341,7 @@ pub fn show_data(
     actions: &mut ReelActions,
 ) {
     let mut virtual_inputs = workspace.root.inputs.clone();
-    for mut def in rona_core::extract_script_declared_inputs(&workspace.root, None) {
+    for mut def in rona_core::extract_script_declared_inputs_with_values(&workspace.root, None, &workspace.input_values) {
         if def.group.is_none() {
             def.group = Some("Input Skrip".to_string());
         }

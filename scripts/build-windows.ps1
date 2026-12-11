@@ -2,12 +2,13 @@
 .SYNOPSIS
     Build & package Rona Desktop (Windows x64) menjadi aplikasi siap pakai.
 .DESCRIPTION
-    Mengompilasi rona-app dalam mode --release, menyalin Rona.exe ke folder dist/,
-    membundel ffmpeg.exe & ffprobe.exe (jika tersedia di tools/ffmpeg atau PATH),
-    membuat arsip portabel .zip, dan opsional membuat shortcut Desktop.
+    Mengonfigurasi FFMPEG_DIR & LIBCLANG_PATH secara otomatis, mengompilasi rona-app
+    dalam mode --release, menyalin Rona.exe beserta runtime DLL FFmpeg (in-process
+    ffmpeg-next) ke folder dist/, membuat arsip portabel .zip, dan opsional membuat
+    shortcut Desktop.
 .EXAMPLE
     .\scripts\build-windows.ps1
-    .\scripts\build-windows.ps1 -CreateShortcut
+    .\scripts\build-windows.ps1 -FfmpegDir "D:\dev\ffmpeg" -CreateShortcut
     .\scripts\build-windows.ps1 -NoZip -SkipTests
 #>
 [CmdletBinding()]
@@ -16,6 +17,7 @@ param(
     [switch]$NoZip,
     [switch]$CreateShortcut,
     [string]$FfmpegDir = "",
+    [string]$LlvmDir = "",
     [int]$Jobs = 0
 )
 
@@ -34,7 +36,73 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     throw "Cargo tidak ditemukan di PATH. Install Rust toolchain dari https://rustup.rs terlebih dahulu."
 }
 
-# 2. Baca versi dari Cargo.toml
+# 2. Deteksi & atur FFMPEG_DIR (root SDK yang berisi include/ & lib/ & bin/) serta LIBCLANG_PATH
+function Resolve-FfmpegRoot([string]$Hint) {
+    $Candidates = @()
+    if ($Hint) { $Candidates += $Hint }
+    if ($env:FFMPEG_DIR) { $Candidates += $env:FFMPEG_DIR }
+    $Candidates += @(
+        (Join-Path $RepoRoot "tools\ffmpeg"),
+        "D:\dev\ffmpeg",
+        "C:\dev\ffmpeg",
+        "C:\ffmpeg"
+    )
+    foreach ($c in $Candidates) {
+        if (-not $c) { continue }
+        # Jika pengguna menunjuk langsung ke subfolder bin/, naik satu level ke root SDK
+        $root = $c.TrimEnd('\', '/')
+        if ((Split-Path $root -Leaf) -ieq "bin") {
+            $parent = Split-Path $root -Parent
+            if ($parent -and (Test-Path (Join-Path $parent "include"))) {
+                $root = $parent
+            }
+        }
+        if ((Test-Path (Join-Path $root "include")) -and (Test-Path (Join-Path $root "lib"))) {
+            return (Resolve-Path $root).Path
+        }
+    }
+    return $null
+}
+
+function Resolve-LibclangDir([string]$Hint) {
+    $Candidates = @()
+    if ($Hint) { $Candidates += $Hint }
+    if ($env:LIBCLANG_PATH) { $Candidates += $env:LIBCLANG_PATH }
+    $Candidates += @(
+        "C:\Program Files\LLVM\bin",
+        "C:\LLVM\bin"
+    )
+    foreach ($c in $Candidates) {
+        if ($c -and (Test-Path (Join-Path $c "libclang.dll"))) {
+            return (Resolve-Path $c).Path
+        }
+    }
+    return $null
+}
+
+$ResolvedFfmpeg = Resolve-FfmpegRoot $FfmpegDir
+if (-not $ResolvedFfmpeg) {
+    throw "FFmpeg SDK (folder berisi include/ & lib/) tidak ditemukan. Set FFMPEG_DIR atau berikan -FfmpegDir `"D:\dev\ffmpeg`"."
+}
+$env:FFMPEG_DIR = $ResolvedFfmpeg
+$FfmpegBinDir = Join-Path $ResolvedFfmpeg "bin"
+if (Test-Path $FfmpegBinDir) {
+    $env:PATH = "$FfmpegBinDir;$env:PATH"
+}
+
+$ResolvedLlvm = Resolve-LibclangDir $LlvmDir
+if ($ResolvedLlvm) {
+    $env:LIBCLANG_PATH = $ResolvedLlvm
+} else {
+    Write-Host "      ! libclang.dll tidak ditemukan di lokasi standar; pastikan LLVM terpasang bila bindgen gagal." -ForegroundColor DarkYellow
+}
+
+Write-Host "  FFMPEG_DIR   : $env:FFMPEG_DIR" -ForegroundColor Gray
+if ($env:LIBCLANG_PATH) {
+    Write-Host "  LIBCLANG_PATH: $env:LIBCLANG_PATH" -ForegroundColor Gray
+}
+
+# 3. Baca versi dari Cargo.toml
 $CargoToml = Get-Content (Join-Path $RepoRoot "Cargo.toml") -Raw
 $Version = "0.1.0"
 if ($CargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
@@ -42,7 +110,7 @@ if ($CargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
 }
 Write-Host "[1/5] Versi Rona: v$Version" -ForegroundColor Gray
 
-# 3. Opsional jalankan unit test sebelum build release
+# 4. Opsional jalankan unit test sebelum build release
 if (-not $SkipTests) {
     Write-Host "[2/5] Menjalankan unit test (rona-app)..." -ForegroundColor Yellow
     & cargo test -p rona-app --quiet
@@ -53,7 +121,7 @@ if (-not $SkipTests) {
     Write-Host "[2/5] Melewati unit test (-SkipTests)." -ForegroundColor DarkGray
 }
 
-# 4. Build biner release teroptimasi (tanpa jendela konsol hitam di Windows)
+# 5. Build biner release teroptimasi (tanpa jendela konsol hitam di Windows)
 if ($Jobs -le 0) {
     $TotalRamGb = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 1)
     if ($TotalRamGb -le 10) {
@@ -80,7 +148,7 @@ if (-not (Test-Path $BuiltExe)) {
     throw "Biner tidak ditemukan di: $BuiltExe"
 }
 
-# 5. Siapkan folder distribusi siap pakai
+# 6. Siapkan folder distribusi siap pakai
 $DistRoot = Join-Path $RepoRoot "dist"
 $PkgName = "Rona-v$Version-win64"
 $AppDir = Join-Path $DistRoot $PkgName
@@ -95,37 +163,19 @@ New-Item -ItemType Directory -Force -Path $AppDir | Out-Null
 $OutExe = Join-Path $AppDir "Rona.exe"
 Copy-Item -Force $BuiltExe $OutExe
 
-# Deteksi & bundel ffmpeg.exe + ffprobe.exe agar video decode/export langsung jalan
-function Find-MediaTool([string]$ToolName) {
-    if ($FfmpegDir -and (Test-Path (Join-Path $FfmpegDir $ToolName))) {
-        return (Join-Path $FfmpegDir $ToolName)
+# Bundel runtime DLL FFmpeg (in-process ffmpeg-next) dari $FfmpegBinDir
+$BundledDllCount = 0
+if (Test-Path $FfmpegBinDir) {
+    $DllFiles = Get-ChildItem -Path $FfmpegBinDir -Filter "*.dll" -File
+    foreach ($dll in $DllFiles) {
+        Copy-Item -Force $dll.FullName (Join-Path $AppDir $dll.Name)
+        $BundledDllCount++
     }
-    $LocalTools = Join-Path $RepoRoot "tools\ffmpeg\$ToolName"
-    if (Test-Path $LocalTools) {
-        return $LocalTools
-    }
-    $Cmd = Get-Command $ToolName -ErrorAction SilentlyContinue
-    if ($Cmd -and $Cmd.Source -and (Test-Path $Cmd.Source)) {
-        return $Cmd.Source
-    }
-    return $null
 }
-
-$FfmpegPath = Find-MediaTool "ffmpeg.exe"
-$FfprobePath = Find-MediaTool "ffprobe.exe"
-
-if ($FfmpegPath) {
-    Copy-Item -Force $FfmpegPath (Join-Path $AppDir "ffmpeg.exe")
-    Write-Host "      + Bundled ffmpeg.exe ($FfmpegPath)" -ForegroundColor Green
+if ($BundledDllCount -gt 0) {
+    Write-Host "      + Bundled $BundledDllCount FFmpeg runtime DLL dari $FfmpegBinDir" -ForegroundColor Green
 } else {
-    Write-Host "      ! ffmpeg.exe tidak ditemukan di tools\ffmpeg atau PATH (video export membutuhkan FFmpeg di PATH atau folder Rona.exe)." -ForegroundColor DarkYellow
-}
-
-if ($FfprobePath) {
-    Copy-Item -Force $FfprobePath (Join-Path $AppDir "ffprobe.exe")
-    Write-Host "      + Bundled ffprobe.exe ($FfprobePath)" -ForegroundColor Green
-} else {
-    Write-Host "      ! ffprobe.exe tidak ditemukan di tools\ffmpeg atau PATH." -ForegroundColor DarkYellow
+    Write-Host "      ! Tidak ada file .dll di $FfmpegBinDir. Pastikan FFmpeg shared DLL tersedia di folder Rona.exe atau PATH." -ForegroundColor DarkYellow
 }
 
 # Buat file README singkat di dalam paket
@@ -137,12 +187,12 @@ Cara Menjalankan:
   Klik ganda Rona.exe untuk membuka aplikasi.
 
 Catatan Media & Export Video:
-  - Jika ffmpeg.exe & ffprobe.exe sudah ada di folder ini, video preview & export langsung siap pakai.
-  - Jika belum dibundel, pastikan FFmpeg tersedia di PATH Windows atau salin ffmpeg.exe & ffprobe.exe ke folder yang sama dengan Rona.exe.
+  - Rona menggunakan backend media FFmpeg in-process (libavcodec/libavformat/libswscale/libswresample).
+  - Pastikan semua file *.dll FFmpeg yang dibundel tetap berada di folder yang sama dengan Rona.exe.
 "@
 Set-Content -Path (Join-Path $AppDir "README.txt") -Value $ReadmeText -Encoding UTF8
 
-# 6. Buat arsip ZIP portabel
+# 7. Buat arsip ZIP portabel
 $ZipPath = Join-Path $DistRoot "$PkgName.zip"
 if (-not $NoZip) {
     Write-Host "[5/5] Membuat paket portabel $ZipPath ..." -ForegroundColor Yellow

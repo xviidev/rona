@@ -2737,8 +2737,8 @@ impl<'a> Evaluator<'a> {
         for key in [name.as_str(), id.as_str()] {
             if !key.is_empty() {
                 if let Some(patch_map) = self.node_overrides.get(key) {
-                    let normalized = normalize_node_patch(patch_map);
-                    json_deep_merge(&mut val, &normalized);
+                    let normalized = Value::Object(script_map_to_json_map(patch_map));
+                    crate::ops::json_deep_merge(&mut val, &normalized);
                 }
             }
         }
@@ -3575,9 +3575,12 @@ fn call_builtin(name: &str, args: &[ScriptValue]) -> Result<ScriptValue, ScriptE
             ))),
             None => Err(ScriptError::runtime("len() expects 1 argument")),
         },
-        "upper" => Ok(transform_rich_text_value(args.first(), |s| s.to_uppercase())),
-        "lower" => Ok(transform_rich_text_value(args.first(), |s| s.to_lowercase())),
-        "title" => Ok(transform_rich_text_value(args.first(), to_title_case)),
+        "upper" => Ok(transform_rich_text_value(args.first(), |s| crate::TextTransform::Uppercase.apply(s))),
+        "lower" => Ok(transform_rich_text_value(args.first(), |s| crate::TextTransform::Lowercase.apply(s))),
+        "title" => Ok(transform_rich_text_value(args.first(), |s| crate::TextTransform::TitleCase.apply(s))),
+        "capitalize" => Ok(transform_rich_text_value(args.first(), |s| crate::TextTransform::Capitalize.apply(s))),
+        "sentence" => Ok(transform_rich_text_value(args.first(), |s| crate::TextTransform::SentenceCase.apply(s))),
+        "toggle_case" => Ok(transform_rich_text_value(args.first(), |s| crate::TextTransform::ToggleCase.apply(s))),
         "trim" => {
             if let Some(ScriptValue::List(items)) = args.first() {
                 if is_rich_span_list(items) {
@@ -3829,27 +3832,6 @@ fn call_builtin(name: &str, args: &[ScriptValue]) -> Result<ScriptValue, ScriptE
             "Unknown function: '{name}'"
         ))),
     }
-}
-
-fn to_title_case(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut cap_next = true;
-    for ch in s.chars() {
-        if ch.is_whitespace() || ch == '-' || ch == '_' {
-            cap_next = true;
-            out.push(ch);
-        } else if cap_next {
-            for up in ch.to_uppercase() {
-                out.push(up);
-            }
-            cap_next = false;
-        } else {
-            for lo in ch.to_lowercase() {
-                out.push(lo);
-            }
-        }
-    }
-    out
 }
 
 fn format_thousands(
@@ -4289,350 +4271,21 @@ impl ScriptTreeMutations {
     }
 }
 
-/// Deep-merge JSON rekursif (RFC 7396 style): objek digabung per-key, array & primitif mengganti nilai lama.
-fn json_deep_merge(target: &mut Value, patch: &Value) {
-    match (target, patch) {
-        (Value::Object(t_map), Value::Object(p_map)) => {
-            for (k, v) in p_map {
-                if let Some(existing) = t_map.get_mut(k) {
-                    json_deep_merge(existing, v);
-                } else {
-                    t_map.insert(k.clone(), v.clone());
-                }
-            }
-        }
-        (slot, new_val) => *slot = new_val.clone(),
-    }
-}
-
-fn ensure_obj<'a>(
-    root: &'a mut serde_json::Map<String, Value>,
-    key: &str,
-) -> &'a mut serde_json::Map<String, Value> {
-    if !matches!(root.get(key), Some(Value::Object(_))) {
-        root.insert(key.to_string(), Value::Object(serde_json::Map::new()));
-    }
-    match root.get_mut(key) {
-        Some(Value::Object(m)) => m,
-        _ => unreachable!(),
-    }
-}
-
-/// Menormalisasi shortcut datar ramah-desainer (`x`, `y`, `opacity`, `visible`, `text`, `fill`, `width`, `height`)
-/// ke path skema `Rona` asli, sementara field skema penuh (`style`, `placement`, `timing`, `anim`, `body`,
-/// `layout`, `repeat`, dll.) diteruskan utuh 100% tanpa hardcode via `serde`.
-/// Pure Rona Tree patch: meneruskan objek map skrip apa adanya ke skema `Rona`
-/// tanpa alias datar palsu. Semua path (placement, style, timing, audio, body, visible, locked)
-/// mengikuti 1-to-1 struktur JSON `Rona`.
-fn normalize_node_patch(props: &BTreeMap<String, ScriptValue>) -> Value {
+fn script_map_to_json_map(props: &BTreeMap<String, ScriptValue>) -> serde_json::Map<String, Value> {
     let mut out = serde_json::Map::new();
     for (k, v) in props {
         out.insert(k.clone(), v.to_json());
     }
-    Value::Object(out)
+    out
 }
 
-/// Membangun node `Rona` baru secara schema-driven via `serde` — mendukung SELURUH varian `RonaBody`
-/// (`rect`, `circle`, `ellipse`, `polygon`, `line`, `path`, `text`, `image`, `video`, `audio`, `transition`, dll.).
-/// Menerapkan shortcut properti datar (`x`, `y`, `width`, `height`, `fill`, `corner_radius`,
-/// `scale_x`, `scale_y`, `rotation_deg`, `opacity`, `text`, `start`, `duration`, dll.)
-/// secara konsisten untuk `rona.node.add(...)` maupun `rona.node("id").set(...)`.
-fn apply_flat_node_shortcuts(node: &mut Rona, props: &BTreeMap<String, ScriptValue>) {
-    if let Some(v) = props.get("x").and_then(ScriptValue::as_f64) {
-        node.placement.x = v as f32;
-    }
-    if let Some(v) = props.get("y").and_then(ScriptValue::as_f64) {
-        node.placement.y = v as f32;
-    }
-    if let Some(v) = props.get("scale_x").and_then(ScriptValue::as_f64) {
-        node.placement.scale_x = v as f32;
-    }
-    if let Some(v) = props.get("scale_y").and_then(ScriptValue::as_f64) {
-        node.placement.scale_y = v as f32;
-    }
-    if let Some(v) = props
-        .get("rotation_deg")
-        .or_else(|| props.get("rotation"))
-        .and_then(ScriptValue::as_f64)
-    {
-        node.placement.rotation_deg = v as f32;
-    }
-    if let Some(v) = props.get("z_index").and_then(ScriptValue::as_f64) {
-        node.placement.z_index = v.round() as i32;
-    }
-    if let Some(v) = props.get("opacity").and_then(ScriptValue::as_f64) {
-        node.style.opacity = (v as f32).clamp(0.0, 1.0);
-    }
-    if let Some(v) = props.get("start").and_then(ScriptValue::as_f64) {
-        node.timing.start = v.max(0.0);
-    }
-    if let Some(v) = props.get("duration").and_then(ScriptValue::as_f64) {
-        if v >= 0.0 {
-            node.timing.duration = Some(v);
-        }
-    }
-    if let Some(w) = props.get("width").and_then(ScriptValue::as_f64) {
-        let wf = (w as f32).max(1.0);
-        match &mut node.body {
-            RonaBody::Rect { width, .. }
-            | RonaBody::Image { width, .. }
-            | RonaBody::Video { width, .. } => *width = wf,
-            RonaBody::Ellipse { rx, .. } => *rx = wf * 0.5,
-            RonaBody::Circle { radius, .. } => *radius = wf * 0.5,
-            _ => node.placement.width = Some(wf),
-        }
-    }
-    if let Some(h) = props.get("height").and_then(ScriptValue::as_f64) {
-        let hf = (h as f32).max(1.0);
-        match &mut node.body {
-            RonaBody::Rect { height, .. }
-            | RonaBody::Image { height, .. }
-            | RonaBody::Video { height, .. } => *height = hf,
-            RonaBody::Ellipse { ry, .. } => *ry = hf * 0.5,
-            RonaBody::Circle { radius, .. } => *radius = hf * 0.5,
-            _ => node.placement.height = Some(hf),
-        }
-    }
-    if let Some(r) = props.get("corner_radius").and_then(ScriptValue::as_f64) {
-        let rf = (r as f32).max(0.0);
-        if let RonaBody::Rect { corner_radius, .. } = &mut node.body {
-            *corner_radius = [rf; 4];
-        }
-    }
-    if let Some(sides_v) = props.get("sides").or_else(|| props.get("points")).and_then(ScriptValue::as_f64) {
-        if let RonaBody::Polygon { sides, .. } = &mut node.body {
-            *sides = (sides_v.round() as u32).max(3);
-        }
-    }
-    if let Some(r_v) = props.get("radius").and_then(ScriptValue::as_f64) {
-        let rf = (r_v as f32).max(1.0);
-        match &mut node.body {
-            RonaBody::Circle { radius, .. } | RonaBody::Polygon { radius, .. } => *radius = rf,
-            RonaBody::Ellipse { rx, ry, .. } => {
-                *rx = rf;
-                *ry = rf;
-            }
-            _ => {}
-        }
-    }
-    if let Some(ir_v) = props.get("inner_radius").and_then(ScriptValue::as_f64) {
-        if let RonaBody::Polygon { inner_radius, .. } = &mut node.body {
-            *inner_radius = if ir_v > 0.0 { Some(ir_v as f32) } else { None };
-        }
-    }
-    if let Some(cr_v) = props.get("corner_rounding").and_then(ScriptValue::as_f64) {
-        if let RonaBody::Polygon { corner_rounding, .. } = &mut node.body {
-            *corner_rounding = (cr_v as f32).max(0.0);
-        }
-    }
-    if let Some(rx_v) = props.get("rx").and_then(ScriptValue::as_f64) {
-        if let RonaBody::Ellipse { rx, .. } = &mut node.body {
-            *rx = (rx_v as f32).max(1.0);
-        }
-    }
-    if let Some(ry_v) = props.get("ry").and_then(ScriptValue::as_f64) {
-        if let RonaBody::Ellipse { ry, .. } = &mut node.body {
-            *ry = (ry_v as f32).max(1.0);
-        }
-    }
-    if let Some(d_str) = props.get("d").and_then(ScriptValue::as_str) {
-        if let RonaBody::Path { d, .. } = &mut node.body {
-            *d = crate::Bindable::Static(d_str.to_string());
-        }
-    }
-    if let Some(x1_v) = props.get("x1").and_then(ScriptValue::as_f64) {
-        if let RonaBody::Line { x1, .. } = &mut node.body { *x1 = x1_v as f32; }
-    }
-    if let Some(y1_v) = props.get("y1").and_then(ScriptValue::as_f64) {
-        if let RonaBody::Line { y1, .. } = &mut node.body { *y1 = y1_v as f32; }
-    }
-    if let Some(x2_v) = props.get("x2").and_then(ScriptValue::as_f64) {
-        if let RonaBody::Line { x2, .. } = &mut node.body { *x2 = x2_v as f32; }
-    }
-    if let Some(y2_v) = props.get("y2").and_then(ScriptValue::as_f64) {
-        if let RonaBody::Line { y2, .. } = &mut node.body { *y2 = y2_v as f32; }
-    }
-    if let Some(fs_v) = props.get("font_size").or_else(|| props.get("size")).and_then(ScriptValue::as_f64) {
-        if let RonaBody::Text(doc) = &mut node.body {
-            for span in &mut doc.spans {
-                span.font_size = Some((fs_v as f32).max(4.0));
-            }
-        }
-    }
-    if let Some(stroke_hex) = props.get("stroke").and_then(ScriptValue::as_str) {
-        let sw = props
-            .get("stroke_width")
-            .and_then(ScriptValue::as_f64)
-            .map(|v| (v as f32).max(0.5))
-            .unwrap_or(2.0);
-        let spec = crate::StrokeSpec {
-            paint: crate::Paint::Solid(stroke_hex.to_string()),
-            width: sw,
-            ..Default::default()
-        };
-        match &mut node.body {
-            RonaBody::Rect { stroke, .. }
-            | RonaBody::Circle { stroke, .. }
-            | RonaBody::Ellipse { stroke, .. }
-            | RonaBody::Polygon { stroke, .. }
-            | RonaBody::Path { stroke, .. } => *stroke = Some(spec),
-            RonaBody::Line { stroke, .. } => *stroke = spec,
-            _ => {}
-        }
-    }
-    if let Some(fw) = props.get("font_weight").and_then(ScriptValue::as_f64) {
-        if let RonaBody::Text(doc) = &mut node.body {
-            for span in &mut doc.spans {
-                span.font_weight = Some((fw.round() as u16).clamp(100, 900));
-            }
-        }
-    }
-    if let Some(hex) = props.get("fill").or_else(|| props.get("color")).and_then(ScriptValue::as_str) {
-        let paint = Some(crate::Bindable::Static(crate::Paint::Solid(hex.to_string())));
-        match &mut node.body {
-            RonaBody::Rect { fill, .. }
-            | RonaBody::Circle { fill, .. }
-            | RonaBody::Ellipse { fill, .. }
-            | RonaBody::Polygon { fill, .. }
-            | RonaBody::Path { fill, .. } => *fill = paint,
-            RonaBody::Text(doc) => {
-                for span in &mut doc.spans {
-                    span.fill = Some(crate::Bindable::Static(crate::Paint::Solid(hex.to_string())));
-                }
-            }
-            _ => {}
-        }
-    }
-    if let Some(txt) = props.get("text").and_then(ScriptValue::as_str) {
-        if let RonaBody::Text(doc) = &mut node.body {
-            if let Some(first) = doc.spans.first_mut() {
-                first.text = crate::Bindable::Static(txt.to_string());
-                doc.spans.truncate(1);
-            } else {
-                doc.spans.push(crate::TextSpan {
-                    text: crate::Bindable::Static(txt.to_string()),
-                    ..Default::default()
-                });
-            }
-        }
-    }
-}
-
+/// Membangun node `Rona` baru melalui satu pintu `crate::ops::create_node`.
 fn build_node_from_schema_map(
     shortcut_body_type: Option<&str>,
     props: &BTreeMap<String, ScriptValue>,
 ) -> Result<Rona, ScriptError> {
-    let mut base = Rona::new(
-        crate::RonaKind::Layer,
-        props
-            .get("name")
-            .and_then(ScriptValue::as_str)
-            .or(shortcut_body_type)
-            .unwrap_or("node"),
-        RonaBody::Empty,
-    );
-    // Inisialisasi body/kind default yang valid saat memakai bentuk `rona.node.add("rect", { ... })` / `rona.node.add("group", { ... })`
-    let is_group_shortcut = shortcut_body_type.is_some_and(|k| k.eq_ignore_ascii_case("group"));
-    let normalized_body_type = shortcut_body_type.map(|k| match k.to_ascii_lowercase().as_str() {
-        "star" => "polygon".to_string(),
-        other => other.to_string(),
-    });
-    if let Some(kind) = shortcut_body_type {
-        match kind.to_ascii_lowercase().as_str() {
-            "group" => base = Rona::new(crate::RonaKind::Group, &base.name, RonaBody::Empty),
-            "rect" => base = crate::helpers::new_rect_layer(&base.name, 200.0, 120.0, "#FFFFFF", 0.0),
-            "circle" => base = crate::helpers::new_circle_layer(&base.name, 120.0, "#FFFFFF"),
-            "ellipse" => {
-                base = Rona::new(
-                    crate::RonaKind::Layer,
-                    &base.name,
-                    RonaBody::Ellipse {
-                        rx: 100.0,
-                        ry: 60.0,
-                        fill: Some(crate::Bindable::Static(crate::Paint::Solid("#FFFFFF".into()))),
-                        stroke: None,
-                    },
-                );
-            }
-            "polygon" => base = crate::helpers::new_polygon_layer(&base.name, 5, 160.0, "#FFFFFF"),
-            "star" => {
-                base = Rona::new(
-                    crate::RonaKind::Layer,
-                    &base.name,
-                    RonaBody::Polygon {
-                        sides: 5,
-                        radius: 80.0,
-                        inner_radius: Some(36.0),
-                        corner_rounding: 0.0,
-                        fill: Some(crate::Bindable::Static(crate::Paint::Solid("#FFD700".into()))),
-                        stroke: None,
-                    },
-                );
-            }
-            "line" => {
-                base = Rona::new(
-                    crate::RonaKind::Layer,
-                    &base.name,
-                    RonaBody::Line {
-                        x1: 0.0,
-                        y1: 0.0,
-                        x2: 200.0,
-                        y2: 0.0,
-                        stroke: crate::StrokeSpec::default(),
-                    },
-                );
-            }
-            "path" => {
-                base = Rona::new(
-                    crate::RonaKind::Layer,
-                    &base.name,
-                    RonaBody::Path {
-                        d: crate::Bindable::Static(String::new()),
-                        fill: Some(crate::Bindable::Static(crate::Paint::Solid("#FFFFFF".into()))),
-                        stroke: None,
-                        trim_start: 0.0,
-                        trim_end: 1.0,
-                        trim_offset: 0.0,
-                        fill_rule: crate::FillRule::NonZero,
-                    },
-                );
-            }
-            "text" => base = crate::helpers::new_text_layer(&base.name, "", 32.0, "#FFFFFF", 500),
-            _ => {}
-        }
-    }
-
-    let mut base_json = serde_json::to_value(&base)
-        .map_err(|e| ScriptError::runtime(format!("Failed to serialize base node: {e}")))?;
-    let mut patch_json = normalize_node_patch(props);
-    if let Some(ref kind) = normalized_body_type {
-        if !is_group_shortcut {
-            if let Value::Object(ref mut pobj) = patch_json {
-                let body_obj = ensure_obj(pobj, "body");
-                body_obj
-                    .entry("type".to_string())
-                    .or_insert_with(|| Value::String(kind.clone()));
-            }
-        }
-    }
-    // Jika body.type berubah dari default (mis. "empty" -> "ellipse"), ganti object body agar serde tag bersih
-    let replacing_body_type = patch_json
-        .get("body")
-        .and_then(|b| b.get("type"))
-        .and_then(Value::as_str)
-        .zip(base_json.get("body").and_then(|b| b.get("type")).and_then(Value::as_str))
-        .is_some_and(|(new_t, old_t)| new_t != old_t);
-    if replacing_body_type {
-        if let (Some(b_slot), Some(new_body)) = (base_json.get_mut("body"), patch_json.get("body")) {
-            *b_slot = new_body.clone();
-        }
-    }
-    json_deep_merge(&mut base_json, &patch_json);
-    let mut node = serde_json::from_value::<Rona>(base_json).map_err(|e| {
-        ScriptError::runtime(format!("Invalid rona.node.add() node schema: {e}"))
-    })?;
-    apply_flat_node_shortcuts(&mut node, props);
-    Ok(node)
+    let patch_map = script_map_to_json_map(props);
+    crate::ops::create_node(shortcut_body_type, &patch_map).map_err(ScriptError::runtime)
 }
 
 pub(crate) fn apply_root_script(
@@ -4701,14 +4354,8 @@ pub(crate) fn apply_node_overrides(
     let id_str = node.id.to_string();
     let matched = overrides.get(&id_str).or_else(|| overrides.get(&node.name));
     if let Some(props) = matched {
-        if let Ok(mut node_json) = serde_json::to_value(&*node) {
-            let patch = normalize_node_patch(props);
-            json_deep_merge(&mut node_json, &patch);
-            if let Ok(mut updated) = serde_json::from_value::<Rona>(node_json) {
-                apply_flat_node_shortcuts(&mut updated, props);
-                *node = updated;
-            }
-        }
+        let patch_map = script_map_to_json_map(props);
+        let _ = crate::ops::apply_node_patch(node, &patch_map);
     }
     for child in &mut node.children {
         apply_node_overrides(child, overrides);
@@ -4781,36 +4428,9 @@ pub(crate) fn apply_tree_mutations(root: &mut Rona, muts: &ScriptTreeMutations) 
         apply_node_overrides(root, &muts.overrides);
     }
     if !muts.removed_nodes.is_empty() {
-        fn remove_rec(node: &mut Rona, targets: &[String]) {
-            node.children.retain(|c| {
-                let id_s = c.id.to_string();
-                !targets.iter().any(|t| t == &id_s || t == &c.name)
-            });
-            for c in &mut node.children {
-                remove_rec(c, targets);
-            }
-        }
-        remove_rec(root, &muts.removed_nodes);
+        crate::ops::remove_nodes_by_keys(root, &muts.removed_nodes);
     }
     if !muts.added_nodes.is_empty() {
-        let is_reel_project = root
-            .children
-            .iter()
-            .any(|c| c.extra.contains_key("track_kind"));
-        let forma_page_idx = if !is_reel_project && root.kind == crate::RonaKind::Project {
-            root.children
-                .iter()
-                .position(|c| c.kind == crate::RonaKind::Page)
-        } else {
-            None
-        };
-        let default_clip_dur = root
-            .timing
-            .duration
-            .filter(|&d| d > 0.0)
-            .map(|d| d.min(5.0))
-            .unwrap_or(5.0);
-
         for mut n in muts.added_nodes.iter().cloned() {
             let id_s = n.id.to_string();
             if muts
@@ -4823,92 +4443,10 @@ pub(crate) fn apply_tree_mutations(root: &mut Rona, muts: &ScriptTreeMutations) 
             if !muts.overrides.is_empty() {
                 apply_node_overrides(&mut n, &muts.overrides);
             }
-            if is_reel_project && !n.extra.contains_key("track_kind") {
-                // Proyek Reel: masukkan klip otomatis ke track yang sesuai + pastikan durasi klip valid
-                if n.timing.duration.is_none() {
-                    n.timing.duration = Some(default_clip_dur);
-                }
-                let wanted_track = match &n.body {
-                    RonaBody::Audio { .. } => "audio",
-                    RonaBody::Video { .. } => "video",
-                    RonaBody::Adjustment | RonaBody::ShaderEffect { .. } => "adjustment",
-                    _ => "text",
-                };
-                let target_idx = root
-                    .children
-                    .iter()
-                    .position(|c| {
-                        c.extra
-                            .get("track_kind")
-                            .and_then(Value::as_str)
-                            == Some(wanted_track)
-                    })
-                    .or_else(|| {
-                        root.children.iter().position(|c| {
-                            c.extra.get("track_kind").and_then(Value::as_str) == Some("text")
-                        })
-                    })
-                    .unwrap_or(0);
-                if let Some(track) = root.children.get_mut(target_idx) {
-                    let max_z = track
-                        .children
-                        .iter()
-                        .map(|c| c.placement.z_index)
-                        .max()
-                        .unwrap_or(0);
-                    if n.placement.z_index == 0 && max_z > 0 {
-                        n.placement.z_index = max_z + 10;
-                    }
-                    track.children.push(n);
-                } else {
-                    root.children.push(n);
-                }
-            } else if let Some(p_idx) = forma_page_idx {
-                if n.kind != crate::RonaKind::Page {
-                    if let Some(page) = root.children.get_mut(p_idx) {
-                        let max_z = page
-                            .children
-                            .iter()
-                            .map(|c| c.placement.z_index)
-                            .max()
-                            .unwrap_or(0);
-                        if n.placement.z_index == 0 && max_z > 0 {
-                            n.placement.z_index = max_z + 10;
-                        }
-                        page.children.push(n);
-                    }
-                } else {
-                    root.children.push(n);
-                }
-            } else {
-                let max_z = root
-                    .children
-                    .iter()
-                    .map(|c| c.placement.z_index)
-                    .max()
-                    .unwrap_or(0);
-                if n.placement.z_index == 0 && max_z > 0 {
-                    n.placement.z_index = max_z + 10;
-                }
-                root.children.push(n);
-            }
+            crate::ops::insert_node(root, n, None);
         }
     }
     if !muts.added_children.is_empty() {
-        fn insert_child_rec(node: &mut Rona, parent_key: &str, child: Rona) -> Result<(), Rona> {
-            if node.id.to_string() == parent_key || node.name == parent_key {
-                node.children.push(child);
-                return Ok(());
-            }
-            let mut pending = child;
-            for c in &mut node.children {
-                match insert_child_rec(c, parent_key, pending) {
-                    Ok(()) => return Ok(()),
-                    Err(returned) => pending = returned,
-                }
-            }
-            Err(pending)
-        }
         for (parent_key, mut child) in muts.added_children.iter().cloned() {
             let id_s = child.id.to_string();
             if muts
@@ -4921,9 +4459,7 @@ pub(crate) fn apply_tree_mutations(root: &mut Rona, muts: &ScriptTreeMutations) 
             if !muts.overrides.is_empty() {
                 apply_node_overrides(&mut child, &muts.overrides);
             }
-            if let Err(orphan) = insert_child_rec(root, &parent_key, child) {
-                root.children.push(orphan);
-            }
+            crate::ops::insert_node(root, child, Some(&parent_key));
         }
     }
 }
@@ -5240,35 +4776,62 @@ pub fn extract_script_declared_inputs(
     root: &Rona,
     extra_script: Option<&str>,
 ) -> Vec<crate::style::InputDef> {
-    let mut out_defs = Vec::new();
+    extract_script_declared_inputs_with_values(root, extra_script, &HashMap::new())
+}
+
+/// Mengekstrak daftar `InputDef` virtual yang dideklarasikan skrip (`rona.input.add(...)`)
+/// dari `fn init()` dan `fn render()` secara berurutan dengan memperhitungkan nilai input live (`input_overrides`),
+/// sehingga input dinamis (mis. di dalam `for` atau `if` pada `fn render()`) ikut reaktif saat nilai input berubah.
+pub fn extract_script_declared_inputs_with_values(
+    root: &Rona,
+    extra_script: Option<&str>,
+    input_overrides: &HashMap<String, Value>,
+) -> Vec<crate::style::InputDef> {
+    let mut out_defs: Vec<crate::style::InputDef> = Vec::new();
     let scripts = [extra_script, root.script.as_deref()];
     let mut env = HashMap::new();
     for inp in &root.inputs {
         env.insert(inp.key.clone(), inp.default_value.clone());
     }
+    for (k, v) in input_overrides {
+        env.insert(k.clone(), v.clone());
+    }
     env.entry("t".to_string()).or_insert_with(|| Value::from(0.0));
     env.entry("duration".to_string()).or_insert_with(|| Value::from(0.0));
     env.entry("progress".to_string()).or_insert_with(|| Value::from(0.0));
-    let host = DocumentScriptHost::from_rona(root, 0.0, &env, &[]);
+
+    let apply_output = |res: ScriptOutput,
+                        out_defs: &mut Vec<crate::style::InputDef>,
+                        env: &mut HashMap<String, Value>| {
+        if !res.removed_inputs.is_empty() {
+            out_defs.retain(|d| !res.removed_inputs.iter().any(|rk| rk == &d.key));
+        }
+        for def in res.declared_inputs {
+            env.entry(def.key.clone())
+                .or_insert_with(|| def.default_value.clone());
+            if let Some(existing) = out_defs.iter_mut().find(|d| d.key == def.key) {
+                *existing = def;
+            } else {
+                out_defs.push(def);
+            }
+        }
+    };
+
     for src_opt in scripts {
         let Some(src) = src_opt.map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
         };
         if let Ok(prog) = ScriptProgram::parse(src) {
-            let entry = if prog.has_fn("init") {
-                Some("init")
-            } else if prog.has_fn("render") {
-                Some("render")
-            } else {
-                None
-            };
-            if let Some(ep) = entry {
-                if let Ok(res) = prog.eval_entry(ep, &env, &host, ScriptLimits::default()) {
-                    for def in res.declared_inputs {
-                        if !out_defs.iter().any(|d: &crate::style::InputDef| d.key == def.key) {
-                            out_defs.push(def);
-                        }
-                    }
+            if prog.has_fn("init") {
+                let host = DocumentScriptHost::from_rona(root, 0.0, &env, &[]);
+                if let Ok(res) = prog.eval_entry("init", &env, &host, ScriptLimits::default()) {
+                    apply_output(res, &mut out_defs, &mut env);
+                }
+            }
+            if prog.has_fn("render") {
+                let host = DocumentScriptHost::from_rona(root, 0.0, &env, &[]);
+                if let Ok(res) = prog.eval_entry("render", &env, &host, ScriptLimits::default()) {
+                    apply_output(res, &mut out_defs, &mut env);
                 }
             }
         }
@@ -5341,7 +4904,10 @@ pub fn script_completion_catalog() -> Vec<ScriptCompletionSpec> {
         ("len", "len(x)", "Panjang teks/list/map"),
         ("upper", "upper(s)", "HURUF BESAR"),
         ("lower", "lower(s)", "huruf kecil"),
-        ("title", "title(s)", "Title Case"),
+        ("title", "title(s)", "Title Case (kecuali kata hubung)"),
+        ("capitalize", "capitalize(s)", "Kapital Setiap Kata"),
+        ("sentence", "sentence(s)", "Kapital Awal Kalimat"),
+        ("toggle_case", "toggle_case(s)", "Balik Kapitalisasi Huruf"),
         ("trim", "trim(s)", "Hapus spasi tepi"),
         ("replace", "replace(s, from, to)", "Ganti teks"),
         ("contains", "contains(col, item)", "Cek isi koleksi"),
@@ -5926,6 +5492,43 @@ mod tests {
         let host = DocumentScriptHost::from_rona(&root, 0.0, &overrides, &[]);
         let out = eval_script_entry_with_host(src, "render", &overrides, &host, ScriptLimits::default()).unwrap();
         assert_eq!(out.vars.get("total").and_then(Value::as_f64), Some(121.5));
+    }
+
+    #[test]
+    fn render_fn_can_declare_dynamic_inputs_with_live_values() {
+        let mut root = Rona::new(crate::RonaKind::Group, "Root", RonaBody::Empty);
+        let src = r##"
+            fn init() {
+                rona.input.add("hook", { label: "Hook", type: "rich_text", default: "Halo", group: "Konten" })
+                rona.input.add("total_clip", { label: "Total Klip", type: "number", default: 2, group: "Konten" })
+            }
+            fn render() {
+                for (var item in 1..=total_clip) {
+                    rona.input.add("clip_" + item, {
+                        label: "Klip " + item,
+                        type: "number",
+                        default: 2,
+                        group: "Konten"
+                    })
+                }
+            }
+        "##;
+        root.script = Some(src.to_string());
+
+        let defs_default = extract_script_declared_inputs(&root, None);
+        let keys_default: Vec<&str> = defs_default.iter().map(|d| d.key.as_str()).collect();
+        assert_eq!(keys_default, vec!["hook", "total_clip", "clip_1", "clip_2"]);
+
+        let mut live = HashMap::new();
+        live.insert("total_clip".to_string(), Value::from(4));
+        let defs_4 = extract_script_declared_inputs_with_values(&root, None, &live);
+        let keys_4: Vec<&str> = defs_4.iter().map(|d| d.key.as_str()).collect();
+        assert_eq!(keys_4, vec!["hook", "total_clip", "clip_1", "clip_2", "clip_3", "clip_4"]);
+
+        live.insert("total_clip".to_string(), Value::from(1));
+        let defs_1 = extract_script_declared_inputs_with_values(&root, None, &live);
+        let keys_1: Vec<&str> = defs_1.iter().map(|d| d.key.as_str()).collect();
+        assert_eq!(keys_1, vec!["hook", "total_clip", "clip_1"]);
     }
 
 

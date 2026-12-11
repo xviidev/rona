@@ -2,14 +2,15 @@
 //!
 //! 100% bebas akses filesystem (`std::fs`) dan aman dikompilasi ke `wasm32-unknown-unknown`.
 
-use crate::{
-    DecodedVideoFrame, MediaBackend, MediaError, VideoDecodeStream, VideoEncodeConfig,
-    VideoEncodeSink, VideoMetadata, VideoPixelFormat,
-};
-use rona_core::MediaFit;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+
+use crate::{
+    BackendCapabilities, BackendInfo, DecodedVideoFrame, MediaBackend, MediaError,
+    VideoDecodeRequest, VideoDecodeStream, VideoEncodeConfig, VideoEncodeSink, VideoMetadata,
+    VideoPixelFormat,
+};
 
 /// Antrean frame in-memory untuk pertukaran frame antara JS `WebCodecs VideoDecoder`
 /// dan pipeline render `rona-render` di WebAssembly.
@@ -76,16 +77,18 @@ impl WebCodecsBackend {
 }
 
 impl MediaBackend for WebCodecsBackend {
-    fn name(&self) -> &str {
-        "wasm-webcodecs"
-    }
-
-    fn supports_hardware_decode(&self) -> bool {
-        true
-    }
-
-    fn supports_hardware_encode(&self) -> bool {
-        true
+    fn info(&self) -> BackendInfo {
+        BackendInfo {
+            id: "wasm-webcodecs",
+            display_name: "Browser WebCodecs",
+            capabilities: BackendCapabilities {
+                hardware_decode: true,
+                hardware_encode: true,
+                seekable_stream: false,
+                audio_decode: false,
+                proxy_transcode: false,
+            },
+        }
     }
 
     fn probe_video(&self, path: &Path) -> Result<VideoMetadata, MediaError> {
@@ -102,38 +105,32 @@ impl MediaBackend for WebCodecsBackend {
         width: u32,
         height: u32,
     ) -> Result<Vec<u8>, MediaError> {
-        let mut stream = self.open_decode_stream(path, time_secs, width, height, 30, MediaFit::Contain)?;
+        let req = VideoDecodeRequest::new(path, width, height, 30).with_start_time(time_secs);
+        let mut stream = self.open_decode_stream(&req)?;
         let frame = stream.next_frame().ok_or_else(|| {
             MediaError::BackendUnavailable("WebCodecs decoder tidak mengembalikan frame".to_string())
         })?;
         frame
             .into_rgba8()
             .map(|arc| (*arc).clone())
-            .ok_or_else(|| MediaError::UnsupportedFormat("Format frame WebCodecs bukan RGBA8".to_string()))
-    }
-
-    fn generate_thumbnail(
-        &self,
-        path: &Path,
-        time_secs: f64,
-        width: u32,
-        height: u32,
-    ) -> Result<Vec<u8>, MediaError> {
-        self.decode_frame_at(path, time_secs, width, height)
+            .ok_or_else(|| {
+                MediaError::UnsupportedFormat("Format frame WebCodecs bukan RGBA8".to_string())
+            })
     }
 
     fn open_decode_stream(
         &self,
-        path: &Path,
-        start_time_secs: f64,
-        width: u32,
-        height: u32,
-        fps: u32,
-        _fit: MediaFit,
+        request: &VideoDecodeRequest,
     ) -> Result<Box<dyn VideoDecodeStream>, MediaError> {
-        let key = path.to_string_lossy();
+        let key = request.path.to_string_lossy();
         self.bridge
-            .open_video_decoder(&key, start_time_secs, width, height, fps)
+            .open_video_decoder(
+                &key,
+                request.start_time_secs,
+                request.width,
+                request.height,
+                request.fps,
+            )
             .map_err(MediaError::BackendUnavailable)
     }
 

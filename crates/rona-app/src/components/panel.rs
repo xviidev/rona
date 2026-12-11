@@ -561,7 +561,7 @@ pub fn panel_section(
 
                     let chev_center = egui::pos2(
                         hdr_rect.min.x + title_galley.size().x + 12.0,
-                        hdr_rect.center().y,
+                        hdr_rect.center().y + 1.0,
                     );
                     let chev_rect = egui::Rect::from_center_size(chev_center, Vec2::splat(13.0));
                     let chev_col = if hdr_resp.hovered() {

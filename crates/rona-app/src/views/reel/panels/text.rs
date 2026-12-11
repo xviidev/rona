@@ -2,7 +2,7 @@ use crate::components::button::{icon_button, IconButtonSize};
 use crate::components::card::preview_grid_card;
 use crate::components::color_picker::parse_hex_color32;
 use crate::components::icons::Icon;
-use crate::components::input::switch_row;
+use crate::components::input::{labeled_row, switch_row};
 use crate::components::panel::{panel_content, panel_footer, panel_tab, panel_tabs, panel_title};
 use crate::components::slider::stacked_slider_row;
 use crate::reel_command::ReelCommand;
@@ -22,6 +22,7 @@ enum LeftTextTab {
 #[derive(Clone)]
 struct SubtitleDraft {
     input_text: String,
+    language: String,
     start_sec: f32,
     duration_sec: f32,
     max_words: usize,
@@ -32,6 +33,7 @@ impl Default for SubtitleDraft {
     fn default() -> Self {
         Self {
             input_text: String::new(),
+            language: "id".to_string(),
             start_sec: 0.0,
             duration_sec: 5.0,
             max_words: 4,
@@ -304,6 +306,36 @@ fn show_subtitle_tab(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut
             });
         });
 
+        labeled_row(ui, "Bahasa AI", |ui| {
+            egui::ComboBox::from_id_salt("sub_ai_lang_preset")
+                .width(72.0)
+                .selected_text(if draft.language.trim().is_empty() {
+                    "auto"
+                } else {
+                    draft.language.trim()
+                })
+                .show_ui(ui, |ui| {
+                    for (code, label) in [
+                        ("auto", "auto (Deteksi)"),
+                        ("id", "id (Indonesia)"),
+                        ("en", "en (English)"),
+                        ("ms", "ms (Melayu)"),
+                        ("ja", "ja (Jepang)"),
+                        ("ko", "ko (Korea)"),
+                        ("zh", "zh (Mandarin)"),
+                    ] {
+                        if ui.selectable_label(draft.language.trim() == code, label).clicked() {
+                            draft.language = code.to_string();
+                        }
+                    }
+                });
+            ui.add(
+                egui::TextEdit::singleline(&mut draft.language)
+                    .desired_width(44.0)
+                    .hint_text("auto"),
+            );
+        });
+
         let (ai_sub_busy, ai_sub_active) = ui.ctx().data(|d| {
             (
                 d.get_temp::<bool>(egui::Id::unique("rona_ai_subtitle_busy"))
@@ -351,12 +383,25 @@ fn show_subtitle_tab(ui: &mut egui::Ui, workspace: &ReelWorkspace, actions: &mut
                 .inner
                 .on_disabled_hover_text("Nonaktif — atur API Key Transcriber di Pengaturan");
             if ai_sub_active && btn_resp.clicked() {
+                ui.ctx()
+                    .data_mut(|d| d.remove::<String>(egui::Id::unique("rona_ai_subtitle_error")));
                 actions.auto_subtitle_ai = Some((
                     draft.max_words,
                     default_subtitle_style(cw, ch),
                     draft.replace_existing,
+                    draft.language.clone(),
                 ));
             }
+        }
+        if let Some(err_msg) = ui
+            .ctx()
+            .data(|d| d.get_temp::<String>(egui::Id::unique("rona_ai_subtitle_error")))
+        {
+            ui.label(
+                RichText::new(err_msg)
+                    .size(10.5)
+                    .color(Color32::from_rgb(0xf8, 0x71, 0x71)),
+            );
         }
 
         ui.label(

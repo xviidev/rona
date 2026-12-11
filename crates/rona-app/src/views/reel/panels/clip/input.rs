@@ -35,7 +35,7 @@ pub(super) fn show(
     };
 
     let mut elem_inputs = pkg.root.inputs.clone();
-    for def in rona_core::extract_script_declared_inputs(&pkg.root, None) {
+    for def in rona_core::extract_script_declared_inputs_with_values(&pkg.root, None, input_overrides) {
         if !elem_inputs.iter().any(|existing| existing.key == def.key) {
             elem_inputs.push(def);
         }

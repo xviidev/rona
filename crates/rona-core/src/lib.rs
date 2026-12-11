@@ -2,6 +2,7 @@ pub mod anim;
 pub mod app;
 pub mod helpers;
 pub mod node;
+pub mod ops;
 pub mod package;
 pub mod presets;
 pub mod render;
@@ -26,7 +27,7 @@ pub use helpers::{
 pub use node::{
     has_rich_text_markup, parse_rich_text_markup, text_doc_to_markup, FillRule, MediaFit, RonaBody,
     ShaderRequirement, ShaderSource, ShaderUniform, SpanActiveStyle, SpanTiming, TextAlign,
-    TextBackground, TextBackgroundMode, TextDoc, TextOverflow, TextSpan, TransitionKind,
+    TextBackground, TextBackgroundMode, TextDoc, TextOverflow, TextSpan, TextTransform, TransitionKind,
     VerticalAlign,
 };
 pub use package::{
@@ -40,7 +41,7 @@ pub use render::{
     ResolvedMask, ResolvedNodeBody, ResolvedTextDoc, ResolvedTextSpan,
 };
 pub use script::{
-    eval_expr, eval_expr_with_host, eval_script, eval_script_entry_with_host, eval_script_with_host, execute_rona_script_json, run_script_init, run_script_init_force, ScriptInitResult, extract_script_declared_inputs, script_completion_catalog, script_schema_fields_at, ScriptCompletionSpec, DocumentScriptHost,
+    eval_expr, eval_expr_with_host, eval_script, eval_script_entry_with_host, eval_script_with_host, execute_rona_script_json, run_script_init, run_script_init_force, ScriptInitResult, extract_script_declared_inputs, extract_script_declared_inputs_with_values, script_completion_catalog, script_schema_fields_at, ScriptCompletionSpec, DocumentScriptHost,
     EmptyScriptHost, ScriptAssetInfo, ScriptDocInfo, ScriptError, ScriptHost, ScriptLimits, ScriptPackageInfo, get_project_assets, set_project_assets,
     ScriptNodeInfo, ScriptOutput, ScriptProgram, ScriptValue,
 };

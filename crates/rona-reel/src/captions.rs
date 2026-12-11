@@ -757,6 +757,7 @@ pub fn restyle_caption_clips(workspace: &mut ReelWorkspace, style: &CaptionStyle
                     doc.letter_spacing = style.letter_spacing;
                     doc.line_height = style.line_height;
                     doc.align = style.align;
+                    doc.text_transform = style.text_transform;
                     doc.fill = style.base_fill.clone();
                     doc.stroke = style.stroke.clone();
                     doc.background = style.background.clone();

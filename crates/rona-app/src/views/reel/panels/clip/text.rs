@@ -73,6 +73,7 @@ pub(super) fn caption_style_from_clip(clip: &Rona, workspace: &ReelWorkspace) ->
         letter_spacing: doc.letter_spacing,
         line_height: doc.line_height,
         align: doc.align,
+        text_transform: doc.text_transform,
         base_fill: doc.fill.clone(),
         active_fill: Paint::Solid(active_hex),
         active_highlight: pill_paint,
@@ -706,6 +707,24 @@ pub(super) fn show(
                                 for sp in &mut doc.spans {
                                     sp.font_weight = None;
                                 }
+                                changed = true;
+                            }
+                        }
+                    },
+                );
+
+                select_row(
+                    ui,
+                    (clip.id, "right_text_transform"),
+                    "Kapitalisasi",
+                    doc.text_transform.label(),
+                    |ui| {
+                        for &tf in rona_core::TextTransform::ALL {
+                            if ui
+                                .selectable_label(doc.text_transform == tf, tf.label())
+                                .clicked()
+                            {
+                                doc.text_transform = tf;
                                 changed = true;
                             }
                         }

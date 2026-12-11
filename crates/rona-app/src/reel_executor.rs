@@ -9,8 +9,8 @@ use uuid::Uuid;
 
 impl RonaApp {
     pub(crate) fn handle_reel_actions(&mut self, ctx: &egui::Context, mut actions: ReelActions) {
-        if let Some((max_words, style, replace_existing)) = actions.auto_subtitle_ai.take() {
-            self.start_ai_subtitle(ctx, max_words, style, replace_existing);
+        if let Some((max_words, style, replace_existing, language)) = actions.auto_subtitle_ai.take() {
+            self.start_ai_subtitle(ctx, max_words, style, replace_existing, language);
         }
         for cmd in actions.into_commands() {
             self.execute_reel_command(ctx, cmd);
@@ -23,6 +23,7 @@ impl RonaApp {
         max_words: usize,
         style: rona_core::CaptionStyle,
         replace_existing: bool,
+        editor_language: String,
     ) {
         if self.ai_subtitle_rx.is_some() {
             return;
@@ -64,7 +65,11 @@ impl RonaApp {
 
         let registry = self.app_settings.build_ai_registry();
         let provider_id = self.app_settings.preferred_stt_provider_id().to_string();
-        let language = self.app_settings.stt.language.clone();
+        let language = if !editor_language.trim().is_empty() {
+            editor_language
+        } else {
+            self.app_settings.stt.language.clone()
+        };
         let (tx, rx) = std::sync::mpsc::channel();
         self.ai_subtitle_rx = Some(rx);
         self.status_text = "Membuat subtitle dengan AI Transcriber...".into();
@@ -87,11 +92,24 @@ impl RonaApp {
                 .map_err(|e| e.to_string())
                 .and_then(|out| match out {
                     rona_ai::AiOutput::Transcript { words, full_text } => {
-                        let srt = transcript_to_srt(&words, &full_text, max_words);
-                        if srt.trim().is_empty() {
-                            Err("Transkrip kosong.".to_string())
+                        let resolved_words: Vec<rona_core::WordTimestamp> = if !words.is_empty() {
+                            words
+                                .into_iter()
+                                .map(|w| rona_core::WordTimestamp {
+                                    word: w.word,
+                                    start_sec: w.start_sec,
+                                    end_sec: w.end_sec,
+                                })
+                                .collect()
+                        } else if !full_text.trim().is_empty() {
+                            rona_reel::parse_input_to_words(&full_text, 0.0, clip_dur.max(1.0))
                         } else {
-                            Ok((srt, clip_dur.max(1.0), max_words, style, replace_existing))
+                            Vec::new()
+                        };
+                        if resolved_words.is_empty() {
+                            Err("Transkrip kosong (cek Response Mapping di Pengaturan > AI > Transcriber).".to_string())
+                        } else {
+                            Ok((resolved_words, max_words, style, replace_existing))
                         }
                     }
                     _ => Err("Provider tidak mengembalikan transkrip.".to_string()),

@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicBool;
 
 use rona_ai::{AiCapability, AiMediaInput, AiOutput, AiRequest};
 use rona_core::{
-    Bindable, CanvasBackground, CanvasSpec, MediaFit, Paint, Rona, RonaBody, RonaKind,
+    Bindable, CanvasBackground, CanvasSpec, MediaFit, Rona, RonaBody, RonaKind,
     RonaPlacement, RonaStyle, RonaTiming,
 };
 use serde_json::{json, Value};
@@ -279,21 +279,27 @@ impl RonaMcpSession {
             "api_count": api_entries.len(),
             "rona_script_api": api_entries,
             "rona_script_guide": {
+                "coordinate_system": {
+                    "origin": "center (0, 0) — NOT top-left",
+                    "x_axis": "negative is left, positive is right; visible range [-width/2, +width/2]",
+                    "y_axis": "negative is up, positive is down; visible range [-height/2, +height/2]"
+                },
                 "syntax_rules": [
+                    "Coordinate system: (x: 0, y: 0) is the CENTER of the canvas (x < 0 left, x > 0 right; y < 0 up, y > 0 down; range [-width/2..+width/2, -height/2..+height/2]).",
                     "Declare variables ONLY with `var` (never `let` or `const`).",
                     "Loops: use `while (i < n) { ... }` or `for (var item in list) { ... }` (NO C-style `for (var i = 0; ...)`).",
                     "Math: use top-level `sin(x)`, `cos(x)`, `pi`, `sqrt(x)`, `pow(a, b)`, `lerp(a, b, t)` (NO `Math.*`).",
                     "Prefer native declarative `anim` (`in_presets`, `out_presets`, `loop_presets`, `keyframes`) on nodes with `persist_script: false`; use `fn init()/fn render()` with `persist_script: true` ONLY for procedural/reactive animations."
                 ],
                 "node_examples": [
-                    "rona.node.add(\"star\", { name: \"Star\", x: 540, y: 540, sides: 5, radius: 120, inner_radius: 50, fill: \"#FFD700\" });",
-                    "rona.node.add(\"polygon\", { name: \"Hex\", x: 300, y: 300, sides: 6, radius: 100, fill: \"#4F46E5\" });",
-                    "rona.node.add(\"rect\", { name: \"Card\", x: 100, y: 100, width: 400, height: 200, corner_radius: 16, fill: \"#18181C\" });",
-                    "rona.node.add(\"circle\", { name: \"Dot\", x: 200, y: 200, radius: 60, fill: \"#38BDF8\" });",
-                    "rona.node.add(\"ellipse\", { name: \"Oval\", x: 200, y: 200, rx: 120, ry: 60, fill: \"#C084FC\" });",
-                    "rona.node.add(\"path\", { name: \"Arrow\", x: 200, y: 200, d: \"M 0 0 L 100 50 L 0 100 Z\", fill: \"#4ADE80\" });",
-                    "rona.node.add(\"text\", { name: \"Title\", x: 100, y: 100, text: \"Hello\", font_size: 48, fill: \"#FFFFFF\" });",
-                    "rona.node(\"Title\").set({ x: 200, fill: \"#FBBF24\", anim: { in_presets: [{ kind: \"slide_in\", duration: 0.45, easing: \"ease_out_cubic\", direction_deg: 90 }] } });",
+                    "rona.node.add(\"star\", { name: \"Star\", x: 0, y: 0, sides: 5, radius: 120, inner_radius: 50, fill: \"#FFD700\" });",
+                    "rona.node.add(\"polygon\", { name: \"Hex\", x: -200, y: 0, sides: 6, radius: 100, fill: \"#4F46E5\" });",
+                    "rona.node.add(\"rect\", { name: \"Card\", x: 0, y: 120, width: 400, height: 200, corner_radius: 16, fill: \"#18181C\" });",
+                    "rona.node.add(\"circle\", { name: \"Dot\", x: 180, y: -120, radius: 60, fill: \"#38BDF8\" });",
+                    "rona.node.add(\"ellipse\", { name: \"Oval\", x: 0, y: 0, rx: 120, ry: 60, fill: \"#C084FC\" });",
+                    "rona.node.add(\"path\", { name: \"Arrow\", x: 0, y: 0, d: \"M -50 -50 L 50 0 L -50 50 Z\", fill: \"#4ADE80\" });",
+                    "rona.node.add(\"text\", { name: \"Title\", x: 0, y: -200, text: \"Hello\", font_size: 48, fill: \"#FFFFFF\" });",
+                    "rona.node(\"Title\").set({ x: 0, y: -160, fill: \"#FBBF24\", anim: { in_presets: [{ kind: \"slide_in\", duration: 0.45, easing: \"ease_out_cubic\", direction_deg: 90 }] } });",
                     "rona.doc.set({ width: 1080, height: 1920, fps: 30, background: \"#111114\" });"
                 ]
             }
@@ -443,117 +449,11 @@ impl RonaMcpSession {
             .find_by_id_mut(target_id)
             .ok_or_else(|| format!("Node '{target_id}' tidak ditemukan"))?;
 
-        if let Some(v) = args.get("name").and_then(Value::as_str) {
-            node.name = v.to_string();
-        }
-        if let Some(v) = args.get("visible").and_then(Value::as_bool) {
-            node.visible = v;
-        }
-        if let Some(v) = args.get("locked").and_then(Value::as_bool) {
-            node.locked = v;
-        }
-        if let Some(v) = args.get("x").and_then(Value::as_f64) {
-            node.placement.x = v as f32;
-        }
-        if let Some(v) = args.get("y").and_then(Value::as_f64) {
-            node.placement.y = v as f32;
-        }
-        if let Some(v) = args.get("width").and_then(Value::as_f64) {
-            let w = (v as f32).max(1.0);
-            node.placement.width = Some(w);
-            match &mut node.body {
-                RonaBody::Rect { width, .. }
-                | RonaBody::Image { width, .. }
-                | RonaBody::Video { width, .. } => *width = w,
-                RonaBody::Ellipse { rx, .. } => *rx = w * 0.5,
-                _ => {}
-            }
-        }
-        if let Some(v) = args.get("height").and_then(Value::as_f64) {
-            let h = (v as f32).max(1.0);
-            node.placement.height = Some(h);
-            match &mut node.body {
-                RonaBody::Rect { height, .. }
-                | RonaBody::Image { height, .. }
-                | RonaBody::Video { height, .. } => *height = h,
-                RonaBody::Ellipse { ry, .. } => *ry = h * 0.5,
-                _ => {}
-            }
-        }
-        if let Some(v) = args.get("scale_x").and_then(Value::as_f64) {
-            node.placement.scale_x = v as f32;
-        }
-        if let Some(v) = args.get("scale_y").and_then(Value::as_f64) {
-            node.placement.scale_y = v as f32;
-        }
-        if let Some(v) = args.get("rotation_deg").and_then(Value::as_f64) {
-            node.placement.rotation_deg = v as f32;
-        }
-        if let Some(v) = args.get("z_index").and_then(Value::as_i64) {
-            node.placement.z_index = v as i32;
-        }
-        if let Some(v) = args.get("opacity").and_then(Value::as_f64) {
-            node.style.opacity = (v as f32).clamp(0.0, 1.0);
-        }
-        if let Some(hex) = args.get("fill").and_then(Value::as_str) {
-            let paint = Paint::Solid(hex.to_string());
-            node.style.fills = vec![paint.clone()];
-            match &mut node.body {
-                RonaBody::Rect { fill, .. }
-                | RonaBody::Circle { fill, .. }
-                | RonaBody::Ellipse { fill, .. }
-                | RonaBody::Polygon { fill, .. }
-                | RonaBody::Path { fill, .. } => {
-                    *fill = Some(Bindable::Static(paint.clone()));
-                }
-                RonaBody::Text(ref mut doc) => {
-                    for span in &mut doc.spans {
-                        span.fill = Some(Bindable::Static(paint.clone()));
-                    }
-                }
-                _ => {}
-            }
-        }
-        if let Some(v) = args.get("corner_radius").and_then(Value::as_f64) {
-            let r = (v as f32).max(0.0);
-            node.style.corner_radius = [r; 4];
-            if let RonaBody::Rect { corner_radius, .. } | RonaBody::Image { corner_radius, .. } =
-                &mut node.body
-            {
-                *corner_radius = [r; 4];
-            }
-        }
-        if let Some(v) = args.get("start").and_then(Value::as_f64) {
-            node.timing.start = v.max(0.0);
-        }
-        if let Some(v) = args.get("duration").and_then(Value::as_f64) {
-            node.timing.duration = Some(v.max(0.05));
-        }
-        if let Some(v) = args.get("in_point").and_then(Value::as_f64) {
-            if let RonaBody::Video { in_point, .. } | RonaBody::Audio { in_point, .. } =
-                &mut node.body
-            {
-                *in_point = v.max(0.0);
-            }
-        }
-        if let Some(v) = args.get("speed").and_then(Value::as_f64) {
-            if let RonaBody::Video { speed, .. } | RonaBody::Audio { speed, .. } = &mut node.body {
-                *speed = v.clamp(0.1, 16.0);
-            }
-        }
-        if let Some(v) = args.get("volume").and_then(Value::as_f64) {
-            node.audio.volume = (v as f32).clamp(0.0, 2.0);
-        }
-        if let Some(v) = args.get("muted").and_then(Value::as_bool) {
-            node.audio.muted = v;
-        }
-        if let Some(v) = args.get("pan").and_then(Value::as_f64) {
-            node.audio.pan = (v as f32).clamp(-1.0, 1.0);
-        }
-        if let Some(txt) = args.get("text").and_then(Value::as_str) {
-            if let RonaBody::Text(ref mut doc) = node.body {
-                doc.set_plain_text(txt);
-            }
+        if let Some(obj) = args.as_object() {
+            let mut patch = obj.clone();
+            patch.remove("node_id");
+            patch.remove("node_name");
+            rona_core::ops::apply_node_patch(node, &patch)?;
         }
 
         Ok(json!({

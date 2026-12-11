@@ -97,6 +97,24 @@ pub(super) fn show(
                 },
             );
 
+            select_row(
+                ui,
+                (lid, "forma_insp_text_transform"),
+                "Kapitalisasi",
+                doc.text_transform.label(),
+                |ui| {
+                    for &tf in rona_core::TextTransform::ALL {
+                        if ui
+                            .selectable_label(doc.text_transform == tf, tf.label())
+                            .clicked()
+                        {
+                            doc.text_transform = tf;
+                            changed = true;
+                        }
+                    }
+                },
+            );
+
             let mut underline = doc.spans.first().is_some_and(|s| s.underline);
             let mut strike = doc.spans.first().is_some_and(|s| s.strikethrough);
             if let Some(sel) = segmented_group(

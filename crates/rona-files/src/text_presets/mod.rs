@@ -148,6 +148,7 @@ fn make_text_template(
             line_height: 1.2,
             letter_spacing: 0.0,
             overflow: rona_core::TextOverflow::Wrap,
+            text_transform: rona_core::TextTransform::None,
             background: bg_color.map(|bg| TextBackground {
                 paint: Paint::Solid(bg.to_string()),
                 padding_x: 12.0,
@@ -320,6 +321,7 @@ fn make_forma_text_preset(
             line_height: 1.2,
             letter_spacing: 0.0,
             overflow: rona_core::TextOverflow::Wrap,
+            text_transform: rona_core::TextTransform::None,
             background: bg_color.map(|bg| TextBackground {
                 paint: Paint::Solid(bg.to_string()),
                 padding_x: 16.0,

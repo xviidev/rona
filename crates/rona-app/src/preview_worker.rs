@@ -1,9 +1,7 @@
 use eframe::egui;
-use rona_media::VideoDecoder;
+use rona_media::{active_backend, VideoDecodeRequest};
 use std::collections::{HashMap, VecDeque};
-use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
@@ -182,8 +180,8 @@ impl PreviewWorker {
                 };
 
                 if let Some((path, bucket, src_time, pw, ph)) = req {
-                    let decoded = VideoDecoder::decode_frame_at(&path, src_time, pw, ph)
-                        .ok()
+                    let decoded = active_backend()
+                        .and_then(|b| b.decode_frame_at(&path, src_time, pw, ph).ok())
                         .map(Arc::new);
                     let ok = decoded.is_some();
                     // Selalu kirim sinyal selesai agar in_flight tidak pernah bocor meski decode gagal
@@ -307,8 +305,8 @@ impl PreviewWorker {
         }
     }
 
-    /// Pauses active FFmpeg preview streams in-place instead of killing them so Pause -> Play
-    /// resumes instantaneously without a 1-3s FFmpeg cold-start/seek delay.
+    /// Pauses active media preview streams in-place instead of closing them so Pause -> Play
+    /// resumes instantaneously.
     /// Streams left paused for > 15s are reaped automatically.
     pub(crate) fn pause_streams(&mut self) {
         let now = Instant::now();
@@ -368,61 +366,17 @@ impl PreviewWorker {
         let spd = speed.clamp(0.1, 8.0);
 
         std::thread::spawn(move || {
-            let vf = if (spd - 1.0).abs() > 0.01 {
-                format!(
-                    "setpts=(PTS-STARTPTS)/{spd:.4},scale={pw}:{ph}:force_original_aspect_ratio=decrease,format=rgba,pad={pw}:{ph}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,fps={fps}"
-                )
-            } else {
-                format!(
-                    "scale={pw}:{ph}:force_original_aspect_ratio=decrease,format=rgba,pad={pw}:{ph}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,fps={fps}"
-                )
+            let Some(backend) = active_backend() else {
+                return;
             };
-            let mut cmd = Command::new("ffmpeg");
-            cmd.arg("-probesize")
-                .arg("32768")
-                .arg("-analyzeduration")
-                .arg("0")
-                .arg("-fflags")
-                .arg("+nobuffer")
-                .arg("-threads")
-                .arg("2")
-                .arg("-ss")
-                .arg(format!("{:.3}", src_time.max(0.0)))
-                .arg("-i")
-                .arg(&path)
-                .arg("-an")
-                .arg("-sn")
-                .arg("-dn")
-                .arg("-vf")
-                .arg(&vf)
-                .arg("-f")
-                .arg("rawvideo")
-                .arg("-pix_fmt")
-                .arg("rgba")
-                .arg("-")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x0800_0000);
-            }
-            let mut child: Child = match cmd.spawn() {
-                Ok(c) => c,
-                Err(_) => return,
-            };
-
-            let Some(mut stdout) = child.stdout.take() else {
-                let _ = child.kill();
-                let _ = child.wait();
+            let req = VideoDecodeRequest::new(&path, pw, ph, fps)
+                .with_start_time(src_time.max(0.0))
+                .with_speed(spd);
+            let Ok(mut stream) = backend.open_decode_stream(&req) else {
                 return;
             };
 
-            let frame_size = (pw as usize) * (ph as usize) * 4;
             let mut frame_idx: i64 = 0;
-            // Playhead-driven read-ahead buffer (~0.6–1.0s ahead of playhead) so cold-start
-            // lag never causes permanent drift or repeated FFmpeg restarts.
             let readahead_frames = ((fps as f64 * spd).round() as i64).clamp(18, 45);
             let mut sent_any = false;
             while !stop.load(Ordering::Relaxed) {
@@ -437,23 +391,23 @@ impl PreviewWorker {
                         break;
                     }
                 }
-                let mut buf = vec![0u8; frame_size];
-                if stdout.read_exact(&mut buf).is_err() {
+                let Some(decoded) = stream.next_frame() else {
                     break;
-                }
+                };
+                let Some(buf) = decoded.into_rgba8() else {
+                    continue;
+                };
                 let out_bucket = start_bucket + (frame_idx as f64 * spd).round() as i64;
                 last_bucket.store(out_bucket, Ordering::Relaxed);
                 frame_idx += 1;
 
                 let tgt = target_bucket.load(Ordering::Relaxed);
-                // Fast catch-up: if behind playhead during cold-start, emit first frame immediately
-                // and otherwise fast-forward without sleeping until within 2 frames of playhead.
                 if out_bucket < tgt - 2 && sent_any {
                     continue;
                 }
 
                 if tx
-                    .send((path.clone(), out_bucket, pw, ph, Some(Arc::new(buf))))
+                    .send((path.clone(), out_bucket, pw, ph, Some(buf)))
                     .is_err()
                 {
                     break;
@@ -463,7 +417,6 @@ impl PreviewWorker {
                     ctx.request_repaint();
                 }
 
-                // Only throttle once we have built a healthy read-ahead buffer ahead of playhead.
                 while !stop.load(Ordering::Relaxed) && !paused.load(Ordering::Relaxed) {
                     let cur_tgt = target_bucket.load(Ordering::Relaxed);
                     if out_bucket < cur_tgt + readahead_frames {
@@ -472,9 +425,6 @@ impl PreviewWorker {
                     std::thread::sleep(Duration::from_millis(4));
                 }
             }
-
-            let _ = child.kill();
-            let _ = child.wait();
         });
     }
 

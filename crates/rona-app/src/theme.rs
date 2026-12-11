@@ -175,8 +175,86 @@ pub fn register_text_fonts(ctx: &egui::Context) {
     }
 }
 
-/// Memuat font sistem (Windows/Android/dll.) ke `egui` secara lazy hanya saat font tersebut dipakai.
+struct FontLoadReq {
+    ctx: egui::Context,
+    family: String,
+    bold: bool,
+}
+
+struct FontLoadRes {
+    fam_name: String,
+    bytes: Option<Vec<u8>>,
+}
+
+struct AsyncFontLoader {
+    tx: std::sync::mpsc::Sender<FontLoadReq>,
+    rx: std::sync::mpsc::Receiver<FontLoadRes>,
+}
+
+fn async_font_loader() -> &'static std::sync::Mutex<AsyncFontLoader> {
+    static LOADER: std::sync::OnceLock<std::sync::Mutex<AsyncFontLoader>> =
+        std::sync::OnceLock::new();
+    LOADER.get_or_init(|| {
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<FontLoadReq>();
+        let (res_tx, res_rx) = std::sync::mpsc::channel::<FontLoadRes>();
+        let _ = std::thread::Builder::new()
+            .name("rona-font-loader".to_string())
+            .spawn(move || {
+                while let Ok(req) = req_rx.recv() {
+                    let fam_name = if req.bold {
+                        format!("{}:bold", req.family)
+                    } else {
+                        req.family.clone()
+                    };
+                    let bytes = with_shared_font_registry(|reg| {
+                        reg.load_font_family_bytes(&req.family, req.bold, false)
+                    });
+                    let _ = res_tx.send(FontLoadRes { fam_name, bytes });
+                    req.ctx.request_repaint();
+                }
+            });
+        std::sync::Mutex::new(AsyncFontLoader {
+            tx: req_tx,
+            rx: res_rx,
+        })
+    })
+}
+
+/// Memuat font sistem (Windows/Android/dll.) ke `egui` secara async di background agar tidak memblokir UI.
 pub fn ensure_text_font_loaded(ctx: &egui::Context, font_family: &str, bold: bool) {
+    let mut newly_applied = false;
+    if let Ok(loader) = async_font_loader().lock() {
+        while let Ok(res) = loader.rx.try_recv() {
+            if let Ok(mut guard) = egui_font_state().lock() {
+                let (ref mut fonts, _) = *guard;
+                let prop_fallbacks = fonts
+                    .families
+                    .get(&egui::FontFamily::Proportional)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut list = Vec::new();
+                if let Some(bytes) = res.bytes {
+                    let data_key = format!("rona_sys_{}", res.fam_name);
+                    fonts.font_data.insert(
+                        data_key.clone(),
+                        std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+                    );
+                    list.push(data_key);
+                }
+                list.extend(prop_fallbacks);
+                fonts
+                    .families
+                    .insert(egui::FontFamily::Name(res.fam_name.into()), list);
+                newly_applied = true;
+            }
+        }
+    }
+    if newly_applied {
+        if let Ok(guard) = egui_font_state().lock() {
+            ctx.set_fonts(guard.0.clone());
+        }
+    }
+
     let trimmed = font_family.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("Default") {
         return;
@@ -185,38 +263,18 @@ pub fn ensure_text_font_loaded(ctx: &egui::Context, font_family: &str, bold: boo
     let Ok(mut guard) = egui_font_state().lock() else {
         return;
     };
-    if guard.1.contains(&key_pair) {
+    if !guard.1.insert(key_pair) {
         return;
     }
-    guard.1.insert(key_pair);
+    drop(guard);
 
-    let (ref mut fonts, _) = *guard;
-    let prop_fallbacks = fonts
-        .families
-        .get(&egui::FontFamily::Proportional)
-        .cloned()
-        .unwrap_or_default();
-
-    let fam_name = if bold {
-        format!("{trimmed}:bold")
-    } else {
-        trimmed.to_string()
-    };
-
-    let mut list = Vec::new();
-    if let Some(bytes) = with_shared_font_registry(|reg| reg.load_font_family_bytes(trimmed, bold, false)) {
-        let data_key = format!("rona_sys_{fam_name}");
-        fonts
-            .font_data
-            .insert(data_key.clone(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
-        list.push(data_key);
+    if let Ok(loader) = async_font_loader().lock() {
+        let _ = loader.tx.send(FontLoadReq {
+            ctx: ctx.clone(),
+            family: trimmed.to_string(),
+            bold,
+        });
     }
-    list.extend(prop_fallbacks);
-    fonts
-        .families
-        .insert(egui::FontFamily::Name(fam_name.into()), list);
-    ctx.set_fonts(fonts.clone());
-    ctx.request_repaint();
 }
 
 /// Mengembalikan `FontFamily` egui yang aman (memastikan family sudah terikat di frame saat ini).

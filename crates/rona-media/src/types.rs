@@ -1,9 +1,93 @@
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use crate::MediaError;
 
-/// Profil kualitas encoding video lintas-platform (dipakai oleh Windows MF, Android MediaCodec,
-/// WASM WebCodecs, VideoToolbox, dan FFmpeg CLI).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+use rona_core::{AssetKind, MediaFit};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Debug, thiserror::Error)]
+pub enum MediaError {
+    #[error("Berkas tidak ditemukan: {0}")]
+    NotFound(String),
+    #[error("Format berkas '{0}' tidak didukung")]
+    UnsupportedFormat(String),
+    #[error("Backend media tidak tersedia: {0}")]
+    BackendUnavailable(String),
+    #[error("Gagal mendecode media: {0}")]
+    DecodeFailed(String),
+    #[error("Gagal mengencode media: {0}")]
+    EncodeFailed(String),
+    #[error("Gagal mendecode gambar: {0}")]
+    ImageDecode(#[from] image::ImageError),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct VideoMetadata {
+    pub width: u32,
+    pub height: u32,
+    pub duration_seconds: f64,
+    pub fps: f64,
+    pub codec: String,
+    pub file_size_bytes: u64,
+}
+
+impl VideoMetadata {
+    pub fn formatted_meta(&self) -> String {
+        format!("{}×{} • {:.0} fps", self.width, self.height, self.fps)
+    }
+
+    pub fn formatted_duration(&self) -> String {
+        let total_secs = self.duration_seconds.round() as u64;
+        let mins = total_secs / 60;
+        let secs = total_secs % 60;
+        format!("{}:{:02}", mins, secs)
+    }
+
+    pub fn formatted_filesize(&self) -> String {
+        let bytes = self.file_size_bytes as f64;
+        if bytes >= 1024.0 * 1024.0 * 1024.0 {
+            format!("{:.1} GB", bytes / (1024.0 * 1024.0 * 1024.0))
+        } else if bytes >= 1024.0 * 1024.0 {
+            format!("{:.1} MB", bytes / (1024.0 * 1024.0))
+        } else if bytes >= 1024.0 {
+            format!("{:.0} KB", bytes / 1024.0)
+        } else {
+            format!("{} B", bytes)
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RealMediaAsset {
+    pub id: Uuid,
+    pub name: String,
+    pub kind: AssetKind,
+    pub source_path: PathBuf,
+    /// Berkas proxy ringan untuk pratinjau real-time (ekspor tetap selalu memakai `source_path`).
+    pub proxy_path: Option<PathBuf>,
+    pub thumbnail_path: Option<PathBuf>,
+    pub metadata: VideoMetadata,
+}
+
+impl RealMediaAsset {
+    /// Mengembalikan path terbaik untuk pratinjau: proxy apabila `use_proxy` aktif dan berkasnya ada,
+    /// selain itu kembali ke `source_path` asli.
+    pub fn playback_path(&self, use_proxy: bool) -> &PathBuf {
+        if use_proxy {
+            if let Some(ref p) = self.proxy_path {
+                if p.exists() {
+                    return p;
+                }
+            }
+        }
+        &self.source_path
+    }
+}
+
+/// Profil kualitas encoding video lintas-platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum VideoQualityPreset {
     Draft,
     Medium,
@@ -32,42 +116,59 @@ impl VideoQualityPreset {
     }
 }
 
-/// Identitas encoder video yang didukung pada seluruh target platform Rona.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VideoEncoderCodec {
-    AmdAmf,
-    NvidiaNvenc,
-    IntelQsv,
-    MediaFoundation,
-    VideoToolbox,
-    AndroidMediaCodec,
-    WebCodecs,
-    CpuLibx264,
+/// Codec video target yang agnostik terhadap implementasi backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum VideoCodecKind {
+    #[default]
+    H264,
+    Hevc,
+    Vp9,
+    Av1,
+    Gif,
 }
 
-impl VideoEncoderCodec {
-    pub fn display_name(&self) -> &'static str {
+impl VideoCodecKind {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::AmdAmf => "AMD AMF GPU Acceleration",
-            Self::NvidiaNvenc => "NVIDIA NVENC GPU Acceleration",
-            Self::IntelQsv => "Intel QuickSync GPU Acceleration",
-            Self::MediaFoundation => "Windows MediaFoundation Acceleration",
-            Self::VideoToolbox => "Apple VideoToolbox GPU Acceleration",
-            Self::AndroidMediaCodec => "Android MediaCodec Hardware Acceleration",
-            Self::WebCodecs => "Browser WebCodecs Hardware Acceleration",
-            Self::CpuLibx264 => "CPU Multi-threaded x264",
+            Self::H264 => "H.264",
+            Self::Hevc => "HEVC (H.265)",
+            Self::Vp9 => "VP9",
+            Self::Av1 => "AV1",
+            Self::Gif => "GIF",
         }
     }
 }
 
-/// Format piksel frame video yang mengalir antara dekoder/enkoder native dan `rona-render`.
+/// Preferensi akselerasi hardware lintas-platform (agnostik backend).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum HardwareAccelPreference {
+    /// Pilih akselerasi hardware bila tersedia, otomatis jatuh ke software bila tidak.
+    #[default]
+    Auto,
+    /// Prioritaskan akselerasi hardware.
+    PreferHardware,
+    /// Paksa jalur software (CPU) untuk kompatibilitas atau konsistensi maksimal.
+    SoftwareOnly,
+}
+
+impl HardwareAccelPreference {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Otomatis",
+            Self::PreferHardware => "Prioritas GPU",
+            Self::SoftwareOnly => "CPU (Software)",
+        }
+    }
+}
+
+/// Format piksel frame video yang mengalir antara dekoder/enkoder dan `rona-render`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoPixelFormat {
     /// Straight RGBA8 (`width * height * 4` byte).
     Rgba8,
     /// Semi-planar NV12 (`width * height * 3 / 2` byte — Y plane `w*h` + interleaved UV plane `w*h/2`).
     Nv12 { bt709: bool, tv_range: bool },
-    /// Straight BGRA8 (`width * height * 4` byte — mis. Windows Media Foundation RGB32).
+    /// Straight BGRA8 (`width * height * 4` byte).
     Bgra8,
 }
 
@@ -109,8 +210,59 @@ impl DecodedVideoFrame {
     }
 }
 
-/// Stream dekoder video lintas-platform (Windows MF `IMFSourceReader`, Android `MediaCodec`,
-/// WASM `WebCodecs VideoDecoder`, atau FFmpeg CLI).
+/// Permintaan pembukaan stream dekoder video.
+#[derive(Debug, Clone)]
+pub struct VideoDecodeRequest {
+    pub path: PathBuf,
+    pub start_time_secs: f64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub fit: MediaFit,
+    pub speed: f64,
+    pub prefer_nv12: bool,
+}
+
+impl VideoDecodeRequest {
+    pub fn new<P: AsRef<Path>>(path: P, width: u32, height: u32, fps: u32) -> Self {
+        Self {
+            path: path.as_ref().to_path_buf(),
+            start_time_secs: 0.0,
+            width: width.max(2),
+            height: height.max(2),
+            fps: fps.max(1),
+            fit: MediaFit::Contain,
+            speed: 1.0,
+            prefer_nv12: false,
+        }
+    }
+
+    pub fn with_start_time(mut self, start_time_secs: f64) -> Self {
+        self.start_time_secs = start_time_secs.max(0.0);
+        self
+    }
+
+    pub fn with_fit(mut self, fit: MediaFit) -> Self {
+        self.fit = fit;
+        self
+    }
+
+    pub fn with_speed(mut self, speed: f64) -> Self {
+        self.speed = if speed.is_finite() && speed > 0.0 {
+            speed.clamp(0.1, 16.0)
+        } else {
+            1.0
+        };
+        self
+    }
+
+    pub fn with_prefer_nv12(mut self, prefer_nv12: bool) -> Self {
+        self.prefer_nv12 = prefer_nv12;
+        self
+    }
+}
+
+/// Stream dekoder video lintas-platform.
 pub trait VideoDecodeStream: Send {
     /// Mengembalikan frame berikutnya (RGBA8 atau NV12), atau `None` saat EOF.
     fn next_frame(&mut self) -> Option<DecodedVideoFrame>;
@@ -123,18 +275,43 @@ pub trait VideoDecodeStream: Send {
     }
 }
 
+/// Hasil dekode audio dalam format PCM float32 interleaved (`[-1.0, 1.0]`).
+#[derive(Debug, Clone)]
+pub struct DecodedAudioPcm {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub samples: Vec<f32>,
+}
+
+impl DecodedAudioPcm {
+    pub fn frame_count(&self) -> usize {
+        let ch = self.channels.max(1) as usize;
+        self.samples.len() / ch
+    }
+
+    pub fn duration_seconds(&self) -> f64 {
+        if self.sample_rate == 0 {
+            return 0.0;
+        }
+        self.frame_count() as f64 / self.sample_rate as f64
+    }
+}
+
 /// Konfigurasi sesi encoding video lintas-platform.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VideoEncodeConfig {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    pub codec: VideoCodecKind,
     pub quality: VideoQualityPreset,
+    pub hardware_accel: HardwareAccelPreference,
     pub bitrate_bps: Option<u32>,
     pub bt709: bool,
     pub prefers_nv12: bool,
     pub audio_sample_rate: Option<u32>,
     pub audio_channels: Option<u16>,
+    pub audio_bitrate_bps: Option<u32>,
 }
 
 impl VideoEncodeConfig {
@@ -145,13 +322,24 @@ impl VideoEncodeConfig {
             width: w,
             height: h,
             fps: fps.max(1),
+            codec: VideoCodecKind::H264,
             quality: VideoQualityPreset::High,
+            hardware_accel: HardwareAccelPreference::Auto,
             bitrate_bps: None,
             bt709: w >= 1280 || h >= 720,
             prefers_nv12: true,
             audio_sample_rate: None,
             audio_channels: None,
+            audio_bitrate_bps: None,
         }
+    }
+
+    pub fn with_codec(mut self, codec: VideoCodecKind) -> Self {
+        self.codec = codec;
+        if codec == VideoCodecKind::Gif {
+            self.prefers_nv12 = false;
+        }
+        self
     }
 
     pub fn with_quality(mut self, quality: VideoQualityPreset) -> Self {
@@ -159,9 +347,19 @@ impl VideoEncodeConfig {
         self
     }
 
+    pub fn with_hardware_accel(mut self, pref: HardwareAccelPreference) -> Self {
+        self.hardware_accel = pref;
+        self
+    }
+
     pub fn with_audio(mut self, sample_rate: u32, channels: u16) -> Self {
         self.audio_sample_rate = Some(sample_rate);
         self.audio_channels = Some(channels);
+        self
+    }
+
+    pub fn with_audio_bitrate(mut self, bitrate_bps: u32) -> Self {
+        self.audio_bitrate_bps = Some(bitrate_bps.max(32_000));
         self
     }
 
@@ -187,9 +385,7 @@ impl VideoEncodeConfig {
     }
 }
 
-/// Sink encoding video (+ audio opsional) lintas-platform tanpa ketergantungan FFmpeg CLI.
-/// Diimplementasikan oleh Windows MF `IMFSinkWriter`, Android `MediaCodec` + `MediaMuxer`,
-/// dan WASM `WebCodecs VideoEncoder` + `mp4-muxer`.
+/// Sink encoding video (+ audio opsional) lintas-platform.
 pub trait VideoEncodeSink: Send {
     fn encoder_name(&self) -> &'static str;
 

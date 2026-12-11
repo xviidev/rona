@@ -141,6 +141,7 @@ pub fn caption_style_from_template(
             letter_spacing: doc.letter_spacing,
             line_height: doc.line_height,
             align: doc.align,
+            text_transform: doc.text_transform,
             base_fill: doc.fill.clone(),
             active_fill,
             active_highlight,
@@ -211,6 +212,7 @@ fn make_subtitle_template(
         line_height: 1.2,
         letter_spacing: 0.0,
         overflow: rona_core::TextOverflow::Wrap,
+            text_transform: rona_core::TextTransform::None,
         background: None,
     };
 

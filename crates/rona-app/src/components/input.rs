@@ -392,6 +392,18 @@ pub fn toggle_switch(
 }
 
 /// Baris dropdown / select standar sejajar grid kolom kanan inspector (`theme::INSPECTOR_CONTROL_W`).
+pub fn combo_chevron_icon(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    visuals: &egui::style::WidgetVisuals,
+    _is_open: bool,
+) {
+    let icon_rect = egui::Rect::from_center_size(rect.center(), Vec2::splat(12.0));
+    Icon::ChevronDown
+        .image(12.0, visuals.fg_stroke.color)
+        .paint_at(ui, icon_rect);
+}
+
 pub fn select_row(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash + std::fmt::Debug,
@@ -402,6 +414,7 @@ pub fn select_row(
     labeled_row(ui, label, |ui| {
         egui::ComboBox::from_id_salt(id_salt)
             .width(theme::INSPECTOR_CONTROL_W)
+            .icon(combo_chevron_icon)
             .selected_text(RichText::new(selected_text).size(11.5).color(theme::FOREGROUND))
             .show_ui(ui, add_options);
     });

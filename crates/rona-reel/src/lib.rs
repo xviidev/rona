@@ -205,6 +205,7 @@ pub fn default_text_body(text: impl Into<String>) -> RonaBody {
         line_height: 1.2,
         letter_spacing: 0.0,
         overflow: rona_core::TextOverflow::Wrap,
+        text_transform: rona_core::TextTransform::None,
         background: None,
     })
 }

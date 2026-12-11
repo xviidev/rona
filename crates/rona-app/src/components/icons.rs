@@ -57,6 +57,7 @@ pub enum Icon {
     // Playback & Timeline
     Play,
     Pause,
+    Stop,
     SkipBack,
     SkipForward,
     Repeat,
@@ -176,6 +177,7 @@ impl Icon {
             // Playback & Timeline
             Self::Play => egui::include_image!("../../assets/icons/play.svg"),
             Self::Pause => egui::include_image!("../../assets/icons/pause.svg"),
+            Self::Stop => egui::include_image!("../../assets/icons/stop.svg"),
             Self::SkipBack => egui::include_image!("../../assets/icons/skip-back.svg"),
             Self::SkipForward => egui::include_image!("../../assets/icons/skip-forward.svg"),
             Self::Repeat => egui::include_image!("../../assets/icons/repeat.svg"),

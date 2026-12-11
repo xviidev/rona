@@ -481,27 +481,6 @@ fn format_input_value(val: &Value) -> String {
     }
 }
 
-fn to_title_case(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut new_word = true;
-    for ch in s.chars() {
-        if ch.is_whitespace() {
-            new_word = true;
-            out.push(ch);
-        } else if new_word {
-            for upper in ch.to_uppercase() {
-                out.push(upper);
-            }
-            new_word = false;
-        } else {
-            for lower in ch.to_lowercase() {
-                out.push(lower);
-            }
-        }
-    }
-    out
-}
-
 /// Menginterpolasi placeholder template `{{key}}`, `{{upper(key)}}`, `{{lower(key)}}`,
 /// dan `{{title(key)}}` dari peta `inputs`. Placeholder yang tidak dikenal dibiarkan utuh.
 
@@ -705,30 +684,10 @@ pub fn interpolate_template(text: &str, inputs: &HashMap<String, Value>) -> Stri
             return out;
         };
         let expr = after_open[..end].trim();
-        let replaced = if let Some(inner) = expr
-            .strip_prefix("upper(")
-            .and_then(|s| s.strip_suffix(')'))
-        {
-            inputs
-                .get(inner.trim())
-                .map(|v| format_input_value(v).to_uppercase())
-        } else if let Some(inner) = expr
-            .strip_prefix("lower(")
-            .and_then(|s| s.strip_suffix(')'))
-        {
-            inputs
-                .get(inner.trim())
-                .map(|v| format_input_value(v).to_lowercase())
-        } else if let Some(inner) = expr
-            .strip_prefix("title(")
-            .and_then(|s| s.strip_suffix(')'))
-        {
-            inputs
-                .get(inner.trim())
-                .map(|v| to_title_case(&format_input_value(v)))
-        } else {
-            inputs.get(expr).map(format_input_value).or_else(|| crate::script::eval_template_expr(expr, inputs))
-        };
+        let replaced = inputs
+            .get(expr)
+            .map(format_input_value)
+            .or_else(|| crate::script::eval_template_expr(expr, inputs));
 
         if let Some(val) = replaced {
             out.push_str(&val);
@@ -1880,7 +1839,7 @@ fn node_local_explicit_size(node: &Rona) -> (f32, f32) {
         RonaBody::Polygon { radius, .. } => (radius * 2.0, radius * 2.0),
         RonaBody::Line { x1, y1, x2, y2, .. } => ((x2 - x1).abs(), (y2 - y1).abs()),
         RonaBody::Text(doc) => {
-            let combined = doc.plain_text();
+            let combined = doc.text_transform.apply(&doc.plain_text());
             let max_fs = doc
                 .spans
                 .iter()
@@ -2348,11 +2307,19 @@ fn resolve_body(
                 .flat_map(|sp| expand_text_span_templates(sp, inputs))
                 .collect();
 
-            let resolved_spans = expanded_spans
+            let mut span_texts: Vec<String> = expanded_spans
                 .iter()
                 .map(|sp| {
                     let raw_text = sp.text.resolve(inputs);
-                    let text = interpolate_template(&raw_text, inputs);
+                    interpolate_template(&raw_text, inputs)
+                })
+                .collect();
+            doc.text_transform.apply_spans(&mut span_texts);
+
+            let resolved_spans = expanded_spans
+                .iter()
+                .zip(span_texts.into_iter())
+                .map(|(sp, text)| {
                     let active_progress = compute_span_active_progress(
                         sp.timing,
                         local_t,
@@ -2723,6 +2690,7 @@ mod tests {
                 line_height: 1.2,
                 letter_spacing: 2.0,
                 overflow: TextOverflow::Wrap,
+                text_transform: crate::TextTransform::None,
                 background: None,
             }),
         )
@@ -4154,4 +4122,46 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn text_transform_title_case_respects_id_en_minor_words_and_spans() {
+        use crate::TextTransform;
+        assert_eq!(
+            TextTransform::TitleCase.apply("cara belajar rust dan gpu di rumah"),
+            "Cara Belajar Rust dan Gpu di Rumah"
+        );
+        assert_eq!(
+            TextTransform::TitleCase.apply("di balik layar: rahasia dari editor"),
+            "Di Balik Layar: Rahasia dari Editor"
+        );
+        assert_eq!(
+            TextTransform::TitleCase.apply("the lord of the rings"),
+            "The Lord of the Rings"
+        );
+        assert_eq!(
+            TextTransform::Capitalize.apply("belajar rust dan gpu"),
+            "Belajar Rust Dan Gpu"
+        );
+        assert_eq!(
+            TextTransform::SentenceCase.apply("halo dunia. ini RONA! keren?"),
+            "Halo dunia. Ini rona! Keren?"
+        );
+        assert_eq!(
+            TextTransform::ToggleCase.apply("Rona AI"),
+            "rONA ai"
+        );
+
+        // Multi-span karaoke subtitle context preservation
+        let mut spans = vec![
+            "belajar".to_string(),
+            " ".to_string(),
+            "rust".to_string(),
+            " ".to_string(),
+            "dan".to_string(),
+            " ".to_string(),
+            "gpu".to_string(),
+        ];
+        TextTransform::TitleCase.apply_spans(&mut spans);
+        assert_eq!(spans.concat(), "Belajar Rust dan Gpu");
+    }
 }

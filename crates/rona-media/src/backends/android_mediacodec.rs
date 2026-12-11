@@ -1,15 +1,16 @@
 //! Bridge adapter untuk Android native (`MediaExtractor` + `MediaCodec` + `MediaMuxer` + `AHardwareBuffer`).
 //!
-//! Dirancang agar app Jetpack Compose / Kotlin dapat mendaftarkan implementasi [`AndroidMediaBridge`]
-//! via `uniffi` atau JNI ke [`crate::set_platform_backend`] tanpa menyertakan FFmpeg sama sekali.
+//! Dirancang agar aplikasi Jetpack Compose / Kotlin dapat mendaftarkan implementasi [`AndroidMediaBridge`]
+//! via `uniffi` atau JNI ke [`crate::set_active_backend`].
 
-use crate::{
-    DecodedVideoFrame, MediaBackend, MediaError, VideoDecodeStream, VideoEncodeConfig,
-    VideoEncodeSink, VideoMetadata, VideoPixelFormat,
-};
-use rona_core::MediaFit;
 use std::path::Path;
 use std::sync::Arc;
+
+use crate::{
+    BackendCapabilities, BackendInfo, DecodedAudioPcm, DecodedVideoFrame, MediaBackend, MediaError,
+    VideoDecodeRequest, VideoDecodeStream, VideoEncodeConfig, VideoEncodeSink, VideoMetadata,
+    VideoPixelFormat,
+};
 
 /// Callback bridge lintas-bahasa (Kotlin/JNI/UniFFI) untuk Android `MediaCodec`.
 pub trait AndroidMediaBridge: Send + Sync {
@@ -37,6 +38,15 @@ pub trait AndroidMediaBridge: Send + Sync {
         output_uri_or_path: &str,
         config: &VideoEncodeConfig,
     ) -> Result<Box<dyn VideoEncodeSink>, String>;
+
+    fn decode_audio_pcm(
+        &self,
+        _uri_or_path: &str,
+        _sample_rate: u32,
+        _channels: u16,
+    ) -> Result<DecodedAudioPcm, String> {
+        Err("decode_audio_pcm belum diimplementasikan di AndroidMediaBridge".to_string())
+    }
 }
 
 /// Implementasi [`MediaBackend`] untuk Android yang mendelegasikan seluruh decode/encode
@@ -52,16 +62,18 @@ impl AndroidMediaCodecBackend {
 }
 
 impl MediaBackend for AndroidMediaCodecBackend {
-    fn name(&self) -> &str {
-        "android-mediacodec"
-    }
-
-    fn supports_hardware_decode(&self) -> bool {
-        true
-    }
-
-    fn supports_hardware_encode(&self) -> bool {
-        true
+    fn info(&self) -> BackendInfo {
+        BackendInfo {
+            id: "android-mediacodec",
+            display_name: "Android MediaCodec",
+            capabilities: BackendCapabilities {
+                hardware_decode: true,
+                hardware_encode: true,
+                seekable_stream: true,
+                audio_decode: true,
+                proxy_transcode: false,
+            },
+        }
     }
 
     fn probe_video(&self, path: &Path) -> Result<VideoMetadata, MediaError> {
@@ -84,28 +96,19 @@ impl MediaBackend for AndroidMediaCodecBackend {
             .map_err(MediaError::BackendUnavailable)
     }
 
-    fn generate_thumbnail(
-        &self,
-        path: &Path,
-        time_secs: f64,
-        width: u32,
-        height: u32,
-    ) -> Result<Vec<u8>, MediaError> {
-        self.decode_frame_at(path, time_secs, width, height)
-    }
-
     fn open_decode_stream(
         &self,
-        path: &Path,
-        start_time_secs: f64,
-        width: u32,
-        height: u32,
-        fps: u32,
-        _fit: MediaFit,
+        request: &VideoDecodeRequest,
     ) -> Result<Box<dyn VideoDecodeStream>, MediaError> {
-        let uri = path.to_string_lossy();
+        let uri = request.path.to_string_lossy();
         self.bridge
-            .open_decoder(&uri, start_time_secs, width, height, fps)
+            .open_decoder(
+                &uri,
+                request.start_time_secs,
+                request.width,
+                request.height,
+                request.fps,
+            )
             .map_err(MediaError::BackendUnavailable)
     }
 
@@ -119,9 +122,21 @@ impl MediaBackend for AndroidMediaCodecBackend {
             .open_encoder(&uri, config)
             .map_err(MediaError::BackendUnavailable)
     }
+
+    fn decode_audio_pcm(
+        &self,
+        path: &Path,
+        sample_rate: u32,
+        channels: u16,
+    ) -> Result<DecodedAudioPcm, MediaError> {
+        let uri = path.to_string_lossy();
+        self.bridge
+            .decode_audio_pcm(&uri, sample_rate, channels)
+            .map_err(MediaError::BackendUnavailable)
+    }
 }
 
-/// Helper stream berbasis antrean memori untuk menerima frame NV12/RGBA dari `MediaCodec` Kotlin/JNI.
+/// Helper stream berbasis callback untuk menerima frame NV12/RGBA dari `MediaCodec` Kotlin/JNI.
 pub struct CallbackDecodeStream<F>
 where
     F: FnMut() -> Option<DecodedVideoFrame> + Send,

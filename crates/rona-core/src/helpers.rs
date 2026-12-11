@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::node::{
-    MediaFit, RonaBody, SpanActiveStyle, SpanTiming, TextAlign, TextDoc, TextSpan,
+    MediaFit, RonaBody, SpanActiveStyle, SpanTiming, TextAlign, TextDoc, TextSpan, TextTransform,
 };
 use crate::style::{Bindable, Paint, StrokeSpec};
 use crate::tree::{CanvasBackground, CanvasSpec, Rona, RonaKind, RonaPlacement, RonaTiming};
@@ -31,6 +31,8 @@ pub struct CaptionStyle {
     pub line_height: f32,
     #[serde(default = "default_caption_align")]
     pub align: TextAlign,
+    #[serde(default)]
+    pub text_transform: TextTransform,
     pub base_fill: Paint,
     pub active_fill: Paint,
     pub active_highlight: Option<Paint>,
@@ -78,6 +80,7 @@ impl Default for CaptionStyle {
             letter_spacing: 0.0,
             line_height: 1.2,
             align: TextAlign::Center,
+            text_transform: TextTransform::None,
             base_fill: Paint::Solid("#FFFFFF".to_string()),
             active_fill: Paint::Solid("#FFE600".to_string()),
             active_highlight: None,
@@ -148,6 +151,7 @@ pub fn build_caption_clips_from_words(
             line_height: style.line_height,
             letter_spacing: style.letter_spacing,
             overflow: crate::TextOverflow::Wrap,
+            text_transform: style.text_transform,
             background: style.background.clone(),
         };
 
@@ -285,6 +289,7 @@ pub fn new_text_layer(
         line_height: 1.2,
         letter_spacing: 0.0,
         overflow: crate::TextOverflow::Wrap,
+        text_transform: TextTransform::None,
         background: None,
     };
     Rona::new(RonaKind::Text, name, RonaBody::Text(doc)).with_placement(RonaPlacement {

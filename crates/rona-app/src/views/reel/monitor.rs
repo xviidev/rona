@@ -727,18 +727,24 @@ pub fn show(
                     .corner_radius(CornerRadius::same(14))
                     .inner_margin(egui::Margin::symmetric(14, 6))
                     .show(ui, |ui| {
+                        let prev_interact_y = ui.spacing().interact_size.y;
+                        ui.spacing_mut().interact_size.y = 30.0;
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().interact_size.y = prev_interact_y;
                             ui.spacing_mut().item_spacing.x = 6.0;
 
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} / {}",
-                                    format_timecode(workspace.current_time),
-                                    format_timecode(workspace.duration())
-                                ))
-                                .monospace()
-                                .size(11.5)
-                                .color(theme::MUTED_FOREGROUND),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "{} / {}",
+                                        format_timecode(workspace.current_time),
+                                        format_timecode(workspace.duration())
+                                    ))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(theme::MUTED_FOREGROUND),
+                                )
+                                .selectable(false),
                             );
 
                             ui.separator();

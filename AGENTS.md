@@ -41,13 +41,13 @@ Setiap kali ada kebutuhan fitur baru, tanyakan terlebih dahulu: *"Apakah fitur i
    - `lib.rs`, `gpu.rs`, `svg.rs`, `text.rs` (tipografi `cosmic-text` + font fallback bawaan `DejaVuSans.ttf` sudah menyatu di sini; **tidak ada lagi crate `rona-text`**).
    - Gunakan **`RenderContext`** terisolasi per sesi: `RenderContext::from_wgpu` + `render_plan_to_texture` (zero-copy GPU untuk Live Preview di `eframe 0.37` / `wgpu 30`) dan `RenderContext::new_headless()` untuk Export & *Golden-Frame Visual Tests* (`tests/golden.rs`).
 3. **`crates/rona-media/src/`** *(Abstraksi Media Lintas OS)*
-   - Trait `MediaBackend` dengan implementasi `FfmpegCliBackend` di belakang feature `ffmpeg-cli` (default aktif di desktop; nonaktif untuk target Android yang memakai `MediaCodec`).
+   - Trait `MediaBackend` + `BackendInfo`/`BackendCapabilities` yang 100% agnostik di kode inti; implementasi desktop `FfmpegBackend` (`ffmpeg-next` in-process) berada terisolasi di `backends/ffmpeg/` di belakang feature `ffmpeg` (default aktif di PC; nonaktif untuk Android yang memakai `AndroidMediaCodecBackend`).
 4. **`crates/rona-ai/src/`** *(Universal AI Provider Registry)*
    - Trait `AiProvider` + `AiRegistry` dengan `AiCapability` terbuka (Whisper STT, Voice Gen/TTS, Video/Image Gen, Upscale/Enhance, WGSL Shader/Transition Synthesis, Auto-Edit, serta `Custom(String)`).
 5. **`crates/rona-mcp/src/`** *(MCP Server untuk Co-Editor, Shader Creator & AI Orchestration)*
    - `RonaMcpServer` & `RonaMcpSession` untuk CRUD `.rona`, membuat `ShaderEffect`/`Transition` WGSL, memasang filter (`ChromaKey`, `Lut3D`, dll.), menjalankan `rona-ai`, dan `render_preview_frame` headless untuk verifikasi visual agent.
 6. **Crate Tool (`rona-reel`, `rona-forma`, `rona-still`, `rona-spark`, `rona-relay`)**
-   - Gunakan tipe `Rona` langsung (Rona-Native). `rona-reel::export` berada di belakang feature `ffmpeg-cli` agar logika timeline `rona-reel` dapat dikompilasi ke Android tanpa FFmpeg CLI.
+   - Gunakan tipe `Rona` langsung (Rona-Native). `rona-reel` 100% agnostik backend (tanpa ketergantungan FFmpeg) dan mengekspor lewat trait `rona_media::MediaBackend`.
 7. **`crates/rona-app/src/`** *(Aplikasi Desktop `eframe 0.37` + `wgpu 30` + `cpal`/`symphonia`)*
    - Live Preview memakai *zero-copy* GPU (`gpu_preview.rs` → `egui_wgpu::Renderer::register_native_texture`) dan mengevaluasi dokumen lewat `evaluate_rona` yang sama dengan Export.
    - Di Android, UI dibangun native dengan Jetpack Compose sementara crate non-`rona-app` dipakai ulang lewat FFI.

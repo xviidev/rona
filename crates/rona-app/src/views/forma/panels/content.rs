@@ -357,8 +357,12 @@ pub fn show(
     };
 
     panel_content(ui, ("forma_content_scroll", page.id), |ui, avail_w| {
-        let mut script_declared =
-            rona_core::extract_script_declared_inputs(page, workspace.root.script.as_deref());
+        let eff_inputs = workspace.effective_inputs();
+        let mut script_declared = rona_core::extract_script_declared_inputs_with_values(
+            page,
+            workspace.root.script.as_deref(),
+            &eff_inputs,
+        );
         for def in &mut script_declared {
             if def.group.is_none() {
                 def.group = Some("Input Skrip".to_string());
@@ -391,7 +395,6 @@ pub fn show(
             return;
         }
 
-        let eff_inputs = workspace.effective_inputs();
         let mut group_order: Vec<&str> = Vec::new();
         for inp in &all_inputs {
             let g = inp.group.as_deref().unwrap_or("Umum");

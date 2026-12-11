@@ -198,6 +198,273 @@ pub enum TextOverflow {
     ShrinkToFit,
 }
 
+/// Transformasi kapitalisasi non-destruktif yang diterapkan saat evaluasi `TextDoc`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextTransform {
+    /// Tidak mengubah huruf (teks asli dipertahankan).
+    #[default]
+    None,
+    /// SEMUA HURUF KAPITAL (UPPERCASE).
+    Uppercase,
+    /// semua huruf kecil (lowercase).
+    Lowercase,
+    /// Judul / Title Case cerdas (kata hubung & preposisi ID/EN tetap huruf kecil kecuali di awal/akhir atau setelah tanda baca).
+    TitleCase,
+    /// Kapital Di Awal Setiap Kata (Start Case).
+    Capitalize,
+    /// Huruf kapital hanya di awal kalimat (Sentence case).
+    SentenceCase,
+    /// Membalik kapitalisasi setiap huruf (tOGGLE cASE).
+    ToggleCase,
+}
+
+impl TextTransform {
+    pub const ALL: &'static [Self] = &[
+        Self::None,
+        Self::Uppercase,
+        Self::Lowercase,
+        Self::TitleCase,
+        Self::Capitalize,
+        Self::SentenceCase,
+        Self::ToggleCase,
+    ];
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" | "normal" | "" => Some(Self::None),
+            "upper" | "uppercase" | "caps" | "all_caps" => Some(Self::Uppercase),
+            "lower" | "lowercase" => Some(Self::Lowercase),
+            "title" | "title_case" | "titlecase" => Some(Self::TitleCase),
+            "capitalize" | "start_case" | "each_word" => Some(Self::Capitalize),
+            "sentence" | "sentence_case" | "sentencecase" => Some(Self::SentenceCase),
+            "toggle" | "toggle_case" | "togglecase" => Some(Self::ToggleCase),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "Normal",
+            Self::Uppercase => "SEMUA KAPITAL (AA)",
+            Self::Lowercase => "huruf kecil (aa)",
+            Self::TitleCase => "Judul / Title Case (Aa)",
+            Self::Capitalize => "Kapital Tiap Kata (Ab)",
+            Self::SentenceCase => "Awal Kalimat (A.)",
+            Self::ToggleCase => "Balik Huruf (aA)",
+        }
+    }
+
+    pub fn apply(self, s: &str) -> String {
+        if self == Self::None || s.is_empty() {
+            return s.to_string();
+        }
+        let mut arr = [s.to_string()];
+        self.apply_spans(&mut arr);
+        arr.into_iter().next().unwrap_or_default()
+    }
+
+    /// Menerapkan transformasi huruf secara lintas-span (menjaga konteks posisi kata & kalimat
+    /// untuk subtitle karaoke yang memecah tiap kata ke `TextSpan` terpisah).
+    pub fn apply_spans(self, texts: &mut [String]) {
+        match self {
+            Self::None => {}
+            Self::Uppercase => {
+                for t in texts.iter_mut() {
+                    *t = t.to_uppercase();
+                }
+            }
+            Self::Lowercase => {
+                for t in texts.iter_mut() {
+                    *t = t.to_lowercase();
+                }
+            }
+            Self::ToggleCase => {
+                for t in texts.iter_mut() {
+                    let mut out = String::with_capacity(t.len());
+                    for ch in t.chars() {
+                        if ch.is_uppercase() {
+                            for lo in ch.to_lowercase() {
+                                out.push(lo);
+                            }
+                        } else if ch.is_lowercase() {
+                            for up in ch.to_uppercase() {
+                                out.push(up);
+                            }
+                        } else {
+                            out.push(ch);
+                        }
+                    }
+                    *t = out;
+                }
+            }
+            Self::Capitalize => {
+                let mut at_word_start = true;
+                for t in texts.iter_mut() {
+                    let mut out = String::with_capacity(t.len());
+                    for ch in t.chars() {
+                        if ch.is_whitespace() || matches!(ch, '-' | '–' | '—' | '/') {
+                            at_word_start = true;
+                            out.push(ch);
+                        } else if at_word_start && ch.is_alphabetic() {
+                            for up in ch.to_uppercase() {
+                                out.push(up);
+                            }
+                            at_word_start = false;
+                        } else {
+                            for lo in ch.to_lowercase() {
+                                out.push(lo);
+                            }
+                            if ch.is_alphanumeric() {
+                                at_word_start = false;
+                            }
+                        }
+                    }
+                    *t = out;
+                }
+            }
+            Self::SentenceCase => {
+                let mut cap_next = true;
+                for t in texts.iter_mut() {
+                    let mut out = String::with_capacity(t.len());
+                    for ch in t.chars() {
+                        if ch == '\n' {
+                            cap_next = true;
+                            out.push(ch);
+                        } else if matches!(ch, '.' | '!' | '?') {
+                            cap_next = true;
+                            out.push(ch);
+                        } else if cap_next && ch.is_alphabetic() {
+                            for up in ch.to_uppercase() {
+                                out.push(up);
+                            }
+                            cap_next = false;
+                        } else {
+                            for lo in ch.to_lowercase() {
+                                out.push(lo);
+                            }
+                            if ch.is_numeric() {
+                                cap_next = false;
+                            }
+                        }
+                    }
+                    *t = out;
+                }
+            }
+            Self::TitleCase => {
+                // Hitung total kata non-whitespace lintas seluruh span agar kata pertama & terakhir selalu kapital.
+                let total_words: usize = texts
+                    .iter()
+                    .map(|t| t.split_whitespace().count())
+                    .sum();
+                let mut word_idx = 0usize;
+                let mut force_cap = true;
+                for t in texts.iter_mut() {
+                    *t = apply_title_case_segment(t, &mut word_idx, total_words, &mut force_cap);
+                }
+            }
+        }
+    }
+}
+
+/// Daftar kata tugas (konjungsi, preposisi, artikel) Bahasa Indonesia (EYD/PUEBI) & Bahasa Inggris (AP/Chicago)
+/// yang tetap huruf kecil pada `TitleCase` bila berada di tengah judul.
+fn is_title_minor_word(word_lower: &str) -> bool {
+    matches!(
+        word_lower,
+        // Bahasa Indonesia (EYD / PUEBI)
+        "di" | "ke" | "dari" | "dan" | "atau" | "yang" | "untuk" | "pada" | "dengan" | "dalam"
+            | "sebagai" | "oleh" | "karena" | "tetapi" | "tapi" | "namun" | "serta" | "agar"
+            | "supaya" | "jika" | "bila" | "saat" | "ketika" | "tentang" | "antara" | "tanpa"
+            | "seperti" | "hingga" | "sampai" | "maupun" | "bahwa" | "atas" | "bagi" | "demi"
+            | "guna" | "melalui" | "menuju" | "selama" | "sejak" | "terhadap" | "yakni" | "yaitu"
+            | "pun" | "per"
+            // Bahasa Inggris (AP / Chicago)
+            | "a" | "an" | "the" | "and" | "but" | "or" | "nor" | "for" | "so" | "yet" | "in"
+            | "on" | "at" | "to" | "by" | "of" | "up" | "as" | "from" | "with" | "into" | "onto"
+            | "over" | "via" | "vs" | "off" | "out"
+    )
+}
+
+fn capitalize_first_alpha(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    let mut done = false;
+    for ch in word.chars() {
+        if !done && ch.is_alphabetic() {
+            for up in ch.to_uppercase() {
+                out.push(up);
+            }
+            done = true;
+        } else {
+            for lo in ch.to_lowercase() {
+                out.push(lo);
+            }
+        }
+    }
+    out
+}
+
+fn apply_title_case_segment(
+    seg: &str,
+    word_idx: &mut usize,
+    total_words: usize,
+    force_cap: &mut bool,
+) -> String {
+    let mut out = String::with_capacity(seg.len());
+    let mut chars = seg.char_indices().peekable();
+    while let Some(&(start, ch)) = chars.peek() {
+        if ch.is_whitespace() {
+            if ch == '\n' {
+                *force_cap = true;
+            }
+            out.push(ch);
+            chars.next();
+            continue;
+        }
+        let mut end = start;
+        while let Some(&(idx, c)) = chars.peek() {
+            if c.is_whitespace() {
+                break;
+            }
+            end = idx + c.len_utf8();
+            chars.next();
+        }
+        let token = &seg[start..end];
+        let is_first = *word_idx == 0;
+        let is_last = total_words > 0 && *word_idx + 1 >= total_words;
+        let core = token
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_lowercase();
+
+        if !*force_cap && !is_first && !is_last && !core.is_empty() && is_title_minor_word(&core) {
+            out.push_str(&token.to_lowercase());
+        } else {
+            // Tangani kata ber-tanda hubung (mis. "hati-hati", "real-time")
+            let mut parts_out = String::with_capacity(token.len());
+            for (pi, part) in token.split('-').enumerate() {
+                if pi > 0 {
+                    parts_out.push('-');
+                }
+                let p_core = part
+                    .trim_matches(|c: char| !c.is_alphanumeric())
+                    .to_lowercase();
+                if pi > 0 && !p_core.is_empty() && is_title_minor_word(&p_core) {
+                    parts_out.push_str(&part.to_lowercase());
+                } else {
+                    parts_out.push_str(&capitalize_first_alpha(part));
+                }
+            }
+            out.push_str(&parts_out);
+        }
+
+        *word_idx += 1;
+        *force_cap = token
+            .trim_end_matches(|c: char| matches!(c, '"' | '\'' | ')' | ']' | '»' | '”'))
+            .ends_with(['.', '!', '?', ':', '—', '–']);
+    }
+    out
+}
+
 /// Dokumen teks terpadu (menggantikan `Text` dan `RichText`) dengan dukungan multi-span & karaoke.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextDoc {
@@ -225,6 +492,8 @@ pub struct TextDoc {
     #[serde(default)]
     pub overflow: TextOverflow,
     #[serde(default)]
+    pub text_transform: TextTransform,
+    #[serde(default)]
     pub background: Option<TextBackground>,
 }
 
@@ -243,6 +512,7 @@ impl Default for TextDoc {
             line_height: default_line_height(),
             letter_spacing: 0.0,
             overflow: TextOverflow::default(),
+            text_transform: TextTransform::default(),
             background: None,
         }
     }

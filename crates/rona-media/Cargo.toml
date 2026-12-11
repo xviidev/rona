@@ -6,9 +6,8 @@ authors.workspace = true
 license.workspace = true
 
 [features]
-default = ["ffmpeg-cli"]
-ffmpeg-cli = []
-windows-mf = ["dep:windows"]
+default = ["ffmpeg"]
+ffmpeg = ["dep:ffmpeg-next"]
 
 [dependencies]
 rona-core.workspace = true
@@ -18,11 +17,9 @@ image.workspace = true
 uuid.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-
-[target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.62", optional = true, features = [
-    "Win32_Foundation",
-    "Win32_Media_MediaFoundation",
-    "Win32_System_Com",
-    "Win32_System_Com_StructuredStorage",
+ffmpeg-next = { version = "9.1", optional = true, default-features = false, features = [
+    "codec",
+    "format",
+    "software-scaling",
+    "software-resampling",
 ] }

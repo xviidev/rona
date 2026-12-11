@@ -93,3 +93,39 @@ pub fn write_wav_stereo_i16(
         .map_err(|e| AudioError::Io(format!("WAV data write failed: {e}")))?;
     Ok(())
 }
+
+/// Menghitung & menormalisasi peak waveform (0.0..=1.0) dari sampel PCM mono/interleaved.
+pub fn compute_waveform_peaks(
+    samples: &[f32],
+    sample_rate: u32,
+    channels: u16,
+    peaks_per_sec: u32,
+) -> Vec<f32> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    let ch = channels.max(1) as usize;
+    let frames_per_chunk = (sample_rate.max(1) / peaks_per_sec.max(1)).max(1) as usize;
+    let chunk_len = frames_per_chunk * ch;
+
+    let raw: Vec<f32> = samples
+        .chunks(chunk_len)
+        .map(|chunk| chunk.iter().fold(0.0_f32, |acc, &v| acc.max(v.abs())))
+        .collect();
+    let max_peak = raw.iter().copied().fold(0.001_f32, f32::max);
+    raw.into_iter()
+        .map(|v| (v / max_peak).clamp(0.0, 1.0))
+        .collect()
+}
+
+/// Fast-path pure-Rust untuk mengekstrak peak waveform lewat `symphonia` (`rona-audio`).
+/// Mengembalikan `None` bila kontainer/codec belum didukung `symphonia` agar pemanggil bisa fallback ke `rona-media`.
+pub fn extract_waveform_peaks_fast(path: &Path, peaks_per_sec: u32) -> Option<Vec<f32>> {
+    let buf = crate::decode::decode_file_to_48k_stereo(path).ok()?;
+    let peaks = compute_waveform_peaks(&buf.samples, buf.sample_rate, 2, peaks_per_sec);
+    if peaks.is_empty() {
+        None
+    } else {
+        Some(peaks)
+    }
+}

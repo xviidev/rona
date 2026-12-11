@@ -9,7 +9,7 @@ pub use dsp::{
     linear_to_dbfs, soft_clip, AudioMeter, CrossfadeCurve, MultiTrackMixer, StereoBiquad,
     ThreeBandEq, AudioTrackClip,
 };
-pub use offline::{f32_to_i16_pcm, render_mixdown_f32, write_wav_stereo_i16};
+pub use offline::{compute_waveform_peaks, extract_waveform_peaks_fast, f32_to_i16_pcm, render_mixdown_f32, write_wav_stereo_i16};
 #[cfg(feature = "cpal-output")]
 pub use playback::{MasterClock, RealtimeAudioOutput};
 
@@ -31,7 +31,7 @@ pub enum AudioError {
 pub mod prelude {
     pub use crate::decode::{decode_file_to_48k_stereo, resample_stereo_f32, AudioSampleBuffer};
     pub use crate::dsp::{AudioMeter, AudioTrackClip, CrossfadeCurve, MultiTrackMixer};
-    pub use crate::offline::{render_mixdown_f32, write_wav_stereo_i16};
+    pub use crate::offline::{compute_waveform_peaks, extract_waveform_peaks_fast, render_mixdown_f32, write_wav_stereo_i16};
     #[cfg(feature = "cpal-output")]
     pub use crate::playback::{MasterClock, RealtimeAudioOutput};
     pub use crate::{AudioError, TARGET_SAMPLE_RATE};
@@ -247,4 +247,17 @@ mod tests {
         clock.advance_frames(TARGET_SAMPLE_RATE as u64 / 2);
         assert!((clock.current_time_secs() - 3.0).abs() < 1e-6);
     }
+
+    #[test]
+    fn waveform_peaks_normalizes_and_downsamples_cleanly() {
+        let mut samples = Vec::new();
+        // 0.5 detik sunyi/pelan, 0.5 detik keras (0.8)
+        samples.extend(std::iter::repeat_n(0.2_f32, 4_000));
+        samples.extend(std::iter::repeat_n(0.8_f32, 4_000));
+        let peaks = compute_waveform_peaks(&samples, 8_000, 1, 40);
+        assert_eq!(peaks.len(), 40);
+        assert!((peaks[0] - 0.25).abs() < 1e-4);
+        assert!((peaks[39] - 1.0).abs() < 1e-4);
+    }
+
 }

@@ -19,7 +19,7 @@ use eframe::egui;
 use rona_core::AssetKind;
 use rona_forma::FormaWorkspace;
 use rona_mcp::RonaMcpServer;
-use rona_media::{MediaManager, RealMediaAsset, VideoDecoder};
+use rona_media::{active_backend, MediaManager, RealMediaAsset, ThumbnailGenerator};
 use rona_reel::{ExportStats, ReelWorkspace, VideoExporter};
 use preview_worker::{
     preview_dims_for_canvas, render_blurred_bg_preview, render_masked_or_blurred_preview,
@@ -109,7 +109,7 @@ struct RonaApp {
     is_exporting: bool,
     export_rx: Option<Receiver<ExportEvent>>,
     import_rx: Option<Receiver<ImportEvent>>,
-    pub(crate) ai_subtitle_rx: Option<Receiver<Result<(String, f64, usize, rona_core::CaptionStyle, bool), String>>>,
+    pub(crate) ai_subtitle_rx: Option<Receiver<Result<(Vec<rona_core::WordTimestamp>, usize, rona_core::CaptionStyle, bool), String>>>,
     last_play_tick: Instant,
     app_settings: settings::AppSettings,
     settings_modal: views::settings_view::SettingsModalState,
@@ -315,7 +315,7 @@ impl RonaApp {
             if !path.exists() {
                 continue;
             }
-            let Ok(mut asset) = MediaManager::import_real_media(&path, None) else {
+            let Ok(mut asset) = MediaManager::import_media(&path, None) else {
                 continue;
             };
             if let Some(aid) = aid_opt {
@@ -327,7 +327,7 @@ impl RonaApp {
             }
             let thumb_tex = if asset.kind != AssetKind::Audio {
                 let (tw, th) = fit_thumb_dims(asset.metadata.width, asset.metadata.height, 160);
-                VideoDecoder::decode_frame_at(&path, 0.0, tw, th)
+                decode_media_thumb(&path, asset.kind, tw, th)
                     .ok()
                     .map(|raw_bytes| {
                         let img = egui::ColorImage::from_rgba_unmultiplied(
@@ -1081,7 +1081,7 @@ impl RonaApp {
                 .and_then(|s| Uuid::parse_str(s).ok());
             rel_to_disk.insert(rel.clone(), (parsed_id, dest.clone()));
 
-            if let Ok(mut asset) = MediaManager::import_real_media(&dest, None) {
+            if let Ok(mut asset) = MediaManager::import_media(&dest, None) {
                 if let Some(id) = parsed_id {
                     asset.id = id;
                 }
@@ -1093,7 +1093,7 @@ impl RonaApp {
                             asset.metadata.height,
                             160,
                         );
-                        VideoDecoder::decode_frame_at(&dest, 0.0, tw, th)
+                        decode_media_thumb(&dest, asset.kind, tw, th)
                             .ok()
                             .map(|rgba| {
                                 let ci = egui::ColorImage::from_rgba_unmultiplied(
@@ -1308,7 +1308,7 @@ impl RonaApp {
                 let mut peak_queue: Vec<(Uuid, PathBuf)> = Vec::new();
                 for path in paths {
                     // Stage 1: fast metadata probe + 1-frame thumbnail -> show card immediately
-                    let asset = match MediaManager::import_real_media(&path, None) {
+                    let asset = match MediaManager::import_media(&path, None) {
                         Ok(a) => a,
                         Err(e) => {
                             let _ = tx.send(ImportEvent::Error(e.to_string()));
@@ -1324,7 +1324,7 @@ impl RonaApp {
                             asset.metadata.height,
                             160,
                         );
-                        VideoDecoder::decode_frame_at(&path, 0.0, tw, th)
+                        decode_media_thumb(&path, asset.kind, tw, th)
                             .ok()
                             .map(|bytes| (tw, th, bytes))
                     } else {
@@ -1537,22 +1537,30 @@ impl RonaApp {
         if let Some(res) = finished {
             self.ai_subtitle_rx = None;
             match res {
-                Ok((srt_text, dur_sec, max_words, style, replace_existing)) => {
-                    self.execute_reel_command(
-                        ctx,
-                        reel_command::ReelCommand::GenerateSubtitles {
-                            input: srt_text,
-                            start_sec: 0.0,
-                            dur_sec,
-                            max_words,
-                            style,
-                            replace_existing,
-                        },
+                Ok((words, max_words, style, replace_existing)) => {
+                    if !words.is_empty() {
+                        self.workspace.push_undo("Buat Subtitle AI");
+                    }
+                    let added = rona_reel::apply_caption_clips(
+                        &mut self.workspace,
+                        &words,
+                        &style,
+                        max_words,
+                        replace_existing,
                     );
-                    self.status_text = "Subtitle AI berhasil dibuat".into();
+                    if added > 0 {
+                        let cur_t = self.workspace.current_time;
+                        self.render_current_frame(ctx, cur_t);
+                    }
+                    ctx.data_mut(|d| d.remove::<String>(egui::Id::unique("rona_ai_subtitle_error")));
+                    self.status_text = format!("Subtitle AI berhasil dibuat ({added} klip)");
                 }
                 Err(err) => {
-                    self.status_text = format!("Subtitle AI gagal: {err}");
+                    let msg = format!("Subtitle AI gagal: {err}");
+                    ctx.data_mut(|d| {
+                        d.insert_temp(egui::Id::unique("rona_ai_subtitle_error"), msg.clone());
+                    });
+                    self.status_text = msg;
                 }
             }
         }
@@ -3170,44 +3178,35 @@ fn fit_thumb_dims(w: u32, h: u32, max_side: u32) -> (u32, u32) {
     (tw.max(2), th.max(2))
 }
 
-/// Mengekstrak peak audio ringan (40 sampel/detik) untuk waveform di klip timeline.
-fn extract_audio_peaks(path: &std::path::Path) -> Vec<f32> {
-    let mut cmd = std::process::Command::new("ffmpeg");
-    cmd.arg("-v")
-        .arg("error")
-        .arg("-i")
-        .arg(path)
-        .arg("-vn")
-        .arg("-ac")
-        .arg("1")
-        .arg("-ar")
-        .arg("40")
-        .arg("-f")
-        .arg("s16le")
-        .arg("-")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
+fn decode_media_thumb(
+    path: &std::path::Path,
+    kind: AssetKind,
+    tw: u32,
+    th: u32,
+) -> Result<Vec<u8>, rona_media::MediaError> {
+    if kind == AssetKind::Image {
+        ThumbnailGenerator::generate_image_thumbnail_rgba(path, tw, th)
+    } else {
+        let backend = active_backend().ok_or_else(|| {
+            rona_media::MediaError::BackendUnavailable("Tidak ada MediaBackend aktif".to_string())
+        })?;
+        backend.generate_thumbnail(path, 0.0, tw, th)
     }
-    let Ok(output) = cmd.output() else {
+}
+
+/// Mengekstrak peak audio ringan (40 sampel/detik) untuk waveform di klip timeline:
+/// fast-path pure-Rust via `rona-audio` (`symphonia`), lalu fallback ke `MediaBackend` (`rona-media`).
+fn extract_audio_peaks(path: &std::path::Path) -> Vec<f32> {
+    if let Some(peaks) = rona_audio::extract_waveform_peaks_fast(path, 40) {
+        return peaks;
+    }
+    let Some(backend) = active_backend() else {
         return Vec::new();
     };
-    if !output.status.success() || output.stdout.len() < 2 {
+    let Ok(pcm) = backend.decode_audio_pcm(path, 8_000, 1) else {
         return Vec::new();
-    }
-    let raw: Vec<f32> = output
-        .stdout
-        .chunks_exact(2)
-        .map(|b| (i16::from_le_bytes([b[0], b[1]]) as f32 / i16::MAX as f32).abs())
-        .collect();
-    let max_peak = raw.iter().copied().fold(0.001_f32, f32::max);
-    raw.into_iter()
-        .map(|v| (v / max_peak).clamp(0.0, 1.0))
-        .collect()
+    };
+    rona_audio::compute_waveform_peaks(&pcm.samples, pcm.sample_rate, pcm.channels, 40)
 }
 
 fn main() -> eframe::Result {

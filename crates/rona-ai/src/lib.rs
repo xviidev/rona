@@ -12,8 +12,13 @@ use uuid::Uuid;
 
 pub use audio_extract::{extract_audio_to_wav_16k_mono, write_wav_16bit_mono};
 pub use cloud::{
-    decode_base64, fetch_models_list, parse_custom_headers, AssemblyAiProvider, LlmMessage, LlmToolCall, LlmTurnResponse,
-    OpenAiCompatLlmClient, OpenAiImageProvider, OpenAiSpeechProvider, OpenAiWhisperProvider,
+    decode_base64, encode_base64, fetch_models_list, map_stt_json_response, merge_http_headers,
+    merge_json_value, parse_custom_headers, parse_extra_json_object,
+    resolve_endpoint_url_with_params, AssemblyAiProvider, HttpBodyMode, HttpEndpointSpec,
+    HttpKeyValue, HttpPollingSpec, HttpPreUploadSpec, HttpTemplateContext, ImageResponseMapping,
+    LlmMessage, LlmResponseMapping, LlmToolCall, LlmTurnResponse, OpenAiCompatLlmClient,
+    OpenAiImageProvider, OpenAiSpeechProvider, OpenAiWhisperProvider, SpeechResponseMapping,
+    SttResponseMapping,
 };
 pub use providers::{
     analyze_pcm_speech_ranges, parse_whisper_json, SilenceCutProvider, WebhookAiProvider,

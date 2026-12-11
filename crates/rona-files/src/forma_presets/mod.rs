@@ -125,6 +125,7 @@ fn text_at(
         line_height,
         letter_spacing: 0.0,
         overflow: TextOverflow::Wrap,
+            text_transform: rona_core::TextTransform::None,
         background: None,
     };
     Rona::new(RonaKind::Text, name, RonaBody::Text(doc)).with_placement(pos_at(x, y, w, h))

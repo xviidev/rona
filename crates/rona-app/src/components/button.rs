@@ -131,6 +131,43 @@ pub fn danger_button(ui: &mut egui::Ui, label: &str, size: ButtonSize) -> egui::
     .inner
 }
 
+pub fn danger_icon_text_button(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    label: &str,
+    size: ButtonSize,
+) -> egui::Response {
+    let (height, icon_size, font_size, padding) = size.text_metrics();
+    let bg = Color32::from_rgb(86, 30, 35);
+    let hover = Color32::from_rgb(116, 38, 45);
+    let fg = Color32::from_rgb(255, 220, 224);
+    let border = Color32::from_rgb(148, 52, 60);
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = padding;
+        let w = &mut ui.visuals_mut().widgets;
+        w.inactive.bg_fill = bg;
+        w.inactive.weak_bg_fill = bg;
+        w.inactive.bg_stroke = Stroke::new(1.0, border);
+        w.hovered.bg_fill = hover;
+        w.hovered.weak_bg_fill = hover;
+        w.hovered.bg_stroke = Stroke::new(1.0, border);
+        w.active.bg_fill = hover;
+        w.active.weak_bg_fill = hover;
+        w.active.bg_stroke = Stroke::new(1.0, border);
+        let btn = egui::Button::image_and_text(
+            icon.image(icon_size, fg),
+            RichText::new(label)
+                .color(fg)
+                .size(font_size)
+                .strong(),
+        )
+        .min_size(Vec2::new(0.0, height))
+        .corner_radius(CornerRadius::same(theme::RADIUS_MD));
+        ui.add(btn)
+    })
+    .inner
+}
+
 pub fn icon_text_button(
     ui: &mut egui::Ui,
     icon: Icon,
