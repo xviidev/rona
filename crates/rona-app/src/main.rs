@@ -399,9 +399,28 @@ impl RonaApp {
         }
     }
 
-    fn collect_active_overlay_video_clips(&self, time: f64) -> Vec<(Uuid, Uuid, f64, f64)> {
+    fn resolved_reel_root(&self, time: f64) -> std::borrow::Cow<'_, rona_core::Rona> {
+        if self.workspace.root.script.is_some() {
+            if let (Some(eval_root), _) = rona_core::resolve_rona_script_tree(
+                &self.workspace.root,
+                time,
+                &self.workspace.input_values,
+                &self.workspace.root.inputs,
+                self.workspace.root.script.as_deref(),
+            ) {
+                return std::borrow::Cow::Owned(eval_root);
+            }
+        }
+        std::borrow::Cow::Borrowed(&self.workspace.root)
+    }
+
+    fn collect_active_overlay_video_clips(
+        &self,
+        root: &rona_core::Rona,
+        time: f64,
+    ) -> Vec<(Uuid, Uuid, f64, f64)> {
         let mut out = Vec::new();
-        for track in &self.workspace.root.children {
+        for track in &root.children {
             if rona_reel::track_kind(track) == rona_reel::TrackKind::Video {
                 continue;
             }
@@ -426,8 +445,8 @@ impl RonaApp {
         out
     }
 
-    fn refresh_overlay_video_frames(&mut self, time: f64) {
-        let active = self.collect_active_overlay_video_clips(time);
+    fn refresh_overlay_video_frames(&mut self, root: &rona_core::Rona, time: f64) {
+        let active = self.collect_active_overlay_video_clips(root, time);
         if active.is_empty() {
             self.raw_overlay_frames.clear();
             return;
@@ -467,15 +486,16 @@ impl RonaApp {
     }
 
     fn render_current_frame(&mut self, ctx: &egui::Context, time: f64) {
-        self.refresh_overlay_video_frames(time);
+        let eval_root = self.resolved_reel_root(time).into_owned();
+        self.refresh_overlay_video_frames(&eval_root, time);
         if self.try_render_transition_pair(ctx, time) {
             return;
         }
         self.transition_gpu_rendered = false;
         self.preview_prev_texture = None;
         self.preview_prev_tex_key = None;
-        let (pw, ph, fps) = preview_dims_for_canvas(self.workspace.root.canvas.as_ref());
-        if let Some((clip, src_time)) = self.workspace.find_active_video_clip(time) {
+        let (pw, ph, fps) = preview_dims_for_canvas(eval_root.canvas.as_ref());
+        if let Some((clip, src_time)) = rona_reel::find_active_video_clip_in(&eval_root, time) {
             if let Some(asset_id) = rona_reel::clip_asset_id(clip) {
                 if let Some(asset) = self.assets.get(&asset_id).cloned() {
                     let req_t = if asset.kind == AssetKind::Image {
@@ -1658,8 +1678,9 @@ impl RonaApp {
         );
 
         if self.workspace.is_playing {
-            if self.workspace.find_active_video_clip(cur).is_none() {
-                let ov_clips = self.collect_active_overlay_video_clips(cur);
+            let eval_root = self.resolved_reel_root(cur).into_owned();
+            if rona_reel::find_active_video_clip_in(&eval_root, cur).is_none() {
+                let ov_clips = self.collect_active_overlay_video_clips(&eval_root, cur);
                 if !ov_clips.is_empty() {
                     let mut ov_wanted = Vec::with_capacity(ov_clips.len());
                     for (ov_cid, ov_aid, ov_st, ov_spd) in ov_clips {
@@ -1682,14 +1703,14 @@ impl RonaApp {
             if !self.try_render_transition_pair(ctx, cur) {
                 self.preview_prev_texture = None;
                 self.preview_prev_tex_key = None;
-                if let Some((clip, src_time)) = self.workspace.find_active_video_clip(cur) {
+                if let Some((clip, src_time)) = rona_reel::find_active_video_clip_in(&eval_root, cur) {
                     if let Some(asset_id) = rona_reel::clip_asset_id(clip) {
                         if let Some(asset) = self.assets.get(&asset_id).cloned() {
                             if asset.kind == AssetKind::Video && !rona_reel::clip_reversed(clip) {
                                 let spd = rona_reel::clip_speed(clip);
                                 let mut wanted = vec![(clip.id, asset.source_path.clone(), src_time, spd)];
                                 // Pre-warm stream klip berikutnya saat mendekati transisi/cut
-                                if let Some(track) = self.workspace.primary_video_track_idx().and_then(|i| self.workspace.track(i)) {
+                                if let Some(track) = eval_root.children.iter().find(|t| rona_reel::track_kind(t) == rona_reel::TrackKind::Video) {
                                     let cur_end = clip.timing.start + rona_reel::clip_duration(clip);
                                     if cur_end - cur <= 1.0 {
                                         if let Some(next_clip) = track.children.iter().find(|c| {
@@ -1714,7 +1735,7 @@ impl RonaApp {
                                         }
                                     }
                                 }
-                                for (ov_cid, ov_aid, ov_st, ov_spd) in self.collect_active_overlay_video_clips(cur) {
+                                for (ov_cid, ov_aid, ov_st, ov_spd) in self.collect_active_overlay_video_clips(&eval_root, cur) {
                                     if let Some(ov_asset) = self.assets.get(&ov_aid) {
                                         if ov_asset.kind == AssetKind::Video {
                                             wanted.push((
@@ -1784,7 +1805,7 @@ impl RonaApp {
                     self.preview_worker.stop_stream();
                 }
             }
-            self.refresh_overlay_video_frames(cur);
+            self.refresh_overlay_video_frames(&eval_root, cur);
         }
 
         ctx.request_repaint_after(Duration::from_millis(16));

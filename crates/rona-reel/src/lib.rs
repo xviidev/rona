@@ -1170,6 +1170,29 @@ pub fn apply_speed_ramp_preset(clip: &mut Rona, preset: rona_core::SpeedRampPres
     set_clip_speed(clip, 1.0);
 }
 
+/// Mencari klip video/gambar aktif pada pohon `Rona` tertentu di titik waktu `time`.
+pub fn find_active_video_clip_in(root: &Rona, time: f64) -> Option<(&Rona, f64)> {
+    let video_track = root
+        .children
+        .iter()
+        .find(|t| track_kind(t) == TrackKind::Video)?;
+    if !video_track.visible {
+        return None;
+    }
+    for clip in &video_track.children {
+        if !clip.visible {
+            continue;
+        }
+        if matches!(clip.body, RonaBody::Video { .. } | RonaBody::Image { .. })
+            && clip_contains_time(clip, time)
+        {
+            let src_time = clip_source_timestamp(clip, time);
+            return Some((clip, src_time));
+        }
+    }
+    None
+}
+
 pub fn clip_source_timestamp(clip: &Rona, timeline_time: f64) -> f64 {
     let dur = clip_duration(clip);
     let offset = (timeline_time - clip.timing.start).clamp(0.0, dur);
@@ -2007,26 +2030,22 @@ impl ReelWorkspace {
 
     /// Mencari klip video aktif pada titik waktu tertentu (menghormati `visible` dan `solo`).
     pub fn find_active_video_clip(&self, time: f64) -> Option<(&Rona, f64)> {
-        let video_track = self
-            .root
-            .children
-            .iter()
-            .find(|t| track_kind(t) == TrackKind::Video)?;
-        if !video_track.visible {
-            return None;
-        }
-        for clip in &video_track.children {
-            if !clip.visible {
-                continue;
-            }
-            if matches!(clip.body, RonaBody::Video { .. } | RonaBody::Image { .. })
-                && clip_contains_time(clip, time)
+        find_active_video_clip_in(&self.root, time)
+    }
+
+    /// Mengembalikan workspace dengan pohon `root` yang sudah dievaluasi oleh `fn render()` jika skrip ada.
+    pub fn with_script_evaluated(&self, time: f64) -> std::borrow::Cow<'_, ReelWorkspace> {
+        if self.root.script.is_some() {
+            if let (Some(eval_root), _) =
+                rona_core::resolve_rona_script_tree(&self.root, time, &self.input_values, &self.root.inputs, self.root.script.as_deref())
             {
-                let src_time = clip_source_timestamp(clip, time);
-                return Some((clip, src_time));
+                let mut cloned = self.clone();
+                cloned.root = eval_root;
+                cloned.recalculate_duration();
+                return std::borrow::Cow::Owned(cloned);
             }
         }
-        None
+        std::borrow::Cow::Borrowed(self)
     }
 
     /// Mengevaluasi seluruh proyek Reel pada waktu `time` via `rona_core::evaluate_rona`.

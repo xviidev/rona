@@ -288,6 +288,32 @@ pub fn apply_flat_shortcuts(node: &mut Rona, props: &Map<String, Value>) {
             }
         }
     }
+    if let Some(aid_str) = props.get("asset_id").and_then(Value::as_str) {
+        if let Ok(aid) = Uuid::parse_str(aid_str) {
+            match &mut node.body {
+                RonaBody::Image { asset_id, .. }
+                | RonaBody::Video { asset_id, .. }
+                | RonaBody::Audio { asset_id, .. } => *asset_id = Some(aid),
+                _ => {}
+            }
+        }
+    }
+    if let Some(src_str) = props.get("src").and_then(Value::as_str) {
+        match &mut node.body {
+            RonaBody::Image { src, .. }
+            | RonaBody::Video { src, .. }
+            | RonaBody::Audio { src, .. } => *src = Bindable::Static(src_str.to_string()),
+            _ => {}
+        }
+    }
+    if let Some(fit_val) = props.get("fit") {
+        if let Ok(parsed_fit) = serde_json::from_value::<crate::MediaFit>(fit_val.clone()) {
+            match &mut node.body {
+                RonaBody::Image { fit, .. } | RonaBody::Video { fit, .. } => *fit = parsed_fit,
+                _ => {}
+            }
+        }
+    }
 }
 
 /// Menerapkan patch JSON schema-driven (`serde` JSON Merge Patch) + shortcut properti datar
@@ -386,6 +412,52 @@ pub fn create_node(
                 );
             }
             "text" => base = crate::helpers::new_text_layer(&base.name, "", 32.0, "#FFFFFF", 500),
+            "image" => {
+                base = Rona::new(
+                    RonaKind::Layer,
+                    &base.name,
+                    RonaBody::Image {
+                        asset_id: None,
+                        src: Bindable::Static(String::new()),
+                        width: 1080.0,
+                        height: 1920.0,
+                        fit: crate::MediaFit::Contain,
+                        focal_point: [0.5, 0.5],
+                        corner_radius: [0.0; 4],
+                    },
+                );
+            }
+            "video" => {
+                base = Rona::new(
+                    RonaKind::Layer,
+                    &base.name,
+                    RonaBody::Video {
+                        asset_id: None,
+                        src: Bindable::Static(String::new()),
+                        width: 1080.0,
+                        height: 1920.0,
+                        fit: crate::MediaFit::Contain,
+                        in_point: 0.0,
+                        speed: 1.0,
+                        reversed: false,
+                        loop_media: false,
+                        freeze_frame: None,
+                    },
+                );
+            }
+            "audio" => {
+                base = Rona::new(
+                    RonaKind::Layer,
+                    &base.name,
+                    RonaBody::Audio {
+                        asset_id: None,
+                        src: Bindable::Static(String::new()),
+                        in_point: 0.0,
+                        speed: 1.0,
+                        loop_media: false,
+                    },
+                );
+            }
             _ => {}
         }
     }
@@ -701,5 +773,70 @@ mod tests {
         insert_node(&mut forma, box_node, None);
         assert_eq!(forma.children[0].children.len(), 1);
         assert_eq!(forma.children[0].children[0].name, "Box1");
+    }
+
+    #[test]
+    fn create_media_nodes_with_defaults_and_flat_asset_id() {
+        let aid = Uuid::new_v4();
+        let vid = create_node(
+            Some("video"),
+            json!({
+                "name": "Klip",
+                "asset_id": aid.to_string(),
+                "fit": "cover",
+                "timing": { "start": 1.0, "duration": 4.5 }
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        match &vid.body {
+            RonaBody::Video {
+                asset_id,
+                src,
+                width,
+                height,
+                fit,
+                ..
+            } => {
+                assert_eq!(*asset_id, Some(aid));
+                assert_eq!(src.fallback(), "");
+                assert_eq!((*width, *height), (1080.0, 1920.0));
+                assert_eq!(*fit, crate::MediaFit::Cover);
+            }
+            other => panic!("expected Video, got {other:?}"),
+        }
+        assert!((vid.timing.start - 1.0).abs() < 1e-6);
+        assert_eq!(vid.timing.duration, Some(4.5));
+
+        let img = create_node(
+            Some("image"),
+            json!({ "asset_id": aid.to_string(), "width": 800.0, "height": 600.0 })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            img.body,
+            RonaBody::Image {
+                asset_id: Some(id),
+                width,
+                height,
+                ..
+            } if id == aid && (width - 800.0).abs() < 1e-6 && (height - 600.0).abs() < 1e-6
+        ));
+
+        let aud = create_node(
+            Some("audio"),
+            json!({ "asset_id": aid.to_string() }).as_object().unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            aud.body,
+            RonaBody::Audio {
+                asset_id: Some(id),
+                ..
+            } if id == aid
+        ));
     }
 }

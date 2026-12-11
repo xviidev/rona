@@ -1424,6 +1424,8 @@ impl VideoExporter {
         backend: Arc<dyn MediaBackend>,
         progress_cb: F,
     ) -> Result<ExportStats, ExportError> {
+        let workspace_eval = workspace.with_script_evaluated(0.0);
+        let workspace = workspace_eval.as_ref();
         let canvas = workspace.root.canvas.clone().unwrap_or_default();
         let (width, height) = settings
             .resolution
@@ -1523,6 +1525,8 @@ impl VideoExporter {
         mut sink: Box<dyn VideoFrameSink>,
         progress_cb: F,
     ) -> Result<ExportStats, ExportError> {
+        let workspace_eval = workspace.with_script_evaluated(0.0);
+        let workspace = workspace_eval.as_ref();
         reset_export_cancel();
         let width = align_even_dim(width);
         let height = align_even_dim(height);
