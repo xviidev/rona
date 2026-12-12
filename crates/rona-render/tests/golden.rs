@@ -459,6 +459,7 @@ fn golden_04_text_alignment_and_spacing() {
                 line_height: 1.35,
                 letter_spacing: spacing,
                 overflow: rona_core::TextOverflow::Wrap,
+                text_transform: rona_core::TextTransform::default(),
                 background: None,
             }),
         )
