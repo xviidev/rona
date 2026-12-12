@@ -57,4 +57,6 @@ jobs:
         run: cargo test -p rona-core
 
       - name: Run rona-render golden visual regression tests
-        run: cargo test -p rona-render --test golden
+        env:
+          WGPU_BACKEND: dx12
+        run: cargo test -p rona-render --test golden -- --test-threads=1 --nocapture
