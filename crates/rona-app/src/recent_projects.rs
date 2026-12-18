@@ -15,8 +15,8 @@ pub enum RecentTarget {
 
 impl RecentTarget {
     pub fn from_manifest(manifest: &RonaManifest) -> Self {
-        let has_forma = manifest.targets.contains(&RonaTarget::Forma);
-        let has_reel = manifest.targets.contains(&RonaTarget::Reel);
+        let has_forma = manifest.targets.contains(&RonaTarget::from_static("forma"));
+        let has_reel = manifest.targets.contains(&RonaTarget::from_static("reel"));
         if has_forma && !has_reel {
             Self::Forma
         } else if has_reel && !has_forma {

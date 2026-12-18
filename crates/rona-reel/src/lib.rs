@@ -2055,7 +2055,7 @@ impl ReelWorkspace {
 
     /// Menyimpan proyek Reel langsung ke file `.rona`.
     pub fn save_rona(&self, path: &Path) -> Result<(), RonaError> {
-        self.save_rona_with_targets(path, vec![RonaTarget::Reel])
+        self.save_rona_with_targets(path, vec![RonaTarget::from_static("reel")])
             .map(|_| ())
     }
 

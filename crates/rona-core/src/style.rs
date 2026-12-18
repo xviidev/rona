@@ -494,12 +494,12 @@ pub struct MaskSpec {
     pub mode: MaskCombineMode,
     #[serde(default)]
     pub feather: f32,
-    /// Jika `true`, node sumber mask tetap dirender sebagai layer dasar di bawahnya (ala Clipping Mask Photoshop/Forma).
+    /// Jika `true`, node sumber mask tetap dirender sebagai layer dasar di bawahnya (clipping mask non-destruktif).
     #[serde(default)]
     pub keep_mask_visible: bool,
 }
 
-/// Pemotongan tepi ternormalisasi (0.0 .. 1.0).
+/// Pemotongan tepi ternormalisasi (`0.0 ..= 1.0`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 pub struct CropRect {
     pub left: f32,
@@ -508,8 +508,7 @@ pub struct CropRect {
     pub bottom: f32,
 }
 
-/// Paket style visual yang dapat ditempelkan ke node `Rona` apa pun.
-/// Parameter Equalizer 3-Band & Gain audio (dalam desibel) pada klip atau bus track.
+/// Parameter Equalizer 3-Band & Gain audio (dalam desibel) pada node atau kontainer bus.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 pub struct AudioEq {
     #[serde(default)]
@@ -536,7 +535,7 @@ impl AudioEq {
         10.0_f32.powf(self.gain_db.clamp(-24.0, 24.0) / 20.0)
     }
 
-    /// Menggabungkan EQ tingkat track bus dengan EQ tingkat klip.
+    /// Menggabungkan EQ tingkat kontainer induk dengan EQ tingkat node anak.
     pub fn combine(self, other: Self) -> Self {
         Self {
             gain_db: (self.gain_db + other.gain_db).clamp(-24.0, 24.0),
@@ -547,6 +546,7 @@ impl AudioEq {
     }
 }
 
+/// Paket style visual terpadu yang dapat ditempelkan ke node `Rona` apa pun.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RonaStyle {
     #[serde(default = "default_one")]
@@ -698,7 +698,7 @@ pub enum InputKind {
     Font,
     Vec2,
     Duration,
-    /// Daftar array objek dinamis (mis. daftar produk pada template koleksi Forma).
+    /// Daftar array objek dinamis untuk pengulangan berbasis data (`RepeatSpec`).
     List {
         #[serde(default)]
         item_fields: Vec<InputDef>,

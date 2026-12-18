@@ -1,4 +1,4 @@
-﻿use rona_core::{RonaPackage, RonaPlacement, RonaTarget};
+use rona_core::{RonaPackage, RonaPlacement, RonaTarget};
 use uuid::Uuid;
 
 use super::{build_element_package, build_reveal_layers, build_static_logo_package};
@@ -30,7 +30,7 @@ pub fn build() -> RonaPackage {
             14.0,
         ),
     );
-    pkg.manifest.targets = vec![RonaTarget::Reel];
+    pkg.manifest.targets = vec![RonaTarget::from_static("reel")];
     pkg
 }
 

@@ -1,4 +1,4 @@
-﻿#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio_player;
 mod components;
@@ -2486,10 +2486,10 @@ impl RonaApp {
             self.forma_workspace.delete_page(idx);
         }
         if actions.save_rona {
-            self.save_forma_project(false, vec![rona_core::RonaTarget::Forma]);
+            self.save_forma_project(false, vec![rona_core::RonaTarget::from_static("forma")]);
         }
         if actions.save_rona_as {
-            self.save_forma_project(true, vec![rona_core::RonaTarget::Forma]);
+            self.save_forma_project(true, vec![rona_core::RonaTarget::from_static("forma")]);
         }
         if actions.save_rona_universal {
             self.save_forma_project(true, Vec::new());
@@ -2766,11 +2766,11 @@ impl RonaApp {
                                     .map(|pkg| {
                                         pkg.manifest
                                             .targets
-                                            .contains(&rona_core::RonaTarget::Forma)
+                                            .contains(&rona_core::RonaTarget::from_static("forma"))
                                             && !pkg
                                                 .manifest
                                                 .targets
-                                                .contains(&rona_core::RonaTarget::Reel)
+                                                .contains(&rona_core::RonaTarget::from_static("reel"))
                                     })
                                     .unwrap_or(false);
                                 if is_forma {

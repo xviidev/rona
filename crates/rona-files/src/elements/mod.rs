@@ -285,7 +285,7 @@ pub(crate) fn build_static_logo_package(
     manifest.description = description.to_string();
     manifest.category = "Logo".to_string();
     manifest.tags = vec!["brand".to_string(), "logo".to_string()];
-    manifest.targets = vec![RonaTarget::Forma];
+    manifest.targets = vec![RonaTarget::from_static("forma")];
 
     RonaPackage {
         manifest,

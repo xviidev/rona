@@ -42,7 +42,7 @@ pub fn show(
         if tab == 0 {
             let brand_els: Vec<&RonaPackage> = elements
                 .iter()
-                .filter(|el| el.manifest.supports_target(RonaTarget::Forma) && is_brand_package(el))
+                .filter(|el| el.manifest.supports_target(&RonaTarget::from_static("forma")) && is_brand_package(el))
                 .collect();
             if brand_els.is_empty() {
                 empty_state(ui, avail_w, "Belum Ada Logo", None);

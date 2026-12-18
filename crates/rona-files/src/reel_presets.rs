@@ -160,7 +160,7 @@ fn build_pkg(
     pkg.manifest.category = category.to_string();
     pkg.manifest.canvas = canvas;
     pkg.manifest.duration = Some(duration);
-    pkg.manifest.targets = vec![RonaTarget::Reel];
+    pkg.manifest.targets = vec![RonaTarget::from_static("reel")];
     pkg.manifest.tags = vec!["reel-template".to_string()];
     pkg
 }

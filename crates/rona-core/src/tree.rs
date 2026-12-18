@@ -6,6 +6,11 @@ use crate::node::{MediaFit, RonaBody};
 use crate::style::{Bindable, InputDef, Paint, RonaStyle};
 
 /// Peran semantik sebuah node `Rona` di dalam ekosistem "Everything is Rona".
+///
+/// Perilaku evaluasi & render sebuah node ditentukan sepenuhnya oleh `body`, `layout`,
+/// `repeat`, `timing`, `style`, `audio`, dan `canvas`. `RonaKind` hanya menjadi petunjuk
+/// peran struktural/semantik, dengan `Group` (alias `"node"` / `"container"`) sebagai
+/// default kontainer universal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum RonaKind {
@@ -13,6 +18,7 @@ pub enum RonaKind {
     Page,
     Layer,
     #[default]
+    #[serde(alias = "node", alias = "container")]
     Group,
     Clip,
     Element,
@@ -22,6 +28,34 @@ pub enum RonaKind {
     Effect,
     Audio,
     Custom(String),
+}
+
+impl RonaKind {
+    /// Mengembalikan `true` jika peran ini adalah peran kontainer/dokumen struktural tingkat atas
+    /// yang tidak seharusnya ditimpa otomatis oleh `body.inferred_kind()`.
+    pub fn is_structural_role(&self) -> bool {
+        matches!(
+            self,
+            Self::Project | Self::Page | Self::Template | Self::Custom(_)
+        )
+    }
+
+    /// Mengembalikan `true` jika peran ini merepresentasikan grup/kontainer umum (`Group` atau `Layer` kosong).
+    pub fn is_container_role(&self) -> bool {
+        matches!(
+            self,
+            Self::Project | Self::Page | Self::Group | Self::Layer | Self::Template
+        )
+    }
+
+    /// Menghasilkan `RonaKind` kanonis yang selaras dengan `body` (melebur pemborosan `Layer` pada
+    /// kontainer `Empty` menjadi `Group`, sambil mempertahankan peran struktural dokumen).
+    pub fn canonical_for_body(&self, body: &RonaBody) -> Self {
+        if self.is_structural_role() {
+            return self.clone();
+        }
+        body.inferred_kind()
+    }
 }
 
 /// Latar belakang kanvas yang fleksibel: warna/gradien, gambar, video, atau pantulan sumber blur.
@@ -261,6 +295,8 @@ pub struct RonaPlacement {
     pub y_ratio: Option<f32>,
     #[serde(default)]
     pub width_ratio: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_ratio: Option<f32>,
 }
 
 fn default_one() -> f32 {
@@ -285,6 +321,32 @@ impl RonaPlacement {
             .map(|wr| (canvas_w * wr) / natural_w.max(1.0))
             .unwrap_or(1.0)
     }
+
+    /// Menghitung skala rasio tinggi dari `height_ratio` terhadap tinggi alami `natural_h`.
+    pub fn resolve_height_scale_in(&self, natural_h: f32, canvas_h: f32) -> f32 {
+        self.height_ratio
+            .map(|hr| (canvas_h * hr) / natural_h.max(1.0))
+            .unwrap_or(1.0)
+    }
+
+    /// Menyelesaikan ukuran kotak efektif `(width, height)` dari piksel eksplisit atau rasio kanvas.
+    pub fn resolve_size_in(
+        &self,
+        natural_w: f32,
+        natural_h: f32,
+        canvas_w: f32,
+        canvas_h: f32,
+    ) -> (f32, f32) {
+        let w = self
+            .width
+            .or_else(|| self.width_ratio.map(|wr| canvas_w * wr))
+            .unwrap_or(natural_w);
+        let h = self
+            .height
+            .or_else(|| self.height_ratio.map(|hr| canvas_h * hr))
+            .unwrap_or(natural_h);
+        (w, h)
+    }
 }
 
 impl Default for RonaPlacement {
@@ -305,6 +367,7 @@ impl Default for RonaPlacement {
             x_ratio: None,
             y_ratio: None,
             width_ratio: None,
+            height_ratio: None,
         }
     }
 }
@@ -319,7 +382,7 @@ pub enum LayoutDirection {
     Column,
 }
 
-/// Perataan anak di sumbu silang pada kontainer auto-layout.
+/// Perataan anak di sumbu silang (cross-axis) pada kontainer auto-layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum LayoutAlign {
@@ -329,7 +392,20 @@ pub enum LayoutAlign {
     End,
 }
 
-/// Spesifikasi tata letak otomatis (flex/stack) untuk kontainer `Rona` lintas aplikasi.
+/// Distribusi anak di sumbu utama (main-axis) pada kontainer auto-layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutJustify {
+    #[default]
+    Start,
+    Center,
+    End,
+    SpaceBetween,
+    SpaceAround,
+    SpaceEvenly,
+}
+
+/// Spesifikasi tata letak otomatis (flex/stack/wrap) untuk kontainer `Rona` lintas aplikasi.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct LayoutSpec {
     #[serde(default)]
@@ -337,17 +413,65 @@ pub struct LayoutSpec {
     #[serde(default)]
     pub align: LayoutAlign,
     #[serde(default)]
+    pub justify: LayoutJustify,
+    #[serde(default)]
     pub gap: f32,
     /// Padding `[top, right, bottom, left]` dalam piksel.
     #[serde(default)]
     pub padding: [f32; 4],
+    /// Jika `true` dan ukuran sumbu utama kontainer ditentukan (`placement.width`/`height`),
+    /// anak yang melebihi ruang otomatis melipat ke baris/kolom berikutnya.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub wrap: bool,
 }
 
-/// Unit inti universal di ekosistem Rona ("Everything is Rona").
-/// Project, Page, Layer, Clip, Text, Element, Template, Transition, dan Effect
-/// Spesifikasi pengulangan anak node berdasarkan array JSON pada `inputs[input_key]`
-/// (mis. daftar produk pada template koleksi Forma).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+impl LayoutSpec {
+    pub fn row(gap: f32) -> Self {
+        Self {
+            direction: LayoutDirection::Row,
+            gap,
+            ..Default::default()
+        }
+    }
+
+    pub fn column(gap: f32) -> Self {
+        Self {
+            direction: LayoutDirection::Column,
+            gap,
+            ..Default::default()
+        }
+    }
+
+    pub fn with_align(mut self, align: LayoutAlign) -> Self {
+        self.align = align;
+        self
+    }
+
+    pub fn with_justify(mut self, justify: LayoutJustify) -> Self {
+        self.justify = justify;
+        self
+    }
+
+    pub fn with_padding(mut self, padding: [f32; 4]) -> Self {
+        self.padding = padding;
+        self
+    }
+
+    pub fn with_wrap(mut self, wrap: bool) -> Self {
+        self.wrap = wrap;
+        self
+    }
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+/// Spesifikasi pengulangan anak node berdasarkan array JSON pada `inputs[input_key]`.
+///
+/// Mendukung pengulangan linear (`step_x`, `step_y`), grid (`columns > 0`), maupun
+/// komposisi langsung dengan auto-layout (`LayoutSpec`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct RepeatSpec {
     pub input_key: String,
     /// Batas maksimum item yang dirender (`0` = tanpa batas).
@@ -357,9 +481,40 @@ pub struct RepeatSpec {
     pub step_x: f32,
     #[serde(default)]
     pub step_y: f32,
+    /// Jumlah kolom grid (`0` = linear tanpa lipatan kolom; `> 0` = lipat setiap `columns` item).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub columns: usize,
 }
 
-/// semuanya direpresentasikan sebagai pohon `Rona` yang komposabel.
+impl RepeatSpec {
+    pub fn new(input_key: impl Into<String>) -> Self {
+        Self {
+            input_key: input_key.into(),
+            ..Default::default()
+        }
+    }
+
+    pub fn with_limit(mut self, limit: usize) -> Self {
+        self.limit = limit;
+        self
+    }
+
+    pub fn with_step(mut self, step_x: f32, step_y: f32) -> Self {
+        self.step_x = step_x;
+        self.step_y = step_y;
+        self
+    }
+
+    pub fn with_columns(mut self, columns: usize) -> Self {
+        self.columns = columns;
+        self
+    }
+}
+
+/// Unit inti universal di ekosistem Rona ("Everything is Rona").
+///
+/// Kontainer, kanvas, bentuk vektor, teks, gambar, video, audio, transisi, efek shader,
+/// maupun komponen parametrik semuanya direpresentasikan sebagai pohon `Rona` yang komposabel.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Rona {
     pub id: Uuid,
@@ -429,6 +584,47 @@ impl Rona {
             children: Vec::new(),
             extra: HashMap::new(),
         }
+    }
+
+    /// Membangun node `Rona` dengan `RonaKind` yang diturunkan otomatis dari `body`
+    /// (`Empty` -> `Group`, `Text` -> `Text`, `Video` -> `Clip`, `Audio` -> `Audio`, dst.).
+    pub fn from_body(name: impl Into<String>, body: RonaBody) -> Self {
+        let kind = body.inferred_kind();
+        Self::new(kind, name, body)
+    }
+
+    /// Membangun kontainer/grup murni (`RonaKind::Group` + `RonaBody::Empty`).
+    pub fn group(name: impl Into<String>) -> Self {
+        Self::new(RonaKind::Group, name, RonaBody::Empty)
+    }
+
+    /// Membangun root dokumen berkanvas (`RonaKind::Project` + `CanvasSpec`).
+    pub fn canvas_root(name: impl Into<String>, width: u32, height: u32, fps: u32) -> Self {
+        Self::new(RonaKind::Project, name, RonaBody::Empty).with_canvas(CanvasSpec {
+            width: width.max(1),
+            height: height.max(1),
+            fps: fps.max(1),
+            background: None,
+        })
+    }
+
+    /// Mengembalikan peran semantik kanonis node ini yang diselaraskan dengan `self.body`.
+    pub fn effective_kind(&self) -> RonaKind {
+        self.kind.canonical_for_body(&self.body)
+    }
+
+    /// Menormalisasi `self.kind` pada node ini dan seluruh keturunannya agar selaras dengan `body`
+    /// (mis. melebur `Layer` ber-body `Empty` menjadi `Group`, sambil mempertahankan `Project`/`Page`/`Template`).
+    pub fn normalize_kinds(&mut self) {
+        self.kind = self.effective_kind();
+        for child in &mut self.children {
+            child.normalize_kinds();
+        }
+    }
+
+    pub fn with_audio(mut self, audio: RonaAudio) -> Self {
+        self.audio = audio;
+        self
     }
 
     pub fn with_repeat(mut self, repeat: RepeatSpec) -> Self {

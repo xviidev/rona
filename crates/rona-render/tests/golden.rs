@@ -1093,6 +1093,7 @@ fn golden_11_nested_layout_row_in_column() {
             align: LayoutAlign::Center,
             gap: 10.0,
             padding: [6.0; 4],
+            ..Default::default()
         })
         .with_child(chip("A1", "#EF476FFF", 52.0, 44.0))
         .with_child(chip("A2", "#FFD166FF", 52.0, 44.0))
@@ -1104,6 +1105,7 @@ fn golden_11_nested_layout_row_in_column() {
             align: LayoutAlign::Center,
             gap: 12.0,
             padding: [6.0; 4],
+            ..Default::default()
         })
         .with_child(chip("B1", "#118AB2FF", 82.0, 52.0))
         .with_child(chip("B2", "#9B5DE5FF", 82.0, 52.0));
@@ -1114,6 +1116,7 @@ fn golden_11_nested_layout_row_in_column() {
             align: LayoutAlign::Center,
             gap: 16.0,
             padding: [12.0; 4],
+            ..Default::default()
         })
         .with_child(row_top)
         .with_child(row_bottom);

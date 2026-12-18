@@ -1,10 +1,19 @@
+pub mod app;
 pub mod elements;
 pub mod forma_presets;
 pub mod reel_presets;
+pub mod presets;
 pub mod subtitle_presets;
+pub mod targets;
 pub mod text_presets;
 pub mod transitions;
 pub mod user_templates;
+pub use app::{
+    resolve_app_asset, validate_app_package, validate_app_request, AppDisplayMode, AppIpcError,
+    AppIpcRequest, AppIpcResponse, AppPermission, AppSpec, AppWindowSpec, APP_MANIFEST_KEY,
+    DEFAULT_APP_ENTRY, RONA_BRIDGE_SHIM_JS,
+};
+pub use presets::{ColorPaletteSpec, CANVAS_PRESETS, COLOR_PALETTES, DEFAULT_FONT_FAMILIES};
 pub use user_templates::{
     build_clip_template_package, delete_user_template, load_user_templates,
     load_user_templates_in, save_reel_project_template, save_user_template, save_user_template_in,
@@ -79,7 +88,7 @@ mod builtin_logo_tests {
         let reel_logos: Vec<&RonaPackage> = pkgs
             .iter()
             .filter(|p| {
-                p.manifest.supports_target(RonaTarget::Reel)
+                p.manifest.supports_target(&RonaTarget::from_static("reel"))
                     && p.manifest.tags.iter().any(|t| t == "brand")
             })
             .collect();
@@ -90,7 +99,7 @@ mod builtin_logo_tests {
         let forma_logos: Vec<&RonaPackage> = pkgs
             .iter()
             .filter(|p| {
-                p.manifest.supports_target(RonaTarget::Forma)
+                p.manifest.supports_target(&RonaTarget::from_static("forma"))
                     && p.manifest.tags.iter().any(|t| t == "brand")
             })
             .collect();

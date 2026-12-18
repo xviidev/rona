@@ -822,6 +822,43 @@ impl Default for RonaBody {
     }
 }
 
+impl RonaBody {
+    /// Menurunkan peran semantik (`RonaKind`) kanonis dari jenis muatan `RonaBody` ini,
+    /// sehingga pemanggil tidak perlu menebak antara `Group`, `Layer`, `Element`, `Clip`, atau `Effect`.
+    pub fn inferred_kind(&self) -> crate::RonaKind {
+        match self {
+            Self::Empty => crate::RonaKind::Group,
+            Self::Text(_) => crate::RonaKind::Text,
+            Self::Audio { .. } => crate::RonaKind::Audio,
+            Self::Video { .. } => crate::RonaKind::Clip,
+            Self::Transition { .. } => crate::RonaKind::Transition,
+            Self::Adjustment | Self::ShaderEffect { .. } => crate::RonaKind::Effect,
+            Self::Rect { .. }
+            | Self::Circle { .. }
+            | Self::Ellipse { .. }
+            | Self::Polygon { .. }
+            | Self::Line { .. }
+            | Self::Path { .. }
+            | Self::Image { .. }
+            | Self::ComponentRef { .. }
+            | Self::Custom { .. } => crate::RonaKind::Element,
+        }
+    }
+
+    /// Mengembalikan `true` jika body ini merupakan muatan visual yang menghasilkan gambar/piksel.
+    pub fn is_visual(&self) -> bool {
+        !matches!(self, Self::Empty | Self::Audio { .. })
+    }
+
+    /// Mengembalikan `true` jika body ini membawa aliran waktu media (video, audio, atau transisi).
+    pub fn is_temporal_media(&self) -> bool {
+        matches!(
+            self,
+            Self::Video { .. } | Self::Audio { .. } | Self::Transition { .. }
+        )
+    }
+}
+
 fn default_one() -> f32 {
     1.0
 }

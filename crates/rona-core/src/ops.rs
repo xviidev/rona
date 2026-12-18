@@ -2,7 +2,7 @@
 //!
 //! Digunakan bersama oleh evaluator skrip (`crate::script`), tool AI/MCP (`rona-mcp`),
 //! maupun helper tingkat tinggi lainnya agar pembuatan node, patching properti datar/nested,
-//! penempatan otomatis ke track Reel / halaman Forma, serta penghapusan node selalu konsisten.
+//! penempatan otomatis ke slot kontainer (netral-tool), serta penghapusan node selalu konsisten.
 
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -54,6 +54,30 @@ pub fn apply_flat_shortcuts(node: &mut Rona, props: &Map<String, Value>) {
     }
     if let Some(v) = props.get("y").and_then(Value::as_f64) {
         node.placement.y = v as f32;
+    }
+    if let Some(v) = props.get("x_ratio").and_then(Value::as_f64) {
+        node.placement.x_ratio = Some(v as f32);
+    }
+    if let Some(v) = props.get("y_ratio").and_then(Value::as_f64) {
+        node.placement.y_ratio = Some(v as f32);
+    }
+    if let Some(v) = props.get("width_ratio").and_then(Value::as_f64) {
+        node.placement.width_ratio = Some((v as f32).max(0.0));
+    }
+    if let Some(v) = props.get("height_ratio").and_then(Value::as_f64) {
+        node.placement.height_ratio = Some((v as f32).max(0.0));
+    }
+    if let Some(v) = props.get("skew_x").and_then(Value::as_f64) {
+        node.placement.skew_x = v as f32;
+    }
+    if let Some(v) = props.get("skew_y").and_then(Value::as_f64) {
+        node.placement.skew_y = v as f32;
+    }
+    if let Some(v) = props.get("anchor_x").and_then(Value::as_f64) {
+        node.placement.anchor_x = v as f32;
+    }
+    if let Some(v) = props.get("anchor_y").and_then(Value::as_f64) {
+        node.placement.anchor_y = v as f32;
     }
     if let Some(v) = props.get("scale_x").and_then(Value::as_f64) {
         node.placement.scale_x = v as f32;
@@ -337,7 +361,7 @@ pub fn create_node(
     props: &Map<String, Value>,
 ) -> Result<Rona, String> {
     let mut base = Rona::new(
-        RonaKind::Layer,
+        RonaKind::Group,
         props
             .get("name")
             .and_then(Value::as_str)
@@ -497,6 +521,9 @@ pub fn create_node(
     let mut node = serde_json::from_value::<Rona>(base_json)
         .map_err(|e| format!("Skema node tidak valid: {e}"))?;
     apply_flat_shortcuts(&mut node, props);
+    if !props.contains_key("kind") {
+        node.kind = node.body.inferred_kind();
+    }
     Ok(node)
 }
 
@@ -562,11 +589,43 @@ fn assign_auto_z_index(siblings: &[Rona], node: &mut Rona) {
     }
 }
 
-/// Memasukkan node ke pohon `root` menggunakan aturan penempatan satu pintu:
+/// Kunci `Rona.extra` yang menandai sebuah kontainer sebagai *slot* penempatan otomatis.
+pub const SLOT_KEY: &str = "slot";
+/// Alias kompatibilitas untuk dokumen lama sebelum `slot` diperkenalkan.
+const LEGACY_SLOT_KEY: &str = "track_kind";
+/// Nilai slot khusus: kontainer utama yang menerima node umum tanpa slot spesifik.
+pub const SLOT_DEFAULT: &str = "default";
+
+/// Mengembalikan nama slot kontainer jika dideklarasikan (`extra["slot"]`, alias `extra["track_kind"]`,
+/// atau kontainer `RonaKind::Page` sebagai `SLOT_DEFAULT`).
+pub fn slot_of(node: &Rona) -> Option<&str> {
+    node.extra
+        .get(SLOT_KEY)
+        .or_else(|| node.extra.get(LEGACY_SLOT_KEY))
+        .and_then(Value::as_str)
+        .or(if node.kind == RonaKind::Page {
+            Some(SLOT_DEFAULT)
+        } else {
+            None
+        })
+}
+
+/// Menentukan nama slot standar berdasarkan jenis muatan `RonaBody`.
+pub fn slot_for_body(body: &RonaBody) -> &'static str {
+    match body {
+        RonaBody::Audio { .. } => "audio",
+        RonaBody::Video { .. } => "video",
+        RonaBody::Adjustment | RonaBody::ShaderEffect { .. } => "adjustment",
+        _ => "text",
+    }
+}
+
+/// Memasukkan node ke pohon `root` secara netral-aplikasi:
 /// - Jika `parent_key` diberikan: masuk ke parent tersebut (fallback ke `root` bila tidak ditemukan).
-/// - Jika `parent_key` `None`: otomatis mendeteksi proyek Reel (track `audio`/`video`/`adjustment`/`text`
-///   + durasi default), halaman pertama proyek Forma (`RonaKind::Page`), atau langsung ke `root`,
-///   dengan perhitungan `z_index` otomatis.
+/// - Jika `parent_key` `None` dan anak `root` mendeklarasikan slot media (`audio`/`video`/`adjustment`/`text`):
+///   diarahkan ke slot yang sesuai dengan `node.body` (+ durasi default bila belum diisi).
+/// - Jika `parent_key` `None` dan terdapat anak ber-slot `default`: masuk ke kontainer `default` pertama.
+/// - Selain itu: langsung ditambahkan ke `root` dengan perhitungan `z_index` otomatis.
 pub fn insert_node(root: &mut Rona, mut node: Rona, parent_key: Option<&str>) -> Uuid {
     let inserted_id = node.id;
 
@@ -579,19 +638,19 @@ pub fn insert_node(root: &mut Rona, mut node: Rona, parent_key: Option<&str>) ->
         return inserted_id;
     }
 
-    let is_reel_project = root
+    let is_media_slotted = root
         .children
         .iter()
-        .any(|c| c.extra.contains_key("track_kind"));
-    let forma_page_idx = if !is_reel_project && root.kind == RonaKind::Project {
+        .any(|c| matches!(slot_of(c), Some(s) if s != SLOT_DEFAULT));
+    let default_slot_idx = if !is_media_slotted && root.kind == RonaKind::Project {
         root.children
             .iter()
-            .position(|c| c.kind == RonaKind::Page)
+            .position(|c| slot_of(c) == Some(SLOT_DEFAULT))
     } else {
         None
     };
 
-    if is_reel_project && !node.extra.contains_key("track_kind") {
+    if is_media_slotted && slot_of(&node).is_none() {
         let default_clip_dur = root
             .timing
             .duration
@@ -601,35 +660,24 @@ pub fn insert_node(root: &mut Rona, mut node: Rona, parent_key: Option<&str>) ->
         if node.timing.duration.is_none() {
             node.timing.duration = Some(default_clip_dur);
         }
-        let wanted_track = match &node.body {
-            RonaBody::Audio { .. } => "audio",
-            RonaBody::Video { .. } => "video",
-            RonaBody::Adjustment | RonaBody::ShaderEffect { .. } => "adjustment",
-            _ => "text",
-        };
+        let wanted_slot = slot_for_body(&node.body);
         let target_idx = root
             .children
             .iter()
-            .position(|c| {
-                c.extra.get("track_kind").and_then(Value::as_str) == Some(wanted_track)
-            })
-            .or_else(|| {
-                root.children
-                    .iter()
-                    .position(|c| c.extra.get("track_kind").and_then(Value::as_str) == Some("text"))
-            })
+            .position(|c| slot_of(c) == Some(wanted_slot))
+            .or_else(|| root.children.iter().position(|c| slot_of(c) == Some("text")))
             .unwrap_or(0);
-        if let Some(track) = root.children.get_mut(target_idx) {
-            assign_auto_z_index(&track.children, &mut node);
-            track.children.push(node);
+        if let Some(slot_node) = root.children.get_mut(target_idx) {
+            assign_auto_z_index(&slot_node.children, &mut node);
+            slot_node.children.push(node);
         } else {
             root.children.push(node);
         }
-    } else if let Some(p_idx) = forma_page_idx {
-        if node.kind != RonaKind::Page {
-            if let Some(page) = root.children.get_mut(p_idx) {
-                assign_auto_z_index(&page.children, &mut node);
-                page.children.push(node);
+    } else if let Some(p_idx) = default_slot_idx {
+        if slot_of(&node).is_none() {
+            if let Some(container) = root.children.get_mut(p_idx) {
+                assign_auto_z_index(&container.children, &mut node);
+                container.children.push(node);
             }
         } else {
             root.children.push(node);
@@ -740,39 +788,39 @@ mod tests {
     }
 
     #[test]
-    fn insert_and_remove_route_to_reel_track_and_forma_page() {
-        // Reel routing
-        let mut reel = Rona::new(RonaKind::Project, "ReelProj", RonaBody::Empty);
-        let mut text_track = Rona::new(RonaKind::Layer, "Text 1", RonaBody::Empty);
-        text_track
+    fn insert_and_remove_route_to_container_slots_and_legacy_aliases() {
+        // Media-slotted container routing (`extra["slot"]` + legacy `track_kind`)
+        let mut slotted_doc = Rona::new(RonaKind::Project, "VideoDoc", RonaBody::Empty);
+        let mut text_slot = Rona::new(RonaKind::Group, "Overlay Slot", RonaBody::Empty);
+        text_slot
             .extra
-            .insert("track_kind".into(), Value::String("text".into()));
-        reel.children.push(text_track);
+            .insert(SLOT_KEY.into(), Value::String("text".into()));
+        slotted_doc.children.push(text_slot);
 
         let title = create_node(
             Some("text"),
             json!({ "name": "Judul", "text": "Halo" }).as_object().unwrap(),
         )
         .unwrap();
-        insert_node(&mut reel, title, None);
-        assert_eq!(reel.children[0].children.len(), 1);
-        assert_eq!(reel.children[0].children[0].name, "Judul");
-        assert!(remove_node_by_key(&mut reel, "Judul"));
-        assert!(reel.children[0].children.is_empty());
+        insert_node(&mut slotted_doc, title, None);
+        assert_eq!(slotted_doc.children[0].children.len(), 1);
+        assert_eq!(slotted_doc.children[0].children[0].name, "Judul");
+        assert!(remove_node_by_key(&mut slotted_doc, "Judul"));
+        assert!(slotted_doc.children[0].children.is_empty());
 
-        // Forma routing
-        let mut forma = Rona::new(RonaKind::Project, "FormaProj", RonaBody::Empty);
-        forma
+        // Default-slot container routing (`Page` or `extra["slot"] = "default"`)
+        let mut paged_doc = Rona::new(RonaKind::Project, "PagedDoc", RonaBody::Empty);
+        paged_doc
             .children
-            .push(crate::helpers::new_page("Page 1", 1080, 1080, "#000000"));
+            .push(crate::helpers::new_page("Canvas 1", 1080, 1080, "#000000"));
         let box_node = create_node(
             Some("rect"),
             json!({ "name": "Box1" }).as_object().unwrap(),
         )
         .unwrap();
-        insert_node(&mut forma, box_node, None);
-        assert_eq!(forma.children[0].children.len(), 1);
-        assert_eq!(forma.children[0].children[0].name, "Box1");
+        insert_node(&mut paged_doc, box_node, None);
+        assert_eq!(paged_doc.children[0].children.len(), 1);
+        assert_eq!(paged_doc.children[0].children[0].name, "Box1");
     }
 
     #[test]

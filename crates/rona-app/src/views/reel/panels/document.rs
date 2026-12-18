@@ -10,7 +10,7 @@ use crate::components::typography::font_family_picker;
 use crate::state::{ReelActions, ReelUiState};
 use crate::theme;
 use egui::{CornerRadius, Margin, RichText, Stroke, Vec2};
-use rona_core::CANVAS_PRESETS;
+use rona_files::CANVAS_PRESETS;
 use rona_reel::ReelWorkspace;
 
 fn show_template_inputs_body(

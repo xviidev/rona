@@ -137,7 +137,7 @@ pub fn show(
                 let forma_elements: Vec<&RonaPackage> = elements
                     .iter()
                     .filter(|el| {
-                        el.manifest.supports_target(RonaTarget::Forma)
+                        el.manifest.supports_target(&RonaTarget::from_static("forma"))
                             && !is_brand_package(el)
                             && (q.is_empty()
                                 || el.manifest.name.to_ascii_lowercase().contains(&q)

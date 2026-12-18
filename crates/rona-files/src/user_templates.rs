@@ -88,7 +88,7 @@ pub fn build_clip_template_package(
 
     let mut pkg = RonaPackage::new(root);
     pkg.manifest.name = name_str;
-    pkg.manifest.targets = vec![RonaTarget::Reel];
+    pkg.manifest.targets = vec![RonaTarget::from_static("reel")];
     pkg.manifest.duration = clip.timing.duration;
     pkg.manifest.tags = vec!["user-template".to_string(), category.tag().to_string()];
     pkg
@@ -223,7 +223,7 @@ pub fn save_reel_project_template(
     }
     let mut pkg = RonaPackage::new(save_root);
     pkg.manifest.name = final_name.to_string();
-    pkg.manifest.targets = vec![RonaTarget::Reel];
+    pkg.manifest.targets = vec![RonaTarget::from_static("reel")];
     pkg.manifest.duration = root.timing.duration;
     if let Some(ref c) = root.canvas {
         pkg.manifest.canvas = c.clone();

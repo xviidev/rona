@@ -193,7 +193,7 @@ fn make_text_template(
     let mut manifest = RonaManifest::from_root(&root);
     manifest.description = description.to_string();
     manifest.category = "Text".to_string();
-    manifest.targets = vec![RonaTarget::Reel];
+    manifest.targets = vec![RonaTarget::from_static("reel")];
 
     RonaPackage {
         manifest,
@@ -347,7 +347,7 @@ fn make_forma_text_preset(
     let mut manifest = RonaManifest::from_root(&root);
     manifest.description = description.to_string();
     manifest.category = "Text".to_string();
-    manifest.targets = vec![RonaTarget::Forma];
+    manifest.targets = vec![RonaTarget::from_static("forma")];
 
     RonaPackage {
         manifest,

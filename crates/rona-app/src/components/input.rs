@@ -1215,7 +1215,7 @@ pub fn rich_text_spans_editor(
                                                 }
                                             };
 
-                                        for pal in rona_core::COLOR_PALETTES {
+                                        for pal in rona_files::COLOR_PALETTES {
                                             add_theme_color(ui, pal.label, pal.accent);
                                         }
                                         add_theme_color(ui, "Putih", "#FFFFFF");

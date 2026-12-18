@@ -22,15 +22,41 @@ pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 /// Key internal pada `Rona.extra` untuk menyimpan override manifest hasil `rona.package.set({...})`.
 pub const SCRIPT_PACKAGE_MANIFEST_KEY: &str = "__rona_package_manifest";
 
-/// Aplikasi / tool tujuan yang dapat menggunakan paket `.rona`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum RonaTarget {
-    Reel,
-    Forma,
-    App,
+/// Tag tujuan (aplikasi / tool) yang dapat memakai paket `.rona`.
+///
+/// Core tidak mengenal nama tool apa pun: tag adalah string terbuka (selalu huruf kecil)
+/// yang dimaknai sepenuhnya oleh pemanggil.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RonaTarget(std::borrow::Cow<'static, str>);
+
+impl RonaTarget {
+    /// Konstruktor `const` untuk tag statis (harus sudah huruf kecil).
+    pub const fn from_static(tag: &'static str) -> Self {
+        Self(std::borrow::Cow::Borrowed(tag))
+    }
+
+    /// Membuat tag dari string apa pun (dinormalisasi ke huruf kecil + trim).
+    pub fn new(tag: impl AsRef<str>) -> Self {
+        Self(std::borrow::Cow::Owned(tag.as_ref().trim().to_ascii_lowercase()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
+impl std::fmt::Display for RonaTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<&str> for RonaTarget {
+    fn from(s: &str) -> Self {
+        Self::new(s)
+    }
+}
 /// Metadata tingkat paket untuk file `.rona` (Rona File).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RonaManifest {
@@ -55,9 +81,9 @@ pub struct RonaManifest {
     pub canvas: CanvasSpec,
     #[serde(default)]
     pub duration: Option<f64>,
-    /// Spesifikasi khusus untuk paket `.rona` bertipe `App` (bundel web + izin capability).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub app: Option<crate::app::AppSpec>,
+    /// Ekstensi bebas (`app`, dll.) yang dimiliki crate tool; core hanya menyimpannya apa adanya.
+    #[serde(default, flatten, skip_serializing_if = "HashMap::is_empty")]
+    pub extensions: HashMap<String, serde_json::Value>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -81,7 +107,7 @@ impl RonaManifest {
             targets: Vec::new(),
             canvas: root.canvas.clone().unwrap_or_default(),
             duration: root.timing.duration.or_else(|| root.effective_duration()),
-            app: None,
+            extensions: HashMap::new(),
             created_at: now,
             updated_at: now,
         };
@@ -108,12 +134,7 @@ impl RonaManifest {
                 manifest.targets = arr
                     .iter()
                     .filter_map(|v| v.as_str())
-                    .filter_map(|s| match s.to_ascii_lowercase().as_str() {
-                        "reel" => Some(RonaTarget::Reel),
-                        "forma" => Some(RonaTarget::Forma),
-                        "app" => Some(RonaTarget::App),
-                        _ => None,
-                    })
+                    .map(RonaTarget::new)
                     .collect();
             }
             if let Some(k_val) = obj.get("kind") {
@@ -127,8 +148,8 @@ impl RonaManifest {
 
     /// Memeriksa apakah paket ini ditujukan untuk `target`.
     /// Jika `targets` kosong, paket dianggap universal (berlaku untuk semua tujuan).
-    pub fn supports_target(&self, target: RonaTarget) -> bool {
-        self.targets.is_empty() || self.targets.contains(&target)
+    pub fn supports_target(&self, target: &RonaTarget) -> bool {
+        self.targets.is_empty() || self.targets.contains(target)
     }
 
     pub fn with_targets(mut self, targets: impl IntoIterator<Item = RonaTarget>) -> Self {
@@ -136,8 +157,15 @@ impl RonaManifest {
         self
     }
 
-    pub fn with_app(mut self, app: crate::app::AppSpec) -> Self {
-        self.app = Some(app);
+    /// Membaca ekstensi bertipe dari manifest.
+    pub fn extension<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<T> {
+        self.extensions
+            .get(key)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+    }
+
+    pub fn with_extension(mut self, key: impl Into<String>, value: serde_json::Value) -> Self {
+        self.extensions.insert(key.into(), value);
         self
     }
 }
@@ -562,7 +590,7 @@ mod tests {
             RonaBody::Text(crate::TextDoc::plain("Halo {{nama}}")),
         );
         let mut pkg = RonaPackage::new(root);
-        pkg.manifest.targets = vec![RonaTarget::Forma, RonaTarget::Reel];
+        pkg.manifest.targets = vec![RonaTarget::from_static("forma"), RonaTarget::from_static("reel")];
         pkg.assets
             .insert("fonts/inter.ttf".to_string(), b"font-bytes".to_vec());
         pkg.thumbnail_png = Some(vec![0x89, b'P', b'N', b'G']);

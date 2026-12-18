@@ -1458,10 +1458,10 @@ impl RonaApp {
                 self.render_current_frame(ctx, cur_t);
             }
             ReelCommand::SaveProjectRona => {
-                self.save_reel_project(false, vec![rona_core::RonaTarget::Reel]);
+                self.save_reel_project(false, vec![rona_core::RonaTarget::from_static("reel")]);
             }
             ReelCommand::SaveProjectRonaAs => {
-                self.save_reel_project(true, vec![rona_core::RonaTarget::Reel]);
+                self.save_reel_project(true, vec![rona_core::RonaTarget::from_static("reel")]);
             }
             ReelCommand::SaveProjectRonaUniversal => {
                 self.save_reel_project(true, Vec::new());

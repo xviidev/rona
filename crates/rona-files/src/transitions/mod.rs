@@ -1,4 +1,4 @@
-﻿use rona_core::{
+use rona_core::{
     EasingKind, Rona, RonaBody, RonaKind, RonaManifest, RonaPackage, RonaTarget, RonaTiming,
     TransitionKind,
 };
@@ -48,7 +48,7 @@ fn make_transition(
     let mut manifest = RonaManifest::from_root(&root);
     manifest.description = description.to_string();
     manifest.category = "Transition".to_string();
-    manifest.targets = vec![RonaTarget::Reel];
+    manifest.targets = vec![RonaTarget::from_static("reel")];
 
     RonaPackage {
         manifest,

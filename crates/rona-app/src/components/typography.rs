@@ -1,6 +1,7 @@
 use crate::theme;
 use egui::{Color32, ColorImage, CornerRadius, RichText, TextureHandle, TextureOptions, Vec2};
-use rona_core::{FontSpec, TextAlign, DEFAULT_FONT_FAMILIES};
+use rona_core::{FontSpec, TextAlign};
+use rona_files::DEFAULT_FONT_FAMILIES;
 use rona_render::{FontRegistry, TextStyleSpec};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};

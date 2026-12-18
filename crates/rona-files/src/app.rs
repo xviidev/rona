@@ -1,4 +1,4 @@
-//! Spesifikasi paket **Rona App** (`RonaTarget::App`) dan kontrak bridge IPC lintas platform.
+//! Spesifikasi paket **Rona App** (target `app`) dan kontrak bridge IPC lintas platform.
 //!
 //! Modul ini 100% pure Rust tanpa dependensi webview/OS agar dapat digunakan bersama oleh:
 //! - Desktop (`wry` di `rona-app`)
@@ -11,7 +11,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{RonaError, RonaPackage};
+use rona_core::{RonaError, RonaManifest, RonaPackage};
+
+/// Kunci ekstensi manifest tempat `AppSpec` disimpan.
+pub const APP_MANIFEST_KEY: &str = "app";
 
 /// Path entry HTML default di dalam `RonaPackage.assets`.
 pub const DEFAULT_APP_ENTRY: &str = "app/index.html";
@@ -169,6 +172,19 @@ impl AppSpec {
         Self::default()
     }
 
+    /// Membaca `AppSpec` dari ekstensi manifest (`None` jika tidak ada / tidak valid).
+    pub fn from_manifest(manifest: &RonaManifest) -> Option<Self> {
+        manifest.extension(APP_MANIFEST_KEY)
+    }
+
+    /// Menyimpan spec ini ke ekstensi manifest (core tidak mengenal bentuknya).
+    pub fn into_manifest(self, manifest: RonaManifest) -> RonaManifest {
+        match serde_json::to_value(&self) {
+            Ok(v) => manifest.with_extension(APP_MANIFEST_KEY, v),
+            Err(_) => manifest,
+        }
+    }
+
     pub fn with_entry(mut self, entry: impl Into<String>) -> Self {
         self.entry = entry.into();
         self
@@ -299,8 +315,8 @@ pub fn validate_app_request(
 }
 
 /// Memvalidasi kelengkapan paket `.rona` bertipe `App` (manifest `app` ada & file `entry` tersedia).
-pub fn validate_app_package(pkg: &RonaPackage) -> Result<&AppSpec, RonaError> {
-    let spec = pkg.manifest.app.as_ref().ok_or_else(|| {
+pub fn validate_app_package(pkg: &RonaPackage) -> Result<AppSpec, RonaError> {
+    let spec = AppSpec::from_manifest(&pkg.manifest).ok_or_else(|| {
         RonaError::InvalidPackage("Manifest paket tidak memiliki bagian 'app'".to_string())
     })?;
     let entry = normalize_rel_path(&spec.entry).ok_or_else(|| {
@@ -437,21 +453,18 @@ pub const RONA_BRIDGE_SHIM_JS: &str = r#"(function () {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Rona, RonaBody, RonaKind, RonaTarget};
+    use crate::targets;
+    use rona_core::{Rona, RonaBody, RonaKind};
     use serde_json::json;
 
     #[test]
     fn test_app_package_validation_and_asset_resolution() {
         let root = Rona::new(RonaKind::Project, "Relay", RonaBody::Empty);
         let mut pkg = RonaPackage::new(root);
-        pkg.manifest = pkg
-            .manifest
-            .with_targets([RonaTarget::App])
-            .with_app(
-                AppSpec::new()
-                    .with_entry("app/index.html")
-                    .with_permissions([AppPermission::LocalNetwork, AppPermission::Clipboard]),
-            );
+        pkg.manifest = AppSpec::new()
+            .with_entry("app/index.html")
+            .with_permissions([AppPermission::LocalNetwork, AppPermission::Clipboard])
+            .into_manifest(pkg.manifest.with_targets([targets::APP]));
         pkg.assets.insert(
             "app/index.html".to_string(),
             b"<!doctype html><h1>Relay</h1>".to_vec(),
@@ -462,7 +475,8 @@ mod tests {
         );
 
         let spec = validate_app_package(&pkg).expect("valid app package");
-        assert!(pkg.manifest.supports_target(RonaTarget::App));
+        let spec = &spec;
+        assert!(pkg.manifest.supports_target(&targets::APP));
 
         let (html, mime) = resolve_app_asset(&pkg, spec, "/").expect("entry html");
         assert_eq!(mime, "text/html; charset=utf-8");

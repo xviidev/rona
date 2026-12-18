@@ -63,7 +63,7 @@ pub fn show(
                     .elements
                     .iter()
                     .filter(|el| {
-                        el.manifest.supports_target(RonaTarget::Reel)
+                        el.manifest.supports_target(&RonaTarget::from_static("reel"))
                             && !is_brand_package(el)
                             && (q.is_empty()
                                 || el.manifest.name.to_ascii_lowercase().contains(&q)

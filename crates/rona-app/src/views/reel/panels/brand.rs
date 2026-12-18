@@ -6,7 +6,8 @@ use crate::state::{ReelActions, ReelUiState};
 use crate::theme;
 use crate::views::forma::panels::brand::is_brand_package;
 use egui::{Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
-use rona_core::{CanvasBackground, RonaPackage, RonaTarget, COLOR_PALETTES};
+use rona_core::{CanvasBackground, RonaPackage, RonaTarget};
+use rona_files::COLOR_PALETTES;
 use rona_reel::ReelWorkspace;
 
 pub fn show(
@@ -36,7 +37,7 @@ pub fn show(
             let brand_els: Vec<&RonaPackage> = ui_state
                 .elements
                 .iter()
-                .filter(|el| el.manifest.supports_target(RonaTarget::Reel) && is_brand_package(el))
+                .filter(|el| el.manifest.supports_target(&RonaTarget::from_static("reel")) && is_brand_package(el))
                 .collect();
             if brand_els.is_empty() {
                 empty_state(ui, avail_w, "Belum Ada Logo", None);

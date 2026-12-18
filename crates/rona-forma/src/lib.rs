@@ -1,13 +1,13 @@
-﻿pub mod import;
+pub mod import;
 pub use import::svg_to_rona;
 pub use rona_core::{
     group_local_bounds, new_circle_layer, new_element_layer, new_image_layer, new_page,
     new_polygon_layer, new_rect_layer, new_text_layer, node_bounds as layer_bounds,
     node_fill_hex as layer_fill_hex,
     node_stroke as layer_stroke, page_spec, set_node_fill_hex as set_layer_fill_hex,
-    set_node_stroke as set_layer_stroke, ColorPaletteSpec, InputDef, InputKind, TextDoc, TextSpan,
-    CANVAS_PRESETS, COLOR_PALETTES,
+    set_node_stroke as set_layer_stroke, InputDef, InputKind, TextDoc, TextSpan,
 };
+pub use rona_files::{ColorPaletteSpec, CANVAS_PRESETS, COLOR_PALETTES};
 pub use rona_files::forma_presets::{builtin_forma_templates, FORMA_TEMPLATE_CATEGORIES};
 pub use rona_render::page_to_svg;
 use rona_core::{
@@ -1180,7 +1180,7 @@ impl FormaWorkspace {
     }
 
     pub fn save_rona(&self, path: &Path) -> Result<(), RonaError> {
-        self.save_rona_with_targets(path, vec![RonaTarget::Forma])
+        self.save_rona_with_targets(path, vec![RonaTarget::from_static("forma")])
             .map(|_| ())
     }
 

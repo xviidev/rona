@@ -330,7 +330,7 @@ fn finish_template(
     let mut manifest = RonaManifest::from_root(&root);
     manifest.category = category.to_string();
     manifest.description = description.to_string();
-    manifest.targets = vec![RonaTarget::Forma];
+    manifest.targets = vec![RonaTarget::from_static("forma")];
 
     RonaPackage {
         manifest,
@@ -1448,6 +1448,7 @@ fn tpl_collection_look() -> RonaPackage {
             limit: 4,
             step_x: 0.0,
             step_y: 176.0,
+            ..Default::default()
         })
         .with_child(image_slot_at("Foto Produk Item", "item.image", 604.0, 432.0, 144.0, 160.0))
         .with_child(with_text_fit(
