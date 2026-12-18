@@ -1,0 +1,435 @@
+//! Evaluasi rekursif tree `Node` menjadi `RenderItem` dan `AudioMixItem`.
+
+use std::collections::{HashMap, HashSet};
+
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::anim::{eval_speed_at, integrate_speed_curve, prop};
+use crate::content::{Content, ShapeGeometry};
+use crate::primitives::Vec2;
+use crate::scene::{Node, Scene};
+use crate::script_runtime::{ScriptEvalContext, ScriptRuntime};
+
+use super::geometry::Rect2D;
+use super::layout::{compute_hybrid_layout, compute_world_bounds, default_content_size};
+use super::matrix::Mat2D;
+use super::resolve::{
+    eval_audio_fade, resolve_effect, resolve_shape, resolve_style, resolve_text_doc,
+    resolve_transition, sanitize_f32, sanitize_non_neg,
+};
+use super::types::{AudioMixItem, RenderItem, ResolvedContent, ResolvedEffect, ResolvedMask};
+use super::{eval_node_timing, interpolate_template};
+
+#[derive(Debug, Clone)]
+pub(super) struct ParentCtx {
+    pub(super) parent_id: Option<Uuid>,
+    pub(super) matrix: Mat2D,
+    pub(super) opacity: f32,
+    pub(super) z_base: i32,
+    pub(super) duration: Option<f64>,
+    pub(super) parent_size: Vec2,
+    pub(super) muted: bool,
+    pub(super) audio_volume: f32,
+    pub(super) audio_pan: f32,
+    pub(super) audio_effects: Vec<ResolvedEffect>,
+}
+
+
+pub(super) fn has_any_script(node: &Node) -> bool {
+    if node.script.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        return true;
+    }
+    node.children.iter().any(has_any_script)
+}
+
+pub(super) fn run_scripts_recursive(
+    scene: &mut Scene,
+    runtime: &dyn ScriptRuntime,
+    ctx: &ScriptEvalContext,
+    merged_inputs: &mut HashMap<String, Value>,
+) {
+    let scripts = collect_scripts(&scene.root);
+    for src in scripts {
+        if let Ok(out) = runtime.run_eval(&src, scene, ctx) {
+            for (k, v) in out.overrides {
+                merged_inputs.insert(k, v);
+            }
+        }
+    }
+}
+
+fn collect_scripts(node: &Node) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(ref s) = node.script {
+        if !s.trim().is_empty() {
+            out.push(s.clone());
+        }
+    }
+    for child in &node.children {
+        out.extend(collect_scripts(child));
+    }
+    out
+}
+
+pub(super) fn collect_hidden_mask_ids(node: &Node, hidden: &mut HashSet<Uuid>) {
+    for m in &node.style.masks {
+        if !m.keep_mask_visible {
+            if let Some(id) = m.mask_node_id {
+                hidden.insert(id);
+            }
+        }
+    }
+    for child in &node.children {
+        collect_hidden_mask_ids(child, hidden);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn eval_node(
+    node: &Node,
+    tree_root: &Node,
+    parent: &ParentCtx,
+    parent_local_t: f64,
+    inputs: &HashMap<String, Value>,
+    items: &mut Vec<RenderItem>,
+    audio_items: &mut Vec<AudioMixItem>,
+    layout_override: Option<(Vec2, Vec2)>,
+) {
+    if !node.visible {
+        return;
+    }
+    let Some((local_t, eff_dur)) = eval_node_timing(&node.timing, parent.duration, parent_local_t)
+    else {
+        return;
+    };
+
+    let anim = node.anim.evaluate(local_t, eff_dur);
+
+    // 1. Selesaikan ukuran kotak (`Frame`) — satu sumber kebenaran.
+    let (base_w, base_h) = if let Some((_, size)) = layout_override {
+        (size.x, size.y)
+    } else {
+        let fallback_size = default_content_size(&node.content, parent.parent_size);
+        let w = node.frame.width.resolve(parent.parent_size.x, fallback_size.x);
+        let h = node.frame.height.resolve(parent.parent_size.y, fallback_size.y);
+        (w, h)
+    };
+    let width = sanitize_non_neg(anim.get_f32(prop::FRAME_WIDTH).unwrap_or(base_w));
+    let height = sanitize_non_neg(anim.get_f32(prop::FRAME_HEIGHT).unwrap_or(base_h));
+
+    // 2. Selesaikan posisi lokal (`Frame.x`, `Frame.y`).
+    let (base_x, base_y) = if let Some((pos, _)) = layout_override {
+        (pos.x, pos.y)
+    } else {
+        (
+            node.frame.x.resolve_or(parent.parent_size.x, 0.0),
+            node.frame.y.resolve_or(parent.parent_size.y, 0.0),
+        )
+    };
+    let local_x = sanitize_f32(anim.get_f32(prop::FRAME_X).unwrap_or(base_x));
+    let local_y = sanitize_f32(anim.get_f32(prop::FRAME_Y).unwrap_or(base_y));
+
+    // 3. Selesaikan transformasi affine (`Transform`).
+    let scale = Vec2::new(
+        sanitize_f32(anim.get_f32(prop::TRANSFORM_SCALE_X).unwrap_or(node.transform.scale.x)),
+        sanitize_f32(anim.get_f32(prop::TRANSFORM_SCALE_Y).unwrap_or(node.transform.scale.y)),
+    );
+    let rotation =
+        sanitize_f32(anim.get_f32(prop::TRANSFORM_ROTATION).unwrap_or(node.transform.rotation));
+    let skew = Vec2::new(
+        sanitize_f32(anim.get_f32(prop::TRANSFORM_SKEW_X).unwrap_or(node.transform.skew.x)),
+        sanitize_f32(anim.get_f32(prop::TRANSFORM_SKEW_Y).unwrap_or(node.transform.skew.y)),
+    );
+    let anchor = Vec2::new(
+        sanitize_f32(anim.get_f32(prop::TRANSFORM_ANCHOR_X).unwrap_or(node.transform.anchor.x)),
+        sanitize_f32(anim.get_f32(prop::TRANSFORM_ANCHOR_Y).unwrap_or(node.transform.anchor.y)),
+    );
+
+    let local_bounds = match &node.content {
+        Content::Shape(ShapeGeometry::Line { from, to }) => Rect2D::new(
+            from.x.min(to.x),
+            from.y.min(to.y),
+            from.x.max(to.x),
+            from.y.max(to.y),
+        ),
+        _ => Rect2D::from_size(width, height),
+    };
+
+    // Bangun matriks lokal: T(local_x + pivot) * R * Skew * S * T(-pivot)
+    let pivot_x = local_bounds.min_x + local_bounds.width() * anchor.x;
+    let pivot_y = local_bounds.min_y + local_bounds.height() * anchor.y;
+    let trs = Mat2D::from_trs(
+        local_x + pivot_x,
+        local_y + pivot_y,
+        rotation,
+        skew.x,
+        skew.y,
+        scale.x,
+        scale.y,
+    );
+    let shift = Mat2D {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        tx: -pivot_x as f64,
+        ty: -pivot_y as f64,
+    };
+    let local_mat = trs.mul(&shift);
+    let world_mat = parent.matrix.mul(&local_mat);
+    let world_matrix = world_mat.to_array();
+
+    let world_bounds = compute_world_bounds(&world_mat, &local_bounds);
+    let (wx, wy, sx, sy, rot, skx, sky) = world_mat.decompose();
+
+    // 4. Selesaikan Style & Opacity.
+    let node_opacity = sanitize_f32(anim.get_f32(prop::STYLE_OPACITY).unwrap_or(node.style.opacity))
+        .clamp(0.0, 1.0);
+    let effective_opacity = (parent.opacity * node_opacity).clamp(0.0, 1.0);
+    let resolved_style = resolve_style(&node.style, &anim, inputs, effective_opacity);
+
+    // 5. Selesaikan Audio hierarkis (+ kumpulkan efek audio anak langsung).
+    let muted = parent.muted || node.audio.muted;
+    let fade_gain = eval_audio_fade(local_t, eff_dur, node.audio.fade.in_sec, node.audio.fade.out_sec);
+    let anim_vol = anim
+        .get_f32(prop::AUDIO_VOLUME)
+        .unwrap_or(node.audio.volume)
+        .clamp(0.0, 4.0);
+    let anim_pan = anim
+        .get_f32(prop::AUDIO_PAN)
+        .unwrap_or(node.audio.pan)
+        .clamp(-1.0, 1.0);
+    let effective_volume = sanitize_non_neg(parent.audio_volume * anim_vol * fade_gain);
+    let effective_pan = sanitize_f32((parent.audio_pan + anim_pan).clamp(-1.0, 1.0));
+
+    let mut effective_audio_effects = parent.audio_effects.clone();
+    for child in &node.children {
+        if child.visible {
+            if let Content::Effect(ref spec) = child.content {
+                if spec.is_audio()
+                    && eval_node_timing(&child.timing, Some(eff_dur), local_t).is_some()
+                {
+                    let child_anim = child.anim.evaluate(local_t - child.timing.start, eff_dur);
+                    effective_audio_effects.push(resolve_effect(spec, &child_anim, inputs));
+                }
+            }
+        }
+    }
+
+    let z_index = parent.z_base.saturating_add(node.frame.z);
+
+    // 6. Selesaikan Masks (bila ada).
+    let mut resolved_masks = Vec::new();
+    for m in &node.style.masks {
+        if let Some(mid) = m.mask_node_id {
+            if mid != node.id {
+                if let Some(mask_node) = tree_root.find(mid) {
+                    let mut mask_items = Vec::new();
+                    let mut dummy_audio = Vec::new();
+                    eval_node(
+                        mask_node,
+                        tree_root,
+                        parent,
+                        parent_local_t,
+                        inputs,
+                        &mut mask_items,
+                        &mut dummy_audio,
+                        None,
+                    );
+                    if let Some(mask_item) = mask_items.into_iter().next() {
+                        resolved_masks.push(ResolvedMask {
+                            kind: m.kind,
+                            mode: m.mode,
+                            feather: sanitize_non_neg(m.feather),
+                            keep_mask_visible: m.keep_mask_visible,
+                            item: Box::new(mask_item),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 7. Selesaikan Content & AudioMixItem.
+    let resolved_content = match &node.content {
+        Content::Empty => Some(ResolvedContent::Empty),
+        Content::Shape(geom) => Some(ResolvedContent::Shape(resolve_shape(geom, &anim, inputs))),
+        Content::Text(doc) => Some(ResolvedContent::Text(resolve_text_doc(
+            doc,
+            &resolved_style,
+            &anim,
+            local_t,
+            inputs,
+            width,
+            height,
+        ))),
+        Content::Image {
+            asset_id,
+            src,
+            fit,
+            focal,
+        } => Some(ResolvedContent::Image {
+            asset_id: *asset_id,
+            src: interpolate_template(&src.resolve(inputs), inputs),
+            fit: *fit,
+            focal: *focal,
+        }),
+        Content::Video {
+            asset_id,
+            src,
+            fit,
+            in_point,
+            speed,
+            reversed,
+            loop_media,
+            freeze_frame,
+        } => {
+            let resolved_src = interpolate_template(&src.resolve(inputs), inputs);
+            let eff_speed = eval_speed_at(&node.anim, *speed, local_t, eff_dur);
+            let media_time = if let Some(ff) = freeze_frame {
+                *ff
+            } else {
+                let progressed = integrate_speed_curve(&node.anim, *speed, local_t, eff_dur);
+                if *reversed {
+                    (*in_point + (eff_dur * eff_speed - progressed)).max(0.0)
+                } else {
+                    (*in_point + progressed).max(0.0)
+                }
+            };
+            audio_items.push(AudioMixItem {
+                node_id: node.id,
+                name: node.name.clone(),
+                asset_id: *asset_id,
+                src: resolved_src.clone(),
+                media_time,
+                speed: eff_speed,
+                volume: effective_volume,
+                pan: effective_pan,
+                muted,
+                loop_media: *loop_media,
+                reversed: *reversed,
+                from_video: true,
+                effects: effective_audio_effects.clone(),
+            });
+            Some(ResolvedContent::Video {
+                asset_id: *asset_id,
+                src: resolved_src,
+                fit: *fit,
+                media_time,
+                speed: eff_speed,
+                reversed: *reversed,
+                loop_media: *loop_media,
+                freeze_frame: *freeze_frame,
+            })
+        }
+        Content::Audio {
+            asset_id,
+            src,
+            in_point,
+            speed,
+            loop_media,
+        } => {
+            let resolved_src = interpolate_template(&src.resolve(inputs), inputs);
+            let eff_speed = eval_speed_at(&node.anim, *speed, local_t, eff_dur);
+            let progressed = integrate_speed_curve(&node.anim, *speed, local_t, eff_dur);
+            let media_time = (*in_point + progressed).max(0.0);
+            audio_items.push(AudioMixItem {
+                node_id: node.id,
+                name: node.name.clone(),
+                asset_id: *asset_id,
+                src: resolved_src,
+                media_time,
+                speed: eff_speed,
+                volume: effective_volume,
+                pan: effective_pan,
+                muted,
+                loop_media: *loop_media,
+                reversed: false,
+                from_video: false,
+                effects: effective_audio_effects.clone(),
+            });
+            None
+        }
+        Content::Effect(spec) => {
+            if spec.is_audio() {
+                None
+            } else {
+                Some(ResolvedContent::Effect(resolve_effect(spec, &anim, inputs)))
+            }
+        }
+        Content::Transition(spec) => Some(ResolvedContent::Transition(resolve_transition(
+            spec,
+            local_t,
+            eff_dur,
+            &anim,
+            inputs,
+        ))),
+    };
+
+    if let Some(content) = resolved_content {
+        items.push(RenderItem {
+            node_id: node.id,
+            parent_id: parent.parent_id,
+            role: node.role.clone(),
+            name: node.name.clone(),
+            locked: node.locked,
+            local_time: local_t,
+            duration: eff_dur,
+            z_index,
+            world_matrix,
+            local_bounds,
+            world_bounds,
+            world_pos: Vec2::new(wx, wy),
+            scale: Vec2::new(sx, sy),
+            rotation: rot,
+            skew: Vec2::new(skx, sky),
+            anchor,
+            opacity: effective_opacity,
+            style: resolved_style,
+            masks: resolved_masks,
+            anim,
+            content,
+        });
+    }
+
+    // 8. Evaluasi children (dengan layout hybrid: None / Flex / Grid + Flow / Absolute).
+    if node.children.is_empty() {
+        return;
+    }
+
+    let child_parent = ParentCtx {
+        parent_id: Some(node.id),
+        matrix: world_mat,
+        opacity: effective_opacity,
+        z_base: z_index,
+        duration: Some(eff_dur),
+        parent_size: Vec2::new(width, height),
+        muted,
+        audio_volume: effective_volume,
+        audio_pan: effective_pan,
+        audio_effects: effective_audio_effects,
+    };
+
+    let flow_rects = node
+        .layout
+        .as_ref()
+        .map(|layout| compute_hybrid_layout(layout, &node.children, Vec2::new(width, height)));
+
+    for (idx, child) in node.children.iter().enumerate() {
+        let override_rect = flow_rects
+            .as_ref()
+            .and_then(|map| map.get(&idx).copied());
+        eval_node(
+            child,
+            tree_root,
+            &child_parent,
+            local_t,
+            inputs,
+            items,
+            audio_items,
+            override_rect,
+        );
+    }
+}
+

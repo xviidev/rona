@@ -5,7 +5,8 @@ use super::pool::{
     SLOT_MASK_INIT, UNIFORM_STRIDE,
 };
 use super::GpuEngine;
-use rona_core::{BlendMode, FilterEffect, MaskCombineMode, MaskKind};
+use crate::registry::GpuEffectOp;
+use rona_core::{BlendMode, MaskCombineMode, MaskKind};
 
 /// Analytic SDF mask primitive descriptor (Rect/RoundedRect, Circle, Ellipse, Polygon 3..16 verts).
 #[derive(Clone, Debug)]
@@ -111,7 +112,7 @@ impl GpuEngine {
         masks: &[GpuMaskLayer],
         width: u32,
         height: u32,
-        post_filters: &[FilterEffect],
+        post_filters: &[GpuEffectOp],
         blend_mode: BlendMode,
         opacity: f32,
     ) -> Result<(), String> {
@@ -462,7 +463,7 @@ impl GpuEngine {
                         vello::peniko::Color::TRANSPARENT,
                     )?;
                     if has_feather {
-                        let blur = [FilterEffect::Blur {
+                        let blur = [GpuEffectOp::Blur {
                             radius: mask.feather,
                         }];
                         self.encode_filters_in_place(&mut enc, pool, mw, mh, &blur);

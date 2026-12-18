@@ -1,20 +1,23 @@
 pub(crate) mod compositing;
+pub(crate) mod masking;
 pub(crate) mod planner;
+pub(crate) mod text_roi;
 pub(crate) mod transition;
+pub(crate) mod video_quad;
 
 use crate::gpu::GpuEngine;
 use crate::provider::{AssetStore, FrameProvider};
+use crate::registry::EffectRegistry;
 use crate::text::fonts::FontRegistry;
 use crate::vector::cache::VectorCache;
 use compositing::{
-    composite_gpu_masked_item, draw_item_into_scene, render_canvas_background,
-    try_composite_gpu_video_quad, try_composite_text_roi, GpuAccumState,
+    draw_item_into_scene, try_composite_gpu_video_quad, try_composite_text_roi, GpuAccumState,
 };
 use planner::{
     bg_is_plain_black, item_needs_gpu_mask, plain_fullframe_video_params, plan_requires_gpu_graph,
     try_plain_single_video_bypass, try_plain_single_video_nv12_bypass,
 };
-use rona_core::{parse_hex_rgba, BlendMode, RenderPlan, ResolvedNodeBody};
+use rona_core::{parse_hex_rgba, BlendMode, RenderPlan, ResolvedContent};
 use transition::execute_gpu_transition;
 
 pub(crate) enum BuiltFrame {
@@ -42,6 +45,7 @@ pub(crate) fn execute_render_plan<'f>(
     assets: &AssetStore<'_>,
     mut frames: Option<&mut (dyn FrameProvider + 'f)>,
     engine: &GpuEngine,
+    registry: &EffectRegistry,
     fonts: &mut FontRegistry,
     cache: &mut VectorCache,
     allow_rgba_shortcut: bool,
@@ -81,10 +85,9 @@ pub(crate) fn execute_render_plan<'f>(
     let mut base_color_rgba = bg_hex.and_then(parse_hex_rgba).unwrap_or([0, 0, 0, 0]);
 
     let opaque_tr_idx = plan.items.iter().rposition(|it| {
-        matches!(it.body, ResolvedNodeBody::Transition { .. })
+        matches!(it.content, ResolvedContent::Transition(_))
             && it.opacity >= 0.996
             && it.style.blend_mode == BlendMode::Normal
-            && it.filters.is_empty()
     });
 
     let mut gpu_accum_active = plan_requires_gpu_graph(plan);
@@ -92,28 +95,22 @@ pub(crate) fn execute_render_plan<'f>(
 
     // Fast path 2: base-video upload directly to accum_buf so Vello only draws transparent overlays
     if opaque_tr_idx.is_none() && bg_is_plain_black(plan, bg_hex) {
-        if let Some((first_idx, first_item)) = plan
-            .items
-            .iter()
-            .enumerate()
-            .find(|(_, it)| it.opacity > 0.004 && !matches!(it.body, ResolvedNodeBody::Empty))
-        {
+        if let Some((first_idx, first_item)) = plan.items.iter().enumerate().find(|(_, it)| {
+            it.opacity > 0.004
+                && !matches!(it.content, ResolvedContent::Empty)
+        }) {
             if let Some((aid, fit, media_time)) =
-                plain_fullframe_video_params(first_item, dw, dh, true, true)
+                plain_fullframe_video_params(first_item, dw, dh, true)
             {
                 if let Some(fp) = frames.as_deref_mut() {
-                    let tex_done = if first_item.filters.is_empty() {
-                        if let Some((tex_view, src_w, src_h)) =
-                            fp.sample_video_texture_fit(aid, media_time, w, h, fit)
-                        {
-                            engine.gpu_accum_upload_texture(&tex_view, src_w, src_h, w, h, fit)?;
-                            base_color_rgba = [0, 0, 0, 0];
-                            gpu_accum_active = true;
-                            skipped_base_video_idx = Some(first_idx);
-                            true
-                        } else {
-                            false
-                        }
+                    let tex_done = if let Some((tex_view, src_w, src_h)) =
+                        fp.sample_video_texture_fit(aid, media_time, w, h, fit)
+                    {
+                        engine.gpu_accum_upload_texture(&tex_view, src_w, src_h, w, h, fit)?;
+                        base_color_rgba = [0, 0, 0, 0];
+                        gpu_accum_active = true;
+                        skipped_base_video_idx = Some(first_idx);
+                        true
                     } else {
                         false
                     };
@@ -124,21 +121,7 @@ pub(crate) fn execute_render_plan<'f>(
                             fp.sample_video_frame_nv12_fit(aid, media_time, w, h, fit)
                         {
                             if nv12.len() >= (w as usize) * (h as usize) * 3 / 2 {
-                                if first_item.filters.is_empty() {
-                                    engine.gpu_accum_upload_nv12(&nv12, w, h, bt709, tv_range)?;
-                                } else {
-                                    engine.gpu_accum_upload_filtered_nv12(
-                                        &nv12,
-                                        w,
-                                        h,
-                                        bt709,
-                                        tv_range,
-                                        &first_item.filters,
-                                        true,
-                                        first_item.style.blend_mode,
-                                        first_item.opacity.clamp(0.0, 1.0),
-                                    )?;
-                                }
+                                engine.gpu_accum_upload_nv12(&nv12, w, h, bt709, tv_range)?;
                                 base_color_rgba = [0, 0, 0, 0];
                                 gpu_accum_active = true;
                                 skipped_base_video_idx = Some(first_idx);
@@ -155,19 +138,7 @@ pub(crate) fn execute_render_plan<'f>(
                     if !nv12_done {
                         if let Some(rgba) = fp.sample_video_frame_fit(aid, media_time, w, h, fit) {
                             if rgba.len() == (w as usize) * (h as usize) * 4 {
-                                if first_item.filters.is_empty() {
-                                    engine.gpu_accum_upload_rgba(&rgba, w, h)?;
-                                } else {
-                                    engine.gpu_accum_upload_filtered_rgba(
-                                        &rgba,
-                                        w,
-                                        h,
-                                        &first_item.filters,
-                                        true,
-                                        first_item.style.blend_mode,
-                                        first_item.opacity.clamp(0.0, 1.0),
-                                    )?;
-                                }
+                                engine.gpu_accum_upload_rgba(&rgba, w, h)?;
                                 base_color_rgba = [0, 0, 0, 0];
                                 gpu_accum_active = true;
                                 skipped_base_video_idx = Some(first_idx);
@@ -184,48 +155,20 @@ pub(crate) fn execute_render_plan<'f>(
         base_color_rgba = [0, 0, 0, 0];
     }
 
-    engine.current_frame_time_bits.store((plan.time as f32).to_bits(), std::sync::atomic::Ordering::Relaxed);
+    engine
+        .current_frame_time_bits
+        .store((plan.time as f32).to_bits(), std::sync::atomic::Ordering::Relaxed);
     let mut scene = vello::Scene::new();
     let mut scene_has_content = false;
 
-    if bg_hex.is_none() && skipped_base_video_idx.is_none() {
-        if let Some(ref bg) = plan.background {
-            let mut ga = GpuAccumState {
-                active: &mut gpu_accum_active,
-                base_color_rgba: &mut base_color_rgba,
-                scene_has_content: &mut scene_has_content,
-            };
-            render_canvas_background(
-                &mut scene,
-                engine,
-                bg,
-                plan,
-                dw,
-                dh,
-                w,
-                h,
-                sx_scale,
-                sy_scale,
-                assets,
-                &mut frames,
-                fonts,
-                cache,
-                Some(&mut ga),
-            )?;
-        }
-    }
-
-    // Determine if trailing overlay items (logo ComponentRef, subtitles, text, shadows, shapes)
-    // can be cached in VRAM (`overlay_cache_buf`) so static/semi-static overlays skip Vello + blur
-    // on 95%+ of frames with 100% bit-exact Porter-Duff Normal compositing.
+    // Determine if trailing overlay items (subtitles, text, shadows, shapes) can be cached in VRAM
     let last_dynamic_idx = plan.items.iter().rposition(|it| {
         it.opacity > 0.004
             && matches!(
-                it.body,
-                ResolvedNodeBody::Video { .. }
-                    | ResolvedNodeBody::Transition { .. }
-                    | ResolvedNodeBody::Adjustment
-                    | ResolvedNodeBody::ShaderEffect { .. }
+                it.content,
+                ResolvedContent::Video { .. }
+                    | ResolvedContent::Transition(_)
+                    | ResolvedContent::Effect(_)
             )
     });
     let overlay_cache_start: Option<usize> = {
@@ -240,7 +183,9 @@ pub(crate) fn execute_render_plan<'f>(
             let tail = &plan.items[s..];
             let mut has_visible = false;
             for it in tail {
-                if it.opacity <= 0.004 || matches!(it.body, ResolvedNodeBody::Empty) {
+                if it.opacity <= 0.004
+                    || matches!(it.content, ResolvedContent::Empty)
+                {
                     continue;
                 }
                 has_visible = true;
@@ -248,31 +193,20 @@ pub(crate) fn execute_render_plan<'f>(
                     return false;
                 }
                 if matches!(
-                    it.body,
-                    ResolvedNodeBody::Video { .. }
-                        | ResolvedNodeBody::Transition { .. }
-                        | ResolvedNodeBody::Adjustment
-                        | ResolvedNodeBody::ShaderEffect { .. }
+                    it.content,
+                    ResolvedContent::Video { .. }
+                        | ResolvedContent::Transition(_)
+                        | ResolvedContent::Effect(_)
                 ) {
                     return false;
                 }
-                if it.filters.iter().any(|f| {
-                    matches!(f, rona_core::FilterEffect::Noise { .. } | rona_core::FilterEffect::Shader { .. })
-                }) {
-                    return false;
-                }
             }
-            // Jangan tangkap ke overlay_cache saat overlay sendiri sedang beranimasi frame-by-frame
-            // (hemat 2x queue.submit + 33MB copy VRAM per frame animasi!)
             let is_animating_now = tail.iter().any(|it| {
                 if it.opacity <= 0.004 {
                     return false;
                 }
-                match &it.body {
-                    ResolvedNodeBody::ComponentRef { target_id, .. } => assets
-                        .find_element(*target_id)
-                        .is_some_and(|el| rona_tree_is_animating_at(&el.root, it.local_time, it.duration)),
-                    ResolvedNodeBody::Text(doc) => doc
+                match &it.content {
+                    ResolvedContent::Text(doc) => doc
                         .spans
                         .iter()
                         .any(|sp| sp.active_progress > 0.001 && sp.active_progress < 0.999),
@@ -313,22 +247,26 @@ pub(crate) fn execute_render_plan<'f>(
                     scene.reset();
                     scene_has_content = false;
                 }
-                let ov_key = compute_overlay_cache_key(&plan.items[ov_start..], dw, dh, w, h, assets);
+                let ov_key = compute_overlay_cache_key(&plan.items[ov_start..], dw, dh, w, h);
                 if engine.gpu_accum_composite_cached_overlay(ov_key, w, h)? {
                     return Ok(BuiltFrame::GpuAccumulated {
                         width: w,
                         height: h,
                     });
                 }
-                // Pisahkan prefix overlay statis (mis. logo CaseFlip + shadow) dari trailing Text/subtitle yang sering berubah
                 let mut dyn_split = plan.items.len();
                 while dyn_split > ov_start {
                     let prev = &plan.items[dyn_split - 1];
-                    if prev.opacity <= 0.004 || matches!(prev.body, ResolvedNodeBody::Empty) {
+                    if prev.opacity <= 0.004
+                        || matches!(
+                            prev.content,
+                            ResolvedContent::Empty
+                        )
+                    {
                         dyn_split -= 1;
                         continue;
                     }
-                    if matches!(prev.body, ResolvedNodeBody::Text(_)) {
+                    if matches!(prev.content, ResolvedContent::Text(_)) {
                         dyn_split -= 1;
                     } else {
                         break;
@@ -336,18 +274,16 @@ pub(crate) fn execute_render_plan<'f>(
                 }
                 let has_static_prefix = dyn_split > ov_start
                     && dyn_split < plan.items.len()
-                    && plan.items[ov_start..dyn_split]
-                        .iter()
-                        .any(|it| it.opacity > 0.004 && !matches!(it.body, ResolvedNodeBody::Empty));
+                    && plan.items[ov_start..dyn_split].iter().any(|it| {
+                        it.opacity > 0.004
+                            && !matches!(
+                                it.content,
+                                ResolvedContent::Empty
+                            )
+                    });
                 if has_static_prefix {
-                    let st_key = compute_overlay_cache_key(
-                        &plan.items[ov_start..dyn_split],
-                        dw,
-                        dh,
-                        w,
-                        h,
-                        assets,
-                    );
+                    let st_key =
+                        compute_overlay_cache_key(&plan.items[ov_start..dyn_split], dw, dh, w, h);
                     if engine.gpu_overlay_cache_begin_with_static(st_key, w, h)? {
                         skip_static_until = Some(dyn_split);
                     } else {
@@ -368,121 +304,46 @@ pub(crate) fn execute_render_plan<'f>(
             continue;
         }
         let op = item.opacity.clamp(0.0, 1.0);
-        if op <= 0.004 || matches!(item.body, ResolvedNodeBody::Empty) {
+        if op <= 0.004
+            || matches!(item.content, ResolvedContent::Empty)
+        {
             continue;
         }
         if let Some(tr_i) = opaque_tr_idx {
             if idx < tr_i
-                && matches!(item.body, ResolvedNodeBody::Video { .. })
-                && !plan.items[idx + 1..tr_i].iter().any(|mid| {
-                    matches!(
-                        mid.body,
-                        ResolvedNodeBody::ShaderEffect { .. } | ResolvedNodeBody::Adjustment
-                    )
-                })
+                && matches!(item.content, ResolvedContent::Video { .. })
+                && !plan.items[idx + 1..tr_i]
+                    .iter()
+                    .any(|mid| matches!(mid.content, ResolvedContent::Effect(_)))
             {
                 continue;
             }
         }
 
-        match &item.body {
-            ResolvedNodeBody::Adjustment if !item.filters.is_empty() => {
-                let mut ga = GpuAccumState {
-                    active: &mut gpu_accum_active,
-                    base_color_rgba: &mut base_color_rgba,
-                    scene_has_content: &mut scene_has_content,
-                };
-                ga.flush_scene(engine, &mut scene, w, h)?;
-                engine.gpu_accum_apply_adjustment(
-                    w,
-                    h,
-                    &item.filters,
-                    item.style.blend_mode,
-                    op,
-                )?;
-            }
-            ResolvedNodeBody::Adjustment => {}
-            ResolvedNodeBody::ShaderEffect {
-                source,
-                mix,
-                uniforms,
-                ..
-            } if *mix > 0.004 => {
-                let wgsl_src = source.inline_code().map(ToOwned::to_owned).or_else(|| {
-                    source.file_path().and_then(|p| {
-                        assets
-                            .bundled_asset(p)
-                            .and_then(|b| std::str::from_utf8(b).ok())
-                            .map(ToOwned::to_owned)
-                            .or_else(|| engine.read_wgsl_file_cached(p))
-                    })
+        match &item.content {
+            ResolvedContent::Effect(effect) => {
+                let ops = registry.resolve_effect_ops(effect, assets, |p| {
+                    engine.read_wgsl_file_cached(p)
                 });
-                if let Some(src) = wgsl_src.as_deref() {
-                    let mut extra = [0.0_f32; 16];
-                    let mut keys: Vec<&String> = uniforms.keys().collect();
-                    keys.sort();
-                    let mut eidx = 0usize;
-                    for k in keys {
-                        if eidx >= 16 {
-                            break;
-                        }
-                        match uniforms.get(k) {
-                            Some(rona_core::ShaderUniform::Float(v)) => {
-                                extra[eidx] = *v;
-                                eidx += 1;
-                            }
-                            Some(rona_core::ShaderUniform::Vec2(v)) if eidx + 2 <= 16 => {
-                                extra[eidx] = v[0];
-                                extra[eidx + 1] = v[1];
-                                eidx += 2;
-                            }
-                            Some(rona_core::ShaderUniform::Vec3(v)) if eidx + 3 <= 16 => {
-                                extra[eidx..eidx + 3].copy_from_slice(v);
-                                eidx += 3;
-                            }
-                            Some(rona_core::ShaderUniform::Vec4(v)) if eidx + 4 <= 16 => {
-                                extra[eidx..eidx + 4].copy_from_slice(v);
-                                eidx += 4;
-                            }
-                            Some(rona_core::ShaderUniform::Color(hex)) if eidx + 4 <= 16 => {
-                                if let Some([r, g, b, a]) = parse_hex_rgba(hex) {
-                                    extra[eidx] = r as f32 / 255.0;
-                                    extra[eidx + 1] = g as f32 / 255.0;
-                                    extra[eidx + 2] = b as f32 / 255.0;
-                                    extra[eidx + 3] = a as f32 / 255.0;
-                                    eidx += 4;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
+                if !ops.is_empty() {
                     let mut ga = GpuAccumState {
                         active: &mut gpu_accum_active,
                         base_color_rgba: &mut base_color_rgba,
                         scene_has_content: &mut scene_has_content,
                     };
                     ga.flush_scene(engine, &mut scene, w, h)?;
-                    engine.gpu_accum_apply_shader_effect(
+                    engine.gpu_accum_apply_adjustment(
                         w,
                         h,
-                        src,
-                        plan.time as f32,
-                        *mix * op,
-                        &extra,
+                        &ops,
+                        item.style.blend_mode,
+                        op,
                     )?;
                 }
             }
-            ResolvedNodeBody::Transition {
-                kind,
-                progress,
-                direction_deg,
-                target_a,
-                target_b,
-                custom_wgsl,
-                ..
-            } => {
+            ResolvedContent::Transition(tr) => {
                 let sources = frames.as_deref_mut().and_then(|fp| {
-                    fp.sample_transition_sources(*target_a, *target_b, plan.time, w, h)
+                    fp.sample_transition_sources(tr.target_a, tr.target_b, plan.time, w, h)
                 });
                 if let Some((in_a, in_b)) = sources {
                     let mut ga = GpuAccumState {
@@ -491,6 +352,9 @@ pub(crate) fn execute_render_plan<'f>(
                         scene_has_content: &mut scene_has_content,
                     };
                     ga.flush_scene(engine, &mut scene, w, h)?;
+                    let tr_op = registry.resolve_transition(tr, assets, |p| {
+                        engine.read_wgsl_file_cached(p)
+                    });
                     execute_gpu_transition(
                         in_a,
                         in_b,
@@ -498,204 +362,31 @@ pub(crate) fn execute_render_plan<'f>(
                         dh,
                         w,
                         h,
-                        *kind,
-                        *progress,
-                        *direction_deg,
-                        custom_wgsl.as_deref(),
-                        &item.filters,
+                        &tr_op,
+                        tr.progress,
+                        &[],
                         item.style.blend_mode,
                         op,
                         assets,
                         &mut frames,
                         engine,
+                        registry,
                         fonts,
                         cache,
                     )?;
                 }
             }
             _ => {
-                if !item.filters.is_empty() {
-                    let mut ga = GpuAccumState {
-                        active: &mut gpu_accum_active,
-                        base_color_rgba: &mut base_color_rgba,
-                        scene_has_content: &mut scene_has_content,
-                    };
-                    ga.flush_scene(engine, &mut scene, w, h)?;
-
-                    // Direct-GPU path for filtered video: full-frame NV12 -> VideoQuad GPU -> RGBA fallback
-                    let mut uploaded_direct = false;
-                    if let Some((aid, fit, media_time)) =
-                        plain_fullframe_video_params(item, dw, dh, true, false)
-                    {
-                        if let Some(fp) = frames.as_deref_mut() {
-                            if w % 4 == 0 && h % 2 == 0 {
-                                if let Some((nv12, bt709, tv_range)) =
-                                    fp.sample_video_frame_nv12_fit(aid, media_time, w, h, fit)
-                                {
-                                    if nv12.len() >= (w as usize) * (h as usize) * 3 / 2 {
-                                        engine.gpu_accum_upload_filtered_nv12(
-                                            &nv12,
-                                            w,
-                                            h,
-                                            bt709,
-                                            tv_range,
-                                            &item.filters,
-                                            false,
-                                            item.style.blend_mode,
-                                            op,
-                                        )?;
-                                        uploaded_direct = true;
-                                    }
-                                }
-                            }
-                            if !uploaded_direct {
-                                if let Some(rgba) =
-                                    fp.sample_video_frame_fit(aid, media_time, w, h, fit)
-                                {
-                                    if rgba.len() == (w as usize) * (h as usize) * 4 {
-                                        engine.gpu_accum_upload_filtered_rgba(
-                                            &rgba,
-                                            w,
-                                            h,
-                                            &item.filters,
-                                            false,
-                                            item.style.blend_mode,
-                                            op,
-                                        )?;
-                                        uploaded_direct = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if !uploaded_direct && item.masks.is_empty() {
-                        uploaded_direct = try_composite_gpu_video_quad(
-                            item,
-                            dw,
-                            w,
-                            h,
-                            sx_scale,
-                            sy_scale,
-                            None,
-                            assets,
-                            &mut frames,
-                            engine,
-                            fonts,
-                            cache,
-                            &item.filters,
-                            op,
-                            &mut scene,
-                            &mut ga,
-                        )?;
-                    }
-
-                    if !uploaded_direct {
-                        if item_needs_gpu_mask(item) {
-                            composite_gpu_masked_item(
-                                item,
-                                dw,
-                                dh,
-                                w,
-                                h,
-                                sx_scale,
-                                sy_scale,
-                                None,
-                                assets,
-                                &mut frames,
-                                engine,
-                                fonts,
-                                cache,
-                                &item.filters,
-                                op,
-                            )?;
-                        } else {
-                            let mut sub_scene = vello::Scene::new();
-                            draw_item_into_scene(
-                                &mut sub_scene,
-                                item,
-                                dw,
-                                dh,
-                                w,
-                                h,
-                                sx_scale,
-                                sy_scale,
-                                None,
-                                assets,
-                                &mut frames,
-                                engine,
-                                fonts,
-                                cache,
-                                1.0,
-                                None,
-                            );
-                            engine.gpu_accum_composite_vello_scene(
-                                &sub_scene,
-                                w,
-                                h,
-                                &item.filters,
-                                item.style.blend_mode,
-                                op,
-                            )?;
-                        }
-                    }
-                } else {
-                    let is_comp = matches!(item.body, ResolvedNodeBody::ComponentRef { .. });
-                    let mut ga = GpuAccumState {
-                        active: &mut gpu_accum_active,
-                        base_color_rgba: &mut base_color_rgba,
-                        scene_has_content: &mut scene_has_content,
-                    };
-                    if matches!(item.body, ResolvedNodeBody::Video { .. })
-                        && item.masks.is_empty()
-                        && try_composite_gpu_video_quad(
-                            item,
-                            dw,
-                            w,
-                            h,
-                            sx_scale,
-                            sy_scale,
-                            None,
-                            assets,
-                            &mut frames,
-                            engine,
-                            fonts,
-                            cache,
-                            &[],
-                            op,
-                            &mut scene,
-                            &mut ga,
-                        )?
-                    {
-                        continue;
-                    }
-                    if *ga.active
-                        && capturing_overlay_cache_key.is_none()
-                        && matches!(item.body, ResolvedNodeBody::Text(_))
-                        && try_composite_text_roi(
-                            item,
-                            dw,
-                            dh,
-                            w,
-                            h,
-                            sx_scale,
-                            sy_scale,
-                            assets,
-                            &mut frames,
-                            engine,
-                            fonts,
-                            cache,
-                            op,
-                            &mut scene,
-                            &mut ga,
-                        )?
-                    {
-                        continue;
-                    }
-                    draw_item_into_scene(
-                        &mut scene,
+                let mut ga = GpuAccumState {
+                    active: &mut gpu_accum_active,
+                    base_color_rgba: &mut base_color_rgba,
+                    scene_has_content: &mut scene_has_content,
+                };
+                if matches!(item.content, ResolvedContent::Video { .. })
+                    && item.masks.is_empty()
+                    && try_composite_gpu_video_quad(
                         item,
                         dw,
-                        dh,
                         w,
                         h,
                         sx_scale,
@@ -706,12 +397,57 @@ pub(crate) fn execute_render_plan<'f>(
                         engine,
                         fonts,
                         cache,
+                        &[],
                         op,
-                        Some(&mut ga),
-                    );
-                    if !is_comp && !item_needs_gpu_mask(item) {
-                        scene_has_content = true;
-                    }
+                        &mut scene,
+                        &mut ga,
+                    )?
+                {
+                    continue;
+                }
+                if *ga.active
+                    && capturing_overlay_cache_key.is_none()
+                    && matches!(item.content, ResolvedContent::Text(_))
+                    && try_composite_text_roi(
+                        item,
+                        dw,
+                        dh,
+                        w,
+                        h,
+                        sx_scale,
+                        sy_scale,
+                        assets,
+                        &mut frames,
+                        engine,
+                        fonts,
+                        cache,
+                        op,
+                        &mut scene,
+                        &mut ga,
+                    )?
+                {
+                    continue;
+                }
+                draw_item_into_scene(
+                    &mut scene,
+                    item,
+                    dw,
+                    dh,
+                    w,
+                    h,
+                    sx_scale,
+                    sy_scale,
+                    None,
+                    assets,
+                    &mut frames,
+                    engine,
+                    fonts,
+                    cache,
+                    op,
+                    Some(&mut ga),
+                );
+                if !item_needs_gpu_mask(item) {
+                    scene_has_content = true;
                 }
             }
         }
@@ -743,72 +479,12 @@ impl std::fmt::Write for OverlayDebugHasher<'_> {
     }
 }
 
-fn rona_tree_is_animating_at(node: &rona_core::Rona, local_t: f64, dur: f64) -> bool {
-    if node
-        .anim
-        .presets.active
-        .iter()
-        .any(|p| p.kind != rona_core::MotionPresetKind::None)
-    {
-        return true;
-    }
-    if node.anim.presets.enter.iter().any(|p| {
-        p.kind != rona_core::MotionPresetKind::None && local_t <= p.delay + p.duration + 0.05
-    }) {
-        return true;
-    }
-    if node.anim.presets.exit.iter().any(|p| {
-        p.kind != rona_core::MotionPresetKind::None && local_t >= (dur - p.duration - 0.05).max(0.0)
-    }) {
-        return true;
-    }
-    if !node.anim.keyframes.is_empty() {
-        if node.anim.looping.mode != rona_core::LoopMode::Clamp {
-            return true;
-        }
-        let min_t = node
-            .anim
-            .keyframes
-            .iter()
-            .map(|k| k.time)
-            .fold(f64::INFINITY, f64::min);
-        let max_t = node
-            .anim
-            .keyframes
-            .iter()
-            .map(|k| k.time)
-            .fold(f64::NEG_INFINITY, f64::max);
-        if local_t >= min_t - 0.05 && local_t <= max_t + 0.05 {
-            return true;
-        }
-    }
-    if let rona_core::RonaBody::Text(ref doc) = node.body {
-        if doc.spans.iter().any(|s| s.timing.is_some()) {
-            return true;
-        }
-    }
-    node.children.iter().any(|c| {
-        if c.timing.start > 0.001 && (local_t - c.timing.start).abs() <= 0.1 {
-            return true;
-        }
-        if let Some(cd) = c.timing.duration {
-            if (local_t - (c.timing.start + cd)).abs() <= 0.1 {
-                return true;
-            }
-        }
-        let child_t = (local_t - c.timing.start).max(0.0);
-        let child_dur = c.timing.duration.unwrap_or(dur);
-        rona_tree_is_animating_at(c, child_t, child_dur)
-    })
-}
-
 fn compute_overlay_cache_key(
     items: &[rona_core::RenderItem],
     dw: u32,
     dh: u32,
     w: u32,
     h: u32,
-    assets: &AssetStore<'_>,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -817,33 +493,25 @@ fn compute_overlay_cache_key(
     w.hash(&mut hasher);
     h.hash(&mut hasher);
     for it in items {
-        if it.opacity <= 0.004 || matches!(it.body, ResolvedNodeBody::Empty) {
+        if it.opacity <= 0.004
+            || matches!(it.content, ResolvedContent::Empty)
+        {
             continue;
         }
         use std::fmt::Write as _;
         it.node_id.hash(&mut hasher);
-        it.world_x.to_bits().hash(&mut hasher);
-        it.world_y.to_bits().hash(&mut hasher);
-        it.scale_x.to_bits().hash(&mut hasher);
-        it.scale_y.to_bits().hash(&mut hasher);
-        it.rotation_deg.to_bits().hash(&mut hasher);
-        it.skew_x.to_bits().hash(&mut hasher);
-        it.skew_y.to_bits().hash(&mut hasher);
-        it.anchor_x.to_bits().hash(&mut hasher);
-        it.anchor_y.to_bits().hash(&mut hasher);
+        it.world_pos.x.to_bits().hash(&mut hasher);
+        it.world_pos.y.to_bits().hash(&mut hasher);
+        it.scale.x.to_bits().hash(&mut hasher);
+        it.scale.y.to_bits().hash(&mut hasher);
+        it.rotation.to_bits().hash(&mut hasher);
+        it.skew.x.to_bits().hash(&mut hasher);
+        it.skew.y.to_bits().hash(&mut hasher);
+        it.anchor.x.to_bits().hash(&mut hasher);
+        it.anchor.y.to_bits().hash(&mut hasher);
         it.opacity.to_bits().hash(&mut hasher);
         let mut dw_h = OverlayDebugHasher(&mut hasher);
-        let _ = write!(dw_h, "{:?}|{:?}|{:?}|{:?}", &it.style, &it.filters, &it.masks, &it.body);
-        if let ResolvedNodeBody::ComponentRef { target_id, .. } = &it.body {
-            let is_animated = assets
-                .find_element(*target_id)
-                .map(|el| rona_tree_is_animating_at(&el.root, it.local_time, it.duration))
-                .unwrap_or(true);
-            if is_animated {
-                (it.local_time * 1000.0).round().to_bits().hash(&mut hasher);
-                (it.duration * 1000.0).round().to_bits().hash(&mut hasher);
-            }
-        }
+        let _ = write!(dw_h, "{:?}|{:?}|{:?}", &it.style, &it.masks, &it.content);
     }
     hasher.finish()
 }
@@ -859,7 +527,6 @@ pub(crate) fn try_fused_nv12_export<'f>(
     w: u32,
     h: u32,
     bg_hex: Option<&str>,
-    assets: &AssetStore<'_>,
     frames: &mut Option<&mut (dyn FrameProvider + 'f)>,
     engine: &GpuEngine,
     format: crate::target::ExportFormat,
@@ -900,43 +567,31 @@ pub(crate) fn try_fused_nv12_export<'f>(
             .map(Some);
     }
 
-    let Some((first_idx, first_item)) = plan
-        .items
-        .iter()
-        .enumerate()
-        .find(|(_, it)| it.opacity > 0.004 && !matches!(it.body, ResolvedNodeBody::Empty))
-    else {
+    let Some((first_idx, first_item)) = plan.items.iter().enumerate().find(|(_, it)| {
+        it.opacity > 0.004
+            && !matches!(it.content, ResolvedContent::Empty)
+    }) else {
         return Ok(None);
     };
-    if !first_item.filters.is_empty() {
-        return Ok(None);
-    }
-    let Some((aid, fit, media_time)) =
-        plain_fullframe_video_params(first_item, dw, dh, false, true)
-    else {
+    let Some((aid, fit, media_time)) = plain_fullframe_video_params(first_item, dw, dh, true) else {
         return Ok(None);
     };
     let tail = &plan.items[first_idx + 1..];
     let mut has_visible = false;
     for it in tail {
-        if it.opacity <= 0.004 || matches!(it.body, ResolvedNodeBody::Empty) {
+        if it.opacity <= 0.004
+            || matches!(it.content, ResolvedContent::Empty)
+        {
             continue;
         }
         has_visible = true;
         if it.style.blend_mode != BlendMode::Normal
             || matches!(
-                it.body,
-                ResolvedNodeBody::Video { .. }
-                    | ResolvedNodeBody::Transition { .. }
-                    | ResolvedNodeBody::Adjustment
-                    | ResolvedNodeBody::ShaderEffect { .. }
+                it.content,
+                ResolvedContent::Video { .. }
+                    | ResolvedContent::Transition(_)
+                    | ResolvedContent::Effect(_)
             )
-            || it.filters.iter().any(|f| {
-                matches!(
-                    f,
-                    rona_core::FilterEffect::Noise { .. } | rona_core::FilterEffect::Shader { .. }
-                )
-            })
         {
             return Ok(None);
         }
@@ -944,7 +599,7 @@ pub(crate) fn try_fused_nv12_export<'f>(
     if !has_visible {
         return Ok(None);
     }
-    let ov_key = compute_overlay_cache_key(tail, dw, dh, w, h, assets);
+    let ov_key = compute_overlay_cache_key(tail, dw, dh, w, h);
     if !engine.has_cached_overlay(ov_key, w, h) {
         return Ok(None);
     }

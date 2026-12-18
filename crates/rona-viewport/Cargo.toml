@@ -1,0 +1,15 @@
+[package]
+name = "rona-viewport"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+rona-core.workspace = true
+rona-render.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+wgpu.workspace = true

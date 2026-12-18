@@ -1,7 +1,7 @@
-use super::copy_tex;
 use super::pool::{upload_nv12_to_yuv_planes, SLOT_AUX_PARAMS, UNIFORM_STRIDE};
 use super::GpuEngine;
-use rona_core::{BlendMode, FilterEffect};
+use crate::registry::GpuEffectOp;
+use rona_core::BlendMode;
 
 /// Parameters for 100% GPU Video Quad rendering (`video_quad.wgsl`).
 #[derive(Clone, Copy, Debug)]
@@ -179,161 +179,6 @@ impl GpuEngine {
         Ok(())
     }
 
-    /// Uploads a straight-RGBA8 video frame to `pixel_tex`, runs `filters` in-place in VRAM,
-    /// and composites directly onto `accum` in a single `CommandEncoder` (zero CPU readback).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn gpu_accum_upload_filtered_rgba(
-        &self,
-        rgba: &[u8],
-        width: u32,
-        height: u32,
-        filters: &[FilterEffect],
-        replace_accum: bool,
-        blend_mode: BlendMode,
-        opacity: f32,
-    ) -> Result<(), String> {
-        let w = width.max(1);
-        let h = height.max(1);
-        let needed = (w as usize) * (h as usize) * 4;
-        if rgba.len() < needed {
-            return Err("Filtered RGBA upload buffer too small".to_string());
-        }
-        let _op = self.lock_op();
-        self.ensure_pool(w, h)?;
-        let mut guard = self
-            .pool
-            .lock()
-            .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
-        let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
-
-        self.queue.write_texture(
-            pool.pixel_tex.tex.as_image_copy(),
-            &rgba[..needed],
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(w * 4),
-                rows_per_image: Some(h),
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("rona_upload_filtered_enc"),
-            });
-        if !filters.is_empty() {
-            self.encode_filters_in_place(&mut encoder, pool, w, h, filters);
-        }
-        if replace_accum && blend_mode == BlendMode::Normal && opacity >= 0.996 {
-            copy_tex(&mut encoder, &pool.pixel_tex.tex, &pool.current_accum().tex, w, h);
-            pool.accum_is_opaque = false;
-        } else {
-            self.encode_composite_pixel_over_accum(
-                &mut encoder,
-                pool,
-                w,
-                h,
-                opacity,
-                Self::blend_mode_to_u32(blend_mode),
-                [0.0; 4],
-            );
-        }
-        self.queue.submit(Some(encoder.finish()));
-        Ok(())
-    }
-
-    /// Uploads an NV12 video frame directly into `pixel_tex`, runs GPU `filters` in-place,
-    /// and replaces or composites onto `accum` (0 CPU RGBA decode, 0 Vello).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn gpu_accum_upload_filtered_nv12(
-        &self,
-        nv12: &[u8],
-        width: u32,
-        height: u32,
-        bt709: bool,
-        tv_range: bool,
-        filters: &[FilterEffect],
-        replace_accum: bool,
-        blend_mode: BlendMode,
-        opacity: f32,
-    ) -> Result<(), String> {
-        let w = width.max(2);
-        let h = height.max(2);
-        let nv12_bytes = (w as u64) * (h as u64) * 3 / 2;
-        if (nv12.len() as u64) < nv12_bytes {
-            return Err("Filtered NV12 upload buffer too small".to_string());
-        }
-        let _op = self.lock_op();
-        self.ensure_pool(w, h)?;
-        let mut guard = self
-            .pool
-            .lock()
-            .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
-        let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
-
-        let padded_len = ((nv12_bytes + 3) & !3) as usize;
-        if nv12.len() >= padded_len {
-            self.queue
-                .write_buffer(&pool.nv12_in_buf, 0, &nv12[..padded_len]);
-        } else {
-            let mut padded = vec![0u8; padded_len];
-            padded[..nv12_bytes as usize].copy_from_slice(&nv12[..nv12_bytes as usize]);
-            self.queue.write_buffer(&pool.nv12_in_buf, 0, &padded);
-        }
-
-        let aux_off = SLOT_AUX_PARAMS * UNIFORM_STRIDE;
-        let params: [f32; 4] = [
-            w as f32,
-            h as f32,
-            if bt709 { 1.0 } else { 0.0 },
-            if tv_range { 1.0 } else { 0.0 },
-        ];
-        self.queue
-            .write_buffer(&pool.param_buf, aux_off, bytemuck::cast_slice(&params));
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("rona_upload_filtered_nv12_enc"),
-            });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("rona_nv12_to_pixel_pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipelines.nv12_to_rgba.1);
-            pass.set_bind_group(0, &pool.bg_nv12_to_pixel, &[]);
-            pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
-        }
-        if !filters.is_empty() {
-            self.encode_filters_in_place(&mut encoder, pool, w, h, filters);
-        }
-        if replace_accum && blend_mode == BlendMode::Normal && opacity >= 0.996 {
-            copy_tex(&mut encoder, &pool.pixel_tex.tex, &pool.current_accum().tex, w, h);
-            pool.accum_is_opaque = false;
-        } else {
-            let was_opaque = pool.accum_is_opaque;
-            pool.accum_is_opaque = false;
-            self.encode_composite_pixel_over_accum(
-                &mut encoder,
-                pool,
-                w,
-                h,
-                opacity.clamp(0.0, 1.0),
-                Self::blend_mode_to_u32(blend_mode),
-                [0.0; 4],
-            );
-            pool.accum_is_opaque = was_opaque;
-        }
-        self.queue.submit(Some(encoder.finish()));
-        Ok(())
-    }
-
     /// Renders an NV12 video clip with arbitrary 2D affine transform (PiP/position/scale/rotation/skew/anchor),
     /// crop, rounded corners (SDF), optional filters, opacity, and blend mode 100% on GPU (0 Vello!).
     #[allow(clippy::too_many_arguments)]
@@ -347,7 +192,7 @@ impl GpuEngine {
         out_w: u32,
         out_h: u32,
         quad: VideoQuadParams,
-        filters: &[FilterEffect],
+        filters: &[GpuEffectOp],
         blend_mode: BlendMode,
         opacity: f32,
     ) -> Result<(), String> {
@@ -424,7 +269,7 @@ impl GpuEngine {
         out_w: u32,
         out_h: u32,
         quad: VideoQuadParams,
-        filters: &[FilterEffect],
+        filters: &[GpuEffectOp],
         blend_mode: BlendMode,
         opacity: f32,
     ) -> Result<(), String> {

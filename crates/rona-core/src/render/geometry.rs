@@ -1,16 +1,15 @@
 //! Geometri interaksi & viewport deterministik di atas `RenderPlan`.
 //!
-//! Menjadi sumber kebenaran tunggal untuk gizmo (kotak seleksi, handle resize/rotate,
-//! snapping, marquee selection, dan hit-test pointer) pada host UI apa pun
-//! (Web/WASM, Jetpack Compose, Flutter, Tauri, maupun desktop native).
+//! Sumber kebenaran tunggal untuk gizmo, seleksi, hit-test pointer, marquee selection,
+//! dan snapping/smart guides di `rona-workspace`.
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::matrix::Mat2D;
-use super::types::{RenderItem, RenderPlan, ResolvedNodeBody, ResolvedShapeGeometry};
+use super::types::{RenderItem, RenderPlan, ResolvedContent, ResolvedShapeGeometry};
 
-/// Persegi batas 2D sumbu-sejajar (*axis-aligned bounding box*) dalam ruang lokal atau kanvas.
+/// Persegi batas 2D sumbu-sejajar (*axis-aligned bounding box*).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 pub struct Rect2D {
     pub min_x: f32,
@@ -83,91 +82,21 @@ impl Rect2D {
 }
 
 impl RenderItem {
-    /// Batas lokal item sebelum transformasi world (`world_x`, `world_y`, `rotation_deg`, `scale`, `skew`).
-    pub fn local_bounds(&self) -> Rect2D {
-        match &self.body {
-            ResolvedNodeBody::Shape(ResolvedShapeGeometry::Rect { width, height })
-            | ResolvedNodeBody::Image { width, height, .. }
-            | ResolvedNodeBody::Video { width, height, .. } => Rect2D::from_size(*width, *height),
-            ResolvedNodeBody::Shape(ResolvedShapeGeometry::Circle { radius }) => {
-                let d = (radius.max(0.0)) * 2.0;
-                Rect2D::from_size(d, d)
-            }
-            ResolvedNodeBody::Shape(ResolvedShapeGeometry::Ellipse { rx, ry }) => {
-                Rect2D::from_size(rx.max(0.0) * 2.0, ry.max(0.0) * 2.0)
-            }
-            ResolvedNodeBody::Shape(ResolvedShapeGeometry::Polygon { radius, .. }) => {
-                let d = (radius.max(0.0)) * 2.0;
-                Rect2D::from_size(d, d)
-            }
-            ResolvedNodeBody::Shape(ResolvedShapeGeometry::Line { from, to }) => Rect2D::new(
-                from.x.min(to.x),
-                from.y.min(to.y),
-                from.x.max(to.x),
-                from.y.max(to.y),
-            ),
-            ResolvedNodeBody::Text(doc) => {
-                let plain = doc.plain_text();
-                let lines: Vec<&str> = if plain.is_empty() {
-                    vec![""]
-                } else {
-                    plain.lines().collect()
-                };
-                let max_chars = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1).max(1);
-                let est_w = doc
-                    .max_width
-                    .unwrap_or_else(|| (max_chars as f32) * doc.font_size * 0.58)
-                    .max(doc.font_size);
-                let est_h = doc
-                    .max_height
-                    .unwrap_or_else(|| (lines.len().max(1) as f32) * doc.font_size * doc.line_height)
-                    .max(doc.font_size);
-                Rect2D::from_size(est_w, est_h)
-            }
-            ResolvedNodeBody::Shape(ResolvedShapeGeometry::Path { .. })
-            | ResolvedNodeBody::Empty
-            | ResolvedNodeBody::Transition { .. }
-            | ResolvedNodeBody::Adjustment
-            | ResolvedNodeBody::ShaderEffect { .. }
-            | ResolvedNodeBody::ComponentRef { .. }
-            | ResolvedNodeBody::Custom { .. } => Rect2D::default(),
+    pub(super) fn mat2d(&self) -> Mat2D {
+        Mat2D {
+            a: self.world_matrix[0] as f64,
+            b: self.world_matrix[1] as f64,
+            c: self.world_matrix[2] as f64,
+            d: self.world_matrix[3] as f64,
+            tx: self.world_matrix[4] as f64,
+            ty: self.world_matrix[5] as f64,
         }
     }
 
-    /// Matriks affine 2D `[a, b, c, d, tx, ty]` dari ruang lokal item ke ruang kanvas world,
-    /// memperhitungkan `anchor_x`/`anchor_y`, `scale`, `skew`, `rotation_deg`, dan `world_x`/`world_y`.
-    pub fn world_matrix(&self) -> [f32; 6] {
-        self.world_mat2d().to_array()
-    }
-
-    pub(super) fn world_mat2d(&self) -> Mat2D {
-        let bounds = self.local_bounds();
-        let pivot_x = bounds.min_x + bounds.width() * self.anchor_x;
-        let pivot_y = bounds.min_y + bounds.height() * self.anchor_y;
-        let trs = Mat2D::from_trs(
-            self.world_x,
-            self.world_y,
-            self.rotation_deg,
-            self.skew_x,
-            self.skew_y,
-            self.scale_x,
-            self.scale_y,
-        );
-        let shift = Mat2D {
-            a: 1.0,
-            b: 0.0,
-            c: 0.0,
-            d: 1.0,
-            tx: -pivot_x as f64,
-            ty: -pivot_y as f64,
-        };
-        trs.mul(&shift)
-    }
-
-    /// 4 titik sudut item di ruang kanvas `[TL, TR, BR, BL]` untuk merender gizmo seleksi & handle.
+    /// 4 titik sudut item di ruang world `Scene` `[TL, TR, BR, BL]` untuk gizmo & handle.
     pub fn world_corners(&self) -> [[f32; 2]; 4] {
-        let m = self.world_mat2d();
-        let c = self.local_bounds().corners();
+        let m = self.mat2d();
+        let c = self.local_bounds.corners();
         [
             m.transform_point(c[0][0], c[0][1]),
             m.transform_point(c[1][0], c[1][1]),
@@ -176,74 +105,56 @@ impl RenderItem {
         ]
     }
 
-    /// AABB item di ruang kanvas world (untuk marquee selection, culling, dan snapping).
-    pub fn world_aabb(&self) -> Rect2D {
-        let pts = self.world_corners();
-        let mut min_x = pts[0][0];
-        let mut max_x = pts[0][0];
-        let mut min_y = pts[0][1];
-        let mut max_y = pts[0][1];
-        for p in &pts[1..] {
-            min_x = min_x.min(p[0]);
-            max_x = max_x.max(p[0]);
-            min_y = min_y.min(p[1]);
-            max_y = max_y.max(p[1]);
-        }
-        Rect2D::new(min_x, min_y, max_x, max_y)
-    }
-
-    /// Menguji apakah titik `(px, py)` di ruang kanvas mengenai item ini (memperhitungkan
-    /// rotasi, skala, skew, anchor, dan bentuk geometris seperti lingkaran/elips/garis).
+    /// Menguji apakah titik `(px, py)` di ruang world `Scene` mengenai item ini.
     pub fn hit_test_point(&self, px: f32, py: f32) -> bool {
-        if self.opacity <= 0.0 {
+        if self.opacity <= 0.0 || self.locked {
             return false;
         }
-        let bounds = self.local_bounds();
-        if bounds.is_empty() && !matches!(self.body, ResolvedNodeBody::Shape(ResolvedShapeGeometry::Line { .. })) {
+        let is_line = matches!(
+            self.content,
+            ResolvedContent::Shape(ResolvedShapeGeometry::Line { .. })
+        );
+        if self.local_bounds.is_empty() && !is_line {
             return false;
         }
-        let Some(inv) = self.world_mat2d().inverse() else {
+        let Some(inv) = self.mat2d().inverse() else {
             return false;
         };
         let [lx, ly] = inv.transform_point(px, py);
 
-        match &self.body {
-            ResolvedNodeBody::Shape(ResolvedShapeGeometry::Circle { radius }) => {
-                let r = radius.max(0.0);
-                if r <= 0.0 {
-                    return false;
-                }
-                let dx = lx - r;
-                let dy = ly - r;
-                dx * dx + dy * dy <= r * r
-            }
-            ResolvedNodeBody::Shape(ResolvedShapeGeometry::Ellipse { rx, ry }) => {
-                let rx = rx.max(0.0);
-                let ry = ry.max(0.0);
+        match &self.content {
+            ResolvedContent::Shape(ResolvedShapeGeometry::Ellipse) => {
+                let rx = self.local_bounds.width() * 0.5;
+                let ry = self.local_bounds.height() * 0.5;
                 if rx <= 0.0 || ry <= 0.0 {
                     return false;
                 }
-                let nx = (lx - rx) / rx;
-                let ny = (ly - ry) / ry;
+                let cx = self.local_bounds.min_x + rx;
+                let cy = self.local_bounds.min_y + ry;
+                let nx = (lx - cx) / rx;
+                let ny = (ly - cy) / ry;
                 nx * nx + ny * ny <= 1.0
             }
-            ResolvedNodeBody::Shape(ResolvedShapeGeometry::Line { from, to }) => {
-                let sw = self.style.primary_stroke().map(|s| s.width).unwrap_or(2.0);
+            ResolvedContent::Shape(ResolvedShapeGeometry::Line { from, to }) => {
+                let sw = self.style.strokes.first().map(|s| s.width).unwrap_or(2.0);
                 let half_tol = (sw * 0.5).max(4.0);
                 point_to_segment_dist_sq(lx, ly, from.x, from.y, to.x, to.y) <= half_tol * half_tol
             }
-            _ => bounds.contains_point(lx, ly),
+            _ => self.local_bounds.contains_point(lx, ly),
         }
     }
 }
 
 impl RenderPlan {
-    /// Mengembalikan item teratas (berdasarkan urutan render / `z_index`) yang terkena titik `(px, py)`.
+    /// Item visual teratas yang terkena titik `(px, py)` (mengabaikan container `Empty`).
     pub fn hit_test(&self, px: f32, py: f32) -> Option<&RenderItem> {
-        self.items.iter().rev().find(|item| item.hit_test_point(px, py))
+        self.items
+            .iter()
+            .rev()
+            .find(|item| !matches!(item.content, ResolvedContent::Empty) && item.hit_test_point(px, py))
     }
 
-    /// Mengembalikan seluruh item yang terkena titik `(px, py)` terurut dari teratas ke terbawah.
+    /// Seluruh item yang terkena titik `(px, py)` terurut dari teratas ke terbawah.
     pub fn hit_test_all(&self, px: f32, py: f32) -> Vec<&RenderItem> {
         self.items
             .iter()
@@ -252,15 +163,27 @@ impl RenderPlan {
             .collect()
     }
 
-    /// Menghitung AABB gabungan untuk sekumpulan `node_id` terpilih (untuk multi-select gizmo).
-    pub fn selection_bounds(&self, node_ids: &[Uuid]) -> Option<Rect2D> {
+    /// Seluruh item yang beririsan dengan kotak marquee `rect`.
+    pub fn items_in_rect(&self, rect: &Rect2D) -> Vec<&RenderItem> {
+        self.items
+            .iter()
+            .filter(|item| !item.locked && item.world_bounds.intersects(rect))
+            .collect()
+    }
+
+    /// Mencari `RenderItem` berdasarkan `node_id`.
+    pub fn find_item(&self, node_id: Uuid) -> Option<&RenderItem> {
+        self.items.iter().find(|item| item.node_id == node_id)
+    }
+
+    /// Menghitung AABB gabungan untuk kumpulan node terseleksi (multi-select gizmo).
+    pub fn selection_bounds(&self, ids: &[Uuid]) -> Option<Rect2D> {
         let mut acc: Option<Rect2D> = None;
         for item in &self.items {
-            if node_ids.contains(&item.node_id) {
-                let aabb = item.world_aabb();
+            if ids.contains(&item.node_id) {
                 acc = Some(match acc {
-                    Some(cur) => cur.union(&aabb),
-                    None => aabb,
+                    Some(cur) => cur.union(&item.world_bounds),
+                    None => item.world_bounds,
                 });
             }
         }

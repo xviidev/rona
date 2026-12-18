@@ -1,4 +1,5 @@
 pub mod fonts;
+pub mod draw;
 pub mod layout;
 
 pub use fonts::{

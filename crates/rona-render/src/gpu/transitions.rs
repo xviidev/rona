@@ -2,7 +2,8 @@ use super::copy_tex;
 use super::color::VideoQuadParams;
 use super::pool::{upload_nv12_to_yuv_planes, SLOT_AUX_PARAMS, SLOT_CUSTOM_TR, SLOT_TEX_COPY, SLOT_TRANSITION, UNIFORM_STRIDE};
 use super::GpuEngine;
-use rona_core::{BlendMode, FilterEffect, TransitionKind};
+use crate::registry::{GpuEffectOp, GpuTransitionOp};
+use rona_core::BlendMode;
 
 impl GpuEngine {
     /// Saves `accum` into `tr_save_tex` in VRAM before rendering transition clips A/B.
@@ -240,11 +241,9 @@ impl GpuEngine {
         buf_b: &[u8],
         width: u32,
         height: u32,
-        kind: TransitionKind,
+        op: &GpuTransitionOp,
         progress: f32,
-        direction_deg: f32,
-        custom_wgsl: Option<&str>,
-        post_filters: &[FilterEffect],
+        post_filters: &[GpuEffectOp],
         blend_mode: BlendMode,
         opacity: f32,
     ) -> Result<(), String> {
@@ -259,10 +258,8 @@ impl GpuEngine {
         self.gpu_accum_composite_transition_from_vram(
             w,
             h,
-            kind,
+            op,
             progress,
-            direction_deg,
-            custom_wgsl,
             post_filters,
             blend_mode,
             opacity,
@@ -277,19 +274,20 @@ impl GpuEngine {
         &self,
         width: u32,
         height: u32,
-        kind: TransitionKind,
+        op: &GpuTransitionOp,
         progress: f32,
-        direction_deg: f32,
-        custom_wgsl: Option<&str>,
-        post_filters: &[FilterEffect],
+        post_filters: &[GpuEffectOp],
         blend_mode: BlendMode,
         opacity: f32,
     ) -> Result<(), String> {
         let w = width.max(1);
         let h = height.max(1);
 
-        let custom_direct = kind == TransitionKind::CustomWgsl
-            && custom_wgsl.is_some_and(|s| s.contains("@binding(3)"));
+        let (kind_id_val, direction_deg, custom_wgsl, custom_extra) = match op {
+            GpuTransitionOp::Native { kind_id, direction_deg } => (*kind_id as f32, *direction_deg, None, [0.0_f32; 16]),
+            GpuTransitionOp::CustomWgsl { wgsl, direction_deg, extra } => (0.0, *direction_deg, Some(wgsl.as_str()), *extra),
+        };
+        let custom_direct = custom_wgsl.is_some_and(|s| s.contains("@binding(3)"));
         let custom_pipe_opt = if custom_direct {
             let wgsl = custom_wgsl.unwrap();
             let has_src_a = wgsl.contains("@binding(4)");
@@ -300,7 +298,7 @@ impl GpuEngine {
         } else {
             None
         };
-        let custom_1buf = if kind == TransitionKind::CustomWgsl && !custom_direct {
+        let custom_1buf = if !custom_direct {
             custom_wgsl.filter(|s| !s.trim().is_empty()).map(|custom_src| {
                 let has_extra = custom_src.contains("@binding(2)");
                 (
@@ -325,20 +323,11 @@ impl GpuEngine {
         }
 
         let tr_off = SLOT_TRANSITION * UNIFORM_STRIDE;
-        let kind_id: f32 = match kind {
-            TransitionKind::Crossfade | TransitionKind::Blur | TransitionKind::CustomWgsl => 0.0,
-            TransitionKind::DipToBlack => 1.0,
-            TransitionKind::DipToWhite => 2.0,
-            TransitionKind::Wipe => 3.0,
-            TransitionKind::Slide => 4.0,
-            TransitionKind::Push => 5.0,
-            TransitionKind::ZoomIn => 6.0,
-            TransitionKind::ZoomOut => 7.0,
-            TransitionKind::Glitch => 8.0,
-        };
-        let params: [f32; 4] = [w as f32, h as f32, kind_id, progress.clamp(0.0, 1.0)];
-        let mut extra = [0.0_f32; 16];
-        extra[0] = direction_deg;
+        let params: [f32; 4] = [w as f32, h as f32, kind_id_val, progress.clamp(0.0, 1.0)];
+        let mut extra = custom_extra;
+        if extra[0] == 0.0 {
+            extra[0] = direction_deg;
+        }
         self.queue
             .write_buffer(&pool.param_buf, tr_off, bytemuck::cast_slice(&params));
         self.queue
@@ -504,10 +493,10 @@ impl GpuEngine {
         tv_b: bool,
         width: u32,
         height: u32,
-        kind: TransitionKind,
+        kind_id: u32,
         progress: f32,
         direction_deg: f32,
-        post_filters: &[FilterEffect],
+        post_filters: &[GpuEffectOp],
         blend_mode: BlendMode,
         opacity: f32,
     ) -> Result<(), String> {
@@ -548,18 +537,7 @@ impl GpuEngine {
         );
 
         let tr_off = SLOT_TRANSITION * UNIFORM_STRIDE;
-        let kind_id: f32 = match kind {
-            TransitionKind::Crossfade | TransitionKind::Blur | TransitionKind::CustomWgsl => 0.0,
-            TransitionKind::DipToBlack => 1.0,
-            TransitionKind::DipToWhite => 2.0,
-            TransitionKind::Wipe => 3.0,
-            TransitionKind::Slide => 4.0,
-            TransitionKind::Push => 5.0,
-            TransitionKind::ZoomIn => 6.0,
-            TransitionKind::ZoomOut => 7.0,
-            TransitionKind::Glitch => 8.0,
-        };
-        let params: [f32; 4] = [w as f32, h as f32, kind_id, progress.clamp(0.0, 1.0)];
+        let params: [f32; 4] = [w as f32, h as f32, kind_id as f32, progress.clamp(0.0, 1.0)];
         let mut extra = [0.0_f32; 16];
         extra[0] = direction_deg;
         self.queue

@@ -198,7 +198,7 @@ fn fn_ease(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue
     } else {
         serde_json::from_value::<EasingKind>(kind_val).unwrap_or(EasingKind::EaseInOutCubic)
     };
-    Ok(JsValue::from(f64::from(apply_easing(&easing, t))))
+    Ok(JsValue::from(f64::from(apply_easing(t, &easing))))
 }
 
 fn fn_bezier(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -208,8 +208,8 @@ fn fn_bezier(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVal
     let x2 = num_arg(args, 3, ctx)? as f32;
     let y2 = num_arg(args, 4, ctx)? as f32;
     Ok(JsValue::from(f64::from(apply_easing(
-        &EasingKind::CubicBezier([x1, y1, x2, y2]),
         t,
+        &EasingKind::CubicBezier([x1, y1, x2, y2]),
     ))))
 }
 
@@ -229,32 +229,32 @@ fn fn_steps(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
         .as_boolean()
         .unwrap_or(false);
     Ok(JsValue::from(f64::from(apply_easing(
-        &EasingKind::Steps { count, jump_start },
         t,
+        &EasingKind::Steps { count, jump_start },
     ))))
 }
 
 fn fn_ease_in(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let t = num_arg(args, 0, ctx)?.clamp(0.0, 1.0) as f32;
     Ok(JsValue::from(f64::from(apply_easing(
-        &EasingKind::EaseInCubic,
         t,
+        &EasingKind::EaseInCubic,
     ))))
 }
 
 fn fn_ease_out(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let t = num_arg(args, 0, ctx)?.clamp(0.0, 1.0) as f32;
     Ok(JsValue::from(f64::from(apply_easing(
-        &EasingKind::EaseOutCubic,
         t,
+        &EasingKind::EaseOutCubic,
     ))))
 }
 
 fn fn_ease_in_out(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let t = num_arg(args, 0, ctx)?.clamp(0.0, 1.0) as f32;
     Ok(JsValue::from(f64::from(apply_easing(
-        &EasingKind::EaseInOutCubic,
         t,
+        &EasingKind::EaseInOutCubic,
     ))))
 }
 

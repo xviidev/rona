@@ -1,4 +1,5 @@
 use crate::dsp::{AudioMeter, AudioTrackClip, MultiTrackMixer};
+use crate::registry::AudioEffectRegistry;
 use crate::{AudioError, TARGET_SAMPLE_RATE};
 use std::io::Write;
 use std::path::Path;
@@ -10,10 +11,25 @@ pub fn render_mixdown_f32(
     duration_secs: f64,
     sample_rate: u32,
 ) -> (Vec<f32>, AudioMeter) {
+    render_mixdown_with_registry(
+        clips,
+        duration_secs,
+        sample_rate,
+        AudioEffectRegistry::with_base(),
+    )
+}
+
+/// Renders an offline mixdown using a custom `AudioEffectRegistry` (`vendor:*` or `base:audio/*` overrides).
+pub fn render_mixdown_with_registry(
+    clips: &[AudioTrackClip],
+    duration_secs: f64,
+    sample_rate: u32,
+    registry: AudioEffectRegistry,
+) -> (Vec<f32>, AudioMeter) {
     let sr = sample_rate.max(1);
     let total_frames = ((duration_secs.max(0.0) * sr as f64).ceil() as usize).max(1);
     let mut out = vec![0.0_f32; total_frames * 2];
-    let mut mixer = MultiTrackMixer::new(sr);
+    let mut mixer = MultiTrackMixer::with_registry(sr, registry);
 
     let chunk_frames = 4096usize;
     let mut overall_peak_l = 0.0_f32;

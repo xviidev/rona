@@ -1,0 +1,83 @@
+//! `rona-base` — Pustaka efek visual/audio, transisi, dan preset animasi bawaan (`base:*`)
+//! yang 100% dibangun di atas kontrak terbuka `rona-core` (simetris dengan ekstensi `vendor:*`).
+
+pub mod descriptor;
+pub mod effects;
+pub mod presets;
+pub mod transitions;
+
+pub use descriptor::{
+    EffectCatalog, EffectDescriptor, EffectDomain, ParamSchema, TransitionDescriptor,
+};
+
+/// Membangun `EffectCatalog` berisi seluruh efek & transisi bawaan `base:*`.
+pub fn default_catalog() -> EffectCatalog {
+    let mut catalog = EffectCatalog::new();
+    effects::register_all(&mut catalog);
+    transitions::register_all(&mut catalog);
+    catalog
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rona_core::{evaluate_scene_simple, Content, Frame, Node, Scene, ShapeGeometry};
+
+    #[test]
+    fn default_catalog_registers_base_effects_and_transitions_with_wgsl() {
+        let cat = default_catalog();
+        assert!(cat.get_effect("base:blur").and_then(|e| e.wgsl.as_ref()).is_some());
+        assert!(cat.get_effect("base:color_adjust").and_then(|e| e.wgsl.as_ref()).is_some());
+        assert!(cat.get_effect("base:chroma_key").and_then(|e| e.wgsl.as_ref()).is_some());
+        assert!(cat.get_effect("base:vignette").and_then(|e| e.wgsl.as_ref()).is_some());
+        assert!(cat.get_effect("base:lut_3d").and_then(|e| e.wgsl.as_ref()).is_some());
+        assert_eq!(
+            cat.get_effect("base:audio/eq").map(|e| e.domain),
+            Some(EffectDomain::Audio)
+        );
+        assert!(cat.get_transition("base:crossfade").and_then(|t| t.wgsl.as_ref()).is_some());
+        assert!(cat.get_transition("base:wipe").and_then(|t| t.wgsl.as_ref()).is_some());
+
+        // Pastikan deskriptor bisa diserialisasi ke JSON untuk Auto-UI Inspector Tauri
+        let json = serde_json::to_string(&cat.list_effects()).expect("serialize descriptors");
+        assert!(json.contains("base:blur"));
+        assert!(json.contains("base:audio/eq"));
+    }
+
+    #[test]
+    fn vendor_effect_uses_exact_same_catalog_contract() {
+        let mut cat = default_catalog();
+        cat.register_effect(EffectDescriptor {
+            id: "vendor:crt".into(),
+            label: "Retro CRT".into(),
+            category: "Stylize".into(),
+            domain: EffectDomain::Visual,
+            params: vec![ParamSchema::float("scanlines", "Scanlines", 0.4, 0.0, 1.0, 0.01)],
+            requires: vec!["prev_frame".into()],
+            wgsl: Some("// custom crt wgsl".into()),
+        });
+
+        let desc = cat.get_effect("vendor:crt").unwrap();
+        let spec = desc.default_spec();
+        assert_eq!(spec.id, "vendor:crt");
+        assert!(spec.shader.is_some());
+        assert_eq!(spec.requires, vec!["prev_frame"]);
+    }
+
+    #[test]
+    fn base_presets_generate_standard_core_tracks() {
+        let mut scene = Scene::new("PresetTest", 1080, 1920, 30);
+        let mut node = Node::new("Card", Content::Shape(ShapeGeometry::Rect))
+            .with_frame(Frame::rect(100.0, 100.0, 400.0, 200.0))
+            .with_timing(0.0, Some(3.0));
+        node.anim = presets::pop_in(1.0);
+        scene.root.children.push(node);
+
+        let start = evaluate_scene_simple(&scene, 0.0);
+        let end = evaluate_scene_simple(&scene, 1.0);
+        let s_item = start.items.iter().find(|i| i.name == "Card").unwrap();
+        let e_item = end.items.iter().find(|i| i.name == "Card").unwrap();
+        assert!((s_item.opacity - 0.0).abs() < 1e-3);
+        assert!((e_item.opacity - 1.0).abs() < 1e-3);
+    }
+}

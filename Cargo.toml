@@ -2,16 +2,14 @@
 resolver = "2"
 members = [
     "crates/rona-core",
-    "crates/rona-script",
-    "crates/rona-files",
+    "crates/rona-base",
     "crates/rona-render",
     "crates/rona-audio",
     "crates/rona-media",
+    "crates/rona-script",
+    "crates/rona-viewport",
     "crates/rona-ai",
     "crates/rona-mcp",
-    "crates/rona-forma",
-    "crates/rona-reel",
-    "crates/rona-app",
 ]
 
 [workspace.package]
@@ -21,17 +19,11 @@ authors = ["Evetry"]
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-# Internal domain crates
+# Internal engine crates
 rona-core = { path = "crates/rona-core" }
-rona-script = { path = "crates/rona-script" }
-rona-files = { path = "crates/rona-files" }
+rona-base = { path = "crates/rona-base" }
 rona-render = { path = "crates/rona-render" }
-rona-audio = { path = "crates/rona-audio" }
-rona-media = { path = "crates/rona-media" }
 rona-ai = { path = "crates/rona-ai" }
-rona-mcp = { path = "crates/rona-mcp" }
-rona-forma = { path = "crates/rona-forma" }
-rona-reel = { path = "crates/rona-reel" }
 
 # Data & Serialisasi
 serde = { version = "1.0", features = ["derive"] }
@@ -43,13 +35,6 @@ zip = { version = "2.2", default-features = false, features = ["deflate"] }
 
 # Logging & Diagnostik
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-
-# GUI Desktop
-eframe = "0.37.0"
-egui = "0.37.0"
-egui_extras = { version = "0.37.0", features = ["svg"] }
-egui_commonmark = { version = "0.26", default-features = false }
 
 # Graphics, Render & Tipografi
 wgpu = "30.0"
@@ -70,10 +55,10 @@ opt-level = 2
 [profile.dev.package.rona-render]
 opt-level = 2
 
-[profile.dev.package.rona-reel]
+[profile.dev.package.rona-media]
 opt-level = 2
 
-[profile.dev.package.rona-media]
+[profile.dev.package.rona-viewport]
 opt-level = 2
 
 [profile.dev.package.vello]

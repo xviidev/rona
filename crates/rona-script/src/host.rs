@@ -1,3 +1,5 @@
+//! Host API (`rona.*`) untuk ECMAScript di Rona Schema v1.
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -8,27 +10,22 @@ use boa_engine::{
     js_string, Context, Finalize, JsArgs, JsData, JsError, JsNativeError, JsObject, JsResult,
     JsValue, NativeFunction, Trace,
 };
-use rona_core::ops::{
-    apply_node_patch, create_node, find_node_by_key, find_node_by_key_mut, insert_node,
-    remove_node_by_key,
-};
-use rona_core::package::SCRIPT_PACKAGE_MANIFEST_KEY;
+use rona_core::ops::{apply_flat_patch, insert_node, remove_node};
 use rona_core::{
-    CanvasBackground, CanvasSpec, InputDef, InputKind, Paint, Rona, RonaManifest, ScriptAssetInfo,
-    ScriptEvalContext,
+    Bindable, Content, EffectSpec, FillRule, InputDef, InputKind, MediaFit, Node, ParamValue, Scene,
+    ScriptAssetInfo, ScriptEvalContext, ShapeGeometry, TextDoc, TransitionSpec, Vec2,
 };
 use serde_json::{json, Map, Value};
+use uuid::Uuid;
 
 use crate::helpers::{js_to_json, json_to_js};
 
 pub(crate) struct BridgeState {
-    pub(crate) root: Rona,
+    pub(crate) scene: Scene,
     pub(crate) eval_ctx: ScriptEvalContext,
-    pub(crate) _is_init: bool,
     pub(crate) mutations_enabled: bool,
     pub(crate) overrides: HashMap<String, Value>,
     pub(crate) logs: Vec<String>,
-    pub(crate) inputs_registered: usize,
     pub(crate) mutations_applied: usize,
 }
 
@@ -68,25 +65,209 @@ fn err_msg(msg: impl Into<String>) -> JsError {
     JsNativeError::error().with_message(msg.into()).into()
 }
 
-fn node_to_js_handle(node: &Rona, ctx: &mut Context) -> JsResult<JsValue> {
-    let id_str = node.id.to_string();
-    let mut node_json = serde_json::to_value(node).map_err(|e| err_msg(e.to_string()))?;
-    if let Some(map) = node_json.as_object_mut() {
-        map.entry("locked".to_string())
-            .or_insert_with(|| Value::Bool(node.locked));
-        map.entry("audio".to_string()).or_insert_with(|| {
-            json!({
-                "muted": node.audio.muted,
-                "volume": node.audio.volume,
-                "fade": { "in_sec": node.audio.fade.in_sec, "out_sec": node.audio.fade.out_sec },
-                "pan": node.audio.pan,
-            })
-        });
+fn find_node_by_key<'a>(node: &'a Node, key: &str) -> Option<&'a Node> {
+    if let Ok(uid) = Uuid::parse_str(key) {
+        return node.find(uid);
     }
+    if node.name == key || node.role.as_deref() == Some(key) {
+        return Some(node);
+    }
+    for ch in &node.children {
+        if let Some(found) = find_node_by_key(ch, key) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_node_by_key_mut<'a>(node: &'a mut Node, key: &str) -> Option<&'a mut Node> {
+    if let Ok(uid) = Uuid::parse_str(key) {
+        return node.find_mut(uid);
+    }
+    if node.name == key || node.role.as_deref() == Some(key) {
+        return Some(node);
+    }
+    for ch in &mut node.children {
+        if let Some(found) = find_node_by_key_mut(ch, key) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn json_to_param_value(v: &Value) -> ParamValue {
+    match v {
+        Value::Bool(b) => ParamValue::Bool(*b),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                if n.as_f64().is_some_and(|f| f.fract() == 0.0) {
+                    return ParamValue::Float(i as f32);
+                }
+            }
+            ParamValue::Float(n.as_f64().unwrap_or(0.0) as f32)
+        }
+        Value::String(s) => ParamValue::String(s.clone()),
+        Value::Array(arr) if arr.len() == 2 => ParamValue::Vec2(Vec2::new(
+            arr[0].as_f64().unwrap_or(0.0) as f32,
+            arr[1].as_f64().unwrap_or(0.0) as f32,
+        )),
+        _ => ParamValue::Float(0.0),
+    }
+}
+
+fn create_node_v1(shortcut_kind: Option<&str>, props: &Map<String, Value>) -> Node {
+    let kind = shortcut_kind
+        .or_else(|| props.get("kind").and_then(Value::as_str))
+        .unwrap_or("empty");
+    let name = props
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or(kind);
+
+    let content = match kind {
+        "rect" | "shape" => Content::Shape(ShapeGeometry::Rect),
+        "ellipse" | "circle" => Content::Shape(ShapeGeometry::Ellipse),
+        "polygon" => Content::Shape(ShapeGeometry::Polygon {
+            sides: props.get("sides").and_then(Value::as_u64).unwrap_or(6) as u32,
+            inner_radius: props
+                .get("inner_radius")
+                .or_else(|| props.get("inner_radius_ratio"))
+                .and_then(Value::as_f64)
+                .map(|v| v as f32),
+            corner_rounding: props
+                .get("corner_rounding")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0) as f32,
+        }),
+        "line" => Content::Shape(ShapeGeometry::Line {
+            from: Vec2::ZERO,
+            to: Vec2::new(100.0, 0.0),
+        }),
+        "path" => Content::Shape(ShapeGeometry::Path {
+            d: Bindable::Static(
+                props
+                    .get("d")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            ),
+            trim_start: 0.0,
+            trim_end: 1.0,
+            trim_offset: 0.0,
+            fill_rule: FillRule::NonZero,
+        }),
+        "text" => {
+            let text_str = props
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let mut doc = TextDoc::plain(text_str);
+            if let Some(sz) = props.get("font_size").and_then(Value::as_f64) {
+                doc.font_size = sz as f32;
+            }
+            if let Some(fam) = props.get("font_family").and_then(Value::as_str) {
+                doc.font_family = fam.to_string();
+            }
+            Content::Text(doc)
+        }
+        "image" => Content::Image {
+            asset_id: None,
+            src: Bindable::Static(
+                props
+                    .get("src")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            ),
+            fit: MediaFit::Contain,
+            focal: Vec2::HALF,
+        },
+        "video" => Content::Video {
+            asset_id: None,
+            src: Bindable::Static(
+                props
+                    .get("src")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            ),
+            fit: MediaFit::Contain,
+            in_point: props.get("in_point").and_then(Value::as_f64).unwrap_or(0.0),
+            speed: props.get("speed").and_then(Value::as_f64).unwrap_or(1.0),
+            loop_media: props
+                .get("loop_media")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            reversed: props
+                .get("reversed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            freeze_frame: None,
+        },
+        "audio" => Content::Audio {
+            asset_id: None,
+            src: Bindable::Static(
+                props
+                    .get("src")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            ),
+            in_point: props.get("in_point").and_then(Value::as_f64).unwrap_or(0.0),
+            speed: props.get("speed").and_then(Value::as_f64).unwrap_or(1.0),
+            loop_media: props
+                .get("loop_media")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        },
+        "effect" => {
+            let id = props
+                .get("effect_id")
+                .or_else(|| props.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("base:blur");
+            let mut spec = EffectSpec::new(id);
+            if let Some(params) = props.get("params").and_then(Value::as_object) {
+                for (k, v) in params {
+                    spec = spec.with_param(k.clone(), json_to_param_value(v));
+                }
+            }
+            Content::Effect(spec)
+        }
+        "transition" => {
+            let id = props
+                .get("transition_id")
+                .or_else(|| props.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("base:crossfade");
+            let mut spec = TransitionSpec::new(id);
+            if let Some(params) = props.get("params").and_then(Value::as_object) {
+                for (k, v) in params {
+                    spec.params
+                        .insert(k.clone(), Bindable::Static(json_to_param_value(v)));
+                }
+            }
+            Content::Transition(spec)
+        }
+        _ => Content::Empty,
+    };
+
+    let mut node = Node::new(name, content);
+    apply_flat_patch(&mut node, props);
+    node
+}
+
+fn node_to_js_handle(node: &Node, ctx: &mut Context) -> JsResult<JsValue> {
+    let id_str = node.id.to_string();
+    let node_json = serde_json::to_value(node).map_err(|e| err_msg(e.to_string()))?;
     let val = json_to_js(&node_json, ctx)?;
     if let Some(obj) = val.as_object() {
-        let key_val = JsValue::from(js_string!(id_str));
-        obj.set(js_string!("__rona_node_id"), key_val, false, ctx)?;
+        obj.set(
+            js_string!("__rona_node_id"),
+            JsValue::from(js_string!(id_str)),
+            false,
+            ctx,
+        )?;
         obj.set(
             js_string!("set"),
             FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(node_handle_set))
@@ -121,28 +302,24 @@ fn node_to_js_handle(node: &Rona, ctx: &mut Context) -> JsResult<JsValue> {
     Ok(val)
 }
 
-fn collect_nodes_rec<'a>(node: &'a Rona, role_filter: Option<&str>, out: &mut Vec<&'a Rona>) {
+fn collect_nodes_rec<'a>(node: &'a Node, role_filter: Option<&str>, out: &mut Vec<&'a Node>) {
     let matches = role_filter.is_none_or(|f| {
         node.role.as_deref() == Some(f)
-            || match &node.body {
-                rona_core::RonaBody::Empty => f == "empty" || f == "group",
-                rona_core::RonaBody::Text(_) => f == "text",
-                rona_core::RonaBody::Image { .. } => f == "image",
-                rona_core::RonaBody::Video { .. } => f == "video",
-                rona_core::RonaBody::Audio { .. } => f == "audio",
-                rona_core::RonaBody::ShaderEffect { .. } => f == "shader_effect",
-                rona_core::RonaBody::Adjustment => f == "adjustment",
-                rona_core::RonaBody::Transition { .. } => f == "transition",
-                rona_core::RonaBody::ComponentRef { .. } => f == "component_ref",
-                rona_core::RonaBody::Shape(s) => match s {
-                    rona_core::ShapeGeometry::Rect { .. } => f == "rect" || f == "shape",
-                    rona_core::ShapeGeometry::Circle { .. } => f == "circle" || f == "shape",
-                    rona_core::ShapeGeometry::Ellipse { .. } => f == "ellipse" || f == "shape",
-                    rona_core::ShapeGeometry::Polygon { .. } => f == "polygon" || f == "shape",
-                    rona_core::ShapeGeometry::Line { .. } => f == "line" || f == "shape",
-                    rona_core::ShapeGeometry::Path { .. } => f == "path" || f == "shape",
+            || match &node.content {
+                Content::Empty => f == "empty" || f == "group",
+                Content::Text(_) => f == "text",
+                Content::Image { .. } => f == "image",
+                Content::Video { .. } => f == "video",
+                Content::Audio { .. } => f == "audio",
+                Content::Effect(_) => f == "effect",
+                Content::Transition(_) => f == "transition",
+                Content::Shape(s) => match s {
+                    ShapeGeometry::Rect => f == "rect" || f == "shape",
+                    ShapeGeometry::Ellipse => f == "ellipse" || f == "circle" || f == "shape",
+                    ShapeGeometry::Polygon { .. } => f == "polygon" || f == "shape",
+                    ShapeGeometry::Line { .. } => f == "line" || f == "shape",
+                    ShapeGeometry::Path { .. } => f == "path" || f == "shape",
                 },
-                rona_core::RonaBody::Custom { kind, .. } => kind == f,
             }
     });
     if matches {
@@ -176,10 +353,15 @@ fn node_handle_set(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRes
         if !b.mutations_enabled {
             return Ok(());
         }
-        let Some(node) = find_node_by_key_mut(&mut b.root, &target_key) else {
+        let Some(node) = find_node_by_key_mut(&mut b.scene.root, &target_key) else {
             return Ok(());
         };
-        apply_node_patch(node, &patch_map).map_err(err_msg)?;
+        apply_flat_patch(node, &patch_map);
+        if let Some(text) = patch_map.get("text").and_then(Value::as_str) {
+            if let Content::Text(doc) = &mut node.content {
+                *doc = TextDoc::plain(text);
+            }
+        }
         b.mutations_applied += 1;
         Ok(())
     })?;
@@ -210,12 +392,15 @@ fn create_and_insert_node(
         return Ok(JsValue::null());
     }
 
-    let created_snapshot: Option<Rona> = with_bridge_mut(ctx, |b| {
-        let node = create_node(shortcut_kind.as_deref(), &props_map).map_err(err_msg)?;
-        let inserted_id = insert_node(&mut b.root, node, parent_key);
+    let created_snapshot: Option<Node> = with_bridge_mut(ctx, |b| {
+        let node = create_node_v1(shortcut_kind.as_deref(), &props_map);
+        let inserted_id = node.id;
+        let parent_id = parent_key
+            .and_then(|k| find_node_by_key(&b.scene.root, k))
+            .map(|n| n.id);
+        insert_node(&mut b.scene, parent_id, None, node);
         b.mutations_applied += 1;
-        let key = inserted_id.to_string();
-        Ok(find_node_by_key(&b.root, &key).cloned())
+        Ok(b.scene.find_node(inserted_id).cloned())
     })?;
 
     match created_snapshot {
@@ -235,7 +420,8 @@ fn node_handle_remove(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> J
         if !b.mutations_enabled {
             return Ok(false);
         }
-        let ok = remove_node_by_key(&mut b.root, &target_key);
+        let target_id = find_node_by_key(&b.scene.root, &target_key).map(|n| n.id);
+        let ok = target_id.is_some_and(|id| remove_node(&mut b.scene, id).is_some());
         if ok {
             b.mutations_applied += 1;
         }
@@ -249,7 +435,7 @@ fn fn_rona_node_get(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
         .get_or_undefined(0)
         .to_string(ctx)?
         .to_std_string_escaped();
-    let cloned = with_bridge(ctx, |b| Ok(find_node_by_key(&b.root, &key).cloned()))?;
+    let cloned = with_bridge(ctx, |b| Ok(find_node_by_key(&b.scene.root, &key).cloned()))?;
     match cloned {
         Some(node) => node_to_js_handle(&node, ctx),
         None => Ok(JsValue::null()),
@@ -270,9 +456,9 @@ fn fn_rona_node_list(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResu
                 .to_std_string_escaped(),
         )
     };
-    let nodes: Vec<Rona> = with_bridge(ctx, |b| {
+    let nodes: Vec<Node> = with_bridge(ctx, |b| {
         let mut refs = Vec::new();
-        collect_nodes_rec(&b.root, filter.as_deref(), &mut refs);
+        collect_nodes_rec(&b.scene.root, filter.as_deref(), &mut refs);
         Ok(refs.into_iter().cloned().collect())
     })?;
     let arr = boa_engine::object::builtins::JsArray::new(ctx);
@@ -334,9 +520,7 @@ fn infer_input_kind(spec: Option<&Map<String, Value>>, default_val: &Value) -> I
             max: 10000.0,
             step: 1.0,
         },
-        Value::String(s)
-            if s.starts_with('#') && matches!(s.len(), 4 | 5 | 7 | 9) =>
-        {
+        Value::String(s) if s.starts_with('#') && matches!(s.len(), 4 | 5 | 7 | 9) => {
             InputKind::Color
         }
         Value::Array(_) => InputKind::List {
@@ -378,7 +562,7 @@ fn input_handle_set(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRe
         if !b.mutations_enabled {
             return Ok(());
         }
-        if let Some(def) = b.root.inputs.iter_mut().find(|d| d.key == key) {
+        if let Some(def) = b.scene.inputs.iter_mut().find(|d| d.key == key) {
             if let Some(lbl) = m.get("label").and_then(Value::as_str) {
                 def.label = lbl.to_string();
             }
@@ -417,11 +601,11 @@ fn input_handle_remove(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> 
         if !b.mutations_enabled {
             return Ok(false);
         }
-        let before = b.root.inputs.len();
-        b.root.inputs.retain(|i| i.key != key);
+        let before = b.scene.inputs.len();
+        b.scene.inputs.retain(|i| i.key != key);
         b.eval_ctx.inputs.remove(&key);
         b.overrides.remove(&key);
-        let changed = b.root.inputs.len() != before;
+        let changed = b.scene.inputs.len() != before;
         if changed {
             b.mutations_applied += 1;
         }
@@ -436,7 +620,7 @@ fn fn_rona_input_get(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResu
         .to_string(ctx)?
         .to_std_string_escaped();
     let info = with_bridge(ctx, |b| {
-        let def = b.root.inputs.iter().find(|d| d.key == key);
+        let def = b.scene.inputs.iter().find(|d| d.key == key);
         let active_val = b
             .eval_ctx
             .inputs
@@ -530,12 +714,11 @@ fn fn_rona_input_add(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResu
             group,
             description,
         };
-        if let Some(existing) = b.root.inputs.iter_mut().find(|d| d.key == key) {
+        if let Some(existing) = b.scene.inputs.iter_mut().find(|d| d.key == key) {
             *existing = def;
         } else {
-            b.root.inputs.push(def);
+            b.scene.inputs.push(def);
         }
-        b.inputs_registered += 1;
         if !b.eval_ctx.inputs.contains_key(&key) {
             b.eval_ctx.inputs.insert(key.clone(), default_val.clone());
         }
@@ -557,7 +740,7 @@ fn fn_rona_input_add(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResu
 fn fn_rona_input_list(_: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let map = with_bridge(ctx, |b| {
         let mut out = Map::new();
-        for def in &b.root.inputs {
+        for def in &b.scene.inputs {
             let v = b
                 .eval_ctx
                 .inputs
@@ -574,77 +757,33 @@ fn fn_rona_input_list(_: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsRe
     json_to_js(&map, ctx)
 }
 
-fn fn_rona_package_set(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+fn fn_rona_scene_set(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let val = js_to_json(args.get_or_undefined(0), ctx)?;
     let Some(patch) = val.as_object().cloned() else {
-        return Err(err_msg("rona.package.set({...}) membutuhkan objek"));
+        return Err(err_msg("rona.scene.set({...}) membutuhkan objek"));
     };
     with_bridge_mut(ctx, |b| {
         if !b.mutations_enabled {
             return Ok(());
         }
-        if let Some(name) = patch.get("name").and_then(Value::as_str) {
-            b.root.name = name.to_string();
-        }
-        if let Some(role) = patch.get("role").and_then(Value::as_str) {
-            b.root.role = Some(role.to_string());
-        }
-        let existing = b
-            .root
-            .extras
-            .entry(SCRIPT_PACKAGE_MANIFEST_KEY.to_string())
-            .or_insert_with(|| json!({}));
-        if let Some(obj) = existing.as_object_mut() {
-            for (k, v) in &patch {
-                obj.insert(k.clone(), v.clone());
-            }
-        }
-        b.mutations_applied += 1;
-        Ok(())
-    })?;
-    if let Some(obj) = this.as_object() {
-        for (k, v) in &patch {
-            if let Ok(jv) = json_to_js(v, ctx) {
-                let _ = obj.set(js_string!(k.as_str()), jv, false, ctx);
-            }
-        }
-    }
-    Ok(JsValue::undefined())
-}
-
-fn fn_rona_doc_set(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let val = js_to_json(args.get_or_undefined(0), ctx)?;
-    let Some(patch) = val.as_object().cloned() else {
-        return Err(err_msg("rona.doc.set({...}) membutuhkan objek"));
-    };
-    with_bridge_mut(ctx, |b| {
-        if !b.mutations_enabled {
-            return Ok(());
-        }
-        let canvas = b.root.canvas.get_or_insert_with(CanvasSpec::default);
         if let Some(w) = patch.get("width").and_then(Value::as_u64) {
-            canvas.width = (w as u32).max(1);
+            b.scene.width = (w as u32).max(1);
         }
         if let Some(h) = patch.get("height").and_then(Value::as_u64) {
-            canvas.height = (h as u32).max(1);
+            b.scene.height = (h as u32).max(1);
         }
         if let Some(fps) = patch.get("fps").and_then(Value::as_u64) {
-            canvas.fps = (fps as u32).max(1);
-        }
-        if let Some(bg) = patch.get("background") {
-            if bg.is_null() {
-                canvas.background = None;
-            } else if let Some(hex) = bg.as_str() {
-                canvas.background = Some(CanvasBackground::Paint(Paint::Solid(hex.to_string())));
-            } else if let Ok(cb) = serde_json::from_value::<CanvasBackground>(bg.clone()) {
-                canvas.background = Some(cb);
-            }
+            b.scene.fps = (fps as u32).max(1);
         }
         if let Some(dur) = patch.get("duration").and_then(Value::as_f64) {
-            b.root.timing.duration = Some(dur.max(0.0));
+            b.scene.root.timing.duration = Some(dur.max(0.0));
         }
-        if let Some(title) = patch.get("title").and_then(Value::as_str) {
-            b.root.name = title.to_string();
+        if let Some(name) = patch
+            .get("name")
+            .or_else(|| patch.get("title"))
+            .and_then(Value::as_str)
+        {
+            b.scene.root.name = name.to_string();
         }
         b.mutations_applied += 1;
         Ok(())
@@ -730,59 +869,14 @@ fn fn_rona_export(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<
     Ok(JsValue::undefined())
 }
 
-fn build_package_obj(state: &BridgeState, ctx: &mut Context) -> JsResult<JsObject> {
-    let manifest = RonaManifest::from_root(&state.root);
-    let m_json = json!({
-        "id": manifest.id.to_string(),
-        "name": manifest.name,
-        "description": manifest.description,
-        "author": manifest.author,
-        "category": manifest.category,
-        "tags": manifest.tags,
-        "targets": manifest.targets,
-        "role": manifest.role,
-        "schema_version": manifest.schema_version,
-    });
-    let val = json_to_js(&m_json, ctx)?;
-    let obj = val
-        .as_object()
-        .cloned()
-        .unwrap_or_else(|| ObjectInitializer::new(ctx).build());
-    obj.set(
-        js_string!("set"),
-        FunctionObjectBuilder::new(
-            ctx.realm(),
-            NativeFunction::from_fn_ptr(fn_rona_package_set),
-        )
-        .name(js_string!("set"))
-        .length(1)
-        .build(),
-        false,
-        ctx,
-    )?;
-    Ok(obj)
-}
-
-fn build_doc_obj(state: &BridgeState, ctx: &mut Context) -> JsResult<JsObject> {
-    let canvas = state.root.canvas.clone().unwrap_or_default();
-    let duration = state
-        .root
-        .timing
-        .duration
-        .or_else(|| state.root.effective_duration())
-        .unwrap_or(state.eval_ctx.duration);
-    let bg_val = canvas
-        .background
-        .as_ref()
-        .map(|b| Value::String(b.primary_hex().to_string()))
-        .unwrap_or(Value::Null);
+fn build_scene_obj(state: &BridgeState, ctx: &mut Context) -> JsResult<JsObject> {
     let doc_json = json!({
-        "width": canvas.width,
-        "height": canvas.height,
-        "fps": canvas.fps,
-        "duration": duration,
-        "title": state.root.name,
-        "background": bg_val,
+        "id": state.scene.root.id.to_string(),
+        "name": state.scene.root.name,
+        "width": state.scene.width,
+        "height": state.scene.height,
+        "fps": state.scene.fps,
+        "duration": state.scene.effective_duration(),
     });
     let val = json_to_js(&doc_json, ctx)?;
     let obj = val
@@ -791,7 +885,7 @@ fn build_doc_obj(state: &BridgeState, ctx: &mut Context) -> JsResult<JsObject> {
         .unwrap_or_else(|| ObjectInitializer::new(ctx).build());
     obj.set(
         js_string!("set"),
-        FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(fn_rona_doc_set))
+        FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(fn_rona_scene_set))
             .name(js_string!("set"))
             .length(1)
             .build(),
@@ -802,9 +896,9 @@ fn build_doc_obj(state: &BridgeState, ctx: &mut Context) -> JsResult<JsObject> {
 }
 
 pub(crate) fn register_rona_api(ctx: &mut Context, holder: &Rc<RefCell<BridgeState>>) -> JsResult<()> {
-    let (pkg_obj, doc_obj) = {
+    let scene_obj = {
         let state = holder.borrow();
-        (build_package_obj(&state, ctx)?, build_doc_obj(&state, ctx)?)
+        build_scene_obj(&state, ctx)?
     };
 
     let node_fn = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(fn_rona_node_get))
@@ -870,8 +964,8 @@ pub(crate) fn register_rona_api(ctx: &mut Context, holder: &Rc<RefCell<BridgeSta
     )?;
 
     let rona_obj = ObjectInitializer::new(ctx)
-        .property(js_string!("package"), pkg_obj, Attribute::all())
-        .property(js_string!("doc"), doc_obj, Attribute::all())
+        .property(js_string!("scene"), scene_obj.clone(), Attribute::all())
+        .property(js_string!("doc"), scene_obj, Attribute::all())
         .property(js_string!("node"), node_fn, Attribute::all())
         .property(js_string!("input"), input_fn, Attribute::all())
         .property(js_string!("asset"), asset_fn, Attribute::all())

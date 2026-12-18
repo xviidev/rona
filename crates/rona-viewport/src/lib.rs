@@ -1,0 +1,26 @@
+//! `rona-viewport` — runtime preview & interaksi universal yang 100% agnostik UI.
+//!
+//! Dirancang agar aplikasi desain grafis maupun editor video/motion dapat menempelkan
+//! preview Rona di **HTML `<canvas>` (WASM/WebGPU/WebGL2)**, **egui**, **Slint**,
+//! **Flutter**, maupun **headless/CLI** dengan logika kamera, playback clock, magnet
+//! (*smart guides*), seleksi, dan gizmo transform yang 100% seragam.
+
+pub mod camera;
+pub mod clock;
+pub mod gizmo;
+pub mod input;
+pub mod session;
+pub mod snap;
+
+#[cfg(test)]
+mod tests;
+
+pub use camera::Camera2D;
+pub use clock::PlaybackClock;
+pub use gizmo::{
+    CursorHint, DragMode, GizmoController, GizmoHandle, GizmoHandleKind, NodeDelta, OverlayBox,
+    OverlayFrame,
+};
+pub use input::{Modifiers, PointerButton, ViewportEvent, ViewportInput};
+pub use session::{ViewportError, ViewportSession};
+pub use snap::{GuideKind, GuideLine, SnapConfig, SnapEngine, SnapResult};

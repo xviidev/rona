@@ -104,14 +104,14 @@ pub enum RonaPatch {
         property: String,
         value: serde_json::Value,
     },
-    AddFilter {
+    AddEffect {
         node_id: Uuid,
-        filter: rona_core::FilterEffect,
+        effect: rona_core::EffectSpec,
     },
     AddKeyframes {
         node_id: Uuid,
-        property: rona_core::AnimProp,
-        keyframes: Vec<rona_core::Keyframe>,
+        property: String,
+        keyframes: Vec<rona_core::TrackKeyframe>,
     },
     SplitAndKeepRanges {
         node_id: Option<Uuid>,
@@ -127,9 +127,9 @@ pub enum AiOutput {
         bytes: Vec<u8>,
         metadata: serde_json::Value,
     },
-    RonaNodes(Vec<rona_core::Rona>),
+    RonaNodes(Vec<rona_core::Node>),
     NodeMutations(Vec<RonaPatch>),
-    RonaPackage(Box<rona_core::RonaPackage>),
+    RonaPackage(Box<rona_core::Package>),
     Transcript {
         words: Vec<AiTranscriptWord>,
         full_text: String,

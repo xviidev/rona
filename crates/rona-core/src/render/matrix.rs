@@ -97,13 +97,6 @@ impl Mat2D {
         ]
     }
 
-    pub(super) fn is_pure_translation(&self) -> bool {
-        (self.a - 1.0).abs() < 1e-9
-            && self.b.abs() < 1e-9
-            && self.c.abs() < 1e-9
-            && (self.d - 1.0).abs() < 1e-9
-    }
-
     pub(super) fn decompose(&self) -> (f32, f32, f32, f32, f32, f32, f32) {
         // Pure Y-skew (no rotation/X-skew): preserve skew_y cleanly for exact roundtrip.
         if self.c.abs() < 1e-9 && self.b.abs() > 1e-9 && self.a.abs() > 1e-9 && self.d.abs() > 1e-9 {

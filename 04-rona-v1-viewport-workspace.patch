@@ -1,0 +1,1956 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index a3d65af..ec2c6f9 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -3,16 +3,13 @@ resolver = "2"
+ members = [
+     "crates/rona-core",
+     "crates/rona-base",
+-    "crates/rona-script",
+-    "crates/rona-files",
+     "crates/rona-render",
+     "crates/rona-audio",
+     "crates/rona-media",
++    "crates/rona-script",
++    "crates/rona-viewport",
+     "crates/rona-ai",
+     "crates/rona-mcp",
+-    "crates/rona-forma",
+-    "crates/rona-reel",
+-    "crates/rona-app",
+ ]
+ 
+ [workspace.package]
+@@ -22,18 +19,11 @@ authors = ["Evetry"]
+ license = "MIT OR Apache-2.0"
+ 
+ [workspace.dependencies]
+-# Internal domain crates
++# Internal engine crates
+ rona-core = { path = "crates/rona-core" }
+ rona-base = { path = "crates/rona-base" }
+-rona-script = { path = "crates/rona-script" }
+-rona-files = { path = "crates/rona-files" }
+ rona-render = { path = "crates/rona-render" }
+-rona-audio = { path = "crates/rona-audio" }
+-rona-media = { path = "crates/rona-media" }
+ rona-ai = { path = "crates/rona-ai" }
+-rona-mcp = { path = "crates/rona-mcp" }
+-rona-forma = { path = "crates/rona-forma" }
+-rona-reel = { path = "crates/rona-reel" }
+ 
+ # Data & Serialisasi
+ serde = { version = "1.0", features = ["derive"] }
+@@ -45,13 +35,6 @@ zip = { version = "2.2", default-features = false, features = ["deflate"] }
+ 
+ # Logging & Diagnostik
+ tracing = "0.1"
+-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+-
+-# GUI Desktop
+-eframe = "0.37.0"
+-egui = "0.37.0"
+-egui_extras = { version = "0.37.0", features = ["svg"] }
+-egui_commonmark = { version = "0.26", default-features = false }
+ 
+ # Graphics, Render & Tipografi
+ wgpu = "30.0"
+@@ -72,10 +55,10 @@ opt-level = 2
+ [profile.dev.package.rona-render]
+ opt-level = 2
+ 
+-[profile.dev.package.rona-reel]
++[profile.dev.package.rona-media]
+ opt-level = 2
+ 
+-[profile.dev.package.rona-media]
++[profile.dev.package.rona-viewport]
+ opt-level = 2
+ 
+ [profile.dev.package.vello]
+diff --git a/crates/rona-viewport/Cargo.toml b/crates/rona-viewport/Cargo.toml
+new file mode 100644
+index 0000000..d73e027
+--- /dev/null
++++ b/crates/rona-viewport/Cargo.toml
+@@ -0,0 +1,15 @@
++[package]
++name = "rona-viewport"
++version.workspace = true
++edition.workspace = true
++authors.workspace = true
++license.workspace = true
++
++[dependencies]
++rona-core.workspace = true
++rona-render.workspace = true
++serde.workspace = true
++serde_json.workspace = true
++thiserror.workspace = true
++uuid.workspace = true
++wgpu.workspace = true
+diff --git a/crates/rona-viewport/src/camera.rs b/crates/rona-viewport/src/camera.rs
+new file mode 100644
+index 0000000..78db30e
+--- /dev/null
++++ b/crates/rona-viewport/src/camera.rs
+@@ -0,0 +1,122 @@
++//! Kamera 2D untuk pan, zoom-ke-kursor, fit-to-viewport, dan konversi koordinat
++//! layar (*screen-space*) ↔ dunia `Scene` (*world-space*).
++
++use rona_core::{Rect2D, Vec2};
++use serde::{Deserialize, Serialize};
++
++/// Kamera viewport 2D yang bekerja konsisten untuk desain grafis maupun preview video.
++#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
++pub struct Camera2D {
++    /// Offset pan dalam koordinat layar logis (px) dari pojok kiri-atas viewport ke origin `(0, 0)` Scene.
++    pub pan: Vec2,
++    /// Faktor perbesaran (`1.0` = 100%, `0.25` = 25%, `4.0` = 400%).
++    pub zoom: f32,
++    /// Batas zoom minimum.
++    pub min_zoom: f32,
++    /// Batas zoom maksimum.
++    pub max_zoom: f32,
++    /// Ukuran viewport dalam piksel logis `(width, height)`.
++    pub viewport_size: (u32, u32),
++    /// Faktor DPI layar (`1.0` standar, `2.0` Retina/HiDPI).
++    pub scale_factor: f32,
++}
++
++impl Default for Camera2D {
++    fn default() -> Self {
++        Self::new(1280, 720)
++    }
++}
++
++impl Camera2D {
++    pub fn new(viewport_w: u32, viewport_h: u32) -> Self {
++        Self {
++            pan: Vec2::ZERO,
++            zoom: 1.0,
++            min_zoom: 0.05,
++            max_zoom: 32.0,
++            viewport_size: (viewport_w.max(1), viewport_h.max(1)),
++            scale_factor: 1.0,
++        }
++    }
++
++    pub fn set_viewport(&mut self, width: u32, height: u32, scale_factor: f32) {
++        self.viewport_size = (width.max(1), height.max(1));
++        self.scale_factor = scale_factor.clamp(0.5, 8.0);
++    }
++
++    /// Ukuran fisik buffer render (px) dengan memperhitungkan `scale_factor`.
++    pub fn physical_size(&self) -> (u32, u32) {
++        let w = ((self.viewport_size.0 as f32) * self.scale_factor).round().max(1.0) as u32;
++        let h = ((self.viewport_size.1 as f32) * self.scale_factor).round().max(1.0) as u32;
++        (w, h)
++    }
++
++    /// Menyesuaikan zoom & pan agar seluruh kotak `Scene` pas di tengah viewport dengan padding (px).
++    pub fn fit_scene(&mut self, scene_w: u32, scene_h: u32, padding_px: f32) {
++        let sw = (scene_w.max(1)) as f32;
++        let sh = (scene_h.max(1)) as f32;
++        let vw = self.viewport_size.0 as f32;
++        let vh = self.viewport_size.1 as f32;
++        let avail_w = (vw - padding_px * 2.0).max(16.0);
++        let avail_h = (vh - padding_px * 2.0).max(16.0);
++
++        let fit_zoom = (avail_w / sw).min(avail_h / sh).clamp(self.min_zoom, self.max_zoom);
++        self.zoom = fit_zoom;
++        self.pan = Vec2::new((vw - sw * fit_zoom) * 0.5, (vh - sh * fit_zoom) * 0.5);
++    }
++
++    /// Menggeser kamera sebesar `delta_screen` (piksel layar logis).
++    pub fn pan_by(&mut self, delta_screen: Vec2) {
++        self.pan.x += delta_screen.x;
++        self.pan.y += delta_screen.y;
++    }
++
++    /// Melakukan zoom relatif terhadap titik kursor `screen_anchor` agar titik di bawah kursor tetap diam.
++    pub fn zoom_at(&mut self, screen_anchor: Vec2, zoom_factor: f32) {
++        if !zoom_factor.is_finite() || zoom_factor <= 0.0 {
++            return;
++        }
++        let world_before = self.screen_to_world(screen_anchor);
++        self.zoom = (self.zoom * zoom_factor).clamp(self.min_zoom, self.max_zoom);
++        self.pan = Vec2::new(
++            screen_anchor.x - world_before.x * self.zoom,
++            screen_anchor.y - world_before.y * self.zoom,
++        );
++    }
++
++    /// Mengonversi titik layar logis ke koordinat dunia `Scene`.
++    #[inline]
++    pub fn screen_to_world(&self, screen: Vec2) -> Vec2 {
++        let inv = 1.0 / self.zoom.max(1e-5);
++        Vec2::new((screen.x - self.pan.x) * inv, (screen.y - self.pan.y) * inv)
++    }
++
++    /// Mengonversi titik dunia `Scene` ke koordinat layar logis.
++    #[inline]
++    pub fn world_to_screen(&self, world: Vec2) -> Vec2 {
++        Vec2::new(world.x * self.zoom + self.pan.x, world.y * self.zoom + self.pan.y)
++    }
++
++    /// Mengonversi `Rect2D` dunia ke `Rect2D` layar.
++    pub fn world_rect_to_screen(&self, rect: Rect2D) -> Rect2D {
++        let tl = self.world_to_screen(Vec2::new(rect.min_x, rect.min_y));
++        let br = self.world_to_screen(Vec2::new(rect.max_x, rect.max_y));
++        Rect2D::new(tl.x, tl.y, br.x, br.y)
++    }
++
++    /// Mengonversi jarak piksel layar (mis. threshold magnet 6px) menjadi jarak koordinat dunia.
++    #[inline]
++    pub fn screen_dist_to_world(&self, px: f32) -> f32 {
++        px / self.zoom.max(1e-5)
++    }
++
++    /// Kotak dunia yang saat ini terlihat di dalam viewport (untuk culling/grid).
++    pub fn visible_world_bounds(&self) -> Rect2D {
++        let tl = self.screen_to_world(Vec2::ZERO);
++        let br = self.screen_to_world(Vec2::new(
++            self.viewport_size.0 as f32,
++            self.viewport_size.1 as f32,
++        ));
++        Rect2D::new(tl.x, tl.y, br.x, br.y)
++    }
++}
+diff --git a/crates/rona-viewport/src/clock.rs b/crates/rona-viewport/src/clock.rs
+new file mode 100644
+index 0000000..7621d9d
+--- /dev/null
++++ b/crates/rona-viewport/src/clock.rs
+@@ -0,0 +1,142 @@
++//! Jam pemutaran (*PlaybackClock*) untuk preview video/motion dengan dukungan
++//! scrubbing presisi, step per frame, loop range, dan sinkronisasi clock audio.
++
++use serde::{Deserialize, Serialize};
++
++/// Pengatur waktu pemutaran yang netral terhadap platform/UI.
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct PlaybackClock {
++    /// Posisi waktu aktif (detik).
++    pub time: f64,
++    /// Durasi total scene (detik); `None` berarti tidak dibatasi (mis. kanvas desain statis).
++    pub duration: Option<f64>,
++    /// Laju frame target untuk `step_frame` dan kuantisasi frame.
++    pub fps: u32,
++    /// Status sedang diputar atau dijeda.
++    pub is_playing: bool,
++    /// Kecepatan putar (`1.0` normal, `0.5` slow-mo, `2.0` cepat, `-1.0` mundur).
++    pub rate: f64,
++    /// Rentang pengulangan opsional `(start_sec, end_sec)`.
++    pub loop_range: Option<(f64, f64)>,
++    /// Mengulang otomatis ke awal saat mencapai akhir durasi.
++    pub loop_playback: bool,
++}
++
++impl Default for PlaybackClock {
++    fn default() -> Self {
++        Self::new(30, None)
++    }
++}
++
++impl PlaybackClock {
++    pub fn new(fps: u32, duration: Option<f64>) -> Self {
++        Self {
++            time: 0.0,
++            duration: duration.map(|d| d.max(0.0)),
++            fps: fps.max(1),
++            is_playing: false,
++            rate: 1.0,
++            loop_range: None,
++            loop_playback: true,
++        }
++    }
++
++    pub fn play(&mut self) {
++        self.is_playing = true;
++    }
++
++    pub fn pause(&mut self) {
++        self.is_playing = false;
++    }
++
++    pub fn toggle(&mut self) -> bool {
++        self.is_playing = !self.is_playing;
++        self.is_playing
++    }
++
++    pub fn set_rate(&mut self, rate: f64) {
++        if rate.is_finite() && rate.abs() >= 0.05 {
++            self.rate = rate.clamp(-16.0, 16.0);
++        }
++    }
++
++    pub fn seek(&mut self, time_sec: f64) {
++        if !time_sec.is_finite() {
++            return;
++        }
++        let max_t = self.duration.unwrap_or(f64::INFINITY);
++        self.time = time_sec.clamp(0.0, max_t);
++    }
++
++    /// Maju atau mundur tepat `delta_frames` frame berdasarkan `fps`.
++    pub fn step_frame(&mut self, delta_frames: i64) {
++        let frame_dur = 1.0 / (self.fps.max(1) as f64);
++        let next = self.time + (delta_frames as f64) * frame_dur;
++        self.seek(next);
++    }
++
++    /// Indeks frame bulat saat ini (`0, 1, 2, ...`).
++    pub fn current_frame_index(&self) -> u64 {
++        (self.time.max(0.0) * (self.fps.max(1) as f64)).round() as u64
++    }
++
++    /// Memajukan clock sebesar `dt_secs` saat `is_playing == true`.
++    /// Mengembalikan `true` jika waktu berubah.
++    pub fn tick(&mut self, dt_secs: f64) -> bool {
++        if !self.is_playing || !dt_secs.is_finite() || dt_secs <= 0.0 {
++            return false;
++        }
++        let prev = self.time;
++        let mut next = self.time + dt_secs * self.rate;
++
++        if let Some((lo, hi)) = self.loop_range {
++            let (lo, hi) = (lo.max(0.0), hi.max(lo + 1e-4));
++            if next >= hi {
++                if self.loop_playback {
++                    let span = hi - lo;
++                    next = lo + ((next - lo) % span);
++                } else {
++                    next = hi;
++                    self.is_playing = false;
++                }
++            } else if next < lo {
++                next = if self.loop_playback { hi } else { lo };
++            }
++        } else if let Some(dur) = self.duration {
++            if dur > 0.0 {
++                if next >= dur {
++                    if self.loop_playback {
++                        next %= dur;
++                    } else {
++                        next = dur;
++                        self.is_playing = false;
++                    }
++                } else if next < 0.0 {
++                    if self.loop_playback {
++                        next = dur + (next % dur);
++                    } else {
++                        next = 0.0;
++                        self.is_playing = false;
++                    }
++                }
++            } else {
++                next = 0.0;
++            }
++        } else {
++            next = next.max(0.0);
++        }
++
++        self.time = next;
++        (self.time - prev).abs() > 1e-9
++    }
++
++    /// Menyelaraskan clock viewport ke master clock audio (`rona-audio`) agar A/V tetap sinkron.
++    pub fn sync_audio_time(&mut self, audio_time_secs: f64) -> bool {
++        if !audio_time_secs.is_finite() {
++            return false;
++        }
++        let prev = self.time;
++        self.seek(audio_time_secs);
++        (self.time - prev).abs() > 1e-6
++    }
++}
+diff --git a/crates/rona-viewport/src/gizmo.rs b/crates/rona-viewport/src/gizmo.rs
+new file mode 100644
+index 0000000..ab2893e
+--- /dev/null
++++ b/crates/rona-viewport/src/gizmo.rs
+@@ -0,0 +1,616 @@
++//! Pengendali gizmo transform, seleksi multi-objek, marquee, dan penghasil `OverlayFrame`
++//! dalam koordinat layar (*screen-space*) yang tajam 1px di semua UI host.
++
++use rona_core::{Rect2D, RenderItem, RenderPlan, ResolvedContent, Vec2};
++use serde::{Deserialize, Serialize};
++use uuid::Uuid;
++
++use crate::camera::Camera2D;
++use crate::input::Modifiers;
++use crate::snap::{GuideLine, SnapEngine};
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum GizmoHandleKind {
++    NorthWest,
++    North,
++    NorthEast,
++    East,
++    SouthEast,
++    South,
++    SouthWest,
++    West,
++    Rotate,
++    Pivot,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum CursorHint {
++    #[default]
++    Default,
++    Move,
++    Grabbing,
++    ResizeNs,
++    ResizeEw,
++    ResizeNwSe,
++    ResizeNeSw,
++    Rotate,
++}
++
++impl GizmoHandleKind {
++    pub fn cursor_hint(self) -> CursorHint {
++        match self {
++            Self::North | Self::South => CursorHint::ResizeNs,
++            Self::East | Self::West => CursorHint::ResizeEw,
++            Self::NorthWest | Self::SouthEast => CursorHint::ResizeNwSe,
++            Self::NorthEast | Self::SouthWest => CursorHint::ResizeNeSw,
++            Self::Rotate => CursorHint::Rotate,
++            Self::Pivot => CursorHint::Move,
++        }
++    }
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct GizmoHandle {
++    pub kind: GizmoHandleKind,
++    /// Posisi handle dalam koordinat layar logis (px).
++    pub screen_pos: Vec2,
++    pub cursor: CursorHint,
++}
++
++/// Kotak batas objek di koordinat layar logis (px).
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct OverlayBox {
++    pub node_id: Option<Uuid>,
++    pub screen_rect: Rect2D,
++    pub rotation_deg: f32,
++}
++
++/// Perubahan transformasi yang dihasilkan oleh drag gizmo (siap diterapkan ke `Scene` & undo stack).
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct NodeDelta {
++    pub node_id: Uuid,
++    pub dx: f32,
++    pub dy: f32,
++    pub dw: f32,
++    pub dh: f32,
++    pub drotation_deg: f32,
++}
++
++/// Data overlay siap-gambar dalam koordinat layar logis (px) untuk HTML/egui/Slint/Flutter.
++#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
++pub struct OverlayFrame {
++    /// Batas kertas/layar `Scene` di koordinat layar.
++    pub scene_rect: Rect2D,
++    pub hover_box: Option<OverlayBox>,
++    pub selection_box: Option<OverlayBox>,
++    pub member_boxes: Vec<OverlayBox>,
++    pub handles: Vec<GizmoHandle>,
++    pub guides: Vec<GuideLine>,
++    pub marquee_rect: Option<Rect2D>,
++    pub cursor: CursorHint,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum DragMode {
++    None,
++    Pan,
++    Move,
++    Resize(GizmoHandleKind),
++    Rotate,
++    Marquee,
++}
++
++#[derive(Debug, Clone)]
++struct ActiveDrag {
++    mode: DragMode,
++    start_screen: Vec2,
++    last_screen: Vec2,
++    start_world: Vec2,
++    start_selection_rect: Rect2D,
++    start_angle_rad: f32,
++    accumulated_deltas: Vec<NodeDelta>,
++}
++
++/// Pengendali interaksi seleksi, drag, resize, rotasi, dan marquee untuk `ViewportSession`.
++#[derive(Debug, Clone)]
++pub struct GizmoController {
++    pub selected: Vec<Uuid>,
++    pub hovered: Option<Uuid>,
++    pub handle_hit_radius_px: f32,
++    pub rotate_stem_px: f32,
++    active_guides_world: Vec<GuideLine>,
++    active_drag: Option<ActiveDrag>,
++}
++
++impl Default for GizmoController {
++    fn default() -> Self {
++        Self {
++            selected: Vec::new(),
++            hovered: None,
++            handle_hit_radius_px: 8.0,
++            rotate_stem_px: 26.0,
++            active_guides_world: Vec::new(),
++            active_drag: None,
++        }
++    }
++}
++
++impl GizmoController {
++    pub fn new() -> Self {
++        Self::default()
++    }
++
++    pub fn drag_mode(&self) -> DragMode {
++        self.active_drag.as_ref().map_or(DragMode::None, |d| d.mode)
++    }
++
++    pub fn set_selection(&mut self, ids: Vec<Uuid>) {
++        self.selected = ids;
++        self.active_guides_world.clear();
++    }
++
++    pub fn clear_selection(&mut self) {
++        self.selected.clear();
++        self.active_guides_world.clear();
++    }
++
++    /// Membangun daftar 10 handle gizmo (8 resize + rotate + pivot) dari kotak seleksi layar.
++    pub fn build_handles(&self, screen_rect: Rect2D) -> Vec<GizmoHandle> {
++        let cx = (screen_rect.min_x + screen_rect.max_x) * 0.5;
++        let cy = (screen_rect.min_y + screen_rect.max_y) * 0.5;
++        let pts = [
++            (GizmoHandleKind::NorthWest, Vec2::new(screen_rect.min_x, screen_rect.min_y)),
++            (GizmoHandleKind::North, Vec2::new(cx, screen_rect.min_y)),
++            (GizmoHandleKind::NorthEast, Vec2::new(screen_rect.max_x, screen_rect.min_y)),
++            (GizmoHandleKind::East, Vec2::new(screen_rect.max_x, cy)),
++            (GizmoHandleKind::SouthEast, Vec2::new(screen_rect.max_x, screen_rect.max_y)),
++            (GizmoHandleKind::South, Vec2::new(cx, screen_rect.max_y)),
++            (GizmoHandleKind::SouthWest, Vec2::new(screen_rect.min_x, screen_rect.max_y)),
++            (GizmoHandleKind::West, Vec2::new(screen_rect.min_x, cy)),
++            (
++                GizmoHandleKind::Rotate,
++                Vec2::new(cx, screen_rect.min_y - self.rotate_stem_px),
++            ),
++            (GizmoHandleKind::Pivot, Vec2::new(cx, cy)),
++        ];
++        pts.into_iter()
++            .map(|(kind, screen_pos)| GizmoHandle {
++                kind,
++                screen_pos,
++                cursor: kind.cursor_hint(),
++            })
++            .collect()
++    }
++
++    /// Menguji apakah titik layar mengenai salah satu handle gizmo aktif.
++    pub fn hit_test_handle(&self, screen_pos: Vec2, plan: &RenderPlan, camera: &Camera2D) -> Option<GizmoHandleKind> {
++        let world_bounds = plan.selection_bounds(&self.selected)?;
++        let screen_rect = camera.world_rect_to_screen(world_bounds);
++        let r2 = self.handle_hit_radius_px * self.handle_hit_radius_px;
++        for h in self.build_handles(screen_rect) {
++            let dx = screen_pos.x - h.screen_pos.x;
++            let dy = screen_pos.y - h.screen_pos.y;
++            if dx * dx + dy * dy <= r2 {
++                return Some(h.kind);
++            }
++        }
++        None
++    }
++
++    /// Memulai interaksi saat tombol mouse/pointer ditekan.
++    pub fn pointer_down(
++        &mut self,
++        screen_pos: Vec2,
++        is_pan_button: bool,
++        modifiers: Modifiers,
++        plan: &RenderPlan,
++        camera: &Camera2D,
++    ) -> bool {
++        self.active_guides_world.clear();
++        let world_pos = camera.screen_to_world(screen_pos);
++
++        if is_pan_button {
++            self.active_drag = Some(ActiveDrag {
++                mode: DragMode::Pan,
++                start_screen: screen_pos,
++                last_screen: screen_pos,
++                start_world: world_pos,
++                start_selection_rect: Rect2D::new(0.0, 0.0, 0.0, 0.0),
++                start_angle_rad: 0.0,
++                accumulated_deltas: Vec::new(),
++            });
++            return false;
++        }
++
++        // 1. Prioritas tertinggi: handle gizmo seleksi aktif
++        if let Some(handle) = self.hit_test_handle(screen_pos, plan, camera) {
++            if let Some(sel_rect) = plan.selection_bounds(&self.selected) {
++                let cx = (sel_rect.min_x + sel_rect.max_x) * 0.5;
++                let cy = (sel_rect.min_y + sel_rect.max_y) * 0.5;
++                let mode = match handle {
++                    GizmoHandleKind::Rotate => DragMode::Rotate,
++                    GizmoHandleKind::Pivot => DragMode::Move,
++                    other => DragMode::Resize(other),
++                };
++                self.active_drag = Some(ActiveDrag {
++                    mode,
++                    start_screen: screen_pos,
++                    last_screen: screen_pos,
++                    start_world: world_pos,
++                    start_selection_rect: sel_rect,
++                    start_angle_rad: (world_pos.y - cy).atan2(world_pos.x - cx),
++                    accumulated_deltas: Vec::new(),
++                });
++                return false;
++            }
++        }
++
++        // 2. Hit-test body node (abaikan node locked)
++        let mut selection_changed = false;
++        if let Some(hit) = plan.hit_test(world_pos.x, world_pos.y).filter(|i| !i.locked) {
++            let hit_id = hit.node_id;
++            if modifiers.shift {
++                if let Some(idx) = self.selected.iter().position(|&id| id == hit_id) {
++                    self.selected.remove(idx);
++                } else {
++                    self.selected.push(hit_id);
++                }
++                selection_changed = true;
++            } else if !self.selected.contains(&hit_id) {
++                self.selected = vec![hit_id];
++                selection_changed = true;
++            }
++
++            if let Some(sel_rect) = plan.selection_bounds(&self.selected) {
++                self.active_drag = Some(ActiveDrag {
++                    mode: DragMode::Move,
++                    start_screen: screen_pos,
++                    last_screen: screen_pos,
++                    start_world: world_pos,
++                    start_selection_rect: sel_rect,
++                    start_angle_rad: 0.0,
++                    accumulated_deltas: Vec::new(),
++                });
++            }
++            return selection_changed;
++        }
++
++        // 3. Area kosong → mulai Marquee selection
++        if !modifiers.shift && !self.selected.is_empty() {
++            self.selected.clear();
++            selection_changed = true;
++        }
++        self.active_drag = Some(ActiveDrag {
++            mode: DragMode::Marquee,
++            start_screen: screen_pos,
++            last_screen: screen_pos,
++            start_world: world_pos,
++            start_selection_rect: Rect2D::new(0.0, 0.0, 0.0, 0.0),
++            start_angle_rad: 0.0,
++            accumulated_deltas: Vec::new(),
++        });
++        selection_changed
++    }
++
++    /// Memproses pergerakan pointer; mengembalikan `(pan_delta, node_deltas, hover_changed)`.
++    pub fn pointer_move(
++        &mut self,
++        screen_pos: Vec2,
++        modifiers: Modifiers,
++        plan: &RenderPlan,
++        camera: &Camera2D,
++        snap: &SnapEngine,
++    ) -> (Option<Vec2>, Vec<NodeDelta>, bool) {
++        let world_pos = camera.screen_to_world(screen_pos);
++
++        if let Some(ref mut drag) = self.active_drag {
++            let frame_screen_delta = Vec2::new(
++                screen_pos.x - drag.last_screen.x,
++                screen_pos.y - drag.last_screen.y,
++            );
++            drag.last_screen = screen_pos;
++
++            match drag.mode {
++                DragMode::Pan => {
++                    return (Some(frame_screen_delta), Vec::new(), false);
++                }
++                DragMode::Marquee => {
++                    return (None, Vec::new(), false);
++                }
++                DragMode::Move => {
++                    let mut raw_dx = world_pos.x - drag.start_world.x;
++                    let mut raw_dy = world_pos.y - drag.start_world.y;
++                    if modifiers.shift {
++                        if raw_dx.abs() >= raw_dy.abs() {
++                            raw_dy = 0.0;
++                        } else {
++                            raw_dx = 0.0;
++                        }
++                    }
++                    let candidate = Rect2D::new(
++                        drag.start_selection_rect.min_x + raw_dx,
++                        drag.start_selection_rect.min_y + raw_dy,
++                        drag.start_selection_rect.max_x + raw_dx,
++                        drag.start_selection_rect.max_y + raw_dy,
++                    );
++                    let others: Vec<Rect2D> = plan
++                        .items
++                        .iter()
++                        .filter(|i| !matches!(i.content, ResolvedContent::Empty) && !self.selected.contains(&i.node_id))
++                        .map(|i| i.world_bounds)
++                        .collect();
++                    let snap_res = snap.snap_move(
++                        candidate,
++                        (plan.width, plan.height),
++                        &others,
++                        camera.zoom,
++                        modifiers.bypass_snap(),
++                    );
++                    self.active_guides_world = snap_res.guides;
++
++                    let target_dx = raw_dx + snap_res.adjustment.x;
++                    let target_dy = raw_dy + snap_res.adjustment.y;
++                    let step_dx = target_dx
++                        - drag.accumulated_deltas.first().map_or(0.0, |d| d.dx);
++                    let step_dy = target_dy
++                        - drag.accumulated_deltas.first().map_or(0.0, |d| d.dy);
++
++                    let deltas: Vec<NodeDelta> = self
++                        .selected
++                        .iter()
++                        .map(|&node_id| NodeDelta {
++                            node_id,
++                            dx: step_dx,
++                            dy: step_dy,
++                            dw: 0.0,
++                            dh: 0.0,
++                            drotation_deg: 0.0,
++                        })
++                        .collect();
++                    drag.accumulated_deltas = self
++                        .selected
++                        .iter()
++                        .map(|&node_id| NodeDelta {
++                            node_id,
++                            dx: target_dx,
++                            dy: target_dy,
++                            dw: 0.0,
++                            dh: 0.0,
++                            drotation_deg: 0.0,
++                        })
++                        .collect();
++                    return (None, deltas, false);
++                }
++                DragMode::Resize(handle) => {
++                    let dx_w = frame_screen_delta.x / camera.zoom.max(1e-4);
++                    let dy_w = frame_screen_delta.y / camera.zoom.max(1e-4);
++                    let (mut dx, mut dy, mut dw, mut dh) = match handle {
++                        GizmoHandleKind::East => (0.0, 0.0, dx_w, 0.0),
++                        GizmoHandleKind::West => (dx_w, 0.0, -dx_w, 0.0),
++                        GizmoHandleKind::South => (0.0, 0.0, 0.0, dy_w),
++                        GizmoHandleKind::North => (0.0, dy_w, 0.0, -dy_w),
++                        GizmoHandleKind::SouthEast => (0.0, 0.0, dx_w, dy_w),
++                        GizmoHandleKind::NorthWest => (dx_w, dy_w, -dx_w, -dy_w),
++                        GizmoHandleKind::NorthEast => (0.0, dy_w, dx_w, -dy_w),
++                        GizmoHandleKind::SouthWest => (dx_w, 0.0, -dx_w, dy_w),
++                        _ => (0.0, 0.0, 0.0, 0.0),
++                    };
++                    if modifiers.shift && dw.abs() > 0.0 && dh.abs() > 0.0 {
++                        let m = dw.abs().max(dh.abs());
++                        dw = m.copysign(dw);
++                        dh = m.copysign(dh);
++                    }
++                    if modifiers.alt {
++                        dx -= dw * 0.5;
++                        dy -= dh * 0.5;
++                        dw *= 2.0;
++                        dh *= 2.0;
++                    }
++                    let deltas: Vec<NodeDelta> = self
++                        .selected
++                        .iter()
++                        .map(|&node_id| NodeDelta {
++                            node_id,
++                            dx,
++                            dy,
++                            dw,
++                            dh,
++                            drotation_deg: 0.0,
++                        })
++                        .collect();
++                    drag.accumulated_deltas = deltas.clone();
++                    return (None, deltas, false);
++                }
++                DragMode::Rotate => {
++                    let cx = (drag.start_selection_rect.min_x + drag.start_selection_rect.max_x) * 0.5;
++                    let cy = (drag.start_selection_rect.min_y + drag.start_selection_rect.max_y) * 0.5;
++                    let cur_angle = (world_pos.y - cy).atan2(world_pos.x - cx);
++                    let raw_deg = (cur_angle - drag.start_angle_rad).to_degrees();
++                    let snapped = snap.snap_angle_deg(raw_deg, modifiers.shift, modifiers.bypass_snap());
++                    let prev = drag
++                        .accumulated_deltas
++                        .first()
++                        .map_or(0.0, |d| d.drotation_deg);
++                    let step_rot = snapped - prev;
++                    let deltas: Vec<NodeDelta> = self
++                        .selected
++                        .iter()
++                        .map(|&node_id| NodeDelta {
++                            node_id,
++                            dx: 0.0,
++                            dy: 0.0,
++                            dw: 0.0,
++                            dh: 0.0,
++                            drotation_deg: step_rot,
++                        })
++                        .collect();
++                    drag.accumulated_deltas = self
++                        .selected
++                        .iter()
++                        .map(|&node_id| NodeDelta {
++                            node_id,
++                            dx: 0.0,
++                            dy: 0.0,
++                            dw: 0.0,
++                            dh: 0.0,
++                            drotation_deg: snapped,
++                        })
++                        .collect();
++                    return (None, deltas, false);
++                }
++                DragMode::None => {}
++            }
++        }
++
++        // Tidak sedang drag → perbarui hover
++        let next_hover = plan
++            .hit_test(world_pos.x, world_pos.y)
++            .filter(|i| !i.locked)
++            .map(|i| i.node_id);
++        let changed = next_hover != self.hovered;
++        self.hovered = next_hover;
++        (None, Vec::new(), changed)
++    }
++
++    /// Mengakhiri drag; mengembalikan `(committed_deltas, selection_changed)`.
++    pub fn pointer_up(&mut self, plan: &RenderPlan, camera: &Camera2D) -> (Vec<NodeDelta>, bool) {
++        self.active_guides_world.clear();
++        let Some(drag) = self.active_drag.take() else {
++            return (Vec::new(), false);
++        };
++
++        if drag.mode == DragMode::Marquee {
++            let w0 = camera.screen_to_world(drag.start_screen);
++            let w1 = camera.screen_to_world(drag.last_screen);
++            let marquee_world = Rect2D::new(
++                w0.x.min(w1.x),
++                w0.y.min(w1.y),
++                w0.x.max(w1.x),
++                w0.y.max(w1.y),
++            );
++            let hits: Vec<Uuid> = plan
++                .items
++                .iter()
++                .filter(|i| !i.locked && !matches!(i.content, ResolvedContent::Empty) && rects_intersect(marquee_world, i.world_bounds))
++                .map(|i| i.node_id)
++                .collect();
++            let changed = hits != self.selected;
++            self.selected = hits;
++            return (Vec::new(), changed);
++        }
++
++        (drag.accumulated_deltas, false)
++    }
++
++    /// Membangun `OverlayFrame` lengkap dalam koordinat layar logis (px) untuk digambar host UI.
++    pub fn build_overlay(&self, plan: &RenderPlan, camera: &Camera2D, pointer_screen: Option<Vec2>) -> OverlayFrame {
++        let scene_rect = camera.world_rect_to_screen(Rect2D::from_size(plan.width as f32, plan.height as f32));
++
++        let hover_box = self.hovered.and_then(|hid| {
++            if self.selected.contains(&hid) {
++                return None;
++            }
++            find_item(plan, hid).map(|it| OverlayBox {
++                node_id: Some(hid),
++                screen_rect: camera.world_rect_to_screen(it.world_bounds),
++                rotation_deg: it.rotation,
++            })
++        });
++
++        let mut member_boxes = Vec::new();
++        for &sid in &self.selected {
++            if let Some(it) = find_item(plan, sid) {
++                member_boxes.push(OverlayBox {
++                    node_id: Some(sid),
++                    screen_rect: camera.world_rect_to_screen(it.world_bounds),
++                    rotation_deg: it.rotation,
++                });
++            }
++        }
++
++        let (selection_box, handles) = if let Some(wb) = plan.selection_bounds(&self.selected) {
++            let sr = camera.world_rect_to_screen(wb);
++            let rot = if self.selected.len() == 1 {
++                find_item(plan, self.selected[0]).map_or(0.0, |i| i.rotation)
++            } else {
++                0.0
++            };
++            (
++                Some(OverlayBox {
++                    node_id: if self.selected.len() == 1 {
++                        Some(self.selected[0])
++                    } else {
++                        None
++                    },
++                    screen_rect: sr,
++                    rotation_deg: rot,
++                }),
++                self.build_handles(sr),
++            )
++        } else {
++            (None, Vec::new())
++        };
++
++        let guides = self
++            .active_guides_world
++            .iter()
++            .map(|g| GuideLine {
++                from: camera.world_to_screen(g.from),
++                to: camera.world_to_screen(g.to),
++                kind: g.kind,
++                label: g.label.clone(),
++            })
++            .collect();
++
++        let marquee_rect = self.active_drag.as_ref().and_then(|d| {
++            if d.mode == DragMode::Marquee {
++                Some(Rect2D::new(
++                    d.start_screen.x.min(d.last_screen.x),
++                    d.start_screen.y.min(d.last_screen.y),
++                    d.start_screen.x.max(d.last_screen.x),
++                    d.start_screen.y.max(d.last_screen.y),
++                ))
++            } else {
++                None
++            }
++        });
++
++        let cursor = match self.drag_mode() {
++            DragMode::Pan => CursorHint::Grabbing,
++            DragMode::Move => CursorHint::Move,
++            DragMode::Rotate => CursorHint::Rotate,
++            DragMode::Resize(h) => h.cursor_hint(),
++            _ => pointer_screen
++                .and_then(|p| self.hit_test_handle(p, plan, camera))
++                .map(|h| h.cursor_hint())
++                .unwrap_or_else(|| {
++                    if self.hovered.is_some() {
++                        CursorHint::Move
++                    } else {
++                        CursorHint::Default
++                    }
++                }),
++        };
++
++        OverlayFrame {
++            scene_rect,
++            hover_box,
++            selection_box,
++            member_boxes,
++            handles,
++            guides,
++            marquee_rect,
++            cursor,
++        }
++    }
++}
++
++fn find_item<'a>(plan: &'a RenderPlan, id: Uuid) -> Option<&'a RenderItem> {
++    plan.items.iter().find(|i| i.node_id == id)
++}
++
++fn rects_intersect(a: Rect2D, b: Rect2D) -> bool {
++    a.min_x <= b.max_x && a.max_x >= b.min_x && a.min_y <= b.max_y && a.max_y >= b.min_y
++}
+diff --git a/crates/rona-viewport/src/input.rs b/crates/rona-viewport/src/input.rs
+new file mode 100644
+index 0000000..fd60610
+--- /dev/null
++++ b/crates/rona-viewport/src/input.rs
+@@ -0,0 +1,96 @@
++//! Kontrak input & event netral UI (`ViewportInput` / `ViewportEvent`) yang dapat
++//! dikirim dari HTML/WASM, egui, Slint, Flutter, maupun aplikasi native lainnya.
++
++use rona_core::Vec2;
++use serde::{Deserialize, Serialize};
++use uuid::Uuid;
++
++use crate::gizmo::{CursorHint, NodeDelta};
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
++pub struct Modifiers {
++    pub shift: bool,
++    pub alt: bool,
++    pub ctrl: bool,
++    pub meta: bool,
++}
++
++impl Modifiers {
++    /// Mengembalikan `true` jika pengguna menahan tombol *override* magnet (`Alt` atau `Ctrl`/`Cmd`).
++    #[inline]
++    pub fn bypass_snap(&self) -> bool {
++        self.alt || self.ctrl || self.meta
++    }
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum PointerButton {
++    #[default]
++    Primary,
++    Secondary,
++    Middle,
++}
++
++/// Input netral dari host UI ke `ViewportSession`.
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++#[serde(tag = "type", rename_all = "snake_case")]
++pub enum ViewportInput {
++    Resize {
++        width: u32,
++        height: u32,
++        scale_factor: f32,
++    },
++    PointerDown {
++        pos: Vec2,
++        button: PointerButton,
++        modifiers: Modifiers,
++    },
++    PointerMove {
++        pos: Vec2,
++        modifiers: Modifiers,
++    },
++    PointerUp {
++        pos: Vec2,
++        button: PointerButton,
++        modifiers: Modifiers,
++    },
++    Wheel {
++        pos: Vec2,
++        delta: Vec2,
++        /// `true` untuk zoom (pinch atau Ctrl+Wheel), `false` untuk pan.
++        zoom: bool,
++    },
++    FitScene {
++        padding_px: f32,
++    },
++    Seek {
++        time: f64,
++    },
++    SetPlaying {
++        playing: bool,
++    },
++    Tick {
++        dt_secs: f64,
++    },
++    SyncAudioClock {
++        audio_time_secs: f64,
++    },
++    ClearSelection,
++    SelectNodes {
++        ids: Vec<Uuid>,
++    },
++}
++
++/// Umpan balik terstruktur dari `ViewportSession` ke host UI.
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++#[serde(tag = "type", rename_all = "snake_case")]
++pub enum ViewportEvent {
++    SelectionChanged { ids: Vec<Uuid> },
++    HoverChanged { node_id: Option<Uuid> },
++    CursorChanged { cursor: CursorHint },
++    NodesTransformed { deltas: Vec<NodeDelta> },
++    TransformCommitted { deltas: Vec<NodeDelta> },
++    CameraChanged { pan: Vec2, zoom: f32 },
++    TimeChanged { time: f64 },
++}
+diff --git a/crates/rona-viewport/src/lib.rs b/crates/rona-viewport/src/lib.rs
+new file mode 100644
+index 0000000..6520607
+--- /dev/null
++++ b/crates/rona-viewport/src/lib.rs
+@@ -0,0 +1,26 @@
++//! `rona-viewport` — runtime preview & interaksi universal yang 100% agnostik UI.
++//!
++//! Dirancang agar aplikasi desain grafis maupun editor video/motion dapat menempelkan
++//! preview Rona di **HTML `<canvas>` (WASM/WebGPU/WebGL2)**, **egui**, **Slint**,
++//! **Flutter**, maupun **headless/CLI** dengan logika kamera, playback clock, magnet
++//! (*smart guides*), seleksi, dan gizmo transform yang 100% seragam.
++
++pub mod camera;
++pub mod clock;
++pub mod gizmo;
++pub mod input;
++pub mod session;
++pub mod snap;
++
++#[cfg(test)]
++mod tests;
++
++pub use camera::Camera2D;
++pub use clock::PlaybackClock;
++pub use gizmo::{
++    CursorHint, DragMode, GizmoController, GizmoHandle, GizmoHandleKind, NodeDelta, OverlayBox,
++    OverlayFrame,
++};
++pub use input::{Modifiers, PointerButton, ViewportEvent, ViewportInput};
++pub use session::{ViewportError, ViewportSession};
++pub use snap::{GuideKind, GuideLine, SnapConfig, SnapEngine, SnapResult};
+diff --git a/crates/rona-viewport/src/session.rs b/crates/rona-viewport/src/session.rs
+new file mode 100644
+index 0000000..3b62f1a
+--- /dev/null
++++ b/crates/rona-viewport/src/session.rs
+@@ -0,0 +1,339 @@
++//! `ViewportSession` — titik masuk utama `rona-viewport` yang menyatukan `Scene`,
++//! `Camera2D`, `PlaybackClock`, `SnapEngine`, `GizmoController`, dan `RenderContext` (`rona-render`).
++
++use std::collections::HashMap;
++use std::sync::Arc;
++
++use rona_core::{
++    evaluate_scene, EvalContext, Length, Node, RenderPlan, Scene, ScriptRuntime, Vec2,
++};
++use rona_render::{AssetStore, RenderConfig, RenderContext, RenderError, FrameProvider};
++use serde_json::Value;
++use thiserror::Error;
++use uuid::Uuid;
++
++use crate::camera::Camera2D;
++use crate::clock::PlaybackClock;
++use crate::gizmo::{GizmoController, NodeDelta, OverlayFrame};
++use crate::input::{PointerButton, ViewportEvent, ViewportInput};
++use crate::snap::SnapEngine;
++
++#[derive(Debug, Error)]
++pub enum ViewportError {
++    #[error("Render backend error: {0}")]
++    Render(#[from] RenderError),
++}
++
++/// Sesi preview universal yang siap ditempel ke HTML `<canvas>`, egui, Slint, Flutter, atau headless.
++pub struct ViewportSession {
++    pub scene: Scene,
++    pub inputs: HashMap<String, Value>,
++    pub script_runtime: Option<Arc<dyn ScriptRuntime>>,
++    pub camera: Camera2D,
++    pub clock: PlaybackClock,
++    pub snap: SnapEngine,
++    pub gizmo: GizmoController,
++    renderer: Option<RenderContext>,
++    cached_plan: Option<RenderPlan>,
++    last_pointer_screen: Option<Vec2>,
++    dirty_eval: bool,
++    dirty_render: bool,
++    background_hex: Option<String>,
++}
++
++impl ViewportSession {
++    /// Membuat sesi viewport baru tanpa langsung mengalokasikan GPU (lazy/headless-ready).
++    pub fn new(scene: Scene, viewport_w: u32, viewport_h: u32) -> Self {
++        let mut camera = Camera2D::new(viewport_w, viewport_h);
++        camera.fit_scene(scene.width, scene.height, 32.0);
++        let clock = PlaybackClock::new(scene.fps, scene.effective_duration());
++        Self {
++            scene,
++            inputs: HashMap::new(),
++            script_runtime: None,
++            camera,
++            clock,
++            snap: SnapEngine::default(),
++            gizmo: GizmoController::new(),
++            renderer: None,
++            cached_plan: None,
++            last_pointer_screen: None,
++            dirty_eval: true,
++            dirty_render: true,
++            background_hex: None,
++        }
++    }
++
++    /// Memasang `RenderContext` eksternal (mis. dari `eframe::wgpu`, Slint `wgpu`, atau WebGPU `<canvas>`).
++    pub fn attach_renderer(&mut self, renderer: RenderContext) {
++        self.renderer = Some(renderer);
++        self.dirty_render = true;
++    }
++
++    /// Menyuntikkan `ScriptRuntime` secara *stateless* (mis. `BoaScriptRuntime` dari `rona-script`).
++    pub fn with_script_runtime(mut self, runtime: Arc<dyn ScriptRuntime>) -> Self {
++        self.script_runtime = Some(runtime);
++        self.dirty_eval = true;
++        self
++    }
++
++    pub fn set_background_hex(&mut self, bg_hex: Option<String>) {
++        self.background_hex = bg_hex;
++        self.dirty_render = true;
++    }
++
++    /// Menandai `Scene` berubah agar evaluasi & render dijalankan pada frame berikutnya.
++    pub fn mark_dirty(&mut self) {
++        self.dirty_eval = true;
++        self.dirty_render = true;
++    }
++
++    /// Mengembalikan `true` bila viewport perlu merender ulang (0% GPU saat diam di mode desain).
++    pub fn needs_render(&self) -> bool {
++        self.dirty_eval || self.dirty_render || self.clock.is_playing
++    }
++
++    /// Memastikan `RenderPlan` pada `clock.time` mutakhir dan mengembalikannya.
++    pub fn evaluate(&mut self) -> &RenderPlan {
++        if self.dirty_eval || self.cached_plan.is_none() {
++            let mut ctx = EvalContext::new().with_inputs(self.inputs.clone());
++            if let Some(ref rt) = self.script_runtime {
++                ctx = ctx.with_script_runtime(rt.as_ref());
++            }
++            self.cached_plan = Some(evaluate_scene(&self.scene, self.clock.time, &ctx));
++            self.dirty_eval = false;
++            self.dirty_render = true;
++        }
++        self.cached_plan.as_ref().expect("cached_plan populated")
++    }
++
++    /// Menghasilkan data `OverlayFrame` dalam koordinat layar logis (px) untuk gizmo & garis magnet.
++    pub fn overlay(&mut self) -> OverlayFrame {
++        let _ = self.evaluate();
++        let plan = self.cached_plan.as_ref().expect("cached_plan populated");
++        self.gizmo
++            .build_overlay(plan, &self.camera, self.last_pointer_screen)
++    }
++
++    /// Memproses satu `ViewportInput` netral dari host UI dan mengembalikan daftar `ViewportEvent`.
++    pub fn apply_input(&mut self, input: ViewportInput) -> Vec<ViewportEvent> {
++        let mut events = Vec::new();
++        match input {
++            ViewportInput::Resize {
++                width,
++                height,
++                scale_factor,
++            } => {
++                self.camera.set_viewport(width, height, scale_factor);
++                self.dirty_render = true;
++                events.push(ViewportEvent::CameraChanged {
++                    pan: self.camera.pan,
++                    zoom: self.camera.zoom,
++                });
++            }
++            ViewportInput::FitScene { padding_px } => {
++                self.camera
++                    .fit_scene(self.scene.width, self.scene.height, padding_px);
++                self.dirty_render = true;
++                events.push(ViewportEvent::CameraChanged {
++                    pan: self.camera.pan,
++                    zoom: self.camera.zoom,
++                });
++            }
++            ViewportInput::Wheel { pos, delta, zoom } => {
++                if zoom {
++                    let factor = (1.0 - delta.y * 0.002).clamp(0.5, 2.0);
++                    self.camera.zoom_at(pos, factor);
++                } else {
++                    self.camera.pan_by(delta);
++                }
++                self.dirty_render = true;
++                events.push(ViewportEvent::CameraChanged {
++                    pan: self.camera.pan,
++                    zoom: self.camera.zoom,
++                });
++            }
++            ViewportInput::PointerDown {
++                pos,
++                button,
++                modifiers,
++            } => {
++                self.last_pointer_screen = Some(pos);
++                let _ = self.evaluate();
++                let plan = self.cached_plan.as_ref().expect("cached_plan populated");
++                let is_pan = button == PointerButton::Middle;
++                let sel_changed =
++                    self.gizmo
++                        .pointer_down(pos, is_pan, modifiers, plan, &self.camera);
++                if sel_changed {
++                    events.push(ViewportEvent::SelectionChanged {
++                        ids: self.gizmo.selected.clone(),
++                    });
++                }
++            }
++            ViewportInput::PointerMove { pos, modifiers } => {
++                self.last_pointer_screen = Some(pos);
++                let _ = self.evaluate();
++                let plan = self.cached_plan.as_ref().expect("cached_plan populated");
++                let (pan_delta, deltas, hover_changed) =
++                    self.gizmo
++                        .pointer_move(pos, modifiers, plan, &self.camera, &self.snap);
++                if let Some(dp) = pan_delta {
++                    self.camera.pan_by(dp);
++                    self.dirty_render = true;
++                    events.push(ViewportEvent::CameraChanged {
++                        pan: self.camera.pan,
++                        zoom: self.camera.zoom,
++                    });
++                }
++                if !deltas.is_empty() {
++                    apply_deltas_to_scene(&mut self.scene.root, &deltas);
++                    self.mark_dirty();
++                    events.push(ViewportEvent::NodesTransformed { deltas });
++                }
++                if hover_changed {
++                    events.push(ViewportEvent::HoverChanged {
++                        node_id: self.gizmo.hovered,
++                    });
++                }
++            }
++            ViewportInput::PointerUp { pos, .. } => {
++                self.last_pointer_screen = Some(pos);
++                let _ = self.evaluate();
++                let plan = self.cached_plan.as_ref().expect("cached_plan populated");
++                let (committed, sel_changed) = self.gizmo.pointer_up(plan, &self.camera);
++                if sel_changed {
++                    events.push(ViewportEvent::SelectionChanged {
++                        ids: self.gizmo.selected.clone(),
++                    });
++                }
++                if !committed.is_empty() {
++                    events.push(ViewportEvent::TransformCommitted { deltas: committed });
++                }
++            }
++            ViewportInput::Seek { time } => {
++                self.clock.seek(time);
++                self.mark_dirty();
++                events.push(ViewportEvent::TimeChanged {
++                    time: self.clock.time,
++                });
++            }
++            ViewportInput::SetPlaying { playing } => {
++                if playing {
++                    self.clock.play();
++                } else {
++                    self.clock.pause();
++                }
++            }
++            ViewportInput::Tick { dt_secs } => {
++                if self.clock.tick(dt_secs) {
++                    self.mark_dirty();
++                    events.push(ViewportEvent::TimeChanged {
++                        time: self.clock.time,
++                    });
++                }
++            }
++            ViewportInput::SyncAudioClock { audio_time_secs } => {
++                if self.clock.sync_audio_time(audio_time_secs) {
++                    self.mark_dirty();
++                    events.push(ViewportEvent::TimeChanged {
++                        time: self.clock.time,
++                    });
++                }
++            }
++            ViewportInput::ClearSelection => {
++                if !self.gizmo.selected.is_empty() {
++                    self.gizmo.clear_selection();
++                    events.push(ViewportEvent::SelectionChanged { ids: Vec::new() });
++                }
++            }
++            ViewportInput::SelectNodes { ids } => {
++                self.gizmo.set_selection(ids.clone());
++                events.push(ViewportEvent::SelectionChanged { ids });
++            }
++        }
++        events
++    }
++
++    fn ensure_headless_renderer(&mut self) -> Result<&mut RenderContext, ViewportError> {
++        let doc_w = self.scene.width.max(1);
++        let doc_h = self.scene.height.max(1);
++        if self.renderer.is_none() {
++            let cfg = RenderConfig::new(doc_w, doc_h)
++                .with_background_opt(self.background_hex.clone());
++            self.renderer = Some(RenderContext::new_headless(cfg)?);
++        }
++        Ok(self.renderer.as_mut().expect("renderer initialized"))
++    }
++
++    /// Merender frame aktif langsung ke `wgpu::Texture` milik host (zero-copy untuk egui, Slint, Flutter, WebGPU).
++    pub fn render_to_texture(
++        &mut self,
++        video_provider: Option<&mut dyn FrameProvider>,
++        assets: &AssetStore<'_>,
++        target_view: &wgpu::TextureView,
++    ) -> Result<(), ViewportError> {
++        let _ = self.evaluate();
++        let plan = self.cached_plan.clone().expect("cached_plan populated");
++        let renderer = self.ensure_headless_renderer()?;
++        renderer.render_to_texture(&plan, video_provider, assets, target_view)?;
++        self.dirty_render = false;
++        Ok(())
++    }
++
++    /// Merender frame aktif ke buffer RGBA8 (fallback universal & headless preview).
++    pub fn render_to_rgba(
++        &mut self,
++        video_provider: Option<&mut dyn FrameProvider>,
++        assets: &AssetStore<'_>,
++    ) -> Result<Vec<u8>, ViewportError> {
++        let _ = self.evaluate();
++        let plan = self.cached_plan.clone().expect("cached_plan populated");
++        let renderer = self.ensure_headless_renderer()?;
++        let rgba = renderer.render_to_rgba(&plan, video_provider, assets)?;
++        self.dirty_render = false;
++        Ok(rgba)
++    }
++}
++
++fn apply_deltas_to_scene(root: &mut Node, deltas: &[NodeDelta]) {
++    for d in deltas {
++        if let Some(node) = find_node_mut(root, d.node_id) {
++            if d.dx != 0.0 {
++                if let Length::Px(ref mut x) = node.frame.x {
++                    *x += d.dx;
++                }
++            }
++            if d.dy != 0.0 {
++                if let Length::Px(ref mut y) = node.frame.y {
++                    *y += d.dy;
++                }
++            }
++            if d.dw != 0.0 {
++                if let Length::Px(ref mut w) = node.frame.width.value {
++                    *w = (*w + d.dw).max(1.0);
++                }
++            }
++            if d.dh != 0.0 {
++                if let Length::Px(ref mut h) = node.frame.height.value {
++                    *h = (*h + d.dh).max(1.0);
++                }
++            }
++            if d.drotation_deg != 0.0 {
++                node.transform.rotation += d.drotation_deg;
++            }
++        }
++    }
++}
++
++fn find_node_mut(node: &mut Node, id: Uuid) -> Option<&mut Node> {
++    if node.id == id {
++        return Some(node);
++    }
++    for child in &mut node.children {
++        if let Some(hit) = find_node_mut(child, id) {
++            return Some(hit);
++        }
++    }
++    None
++}
+diff --git a/crates/rona-viewport/src/snap.rs b/crates/rona-viewport/src/snap.rs
+new file mode 100644
+index 0000000..826b522
+--- /dev/null
++++ b/crates/rona-viewport/src/snap.rs
+@@ -0,0 +1,303 @@
++//! Mesin magnet (*snapping*) dan *smart guides* untuk perataan objek presisi
++//! (tepi/tengah Scene, *safe area*, tepi/tengah objek lain, *equal spacing*, dan sudut rotasi).
++
++use rona_core::{Rect2D, Vec2};
++use serde::{Deserialize, Serialize};
++
++/// Konfigurasi perilaku magnet & garis petunjuk.
++#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
++pub struct SnapConfig {
++    pub enabled: bool,
++    /// Ambang tarikan magnet dalam piksel layar logis (otomatis diskalakan oleh `camera.zoom`).
++    pub threshold_px: f32,
++    pub snap_scene_edges: bool,
++    pub snap_scene_center: bool,
++    pub snap_objects: bool,
++    pub snap_equal_spacing: bool,
++    /// Margin *safe area* proporsional terhadap ukuran Scene (mis. `Some(0.05)` = 5% dari tepi).
++    pub safe_area_ratio: Option<f32>,
++    /// Ambang magnet halus untuk sudut utama (`0°, 90°, 180°, 270°`) dalam derajat.
++    pub angle_magnet_deg: f32,
++    /// Langkah sudut saat menahan `Shift` (default `15.0°`).
++    pub angle_step_deg: f32,
++}
++
++impl Default for SnapConfig {
++    fn default() -> Self {
++        Self {
++            enabled: true,
++            threshold_px: 6.0,
++            snap_scene_edges: true,
++            snap_scene_center: true,
++            snap_objects: true,
++            snap_equal_spacing: true,
++            safe_area_ratio: None,
++            angle_magnet_deg: 3.0,
++            angle_step_deg: 15.0,
++        }
++    }
++}
++
++/// Jenis garis petunjuk agar UI host bisa memberi warna berbeda (mis. magenta untuk center, cyan untuk spacing).
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum GuideKind {
++    SceneEdge,
++    SceneCenter,
++    SafeArea,
++    ObjectEdge,
++    ObjectCenter,
++    EqualSpacing,
++}
++
++/// Satu garis petunjuk di koordinat dunia `Scene` (dikonversi ke koordinat layar di `OverlayFrame`).
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct GuideLine {
++    pub from: Vec2,
++    pub to: Vec2,
++    pub kind: GuideKind,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub label: Option<String>,
++}
++
++/// Hasil perhitungan magnet saat menggeser sebuah bounding box.
++#[derive(Debug, Clone, PartialEq)]
++pub struct SnapResult {
++    /// Koreksi `(dx, dy)` dalam koordinat dunia yang harus ditambahkan ke posisi target.
++    pub adjustment: Vec2,
++    /// Garis petunjuk aktif dalam koordinat dunia.
++    pub guides: Vec<GuideLine>,
++}
++
++/// Mesin magnet *stateless* yang dapat dipakai ulang oleh `GizmoController` maupun host.
++#[derive(Debug, Clone, Default)]
++pub struct SnapEngine {
++    pub config: SnapConfig,
++}
++
++impl SnapEngine {
++    pub fn new(config: SnapConfig) -> Self {
++        Self { config }
++    }
++
++    /// Menghitung tarikan magnet untuk `moving_rect` (posisi kandidat setelah drag) terhadap
++    /// kotak `Scene` dan daftar `other_rects` (sibling/objek lain yang tidak sedang dipilih).
++    pub fn snap_move(
++        &self,
++        moving_rect: Rect2D,
++        scene_size: (u32, u32),
++        other_rects: &[Rect2D],
++        zoom: f32,
++        bypass: bool,
++    ) -> SnapResult {
++        if !self.config.enabled || bypass {
++            return SnapResult {
++                adjustment: Vec2::ZERO,
++                guides: Vec::new(),
++            };
++        }
++
++        let thresh = self.config.threshold_px / zoom.max(1e-4);
++        let sw = scene_size.0.max(1) as f32;
++        let sh = scene_size.1.max(1) as f32;
++
++        let mx = [
++            moving_rect.min_x,
++            (moving_rect.min_x + moving_rect.max_x) * 0.5,
++            moving_rect.max_x,
++        ];
++        let my = [
++            moving_rect.min_y,
++            (moving_rect.min_y + moving_rect.max_y) * 0.5,
++            moving_rect.max_y,
++        ];
++
++        // Kandidat garis vertikal (sumbu X): (x_target, kind, y_min, y_max)
++        let mut x_targets: Vec<(f32, GuideKind, f32, f32)> = Vec::new();
++        let mut y_targets: Vec<(f32, GuideKind, f32, f32)> = Vec::new();
++
++        if self.config.snap_scene_edges {
++            x_targets.push((0.0, GuideKind::SceneEdge, 0.0, sh));
++            x_targets.push((sw, GuideKind::SceneEdge, 0.0, sh));
++            y_targets.push((0.0, GuideKind::SceneEdge, 0.0, sw));
++            y_targets.push((sh, GuideKind::SceneEdge, 0.0, sw));
++        }
++        if self.config.snap_scene_center {
++            x_targets.push((sw * 0.5, GuideKind::SceneCenter, 0.0, sh));
++            y_targets.push((sh * 0.5, GuideKind::SceneCenter, 0.0, sw));
++        }
++        if let Some(ratio) = self.config.safe_area_ratio {
++            let r = ratio.clamp(0.01, 0.4);
++            let sx = sw * r;
++            let sy = sh * r;
++            x_targets.push((sx, GuideKind::SafeArea, sy, sh - sy));
++            x_targets.push((sw - sx, GuideKind::SafeArea, sy, sh - sy));
++            y_targets.push((sy, GuideKind::SafeArea, sx, sw - sx));
++            y_targets.push((sh - sy, GuideKind::SafeArea, sx, sw - sx));
++        }
++        if self.config.snap_objects {
++            for r in other_rects {
++                let ocx = (r.min_x + r.max_x) * 0.5;
++                let ocy = (r.min_y + r.max_y) * 0.5;
++                let y0 = r.min_y.min(moving_rect.min_y);
++                let y1 = r.max_y.max(moving_rect.max_y);
++                let x0 = r.min_x.min(moving_rect.min_x);
++                let x1 = r.max_x.max(moving_rect.max_x);
++                x_targets.push((r.min_x, GuideKind::ObjectEdge, y0, y1));
++                x_targets.push((r.max_x, GuideKind::ObjectEdge, y0, y1));
++                x_targets.push((ocx, GuideKind::ObjectCenter, y0, y1));
++                y_targets.push((r.min_y, GuideKind::ObjectEdge, x0, x1));
++                y_targets.push((r.max_y, GuideKind::ObjectEdge, x0, x1));
++                y_targets.push((ocy, GuideKind::ObjectCenter, x0, x1));
++            }
++        }
++
++        let mut best_dx: Option<(f32, GuideLine)> = None;
++        for &cand in &mx {
++            for &(tx, kind, y0, y1) in &x_targets {
++                let diff = tx - cand;
++                if diff.abs() <= thresh
++                    && best_dx
++                        .as_ref()
++                        .is_none_or(|(best, _)| diff.abs() < best.abs())
++                {
++                    best_dx = Some((
++                        diff,
++                        GuideLine {
++                            from: Vec2::new(tx, y0),
++                            to: Vec2::new(tx, y1),
++                            kind,
++                            label: None,
++                        },
++                    ));
++                }
++            }
++        }
++
++        let mut best_dy: Option<(f32, GuideLine)> = None;
++        for &cand in &my {
++            for &(ty, kind, x0, x1) in &y_targets {
++                let diff = ty - cand;
++                if diff.abs() <= thresh
++                    && best_dy
++                        .as_ref()
++                        .is_none_or(|(best, _)| diff.abs() < best.abs())
++                {
++                    best_dy = Some((
++                        diff,
++                        GuideLine {
++                            from: Vec2::new(x0, ty),
++                            to: Vec2::new(x1, ty),
++                            kind,
++                            label: None,
++                        },
++                    ));
++                }
++            }
++        }
++
++        let mut guides = Vec::new();
++        let mut adj_x = 0.0_f32;
++        let mut adj_y = 0.0_f32;
++
++        let had_x_snap = best_dx.is_some();
++        if let Some((dx, g)) = best_dx {
++            adj_x = dx;
++            guides.push(g);
++        }
++        if let Some((dy, g)) = best_dy {
++            adj_y = dy;
++            guides.push(g);
++        }
++
++        // Equal spacing horizontal sederhana: cek apakah moving_rect diapit 2 objek sejajar
++        if self.config.snap_equal_spacing && other_rects.len() >= 2 && !had_x_snap {
++            if let Some((dx, spacing_guides)) =
++                detect_horizontal_equal_spacing(moving_rect, other_rects, thresh)
++            {
++                adj_x = dx;
++                guides.extend(spacing_guides);
++            }
++        }
++
++        SnapResult {
++            adjustment: Vec2::new(adj_x, adj_y),
++            guides,
++        }
++    }
++
++    /// Menyelaraskan sudut rotasi (derajat): kelipatan `angle_step_deg` jika `shift == true`,
++    /// atau magnet halus ke `0°/90°/180°/270°` jika tidak di-bypass.
++    pub fn snap_angle_deg(&self, raw_deg: f32, shift: bool, bypass: bool) -> f32 {
++        if !self.config.enabled || bypass {
++            return raw_deg;
++        }
++        if shift && self.config.angle_step_deg > 0.0 {
++            let step = self.config.angle_step_deg;
++            return (raw_deg / step).round() * step;
++        }
++        let norm = raw_deg.rem_euclid(360.0);
++        for cardinal in [0.0_f32, 90.0, 180.0, 270.0, 360.0] {
++            if (norm - cardinal).abs() <= self.config.angle_magnet_deg {
++                return if cardinal >= 360.0 { 0.0 } else { cardinal };
++            }
++        }
++        raw_deg
++    }
++}
++
++fn detect_horizontal_equal_spacing(
++    moving: Rect2D,
++    others: &[Rect2D],
++    thresh: f32,
++) -> Option<(f32, Vec<GuideLine>)> {
++    let mv_cy = (moving.min_y + moving.max_y) * 0.5;
++    let mut left_neighbor: Option<Rect2D> = None;
++    let mut right_neighbor: Option<Rect2D> = None;
++
++    for &r in others {
++        // Harus tumpang tindih secara vertikal agar relevan sebagai baris yang sama
++        if r.max_y < moving.min_y || r.min_y > moving.max_y {
++            continue;
++        }
++        if r.max_x <= moving.min_x
++            && left_neighbor.is_none_or(|prev| r.max_x > prev.max_x)
++        {
++            left_neighbor = Some(r);
++        } else if r.min_x >= moving.max_x
++            && right_neighbor.is_none_or(|prev| r.min_x < prev.min_x)
++        {
++            right_neighbor = Some(r);
++        }
++    }
++
++    let (l, r) = (left_neighbor?, right_neighbor?);
++    let gap_l = moving.min_x - l.max_x;
++    let gap_r = r.min_x - moving.max_x;
++    let diff = (gap_r - gap_l) * 0.5;
++    if diff.abs() > thresh {
++        return None;
++    }
++
++    let equal_gap = (gap_l + gap_r) * 0.5;
++    let label = Some(format!("{:.0} px", equal_gap.round()));
++    let new_min_x = moving.min_x + diff;
++    let new_max_x = moving.max_x + diff;
++    Some((
++        diff,
++        vec![
++            GuideLine {
++                from: Vec2::new(l.max_x, mv_cy),
++                to: Vec2::new(new_min_x, mv_cy),
++                kind: GuideKind::EqualSpacing,
++                label: label.clone(),
++            },
++            GuideLine {
++                from: Vec2::new(new_max_x, mv_cy),
++                to: Vec2::new(r.min_x, mv_cy),
++                kind: GuideKind::EqualSpacing,
++                label,
++            },
++        ],
++    ))
++}
+diff --git a/crates/rona-viewport/src/tests.rs b/crates/rona-viewport/src/tests.rs
+new file mode 100644
+index 0000000..135e619
+--- /dev/null
++++ b/crates/rona-viewport/src/tests.rs
+@@ -0,0 +1,173 @@
++//! Unit tests untuk `rona-viewport`: kamera 2D, playback clock, magnet & smart guides,
++//! gizmo drag/resize/rotate/marquee, dan sesi viewport dengan dirty-tracking.
++
++use rona_core::{
++    Bindable, Content, Frame, Length, Node, Paint, Rect2D, Scene, ShapeGeometry, Vec2,
++};
++
++use crate::{
++    Camera2D, GuideKind, Modifiers, PlaybackClock, PointerButton, SnapConfig, SnapEngine,
++    ViewportEvent, ViewportInput, ViewportSession,
++};
++
++fn make_box_node(name: &str, x: f32, y: f32, w: f32, h: f32) -> Node {
++    let mut n = Node::new(name, Content::Shape(ShapeGeometry::Rect));
++    n.frame = Frame::sized(w, h);
++    n.frame.x = Length::Px(x);
++    n.frame.y = Length::Px(y);
++    n.style.fills.push(Bindable::Static(Paint::solid("#4F46E5")));
++    n
++}
++
++#[test]
++fn camera_fit_scene_and_zoom_at_cursor_preserve_world_anchor() {
++    let mut cam = Camera2D::new(1000, 600);
++    cam.fit_scene(1920, 1080, 40.0);
++    assert!(cam.zoom > 0.4 && cam.zoom < 0.6);
++
++    let cursor = Vec2::new(620.0, 310.0);
++    let world_before = cam.screen_to_world(cursor);
++    cam.zoom_at(cursor, 2.0);
++    let world_after = cam.screen_to_world(cursor);
++
++    assert!((world_before.x - world_after.x).abs() < 1e-3);
++    assert!((world_before.y - world_after.y).abs() < 1e-3);
++}
++
++#[test]
++fn playback_clock_ticks_loops_steps_and_syncs_audio() {
++    let mut clock = PlaybackClock::new(30, Some(2.0));
++    clock.play();
++    assert!(clock.tick(1.5));
++    assert!((clock.time - 1.5).abs() < 1e-6);
++    assert_eq!(clock.current_frame_index(), 45);
++
++    // Loop wrap around 2.0s
++    assert!(clock.tick(0.75));
++    assert!((clock.time - 0.25).abs() < 1e-6);
++
++    clock.pause();
++    assert!(!clock.tick(0.5));
++
++    clock.step_frame(3);
++    assert!((clock.time - 0.35).abs() < 1e-4);
++
++    assert!(clock.sync_audio_time(1.25));
++    assert!((clock.time - 1.25).abs() < 1e-6);
++}
++
++#[test]
++fn snap_engine_snaps_scene_center_equal_spacing_and_angles() {
++    let snap = SnapEngine::new(SnapConfig::default());
++
++    // 1. Snap ke tengah scene (1000x1000 -> center = 500, 500)
++    let near_center = Rect2D::new(452.0, 448.0, 552.0, 548.0); // center (502, 498)
++    let res = snap.snap_move(near_center, (1000, 1000), &[], 1.0, false);
++    assert!((res.adjustment.x - (-2.0)).abs() < 1e-4);
++    assert!((res.adjustment.y - 2.0).abs() < 1e-4);
++    assert!(res.guides.iter().any(|g| g.kind == GuideKind::SceneCenter));
++
++    // 2. Equal spacing antara 2 sibling sejajar: [0..100] dan [300..400], moving [148..248]
++    // Jarak kiri = 48, kanan = 52 -> koreksi +2 agar kedua jarak = 50px
++    let left = Rect2D::new(0.0, 100.0, 100.0, 200.0);
++    let right = Rect2D::new(300.0, 100.0, 400.0, 200.0);
++    let mid = Rect2D::new(148.0, 100.0, 248.0, 200.0);
++    let sp = snap.snap_move(mid, (1000, 1000), &[left, right], 1.0, false);
++    assert!((sp.adjustment.x - 2.0).abs() < 1e-4);
++    assert!(sp.guides.iter().any(|g| g.kind == GuideKind::EqualSpacing));
++
++    // 3. Angle snap
++    assert_eq!(snap.snap_angle_deg(88.5, false, false), 90.0);
++    assert_eq!(snap.snap_angle_deg(37.0, true, false), 30.0);
++    assert_eq!(snap.snap_angle_deg(88.5, false, true), 88.5);
++}
++
++#[test]
++fn viewport_session_selects_drags_with_magnet_and_builds_overlay() {
++    let mut scene = Scene::new("ViewportDemo", 1000, 1000, 30);
++    let card = make_box_node("Card", 100.0, 100.0, 200.0, 100.0);
++    let card_id = card.id;
++    scene.root = scene.root.with_child(card);
++
++    let mut session = ViewportSession::new(scene, 1000, 1000);
++    // Set kamera 1:1 untuk pengujian koordinat langsung
++    session.camera.zoom = 1.0;
++    session.camera.pan = Vec2::ZERO;
++
++    // Klik di tengah Card (200, 150)
++    let evs = session.apply_input(ViewportInput::PointerDown {
++        pos: Vec2::new(200.0, 150.0),
++        button: PointerButton::Primary,
++        modifiers: Modifiers::default(),
++    });
++    assert!(evs.iter().any(|e| matches!(
++        e,
++        ViewportEvent::SelectionChanged { ids } if ids == &vec![card_id]
++    )));
++
++    // Drag mendekati center X scene (500): geser +298px -> center jadi 498 -> magnet menarik ke 500!
++    let move_evs = session.apply_input(ViewportInput::PointerMove {
++        pos: Vec2::new(498.0, 150.0),
++        modifiers: Modifiers::default(),
++    });
++    assert!(move_evs
++        .iter()
++        .any(|e| matches!(e, ViewportEvent::NodesTransformed { .. })));
++
++    let overlay = session.overlay();
++    assert!(overlay.selection_box.is_some());
++    assert_eq!(overlay.handles.len(), 10);
++    assert!(overlay.guides.iter().any(|g| g.kind == GuideKind::SceneCenter));
++
++    // Lepas pointer → commit transform
++    let up_evs = session.apply_input(ViewportInput::PointerUp {
++        pos: Vec2::new(498.0, 150.0),
++        button: PointerButton::Primary,
++        modifiers: Modifiers::default(),
++    });
++    assert!(up_evs
++        .iter()
++        .any(|e| matches!(e, ViewportEvent::TransformCommitted { .. })));
++
++    // Pastikan posisi akhir Card tepat di tengah X scene (x = 400 untuk lebar 200 -> center 500)
++    if let Length::Px(x) = session.scene.root.children[0].frame.x {
++        assert!((x - 400.0).abs() < 1e-3, "expected x=400.0, got {x}");
++    } else {
++        panic!("expected Length::Px");
++    }
++}
++
++#[test]
++fn viewport_marquee_selects_multiple_nodes() {
++    let mut scene = Scene::new("MarqueeDemo", 1000, 1000, 30);
++    let a = make_box_node("A", 100.0, 100.0, 80.0, 80.0);
++    let b = make_box_node("B", 250.0, 120.0, 80.0, 80.0);
++    let c = make_box_node("C", 800.0, 800.0, 80.0, 80.0);
++    let (id_a, id_b) = (a.id, b.id);
++    scene.root = scene.root.with_child(a).with_child(b).with_child(c);
++
++    let mut session = ViewportSession::new(scene, 1000, 1000);
++    session.camera.zoom = 1.0;
++    session.camera.pan = Vec2::ZERO;
++
++    session.apply_input(ViewportInput::PointerDown {
++        pos: Vec2::new(50.0, 50.0),
++        button: PointerButton::Primary,
++        modifiers: Modifiers::default(),
++    });
++    session.apply_input(ViewportInput::PointerMove {
++        pos: Vec2::new(400.0, 300.0),
++        modifiers: Modifiers::default(),
++    });
++    assert!(session.overlay().marquee_rect.is_some());
++
++    let up = session.apply_input(ViewportInput::PointerUp {
++        pos: Vec2::new(400.0, 300.0),
++        button: PointerButton::Primary,
++        modifiers: Modifiers::default(),
++    });
++    assert!(up.iter().any(|e| matches!(
++        e,
++        ViewportEvent::SelectionChanged { ids } if ids.len() == 2 && ids.contains(&id_a) && ids.contains(&id_b)
++    )));
++}

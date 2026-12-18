@@ -11,7 +11,7 @@ use parley::{
     FontWeight, GenericFamily, Layout, LayoutContext, LineHeight, PositionedLayoutItem,
     StyleProperty,
 };
-use rona_core::{Rona, RonaPackage, TextAlign};
+use rona_core::{Content, Node, Package, TextAlign};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -739,9 +739,9 @@ impl FontRegistry {
         found
     }
 
-    /// Bundles system font files referenced by `TextDoc` nodes into `pkg.assets` and `pkg.root.fonts`
+    /// Bundles system font files referenced by `TextDoc` nodes into `pkg.assets` and `pkg.scene.fonts`
     /// so `.rona` packages remain portable across OSes (Windows <-> Android).
-    pub fn bundle_used_fonts(&mut self, pkg: &mut RonaPackage) {
+    pub fn bundle_used_fonts(&mut self, pkg: &mut Package) {
         fn push_face(out: &mut Vec<(String, bool, bool)>, fam: &str, bold: bool, italic: bool) {
             let fam = fam.trim();
             if !fam.is_empty()
@@ -753,8 +753,8 @@ impl FontRegistry {
                 out.push((fam.to_string(), bold, italic));
             }
         }
-        fn collect_faces(node: &Rona, out: &mut Vec<(String, bool, bool)>) {
-            if let rona_core::RonaBody::Text(doc) = &node.body {
+        fn collect_faces(node: &Node, out: &mut Vec<(String, bool, bool)>) {
+            if let Content::Text(doc) = &node.content {
                 let base_fam = doc.font_family.trim();
                 push_face(out, base_fam, doc.font_weight >= 600, doc.italic);
                 for sp in &doc.spans {
@@ -770,7 +770,7 @@ impl FontRegistry {
         }
 
         let mut faces = Vec::new();
-        collect_faces(&pkg.root, &mut faces);
+        collect_faces(&pkg.scene.root, &mut faces);
         for (fam, bold, italic) in faces {
             let slug: String = fam
                 .chars()
@@ -795,14 +795,14 @@ impl FontRegistry {
             }
             if let Some(bytes) = self.load_font_family_bytes(&fam, bold, italic) {
                 pkg.assets.insert(rel_path.clone(), bytes);
-                if let Some(existing) = pkg.root.fonts.iter_mut().find(|f| {
+                if let Some(existing) = pkg.scene.fonts.iter_mut().find(|f| {
                     f.family == fam && (f.weight >= 600) == bold && f.italic == italic
                 }) {
                     if existing.rel_path.is_empty() {
                         existing.rel_path = rel_path;
                     }
                 } else {
-                    pkg.root.fonts.push(rona_core::FontSpec {
+                    pkg.scene.fonts.push(rona_core::FontSpec {
                         family: fam,
                         rel_path,
                         weight,

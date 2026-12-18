@@ -1,6 +1,9 @@
 use crate::decode::AudioSampleBuffer;
-use rona_core::{AnimProp, AudioEq, Rona};
+use crate::registry::{AudioEffectRegistry, AudioProcessor};
+use rona_core::{prop, AnimValue, Node, ParamValue, ResolvedEffect};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -72,6 +75,40 @@ impl CrossfadeCurve {
         match self {
             Self::Linear => t,
             Self::EqualPower => (t * std::f32::consts::FRAC_PI_2).sin(),
+        }
+    }
+}
+
+/// 3-band EQ parameters unpacked from `base:audio/eq`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct AudioEqParams {
+    pub low_db: f32,
+    pub mid_db: f32,
+    pub high_db: f32,
+    pub gain_db: f32,
+}
+
+impl AudioEqParams {
+    pub fn is_neutral(&self) -> bool {
+        self.low_db.abs() < 0.05
+            && self.mid_db.abs() < 0.05
+            && self.high_db.abs() < 0.05
+            && self.gain_db.abs() < 0.05
+    }
+
+    pub fn from_params(params: &HashMap<String, ParamValue>) -> Self {
+        let f = |k: &str| -> f32 {
+            match params.get(k) {
+                Some(ParamValue::Float(v)) => *v,
+                Some(ParamValue::Int(v)) => *v as f32,
+                _ => 0.0,
+            }
+        };
+        Self {
+            low_db: f("low_db"),
+            mid_db: f("mid_db"),
+            high_db: f("high_db"),
+            gain_db: f("gain_db"),
         }
     }
 }
@@ -179,6 +216,13 @@ impl StereoBiquad {
         }
     }
 
+    pub fn reset(&mut self) {
+        self.z1_l = 0.0;
+        self.z2_l = 0.0;
+        self.z1_r = 0.0;
+        self.z2_r = 0.0;
+    }
+
     #[inline]
     pub fn process(&mut self, l: f32, r: f32) -> (f32, f32) {
         let out_l = self.b0 * l + self.z1_l;
@@ -192,22 +236,24 @@ impl StereoBiquad {
     }
 }
 
-/// 3-band EQ processor driven by `rona_core::AudioEq`.
+/// 3-band EQ processor implementing `base:audio/eq`.
 #[derive(Debug, Clone, Copy)]
 pub struct ThreeBandEq {
     low: StereoBiquad,
     mid: StereoBiquad,
     high: StereoBiquad,
+    makeup_gain: f32,
     bypassed: bool,
 }
 
 impl ThreeBandEq {
-    pub fn new(sample_rate: f32, eq: AudioEq) -> Self {
+    pub fn new(sample_rate: f32, eq: AudioEqParams) -> Self {
         if eq.is_neutral() {
             return Self {
                 low: StereoBiquad::bypass(),
                 mid: StereoBiquad::bypass(),
                 high: StereoBiquad::bypass(),
+                makeup_gain: 1.0,
                 bypassed: true,
             };
         }
@@ -215,6 +261,7 @@ impl ThreeBandEq {
             low: StereoBiquad::low_shelf(sample_rate, 160.0, eq.low_db.clamp(-18.0, 18.0)),
             mid: StereoBiquad::peaking(sample_rate, 1000.0, 1.0, eq.mid_db.clamp(-18.0, 18.0)),
             high: StereoBiquad::high_shelf(sample_rate, 6000.0, eq.high_db.clamp(-18.0, 18.0)),
+            makeup_gain: 10.0_f32.powf(eq.gain_db.clamp(-24.0, 24.0) / 20.0),
             bypassed: false,
         }
     }
@@ -226,7 +273,21 @@ impl ThreeBandEq {
         }
         let (l, r) = self.low.process(l, r);
         let (l, r) = self.mid.process(l, r);
-        self.high.process(l, r)
+        let (l, r) = self.high.process(l, r);
+        (l * self.makeup_gain, r * self.makeup_gain)
+    }
+}
+
+impl AudioProcessor for ThreeBandEq {
+    #[inline]
+    fn process_sample(&mut self, l: f32, r: f32) -> (f32, f32) {
+        self.process(l, r)
+    }
+
+    fn reset(&mut self) {
+        self.low.reset();
+        self.mid.reset();
+        self.high.reset();
     }
 }
 
@@ -254,19 +315,25 @@ pub struct AudioTrackClip {
     pub fade_in_sec: f64,
     pub fade_out_sec: f64,
     pub fade_curve: CrossfadeCurve,
-    pub eq: AudioEq,
+    /// Ordered audio effect chain (`base:audio/*` & `vendor:*` from `rona_core::AudioMixItem`).
+    pub effects: Vec<ResolvedEffect>,
     /// Optional keyframed volume automation (`(local_time_sec, volume)` sorted by time).
     pub volume_keyframes: Vec<(f64, f32)>,
 }
 
 impl AudioTrackClip {
-    /// Extracts keyframed volume automation from a `rona_core::Rona` clip node.
-    pub fn volume_keyframes_from_rona(node: &Rona) -> Vec<(f64, f32)> {
-        let mut pts: Vec<(f64, f32)> = node
-            .anim
+    /// Extracts keyframed volume automation from a Schema v1 `rona_core::Node`.
+    pub fn volume_keyframes_from_node(node: &Node) -> Vec<(f64, f32)> {
+        let Some(track) = node.anim.tracks.get(prop::AUDIO_VOLUME) else {
+            return Vec::new();
+        };
+        let mut pts: Vec<(f64, f32)> = track
             .keyframes
             .iter()
-            .filter_map(|kf| match kf.values.get(&AnimProp::Volume) { Some(rona_core::AnimValue::Float(v)) => Some((kf.time, *v)), _ => None })
+            .filter_map(|kf| match kf.value {
+                AnimValue::Float(v) => Some((kf.time, v)),
+                _ => None,
+            })
             .collect();
         pts.sort_by(|a, b| a.0.total_cmp(&b.0));
         pts
@@ -321,6 +388,42 @@ fn eval_linear_keyframes(kfs: &[(f64, f32)], t: f64, fallback: f32) -> f32 {
     fallback
 }
 
+fn effects_fingerprint(effects: &[ResolvedEffect]) -> u64 {
+    let mut h = DefaultHasher::new();
+    effects.len().hash(&mut h);
+    for fx in effects {
+        fx.id.hash(&mut h);
+        let mut keys: Vec<&String> = fx.params.keys().collect();
+        keys.sort();
+        for k in keys {
+            k.hash(&mut h);
+            match &fx.params[k] {
+                ParamValue::Float(v) => v.to_bits().hash(&mut h),
+                ParamValue::Int(v) => v.hash(&mut h),
+                ParamValue::Bool(v) => v.hash(&mut h),
+                ParamValue::String(s) => s.hash(&mut h),
+                ParamValue::Color(c) => c.0.hash(&mut h),
+                ParamValue::Vec2(v) => {
+                    v.x.to_bits().hash(&mut h);
+                    v.y.to_bits().hash(&mut h);
+                }
+                ParamValue::Vec3(v) => {
+                    for c in v {
+                        c.to_bits().hash(&mut h);
+                    }
+                }
+                ParamValue::Vec4(v) => {
+                    for c in v {
+                        c.to_bits().hash(&mut h);
+                    }
+                }
+                ParamValue::Asset(id) => id.hash(&mut h),
+            }
+        }
+    }
+    h.finish()
+}
+
 /// Soft-clipping limiter (`tanh`-like smooth saturation above 0.95) preventing harsh digital clipping.
 #[inline]
 pub fn soft_clip(x: f32) -> f32 {
@@ -334,17 +437,32 @@ pub fn soft_clip(x: f32) -> f32 {
 /// Unified pure-Rust multi-track DSP mixer shared 1:1 by real-time preview and offline export.
 pub struct MultiTrackMixer {
     sample_rate: u32,
-    eq_states: HashMap<Uuid, (AudioEq, ThreeBandEq)>,
+    registry: AudioEffectRegistry,
+    effect_chains: HashMap<Uuid, (u64, Vec<Box<dyn AudioProcessor>>)>,
     last_meter: AudioMeter,
 }
 
 impl MultiTrackMixer {
     pub fn new(sample_rate: u32) -> Self {
+        Self::with_registry(sample_rate, AudioEffectRegistry::with_base())
+    }
+
+    pub fn with_registry(sample_rate: u32, registry: AudioEffectRegistry) -> Self {
         Self {
             sample_rate: sample_rate.max(1),
-            eq_states: HashMap::new(),
+            registry,
+            effect_chains: HashMap::new(),
             last_meter: AudioMeter::default(),
         }
+    }
+
+    pub fn registry(&self) -> &AudioEffectRegistry {
+        &self.registry
+    }
+
+    pub fn registry_mut(&mut self) -> &mut AudioEffectRegistry {
+        self.effect_chains.clear();
+        &mut self.registry
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -356,7 +474,7 @@ impl MultiTrackMixer {
     }
 
     pub fn reset_dsp_states(&mut self) {
-        self.eq_states.clear();
+        self.effect_chains.clear();
         self.last_meter = AudioMeter::default();
     }
 
@@ -386,14 +504,14 @@ impl MultiTrackMixer {
                 continue;
             }
 
-            let eq_entry = self
-                .eq_states
-                .entry(clip.id)
-                .or_insert_with(|| (clip.eq, ThreeBandEq::new(self.sample_rate as f32, clip.eq)));
-            if eq_entry.0 != clip.eq {
-                *eq_entry = (clip.eq, ThreeBandEq::new(self.sample_rate as f32, clip.eq));
+            let fp = effects_fingerprint(&clip.effects);
+            let chain_entry = self.effect_chains.entry(clip.id).or_insert_with(|| {
+                (fp, self.registry.build_chain(self.sample_rate, &clip.effects))
+            });
+            if chain_entry.0 != fp {
+                *chain_entry = (fp, self.registry.build_chain(self.sample_rate, &clip.effects));
             }
-            let eq = &mut eq_entry.1;
+            let chain = &mut chain_entry.1;
 
             // Equal-power stereo pan law
             let pan_norm = (clip.pan.clamp(-1.0, 1.0) + 1.0) * 0.5;
@@ -421,8 +539,10 @@ impl MultiTrackMixer {
                 };
                 let media_t = clip.in_point_sec + effective_local * speed;
                 let frame_pos = media_t * buf_sr;
-                let (sl, sr_s) = clip.buffer.sample_linear(frame_pos, clip.loop_media);
-                let (el, er) = eq.process(sl, sr_s);
+                let (mut el, mut er) = clip.buffer.sample_linear(frame_pos, clip.loop_media);
+                for proc in chain.iter_mut() {
+                    (el, er) = proc.process_sample(el, er);
+                }
                 out_interleaved[i * 2] += el * gain * pan_l;
                 out_interleaved[i * 2 + 1] += er * gain * pan_r;
             }

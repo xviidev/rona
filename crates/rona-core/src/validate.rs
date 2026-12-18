@@ -1,45 +1,41 @@
-//! Validasi struktural & invarian pohon `Rona` lintas aplikasi.
-//!
-//! Memastikan pohon dokumen bebas dari referensi rusak (`mask_node_id`, `Transition`,
-//! `ComponentRef` siklik), duplikasi `Uuid`, angka non-finit (`NaN`/`Infinity`),
-//! dimensi negatif, maupun ketidakselarasan peran semantik (`RonaKind` vs `RonaBody`).
+//! Validasi struktural & invarian dokumen `Scene` (Schema v1).
 
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{Rona, RonaBody};
+use crate::content::Content;
+use crate::primitives::Length;
+use crate::scene::{Node, Scene};
 
-/// Tingkat keparahan temuan validasi pohon `Rona`.
+/// Tingkat keparahan temuan validasi.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ValidationSeverity {
-    /// Peringatan non-fatal (mis. `RonaKind` tidak selaras dengan `RonaBody` atau audio pada shape murni).
     Warning,
-    /// Pelanggaran invarian yang dapat merusak evaluasi atau serialisasi.
     Error,
 }
 
-/// Kode kategori temuan validasi untuk inspeksi terprogram (CLI, MCP, editor, test).
+/// Kode kategori temuan validasi untuk inspeksi terprogram.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ValidationCode {
     DuplicateNodeId,
     NonFiniteFloat,
     NegativeDuration,
-    InvalidCanvasSpec,
+    InvalidSceneSpec,
     InvalidDimensions,
     InvalidPlaybackSpeed,
     SelfMaskReference,
     DanglingMaskReference,
     DanglingTransitionTarget,
-    SelfComponentReference,
-    EmptyRepeatInputKey,
+    EmptyEffectId,
+    EmptyTransitionId,
     DuplicateInputKey,
 }
 
-/// Satu temuan hasil pemeriksaan `Rona::validate()`.
+/// Satu temuan hasil pemeriksaan `Scene::validate()`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidationIssue {
     pub node_id: Uuid,
@@ -49,18 +45,43 @@ pub struct ValidationIssue {
     pub message: String,
 }
 
-impl Rona {
-    /// Memvalidasi seluruh pohon `Rona` (mulai dari node ini sebagai root) dan mengembalikan
-    /// daftar temuan (`Warning` maupun `Error`).
+impl Scene {
+    /// Memvalidasi seluruh `Scene` dan pohon `Node`-nya.
     pub fn validate(&self) -> Vec<ValidationIssue> {
-        let mut all_ids = HashSet::new();
         let mut issues = Vec::new();
-        collect_ids_and_duplicates(self, &mut all_ids, &mut issues);
-        validate_node_recursive(self, &all_ids, &mut issues);
+        if self.width == 0 || self.height == 0 || self.fps == 0 {
+            push_issue(
+                &mut issues,
+                &self.root,
+                ValidationSeverity::Error,
+                ValidationCode::InvalidSceneSpec,
+                format!(
+                    "Scene harus memiliki width > 0, height > 0, dan fps > 0 (ditemukan {}x{} @ {}fps)",
+                    self.width, self.height, self.fps
+                ),
+            );
+        }
+
+        let mut seen_inputs = HashSet::new();
+        for inp in &self.inputs {
+            if !seen_inputs.insert(inp.key.as_str()) {
+                push_issue(
+                    &mut issues,
+                    &self.root,
+                    ValidationSeverity::Error,
+                    ValidationCode::DuplicateInputKey,
+                    format!("Duplikasi key input pada Scene: `{}`", inp.key),
+                );
+            }
+        }
+
+        let mut all_ids = HashSet::new();
+        collect_ids_and_duplicates(&self.root, &mut all_ids, &mut issues);
+        validate_node_recursive(&self.root, &all_ids, &mut issues);
         issues
     }
 
-    /// Mengembalikan `true` apabila tidak ditemukan `ValidationSeverity::Error` di seluruh pohon.
+    /// Mengembalikan `true` jika tidak ada `ValidationSeverity::Error`.
     pub fn is_valid(&self) -> bool {
         !self
             .validate()
@@ -71,7 +92,7 @@ impl Rona {
 
 fn push_issue(
     issues: &mut Vec<ValidationIssue>,
-    node: &Rona,
+    node: &Node,
     severity: ValidationSeverity,
     code: ValidationCode,
     message: impl Into<String>,
@@ -86,7 +107,7 @@ fn push_issue(
 }
 
 fn collect_ids_and_duplicates(
-    node: &Rona,
+    node: &Node,
     seen: &mut HashSet<Uuid>,
     issues: &mut Vec<ValidationIssue>,
 ) {
@@ -104,12 +125,7 @@ fn collect_ids_and_duplicates(
     }
 }
 
-fn check_finite_f32(
-    issues: &mut Vec<ValidationIssue>,
-    node: &Rona,
-    field: &str,
-    val: f32,
-) {
+fn check_finite_f32(issues: &mut Vec<ValidationIssue>, node: &Node, field: &str, val: f32) {
     if !val.is_finite() {
         push_issue(
             issues,
@@ -121,12 +137,7 @@ fn check_finite_f32(
     }
 }
 
-fn check_finite_f64(
-    issues: &mut Vec<ValidationIssue>,
-    node: &Rona,
-    field: &str,
-    val: f64,
-) {
+fn check_finite_f64(issues: &mut Vec<ValidationIssue>, node: &Node, field: &str, val: f64) {
     if !val.is_finite() {
         push_issue(
             issues,
@@ -139,27 +150,11 @@ fn check_finite_f64(
 }
 
 fn validate_node_recursive(
-    node: &Rona,
+    node: &Node,
     all_ids: &HashSet<Uuid>,
     issues: &mut Vec<ValidationIssue>,
 ) {
-    // 1. Canvas
-    if let Some(ref canvas) = node.canvas {
-        if canvas.width == 0 || canvas.height == 0 || canvas.fps == 0 {
-            push_issue(
-                issues,
-                node,
-                ValidationSeverity::Error,
-                ValidationCode::InvalidCanvasSpec,
-                format!(
-                    "CanvasSpec harus berukuran > 0 dan fps > 0 (ditemukan {}x{} @ {}fps)",
-                    canvas.width, canvas.height, canvas.fps
-                ),
-            );
-        }
-    }
-
-    // 2. Timing
+    // 1. Timing
     check_finite_f64(issues, node, "timing.start", node.timing.start);
     if let Some(d) = node.timing.duration {
         check_finite_f64(issues, node, "timing.duration", d);
@@ -174,35 +169,36 @@ fn validate_node_recursive(
         }
     }
 
-    // 3. Placement
-    let pl = &node.placement;
+    // 2. Frame & Transform
     for (name, val) in [
-        ("placement.scale.x", pl.scale.x),
-        ("placement.scale.y", pl.scale.y),
-        ("placement.rotation", pl.rotation),
-        ("placement.skew.x", pl.skew.x),
-        ("placement.skew.y", pl.skew.y),
-        ("placement.anchor.x", pl.anchor.x),
-        ("placement.anchor.y", pl.anchor.y),
-        ("placement.flex.grow", pl.flex.grow),
-        ("placement.flex.shrink", pl.flex.shrink),
+        ("transform.scale.x", node.transform.scale.x),
+        ("transform.scale.y", node.transform.scale.y),
+        ("transform.rotation", node.transform.rotation),
+        ("transform.skew.x", node.transform.skew.x),
+        ("transform.skew.y", node.transform.skew.y),
+        ("transform.anchor.x", node.transform.anchor.x),
+        ("transform.anchor.y", node.transform.anchor.y),
+        ("frame.flex.grow", node.frame.flex.grow),
+        ("frame.flex.shrink", node.frame.flex.shrink),
     ] {
         check_finite_f32(issues, node, name, val);
     }
-    for (name, len) in [("placement.x", pl.x), ("placement.y", pl.y)] {
-        if let crate::Length::Px(v) | crate::Length::Percent(v) = len {
+
+    for (name, len) in [("frame.x", node.frame.x), ("frame.y", node.frame.y)] {
+        if let Length::Px(v) | Length::Percent(v) = len {
             check_finite_f32(issues, node, name, v);
         }
     }
+
     for (name, len) in [
-        ("placement.width.value", pl.width.value),
-        ("placement.width.min", pl.width.min),
-        ("placement.width.max", pl.width.max),
-        ("placement.height.value", pl.height.value),
-        ("placement.height.min", pl.height.min),
-        ("placement.height.max", pl.height.max),
+        ("frame.width.value", node.frame.width.value),
+        ("frame.width.min", node.frame.width.min),
+        ("frame.width.max", node.frame.width.max),
+        ("frame.height.value", node.frame.height.value),
+        ("frame.height.min", node.frame.height.min),
+        ("frame.height.max", node.frame.height.max),
     ] {
-        if let crate::Length::Px(v) | crate::Length::Percent(v) = len {
+        if let Length::Px(v) | Length::Percent(v) = len {
             check_finite_f32(issues, node, name, v);
             if v < 0.0 {
                 push_issue(
@@ -216,7 +212,7 @@ fn validate_node_recursive(
         }
     }
 
-    // 4. Style & Masks
+    // 3. Style & Masks
     check_finite_f32(issues, node, "style.opacity", node.style.opacity);
     for mask in &node.style.masks {
         check_finite_f32(issues, node, "style.masks.feather", mask.feather);
@@ -235,170 +231,90 @@ fn validate_node_recursive(
                     node,
                     ValidationSeverity::Warning,
                     ValidationCode::DanglingMaskReference,
-                    format!("mask_node_id ({mid}) tidak ditemukan di dalam pohon"),
+                    format!("mask_node_id ({mid}) tidak ditemukan di dalam Scene"),
                 );
             }
         }
     }
 
-    // 5. Repeat & Inputs
-    if let Some(ref rep) = node.repeat {
-        if rep.input_key.trim().is_empty() {
-            push_issue(
-                issues,
-                node,
-                ValidationSeverity::Error,
-                ValidationCode::EmptyRepeatInputKey,
-                "RepeatSpec.input_key tidak boleh kosong",
-            );
-        }
-        check_finite_f32(issues, node, "repeat.step.x", rep.step.x);
-        check_finite_f32(issues, node, "repeat.step.y", rep.step.y);
-    }
-    let mut input_keys = HashSet::new();
-    for inp in &node.inputs {
-        if !input_keys.insert(inp.key.as_str()) {
-            push_issue(
-                issues,
-                node,
-                ValidationSeverity::Warning,
-                ValidationCode::DuplicateInputKey,
-                format!("Duplikasi InputDef.key `{}` pada node yang sama", inp.key),
-            );
-        }
-    }
-
-    // 6. Audio
+    // 4. Audio
     check_finite_f32(issues, node, "audio.volume", node.audio.volume);
     check_finite_f32(issues, node, "audio.pan", node.audio.pan);
     check_finite_f64(issues, node, "audio.fade.in_sec", node.audio.fade.in_sec);
     check_finite_f64(issues, node, "audio.fade.out_sec", node.audio.fade.out_sec);
 
-    // 7. Body invariants & semantic role alignment
-    match &node.body {
-        RonaBody::Shape(crate::ShapeGeometry::Rect { width, height })
-        | RonaBody::Image { width, height, .. } => {
-            check_finite_f32(issues, node, "body.width", *width);
-            check_finite_f32(issues, node, "body.height", *height);
-            if *width < 0.0 || *height < 0.0 {
+    // 5. Animation tracks
+    for (path, track) in &node.anim.tracks {
+        for kf in &track.keyframes {
+            check_finite_f64(issues, node, &format!("anim.{path}.time"), kf.time);
+            if !kf.value.is_finite() {
                 push_issue(
                     issues,
                     node,
                     ValidationSeverity::Error,
-                    ValidationCode::InvalidDimensions,
-                    format!("Dimensi body tidak boleh negatif ({width} x {height})"),
+                    ValidationCode::NonFiniteFloat,
+                    format!("Keyframe pada track `{path}` memiliki nilai non-finit"),
                 );
             }
         }
-        RonaBody::Shape(crate::ShapeGeometry::Circle { radius }) | RonaBody::Shape(crate::ShapeGeometry::Polygon { radius, .. }) => {
-            check_finite_f32(issues, node, "body.radius", *radius);
-            if *radius < 0.0 {
-                push_issue(
-                    issues,
-                    node,
-                    ValidationSeverity::Error,
-                    ValidationCode::InvalidDimensions,
-                    format!("Radius body tidak boleh negatif ({radius})"),
-                );
-            }
-        }
-        RonaBody::Shape(crate::ShapeGeometry::Ellipse { rx, ry }) => {
-            check_finite_f32(issues, node, "body.rx", *rx);
-            check_finite_f32(issues, node, "body.ry", *ry);
-            if *rx < 0.0 || *ry < 0.0 {
-                push_issue(
-                    issues,
-                    node,
-                    ValidationSeverity::Error,
-                    ValidationCode::InvalidDimensions,
-                    format!("Radius elips tidak boleh negatif ({rx}, {ry})"),
-                );
-            }
-        }
-        RonaBody::Video {
-            width,
-            height,
-            speed,
-            in_point,
-            ..
-        } => {
-            check_finite_f32(issues, node, "body.width", *width);
-            check_finite_f32(issues, node, "body.height", *height);
-            check_finite_f64(issues, node, "body.speed", *speed);
-            check_finite_f64(issues, node, "body.in_point", *in_point);
-            if *width < 0.0 || *height < 0.0 {
-                push_issue(
-                    issues,
-                    node,
-                    ValidationSeverity::Error,
-                    ValidationCode::InvalidDimensions,
-                    format!("Dimensi video tidak boleh negatif ({width} x {height})"),
-                );
-            }
+    }
+
+    // 6. Content
+    match &node.content {
+        Content::Video { speed, .. } | Content::Audio { speed, .. } => {
+            check_finite_f64(issues, node, "content.speed", *speed);
             if *speed <= 0.0 {
                 push_issue(
                     issues,
                     node,
                     ValidationSeverity::Error,
                     ValidationCode::InvalidPlaybackSpeed,
-                    format!("Kecepatan playback video harus > 0 ({speed})"),
+                    format!("Kecepatan playback harus > 0 (ditemukan {speed})"),
                 );
             }
         }
-        RonaBody::Audio {
-            speed, in_point, ..
-        } => {
-            check_finite_f64(issues, node, "body.speed", *speed);
-            check_finite_f64(issues, node, "body.in_point", *in_point);
-            if *speed <= 0.0 {
+        Content::Effect(spec) => {
+            if spec.id.trim().is_empty() {
                 push_issue(
                     issues,
                     node,
                     ValidationSeverity::Error,
-                    ValidationCode::InvalidPlaybackSpeed,
-                    format!("Kecepatan playback audio harus > 0 ({speed})"),
+                    ValidationCode::EmptyEffectId,
+                    "EffectSpec.id tidak boleh kosong (contoh: \"base:blur\" atau \"vendor:crt\")",
                 );
             }
-        }
-        RonaBody::Transition {
-            duration,
-            target_a,
-            target_b,
-            ..
-        } => {
-            check_finite_f64(issues, node, "body.duration", *duration);
-            if *duration < 0.0 {
-                push_issue(
-                    issues,
-                    node,
-                    ValidationSeverity::Error,
-                    ValidationCode::NegativeDuration,
-                    format!("Durasi transisi tidak boleh negatif ({duration})"),
-                );
-            }
-            for (lbl, tgt) in [("target_a", *target_a), ("target_b", *target_b)] {
-                if let Some(tid) = tgt {
-                    if !all_ids.contains(&tid) {
-                        push_issue(
-                            issues,
-                            node,
-                            ValidationSeverity::Warning,
-                            ValidationCode::DanglingTransitionTarget,
-                            format!("Transition.{lbl} ({tid}) tidak ditemukan di dalam pohon"),
-                        );
-                    }
+            for (k, v) in &spec.params {
+                if !v.fallback().is_finite() {
+                    push_issue(
+                        issues,
+                        node,
+                        ValidationSeverity::Error,
+                        ValidationCode::NonFiniteFloat,
+                        format!("Parameter efek `{k}` bernilai non-finit"),
+                    );
                 }
             }
         }
-        RonaBody::ComponentRef { target_id, .. } => {
-            if *target_id == node.id {
+        Content::Transition(spec) => {
+            if spec.id.trim().is_empty() {
                 push_issue(
                     issues,
                     node,
                     ValidationSeverity::Error,
-                    ValidationCode::SelfComponentReference,
-                    "ComponentRef tidak boleh merujuk ke UUID dirinya sendiri",
+                    ValidationCode::EmptyTransitionId,
+                    "TransitionSpec.id tidak boleh kosong (contoh: \"base:crossfade\")",
                 );
+            }
+            for target in [spec.target_a, spec.target_b].into_iter().flatten() {
+                if !all_ids.contains(&target) {
+                    push_issue(
+                        issues,
+                        node,
+                        ValidationSeverity::Warning,
+                        ValidationCode::DanglingTransitionTarget,
+                        format!("Target transisi ({target}) tidak ditemukan di dalam Scene"),
+                    );
+                }
             }
         }
         _ => {}
@@ -406,56 +322,5 @@ fn validate_node_recursive(
 
     for child in &node.children {
         validate_node_recursive(child, all_ids, issues);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{MaskCombineMode, MaskKind, MaskSpec, RepeatSpec};
-
-    #[test]
-    fn clean_tree_passes_validation() {
-        let root = Rona::canvas_root("Scene", 1920, 1080, 60).with_child(
-            Rona::group("Container").with_child(Rona::new(
-                "HeroBox",
-                RonaBody::Shape(crate::ShapeGeometry::Rect { width: 320.0, height: 180.0 }),
-            )),
-        );
-        assert!(root.is_valid());
-        assert!(root.validate().is_empty());
-        assert!(root.has_role("project"));
-    }
-
-    #[test]
-    fn detects_duplicate_ids_self_mask_and_invalid_dimensions() {
-        let mut a = Rona::group("A");
-        let mut b = Rona::new(
-            "BrokenRect",
-            RonaBody::Shape(crate::ShapeGeometry::Rect { width: -10.0, height: 50.0 }),
-        );
-        b.id = a.id;
-        a.style.masks.push(MaskSpec {
-            mask_node_id: Some(a.id),
-            kind: MaskKind::Alpha,
-            mode: MaskCombineMode::Add,
-            feather: 0.0,
-            keep_mask_visible: false,
-        });
-        a.repeat = Some(RepeatSpec::new(""));
-
-        let mut root = Rona::canvas_root("Broken", 1920, 1080, 30)
-            .with_child(a)
-            .with_child(b);
-        root.canvas.as_mut().unwrap().width = 0;
-
-        let issues = root.validate();
-        assert!(!root.is_valid());
-        let codes: HashSet<ValidationCode> = issues.iter().map(|i| i.code).collect();
-        assert!(codes.contains(&ValidationCode::InvalidCanvasSpec));
-        assert!(codes.contains(&ValidationCode::DuplicateNodeId));
-        assert!(codes.contains(&ValidationCode::SelfMaskReference));
-        assert!(codes.contains(&ValidationCode::EmptyRepeatInputKey));
-        assert!(codes.contains(&ValidationCode::InvalidDimensions));
     }
 }

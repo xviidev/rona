@@ -1,0 +1,334 @@
+//! Tool MCP untuk Rona Script (`ScriptRuntime`), aset scene, dan orkestrasi AI (`AiRegistry`).
+
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+
+use rona_ai::{AiCapability, AiMediaInput, AiOutput, AiRequest};
+use rona_core::{Bindable, Content, Frame, MediaFit, Node, ScriptEvalContext, Vec2};
+use serde_json::{json, Value};
+
+use crate::helpers::{
+    find_node_by_id, find_node_by_id_mut, parse_ai_capability, serialize_ai_output, slugify,
+};
+use crate::RonaMcpSession;
+
+fn collect_asset_refs(node: &Node, out: &mut Vec<Value>) {
+    match &node.content {
+        Content::Image { src, asset_id, .. } => out.push(json!({
+            "node_id": node.id.to_string(),
+            "name": node.name,
+            "kind": "image",
+            "src": src.fallback(),
+            "asset_id": asset_id.map(|u| u.to_string()),
+        })),
+        Content::Video { src, asset_id, .. } => out.push(json!({
+            "node_id": node.id.to_string(),
+            "name": node.name,
+            "kind": "video",
+            "src": src.fallback(),
+            "asset_id": asset_id.map(|u| u.to_string()),
+        })),
+        Content::Audio { src, asset_id, .. } => out.push(json!({
+            "node_id": node.id.to_string(),
+            "name": node.name,
+            "kind": "audio",
+            "src": src.fallback(),
+            "asset_id": asset_id.map(|u| u.to_string()),
+        })),
+        _ => {}
+    }
+    for c in &node.children {
+        collect_asset_refs(c, out);
+    }
+}
+
+impl RonaMcpSession {
+    pub(crate) fn tool_get_rona_api(&self, _args: &Value) -> Result<Value, String> {
+        Ok(json!({
+            "schema_version": rona_core::CURRENT_SCHEMA_VERSION,
+            "engine": self.script_runtime.as_ref().map(|r| r.engine_name()).unwrap_or("none"),
+            "scene": {
+                "name": self.scene.root.name,
+                "width": self.scene.width,
+                "height": self.scene.height,
+                "fps": self.scene.fps,
+                "duration": self.scene.effective_duration(),
+                "children_count": self.scene.root.children.len(),
+            },
+            "js_api": {
+                "globals": ["t", "duration", "progress", "inputs", "rona"],
+                "scene": "rona.scene.set({ width, height, fps, duration, name })",
+                "node": "rona.node(key).set({ x, y, width, height, opacity, rotation, fill, text, start, duration }) | rona.node.add(kind, props) | rona.node.remove(key)",
+                "input": "rona.input(key) | rona.input.add(key, { default, label })",
+                "asset": "rona.asset(key) | rona.asset.list(kind?)",
+                "export": "rona.export(key, value) or return { key: value } from render()",
+                "effects": "rona.node.add('effect', { name, effect_id: 'base:blur' | 'vendor:*', params: {...} })",
+            }
+        }))
+    }
+
+    pub(crate) fn tool_run_rona_script(&mut self, args: &Value) -> Result<Value, String> {
+        let script = args
+            .get("script")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Missing 'script'".to_string())?;
+        let time = args.get("time").and_then(Value::as_f64).unwrap_or(0.0);
+
+        let runtime = self
+            .script_runtime
+            .as_ref()
+            .ok_or_else(|| "No ScriptRuntime registered on RonaMcpSession".to_string())?;
+
+        let ctx = ScriptEvalContext {
+            time,
+            duration: self.scene.effective_duration().unwrap_or(10.0),
+            scene_width: self.scene.width,
+            scene_height: self.scene.height,
+            fps: self.scene.fps,
+            inputs: self.inputs.clone(),
+            assets: Vec::new(),
+        };
+
+        let out = runtime.run_eval(script, &mut self.scene, &ctx)?;
+        for (k, v) in &out.overrides {
+            self.inputs.insert(k.clone(), v.clone());
+        }
+
+        Ok(json!({
+            "ok": true,
+            "engine": runtime.engine_name(),
+            "mutations_applied": out.mutations_applied,
+            "overrides": out.overrides,
+            "logs": out.logs,
+        }))
+    }
+
+    pub(crate) fn tool_get_script(&self, args: &Value) -> Result<Value, String> {
+        let target = if args.get("node_id").is_some() || args.get("node_name").is_some() {
+            let id = self.resolve_target_id(args, "node_id", "node_name")?;
+            find_node_by_id(&self.scene.root, id)
+                .ok_or_else(|| format!("Node '{id}' not found"))?
+        } else {
+            &self.scene.root
+        };
+        Ok(json!({
+            "node_id": target.id.to_string(),
+            "name": target.name,
+            "script": target.script,
+        }))
+    }
+
+    pub(crate) fn tool_set_script(&mut self, args: &Value) -> Result<Value, String> {
+        let script = args.get("script").and_then(Value::as_str).map(ToOwned::to_owned);
+        let target_id = if args.get("node_id").is_some() || args.get("node_name").is_some() {
+            self.resolve_target_id(args, "node_id", "node_name")?
+        } else {
+            self.scene.root.id
+        };
+        let target = find_node_by_id_mut(&mut self.scene.root, target_id)
+            .ok_or_else(|| format!("Node '{target_id}' not found"))?;
+        target.script = script.filter(|s| !s.trim().is_empty());
+        Ok(json!({
+            "ok": true,
+            "node_id": target.id.to_string(),
+            "has_script": target.script.is_some(),
+        }))
+    }
+
+    pub(crate) fn tool_list_assets(&self) -> Result<Value, String> {
+        let mut refs = Vec::new();
+        collect_asset_refs(&self.scene.root, &mut refs);
+        let generated: Vec<Value> = self
+            .generated_assets
+            .iter()
+            .map(|(name, path)| {
+                json!({
+                    "name": name,
+                    "path": path.to_string_lossy(),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "scene_assets_count": refs.len(),
+            "scene_assets": refs,
+            "generated_assets": generated,
+        }))
+    }
+
+    pub(crate) fn tool_list_ai_providers(&self, args: &Value) -> Result<Value, String> {
+        let providers = if let Some(cap_val) = args.get("capability") {
+            let cap = parse_ai_capability(cap_val)?;
+            self.ai.providers_for(&cap)
+        } else {
+            self.ai.list_providers()
+        };
+        Ok(json!({
+            "count": providers.len(),
+            "providers": providers,
+        }))
+    }
+
+    pub(crate) fn tool_run_ai_task(&mut self, args: &Value) -> Result<Value, String> {
+        let cap_val = args
+            .get("capability")
+            .ok_or_else(|| "Missing 'capability'".to_string())?;
+        let capability = parse_ai_capability(cap_val)?;
+        let provider_id = args
+            .get("provider_id")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let prompt = args
+            .get("prompt")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
+        let mut inputs = Vec::new();
+        if let Some(fp) = args.get("file_path").and_then(Value::as_str) {
+            inputs.push(AiMediaInput::FilePath(PathBuf::from(fp)));
+        }
+
+        let req = AiRequest {
+            capability,
+            provider_id,
+            prompt,
+            params,
+            inputs,
+        };
+        let cancel = AtomicBool::new(false);
+        let output = self
+            .ai
+            .execute(&req, &cancel, &|_| {})
+            .map_err(|e| format!("AI execution failed: {e}"))?;
+        serialize_ai_output(output)
+    }
+
+    pub(crate) fn tool_generate_image_asset(&mut self, args: &Value) -> Result<Value, String> {
+        let prompt = args
+            .get("prompt")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Missing 'prompt'".to_string())?;
+        let provider_id = args
+            .get("provider_id")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let name = args
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("Generated Image");
+        let add_to_scene = args
+            .get("add_to_scene")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
+        let req = AiRequest {
+            capability: AiCapability::TextToImage,
+            provider_id,
+            prompt: Some(prompt.to_string()),
+            params: args.get("params").cloned().unwrap_or_else(|| json!({})),
+            inputs: Vec::new(),
+        };
+        let cancel = AtomicBool::new(false);
+        let output = self
+            .ai
+            .execute(&req, &cancel, &|_| {})
+            .map_err(|e| format!("Image generation failed: {e}"))?;
+
+        let (filename, bytes) = match output {
+            AiOutput::MediaAsset {
+                filename, bytes, ..
+            } => (filename, bytes),
+            other => return Err(format!("Unexpected AI output for TextToImage: {other:?}")),
+        };
+
+        let saved_path = if let Some(ref dir) = self.asset_output_dir {
+            let _ = std::fs::create_dir_all(dir);
+            let out_name = if filename.is_empty() {
+                format!("{}.png", slugify(name))
+            } else {
+                filename.clone()
+            };
+            let full = dir.join(&out_name);
+            std::fs::write(&full, &bytes)
+                .map_err(|e| format!("Failed to write generated asset: {e}"))?;
+            self.generated_assets.push((name.to_string(), full.clone()));
+            full.to_string_lossy().to_string()
+        } else {
+            filename.clone()
+        };
+
+        let mut node_id = None;
+        if add_to_scene {
+            let mut img_node = Node::new(
+                name,
+                Content::Image {
+                    asset_id: None,
+                    src: Bindable::Static(saved_path.clone()),
+                    fit: MediaFit::Contain,
+                    focal: Vec2::HALF,
+                },
+            );
+            img_node.frame = Frame::sized(self.scene.width as f32, self.scene.height as f32);
+            node_id = Some(img_node.id.to_string());
+            self.scene.root.children.push(img_node);
+        }
+
+        Ok(json!({
+            "ok": true,
+            "filename": filename,
+            "saved_path": saved_path,
+            "byte_len": bytes.len(),
+            "node_id": node_id,
+        }))
+    }
+
+    pub(crate) fn tool_auto_subtitle(&mut self, args: &Value) -> Result<Value, String> {
+        let file_path = args
+            .get("file_path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Missing 'file_path'".to_string())?;
+        let provider_id = args
+            .get("provider_id")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .or_else(|| self.preferred_stt_provider.clone());
+        let track_name = args
+            .get("track_name")
+            .and_then(Value::as_str)
+            .unwrap_or("Auto Subtitles");
+        let words_per_caption = args
+            .get("words_per_caption")
+            .and_then(Value::as_u64)
+            .unwrap_or(4);
+
+        let req = AiRequest {
+            capability: AiCapability::SpeechToText,
+            provider_id,
+            prompt: None,
+            params: args.get("params").cloned().unwrap_or_else(|| json!({})),
+            inputs: vec![AiMediaInput::FilePath(PathBuf::from(file_path))],
+        };
+        let cancel = AtomicBool::new(false);
+        let output = self
+            .ai
+            .execute(&req, &cancel, &|_| {})
+            .map_err(|e| format!("Speech-to-text failed: {e}"))?;
+
+        let (words, full_text) = match output {
+            AiOutput::Transcript { words, full_text } => (words, full_text),
+            other => return Err(format!("Unexpected AI output for SpeechToText: {other:?}")),
+        };
+
+        let caption_res = self.tool_add_caption_track(&json!({
+            "track_name": track_name,
+            "words": words,
+            "words_per_caption": words_per_caption,
+        }))?;
+
+        Ok(json!({
+            "ok": true,
+            "full_text": full_text,
+            "word_count": words.len(),
+            "caption_track": caption_res,
+        }))
+    }
+}

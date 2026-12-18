@@ -11,6 +11,7 @@ cpal-output = ["dep:cpal", "dep:ringbuf"]
 
 [dependencies]
 rona-core.workspace = true
+rona-base.workspace = true
 symphonia.workspace = true
 rubato.workspace = true
 ringbuf = { workspace = true, optional = true }

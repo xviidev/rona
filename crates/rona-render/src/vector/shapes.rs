@@ -2,68 +2,39 @@ use super::cache::VectorCache;
 use crate::text::fonts::FontRegistry;
 use crate::text::layout::cached_text_doc_bounds;
 use rona_core::{
-    parse_hex_rgba, LineCap, LineJoin, Paint, RenderItem, ResolvedNodeBody, ResolvedShapeGeometry, RonaPackage, StrokeSpec,
+    LineCap, LineJoin, Paint, RenderItem, ResolvedContent, ResolvedShapeGeometry, ResolvedStroke,
+    Package,
 };
-use std::sync::Arc;
 use vello::kurbo::{Affine, BezPath, Cap, Join, Rect, RoundedRect, Shape, Stroke};
 use vello::peniko::{self, Color, Extend, Fill, Gradient};
 
 pub(crate) fn item_local_bounds_size(
     item: &RenderItem,
-    doc_w: u32,
-    elements: &[RonaPackage],
+    _doc_w: u32,
+    _elements: &[Package],
     fonts: &mut FontRegistry,
     cache: &mut VectorCache,
 ) -> (f64, f64) {
-    match &item.body {
-        ResolvedNodeBody::Shape(ResolvedShapeGeometry::Rect { width, height })
-        | ResolvedNodeBody::Image { width, height, .. }
-        | ResolvedNodeBody::Video { width, height, .. } => (*width as f64, *height as f64),
-        ResolvedNodeBody::Shape(ResolvedShapeGeometry::Circle { radius }) => (*radius as f64 * 2.0, *radius as f64 * 2.0),
-        ResolvedNodeBody::Shape(ResolvedShapeGeometry::Ellipse { rx, ry }) => (*rx as f64 * 2.0, *ry as f64 * 2.0),
-        ResolvedNodeBody::Shape(ResolvedShapeGeometry::Polygon { radius, .. }) => (*radius as f64 * 2.0, *radius as f64 * 2.0),
-        ResolvedNodeBody::Shape(ResolvedShapeGeometry::Line { from, to }) => {
+    let lbw = item.local_bounds.width() as f64;
+    let lbh = item.local_bounds.height() as f64;
+    match &item.content {
+        ResolvedContent::Shape(ResolvedShapeGeometry::Rect)
+        | ResolvedContent::Shape(ResolvedShapeGeometry::Ellipse)
+        | ResolvedContent::Shape(ResolvedShapeGeometry::Polygon { .. })
+        | ResolvedContent::Image { .. }
+        | ResolvedContent::Video { .. } => (lbw, lbh),
+        ResolvedContent::Shape(ResolvedShapeGeometry::Line { from, to }) => {
             ((to.x - from.x).abs() as f64, (to.y - from.y).abs() as f64)
         }
-        ResolvedNodeBody::Shape(ResolvedShapeGeometry::Path { d, .. }) => cache
+        ResolvedContent::Shape(ResolvedShapeGeometry::Path { d, .. }) => cache
             .parse_svg_path(d)
             .map(|p| {
                 let bb = p.bounding_box();
                 (bb.width(), bb.height())
             })
-            .unwrap_or((0.0, 0.0)),
-        ResolvedNodeBody::Text(doc) => cached_text_doc_bounds(doc, fonts),
-        ResolvedNodeBody::ComponentRef {
-            target_id,
-            package_rel_path,
-            ..
-        } => {
-            let loaded_arc: Option<Arc<RonaPackage>> =
-                if elements.iter().any(|e| e.manifest.id == *target_id) {
-                    None
-                } else if let Some(rel) = package_rel_path {
-                    cache.load_rona(std::path::Path::new(rel))
-                } else {
-                    None
-                };
-            let loaded_pkg: Option<&RonaPackage> = elements
-                .iter()
-                .find(|e| e.manifest.id == *target_id)
-                .or(loaded_arc.as_deref());
-            if let Some(el) = loaded_pkg {
-                let cw = el.manifest.canvas.width.max(1) as f64;
-                let ch = el.manifest.canvas.height.max(1) as f64;
-                let ratio_scale = el
-                    .root
-                    .placement
-                    .resolve_scale_in(cw as f32, doc_w.max(1) as f32)
-                    as f64;
-                (cw * ratio_scale, ch * ratio_scale)
-            } else {
-                (0.0, 0.0)
-            }
-        }
-        _ => (0.0, 0.0),
+            .unwrap_or((lbw, lbh)),
+        ResolvedContent::Text(doc) => cached_text_doc_bounds(doc, fonts),
+        _ => (lbw, lbh),
     }
 }
 
@@ -75,37 +46,37 @@ pub(crate) fn build_item_affine(
     sx_scale: f64,
     sy_scale: f64,
     doc_w: u32,
-    elements: &[RonaPackage],
+    elements: &[Package],
     fonts: &mut FontRegistry,
     cache: &mut VectorCache,
 ) -> Affine {
-    let lx = cx + (item.world_x as f64) * sx_scale;
-    let ly = cy + (item.world_y as f64) * sy_scale;
-    let rot = (item.rotation_deg as f64).to_radians();
+    let lx = cx + (item.world_pos.x as f64) * sx_scale;
+    let ly = cy + (item.world_pos.y as f64) * sy_scale;
+    let rot = (item.rotation as f64).to_radians();
     let mut tr = Affine::translate((lx, ly))
         * Affine::scale_non_uniform(sx_scale, sy_scale)
         * Affine::rotate(rot);
-    if item.skew_x.abs() > 0.01 || item.skew_y.abs() > 0.01 {
-        let kx = (item.skew_x as f64).to_radians().tan();
-        let ky = (item.skew_y as f64).to_radians().tan();
+    if item.skew.x.abs() > 0.01 || item.skew.y.abs() > 0.01 {
+        let kx = (item.skew.x as f64).to_radians().tan();
+        let ky = (item.skew.y as f64).to_radians().tan();
         tr = tr * Affine::new([1.0, ky, kx, 1.0, 0.0, 0.0]);
     }
-    tr = tr * Affine::scale_non_uniform(item.scale_x as f64, item.scale_y as f64);
-    if (item.anchor_x - 0.5).abs() > 0.01 || (item.anchor_y - 0.5).abs() > 0.01 {
+    tr = tr * Affine::scale_non_uniform(item.scale.x as f64, item.scale.y as f64);
+    if (item.anchor.x - 0.5).abs() > 0.01 || (item.anchor.y - 0.5).abs() > 0.01 {
         let (bw, bh) = item_local_bounds_size(item, doc_w, elements, fonts, cache);
         tr = tr * Affine::translate((
-            -(item.anchor_x as f64 - 0.5) * bw,
-            -(item.anchor_y as f64 - 0.5) * bh,
+            -(item.anchor.x as f64 - 0.5) * bw,
+            -(item.anchor.y as f64 - 0.5) * bh,
         ));
     }
     tr
 }
 
 pub(crate) fn effective_crop_bounds(item: &RenderItem) -> (f64, f64, f64, f64) {
-    let mut cl = item.transform.clip_left.clamp(0.0, 1.0) as f64;
-    let mut cr = item.transform.clip_right.clamp(cl as f32, 1.0) as f64;
-    let mut ct = item.transform.clip_top.clamp(0.0, 1.0) as f64;
-    let mut cb = item.transform.clip_bottom.clamp(ct as f32, 1.0) as f64;
+    let mut cl = item.anim.get_f32("style.crop.left").unwrap_or(0.0).clamp(0.0, 1.0) as f64;
+    let mut cr = (1.0 - item.anim.get_f32("style.crop.right").unwrap_or(0.0).clamp(0.0, 1.0)).clamp(cl as f32, 1.0) as f64;
+    let mut ct = item.anim.get_f32("style.crop.top").unwrap_or(0.0).clamp(0.0, 1.0) as f64;
+    let mut cb = (1.0 - item.anim.get_f32("style.crop.bottom").unwrap_or(0.0).clamp(0.0, 1.0)).clamp(ct as f32, 1.0) as f64;
     if let Some(crop) = item.style.crop {
         cl = cl.max(crop.left.clamp(0.0, 1.0) as f64);
         cr = cr.min((1.0 - crop.right.clamp(0.0, 1.0)) as f64).max(cl);
@@ -213,7 +184,7 @@ pub(crate) fn paint_to_peniko_gradient(
     let bh = bounds.height().max(1.0);
     let push_stops = |grad: &mut Gradient, stops: &[rona_core::GradientStop]| {
         for s in stops {
-            if let Some([r, g, b, a]) = parse_hex_rgba(&s.color) {
+            if let Some([r, g, b, a]) = s.color.to_rgba8() {
                 let fa = ((a as f32) * alpha_mul).round().clamp(0.0, 255.0) as u8;
                 grad.stops.push(peniko::ColorStop {
                     offset: s.offset.clamp(0.0, 1.0),
@@ -224,10 +195,10 @@ pub(crate) fn paint_to_peniko_gradient(
     };
     match paint {
         Paint::LinearGradient { start, end, stops } => {
-            let sx = x0 + (start[0] as f64) * bw;
-            let sy = y0 + (start[1] as f64) * bh;
-            let ex = x0 + (end[0] as f64) * bw;
-            let ey = y0 + (end[1] as f64) * bh;
+            let sx = x0 + (start.x as f64) * bw;
+            let sy = y0 + (start.y as f64) * bh;
+            let ex = x0 + (end.x as f64) * bw;
+            let ey = y0 + (end.y as f64) * bh;
             let mut grad = Gradient::new_linear((sx, sy), (ex, ey)).with_extend(Extend::Pad);
             push_stops(&mut grad, stops);
             Some(grad)
@@ -238,12 +209,12 @@ pub(crate) fn paint_to_peniko_gradient(
             focal,
             stops,
         } => {
-            let cx = x0 + (center[0] as f64) * bw;
-            let cy = y0 + (center[1] as f64) * bh;
+            let cx = x0 + (center.x as f64) * bw;
+            let cy = y0 + (center.y as f64) * bh;
             let r = (bw.max(bh) * 0.5 * (*radius as f64)).max(1.0) as f32;
             let mut grad = if let Some(f) = focal {
-                let fx = x0 + (f[0] as f64) * bw;
-                let fy = y0 + (f[1] as f64) * bh;
+                let fx = x0 + (f.x as f64) * bw;
+                let fy = y0 + (f.y as f64) * bh;
                 Gradient::new_two_point_radial((fx, fy), 0.0, (cx, cy), r).with_extend(Extend::Pad)
             } else {
                 Gradient::new_radial((cx, cy), r).with_extend(Extend::Pad)
@@ -256,8 +227,8 @@ pub(crate) fn paint_to_peniko_gradient(
             start_angle_deg,
             stops,
         } => {
-            let cx = x0 + (center[0] as f64) * bw;
-            let cy = y0 + (center[1] as f64) * bh;
+            let cx = x0 + (center.x as f64) * bw;
+            let cy = y0 + (center.y as f64) * bh;
             let a0 = start_angle_deg.to_radians();
             let a1 = a0 + std::f32::consts::TAU;
             let mut grad = Gradient::new_sweep((cx, cy), a0, a1).with_extend(Extend::Pad);
@@ -278,8 +249,8 @@ pub(crate) fn draw_paint_fill(
     alpha_mul: f32,
 ) {
     match paint {
-        Paint::Solid(hex) => {
-            if let Some([r, g, b, a]) = parse_hex_rgba(hex) {
+        Paint::Solid(color) => {
+            if let Some([r, g, b, a]) = color.to_rgba8() {
                 let fa = ((a as f32) * alpha_mul).round().clamp(0.0, 255.0) as u8;
                 scene.fill(fill_rule, tr, Color::from_rgba8(r, g, b, fa), None, shape);
             }
@@ -292,7 +263,7 @@ pub(crate) fn draw_paint_fill(
     }
 }
 
-pub(crate) fn map_stroke_spec_with_width(st: &StrokeSpec, width_override: f32) -> Stroke {
+pub(crate) fn map_stroke_spec_with_width(st: &ResolvedStroke, width_override: f32) -> Stroke {
     let mut stroke = Stroke::new(width_override.max(0.0) as f64);
     stroke.start_cap = match st.line_cap {
         LineCap::Butt => Cap::Butt,
@@ -320,13 +291,13 @@ pub(crate) fn map_stroke_spec_with_width(st: &StrokeSpec, width_override: f32) -
     stroke
 }
 
-pub(crate) fn map_stroke_spec(st: &StrokeSpec) -> Stroke {
+pub(crate) fn map_stroke_spec(st: &ResolvedStroke) -> Stroke {
     map_stroke_spec_with_width(st, st.width)
 }
 
 pub(crate) fn draw_stroke_with_width(
     scene: &mut vello::Scene,
-    st: &StrokeSpec,
+    st: &ResolvedStroke,
     width_override: f32,
     tr: Affine,
     shape: &impl Shape,
@@ -342,7 +313,7 @@ pub(crate) fn draw_stroke_with_width(
 
 pub(crate) fn draw_stroke(
     scene: &mut vello::Scene,
-    st: &StrokeSpec,
+    st: &ResolvedStroke,
     tr: Affine,
     shape: &impl Shape,
     bounds: Rect,
@@ -365,8 +336,8 @@ pub(crate) fn draw_paint_stroke(
     alpha_mul: f32,
 ) {
     match paint {
-        Paint::Solid(hex) => {
-            if let Some([r, g, b, a]) = parse_hex_rgba(hex) {
+        Paint::Solid(color) => {
+            if let Some([r, g, b, a]) = color.to_rgba8() {
                 let fa = ((a as f32) * alpha_mul).round().clamp(0.0, 255.0) as u8;
                 scene.stroke(vstroke, tr, Color::from_rgba8(r, g, b, fa), None, shape);
             }

@@ -1,7 +1,7 @@
 use super::copy_tex;
 use super::pool::{GpuSurfacePool, MAX_FILTER_BATCH_PASSES, UNIFORM_STRIDE};
 use super::GpuEngine;
-use rona_core::{parse_hex_rgba, FilterEffect};
+use crate::registry::GpuEffectOp;
 use std::sync::atomic::Ordering;
 
 enum FilterPass {
@@ -32,6 +32,12 @@ enum FilterPass {
         has_extra: bool,
         has_aux: bool,
     },
+    CustomTextureShader {
+        wgsl: String,
+        params: [f32; 4],
+        extra: [f32; 16],
+        has_extra: bool,
+    },
 }
 
 impl GpuEngine {
@@ -43,31 +49,31 @@ impl GpuEngine {
         pool: &mut GpuSurfacePool,
         w: u32,
         h: u32,
-        filters: &[FilterEffect],
+        filters: &[GpuEffectOp],
     ) {
         let mut all_passes: Vec<FilterPass> = Vec::new();
         for f in filters {
             match f {
-                FilterEffect::Brightness { delta } => {
+                GpuEffectOp::Brightness { delta } => {
                     all_passes.push(FilterPass::Standard {
                         params: [w as f32, h as f32, 1.0, *delta],
                         extra: [0.0; 16],
                     });
                 }
-                FilterEffect::Contrast { factor } => {
+                GpuEffectOp::Contrast { factor } => {
                     all_passes.push(FilterPass::Standard {
                         params: [w as f32, h as f32, 2.0, factor.max(0.0)],
                         extra: [0.0; 16],
                     });
                 }
-                FilterEffect::Saturation { factor } => {
+                GpuEffectOp::Saturation { factor } => {
                     all_passes.push(FilterPass::Standard {
                         params: [w as f32, h as f32, 3.0, factor.max(0.0)],
                         extra: [0.0; 16],
                     });
                 }
-                FilterEffect::ColorTint { color, amount } => {
-                    if let Some([r, g, b, _]) = parse_hex_rgba(color) {
+                GpuEffectOp::ColorTint { color, amount } => {
+                    if let Some([r, g, b, _]) = color.to_rgba8() {
                         let mut ex = [0.0_f32; 16];
                         ex[0] = r as f32 / 255.0;
                         ex[1] = g as f32 / 255.0;
@@ -78,7 +84,7 @@ impl GpuEngine {
                         });
                     }
                 }
-                FilterEffect::Vignette { intensity, radius } => {
+                GpuEffectOp::Vignette { intensity, radius } => {
                     let mut ex = [0.0_f32; 16];
                     ex[0] = *radius;
                     all_passes.push(FilterPass::Standard {
@@ -86,19 +92,19 @@ impl GpuEngine {
                         extra: ex,
                     });
                 }
-                FilterEffect::Pixelate { size } if *size > 1.5 => {
+                GpuEffectOp::Pixelate { size } if *size > 1.5 => {
                     all_passes.push(FilterPass::Standard {
                         params: [w as f32, h as f32, 6.0, *size],
                         extra: [0.0; 16],
                     });
                 }
-                FilterEffect::HueRotate { deg } => {
+                GpuEffectOp::HueRotate { deg } => {
                     all_passes.push(FilterPass::Standard {
                         params: [w as f32, h as f32, 7.0, *deg],
                         extra: [0.0; 16],
                     });
                 }
-                FilterEffect::Blur { radius } if *radius >= 0.3 => {
+                GpuEffectOp::Blur { radius } if *radius >= 0.3 => {
                     let sigma = (*radius * 0.75).max(0.4);
                     if sigma > 18.0 && w >= 64 && h >= 64 {
                         // True multi-scale premultiplied Rgba16Float Gaussian pyramid:
@@ -175,7 +181,7 @@ impl GpuEngine {
                         });
                     }
                 }
-                FilterEffect::MotionBlur { angle_deg, distance } if *distance >= 0.5 => {
+                GpuEffectOp::MotionBlur { angle_deg, distance } if *distance >= 0.5 => {
                     let mut ex = [0.0_f32; 16];
                     ex[0] = angle_deg.to_radians();
                     all_passes.push(FilterPass::Gauss {
@@ -195,13 +201,13 @@ impl GpuEngine {
                         dim: None,
                     });
                 }
-                FilterEffect::Sharpen { amount } if *amount > 0.01 => {
+                GpuEffectOp::Sharpen { amount } if *amount > 0.01 => {
                     all_passes.push(FilterPass::Standard {
                         params: [w as f32, h as f32, 10.0, amount.clamp(0.0, 2.0)],
                         extra: [0.0; 16],
                     });
                 }
-                FilterEffect::ChromaticAberration { offset, angle_deg } if *offset >= 0.5 => {
+                GpuEffectOp::ChromaticAberration { offset, angle_deg } if *offset >= 0.5 => {
                     let mut ex = [0.0_f32; 16];
                     ex[0] = *angle_deg;
                     all_passes.push(FilterPass::Standard {
@@ -209,7 +215,7 @@ impl GpuEngine {
                         extra: ex,
                     });
                 }
-                FilterEffect::Noise { amount, monochrome } if *amount > 0.005 => {
+                GpuEffectOp::Noise { amount, monochrome } if *amount > 0.005 => {
                     let mut ex = [0.0_f32; 16];
                     ex[0] = if *monochrome { 1.0 } else { 0.0 };
                     ex[1] = (self.noise_seed.fetch_add(1, Ordering::Relaxed) & 0x00FF_FFFF) as f32;
@@ -218,12 +224,12 @@ impl GpuEngine {
                         extra: ex,
                     });
                 }
-                FilterEffect::Glow {
+                GpuEffectOp::Glow {
                     color,
                     radius,
                     intensity,
                 } if *intensity > 0.01 => {
-                    if let Some([r, g, b, _]) = parse_hex_rgba(color) {
+                    if let Some([r, g, b, _]) = color.to_rgba8() {
                         let mut ex = [0.0_f32; 16];
                         ex[0] = r as f32 / 255.0;
                         ex[1] = g as f32 / 255.0;
@@ -248,39 +254,39 @@ impl GpuEngine {
                         });
                     }
                 }
-                FilterEffect::Adjust(adj) if !adj.is_neutral() => {
+                GpuEffectOp::ColorAdjust {
+                    exposure,
+                    contrast,
+                    saturation,
+                    temperature,
+                    tint,
+                    highlights,
+                    shadows,
+                    fade,
+                } => {
                     let mut ex = [0.0_f32; 16];
-                    ex[0] = adj.exposure;
-                    ex[1] = adj.brightness;
-                    ex[2] = adj.contrast;
-                    ex[3] = adj.saturation;
-                    ex[4] = adj.vibrance;
-                    ex[5] = adj.temperature;
-                    ex[6] = adj.tint;
-                    ex[7] = adj.fade;
-                    ex[8] = adj.highlights;
-                    ex[9] = adj.shadows;
-                    ex[10] = adj.whites;
-                    ex[11] = adj.blacks;
-                    ex[12] = adj.clarity;
+                    ex[0] = *exposure;
+                    ex[1] = 0.0;
+                    ex[2] = *contrast;
+                    ex[3] = *saturation;
+                    ex[4] = 0.0;
+                    ex[5] = *temperature;
+                    ex[6] = *tint;
+                    ex[7] = *fade;
+                    ex[8] = *highlights;
+                    ex[9] = *shadows;
                     all_passes.push(FilterPass::Standard {
                         params: [w as f32, h as f32, 14.0, 1.0],
                         extra: ex,
                     });
-                    if adj.sharpen > 0.01 {
-                        all_passes.push(FilterPass::Standard {
-                            params: [w as f32, h as f32, 10.0, adj.sharpen.clamp(0.0, 2.0)],
-                            extra: [0.0; 16],
-                        });
-                    }
                 }
-                FilterEffect::ChromaKey {
+                GpuEffectOp::ChromaKey {
                     color,
                     similarity,
                     smoothness,
                     spill,
                 } => {
-                    if let Some([r, g, b, _]) = parse_hex_rgba(color) {
+                    if let Some([r, g, b, _]) = color.to_rgba8() {
                         let mut ex = [0.0_f32; 16];
                         ex[0] = r as f32 / 255.0;
                         ex[1] = g as f32 / 255.0;
@@ -293,7 +299,7 @@ impl GpuEngine {
                         });
                     }
                 }
-                FilterEffect::Lut3D {
+                GpuEffectOp::Lut3D {
                     asset_rel_path,
                     intensity,
                 } if *intensity > 0.005 => {
@@ -323,64 +329,25 @@ impl GpuEngine {
                         extra: ex,
                     });
                 }
-                FilterEffect::Shader {
-                    source,
-                    uniforms,
-                    mix,
-                    ..
-                } if *mix > 0.004 => {
-                    let wgsl_opt = source
-                        .inline_code()
-                        .map(ToOwned::to_owned)
-                        .or_else(|| source.file_path().and_then(|p| self.read_wgsl_file_cached(p)));
-                    if let Some(wgsl) = wgsl_opt {
-                        let mut extra = [0.0_f32; 16];
-                        let mut keys: Vec<&String> = uniforms.keys().collect();
-                        keys.sort();
-                        let mut eidx = 0usize;
-                        for k in keys {
-                            if eidx >= 16 {
-                                break;
-                            }
-                            match uniforms.get(k) {
-                                Some(rona_core::ShaderUniform::Float(v)) => {
-                                    extra[eidx] = *v;
-                                    eidx += 1;
-                                }
-                                Some(rona_core::ShaderUniform::Vec2(v)) if eidx + 2 <= 16 => {
-                                    extra[eidx] = v[0];
-                                    extra[eidx + 1] = v[1];
-                                    eidx += 2;
-                                }
-                                Some(rona_core::ShaderUniform::Vec3(v)) if eidx + 3 <= 16 => {
-                                    extra[eidx..eidx + 3].copy_from_slice(v);
-                                    eidx += 3;
-                                }
-                                Some(rona_core::ShaderUniform::Vec4(v)) if eidx + 4 <= 16 => {
-                                    extra[eidx..eidx + 4].copy_from_slice(v);
-                                    eidx += 4;
-                                }
-                                Some(rona_core::ShaderUniform::Color(hex)) if eidx + 4 <= 16 => {
-                                    if let Some([r, g, b, a]) = parse_hex_rgba(hex) {
-                                        extra[eidx] = r as f32 / 255.0;
-                                        extra[eidx + 1] = g as f32 / 255.0;
-                                        extra[eidx + 2] = b as f32 / 255.0;
-                                        extra[eidx + 3] = a as f32 / 255.0;
-                                        eidx += 4;
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        let frame_time = f32::from_bits(
-                            self.current_frame_time_bits.load(Ordering::Relaxed),
-                        );
+                GpuEffectOp::CustomShader { wgsl, mix, extra } if *mix > 0.004 => {
+                    let frame_time = f32::from_bits(
+                        self.current_frame_time_bits.load(Ordering::Relaxed),
+                    );
+                    if super::pipelines::is_texture_wgsl(wgsl) {
+                        let has_extra = wgsl.contains("@binding(3)");
+                        all_passes.push(FilterPass::CustomTextureShader {
+                            wgsl: wgsl.clone(),
+                            params: [w as f32, h as f32, frame_time, mix.clamp(0.0, 1.0)],
+                            extra: *extra,
+                            has_extra,
+                        });
+                    } else {
                         let has_extra = wgsl.contains("@binding(2)");
                         let has_aux = wgsl.contains("@binding(3)");
                         all_passes.push(FilterPass::CustomShader {
-                            wgsl,
+                            wgsl: wgsl.clone(),
                             params: [w as f32, h as f32, frame_time, mix.clamp(0.0, 1.0)],
-                            extra,
+                            extra: *extra,
                             has_extra,
                             has_aux,
                         });
@@ -541,6 +508,61 @@ impl GpuEngine {
                             h,
                         );
                         src_in_pixel = true;
+                    }
+                    FilterPass::CustomTextureShader {
+                        wgsl,
+                        params,
+                        extra,
+                        has_extra,
+                    } => {
+                        let (src_view, dst_view) = if src_in_pixel {
+                            (&pool.pixel_tex.view, &pool.aux_tex.view)
+                        } else {
+                            (&pool.aux_tex.view, &pool.pixel_tex.view)
+                        };
+                        let pipe = self.get_or_compile_texture_pipeline(wgsl, *has_extra);
+                        self.queue
+                            .write_buffer(&pool.param_buf, u_off, bytemuck::cast_slice(params));
+                        if *has_extra {
+                            self.queue
+                                .write_buffer(&pool.extra_buf, u_off, bytemuck::cast_slice(extra));
+                        }
+                        let mut entries = vec![
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(src_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(dst_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: param_res,
+                            },
+                        ];
+                        if *has_extra {
+                            entries.push(wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: extra_res,
+                            });
+                        }
+                        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("rona_custom_tex_shader_bg"),
+                            layout: &pipe.0,
+                            entries: &entries,
+                        });
+                        {
+                            let mut cpass =
+                                encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: Some("rona_custom_tex_shader_pass"),
+                                    timestamp_writes: None,
+                                });
+                            cpass.set_pipeline(&pipe.1);
+                            cpass.set_bind_group(0, &bg, &[]);
+                            cpass.dispatch_workgroups(wg_x, wg_y, 1);
+                        }
+                        src_in_pixel = !src_in_pixel;
                     }
                     FilterPass::Gauss {
                         op,

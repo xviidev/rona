@@ -794,7 +794,7 @@ fn decode_webhook_output(val: &Value) -> Result<AiOutput, AiError> {
             Ok(AiOutput::NodeMutations(patches))
         }
         "rona_nodes" => {
-            let nodes: Vec<rona_core::Rona> = val
+            let nodes: Vec<rona_core::Node> = val
                 .get("nodes")
                 .cloned()
                 .map(serde_json::from_value)

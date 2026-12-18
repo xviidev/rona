@@ -1,9 +1,10 @@
 use super::{execute_render_plan, BuiltFrame};
 use crate::gpu::GpuEngine;
 use crate::provider::{AssetStore, FrameProvider, TransitionSource};
+use crate::registry::{EffectRegistry, GpuEffectOp, GpuTransitionOp};
 use crate::text::fonts::FontRegistry;
 use crate::vector::cache::VectorCache;
-use rona_core::{BlendMode, FilterEffect, TransitionKind};
+use rona_core::BlendMode;
 use vello::peniko::Color;
 
 /// Executes a `Transition` node 100% GPU-resident in VRAM (`scratch_a` / `scratch_b` -> `accum_buf`).
@@ -16,20 +17,23 @@ pub(crate) fn execute_gpu_transition<'f>(
     dh: u32,
     w: u32,
     h: u32,
-    kind: TransitionKind,
+    op: &GpuTransitionOp,
     progress: f32,
-    direction_deg: f32,
-    custom_wgsl: Option<&str>,
-    post_filters: &[FilterEffect],
+    post_filters: &[GpuEffectOp],
     blend_mode: BlendMode,
     opacity: f32,
     assets: &AssetStore<'_>,
     frames: &mut Option<&mut (dyn FrameProvider + 'f)>,
     engine: &GpuEngine,
+    registry: &EffectRegistry,
     fonts: &mut FontRegistry,
     cache: &mut VectorCache,
 ) -> Result<(), String> {
-    if kind != TransitionKind::CustomWgsl {
+    if let GpuTransitionOp::Native {
+        kind_id,
+        direction_deg,
+    } = op
+    {
         if let (
             TransitionSource::RawNv12 {
                 data: data_a,
@@ -52,9 +56,9 @@ pub(crate) fn execute_gpu_transition<'f>(
                 *tv_b,
                 w,
                 h,
-                kind,
+                *kind_id,
                 progress,
-                direction_deg,
+                *direction_deg,
                 post_filters,
                 blend_mode,
                 opacity,
@@ -82,10 +86,8 @@ pub(crate) fn execute_gpu_transition<'f>(
         return engine.gpu_accum_composite_transition_from_vram(
             w,
             h,
-            kind,
+            op,
             progress,
-            direction_deg,
-            custom_wgsl,
             post_filters,
             blend_mode,
             opacity,
@@ -116,6 +118,7 @@ pub(crate) fn execute_gpu_transition<'f>(
                     assets,
                     frames.as_deref_mut(),
                     engine,
+                    registry,
                     fonts,
                     cache,
                     false,
@@ -143,10 +146,8 @@ pub(crate) fn execute_gpu_transition<'f>(
     engine.gpu_accum_composite_transition_from_vram(
         w,
         h,
-        kind,
+        op,
         progress,
-        direction_deg,
-        custom_wgsl,
         post_filters,
         blend_mode,
         opacity,

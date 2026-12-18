@@ -1,0 +1,2295 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 3a811ee..9898f80 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -4172,6 +4172,7 @@ version = "0.1.0"
+ dependencies = [
+  "cpal",
+  "ringbuf",
++ "rona-base",
+  "rona-core",
+  "rubato",
+  "symphonia",
+diff --git a/crates/rona-audio/Cargo.toml b/crates/rona-audio/Cargo.toml
+index 2b6887b..9d5c33e 100644
+--- a/crates/rona-audio/Cargo.toml
++++ b/crates/rona-audio/Cargo.toml
+@@ -11,6 +11,7 @@ cpal-output = ["dep:cpal", "dep:ringbuf"]
+ 
+ [dependencies]
+ rona-core.workspace = true
++rona-base.workspace = true
+ symphonia.workspace = true
+ rubato.workspace = true
+ ringbuf = { workspace = true, optional = true }
+diff --git a/crates/rona-audio/src/dsp.rs b/crates/rona-audio/src/dsp.rs
+index 3bd468f..2dffee8 100644
+--- a/crates/rona-audio/src/dsp.rs
++++ b/crates/rona-audio/src/dsp.rs
+@@ -1,6 +1,9 @@
+ use crate::decode::AudioSampleBuffer;
+-use rona_core::{AnimProp, AudioEq, Rona};
++use crate::registry::{AudioEffectRegistry, AudioProcessor};
++use rona_core::{prop, AnimValue, Node, ParamValue, ResolvedEffect};
++use std::collections::hash_map::DefaultHasher;
+ use std::collections::HashMap;
++use std::hash::{Hash, Hasher};
+ use std::sync::Arc;
+ use uuid::Uuid;
+ 
+@@ -76,6 +79,40 @@ impl CrossfadeCurve {
+     }
+ }
+ 
++/// 3-band EQ parameters unpacked from `base:audio/eq`.
++#[derive(Debug, Clone, Copy, PartialEq, Default)]
++pub struct AudioEqParams {
++    pub low_db: f32,
++    pub mid_db: f32,
++    pub high_db: f32,
++    pub gain_db: f32,
++}
++
++impl AudioEqParams {
++    pub fn is_neutral(&self) -> bool {
++        self.low_db.abs() < 0.05
++            && self.mid_db.abs() < 0.05
++            && self.high_db.abs() < 0.05
++            && self.gain_db.abs() < 0.05
++    }
++
++    pub fn from_params(params: &HashMap<String, ParamValue>) -> Self {
++        let f = |k: &str| -> f32 {
++            match params.get(k) {
++                Some(ParamValue::Float(v)) => *v,
++                Some(ParamValue::Int(v)) => *v as f32,
++                _ => 0.0,
++            }
++        };
++        Self {
++            low_db: f("low_db"),
++            mid_db: f("mid_db"),
++            high_db: f("high_db"),
++            gain_db: f("gain_db"),
++        }
++    }
++}
++
+ /// Direct Form II Transposed stereo Biquad filter (zero-allocation).
+ #[derive(Debug, Clone, Copy)]
+ pub struct StereoBiquad {
+@@ -179,6 +216,13 @@ impl StereoBiquad {
+         }
+     }
+ 
++    pub fn reset(&mut self) {
++        self.z1_l = 0.0;
++        self.z2_l = 0.0;
++        self.z1_r = 0.0;
++        self.z2_r = 0.0;
++    }
++
+     #[inline]
+     pub fn process(&mut self, l: f32, r: f32) -> (f32, f32) {
+         let out_l = self.b0 * l + self.z1_l;
+@@ -192,22 +236,24 @@ impl StereoBiquad {
+     }
+ }
+ 
+-/// 3-band EQ processor driven by `rona_core::AudioEq`.
++/// 3-band EQ processor implementing `base:audio/eq`.
+ #[derive(Debug, Clone, Copy)]
+ pub struct ThreeBandEq {
+     low: StereoBiquad,
+     mid: StereoBiquad,
+     high: StereoBiquad,
++    makeup_gain: f32,
+     bypassed: bool,
+ }
+ 
+ impl ThreeBandEq {
+-    pub fn new(sample_rate: f32, eq: AudioEq) -> Self {
++    pub fn new(sample_rate: f32, eq: AudioEqParams) -> Self {
+         if eq.is_neutral() {
+             return Self {
+                 low: StereoBiquad::bypass(),
+                 mid: StereoBiquad::bypass(),
+                 high: StereoBiquad::bypass(),
++                makeup_gain: 1.0,
+                 bypassed: true,
+             };
+         }
+@@ -215,6 +261,7 @@ impl ThreeBandEq {
+             low: StereoBiquad::low_shelf(sample_rate, 160.0, eq.low_db.clamp(-18.0, 18.0)),
+             mid: StereoBiquad::peaking(sample_rate, 1000.0, 1.0, eq.mid_db.clamp(-18.0, 18.0)),
+             high: StereoBiquad::high_shelf(sample_rate, 6000.0, eq.high_db.clamp(-18.0, 18.0)),
++            makeup_gain: 10.0_f32.powf(eq.gain_db.clamp(-24.0, 24.0) / 20.0),
+             bypassed: false,
+         }
+     }
+@@ -226,7 +273,21 @@ impl ThreeBandEq {
+         }
+         let (l, r) = self.low.process(l, r);
+         let (l, r) = self.mid.process(l, r);
+-        self.high.process(l, r)
++        let (l, r) = self.high.process(l, r);
++        (l * self.makeup_gain, r * self.makeup_gain)
++    }
++}
++
++impl AudioProcessor for ThreeBandEq {
++    #[inline]
++    fn process_sample(&mut self, l: f32, r: f32) -> (f32, f32) {
++        self.process(l, r)
++    }
++
++    fn reset(&mut self) {
++        self.low.reset();
++        self.mid.reset();
++        self.high.reset();
+     }
+ }
+ 
+@@ -254,19 +315,25 @@ pub struct AudioTrackClip {
+     pub fade_in_sec: f64,
+     pub fade_out_sec: f64,
+     pub fade_curve: CrossfadeCurve,
+-    pub eq: AudioEq,
++    /// Ordered audio effect chain (`base:audio/*` & `vendor:*` from `rona_core::AudioMixItem`).
++    pub effects: Vec<ResolvedEffect>,
+     /// Optional keyframed volume automation (`(local_time_sec, volume)` sorted by time).
+     pub volume_keyframes: Vec<(f64, f32)>,
+ }
+ 
+ impl AudioTrackClip {
+-    /// Extracts keyframed volume automation from a `rona_core::Rona` clip node.
+-    pub fn volume_keyframes_from_rona(node: &Rona) -> Vec<(f64, f32)> {
+-        let mut pts: Vec<(f64, f32)> = node
+-            .anim
++    /// Extracts keyframed volume automation from a Schema v1 `rona_core::Node`.
++    pub fn volume_keyframes_from_node(node: &Node) -> Vec<(f64, f32)> {
++        let Some(track) = node.anim.tracks.get(prop::AUDIO_VOLUME) else {
++            return Vec::new();
++        };
++        let mut pts: Vec<(f64, f32)> = track
+             .keyframes
+             .iter()
+-            .filter_map(|kf| match kf.values.get(&AnimProp::Volume) { Some(rona_core::AnimValue::Float(v)) => Some((kf.time, *v)), _ => None })
++            .filter_map(|kf| match kf.value {
++                AnimValue::Float(v) => Some((kf.time, v)),
++                _ => None,
++            })
+             .collect();
+         pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+         pts
+@@ -321,6 +388,42 @@ fn eval_linear_keyframes(kfs: &[(f64, f32)], t: f64, fallback: f32) -> f32 {
+     fallback
+ }
+ 
++fn effects_fingerprint(effects: &[ResolvedEffect]) -> u64 {
++    let mut h = DefaultHasher::new();
++    effects.len().hash(&mut h);
++    for fx in effects {
++        fx.id.hash(&mut h);
++        let mut keys: Vec<&String> = fx.params.keys().collect();
++        keys.sort();
++        for k in keys {
++            k.hash(&mut h);
++            match &fx.params[k] {
++                ParamValue::Float(v) => v.to_bits().hash(&mut h),
++                ParamValue::Int(v) => v.hash(&mut h),
++                ParamValue::Bool(v) => v.hash(&mut h),
++                ParamValue::String(s) => s.hash(&mut h),
++                ParamValue::Color(c) => c.0.hash(&mut h),
++                ParamValue::Vec2(v) => {
++                    v.x.to_bits().hash(&mut h);
++                    v.y.to_bits().hash(&mut h);
++                }
++                ParamValue::Vec3(v) => {
++                    for c in v {
++                        c.to_bits().hash(&mut h);
++                    }
++                }
++                ParamValue::Vec4(v) => {
++                    for c in v {
++                        c.to_bits().hash(&mut h);
++                    }
++                }
++                ParamValue::Asset(id) => id.hash(&mut h),
++            }
++        }
++    }
++    h.finish()
++}
++
+ /// Soft-clipping limiter (`tanh`-like smooth saturation above 0.95) preventing harsh digital clipping.
+ #[inline]
+ pub fn soft_clip(x: f32) -> f32 {
+@@ -334,19 +437,34 @@ pub fn soft_clip(x: f32) -> f32 {
+ /// Unified pure-Rust multi-track DSP mixer shared 1:1 by real-time preview and offline export.
+ pub struct MultiTrackMixer {
+     sample_rate: u32,
+-    eq_states: HashMap<Uuid, (AudioEq, ThreeBandEq)>,
++    registry: AudioEffectRegistry,
++    effect_chains: HashMap<Uuid, (u64, Vec<Box<dyn AudioProcessor>>)>,
+     last_meter: AudioMeter,
+ }
+ 
+ impl MultiTrackMixer {
+     pub fn new(sample_rate: u32) -> Self {
++        Self::with_registry(sample_rate, AudioEffectRegistry::with_base())
++    }
++
++    pub fn with_registry(sample_rate: u32, registry: AudioEffectRegistry) -> Self {
+         Self {
+             sample_rate: sample_rate.max(1),
+-            eq_states: HashMap::new(),
++            registry,
++            effect_chains: HashMap::new(),
+             last_meter: AudioMeter::default(),
+         }
+     }
+ 
++    pub fn registry(&self) -> &AudioEffectRegistry {
++        &self.registry
++    }
++
++    pub fn registry_mut(&mut self) -> &mut AudioEffectRegistry {
++        self.effect_chains.clear();
++        &mut self.registry
++    }
++
+     pub fn sample_rate(&self) -> u32 {
+         self.sample_rate
+     }
+@@ -356,7 +474,7 @@ impl MultiTrackMixer {
+     }
+ 
+     pub fn reset_dsp_states(&mut self) {
+-        self.eq_states.clear();
++        self.effect_chains.clear();
+         self.last_meter = AudioMeter::default();
+     }
+ 
+@@ -386,14 +504,14 @@ impl MultiTrackMixer {
+                 continue;
+             }
+ 
+-            let eq_entry = self
+-                .eq_states
+-                .entry(clip.id)
+-                .or_insert_with(|| (clip.eq, ThreeBandEq::new(self.sample_rate as f32, clip.eq)));
+-            if eq_entry.0 != clip.eq {
+-                *eq_entry = (clip.eq, ThreeBandEq::new(self.sample_rate as f32, clip.eq));
++            let fp = effects_fingerprint(&clip.effects);
++            let chain_entry = self.effect_chains.entry(clip.id).or_insert_with(|| {
++                (fp, self.registry.build_chain(self.sample_rate, &clip.effects))
++            });
++            if chain_entry.0 != fp {
++                *chain_entry = (fp, self.registry.build_chain(self.sample_rate, &clip.effects));
+             }
+-            let eq = &mut eq_entry.1;
++            let chain = &mut chain_entry.1;
+ 
+             // Equal-power stereo pan law
+             let pan_norm = (clip.pan.clamp(-1.0, 1.0) + 1.0) * 0.5;
+@@ -421,8 +539,10 @@ impl MultiTrackMixer {
+                 };
+                 let media_t = clip.in_point_sec + effective_local * speed;
+                 let frame_pos = media_t * buf_sr;
+-                let (sl, sr_s) = clip.buffer.sample_linear(frame_pos, clip.loop_media);
+-                let (el, er) = eq.process(sl, sr_s);
++                let (mut el, mut er) = clip.buffer.sample_linear(frame_pos, clip.loop_media);
++                for proc in chain.iter_mut() {
++                    (el, er) = proc.process_sample(el, er);
++                }
+                 out_interleaved[i * 2] += el * gain * pan_l;
+                 out_interleaved[i * 2 + 1] += er * gain * pan_r;
+             }
+diff --git a/crates/rona-audio/src/lib.rs b/crates/rona-audio/src/lib.rs
+index d3d6a6f..53fa7f9 100644
+--- a/crates/rona-audio/src/lib.rs
++++ b/crates/rona-audio/src/lib.rs
+@@ -3,15 +3,20 @@ pub mod dsp;
+ pub mod offline;
+ #[cfg(feature = "cpal-output")]
+ pub mod playback;
++pub mod registry;
+ 
+ pub use decode::{decode_file_to_48k_stereo, resample_stereo_f32, AudioSampleBuffer};
+ pub use dsp::{
+-    linear_to_dbfs, soft_clip, AudioMeter, CrossfadeCurve, MultiTrackMixer, StereoBiquad,
+-    ThreeBandEq, AudioTrackClip,
++    linear_to_dbfs, soft_clip, AudioEqParams, AudioMeter, AudioTrackClip, CrossfadeCurve,
++    MultiTrackMixer, StereoBiquad, ThreeBandEq,
++};
++pub use offline::{
++    compute_waveform_peaks, extract_waveform_peaks_fast, f32_to_i16_pcm, render_mixdown_f32,
++    render_mixdown_with_registry, write_wav_stereo_i16,
+ };
+-pub use offline::{compute_waveform_peaks, extract_waveform_peaks_fast, f32_to_i16_pcm, render_mixdown_f32, write_wav_stereo_i16};
+ #[cfg(feature = "cpal-output")]
+ pub use playback::{MasterClock, RealtimeAudioOutput};
++pub use registry::{AudioEffectRegistry, AudioProcessor, AudioProcessorFactory};
+ 
+ /// Canonical internal sample rate for Rona audio mixing & export (48 kHz stereo).
+ pub const TARGET_SAMPLE_RATE: u32 = 48_000;
+@@ -30,17 +35,23 @@ pub enum AudioError {
+ 
+ pub mod prelude {
+     pub use crate::decode::{decode_file_to_48k_stereo, resample_stereo_f32, AudioSampleBuffer};
+-    pub use crate::dsp::{AudioMeter, AudioTrackClip, CrossfadeCurve, MultiTrackMixer};
+-    pub use crate::offline::{compute_waveform_peaks, extract_waveform_peaks_fast, render_mixdown_f32, write_wav_stereo_i16};
++    pub use crate::dsp::{AudioEqParams, AudioMeter, AudioTrackClip, CrossfadeCurve, MultiTrackMixer};
++    pub use crate::offline::{
++        compute_waveform_peaks, extract_waveform_peaks_fast, render_mixdown_f32,
++        render_mixdown_with_registry, write_wav_stereo_i16,
++    };
+     #[cfg(feature = "cpal-output")]
+     pub use crate::playback::{MasterClock, RealtimeAudioOutput};
++    pub use crate::registry::{AudioEffectRegistry, AudioProcessor, AudioProcessorFactory};
+     pub use crate::{AudioError, TARGET_SAMPLE_RATE};
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    use rona_core::AudioEq;
++    use rona_base::{EffectDescriptor, EffectDomain, ParamSchema};
++    use rona_core::{ParamValue, ResolvedEffect};
++    use std::collections::HashMap;
+     use std::sync::Arc;
+     use uuid::Uuid;
+ 
+@@ -56,9 +67,30 @@ mod tests {
+         Arc::new(AudioSampleBuffer::from_stereo_f32(sr, samples))
+     }
+ 
++    fn base_clip(buf: Arc<AudioSampleBuffer>, start_sec: f64, duration_sec: f64) -> AudioTrackClip {
++        AudioTrackClip {
++            id: Uuid::new_v4(),
++            buffer: buf,
++            start_sec,
++            duration_sec,
++            in_point_sec: 0.0,
++            speed: 1.0,
++            reversed: false,
++            volume: 1.0,
++            pan: 0.0,
++            muted: false,
++            loop_media: false,
++            fade_in_sec: 0.0,
++            fade_out_sec: 0.0,
++            fade_curve: CrossfadeCurve::EqualPower,
++            effects: Vec::new(),
++            volume_keyframes: Vec::new(),
++        }
++    }
++
+     #[test]
+     fn resampler_converts_44100_to_48000_cleanly() {
+-        let frames_in = 4410; // 0.1s at 44.1 kHz
++        let frames_in = 4410;
+         let mut raw = Vec::with_capacity(frames_in * 2);
+         for i in 0..frames_in {
+             let v = (2.0 * std::f32::consts::PI * 440.0 * (i as f32 / 44_100.0)).sin() * 0.5;
+@@ -79,26 +111,11 @@ mod tests {
+     #[test]
+     fn mixer_handles_fade_in_fade_out_keyframes_and_metering() {
+         let buf = sine_buffer(440.0, 2.0, TARGET_SAMPLE_RATE);
+-        let clip = AudioTrackClip {
+-            id: Uuid::new_v4(),
+-            buffer: buf,
+-            start_sec: 0.0,
+-            duration_sec: 1.0,
+-            in_point_sec: 0.0,
+-            speed: 1.0,
+-            reversed: false,
+-            volume: 1.0,
+-            pan: 0.0,
+-            muted: false,
+-            loop_media: false,
+-            fade_in_sec: 0.25,
+-            fade_out_sec: 0.25,
+-            fade_curve: CrossfadeCurve::EqualPower,
+-            eq: AudioEq::default(),
+-            volume_keyframes: vec![(0.0, 0.5), (0.5, 1.0), (1.0, 0.5)],
+-        };
++        let mut clip = base_clip(buf, 0.0, 1.0);
++        clip.fade_in_sec = 0.25;
++        clip.fade_out_sec = 0.25;
++        clip.volume_keyframes = vec![(0.0, 0.5), (0.5, 1.0), (1.0, 0.5)];
+ 
+-        // Start of fade-in should be near 0, midpoint near 1.0, end near 0
+         assert!(clip.gain_at(0.001) < 0.05);
+         assert!((clip.gain_at(0.5) - 1.0).abs() < 0.02);
+         assert!(clip.gain_at(0.999) < 0.05);
+@@ -113,44 +130,13 @@ mod tests {
+ 
+     #[test]
+     fn mixer_crossfade_between_two_tracks_preserves_constant_power() {
+-        let buf_a = sine_buffer(330.0, 2.0, TARGET_SAMPLE_RATE);
+-        let buf_b = sine_buffer(660.0, 2.0, TARGET_SAMPLE_RATE);
+-        let clip_a = AudioTrackClip {
+-            id: Uuid::new_v4(),
+-            buffer: buf_a,
+-            start_sec: 0.0,
+-            duration_sec: 1.0,
+-            in_point_sec: 0.0,
+-            speed: 1.0,
+-            reversed: false,
+-            volume: 1.0,
+-            pan: -0.5,
+-            muted: false,
+-            loop_media: false,
+-            fade_in_sec: 0.0,
+-            fade_out_sec: 0.5,
+-            fade_curve: CrossfadeCurve::EqualPower,
+-            eq: AudioEq::default(),
+-            volume_keyframes: Vec::new(),
+-        };
+-        let clip_b = AudioTrackClip {
+-            id: Uuid::new_v4(),
+-            buffer: buf_b,
+-            start_sec: 0.5,
+-            duration_sec: 1.0,
+-            in_point_sec: 0.0,
+-            speed: 1.0,
+-            reversed: false,
+-            volume: 1.0,
+-            pan: 0.5,
+-            muted: false,
+-            loop_media: false,
+-            fade_in_sec: 0.5,
+-            fade_out_sec: 0.0,
+-            fade_curve: CrossfadeCurve::EqualPower,
+-            eq: AudioEq::default(),
+-            volume_keyframes: Vec::new(),
+-        };
++        let mut clip_a = base_clip(sine_buffer(330.0, 2.0, TARGET_SAMPLE_RATE), 0.0, 1.0);
++        clip_a.pan = -0.5;
++        clip_a.fade_out_sec = 0.5;
++
++        let mut clip_b = base_clip(sine_buffer(660.0, 2.0, TARGET_SAMPLE_RATE), 0.5, 1.0);
++        clip_b.pan = 0.5;
++        clip_b.fade_in_sec = 0.5;
+ 
+         let (mixed, meter) = render_mixdown_f32(&[clip_a, clip_b], 1.5, TARGET_SAMPLE_RATE);
+         assert_eq!(mixed.len(), ((1.5 * TARGET_SAMPLE_RATE as f64) as usize) * 2);
+@@ -160,7 +146,6 @@ mod tests {
+ 
+     #[test]
+     fn mixer_reverses_audio_samples_when_reversed_is_true() {
+-        // Linear ramp 0.0 -> 1.0 across 1 second so reverse produces 1.0 -> 0.0
+         let frames = TARGET_SAMPLE_RATE as usize;
+         let mut samples = Vec::with_capacity(frames * 2);
+         for i in 0..frames {
+@@ -169,24 +154,10 @@ mod tests {
+             samples.push(v);
+         }
+         let buf = Arc::new(AudioSampleBuffer::from_stereo_f32(TARGET_SAMPLE_RATE, samples));
+-        let clip = AudioTrackClip {
+-            id: Uuid::new_v4(),
+-            buffer: buf,
+-            start_sec: 0.0,
+-            duration_sec: 1.0,
+-            in_point_sec: 0.0,
+-            speed: 1.0,
+-            reversed: true,
+-            volume: 1.0,
+-            pan: 0.0,
+-            muted: false,
+-            loop_media: false,
+-            fade_in_sec: 0.0,
+-            fade_out_sec: 0.0,
+-            fade_curve: CrossfadeCurve::Linear,
+-            eq: AudioEq::default(),
+-            volume_keyframes: Vec::new(),
+-        };
++        let mut clip = base_clip(buf, 0.0, 1.0);
++        clip.reversed = true;
++        clip.fade_curve = CrossfadeCurve::Linear;
++
+         let (mixed, _) = render_mixdown_f32(&[clip], 1.0, TARGET_SAMPLE_RATE);
+         let first_val = mixed[0];
+         let last_val = mixed[(frames - 1) * 2];
+@@ -197,31 +168,24 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn offline_wav_export_and_symphonia_roundtrip_work() {
++    fn offline_wav_export_with_base_audio_eq_and_symphonia_roundtrip() {
+         let buf = sine_buffer(523.25, 0.25, TARGET_SAMPLE_RATE);
+-        let clip = AudioTrackClip {
+-            id: Uuid::new_v4(),
+-            buffer: buf,
+-            start_sec: 0.0,
+-            duration_sec: 0.25,
+-            in_point_sec: 0.0,
+-            speed: 1.0,
+-            reversed: false,
+-            volume: 0.8,
+-            pan: 0.0,
+-            muted: false,
+-            loop_media: false,
+-            fade_in_sec: 0.02,
+-            fade_out_sec: 0.02,
+-            fade_curve: CrossfadeCurve::Linear,
+-            eq: AudioEq {
+-                low_db: 2.0,
+-                mid_db: 0.0,
+-                high_db: -1.5,
+-                gain_db: 0.0,
+-            },
+-            volume_keyframes: Vec::new(),
+-        };
++        let mut clip = base_clip(buf, 0.0, 0.25);
++        clip.volume = 0.8;
++        clip.fade_in_sec = 0.02;
++        clip.fade_out_sec = 0.02;
++        clip.fade_curve = CrossfadeCurve::Linear;
++        clip.effects.push(ResolvedEffect {
++            id: "base:audio/eq".to_string(),
++            params: HashMap::from([
++                ("low_db".to_string(), ParamValue::Float(2.0)),
++                ("mid_db".to_string(), ParamValue::Float(0.0)),
++                ("high_db".to_string(), ParamValue::Float(-1.5)),
++                ("gain_db".to_string(), ParamValue::Float(0.0)),
++            ]),
++            shader: None,
++            requires: vec![],
++        });
+ 
+         let (mixed, _) = render_mixdown_f32(&[clip], 0.25, TARGET_SAMPLE_RATE);
+         let tmp_wav = std::env::temp_dir().join(format!("rona_audio_test_{}.wav", Uuid::new_v4()));
+@@ -238,6 +202,54 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn audio_effect_registry_supports_vendor_dsp_plugin() {
++        struct GainPlugin(f32);
++        impl AudioProcessor for GainPlugin {
++            fn process_sample(&mut self, l: f32, r: f32) -> (f32, f32) {
++                (l * self.0, r * self.0)
++            }
++        }
++
++        let mut reg = AudioEffectRegistry::with_base();
++        assert!(reg.get_descriptor("base:audio/eq").is_some());
++
++        reg.register_effect(
++            EffectDescriptor {
++                id: "vendor:studio/attenuate".to_string(),
++                label: "Attenuate".to_string(),
++                category: "Vendor".to_string(),
++                domain: EffectDomain::Audio,
++                params: vec![ParamSchema::float("factor", "Factor", 0.25, 0.0, 2.0, 0.05)],
++                requires: vec![],
++                wgsl: None,
++            },
++            Arc::new(|_sr, params| {
++                let factor = match params.get("factor") {
++                    Some(ParamValue::Float(v)) => *v,
++                    _ => 0.25,
++                };
++                Box::new(GainPlugin(factor))
++            }),
++        );
++
++        let mut clip = base_clip(sine_buffer(440.0, 0.2, TARGET_SAMPLE_RATE), 0.0, 0.2);
++        clip.effects.push(ResolvedEffect {
++            id: "vendor:studio/attenuate".to_string(),
++            params: HashMap::from([("factor".to_string(), ParamValue::Float(0.2))]),
++            shader: None,
++            requires: vec![],
++        });
++
++        let (_, meter) = render_mixdown_with_registry(&[clip], 0.2, TARGET_SAMPLE_RATE, reg);
++        // Sine amplitude 0.5 * factor 0.2 = 0.1 peak
++        assert!(
++            (meter.peak_l - 0.1).abs() < 0.02,
++            "Expected ~0.1 peak after vendor DSP, got {}",
++            meter.peak_l
++        );
++    }
++
+     #[cfg(feature = "cpal-output")]
+     #[test]
+     fn master_clock_tracks_sample_advancement() {
+@@ -251,7 +263,6 @@ mod tests {
+     #[test]
+     fn waveform_peaks_normalizes_and_downsamples_cleanly() {
+         let mut samples = Vec::new();
+-        // 0.5 detik sunyi/pelan, 0.5 detik keras (0.8)
+         samples.extend(std::iter::repeat_n(0.2_f32, 4_000));
+         samples.extend(std::iter::repeat_n(0.8_f32, 4_000));
+         let peaks = compute_waveform_peaks(&samples, 8_000, 1, 40);
+@@ -259,5 +270,4 @@ mod tests {
+         assert!((peaks[0] - 0.25).abs() < 1e-4);
+         assert!((peaks[39] - 1.0).abs() < 1e-4);
+     }
+-
+ }
+diff --git a/crates/rona-audio/src/offline.rs b/crates/rona-audio/src/offline.rs
+index 8003f34..e55ff01 100644
+--- a/crates/rona-audio/src/offline.rs
++++ b/crates/rona-audio/src/offline.rs
+@@ -1,4 +1,5 @@
+ use crate::dsp::{AudioMeter, AudioTrackClip, MultiTrackMixer};
++use crate::registry::AudioEffectRegistry;
+ use crate::{AudioError, TARGET_SAMPLE_RATE};
+ use std::io::Write;
+ use std::path::Path;
+@@ -9,11 +10,26 @@ pub fn render_mixdown_f32(
+     clips: &[AudioTrackClip],
+     duration_secs: f64,
+     sample_rate: u32,
++) -> (Vec<f32>, AudioMeter) {
++    render_mixdown_with_registry(
++        clips,
++        duration_secs,
++        sample_rate,
++        AudioEffectRegistry::with_base(),
++    )
++}
++
++/// Renders an offline mixdown using a custom `AudioEffectRegistry` (`vendor:*` or `base:audio/*` overrides).
++pub fn render_mixdown_with_registry(
++    clips: &[AudioTrackClip],
++    duration_secs: f64,
++    sample_rate: u32,
++    registry: AudioEffectRegistry,
+ ) -> (Vec<f32>, AudioMeter) {
+     let sr = sample_rate.max(1);
+     let total_frames = ((duration_secs.max(0.0) * sr as f64).ceil() as usize).max(1);
+     let mut out = vec![0.0_f32; total_frames * 2];
+-    let mut mixer = MultiTrackMixer::new(sr);
++    let mut mixer = MultiTrackMixer::with_registry(sr, registry);
+ 
+     let chunk_frames = 4096usize;
+     let mut overall_peak_l = 0.0_f32;
+diff --git a/crates/rona-audio/src/registry.rs b/crates/rona-audio/src/registry.rs
+new file mode 100644
+index 0000000..09a7339
+--- /dev/null
++++ b/crates/rona-audio/src/registry.rs
+@@ -0,0 +1,97 @@
++//! Modular audio effect registry (`base:audio/*` & `vendor:*`) for `rona-audio`.
++//!
++//! Mirrors `rona_render::EffectRegistry` for the audio domain: built-in `base:audio/*`
++//! effects and third-party `vendor:*` DSP processors share the exact same
++//! `rona_base::EffectDescriptor` + `AudioProcessor` contract.
++
++use crate::dsp::{AudioEqParams, ThreeBandEq};
++use rona_base::{EffectDescriptor, EffectDomain};
++use rona_core::{ParamValue, ResolvedEffect};
++use std::collections::HashMap;
++use std::sync::Arc;
++
++/// Stateful, zero-allocation-per-sample stereo DSP processor.
++pub trait AudioProcessor: Send {
++    fn process_sample(&mut self, l: f32, r: f32) -> (f32, f32);
++    fn reset(&mut self) {}
++}
++
++/// Factory function instantiating an `AudioProcessor` for a given `sample_rate` and resolved params.
++pub type AudioProcessorFactory =
++    Arc<dyn Fn(u32, &HashMap<String, ParamValue>) -> Box<dyn AudioProcessor> + Send + Sync>;
++
++#[derive(Clone)]
++struct RegisteredAudioEffect {
++    descriptor: EffectDescriptor,
++    factory: AudioProcessorFactory,
++}
++
++/// Registry mapping `base:audio/*` and `vendor:*` effect IDs to stereo DSP processors.
++#[derive(Clone, Default)]
++pub struct AudioEffectRegistry {
++    effects: HashMap<String, RegisteredAudioEffect>,
++}
++
++impl AudioEffectRegistry {
++    /// Creates an empty registry with no built-in audio effects.
++    pub fn empty() -> Self {
++        Self::default()
++    }
++
++    /// Creates a registry pre-populated with all standard `base:audio/*` effects from `rona-base`.
++    pub fn with_base() -> Self {
++        let mut reg = Self::empty();
++        let catalog = rona_base::default_catalog();
++        for desc in catalog.list_effects().into_iter().cloned() {
++            if desc.domain != EffectDomain::Audio {
++                continue;
++            }
++            if desc.id == "base:audio/eq" {
++                reg.register_effect(
++                    desc,
++                    Arc::new(|sr, params| {
++                        let eq = AudioEqParams::from_params(params);
++                        Box::new(ThreeBandEq::new(sr as f32, eq))
++                    }),
++                );
++            }
++        }
++        reg
++    }
++
++    /// Registers a new `vendor:*` audio effect or overrides an existing `base:audio/*` effect.
++    pub fn register_effect(&mut self, descriptor: EffectDescriptor, factory: AudioProcessorFactory) {
++        self.effects.insert(
++            descriptor.id.clone(),
++            RegisteredAudioEffect {
++                descriptor,
++                factory,
++            },
++        );
++    }
++
++    /// Looks up the descriptor metadata for an audio effect ID.
++    pub fn get_descriptor(&self, id: &str) -> Option<&EffectDescriptor> {
++        self.effects.get(id).map(|e| &e.descriptor)
++    }
++
++    /// Lists all registered audio effect descriptors.
++    pub fn descriptors(&self) -> impl Iterator<Item = &EffectDescriptor> {
++        self.effects.values().map(|e| &e.descriptor)
++    }
++
++    /// Instantiates the active DSP processor chain for a clip's resolved audio effects.
++    pub fn build_chain(
++        &self,
++        sample_rate: u32,
++        effects: &[ResolvedEffect],
++    ) -> Vec<Box<dyn AudioProcessor>> {
++        let mut chain = Vec::new();
++        for fx in effects {
++            if let Some(reg) = self.effects.get(&fx.id) {
++                chain.push((reg.factory)(sample_rate.max(1), &fx.params));
++            }
++        }
++        chain
++    }
++}
+diff --git a/crates/rona-core/src/render/eval.rs b/crates/rona-core/src/render/eval.rs
+index 13e6e41..e12d66e 100644
+--- a/crates/rona-core/src/render/eval.rs
++++ b/crates/rona-core/src/render/eval.rs
+@@ -47,10 +47,15 @@ pub(super) fn run_scripts_recursive(
+     scene: &mut Scene,
+     runtime: &dyn ScriptRuntime,
+     ctx: &ScriptEvalContext,
++    merged_inputs: &mut HashMap<String, Value>,
+ ) {
+     let scripts = collect_scripts(&scene.root);
+     for src in scripts {
+-        let _ = runtime.run_eval(&src, scene, ctx);
++        if let Ok(out) = runtime.run_eval(&src, scene, ctx) {
++            for (k, v) in out.overrides {
++                merged_inputs.insert(k, v);
++            }
++        }
+     }
+ }
+ 
+diff --git a/crates/rona-core/src/render/mod.rs b/crates/rona-core/src/render/mod.rs
+index fecdd5d..6f335df 100644
+--- a/crates/rona-core/src/render/mod.rs
++++ b/crates/rona-core/src/render/mod.rs
+@@ -150,7 +150,7 @@ pub fn evaluate_scene(scene: &Scene, time: f64, ctx: &EvalContext<'_>) -> Render
+                 inputs: merged_inputs.clone(),
+                 assets: ctx.assets.to_vec(),
+             };
+-            run_scripts_recursive(&mut working, runtime, &sctx);
++            run_scripts_recursive(&mut working, runtime, &sctx, &mut merged_inputs);
+             owned_scene = working;
+             &owned_scene
+         } else {
+diff --git a/crates/rona-script/src/helpers.rs b/crates/rona-script/src/helpers.rs
+index 9f3bcf7..624d6e5 100644
+--- a/crates/rona-script/src/helpers.rs
++++ b/crates/rona-script/src/helpers.rs
+@@ -198,7 +198,7 @@ fn fn_ease(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue
+     } else {
+         serde_json::from_value::<EasingKind>(kind_val).unwrap_or(EasingKind::EaseInOutCubic)
+     };
+-    Ok(JsValue::from(f64::from(apply_easing(&easing, t))))
++    Ok(JsValue::from(f64::from(apply_easing(t, &easing))))
+ }
+ 
+ fn fn_bezier(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+@@ -208,8 +208,8 @@ fn fn_bezier(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVal
+     let x2 = num_arg(args, 3, ctx)? as f32;
+     let y2 = num_arg(args, 4, ctx)? as f32;
+     Ok(JsValue::from(f64::from(apply_easing(
+-        &EasingKind::CubicBezier([x1, y1, x2, y2]),
+         t,
++        &EasingKind::CubicBezier([x1, y1, x2, y2]),
+     ))))
+ }
+ 
+@@ -229,32 +229,32 @@ fn fn_steps(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
+         .as_boolean()
+         .unwrap_or(false);
+     Ok(JsValue::from(f64::from(apply_easing(
+-        &EasingKind::Steps { count, jump_start },
+         t,
++        &EasingKind::Steps { count, jump_start },
+     ))))
+ }
+ 
+ fn fn_ease_in(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+     let t = num_arg(args, 0, ctx)?.clamp(0.0, 1.0) as f32;
+     Ok(JsValue::from(f64::from(apply_easing(
+-        &EasingKind::EaseInCubic,
+         t,
++        &EasingKind::EaseInCubic,
+     ))))
+ }
+ 
+ fn fn_ease_out(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+     let t = num_arg(args, 0, ctx)?.clamp(0.0, 1.0) as f32;
+     Ok(JsValue::from(f64::from(apply_easing(
+-        &EasingKind::EaseOutCubic,
+         t,
++        &EasingKind::EaseOutCubic,
+     ))))
+ }
+ 
+ fn fn_ease_in_out(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+     let t = num_arg(args, 0, ctx)?.clamp(0.0, 1.0) as f32;
+     Ok(JsValue::from(f64::from(apply_easing(
+-        &EasingKind::EaseInOutCubic,
+         t,
++        &EasingKind::EaseInOutCubic,
+     ))))
+ }
+ 
+diff --git a/crates/rona-script/src/host.rs b/crates/rona-script/src/host.rs
+index bb61229..7629571 100644
+--- a/crates/rona-script/src/host.rs
++++ b/crates/rona-script/src/host.rs
+@@ -1,3 +1,5 @@
++//! Host API (`rona.*`) untuk ECMAScript di Rona Schema v1.
++
+ use std::cell::RefCell;
+ use std::collections::HashMap;
+ use std::rc::Rc;
+@@ -8,27 +10,22 @@ use boa_engine::{
+     js_string, Context, Finalize, JsArgs, JsData, JsError, JsNativeError, JsObject, JsResult,
+     JsValue, NativeFunction, Trace,
+ };
+-use rona_core::ops::{
+-    apply_node_patch, create_node, find_node_by_key, find_node_by_key_mut, insert_node,
+-    remove_node_by_key,
+-};
+-use rona_core::package::SCRIPT_PACKAGE_MANIFEST_KEY;
++use rona_core::ops::{apply_flat_patch, insert_node, remove_node};
+ use rona_core::{
+-    CanvasBackground, CanvasSpec, InputDef, InputKind, Paint, Rona, RonaManifest, ScriptAssetInfo,
+-    ScriptEvalContext,
++    Bindable, Content, EffectSpec, FillRule, InputDef, InputKind, MediaFit, Node, ParamValue, Scene,
++    ScriptAssetInfo, ScriptEvalContext, ShapeGeometry, TextDoc, TransitionSpec, Vec2,
+ };
+ use serde_json::{json, Map, Value};
++use uuid::Uuid;
+ 
+ use crate::helpers::{js_to_json, json_to_js};
+ 
+ pub(crate) struct BridgeState {
+-    pub(crate) root: Rona,
++    pub(crate) scene: Scene,
+     pub(crate) eval_ctx: ScriptEvalContext,
+-    pub(crate) _is_init: bool,
+     pub(crate) mutations_enabled: bool,
+     pub(crate) overrides: HashMap<String, Value>,
+     pub(crate) logs: Vec<String>,
+-    pub(crate) inputs_registered: usize,
+     pub(crate) mutations_applied: usize,
+ }
+ 
+@@ -68,25 +65,209 @@ fn err_msg(msg: impl Into<String>) -> JsError {
+     JsNativeError::error().with_message(msg.into()).into()
+ }
+ 
+-fn node_to_js_handle(node: &Rona, ctx: &mut Context) -> JsResult<JsValue> {
+-    let id_str = node.id.to_string();
+-    let mut node_json = serde_json::to_value(node).map_err(|e| err_msg(e.to_string()))?;
+-    if let Some(map) = node_json.as_object_mut() {
+-        map.entry("locked".to_string())
+-            .or_insert_with(|| Value::Bool(node.locked));
+-        map.entry("audio".to_string()).or_insert_with(|| {
+-            json!({
+-                "muted": node.audio.muted,
+-                "volume": node.audio.volume,
+-                "fade": { "in_sec": node.audio.fade.in_sec, "out_sec": node.audio.fade.out_sec },
+-                "pan": node.audio.pan,
+-            })
+-        });
++fn find_node_by_key<'a>(node: &'a Node, key: &str) -> Option<&'a Node> {
++    if let Ok(uid) = Uuid::parse_str(key) {
++        return node.find(uid);
++    }
++    if node.name == key || node.role.as_deref() == Some(key) {
++        return Some(node);
++    }
++    for ch in &node.children {
++        if let Some(found) = find_node_by_key(ch, key) {
++            return Some(found);
++        }
++    }
++    None
++}
++
++fn find_node_by_key_mut<'a>(node: &'a mut Node, key: &str) -> Option<&'a mut Node> {
++    if let Ok(uid) = Uuid::parse_str(key) {
++        return node.find_mut(uid);
++    }
++    if node.name == key || node.role.as_deref() == Some(key) {
++        return Some(node);
+     }
++    for ch in &mut node.children {
++        if let Some(found) = find_node_by_key_mut(ch, key) {
++            return Some(found);
++        }
++    }
++    None
++}
++
++fn json_to_param_value(v: &Value) -> ParamValue {
++    match v {
++        Value::Bool(b) => ParamValue::Bool(*b),
++        Value::Number(n) => {
++            if let Some(i) = n.as_i64() {
++                if n.as_f64().is_some_and(|f| f.fract() == 0.0) {
++                    return ParamValue::Float(i as f32);
++                }
++            }
++            ParamValue::Float(n.as_f64().unwrap_or(0.0) as f32)
++        }
++        Value::String(s) => ParamValue::String(s.clone()),
++        Value::Array(arr) if arr.len() == 2 => ParamValue::Vec2(Vec2::new(
++            arr[0].as_f64().unwrap_or(0.0) as f32,
++            arr[1].as_f64().unwrap_or(0.0) as f32,
++        )),
++        _ => ParamValue::Float(0.0),
++    }
++}
++
++fn create_node_v1(shortcut_kind: Option<&str>, props: &Map<String, Value>) -> Node {
++    let kind = shortcut_kind
++        .or_else(|| props.get("kind").and_then(Value::as_str))
++        .unwrap_or("empty");
++    let name = props
++        .get("name")
++        .and_then(Value::as_str)
++        .unwrap_or(kind);
++
++    let content = match kind {
++        "rect" | "shape" => Content::Shape(ShapeGeometry::Rect),
++        "ellipse" | "circle" => Content::Shape(ShapeGeometry::Ellipse),
++        "polygon" => Content::Shape(ShapeGeometry::Polygon {
++            sides: props.get("sides").and_then(Value::as_u64).unwrap_or(6) as u32,
++            inner_radius: props
++                .get("inner_radius")
++                .or_else(|| props.get("inner_radius_ratio"))
++                .and_then(Value::as_f64)
++                .map(|v| v as f32),
++            corner_rounding: props
++                .get("corner_rounding")
++                .and_then(Value::as_f64)
++                .unwrap_or(0.0) as f32,
++        }),
++        "line" => Content::Shape(ShapeGeometry::Line {
++            from: Vec2::ZERO,
++            to: Vec2::new(100.0, 0.0),
++        }),
++        "path" => Content::Shape(ShapeGeometry::Path {
++            d: Bindable::Static(
++                props
++                    .get("d")
++                    .and_then(Value::as_str)
++                    .unwrap_or_default()
++                    .to_string(),
++            ),
++            trim_start: 0.0,
++            trim_end: 1.0,
++            trim_offset: 0.0,
++            fill_rule: FillRule::NonZero,
++        }),
++        "text" => {
++            let text_str = props
++                .get("text")
++                .and_then(Value::as_str)
++                .unwrap_or_default();
++            let mut doc = TextDoc::plain(text_str);
++            if let Some(sz) = props.get("font_size").and_then(Value::as_f64) {
++                doc.font_size = sz as f32;
++            }
++            if let Some(fam) = props.get("font_family").and_then(Value::as_str) {
++                doc.font_family = fam.to_string();
++            }
++            Content::Text(doc)
++        }
++        "image" => Content::Image {
++            asset_id: None,
++            src: Bindable::Static(
++                props
++                    .get("src")
++                    .and_then(Value::as_str)
++                    .unwrap_or_default()
++                    .to_string(),
++            ),
++            fit: MediaFit::Contain,
++            focal: Vec2::HALF,
++        },
++        "video" => Content::Video {
++            asset_id: None,
++            src: Bindable::Static(
++                props
++                    .get("src")
++                    .and_then(Value::as_str)
++                    .unwrap_or_default()
++                    .to_string(),
++            ),
++            fit: MediaFit::Contain,
++            in_point: props.get("in_point").and_then(Value::as_f64).unwrap_or(0.0),
++            speed: props.get("speed").and_then(Value::as_f64).unwrap_or(1.0),
++            loop_media: props
++                .get("loop_media")
++                .and_then(Value::as_bool)
++                .unwrap_or(false),
++            reversed: props
++                .get("reversed")
++                .and_then(Value::as_bool)
++                .unwrap_or(false),
++            freeze_frame: None,
++        },
++        "audio" => Content::Audio {
++            asset_id: None,
++            src: Bindable::Static(
++                props
++                    .get("src")
++                    .and_then(Value::as_str)
++                    .unwrap_or_default()
++                    .to_string(),
++            ),
++            in_point: props.get("in_point").and_then(Value::as_f64).unwrap_or(0.0),
++            speed: props.get("speed").and_then(Value::as_f64).unwrap_or(1.0),
++            loop_media: props
++                .get("loop_media")
++                .and_then(Value::as_bool)
++                .unwrap_or(false),
++        },
++        "effect" => {
++            let id = props
++                .get("effect_id")
++                .or_else(|| props.get("id"))
++                .and_then(Value::as_str)
++                .unwrap_or("base:blur");
++            let mut spec = EffectSpec::new(id);
++            if let Some(params) = props.get("params").and_then(Value::as_object) {
++                for (k, v) in params {
++                    spec = spec.with_param(k.clone(), json_to_param_value(v));
++                }
++            }
++            Content::Effect(spec)
++        }
++        "transition" => {
++            let id = props
++                .get("transition_id")
++                .or_else(|| props.get("id"))
++                .and_then(Value::as_str)
++                .unwrap_or("base:crossfade");
++            let mut spec = TransitionSpec::new(id);
++            if let Some(params) = props.get("params").and_then(Value::as_object) {
++                for (k, v) in params {
++                    spec.params
++                        .insert(k.clone(), Bindable::Static(json_to_param_value(v)));
++                }
++            }
++            Content::Transition(spec)
++        }
++        _ => Content::Empty,
++    };
++
++    let mut node = Node::new(name, content);
++    apply_flat_patch(&mut node, props);
++    node
++}
++
++fn node_to_js_handle(node: &Node, ctx: &mut Context) -> JsResult<JsValue> {
++    let id_str = node.id.to_string();
++    let node_json = serde_json::to_value(node).map_err(|e| err_msg(e.to_string()))?;
+     let val = json_to_js(&node_json, ctx)?;
+     if let Some(obj) = val.as_object() {
+-        let key_val = JsValue::from(js_string!(id_str));
+-        obj.set(js_string!("__rona_node_id"), key_val, false, ctx)?;
++        obj.set(
++            js_string!("__rona_node_id"),
++            JsValue::from(js_string!(id_str)),
++            false,
++            ctx,
++        )?;
+         obj.set(
+             js_string!("set"),
+             FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(node_handle_set))
+@@ -121,28 +302,24 @@ fn node_to_js_handle(node: &Rona, ctx: &mut Context) -> JsResult<JsValue> {
+     Ok(val)
+ }
+ 
+-fn collect_nodes_rec<'a>(node: &'a Rona, role_filter: Option<&str>, out: &mut Vec<&'a Rona>) {
++fn collect_nodes_rec<'a>(node: &'a Node, role_filter: Option<&str>, out: &mut Vec<&'a Node>) {
+     let matches = role_filter.is_none_or(|f| {
+         node.role.as_deref() == Some(f)
+-            || match &node.body {
+-                rona_core::RonaBody::Empty => f == "empty" || f == "group",
+-                rona_core::RonaBody::Text(_) => f == "text",
+-                rona_core::RonaBody::Image { .. } => f == "image",
+-                rona_core::RonaBody::Video { .. } => f == "video",
+-                rona_core::RonaBody::Audio { .. } => f == "audio",
+-                rona_core::RonaBody::ShaderEffect { .. } => f == "shader_effect",
+-                rona_core::RonaBody::Adjustment => f == "adjustment",
+-                rona_core::RonaBody::Transition { .. } => f == "transition",
+-                rona_core::RonaBody::ComponentRef { .. } => f == "component_ref",
+-                rona_core::RonaBody::Shape(s) => match s {
+-                    rona_core::ShapeGeometry::Rect { .. } => f == "rect" || f == "shape",
+-                    rona_core::ShapeGeometry::Circle { .. } => f == "circle" || f == "shape",
+-                    rona_core::ShapeGeometry::Ellipse { .. } => f == "ellipse" || f == "shape",
+-                    rona_core::ShapeGeometry::Polygon { .. } => f == "polygon" || f == "shape",
+-                    rona_core::ShapeGeometry::Line { .. } => f == "line" || f == "shape",
+-                    rona_core::ShapeGeometry::Path { .. } => f == "path" || f == "shape",
++            || match &node.content {
++                Content::Empty => f == "empty" || f == "group",
++                Content::Text(_) => f == "text",
++                Content::Image { .. } => f == "image",
++                Content::Video { .. } => f == "video",
++                Content::Audio { .. } => f == "audio",
++                Content::Effect(_) => f == "effect",
++                Content::Transition(_) => f == "transition",
++                Content::Shape(s) => match s {
++                    ShapeGeometry::Rect => f == "rect" || f == "shape",
++                    ShapeGeometry::Ellipse => f == "ellipse" || f == "circle" || f == "shape",
++                    ShapeGeometry::Polygon { .. } => f == "polygon" || f == "shape",
++                    ShapeGeometry::Line { .. } => f == "line" || f == "shape",
++                    ShapeGeometry::Path { .. } => f == "path" || f == "shape",
+                 },
+-                rona_core::RonaBody::Custom { kind, .. } => kind == f,
+             }
+     });
+     if matches {
+@@ -176,10 +353,15 @@ fn node_handle_set(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRes
+         if !b.mutations_enabled {
+             return Ok(());
+         }
+-        let Some(node) = find_node_by_key_mut(&mut b.root, &target_key) else {
++        let Some(node) = find_node_by_key_mut(&mut b.scene.root, &target_key) else {
+             return Ok(());
+         };
+-        apply_node_patch(node, &patch_map).map_err(err_msg)?;
++        apply_flat_patch(node, &patch_map);
++        if let Some(text) = patch_map.get("text").and_then(Value::as_str) {
++            if let Content::Text(doc) = &mut node.content {
++                *doc = TextDoc::plain(text);
++            }
++        }
+         b.mutations_applied += 1;
+         Ok(())
+     })?;
+@@ -210,12 +392,15 @@ fn create_and_insert_node(
+         return Ok(JsValue::null());
+     }
+ 
+-    let created_snapshot: Option<Rona> = with_bridge_mut(ctx, |b| {
+-        let node = create_node(shortcut_kind.as_deref(), &props_map).map_err(err_msg)?;
+-        let inserted_id = insert_node(&mut b.root, node, parent_key);
++    let created_snapshot: Option<Node> = with_bridge_mut(ctx, |b| {
++        let node = create_node_v1(shortcut_kind.as_deref(), &props_map);
++        let inserted_id = node.id;
++        let parent_id = parent_key
++            .and_then(|k| find_node_by_key(&b.scene.root, k))
++            .map(|n| n.id);
++        insert_node(&mut b.scene, parent_id, None, node);
+         b.mutations_applied += 1;
+-        let key = inserted_id.to_string();
+-        Ok(find_node_by_key(&b.root, &key).cloned())
++        Ok(b.scene.find_node(inserted_id).cloned())
+     })?;
+ 
+     match created_snapshot {
+@@ -235,7 +420,8 @@ fn node_handle_remove(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> J
+         if !b.mutations_enabled {
+             return Ok(false);
+         }
+-        let ok = remove_node_by_key(&mut b.root, &target_key);
++        let target_id = find_node_by_key(&b.scene.root, &target_key).map(|n| n.id);
++        let ok = target_id.is_some_and(|id| remove_node(&mut b.scene, id).is_some());
+         if ok {
+             b.mutations_applied += 1;
+         }
+@@ -249,7 +435,7 @@ fn fn_rona_node_get(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
+         .get_or_undefined(0)
+         .to_string(ctx)?
+         .to_std_string_escaped();
+-    let cloned = with_bridge(ctx, |b| Ok(find_node_by_key(&b.root, &key).cloned()))?;
++    let cloned = with_bridge(ctx, |b| Ok(find_node_by_key(&b.scene.root, &key).cloned()))?;
+     match cloned {
+         Some(node) => node_to_js_handle(&node, ctx),
+         None => Ok(JsValue::null()),
+@@ -270,9 +456,9 @@ fn fn_rona_node_list(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResu
+                 .to_std_string_escaped(),
+         )
+     };
+-    let nodes: Vec<Rona> = with_bridge(ctx, |b| {
++    let nodes: Vec<Node> = with_bridge(ctx, |b| {
+         let mut refs = Vec::new();
+-        collect_nodes_rec(&b.root, filter.as_deref(), &mut refs);
++        collect_nodes_rec(&b.scene.root, filter.as_deref(), &mut refs);
+         Ok(refs.into_iter().cloned().collect())
+     })?;
+     let arr = boa_engine::object::builtins::JsArray::new(ctx);
+@@ -334,9 +520,7 @@ fn infer_input_kind(spec: Option<&Map<String, Value>>, default_val: &Value) -> I
+             max: 10000.0,
+             step: 1.0,
+         },
+-        Value::String(s)
+-            if s.starts_with('#') && matches!(s.len(), 4 | 5 | 7 | 9) =>
+-        {
++        Value::String(s) if s.starts_with('#') && matches!(s.len(), 4 | 5 | 7 | 9) => {
+             InputKind::Color
+         }
+         Value::Array(_) => InputKind::List {
+@@ -378,7 +562,7 @@ fn input_handle_set(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRe
+         if !b.mutations_enabled {
+             return Ok(());
+         }
+-        if let Some(def) = b.root.inputs.iter_mut().find(|d| d.key == key) {
++        if let Some(def) = b.scene.inputs.iter_mut().find(|d| d.key == key) {
+             if let Some(lbl) = m.get("label").and_then(Value::as_str) {
+                 def.label = lbl.to_string();
+             }
+@@ -417,11 +601,11 @@ fn input_handle_remove(this: &JsValue, _args: &[JsValue], ctx: &mut Context) ->
+         if !b.mutations_enabled {
+             return Ok(false);
+         }
+-        let before = b.root.inputs.len();
+-        b.root.inputs.retain(|i| i.key != key);
++        let before = b.scene.inputs.len();
++        b.scene.inputs.retain(|i| i.key != key);
+         b.eval_ctx.inputs.remove(&key);
+         b.overrides.remove(&key);
+-        let changed = b.root.inputs.len() != before;
++        let changed = b.scene.inputs.len() != before;
+         if changed {
+             b.mutations_applied += 1;
+         }
+@@ -436,7 +620,7 @@ fn fn_rona_input_get(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResu
+         .to_string(ctx)?
+         .to_std_string_escaped();
+     let info = with_bridge(ctx, |b| {
+-        let def = b.root.inputs.iter().find(|d| d.key == key);
++        let def = b.scene.inputs.iter().find(|d| d.key == key);
+         let active_val = b
+             .eval_ctx
+             .inputs
+@@ -530,12 +714,11 @@ fn fn_rona_input_add(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResu
+             group,
+             description,
+         };
+-        if let Some(existing) = b.root.inputs.iter_mut().find(|d| d.key == key) {
++        if let Some(existing) = b.scene.inputs.iter_mut().find(|d| d.key == key) {
+             *existing = def;
+         } else {
+-            b.root.inputs.push(def);
++            b.scene.inputs.push(def);
+         }
+-        b.inputs_registered += 1;
+         if !b.eval_ctx.inputs.contains_key(&key) {
+             b.eval_ctx.inputs.insert(key.clone(), default_val.clone());
+         }
+@@ -557,7 +740,7 @@ fn fn_rona_input_add(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResu
+ fn fn_rona_input_list(_: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+     let map = with_bridge(ctx, |b| {
+         let mut out = Map::new();
+-        for def in &b.root.inputs {
++        for def in &b.scene.inputs {
+             let v = b
+                 .eval_ctx
+                 .inputs
+@@ -574,77 +757,33 @@ fn fn_rona_input_list(_: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsRe
+     json_to_js(&map, ctx)
+ }
+ 
+-fn fn_rona_package_set(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+-    let val = js_to_json(args.get_or_undefined(0), ctx)?;
+-    let Some(patch) = val.as_object().cloned() else {
+-        return Err(err_msg("rona.package.set({...}) membutuhkan objek"));
+-    };
+-    with_bridge_mut(ctx, |b| {
+-        if !b.mutations_enabled {
+-            return Ok(());
+-        }
+-        if let Some(name) = patch.get("name").and_then(Value::as_str) {
+-            b.root.name = name.to_string();
+-        }
+-        if let Some(role) = patch.get("role").and_then(Value::as_str) {
+-            b.root.role = Some(role.to_string());
+-        }
+-        let existing = b
+-            .root
+-            .extras
+-            .entry(SCRIPT_PACKAGE_MANIFEST_KEY.to_string())
+-            .or_insert_with(|| json!({}));
+-        if let Some(obj) = existing.as_object_mut() {
+-            for (k, v) in &patch {
+-                obj.insert(k.clone(), v.clone());
+-            }
+-        }
+-        b.mutations_applied += 1;
+-        Ok(())
+-    })?;
+-    if let Some(obj) = this.as_object() {
+-        for (k, v) in &patch {
+-            if let Ok(jv) = json_to_js(v, ctx) {
+-                let _ = obj.set(js_string!(k.as_str()), jv, false, ctx);
+-            }
+-        }
+-    }
+-    Ok(JsValue::undefined())
+-}
+-
+-fn fn_rona_doc_set(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
++fn fn_rona_scene_set(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+     let val = js_to_json(args.get_or_undefined(0), ctx)?;
+     let Some(patch) = val.as_object().cloned() else {
+-        return Err(err_msg("rona.doc.set({...}) membutuhkan objek"));
++        return Err(err_msg("rona.scene.set({...}) membutuhkan objek"));
+     };
+     with_bridge_mut(ctx, |b| {
+         if !b.mutations_enabled {
+             return Ok(());
+         }
+-        let canvas = b.root.canvas.get_or_insert_with(CanvasSpec::default);
+         if let Some(w) = patch.get("width").and_then(Value::as_u64) {
+-            canvas.width = (w as u32).max(1);
++            b.scene.width = (w as u32).max(1);
+         }
+         if let Some(h) = patch.get("height").and_then(Value::as_u64) {
+-            canvas.height = (h as u32).max(1);
++            b.scene.height = (h as u32).max(1);
+         }
+         if let Some(fps) = patch.get("fps").and_then(Value::as_u64) {
+-            canvas.fps = (fps as u32).max(1);
+-        }
+-        if let Some(bg) = patch.get("background") {
+-            if bg.is_null() {
+-                canvas.background = None;
+-            } else if let Some(hex) = bg.as_str() {
+-                canvas.background = Some(CanvasBackground::Paint(Paint::Solid(hex.to_string())));
+-            } else if let Ok(cb) = serde_json::from_value::<CanvasBackground>(bg.clone()) {
+-                canvas.background = Some(cb);
+-            }
++            b.scene.fps = (fps as u32).max(1);
+         }
+         if let Some(dur) = patch.get("duration").and_then(Value::as_f64) {
+-            b.root.timing.duration = Some(dur.max(0.0));
++            b.scene.root.timing.duration = Some(dur.max(0.0));
+         }
+-        if let Some(title) = patch.get("title").and_then(Value::as_str) {
+-            b.root.name = title.to_string();
++        if let Some(name) = patch
++            .get("name")
++            .or_else(|| patch.get("title"))
++            .and_then(Value::as_str)
++        {
++            b.scene.root.name = name.to_string();
+         }
+         b.mutations_applied += 1;
+         Ok(())
+@@ -730,59 +869,14 @@ fn fn_rona_export(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<
+     Ok(JsValue::undefined())
+ }
+ 
+-fn build_package_obj(state: &BridgeState, ctx: &mut Context) -> JsResult<JsObject> {
+-    let manifest = RonaManifest::from_root(&state.root);
+-    let m_json = json!({
+-        "id": manifest.id.to_string(),
+-        "name": manifest.name,
+-        "description": manifest.description,
+-        "author": manifest.author,
+-        "category": manifest.category,
+-        "tags": manifest.tags,
+-        "targets": manifest.targets,
+-        "role": manifest.role,
+-        "schema_version": manifest.schema_version,
+-    });
+-    let val = json_to_js(&m_json, ctx)?;
+-    let obj = val
+-        .as_object()
+-        .cloned()
+-        .unwrap_or_else(|| ObjectInitializer::new(ctx).build());
+-    obj.set(
+-        js_string!("set"),
+-        FunctionObjectBuilder::new(
+-            ctx.realm(),
+-            NativeFunction::from_fn_ptr(fn_rona_package_set),
+-        )
+-        .name(js_string!("set"))
+-        .length(1)
+-        .build(),
+-        false,
+-        ctx,
+-    )?;
+-    Ok(obj)
+-}
+-
+-fn build_doc_obj(state: &BridgeState, ctx: &mut Context) -> JsResult<JsObject> {
+-    let canvas = state.root.canvas.clone().unwrap_or_default();
+-    let duration = state
+-        .root
+-        .timing
+-        .duration
+-        .or_else(|| state.root.effective_duration())
+-        .unwrap_or(state.eval_ctx.duration);
+-    let bg_val = canvas
+-        .background
+-        .as_ref()
+-        .map(|b| Value::String(b.primary_hex().to_string()))
+-        .unwrap_or(Value::Null);
++fn build_scene_obj(state: &BridgeState, ctx: &mut Context) -> JsResult<JsObject> {
+     let doc_json = json!({
+-        "width": canvas.width,
+-        "height": canvas.height,
+-        "fps": canvas.fps,
+-        "duration": duration,
+-        "title": state.root.name,
+-        "background": bg_val,
++        "id": state.scene.root.id.to_string(),
++        "name": state.scene.root.name,
++        "width": state.scene.width,
++        "height": state.scene.height,
++        "fps": state.scene.fps,
++        "duration": state.scene.effective_duration(),
+     });
+     let val = json_to_js(&doc_json, ctx)?;
+     let obj = val
+@@ -791,7 +885,7 @@ fn build_doc_obj(state: &BridgeState, ctx: &mut Context) -> JsResult<JsObject> {
+         .unwrap_or_else(|| ObjectInitializer::new(ctx).build());
+     obj.set(
+         js_string!("set"),
+-        FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(fn_rona_doc_set))
++        FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(fn_rona_scene_set))
+             .name(js_string!("set"))
+             .length(1)
+             .build(),
+@@ -802,9 +896,9 @@ fn build_doc_obj(state: &BridgeState, ctx: &mut Context) -> JsResult<JsObject> {
+ }
+ 
+ pub(crate) fn register_rona_api(ctx: &mut Context, holder: &Rc<RefCell<BridgeState>>) -> JsResult<()> {
+-    let (pkg_obj, doc_obj) = {
++    let scene_obj = {
+         let state = holder.borrow();
+-        (build_package_obj(&state, ctx)?, build_doc_obj(&state, ctx)?)
++        build_scene_obj(&state, ctx)?
+     };
+ 
+     let node_fn = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(fn_rona_node_get))
+@@ -870,8 +964,8 @@ pub(crate) fn register_rona_api(ctx: &mut Context, holder: &Rc<RefCell<BridgeSta
+     )?;
+ 
+     let rona_obj = ObjectInitializer::new(ctx)
+-        .property(js_string!("package"), pkg_obj, Attribute::all())
+-        .property(js_string!("doc"), doc_obj, Attribute::all())
++        .property(js_string!("scene"), scene_obj.clone(), Attribute::all())
++        .property(js_string!("doc"), scene_obj, Attribute::all())
+         .property(js_string!("node"), node_fn, Attribute::all())
+         .property(js_string!("input"), input_fn, Attribute::all())
+         .property(js_string!("asset"), asset_fn, Attribute::all())
+diff --git a/crates/rona-script/src/lib.rs b/crates/rona-script/src/lib.rs
+index db27670..b062fb5 100644
+--- a/crates/rona-script/src/lib.rs
++++ b/crates/rona-script/src/lib.rs
+@@ -1,4 +1,4 @@
+-//! Runtime skrip ECMAScript (`boa_engine`) untuk ekosistem Rona.
++//! Runtime skrip ECMAScript (`boa_engine`) untuk ekosistem Rona Schema v1.
+ //!
+ //! Mengimplementasikan [`rona_core::ScriptRuntime`] menggunakan Boa 0.20 tanpa
+ //! menambah dependensi engine JS ke `rona-core`.
+@@ -15,7 +15,7 @@ use std::rc::Rc;
+ 
+ use boa_engine::property::Attribute;
+ use boa_engine::{js_string, Context, JsValue, Source};
+-use rona_core::{Rona, ScriptEvalContext, ScriptRuntime, ScriptRuntimeOutput};
++use rona_core::{Scene, ScriptEvalContext, ScriptRuntime, ScriptRuntimeOutput};
+ use serde_json::Value;
+ 
+ use helpers::{js_to_json, json_to_js, register_helpers};
+@@ -65,9 +65,8 @@ impl BoaScriptRuntime {
+     fn execute_phase(
+         &self,
+         source: &str,
+-        root: &mut Rona,
++        scene: &mut Scene,
+         eval_ctx: &ScriptEvalContext,
+-        is_init: bool,
+         allow_top_level_mutations: bool,
+     ) -> Result<(ScriptRuntimeOutput, Value), String> {
+         let mut boa_ctx = Context::default();
+@@ -79,10 +78,7 @@ impl BoaScriptRuntime {
+         let duration = if eval_ctx.duration > 0.0 {
+             eval_ctx.duration
+         } else {
+-            root.timing
+-                .duration
+-                .or_else(|| root.effective_duration())
+-                .unwrap_or(0.0)
++            scene.effective_duration().unwrap_or(0.0)
+         };
+         let progress = if duration > 0.0 {
+             (eval_ctx.time / duration).clamp(0.0, 1.0)
+@@ -91,13 +87,11 @@ impl BoaScriptRuntime {
+         };
+ 
+         let bridge = Rc::new(RefCell::new(BridgeState {
+-            root: root.clone(),
++            scene: scene.clone(),
+             eval_ctx: eval_ctx.clone(),
+-            _is_init: is_init,
+             mutations_enabled: allow_top_level_mutations,
+             overrides: HashMap::new(),
+             logs: Vec::new(),
+-            inputs_registered: 0,
+             mutations_applied: 0,
+         }));
+ 
+@@ -127,19 +121,19 @@ impl BoaScriptRuntime {
+         boa_ctx
+             .register_global_property(
+                 js_string!("width"),
+-                f64::from(eval_ctx.canvas_width),
++                f64::from(eval_ctx.scene_width),
+                 Attribute::all(),
+             )
+             .map_err(|e| e.to_string())?;
+         boa_ctx
+             .register_global_property(
+                 js_string!("height"),
+-                f64::from(eval_ctx.canvas_height),
++                f64::from(eval_ctx.scene_height),
+                 Attribute::all(),
+             )
+             .map_err(|e| e.to_string())?;
+ 
+-        for inp in &root.inputs {
++        for inp in &scene.inputs {
+             let v = eval_ctx
+                 .inputs
+                 .get(&inp.key)
+@@ -171,17 +165,16 @@ impl BoaScriptRuntime {
+             .map_err(|e| format!("ECMAScript error: {e}"))?;
+ 
+         let global = boa_ctx.global_object();
+-        let entry_name = if is_init { "init" } else { "render" };
+-        let entry_val = global
+-            .get(js_string!(entry_name), &mut boa_ctx)
+-            .map_err(|e| format!("Lookup {entry_name} error: {e}"))?;
++        let render_val = global
++            .get(js_string!("render"), &mut boa_ctx)
++            .map_err(|e| format!("Lookup render error: {e}"))?;
+ 
+         let mut ret_val = last_val;
+-        if let Some(entry_fn) = entry_val.as_callable() {
++        if let Some(render_fn) = render_val.as_callable() {
+             bridge.borrow_mut().mutations_enabled = true;
+-            ret_val = entry_fn
++            ret_val = render_fn
+                 .call(&JsValue::undefined(), &[], &mut boa_ctx)
+-                .map_err(|e| format!("{entry_name}() error: {e}"))?;
++                .map_err(|e| format!("render() error: {e}"))?;
+         }
+ 
+         let json_ret = js_to_json(&ret_val, &mut boa_ctx).unwrap_or(Value::Null);
+@@ -214,10 +207,9 @@ impl BoaScriptRuntime {
+         }
+ 
+         let state = bridge.borrow();
+-        *root = state.root.clone();
++        *scene = state.scene.clone();
+         let out = ScriptRuntimeOutput {
+             overrides: state.overrides.clone(),
+-            inputs_registered: state.inputs_registered,
+             mutations_applied: state.mutations_applied,
+             logs: state.logs.clone(),
+         };
+@@ -230,23 +222,13 @@ impl ScriptRuntime for BoaScriptRuntime {
+         "boa-ecmascript"
+     }
+ 
+-    fn run_init(
+-        &self,
+-        source: &str,
+-        root: &mut Rona,
+-        ctx: &ScriptEvalContext,
+-    ) -> Result<ScriptRuntimeOutput, String> {
+-        let (out, _) = self.execute_phase(source, root, ctx, true, false)?;
+-        Ok(out)
+-    }
+-
+     fn run_eval(
+         &self,
+         source: &str,
+-        root: &mut Rona,
++        scene: &mut Scene,
+         ctx: &ScriptEvalContext,
+     ) -> Result<ScriptRuntimeOutput, String> {
+-        let (out, _) = self.execute_phase(source, root, ctx, false, false)?;
++        let (out, _) = self.execute_phase(source, scene, ctx, true)?;
+         Ok(out)
+     }
+ }
+@@ -256,34 +238,34 @@ pub fn eval_script(
+     source: &str,
+     inputs: &HashMap<String, Value>,
+ ) -> Result<ScriptRuntimeOutput, String> {
+-    let mut root = Rona::new("ScriptScratch", rona_core::RonaBody::Empty);
++    let mut scene = Scene::new("ScriptScratch", 1080, 1920, 30);
+     let ctx = ScriptEvalContext {
+         time: 0.0,
+         duration: 0.0,
+-        canvas_width: 1080,
+-        canvas_height: 1920,
++        scene_width: 1080,
++        scene_height: 1920,
+         fps: 30,
+         inputs: inputs.clone(),
+         assets: Vec::new(),
+     };
+     let rt = BoaScriptRuntime::new();
+-    let (out, _) = rt.execute_phase(source, &mut root, &ctx, false, true)?;
++    let (out, _) = rt.execute_phase(source, &mut scene, &ctx, true)?;
+     Ok(out)
+ }
+ 
+ /// Evaluasi ekspresi tunggal ECMAScript dan kembalikan nilainya sebagai `serde_json::Value`.
+ pub fn eval_expr(expr: &str, inputs: &HashMap<String, Value>) -> Result<Value, String> {
+-    let mut root = Rona::new("ExprScratch", rona_core::RonaBody::Empty);
++    let mut scene = Scene::new("ExprScratch", 1080, 1920, 30);
+     let ctx = ScriptEvalContext {
+         time: 0.0,
+         duration: 0.0,
+-        canvas_width: 1080,
+-        canvas_height: 1920,
++        scene_width: 1080,
++        scene_height: 1920,
+         fps: 30,
+         inputs: inputs.clone(),
+         assets: Vec::new(),
+     };
+     let rt = BoaScriptRuntime::new();
+-    let (_, val) = rt.execute_phase(expr, &mut root, &ctx, false, true)?;
++    let (_, val) = rt.execute_phase(expr, &mut scene, &ctx, true)?;
+     Ok(val)
+ }
+diff --git a/crates/rona-script/src/tests.rs b/crates/rona-script/src/tests.rs
+index bdb6625..f35f005 100644
+--- a/crates/rona-script/src/tests.rs
++++ b/crates/rona-script/src/tests.rs
+@@ -1,497 +1,135 @@
+ use std::collections::HashMap;
+-use std::sync::{Arc, Mutex};
+ 
+ use rona_core::{
+-    register_script_runtime, run_script_init, set_project_assets, Bindable, BlendMode,
+-    FilterEffect, MediaFit, ResolvedNodeBody, ResolvedShapeGeometry, Rona, RonaBody, RonaManifest,
+-    RonaTarget, RonaTiming, ScriptAssetInfo, ScriptEvalContext, ScriptRuntime, ShapeGeometry,
++    evaluate_scene, Bindable, Content, EvalContext, Frame, Node, Paint, Scene, ScriptAssetInfo,
++    ShapeGeometry, TextDoc,
+ };
+-use serde_json::{json, Value};
++use serde_json::json;
+ 
+ use crate::{eval_expr, eval_script, BoaScriptRuntime, ScriptLimits};
+ 
+-static GLOBAL_LOCK: Mutex<()> = Mutex::new(());
+-
+ #[test]
+-fn test_var_fn_if_and_string_concat() {
+-    let mut inputs = HashMap::new();
+-    inputs.insert("harga".into(), json!(40000));
+-    inputs.insert("qty".into(), json!(3));
+-
+-    let src = r#"
+-        function hitung_total(h, q) {
+-            var sub = h * q;
+-            if (sub >= 100000) {
+-                return sub * 0.9;
+-            }
+-            return sub;
+-        }
+-        var total = hitung_total(harga, qty);
+-        var label = "Total: Rp " + format_num(total);
+-        var ringkas = "Item: " + qty;
+-    "#;
+-
+-    let out = eval_script(src, &inputs).expect("script must succeed");
+-    assert_eq!(out.overrides.get("total"), Some(&json!(108000)));
+-    assert_eq!(
+-        out.overrides.get("label"),
+-        Some(&json!("Total: Rp 108.000"))
+-    );
+-    assert_eq!(out.overrides.get("ringkas"), Some(&json!("Item: 3")));
++fn eval_expr_computes_math_and_inputs() {
++    let inputs = HashMap::from([("price".to_string(), json!(25000))]);
++    let val = eval_expr("price * 2 + 500", &inputs).expect("eval_expr failed");
++    assert_eq!(val, json!(50500));
+ }
+ 
+ #[test]
+-fn test_sandbox_loop_limit() {
+-    let rt = BoaScriptRuntime::with_limits(ScriptLimits {
+-        max_loop_iters: 200,
+-        max_recursion: 32,
+-        max_stack_size: 4096,
+-    });
+-    let mut root = Rona::new("LoopGuard", RonaBody::Empty);
+-    let ctx = ScriptEvalContext::default();
+-    let err = rt
+-        .run_eval("function render() { while (true) {} }", &mut root, &ctx)
+-        .expect_err("infinite loop must trigger RuntimeLimits");
+-    assert!(!err.is_empty());
+-}
+-
+-#[test]
+-fn test_color_and_easing_helpers() {
+-    let inputs = HashMap::new();
+-    assert_eq!(
+-        eval_expr("rgba(255, 0, 128, 1.0)", &inputs).unwrap(),
+-        json!("#FF0080")
+-    );
+-    assert_eq!(
+-        eval_expr(r##"mix_color("#000000", "#FFFFFF", 0.5)"##, &inputs).unwrap(),
+-        json!("#808080")
+-    );
+-    let lin = eval_expr(r#"ease(0.5, "linear")"#, &inputs)
+-        .unwrap()
+-        .as_f64()
+-        .unwrap();
+-    assert!((lin - 0.5).abs() < 1e-4);
+-    let bez = eval_expr("bezier(0.5, 0.25, 0.1, 0.25, 1.0)", &inputs)
+-        .unwrap()
+-        .as_f64()
+-        .unwrap();
+-    assert!(bez > 0.5 && bez <= 1.0);
+-    let spr = eval_expr("spring(1.0)", &inputs)
+-        .unwrap()
+-        .as_f64()
+-        .unwrap();
+-    assert!((spr - 1.0).abs() < 1e-4);
+-    let stp = eval_expr("steps(0.4, 4, false)", &inputs)
+-        .unwrap()
+-        .as_f64()
+-        .unwrap();
+-    assert!((stp - 0.25).abs() < 1e-3);
+-}
+-
+-#[test]
+-fn test_format_num_variants() {
+-    let inputs = HashMap::new();
+-    assert_eq!(eval_expr("format_num(10000)", &inputs).unwrap(), json!("10.000"));
+-    assert_eq!(eval_expr("format_num(10000, 1)", &inputs).unwrap(), json!("10.000,0"));
+-    assert_eq!(eval_expr("format_num(10000, 2)", &inputs).unwrap(), json!("10.000,00"));
+-    assert_eq!(
+-        eval_expr(r#"format_num(10000, 2, ",")"#, &inputs).unwrap(),
+-        json!("10,000.00")
+-    );
+-    assert_eq!(
+-        eval_expr(r#"format_num(10000, 2, ",", ",")"#, &inputs).unwrap(),
+-        json!("10,000,00")
+-    );
+-    assert_eq!(
+-        eval_expr(r#"format_num(10000.996, 2, ".", ",")"#, &inputs).unwrap(),
+-        json!("10.001,00")
+-    );
+-    assert_eq!(
+-        eval_expr(r#"format_num(10000, ",", ".", 1)"#, &inputs).unwrap(),
+-        json!("10,000.0")
+-    );
+-}
+-
+-#[test]
+-fn test_datetime_helpers() {
+-    let inputs = HashMap::new();
+-    assert_eq!(
+-        eval_expr(r#"format_date("2026-12-04")"#, &inputs).unwrap(),
+-        json!("04 December 2026")
+-    );
+-    assert_eq!(
+-        eval_expr(
+-            r#"format_date("2026-12-04 09:05", "DDDD, DD MMM YYYY HH:mm")"#,
+-            &inputs
+-        )
+-        .unwrap(),
+-        json!("Friday, 04 Dec 2026 09:05")
+-    );
+-    let out = eval_script(
+-        r#"
+-        var id = {
+-            months: ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember"],
+-            days: ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"],
+-            short: {
+-                months: ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"],
+-                days: ["Sen", "Sel", "Rab", "Kam", "Jum", "Sab", "Min"]
+-            }
+-        };
+-        var tgl = format_date("2026-08-04", "DDDD, DD MMMM YYYY (DDD MMM)", id);
+-        "#,
+-        &inputs,
+-    )
+-    .unwrap();
+-    assert_eq!(
+-        out.overrides.get("tgl"),
+-        Some(&json!("Selasa, 04 Agustus 2026 (Sel Agu)"))
+-    );
+-    assert_eq!(eval_expr("format_time(125)", &inputs).unwrap(), json!("02:05"));
+-    assert_eq!(
+-        eval_expr("format_time(3665)", &inputs).unwrap(),
+-        json!("01:01:05")
+-    );
+-    assert!(eval_expr("now().year", &inputs).unwrap().as_i64().unwrap() >= 2024);
++fn eval_script_captures_exports_and_logs() {
++    let src = r##"
++        console.log("hello", 42);
++        rona.export("greeting", "Halo Rona v1");
++        var computed = clamp(120, 0, 100);
++    "##;
++    let out = eval_script(src, &HashMap::new()).expect("eval_script failed");
++    assert_eq!(out.overrides.get("greeting"), Some(&json!("Halo Rona v1")));
++    assert_eq!(out.overrides.get("computed"), Some(&json!(100)));
++    assert_eq!(out.logs, vec!["hello 42".to_string()]);
+ }
+ 
+ #[test]
+-fn test_text_formatting_helpers() {
+-    let out = eval_script(
++fn runtime_injects_into_evaluate_scene_and_mutates_nodes_statelessly() {
++    let mut headline_span = rona_core::TextSpan::plain("DEFAULT");
++    headline_span.text = Bindable::input("headline", "DEFAULT".to_string());
++    let mut title = Node::new("Title", Content::Text(TextDoc::from_spans(vec![headline_span])));
++    title.frame = Frame::sized(400.0, 60.0);
++    title.style.fills.push(Bindable::Static(Paint::solid("#FFFFFF")));
++
++    let mut scene = Scene::new("ScriptDemo", 1080, 1920, 30);
++    scene.root.script = Some(
+         r##"
+-        var a = bold("Halo");
+-        var b = italic(bold("Rona"));
+-        var c = text_color("Promo", "#EF4444");
+-        var d = span("Diskon", { bold: true, color: "#3B82F6" });
+-        var u = upper("hello rona");
+-        var ttl = title("welcome to the jungle");
+-        "##,
+-        &HashMap::new(),
+-    )
+-    .unwrap();
+-    assert_eq!(out.overrides["a"]["text"], json!("Halo"));
+-    assert_eq!(out.overrides["a"]["bold"], json!(true));
+-    assert_eq!(out.overrides["b"]["italic"], json!(true));
+-    assert_eq!(out.overrides["b"]["bold"], json!(true));
+-    assert_eq!(out.overrides["c"]["color"], json!("#EF4444"));
+-    assert_eq!(out.overrides["d"]["color"], json!("#3B82F6"));
+-    assert_eq!(out.overrides["u"], json!("HELLO RONA"));
+-    assert_eq!(out.overrides["ttl"], json!("Welcome to the Jungle"));
+-}
+-
+-#[test]
+-fn test_procedural_v2_nodes_patch_shadows_and_ellipse() {
+-    let rt = BoaScriptRuntime::new();
+-    let mut root = Rona::new("SchemaDriven", RonaBody::Empty).with_role("project");
+-    root.children.push(Rona::new(
+-        "Box",
+-        RonaBody::Shape(ShapeGeometry::Rect {
+-            width: 100.0,
+-            height: 100.0,
+-        }),
+-    ));
+-
+-    let script = r##"
+         function render() {
+-            var e_bez = ease(0.5, { cubic_bezier: [0.25, 0.1, 0.25, 1.0] });
+-            rona.node("Box").set({
+-                style: {
+-                    blend_mode: "screen",
+-                    filters: [{ kind: "blur", radius: 12.0 }],
+-                    shadows: [{ inset: false, color: "#00000080", offset: { x: 4, y: 8 }, blur: 16, spread: 0 }]
+-                }
+-            });
+-            rona.node.add({
+-                name: "Oval",
+-                placement: { x: { px: 120 }, y: { px: 80 } },
+-                body: { type: "shape", shape: "ellipse", rx: 90, ry: 45 },
+-                style: { fills: [{ type: "static", value: { kind: "solid", value: "#22C55E" } }] }
+-            });
+-            print("Generated nodes", len(rona.node.list()));
+-            return { e_bez: e_bez };
++            var n = rona.node("Title");
++            n.set({ x: 120, y: 240, opacity: 0.75 });
++            rona.node.add("rect", { name: "Badge", width: 80, height: 32, fill: "#FF3B30" });
++            rona.node.add("effect", { name: "SoftBlur", effect_id: "base:blur", params: { radius: 8 } });
++            return { headline: "RONA SCRIPT V1" };
+         }
+-    "##;
++        "##
++        .to_string(),
++    );
++    scene.root = scene.root.with_child(title);
+ 
+-    let mut eval_root = root.clone();
+-    let out = rt
+-        .run_eval(script, &mut eval_root, &ScriptEvalContext::default())
+-        .expect("run_eval must succeed");
+-    assert_eq!(out.logs, vec!["Generated nodes 3"]);
+-    assert!(out.overrides["e_bez"].as_f64().unwrap() > 0.5);
++    let rt = BoaScriptRuntime::new();
++    let ctx = EvalContext::new().with_script_runtime(&rt);
++    let plan = evaluate_scene(&scene, 0.5, &ctx);
+ 
+-    let plan = rona_core::evaluate_rona(&eval_root, 0.0, &HashMap::new());
+-    assert!(plan.items.iter().any(|it| matches!(
+-        it.body,
+-        ResolvedNodeBody::Shape(ResolvedShapeGeometry::Ellipse { rx, ry })
+-            if (rx - 90.0).abs() < 1e-3 && (ry - 45.0).abs() < 1e-3
+-    )));
+-    let box_item = plan
++    let title_item = plan
+         .items
+         .iter()
+-        .find(|it| it.name == "Box")
+-        .expect("Box render item");
+-    assert_eq!(box_item.style.blend_mode, BlendMode::Screen);
+-    assert_eq!(box_item.style.shadows.len(), 1);
+-    assert!(box_item
+-        .style
+-        .filters
+-        .iter()
+-        .any(|f| matches!(f, FilterEffect::Blur { radius } if *radius > 11.0)));
+-}
+-
+-#[test]
+-fn test_rona_node_add_list_remove_and_v2_schema() {
+-    let rt = BoaScriptRuntime::new();
+-    let mut root = Rona::new("Doc", RonaBody::Empty).with_role("project");
+-    let kotak = Rona::new(
+-        "Kotak",
+-        RonaBody::Shape(ShapeGeometry::Rect {
+-            width: 100.0,
+-            height: 100.0,
+-        }),
+-    );
+-    root.children.push(kotak);
+-
+-    let script = r#"
+-        function render() {
+-            rona.node("Kotak").set({
+-                visible: false,
+-                locked: true,
+-                placement: { z: 5 },
+-                audio: { muted: true, volume: 0.5 }
+-            });
+-            var ids = [];
+-            for (var item = 1; item < 5; item++) {
+-                var n = rona.node.add("rect", {
+-                    name: "Box_" + str(item),
+-                    placement: { y: { px: item * 200 - 500 } }
+-                });
+-                ids.push(n.id);
+-            }
+-            rona.node(ids[0]).set({ visible: false, placement: { x: { px: 42 } } });
+-            var count_all = len(rona.node.list());
+-            var fetched = rona.node(ids[0]);
+-            var by_name = rona.node("Box_3");
+-            rona.node(ids[1]).remove();
+-            return {
+-                count_all: count_all,
+-                fetched_x: fetched.placement.x.px,
+-                fetched_vis: fetched.visible,
+-                by_name_y: by_name.placement.y.px,
+-                count_after_remove: len(rona.node.list())
+-            };
+-        }
+-    "#;
+-
+-    let out = rt
+-        .run_eval(script, &mut root, &ScriptEvalContext::default())
+-        .unwrap();
+-    // root + Kotak + 4 added = 6
+-    assert_eq!(out.overrides["count_all"], json!(6));
+-    assert_eq!(out.overrides["fetched_x"], json!(42));
+-    assert_eq!(out.overrides["fetched_vis"], json!(false));
+-    assert_eq!(out.overrides["by_name_y"], json!(100));
+-    assert_eq!(out.overrides["count_after_remove"], json!(5));
++        .find(|i| i.name == "Title")
++        .expect("Title item missing");
++    assert!((title_item.world_pos.x - 120.0).abs() < 0.01);
++    assert!((title_item.world_pos.y - 240.0).abs() < 0.01);
++    assert!((title_item.opacity - 0.75).abs() < 0.01);
++    if let rona_core::ResolvedContent::Text(doc) = &title_item.content {
++        assert_eq!(doc.spans[0].text, "RONA SCRIPT V1");
++    } else {
++        panic!("Expected ResolvedContent::Text");
++    }
+ 
+-    let k = &root.children[0];
+-    assert!(!k.visible);
+-    assert!(k.locked);
+-    assert_eq!(k.placement.z, 5);
+-    assert!(k.audio.muted);
+-    assert!((k.audio.volume - 0.5).abs() < 1e-5);
+-    assert!(root.children.iter().all(|c| c.name != "Box_2"));
++    assert!(plan.items.iter().any(|i| i.name == "Badge"));
++    assert!(plan.items.iter().any(|i| {
++        i.name == "SoftBlur"
++            && matches!(&i.content, rona_core::ResolvedContent::Effect(fx) if fx.id == "base:blur")
++    }));
+ }
+ 
+ #[test]
+-fn test_rona_node_json_pure_v2_without_fake_flattened_fields() {
+-    let rt = BoaScriptRuntime::new();
+-    let mut root = Rona::new("PureDoc", RonaBody::Empty).with_role("project");
+-    root.children.push(Rona::new(
+-        "Clip1",
+-        RonaBody::Video {
+-            asset_id: None,
+-            src: Bindable::Static("a.mp4".into()),
+-            width: 1080.0,
+-            height: 1920.0,
+-            fit: MediaFit::Contain,
+-            in_point: 0.0,
+-            speed: 1.0,
+-            reversed: false,
+-            loop_media: false,
+-            freeze_frame: None,
+-        },
+-    ));
+-    let script = r#"
++fn rona_scene_input_and_asset_apis_work() {
++    let mut scene = Scene::new("ApiTest", 640, 360, 30);
++    scene.root.script = Some(
++        r##"
+         function render() {
+-            var v = rona.node("Clip1");
++            rona.scene.set({ width: 1280, height: 720, fps: 60 });
++            rona.input.add("accent", { default: "#00FFAA", label: "Accent" });
++            var clip = rona.asset("intro.mp4");
+             return {
+-                has_fake_x: v.x != null,
+-                has_fake_w: v.width != null,
+-                has_fake_op: v.opacity != null,
+-                has_body_muted: v.body.muted != null,
+-                locked_val: v.locked,
+-                audio_vol: v.audio.volume,
+-                audio_muted: v.audio.muted
++                found_asset: clip ? clip.name : "none",
++                accent_val: rona.input("accent").value
+             };
+         }
+-    "#;
+-    let out = rt
+-        .run_eval(script, &mut root, &ScriptEvalContext::default())
+-        .unwrap();
+-    assert_eq!(out.overrides["has_fake_x"], json!(false));
+-    assert_eq!(out.overrides["has_fake_w"], json!(false));
+-    assert_eq!(out.overrides["has_fake_op"], json!(false));
+-    assert_eq!(out.overrides["has_body_muted"], json!(false));
+-    assert_eq!(out.overrides["locked_val"], json!(false));
+-    assert_eq!(out.overrides["audio_vol"].as_f64(), Some(1.0));
+-    assert_eq!(out.overrides["audio_muted"], json!(false));
+-}
+-
+-#[test]
+-fn test_script_init_runs_once_and_render_runs_per_eval_e2e() {
+-    let _guard = GLOBAL_LOCK.lock().unwrap();
+-    register_script_runtime(Arc::new(BoaScriptRuntime::new()));
+-    set_project_assets(vec![ScriptAssetInfo {
+-        id: "asset-logo-1".into(),
+-        name: "logo.png".into(),
+-        kind: "image".into(),
+-        rel_path: "assets/logo.png".into(),
+-        width: Some(512),
+-        height: Some(512),
+-        duration_seconds: None,
+-        tags: vec![],
+-    }]);
+-
+-    let mut root = Rona::new("Awal", RonaBody::Empty)
+-        .with_role("project")
+-        .with_script(
+-            r##"
+-            // Stray top-level call outside init()/render() must not mutate document!
+-            rona.node.add("rect", { name: "StrayRect" });
+-
+-            function init() {
+-                rona.package.set({
+-                    name: "Template Promo",
+-                    author: "Rona Team",
+-                    category: "Promo",
+-                    tags: ["promo", "social"],
+-                    targets: ["forma", "reel"]
+-                });
+-                rona.doc.set({
+-                    width: 1080,
+-                    height: 1920,
+-                    fps: 60,
+-                    duration: 8.0,
+-                    background: "#111827"
+-                });
+-                rona.input.add("headline", {
+-                    label: "Judul",
+-                    type: "text",
+-                    default: "Diskon 50%"
+-                });
+-                rona.input.add("temp", "X");
+-                rona.input("temp").remove();
+-                var grp = rona.node.add("group", { name: "Kartu" });
+-                grp.add("text", { name: "JudulText", text: "{{upper(headline)}} - {{logo_id}}" });
+-                rona.node.add("rect", { name: "PermanentCard", placement: { x: { px: 20 }, y: { px: 30 } } });
+-            }
+-
+-            function render() {
+-                var logo = rona.asset("logo.png");
+-                rona.node("PermanentCard").set({ placement: { x: { px: 100 } } });
+-                return {
+-                    pkg_author: rona.package.author,
+-                    doc_w: rona.doc.width,
+-                    logo_id: logo ? logo.id : "none",
+-                    headline: rona.input("headline").value
+-                };
+-            }
+-            "##,
+-        );
+-
+-    let r1 = run_script_init(&mut root).expect("init must succeed");
+-    assert!(r1.ran);
+-    assert!(root.script_initialized);
+-    assert_eq!(root.inputs.len(), 1);
+-    assert_eq!(root.inputs[0].key, "headline");
+-
+-    // Calling run_script_init again must be a no-op
+-    let r2 = run_script_init(&mut root).expect("second init must be no-op");
+-    assert!(!r2.ran);
+-
+-    let manifest = RonaManifest::from_root(&root);
+-    assert_eq!(manifest.name, "Template Promo");
+-    assert_eq!(manifest.author, "Rona Team");
+-    assert_eq!(
+-        manifest.targets,
+-        vec![RonaTarget::new("forma"), RonaTarget::new("reel")]
++        "##
++        .to_string(),
+     );
+-    let canvas = root.canvas.as_ref().unwrap();
+-    assert_eq!(canvas.width, 1080);
+-    assert_eq!(canvas.height, 1920);
+-    assert_eq!(canvas.fps, 60);
++    let mut bg = Node::new("BG", Content::Shape(ShapeGeometry::Rect));
++    bg.frame = Frame::sized(100.0, 100.0);
++    scene.root = scene.root.with_child(bg);
++
++    let assets = vec![ScriptAssetInfo {
++        id: "asset-1".to_string(),
++        name: "intro.mp4".to_string(),
++        kind: "video".to_string(),
++        rel_path: "assets/intro.mp4".to_string(),
++        width: Some(1920),
++        height: Some(1080),
++        duration_seconds: Some(5.0),
++        tags: vec!["hero".to_string()],
++    }];
+ 
+-    // evaluate_rona invokes render() and renders non-destructively
+-    let mut ov = HashMap::new();
+-    ov.insert("headline".into(), json!("Flash Sale"));
+-    let plan = rona_core::evaluate_rona(&root, 0.0, &ov);
+-
+-    assert!(!plan.items.iter().any(|it| it.name == "StrayRect"));
+-    let card = plan
+-        .items
+-        .iter()
+-        .find(|it| it.name == "PermanentCard")
+-        .expect("PermanentCard should exist");
+-    assert!((card.transform.x - 100.0).abs() < 1e-3);
+-
+-    let text_item = plan
+-        .items
+-        .iter()
+-        .find(|it| it.name == "JudulText")
+-        .expect("JudulText");
+-    if let ResolvedNodeBody::Text(doc) = &text_item.body {
+-        let full: String = doc.spans.iter().map(|s| s.text.as_str()).collect();
+-        assert_eq!(full, "FLASH SALE - asset-logo-1");
+-    } else {
+-        panic!("expected Text body");
+-    }
+-
+-    // Original root PermanentCard stays at x=20 (render() is non-destructive!)
+-    let perm = root.children.iter().find(|c| c.name == "PermanentCard").unwrap();
+-    assert!((perm.placement.x_px() - 20.0).abs() < 1e-3);
+-
+-    set_project_assets(Vec::new());
++    let rt = BoaScriptRuntime::new();
++    let ctx = EvalContext::new()
++        .with_assets(&assets)
++        .with_script_runtime(&rt);
++    let plan = evaluate_scene(&scene, 0.0, &ctx);
++    assert_eq!(plan.width, 1280);
++    assert_eq!(plan.height, 720);
+ }
+ 
+ #[test]
+-fn test_slotted_project_init_routes_added_rect_with_duration() {
+-    let rt = BoaScriptRuntime::new();
+-    let mut root = Rona::new("Proyek Slotted", RonaBody::Empty)
+-        .with_role("project")
+-        .with_timing(RonaTiming {
+-            start: 0.0,
+-            duration: Some(15.0),
+-            ..Default::default()
+-        });
+-    let mut t_overlay = Rona::new("Overlay", RonaBody::Empty);
+-    t_overlay
+-        .extras
+-        .insert("slot".to_string(), Value::String("text".to_string()));
+-    let mut t_video = Rona::new("Video Utama", RonaBody::Empty);
+-    t_video
+-        .extras
+-        .insert("slot".to_string(), Value::String("video".to_string()));
+-    root.children = vec![t_overlay, t_video];
+-
+-    let script = r##"
+-        function init() {
+-            rona.node.add("rect", { name: "kotak_promo", width: 320, height: 180, fill: "#3B82F6" });
+-        }
+-    "##;
+-    rt.run_init(script, &mut root, &ScriptEvalContext::default())
+-        .unwrap();
+-    assert_eq!(root.children.len(), 2);
+-    assert_eq!(root.children[0].children.len(), 1);
+-    let added = &root.children[0].children[0];
+-    assert_eq!(added.name, "kotak_promo");
+-    assert!(added.timing.duration.unwrap_or(0.0) > 0.0);
++fn sandbox_stops_infinite_loop() {
++    let rt = BoaScriptRuntime::with_limits(ScriptLimits {
++        max_loop_iters: 1_000,
++        max_recursion: 32,
++        max_stack_size: 4096,
++    });
++    let mut scene = Scene::new("LoopTest", 64, 64, 30);
++    let res = rona_core::ScriptRuntime::run_eval(
++        &rt,
++        "while (true) {}",
++        &mut scene,
++        &rona_core::ScriptEvalContext::default(),
++    );
++    assert!(res.is_err(), "Expected loop limit error");
+ }

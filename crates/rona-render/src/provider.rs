@@ -1,9 +1,8 @@
-use rona_core::{MediaFit, RenderItem, RenderPlan, RonaPackage};
+use rona_core::{MediaFit, Package, RenderPlan};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use uuid::Uuid;
-use vello::kurbo::Affine;
 
 /// Input for one side of a GPU-resident transition (clip A or clip B).
 /// Supports raw RGBA frames or full sub-`RenderPlan` trees rendered directly into VRAM
@@ -83,28 +82,6 @@ pub trait FrameProvider {
     }
 }
 
-/// Extension trait for rendering `RonaBody::Custom` nodes on GPU and SVG backends.
-pub trait CustomNodeRenderer {
-    fn render_gpu(
-        &self,
-        _scene: &mut vello::Scene,
-        _transform: Affine,
-        _item: &RenderItem,
-        _kind: &str,
-        _data: &HashMap<String, rona_core::serde_json::Value>,
-    ) {
-    }
-
-    fn render_svg(
-        &self,
-        _item: &RenderItem,
-        _kind: &str,
-        _data: &HashMap<String, rona_core::serde_json::Value>,
-    ) -> Option<String> {
-        None
-    }
-}
-
 /// Layered zero-clone lookup for bundled `.rona` binary assets (supports nested `ComponentRef` overlays).
 #[derive(Clone, Copy)]
 struct BundledOverlay<'a> {
@@ -132,11 +109,10 @@ impl<'a> BundledOverlay<'a> {
 /// Eliminates per-frame `HashMap::clone()` of bundled assets and supports nested `ComponentRef` overlays.
 #[derive(Clone, Copy)]
 pub struct AssetStore<'a> {
-    pub elements: &'a [RonaPackage],
+    pub elements: &'a [Package],
     pub asset_paths: Option<&'a HashMap<Uuid, PathBuf>>,
     bundled: Option<BundledOverlay<'a>>,
     pub custom_fonts: &'a [&'a [u8]],
-    pub custom_renderer: Option<&'a dyn CustomNodeRenderer>,
 }
 
 impl<'a> Default for AssetStore<'a> {
@@ -152,11 +128,10 @@ impl<'a> AssetStore<'a> {
             asset_paths: None,
             bundled: None,
             custom_fonts: &[],
-            custom_renderer: None,
         }
     }
 
-    pub const fn with_elements(mut self, elements: &'a [RonaPackage]) -> Self {
+    pub const fn with_elements(mut self, elements: &'a [Package]) -> Self {
         self.elements = elements;
         self
     }
@@ -179,15 +154,8 @@ impl<'a> AssetStore<'a> {
         self
     }
 
-    pub const fn with_custom_renderer(
-        mut self,
-        custom_renderer: &'a dyn CustomNodeRenderer,
-    ) -> Self {
-        self.custom_renderer = Some(custom_renderer);
-        self
-    }
-
     /// Creates a zero-clone child `AssetStore` that overlays `extra_bundled` on top of `self`.
+    #[cfg(test)]
     pub(crate) fn with_bundled_overlay(&'a self, extra_bundled: &'a HashMap<String, Vec<u8>>) -> Self {
         if extra_bundled.is_empty() {
             return *self;
@@ -200,7 +168,6 @@ impl<'a> AssetStore<'a> {
                 parent: self.bundled.as_ref(),
             }),
             custom_fonts: self.custom_fonts,
-            custom_renderer: self.custom_renderer,
         }
     }
 
@@ -212,7 +179,7 @@ impl<'a> AssetStore<'a> {
         self.bundled.as_ref().and_then(|o| o.get(rel_path))
     }
 
-    pub fn find_element(&self, target_id: Uuid) -> Option<&'a RonaPackage> {
+    pub fn find_element(&self, target_id: Uuid) -> Option<&'a Package> {
         self.elements.iter().find(|e| e.manifest.id == target_id)
     }
 }

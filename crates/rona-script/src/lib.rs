@@ -1,4 +1,4 @@
-//! Runtime skrip ECMAScript (`boa_engine`) untuk ekosistem Rona.
+//! Runtime skrip ECMAScript (`boa_engine`) untuk ekosistem Rona Schema v1.
 //!
 //! Mengimplementasikan [`rona_core::ScriptRuntime`] menggunakan Boa 0.20 tanpa
 //! menambah dependensi engine JS ke `rona-core`.
@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 use boa_engine::property::Attribute;
 use boa_engine::{js_string, Context, JsValue, Source};
-use rona_core::{Rona, ScriptEvalContext, ScriptRuntime, ScriptRuntimeOutput};
+use rona_core::{Scene, ScriptEvalContext, ScriptRuntime, ScriptRuntimeOutput};
 use serde_json::Value;
 
 use helpers::{js_to_json, json_to_js, register_helpers};
@@ -65,9 +65,8 @@ impl BoaScriptRuntime {
     fn execute_phase(
         &self,
         source: &str,
-        root: &mut Rona,
+        scene: &mut Scene,
         eval_ctx: &ScriptEvalContext,
-        is_init: bool,
         allow_top_level_mutations: bool,
     ) -> Result<(ScriptRuntimeOutput, Value), String> {
         let mut boa_ctx = Context::default();
@@ -79,10 +78,7 @@ impl BoaScriptRuntime {
         let duration = if eval_ctx.duration > 0.0 {
             eval_ctx.duration
         } else {
-            root.timing
-                .duration
-                .or_else(|| root.effective_duration())
-                .unwrap_or(0.0)
+            scene.effective_duration().unwrap_or(0.0)
         };
         let progress = if duration > 0.0 {
             (eval_ctx.time / duration).clamp(0.0, 1.0)
@@ -91,13 +87,11 @@ impl BoaScriptRuntime {
         };
 
         let bridge = Rc::new(RefCell::new(BridgeState {
-            root: root.clone(),
+            scene: scene.clone(),
             eval_ctx: eval_ctx.clone(),
-            _is_init: is_init,
             mutations_enabled: allow_top_level_mutations,
             overrides: HashMap::new(),
             logs: Vec::new(),
-            inputs_registered: 0,
             mutations_applied: 0,
         }));
 
@@ -127,19 +121,19 @@ impl BoaScriptRuntime {
         boa_ctx
             .register_global_property(
                 js_string!("width"),
-                f64::from(eval_ctx.canvas_width),
+                f64::from(eval_ctx.scene_width),
                 Attribute::all(),
             )
             .map_err(|e| e.to_string())?;
         boa_ctx
             .register_global_property(
                 js_string!("height"),
-                f64::from(eval_ctx.canvas_height),
+                f64::from(eval_ctx.scene_height),
                 Attribute::all(),
             )
             .map_err(|e| e.to_string())?;
 
-        for inp in &root.inputs {
+        for inp in &scene.inputs {
             let v = eval_ctx
                 .inputs
                 .get(&inp.key)
@@ -171,17 +165,16 @@ impl BoaScriptRuntime {
             .map_err(|e| format!("ECMAScript error: {e}"))?;
 
         let global = boa_ctx.global_object();
-        let entry_name = if is_init { "init" } else { "render" };
-        let entry_val = global
-            .get(js_string!(entry_name), &mut boa_ctx)
-            .map_err(|e| format!("Lookup {entry_name} error: {e}"))?;
+        let render_val = global
+            .get(js_string!("render"), &mut boa_ctx)
+            .map_err(|e| format!("Lookup render error: {e}"))?;
 
         let mut ret_val = last_val;
-        if let Some(entry_fn) = entry_val.as_callable() {
+        if let Some(render_fn) = render_val.as_callable() {
             bridge.borrow_mut().mutations_enabled = true;
-            ret_val = entry_fn
+            ret_val = render_fn
                 .call(&JsValue::undefined(), &[], &mut boa_ctx)
-                .map_err(|e| format!("{entry_name}() error: {e}"))?;
+                .map_err(|e| format!("render() error: {e}"))?;
         }
 
         let json_ret = js_to_json(&ret_val, &mut boa_ctx).unwrap_or(Value::Null);
@@ -214,10 +207,9 @@ impl BoaScriptRuntime {
         }
 
         let state = bridge.borrow();
-        *root = state.root.clone();
+        *scene = state.scene.clone();
         let out = ScriptRuntimeOutput {
             overrides: state.overrides.clone(),
-            inputs_registered: state.inputs_registered,
             mutations_applied: state.mutations_applied,
             logs: state.logs.clone(),
         };
@@ -230,23 +222,13 @@ impl ScriptRuntime for BoaScriptRuntime {
         "boa-ecmascript"
     }
 
-    fn run_init(
-        &self,
-        source: &str,
-        root: &mut Rona,
-        ctx: &ScriptEvalContext,
-    ) -> Result<ScriptRuntimeOutput, String> {
-        let (out, _) = self.execute_phase(source, root, ctx, true, false)?;
-        Ok(out)
-    }
-
     fn run_eval(
         &self,
         source: &str,
-        root: &mut Rona,
+        scene: &mut Scene,
         ctx: &ScriptEvalContext,
     ) -> Result<ScriptRuntimeOutput, String> {
-        let (out, _) = self.execute_phase(source, root, ctx, false, false)?;
+        let (out, _) = self.execute_phase(source, scene, ctx, true)?;
         Ok(out)
     }
 }
@@ -256,34 +238,34 @@ pub fn eval_script(
     source: &str,
     inputs: &HashMap<String, Value>,
 ) -> Result<ScriptRuntimeOutput, String> {
-    let mut root = Rona::new("ScriptScratch", rona_core::RonaBody::Empty);
+    let mut scene = Scene::new("ScriptScratch", 1080, 1920, 30);
     let ctx = ScriptEvalContext {
         time: 0.0,
         duration: 0.0,
-        canvas_width: 1080,
-        canvas_height: 1920,
+        scene_width: 1080,
+        scene_height: 1920,
         fps: 30,
         inputs: inputs.clone(),
         assets: Vec::new(),
     };
     let rt = BoaScriptRuntime::new();
-    let (out, _) = rt.execute_phase(source, &mut root, &ctx, false, true)?;
+    let (out, _) = rt.execute_phase(source, &mut scene, &ctx, true)?;
     Ok(out)
 }
 
 /// Evaluasi ekspresi tunggal ECMAScript dan kembalikan nilainya sebagai `serde_json::Value`.
 pub fn eval_expr(expr: &str, inputs: &HashMap<String, Value>) -> Result<Value, String> {
-    let mut root = Rona::new("ExprScratch", rona_core::RonaBody::Empty);
+    let mut scene = Scene::new("ExprScratch", 1080, 1920, 30);
     let ctx = ScriptEvalContext {
         time: 0.0,
         duration: 0.0,
-        canvas_width: 1080,
-        canvas_height: 1920,
+        scene_width: 1080,
+        scene_height: 1920,
         fps: 30,
         inputs: inputs.clone(),
         assets: Vec::new(),
     };
     let rt = BoaScriptRuntime::new();
-    let (_, val) = rt.execute_phase(expr, &mut root, &ctx, false, true)?;
+    let (_, val) = rt.execute_phase(expr, &mut scene, &ctx, true)?;
     Ok(val)
 }

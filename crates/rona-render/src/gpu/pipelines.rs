@@ -790,6 +790,56 @@ pub(crate) fn compile_custom_pipeline(
 }
 
 /// Validates WGSL compute shader structure (and optionally compiles on `device` inside a validation error scope).
+/// Returns `true` when a custom WGSL shader declares the zero-copy texture contract:
+/// `@binding(0) texture_2d<f32>` + `@binding(1) texture_storage_2d<rgba8unorm, write>`
+/// + `@binding(2) var<uniform> params: vec4<f32>` (optional `@binding(3) extra`).
+pub(crate) fn is_texture_wgsl(wgsl_source: &str) -> bool {
+    wgsl_source.contains("texture_2d<f32>") && wgsl_source.contains("texture_storage_2d")
+}
+
+pub(crate) fn compile_custom_texture_pipeline(
+    device: &wgpu::Device,
+    cache: &mut PipelineLruCache,
+    wgsl_source: &str,
+    has_extra_binding: bool,
+) -> Arc<(wgpu::BindGroupLayout, wgpu::ComputePipeline)> {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    wgsl_source.hash(&mut hasher);
+    // Bit 4 distinguishes zero-copy texture pipelines from legacy storage-buffer pipelines.
+    let binding_flags = (1u8 << 4) | u8::from(has_extra_binding);
+    let key = PipelineKey {
+        source_hash: hasher.finish(),
+        source_len: wgsl_source.len(),
+        binding_flags,
+    };
+    if let Some(entry) = cache.get(key) {
+        return entry;
+    }
+
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("rona_custom_tex_wgsl"),
+        source: wgpu::ShaderSource::Wgsl(wgsl_source.into()),
+    });
+
+    let mut entries = vec![
+        tex_2d_entry(0, false),
+        storage_tex_entry(1, wgpu::TextureFormat::Rgba8Unorm),
+        uniform_entry(2, false),
+    ];
+    if has_extra_binding {
+        entries.push(uniform_entry(3, false));
+    }
+    let pair = Arc::new(finish_compute_pipe(
+        device,
+        "rona_custom_tex_wgsl_pipe",
+        &module,
+        "main",
+        &entries,
+    ));
+    cache.insert(key, Arc::clone(&pair));
+    pair
+}
+
 pub(crate) fn validate_wgsl_source(source: &str, device: Option<&wgpu::Device>) -> Result<(), String> {
     let trimmed = source.trim();
     if trimmed.is_empty() {

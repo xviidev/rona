@@ -1,68 +1,22 @@
-//! `rona-core` — Model dokumen universal, skema paket `.rona`, validator, mesin skrip,
-//! dan evaluator deterministik (`evaluate_rona` -> `RenderPlan`) yang 100% murni & netral-aplikasi.
+//! `rona-core` — Microkernel dokumen `Scene` & pohon universal `Node` (Schema v1),
+//! paket `.rona`, validator, dan evaluator deterministik *stateless* (`evaluate_scene` -> `RenderPlan`).
 //!
-//! Tidak bergantung pada GPU, FFmpeg, UI framework, maupun asumsi aplikasi/tool tertentu.
+//! 100% murni, tanpa global state, tanpa kosakata tool/aplikasi, dan tanpa dependensi GPU/UI/FFmpeg.
 
 pub mod anim;
-pub mod helpers;
-pub mod node;
+pub mod content;
 pub mod ops;
 pub mod package;
 pub mod prelude;
 pub mod primitives;
 pub mod render;
+pub mod scene;
 pub mod script_runtime;
 pub mod style;
-pub mod tree;
 pub mod validate;
 
-pub use anim::{
-    apply_easing, eval_animation, eval_keyframes, eval_speed_at, has_speed_ramp,
-    integrate_speed_curve, resolve_loop_time, AnimProp, AnimValue, EasingKind, EvalTransform,
-    Keyframe, AnimationPresets, LoopMode, LoopSpec, MotionPreset, MotionPresetKind, RonaAnimation, SpeedRampPreset,
-};
-pub use helpers::{
-    build_caption_clips_from_words, group_local_bounds, new_circle_layer, new_element_layer,
-    new_image_layer, new_page, new_polygon_layer, new_rect_layer, new_text_layer, node_bounds,
-    node_fill_hex, node_stroke, page_spec, set_node_fill_hex, set_node_stroke, CaptionStyle,
-    WordTimestamp,
-};
-pub use node::{
-    has_rich_text_markup, parse_rich_text_markup, text_doc_to_markup, FillRule, MediaFit,
-    RonaBody, ShapeGeometry, ShaderRequirement, ShaderSource, ShaderUniform, SpanActiveStyle, SpanTiming,
-    TextAlign, TextBackground, TextBackgroundMode, TextDoc, TextOverflow, TextSpan, TextTransform,
-    TransitionKind, VerticalAlign,
-};
-pub use primitives::{CornerSpec, Edges, FlexAlign, FlexItem, Length, PositionMode, SizeSpec, Vec2};
-pub use package::{
-    default_elements_dir, default_rona_dir, default_templates_dir, load_rona, load_rona_bytes,
-    migrate_rona_value, save_rona, save_rona_bytes, scan_rona_dir, RonaManifest, RonaPackage,
-    RonaTarget, CURRENT_SCHEMA_VERSION, RONA_EXTENSION,
-};
-pub use render::{
-    evaluate_batch, evaluate_rona, evaluate_rona_with_context, evaluate_rona_with_duration,
-    evaluate_rona_with_input_defs, evaluate_rona_with_packages, expand_text_span_templates,
-    interpolate_template, resolve_rona_script_state, resolve_rona_script_tree, AudioMixItem,
-    Rect2D, RenderItem, RenderPlan, ResolvedCanvasBackground, ResolvedMask, ResolvedNodeBody, ResolvedShapeGeometry,
-    ResolvedTextDoc, ResolvedTextSpan, ScriptTransformLocks,
-};
-pub use script_runtime::{
-    active_script_runtime, clear_script_runtime, get_project_assets, register_script_runtime,
-    run_script_init, run_script_init_force, set_project_assets, ScriptAssetInfo, ScriptEvalContext,
-    ScriptInitResult, ScriptRuntime, ScriptRuntimeOutput,
-};
+pub use crate::prelude::*;
 pub use serde_json;
-pub use style::{
-    format_rgba_hex, lerp_hex_color, parse_hex_rgba, AudioEq, Bindable, BlendMode, ColorAdjust,
-    DashSpec, ShadowSpec, FilterEffect, GradientStop, InputDef, InputKind, LineCap,
-    LineJoin, MaskCombineMode, MaskKind, MaskSpec, Paint, RichTextFeatures, RonaStyle,
-    StrokeAlign, StrokeSpec,
-};
-pub use tree::{
-    CanvasBackground, CanvasSpec, FontSpec, LayoutAlign, LayoutDirection, LayoutMode, LayoutJustify,
-    LayoutSpec, RepeatSpec, Rona, AudioFade, RonaAudio, RonaPlacement, RonaTiming,
-};
-pub use validate::{ValidationCode, ValidationIssue, ValidationSeverity};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -90,13 +44,12 @@ pub enum AssetKind {
     Font,
 }
 
-/// Deskriptor aset media terbundel di dalam paket `.rona` untuk aplikasi gambar maupun video apa pun.
+/// Deskriptor aset media terbundel di dalam paket `.rona`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SharedAsset {
     pub id: Uuid,
     pub name: String,
     pub kind: AssetKind,
-    /// Path relatif di dalam arsip `.rona`, misalnya `assets/8f3b2a.mp4`.
     pub rel_path: String,
     pub width: Option<u32>,
     pub height: Option<u32>,

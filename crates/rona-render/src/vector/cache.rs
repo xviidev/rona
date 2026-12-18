@@ -1,4 +1,4 @@
-use rona_core::{BlendMode, MediaFit, RonaPackage};
+use rona_core::{BlendMode, MediaFit};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::Arc;
@@ -128,8 +128,6 @@ impl<V: Clone> LruCache<V> {
 ///
 /// Transient video frames NEVER enter `static_rgba_blobs`, keeping static images/elements hot.
 pub(crate) struct VectorCache {
-    #[cfg(not(target_arch = "wasm32"))]
-    rona_pkgs: LruCache<(Instant, Option<SystemTime>, Arc<RonaPackage>)>,
     static_rgba_blobs: LruCache<Blob<u8>>,
     font_blobs: LruCache<Blob<u8>>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -150,8 +148,6 @@ impl VectorCache {
             (((m * 1024 * 1024) as f64 * scale) as usize / MOBILE_CACHE_DIVISOR).max(4 * 1024 * 1024)
         };
         Self {
-            #[cfg(not(target_arch = "wasm32"))]
-            rona_pkgs: LruCache::new(64, mb(128)),
             static_rgba_blobs: LruCache::new(64, mb(256)),
             font_blobs: LruCache::new(128, mb(64)),
             #[cfg(not(target_arch = "wasm32"))]
@@ -163,8 +159,6 @@ impl VectorCache {
     }
 
     pub(crate) fn clear(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
-        self.rona_pkgs.clear();
         self.static_rgba_blobs.clear();
         self.font_blobs.clear();
         #[cfg(not(target_arch = "wasm32"))]
@@ -172,50 +166,6 @@ impl VectorCache {
         self.bytes_images.clear();
         self.resized_images.clear();
         self.svg_paths.clear();
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn load_rona(&mut self, _path: &Path) -> Option<Arc<RonaPackage>> {
-        None
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn load_rona(&mut self, path: &Path) -> Option<Arc<RonaPackage>> {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        path.hash(&mut h);
-        let key = h.finish();
-        let now = Instant::now();
-        if let Some((checked_at, cached_mtime, pkg)) = self.rona_pkgs.get(key) {
-            if now.duration_since(checked_at) < Duration::from_secs(2) {
-                return Some(pkg);
-            }
-            let mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
-            if cached_mtime == mtime {
-                let bytes = pkg
-                    .assets
-                    .values()
-                    .map(|v| v.len())
-                    .sum::<usize>()
-                    .saturating_add(4096);
-                self.rona_pkgs
-                    .insert(key, bytes, (now, cached_mtime, Arc::clone(&pkg)));
-                return Some(pkg);
-            }
-        }
-        let mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
-        if !path.exists() {
-            return None;
-        }
-        let pkg = Arc::new(rona_core::load_rona(path).ok()?);
-        let bytes = pkg
-            .assets
-            .values()
-            .map(|v| v.len())
-            .sum::<usize>()
-            .saturating_add(4096);
-        self.rona_pkgs
-            .insert(key, bytes, (now, mtime, Arc::clone(&pkg)));
-        Some(pkg)
     }
 
     pub(crate) fn cached_static_rgba_blob(&mut self, rgba: Arc<Vec<u8>>) -> Blob<u8> {

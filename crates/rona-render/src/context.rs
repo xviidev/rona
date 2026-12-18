@@ -1,6 +1,7 @@
 use crate::gpu::GpuEngine;
 use crate::pipeline::{execute_render_plan, try_fused_nv12_export, BuiltFrame};
 use crate::provider::{AssetStore, FrameProvider};
+use crate::registry::EffectRegistry;
 use crate::target::{AsyncExportTicket, ExportFormat, RenderOutput, RenderTarget};
 use crate::text::fonts::{FontRegistry, TextLayoutMetrics, TextStyleSpec};
 use crate::text::layout::measure_text_doc_bounds;
@@ -102,6 +103,7 @@ impl From<String> for RenderError {
 /// Zero global `OnceLock` singletons — safe to run preview, export, Forma batch, and MCP concurrently.
 pub struct RenderContext {
     engine: GpuEngine,
+    registry: EffectRegistry,
     fonts: FontRegistry,
     cache: VectorCache,
     config: RenderConfig,
@@ -116,6 +118,7 @@ impl RenderContext {
         let cache = VectorCache::new(config.cache_budget_bytes);
         Ok(Self {
             engine,
+            registry: EffectRegistry::with_base(),
             fonts: FontRegistry::new(),
             cache,
             config,
@@ -131,6 +134,7 @@ impl RenderContext {
         let cache = VectorCache::new(config.cache_budget_bytes);
         Ok(Self {
             engine,
+            registry: EffectRegistry::with_base(),
             fonts: FontRegistry::new(),
             cache,
             config,
@@ -150,6 +154,7 @@ impl RenderContext {
         let cache = VectorCache::new(config.cache_budget_bytes);
         Ok(Self {
             engine,
+            registry: EffectRegistry::with_base(),
             fonts: FontRegistry::new(),
             cache,
             config,
@@ -170,6 +175,16 @@ impl RenderContext {
         self.config.doc_height = doc_h.max(1);
         self.config.out_width = out_w.max(1);
         self.config.out_height = out_h.max(1);
+    }
+
+    /// Returns the active `EffectRegistry` (`base:*` and registered `vendor:*` effects/transitions).
+    pub fn registry(&self) -> &EffectRegistry {
+        &self.registry
+    }
+
+    /// Mutable access to register custom `vendor:*` effects/transitions or override `base:*` shaders.
+    pub fn registry_mut(&mut self) -> &mut EffectRegistry {
+        &mut self.registry
     }
 
     pub fn fonts(&self) -> &FontRegistry {
@@ -231,6 +246,7 @@ impl RenderContext {
             assets,
             frames,
             &self.engine,
+            &self.registry,
             &mut self.fonts,
             &mut self.cache,
             false,
@@ -299,6 +315,7 @@ impl RenderContext {
             assets,
             frames,
             &self.engine,
+            &self.registry,
             &mut self.fonts,
             &mut self.cache,
             true,
@@ -366,7 +383,6 @@ impl RenderContext {
             w,
             h,
             bg_hex,
-            assets,
             &mut frames_opt,
             &self.engine,
             format,
@@ -386,6 +402,7 @@ impl RenderContext {
             assets,
             frames_opt,
             &self.engine,
+            &self.registry,
             &mut self.fonts,
             &mut self.cache,
             false,
@@ -457,7 +474,6 @@ impl RenderContext {
                     self.config.doc_height.max(1),
                     self.config.background_hex.as_deref(),
                     assets.elements,
-                    assets.custom_renderer,
                     &mut self.fonts,
                 );
                 Ok(RenderOutput::Svg(svg))

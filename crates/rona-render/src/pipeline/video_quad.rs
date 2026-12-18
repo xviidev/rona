@@ -1,0 +1,162 @@
+//! GPU-accelerated video quad (NV12/RGBA affine PiP + SDF rounded corners + crop) compositing.
+
+use super::compositing::GpuAccumState;
+use crate::gpu::color::VideoQuadParams;
+use crate::gpu::GpuEngine;
+use crate::provider::{AssetStore, FrameProvider};
+use crate::registry::GpuEffectOp;
+use crate::text::fonts::FontRegistry;
+use crate::vector::cache::VectorCache;
+use crate::vector::shapes::{build_item_affine, effective_crop_bounds};
+use rona_core::RenderItem;
+use uuid::Uuid;
+use vello::kurbo::Affine;
+
+/// Builds `VideoQuadParams` matching `build_item_affine` + `effective_crop_bounds` + `corner_radius`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_build_video_quad_params(
+    item: &RenderItem,
+    doc_w: u32,
+    out_w: u32,
+    out_h: u32,
+    sx_scale: f32,
+    sy_scale: f32,
+    parent_tr: Option<Affine>,
+    assets: &AssetStore<'_>,
+    fonts: &mut FontRegistry,
+    cache: &mut VectorCache,
+) -> Option<(Uuid, u32, u32, rona_core::MediaFit, f64, VideoQuadParams)> {
+    let (aid, bw, bh, fit, media_time) = super::planner::gpu_video_quad_params(item)?;
+    let tr = if let Some(ptr) = parent_tr {
+        ptr * build_item_affine(
+            item,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            doc_w,
+            assets.elements,
+            fonts,
+            cache,
+        )
+    } else {
+        build_item_affine(
+            item,
+            out_w as f64 * 0.5,
+            out_h as f64 * 0.5,
+            sx_scale as f64,
+            sy_scale as f64,
+            doc_w,
+            assets.elements,
+            fonts,
+            cache,
+        )
+    };
+    let det = tr.determinant();
+    if !det.is_finite() || det.abs() < 1e-10 {
+        return None;
+    }
+    let inv = tr.inverse().as_coeffs();
+    if inv.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let (cl, cr, ct, cb) = effective_crop_bounds(item);
+    let base_w = (bw * sx_scale).round().max(1.0) as u32;
+    let base_h = (bh * sy_scale).round().max(1.0) as u32;
+    Some((
+        aid,
+        base_w,
+        base_h,
+        fit,
+        media_time,
+        VideoQuadParams {
+            inv_a: inv[0] as f32,
+            inv_b: inv[1] as f32,
+            inv_c: inv[2] as f32,
+            inv_d: inv[3] as f32,
+            inv_e: inv[4] as f32,
+            inv_f: inv[5] as f32,
+            lbw: bw,
+            lbh: bh,
+            crop: [cl as f32, cr as f32, ct as f32, cb as f32],
+            radii: item.style.corners.radius,
+        },
+    ))
+}
+
+/// Attempts to composite an unmasked Video item directly on GPU via `video_quad.wgsl`
+/// (from zero-copy `wgpu::TextureView` or NV12), bypassing Vello completely.
+/// Returns `Ok(true)` if rendered on GPU, or `Ok(false)` to fall back to Vello.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_composite_gpu_video_quad<'f>(
+    item: &RenderItem,
+    doc_w: u32,
+    out_w: u32,
+    out_h: u32,
+    sx_scale: f32,
+    sy_scale: f32,
+    parent_tr: Option<Affine>,
+    assets: &AssetStore<'_>,
+    frames: &mut Option<&mut (dyn FrameProvider + 'f)>,
+    engine: &GpuEngine,
+    fonts: &mut FontRegistry,
+    cache: &mut VectorCache,
+    filters: &[GpuEffectOp],
+    opacity: f32,
+    scene: &mut vello::Scene,
+    gpu_accum: &mut GpuAccumState<'_>,
+) -> Result<bool, String> {
+    if !item.masks.is_empty() {
+        return Ok(false);
+    }
+    let Some((aid, base_w, base_h, fit, media_time, quad)) = try_build_video_quad_params(
+        item, doc_w, out_w, out_h, sx_scale, sy_scale, parent_tr, assets, fonts, cache,
+    ) else {
+        return Ok(false);
+    };
+    let Some(fp) = frames.as_deref_mut() else {
+        return Ok(false);
+    };
+    if let Some((tex_view, src_w, src_h)) =
+        fp.sample_video_texture_fit(aid, media_time, base_w, base_h, fit)
+    {
+        gpu_accum.flush_scene(engine, scene, out_w, out_h)?;
+        engine.gpu_accum_composite_video_quad_texture(
+            &tex_view,
+            src_w,
+            src_h,
+            out_w,
+            out_h,
+            quad,
+            filters,
+            item.style.blend_mode,
+            opacity,
+        )?;
+        return Ok(true);
+    }
+    if base_w % 4 == 0 && base_h % 2 == 0 {
+        if let Some((nv12, bt709, tv_range)) =
+            fp.sample_video_frame_nv12_fit(aid, media_time, base_w, base_h, fit)
+        {
+            if nv12.len() >= (base_w as usize) * (base_h as usize) * 3 / 2 {
+                gpu_accum.flush_scene(engine, scene, out_w, out_h)?;
+                engine.gpu_accum_composite_video_quad_nv12(
+                    &nv12,
+                    base_w,
+                    base_h,
+                    bt709,
+                    tv_range,
+                    out_w,
+                    out_h,
+                    quad,
+                    filters,
+                    item.style.blend_mode,
+                    opacity,
+                )?;
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
