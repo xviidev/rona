@@ -17,7 +17,7 @@ use crate::vector::shapes::{
 };
 use rona_core::{
     evaluate_rona_with_duration, BlendMode, FillRule, FilterEffect, Paint, RenderItem, RenderPlan,
-    ResolvedNodeBody, RonaPackage, StrokeAlign, StrokeSpec,
+    ResolvedNodeBody, ResolvedShapeGeometry, RonaPackage, StrokeAlign, StrokeSpec,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -114,8 +114,7 @@ pub(crate) fn render_canvas_background<'f>(
                     width: dw as f32,
                     height: dh as f32,
                     fit: *fit,
-                    focal_point: [0.5, 0.5],
-                    corner_radius: [0.0; 4],
+                    focal: rona_core::Vec2::new(0.5, 0.5),
                 },
                 *blur,
                 *opacity,
@@ -267,8 +266,7 @@ pub(crate) fn render_canvas_background<'f>(
                     width: dw as f32,
                     height: dh as f32,
                     fit: rona_core::MediaFit::Cover,
-                    focal_point: [0.5, 0.5],
-                    corner_radius: [0.0; 4],
+                    focal: rona_core::Vec2::new(0.5, 0.5),
                 }),
                 _ => None,
             });
@@ -338,7 +336,7 @@ fn render_media_bg_item<'f>(
     #[allow(deprecated)]
     let synthetic = RenderItem {
         node_id: Uuid::nil(),
-        kind: rona_core::RonaKind::Element,
+        role: None,
         name: "__canvas_bg".to_string(),
         local_time: 0.0,
         duration: 0.0,
@@ -497,7 +495,7 @@ pub(crate) fn try_build_video_quad_params(
             lbw: bw,
             lbh: bh,
             crop: [cl as f32, cr as f32, ct as f32, cb as f32],
-            radii: item.style.corner_radius,
+            radii: item.style.corners.radius,
         },
     ))
 }
@@ -601,8 +599,7 @@ fn try_build_sdf_mask_desc(
     }
     let m_item = &resolved_mask.item;
     if !m_item.style.strokes.is_empty()
-        || !m_item.style.drop_shadows.is_empty()
-        || !m_item.style.inner_shadows.is_empty()
+        || !m_item.style.shadows.is_empty()
         || !m_item.masks.is_empty()
         || !m_item
             .filters
@@ -612,9 +609,12 @@ fn try_build_sdf_mask_desc(
         return None;
     }
 
-    let solid_fill_alpha = |fill: &Option<Paint>| -> Option<f32> {
-        match fill {
-            Some(Paint::Solid(hex)) => rona_core::parse_hex_rgba(hex).map(|c| c[3] as f32 / 255.0),
+    let solid_fill_alpha = |fills: &[rona_core::Bindable<Paint>]| -> Option<f32> {
+        match fills.first() {
+            Some(rona_core::Bindable::Static(Paint::Solid(hex)))
+            | Some(rona_core::Bindable::Input { fallback: Paint::Solid(hex), .. }) => {
+                rona_core::parse_hex_rgba(hex).map(|c| c[3] as f32 / 255.0)
+            }
             _ => None,
         }
     };
@@ -623,14 +623,11 @@ fn try_build_sdf_mask_desc(
     let is_cropped = cl > 0.001 || cr < 0.999 || ct > 0.001 || cb < 0.999;
 
     let (shape_kind, fill_a, shape_a, shape_b, verts, vert_count) = match &m_item.body {
-        ResolvedNodeBody::Rect {
+        ResolvedNodeBody::Shape(ResolvedShapeGeometry::Rect {
             width,
             height,
-            corner_radius,
-            fill,
-            ..
-        } => {
-            let fa = solid_fill_alpha(fill)?;
+        }) => {
+            let fa = solid_fill_alpha(&m_item.style.fills)?;
             let rw = *width as f64;
             let rh = *height as f64;
             let x0 = -0.5 * rw + cl * rw;
@@ -643,38 +640,36 @@ fn try_build_sdf_mask_desc(
             let cy = ((y0 + y1) * 0.5) as f32;
             let mut radii = [0.0_f32; 4];
             for i in 0..4 {
-                radii[i] = corner_radius[i].max(m_item.style.corner_radius[i]).max(0.0);
+                radii[i] = m_item.style.corners.radius[i].max(0.0);
             }
             (0u32, fa, [hw, hh, cx, cy], radii, [[0.0; 2]; 16], 0u32)
         }
-        ResolvedNodeBody::Circle { radius, fill, .. } => {
+        ResolvedNodeBody::Shape(ResolvedShapeGeometry::Circle { radius }) => {
             if is_cropped {
                 return None;
             }
-            let fa = solid_fill_alpha(fill)?;
+            let fa = solid_fill_alpha(&m_item.style.fills)?;
             (1u32, fa, [radius.max(0.0), 0.0, 0.0, 0.0], [0.0; 4], [[0.0; 2]; 16], 0u32)
         }
-        ResolvedNodeBody::Ellipse { rx, ry, fill, .. } => {
+        ResolvedNodeBody::Shape(ResolvedShapeGeometry::Ellipse { rx, ry }) => {
             if is_cropped {
                 return None;
             }
-            let fa = solid_fill_alpha(fill)?;
+            let fa = solid_fill_alpha(&m_item.style.fills)?;
             (2u32, fa, [rx.max(0.0), ry.max(0.0), 0.0, 0.0], [0.0; 4], [[0.0; 2]; 16], 0u32)
         }
-        ResolvedNodeBody::Polygon {
+        ResolvedNodeBody::Shape(ResolvedShapeGeometry::Polygon {
             sides,
             radius,
             inner_radius,
             corner_rounding,
-            fill,
-            ..
-        } => {
+        }) => {
             let count = (*sides).max(3) as usize;
             let total = if inner_radius.is_some() { count * 2 } else { count };
             if is_cropped || *corner_rounding > 0.01 || total < 3 || total > 16 {
                 return None;
             }
-            let fa = solid_fill_alpha(fill)?;
+            let fa = solid_fill_alpha(&m_item.style.fills)?;
             let mut v = [[0.0_f32; 2]; 16];
             for i in 0..total {
                 let r = if let Some(ir) = inner_radius {
@@ -775,7 +770,7 @@ pub(crate) fn try_composite_text_roi<'f>(
     };
     // Never route blurred text shadows through `draw_item_into_scene(..., None)`, which would
     // disable GPU Gaussian blur and render razor-sharp unblurred shadows.
-    let has_blurred_shadow = item.style.drop_shadows.iter().any(|sh| sh.blur > 0.5)
+    let has_blurred_shadow = item.style.shadows.iter().any(|sh| sh.blur > 0.5)
         || doc
             .spans
             .iter()
@@ -813,9 +808,10 @@ pub(crate) fn try_composite_text_roi<'f>(
         .max(doc.stroke.as_ref().map(|s| s.width).unwrap_or(0.0));
     let max_shadow = item
         .style
-        .drop_shadows
+        .shadows
         .iter()
-        .map(|sh| sh.blur * 3.0 + sh.offset_x.abs().max(sh.offset_y.abs()) + sh.spread.abs())
+        .filter(|sh| !sh.inset)
+        .map(|sh| sh.blur * 3.0 + sh.offset.x.abs().max(sh.offset.y.abs()) + sh.spread.abs())
         .fold(0.0_f32, f32::max);
     let max_span_scale = doc
         .spans
@@ -826,7 +822,7 @@ pub(crate) fn try_composite_text_roi<'f>(
     let bg_pad = doc
         .background
         .as_ref()
-        .map(|bg| bg.padding_x.max(bg.padding_y))
+        .map(|bg| bg.padding.x.max(bg.padding.y))
         .unwrap_or(0.0);
     let pad = (max_stroke * 2.0 + max_shadow + bg_pad + doc.font_size * (0.65 + (max_span_scale - 1.0) * 1.5)) as f64;
 
@@ -1295,12 +1291,10 @@ pub(crate) fn draw_item_into_scene<'f>(
             let scaled_feather = doc_feather * blur_scale;
 
             if scaled_feather > 0.5 {
-                if let ResolvedNodeBody::Rect {
+                if let ResolvedNodeBody::Shape(ResolvedShapeGeometry::Rect {
                     width: rw,
                     height: rh,
-                    corner_radius,
-                    ..
-                } = &resolved_mask.item.body
+                }) = &resolved_mask.item.body
                 {
                     let mask_tr = if let Some(ptr) = parent_tr {
                         ptr * build_item_affine(
@@ -1333,8 +1327,7 @@ pub(crate) fn draw_item_into_scene<'f>(
                         *rw as f64 * 0.5,
                         *rh as f64 * 0.5,
                     );
-                    let r = (corner_radius[0] as f64)
-                        .max(resolved_mask.item.style.corner_radius[0] as f64);
+                    let r = resolved_mask.item.style.corners.radius[0] as f64;
                     let alpha = (resolved_mask.item.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
                     scene.draw_blurred_rounded_rect(
                         mask_tr,
@@ -1411,7 +1404,7 @@ pub(crate) fn draw_item_into_scene<'f>(
             );
         // Standard pivot-sandwich: T(+cw/2, +ch/2) * R * Skew * S * Anchor * T(-cw/2, -ch/2)
         // for SVG Path sub-items whose coordinates live in [0..cw, 0..ch] component viewBox space.
-        if matches!(item.body, ResolvedNodeBody::Path { .. }) {
+        if matches!(item.body, ResolvedNodeBody::Shape(ResolvedShapeGeometry::Path { .. })) {
             base * Affine::translate((-(doc_w as f64) * 0.5, -(doc_h as f64) * 0.5))
         } else {
             base
@@ -1440,7 +1433,7 @@ pub(crate) fn draw_item_into_scene<'f>(
             eff_blend == BlendMode::Normal
                 && item.masks.is_empty()
                 && gpu_accum.is_some()
-                && (item.style.drop_shadows.iter().any(|sh| sh.blur > 0.5)
+                && (item.style.shadows.iter().any(|sh| sh.blur > 0.5)
                     || doc
                         .spans
                         .iter()
@@ -1488,7 +1481,7 @@ pub(crate) fn draw_item_into_scene<'f>(
             );
             scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, tr, &clip_rect);
         }
-        draw_drop_shadows_for_shape(scene, shape, tr, &item.style.drop_shadows, shadow_radius);
+        draw_drop_shadows_for_shape(scene, shape, tr, &item.style.shadows, shadow_radius);
         for st in body_stroke.into_iter().chain(item.style.strokes.iter()) {
             if st.align == StrokeAlign::Outside && st.width > 0.001 {
                 draw_stroke_with_width(scene, st, st.width * 2.0, tr, shape, bounds, 1.0);
@@ -1497,10 +1490,11 @@ pub(crate) fn draw_item_into_scene<'f>(
         if let Some(p) = body_fill {
             draw_paint_fill(scene, p, fill_rule, tr, shape, bounds, 1.0);
         }
-        for p in &item.style.fills {
+        for b in &item.style.fills {
+            let p = match b { rona_core::Bindable::Static(p) | rona_core::Bindable::Input { fallback: p, .. } => p };
             draw_paint_fill(scene, p, fill_rule, tr, shape, bounds, 1.0);
         }
-        draw_inner_shadows_for_shape(scene, shape, tr, &item.style.inner_shadows, bw, bh);
+        draw_inner_shadows_for_shape(scene, shape, tr, &item.style.shadows, bw, bh);
         for st in body_stroke.into_iter().chain(item.style.strokes.iter()) {
             if st.width <= 0.001 {
                 continue;
@@ -1521,20 +1515,13 @@ pub(crate) fn draw_item_into_scene<'f>(
     };
 
     match &item.body {
-        ResolvedNodeBody::Rect {
+        ResolvedNodeBody::Shape(ResolvedShapeGeometry::Rect {
             width,
             height,
-            corner_radius,
-            fill,
-            stroke,
-        } => {
+        }) => {
             let bw = *width as f64;
             let bh = *height as f64;
-            let effective_cr = if corner_radius.iter().any(|&v| v > 0.01) {
-                *corner_radius
-            } else {
-                item.style.corner_radius
-            };
+            let effective_cr = item.style.corners.radius;
             let shape = build_rounded_rect_path(bw, bh, effective_cr);
             let bounds = Rect::new(-bw * 0.5, -bh * 0.5, bw * 0.5, bh * 0.5);
             let avg_r = (effective_cr[0] + effective_cr[1] + effective_cr[2] + effective_cr[3])
@@ -1546,15 +1533,13 @@ pub(crate) fn draw_item_into_scene<'f>(
                 Fill::NonZero,
                 bounds,
                 avg_r,
-                fill.as_ref(),
-                stroke.as_ref(),
+                None,
+                None,
             );
         }
-        ResolvedNodeBody::Circle {
+        ResolvedNodeBody::Shape(ResolvedShapeGeometry::Circle {
             radius,
-            fill,
-            stroke,
-        } => {
+        }) => {
             let r = (*radius).max(0.0) as f64;
             let circle = kurbo::Circle::new(Point::ZERO, r).to_path(0.1);
             let bounds = Rect::new(-r, -r, r, r);
@@ -1564,16 +1549,14 @@ pub(crate) fn draw_item_into_scene<'f>(
                 Fill::NonZero,
                 bounds,
                 r,
-                fill.as_ref(),
-                stroke.as_ref(),
+                None,
+                None,
             );
         }
-        ResolvedNodeBody::Ellipse {
+        ResolvedNodeBody::Shape(ResolvedShapeGeometry::Ellipse {
             rx,
             ry,
-            fill,
-            stroke,
-        } => {
+        }) => {
             let erx = (*rx).max(0.0) as f64;
             let ery = (*ry).max(0.0) as f64;
             let ellipse = kurbo::Ellipse::new(Point::ZERO, (erx, ery), 0.0).to_path(0.1);
@@ -1584,18 +1567,16 @@ pub(crate) fn draw_item_into_scene<'f>(
                 Fill::NonZero,
                 bounds,
                 erx.min(ery),
-                fill.as_ref(),
-                stroke.as_ref(),
+                None,
+                None,
             );
         }
-        ResolvedNodeBody::Polygon {
+        ResolvedNodeBody::Shape(ResolvedShapeGeometry::Polygon {
             sides,
             radius,
             inner_radius,
             corner_rounding,
-            fill,
-            stroke,
-        } => {
+        }) => {
             let count = (*sides).max(3);
             let raw_pts: Vec<[f64; 2]> = if let Some(ir) = inner_radius {
                 let total = count * 2;
@@ -1626,19 +1607,14 @@ pub(crate) fn draw_item_into_scene<'f>(
                 Fill::NonZero,
                 bounds,
                 0.0,
-                fill.as_ref(),
-                stroke.as_ref(),
+                None,
+                None,
             );
         }
-        ResolvedNodeBody::Line {
-            x1,
-            y1,
-            x2,
-            y2,
-            stroke,
-        } => {
+        ResolvedNodeBody::Shape(ResolvedShapeGeometry::Line { from, to }) => {
+
             let line =
-                kurbo::Line::new((*x1 as f64, *y1 as f64), (*x2 as f64, *y2 as f64)).to_path(0.1);
+                kurbo::Line::new((from.x as f64, from.y as f64), (to.x as f64, to.y as f64)).to_path(0.1);
             let bb = line.bounding_box();
             let bounds = Rect::new(
                 bb.x0,
@@ -1653,18 +1629,16 @@ pub(crate) fn draw_item_into_scene<'f>(
                 bounds,
                 0.0,
                 None,
-                Some(stroke),
+                None,
             );
         }
-        ResolvedNodeBody::Path {
+        ResolvedNodeBody::Shape(ResolvedShapeGeometry::Path {
             d,
-            fill,
-            stroke,
             trim_start,
             trim_end,
             trim_offset,
             fill_rule,
-        } => {
+        }) => {
             if let Some(path) = cache.parse_svg_path(d) {
                 let bbox = path.bounding_box();
                 let bw = bbox.width().max(1.0);
@@ -1683,14 +1657,13 @@ pub(crate) fn draw_item_into_scene<'f>(
                     );
                     scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, tr, &clip_rect);
                 }
-                draw_drop_shadows_for_shape(scene, path.as_ref(), tr, &item.style.drop_shadows, 0.0);
-                if let Some(p) = fill.as_ref() {
+                draw_drop_shadows_for_shape(scene, path.as_ref(), tr, &item.style.shadows, 0.0);
+
+                for b in &item.style.fills {
+                    let p = match b { rona_core::Bindable::Static(p) | rona_core::Bindable::Input { fallback: p, .. } => p };
                     draw_paint_fill(scene, p, vello_rule, tr, path.as_ref(), bounds, 1.0);
                 }
-                for p in &item.style.fills {
-                    draw_paint_fill(scene, p, vello_rule, tr, path.as_ref(), bounds, 1.0);
-                }
-                if let Some(st) = stroke.as_ref() {
+                if let Some(st) = item.style.strokes.first() {
                     let is_trimmed = *trim_start > 0.001 || *trim_end < 0.999;
                     if is_trimmed {
                         let s = trim_start.clamp(0.0, 1.0) as f64;
@@ -1759,8 +1732,7 @@ pub(crate) fn draw_item_into_scene<'f>(
             width: bw,
             height: bh,
             fit,
-            focal_point,
-            corner_radius,
+            focal,
         } => {
             let cache_id = asset_id.unwrap_or_else(|| {
                 use std::hash::{Hash, Hasher};
@@ -1787,14 +1759,10 @@ pub(crate) fn draw_item_into_scene<'f>(
                 let base_w = (bw * sx_scale).round().max(1.0) as u32;
                 let base_h = (bh * sy_scale).round().max(1.0) as u32;
                 let resized =
-                    cache.fit_resize_rgba(cache_id, &img, base_w, base_h, *fit, *focal_point);
+                    cache.fit_resize_rgba(cache_id, &img, base_w, base_h, *fit, [focal.x, focal.y]);
                 let lbw = *bw as f64;
                 let lbh = *bh as f64;
-                let effective_cr = if corner_radius.iter().any(|&v| v > 0.01) {
-                    *corner_radius
-                } else {
-                    item.style.corner_radius
-                };
+                let effective_cr = item.style.corners.radius;
                 let clip_shape = if is_cropped {
                     build_rounded_rect_path_from_rect(
                         cropped_local_rect(lbw, lbh, item),
@@ -1807,7 +1775,7 @@ pub(crate) fn draw_item_into_scene<'f>(
                 let avg_r = (effective_cr[0] + effective_cr[1] + effective_cr[2] + effective_cr[3])
                     as f64
                     * 0.25;
-                draw_drop_shadows_for_shape(scene, &clip_shape, tr, &item.style.drop_shadows, avg_r);
+                draw_drop_shadows_for_shape(scene, &clip_shape, tr, &item.style.shadows, avg_r);
                 for st in &item.style.strokes {
                     if st.align == StrokeAlign::Outside && st.width > 0.001 {
                         draw_stroke_with_width(
@@ -1823,7 +1791,7 @@ pub(crate) fn draw_item_into_scene<'f>(
                 }
                 let clip_img = is_cropped
                     || effective_cr.iter().any(|&r| r > 0.01)
-                    || !item.style.inner_shadows.is_empty();
+                    || !item.style.shadows.is_empty();
                 if clip_img {
                     scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, tr, &clip_shape);
                 }
@@ -1839,12 +1807,12 @@ pub(crate) fn draw_item_into_scene<'f>(
                     img_tr,
                     1.0,
                 );
-                if !item.style.inner_shadows.is_empty() {
+                if !item.style.shadows.is_empty() {
                     draw_inner_shadows_for_shape(
                         scene,
                         &clip_shape,
                         tr,
-                        &item.style.inner_shadows,
+                        &item.style.shadows,
                         lbw,
                         lbh,
                     );
@@ -1901,26 +1869,26 @@ pub(crate) fn draw_item_into_scene<'f>(
                 {
                     let lbw = *bw as f64;
                     let lbh = *bh as f64;
-                    let has_cr = item.style.corner_radius.iter().any(|&v| v > 0.01);
+                    let has_cr = item.style.corners.radius.iter().any(|&v| v > 0.01);
                     let clip_shape = if is_cropped {
                         build_rounded_rect_path_from_rect(
                             cropped_local_rect(lbw, lbh, item),
-                            item.style.corner_radius,
+                            item.style.corners.radius,
                         )
                     } else {
-                        build_rounded_rect_path(lbw, lbh, item.style.corner_radius)
+                        build_rounded_rect_path(lbw, lbh, item.style.corners.radius)
                     };
                     let vid_bounds = Rect::new(-lbw * 0.5, -lbh * 0.5, lbw * 0.5, lbh * 0.5);
-                    let avg_r = (item.style.corner_radius[0]
-                        + item.style.corner_radius[1]
-                        + item.style.corner_radius[2]
-                        + item.style.corner_radius[3]) as f64
+                    let avg_r = (item.style.corners.radius[0]
+                        + item.style.corners.radius[1]
+                        + item.style.corners.radius[2]
+                        + item.style.corners.radius[3]) as f64
                         * 0.25;
                     draw_drop_shadows_for_shape(
                         scene,
                         &clip_shape,
                         tr,
-                        &item.style.drop_shadows,
+                        &item.style.shadows,
                         avg_r,
                     );
                     for st in &item.style.strokes {
@@ -1949,7 +1917,7 @@ pub(crate) fn draw_item_into_scene<'f>(
                         scene,
                         &clip_shape,
                         tr,
-                        &item.style.inner_shadows,
+                        &item.style.shadows,
                         lbw,
                         lbh,
                     );
@@ -2020,7 +1988,7 @@ pub(crate) fn draw_item_into_scene<'f>(
                 let comp_clip_shape = if comp_clip {
                     let comp_clip_rect = Rect::new(0.0, 0.0, cw, ch);
                     let s =
-                        build_rounded_rect_path_from_rect(comp_clip_rect, item.style.corner_radius);
+                        build_rounded_rect_path_from_rect(comp_clip_rect, item.style.corners.radius);
                     scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, comp_tr, &s);
                     Some(s)
                 } else {
@@ -2029,16 +1997,15 @@ pub(crate) fn draw_item_into_scene<'f>(
 
                 let all_paths = sub_plan.items.iter().all(|s| match &s.body {
                     ResolvedNodeBody::Empty => true,
-                    ResolvedNodeBody::Path {
+                    ResolvedNodeBody::Shape(ResolvedShapeGeometry::Path {
                         trim_start,
                         trim_end,
                         trim_offset,
                         ..
-                    } => {
-                        s.style.fills.is_empty()
-                            && s.style.strokes.is_empty()
-                            && s.style.drop_shadows.is_empty()
-                            && s.style.inner_shadows.is_empty()
+                    }) => {
+                        s.style.fills.len() <= 1
+                            && s.style.strokes.len() <= 1
+                            && s.style.shadows.is_empty()
                             && s.filters.is_empty()
                             && s.masks.is_empty()
                             && *trim_start <= 0.001
@@ -2078,14 +2045,14 @@ pub(crate) fn draw_item_into_scene<'f>(
                         if sop <= 0.004 {
                             continue;
                         }
-                        if let ResolvedNodeBody::Path {
+                        if let ResolvedNodeBody::Shape(ResolvedShapeGeometry::Path {
                             d,
-                            fill,
-                            stroke,
                             fill_rule,
                             ..
-                        } = &sub_item.body
+                        }) = &sub_item.body
                         {
+                            let fill = sub_item.style.primary_fill();
+                            let stroke = sub_item.style.primary_stroke();
                             if let Some(path) = cache.parse_svg_path(d) {
                                 let (cl, cr, ct, cb) = effective_crop_bounds(sub_item);
                                 if cr - cl <= 1e-4 || cb - ct <= 1e-4 {
@@ -2141,8 +2108,8 @@ pub(crate) fn draw_item_into_scene<'f>(
                                     sub_tr,
                                     path_bounds,
                                     vello_rule,
-                                    fill: fill.as_ref(),
-                                    stroke: stroke.as_ref(),
+                                    fill,
+                                    stroke,
                                     cl,
                                     cr,
                                     ct,
@@ -2155,14 +2122,14 @@ pub(crate) fn draw_item_into_scene<'f>(
                     }
 
                     // 1. Batched GPU blurred drop shadows (or direct crisp drop shadows) for ComponentRef
-                    if !item.style.drop_shadows.is_empty() && !sub_paths.is_empty() {
+                    if item.style.shadows.iter().any(|s| !s.inset) && !sub_paths.is_empty() {
                         let comp_inv_scale = (ratio_scale.abs().max(0.05)) as f64;
-                        for sh in &item.style.drop_shadows {
+                        for sh in item.style.shadows.iter().filter(|s| !s.inset) {
                             if let Some([r, g, b, a]) = rona_core::parse_hex_rgba(&sh.color) {
                                 let sh_col = Color::from_rgba8(r, g, b, a);
                                 let sh_off = Affine::translate((
-                                    (sh.offset_x as f64) * (sx_scale as f64),
-                                    (sh.offset_y as f64) * (sy_scale as f64),
+                                    (sh.offset.x as f64) * (sx_scale as f64),
+                                    (sh.offset.y as f64) * (sy_scale as f64),
                                 ));
                                 if sh.blur > 0.5 && can_flush_accum {
                                     if let Some(ga) = gpu_accum.as_deref_mut() {
@@ -2383,12 +2350,12 @@ pub(crate) fn draw_item_into_scene<'f>(
                                 1.0,
                             );
                         }
-                        if !item.style.inner_shadows.is_empty() {
+                        if !item.style.shadows.is_empty() {
                             draw_inner_shadows_for_shape(
                                 scene,
                                 sp.path.as_ref(),
                                 sp.sub_tr,
-                                &item.style.inner_shadows,
+                                &item.style.shadows,
                                 sp.path_bounds.width(),
                                 sp.path_bounds.height(),
                             );

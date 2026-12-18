@@ -10,18 +10,22 @@ use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 fn element_badge_style(layer: &Rona) -> (Icon, Color32, Color32) {
-    if layer.kind == rona_core::RonaKind::Group || !layer.children.is_empty() {
+    if !layer.children.is_empty() {
         return (Icon::Group, theme::FORMA_INK, theme::FORMA_SURFACE);
     }
     match &layer.body {
         RonaBody::Text(_) => (Icon::Text, theme::FORMA_INK, theme::FORMA_SURFACE),
         RonaBody::Image { .. } => (Icon::Image, theme::STILL_INK, theme::STILL_SURFACE),
         RonaBody::ComponentRef { .. } => (Icon::Element, theme::SPARK_INK, theme::SPARK_SURFACE),
-        RonaBody::Path { .. } => (Icon::Path, theme::RELAY_INK, theme::RELAY_SURFACE),
-        RonaBody::Rect { .. }
-        | RonaBody::Circle { .. }
-        | RonaBody::Ellipse { .. }
-        | RonaBody::Polygon { .. } => (Icon::Shapes, theme::REEL_INK, theme::REEL_SURFACE),
+        RonaBody::Shape(rona_core::ShapeGeometry::Path { .. }) => {
+            (Icon::Path, theme::RELAY_INK, theme::RELAY_SURFACE)
+        }
+        RonaBody::Shape(
+            rona_core::ShapeGeometry::Rect { .. }
+            | rona_core::ShapeGeometry::Circle { .. }
+            | rona_core::ShapeGeometry::Ellipse { .. }
+            | rona_core::ShapeGeometry::Polygon { .. },
+        ) => (Icon::Shapes, theme::REEL_INK, theme::REEL_SURFACE),
         _ => (Icon::Layers, theme::MUTED_FOREGROUND, theme::INPUT),
     }
 }
@@ -72,7 +76,7 @@ fn render_layer_node(
     let selected = ctx.workspace.is_layer_selected(lid);
     let is_dragging = *ctx.dragging_id == Some(lid);
     let is_renaming = *ctx.renaming_id == Some(lid);
-    let is_group = layer.kind == rona_core::RonaKind::Group || !layer.children.is_empty();
+    let is_group = !layer.children.is_empty();
     let mask_kids = ctx
         .clipped_children
         .get(&lid)

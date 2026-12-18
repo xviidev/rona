@@ -282,7 +282,6 @@ impl RonaApp {
 
                             let mut clip = if asset.kind == AssetKind::Image {
                                 rona_core::Rona::new(
-                                    rona_core::RonaKind::Clip,
                                     asset.name.clone(),
                                     rona_core::RonaBody::Image {
                                         asset_id: Some(asset_id),
@@ -290,8 +289,7 @@ impl RonaApp {
                                         width: ow,
                                         height: oh,
                                         fit: rona_core::MediaFit::Contain,
-                                        focal_point: [0.5, 0.5],
-                                        corner_radius: [0.0; 4],
+                                        focal: rona_core::Vec2::new(0.5, 0.5),
                                     },
                                 )
                             } else {
@@ -312,10 +310,10 @@ impl RonaApp {
                             };
                             clip.timing.start = self.workspace.current_time.max(0.0);
                             clip.timing.duration = Some(dur);
-                            clip.placement.x = ox;
-                            clip.placement.y = oy;
-                            clip.placement.width = Some(ow);
-                            clip.placement.height = Some(oh);
+                            clip.placement.set_x_px(ox);
+                            clip.placement.set_y_px(oy);
+                            clip.placement.set_width_px(Some(ow));
+                            clip.placement.set_height_px(Some(oh));
                             let clip_id = clip.id;
                             if let Some(track) = self.workspace.track_mut(ov_idx) {
                                 track.children.push(clip);
@@ -630,23 +628,23 @@ impl RonaApp {
                     if let Some(clip) = track.children.iter_mut().find(|c| c.id == clip_id) {
                         let old_tf = rona_reel::eval_clip_anim(clip, cur_t);
                         let s = scale.clamp(0.1, 5.0);
-                        let sx = if clip.placement.scale_x < 0.0 { -s } else { s };
-                        let sy = if clip.placement.scale_y < 0.0 { -s } else { s };
+                        let sx = if clip.placement.scale.x < 0.0 { -s } else { s };
+                        let sy = if clip.placement.scale.y < 0.0 { -s } else { s };
                         let dx = (pos_x - old_tf.x).abs() > 1e-3;
                         let dy = (pos_y - old_tf.y).abs() > 1e-3;
                         let dsx = (sx - old_tf.scale_x).abs() > 1e-4;
                         let dsy = (sy - old_tf.scale_y).abs() > 1e-4;
                         if dsx {
-                            clip.placement.scale_x = sx;
+                            clip.placement.scale.x = sx;
                         }
                         if dsy {
-                            clip.placement.scale_y = sy;
+                            clip.placement.scale.y = sy;
                         }
                         if dx {
-                            clip.placement.x = pos_x;
+                            clip.placement.set_x_px(pos_x);
                         }
                         if dy {
-                            clip.placement.y = pos_y;
+                            clip.placement.set_y_px(pos_y);
                         }
                         let dur = rona_reel::clip_duration(clip);
                         let local_t = (cur_t - clip.timing.start).clamp(0.0, dur);
@@ -670,13 +668,12 @@ impl RonaApp {
                 if let Some(track) = self.workspace.track_mut(track_idx) {
                     if let Some(clip) = track.children.iter_mut().find(|c| c.id == clip_id) {
                         let s = scale.clamp(0.1, 5.0);
-                        let sx = if clip.placement.scale_x < 0.0 { -s } else { s };
-                        let sy = if clip.placement.scale_y < 0.0 { -s } else { s };
+                        let sx = if clip.placement.scale.x < 0.0 { -s } else { s };
+                        let sy = if clip.placement.scale.y < 0.0 { -s } else { s };
                         let op = opacity.clamp(0.0, 1.0);
-                        clip.placement.scale_x = sx;
-                        clip.placement.scale_y = sy;
-                        clip.placement.x = pos_x;
-                        clip.placement.y = pos_y;
+                        clip.placement.scale = rona_core::Vec2::new(sx, sy);
+                        clip.placement.set_x_px(pos_x);
+                        clip.placement.set_y_px(pos_y);
                         clip.style.opacity = op;
                         rona_reel::set_clip_volume(clip, volume.clamp(0.0, 2.0));
                         let clamped_spd = speed.clamp(0.1, 8.0);
@@ -760,7 +757,7 @@ impl RonaApp {
                 let cur_t = self.workspace.current_time;
                 if let Some(track) = self.workspace.track_mut(track_idx) {
                     if let Some(clip) = track.children.iter_mut().find(|c| c.id == clip_id) {
-                        clip.placement.rotation_deg = rot_deg;
+                        clip.placement.rotation = rot_deg;
                         if rona_reel::has_prop_keyframes(clip, &rona_core::AnimProp::RotationDeg) {
                             let dur = rona_reel::clip_duration(clip);
                             let local_t = (cur_t - clip.timing.start).clamp(0.0, dur);
@@ -806,54 +803,56 @@ impl RonaApp {
                 if let Some(track) = self.workspace.track_mut(track_idx) {
                     if let Some(clip) = track.children.iter_mut().find(|c| c.id == clip_id) {
                         let old_tf = rona_reel::eval_clip_anim(clip, cur_t);
-                        let dx = (placement.x - old_tf.x).abs() > 1e-3;
-                        let dy = (placement.y - old_tf.y).abs() > 1e-3;
-                        let dsx = (placement.scale_x - old_tf.scale_x).abs() > 1e-4;
-                        let dsy = (placement.scale_y - old_tf.scale_y).abs() > 1e-4;
-                        let drot = (placement.rotation_deg - old_tf.rotation_deg).abs() > 1e-3;
-                        let dskx = (placement.skew_x - old_tf.skew_x).abs() > 1e-3;
-                        let dsky = (placement.skew_y - old_tf.skew_y).abs() > 1e-3;
-                        let dax = (placement.anchor_x - old_tf.anchor_x).abs() > 1e-4;
-                        let day = (placement.anchor_y - old_tf.anchor_y).abs() > 1e-4;
+                        let px = placement.x_px();
+                        let py = placement.y_px();
+                        let dx = (px - old_tf.x).abs() > 1e-3;
+                        let dy = (py - old_tf.y).abs() > 1e-3;
+                        let dsx = (placement.scale.x - old_tf.scale_x).abs() > 1e-4;
+                        let dsy = (placement.scale.y - old_tf.scale_y).abs() > 1e-4;
+                        let drot = (placement.rotation - old_tf.rotation_deg).abs() > 1e-3;
+                        let dskx = (placement.skew.x - old_tf.skew_x).abs() > 1e-3;
+                        let dsky = (placement.skew.y - old_tf.skew_y).abs() > 1e-3;
+                        let dax = (placement.anchor.x - old_tf.anchor_x).abs() > 1e-4;
+                        let day = (placement.anchor.y - old_tf.anchor_y).abs() > 1e-4;
 
                         if dx { clip.placement.x = placement.x; }
                         if dy { clip.placement.y = placement.y; }
-                        if dsx { clip.placement.scale_x = placement.scale_x; }
-                        if dsy { clip.placement.scale_y = placement.scale_y; }
-                        if drot { clip.placement.rotation_deg = placement.rotation_deg; }
-                        if dskx { clip.placement.skew_x = placement.skew_x; }
-                        if dsky { clip.placement.skew_y = placement.skew_y; }
-                        if dax { clip.placement.anchor_x = placement.anchor_x; }
-                        if day { clip.placement.anchor_y = placement.anchor_y; }
+                        if dsx { clip.placement.scale.x = placement.scale.x; }
+                        if dsy { clip.placement.scale.y = placement.scale.y; }
+                        if drot { clip.placement.rotation = placement.rotation; }
+                        if dskx { clip.placement.skew.x = placement.skew.x; }
+                        if dsky { clip.placement.skew.y = placement.skew.y; }
+                        if dax { clip.placement.anchor.x = placement.anchor.x; }
+                        if day { clip.placement.anchor.y = placement.anchor.y; }
 
                         let dur = rona_reel::clip_duration(clip);
                         let local_t = (cur_t - clip.timing.start).clamp(0.0, dur);
                         if dx && rona_reel::has_prop_keyframes(clip, &rona_core::AnimProp::X) {
-                            rona_reel::upsert_prop_keyframe(clip, local_t, rona_core::AnimProp::X, placement.x);
+                            rona_reel::upsert_prop_keyframe(clip, local_t, rona_core::AnimProp::X, px);
                         }
                         if dy && rona_reel::has_prop_keyframes(clip, &rona_core::AnimProp::Y) {
-                            rona_reel::upsert_prop_keyframe(clip, local_t, rona_core::AnimProp::Y, placement.y);
+                            rona_reel::upsert_prop_keyframe(clip, local_t, rona_core::AnimProp::Y, py);
                         }
                         if dsx && rona_reel::has_prop_keyframes(clip, &rona_core::AnimProp::ScaleX) {
-                            rona_reel::upsert_prop_keyframe(clip, local_t, rona_core::AnimProp::ScaleX, placement.scale_x);
+                            rona_reel::upsert_prop_keyframe(clip, local_t, rona_core::AnimProp::ScaleX, placement.scale.x);
                         }
                         if dsy && rona_reel::has_prop_keyframes(clip, &rona_core::AnimProp::ScaleY) {
-                            rona_reel::upsert_prop_keyframe(clip, local_t, rona_core::AnimProp::ScaleY, placement.scale_y);
+                            rona_reel::upsert_prop_keyframe(clip, local_t, rona_core::AnimProp::ScaleY, placement.scale.y);
                         }
                         if drot && rona_reel::has_prop_keyframes(clip, &rona_core::AnimProp::RotationDeg) {
-                            rona_reel::upsert_prop_keyframe(clip, local_t, rona_core::AnimProp::RotationDeg, placement.rotation_deg);
+                            rona_reel::upsert_prop_keyframe(clip, local_t, rona_core::AnimProp::RotationDeg, placement.rotation);
                         }
                         if dskx && rona_reel::has_prop_keyframes(clip, &rona_core::AnimProp::SkewX) {
-                            rona_reel::upsert_prop_keyframe(clip, local_t, rona_core::AnimProp::SkewX, placement.skew_x);
+                            rona_reel::upsert_prop_keyframe(clip, local_t, rona_core::AnimProp::SkewX, placement.skew.x);
                         }
                         if dsky && rona_reel::has_prop_keyframes(clip, &rona_core::AnimProp::SkewY) {
-                            rona_reel::upsert_prop_keyframe(clip, local_t, rona_core::AnimProp::SkewY, placement.skew_y);
+                            rona_reel::upsert_prop_keyframe(clip, local_t, rona_core::AnimProp::SkewY, placement.skew.y);
                         }
                         if dax && rona_reel::has_prop_keyframes(clip, &rona_core::AnimProp::AnchorX) {
-                            rona_reel::upsert_prop_keyframe(clip, local_t, rona_core::AnimProp::AnchorX, placement.anchor_x);
+                            rona_reel::upsert_prop_keyframe(clip, local_t, rona_core::AnimProp::AnchorX, placement.anchor.x);
                         }
                         if day && rona_reel::has_prop_keyframes(clip, &rona_core::AnimProp::AnchorY) {
-                            rona_reel::upsert_prop_keyframe(clip, local_t, rona_core::AnimProp::AnchorY, placement.anchor_y);
+                            rona_reel::upsert_prop_keyframe(clip, local_t, rona_core::AnimProp::AnchorY, placement.anchor.y);
                         }
                     }
                 }
@@ -865,7 +864,7 @@ impl RonaApp {
                     if let Some(clip) = track.children.iter_mut().find(|c| c.id == clip_id) {
                         clip.style.opacity = opacity.clamp(0.0, 1.0);
                         clip.style.blend_mode = blend_mode;
-                        clip.style.corner_radius = corner_radius;
+                        clip.style.corners.radius = corner_radius;
                         clip.style.crop = crop;
                         if rona_reel::has_prop_keyframes(clip, &rona_core::AnimProp::Opacity) {
                             let dur = rona_reel::clip_duration(clip);
@@ -919,17 +918,22 @@ impl RonaApp {
                 if let Some(track) = self.workspace.track_mut(track_idx) {
                     if let Some(clip) = track.children.iter_mut().find(|c| c.id == clip_id) {
                         if shape != crate::state::MaskShapeKind::None {
-                            let (mask_name, body) = build_mask_shape_body(shape, cw, ch);
-                            let mask_node = rona_core::Rona::new(
-                                rona_core::RonaKind::Element,
-                                mask_name,
-                                body,
-                            )
-                            .with_timing(rona_core::RonaTiming {
-                                start: 0.0,
-                                duration: clip.timing.duration,
+                            let (mask_name, body, mask_corners) =
+                                build_mask_shape_body(shape, cw, ch);
+                            let mut mask_style = rona_core::RonaStyle {
+                                corners: mask_corners,
                                 ..Default::default()
-                            });
+                            };
+                            mask_style.set_primary_fill(Some(rona_core::Bindable::Static(
+                                rona_core::Paint::Solid("#ffffff".to_string()),
+                            )));
+                            let mask_node = rona_core::Rona::new(mask_name, body)
+                                .with_style(mask_style)
+                                .with_timing(rona_core::RonaTiming {
+                                    start: 0.0,
+                                    duration: clip.timing.duration,
+                                    ..Default::default()
+                                });
                             let mask_id = mask_node.id;
                             clip.children.push(mask_node);
                             clip.style.masks.push(rona_core::MaskSpec {
@@ -993,10 +997,14 @@ impl RonaApp {
                                 clip.style.masks.clear();
                             }
                         } else {
-                            let (mask_name, body) = build_mask_shape_body(mp.shape, cw, ch);
+                            let (mask_name, body, mask_corners) =
+                                build_mask_shape_body(mp.shape, cw, ch);
                             let sx = (mp.width_pct / 100.0).clamp(0.05, 4.0);
                             let sy = (mp.height_pct / 100.0).clamp(0.05, 4.0);
                             let kind = mp.kind;
+                            let white_fill = Some(rona_core::Bindable::Static(
+                                rona_core::Paint::Solid("#ffffff".to_string()),
+                            ));
                             let set_mask_blur = |style: &mut rona_core::RonaStyle, feather: f32| {
                                 style
                                     .filters
@@ -1014,13 +1022,14 @@ impl RonaApp {
                                 if let Some(node) = clip.children.iter_mut().find(|c| c.id == tid) {
                                     node.name = mask_name.to_string();
                                     node.body = body;
-                                    node.placement.x = mp.x;
-                                    node.placement.y = mp.y;
-                                    node.placement.scale_x = sx;
-                                    node.placement.scale_y = sy;
-                                    node.placement.rotation_deg = mp.rotation_deg;
+                                    node.placement.set_x_px(mp.x);
+                                    node.placement.set_y_px(mp.y);
+                                    node.placement.scale = rona_core::Vec2::new(sx, sy);
+                                    node.placement.rotation = mp.rotation_deg;
                                     let op_clamped = mp.opacity.clamp(0.0, 1.0);
                                     node.style.opacity = op_clamped;
+                                    node.style.set_primary_fill(white_fill);
+                                    node.style.corners = mask_corners;
                                     set_mask_blur(&mut node.style, mp.feather);
                                     let mask_kf_pairs = [
                                         (rona_core::AnimProp::X, mp.x),
@@ -1038,18 +1047,15 @@ impl RonaApp {
                                     }
                                     tid
                                 } else {
-                                    let mut node = rona_core::Rona::new(
-                                        rona_core::RonaKind::Element,
-                                        mask_name,
-                                        body,
-                                    );
+                                    let mut node = rona_core::Rona::new(mask_name, body);
                                     node.id = tid;
-                                    node.placement.x = mp.x;
-                                    node.placement.y = mp.y;
-                                    node.placement.scale_x = sx;
-                                    node.placement.scale_y = sy;
-                                    node.placement.rotation_deg = mp.rotation_deg;
+                                    node.placement.set_x_px(mp.x);
+                                    node.placement.set_y_px(mp.y);
+                                    node.placement.scale = rona_core::Vec2::new(sx, sy);
+                                    node.placement.rotation = mp.rotation_deg;
                                     node.style.opacity = mp.opacity.clamp(0.0, 1.0);
+                                    node.style.set_primary_fill(white_fill);
+                                    node.style.corners = mask_corners;
                                     set_mask_blur(&mut node.style, mp.feather);
                                     node.timing.duration = clip.timing.duration;
                                     clip.children.push(node);
@@ -1058,28 +1064,22 @@ impl RonaApp {
                             } else {
                                 let mut mask_style = rona_core::RonaStyle {
                                     opacity: mp.opacity.clamp(0.0, 1.0),
+                                    corners: mask_corners,
                                     ..Default::default()
                                 };
+                                mask_style.set_primary_fill(white_fill);
                                 set_mask_blur(&mut mask_style, mp.feather);
-                                let mask_node = rona_core::Rona::new(
-                                    rona_core::RonaKind::Element,
-                                    mask_name,
-                                    body,
-                                )
-                                .with_placement(rona_core::RonaPlacement {
-                                    x: mp.x,
-                                    y: mp.y,
-                                    scale_x: sx,
-                                    scale_y: sy,
-                                    rotation_deg: mp.rotation_deg,
-                                    ..Default::default()
-                                })
-                                .with_style(mask_style)
-                                .with_timing(rona_core::RonaTiming {
-                                    start: 0.0,
-                                    duration: clip.timing.duration,
-                                    ..Default::default()
-                                });
+                                let mut mask_pl = rona_core::RonaPlacement::at(mp.x, mp.y);
+                                mask_pl.scale = rona_core::Vec2::new(sx, sy);
+                                mask_pl.rotation = mp.rotation_deg;
+                                let mask_node = rona_core::Rona::new(mask_name, body)
+                                    .with_placement(mask_pl)
+                                    .with_style(mask_style)
+                                    .with_timing(rona_core::RonaTiming {
+                                        start: 0.0,
+                                        duration: clip.timing.duration,
+                                        ..Default::default()
+                                    });
                                 let id = mask_node.id;
                                 clip.children.push(mask_node);
                                 id
@@ -1173,16 +1173,15 @@ impl RonaApp {
             }
             ReelCommand::SetClipDropShadow { track_idx: _, clip_id, enabled } => {
                 if let Some((_, clip)) = self.workspace.find_clip_mut(clip_id) {
-                    clip.style.drop_shadows.clear();
+                    clip.style.shadows.retain(|s| s.inset);
                     if enabled {
-                        clip.style.drop_shadows.push(rona_core::DropShadow::default());
+                        clip.style.shadows.push(rona_core::ShadowSpec::default());
                     }
                 }
             }
             ReelCommand::SetClipShadowsStroke { track_idx: _, clip_id, drop_shadow: drop_sh, inner_shadow: inner_sh, stroke: stroke_sp } => {
                 if let Some((_, clip)) = self.workspace.find_clip_mut(clip_id) {
-                    clip.style.drop_shadows = drop_sh.into_iter().collect();
-                    clip.style.inner_shadows = inner_sh.into_iter().collect();
+                    clip.style.shadows = drop_sh.into_iter().chain(inner_sh).collect();
                     clip.style.strokes = stroke_sp.into_iter().collect();
                 }
                 let cur_t = self.workspace.current_time;
@@ -1228,9 +1227,9 @@ impl RonaApp {
             ReelCommand::SetClipMotion { track_idx, clip_id, in_preset, out_preset, loop_preset } => {
                 if let Some(track) = self.workspace.track_mut(track_idx) {
                     if let Some(clip) = track.children.iter_mut().find(|c| c.id == clip_id) {
-                        clip.anim.in_presets = in_preset.into_iter().collect();
-                        clip.anim.out_presets = out_preset.into_iter().collect();
-                        clip.anim.loop_presets = loop_preset.into_iter().collect();
+                        clip.anim.presets.enter = in_preset.into_iter().collect();
+                        clip.anim.presets.exit = out_preset.into_iter().collect();
+                        clip.anim.presets.active = loop_preset.into_iter().collect();
                     }
                 }
                 let cur_t = self.workspace.current_time;
@@ -1509,16 +1508,12 @@ impl RonaApp {
                 let mut clip = rona_reel::new_text_clip(pkg.manifest.name.clone(), pkg.root.body.clone(), dur);
                 clip.timing.start = self.workspace.current_time;
                 let mut pl = pkg.root.placement.clone();
-                if pl.x_ratio.is_some() || pl.y_ratio.is_some() {
+                if !matches!(pl.x, rona_core::Length::Px(_))
+                    || !matches!(pl.y, rona_core::Length::Px(_))
+                {
                     let (rx, ry) = pl.resolve_offset_in(cw, ch);
-                    if pl.x_ratio.is_some() {
-                        pl.x += rx;
-                        pl.x_ratio = None;
-                    }
-                    if pl.y_ratio.is_some() {
-                        pl.y += ry;
-                        pl.y_ratio = None;
-                    }
+                    pl.set_x_px(rx);
+                    pl.set_y_px(ry);
                 }
                 clip.placement = pl;
                 clip.style = pkg.root.style.clone();
@@ -1555,22 +1550,18 @@ impl RonaApp {
                             new_doc.spans = vec![rona_core::TextSpan::plain(&cur_text)];
                             clip.body = rona_core::RonaBody::Text(new_doc);
                         }
-                        clip.style.drop_shadows = pkg.root.style.drop_shadows.clone();
-                        clip.anim.in_presets = pkg.root.anim.in_presets.clone();
-                        clip.anim.out_presets = pkg.root.anim.out_presets.clone();
-                        clip.anim.loop_presets = pkg.root.anim.loop_presets.clone();
+                        clip.style.shadows = pkg.root.style.shadows.clone();
+                        clip.anim.presets.enter = pkg.root.anim.presets.enter.clone();
+                        clip.anim.presets.exit = pkg.root.anim.presets.exit.clone();
+                        clip.anim.presets.active = pkg.root.anim.presets.active.clone();
                         if pkg.root.placement != rona_core::RonaPlacement::default() {
                             let mut pl = pkg.root.placement.clone();
-                            if pl.x_ratio.is_some() || pl.y_ratio.is_some() {
+                            if !matches!(pl.x, rona_core::Length::Px(_))
+                                || !matches!(pl.y, rona_core::Length::Px(_))
+                            {
                                 let (rx, ry) = pl.resolve_offset_in(cw, ch);
-                                if pl.x_ratio.is_some() {
-                                    pl.x += rx;
-                                    pl.x_ratio = None;
-                                }
-                                if pl.y_ratio.is_some() {
-                                    pl.y += ry;
-                                    pl.y_ratio = None;
-                                }
+                                pl.set_x_px(rx);
+                                pl.set_y_px(ry);
                             }
                             clip.placement = pl;
                         }
@@ -1966,75 +1957,65 @@ fn build_mask_shape_body(
     shape: crate::state::MaskShapeKind,
     cw: f32,
     ch: f32,
-) -> (&'static str, rona_core::RonaBody) {
+) -> (&'static str, rona_core::RonaBody, rona_core::CornerSpec) {
     let min_side = cw.min(ch) * 0.72;
     let span = cw.max(ch) * 2.5;
-    let white = Some(rona_core::Bindable::Static(rona_core::Paint::Solid(
-        "#ffffff".to_string(),
-    )));
-    let make_path = |d: String| rona_core::RonaBody::Path {
-        d: rona_core::Bindable::Static(d),
-        fill_rule: rona_core::FillRule::NonZero,
-        fill: white.clone(),
-        stroke: None,
-        trim_start: 0.0,
-        trim_end: 1.0,
-        trim_offset: 0.0,
+    let make_path = |d: String| {
+        rona_core::RonaBody::Shape(rona_core::ShapeGeometry::Path {
+            d: rona_core::Bindable::Static(d),
+            fill_rule: rona_core::FillRule::NonZero,
+            trim_start: 0.0,
+            trim_end: 1.0,
+            trim_offset: 0.0,
+        })
     };
+    let no_corners = rona_core::CornerSpec::default();
     match shape {
         crate::state::MaskShapeKind::Linear => {
             let h = span * 0.5;
             let d = format!("M -{h:.1} -{h:.1} L {h:.1} -{h:.1} L {h:.1} 0 L -{h:.1} 0 Z");
-            ("__mask_linear", make_path(d))
+            ("__mask_linear", make_path(d), no_corners)
         }
         crate::state::MaskShapeKind::Mirror => (
             "__mask_mirror",
-            rona_core::RonaBody::Rect {
+            rona_core::RonaBody::Shape(rona_core::ShapeGeometry::Rect {
                 width: span,
                 height: min_side * 0.5,
-                corner_radius: [0.0; 4],
-                fill: white,
-                stroke: None,
-            },
+            }),
+            no_corners,
         ),
         crate::state::MaskShapeKind::Circle => (
             "__mask_circle",
-            rona_core::RonaBody::Circle {
+            rona_core::RonaBody::Shape(rona_core::ShapeGeometry::Circle {
                 radius: min_side * 0.5,
-                fill: white,
-                stroke: None,
-            },
+            }),
+            no_corners,
         ),
         crate::state::MaskShapeKind::Rect => (
             "__mask_rect",
-            rona_core::RonaBody::Rect {
+            rona_core::RonaBody::Shape(rona_core::ShapeGeometry::Rect {
                 width: min_side,
                 height: min_side,
-                corner_radius: [0.0; 4],
-                fill: white,
-                stroke: None,
-            },
+            }),
+            no_corners,
         ),
         crate::state::MaskShapeKind::Capsule => (
             "__mask_capsule",
-            rona_core::RonaBody::Rect {
+            rona_core::RonaBody::Shape(rona_core::ShapeGeometry::Rect {
                 width: min_side,
                 height: min_side * 0.65,
-                corner_radius: [min_side * 0.325; 4],
-                fill: white,
-                stroke: None,
-            },
+            }),
+            rona_core::CornerSpec::all(min_side * 0.325),
         ),
         crate::state::MaskShapeKind::Triangle => (
             "__mask_triangle",
-            rona_core::RonaBody::Polygon {
+            rona_core::RonaBody::Shape(rona_core::ShapeGeometry::Polygon {
                 sides: 3,
                 radius: min_side * 0.55,
                 inner_radius: None,
                 corner_rounding: 0.0,
-                fill: white,
-                stroke: None,
-            },
+            }),
+            no_corners,
         ),
         crate::state::MaskShapeKind::Star => {
             let outer = min_side * 0.52;
@@ -2052,7 +2033,7 @@ fn build_mask_shape_body(
                 }
             }
             d.push_str(" Z");
-            ("__mask_star", make_path(d))
+            ("__mask_star", make_path(d), no_corners)
         }
         crate::state::MaskShapeKind::Heart => {
             let s = min_side * 0.48;
@@ -2072,9 +2053,9 @@ fn build_mask_shape_body(
                 c2y = s * 0.82,
                 dip = s * 0.35,
             );
-            ("__mask_heart", make_path(d))
+            ("__mask_heart", make_path(d), no_corners)
         }
-        crate::state::MaskShapeKind::None => ("__mask_none", rona_core::RonaBody::Empty),
+        crate::state::MaskShapeKind::None => ("__mask_none", rona_core::RonaBody::Empty, no_corners),
     }
 }
 

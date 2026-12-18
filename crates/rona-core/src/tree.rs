@@ -3,60 +3,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use crate::anim::{MotionPreset, RonaAnimation};
 use crate::node::{MediaFit, RonaBody};
+use crate::primitives::{Edges, FlexItem, Length, PositionMode, SizeSpec, Vec2};
 use crate::style::{Bindable, InputDef, Paint, RonaStyle};
-
-/// Peran semantik sebuah node `Rona` di dalam ekosistem "Everything is Rona".
-///
-/// Perilaku evaluasi & render sebuah node ditentukan sepenuhnya oleh `body`, `layout`,
-/// `repeat`, `timing`, `style`, `audio`, dan `canvas`. `RonaKind` hanya menjadi petunjuk
-/// peran struktural/semantik, dengan `Group` (alias `"node"` / `"container"`) sebagai
-/// default kontainer universal.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum RonaKind {
-    Project,
-    Page,
-    Layer,
-    #[default]
-    #[serde(alias = "node", alias = "container")]
-    Group,
-    Clip,
-    Element,
-    Text,
-    Template,
-    Transition,
-    Effect,
-    Audio,
-    Custom(String),
-}
-
-impl RonaKind {
-    /// Mengembalikan `true` jika peran ini adalah peran kontainer/dokumen struktural tingkat atas
-    /// yang tidak seharusnya ditimpa otomatis oleh `body.inferred_kind()`.
-    pub fn is_structural_role(&self) -> bool {
-        matches!(
-            self,
-            Self::Project | Self::Page | Self::Template | Self::Custom(_)
-        )
-    }
-
-    /// Mengembalikan `true` jika peran ini merepresentasikan grup/kontainer umum (`Group` atau `Layer` kosong).
-    pub fn is_container_role(&self) -> bool {
-        matches!(
-            self,
-            Self::Project | Self::Page | Self::Group | Self::Layer | Self::Template
-        )
-    }
-
-    /// Menghasilkan `RonaKind` kanonis yang selaras dengan `body` (melebur pemborosan `Layer` pada
-    /// kontainer `Empty` menjadi `Group`, sambil mempertahankan peran struktural dokumen).
-    pub fn canonical_for_body(&self, body: &RonaBody) -> Self {
-        if self.is_structural_role() {
-            return self.clone();
-        }
-        body.inferred_kind()
-    }
-}
 
 /// Latar belakang kanvas yang fleksibel: warna/gradien, gambar, video, atau pantulan sumber blur.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -218,7 +166,28 @@ fn is_zero_f32(v: &f32) -> bool {
     *v == 0.0
 }
 
-/// Properti audio node (mute, volume, fade, pan, equalizer) — satu pintu untuk Track, Group, Video, dan Audio.
+/// Durasi fade masuk & keluar audio dalam detik.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct AudioFade {
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub in_sec: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub out_sec: f64,
+}
+
+impl AudioFade {
+    pub const ZERO: Self = Self { in_sec: 0.0, out_sec: 0.0 };
+
+    pub const fn new(in_sec: f64, out_sec: f64) -> Self {
+        Self { in_sec, out_sec }
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.in_sec == 0.0 && self.out_sec == 0.0
+    }
+}
+
+/// Properti audio node (mute, volume, fade, pan, equalizer) — satu pintu untuk seluruh node audio/video/kontainer.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct RonaAudio {
     #[serde(default, skip_serializing_if = "is_false")]
@@ -228,10 +197,8 @@ pub struct RonaAudio {
         skip_serializing_if = "is_default_audio_volume"
     )]
     pub volume: f32,
-    #[serde(default, skip_serializing_if = "is_zero_f64")]
-    pub fade_in: f64,
-    #[serde(default, skip_serializing_if = "is_zero_f64")]
-    pub fade_out: f64,
+    #[serde(default, skip_serializing_if = "AudioFade::is_zero")]
+    pub fade: AudioFade,
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub pan: f32,
     #[serde(default, skip_serializing_if = "crate::AudioEq::is_neutral")]
@@ -243,8 +210,7 @@ impl Default for RonaAudio {
         Self {
             muted: false,
             volume: 1.0,
-            fade_in: 0.0,
-            fade_out: 0.0,
+            fade: AudioFade::ZERO,
             pan: 0.0,
             eq: crate::AudioEq::default(),
         }
@@ -255,81 +221,144 @@ impl RonaAudio {
     pub fn is_default(&self) -> bool {
         !self.muted
             && is_default_audio_volume(&self.volume)
-            && self.fade_in == 0.0
-            && self.fade_out == 0.0
+            && self.fade.is_zero()
             && self.pan == 0.0
             && self.eq.is_neutral()
     }
-}
-
-/// Posisi, skala, rotasi, dan jangkar dasar node di ruang parent-nya.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RonaPlacement {
-    #[serde(default)]
-    pub x: f32,
-    #[serde(default)]
-    pub y: f32,
-    #[serde(default)]
-    pub z_index: i32,
-    #[serde(default = "default_one")]
-    pub scale_x: f32,
-    #[serde(default = "default_one")]
-    pub scale_y: f32,
-    #[serde(default)]
-    pub rotation_deg: f32,
-    #[serde(default)]
-    pub skew_x: f32,
-    #[serde(default)]
-    pub skew_y: f32,
-    #[serde(default = "default_half")]
-    pub anchor_x: f32,
-    #[serde(default = "default_half")]
-    pub anchor_y: f32,
-    #[serde(default)]
-    pub width: Option<f32>,
-    #[serde(default)]
-    pub height: Option<f32>,
-    #[serde(default)]
-    pub x_ratio: Option<f32>,
-    #[serde(default)]
-    pub y_ratio: Option<f32>,
-    #[serde(default)]
-    pub width_ratio: Option<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub height_ratio: Option<f32>,
 }
 
 fn default_one() -> f32 {
     1.0
 }
 
-fn default_half() -> f32 {
-    0.5
+fn default_length_zero() -> Length {
+    Length::Px(0.0)
+}
+
+fn default_vec2_one() -> Vec2 {
+    Vec2::ONE
+}
+
+fn default_vec2_half() -> Vec2 {
+    Vec2::HALF
+}
+
+fn is_absolute_position(p: &PositionMode) -> bool {
+    matches!(p, PositionMode::Absolute)
+}
+
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
+}
+
+/// Posisi, ukuran, transformasi, dan perilaku flex/flow node di ruang parent-nya (Skema v2).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RonaPlacement {
+    #[serde(default, skip_serializing_if = "is_absolute_position")]
+    pub position: PositionMode,
+    #[serde(default = "default_length_zero", skip_serializing_if = "Length::is_zero_px")]
+    pub x: Length,
+    #[serde(default = "default_length_zero", skip_serializing_if = "Length::is_zero_px")]
+    pub y: Length,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub z: i32,
+    #[serde(default, skip_serializing_if = "SizeSpec::is_auto")]
+    pub width: SizeSpec,
+    #[serde(default, skip_serializing_if = "SizeSpec::is_auto")]
+    pub height: SizeSpec,
+    #[serde(default = "default_vec2_one", skip_serializing_if = "Vec2::is_one")]
+    pub scale: Vec2,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub rotation: f32,
+    #[serde(default, skip_serializing_if = "Vec2::is_zero")]
+    pub skew: Vec2,
+    #[serde(default = "default_vec2_half", skip_serializing_if = "Vec2::is_half")]
+    pub anchor: Vec2,
+    #[serde(default, skip_serializing_if = "FlexItem::is_default")]
+    pub flex: FlexItem,
 }
 
 impl RonaPlacement {
-    /// Menghitung offset pusat `(dx, dy)` dari `x_ratio`/`y_ratio` di dalam kanvas `canvas_w x canvas_h`.
+    pub fn at(x: f32, y: f32) -> Self {
+        Self {
+            x: Length::Px(x),
+            y: Length::Px(y),
+            ..Default::default()
+        }
+    }
+
+    pub fn sized(w: f32, h: f32) -> Self {
+        Self {
+            width: SizeSpec::px(w),
+            height: SizeSpec::px(h),
+            ..Default::default()
+        }
+    }
+
+    /// Nilai `x` dalam piksel (`0.0` jika memakai `Percent`/`Auto`).
+    pub fn x_px(&self) -> f32 {
+        self.x.px_or_zero()
+    }
+
+    /// Nilai `y` dalam piksel (`0.0` jika memakai `Percent`/`Auto`).
+    pub fn y_px(&self) -> f32 {
+        self.y.px_or_zero()
+    }
+
+    pub fn set_x_px(&mut self, x: f32) {
+        self.x = Length::Px(x);
+    }
+
+    pub fn set_y_px(&mut self, y: f32) {
+        self.y = Length::Px(y);
+    }
+
+    pub fn width_px(&self) -> Option<f32> {
+        self.width.as_px()
+    }
+
+    pub fn height_px(&self) -> Option<f32> {
+        self.height.as_px()
+    }
+
+    pub fn set_width_px(&mut self, w: Option<f32>) {
+        self.width.value = w.map(Length::Px).unwrap_or(Length::Auto);
+    }
+
+    pub fn set_height_px(&mut self, h: Option<f32>) {
+        self.height.value = h.map(Length::Px).unwrap_or(Length::Auto);
+    }
+
+    /// Menghitung offset pusat `(dx, dy)` dari `x`/`y` bertipe `Length::Percent` di dalam kanvas `canvas_w x canvas_h`.
     pub fn resolve_offset_in(&self, canvas_w: f32, canvas_h: f32) -> (f32, f32) {
-        let rx = self.x_ratio.map(|xr| (xr - 0.5) * canvas_w).unwrap_or(0.0);
-        let ry = self.y_ratio.map(|yr| (yr - 0.5) * canvas_h).unwrap_or(0.0);
+        let rx = match self.x {
+            Length::Percent(p) => (p / 100.0 - 0.5) * canvas_w,
+            _ => 0.0,
+        };
+        let ry = match self.y {
+            Length::Percent(p) => (p / 100.0 - 0.5) * canvas_h,
+            _ => 0.0,
+        };
         (rx, ry)
     }
 
-    /// Menghitung skala rasio lebar dari `width_ratio` terhadap lebar alami `natural_w`.
+    /// Menghitung skala rasio lebar dari `width.value = Length::Percent(p)` terhadap lebar alami `natural_w`.
     pub fn resolve_scale_in(&self, natural_w: f32, canvas_w: f32) -> f32 {
-        self.width_ratio
-            .map(|wr| (canvas_w * wr) / natural_w.max(1.0))
-            .unwrap_or(1.0)
+        match self.width.value {
+            Length::Percent(p) => (canvas_w * (p / 100.0)) / natural_w.max(1.0),
+            _ => 1.0,
+        }
     }
 
-    /// Menghitung skala rasio tinggi dari `height_ratio` terhadap tinggi alami `natural_h`.
+    /// Menghitung skala rasio tinggi dari `height.value = Length::Percent(p)` terhadap tinggi alami `natural_h`.
     pub fn resolve_height_scale_in(&self, natural_h: f32, canvas_h: f32) -> f32 {
-        self.height_ratio
-            .map(|hr| (canvas_h * hr) / natural_h.max(1.0))
-            .unwrap_or(1.0)
+        match self.height.value {
+            Length::Percent(p) => (canvas_h * (p / 100.0)) / natural_h.max(1.0),
+            _ => 1.0,
+        }
     }
 
-    /// Menyelesaikan ukuran kotak efektif `(width, height)` dari piksel eksplisit atau rasio kanvas.
+    /// Menyelesaikan ukuran kotak efektif `(width, height)` dari piksel eksplisit, persentase, dan batas `min`/`max`.
     pub fn resolve_size_in(
         &self,
         natural_w: f32,
@@ -337,37 +366,27 @@ impl RonaPlacement {
         canvas_w: f32,
         canvas_h: f32,
     ) -> (f32, f32) {
-        let w = self
-            .width
-            .or_else(|| self.width_ratio.map(|wr| canvas_w * wr))
-            .unwrap_or(natural_w);
-        let h = self
-            .height
-            .or_else(|| self.height_ratio.map(|hr| canvas_h * hr))
-            .unwrap_or(natural_h);
-        (w, h)
+        (
+            self.width.resolve(canvas_w, natural_w),
+            self.height.resolve(canvas_h, natural_h),
+        )
     }
 }
 
 impl Default for RonaPlacement {
     fn default() -> Self {
         Self {
-            x: 0.0,
-            y: 0.0,
-            z_index: 0,
-            scale_x: 1.0,
-            scale_y: 1.0,
-            rotation_deg: 0.0,
-            skew_x: 0.0,
-            skew_y: 0.0,
-            anchor_x: 0.5,
-            anchor_y: 0.5,
-            width: None,
-            height: None,
-            x_ratio: None,
-            y_ratio: None,
-            width_ratio: None,
-            height_ratio: None,
+            position: PositionMode::Absolute,
+            x: Length::Px(0.0),
+            y: Length::Px(0.0),
+            z: 0,
+            width: SizeSpec::AUTO,
+            height: SizeSpec::AUTO,
+            scale: Vec2::ONE,
+            rotation: 0.0,
+            skew: Vec2::ZERO,
+            anchor: Vec2::HALF,
+            flex: FlexItem::default(),
         }
     }
 }
@@ -405,31 +424,50 @@ pub enum LayoutJustify {
     SpaceEvenly,
 }
 
-/// Spesifikasi tata letak otomatis (flex/stack/wrap) untuk kontainer `Rona` lintas aplikasi.
+/// Mode engine tata letak untuk kontainer auto-layout (Taffy-ready).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutMode {
+    #[default]
+    Flex,
+    Grid,
+}
+
+fn is_flex_mode(m: &LayoutMode) -> bool {
+    matches!(m, LayoutMode::Flex)
+}
+
+/// Spesifikasi tata letak otomatis (flex/grid/wrap) untuk kontainer `Rona` lintas aplikasi.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct LayoutSpec {
+    #[serde(default, skip_serializing_if = "is_flex_mode")]
+    pub mode: LayoutMode,
     #[serde(default)]
     pub direction: LayoutDirection,
     #[serde(default)]
     pub align: LayoutAlign,
     #[serde(default)]
     pub justify: LayoutJustify,
-    #[serde(default)]
-    pub gap: f32,
-    /// Padding `[top, right, bottom, left]` dalam piksel.
-    #[serde(default)]
-    pub padding: [f32; 4],
+    #[serde(default, skip_serializing_if = "Vec2::is_zero")]
+    pub gap: Vec2,
+    /// Padding 4 sisi (`top`, `right`, `bottom`, `left`) dalam piksel.
+    #[serde(default, skip_serializing_if = "Edges::is_zero")]
+    pub padding: Edges,
     /// Jika `true` dan ukuran sumbu utama kontainer ditentukan (`placement.width`/`height`),
     /// anak yang melebihi ruang otomatis melipat ke baris/kolom berikutnya.
     #[serde(default, skip_serializing_if = "is_false")]
     pub wrap: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub columns: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u32>,
 }
 
 impl LayoutSpec {
     pub fn row(gap: f32) -> Self {
         Self {
             direction: LayoutDirection::Row,
-            gap,
+            gap: Vec2::splat(gap),
             ..Default::default()
         }
     }
@@ -437,7 +475,16 @@ impl LayoutSpec {
     pub fn column(gap: f32) -> Self {
         Self {
             direction: LayoutDirection::Column,
+            gap: Vec2::splat(gap),
+            ..Default::default()
+        }
+    }
+
+    pub fn grid(columns: u32, gap: Vec2) -> Self {
+        Self {
+            mode: LayoutMode::Grid,
             gap,
+            columns: Some(columns),
             ..Default::default()
         }
     }
@@ -452,7 +499,7 @@ impl LayoutSpec {
         self
     }
 
-    pub fn with_padding(mut self, padding: [f32; 4]) -> Self {
+    pub fn with_padding(mut self, padding: Edges) -> Self {
         self.padding = padding;
         self
     }
@@ -477,10 +524,8 @@ pub struct RepeatSpec {
     /// Batas maksimum item yang dirender (`0` = tanpa batas).
     #[serde(default)]
     pub limit: usize,
-    #[serde(default)]
-    pub step_x: f32,
-    #[serde(default)]
-    pub step_y: f32,
+    #[serde(default, skip_serializing_if = "Vec2::is_zero")]
+    pub step: Vec2,
     /// Jumlah kolom grid (`0` = linear tanpa lipatan kolom; `> 0` = lipat setiap `columns` item).
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub columns: usize,
@@ -500,8 +545,7 @@ impl RepeatSpec {
     }
 
     pub fn with_step(mut self, step_x: f32, step_y: f32) -> Self {
-        self.step_x = step_x;
-        self.step_y = step_y;
+        self.step = Vec2::new(step_x, step_y);
         self
     }
 
@@ -518,9 +562,9 @@ impl RepeatSpec {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Rona {
     pub id: Uuid,
-    #[serde(default)]
-    pub kind: RonaKind,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     #[serde(default = "default_true")]
     pub visible: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -556,15 +600,15 @@ pub struct Rona {
     #[serde(default)]
     pub children: Vec<Rona>,
     #[serde(default)]
-    pub extra: HashMap<String, serde_json::Value>,
+    pub extras: HashMap<String, serde_json::Value>,
 }
 
 impl Rona {
-    pub fn new(kind: RonaKind, name: impl Into<String>, body: RonaBody) -> Self {
+    pub fn new(name: impl Into<String>, body: RonaBody) -> Self {
         Self {
             id: Uuid::new_v4(),
-            kind,
             name: name.into(),
+            role: None,
             visible: true,
             locked: false,
             timing: RonaTiming::default(),
@@ -582,44 +626,34 @@ impl Rona {
             fonts: Vec::new(),
             canvas: None,
             children: Vec::new(),
-            extra: HashMap::new(),
+            extras: HashMap::new(),
         }
     }
 
-    /// Membangun node `Rona` dengan `RonaKind` yang diturunkan otomatis dari `body`
-    /// (`Empty` -> `Group`, `Text` -> `Text`, `Video` -> `Clip`, `Audio` -> `Audio`, dst.).
-    pub fn from_body(name: impl Into<String>, body: RonaBody) -> Self {
-        let kind = body.inferred_kind();
-        Self::new(kind, name, body)
+    pub fn with_role(mut self, role: impl Into<String>) -> Self {
+        self.role = Some(role.into());
+        self
     }
 
-    /// Membangun kontainer/grup murni (`RonaKind::Group` + `RonaBody::Empty`).
+    pub fn has_role(&self, role: &str) -> bool {
+        self.role.as_deref() == Some(role)
+    }
+
+    /// Membangun kontainer/grup murni (`RonaBody::Empty`).
     pub fn group(name: impl Into<String>) -> Self {
-        Self::new(RonaKind::Group, name, RonaBody::Empty)
+        Self::new(name, RonaBody::Empty)
     }
 
-    /// Membangun root dokumen berkanvas (`RonaKind::Project` + `CanvasSpec`).
+    /// Membangun root dokumen berkanvas (`role = "project"` + `CanvasSpec`).
     pub fn canvas_root(name: impl Into<String>, width: u32, height: u32, fps: u32) -> Self {
-        Self::new(RonaKind::Project, name, RonaBody::Empty).with_canvas(CanvasSpec {
-            width: width.max(1),
-            height: height.max(1),
-            fps: fps.max(1),
-            background: None,
-        })
-    }
-
-    /// Mengembalikan peran semantik kanonis node ini yang diselaraskan dengan `self.body`.
-    pub fn effective_kind(&self) -> RonaKind {
-        self.kind.canonical_for_body(&self.body)
-    }
-
-    /// Menormalisasi `self.kind` pada node ini dan seluruh keturunannya agar selaras dengan `body`
-    /// (mis. melebur `Layer` ber-body `Empty` menjadi `Group`, sambil mempertahankan `Project`/`Page`/`Template`).
-    pub fn normalize_kinds(&mut self) {
-        self.kind = self.effective_kind();
-        for child in &mut self.children {
-            child.normalize_kinds();
-        }
+        Self::new(name, RonaBody::Empty)
+            .with_role("project")
+            .with_canvas(CanvasSpec {
+                width: width.max(1),
+                height: height.max(1),
+                fps: fps.max(1),
+                background: None,
+            })
     }
 
     pub fn with_audio(mut self, audio: RonaAudio) -> Self {
@@ -658,17 +692,17 @@ impl Rona {
     }
 
     pub fn with_in_preset(mut self, preset: MotionPreset) -> Self {
-        self.anim.in_presets.push(preset);
+        self.anim.presets.enter.push(preset);
         self
     }
 
     pub fn with_out_preset(mut self, preset: MotionPreset) -> Self {
-        self.anim.out_presets.push(preset);
+        self.anim.presets.exit.push(preset);
         self
     }
 
     pub fn with_loop_preset(mut self, preset: MotionPreset) -> Self {
-        self.anim.loop_presets.push(preset);
+        self.anim.presets.active.push(preset);
         self
     }
 

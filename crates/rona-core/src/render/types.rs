@@ -1,13 +1,13 @@
 use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 use crate::anim::EvalTransform;
 use crate::node::{FillRule, MediaFit, ShaderUniform, TextAlign, TextBackground, TextOverflow, TransitionKind, VerticalAlign};
 use crate::style::{FilterEffect, MaskCombineMode, MaskKind, Paint, RonaStyle, StrokeSpec};
-use crate::RonaKind;
 
 /// Latar belakang kanvas yang sudah dievaluasi untuk `RenderPlan`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ResolvedCanvasBackground {
     Paint(Paint),
     Image {
@@ -33,7 +33,7 @@ pub enum ResolvedCanvasBackground {
 }
 
 /// Hasil evaluasi masking yang sudah terhubung ke item masker-nya.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResolvedMask {
     pub kind: MaskKind,
     pub mode: MaskCombineMode,
@@ -42,7 +42,7 @@ pub struct ResolvedMask {
 }
 
 /// Hasil evaluasi akhir yang siap dirender oleh backend (egui canvas, resvg, wgpu, ffmpeg).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RenderPlan {
     pub time: f64,
     pub background: Option<ResolvedCanvasBackground>,
@@ -51,10 +51,11 @@ pub struct RenderPlan {
 }
 
 /// Satu item visual hasil evaluasi pada waktu tertentu.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RenderItem {
     pub node_id: Uuid,
-    pub kind: RonaKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     pub name: String,
     pub local_time: f64,
     pub duration: f64,
@@ -80,7 +81,7 @@ pub struct RenderItem {
 ///
 /// Mencakup node `RonaBody::Audio` maupun trek suara dari `RonaBody::Video` aktif,
 /// lengkap dengan akumulasi volume, fade, pan, mute, dan equalizer dari seluruh kontainer induknya.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioMixItem {
     pub node_id: Uuid,
     pub name: String,
@@ -98,7 +99,7 @@ pub struct AudioMixItem {
 }
 
 /// Satu span teks hasil evaluasi (termasuk template interpolation dan karaoke timing).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResolvedTextSpan {
     pub text: String,
     pub fill: Paint,
@@ -111,10 +112,9 @@ pub struct ResolvedTextSpan {
     pub highlight: Option<Paint>,
     pub background: Option<TextBackground>,
     pub stroke: Option<StrokeSpec>,
-    pub drop_shadow: Option<crate::DropShadow>,
+    pub drop_shadow: Option<crate::ShadowSpec>,
     pub scale: f32,
-    pub offset_x: f32,
-    pub offset_y: f32,
+    pub offset: crate::Vec2,
     pub rotation_deg: f32,
     pub opacity: f32,
     pub active_progress: f32,
@@ -136,8 +136,7 @@ impl Default for ResolvedTextSpan {
             stroke: None,
             drop_shadow: None,
             scale: 1.0,
-            offset_x: 0.0,
-            offset_y: 0.0,
+            offset: crate::Vec2::ZERO,
             rotation_deg: 0.0,
             opacity: 1.0,
             active_progress: 0.0,
@@ -146,7 +145,7 @@ impl Default for ResolvedTextSpan {
 }
 
 /// Dokumen teks terpadu yang sudah dievaluasi untuk rendering.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResolvedTextDoc {
     pub spans: Vec<ResolvedTextSpan>,
     pub font_family: String,
@@ -172,52 +171,45 @@ impl ResolvedTextDoc {
     }
 }
 
-/// Varian body yang sudah menyelesaikan seluruh `Bindable<T>` dan animasi properti.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ResolvedNodeBody {
-    Empty,
+/// Geometri vektor yang sudah dievaluasi (warna, stroke, dan sudut ada di `item.style`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "shape", rename_all = "snake_case")]
+pub enum ResolvedShapeGeometry {
     Rect {
         width: f32,
         height: f32,
-        corner_radius: [f32; 4],
-        fill: Option<Paint>,
-        stroke: Option<StrokeSpec>,
     },
     Circle {
         radius: f32,
-        fill: Option<Paint>,
-        stroke: Option<StrokeSpec>,
     },
     Ellipse {
         rx: f32,
         ry: f32,
-        fill: Option<Paint>,
-        stroke: Option<StrokeSpec>,
     },
     Polygon {
         sides: u32,
         radius: f32,
         inner_radius: Option<f32>,
         corner_rounding: f32,
-        fill: Option<Paint>,
-        stroke: Option<StrokeSpec>,
     },
     Line {
-        x1: f32,
-        y1: f32,
-        x2: f32,
-        y2: f32,
-        stroke: StrokeSpec,
+        from: crate::Vec2,
+        to: crate::Vec2,
     },
     Path {
         d: String,
-        fill: Option<Paint>,
-        stroke: Option<StrokeSpec>,
         trim_start: f32,
         trim_end: f32,
         trim_offset: f32,
         fill_rule: FillRule,
     },
+}
+
+/// Varian body yang sudah menyelesaikan seluruh `Bindable<T>` dan animasi properti.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ResolvedNodeBody {
+    Empty,
+    Shape(ResolvedShapeGeometry),
     Text(ResolvedTextDoc),
     Image {
         asset_id: Option<Uuid>,
@@ -225,8 +217,7 @@ pub enum ResolvedNodeBody {
         width: f32,
         height: f32,
         fit: MediaFit,
-        focal_point: [f32; 2],
-        corner_radius: [f32; 4],
+        focal: crate::Vec2,
     },
     Video {
         asset_id: Option<Uuid>,

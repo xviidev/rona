@@ -1,5 +1,5 @@
 use crate::provider::FrameProvider;
-use rona_core::{parse_hex_rgba, BlendMode, MediaFit, RenderItem, RenderPlan, ResolvedNodeBody};
+use rona_core::{parse_hex_rgba, BlendMode, MediaFit, RenderItem, RenderPlan, ResolvedNodeBody, ResolvedShapeGeometry};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -21,8 +21,7 @@ pub(crate) fn bg_is_plain_black(plan: &RenderPlan, bg_hex: Option<&str>) -> bool
 /// opacity, blend modes, filters, and masks — only excludes vector strokes & shadows).
 pub(crate) fn gpu_video_quad_params(item: &RenderItem) -> Option<(Uuid, f32, f32, MediaFit, f64)> {
     if !item.style.strokes.is_empty()
-        || !item.style.drop_shadows.is_empty()
-        || !item.style.inner_shadows.is_empty()
+        || !item.style.shadows.is_empty()
     {
         return None;
     }
@@ -58,9 +57,8 @@ pub(crate) fn plain_fullframe_video_params(
         || (!allow_filters && !item.filters.is_empty())
         || !item.masks.is_empty()
         || !item.style.strokes.is_empty()
-        || !item.style.drop_shadows.is_empty()
-        || !item.style.inner_shadows.is_empty()
-        || item.style.corner_radius.iter().any(|&r| r > 0.01)
+        || !item.style.shadows.is_empty()
+        || item.style.corners.radius.iter().any(|&r| r > 0.01)
         || item.style.crop.is_some_and(|c| {
             c.left > 0.001 || c.right > 0.001 || c.top > 0.001 || c.bottom > 0.001
         })
@@ -190,7 +188,7 @@ pub(crate) fn plan_requires_gpu_graph(plan: &RenderPlan) -> bool {
                 || !it.filters.is_empty()
                 || item_needs_gpu_mask(it)
                 || (matches!(it.body, ResolvedNodeBody::ComponentRef { .. })
-                    && it.style.drop_shadows.iter().any(|sh| sh.blur > 0.5)))
+                    && it.style.shadows.iter().any(|sh| !sh.inset && sh.blur > 0.5)))
     })
 }
 
@@ -216,7 +214,7 @@ pub(crate) fn item_needs_gpu_mask(item: &RenderItem) -> bool {
                 _ => None,
             })
             .fold(m.feather.max(0.0), f32::max);
-        let is_rect = matches!(m.item.body, ResolvedNodeBody::Rect { .. });
+        let is_rect = matches!(m.item.body, ResolvedNodeBody::Shape(ResolvedShapeGeometry::Rect { .. }));
         is_lum || (feather > 0.5 && !is_rect)
     })
 }

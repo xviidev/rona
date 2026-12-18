@@ -64,7 +64,7 @@ fn build_subtitle_preview_rona(pkg: &RonaPackage) -> Rona {
         doc.align = TextAlign::Center;
         doc.line_height = 1.24;
     }
-    root.placement.width = Some(460.0);
+    root.placement.set_width_px(Some(460.0));
     root
 }
 

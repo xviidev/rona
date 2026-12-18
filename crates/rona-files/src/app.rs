@@ -454,12 +454,12 @@ pub const RONA_BRIDGE_SHIM_JS: &str = r#"(function () {
 mod tests {
     use super::*;
     use crate::targets;
-    use rona_core::{Rona, RonaBody, RonaKind};
+    use rona_core::{Rona, RonaBody};
     use serde_json::json;
 
     #[test]
     fn test_app_package_validation_and_asset_resolution() {
-        let root = Rona::new(RonaKind::Project, "Relay", RonaBody::Empty);
+        let root = Rona::new("Relay", RonaBody::Empty);
         let mut pkg = RonaPackage::new(root);
         pkg.manifest = AppSpec::new()
             .with_entry("app/index.html")

@@ -1,5 +1,5 @@
 use rona_core::{
-    EasingKind, Rona, RonaBody, RonaKind, RonaManifest, RonaPackage, RonaTarget, RonaTiming,
+    EasingKind, Rona, RonaBody, RonaManifest, RonaPackage, RonaTarget, RonaTiming,
     TransitionKind,
 };
 
@@ -25,9 +25,7 @@ fn make_transition(
     duration: f64,
     direction_deg: f32,
 ) -> RonaPackage {
-    let root = Rona::new(
-        RonaKind::Transition,
-        name,
+    let root = Rona::new(name,
         RonaBody::Transition {
             kind,
             duration,

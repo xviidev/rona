@@ -1,14 +1,14 @@
 use rona_core::{
     Bindable, CanvasBackground, CanvasSpec, InputDef, InputKind, MotionPreset, MotionPresetKind,
-    Paint, Rona, RonaAnimation, RonaBody, RonaKind, RonaPackage, RonaPlacement, RonaTarget,
+    Paint, Rona, RonaAnimation, RonaBody, RonaPackage, RonaPlacement, RonaTarget,
     RonaTiming, TextAlign,
     TextDoc, TextSpan,
 };
 
-fn make_track(name: &str, track_kind: &str, z_index: i32) -> Rona {
-    let mut tr = Rona::new(RonaKind::Layer, name, RonaBody::Empty);
-    tr.placement.z_index = z_index;
-    tr.extra.insert(
+fn make_track(name: &str, track_kind: &str, z: i32) -> Rona {
+    let mut tr = Rona::new(name, RonaBody::Empty);
+    tr.placement.z = z;
+    tr.extras.insert(
         "track_kind".to_string(),
         serde_json::Value::String(track_kind.to_string()),
     );
@@ -67,16 +67,16 @@ fn bound_text_clip(
         line_height: 1.2,
         ..Default::default()
     };
-    let mut node = Rona::new(RonaKind::Text, name, RonaBody::Text(doc))
+    let mut node = Rona::new(name, RonaBody::Text(doc))
         .with_timing(RonaTiming {
             start,
             duration: Some(duration),
             ..Default::default()
         })
         .with_placement(RonaPlacement {
-            x,
-            y,
-            width: Some(width),
+            x: rona_core::Length::Px(x),
+            y: rona_core::Length::Px(y),
+            width: rona_core::SizeSpec::px(width),
             ..Default::default()
         });
     if let Some(kind) = motion_in {
@@ -97,30 +97,25 @@ fn accent_bar_clip(
     start: f64,
     duration: f64,
 ) -> Rona {
-    Rona::new(
-        RonaKind::Element,
-        name,
-        RonaBody::Rect {
-            width: w,
-            height: h,
-            corner_radius: [radius; 4],
-            fill: Some(Bindable::Input {
-                key: color_key.to_string(),
-                fallback: Paint::Solid(fallback_hex.to_string()),
-            }),
-            stroke: None,
-        },
-    )
-    .with_timing(RonaTiming {
-        start,
-        duration: Some(duration),
-        ..Default::default()
-    })
-    .with_placement(RonaPlacement {
-        x,
-        y,
-        ..Default::default()
-    })
+    let mut node = Rona::new(name, RonaBody::Shape(rona_core::ShapeGeometry::Rect { width: w, height: h }))
+        .with_timing(RonaTiming {
+            start,
+            duration: Some(duration),
+            ..Default::default()
+        })
+        .with_placement(RonaPlacement {
+            x: rona_core::Length::Px(x),
+            y: rona_core::Length::Px(y),
+            width: rona_core::SizeSpec::px(w),
+            height: rona_core::SizeSpec::px(h),
+            ..Default::default()
+        });
+    node.style.corners = rona_core::CornerSpec { radius: [radius; 4], smoothing: 0.0 };
+    node.style.fills = vec![Bindable::Input {
+        key: color_key.to_string(),
+        fallback: Paint::Solid(fallback_hex.to_string()),
+    }];
+    node
 }
 
 fn build_pkg(
@@ -145,7 +140,7 @@ fn build_pkg(
     let video = make_track("Video Utama", "video", 20);
     let audio = make_track("Audio / Musik", "audio", 10);
 
-    let mut root = Rona::new(RonaKind::Project, name, RonaBody::Empty)
+    let mut root = Rona::new(name, RonaBody::Empty)
         .with_timing(RonaTiming {
             start: 0.0,
             duration: Some(duration),

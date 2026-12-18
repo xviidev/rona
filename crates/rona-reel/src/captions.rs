@@ -717,7 +717,7 @@ pub fn apply_caption_clips(
             c.timing.start = (c.timing.start - min_start).max(0.0);
             children.push(c);
         }
-        let mut comp = Rona::new(rona_core::RonaKind::Group, "Subtitle", RonaBody::Empty)
+        let mut comp = Rona::new("Subtitle", RonaBody::Empty)
             .with_timing(rona_core::RonaTiming {
                 start: min_start,
                 duration: Some((max_end - min_start).max(0.2)),
@@ -747,8 +747,8 @@ pub fn restyle_caption_clips(workspace: &mut ReelWorkspace, style: &CaptionStyle
                 if !is_caption_clip(clip) {
                     continue;
                 }
-                clip.placement.y = style.y_offset;
-                clip.style.drop_shadows = style.drop_shadows.clone();
+                clip.placement.y = rona_core::Length::Px(style.y_offset);
+                clip.style.shadows = style.shadows.clone();
                 if let RonaBody::Text(doc) = &mut clip.body {
                     doc.font_family = style.font_family.clone();
                     doc.font_size = style.font_size;
@@ -761,7 +761,7 @@ pub fn restyle_caption_clips(workspace: &mut ReelWorkspace, style: &CaptionStyle
                     doc.fill = style.base_fill.clone();
                     doc.stroke = style.stroke.clone();
                     doc.background = style.background.clone();
-                    clip.placement.width = style.max_width;
+                    clip.placement.set_width_px(style.max_width);
                     for span in &mut doc.spans {
                         span.fill = Some(Bindable::Static(style.base_fill.clone()));
                         if span.timing.is_some() {

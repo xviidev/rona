@@ -11,8 +11,7 @@ pub use rona_files::{ColorPaletteSpec, CANVAS_PRESETS, COLOR_PALETTES};
 pub use rona_files::forma_presets::{builtin_forma_templates, FORMA_TEMPLATE_CATEGORIES};
 pub use rona_render::page_to_svg;
 use rona_core::{
-    evaluate_batch, load_rona, save_rona, CanvasSpec, Rona, RonaBody, RonaError,
-    RonaKind, RonaPackage, RonaTarget,
+    evaluate_batch, load_rona, save_rona, CanvasSpec, Length, Rona, RonaBody, RonaError, RonaPackage, RonaTarget, ShapeGeometry, SizeSpec,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -194,7 +193,7 @@ pub struct FormaWorkspace {
 
 impl Default for FormaWorkspace {
     fn default() -> Self {
-        let mut root = Rona::new(RonaKind::Project, "Proyek Forma", RonaBody::Empty);
+        let mut root = Rona::new("Proyek Forma", RonaBody::Empty);
         let page = new_page("Halaman #1", 1080, 1080, "#18181c");
         root.canvas = page.canvas.clone();
         root.children.push(page);
@@ -390,7 +389,7 @@ impl FormaWorkspace {
         self.selected_layer_id == Some(id) || self.selected_layer_ids.contains(&id)
     }
 
-    /// Menggabungkan >= 2 layer tingkat atas terpilih menjadi satu `RonaKind::Group`.
+    /// Menggabungkan >= 2 layer tingkat atas terpilih menjadi satu grup (`RonaBody::Empty`).
     pub fn group_layers(&mut self, ids: &[Uuid]) -> Option<Uuid> {
         let page = self.active_page_mut()?;
         let mut indices: Vec<usize> = page
@@ -427,17 +426,17 @@ impl FormaWorkspace {
                 let (bw, bh) = layer_bounds(l);
                 (0.0, 0.0, bw * 0.5, bh * 0.5)
             };
-            let (sin_r, cos_r) = l.placement.rotation_deg.to_radians().sin_cos();
+            let (sin_r, cos_r) = l.placement.rotation.to_radians().sin_cos();
             for (lx, ly) in [
                 (lcx - hw, lcy - hh),
                 (lcx + hw, lcy - hh),
                 (lcx + hw, lcy + hh),
                 (lcx - hw, lcy + hh),
             ] {
-                let ex = lx * l.placement.scale_x;
-                let ey = ly * l.placement.scale_y;
-                let wx = l.placement.x + ex * cos_r - ey * sin_r;
-                let wy = l.placement.y + ex * sin_r + ey * cos_r;
+                let ex = lx * l.placement.scale.x;
+                let ey = ly * l.placement.scale.y;
+                let wx = l.placement.x_px() + ex * cos_r - ey * sin_r;
+                let wy = l.placement.y_px() + ex * sin_r + ey * cos_r;
                 min_x = min_x.min(wx);
                 min_y = min_y.min(wy);
                 max_x = max_x.max(wx);
@@ -464,8 +463,8 @@ impl FormaWorkspace {
 
         let grouped_ids: std::collections::HashSet<Uuid> = extracted.iter().map(|l| l.id).collect();
         for ch in &mut extracted {
-            ch.placement.x -= cx;
-            ch.placement.y -= cy;
+            ch.placement.set_x_px(ch.placement.x_px() - cx);
+            ch.placement.set_y_px(ch.placement.y_px() - cy);
             ch.style.masks.retain(|m| {
                 m.mask_node_id
                     .is_some_and(|mid| grouped_ids.contains(&mid))
@@ -478,9 +477,9 @@ impl FormaWorkspace {
             });
         }
 
-        let mut grp = Rona::new(RonaKind::Group, "Grup", RonaBody::Empty);
-        grp.placement.x = cx;
-        grp.placement.y = cy;
+        let mut grp = Rona::new("Grup", RonaBody::Empty);
+        grp.placement.x = Length::Px(cx);
+        grp.placement.y = Length::Px(cy);
         grp.children = extracted;
         let gid = grp.id;
         let clamped_pos = insert_pos.min(page.children.len());
@@ -490,7 +489,7 @@ impl FormaWorkspace {
         Some(gid)
     }
 
-    /// Memisahkan grup (`RonaKind::Group`) menjadi layer-layer terpisah pada halaman aktif.
+    /// Memisahkan grup (`RonaBody::Empty`) menjadi layer-layer terpisah pada halaman aktif.
     pub fn ungroup_layer(&mut self, group_id: Uuid) -> bool {
         let Some(page) = self.active_page_mut() else {
             return false;
@@ -502,21 +501,21 @@ impl FormaWorkspace {
             return false;
         }
         let grp = page.children.remove(pos);
-        let gx = grp.placement.x;
-        let gy = grp.placement.y;
-        let gsx = grp.placement.scale_x;
-        let gsy = grp.placement.scale_y;
-        let grot = grp.placement.rotation_deg;
+        let gx = grp.placement.x_px();
+        let gy = grp.placement.y_px();
+        let gsx = grp.placement.scale.x;
+        let gsy = grp.placement.scale.y;
+        let grot = grp.placement.rotation;
         let (sin_r, cos_r) = grot.to_radians().sin_cos();
         let mut restored_ids = Vec::with_capacity(grp.children.len());
         for (offset, mut ch) in grp.children.into_iter().enumerate() {
-            let lx = ch.placement.x * gsx;
-            let ly = ch.placement.y * gsy;
-            ch.placement.x = gx + lx * cos_r - ly * sin_r;
-            ch.placement.y = gy + lx * sin_r + ly * cos_r;
-            ch.placement.scale_x *= gsx;
-            ch.placement.scale_y *= gsy;
-            ch.placement.rotation_deg += grot;
+            let lx = ch.placement.x_px() * gsx;
+            let ly = ch.placement.y_px() * gsy;
+            ch.placement.x = Length::Px(gx + lx * cos_r - ly * sin_r);
+            ch.placement.y = Length::Px(gy + lx * sin_r + ly * cos_r);
+            ch.placement.scale.x *= gsx;
+            ch.placement.scale.y *= gsy;
+            ch.placement.rotation += grot;
             restored_ids.push(ch.id);
             page.children.insert(pos + offset, ch);
         }
@@ -545,8 +544,8 @@ impl FormaWorkspace {
             let mut dup = page.children[idx].clone();
             dup.id = Uuid::new_v4();
             dup.name = format!("{} (Salinan)", dup.name);
-            dup.placement.x += 24.0;
-            dup.placement.y += 24.0;
+            dup.placement.set_x_px(dup.placement.x_px() + 24.0);
+            dup.placement.set_y_px(dup.placement.y_px() + 24.0);
             let nid = dup.id;
             page.children.insert(insert_at, dup);
             insert_at += 1;
@@ -592,8 +591,8 @@ impl FormaWorkspace {
         let mut dup = page.children[pos].clone();
         dup.id = Uuid::new_v4();
         dup.name = format!("{} (Salinan)", dup.name);
-        dup.placement.x += 24.0;
-        dup.placement.y += 24.0;
+        dup.placement.set_x_px(dup.placement.x_px() + 24.0);
+        dup.placement.set_y_px(dup.placement.y_px() + 24.0);
         let new_id = dup.id;
         page.children.insert(pos + 1, dup);
         self.selected_layer_id = Some(new_id);
@@ -653,7 +652,7 @@ impl FormaWorkspace {
         }
         indices.sort_unstable();
         let base_idx = indices[0];
-        if page.children[base_idx].kind == RonaKind::Group
+        if matches!(page.children[base_idx].body, RonaBody::Empty) && !page.children[base_idx].children.is_empty()
             || !page.children[base_idx].children.is_empty()
         {
             return false;
@@ -702,11 +701,7 @@ impl FormaWorkspace {
             return false;
         };
         match &mut layer.body {
-            RonaBody::Rect {
-                width: bw,
-                height: bh,
-                ..
-            }
+            RonaBody::Shape(ShapeGeometry::Rect { width: bw, height: bh })
             | RonaBody::Image {
                 width: bw,
                 height: bh,
@@ -723,20 +718,21 @@ impl FormaWorkspace {
                 if let Some(h) = height {
                     *bh = h.max(1.0);
                 }
-                layer.placement.width = None;
-                layer.placement.height = None;
+                layer.placement.width = SizeSpec::AUTO;
+                layer.placement.height = SizeSpec::AUTO;
             }
-            RonaBody::Ellipse { rx, ry, .. } => {
+            RonaBody::Shape(ShapeGeometry::Ellipse { rx, ry }) => {
                 if let Some(w) = width {
                     *rx = (w * 0.5).max(0.5);
                 }
                 if let Some(h) = height {
                     *ry = (h * 0.5).max(0.5);
                 }
-                layer.placement.width = None;
-                layer.placement.height = None;
+                layer.placement.width = SizeSpec::AUTO;
+                layer.placement.height = SizeSpec::AUTO;
             }
-            RonaBody::Circle { radius, .. } | RonaBody::Polygon { radius, .. } => {
+            RonaBody::Shape(ShapeGeometry::Circle { radius })
+            | RonaBody::Shape(ShapeGeometry::Polygon { radius, .. }) => {
                 let d = match (width, height) {
                     (Some(w), Some(h)) => w.max(h),
                     (Some(w), None) => w,
@@ -744,12 +740,12 @@ impl FormaWorkspace {
                     (None, None) => *radius * 2.0,
                 };
                 *radius = (d * 0.5).max(1.0);
-                layer.placement.width = None;
-                layer.placement.height = None;
+                layer.placement.width = SizeSpec::AUTO;
+                layer.placement.height = SizeSpec::AUTO;
             }
             _ => {
-                layer.placement.width = width.map(|w| w.max(1.0));
-                layer.placement.height = height.map(|h| h.max(1.0));
+                layer.placement.set_width_px(width.map(|w| w.max(1.0)));
+                layer.placement.set_height_px(height.map(|h| h.max(1.0)));
             }
         }
         true
@@ -817,7 +813,7 @@ impl FormaWorkspace {
         // 3. Jadikan `layer_id` sebagai induk Clipping Mask untuk layer tepat di bawahnya (`idx - 1`)
         // Grup tidak diperbolehkan menjadi Clipping Mask.
         if idx == 0
-            || page.children[idx].kind == RonaKind::Group
+            || (matches!(page.children[idx].body, RonaBody::Empty) && !page.children[idx].children.is_empty())
             || !page.children[idx].children.is_empty()
         {
             return false;
@@ -844,10 +840,10 @@ impl FormaWorkspace {
         acc_y: f32,
     ) -> Option<(&'a mut Rona, f32, f32)> {
         for node in nodes {
-            let nx = acc_x + node.placement.x;
-            let ny = acc_y + node.placement.y;
+            let nx = acc_x + node.placement.x_px();
+            let ny = acc_y + node.placement.y_px();
             if node.id == group_id {
-                let is_group = node.kind == RonaKind::Group || !node.children.is_empty();
+                let is_group = !node.children.is_empty();
                 return if is_group {
                     Some((node, nx, ny))
                 } else {
@@ -893,8 +889,8 @@ impl FormaWorkspace {
             page.children.insert(src_idx, item);
             return false;
         };
-        item.placement.x -= gx;
-        item.placement.y -= gy;
+        item.placement.set_x_px(item.placement.x_px() - gx);
+        item.placement.set_y_px(item.placement.y_px() - gy);
         grp.children.push(item);
         Self::sync_clipping_masks(page);
         self.select_single(layer_id);
@@ -916,7 +912,7 @@ impl FormaWorkspace {
             return false;
         };
         // Grup tidak diperbolehkan menjadi Clipping Mask
-        if mask_cand.kind == RonaKind::Group || !mask_cand.children.is_empty() {
+        if !mask_cand.children.is_empty() {
             return false;
         }
         let mut item = page.children.remove(src_idx);
@@ -1131,7 +1127,11 @@ impl FormaWorkspace {
             for layer in &mut page.children {
                 match &layer.body {
                     RonaBody::Text(_) => set_layer_fill_hex(layer, pal.text),
-                    RonaBody::Rect { .. } | RonaBody::Circle { .. } | RonaBody::Polygon { .. } => {
+                    RonaBody::Shape(
+                        ShapeGeometry::Rect { .. }
+                        | ShapeGeometry::Circle { .. }
+                        | ShapeGeometry::Polygon { .. },
+                    ) => {
                         set_layer_fill_hex(layer, pal.accent)
                     }
                     _ => {}

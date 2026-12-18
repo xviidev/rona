@@ -1,6 +1,6 @@
 use rona_core::{
-    Bindable, CanvasSpec, DropShadow, EasingKind, InputDef, InputKind, MotionPreset,
-    MotionPresetKind, Paint, Rona, RonaAnimation, RonaBody, RonaKind, RonaManifest, RonaPackage,
+    Bindable, CanvasSpec, ShadowSpec, EasingKind, InputDef, InputKind, MotionPreset,
+    MotionPresetKind, Paint, Rona, RonaAnimation, RonaBody, RonaManifest, RonaPackage,
     RonaPlacement, RonaStyle, RonaTarget, RonaTiming, StrokeSpec, TextAlign, TextBackground,
     TextDoc, TextSpan,
 };
@@ -86,7 +86,7 @@ pub fn builtin_text_templates() -> Vec<RonaPackage> {
             "#ffffff",
             None,
             Some("#0c0c0f"),
-            Some(DropShadow::default()),
+            Some(ShadowSpec::default()),
             Some(MotionPreset {
                 kind: MotionPresetKind::Typewriter,
                 duration: 0.8,
@@ -121,12 +121,10 @@ fn make_text_template(
     color: &str,
     bg_color: Option<&str>,
     stroke_color: Option<&str>,
-    shadow: Option<DropShadow>,
+    shadow: Option<ShadowSpec>,
     in_preset: Option<MotionPreset>,
 ) -> RonaPackage {
-    let mut root = Rona::new(
-        RonaKind::Template,
-        name,
+    let mut root = Rona::new(name,
         RonaBody::Text(TextDoc {
             spans: vec![TextSpan {
                 text: Bindable::input("text", default_text.to_string()),
@@ -151,8 +149,7 @@ fn make_text_template(
             text_transform: rona_core::TextTransform::None,
             background: bg_color.map(|bg| TextBackground {
                 paint: Paint::Solid(bg.to_string()),
-                padding_x: 12.0,
-                padding_y: 6.0,
+                padding: rona_core::Vec2::new(12.0, 6.0),
                 corner_radius: 10.0,
                 mode: Default::default(),
             }),
@@ -164,11 +161,11 @@ fn make_text_template(
         ..Default::default()
     })
     .with_style(RonaStyle {
-        drop_shadows: shadow.into_iter().collect(),
+        shadows: shadow.into_iter().collect(),
         ..Default::default()
     })
     .with_anim(RonaAnimation {
-        in_presets: in_preset.into_iter().collect(),
+        presets: rona_core::AnimationPresets { enter: in_preset.into_iter().collect(), ..Default::default() },
         ..Default::default()
     })
     .with_canvas(CanvasSpec::default());
@@ -269,7 +266,7 @@ pub fn builtin_forma_text_presets() -> Vec<RonaPackage> {
             "#ffffff",
             None,
             Some("#0c0c0f"),
-            Some(DropShadow::default()),
+            Some(ShadowSpec::default()),
         ),
         make_forma_text_preset(
             "Kutipan",
@@ -299,11 +296,9 @@ fn make_forma_text_preset(
     color: &str,
     bg_color: Option<&str>,
     stroke_color: Option<&str>,
-    shadow: Option<DropShadow>,
+    shadow: Option<ShadowSpec>,
 ) -> RonaPackage {
-    let root = Rona::new(
-        RonaKind::Text,
-        name,
+    let root = Rona::new(name,
         RonaBody::Text(TextDoc {
             spans: vec![TextSpan::plain(default_text)],
             font_family: font_family.to_string(),
@@ -324,23 +319,21 @@ fn make_forma_text_preset(
             text_transform: rona_core::TextTransform::None,
             background: bg_color.map(|bg| TextBackground {
                 paint: Paint::Solid(bg.to_string()),
-                padding_x: 16.0,
-                padding_y: 8.0,
+                padding: rona_core::Vec2::new(16.0, 8.0),
                 corner_radius: 12.0,
                 mode: Default::default(),
             }),
         }),
     )
     .with_placement(RonaPlacement {
-        x: 0.0,
-        y: 0.0,
-        anchor_x: 0.5,
-        anchor_y: 0.5,
-        width: Some(860.0),
+        x: rona_core::Length::Px(0.0),
+        y: rona_core::Length::Px(0.0),
+        anchor: rona_core::Vec2::new(0.5, 0.5),
+        width: rona_core::SizeSpec::px(860.0),
         ..Default::default()
     })
     .with_style(RonaStyle {
-        drop_shadows: shadow.into_iter().collect(),
+        shadows: shadow.into_iter().collect(),
         ..Default::default()
     });
 

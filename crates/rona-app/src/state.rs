@@ -1,4 +1,4 @@
-﻿use uuid::Uuid;
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTool {
@@ -206,7 +206,7 @@ pub struct ReelActions {
         f32,
         rona_core::BlendMode,
         [f32; 4],
-        Option<rona_core::CropRect>,
+        Option<rona_core::Edges>,
     )>,
     pub set_clip_color_adjust: Option<(usize, Uuid, rona_core::ColorAdjust)>,
     pub set_clip_chroma_key: Option<(usize, Uuid, Option<(String, f32, f32, f32)>)>,
@@ -217,8 +217,8 @@ pub struct ReelActions {
     pub set_clip_shadows_stroke: Option<(
         usize,
         Uuid,
-        Option<rona_core::DropShadow>,
-        Option<rona_core::InnerShadow>,
+        Option<rona_core::ShadowSpec>,
+        Option<rona_core::ShadowSpec>,
         Option<rona_core::StrokeSpec>,
     )>,
     pub set_clip_blur: Option<(usize, Uuid, f32)>,
@@ -417,13 +417,13 @@ pub struct FormaActions {
         f32,
         rona_core::BlendMode,
         [f32; 4],
-        Option<rona_core::CropRect>,
+        Option<rona_core::Edges>,
     )>,
     /// `(layer_id, drop_shadow, inner_shadow, stroke)`
     pub set_layer_shadows_stroke: Option<(
         Uuid,
-        Option<rona_core::DropShadow>,
-        Option<rona_core::InnerShadow>,
+        Option<rona_core::ShadowSpec>,
+        Option<rona_core::ShadowSpec>,
         Option<rona_core::StrokeSpec>,
     )>,
     /// `(layer_id, clip_content, masks)`

@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{Rona, RonaBody, RonaKind};
+use crate::{Rona, RonaBody};
 
 /// Tingkat keparahan temuan validasi pohon `Rona`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,7 +37,6 @@ pub enum ValidationCode {
     SelfComponentReference,
     EmptyRepeatInputKey,
     DuplicateInputKey,
-    KindBodyMismatch,
 }
 
 /// Satu temuan hasil pemeriksaan `Rona::validate()`.
@@ -178,25 +177,32 @@ fn validate_node_recursive(
     // 3. Placement
     let pl = &node.placement;
     for (name, val) in [
-        ("placement.x", pl.x),
-        ("placement.y", pl.y),
-        ("placement.scale_x", pl.scale_x),
-        ("placement.scale_y", pl.scale_y),
-        ("placement.rotation_deg", pl.rotation_deg),
-        ("placement.skew_x", pl.skew_x),
-        ("placement.skew_y", pl.skew_y),
-        ("placement.anchor_x", pl.anchor_x),
-        ("placement.anchor_y", pl.anchor_y),
+        ("placement.scale.x", pl.scale.x),
+        ("placement.scale.y", pl.scale.y),
+        ("placement.rotation", pl.rotation),
+        ("placement.skew.x", pl.skew.x),
+        ("placement.skew.y", pl.skew.y),
+        ("placement.anchor.x", pl.anchor.x),
+        ("placement.anchor.y", pl.anchor.y),
+        ("placement.flex.grow", pl.flex.grow),
+        ("placement.flex.shrink", pl.flex.shrink),
     ] {
         check_finite_f32(issues, node, name, val);
     }
-    for (name, opt) in [
-        ("placement.width", pl.width),
-        ("placement.height", pl.height),
-        ("placement.width_ratio", pl.width_ratio),
-        ("placement.height_ratio", pl.height_ratio),
+    for (name, len) in [("placement.x", pl.x), ("placement.y", pl.y)] {
+        if let crate::Length::Px(v) | crate::Length::Percent(v) = len {
+            check_finite_f32(issues, node, name, v);
+        }
+    }
+    for (name, len) in [
+        ("placement.width.value", pl.width.value),
+        ("placement.width.min", pl.width.min),
+        ("placement.width.max", pl.width.max),
+        ("placement.height.value", pl.height.value),
+        ("placement.height.min", pl.height.min),
+        ("placement.height.max", pl.height.max),
     ] {
-        if let Some(v) = opt {
+        if let crate::Length::Px(v) | crate::Length::Percent(v) = len {
             check_finite_f32(issues, node, name, v);
             if v < 0.0 {
                 push_issue(
@@ -208,12 +214,6 @@ fn validate_node_recursive(
                 );
             }
         }
-    }
-    if let Some(xr) = pl.x_ratio {
-        check_finite_f32(issues, node, "placement.x_ratio", xr);
-    }
-    if let Some(yr) = pl.y_ratio {
-        check_finite_f32(issues, node, "placement.y_ratio", yr);
     }
 
     // 4. Style & Masks
@@ -252,8 +252,8 @@ fn validate_node_recursive(
                 "RepeatSpec.input_key tidak boleh kosong",
             );
         }
-        check_finite_f32(issues, node, "repeat.step_x", rep.step_x);
-        check_finite_f32(issues, node, "repeat.step_y", rep.step_y);
+        check_finite_f32(issues, node, "repeat.step.x", rep.step.x);
+        check_finite_f32(issues, node, "repeat.step.y", rep.step.y);
     }
     let mut input_keys = HashSet::new();
     for inp in &node.inputs {
@@ -271,12 +271,12 @@ fn validate_node_recursive(
     // 6. Audio
     check_finite_f32(issues, node, "audio.volume", node.audio.volume);
     check_finite_f32(issues, node, "audio.pan", node.audio.pan);
-    check_finite_f64(issues, node, "audio.fade_in", node.audio.fade_in);
-    check_finite_f64(issues, node, "audio.fade_out", node.audio.fade_out);
+    check_finite_f64(issues, node, "audio.fade.in_sec", node.audio.fade.in_sec);
+    check_finite_f64(issues, node, "audio.fade.out_sec", node.audio.fade.out_sec);
 
     // 7. Body invariants & semantic role alignment
     match &node.body {
-        RonaBody::Rect { width, height, .. }
+        RonaBody::Shape(crate::ShapeGeometry::Rect { width, height })
         | RonaBody::Image { width, height, .. } => {
             check_finite_f32(issues, node, "body.width", *width);
             check_finite_f32(issues, node, "body.height", *height);
@@ -290,7 +290,7 @@ fn validate_node_recursive(
                 );
             }
         }
-        RonaBody::Circle { radius, .. } | RonaBody::Polygon { radius, .. } => {
+        RonaBody::Shape(crate::ShapeGeometry::Circle { radius }) | RonaBody::Shape(crate::ShapeGeometry::Polygon { radius, .. }) => {
             check_finite_f32(issues, node, "body.radius", *radius);
             if *radius < 0.0 {
                 push_issue(
@@ -302,7 +302,7 @@ fn validate_node_recursive(
                 );
             }
         }
-        RonaBody::Ellipse { rx, ry, .. } => {
+        RonaBody::Shape(crate::ShapeGeometry::Ellipse { rx, ry }) => {
             check_finite_f32(issues, node, "body.rx", *rx);
             check_finite_f32(issues, node, "body.ry", *ry);
             if *rx < 0.0 || *ry < 0.0 {
@@ -404,31 +404,6 @@ fn validate_node_recursive(
         _ => {}
     }
 
-    // Peringatkan kontradiksi tegas antara `kind` spesifik dan `body` (mis. `kind = Audio` tapi `body = Rect`).
-    let strict_mismatch = match &node.kind {
-        RonaKind::Text => !matches!(node.body, RonaBody::Text(_)),
-        RonaKind::Audio => !matches!(node.body, RonaBody::Audio { .. }),
-        RonaKind::Transition => !matches!(node.body, RonaBody::Transition { .. }),
-        RonaKind::Effect => !matches!(
-            node.body,
-            RonaBody::Adjustment | RonaBody::ShaderEffect { .. } | RonaBody::Empty
-        ),
-        _ => false,
-    };
-    if strict_mismatch {
-        push_issue(
-            issues,
-            node,
-            ValidationSeverity::Warning,
-            ValidationCode::KindBodyMismatch,
-            format!(
-                "RonaKind::{:?} tidak selaras dengan body (disarankan {:?})",
-                node.kind,
-                node.effective_kind()
-            ),
-        );
-    }
-
     for child in &node.children {
         validate_node_recursive(child, all_ids, issues);
     }
@@ -437,49 +412,29 @@ fn validate_node_recursive(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{MaskKind, MaskCombineMode, MaskSpec, RepeatSpec};
+    use crate::{MaskCombineMode, MaskKind, MaskSpec, RepeatSpec};
 
     #[test]
-    fn clean_tree_passes_validation_and_normalizes_kinds() {
-        let mut root = Rona::canvas_root("Scene", 1920, 1080, 60)
-            .with_child(
-                Rona::new(RonaKind::Layer, "LegacyContainer", RonaBody::Empty).with_child(
-                    Rona::from_body(
-                        "HeroBox",
-                        RonaBody::Rect {
-                            width: 320.0,
-                            height: 180.0,
-                            corner_radius: [12.0; 4],
-                            fill: None,
-                            stroke: None,
-                        },
-                    ),
-                ),
-            );
+    fn clean_tree_passes_validation() {
+        let root = Rona::canvas_root("Scene", 1920, 1080, 60).with_child(
+            Rona::group("Container").with_child(Rona::new(
+                "HeroBox",
+                RonaBody::Shape(crate::ShapeGeometry::Rect { width: 320.0, height: 180.0 }),
+            )),
+        );
         assert!(root.is_valid());
         assert!(root.validate().is_empty());
-
-        root.normalize_kinds();
-        assert_eq!(root.kind, RonaKind::Project);
-        assert_eq!(root.children[0].kind, RonaKind::Group);
-        assert_eq!(root.children[0].children[0].kind, RonaKind::Element);
+        assert!(root.has_role("project"));
     }
 
     #[test]
-    fn detects_duplicate_ids_self_mask_and_kind_contradictions() {
+    fn detects_duplicate_ids_self_mask_and_invalid_dimensions() {
         let mut a = Rona::group("A");
         let mut b = Rona::new(
-            RonaKind::Audio,
-            "Contradictory",
-            RonaBody::Rect {
-                width: -10.0,
-                height: 50.0,
-                corner_radius: [0.0; 4],
-                fill: None,
-                stroke: None,
-            },
+            "BrokenRect",
+            RonaBody::Shape(crate::ShapeGeometry::Rect { width: -10.0, height: 50.0 }),
         );
-        b.id = a.id; // duplicate ID!
+        b.id = a.id;
         a.style.masks.push(MaskSpec {
             mask_node_id: Some(a.id),
             kind: MaskKind::Alpha,
@@ -489,9 +444,10 @@ mod tests {
         });
         a.repeat = Some(RepeatSpec::new(""));
 
-        let root = Rona::canvas_root("Broken", 0, 1080, 30)
+        let mut root = Rona::canvas_root("Broken", 1920, 1080, 30)
             .with_child(a)
             .with_child(b);
+        root.canvas.as_mut().unwrap().width = 0;
 
         let issues = root.validate();
         assert!(!root.is_valid());
@@ -501,6 +457,5 @@ mod tests {
         assert!(codes.contains(&ValidationCode::SelfMaskReference));
         assert!(codes.contains(&ValidationCode::EmptyRepeatInputKey));
         assert!(codes.contains(&ValidationCode::InvalidDimensions));
-        assert!(codes.contains(&ValidationCode::KindBodyMismatch));
     }
 }

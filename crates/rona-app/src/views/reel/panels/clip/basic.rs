@@ -7,8 +7,8 @@ use crate::components::input::{
 use crate::components::panel::panel_section;
 use crate::state::{ReelActions, ReelUiState};
 use rona_core::{
-    AnimProp, BlendMode, CanvasBackground, CropRect, FilterEffect, InnerShadow, MediaFit, Paint, Rona,
-    RonaBody, RonaPlacement, StrokeAlign, StrokeSpec,
+    AnimProp, BlendMode, CanvasBackground, FilterEffect, MediaFit, Paint, Rona, RonaBody,
+    RonaPlacement, ShadowSpec, StrokeAlign, StrokeSpec,
 };
 use rona_reel::ReelWorkspace;
 
@@ -25,11 +25,10 @@ pub(super) fn show(
     let local_t = (workspace.current_time - clip.timing.start).max(0.0);
     let tf = rona_reel::eval_clip_anim(clip, workspace.current_time);
     let mut pl = clip.placement.clone();
-    pl.x = tf.x;
-    pl.y = tf.y;
-    pl.scale_x = tf.scale_x;
-    pl.scale_y = tf.scale_y;
-    pl.rotation_deg = tf.rotation_deg;
+    pl.set_x_px(tf.x);
+    pl.set_y_px(tf.y);
+    pl.scale = rona_core::Vec2::new(tf.scale_x, tf.scale_y);
+    pl.rotation = tf.rotation_deg;
     let mut pl_changed = false;
     let mut reset_pl = false;
 
@@ -44,9 +43,9 @@ pub(super) fn show(
             }
         },
         |ui| {
-        let mut scale_pct = pl.scale_x.abs() * 100.0;
-        let flip_x_sign = if pl.scale_x < 0.0 { -1.0 } else { 1.0 };
-        let flip_y_sign = if pl.scale_y < 0.0 { -1.0 } else { 1.0 };
+        let mut scale_pct = pl.scale.x.abs() * 100.0;
+        let flip_x_sign = if pl.scale.x < 0.0 { -1.0 } else { 1.0 };
+        let flip_y_sign = if pl.scale.y < 0.0 { -1.0 } else { 1.0 };
 
         let mut row = |label: &str,
                        val: &mut f32,
@@ -93,7 +92,7 @@ pub(super) fn show(
             }
         };
 
-        let cur_scale = pl.scale_x;
+        let cur_scale = pl.scale.x;
         let prev_scale_pct = scale_pct;
         row("Skala", &mut scale_pct, cur_scale, 10.0..=400.0, 1.0, "%", 0, AnimProp::ScaleX);
         if (scale_pct - prev_scale_pct).abs() > 1e-4 {
@@ -102,21 +101,23 @@ pub(super) fn show(
             } else {
                 1.0
             };
-            pl.scale_x = (scale_pct / 100.0) * flip_x_sign;
-            pl.scale_y = (pl.scale_y.abs() * ratio).clamp(0.1, 4.0) * flip_y_sign;
+            pl.scale.x = (scale_pct / 100.0) * flip_x_sign;
+            pl.scale.y = (pl.scale.y.abs() * ratio).clamp(0.1, 4.0) * flip_y_sign;
         }
-        let cur_x = pl.x;
-        row("Posisi X", &mut pl.x, cur_x, -1080.0..=1080.0, 1.0, "px", 0, AnimProp::X);
-        let cur_y = pl.y;
-        row("Posisi Y", &mut pl.y, cur_y, -1920.0..=1920.0, 1.0, "px", 0, AnimProp::Y);
-        let cur_rot = pl.rotation_deg;
-        row("Rotasi", &mut pl.rotation_deg, cur_rot, -180.0..=180.0, 0.5, "°", 1, AnimProp::RotationDeg);
+        let mut cur_x = pl.x_px();
+        row("Posisi X", &mut cur_x, tf.x, -1080.0..=1080.0, 1.0, "px", 0, AnimProp::X);
+        pl.set_x_px(cur_x);
+        let mut cur_y = pl.y_px();
+        row("Posisi Y", &mut cur_y, tf.y, -1920.0..=1920.0, 1.0, "px", 0, AnimProp::Y);
+        pl.set_y_px(cur_y);
+        let cur_rot = pl.rotation;
+        row("Rotasi", &mut pl.rotation, cur_rot, -180.0..=180.0, 0.5, "°", 1, AnimProp::RotationDeg);
         let cur_sk_x = tf.skew_x;
-        pl.skew_x = cur_sk_x;
-        row("Skew X", &mut pl.skew_x, cur_sk_x, -60.0..=60.0, 0.5, "°", 1, AnimProp::SkewX);
+        pl.skew.x = cur_sk_x;
+        row("Skew X", &mut pl.skew.x, cur_sk_x, -60.0..=60.0, 0.5, "°", 1, AnimProp::SkewX);
         let cur_sk_y = tf.skew_y;
-        pl.skew_y = cur_sk_y;
-        row("Skew Y", &mut pl.skew_y, cur_sk_y, -60.0..=60.0, 0.5, "°", 1, AnimProp::SkewY);
+        pl.skew.y = cur_sk_y;
+        row("Skew Y", &mut pl.skew.y, cur_sk_y, -60.0..=60.0, 0.5, "°", 1, AnimProp::SkewY);
         let cur_ax = tf.anchor_x;
         let mut ax_pct = cur_ax * 100.0;
         let (ax_prev, ax_active, ax_next) = rona_reel::prop_keyframe_nav(clip, local_t, &AnimProp::AnchorX);
@@ -136,7 +137,7 @@ pub(super) fn show(
             },
         );
         if ax_ch {
-            pl.anchor_x = (ax_pct / 100.0).clamp(0.0, 1.0);
+            pl.anchor.x = (ax_pct / 100.0).clamp(0.0, 1.0);
             pl_changed = true;
         }
         match ax_act {
@@ -174,7 +175,7 @@ pub(super) fn show(
             },
         );
         if ay_ch {
-            pl.anchor_y = (ay_pct / 100.0).clamp(0.0, 1.0);
+            pl.anchor.y = (ay_pct / 100.0).clamp(0.0, 1.0);
             pl_changed = true;
         }
         match ay_act {
@@ -207,7 +208,7 @@ pub(super) fn show(
     // 2. Section Blend (Mode, Opasitas, Blur, Flip Horizontal / Vertikal)
     let mut opacity_pct = tf.opacity * 100.0;
     let mut blend = clip.style.blend_mode;
-    let mut corner_r = clip.style.corner_radius[0];
+    let mut corner_r = clip.style.corners.radius[0];
     let mut crop = clip.style.crop.unwrap_or_default();
     let mut style_changed = false;
     let mut blur_val = if rona_reel::has_prop_keyframes(clip, &AnimProp::Blur) {
@@ -223,8 +224,8 @@ pub(super) fn show(
             .unwrap_or(tf.blur)
     };
     let mut blur_changed = false;
-    let flip_h = clip.placement.scale_x < 0.0;
-    let flip_v = clip.placement.scale_y < 0.0;
+    let flip_h = clip.placement.scale.x < 0.0;
+    let flip_v = clip.placement.scale.y < 0.0;
 
     panel_section(
         ui,
@@ -401,9 +402,9 @@ pub(super) fn show(
             ) {
                 let mut flipped = clip.placement.clone();
                 if sel == 0 {
-                    flipped.scale_x = -flipped.scale_x;
+                    flipped.scale.x = -flipped.scale.x;
                 } else {
-                    flipped.scale_y = -flipped.scale_y;
+                    flipped.scale.y = -flipped.scale.y;
                 }
                 actions.set_clip_placement = Some((t_idx, clip.id, flipped));
             }
@@ -646,23 +647,31 @@ pub(super) fn show(
             },
         );
         if reset_crop {
-            crop = CropRect::default();
+            crop = rona_core::Edges::default();
             style_changed = true;
         }
     }
 
     // 5. Section Bayangan & Garis Tepi (khusus non-Teks/Subtitle; Teks & Subtitle mengaturnya di tab Teks)
     if !matches!(clip.body, RonaBody::Text(_)) && !rona_reel::is_compound_clip(clip) {
-        let mut ds_enabled = !clip.style.drop_shadows.is_empty();
-        let mut ds = clip.style.drop_shadows.first().cloned().unwrap_or_default();
-        let mut is_enabled = !clip.style.inner_shadows.is_empty();
-        let mut inner_sh = clip.style.inner_shadows.first().cloned().unwrap_or(InnerShadow {
-            color: "#00000080".to_string(),
-            offset_x: 0.0,
-            offset_y: 4.0,
-            blur: 10.0,
-            choke: 0.0,
-        });
+        let mut ds_enabled = clip.style.shadows.iter().any(|s| !s.inset);
+        let mut ds = clip
+            .style
+            .shadows
+            .iter()
+            .find(|s| !s.inset)
+            .cloned()
+            .unwrap_or_default();
+        let mut is_enabled = clip.style.shadows.iter().any(|s| s.inset);
+        let mut inner_sh = clip
+            .style
+            .shadows
+            .iter()
+            .find(|s| s.inset)
+            .cloned()
+            .unwrap_or_else(|| {
+                ShadowSpec::inner("#00000080", rona_core::Vec2::new(0.0, 4.0), 10.0, 0.0)
+            });
         let mut st_enabled = !clip.style.strokes.is_empty();
         let mut st = clip.style.strokes.first().cloned().unwrap_or(StrokeSpec {
             paint: Paint::Solid("#FFFFFF".to_string()),
@@ -695,10 +704,10 @@ pub(super) fn show(
                         ds.color = nh;
                         ss_changed = true;
                     }
-                    if compact_number_row(ui, "Offset X", &mut ds.offset_x, -200.0..=200.0, 1.0, "px", UnitPlacement::End, 0) {
+                    if compact_number_row(ui, "Offset X", &mut ds.offset.x, -200.0..=200.0, 1.0, "px", UnitPlacement::End, 0) {
                         ss_changed = true;
                     }
-                    if compact_number_row(ui, "Offset Y", &mut ds.offset_y, -200.0..=200.0, 1.0, "px", UnitPlacement::End, 0) {
+                    if compact_number_row(ui, "Offset Y", &mut ds.offset.y, -200.0..=200.0, 1.0, "px", UnitPlacement::End, 0) {
                         ss_changed = true;
                     }
                     if compact_number_row(ui, "Blur", &mut ds.blur, 0.0..=120.0, 1.0, "px", UnitPlacement::End, 0) {
@@ -718,16 +727,16 @@ pub(super) fn show(
                         inner_sh.color = nh;
                         ss_changed = true;
                     }
-                    if compact_number_row(ui, "Inner X", &mut inner_sh.offset_x, -120.0..=120.0, 1.0, "px", UnitPlacement::End, 0) {
+                    if compact_number_row(ui, "Inner X", &mut inner_sh.offset.x, -120.0..=120.0, 1.0, "px", UnitPlacement::End, 0) {
                         ss_changed = true;
                     }
-                    if compact_number_row(ui, "Inner Y", &mut inner_sh.offset_y, -120.0..=120.0, 1.0, "px", UnitPlacement::End, 0) {
+                    if compact_number_row(ui, "Inner Y", &mut inner_sh.offset.y, -120.0..=120.0, 1.0, "px", UnitPlacement::End, 0) {
                         ss_changed = true;
                     }
                     if compact_number_row(ui, "Inner Blur", &mut inner_sh.blur, 0.0..=80.0, 1.0, "px", UnitPlacement::End, 0) {
                         ss_changed = true;
                     }
-                    if compact_number_row(ui, "Choke", &mut inner_sh.choke, 0.0..=40.0, 0.5, "px", UnitPlacement::End, 1) {
+                    if compact_number_row(ui, "Spread", &mut inner_sh.spread, -24.0..=40.0, 0.5, "px", UnitPlacement::End, 1) {
                         ss_changed = true;
                     }
                 });
@@ -780,7 +789,7 @@ pub(super) fn show(
 
     if style_changed {
         let crop_opt = if crop.left > 0.0 || crop.right > 0.0 || crop.top > 0.0 || crop.bottom > 0.0 {
-            Some(CropRect {
+            Some(rona_core::Edges {
                 left: crop.left,
                 right: crop.right,
                 top: crop.top,

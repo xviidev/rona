@@ -142,7 +142,7 @@ pub enum ReelCommand {
         opacity: f32,
         blend_mode: rona_core::BlendMode,
         corner_radius: [f32; 4],
-        crop: Option<rona_core::CropRect>,
+        crop: Option<rona_core::Edges>,
     },
     SetClipColorAdjust {
         track_idx: usize,
@@ -167,8 +167,8 @@ pub enum ReelCommand {
     SetClipShadowsStroke {
         track_idx: usize,
         clip_id: Uuid,
-        drop_shadow: Option<rona_core::DropShadow>,
-        inner_shadow: Option<rona_core::InnerShadow>,
+        drop_shadow: Option<rona_core::ShadowSpec>,
+        inner_shadow: Option<rona_core::ShadowSpec>,
         stroke: Option<rona_core::StrokeSpec>,
     },
     SetClipBlur {

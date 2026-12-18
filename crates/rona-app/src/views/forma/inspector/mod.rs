@@ -45,17 +45,14 @@ pub fn panel_title_for_selection(workspace: &FormaWorkspace) -> &'static str {
     let Some(layer) = workspace.selected_layer() else {
         return "Halaman";
     };
-    if layer.kind == rona_core::RonaKind::Group || !layer.children.is_empty() {
+    if !layer.children.is_empty() {
         return "Grup";
     }
     match &layer.body {
         RonaBody::Text(_) => "Teks",
         RonaBody::Image { .. } => "Gambar",
-        RonaBody::Rect { .. }
-        | RonaBody::Circle { .. }
-        | RonaBody::Ellipse { .. }
-        | RonaBody::Polygon { .. } => "Bentuk",
-        RonaBody::Path { .. } => "Path",
+        RonaBody::Shape(rona_core::ShapeGeometry::Path { .. }) => "Path",
+        RonaBody::Shape(_) => "Bentuk",
         RonaBody::ComponentRef { .. } => "Elemen",
         _ => "Objek",
     }
@@ -70,11 +67,7 @@ fn tabs_for_layer(layer: &Rona) -> &'static [FormaInspectorTab] {
         ],
         RonaBody::Image { .. }
         | RonaBody::ComponentRef { .. }
-        | RonaBody::Rect { .. }
-        | RonaBody::Circle { .. }
-        | RonaBody::Ellipse { .. }
-        | RonaBody::Polygon { .. }
-        | RonaBody::Path { .. } => &[
+        | RonaBody::Shape(_) => &[
             FormaInspectorTab::Dasar,
             FormaInspectorTab::Adjust,
             FormaInspectorTab::Properti,

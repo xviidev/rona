@@ -9,7 +9,7 @@ use rona_ai::{AiCapability, AiMediaInput, AiOutput, AiRegistry, AiRequest, RonaP
 use rona_core::{
     build_caption_clips_from_words, evaluate_rona, save_rona_bytes, Bindable, CanvasBackground,
     CanvasSpec, CaptionStyle, ColorAdjust, EasingKind, FilterEffect, InputDef, InputKind, Keyframe,
-    LoopMode, MaskCombineMode, MaskKind, MaskSpec, MotionPreset, Paint, Rona, RonaBody, RonaKind,
+    LoopMode, MaskCombineMode, MaskKind, MaskSpec, MotionPreset, Paint, Rona, RonaBody,
     RonaPackage, RonaPlacement, RonaStyle, RonaTiming, ShaderUniform, StrokeSpec, TextAlign,
     TextBackground, TextDoc, TextSpan, TransitionKind, WordTimestamp,
 };
@@ -78,7 +78,7 @@ impl RonaMcpSession {
 
     /// Creates a blank project session with the given title and canvas dimensions.
     pub fn default_project(title: impl Into<String>, width: u32, height: u32, fps: u32) -> Self {
-        let root = Rona::new(RonaKind::Project, title, RonaBody::Empty).with_canvas(CanvasSpec {
+        let root = Rona::new(title, RonaBody::Empty).with_canvas(CanvasSpec {
             width: width.max(64),
             height: height.max(64),
             fps: fps.max(1),
@@ -146,7 +146,7 @@ impl RonaMcpSession {
             "root_id": self.root.id.to_string(),
             "target_id": target.id.to_string(),
             "name": target.name,
-            "kind": target.kind,
+            "role": target.role,
             "node_count": target.node_count(),
             "effective_duration": target.effective_duration(),
             "canvas": self.root.canvas,
@@ -166,7 +166,7 @@ impl RonaMcpSession {
                     json!({
                         "id": c.id.to_string(),
                         "name": c.name,
-                        "kind": c.kind,
+                        "role": c.role,
                         "start": c.timing.start,
                         "duration": c.timing.duration,
                         "child_count": c.children.len(),
@@ -248,17 +248,17 @@ impl RonaMcpSession {
                 .and_then(Value::as_str)
                 .unwrap_or("Untitled Node")
                 .to_string();
-            let kind = match args.get("kind") {
-                Some(v) => serde_json::from_value::<RonaKind>(v.clone())
-                    .map_err(|e| format!("Invalid 'kind': {e}"))?,
-                None => RonaKind::Layer,
-            };
+            let role = args
+                .get("role")
+                .and_then(Value::as_str)
+                .map(|s| s.to_string());
             let body = match args.get("body") {
                 Some(v) => serde_json::from_value::<RonaBody>(v.clone())
                     .map_err(|e| format!("Invalid 'body': {e}"))?,
                 None => RonaBody::Empty,
             };
-            let mut n = Rona::new(kind, name, body);
+            let mut n = Rona::new(name, body);
+            n.role = role;
             if let Some(t) = args.get("timing") {
                 n.timing = serde_json::from_value::<RonaTiming>(t.clone())
                     .map_err(|e| format!("Invalid 'timing': {e}"))?;
@@ -280,7 +280,7 @@ impl RonaMcpSession {
 
         let node_id = node.id;
         let node_name = node.name.clone();
-        let node_kind = node.kind.clone();
+        let node_role = node.role.clone();
 
         let parent = self
             .root
@@ -292,7 +292,7 @@ impl RonaMcpSession {
             "node_id": node_id.to_string(),
             "parent_id": parent_id.to_string(),
             "name": node_name,
-            "kind": node_kind,
+            "role": node_role,
             "root_node_count": self.root.node_count(),
         }))
     }
@@ -354,26 +354,26 @@ impl RonaMcpSession {
         });
 
         if let Some(lm) = args.get("loop_mode") {
-            node.anim.loop_mode = serde_json::from_value::<LoopMode>(lm.clone())
+            node.anim.looping.mode = serde_json::from_value::<LoopMode>(lm.clone())
                 .map_err(|e| format!("Invalid 'loop_mode': {e}"))?;
         }
         if let Some(presets) = args.get("in_presets") {
-            node.anim.in_presets = serde_json::from_value::<Vec<MotionPreset>>(presets.clone())
+            node.anim.presets.enter = serde_json::from_value::<Vec<MotionPreset>>(presets.clone())
                 .map_err(|e| format!("Invalid 'in_presets': {e}"))?;
         }
         if let Some(presets) = args.get("out_presets") {
-            node.anim.out_presets = serde_json::from_value::<Vec<MotionPreset>>(presets.clone())
+            node.anim.presets.exit = serde_json::from_value::<Vec<MotionPreset>>(presets.clone())
                 .map_err(|e| format!("Invalid 'out_presets': {e}"))?;
         }
         if let Some(presets) = args.get("loop_presets") {
-            node.anim.loop_presets = serde_json::from_value::<Vec<MotionPreset>>(presets.clone())
+            node.anim.presets.active = serde_json::from_value::<Vec<MotionPreset>>(presets.clone())
                 .map_err(|e| format!("Invalid 'loop_presets': {e}"))?;
         }
 
         Ok(json!({
             "node_id": target_id.to_string(),
             "keyframe_count": node.anim.keyframes.len(),
-            "loop_mode": node.anim.loop_mode,
+            "loop_mode": node.anim.looping.mode,
         }))
     }
 
@@ -472,8 +472,8 @@ impl RonaMcpSession {
         let clip_ids: Vec<String> = clips.iter().map(|c| c.id.to_string()).collect();
         let clip_count = clips.len();
 
-        let mut track = Rona::new(RonaKind::Group, track_name, RonaBody::Empty);
-        track.placement.z_index = args
+        let mut track = Rona::new(track_name, RonaBody::Empty);
+        track.placement.z = args
             .get("z_index")
             .and_then(Value::as_i64)
             .unwrap_or(100) as i32;
@@ -525,9 +525,7 @@ impl RonaMcpSession {
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
 
-        let mut node = Rona::new(
-            RonaKind::Effect,
-            name.clone(),
+        let mut node = Rona::new(name.clone(),
             RonaBody::ShaderEffect {
                 name: name.clone(),
                 source: if let Some(ref rel) = wgsl_rel_path {
@@ -548,7 +546,7 @@ impl RonaMcpSession {
             node.timing.duration = Some(dur.max(0.05));
         }
         if let Some(z) = args.get("z_index").and_then(Value::as_i64) {
-            node.placement.z_index = z as i32;
+            node.placement.z = z as i32;
         }
         if let Some(inputs_val) = args.get("inputs") {
             node.inputs = serde_json::from_value::<Vec<InputDef>>(inputs_val.clone())
@@ -677,9 +675,7 @@ impl RonaMcpSession {
             }
         }
 
-        let mut node = Rona::new(
-            RonaKind::Transition,
-            name.clone(),
+        let mut node = Rona::new(name.clone(),
             RonaBody::Transition {
                 kind,
                 duration,
@@ -895,13 +891,14 @@ impl RonaMcpSession {
             }
         }
 
-        let kind = if is_template || !inputs.is_empty() || !placeholders.is_empty() {
-            RonaKind::Template
+        let role = if is_template || !inputs.is_empty() || !placeholders.is_empty() {
+            Some("template".to_string())
         } else {
-            RonaKind::Text
+            Some("text".to_string())
         };
 
-        let mut node = Rona::new(kind.clone(), name.clone(), RonaBody::Text(doc));
+        let mut node = Rona::new(name.clone(), RonaBody::Text(doc));
+        node.role = role.clone();
         node.inputs = inputs.clone();
 
         if let Some(t) = args.get("timing") {
@@ -945,7 +942,7 @@ impl RonaMcpSession {
             "node_id": node_id.to_string(),
             "parent_id": parent_id.to_string(),
             "name": name,
-            "kind": kind,
+            "role": role,
             "placeholders": placeholders,
             "input_count": inputs.len(),
         });
@@ -1110,7 +1107,7 @@ impl RonaMcpServer {
                         "parent_id": { "type": "string", "description": "Optional parent node UUID (defaults to root)." },
                         "node": { "type": "object", "description": "Full serialized rona_core::Rona node (overrides individual fields below)." },
                         "name": { "type": "string", "description": "Node display name." },
-                        "kind": { "type": "string", "description": "RonaKind (e.g. 'layer', 'clip', 'group', 'page', 'text', 'effect', 'transition')." },
+                        "role": { "type": "string", "description": "Optional semantic role (e.g. 'layer', 'clip', 'group', 'page', 'project', 'template')." },
                         "body": { "type": "object", "description": "Tagged rona_core::RonaBody object." },
                         "timing": { "type": "object", "description": "Optional rona_core::RonaTiming." },
                         "placement": { "type": "object", "description": "Optional rona_core::RonaPlacement." },
@@ -1927,7 +1924,7 @@ fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
         let node_id = Uuid::parse_str(res["node_id"].as_str().unwrap()).unwrap();
         assert!(res["rona_package_base64"].as_str().unwrap().len() > 20);
         let node = session.root.find_by_id(node_id).expect("effect node added");
-        assert_eq!(node.kind, RonaKind::Effect);
+        assert!(matches!(node.body, RonaBody::ShaderEffect { .. }));
         match &node.body {
             RonaBody::ShaderEffect {
                 name,
@@ -1963,9 +1960,10 @@ fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
                 "add_node",
                 json!({
                     "name": "Green Screen Clip",
-                    "kind": "clip",
+                    "role": "clip",
                     "body": {
-                        "type": "rect",
+                        "type": "shape",
+                        "shape": "rect",
                         "width": 1920.0,
                         "height": 1080.0
                     }

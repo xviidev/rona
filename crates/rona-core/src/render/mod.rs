@@ -1,11 +1,14 @@
+pub mod geometry;
 mod matrix;
+mod template;
 mod types;
 #[cfg(test)]
 mod tests;
 
+pub use geometry::Rect2D;
 pub use types::{
     AudioMixItem, RenderItem, RenderPlan, ResolvedCanvasBackground, ResolvedMask,
-    ResolvedNodeBody, ResolvedTextDoc, ResolvedTextSpan,
+    ResolvedNodeBody, ResolvedShapeGeometry, ResolvedTextDoc, ResolvedTextSpan,
 };
 use matrix::Mat2D;
 
@@ -15,16 +18,11 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::anim::{eval_animation, AnimProp, EvalTransform, MotionPresetKind};
-use crate::node::{
-    MediaFit, RonaBody, ShaderUniform, SpanTiming, TextAlign, TextBackground, TextOverflow,
-    TransitionKind, VerticalAlign,
-};
+use crate::node::{RonaBody, ShaderUniform, SpanTiming, TextBackground, TextOverflow};
 use crate::style::{
     format_rgba_hex, lerp_hex_color, parse_hex_rgba, FilterEffect, Paint, StrokeSpec,
 };
-use crate::{
-    CanvasBackground, LayoutAlign, LayoutDirection, LayoutJustify, Rona, RonaKind, RonaTiming,
-};
+use crate::{CanvasBackground, LayoutAlign, LayoutDirection, LayoutJustify, Rona, RonaTiming};
 
 #[derive(Debug, Clone)]
 struct ParentCtx {
@@ -269,10 +267,7 @@ pub fn expand_text_span_templates(
             break;
         };
         let expr = after_open[..end].trim();
-        let resolved_val = inputs
-            .get(expr)
-            .cloned()
-            .or_else(|| crate::script::eval_template_expr_value(expr, inputs));
+        let resolved_val = inputs.get(expr).cloned().or_else(|| template::eval_template_expr_value(expr, inputs));
 
         if let Some(val) = resolved_val {
             if let Some(mut styled_spans) = value_to_expanded_spans(&val, sp) {
@@ -312,10 +307,7 @@ pub fn interpolate_template(text: &str, inputs: &HashMap<String, Value>) -> Stri
             return out;
         };
         let expr = after_open[..end].trim();
-        let replaced = inputs
-            .get(expr)
-            .map(format_input_value)
-            .or_else(|| crate::script::eval_template_expr(expr, inputs));
+        let replaced = inputs.get(expr).map(format_input_value).or_else(|| template::eval_template_expr(expr, inputs));
 
         if let Some(val) = replaced {
             out.push_str(&val);
@@ -370,7 +362,7 @@ pub fn evaluate_rona_with_input_defs(
     evaluate_rona_inner(root, time, None, inputs, extra_input_defs, None)
 }
 
-/// Mengevaluasi pohon (mis. halaman aktif Forma) dengan `InputDef` dan `script` dari root proyek.
+/// Mengevaluasi pohon (mis. sub-kanvas atau halaman aktif) dengan `InputDef` dan `script` dari root proyek.
 pub fn evaluate_rona_with_context(
     root: &Rona,
     time: f64,
@@ -419,56 +411,6 @@ impl ScriptTransformLocks {
     }
 }
 
-fn collect_locks_from_props(props: &std::collections::BTreeMap<String, crate::script::ScriptValue>) -> ScriptTransformLocks {
-    let mut locks = ScriptTransformLocks {
-        any_override: !props.is_empty(),
-        ..Default::default()
-    };
-    let mut mark_key = |k: &str| match k {
-        "x" => locks.x = true,
-        "y" => locks.y = true,
-        "width" | "scale_x" | "rx" => locks.width = true,
-        "height" | "scale_y" | "ry" => locks.height = true,
-        "scale" => {
-            locks.width = true;
-            locks.height = true;
-        }
-        "rotation" | "rotation_deg" => locks.rotation = true,
-        _ => {}
-    };
-    for (k, v) in props {
-        mark_key(k.as_str());
-        if matches!(k.as_str(), "placement" | "body") {
-            if let crate::script::ScriptValue::Map(nested) = v {
-                for nk in nested.keys() {
-                    mark_key(nk.as_str());
-                }
-            }
-        }
-    }
-    locks
-}
-
-fn map_script_locks_recursive(
-    node: &Rona,
-    overrides: &HashMap<String, std::collections::BTreeMap<String, crate::script::ScriptValue>>,
-    out: &mut HashMap<uuid::Uuid, ScriptTransformLocks>,
-) {
-    let id_str = node.id.to_string();
-    let props_opt = overrides
-        .get(&id_str)
-        .or_else(|| overrides.get(&node.name));
-    if let Some(props) = props_opt {
-        let locks = collect_locks_from_props(props);
-        if locks.any_override {
-            out.insert(node.id, locks);
-        }
-    }
-    for ch in &node.children {
-        map_script_locks_recursive(ch, overrides, out);
-    }
-}
-
 /// Mengevaluasi skrip proyek terhadap pohon `Rona` untuk kebutuhan UI (posisi/ukuran/rotasi gizmo + kunci per-properti).
 pub fn resolve_rona_script_state(
     root: &Rona,
@@ -487,24 +429,32 @@ pub fn resolve_rona_script_state(
     for (k, v) in inputs {
         merged_inputs.insert(k.clone(), v.clone());
     }
-    let root_duration = root.timing.duration.or_else(|| root.effective_duration());
-    let script_muts = crate::script::apply_root_script(
-        root,
-        time,
-        root_duration,
-        &mut merged_inputs,
-        extra_script,
-    );
-    let mut locks = HashMap::new();
-    if !script_muts.overrides.is_empty() {
-        map_script_locks_recursive(root, &script_muts.overrides, &mut locks);
-    }
-    let overridden_root = if script_muts.is_empty() {
-        None
-    } else {
+    let locks = HashMap::new();
+    let script_src = extra_script
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| root.script.as_deref().filter(|s| !s.trim().is_empty()));
+    let overridden_root = if let (Some(src), Some(runtime)) = (script_src, crate::active_script_runtime()) {
         let mut cloned = root.clone();
-        crate::script::apply_tree_mutations(&mut cloned, &script_muts);
-        Some(cloned)
+        let canvas = cloned.canvas.clone().unwrap_or_default();
+        let ctx = crate::ScriptEvalContext {
+            time,
+            duration: cloned.timing.duration.or_else(|| cloned.effective_duration()).unwrap_or(0.0),
+            canvas_width: canvas.width,
+            canvas_height: canvas.height,
+            fps: canvas.fps,
+            inputs: merged_inputs.clone(),
+            assets: crate::get_project_assets(),
+        };
+        if let Ok(out) = runtime.run_eval(src, &mut cloned, &ctx) {
+            for (k, v) in out.overrides {
+                merged_inputs.insert(k, v);
+            }
+            Some(cloned)
+        } else {
+            None
+        }
+    } else {
+        None
     };
     (overridden_root, merged_inputs, locks)
 }
@@ -555,19 +505,31 @@ fn evaluate_rona_inner(
     let root_duration = duration_override
         .or(root.timing.duration)
         .or_else(|| root.effective_duration());
-    let script_muts = crate::script::apply_root_script(
-        root,
-        time,
-        root_duration,
-        &mut merged_inputs,
-        extra_script,
-    );
-    let overridden_root = if script_muts.is_empty() {
-        None
-    } else {
+    let script_src = extra_script
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| root.script.as_deref().filter(|s| !s.trim().is_empty()));
+    let overridden_root = if let (Some(src), Some(runtime)) = (script_src, crate::active_script_runtime()) {
         let mut cloned = root.clone();
-        crate::script::apply_tree_mutations(&mut cloned, &script_muts);
-        Some(cloned)
+        let canvas = cloned.canvas.clone().unwrap_or_default();
+        let ctx = crate::ScriptEvalContext {
+            time,
+            duration: root_duration.unwrap_or(0.0),
+            canvas_width: canvas.width,
+            canvas_height: canvas.height,
+            fps: canvas.fps,
+            inputs: merged_inputs.clone(),
+            assets: crate::get_project_assets(),
+        };
+        if let Ok(out) = runtime.run_eval(src, &mut cloned, &ctx) {
+            for (k, v) in out.overrides {
+                merged_inputs.insert(k, v);
+            }
+            Some(cloned)
+        } else {
+            None
+        }
+    } else {
+        None
     };
     let root = overridden_root.as_ref().unwrap_or(root);
 
@@ -750,8 +712,8 @@ fn evaluate_rona_with_packages_inner(
                 let dw = doc_w.max(1.0);
                 let dh = doc_h.max(1.0);
                 let ratio_scale = pkg.root.placement.resolve_scale_in(cw, dw);
-                let (rx_off, ry_off) = if pkg.root.placement.x.abs() < 1e-4
-                    && pkg.root.placement.y.abs() < 1e-4
+                let (rx_off, ry_off) = if pkg.root.placement.x_px().abs() < 1e-4
+                    && pkg.root.placement.y_px().abs() < 1e-4
                 {
                     pkg.root.placement.resolve_offset_in(dw, dh)
                 } else {
@@ -987,10 +949,10 @@ fn eval_recursive_with_dur(
     let (ratio_x, ratio_y) = if let Some((cw, ch)) = parent.canvas_size {
         let mut eff_pl = node.placement.clone();
         if let Some(xr) = resolve_binding_f32(&node.bindings, eff_inputs, "x_ratio") {
-            eff_pl.x_ratio = Some(xr);
+            eff_pl.x = crate::Length::Percent(xr * 100.0);
         }
         if let Some(yr) = resolve_binding_f32(&node.bindings, eff_inputs, "y_ratio") {
-            eff_pl.y_ratio = Some(yr);
+            eff_pl.y = crate::Length::Percent(yr * 100.0);
         }
         eff_pl.resolve_offset_in(cw, ch)
     } else {
@@ -998,24 +960,24 @@ fn eval_recursive_with_dur(
     };
 
     let (base_trim_start, base_trim_end) = match &node.body {
-        RonaBody::Path {
+        RonaBody::Shape(crate::ShapeGeometry::Path {
             trim_start,
             trim_end,
             ..
-        } => (*trim_start, *trim_end),
+        }) => (*trim_start, *trim_end),
         _ => (0.0, 1.0),
     };
 
     let mut base_tr = EvalTransform {
-        x: node.placement.x + ratio_x,
-        y: node.placement.y + ratio_y,
-        scale_x: node.placement.scale_x,
-        scale_y: node.placement.scale_y,
-        rotation_deg: node.placement.rotation_deg,
-        skew_x: node.placement.skew_x,
-        skew_y: node.placement.skew_y,
-        anchor_x: node.placement.anchor_x,
-        anchor_y: node.placement.anchor_y,
+        x: node.placement.x_px() + ratio_x,
+        y: node.placement.y_px() + ratio_y,
+        scale_x: node.placement.scale.x,
+        scale_y: node.placement.scale.y,
+        rotation_deg: node.placement.rotation,
+        skew_x: node.placement.skew.x,
+        skew_y: node.placement.skew.y,
+        anchor_x: node.placement.anchor.x,
+        anchor_y: node.placement.anchor.y,
         opacity: node.style.opacity.clamp(0.0, 1.0),
         color: None,
         trim_start: base_trim_start,
@@ -1067,14 +1029,14 @@ fn eval_recursive_with_dur(
             world_mat.decompose()
         };
     let world_opacity = (parent.opacity * tr.opacity).clamp(0.0, 1.0);
-    let z_index = parent.z_base + node.placement.z_index;
+    let z_index = parent.z_base + node.placement.z;
     let muted = parent.muted || node.audio.muted;
     let mut local_audio_gain = tr.volume.unwrap_or(node.audio.volume).max(0.0);
-    if node.audio.fade_in > 0.0 && local_t < node.audio.fade_in {
-        local_audio_gain *= (local_t / node.audio.fade_in).clamp(0.0, 1.0) as f32;
+    if node.audio.fade.in_sec > 0.0 && local_t < node.audio.fade.in_sec {
+        local_audio_gain *= (local_t / node.audio.fade.in_sec).clamp(0.0, 1.0) as f32;
     }
-    if node.audio.fade_out > 0.0 && eff_dur > 0.0 && local_t > (eff_dur - node.audio.fade_out) {
-        local_audio_gain *= ((eff_dur - local_t) / node.audio.fade_out).clamp(0.0, 1.0) as f32;
+    if node.audio.fade.out_sec > 0.0 && eff_dur > 0.0 && local_t > (eff_dur - node.audio.fade.out_sec) {
+        local_audio_gain *= ((eff_dur - local_t) / node.audio.fade.out_sec).clamp(0.0, 1.0) as f32;
     }
     let world_audio_volume = parent.audio_volume * local_audio_gain;
     let world_audio_pan = (parent.audio_pan + tr.pan.unwrap_or(node.audio.pan)).clamp(-1.0, 1.0);
@@ -1184,12 +1146,12 @@ fn eval_recursive_with_dur(
             || node.bindings.contains_key("blur")
             || node
                 .anim
-                .in_presets
+                .presets.enter
                 .iter()
                 .any(|p| p.kind == MotionPresetKind::BlurIn && p.duration > 0.0)
             || node
                 .anim
-                .out_presets
+                .presets.exit
                 .iter()
                 .any(|p| p.kind == MotionPresetKind::BlurOut && p.duration > 0.0);
         if blur_animated {
@@ -1294,8 +1256,20 @@ fn eval_recursive_with_dur(
         }
 
         let mut resolved_style = node.style.clone();
+        for (idx, fill) in resolved_style.fills.iter_mut().enumerate() {
+            let mut paint = fill.resolve_paint(eff_inputs);
+            if idx == 0 {
+                paint = override_paint_color(paint, tr.color.as_deref());
+            }
+            *fill = crate::Bindable::Static(paint);
+        }
+        if let Some(sw) = tr.stroke_width {
+            for st in &mut resolved_style.strokes {
+                st.width = sw.max(0.0);
+            }
+        }
         if let Some(r) = tr.corner_radius {
-            resolved_style.corner_radius = [r.max(0.0); 4];
+            resolved_style.corners.radius = [r.max(0.0); 4];
         }
         if !parent.inherited_masks.is_empty() {
             let mut merged_masks = parent.inherited_masks.clone();
@@ -1309,7 +1283,7 @@ fn eval_recursive_with_dur(
 
         items.push(RenderItem {
             node_id: node.id,
-            kind: node.kind.clone(),
+            role: node.role.clone(),
             name: node.name.clone(),
             local_time: local_t,
             duration: eff_dur,
@@ -1406,9 +1380,9 @@ fn eval_recursive_with_dur(
                 } else if rep.columns > 0 {
                     let col = idx % rep.columns;
                     let row = idx / rep.columns;
-                    (rep.step_x * col as f32, rep.step_y * row as f32)
+                    (rep.step.x * col as f32, rep.step.y * row as f32)
                 } else {
-                    (rep.step_x * idx as f32, rep.step_y * idx as f32)
+                    (rep.step.x * idx as f32, rep.step.y * idx as f32)
                 };
                 let mut iter_ctx = child_ctx.clone();
                 iter_ctx.matrix = child_ctx
@@ -1543,13 +1517,13 @@ fn estimate_text_size(
 
 fn node_local_explicit_size(node: &Rona) -> (f32, f32) {
     let (bw, bh) = match &node.body {
-        RonaBody::Rect { width, height, .. }
+        RonaBody::Shape(crate::ShapeGeometry::Rect { width, height })
         | RonaBody::Image { width, height, .. }
         | RonaBody::Video { width, height, .. } => (*width, *height),
-        RonaBody::Circle { radius, .. } => (radius * 2.0, radius * 2.0),
-        RonaBody::Ellipse { rx, ry, .. } => (rx * 2.0, ry * 2.0),
-        RonaBody::Polygon { radius, .. } => (radius * 2.0, radius * 2.0),
-        RonaBody::Line { x1, y1, x2, y2, .. } => ((x2 - x1).abs(), (y2 - y1).abs()),
+        RonaBody::Shape(crate::ShapeGeometry::Circle { radius }) => (radius * 2.0, radius * 2.0),
+        RonaBody::Shape(crate::ShapeGeometry::Ellipse { rx, ry }) => (rx * 2.0, ry * 2.0),
+        RonaBody::Shape(crate::ShapeGeometry::Polygon { radius, .. }) => (radius * 2.0, radius * 2.0),
+        RonaBody::Shape(crate::ShapeGeometry::Line { from, to }) => ((to.x - from.x).abs(), (to.y - from.y).abs()),
         RonaBody::Text(doc) => {
             let combined = doc.text_transform.apply(&doc.plain_text());
             let max_fs = doc
@@ -1562,16 +1536,16 @@ fn node_local_explicit_size(node: &Rona) -> (f32, f32) {
                 max_fs,
                 doc.letter_spacing,
                 doc.line_height,
-                node.placement.width,
-                node.placement.height,
+                node.placement.width_px(),
+                node.placement.height_px(),
                 doc.overflow,
             )
         }
         _ => (0.0, 0.0),
     };
     (
-        node.placement.width.unwrap_or(bw).max(0.0),
-        node.placement.height.unwrap_or(bh).max(0.0),
+        node.placement.width_px().unwrap_or(bw).max(0.0),
+        node.placement.height_px().unwrap_or(bh).max(0.0),
     )
 }
 
@@ -1604,7 +1578,7 @@ fn split_flex_lines(
         let next_main = if cur_indices.is_empty() {
             item_main
         } else {
-            cur_main + layout.gap + item_main
+            cur_main + (if layout.direction == LayoutDirection::Row { layout.gap.x } else { layout.gap.y }) + item_main
         };
         if let Some(lim) = wrap_limit {
             if !cur_indices.is_empty() && next_main > lim {
@@ -1631,7 +1605,7 @@ fn measure_flex_container(
     explicit_w: f32,
     explicit_h: f32,
 ) -> (f32, f32) {
-    let [pad_top, pad_right, pad_bottom, pad_left] = layout.padding;
+    let [pad_top, pad_right, pad_bottom, pad_left] = layout.padding.to_array();
     let max_main_inner = match layout.direction {
         LayoutDirection::Row if explicit_w > 0.0 => Some((explicit_w - pad_left - pad_right).max(0.0)),
         LayoutDirection::Column if explicit_h > 0.0 => Some((explicit_h - pad_top - pad_bottom).max(0.0)),
@@ -1641,7 +1615,7 @@ fn measure_flex_container(
     let max_line_main = lines.iter().map(|l| l.1).fold(0.0_f32, f32::max);
     let total_cross: f32 = lines.iter().map(|l| l.2).sum::<f32>()
         + if lines.len() > 1 {
-            layout.gap * (lines.len() - 1) as f32
+            (if layout.direction == LayoutDirection::Row { layout.gap.y } else { layout.gap.x }) * (lines.len() - 1) as f32
         } else {
             0.0
         };
@@ -1668,7 +1642,7 @@ fn compute_flex_offsets(
     if item_sizes.is_empty() || layout.direction == LayoutDirection::None {
         return out;
     }
-    let [pad_top, pad_right, pad_bottom, pad_left] = layout.padding;
+    let [pad_top, pad_right, pad_bottom, pad_left] = layout.padding.to_array();
     let origin_x = -container_w * 0.5;
     let origin_y = -container_h * 0.5;
     let (avail_main, avail_cross_total, pad_main_start, pad_cross_start) = match layout.direction {
@@ -1708,9 +1682,9 @@ fn compute_flex_offsets(
         let free_with_gaps = (avail_main - line_main_with_gaps).max(0.0);
         let free_no_gaps = (avail_main - sum_items_main).max(0.0);
         let (mut main_cursor, step_gap) = match layout.justify {
-            LayoutJustify::Start => (pad_main_start, layout.gap),
-            LayoutJustify::Center => (pad_main_start + free_with_gaps * 0.5, layout.gap),
-            LayoutJustify::End => (pad_main_start + free_with_gaps, layout.gap),
+            LayoutJustify::Start => (pad_main_start, if layout.direction == LayoutDirection::Row { layout.gap.x } else { layout.gap.y }),
+            LayoutJustify::Center => (pad_main_start + free_with_gaps * 0.5, if layout.direction == LayoutDirection::Row { layout.gap.x } else { layout.gap.y }),
+            LayoutJustify::End => (pad_main_start + free_with_gaps, if layout.direction == LayoutDirection::Row { layout.gap.x } else { layout.gap.y }),
             LayoutJustify::SpaceBetween => {
                 if n > 1 {
                     (pad_main_start, free_no_gaps / (n - 1) as f32)
@@ -1766,7 +1740,7 @@ fn compute_flex_offsets(
                 origin_y + child_top + ch * 0.5,
             );
         }
-        cross_cursor += line_cross_band + layout.gap;
+        cross_cursor += line_cross_band + if layout.direction == LayoutDirection::Row { layout.gap.y } else { layout.gap.x };
     }
     out
 }
@@ -1813,8 +1787,8 @@ fn node_layout_size_memo(
 ) -> (f32, f32) {
     let (w, h) = node_local_layout_size_memo(node, memo);
     (
-        w * node.placement.scale_x.abs(),
-        h * node.placement.scale_y.abs(),
+        w * node.placement.scale.x.abs(),
+        h * node.placement.scale.y.abs(),
     )
 }
 
@@ -1833,7 +1807,6 @@ fn resolve_binding_f32(
         .get(input_name)
         .and_then(Value::as_f64)
         .map(|n| n as f32)
-        .or_else(|| crate::script::eval_binding_f32(input_name, inputs))
 }
 
 fn resolve_binding_bool(
@@ -1842,10 +1815,7 @@ fn resolve_binding_bool(
     prop: &str,
 ) -> Option<bool> {
     let input_name = bindings.get(prop)?;
-    inputs
-        .get(input_name)
-        .and_then(Value::as_bool)
-        .or_else(|| crate::script::eval_binding_bool(input_name, inputs))
+    inputs.get(input_name).and_then(Value::as_bool)
 }
 
 fn apply_node_bindings(
@@ -2081,107 +2051,57 @@ fn resolve_body(
     rich_features: &HashMap<String, Option<crate::style::RichTextFeatures>>,
 ) -> ResolvedNodeBody {
     let ratio_w = resolve_binding_f32(bindings, inputs, "width_ratio")
-        .or(placement.width_ratio)
+        .or(placement.width.as_percent().map(|p| p / 100.0))
         .and_then(|wr| canvas_size.map(|(cw, _)| (cw * wr).max(0.0)));
     let ratio_h = resolve_binding_f32(bindings, inputs, "height_ratio")
-        .or(placement.height_ratio)
+        .or(placement.height.as_percent().map(|p| p / 100.0))
         .and_then(|hr| canvas_size.map(|(_, ch)| (ch * hr).max(0.0)));
     match body {
         RonaBody::Empty | RonaBody::Audio { .. } => ResolvedNodeBody::Empty,
-        RonaBody::Rect {
-            width,
-            height,
-            corner_radius,
-            fill,
-            stroke,
-        } => ResolvedNodeBody::Rect {
-            width: resolve_binding_f32(bindings, inputs, "width")
-                .or(ratio_w)
-                .unwrap_or(*width),
-            height: resolve_binding_f32(bindings, inputs, "height")
-                .or(ratio_h)
-                .unwrap_or(*height),
-            corner_radius: tr
-                .corner_radius
-                .map(|r| [r.max(0.0); 4])
-                .unwrap_or(*corner_radius),
-            fill: fill
-                .as_ref()
-                .map(|p| override_paint_color(p.resolve_paint(inputs), tr.color.as_deref())),
-            stroke: apply_stroke_anim(stroke.as_ref(), tr.stroke_width),
-        },
-        RonaBody::Circle {
-            radius,
-            fill,
-            stroke,
-        } => ResolvedNodeBody::Circle {
-            radius: resolve_binding_f32(bindings, inputs, "radius").unwrap_or(*radius),
-            fill: fill
-                .as_ref()
-                .map(|p| override_paint_color(p.resolve_paint(inputs), tr.color.as_deref())),
-            stroke: apply_stroke_anim(stroke.as_ref(), tr.stroke_width),
-        },
-        RonaBody::Ellipse {
-            rx,
-            ry,
-            fill,
-            stroke,
-        } => ResolvedNodeBody::Ellipse {
-            rx: resolve_binding_f32(bindings, inputs, "rx").unwrap_or(*rx),
-            ry: resolve_binding_f32(bindings, inputs, "ry").unwrap_or(*ry),
-            fill: fill
-                .as_ref()
-                .map(|p| override_paint_color(p.resolve_paint(inputs), tr.color.as_deref())),
-            stroke: apply_stroke_anim(stroke.as_ref(), tr.stroke_width),
-        },
-        RonaBody::Polygon {
-            sides,
-            radius,
-            inner_radius,
-            corner_rounding,
-            fill,
-            stroke,
-        } => ResolvedNodeBody::Polygon {
-            sides: *sides,
-            radius: resolve_binding_f32(bindings, inputs, "radius").unwrap_or(*radius),
-            inner_radius: *inner_radius,
-            corner_rounding: *corner_rounding,
-            fill: fill
-                .as_ref()
-                .map(|p| override_paint_color(p.resolve_paint(inputs), tr.color.as_deref())),
-            stroke: apply_stroke_anim(stroke.as_ref(), tr.stroke_width),
-        },
-        RonaBody::Line {
-            x1,
-            y1,
-            x2,
-            y2,
-            stroke,
-        } => ResolvedNodeBody::Line {
-            x1: *x1,
-            y1: *y1,
-            x2: *x2,
-            y2: *y2,
-            stroke: apply_stroke_anim(Some(stroke), tr.stroke_width).unwrap_or_else(|| stroke.clone()),
-        },
-        RonaBody::Path {
-            d,
-            fill,
-            stroke,
-            trim_offset,
-            fill_rule,
-            ..
-        } => ResolvedNodeBody::Path {
-            d: d.resolve(inputs),
-            fill: fill
-                .as_ref()
-                .map(|p| override_paint_color(p.resolve_paint(inputs), tr.color.as_deref())),
-            stroke: apply_stroke_anim(stroke.as_ref(), tr.stroke_width),
-            trim_start: tr.trim_start.clamp(0.0, 1.0),
-            trim_end: tr.trim_end.clamp(0.0, 1.0),
-            trim_offset: *trim_offset,
-            fill_rule: *fill_rule,
-        },
+        RonaBody::Shape(geom) => ResolvedNodeBody::Shape(match geom {
+            crate::ShapeGeometry::Rect { width, height } => ResolvedShapeGeometry::Rect {
+                width: resolve_binding_f32(bindings, inputs, "width")
+                    .or(ratio_w)
+                    .unwrap_or(*width),
+                height: resolve_binding_f32(bindings, inputs, "height")
+                    .or(ratio_h)
+                    .unwrap_or(*height),
+            },
+            crate::ShapeGeometry::Circle { radius } => ResolvedShapeGeometry::Circle {
+                radius: resolve_binding_f32(bindings, inputs, "radius").unwrap_or(*radius),
+            },
+            crate::ShapeGeometry::Ellipse { rx, ry } => ResolvedShapeGeometry::Ellipse {
+                rx: resolve_binding_f32(bindings, inputs, "rx").unwrap_or(*rx),
+                ry: resolve_binding_f32(bindings, inputs, "ry").unwrap_or(*ry),
+            },
+            crate::ShapeGeometry::Polygon {
+                sides,
+                radius,
+                inner_radius,
+                corner_rounding,
+            } => ResolvedShapeGeometry::Polygon {
+                sides: *sides,
+                radius: resolve_binding_f32(bindings, inputs, "radius").unwrap_or(*radius),
+                inner_radius: *inner_radius,
+                corner_rounding: *corner_rounding,
+            },
+            crate::ShapeGeometry::Line { from, to } => ResolvedShapeGeometry::Line {
+                from: *from,
+                to: *to,
+            },
+            crate::ShapeGeometry::Path {
+                d,
+                trim_offset,
+                fill_rule,
+                ..
+            } => ResolvedShapeGeometry::Path {
+                d: d.resolve(inputs),
+                trim_start: tr.trim_start.clamp(0.0, 1.0),
+                trim_end: tr.trim_end.clamp(0.0, 1.0),
+                trim_offset: *trim_offset,
+                fill_rule: *fill_rule,
+            },
+        }),
         RonaBody::Text(doc) => {
             let doc_fill = override_paint_color(doc.fill.clone(), tr.color.as_deref());
             let doc_font_size = tr.font_size.unwrap_or(doc.font_size).max(1.0);
@@ -2240,7 +2160,7 @@ fn resolve_body(
                     let mut underline = sp.underline;
                     let mut strikethrough = sp.strikethrough;
                     let mut active_stroke: Option<StrokeSpec> = None;
-                    let mut active_shadow: Option<crate::DropShadow> = None;
+                    let mut active_shadow: Option<crate::ShadowSpec> = None;
 
                     if active_progress.abs() > 1e-4 {
                         if let Some(ref act) = sp.active_style {
@@ -2258,9 +2178,9 @@ fn resolve_body(
                                 };
                             }
                             scale = (1.0 + (act.scale.unwrap_or(1.0) - 1.0) * active_progress).max(0.1);
-                            offset_x = act.offset_x.unwrap_or(0.0) * active_progress;
-                            offset_y = act.offset_y.unwrap_or(0.0) * active_progress;
-                            rotation_deg = act.rotation_deg.unwrap_or(0.0) * active_progress;
+                            offset_x = act.offset.map(|o| o.x).unwrap_or(0.0) * active_progress;
+                            offset_y = act.offset.map(|o| o.y).unwrap_or(0.0) * active_progress;
+                            rotation_deg = act.rotation.unwrap_or(0.0) * active_progress;
                             if let Some(ao) = act.opacity {
                                 opacity = (1.0 + (ao - 1.0) * clamped_p).clamp(0.0, 1.0);
                             }
@@ -2279,7 +2199,7 @@ fn resolve_body(
                                 }
                                 active_stroke = act.stroke.clone();
                             }
-                            if let Some(ash) = &act.drop_shadow {
+                            if let Some(ash) = &act.shadow {
                                 let mut sh_res = ash.clone();
                                 if let Some([sr, sg, sb, sa]) = crate::parse_hex_rgba(&ash.color) {
                                     let na = ((sa as f32) * clamped_p).round().clamp(0.0, 255.0) as u8;
@@ -2313,8 +2233,7 @@ fn resolve_body(
                         ),
                         drop_shadow: active_shadow,
                         scale,
-                        offset_x,
-                        offset_y,
+                        offset: crate::Vec2::new(offset_x, offset_y),
                         rotation_deg,
                         opacity,
                         active_progress,
@@ -2334,8 +2253,8 @@ fn resolve_body(
                 vertical_align: doc.vertical_align,
                 line_height: doc_line_height,
                 letter_spacing: doc_letter_spacing,
-                max_width: placement.width.or(ratio_w),
-                max_height: placement.height.or(ratio_h),
+                max_width: placement.width_px().or(ratio_w),
+                max_height: placement.height_px().or(ratio_h),
                 overflow: doc.overflow,
                 background: doc.background.clone(),
                 text_reveal: tr.text_reveal.clamp(0.0, 1.0),
@@ -2347,8 +2266,7 @@ fn resolve_body(
             width,
             height,
             fit,
-            focal_point,
-            corner_radius,
+            focal,
         } => {
             let resolved_src = src.resolve(inputs);
             let resolved_asset_id = Uuid::parse_str(resolved_src.trim()).ok().or(*asset_id);
@@ -2362,11 +2280,7 @@ fn resolve_body(
                     .or(ratio_h)
                     .unwrap_or(*height),
                 fit: *fit,
-                focal_point: *focal_point,
-                corner_radius: tr
-                    .corner_radius
-                    .map(|r| [r.max(0.0); 4])
-                    .unwrap_or(*corner_radius),
+                focal: *focal,
             }
         }
         RonaBody::Video {

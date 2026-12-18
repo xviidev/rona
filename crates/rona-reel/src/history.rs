@@ -144,12 +144,12 @@ impl ReelHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rona_core::{RonaBody, RonaKind};
+    use rona_core::{RonaBody};
 
     fn snap(label: &str, name: &str) -> ReelSnapshot {
         ReelSnapshot {
             label: label.to_string(),
-            root: Rona::new(RonaKind::Project, name, RonaBody::Empty),
+            root: Rona::new(name, RonaBody::Empty),
             selected_track: 1,
             selected_clip_id: None,
         }

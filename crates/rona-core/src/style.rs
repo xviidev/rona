@@ -3,6 +3,8 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::primitives::{CornerSpec, Edges, Vec2};
+
 /// Nilai yang dapat diikat (bind) ke input eksternal agar satu `.rona` dapat
 /// berfungsi sebagai template, elemen parametrik, maupun teks dinamis.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -234,6 +236,15 @@ pub enum StrokeAlign {
     Outside,
 }
 
+/// Pola garis putus-putus untuk stroke.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct DashSpec {
+    #[serde(default)]
+    pub pattern: Vec<f32>,
+    #[serde(default)]
+    pub offset: f32,
+}
+
 /// Spesifikasi garis tepi (stroke) yang lengkap.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StrokeSpec {
@@ -247,10 +258,8 @@ pub struct StrokeSpec {
     pub line_join: LineJoin,
     #[serde(default = "default_miter_limit")]
     pub miter_limit: f32,
-    #[serde(default)]
-    pub dash_array: Vec<f32>,
-    #[serde(default)]
-    pub dash_offset: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dash: Option<DashSpec>,
     #[serde(default)]
     pub align: StrokeAlign,
 }
@@ -271,22 +280,25 @@ impl Default for StrokeSpec {
             line_cap: LineCap::Butt,
             line_join: LineJoin::Miter,
             miter_limit: 4.0,
-            dash_array: Vec::new(),
-            dash_offset: 0.0,
+            dash: None,
             align: StrokeAlign::Center,
         }
     }
 }
 
-/// Bayangan jatuh luar (drop shadow).
+fn is_false_style(v: &bool) -> bool {
+    !*v
+}
+
+/// Spesifikasi bayangan tunggal (luar / drop shadow maupun dalam / `inset: true`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DropShadow {
+pub struct ShadowSpec {
+    #[serde(default, skip_serializing_if = "is_false_style")]
+    pub inset: bool,
     #[serde(default = "default_shadow_color")]
     pub color: String,
-    #[serde(default)]
-    pub offset_x: f32,
-    #[serde(default = "default_shadow_offset_y")]
-    pub offset_y: f32,
+    #[serde(default = "default_shadow_offset")]
+    pub offset: Vec2,
     #[serde(default = "default_shadow_blur")]
     pub blur: f32,
     #[serde(default)]
@@ -297,39 +309,46 @@ fn default_shadow_color() -> String {
     "#00000080".to_string()
 }
 
-fn default_shadow_offset_y() -> f32 {
-    4.0
+fn default_shadow_offset() -> Vec2 {
+    Vec2::new(0.0, 4.0)
 }
 
 fn default_shadow_blur() -> f32 {
     12.0
 }
 
-impl Default for DropShadow {
+impl Default for ShadowSpec {
     fn default() -> Self {
         Self {
+            inset: false,
             color: default_shadow_color(),
-            offset_x: 0.0,
-            offset_y: 4.0,
+            offset: default_shadow_offset(),
             blur: 12.0,
             spread: 0.0,
         }
     }
 }
 
-/// Bayangan dalam (inner shadow).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct InnerShadow {
-    #[serde(default = "default_shadow_color")]
-    pub color: String,
-    #[serde(default)]
-    pub offset_x: f32,
-    #[serde(default = "default_shadow_offset_y")]
-    pub offset_y: f32,
-    #[serde(default = "default_shadow_blur")]
-    pub blur: f32,
-    #[serde(default)]
-    pub choke: f32,
+impl ShadowSpec {
+    pub fn drop(color: impl Into<String>, offset: Vec2, blur: f32, spread: f32) -> Self {
+        Self {
+            inset: false,
+            color: color.into(),
+            offset,
+            blur,
+            spread,
+        }
+    }
+
+    pub fn inner(color: impl Into<String>, offset: Vec2, blur: f32, spread: f32) -> Self {
+        Self {
+            inset: true,
+            color: color.into(),
+            offset,
+            blur,
+            spread,
+        }
+    }
 }
 
 /// Mode pencampuran (blend mode) antar node/layer.
@@ -499,14 +518,7 @@ pub struct MaskSpec {
     pub keep_mask_visible: bool,
 }
 
-/// Pemotongan tepi ternormalisasi (`0.0 ..= 1.0`).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
-pub struct CropRect {
-    pub left: f32,
-    pub right: f32,
-    pub top: f32,
-    pub bottom: f32,
-}
+
 
 /// Parameter Equalizer 3-Band & Gain audio (dalam desibel) pada node atau kontainer bus.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
@@ -546,30 +558,31 @@ impl AudioEq {
     }
 }
 
-/// Paket style visual terpadu yang dapat ditempelkan ke node `Rona` apa pun.
+/// Paket style visual terpadu yang dapat ditempelkan ke node `Rona` apa pun (Skema v2).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RonaStyle {
     #[serde(default = "default_one")]
     pub opacity: f32,
     #[serde(default)]
     pub blend_mode: BlendMode,
-    #[serde(default)]
-    pub fills: Vec<Paint>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fills: Vec<Bindable<Paint>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub strokes: Vec<StrokeSpec>,
-    #[serde(default)]
-    pub drop_shadows: Vec<DropShadow>,
-    #[serde(default)]
-    pub inner_shadows: Vec<InnerShadow>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shadows: Vec<ShadowSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub filters: Vec<FilterEffect>,
-    #[serde(default)]
-    pub corner_radius: [f32; 4],
-    #[serde(default)]
+    /// Filter yang bekerja pada latar belakang di balik node (mis. backdrop blur / glassmorphism).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backdrop_filters: Vec<FilterEffect>,
+    #[serde(default, skip_serializing_if = "CornerSpec::is_zero")]
+    pub corners: CornerSpec,
+    #[serde(default, skip_serializing_if = "is_false_style")]
     pub clip_content: bool,
-    #[serde(default)]
-    pub crop: Option<CropRect>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<Edges>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub masks: Vec<MaskSpec>,
 }
 
@@ -580,10 +593,10 @@ impl Default for RonaStyle {
             blend_mode: BlendMode::Normal,
             fills: Vec::new(),
             strokes: Vec::new(),
-            drop_shadows: Vec::new(),
-            inner_shadows: Vec::new(),
+            shadows: Vec::new(),
             filters: Vec::new(),
-            corner_radius: [0.0; 4],
+            backdrop_filters: Vec::new(),
+            corners: CornerSpec::ZERO,
             clip_content: false,
             crop: None,
             masks: Vec::new(),
@@ -592,6 +605,52 @@ impl Default for RonaStyle {
 }
 
 impl RonaStyle {
+    /// Mengambil fill utama (indeks 0) dari `style.fills`.
+    pub fn primary_fill(&self) -> Option<&Paint> {
+        self.fills.first().map(|f| f.fallback())
+    }
+
+    /// Mengatur atau menghapus fill utama (indeks 0) pada `style.fills`.
+    pub fn set_primary_fill(&mut self, fill: Option<Bindable<Paint>>) {
+        match fill {
+            Some(f) => {
+                if self.fills.is_empty() {
+                    self.fills.push(f);
+                } else {
+                    self.fills[0] = f;
+                }
+            }
+            None => {
+                if !self.fills.is_empty() {
+                    self.fills.remove(0);
+                }
+            }
+        }
+    }
+
+    /// Mengambil stroke utama (indeks 0) dari `style.strokes`.
+    pub fn primary_stroke(&self) -> Option<&StrokeSpec> {
+        self.strokes.first()
+    }
+
+    /// Mengatur atau menghapus stroke utama (indeks 0) pada `style.strokes`.
+    pub fn set_primary_stroke(&mut self, stroke: Option<StrokeSpec>) {
+        match stroke {
+            Some(st) => {
+                if self.strokes.is_empty() {
+                    self.strokes.push(st);
+                } else {
+                    self.strokes[0] = st;
+                }
+            }
+            None => {
+                if !self.strokes.is_empty() {
+                    self.strokes.remove(0);
+                }
+            }
+        }
+    }
+
     /// Mengambil `ColorAdjust` dari `FilterEffect::Adjust` di dalam `self.filters`.
     pub fn color_adjust(&self) -> Option<ColorAdjust> {
         self.filters.iter().find_map(|f| match f {

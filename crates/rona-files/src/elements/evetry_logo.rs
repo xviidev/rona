@@ -13,9 +13,9 @@ pub fn build() -> RonaPackage {
         110,
         24,
         RonaPlacement {
-            x_ratio: Some(0.5),
-            y_ratio: Some(0.18),
-            width_ratio: Some(0.19),
+            x: rona_core::Length::Percent((0.5) * 100.0),
+            y: rona_core::Length::Percent((0.18) * 100.0),
+            width: rona_core::SizeSpec::percent((0.19) * 100.0),
             ..Default::default()
         },
         1.0,
@@ -44,9 +44,9 @@ pub fn build_static() -> RonaPackage {
         110,
         24,
         RonaPlacement {
-            x_ratio: Some(0.5),
-            y_ratio: Some(0.15),
-            width_ratio: Some(0.22),
+            x: rona_core::Length::Percent((0.5) * 100.0),
+            y: rona_core::Length::Percent((0.15) * 100.0),
+            width: rona_core::SizeSpec::percent((0.22) * 100.0),
             ..Default::default()
         },
     )

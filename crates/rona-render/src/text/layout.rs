@@ -7,7 +7,7 @@ use crate::vector::shapes::{
     draw_paint_fill, effective_crop_bounds, map_stroke_spec_with_width, paint_to_peniko_gradient,
 };
 use rona_core::{
-    parse_hex_rgba, DropShadow, Paint, RenderItem, ResolvedTextDoc, ResolvedTextSpan, StrokeAlign,
+    parse_hex_rgba, ShadowSpec, Paint, RenderItem, ResolvedTextDoc, ResolvedTextSpan, StrokeAlign,
     TextAlign, TextBackgroundMode, TextDoc, TextOverflow, VerticalAlign,
 };
 use vello::kurbo::{self, Affine, BezPath, Rect, RoundedRect, Stroke};
@@ -553,7 +553,7 @@ pub fn measure_text_doc_bounds(
     let (bg_px, bg_py) = doc
         .background
         .as_ref()
-        .map(|bg| ((bg.padding_x * 2.0) as f64, (bg.padding_y * 2.0) as f64))
+        .map(|bg| ((bg.padding.x * 2.0) as f64, (bg.padding.y * 2.0) as f64))
         .unwrap_or((8.0, 6.0));
     let st_pad = doc
         .stroke
@@ -620,7 +620,7 @@ pub(crate) fn draw_text_doc_into_scene(
         let (pad_x, pad_y) = doc
             .background
             .as_ref()
-            .map(|b| (b.padding_x as f64, b.padding_y as f64))
+            .map(|b| (b.padding.x as f64, b.padding.y as f64))
             .unwrap_or((0.0, 0.0));
         let full_w = mw + pad_x * 2.0;
         let full_h = vis_h + pad_y * 2.0;
@@ -635,8 +635,8 @@ pub(crate) fn draw_text_doc_into_scene(
 
     if let Some(bg) = doc.background.as_ref() {
         let rx = bg.corner_radius.max(0.0) as f64;
-        let px = bg.padding_x as f64;
-        let py = bg.padding_y as f64;
+        let px = bg.padding.x as f64;
+        let py = bg.padding.y as f64;
         match bg.mode {
             TextBackgroundMode::Box => {
                 let rect = Rect::new(
@@ -916,8 +916,8 @@ pub(crate) fn draw_text_doc_into_scene(
 
             let base_span_tr = tr
                 * Affine::translate((
-                    cursor_x + seg.span.offset_x as f64,
-                    cursor_y + baseline_off + seg.span.offset_y as f64,
+                    cursor_x + seg.span.offset.x as f64,
+                    cursor_y + baseline_off + seg.span.offset.y as f64,
                 ));
             let pop_scale = seg.span.scale.max(0.1) as f64;
             let rot_rad = (seg.span.rotation_deg as f64).to_radians();
@@ -958,14 +958,14 @@ pub(crate) fn draw_text_doc_into_scene(
     let mut has_batched_shadows = false;
     if can_gpu_blur_batch {
         for ps in &positioned {
-            let active_sh_slice: &[DropShadow] = match ps.seg.span.drop_shadow.as_ref() {
+            let active_sh_slice: &[ShadowSpec] = match ps.seg.span.drop_shadow.as_ref() {
                 Some(ash) => std::slice::from_ref(ash),
-                None => item.style.drop_shadows.as_slice(),
+                None => item.style.shadows.as_slice(),
             };
             for sh_spec in active_sh_slice {
-                if sh_spec.blur > 0.5 && parse_hex_rgba(&sh_spec.color).is_some() {
+                if !sh_spec.inset && sh_spec.blur > 0.5 && parse_hex_rgba(&sh_spec.color).is_some() {
                     let sh_tr = ps.span_tr
-                        * Affine::translate((sh_spec.offset_x as f64, sh_spec.offset_y as f64));
+                        * Affine::translate((sh_spec.offset.x as f64, sh_spec.offset.y as f64));
                     let blur_r =
                         (sh_spec.blur * ((sx_scale + sy_scale) * 0.5).max(0.25)).max(0.5);
                     max_blur_r = max_blur_r.max(blur_r);
@@ -1005,12 +1005,12 @@ pub(crate) fn draw_text_doc_into_scene(
             let mut sh_scene = vello::Scene::new();
             for ps in &positioned {
                 let span_opacity = ps.seg.span.opacity.clamp(0.0, 1.0);
-                let active_sh_slice: &[DropShadow] = match ps.seg.span.drop_shadow.as_ref() {
+                let active_sh_slice: &[ShadowSpec] = match ps.seg.span.drop_shadow.as_ref() {
                     Some(ash) => std::slice::from_ref(ash),
-                    None => item.style.drop_shadows.as_slice(),
+                    None => item.style.shadows.as_slice(),
                 };
                 for sh_spec in active_sh_slice {
-                    if sh_spec.blur > 0.5 {
+                    if !sh_spec.inset && sh_spec.blur > 0.5 {
                         if let Some([r, g, b, a]) = parse_hex_rgba(&sh_spec.color) {
                             let sh_color = Color::from_rgba8(
                                 r,
@@ -1021,8 +1021,8 @@ pub(crate) fn draw_text_doc_into_scene(
                             let sh_tr = roi_shift
                                 * ps.span_tr
                                 * Affine::translate((
-                                    sh_spec.offset_x as f64,
-                                    sh_spec.offset_y as f64,
+                                    sh_spec.offset.x as f64,
+                                    sh_spec.offset.y as f64,
                                 ));
                             draw_gpu_glyph_runs(&mut sh_scene, cache, &ps.seg.runs, sh_tr, sh_color);
                         }
@@ -1090,8 +1090,8 @@ pub(crate) fn draw_text_doc_into_scene(
             }
 
             if let Some(sp_bg) = seg.span.background.as_ref() {
-                let pad_x = sp_bg.padding_x.max(0.0) as f64;
-                let pad_y = sp_bg.padding_y.max(0.0) as f64;
+                let pad_x = sp_bg.padding.x.max(0.0) as f64;
+                let pad_y = sp_bg.padding.y.max(0.0) as f64;
                 let pill_r = sp_bg.corner_radius.max(0.0) as f64;
                 let hl_rect = Rect::new(-pad_x, ink_top - pad_y, sw + pad_x, ink_bot + pad_y);
                 let hl_shape = RoundedRect::from_rect(hl_rect, pill_r);
@@ -1105,9 +1105,9 @@ pub(crate) fn draw_text_doc_into_scene(
                 draw_paint_fill(scene, hl_paint, Fill::NonZero, span_tr, &hl_shape, hl_rect, 1.0);
             }
 
-            let active_sh_slice: &[DropShadow] = match seg.span.drop_shadow.as_ref() {
+            let active_sh_slice: &[ShadowSpec] = match seg.span.drop_shadow.as_ref() {
                 Some(ash) => std::slice::from_ref(ash),
-                None => item.style.drop_shadows.as_slice(),
+                None => item.style.shadows.as_slice(),
             };
             for sh_spec in active_sh_slice {
                 if sh_spec.blur > 0.5 && blurred_shadows_drawn {
@@ -1333,8 +1333,8 @@ pub(crate) fn try_draw_text_doc_glyph_atlas(
         || item.style.blend_mode != rona_core::BlendMode::Normal
         || item.style.crop.is_some()
         || !item.style.strokes.is_empty()
-        || !item.style.drop_shadows.is_empty()
-        || !item.style.inner_shadows.is_empty()
+        || !item.style.shadows.is_empty()
+        
         || doc.stroke.is_some()
         || doc.background.is_some()
     {
@@ -1409,8 +1409,8 @@ pub(crate) fn try_draw_text_doc_glyph_atlas(
 
             let base_span_tr = tr
                 * Affine::translate((
-                    cursor_x + seg.span.offset_x as f64,
-                    cursor_y + baseline_off + seg.span.offset_y as f64,
+                    cursor_x + seg.span.offset.x as f64,
+                    cursor_y + baseline_off + seg.span.offset.y as f64,
                 ));
             let pop_scale = seg.span.scale.max(0.1) as f64;
             let span_tr = if (pop_scale - 1.0).abs() > 0.001 {

@@ -1,4 +1,4 @@
-﻿use crate::components::button::{icon_button, symbol_button, ButtonSize, IconButtonSize};
+use crate::components::button::{icon_button, symbol_button, ButtonSize, IconButtonSize};
 use crate::components::gizmo::draw_selection_gizmo_with_locks;
 use crate::components::icons::Icon;
 use crate::state::{ReelActions, ReelUiState};
@@ -1069,16 +1069,16 @@ fn handle_live_canvas_controller(
                         let ratio = (cur / drag_state.start_dist).clamp(0.1, 8.0);
                         if let Some((_, clip_ref)) = workspace.find_clip(cid) {
                             let mut pl = clip_ref.placement.clone();
-                            pl.x = drag_state.start_pos_x;
-                            pl.y = drag_state.start_pos_y;
+                            pl.set_x_px(drag_state.start_pos_x);
+                            pl.set_y_px(drag_state.start_pos_y);
                             if horiz {
                                 let sign = if drag_state.start_scale_x < 0.0 { -1.0 } else { 1.0 };
-                                pl.scale_x = (drag_state.start_scale_x.abs() * ratio).clamp(0.1, 5.0) * sign;
-                                pl.scale_y = drag_state.start_scale_y;
+                                pl.scale.x = (drag_state.start_scale_x.abs() * ratio).clamp(0.1, 5.0) * sign;
+                                pl.scale.y = drag_state.start_scale_y;
                             } else {
                                 let sign = if drag_state.start_scale_y < 0.0 { -1.0 } else { 1.0 };
-                                pl.scale_x = drag_state.start_scale_x;
-                                pl.scale_y = (drag_state.start_scale_y.abs() * ratio).clamp(0.1, 5.0) * sign;
+                                pl.scale.x = drag_state.start_scale_x;
+                                pl.scale.y = (drag_state.start_scale_y.abs() * ratio).clamp(0.1, 5.0) * sign;
                             }
                             actions.set_clip_placement = Some((t_idx, cid, pl));
                         }
@@ -1813,8 +1813,8 @@ fn collect_unified_interactables(
                         }
                         rona_render::text::layout::measure_text_doc_bounds(
                             doc,
-                            clip.placement.width,
-                            clip.placement.height,
+                            clip.placement.width_px(),
+                            clip.placement.height_px(),
                             reg,
                         )
                     });
@@ -1858,8 +1858,8 @@ fn collect_unified_interactables(
                 }
             };
 
-            let anchor_dx = -(clip.placement.anchor_x - 0.5) * bw;
-            let anchor_dy = -(clip.placement.anchor_y - 0.5) * bh;
+            let anchor_dx = -(clip.placement.anchor.x - 0.5) * bw;
+            let anchor_dy = -(clip.placement.anchor.y - 0.5) * bh;
             let center = egui::pos2(
                 full_canvas_rect.center().x + (rx_off + tf.x) * px_ratio + anchor_dx,
                 full_canvas_rect.center().y + (ry_off + tf.y) * py_ratio + anchor_dy,
@@ -1891,9 +1891,7 @@ mod unified_gizmo_tests {
     #[test]
     fn unified_path_populates_interactables_for_masked_video_clip() {
         let mut ws = ReelWorkspace::default();
-        let mut clip = rona_core::Rona::new(
-            rona_core::RonaKind::Clip,
-            "Masked Video.mp4",
+        let mut clip = rona_core::Rona::new("Masked Video.mp4",
             RonaBody::Video {
                 asset_id: None,
                 src: rona_core::Bindable::Static("test.mp4".to_string()),

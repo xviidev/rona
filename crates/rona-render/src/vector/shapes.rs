@@ -2,7 +2,7 @@ use super::cache::VectorCache;
 use crate::text::fonts::FontRegistry;
 use crate::text::layout::cached_text_doc_bounds;
 use rona_core::{
-    parse_hex_rgba, LineCap, LineJoin, Paint, RenderItem, ResolvedNodeBody, RonaPackage, StrokeSpec,
+    parse_hex_rgba, LineCap, LineJoin, Paint, RenderItem, ResolvedNodeBody, ResolvedShapeGeometry, RonaPackage, StrokeSpec,
 };
 use std::sync::Arc;
 use vello::kurbo::{Affine, BezPath, Cap, Join, Rect, RoundedRect, Shape, Stroke};
@@ -16,16 +16,16 @@ pub(crate) fn item_local_bounds_size(
     cache: &mut VectorCache,
 ) -> (f64, f64) {
     match &item.body {
-        ResolvedNodeBody::Rect { width, height, .. }
+        ResolvedNodeBody::Shape(ResolvedShapeGeometry::Rect { width, height })
         | ResolvedNodeBody::Image { width, height, .. }
         | ResolvedNodeBody::Video { width, height, .. } => (*width as f64, *height as f64),
-        ResolvedNodeBody::Circle { radius, .. } => (*radius as f64 * 2.0, *radius as f64 * 2.0),
-        ResolvedNodeBody::Ellipse { rx, ry, .. } => (*rx as f64 * 2.0, *ry as f64 * 2.0),
-        ResolvedNodeBody::Polygon { radius, .. } => (*radius as f64 * 2.0, *radius as f64 * 2.0),
-        ResolvedNodeBody::Line { x1, y1, x2, y2, .. } => {
-            ((x2 - x1).abs() as f64, (y2 - y1).abs() as f64)
+        ResolvedNodeBody::Shape(ResolvedShapeGeometry::Circle { radius }) => (*radius as f64 * 2.0, *radius as f64 * 2.0),
+        ResolvedNodeBody::Shape(ResolvedShapeGeometry::Ellipse { rx, ry }) => (*rx as f64 * 2.0, *ry as f64 * 2.0),
+        ResolvedNodeBody::Shape(ResolvedShapeGeometry::Polygon { radius, .. }) => (*radius as f64 * 2.0, *radius as f64 * 2.0),
+        ResolvedNodeBody::Shape(ResolvedShapeGeometry::Line { from, to }) => {
+            ((to.x - from.x).abs() as f64, (to.y - from.y).abs() as f64)
         }
-        ResolvedNodeBody::Path { d, .. } => cache
+        ResolvedNodeBody::Shape(ResolvedShapeGeometry::Path { d, .. }) => cache
             .parse_svg_path(d)
             .map(|p| {
                 let bb = p.bounding_box();
@@ -306,14 +306,16 @@ pub(crate) fn map_stroke_spec_with_width(st: &StrokeSpec, width_override: f32) -
         LineJoin::Bevel => Join::Bevel,
     };
     stroke.miter_limit = st.miter_limit.max(1.0) as f64;
-    if !st.dash_array.is_empty() {
-        stroke.dash_pattern = st
-            .dash_array
-            .iter()
-            .map(|v| *v as f64)
-            .collect::<Vec<_>>()
-            .into();
-        stroke.dash_offset = st.dash_offset as f64;
+    if let Some(dash) = &st.dash {
+        if !dash.pattern.is_empty() {
+            stroke.dash_pattern = dash
+                .pattern
+                .iter()
+                .map(|v| *v as f64)
+                .collect::<Vec<_>>()
+                .into();
+            stroke.dash_offset = dash.offset as f64;
+        }
     }
     stroke
 }

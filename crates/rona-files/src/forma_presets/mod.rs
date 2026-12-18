@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use rona_core::{
     Bindable, CanvasBackground, CanvasSpec, FontSpec, GradientStop, InputDef, InputKind, MediaFit,
-    Paint, RepeatSpec, RichTextFeatures, Rona, RonaBody, RonaKind, RonaManifest, RonaPackage,
+    Paint, RepeatSpec, RichTextFeatures, Rona, RonaBody, RonaManifest, RonaPackage,
     RonaPlacement, RonaTarget, RonaTiming, StrokeSpec, TextAlign, TextDoc, TextOverflow, TextSpan,
     VerticalAlign,
 };
@@ -15,10 +15,10 @@ pub const FORMA_TEMPLATE_CATEGORIES: &[&str] = &["Konten", "Produk", "Koleksi"];
 
 fn pos_at(x: f32, y: f32, w: f32, h: f32) -> RonaPlacement {
     RonaPlacement {
-        x: (x + w * 0.5) - W * 0.5,
-        y: (y + h * 0.5) - H * 0.5,
-        width: Some(w),
-        height: Some(h),
+        x: rona_core::Length::Px((x + w * 0.5) - W * 0.5),
+        y: rona_core::Length::Px((y + h * 0.5) - H * 0.5),
+        width: rona_core::SizeSpec::px(w),
+        height: rona_core::SizeSpec::px(h),
         ..Default::default()
     }
 }
@@ -32,37 +32,22 @@ fn rect_at(
     fill_hex: &str,
     corner_radius: f32,
 ) -> Rona {
-    Rona::new(
-        RonaKind::Layer,
-        name,
-        RonaBody::Rect {
-            width: w,
-            height: h,
-            corner_radius: [corner_radius; 4],
-            fill: Some(Bindable::Static(Paint::Solid(fill_hex.to_string()))),
-            stroke: None,
-        },
-    )
-    .with_placement(pos_at(x, y, w, h))
+    let mut n = Rona::new(name, RonaBody::Shape(rona_core::ShapeGeometry::Rect { width: w, height: h }))
+        .with_placement(pos_at(x, y, w, h));
+    n.style.corners = rona_core::CornerSpec::all(corner_radius);
+    n.style.fills.push(Bindable::Static(Paint::Solid(fill_hex.to_string())));
+    n
 }
 
 fn stroke_rect_at(name: &str, x: f32, y: f32, w: f32, h: f32, stroke_hex: &str, width: f32) -> Rona {
-    Rona::new(
-        RonaKind::Layer,
-        name,
-        RonaBody::Rect {
-            width: w,
-            height: h,
-            corner_radius: [0.0; 4],
-            fill: None,
-            stroke: Some(StrokeSpec {
-                paint: Paint::Solid(stroke_hex.to_string()),
-                width,
-                ..Default::default()
-            }),
-        },
-    )
-    .with_placement(pos_at(x, y, w, h))
+    let mut n = Rona::new(name, RonaBody::Shape(rona_core::ShapeGeometry::Rect { width: w, height: h }))
+        .with_placement(pos_at(x, y, w, h));
+    n.style.strokes.push(StrokeSpec {
+        paint: Paint::Solid(stroke_hex.to_string()),
+        width,
+        ..Default::default()
+    });
+    n
 }
 
 fn gradient_rect_at(
@@ -73,28 +58,20 @@ fn gradient_rect_at(
     h: f32,
     stops: Vec<(f32, &str)>,
 ) -> Rona {
-    Rona::new(
-        RonaKind::Layer,
-        name,
-        RonaBody::Rect {
-            width: w,
-            height: h,
-            corner_radius: [0.0; 4],
-            fill: Some(Bindable::Static(Paint::LinearGradient {
-                start: [0.0, 0.0],
-                end: [0.0, 1.0],
-                stops: stops
-                    .into_iter()
-                    .map(|(offset, color)| GradientStop {
-                        offset,
-                        color: color.to_string(),
-                    })
-                    .collect(),
-            })),
-            stroke: None,
-        },
-    )
-    .with_placement(pos_at(x, y, w, h))
+    let mut n = Rona::new(name, RonaBody::Shape(rona_core::ShapeGeometry::Rect { width: w, height: h }))
+        .with_placement(pos_at(x, y, w, h));
+    n.style.fills.push(Bindable::Static(Paint::LinearGradient {
+        start: [0.0, 0.0],
+        end: [0.0, 1.0],
+        stops: stops
+            .into_iter()
+            .map(|(offset, color)| GradientStop {
+                offset,
+                color: color.to_string(),
+            })
+            .collect(),
+    }));
+    n
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -128,11 +105,11 @@ fn text_at(
             text_transform: rona_core::TextTransform::None,
         background: None,
     };
-    Rona::new(RonaKind::Text, name, RonaBody::Text(doc)).with_placement(pos_at(x, y, w, h))
+    Rona::new(name, RonaBody::Text(doc)).with_placement(pos_at(x, y, w, h))
 }
 
 fn with_text_fit(mut node: Rona, box_height: Option<f32>, overflow: TextOverflow) -> Rona {
-    node.placement.height = box_height;
+    node.placement.set_height_px(box_height);
     if let RonaBody::Text(ref mut doc) = node.body {
         doc.overflow = overflow;
     }
@@ -147,22 +124,14 @@ fn with_valign(mut node: Rona, valign: VerticalAlign) -> Rona {
 }
 
 fn bound_rect_at(name: &str, x: f32, y: f32, w: f32, h: f32, input_key: &str, fallback_hex: &str) -> Rona {
-    Rona::new(
-        RonaKind::Layer,
-        name,
-        RonaBody::Rect {
-            width: w,
-            height: h,
-            corner_radius: [0.0; 4],
-            fill: Some(Bindable::input(input_key, Paint::Solid(fallback_hex.to_string()))),
-            stroke: None,
-        },
-    )
-    .with_placement(pos_at(x, y, w, h))
+    let mut n = Rona::new(name, RonaBody::Shape(rona_core::ShapeGeometry::Rect { width: w, height: h }))
+        .with_placement(pos_at(x, y, w, h));
+    n.style.fills.push(Bindable::input(input_key, Paint::Solid(fallback_hex.to_string())));
+    n
 }
 
 fn with_skew_x(mut node: Rona, skew_x_deg: f32) -> Rona {
-    node.placement.skew_x = skew_x_deg;
+    node.placement.skew.x = skew_x_deg;
     node
 }
 
@@ -192,10 +161,12 @@ fn logo_component_at(
     let target_cx = (x + w * 0.5) - W * 0.5;
     let target_cy = (y + h * 0.5) - H * 0.5;
     let placement = RonaPlacement {
-        x: target_cx - rx_off,
-        y: target_cy - ry_off,
-        scale_x: w / (cw * ratio_scale).max(1.0),
-        scale_y: h / (ch * ratio_scale).max(1.0),
+        x: rona_core::Length::Px(target_cx - rx_off),
+        y: rona_core::Length::Px(target_cy - ry_off),
+        scale: rona_core::Vec2::new(
+            w / (cw * ratio_scale).max(1.0),
+            h / (ch * ratio_scale).max(1.0),
+        ),
         ..Default::default()
     };
     let mut input_overrides = HashMap::new();
@@ -203,9 +174,7 @@ fn logo_component_at(
         "color".to_string(),
         serde_json::Value::String(fill_hex.to_string()),
     );
-    Rona::new(
-        RonaKind::Element,
-        name,
+    Rona::new(name,
         RonaBody::ComponentRef {
             target_id: pkg.manifest.id,
             package_rel_path: None,
@@ -232,17 +201,14 @@ fn caseflip_logo_at(x: f32, y: f32, w: f32, h: f32, fill_hex: &str) -> Rona {
 }
 
 fn image_slot_at(name: &str, input_key: &str, x: f32, y: f32, w: f32, h: f32) -> Rona {
-    Rona::new(
-        RonaKind::Layer,
-        name,
+    Rona::new(name,
         RonaBody::Image {
             asset_id: None,
             src: Bindable::input(input_key, String::new()),
             width: w,
             height: h,
             fit: MediaFit::Cover,
-            focal_point: [0.5, 0.5],
-            corner_radius: [0.0; 4],
+            focal: rona_core::Vec2::HALF,
         },
     )
     .with_placement(pos_at(x, y, w, h))
@@ -316,7 +282,7 @@ fn finish_template(
     inputs: Vec<InputDef>,
     fonts: Vec<FontSpec>,
 ) -> RonaPackage {
-    let mut root = Rona::new(RonaKind::Template, name, RonaBody::Empty)
+    let mut root = Rona::new(name, RonaBody::Empty)
         .with_canvas(CanvasSpec {
             width: W as u32,
             height: H as u32,
@@ -1442,12 +1408,11 @@ fn tpl_collection_look() -> RonaPackage {
         ));
     }
 
-    let repeat_row = Rona::new(RonaKind::Group, "Daftar Produk Dinamis", RonaBody::Empty)
+    let repeat_row = Rona::new("Daftar Produk Dinamis", RonaBody::Empty)
         .with_repeat(RepeatSpec {
             input_key: "look_products".to_string(),
             limit: 4,
-            step_x: 0.0,
-            step_y: 176.0,
+            step: rona_core::Vec2::new(0.0, 176.0),
             ..Default::default()
         })
         .with_child(image_slot_at("Foto Produk Item", "item.image", 604.0, 432.0, 144.0, 160.0))

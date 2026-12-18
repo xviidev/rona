@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::anim::EasingKind;
-use super::style::{Bindable, Paint, StrokeSpec};
+use crate::primitives::Vec2;
+use super::style::{Bindable, Paint, ShadowSpec, StrokeSpec};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -59,10 +60,8 @@ pub enum TextBackgroundMode {
 pub struct TextBackground {
     #[serde(default = "default_bg_paint")]
     pub paint: Paint,
-    #[serde(default = "default_pad_x")]
-    pub padding_x: f32,
-    #[serde(default = "default_pad_y")]
-    pub padding_y: f32,
+    #[serde(default = "default_bg_padding")]
+    pub padding: Vec2,
     #[serde(default = "default_bg_radius")]
     pub corner_radius: f32,
     #[serde(default)]
@@ -73,12 +72,8 @@ fn default_bg_paint() -> Paint {
     Paint::Solid("#000000AA".to_string())
 }
 
-fn default_pad_x() -> f32 {
-    16.0
-}
-
-fn default_pad_y() -> f32 {
-    8.0
+fn default_bg_padding() -> Vec2 {
+    Vec2::new(16.0, 8.0)
 }
 
 fn default_bg_radius() -> f32 {
@@ -103,26 +98,24 @@ pub struct SpanActiveStyle {
     pub background: Option<TextBackground>,
     #[serde(default)]
     pub scale: Option<f32>,
-    #[serde(default)]
-    pub offset_x: Option<f32>,
-    #[serde(default)]
-    pub offset_y: Option<f32>,
-    #[serde(default)]
-    pub rotation_deg: Option<f32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<Vec2>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opacity: Option<f32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_weight: Option<u16>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub italic: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub underline: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strikethrough: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stroke: Option<StrokeSpec>,
-    #[serde(default)]
-    pub drop_shadow: Option<crate::DropShadow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow: Option<ShadowSpec>,
     #[serde(default)]
     pub easing: Option<crate::EasingKind>,
     #[serde(default)]
@@ -628,77 +621,33 @@ pub enum ShaderUniform {
     Color(String),
 }
 
-/// Isi/muatan spesifik dari sebuah node `Rona`.
-/// Karena "Everything is Rona", layer, page, klip, teks, elemen, transisi,
-/// efek shader, dan referensi komponen semuanya diekspresikan di sini.
+/// Geometri vektor murni untuk `RonaBody::Shape` (Skema v2).
+///
+/// Warna pengisi, garis tepi, dan kelengkungan sudut (`corners`) berada satu pintu
+/// di `node.style` (`fills`, `strokes`, `corners`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum RonaBody {
-    /// Kontainer murni / group / page / project root / layer folder.
-    Empty,
-
-    /// Persegi / kotak dengan sudut membulat independen per sudut.
-    Rect {
-        width: f32,
-        height: f32,
-        #[serde(default)]
-        corner_radius: [f32; 4],
-        #[serde(default)]
-        fill: Option<Bindable<Paint>>,
-        #[serde(default)]
-        stroke: Option<StrokeSpec>,
-    },
-
+#[serde(tag = "shape", rename_all = "snake_case")]
+pub enum ShapeGeometry {
+    /// Persegi / kotak (radius sudut diatur melalui `style.corners`).
+    Rect { width: f32, height: f32 },
     /// Lingkaran sempurna.
-    Circle {
-        radius: f32,
-        #[serde(default)]
-        fill: Option<Bindable<Paint>>,
-        #[serde(default)]
-        stroke: Option<StrokeSpec>,
-    },
-
+    Circle { radius: f32 },
     /// Elips dengan radius X dan Y terpisah.
-    Ellipse {
-        rx: f32,
-        ry: f32,
-        #[serde(default)]
-        fill: Option<Bindable<Paint>>,
-        #[serde(default)]
-        stroke: Option<StrokeSpec>,
-    },
-
+    Ellipse { rx: f32, ry: f32 },
     /// Poligon beraturan atau bintang (jika `inner_radius` diisi).
     Polygon {
         sides: u32,
         radius: f32,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         inner_radius: Option<f32>,
         #[serde(default)]
         corner_rounding: f32,
-        #[serde(default)]
-        fill: Option<Bindable<Paint>>,
-        #[serde(default)]
-        stroke: Option<StrokeSpec>,
     },
-
-    /// Garis vektor dari `(x1, y1)` ke `(x2, y2)`.
-    Line {
-        x1: f32,
-        y1: f32,
-        x2: f32,
-        y2: f32,
-        #[serde(default)]
-        stroke: StrokeSpec,
-    },
-
+    /// Garis vektor dari `from` ke `to`.
+    Line { from: Vec2, to: Vec2 },
     /// Path SVG bebas dengan dukungan trim-path untuk animasi gambar garis / logo.
     Path {
         d: Bindable<String>,
-        #[serde(default)]
-        fill: Option<Bindable<Paint>>,
-        #[serde(default)]
-        stroke: Option<StrokeSpec>,
         #[serde(default)]
         trim_start: f32,
         #[serde(default = "default_one")]
@@ -708,6 +657,19 @@ pub enum RonaBody {
         #[serde(default)]
         fill_rule: FillRule,
     },
+}
+
+/// Isi/muatan spesifik dari sebuah node `Rona`.
+/// Karena "Everything is Rona", layer, page, klip, teks, elemen, transisi,
+/// efek shader, dan referensi komponen semuanya diekspresikan di sini.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RonaBody {
+    /// Kontainer murni / group / page / project root / layer folder.
+    Empty,
+
+    /// Bentuk vektor murni (Rect, Circle, Ellipse, Polygon, Line, Path).
+    Shape(ShapeGeometry),
 
     /// Dokumen teks terpadu (polos, multi-gaya, template `{{key}}`, maupun karaoke caption).
     Text(TextDoc),
@@ -722,9 +684,7 @@ pub enum RonaBody {
         #[serde(default)]
         fit: MediaFit,
         #[serde(default = "default_focal")]
-        focal_point: [f32; 2],
-        #[serde(default)]
-        corner_radius: [f32; 4],
+        focal: Vec2,
     },
 
     /// Klip video murni sumber & playback (properti suara ada di `node.audio`).
@@ -823,27 +783,7 @@ impl Default for RonaBody {
 }
 
 impl RonaBody {
-    /// Menurunkan peran semantik (`RonaKind`) kanonis dari jenis muatan `RonaBody` ini,
-    /// sehingga pemanggil tidak perlu menebak antara `Group`, `Layer`, `Element`, `Clip`, atau `Effect`.
-    pub fn inferred_kind(&self) -> crate::RonaKind {
-        match self {
-            Self::Empty => crate::RonaKind::Group,
-            Self::Text(_) => crate::RonaKind::Text,
-            Self::Audio { .. } => crate::RonaKind::Audio,
-            Self::Video { .. } => crate::RonaKind::Clip,
-            Self::Transition { .. } => crate::RonaKind::Transition,
-            Self::Adjustment | Self::ShaderEffect { .. } => crate::RonaKind::Effect,
-            Self::Rect { .. }
-            | Self::Circle { .. }
-            | Self::Ellipse { .. }
-            | Self::Polygon { .. }
-            | Self::Line { .. }
-            | Self::Path { .. }
-            | Self::Image { .. }
-            | Self::ComponentRef { .. }
-            | Self::Custom { .. } => crate::RonaKind::Element,
-        }
-    }
+
 
     /// Mengembalikan `true` jika body ini merupakan muatan visual yang menghasilkan gambar/piksel.
     pub fn is_visual(&self) -> bool {
@@ -871,8 +811,8 @@ fn default_transition_dur() -> f64 {
     0.5
 }
 
-fn default_focal() -> [f32; 2] {
-    [0.5, 0.5]
+fn default_focal() -> Vec2 {
+    Vec2::HALF
 }
 
 fn default_font_family_raw() -> String {

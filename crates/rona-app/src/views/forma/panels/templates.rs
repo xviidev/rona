@@ -66,20 +66,20 @@ fn draw_template_miniature_fallback(
 
     for layer in &pkg.root.children {
         let (lw, lh) = layer_bounds(layer);
-        let cx = mini.center().x + layer.placement.x * sx;
-        let cy = mini.center().y + layer.placement.y * sy;
+        let cx = mini.center().x + layer.placement.x_px() * sx;
+        let cy = mini.center().y + layer.placement.y_px() * sy;
         let rw = (lw * sx).max(1.5);
         let rh = (lh * sy).max(1.5);
         let lrect = Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(rw, rh));
 
         match &layer.body {
-            RonaBody::Rect { fill, stroke, .. } => {
+            RonaBody::Shape(rona_core::ShapeGeometry::Rect { .. }) => {
                 if let Some(hex) = layer_fill_hex(layer) {
-                    if fill.is_some() {
+                    if !layer.style.fills.is_empty() {
                         let col = parse_hex(hex);
                         mini_painter.rect_filled(lrect, CornerRadius::same(1), col);
                     }
-                } else if let Some(st) = stroke {
+                } else if let Some(st) = layer.style.primary_stroke() {
                     let col = parse_hex(st.paint.primary_hex());
                     mini_painter.rect_stroke(
                         lrect,
@@ -116,7 +116,7 @@ fn draw_template_miniature_fallback(
                     Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 210),
                 );
             }
-            RonaBody::Path { .. } => {
+            RonaBody::Shape(rona_core::ShapeGeometry::Path { .. }) => {
                 let col = layer_fill_hex(layer).map(parse_hex).unwrap_or(fg_bar);
                 mini_painter.rect_filled(lrect, CornerRadius::same(1), col);
             }

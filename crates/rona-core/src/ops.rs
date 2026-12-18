@@ -7,7 +7,7 @@
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use crate::{Bindable, Paint, Rona, RonaBody, RonaKind, StrokeSpec, TextSpan};
+use crate::{Bindable, Paint, Rona, RonaBody, StrokeSpec, TextSpan};
 
 /// Deep-merge JSON rekursif (RFC 7396 style): objek digabung per-key, array & primitif mengganti nilai lama.
 pub fn json_deep_merge(target: &mut Value, patch: &Value) {
@@ -49,51 +49,34 @@ pub fn apply_flat_shortcuts(node: &mut Rona, props: &Map<String, Value>) {
     if let Some(v) = props.get("locked").and_then(Value::as_bool) {
         node.locked = v;
     }
-    if let Some(v) = props.get("x").and_then(Value::as_f64) {
-        node.placement.x = v as f32;
+    if let Some(v) = props.get("x") {
+        if let Some(n) = v.as_f64() {
+            node.placement.x = crate::Length::Px(n as f32);
+        } else if let Ok(l) = serde_json::from_value::<crate::Length>(v.clone()) {
+            node.placement.x = l;
+        }
     }
-    if let Some(v) = props.get("y").and_then(Value::as_f64) {
-        node.placement.y = v as f32;
+    if let Some(v) = props.get("y") {
+        if let Some(n) = v.as_f64() {
+            node.placement.y = crate::Length::Px(n as f32);
+        } else if let Ok(l) = serde_json::from_value::<crate::Length>(v.clone()) {
+            node.placement.y = l;
+        }
     }
-    if let Some(v) = props.get("x_ratio").and_then(Value::as_f64) {
-        node.placement.x_ratio = Some(v as f32);
+    if let Some(v) = props.get("skew").and_then(|v| serde_json::from_value::<crate::Vec2>(v.clone()).ok()) {
+        node.placement.skew = v;
     }
-    if let Some(v) = props.get("y_ratio").and_then(Value::as_f64) {
-        node.placement.y_ratio = Some(v as f32);
+    if let Some(v) = props.get("anchor").and_then(|v| serde_json::from_value::<crate::Vec2>(v.clone()).ok()) {
+        node.placement.anchor = v;
     }
-    if let Some(v) = props.get("width_ratio").and_then(Value::as_f64) {
-        node.placement.width_ratio = Some((v as f32).max(0.0));
+    if let Some(v) = props.get("scale").and_then(|v| serde_json::from_value::<crate::Vec2>(v.clone()).ok()) {
+        node.placement.scale = v;
     }
-    if let Some(v) = props.get("height_ratio").and_then(Value::as_f64) {
-        node.placement.height_ratio = Some((v as f32).max(0.0));
+    if let Some(v) = props.get("rotation").and_then(Value::as_f64) {
+        node.placement.rotation = v as f32;
     }
-    if let Some(v) = props.get("skew_x").and_then(Value::as_f64) {
-        node.placement.skew_x = v as f32;
-    }
-    if let Some(v) = props.get("skew_y").and_then(Value::as_f64) {
-        node.placement.skew_y = v as f32;
-    }
-    if let Some(v) = props.get("anchor_x").and_then(Value::as_f64) {
-        node.placement.anchor_x = v as f32;
-    }
-    if let Some(v) = props.get("anchor_y").and_then(Value::as_f64) {
-        node.placement.anchor_y = v as f32;
-    }
-    if let Some(v) = props.get("scale_x").and_then(Value::as_f64) {
-        node.placement.scale_x = v as f32;
-    }
-    if let Some(v) = props.get("scale_y").and_then(Value::as_f64) {
-        node.placement.scale_y = v as f32;
-    }
-    if let Some(v) = props
-        .get("rotation_deg")
-        .or_else(|| props.get("rotation"))
-        .and_then(Value::as_f64)
-    {
-        node.placement.rotation_deg = v as f32;
-    }
-    if let Some(v) = props.get("z_index").and_then(Value::as_f64) {
-        node.placement.z_index = v.round() as i32;
+    if let Some(v) = props.get("z").and_then(Value::as_f64) {
+        node.placement.z = v.round() as i32;
     }
     if let Some(v) = props.get("opacity").and_then(Value::as_f64) {
         node.style.opacity = (v as f32).clamp(0.0, 1.0);
@@ -129,48 +112,44 @@ pub fn apply_flat_shortcuts(node: &mut Rona, props: &Map<String, Value>) {
     if let Some(w) = props.get("width").and_then(Value::as_f64) {
         let wf = (w as f32).max(1.0);
         match &mut node.body {
-            RonaBody::Rect { width, .. }
+            RonaBody::Shape(crate::ShapeGeometry::Rect { width, .. })
             | RonaBody::Image { width, .. }
             | RonaBody::Video { width, .. } => *width = wf,
-            RonaBody::Ellipse { rx, .. } => *rx = wf * 0.5,
-            RonaBody::Circle { radius, .. } => *radius = wf * 0.5,
-            _ => node.placement.width = Some(wf),
+            RonaBody::Shape(crate::ShapeGeometry::Ellipse { rx, .. }) => *rx = wf * 0.5,
+            RonaBody::Shape(crate::ShapeGeometry::Circle { radius }) => *radius = wf * 0.5,
+            _ => node.placement.width = crate::SizeSpec::px(wf),
         }
     }
     if let Some(h) = props.get("height").and_then(Value::as_f64) {
         let hf = (h as f32).max(1.0);
         match &mut node.body {
-            RonaBody::Rect { height, .. }
+            RonaBody::Shape(crate::ShapeGeometry::Rect { height, .. })
             | RonaBody::Image { height, .. }
             | RonaBody::Video { height, .. } => *height = hf,
-            RonaBody::Ellipse { ry, .. } => *ry = hf * 0.5,
-            RonaBody::Circle { radius, .. } => *radius = hf * 0.5,
-            _ => node.placement.height = Some(hf),
+            RonaBody::Shape(crate::ShapeGeometry::Ellipse { ry, .. }) => *ry = hf * 0.5,
+            RonaBody::Shape(crate::ShapeGeometry::Circle { radius }) => *radius = hf * 0.5,
+            _ => node.placement.height = crate::SizeSpec::px(hf),
         }
     }
     if let Some(r) = props.get("corner_radius").and_then(Value::as_f64) {
         let rf = (r as f32).max(0.0);
-        node.style.corner_radius = [rf; 4];
-        if let RonaBody::Rect { corner_radius, .. } | RonaBody::Image { corner_radius, .. } =
-            &mut node.body
-        {
-            *corner_radius = [rf; 4];
-        }
+        node.style.corners.radius = [rf; 4];
+
     }
     if let Some(sides_v) = props
         .get("sides")
         .or_else(|| props.get("points"))
         .and_then(Value::as_f64)
     {
-        if let RonaBody::Polygon { sides, .. } = &mut node.body {
+        if let RonaBody::Shape(crate::ShapeGeometry::Polygon { sides, .. }) = &mut node.body {
             *sides = (sides_v.round() as u32).max(3);
         }
     }
     if let Some(r_v) = props.get("radius").and_then(Value::as_f64) {
         let rf = (r_v as f32).max(1.0);
         match &mut node.body {
-            RonaBody::Circle { radius, .. } | RonaBody::Polygon { radius, .. } => *radius = rf,
-            RonaBody::Ellipse { rx, ry, .. } => {
+            RonaBody::Shape(crate::ShapeGeometry::Circle { radius }) | RonaBody::Shape(crate::ShapeGeometry::Polygon { radius, .. }) => *radius = rf,
+            RonaBody::Shape(crate::ShapeGeometry::Ellipse { rx, ry }) => {
                 *rx = rf;
                 *ry = rf;
             }
@@ -178,7 +157,7 @@ pub fn apply_flat_shortcuts(node: &mut Rona, props: &Map<String, Value>) {
         }
     }
     if let Some(ir_v) = props.get("inner_radius").and_then(Value::as_f64) {
-        if let RonaBody::Polygon { inner_radius, .. } = &mut node.body {
+        if let RonaBody::Shape(crate::ShapeGeometry::Polygon { inner_radius, .. }) = &mut node.body {
             *inner_radius = if ir_v > 0.0 {
                 Some(ir_v as f32)
             } else {
@@ -187,46 +166,46 @@ pub fn apply_flat_shortcuts(node: &mut Rona, props: &Map<String, Value>) {
         }
     }
     if let Some(cr_v) = props.get("corner_rounding").and_then(Value::as_f64) {
-        if let RonaBody::Polygon {
+        if let RonaBody::Shape(crate::ShapeGeometry::Polygon {
             corner_rounding, ..
-        } = &mut node.body
+        }) = &mut node.body
         {
             *corner_rounding = (cr_v as f32).max(0.0);
         }
     }
     if let Some(rx_v) = props.get("rx").and_then(Value::as_f64) {
-        if let RonaBody::Ellipse { rx, .. } = &mut node.body {
+        if let RonaBody::Shape(crate::ShapeGeometry::Ellipse { rx, .. }) = &mut node.body {
             *rx = (rx_v as f32).max(1.0);
         }
     }
     if let Some(ry_v) = props.get("ry").and_then(Value::as_f64) {
-        if let RonaBody::Ellipse { ry, .. } = &mut node.body {
+        if let RonaBody::Shape(crate::ShapeGeometry::Ellipse { ry, .. }) = &mut node.body {
             *ry = (ry_v as f32).max(1.0);
         }
     }
     if let Some(d_str) = props.get("d").and_then(Value::as_str) {
-        if let RonaBody::Path { d, .. } = &mut node.body {
+        if let RonaBody::Shape(crate::ShapeGeometry::Path { d, .. }) = &mut node.body {
             *d = Bindable::Static(d_str.to_string());
         }
     }
     if let Some(x1_v) = props.get("x1").and_then(Value::as_f64) {
-        if let RonaBody::Line { x1, .. } = &mut node.body {
-            *x1 = x1_v as f32;
+        if let RonaBody::Shape(crate::ShapeGeometry::Line { from, .. }) = &mut node.body {
+            from.x = x1_v as f32;
         }
     }
     if let Some(y1_v) = props.get("y1").and_then(Value::as_f64) {
-        if let RonaBody::Line { y1, .. } = &mut node.body {
-            *y1 = y1_v as f32;
+        if let RonaBody::Shape(crate::ShapeGeometry::Line { from, .. }) = &mut node.body {
+            from.y = y1_v as f32;
         }
     }
     if let Some(x2_v) = props.get("x2").and_then(Value::as_f64) {
-        if let RonaBody::Line { x2, .. } = &mut node.body {
-            *x2 = x2_v as f32;
+        if let RonaBody::Shape(crate::ShapeGeometry::Line { to, .. }) = &mut node.body {
+            to.x = x2_v as f32;
         }
     }
     if let Some(y2_v) = props.get("y2").and_then(Value::as_f64) {
-        if let RonaBody::Line { y2, .. } = &mut node.body {
-            *y2 = y2_v as f32;
+        if let RonaBody::Shape(crate::ShapeGeometry::Line { to, .. }) = &mut node.body {
+            to.y = y2_v as f32;
         }
     }
     if let Some(fs_v) = props
@@ -251,15 +230,7 @@ pub fn apply_flat_shortcuts(node: &mut Rona, props: &Map<String, Value>) {
             width: sw,
             ..Default::default()
         };
-        match &mut node.body {
-            RonaBody::Rect { stroke, .. }
-            | RonaBody::Circle { stroke, .. }
-            | RonaBody::Ellipse { stroke, .. }
-            | RonaBody::Polygon { stroke, .. }
-            | RonaBody::Path { stroke, .. } => *stroke = Some(spec),
-            RonaBody::Line { stroke, .. } => *stroke = spec,
-            _ => {}
-        }
+        node.style.set_primary_stroke(Some(spec));
     }
     if let Some(fw) = props.get("font_weight").and_then(Value::as_f64) {
         if let RonaBody::Text(doc) = &mut node.body {
@@ -283,20 +254,11 @@ pub fn apply_flat_shortcuts(node: &mut Rona, props: &Map<String, Value>) {
         .and_then(Value::as_str)
     {
         let paint = Paint::Solid(hex.to_string());
-        node.style.fills = vec![paint.clone()];
-        let bind_paint = Some(Bindable::Static(paint));
-        match &mut node.body {
-            RonaBody::Rect { fill, .. }
-            | RonaBody::Circle { fill, .. }
-            | RonaBody::Ellipse { fill, .. }
-            | RonaBody::Polygon { fill, .. }
-            | RonaBody::Path { fill, .. } => *fill = bind_paint,
-            RonaBody::Text(doc) => {
-                for span in &mut doc.spans {
-                    span.fill = Some(Bindable::Static(Paint::Solid(hex.to_string())));
-                }
+        node.style.fills = vec![Bindable::Static(paint)];
+        if let RonaBody::Text(doc) = &mut node.body {
+            for span in &mut doc.spans {
+                span.fill = Some(Bindable::Static(Paint::Solid(hex.to_string())));
             }
-            _ => {}
         }
     }
     if let Some(txt) = props.get("text").and_then(Value::as_str) {
@@ -360,9 +322,7 @@ pub fn create_node(
     shortcut_body_type: Option<&str>,
     props: &Map<String, Value>,
 ) -> Result<Rona, String> {
-    let mut base = Rona::new(
-        RonaKind::Group,
-        props
+    let mut base = Rona::new(props
             .get("name")
             .and_then(Value::as_str)
             .or(shortcut_body_type)
@@ -372,73 +332,57 @@ pub fn create_node(
     let is_group_shortcut =
         shortcut_body_type.is_some_and(|k| k.eq_ignore_ascii_case("group"));
     let normalized_body_type = shortcut_body_type.map(|k| match k.to_ascii_lowercase().as_str() {
-        "star" => "polygon".to_string(),
+        "rect" | "circle" | "ellipse" | "polygon" | "star" | "line" | "path" => "shape".to_string(),
         other => other.to_string(),
     });
     if let Some(kind) = shortcut_body_type {
         match kind.to_ascii_lowercase().as_str() {
-            "group" => base = Rona::new(RonaKind::Group, &base.name, RonaBody::Empty),
+            "group" => base = Rona::new(&base.name, RonaBody::Empty),
             "rect" => base = crate::helpers::new_rect_layer(&base.name, 200.0, 120.0, "#FFFFFF", 0.0),
             "circle" => base = crate::helpers::new_circle_layer(&base.name, 120.0, "#FFFFFF"),
             "ellipse" => {
-                base = Rona::new(
-                    RonaKind::Layer,
-                    &base.name,
-                    RonaBody::Ellipse {
-                        rx: 100.0,
-                        ry: 60.0,
-                        fill: Some(Bindable::Static(Paint::Solid("#FFFFFF".into()))),
-                        stroke: None,
-                    },
-                );
+                base = Rona::new(&base.name, RonaBody::Shape(crate::ShapeGeometry::Ellipse { rx: 100.0, ry: 60.0 }));
+                base.style.fills.push(Bindable::Static(Paint::Solid("#FFFFFF".into())));
             }
             "polygon" => base = crate::helpers::new_polygon_layer(&base.name, 5, 160.0, "#FFFFFF"),
             "star" => {
                 base = Rona::new(
-                    RonaKind::Layer,
                     &base.name,
-                    RonaBody::Polygon {
+                    RonaBody::Shape(crate::ShapeGeometry::Polygon {
                         sides: 5,
                         radius: 80.0,
                         inner_radius: Some(36.0),
                         corner_rounding: 0.0,
-                        fill: Some(Bindable::Static(Paint::Solid("#FFD700".into()))),
-                        stroke: None,
-                    },
+                    }),
                 );
+                base.style.fills.push(Bindable::Static(Paint::Solid("#FFD700".into())));
             }
             "line" => {
                 base = Rona::new(
-                    RonaKind::Layer,
                     &base.name,
-                    RonaBody::Line {
-                        x1: 0.0,
-                        y1: 0.0,
-                        x2: 200.0,
-                        y2: 0.0,
-                        stroke: StrokeSpec::default(),
-                    },
+                    RonaBody::Shape(crate::ShapeGeometry::Line {
+                        from: crate::Vec2::ZERO,
+                        to: crate::Vec2::new(200.0, 0.0),
+                    }),
                 );
+                base.style.strokes.push(StrokeSpec::default());
             }
             "path" => {
                 base = Rona::new(
-                    RonaKind::Layer,
                     &base.name,
-                    RonaBody::Path {
+                    RonaBody::Shape(crate::ShapeGeometry::Path {
                         d: Bindable::Static(String::new()),
-                        fill: Some(Bindable::Static(Paint::Solid("#FFFFFF".into()))),
-                        stroke: None,
                         trim_start: 0.0,
                         trim_end: 1.0,
                         trim_offset: 0.0,
                         fill_rule: crate::FillRule::NonZero,
-                    },
+                    }),
                 );
+                base.style.fills.push(Bindable::Static(Paint::Solid("#FFFFFF".into())));
             }
             "text" => base = crate::helpers::new_text_layer(&base.name, "", 32.0, "#FFFFFF", 500),
             "image" => {
                 base = Rona::new(
-                    RonaKind::Layer,
                     &base.name,
                     RonaBody::Image {
                         asset_id: None,
@@ -446,15 +390,12 @@ pub fn create_node(
                         width: 1080.0,
                         height: 1920.0,
                         fit: crate::MediaFit::Contain,
-                        focal_point: [0.5, 0.5],
-                        corner_radius: [0.0; 4],
+                        focal: crate::Vec2::HALF,
                     },
                 );
             }
             "video" => {
-                base = Rona::new(
-                    RonaKind::Layer,
-                    &base.name,
+                base = Rona::new(&base.name,
                     RonaBody::Video {
                         asset_id: None,
                         src: Bindable::Static(String::new()),
@@ -470,9 +411,7 @@ pub fn create_node(
                 );
             }
             "audio" => {
-                base = Rona::new(
-                    RonaKind::Layer,
-                    &base.name,
+                base = Rona::new(&base.name,
                     RonaBody::Audio {
                         asset_id: None,
                         src: Bindable::Static(String::new()),
@@ -521,9 +460,6 @@ pub fn create_node(
     let mut node = serde_json::from_value::<Rona>(base_json)
         .map_err(|e| format!("Skema node tidak valid: {e}"))?;
     apply_flat_shortcuts(&mut node, props);
-    if !props.contains_key("kind") {
-        node.kind = node.body.inferred_kind();
-    }
     Ok(node)
 }
 
@@ -581,29 +517,27 @@ pub fn remove_node_by_key(root: &mut Rona, target_key: &str) -> bool {
 fn assign_auto_z_index(siblings: &[Rona], node: &mut Rona) {
     let max_z = siblings
         .iter()
-        .map(|c| c.placement.z_index)
+        .map(|c| c.placement.z)
         .max()
         .unwrap_or(0);
-    if node.placement.z_index == 0 && max_z > 0 {
-        node.placement.z_index = max_z + 10;
+    if node.placement.z == 0 && max_z > 0 {
+        node.placement.z = max_z + 10;
     }
 }
 
-/// Kunci `Rona.extra` yang menandai sebuah kontainer sebagai *slot* penempatan otomatis.
+/// Kunci `Rona.extras` yang menandai sebuah kontainer sebagai *slot* penempatan otomatis.
 pub const SLOT_KEY: &str = "slot";
 /// Alias kompatibilitas untuk dokumen lama sebelum `slot` diperkenalkan.
-const LEGACY_SLOT_KEY: &str = "track_kind";
 /// Nilai slot khusus: kontainer utama yang menerima node umum tanpa slot spesifik.
 pub const SLOT_DEFAULT: &str = "default";
 
 /// Mengembalikan nama slot kontainer jika dideklarasikan (`extra["slot"]`, alias `extra["track_kind"]`,
 /// atau kontainer `RonaKind::Page` sebagai `SLOT_DEFAULT`).
 pub fn slot_of(node: &Rona) -> Option<&str> {
-    node.extra
+    node.extras
         .get(SLOT_KEY)
-        .or_else(|| node.extra.get(LEGACY_SLOT_KEY))
         .and_then(Value::as_str)
-        .or(if node.kind == RonaKind::Page {
+        .or(if node.has_role("page") {
             Some(SLOT_DEFAULT)
         } else {
             None
@@ -642,7 +576,7 @@ pub fn insert_node(root: &mut Rona, mut node: Rona, parent_key: Option<&str>) ->
         .children
         .iter()
         .any(|c| matches!(slot_of(c), Some(s) if s != SLOT_DEFAULT));
-    let default_slot_idx = if !is_media_slotted && root.kind == RonaKind::Project {
+    let default_slot_idx = if !is_media_slotted && root.has_role("project") {
         root.children
             .iter()
             .position(|c| slot_of(c) == Some(SLOT_DEFAULT))
@@ -710,20 +644,14 @@ mod tests {
         });
         let mut node = create_node(Some("rect"), props.as_object().unwrap()).unwrap();
         assert_eq!(node.name, "HeroCard");
-        assert_eq!(node.placement.x, 120.0);
-        assert_eq!(node.placement.y, 80.0);
+        assert_eq!(node.placement.x_px(), 120.0);
+        assert_eq!(node.placement.y_px(), 80.0);
         assert!((node.style.opacity - 0.85).abs() < 1e-5);
-        assert_eq!(node.style.corner_radius, [16.0; 4]);
+        assert_eq!(node.style.corners.radius, [16.0; 4]);
         match &node.body {
-            RonaBody::Rect {
-                width,
-                height,
-                corner_radius,
-                ..
-            } => {
+            RonaBody::Shape(crate::ShapeGeometry::Rect { width, height }) => {
                 assert_eq!(*width, 400.0);
                 assert_eq!(*height, 240.0);
-                assert_eq!(*corner_radius, [16.0; 4]);
             }
             other => panic!("expected Rect, got {other:?}"),
         }
@@ -734,9 +662,9 @@ mod tests {
             "visible": false
         });
         apply_node_patch(&mut node, patch.as_object().unwrap()).unwrap();
-        assert_eq!(node.placement.x, 200.0);
+        assert_eq!(node.placement.x_px(), 200.0);
         assert!(!node.visible);
-        assert_eq!(node.style.corner_radius, [24.0; 4]);
+        assert_eq!(node.style.corners.radius, [24.0; 4]);
     }
 
     #[test]
@@ -744,21 +672,15 @@ mod tests {
         let mut img = crate::helpers::new_image_layer("Poster", Uuid::new_v4(), 640.0, 360.0);
         let img_patch = json!({ "corner_radius": 12.0, "width": 800.0 });
         apply_node_patch(&mut img, img_patch.as_object().unwrap()).unwrap();
+        assert_eq!(img.style.corners.radius, [12.0; 4]);
         match &img.body {
-            RonaBody::Image {
-                width,
-                corner_radius,
-                ..
-            } => {
+            RonaBody::Image { width, .. } => {
                 assert_eq!(*width, 800.0);
-                assert_eq!(*corner_radius, [12.0; 4]);
             }
             other => panic!("expected Image, got {other:?}"),
         }
 
-        let mut vid = Rona::new(
-            RonaKind::Layer,
-            "Clip1",
+        let mut vid = Rona::new("Clip1",
             RonaBody::Video {
                 asset_id: None,
                 src: Bindable::Static("clip.mp4".into()),
@@ -790,10 +712,10 @@ mod tests {
     #[test]
     fn insert_and_remove_route_to_container_slots_and_legacy_aliases() {
         // Media-slotted container routing (`extra["slot"]` + legacy `track_kind`)
-        let mut slotted_doc = Rona::new(RonaKind::Project, "VideoDoc", RonaBody::Empty);
-        let mut text_slot = Rona::new(RonaKind::Group, "Overlay Slot", RonaBody::Empty);
+        let mut slotted_doc = Rona::new("VideoDoc", RonaBody::Empty);
+        let mut text_slot = Rona::new("Overlay Slot", RonaBody::Empty);
         text_slot
-            .extra
+            .extras
             .insert(SLOT_KEY.into(), Value::String("text".into()));
         slotted_doc.children.push(text_slot);
 
@@ -809,7 +731,7 @@ mod tests {
         assert!(slotted_doc.children[0].children.is_empty());
 
         // Default-slot container routing (`Page` or `extra["slot"] = "default"`)
-        let mut paged_doc = Rona::new(RonaKind::Project, "PagedDoc", RonaBody::Empty);
+        let mut paged_doc = Rona::new("PagedDoc", RonaBody::Empty).with_role("project");
         paged_doc
             .children
             .push(crate::helpers::new_page("Canvas 1", 1080, 1080, "#000000"));

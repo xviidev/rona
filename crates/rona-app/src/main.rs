@@ -580,7 +580,7 @@ impl RonaApp {
             });
         let has_filters = !clip.style.filters.is_empty();
         let has_adjust = clip.style.color_adjust().as_ref().is_some_and(|a| !a.is_neutral());
-        let has_corner = clip.style.corner_radius.iter().any(|&r| r > 0.01);
+        let has_corner = clip.style.corners.radius.iter().any(|&r| r > 0.01);
         let has_custom_blend = clip.style.blend_mode != rona_core::BlendMode::Normal;
         let clip_fit = match &clip.body {
             rona_core::RonaBody::Video { fit, .. } | rona_core::RonaBody::Image { fit, .. } => *fit,
@@ -621,11 +621,11 @@ impl RonaApp {
                     (
                         c.id,
                         c.name.clone(),
-                        (c.placement.x * 10.0) as i32,
-                        (c.placement.y * 10.0) as i32,
-                        (c.placement.scale_x * 100.0) as i32,
-                        (c.placement.scale_y * 100.0) as i32,
-                        (c.placement.rotation_deg * 10.0) as i32,
+                        (c.placement.x_px() * 10.0) as i32,
+                        (c.placement.y_px() * 10.0) as i32,
+                        (c.placement.scale.x * 100.0) as i32,
+                        (c.placement.scale.y * 100.0) as i32,
+                        (c.placement.rotation * 10.0) as i32,
                         (c.style.opacity * 100.0) as i32,
                         (blur_r * 10.0) as i32,
                         if c.anim.is_empty() { 0i64 } else { (time * 60.0).round() as i64 },
@@ -635,7 +635,7 @@ impl RonaApp {
             let blur_i = (tf.blur * 10.0) as i32;
             let filter_sig = serde_json::to_string(&clip.style.filters).unwrap_or_default();
             let adj_sig = serde_json::to_string(&clip.style.color_adjust()).unwrap_or_default();
-            let cr_sig = format!("{:?}", clip.style.corner_radius);
+            let cr_sig = format!("{:?}", clip.style.corners.radius);
             let cache_key = (
                 PathBuf::from(format!(
                     "{}|m:{:?}|mc:{:?}|b:{}|f:{}|a:{}|cr:{}|bm:{}|fit:{:?}|{}x{}",
@@ -863,7 +863,7 @@ impl RonaApp {
             !c.style.masks.is_empty()
                 || !c.style.filters.is_empty()
                 || c.style.color_adjust().as_ref().is_some_and(|a| !a.is_neutral())
-                || c.style.corner_radius.iter().any(|&r| r > 0.01)
+                || c.style.corners.radius.iter().any(|&r| r > 0.01)
                 || matches!(
                     c.body,
                     rona_core::RonaBody::Video { fit: rona_core::MediaFit::Cover | rona_core::MediaFit::Fill, .. }
@@ -1235,7 +1235,7 @@ impl RonaApp {
                         .root
                         .children
                         .iter()
-                        .any(|c| c.extra.contains_key("track_kind"));
+                        .any(|c| c.extras.contains_key("track_kind"));
                     if has_track {
                         ActiveTool::Reel
                     } else {
@@ -1955,32 +1955,36 @@ impl RonaApp {
         }
         if let Some((name, d, cx, cy, w, h, fill_hex, stroke_hex, stroke_w)) = actions.add_path {
             self.forma_workspace.push_undo_labeled("Gambar Path");
-            let layer = rona_core::Rona::new(
-                rona_core::RonaKind::Layer,
+            let mut layer = rona_core::Rona::new(
                 name,
-                rona_core::RonaBody::Path {
+                rona_core::RonaBody::Shape(rona_core::ShapeGeometry::Path {
                     d: rona_core::Bindable::Static(d),
-                    fill: fill_hex.map(|hex| rona_core::Bindable::Static(rona_core::Paint::Solid(hex))),
-                    stroke: Some(rona_core::StrokeSpec {
-                        paint: rona_core::Paint::Solid(stroke_hex),
-                        width: stroke_w,
-                        line_cap: rona_core::LineCap::Round,
-                        line_join: rona_core::LineJoin::Round,
-                        ..Default::default()
-                    }),
                     trim_start: 0.0,
                     trim_end: 1.0,
                     trim_offset: 0.0,
                     fill_rule: rona_core::FillRule::NonZero,
-                },
+                }),
             )
-            .with_placement(rona_core::RonaPlacement {
-                x: cx,
-                y: cy,
-                width: Some(w),
-                height: Some(h),
-                ..Default::default()
+            .with_placement({
+                let mut pl = rona_core::RonaPlacement::at(cx, cy);
+                pl.set_width_px(Some(w));
+                pl.set_height_px(Some(h));
+                pl
             });
+            if let Some(hex) = fill_hex {
+                layer
+                    .style
+                    .set_primary_fill(Some(rona_core::Bindable::Static(
+                        rona_core::Paint::Solid(hex),
+                    )));
+            }
+            layer.style.set_primary_stroke(Some(rona_core::StrokeSpec {
+                paint: rona_core::Paint::Solid(stroke_hex),
+                width: stroke_w,
+                line_cap: rona_core::LineCap::Round,
+                line_join: rona_core::LineJoin::Round,
+                ..Default::default()
+            }));
             self.forma_workspace.add_layer(layer);
         }
         if let Some((name, text, size, hex, weight)) = actions.add_text {
@@ -1999,15 +2003,16 @@ impl RonaApp {
                 })
                 .unwrap_or((1080.0, 1080.0));
             let mut layer = pkg.root.clone_with_new_ids();
-            layer.kind = rona_core::RonaKind::Text;
+            layer.role = Some("text".to_string());
             layer.name = pkg.manifest.name.clone();
             layer.timing = Default::default();
             layer.anim = Default::default();
-            layer.placement.x = 0.0;
-            layer.placement.y = 0.0;
-            layer.placement.anchor_x = 0.5;
-            layer.placement.anchor_y = 0.5;
-            layer.placement.width = Some((pw * 0.8).clamp(320.0, 860.0));
+            layer.placement.set_x_px(0.0);
+            layer.placement.set_y_px(0.0);
+            layer.placement.anchor = rona_core::Vec2::new(0.5, 0.5);
+            layer
+                .placement
+                .set_width_px(Some((pw * 0.8).clamp(320.0, 860.0)));
             self.forma_workspace.add_layer(layer);
         }
         if let Some(asset_id) = actions.add_image {
@@ -2059,11 +2064,10 @@ impl RonaApp {
                 if let Some(page) = self.forma_workspace.active_page_mut() {
                     for (lid, x, y, sx, sy, rot) in batch {
                         if let Some(layer) = page.children.iter_mut().find(|l| l.id == lid) {
-                            layer.placement.x = x;
-                            layer.placement.y = y;
-                            layer.placement.scale_x = sx;
-                            layer.placement.scale_y = sy;
-                            layer.placement.rotation_deg = rot;
+                            layer.placement.set_x_px(x);
+                            layer.placement.set_y_px(y);
+                            layer.placement.scale = rona_core::Vec2::new(sx, sy);
+                            layer.placement.rotation = rot;
                         }
                     }
                 }
@@ -2074,14 +2078,16 @@ impl RonaApp {
                 .forma_workspace
                 .active_page()
                 .and_then(|p| p.children.iter().find(|l| l.id == lid))
-                .is_some_and(|l| (l.placement.x - x).abs() > 1e-4 || (l.placement.y - y).abs() > 1e-4);
+                .is_some_and(|l| {
+                    (l.placement.x_px() - x).abs() > 1e-4 || (l.placement.y_px() - y).abs() > 1e-4
+                });
             if changed {
                 self.forma_workspace
                     .push_undo_coalesced("Geser Lapisan", &format!("move_{lid}"));
                 if let Some(page) = self.forma_workspace.active_page_mut() {
                     if let Some(layer) = page.children.iter_mut().find(|l| l.id == lid) {
-                        layer.placement.x = x;
-                        layer.placement.y = y;
+                        layer.placement.set_x_px(x);
+                        layer.placement.set_y_px(y);
                     }
                 }
             }
@@ -2092,16 +2098,15 @@ impl RonaApp {
                 .active_page()
                 .and_then(|p| p.children.iter().find(|l| l.id == lid))
                 .is_some_and(|l| {
-                    (l.placement.scale_x - sx).abs() > 1e-4
-                        || (l.placement.scale_y - sy).abs() > 1e-4
+                    (l.placement.scale.x - sx).abs() > 1e-4
+                        || (l.placement.scale.y - sy).abs() > 1e-4
                 });
             if changed {
                 self.forma_workspace
                     .push_undo_coalesced("Ubah Skala", &format!("scale_{lid}"));
                 if let Some(page) = self.forma_workspace.active_page_mut() {
                     if let Some(layer) = page.children.iter_mut().find(|l| l.id == lid) {
-                        layer.placement.scale_x = sx;
-                        layer.placement.scale_y = sy;
+                        layer.placement.scale = rona_core::Vec2::new(sx, sy);
                     }
                 }
             }
@@ -2117,48 +2122,29 @@ impl RonaApp {
                 .push_undo_coalesced("Edit Path", &format!("path_{lid}"));
             if let Some(page) = self.forma_workspace.active_page_mut() {
                 if let Some(layer) = page.children.iter_mut().find(|l| l.id == lid) {
-                    let prev_fill = match &layer.body {
-                        rona_core::RonaBody::Path { fill, .. }
-                        | rona_core::RonaBody::Rect { fill, .. }
-                        | rona_core::RonaBody::Circle { fill, .. }
-                        | rona_core::RonaBody::Ellipse { fill, .. }
-                        | rona_core::RonaBody::Polygon { fill, .. } => fill.clone(),
-                        _ => None,
-                    };
-                    let prev_stroke = match &layer.body {
-                        rona_core::RonaBody::Path { stroke, .. }
-                        | rona_core::RonaBody::Rect { stroke, .. }
-                        | rona_core::RonaBody::Circle { stroke, .. }
-                        | rona_core::RonaBody::Ellipse { stroke, .. }
-                        | rona_core::RonaBody::Polygon { stroke, .. } => stroke.clone(),
-                        _ => None,
-                    };
                     let (trim_start, trim_end, trim_offset, fill_rule) = match &layer.body {
-                        rona_core::RonaBody::Path {
+                        rona_core::RonaBody::Shape(rona_core::ShapeGeometry::Path {
                             trim_start,
                             trim_end,
                             trim_offset,
                             fill_rule,
                             ..
-                        } => (*trim_start, *trim_end, *trim_offset, *fill_rule),
+                        }) => (*trim_start, *trim_end, *trim_offset, *fill_rule),
                         _ => (0.0, 1.0, 0.0, rona_core::FillRule::NonZero),
                     };
-                    layer.body = rona_core::RonaBody::Path {
+                    layer.body = rona_core::RonaBody::Shape(rona_core::ShapeGeometry::Path {
                         d: rona_core::Bindable::Static(d),
-                        fill: prev_fill,
-                        stroke: prev_stroke,
                         trim_start,
                         trim_end,
                         trim_offset,
                         fill_rule,
-                    };
-                    layer.placement.x = cx;
-                    layer.placement.y = cy;
-                    layer.placement.width = Some(w);
-                    layer.placement.height = Some(h);
-                    layer.placement.scale_x = 1.0;
-                    layer.placement.scale_y = 1.0;
-                    layer.placement.rotation_deg = 0.0;
+                    });
+                    layer.placement.set_x_px(cx);
+                    layer.placement.set_y_px(cy);
+                    layer.placement.set_width_px(Some(w));
+                    layer.placement.set_height_px(Some(h));
+                    layer.placement.scale = rona_core::Vec2::ONE;
+                    layer.placement.rotation = 0.0;
                 }
             }
         }
@@ -2222,16 +2208,10 @@ impl RonaApp {
                         layer.style.opacity = op.clamp(0.0, 1.0);
                     }
                     if let Some(r) = rot {
-                        layer.placement.rotation_deg = r;
+                        layer.placement.rotation = r;
                     }
                     if let Some(rad) = corner_rad {
-                        if let rona_core::RonaBody::Rect {
-                            ref mut corner_radius,
-                            ..
-                        } = layer.body
-                        {
-                            *corner_radius = [rad; 4];
-                        }
+                        layer.style.corners = rona_core::CornerSpec::all(rad);
                     }
                     if let Some(st) = stroke_opt {
                         let spec = st.map(|(hex, w)| rona_core::StrokeSpec {
@@ -2337,12 +2317,10 @@ impl RonaApp {
                 if let Some(layer) = page.children.iter_mut().find(|l| l.id == lid) {
                     if let Some(paint) = fill_paint {
                         match &mut layer.body {
-                            rona_core::RonaBody::Rect { fill, .. }
-                            | rona_core::RonaBody::Circle { fill, .. }
-                            | rona_core::RonaBody::Ellipse { fill, .. }
-                            | rona_core::RonaBody::Polygon { fill, .. }
-                            | rona_core::RonaBody::Path { fill, .. } => {
-                                *fill = Some(rona_core::Bindable::Static(paint));
+                            rona_core::RonaBody::Shape(_) => {
+                                layer
+                                    .style
+                                    .set_primary_fill(Some(rona_core::Bindable::Static(paint)));
                             }
                             rona_core::RonaBody::Text(doc) => {
                                 doc.fill = paint;
@@ -2352,15 +2330,11 @@ impl RonaApp {
                     }
                     layer.style.opacity = opacity.clamp(0.0, 1.0);
                     layer.style.blend_mode = blend;
-                    layer.style.corner_radius = corner_rad;
+                    layer.style.corners = rona_core::CornerSpec {
+                        radius: corner_rad,
+                        ..layer.style.corners
+                    };
                     layer.style.crop = crop;
-                    match &mut layer.body {
-                        rona_core::RonaBody::Rect { corner_radius, .. }
-                        | rona_core::RonaBody::Image { corner_radius, .. } => {
-                            *corner_radius = corner_rad;
-                        }
-                        _ => {}
-                    }
                 }
             }
         }
@@ -2368,15 +2342,9 @@ impl RonaApp {
             self.forma_workspace.push_undo_labeled("Ubah Bayangan & Garis");
             if let Some(page) = self.forma_workspace.active_page_mut() {
                 if let Some(layer) = page.children.iter_mut().find(|l| l.id == lid) {
-                    layer.style.drop_shadows = ds.into_iter().collect();
-                    layer.style.inner_shadows = is_sh.into_iter().collect();
+                    layer.style.shadows = ds.into_iter().chain(is_sh).collect();
                     match &mut layer.body {
-                        rona_core::RonaBody::Rect { .. }
-                        | rona_core::RonaBody::Circle { .. }
-                        | rona_core::RonaBody::Ellipse { .. }
-                        | rona_core::RonaBody::Polygon { .. }
-                        | rona_core::RonaBody::Path { .. }
-                        | rona_core::RonaBody::Text(_) => {
+                        rona_core::RonaBody::Shape(_) | rona_core::RonaBody::Text(_) => {
                             rona_forma::set_layer_stroke(layer, st);
                         }
                         _ => {
@@ -3233,6 +3201,8 @@ fn main() -> eframe::Result {
         )
         .with(tracing_subscriber::fmt::layer())
         .init();
+
+    rona_core::register_script_runtime(std::sync::Arc::new(rona_script::BoaScriptRuntime::new()));
 
     let cli_args: Vec<String> = std::env::args().collect();
     if cli_args.iter().any(|a| a == "--mcp-stdio") {

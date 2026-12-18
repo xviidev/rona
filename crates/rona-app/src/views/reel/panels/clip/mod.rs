@@ -372,9 +372,7 @@ mod tests {
         };
 
         let mut ws = ReelWorkspace::default();
-        let mut clip = rona_core::Rona::new(
-            rona_core::RonaKind::Clip,
-            "Video Klip Dengan Nama Yang Cukup Panjang Sekali.mp4",
+        let mut clip = rona_core::Rona::new("Video Klip Dengan Nama Yang Cukup Panjang Sekali.mp4",
             rona_core::RonaBody::Video {
                 asset_id: None,
                 src: rona_core::Bindable::Static("test.mp4".to_string()),
@@ -430,9 +428,7 @@ mod tests {
         }
 
         // Verifikasi klip Teks (tanpa tab Mask, memakai tab Teks + Template)
-        let text_clip = rona_core::Rona::new(
-            rona_core::RonaKind::Element,
-            "Judul",
+        let text_clip = rona_core::Rona::new("Judul",
             rona_core::RonaBody::Text(rona_core::TextDoc::plain("Halo Dunia")),
         );
         let text_id = text_clip.id;

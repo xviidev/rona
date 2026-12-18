@@ -6,35 +6,29 @@ use crate::components::input::{
 use crate::components::panel::panel_section;
 use crate::state::FormaActions;
 use rona_core::{
-    BlendMode, CropRect, FilterEffect, InnerShadow, MaskCombineMode, MaskKind,
-    MaskSpec, Paint, Rona, RonaBody, RonaPlacement, StrokeAlign, StrokeSpec,
+    BlendMode, FilterEffect, MaskCombineMode, MaskKind, MaskSpec, Paint, Rona, RonaBody,
+    RonaPlacement, ShadowSpec, ShapeGeometry, StrokeAlign, StrokeSpec,
 };
 use rona_forma::{layer_bounds, layer_stroke, page_spec, FormaWorkspace};
 
 fn layer_fill_paint(layer: &Rona) -> Option<Paint> {
     match &layer.body {
-        RonaBody::Rect { fill, .. }
-        | RonaBody::Circle { fill, .. }
-        | RonaBody::Ellipse { fill, .. }
-        | RonaBody::Polygon { fill, .. } => fill.as_ref().map(|f| f.fallback().clone()),
-        RonaBody::Path { fill, .. } => Some(
-            fill.as_ref()
-                .map(|f| f.fallback().clone())
+        RonaBody::Shape(ShapeGeometry::Path { .. }) => Some(
+            layer
+                .style
+                .primary_fill()
+                .cloned()
                 .unwrap_or_else(|| Paint::Solid("#00000000".to_string())),
         ),
+        RonaBody::Shape(_) => layer.style.primary_fill().cloned(),
         _ => None,
     }
 }
 
 fn layer_corner_radius(layer: &Rona) -> Option<f32> {
     match &layer.body {
-        RonaBody::Rect { corner_radius, .. } => Some(corner_radius[0]),
-        RonaBody::Image { corner_radius, .. } => {
-            if corner_radius[0] > 0.0 {
-                Some(corner_radius[0])
-            } else {
-                Some(layer.style.corner_radius[0])
-            }
+        RonaBody::Shape(ShapeGeometry::Rect { .. }) | RonaBody::Image { .. } => {
+            Some(layer.style.corners.radius[0])
         }
         _ => None,
     }
@@ -73,8 +67,8 @@ pub(super) fn show(
         },
         |ui| {
             let (bw, bh) = layer_bounds(layer);
-            let hw = (bw * pl.scale_x.abs()) * 0.5;
-            let hh = (bh * pl.scale_y.abs()) * 0.5;
+            let hw = (bw * pl.scale.x.abs()) * 0.5;
+            let hh = (bh * pl.scale.y.abs()) * 0.5;
 
             if let Some(sel) = segmented_group(
                 ui,
@@ -85,11 +79,11 @@ pub(super) fn show(
                     (None, "Kanan", false),
                 ],
             ) {
-                pl.x = match sel {
+                pl.set_x_px(match sel {
                     0 => -pw * 0.5 + hw,
                     1 => 0.0,
                     _ => pw * 0.5 - hw,
-                };
+                });
                 pl_changed = true;
             }
 
@@ -102,11 +96,11 @@ pub(super) fn show(
                     (None, "Bawah", false),
                 ],
             ) {
-                pl.y = match sel {
+                pl.set_y_px(match sel {
                     0 => -ph * 0.5 + hh,
                     1 => 0.0,
                     _ => ph * 0.5 - hh,
-                };
+                });
                 pl_changed = true;
             }
 
@@ -117,10 +111,10 @@ pub(super) fn show(
             }
 
             if matches!(layer.body, RonaBody::Text(_)) {
-                let mut has_w = pl.width.is_some();
-                let mut w_val = pl.width.unwrap_or_else(|| bw.clamp(40.0, 2400.0));
+                let mut has_w = pl.width_px().is_some();
+                let mut w_val = pl.width_px().unwrap_or_else(|| bw.clamp(40.0, 2400.0));
                 if switch_row(ui, (lid, "forma_pl_w_sw"), "Lebar Tetap", &mut has_w) {
-                    pl.width = has_w.then_some(w_val);
+                    pl.set_width_px(has_w.then_some(w_val));
                     pl_changed = true;
                 }
                 ui.add_enabled_ui(has_w, |ui| {
@@ -134,15 +128,15 @@ pub(super) fn show(
                         UnitPlacement::End,
                         0,
                     ) {
-                        pl.width = Some(w_val);
+                        pl.set_width_px(Some(w_val));
                         pl_changed = true;
                     }
                 });
 
-                let mut has_h = pl.height.is_some();
-                let mut h_val = pl.height.unwrap_or_else(|| bh.clamp(20.0, 2400.0));
+                let mut has_h = pl.height_px().is_some();
+                let mut h_val = pl.height_px().unwrap_or_else(|| bh.clamp(20.0, 2400.0));
                 if switch_row(ui, (lid, "forma_pl_h_sw"), "Tinggi Tetap", &mut has_h) {
-                    pl.height = has_h.then_some(h_val);
+                    pl.set_height_px(has_h.then_some(h_val));
                     pl_changed = true;
                 }
                 ui.add_enabled_ui(has_h, |ui| {
@@ -156,7 +150,7 @@ pub(super) fn show(
                         UnitPlacement::End,
                         0,
                     ) {
-                        pl.height = Some(h_val);
+                        pl.set_height_px(Some(h_val));
                         pl_changed = true;
                     }
                 });
@@ -205,10 +199,10 @@ pub(super) fn show(
                 }
             }
 
-            let flip_x_sign = if pl.scale_x < 0.0 { -1.0 } else { 1.0 };
-            let flip_y_sign = if pl.scale_y < 0.0 { -1.0 } else { 1.0 };
-            let mut sx_pct = pl.scale_x.abs() * 100.0;
-            let mut sy_pct = pl.scale_y.abs() * 100.0;
+            let flip_x_sign = if pl.scale.x < 0.0 { -1.0 } else { 1.0 };
+            let flip_y_sign = if pl.scale.y < 0.0 { -1.0 } else { 1.0 };
+            let mut sx_pct = pl.scale.x.abs() * 100.0;
+            let mut sy_pct = pl.scale.y.abs() * 100.0;
             let prev_sx = sx_pct;
             let prev_sy = sy_pct;
 
@@ -223,10 +217,10 @@ pub(super) fn show(
                 0,
             ) {
                 if (sx_pct - prev_sx).abs() > 1e-4 {
-                    pl.scale_x = (sx_pct / 100.0) * flip_x_sign;
+                    pl.scale.x = (sx_pct / 100.0) * flip_x_sign;
                     if lock_scale && prev_sx > 1e-4 {
                         let ratio = sx_pct / prev_sx;
-                        pl.scale_y = ((prev_sy * ratio).clamp(5.0, 500.0) / 100.0) * flip_y_sign;
+                        pl.scale.y = ((prev_sy * ratio).clamp(5.0, 500.0) / 100.0) * flip_y_sign;
                     }
                     pl_changed = true;
                 }
@@ -242,43 +236,47 @@ pub(super) fn show(
                 0,
             ) {
                 if (sy_pct - prev_sy).abs() > 1e-4 {
-                    pl.scale_y = (sy_pct / 100.0) * flip_y_sign;
+                    pl.scale.y = (sy_pct / 100.0) * flip_y_sign;
                     if lock_scale && prev_sy > 1e-4 {
                         let ratio = sy_pct / prev_sy;
-                        pl.scale_x = ((prev_sx * ratio).clamp(5.0, 500.0) / 100.0) * flip_x_sign;
+                        pl.scale.x = ((prev_sx * ratio).clamp(5.0, 500.0) / 100.0) * flip_x_sign;
                     }
                     pl_changed = true;
                 }
             }
 
+            let mut px = pl.x_px();
             if compact_number_row(
                 ui,
                 "Posisi X",
-                &mut pl.x,
+                &mut px,
                 -2400.0..=2400.0,
                 1.0,
                 "px",
                 UnitPlacement::End,
                 0,
             ) {
+                pl.set_x_px(px);
                 pl_changed = true;
             }
+            let mut py = pl.y_px();
             if compact_number_row(
                 ui,
                 "Posisi Y",
-                &mut pl.y,
+                &mut py,
                 -2400.0..=2400.0,
                 1.0,
                 "px",
                 UnitPlacement::End,
                 0,
             ) {
+                pl.set_y_px(py);
                 pl_changed = true;
             }
             if compact_number_row(
                 ui,
                 "Rotasi",
-                &mut pl.rotation_deg,
+                &mut pl.rotation,
                 -180.0..=180.0,
                 0.5,
                 "°",
@@ -290,7 +288,7 @@ pub(super) fn show(
             if compact_number_row(
                 ui,
                 "Skew X",
-                &mut pl.skew_x,
+                &mut pl.skew.x,
                 -60.0..=60.0,
                 0.5,
                 "°",
@@ -302,7 +300,7 @@ pub(super) fn show(
             if compact_number_row(
                 ui,
                 "Skew Y",
-                &mut pl.skew_y,
+                &mut pl.skew.y,
                 -60.0..=60.0,
                 0.5,
                 "°",
@@ -312,7 +310,7 @@ pub(super) fn show(
                 pl_changed = true;
             }
 
-            let mut ax_pct = pl.anchor_x * 100.0;
+            let mut ax_pct = pl.anchor.x * 100.0;
             if compact_number_row(
                 ui,
                 "Anchor X",
@@ -323,10 +321,10 @@ pub(super) fn show(
                 UnitPlacement::End,
                 0,
             ) {
-                pl.anchor_x = (ax_pct / 100.0).clamp(0.0, 1.0);
+                pl.anchor.x = (ax_pct / 100.0).clamp(0.0, 1.0);
                 pl_changed = true;
             }
-            let mut ay_pct = pl.anchor_y * 100.0;
+            let mut ay_pct = pl.anchor.y * 100.0;
             if compact_number_row(
                 ui,
                 "Anchor Y",
@@ -337,21 +335,21 @@ pub(super) fn show(
                 UnitPlacement::End,
                 0,
             ) {
-                pl.anchor_y = (ay_pct / 100.0).clamp(0.0, 1.0);
+                pl.anchor.y = (ay_pct / 100.0).clamp(0.0, 1.0);
                 pl_changed = true;
             }
 
-            let flip_h = pl.scale_x < 0.0;
-            let flip_v = pl.scale_y < 0.0;
+            let flip_h = pl.scale.x < 0.0;
+            let flip_v = pl.scale.y < 0.0;
             if let Some(sel) = segmented_group(
                 ui,
                 (lid, "forma_flip_seg"),
                 &[(None, "Flip H", flip_h), (None, "Flip V", flip_v)],
             ) {
                 if sel == 0 {
-                    pl.scale_x = -pl.scale_x;
+                    pl.scale.x = -pl.scale.x;
                 } else {
-                    pl.scale_y = -pl.scale_y;
+                    pl.scale.y = -pl.scale.y;
                 }
                 pl_changed = true;
             }
@@ -374,7 +372,7 @@ pub(super) fn show(
     let mut new_fill: Option<Paint> = None;
     let mut opacity_pct = layer.style.opacity * 100.0;
     let mut blend = layer.style.blend_mode;
-    let mut corner_r = layer_corner_radius(layer).unwrap_or(layer.style.corner_radius[0]);
+    let mut corner_r = layer_corner_radius(layer).unwrap_or(layer.style.corners.radius[0]);
     let mut crop = layer.style.crop.unwrap_or_default();
     let mut appearance_changed = false;
 
@@ -527,7 +525,7 @@ pub(super) fn show(
             },
         );
         if reset_crop {
-            crop = CropRect::default();
+            crop = rona_core::Edges::default();
             appearance_changed = true;
         }
     }
@@ -554,20 +552,23 @@ pub(super) fn show(
 
     // 4. Section Bayangan & Garis Tepi (khusus non-Teks; Teks mengaturnya di tab Teks)
     if !matches!(layer.body, RonaBody::Text(_)) {
-        let mut ds_enabled = !layer.style.drop_shadows.is_empty();
-        let mut ds = layer.style.drop_shadows.first().cloned().unwrap_or_default();
-        let mut is_enabled = !layer.style.inner_shadows.is_empty();
+        let mut ds_enabled = layer.style.shadows.iter().any(|s| !s.inset);
+        let mut ds = layer
+            .style
+            .shadows
+            .iter()
+            .find(|s| !s.inset)
+            .cloned()
+            .unwrap_or_default();
+        let mut is_enabled = layer.style.shadows.iter().any(|s| s.inset);
         let mut inner_sh = layer
             .style
-            .inner_shadows
-            .first()
+            .shadows
+            .iter()
+            .find(|s| s.inset)
             .cloned()
-            .unwrap_or(InnerShadow {
-                color: "#00000080".to_string(),
-                offset_x: 0.0,
-                offset_y: 4.0,
-                blur: 10.0,
-                choke: 0.0,
+            .unwrap_or_else(|| {
+                ShadowSpec::inner("#00000080", rona_core::Vec2::new(0.0, 4.0), 10.0, 0.0)
             });
         let existing_stroke = layer_stroke(layer).or_else(|| layer.style.strokes.first());
         let mut st_enabled = existing_stroke.is_some();
@@ -615,7 +616,7 @@ pub(super) fn show(
                     if compact_number_row(
                         ui,
                         "Offset X",
-                        &mut ds.offset_x,
+                        &mut ds.offset.x,
                         -200.0..=200.0,
                         1.0,
                         "px",
@@ -627,7 +628,7 @@ pub(super) fn show(
                     if compact_number_row(
                         ui,
                         "Offset Y",
-                        &mut ds.offset_y,
+                        &mut ds.offset.y,
                         -200.0..=200.0,
                         1.0,
                         "px",
@@ -684,7 +685,7 @@ pub(super) fn show(
                     if compact_number_row(
                         ui,
                         "Inner X",
-                        &mut inner_sh.offset_x,
+                        &mut inner_sh.offset.x,
                         -120.0..=120.0,
                         1.0,
                         "px",
@@ -696,7 +697,7 @@ pub(super) fn show(
                     if compact_number_row(
                         ui,
                         "Inner Y",
-                        &mut inner_sh.offset_y,
+                        &mut inner_sh.offset.y,
                         -120.0..=120.0,
                         1.0,
                         "px",
@@ -719,13 +720,13 @@ pub(super) fn show(
                     }
                     if compact_number_row(
                         ui,
-                        "Choke",
-                        &mut inner_sh.choke,
-                        0.0..=1.0,
-                        0.02,
-                        "",
+                        "Spread",
+                        &mut inner_sh.spread,
+                        -40.0..=80.0,
+                        0.5,
+                        "px",
                         UnitPlacement::End,
-                        2,
+                        1,
                     ) {
                         ss_changed = true;
                     }

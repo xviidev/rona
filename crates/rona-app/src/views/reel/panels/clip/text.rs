@@ -10,7 +10,7 @@ use crate::state::ReelActions;
 use crate::theme;
 use egui::RichText;
 use rona_core::{
-    Bindable, CaptionStyle, DropShadow, EasingKind, Paint, Rona, RonaBody, SpanActiveStyle,
+    Bindable, CaptionStyle, EasingKind, Paint, Rona, RonaBody, ShadowSpec, SpanActiveStyle,
     StrokeAlign, StrokeSpec, TextAlign, TextBackground, TextBackgroundMode, TextSpan,
 };
 use rona_reel::ReelWorkspace;
@@ -78,12 +78,12 @@ pub(super) fn caption_style_from_clip(clip: &Rona, workspace: &ReelWorkspace) ->
         active_fill: Paint::Solid(active_hex),
         active_highlight: pill_paint,
         active_scale,
-        max_width: clip.placement.width.or(Some((cw as f32 * 0.84).max(320.0))),
+        max_width: clip.placement.width_px().or(Some((cw as f32 * 0.84).max(320.0))),
         stroke: doc.stroke.clone(),
         background: doc.background.clone(),
-        drop_shadows: clip.style.drop_shadows.clone(),
+        shadows: clip.style.shadows.clone(),
         active_style,
-        y_offset: clip.placement.y,
+        y_offset: clip.placement.y_px(),
     })
 }
 
@@ -186,8 +186,8 @@ pub(super) fn show(
         }
     }
 
-    let mut drop_shadow = clip.style.drop_shadows.first().cloned();
-    let mut inner_shadow = clip.style.inner_shadows.first().cloned();
+    let mut drop_shadow = clip.style.shadows.iter().find(|s| !s.inset).cloned();
+    let mut inner_shadow = clip.style.shadows.iter().find(|s| s.inset).cloned();
     let mut shadow_changed = false;
 
     if is_subtitle && sub_target == SubtitleStyleTarget::Active {
@@ -199,9 +199,9 @@ pub(super) fn show(
             .unwrap_or_default();
 
         let mut active_scale = cur_active.scale.unwrap_or(1.1);
-        let mut offset_x = cur_active.offset_x.unwrap_or(0.0);
-        let mut offset_y = cur_active.offset_y.unwrap_or(0.0);
-        let mut rotation_deg = cur_active.rotation_deg.unwrap_or(0.0);
+        let mut offset_x = cur_active.offset.map(|v| v.x).unwrap_or(0.0);
+        let mut offset_y = cur_active.offset.map(|v| v.y).unwrap_or(0.0);
+        let mut rotation_deg = cur_active.rotation.unwrap_or(0.0);
         let mut opacity_pct = cur_active.opacity.unwrap_or(1.0) * 100.0;
         let mut active_easing = cur_active.easing.clone().unwrap_or(EasingKind::EaseOutCubic);
         let mut transition_sec = cur_active.transition_sec.unwrap_or(0.08);
@@ -234,20 +234,15 @@ pub(super) fn show(
                 .unwrap_or_else(|| Paint::Solid("#6366F1".to_string()));
             TextBackground {
                 paint,
-                padding_x: 10.0,
-                padding_y: 4.0,
+                padding: rona_core::Vec2::new(10.0, 4.0),
                 corner_radius: 10.0,
                 mode: TextBackgroundMode::Box,
             }
         });
 
-        let mut use_active_shadow = cur_active.drop_shadow.is_some();
-        let mut active_shadow = cur_active.drop_shadow.clone().unwrap_or(DropShadow {
-            color: "#FFE600B0".to_string(),
-            offset_x: 0.0,
-            offset_y: 0.0,
-            blur: 14.0,
-            spread: 0.0,
+        let mut use_active_shadow = cur_active.shadow.is_some();
+        let mut active_shadow = cur_active.shadow.clone().unwrap_or_else(|| {
+            ShadowSpec::drop("#FFE600B0", rona_core::Vec2::ZERO, 14.0, 0.0)
         });
 
         let mut karaoke_changed = false;
@@ -510,7 +505,7 @@ pub(super) fn show(
                     if compact_number_row(
                         ui,
                         "Padding X",
-                        &mut active_bg.padding_x,
+                        &mut active_bg.padding.x,
                         0.0..=48.0,
                         1.0,
                         "px",
@@ -522,7 +517,7 @@ pub(super) fn show(
                     if compact_number_row(
                         ui,
                         "Padding Y",
-                        &mut active_bg.padding_y,
+                        &mut active_bg.padding.y,
                         0.0..=32.0,
                         1.0,
                         "px",
@@ -564,7 +559,7 @@ pub(super) fn show(
                     if compact_number_row(
                         ui,
                         "Offset X",
-                        &mut active_shadow.offset_x,
+                        &mut active_shadow.offset.x,
                         -120.0..=120.0,
                         1.0,
                         "px",
@@ -576,7 +571,7 @@ pub(super) fn show(
                     if compact_number_row(
                         ui,
                         "Offset Y",
-                        &mut active_shadow.offset_y,
+                        &mut active_shadow.offset.y,
                         -120.0..=120.0,
                         1.0,
                         "px",
@@ -629,9 +624,9 @@ pub(super) fn show(
                     None
                 },
                 scale: Some(active_scale),
-                offset_x: (offset_x.abs() > 0.01).then_some(offset_x),
-                offset_y: (offset_y.abs() > 0.01).then_some(offset_y),
-                rotation_deg: (rotation_deg.abs() > 0.01).then_some(rotation_deg),
+                offset: ((offset_x.abs() > 0.01) || (offset_y.abs() > 0.01))
+                    .then_some(rona_core::Vec2::new(offset_x, offset_y)),
+                rotation: (rotation_deg.abs() > 0.01).then_some(rotation_deg),
                 opacity: ((opacity_pct - 100.0).abs() > 0.5).then_some((opacity_pct / 100.0).clamp(0.0, 1.0)),
                 font_weight: use_active_weight.then_some(active_weight),
                 italic: (active_italic != doc.italic).then_some(active_italic),
@@ -642,7 +637,7 @@ pub(super) fn show(
                 } else {
                     None
                 },
-                drop_shadow: if use_active_shadow {
+                shadow: if use_active_shadow {
                     Some(active_shadow)
                 } else {
                     None
@@ -844,8 +839,7 @@ pub(super) fn show(
                 let mut has_bg = doc.background.is_some();
                 let mut bg_edit = doc.background.clone().unwrap_or(TextBackground {
                     paint: Paint::Solid("#000000B0".to_string()),
-                    padding_x: 10.0,
-                    padding_y: 5.0,
+                    padding: rona_core::Vec2::new(10.0, 5.0),
                     corner_radius: 10.0,
                     mode: TextBackgroundMode::Box,
                 });
@@ -896,7 +890,7 @@ pub(super) fn show(
                     if compact_number_row(
                         ui,
                         "Padding X",
-                        &mut bg_edit.padding_x,
+                        &mut bg_edit.padding.x,
                         0.0..=64.0,
                         1.0,
                         "px",
@@ -908,7 +902,7 @@ pub(super) fn show(
                     if compact_number_row(
                         ui,
                         "Padding Y",
-                        &mut bg_edit.padding_y,
+                        &mut bg_edit.padding.y,
                         0.0..=48.0,
                         1.0,
                         "px",
@@ -927,20 +921,12 @@ pub(super) fn show(
 
         // 5. Section Bayangan & Garis Tepi (digabung lengkap sama seperti tab Dasar elemen lain)
         let mut ds_enabled = drop_shadow.is_some();
-        let mut ds = drop_shadow.clone().unwrap_or(DropShadow {
-            color: "#000000B0".to_string(),
-            offset_x: 0.0,
-            offset_y: 6.0,
-            blur: 12.0,
-            spread: 0.0,
+        let mut ds = drop_shadow.clone().unwrap_or_else(|| {
+            ShadowSpec::drop("#000000B0", rona_core::Vec2::new(0.0, 6.0), 12.0, 0.0)
         });
         let mut is_enabled = inner_shadow.is_some();
-        let mut inner_sh = inner_shadow.clone().unwrap_or(rona_core::InnerShadow {
-            color: "#00000080".to_string(),
-            offset_x: 0.0,
-            offset_y: 4.0,
-            blur: 10.0,
-            choke: 0.0,
+        let mut inner_sh = inner_shadow.clone().unwrap_or_else(|| {
+            ShadowSpec::inner("#00000080", rona_core::Vec2::new(0.0, 4.0), 10.0, 0.0)
         });
         let mut st_enabled = doc.stroke.is_some();
         let mut st = doc.stroke.clone().unwrap_or(StrokeSpec {
@@ -974,10 +960,10 @@ pub(super) fn show(
                         ds.color = nh;
                         shadow_changed = true;
                     }
-                    if compact_number_row(ui, "Offset X", &mut ds.offset_x, -200.0..=200.0, 1.0, "px", UnitPlacement::End, 0) {
+                    if compact_number_row(ui, "Offset X", &mut ds.offset.x, -200.0..=200.0, 1.0, "px", UnitPlacement::End, 0) {
                         shadow_changed = true;
                     }
-                    if compact_number_row(ui, "Offset Y", &mut ds.offset_y, -200.0..=200.0, 1.0, "px", UnitPlacement::End, 0) {
+                    if compact_number_row(ui, "Offset Y", &mut ds.offset.y, -200.0..=200.0, 1.0, "px", UnitPlacement::End, 0) {
                         shadow_changed = true;
                     }
                     if compact_number_row(ui, "Blur", &mut ds.blur, 0.0..=120.0, 1.0, "px", UnitPlacement::End, 0) {
@@ -997,16 +983,16 @@ pub(super) fn show(
                         inner_sh.color = nh;
                         shadow_changed = true;
                     }
-                    if compact_number_row(ui, "Inner X", &mut inner_sh.offset_x, -120.0..=120.0, 1.0, "px", UnitPlacement::End, 0) {
+                    if compact_number_row(ui, "Inner X", &mut inner_sh.offset.x, -120.0..=120.0, 1.0, "px", UnitPlacement::End, 0) {
                         shadow_changed = true;
                     }
-                    if compact_number_row(ui, "Inner Y", &mut inner_sh.offset_y, -120.0..=120.0, 1.0, "px", UnitPlacement::End, 0) {
+                    if compact_number_row(ui, "Inner Y", &mut inner_sh.offset.y, -120.0..=120.0, 1.0, "px", UnitPlacement::End, 0) {
                         shadow_changed = true;
                     }
                     if compact_number_row(ui, "Inner Blur", &mut inner_sh.blur, 0.0..=80.0, 1.0, "px", UnitPlacement::End, 0) {
                         shadow_changed = true;
                     }
-                    if compact_number_row(ui, "Choke", &mut inner_sh.choke, 0.0..=40.0, 0.5, "px", UnitPlacement::End, 1) {
+                    if compact_number_row(ui, "Sebaran", &mut inner_sh.spread, -24.0..=40.0, 0.5, "px", UnitPlacement::End, 1) {
                         shadow_changed = true;
                     }
                 });

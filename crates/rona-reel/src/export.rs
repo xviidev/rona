@@ -906,21 +906,20 @@ fn clip_has_transition_xform(clip: &rona_core::Rona) -> bool {
         || clip.style.crop.is_some_and(|cr| {
             cr.left > 0.001 || cr.right > 0.001 || cr.top > 0.001 || cr.bottom > 0.001
         })
-        || clip.style.corner_radius.iter().any(|&r| r > 0.01)
+        || !clip.style.corners.is_zero()
         || !clip.style.strokes.is_empty()
-        || !clip.style.drop_shadows.is_empty()
-        || !clip.style.inner_shadows.is_empty()
+        || !clip.style.shadows.is_empty()
         || (clip.style.opacity - 1.0).abs() > 0.01
         || !clip.anim.is_empty()
-        || (clip.placement.scale_x - 1.0).abs() > 1e-3
-        || (clip.placement.scale_y - 1.0).abs() > 1e-3
-        || clip.placement.x.abs() > 0.5
-        || clip.placement.y.abs() > 0.5
-        || clip.placement.rotation_deg.abs() > 0.05
-        || clip.placement.skew_x.abs() > 0.01
-        || clip.placement.skew_y.abs() > 0.01
-        || (clip.placement.anchor_x - 0.5).abs() > 0.01
-        || (clip.placement.anchor_y - 0.5).abs() > 0.01
+        || (clip.placement.scale.x - 1.0).abs() > 1e-3
+        || (clip.placement.scale.y - 1.0).abs() > 1e-3
+        || clip.placement.x_px().abs() > 0.5
+        || clip.placement.y_px().abs() > 0.5
+        || clip.placement.rotation.abs() > 0.05
+        || clip.placement.skew.x.abs() > 0.01
+        || clip.placement.skew.y.abs() > 0.01
+        || (clip.placement.anchor.x - 0.5).abs() > 0.01
+        || (clip.placement.anchor.y - 0.5).abs() > 0.01
 }
 
 fn eval_transition_clip_plan(clip: &rona_core::Rona, timeline_time: f64) -> rona_core::RenderPlan {
@@ -1211,8 +1210,8 @@ fn mix_workspace_audio_pcm(
             if clip_gain <= 1e-4 {
                 continue;
             }
-            let fade_in = clip.audio.fade_in.max(0.0);
-            let fade_out = clip.audio.fade_out.max(0.0);
+            let fade_in = clip.audio.fade.in_sec.max(0.0);
+            let fade_out = clip.audio.fade.out_sec.max(0.0);
             let pan = clip.audio.pan.clamp(-1.0, 1.0);
             let gain_l = clip_gain * ((1.0 - pan).min(1.0));
             let gain_r = clip_gain * ((1.0 + pan).min(1.0));
@@ -1938,14 +1937,13 @@ pub fn needs_full_compositor(workspace: &crate::ReelWorkspace) -> bool {
                     || c.style.crop.is_some_and(|cr| {
                         cr.left > 0.001 || cr.right > 0.001 || cr.top > 0.001 || cr.bottom > 0.001
                     })
-                    || c.style.corner_radius.iter().any(|&r| r > 0.01)
+                    || !c.style.corners.is_zero()
                     || !c.style.strokes.is_empty()
-                    || !c.style.drop_shadows.is_empty()
-                    || !c.style.inner_shadows.is_empty()
-                    || c.placement.skew_x.abs() > 0.01
-                    || c.placement.skew_y.abs() > 0.01
-                    || (c.placement.anchor_x - 0.5).abs() > 0.01
-                    || (c.placement.anchor_y - 0.5).abs() > 0.01
+                    || !c.style.shadows.is_empty()
+                    || c.placement.skew.x.abs() > 0.01
+                    || c.placement.skew.y.abs() > 0.01
+                    || (c.placement.anchor.x - 0.5).abs() > 0.01
+                    || (c.placement.anchor.y - 0.5).abs() > 0.01
                     || !c.visible
                     || matches!(
                         &c.body,
@@ -1967,15 +1965,18 @@ pub fn needs_full_compositor(workspace: &crate::ReelWorkspace) -> bool {
             t.children.iter().any(|c| {
                 !c.style.filters.is_empty()
                     || c.anim
-                        .in_presets
+                        .presets
+                        .enter
                         .iter()
                         .any(|p| p.kind != rona_core::MotionPresetKind::None)
                     || c.anim
-                        .out_presets
+                        .presets
+                        .exit
                         .iter()
                         .any(|p| p.kind != rona_core::MotionPresetKind::None)
                     || c.anim
-                        .loop_presets
+                        .presets
+                        .active
                         .iter()
                         .any(|p| p.kind != rona_core::MotionPresetKind::None)
                     || c.anim
@@ -1991,14 +1992,12 @@ pub fn needs_full_compositor(workspace: &crate::ReelWorkspace) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rona_core::{CropRect, MediaFit, Rona, RonaBody, RonaKind};
+    use rona_core::{CropRect, MediaFit, Rona, RonaBody};
 
     #[test]
     fn chroma_key_filter_triggers_full_compositor() {
         let mut ws = crate::ReelWorkspace::default();
-        let mut clip = rona_core::Rona::new(
-            rona_core::RonaKind::Clip,
-            "GreenScreen",
+        let mut clip = rona_core::Rona::new("GreenScreen",
             rona_core::RonaBody::Video {
                 src: rona_core::Bindable::Static(String::new()),
                 asset_id: Some(uuid::Uuid::new_v4()),
@@ -2025,9 +2024,7 @@ mod tests {
     #[test]
     fn fast_export_guard_allows_default_contain_and_zero_crop() {
         let mut ws = crate::ReelWorkspace::default();
-        let mut clip = Rona::new(
-            RonaKind::Clip,
-            "PlainVideo",
+        let mut clip = Rona::new("PlainVideo",
             RonaBody::Video {
                 asset_id: Some(uuid::Uuid::new_v4()),
                 src: rona_core::Bindable::Static("clip.mp4".to_string()),
@@ -2157,9 +2154,7 @@ mod stage3_zero_ffmpeg_export_tests {
             background: None,
         });
         // Add a simple 0.2s vector/text clip so duration = 0.2s (2 frames @ 10fps)
-        let mut rect = rona_core::Rona::new(
-            rona_core::RonaKind::Element,
-            "Card",
+        let mut rect = rona_core::Rona::new("Card",
             rona_core::RonaBody::Rect {
                 width: 120.0,
                 height: 60.0,

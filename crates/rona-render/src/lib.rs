@@ -48,10 +48,11 @@ mod tests {
     use crate::pipeline::planner::try_plain_single_video_bypass;
     use crate::vector::cache::LruCache;
     use rona_core::{
-        evaluate_rona, Bindable, CanvasBackground, CanvasSpec, DropShadow, FilterEffect,
-        InnerShadow, MaskCombineMode, MaskKind, MaskSpec, MediaFit, Paint, RenderItem, RenderPlan,
-        ResolvedNodeBody, ResolvedTextDoc, ResolvedTextSpan, Rona, RonaBody, RonaKind,
-        RonaPlacement, RonaStyle, RonaTiming, TextAlign, TransitionKind,
+        evaluate_rona, Bindable, CanvasBackground, CanvasSpec, CornerSpec, Edges, FilterEffect,
+        Length, LoopMode, LoopSpec, MaskCombineMode, MaskKind, MaskSpec, MediaFit, Paint,
+        RenderItem, RenderPlan, ResolvedNodeBody, ResolvedTextDoc, ResolvedTextSpan, Rona,
+        RonaBody, RonaPlacement, RonaStyle, RonaTiming, ShadowSpec, ShapeGeometry, SizeSpec,
+        TextAlign, TransitionKind, Vec2,
     };
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -78,7 +79,7 @@ mod tests {
         .expect("Headless RenderContext failed");
         let item = RenderItem {
             node_id: Uuid::new_v4(),
-            kind: RonaKind::Text,
+            role: Some("text".to_string()),
             name: "Hello".to_string(),
             local_time: 1.0,
             duration: 5.0,
@@ -151,32 +152,30 @@ mod tests {
         let mut ctx = RenderContext::new_headless(RenderConfig::new(200, 200))
             .expect("Headless RenderContext failed");
 
+        let mut mask1_style = RonaStyle::default();
+        mask1_style.fills.push(Bindable::Static(Paint::Solid("#ffffffff".to_string())));
         let mask1 = Rona::new(
-            RonaKind::Element,
             "__mask_rect",
-            RonaBody::Rect {
+            RonaBody::Shape(ShapeGeometry::Rect {
                 width: 100.0,
                 height: 100.0,
-                corner_radius: [0.0; 4],
-                fill: Some(Bindable::Static(Paint::Solid("#ffffffff".to_string()))),
-                stroke: None,
-            },
-        );
+            }),
+        )
+        .with_style(mask1_style);
         let mask1_id = mask1.id;
 
+        let mut mask2_style = RonaStyle::default();
+        mask2_style.fills.push(Bindable::Static(Paint::Solid("#ffffffff".to_string())));
         let mask2 = Rona::new(
-            RonaKind::Element,
             "__mask_sub",
-            RonaBody::Circle {
-                radius: 20.0,
-                fill: Some(Bindable::Static(Paint::Solid("#ffffffff".to_string()))),
-                stroke: None,
-            },
+            RonaBody::Shape(ShapeGeometry::Circle { radius: 20.0 }),
         )
+        .with_style(mask2_style)
         .with_placement(RonaPlacement::default());
         let mask2_id = mask2.id;
 
         let mut target_style = RonaStyle::default();
+        target_style.fills.push(Bindable::Static(Paint::Solid("#ff0055ff".to_string())));
         target_style.masks = vec![
             MaskSpec {
                 mask_node_id: Some(mask1_id),
@@ -195,21 +194,17 @@ mod tests {
         ];
 
         let target = Rona::new(
-            RonaKind::Element,
             "TargetRect",
-            RonaBody::Rect {
+            RonaBody::Shape(ShapeGeometry::Rect {
                 width: 200.0,
                 height: 200.0,
-                corner_radius: [0.0; 4],
-                fill: Some(Bindable::Static(Paint::Solid("#ff0055ff".to_string()))),
-                stroke: None,
-            },
+            }),
         )
         .with_style(target_style)
         .with_child(mask1)
         .with_child(mask2);
 
-        let root = Rona::new(RonaKind::Project, "LumMaskTest", RonaBody::Empty)
+        let root = Rona::new("LumMaskTest", RonaBody::Empty)
             .with_canvas(CanvasSpec {
                 width: 200,
                 height: 200,
@@ -307,9 +302,7 @@ mod tests {
             intensity: 0.4,
             radius: 0.7,
         });
-        let vid_node = Rona::new(
-            RonaKind::Clip,
-            "FilteredVid",
+        let vid_node = Rona::new("FilteredVid",
             RonaBody::Video {
                 asset_id: Some(aid),
                 src: Bindable::static_val("a.mp4".to_string()),
@@ -325,7 +318,7 @@ mod tests {
         )
         .with_style(vstyle);
 
-        let root_flt = Rona::new(RonaKind::Project, "FltTest", RonaBody::Empty)
+        let root_flt = Rona::new("FltTest", RonaBody::Empty)
             .with_canvas(CanvasSpec {
                 width: w,
                 height: h,
@@ -351,7 +344,7 @@ mod tests {
 
         // 2. BlurredSource background
         ctx.set_config(RenderConfig::new(w, h));
-        let root_bg = Rona::new(RonaKind::Project, "BlurBgTest", RonaBody::Empty)
+        let root_bg = Rona::new("BlurBgTest", RonaBody::Empty)
             .with_canvas(CanvasSpec {
                 width: w,
                 height: h,
@@ -372,9 +365,7 @@ mod tests {
 
         // 3. GPU-resident Transition with TransitionSource::Plan on both sides
         ctx.set_config(RenderConfig::new(w, h).with_background("#000000ff"));
-        let tr_node = Rona::new(
-            RonaKind::Clip,
-            "Tr",
+        let tr_node = Rona::new("Tr",
             RonaBody::Transition {
                 kind: TransitionKind::Crossfade,
                 duration: 1.0,
@@ -386,7 +377,7 @@ mod tests {
                 uniforms: HashMap::new(),
             },
         );
-        let root_tr = Rona::new(RonaKind::Project, "TrTest", RonaBody::Empty)
+        let root_tr = Rona::new("TrTest", RonaBody::Empty)
             .with_canvas(CanvasSpec {
                 width: w,
                 height: h,
@@ -403,20 +394,17 @@ mod tests {
 
         // 4. Blurred text shadow (0 mid-frame readbacks!)
         let mut tstyle = RonaStyle::default();
-        tstyle.drop_shadows.push(DropShadow {
-            color: "#000000cc".to_string(),
-            offset_x: 3.0,
-            offset_y: 3.0,
-            blur: 6.0,
-            spread: 0.0,
-        });
-        let text_node = Rona::new(
-            RonaKind::Text,
-            "ShadowTxt",
+        tstyle.shadows.push(ShadowSpec::drop(
+            "#000000cc",
+            Vec2::new(3.0, 3.0),
+            6.0,
+            0.0,
+        ));
+        let text_node = Rona::new("ShadowTxt",
             RonaBody::Text(rona_core::TextDoc::plain("HI")),
         )
         .with_style(tstyle);
-        let root_txt = Rona::new(RonaKind::Project, "TxtShadowTest", RonaBody::Empty)
+        let root_txt = Rona::new("TxtShadowTest", RonaBody::Empty)
             .with_canvas(CanvasSpec {
                 width: w,
                 height: h,
@@ -439,18 +427,18 @@ mod tests {
         )
         .expect("Headless RenderContext failed");
 
+        let mut box_style = RonaStyle::default();
+        box_style.corners = CornerSpec::all(4.0);
+        box_style.fills.push(Bindable::Static(Paint::Solid("#ff8800ff".to_string())));
         let rect = Rona::new(
-            RonaKind::Element,
             "Box",
-            RonaBody::Rect {
+            RonaBody::Shape(ShapeGeometry::Rect {
                 width: 32.0,
                 height: 32.0,
-                corner_radius: [4.0; 4],
-                fill: Some(Bindable::Static(Paint::Solid("#ff8800ff".to_string()))),
-                stroke: None,
-            },
-        );
-        let root = Rona::new(RonaKind::Project, "Nv12Test", RonaBody::Empty)
+            }),
+        )
+        .with_style(box_style);
+        let root = Rona::new("Nv12Test", RonaBody::Empty)
             .with_canvas(CanvasSpec {
                 width: 64,
                 height: 64,
@@ -501,9 +489,7 @@ mod tests {
         let mut ctx = RenderContext::new_headless(RenderConfig::new(64, 64))
             .expect("headless GPU context");
         let vid_id = uuid::Uuid::new_v4();
-        let vid = rona_core::Rona::new(
-            rona_core::RonaKind::Clip,
-            "Video",
+        let vid = rona_core::Rona::new("Video",
             rona_core::RonaBody::Video {
                 asset_id: Some(vid_id),
                 src: rona_core::Bindable::Static(String::new()),
@@ -517,31 +503,26 @@ mod tests {
                 freeze_frame: None,
             },
         );
+        let mut ms_style = RonaStyle::default();
+        ms_style.fills.push(rona_core::Bindable::Static(rona_core::Paint::Solid(
+            "#FFFFFFFF".to_string(),
+        )));
         let mask_shape = rona_core::Rona::new(
-            rona_core::RonaKind::Element,
             "CircleMask",
-            rona_core::RonaBody::Circle {
-                radius: 16.0,
-                fill: Some(rona_core::Bindable::Static(rona_core::Paint::Solid(
-                    "#FFFFFFFF".to_string(),
-                ))),
-                stroke: None,
-            },
-        );
+            rona_core::RonaBody::Shape(ShapeGeometry::Circle { radius: 16.0 }),
+        )
+        .with_style(ms_style);
         let mask_id = mask_shape.id;
         let mut overlay = rona_core::Rona::new(
-            rona_core::RonaKind::Element,
             "Overlay",
-            rona_core::RonaBody::Rect {
+            rona_core::RonaBody::Shape(ShapeGeometry::Rect {
                 width: 64.0,
                 height: 64.0,
-                corner_radius: [0.0; 4],
-                fill: Some(rona_core::Bindable::Static(rona_core::Paint::Solid(
-                    "#FF2020".to_string(),
-                ))),
-                stroke: None,
-            },
+            }),
         );
+        overlay.style.fills.push(rona_core::Bindable::Static(rona_core::Paint::Solid(
+            "#FF2020".to_string(),
+        )));
         overlay.style.masks = vec![rona_core::MaskSpec {
             mask_node_id: Some(mask_id),
             kind: rona_core::MaskKind::Alpha,
@@ -549,9 +530,7 @@ mod tests {
             feather: 4.0,
             keep_mask_visible: false,
         }];
-        let root = rona_core::Rona::new(
-            rona_core::RonaKind::Page,
-            "Root",
+        let root = rona_core::Rona::new("Root",
             rona_core::RonaBody::Empty,
         )
         .with_child(vid)
@@ -589,21 +568,17 @@ mod tests {
         let mut ctx = RenderContext::new_headless(RenderConfig::new(64, 64))
             .expect("headless GPU context");
         let vid_id = uuid::Uuid::new_v4();
+        let mut ms_style = RonaStyle::default();
+        ms_style.fills.push(rona_core::Bindable::Static(rona_core::Paint::Solid(
+            "#FFFFFFFF".to_string(),
+        )));
         let mask_shape = rona_core::Rona::new(
-            rona_core::RonaKind::Element,
             "CircleMask",
-            rona_core::RonaBody::Circle {
-                radius: 20.0,
-                fill: Some(rona_core::Bindable::Static(rona_core::Paint::Solid(
-                    "#FFFFFFFF".to_string(),
-                ))),
-                stroke: None,
-            },
-        );
+            rona_core::RonaBody::Shape(ShapeGeometry::Circle { radius: 20.0 }),
+        )
+        .with_style(ms_style);
         let mask_id = mask_shape.id;
-        let mut vid = rona_core::Rona::new(
-            rona_core::RonaKind::Clip,
-            "Video",
+        let mut vid = rona_core::Rona::new("Video",
             rona_core::RonaBody::Video {
                 asset_id: Some(vid_id),
                 src: rona_core::Bindable::Static(String::new()),
@@ -624,9 +599,7 @@ mod tests {
             feather: 4.0,
             keep_mask_visible: false,
         }];
-        let root = rona_core::Rona::new(
-            rona_core::RonaKind::Page,
-            "Root",
+        let root = rona_core::Rona::new("Root",
             rona_core::RonaBody::Empty,
         )
         .with_child(mask_shape)
@@ -659,31 +632,26 @@ mod tests {
     fn gpu_feathered_mask_with_post_filter_does_not_collide_uniforms() {
         let mut ctx = RenderContext::new_headless(RenderConfig::new(64, 64))
             .expect("headless GPU context should initialize");
+        let mut ms_style = RonaStyle::default();
+        ms_style.fills.push(rona_core::Bindable::Static(rona_core::Paint::Solid(
+            "#FFFFFFFF".to_string(),
+        )));
         let mask_shape = rona_core::Rona::new(
-            rona_core::RonaKind::Element,
             "CircleMask",
-            rona_core::RonaBody::Circle {
-                radius: 16.0,
-                fill: Some(rona_core::Bindable::Static(rona_core::Paint::Solid(
-                    "#FFFFFFFF".to_string(),
-                ))),
-                stroke: None,
-            },
-        );
+            rona_core::RonaBody::Shape(ShapeGeometry::Circle { radius: 16.0 }),
+        )
+        .with_style(ms_style);
         let mask_id = mask_shape.id;
         let mut target = rona_core::Rona::new(
-            rona_core::RonaKind::Element,
             "Target",
-            rona_core::RonaBody::Rect {
+            rona_core::RonaBody::Shape(ShapeGeometry::Rect {
                 width: 64.0,
                 height: 64.0,
-                corner_radius: [0.0; 4],
-                fill: Some(rona_core::Bindable::Static(rona_core::Paint::Solid(
-                    "#804020".to_string(),
-                ))),
-                stroke: None,
-            },
+            }),
         );
+        target.style.fills.push(rona_core::Bindable::Static(rona_core::Paint::Solid(
+            "#804020".to_string(),
+        )));
         target.style.masks = vec![rona_core::MaskSpec {
             mask_node_id: Some(mask_id),
             kind: rona_core::MaskKind::Alpha,
@@ -695,9 +663,7 @@ mod tests {
             .style
             .filters
             .push(rona_core::FilterEffect::Brightness { delta: 0.35 });
-        let root = rona_core::Rona::new(
-            rona_core::RonaKind::Page,
-            "Root",
+        let root = rona_core::Rona::new("Root",
             rona_core::RonaBody::Empty,
         )
         .with_child(mask_shape)
@@ -762,9 +728,7 @@ mod tests {
         let aid = uuid::Uuid::new_v4();
         let mut ctx = RenderContext::new_headless(RenderConfig::new(64, 64))
             .expect("headless GPU context");
-        let mut vid = rona_core::Rona::new(
-            rona_core::RonaKind::Element,
-            "PipVideo",
+        let mut vid = rona_core::Rona::new("PipVideo",
             rona_core::RonaBody::Video {
                 asset_id: Some(aid),
                 src: rona_core::Bindable::Static("pip.mp4".to_string()),
@@ -778,15 +742,14 @@ mod tests {
                 loop_media: false,
             },
         );
-        vid.placement.x = 8.0;
-        vid.placement.y = -4.0;
-        vid.placement.scale_x = 0.5;
-        vid.placement.scale_y = 0.5;
-        vid.placement.rotation_deg = 15.0;
-        vid.style.corner_radius = [6.0; 4];
+        vid.placement.x = Length::Px(8.0);
+        vid.placement.y = Length::Px(-4.0);
+        vid.placement.scale = Vec2::new(0.5, 0.5);
+        vid.placement.rotation = 15.0;
+        vid.style.corners = CornerSpec::all(6.0);
         vid.style.opacity = 0.9;
 
-        let root = rona_core::Rona::new(rona_core::RonaKind::Page, "Root", rona_core::RonaBody::Empty)
+        let root = rona_core::Rona::new("Root", rona_core::RonaBody::Empty)
             .with_child(vid);
         let plan = rona_core::evaluate_rona(&root, 0.0, &std::collections::HashMap::new());
         let mut prov = Nv12CountingProvider { aid, nv12_calls: 0, rgba_calls: 0 };
@@ -829,29 +792,29 @@ mod tests {
         let aid = uuid::Uuid::new_v4();
         let mut ctx = RenderContext::new_headless(RenderConfig::new(64, 64))
             .expect("headless GPU context");
-        let fill = Some(rona_core::Bindable::Static(rona_core::Paint::Solid("#FFFFFFFF".to_string())));
+        let fill = rona_core::Bindable::Static(rona_core::Paint::Solid("#FFFFFFFF".to_string()));
 
         let shapes = vec![
-            ("Rect", rona_core::RonaBody::Rect { width: 32.0, height: 32.0, corner_radius: [6.0; 4], fill: fill.clone(), stroke: None }),
-            ("Circle", rona_core::RonaBody::Circle { radius: 16.0, fill: fill.clone(), stroke: None }),
-            ("Ellipse", rona_core::RonaBody::Ellipse { rx: 20.0, ry: 12.0, fill: fill.clone(), stroke: None }),
-            ("Polygon", rona_core::RonaBody::Polygon {
+            ("Rect", rona_core::RonaBody::Shape(ShapeGeometry::Rect { width: 32.0, height: 32.0 }), Some(CornerSpec::all(6.0))),
+            ("Circle", rona_core::RonaBody::Shape(ShapeGeometry::Circle { radius: 16.0 }), None),
+            ("Ellipse", rona_core::RonaBody::Shape(ShapeGeometry::Ellipse { rx: 20.0, ry: 12.0 }), None),
+            ("Polygon", rona_core::RonaBody::Shape(ShapeGeometry::Polygon {
                 sides: 5,
                 radius: 20.0,
                 inner_radius: Some(10.0),
                 corner_rounding: 0.0,
-                fill: fill.clone(),
-                stroke: None,
-            }),
+            }), None),
         ];
 
-        for (label, body) in shapes {
+        for (label, body, corners) in shapes {
             for &feather in &[0.0_f32, 6.0_f32] {
-                let mask_node = rona_core::Rona::new(rona_core::RonaKind::Element, label, body.clone());
+                let mut mask_node = rona_core::Rona::new(label, body.clone());
+                mask_node.style.fills.push(fill.clone());
+                if let Some(c) = corners {
+                    mask_node.style.corners = c;
+                }
                 let mask_id = mask_node.id;
-                let mut vid = rona_core::Rona::new(
-                    rona_core::RonaKind::Element,
-                    "MaskedVid",
+                let mut vid = rona_core::Rona::new("MaskedVid",
                     rona_core::RonaBody::Video {
                         asset_id: Some(aid),
                         src: rona_core::Bindable::Static("v.mp4".to_string()),
@@ -872,7 +835,7 @@ mod tests {
                     feather,
                     keep_mask_visible: false,
                 }];
-                let root = rona_core::Rona::new(rona_core::RonaKind::Page, "Root", rona_core::RonaBody::Empty)
+                let root = rona_core::Rona::new("Root", rona_core::RonaBody::Empty)
                     .with_child(mask_node)
                     .with_child(vid);
                 let plan = rona_core::evaluate_rona(&root, 0.0, &std::collections::HashMap::new());
@@ -945,9 +908,7 @@ mod tests {
             .expect("headless GPU context");
 
         // 1. NV12 filtered video
-        let mut vid = rona_core::Rona::new(
-            rona_core::RonaKind::Element,
-            "FilteredNv12",
+        let mut vid = rona_core::Rona::new("FilteredNv12",
             rona_core::RonaBody::Video {
                 asset_id: Some(aid),
                 src: rona_core::Bindable::Static("f.mp4".to_string()),
@@ -962,7 +923,7 @@ mod tests {
             },
         );
         vid.style.filters.push(rona_core::FilterEffect::Brightness { delta: 0.35 });
-        let root_f = rona_core::Rona::new(rona_core::RonaKind::Page, "RootF", rona_core::RonaBody::Empty)
+        let root_f = rona_core::Rona::new("RootF", rona_core::RonaBody::Empty)
             .with_child(vid);
         let plan_f = rona_core::evaluate_rona(&root_f, 0.0, &std::collections::HashMap::new());
         let mut prov = Nv12FilterAndTrProvider { aid, rgba_calls: 0 };
@@ -971,9 +932,7 @@ mod tests {
         assert!(rgba_f[0] > 180, "brightened mid-gray NV12 should be >180, got {}", rgba_f[0]);
 
         // 2. RawNv12 transition (Crossfade at progress 0.5 between dark & white -> mid-gray)
-        let tr = rona_core::Rona::new(
-            rona_core::RonaKind::Element,
-            "TrNv12",
+        let tr = rona_core::Rona::new("TrNv12",
             rona_core::RonaBody::Transition {
                 kind: rona_core::TransitionKind::Crossfade,
                 duration: 1.0,
@@ -985,7 +944,7 @@ mod tests {
                 uniforms: Default::default(),
             },
         );
-        let root_t = rona_core::Rona::new(rona_core::RonaKind::Page, "RootT", rona_core::RonaBody::Empty)
+        let root_t = rona_core::Rona::new("RootT", rona_core::RonaBody::Empty)
             .with_child(tr);
         let plan_t = rona_core::evaluate_rona(&root_t, 0.5, &std::collections::HashMap::new());
         let rgba_t = ctx.render_to_rgba(&plan_t, Some(&mut prov), &AssetStore::empty()).expect("nv12 transition");
@@ -1019,9 +978,7 @@ mod tests {
         let aid = uuid::Uuid::new_v4();
         let mut ctx = RenderContext::new_headless(RenderConfig::new(640, 360))
             .expect("headless GPU context");
-        let vid = rona_core::Rona::new(
-            rona_core::RonaKind::Element,
-            "BgVid",
+        let vid = rona_core::Rona::new("BgVid",
             rona_core::RonaBody::Video {
                 asset_id: Some(aid),
                 src: rona_core::Bindable::Static("bg.mp4".to_string()),
@@ -1039,13 +996,11 @@ mod tests {
         doc.font_size = 42.0;
         doc.fill = rona_core::Paint::Solid("#FFFFFFFF".to_string());
         doc.spans[0].timing = Some(rona_core::SpanTiming { start_sec: 0.0, end_sec: 1.0 });
-        let mut txt = rona_core::Rona::new(
-            rona_core::RonaKind::Element,
-            "Subtitle",
+        let mut txt = rona_core::Rona::new("Subtitle",
             rona_core::RonaBody::Text(doc),
         );
-        txt.placement.y = 100.0; // lower third
-        let root = rona_core::Rona::new(rona_core::RonaKind::Page, "Root", rona_core::RonaBody::Empty)
+        txt.placement.y = Length::Px(100.0); // lower third
+        let root = rona_core::Rona::new("Root", rona_core::RonaBody::Empty)
             .with_child(vid)
             .with_child(txt);
         let plan = rona_core::evaluate_rona(&root, 0.5, &std::collections::HashMap::new());
@@ -1075,9 +1030,7 @@ mod tests {
         )
         .expect("headless RenderContext");
 
-        let mut text = rona_core::Rona::new(
-            rona_core::RonaKind::Element,
-            "Judul Besar",
+        let mut text = rona_core::Rona::new("Judul Besar",
             rona_core::RonaBody::Text(rona_core::TextDoc {
                 spans: vec![rona_core::TextSpan {
                     text: rona_core::Bindable::Static("Judul Besar".to_string()),
@@ -1091,17 +1044,14 @@ mod tests {
                 ..Default::default()
             }),
         );
-        text.style.drop_shadows.push(rona_core::DropShadow {
-            color: "#cc0022".to_string(),
-            offset_x: 0.0,
-            offset_y: 12.0,
-            blur: 20.0,
-            spread: 0.0,
-        });
+        text.style.shadows.push(ShadowSpec::drop(
+            "#cc0022",
+            Vec2::new(0.0, 12.0),
+            20.0,
+            0.0,
+        ));
 
-        let root = rona_core::Rona::new(
-            rona_core::RonaKind::Project,
-            "root",
+        let root = rona_core::Rona::new("root",
             rona_core::RonaBody::Empty,
         )
         .with_canvas(rona_core::CanvasSpec {
@@ -1148,23 +1098,21 @@ mod tests {
 
         let make_path = |name: &str, cl: f32, cr: f32| {
             let mut n = rona_core::Rona::new(
-                rona_core::RonaKind::Element,
                 name,
-                rona_core::RonaBody::Path {
+                rona_core::RonaBody::Shape(ShapeGeometry::Path {
                     d: rona_core::Bindable::Static(
                         "M4 4 L20 4 L20 20 L4 20 Z M40 4 L70 4 L70 20 L40 20 Z".to_string(),
                     ),
-                    fill: Some(rona_core::Bindable::Static(rona_core::Paint::Solid(
-                        "#ffffff".to_string(),
-                    ))),
-                    stroke: None,
                     trim_start: 0.0,
                     trim_end: 1.0,
                     trim_offset: 0.0,
                     fill_rule: rona_core::FillRule::NonZero,
-                },
+                }),
             );
-            n.style.crop = Some(rona_core::CropRect {
+            n.style.fills.push(rona_core::Bindable::Static(rona_core::Paint::Solid(
+                "#ffffff".to_string(),
+            )));
+            n.style.crop = Some(Edges {
                 left: cl,
                 right: (1.0 - cr).max(0.0),
                 top: 0.0,
@@ -1173,9 +1121,7 @@ mod tests {
             n
         };
 
-        let comp_root = rona_core::Rona::new(
-            rona_core::RonaKind::Project,
-            "comp",
+        let comp_root = rona_core::Rona::new("comp",
             rona_core::RonaBody::Empty,
         )
         .with_canvas(rona_core::CanvasSpec {
@@ -1190,9 +1136,7 @@ mod tests {
         let comp_pkg = rona_core::RonaPackage::new(comp_root);
         let comp_id = comp_pkg.manifest.id;
 
-        let mut comp_ref = rona_core::Rona::new(
-            rona_core::RonaKind::Element,
-            "logo_ref",
+        let mut comp_ref = rona_core::Rona::new("logo_ref",
             rona_core::RonaBody::ComponentRef {
                 target_id: comp_id,
                 package_rel_path: None,
@@ -1200,21 +1144,18 @@ mod tests {
             },
         )
         .with_placement(rona_core::RonaPlacement {
-            width_ratio: Some(300.0 / 640.0),
+            width: SizeSpec::percent(300.0 / 640.0 * 100.0),
             ..Default::default()
         });
         comp_ref.style.opacity = 0.65;
-        comp_ref.style.drop_shadows.push(rona_core::DropShadow {
-            color: "#cc0022".to_string(),
-            offset_x: 0.0,
-            offset_y: 8.0,
-            blur: 14.0,
-            spread: 0.0,
-        });
+        comp_ref.style.shadows.push(ShadowSpec::drop(
+            "#cc0022",
+            Vec2::new(0.0, 8.0),
+            14.0,
+            0.0,
+        ));
 
-        let root = rona_core::Rona::new(
-            rona_core::RonaKind::Project,
-            "root",
+        let root = rona_core::Rona::new("root",
             rona_core::RonaBody::Empty,
         )
         .with_canvas(rona_core::CanvasSpec {
@@ -1271,19 +1212,17 @@ mod tests {
         let mut ctx = RenderContext::new_headless(RenderConfig::new(256, 256))
             .expect("headless GPU context");
         let mut rect = rona_core::Rona::new(
-            rona_core::RonaKind::Element,
             "LargeBlurBox",
-            rona_core::RonaBody::Rect {
+            rona_core::RonaBody::Shape(ShapeGeometry::Rect {
                 width: 48.0,
                 height: 48.0,
-                corner_radius: [8.0; 4],
-                fill: Some(rona_core::Bindable::Static(rona_core::Paint::Solid("#FF2020FF".into()))),
-                stroke: None,
-            },
+            }),
         );
+        rect.style.corners = CornerSpec::all(8.0);
+        rect.style.fills.push(rona_core::Bindable::Static(rona_core::Paint::Solid("#FF2020FF".into())));
         // radius = 48.0 -> sigma = 36.0 (> 18.0 -> triggers 2x/4x premultiplied Rgba16Float pyramid!)
         rect.style.filters.push(rona_core::FilterEffect::Blur { radius: 48.0 });
-        let root = rona_core::Rona::new(rona_core::RonaKind::Page, "Root", rona_core::RonaBody::Empty)
+        let root = rona_core::Rona::new("Root", rona_core::RonaBody::Empty)
             .with_child(rect);
         let plan = rona_core::evaluate_rona(&root, 0.0, &std::collections::HashMap::new());
         let rgba = ctx
@@ -1302,22 +1241,22 @@ mod tests {
             .expect("headless GPU context should initialize");
         let comp_id = uuid::Uuid::new_v4();
         let mut mover = rona_core::Rona::new(
-            rona_core::RonaKind::Element,
             "Mover",
-            rona_core::RonaBody::Rect {
+            rona_core::RonaBody::Shape(ShapeGeometry::Rect {
                 width: 16.0,
                 height: 16.0,
-                corner_radius: [0.0; 4],
-                fill: Some(rona_core::Bindable::Static(rona_core::Paint::Solid(
-                    "#FF0000".to_string(),
-                ))),
-                stroke: None,
-            },
+            }),
         );
+        mover.style.fills.push(rona_core::Bindable::Static(rona_core::Paint::Solid(
+            "#FF0000".to_string(),
+        )));
         mover.anim = rona_core::RonaAnimation {
-            loop_mode: rona_core::LoopMode::Repeat,
-            loop_duration: Some(2.0),
-            fit_loop_to_duration: false,
+            looping: LoopSpec {
+                mode: LoopMode::Repeat,
+                duration: Some(2.0),
+                count: None,
+                fit_to_duration: false,
+            },
             keyframes: vec![
                 rona_core::Keyframe::at(0.0).with_f32(rona_core::AnimProp::X, 0.0),
                 rona_core::Keyframe::at(1.0).with_f32(rona_core::AnimProp::X, 40.0),
@@ -1325,9 +1264,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let comp_root = rona_core::Rona::new(
-            rona_core::RonaKind::Page,
-            "Comp",
+        let comp_root = rona_core::Rona::new("Comp",
             rona_core::RonaBody::Empty,
         )
         .with_child(mover);
@@ -1338,14 +1275,10 @@ mod tests {
         let elements = vec![el];
         let store = AssetStore::empty().with_elements(&elements);
 
-        let root = rona_core::Rona::new(
-            rona_core::RonaKind::Page,
-            "Root",
+        let root = rona_core::Rona::new("Root",
             rona_core::RonaBody::Empty,
         )
-        .with_child(rona_core::Rona::new(
-            rona_core::RonaKind::Element,
-            "Ref",
+        .with_child(rona_core::Rona::new("Ref",
             rona_core::RonaBody::ComponentRef {
                 target_id: comp_id,
                 package_rel_path: None,
@@ -1387,18 +1320,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
         let mut rect = rona_core::Rona::new(
-            rona_core::RonaKind::Element,
             "Rect",
-            rona_core::RonaBody::Rect {
+            rona_core::RonaBody::Shape(ShapeGeometry::Rect {
                 width: 32.0,
                 height: 32.0,
-                corner_radius: [0.0; 4],
-                fill: Some(rona_core::Bindable::Static(rona_core::Paint::Solid(
-                    "#FF2010".to_string(),
-                ))),
-                stroke: None,
-            },
+            }),
         );
+        rect.style.fills.push(rona_core::Bindable::Static(rona_core::Paint::Solid(
+            "#FF2010".to_string(),
+        )));
         rect.style.filters.push(rona_core::FilterEffect::Shader {
             name: "swap_rb".to_string(),
             source: rona_core::ShaderSource::wgsl(wgsl),
@@ -1406,9 +1336,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             mix: 1.0,
             requires: Default::default(),
         });
-        let root = rona_core::Rona::new(
-            rona_core::RonaKind::Page,
-            "Root",
+        let root = rona_core::Rona::new("Root",
             rona_core::RonaBody::Empty,
         )
         .with_child(rect);
@@ -1490,40 +1418,32 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
 
         let vid_id = uuid::Uuid::new_v4();
-        let root = rona_core::Rona::new(
-            rona_core::RonaKind::Page,
-            "Root",
-            rona_core::RonaBody::Empty,
-        )
-        .with_child(rona_core::Rona::new(
-            rona_core::RonaKind::Clip,
-            "Video",
-            rona_core::RonaBody::Video {
-                asset_id: Some(vid_id),
-                src: rona_core::Bindable::Static(String::new()),
-                width: 64.0,
-                height: 64.0,
-                fit: rona_core::MediaFit::Cover,
-                in_point: 0.0,
-                speed: 1.0,
-                reversed: false,
-                loop_media: false,
-                freeze_frame: None,
-            },
-        ))
-        .with_child(rona_core::Rona::new(
-            rona_core::RonaKind::Element,
+        let mut red_box = rona_core::Rona::new(
             "RedBox",
-            rona_core::RonaBody::Rect {
+            rona_core::RonaBody::Shape(ShapeGeometry::Rect {
                 width: 24.0,
                 height: 24.0,
-                corner_radius: [0.0; 4],
-                fill: Some(rona_core::Bindable::Static(rona_core::Paint::Solid(
-                    "#FF0000".to_string(),
-                ))),
-                stroke: None,
-            },
-        ));
+            }),
+        );
+        red_box.style.fills.push(rona_core::Bindable::Static(rona_core::Paint::Solid(
+            "#FF0000".to_string(),
+        )));
+        let root = rona_core::Rona::new("Root", rona_core::RonaBody::Empty)
+            .with_child(rona_core::Rona::new("Video",
+                rona_core::RonaBody::Video {
+                    asset_id: Some(vid_id),
+                    src: rona_core::Bindable::Static(String::new()),
+                    width: 64.0,
+                    height: 64.0,
+                    fit: rona_core::MediaFit::Cover,
+                    in_point: 0.0,
+                    speed: 1.0,
+                    reversed: false,
+                    loop_media: false,
+                    freeze_frame: None,
+                },
+            ))
+            .with_child(red_box);
         let plan = rona_core::evaluate_rona(&root, 0.0, &std::collections::HashMap::new());
         let mut prov = ZeroCopyTexProvider { view };
         let rgba = ctx
@@ -1558,7 +1478,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
 
         let aid = Uuid::new_v4();
-        let mut root = Rona::new(RonaKind::Project, "Bypass Test", RonaBody::Empty).with_canvas(
+        let mut root = Rona::new("Bypass Test", RonaBody::Empty).with_canvas(
             CanvasSpec {
                 width: 16,
                 height: 16,
@@ -1566,9 +1486,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 background: None,
             },
         );
-        let clip = Rona::new(
-            RonaKind::Clip,
-            "Plain Video",
+        let clip = Rona::new("Plain Video",
             RonaBody::Video {
                 asset_id: Some(aid),
                 src: Bindable::static_val("clip.mp4".to_string()),
@@ -1615,13 +1533,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let mut ctx = RenderContext::new_headless(RenderConfig::new(100, 100))
             .expect("Headless RenderContext failed");
         let mut st = RonaStyle::default();
-        st.inner_shadows.push(InnerShadow {
-            color: "#000000cc".to_string(),
-            offset_x: 4.0,
-            offset_y: 4.0,
-            blur: 0.0,
-            choke: 0.0,
-        });
+        st.corners = CornerSpec::all(8.0);
+        st.fills.push(Bindable::Static(Paint::Solid("#3388ffff".to_string())));
+        st.shadows.push(ShadowSpec::inner(
+            "#000000cc",
+            Vec2::new(4.0, 4.0),
+            0.0,
+            0.0,
+        ));
         st.filters.push(FilterEffect::MotionBlur {
             angle_deg: 0.0,
             distance: 6.0,
@@ -1633,19 +1552,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         });
 
         let rect = Rona::new(
-            RonaKind::Element,
             "Box",
-            RonaBody::Rect {
+            RonaBody::Shape(ShapeGeometry::Rect {
                 width: 60.0,
                 height: 60.0,
-                corner_radius: [8.0; 4],
-                fill: Some(Bindable::Static(Paint::Solid("#3388ffff".to_string()))),
-                stroke: None,
-            },
+            }),
         )
         .with_style(st);
 
-        let root = Rona::new(RonaKind::Project, "FxTest", RonaBody::Empty)
+        let root = Rona::new("FxTest", RonaBody::Empty)
             .with_canvas(CanvasSpec {
                 width: 100,
                 height: 100,
@@ -1670,20 +1585,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         .expect("Headless RenderContext failed");
 
         // Component 100x100 with an SVG Path covering [0..100, 0..100] (top-left origin)
-        let path_node = Rona::new(
-            RonaKind::Element,
+        let mut path_node = Rona::new(
             "LogoPath",
-            RonaBody::Path {
+            RonaBody::Shape(ShapeGeometry::Path {
                 d: Bindable::Static("M 0 0 L 100 0 L 100 100 L 0 100 Z".to_string()),
-                fill: Some(Bindable::Static(Paint::Solid("#00ff88ff".to_string()))),
-                stroke: None,
                 trim_start: 0.0,
                 trim_end: 1.0,
                 trim_offset: 0.0,
                 fill_rule: rona_core::FillRule::NonZero,
-            },
+            }),
         );
-        let comp_root = Rona::new(RonaKind::Project, "LogoComp", RonaBody::Empty)
+        path_node.style.fills.push(Bindable::Static(Paint::Solid("#00ff88ff".to_string())));
+        let comp_root = Rona::new("LogoComp", RonaBody::Empty)
             .with_canvas(CanvasSpec {
                 width: 100,
                 height: 100,
@@ -1694,16 +1607,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let pkg = rona_core::RonaPackage::new(comp_root);
         let target_id = pkg.manifest.id;
 
-        let comp_ref = Rona::new(
-            RonaKind::Element,
-            "LogoInstance",
+        let comp_ref = Rona::new("LogoInstance",
             RonaBody::ComponentRef {
                 target_id,
                 package_rel_path: None,
                 input_overrides: HashMap::new(),
             },
         );
-        let root = Rona::new(RonaKind::Project, "Doc", RonaBody::Empty)
+        let root = Rona::new("Doc", RonaBody::Empty)
             .with_canvas(CanvasSpec {
                 width: 200,
                 height: 200,
@@ -1749,33 +1660,28 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Path is a horizontal bar [0..100, 40..60] rotated 90 deg around component center (50, 50)
         // -> should become a vertical bar [40..60, 0..100] centered at canvas [90..110, 50..150].
         let mut path_node = Rona::new(
-            RonaKind::Element,
             "RotatedBar",
-            RonaBody::Path {
+            RonaBody::Shape(ShapeGeometry::Path {
                 d: Bindable::Static("M 0 40 L 100 40 L 100 60 L 0 60 Z".to_string()),
-                fill: Some(Bindable::Static(Paint::Solid("#00ff88ff".to_string()))),
-                stroke: None,
                 trim_start: 0.0,
                 trim_end: 1.0,
                 trim_offset: 0.0,
                 fill_rule: rona_core::FillRule::NonZero,
-            },
+            }),
         );
-        path_node.placement.rotation_deg = 90.0;
+        path_node.style.fills.push(Bindable::Static(Paint::Solid("#00ff88ff".to_string())));
+        path_node.placement.rotation = 90.0;
 
-        let tiny_rect = Rona::new(
-            RonaKind::Element,
+        let mut tiny_rect = Rona::new(
             "Marker",
-            RonaBody::Rect {
+            RonaBody::Shape(ShapeGeometry::Rect {
                 width: 2.0,
                 height: 2.0,
-                corner_radius: [0.0; 4],
-                fill: Some(Bindable::Static(Paint::Solid("#00000001".to_string()))),
-                stroke: None,
-            },
+            }),
         );
+        tiny_rect.style.fills.push(Bindable::Static(Paint::Solid("#00000001".to_string())));
 
-        let comp_root = Rona::new(RonaKind::Project, "MixedComp", RonaBody::Empty)
+        let comp_root = Rona::new("MixedComp", RonaBody::Empty)
             .with_canvas(CanvasSpec {
                 width: 100,
                 height: 100,
@@ -1787,16 +1693,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let pkg = rona_core::RonaPackage::new(comp_root);
         let target_id = pkg.manifest.id;
 
-        let comp_ref = Rona::new(
-            RonaKind::Element,
-            "MixedInstance",
+        let comp_ref = Rona::new("MixedInstance",
             RonaBody::ComponentRef {
                 target_id,
                 package_rel_path: None,
                 input_overrides: HashMap::new(),
             },
         );
-        let root = Rona::new(RonaKind::Project, "Doc", RonaBody::Empty)
+        let root = Rona::new("Doc", RonaBody::Empty)
             .with_canvas(CanvasSpec {
                 width: 200,
                 height: 200,
@@ -1838,7 +1742,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         let item = RenderItem {
             node_id: Uuid::new_v4(),
-            kind: RonaKind::Text,
+            role: Some("text".to_string()),
             name: "KaraokeZOrder".to_string(),
             local_time: 0.5,
             duration: 2.0,
@@ -1866,7 +1770,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                         font_size: 40.0,
                         font_weight: 700,
                         highlight: Some(Paint::Solid("#ffff00ff".to_string())),
-                        offset_x: 30.0,
+                        offset: Vec2::new(30.0, 0.0),
                         active_progress: 1.0,
                         ..Default::default()
                     },
@@ -1922,20 +1826,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         )
         .expect("Headless RenderContext failed");
 
-        let path_node = Rona::new(
-            RonaKind::Element,
+        let mut path_node = Rona::new(
             "LogoPath",
-            RonaBody::Path {
+            RonaBody::Shape(ShapeGeometry::Path {
                 d: Bindable::Static("M 20 20 L 80 20 L 80 80 L 20 80 Z".to_string()),
-                fill: Some(Bindable::Static(Paint::Solid("#222222ff".to_string()))),
-                stroke: None,
                 trim_start: 0.0,
                 trim_end: 1.0,
                 trim_offset: 0.0,
                 fill_rule: rona_core::FillRule::NonZero,
-            },
+            }),
         );
-        let comp_root = Rona::new(RonaKind::Project, "LogoComp", RonaBody::Empty)
+        path_node.style.fills.push(Bindable::Static(Paint::Solid("#222222ff".to_string())));
+        let comp_root = Rona::new("LogoComp", RonaBody::Empty)
             .with_canvas(CanvasSpec {
                 width: 100,
                 height: 100,
@@ -1953,17 +1855,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             align: rona_core::StrokeAlign::Outside,
             ..Default::default()
         });
-        st.drop_shadows.push(DropShadow {
-            color: "#00ff00ff".to_string(),
-            offset_x: 20.0,
-            offset_y: 20.0,
-            blur: 0.0,
-            spread: 0.0,
-        });
+        st.shadows.push(ShadowSpec::drop(
+            "#00ff00ff",
+            Vec2::new(20.0, 20.0),
+            0.0,
+            0.0,
+        ));
 
-        let comp_ref = Rona::new(
-            RonaKind::Element,
-            "LogoInstance",
+        let comp_ref = Rona::new("LogoInstance",
             RonaBody::ComponentRef {
                 target_id,
                 package_rel_path: None,
@@ -1972,7 +1871,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         )
         .with_style(st);
 
-        let root = Rona::new(RonaKind::Project, "Doc", RonaBody::Empty)
+        let root = Rona::new("Doc", RonaBody::Empty)
             .with_canvas(CanvasSpec {
                 width: 200,
                 height: 200,
@@ -2009,20 +1908,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         // L-shaped SVG path inside 100x100 component with clip_content = true:
         // top-right quadrant [50..100, 0..50] is EMPTY inside the bounding box.
-        let path_node = Rona::new(
-            RonaKind::Element,
+        let mut path_node = Rona::new(
             "LShape",
-            RonaBody::Path {
+            RonaBody::Shape(ShapeGeometry::Path {
                 d: Bindable::Static("M 0 0 L 25 0 L 25 75 L 100 75 L 100 100 L 0 100 Z".to_string()),
-                fill: Some(Bindable::Static(Paint::Solid("#222222ff".to_string()))),
-                stroke: None,
                 trim_start: 0.0,
                 trim_end: 1.0,
                 trim_offset: 0.0,
                 fill_rule: rona_core::FillRule::NonZero,
-            },
+            }),
         );
-        let mut comp_root = Rona::new(RonaKind::Project, "LComp", RonaBody::Empty)
+        path_node.style.fills.push(Bindable::Static(Paint::Solid("#222222ff".to_string())));
+        let mut comp_root = Rona::new("LComp", RonaBody::Empty)
             .with_canvas(CanvasSpec {
                 width: 100,
                 height: 100,
@@ -2036,17 +1933,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         let mut st = RonaStyle::default();
         st.clip_content = true;
-        st.drop_shadows.push(DropShadow {
-            color: "#ff0000ff".to_string(),
-            offset_x: 0.0,
-            offset_y: 45.0,
-            blur: 2.0,
-            spread: 0.0,
-        });
+        st.shadows.push(ShadowSpec::drop(
+            "#ff0000ff",
+            Vec2::new(0.0, 45.0),
+            2.0,
+            0.0,
+        ));
 
-        let comp_ref = Rona::new(
-            RonaKind::Element,
-            "LInstance",
+        let comp_ref = Rona::new("LInstance",
             RonaBody::ComponentRef {
                 target_id,
                 package_rel_path: None,
@@ -2055,7 +1949,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         )
         .with_style(st);
 
-        let root = Rona::new(RonaKind::Project, "Doc", RonaBody::Empty)
+        let root = Rona::new("Doc", RonaBody::Empty)
             .with_canvas(CanvasSpec {
                 width: 200,
                 height: 200,

@@ -1,4 +1,4 @@
-﻿use crate::components::button::{icon_button, symbol_button, ButtonSize, IconButtonSize};
+use crate::components::button::{icon_button, symbol_button, ButtonSize, IconButtonSize};
 use crate::components::gizmo::draw_selection_gizmo_with_locks;
 use crate::components::icons::Icon;
 use crate::state::{FormaActions, FormaUiState, MediaItemUi};
@@ -97,17 +97,7 @@ fn page_visual_hash(
     ) {
         layer.id.hash(hasher);
         layer.visible.hash(hasher);
-        layer.placement.x.to_bits().hash(hasher);
-        layer.placement.y.to_bits().hash(hasher);
-        layer.placement.scale_x.to_bits().hash(hasher);
-        layer.placement.scale_y.to_bits().hash(hasher);
-        layer.placement.rotation_deg.to_bits().hash(hasher);
-        layer.placement.skew_x.to_bits().hash(hasher);
-        layer.placement.skew_y.to_bits().hash(hasher);
-        layer.placement.anchor_x.to_bits().hash(hasher);
-        layer.placement.anchor_y.to_bits().hash(hasher);
-        layer.placement.width.map(f32::to_bits).hash(hasher);
-        layer.placement.height.map(f32::to_bits).hash(hasher);
+        let _ = serde_json::to_writer(FormaHashWriter(hasher), &layer.placement);
         let _ = serde_json::to_writer(FormaHashWriter(hasher), &layer.body);
         let _ = serde_json::to_writer(FormaHashWriter(hasher), &layer.style);
         if let RonaBody::Image {
@@ -354,7 +344,7 @@ pub fn show_page_strip(
                             .and_then(|page| {
                                 let sel = workspace.selected_layer()?;
                                 let idx = page.children.iter().position(|l| l.id == sel.id)?;
-                                let is_group = sel.kind == rona_core::RonaKind::Group
+                                let is_group = matches!(sel.body, rona_core::RonaBody::Empty)
                                     || !sel.children.is_empty();
                                 let is_clipped = sel
                                     .style
@@ -1128,9 +1118,9 @@ pub fn show(
         let mut ry_off = 0.0_f32;
         let (bw, bh) = if matches!(layer.body, RonaBody::Empty) && !layer.children.is_empty() {
             if let Some((min_x, min_y, max_x, max_y)) = group_local_bounds(layer) {
-                let lcx = (min_x + max_x) * 0.5 * layer.placement.scale_x;
-                let lcy = (min_y + max_y) * 0.5 * layer.placement.scale_y;
-                let (sin_r, cos_r) = layer.placement.rotation_deg.to_radians().sin_cos();
+                let lcx = (min_x + max_x) * 0.5 * layer.placement.scale.x;
+                let lcy = (min_y + max_y) * 0.5 * layer.placement.scale.y;
+                let (sin_r, cos_r) = layer.placement.rotation.to_radians().sin_cos();
                 rx_off = lcx * cos_r - lcy * sin_r;
                 ry_off = lcx * sin_r + lcy * cos_r;
                 ((max_x - min_x).max(16.0), (max_y - min_y).max(16.0))
@@ -1155,8 +1145,8 @@ pub fn show(
                     }
                     rona_render::text::layout::measure_text_doc_bounds(
                         &eval_doc,
-                        layer.placement.width,
-                        layer.placement.height,
+                        layer.placement.width_px(),
+                        layer.placement.height_px(),
                         reg,
                     )
                 })
@@ -1177,22 +1167,22 @@ pub fn show(
             _ => layer_bounds(layer),
             }
         };
-        let lw = (bw * layer.placement.scale_x.abs() * scale_px).max(16.0);
-        let lh = (bh * layer.placement.scale_y.abs() * scale_px).max(16.0);
+        let lw = (bw * layer.placement.scale.x.abs() * scale_px).max(16.0);
+        let lh = (bh * layer.placement.scale.y.abs() * scale_px).max(16.0);
         let lcenter = Pos2::new(
-            canvas_rect.center().x + (layer.placement.x + rx_off) * scale_px,
-            canvas_rect.center().y + (layer.placement.y + ry_off) * scale_px,
+            canvas_rect.center().x + (layer.placement.x_px() + rx_off) * scale_px,
+            canvas_rect.center().y + (layer.placement.y_px() + ry_off) * scale_px,
         );
         let lrect = egui::Rect::from_center_size(lcenter, Vec2::new(lw, lh));
 
         bboxes.push((
             layer.id,
             lrect,
-            layer.placement.x,
-            layer.placement.y,
-            layer.placement.scale_x,
-            layer.placement.scale_y,
-            layer.placement.rotation_deg,
+            layer.placement.x_px(),
+            layer.placement.y_px(),
+            layer.placement.scale.x,
+            layer.placement.scale.y,
+            layer.placement.rotation,
         ));
     }
 
@@ -1627,7 +1617,7 @@ pub fn show(
                         if let Some(pos) = gz.rotate_resp.interact_pointer_pos() {
                             let cur_rot = workspace
                                 .selected_layer()
-                                .map(|l| l.placement.rotation_deg)
+                                .map(|l| l.placement.rotation)
                                 .unwrap_or(0.0);
                             let ang = (pos.y - srect.center().y).atan2(pos.x - srect.center().x);
                             drag = FormaDragState {
@@ -1893,11 +1883,12 @@ pub fn show(
                                 let supports_geom_resize = sel_layer.is_some_and(|l| {
                                     matches!(
                                         l.body,
-                                        RonaBody::Rect { .. }
-                                            | RonaBody::Image { .. }
-                                            | RonaBody::Ellipse { .. }
-                                            | RonaBody::Circle { .. }
-                                            | RonaBody::Polygon { .. }
+                                        RonaBody::Shape(
+                                            rona_core::ShapeGeometry::Rect { .. }
+                                                | rona_core::ShapeGeometry::Ellipse { .. }
+                                                | rona_core::ShapeGeometry::Circle { .. }
+                                                | rona_core::ShapeGeometry::Polygon { .. }
+                                        ) | RonaBody::Image { .. }
                                             | RonaBody::Text(_)
                                     )
                                 });
@@ -1932,7 +1923,7 @@ pub fn show(
                                     actions.move_layer_pos = Some((sid, new_x, new_y));
                                     let sym_tag = if symmetric { " (simetris)" } else { "" };
                                     if axis == 1 {
-                                        let cur_h = sel_layer.and_then(|l| l.placement.height);
+                                        let cur_h = sel_layer.and_then(|l| l.placement.height_px());
                                         let h_arg = if sel_layer
                                             .is_some_and(|l| matches!(l.body, RonaBody::Text(_)))
                                         {
@@ -1950,7 +1941,7 @@ pub fn show(
                                             format!("W: {:.0} px{sym_tag}", new_dim),
                                         ));
                                     } else {
-                                        let cur_w = sel_layer.and_then(|l| l.placement.width);
+                                        let cur_w = sel_layer.and_then(|l| l.placement.width_px());
                                         let w_arg = if sel_layer
                                             .is_some_and(|l| matches!(l.body, RonaBody::Text(_)))
                                         {

@@ -22,9 +22,9 @@ pub(super) fn show(
     clip: &Rona,
     actions: &mut ReelActions,
 ) {
-    let mut in_p = clip.anim.in_presets.first().cloned();
-    let mut out_p = clip.anim.out_presets.first().cloned();
-    let mut loop_p = clip.anim.loop_presets.first().cloned();
+    let mut in_p = clip.anim.presets.enter.first().cloned();
+    let mut out_p = clip.anim.presets.exit.first().cloned();
+    let mut loop_p = clip.anim.presets.active.first().cloned();
     let mut motion_changed = false;
 
     let in_opts = [

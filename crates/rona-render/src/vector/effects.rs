@@ -3,7 +3,7 @@ use crate::gpu::GpuEngine;
 use crate::pipeline::compositing::GpuAccumState;
 use crate::text::layout::draw_gpu_glyph_runs;
 use crate::text::GpuGlyphRun;
-use rona_core::{parse_hex_rgba, BlendMode, DropShadow, FilterEffect, InnerShadow};
+use rona_core::{parse_hex_rgba, BlendMode, FilterEffect, ShadowSpec};
 use vello::kurbo::{Affine, BezPath, Rect, Shape, Stroke};
 use vello::peniko::{Color, Fill, Mix};
 
@@ -11,12 +11,12 @@ pub(crate) fn draw_drop_shadows_for_shape(
     scene: &mut vello::Scene,
     shape: &impl Shape,
     tr: Affine,
-    shadows: &[DropShadow],
+    shadows: &[ShadowSpec],
     corner_radius: f64,
 ) {
-    for sh in shadows {
+    for sh in shadows.iter().filter(|s| !s.inset) {
         if let Some([r, g, b, a]) = parse_hex_rgba(&sh.color) {
-            let sh_tr = tr * Affine::translate((sh.offset_x as f64, sh.offset_y as f64));
+            let sh_tr = tr * Affine::translate((sh.offset.x as f64, sh.offset.y as f64));
             let color = Color::from_rgba8(r, g, b, ((a as f32) * 0.8).round() as u8);
             let spread = sh.spread as f64;
             if sh.blur > 0.5 {
@@ -41,11 +41,11 @@ pub(crate) fn draw_inner_shadows_for_shape(
     scene: &mut vello::Scene,
     shape: &impl Shape,
     tr: Affine,
-    shadows: &[InnerShadow],
+    shadows: &[ShadowSpec],
     bw: f64,
     bh: f64,
 ) {
-    if shadows.is_empty() {
+    if !shadows.iter().any(|s| s.inset) {
         return;
     }
     let outer_pad = bw.max(bh).max(64.0) * 2.0;
@@ -60,11 +60,11 @@ pub(crate) fn draw_inner_shadows_for_shape(
         ring.push(el);
     }
     scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, tr, shape);
-    for sh in shadows {
+    for sh in shadows.iter().filter(|s| s.inset) {
         if let Some([r, g, b, a]) = parse_hex_rgba(&sh.color) {
-            let sh_tr = tr * Affine::translate((sh.offset_x as f64, sh.offset_y as f64));
+            let sh_tr = tr * Affine::translate((sh.offset.x as f64, sh.offset.y as f64));
             let blur = sh.blur.max(0.0);
-            let choke = sh.choke.clamp(0.0, 1.0);
+            let choke = sh.spread.clamp(0.0, 1.0);
             if blur <= 0.5 {
                 let color = Color::from_rgba8(r, g, b, ((a as f32) * 0.85).round() as u8);
                 scene.fill(Fill::EvenOdd, sh_tr, color, None, &ring);
@@ -111,7 +111,7 @@ pub(crate) fn draw_blurred_glyph_shadow(
     scene: &mut vello::Scene,
     runs: &[GpuGlyphRun],
     text_tr: Affine,
-    sh: &DropShadow,
+    sh: &ShadowSpec,
     sh_color: Color,
     engine: &GpuEngine,
     cache: &mut VectorCache,
@@ -121,7 +121,7 @@ pub(crate) fn draw_blurred_glyph_shadow(
     sy_scale: f32,
     gpu_accum: &mut Option<&mut GpuAccumState<'_>>,
 ) {
-    let sh_tr = text_tr * Affine::translate((sh.offset_x as f64, sh.offset_y as f64));
+    let sh_tr = text_tr * Affine::translate((sh.offset.x as f64, sh.offset.y as f64));
     if sh.blur > 0.5 {
         if let Some(ga) = gpu_accum.as_deref_mut() {
             if ga.flush_scene(engine, scene, out_w, out_h).is_ok() {

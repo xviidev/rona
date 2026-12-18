@@ -46,7 +46,7 @@ pub fn handle_frameless_resize(ctx: &egui::Context) {
 /// Panggil SEBELUM widget di dalam bar agar tombol/kontrol di atasnya tetap menerima klik.
 pub fn attach_titlebar_drag(ui: &mut egui::Ui, id: &'static str) {
     let rect = ui.max_rect();
-    let resp = ui.interact(rect, Id::new(id), Sense::click_and_drag());
+    let resp = ui.interact(rect, ui.scope_id().with(id), Sense::click_and_drag());
     if resp.double_clicked() {
         let is_max = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
         ui.ctx()

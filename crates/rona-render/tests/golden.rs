@@ -1,11 +1,12 @@
 use rona_core::{
-    evaluate_rona, AnimProp, Bindable, BlendMode, CanvasSpec, ColorAdjust, DropShadow, EasingKind,
-    FillRule, FilterEffect, GradientStop, InnerShadow, InputDef, InputKind, Keyframe, LayoutAlign,
-    LayoutDirection, LayoutSpec, LineCap, LineJoin, MaskCombineMode, MaskKind, MaskSpec,
-    MotionPreset, MotionPresetKind, Paint, Rona, RonaAnimation, RonaBody, RonaKind, RonaPackage,
-    RonaPlacement, RonaStyle, RonaTiming, SpanActiveStyle, SpanTiming, StrokeAlign, StrokeSpec,
-    TextAlign, TextBackground, TextBackgroundMode, TextDoc, TextSpan, TransitionKind,
-    CURRENT_SCHEMA_VERSION,
+    evaluate_rona, AnimProp, AudioEq, Bindable, BlendMode, CanvasSpec, ColorAdjust, CornerSpec,
+    EasingKind, Edges, FillRule, FilterEffect, GradientStop, InputDef, InputKind, Keyframe,
+    LayoutAlign, LayoutDirection, LayoutJustify, LayoutSpec, Length, LineCap, LineJoin,
+    MaskCombineMode, MaskKind, MaskSpec, MediaFit, MotionPreset, MotionPresetKind, Paint,
+    PositionMode, RepeatSpec, Rona, RonaAnimation, RonaAudio, RonaBody, RonaPackage,
+    RonaPlacement, RonaStyle, RonaTiming, ShadowSpec, ShapeGeometry, SizeSpec, SpanActiveStyle,
+    SpanTiming, StrokeAlign, StrokeSpec, TextAlign, TextBackground, TextBackgroundMode, TextDoc,
+    TextSpan, TransitionKind, Vec2, CURRENT_SCHEMA_VERSION,
 };
 use rona_render::{save_rgba_png, AssetStore, FrameProvider, RenderConfig, RenderContext, TransitionSource};
 use std::sync::Arc;
@@ -150,7 +151,7 @@ fn verify_golden(
 }
 
 fn base_project(name: &str) -> Rona {
-    Rona::new(RonaKind::Project, name, RonaBody::Empty).with_canvas(CanvasSpec {
+    Rona::new(name, RonaBody::Empty).with_canvas(CanvasSpec {
         width: GOLDEN_W,
         height: GOLDEN_H,
         fps: 30,
@@ -160,108 +161,92 @@ fn base_project(name: &str) -> Rona {
 
 #[test]
 fn golden_01_gradients_linear_radial_conic() {
+    let mut linear_style = RonaStyle::default();
+    linear_style.corners = CornerSpec::all(10.0);
+    linear_style.fills.push(Bindable::Static(Paint::LinearGradient {
+        start: [0.0, 0.5],
+        end: [1.0, 0.5],
+        stops: vec![
+            GradientStop {
+                offset: 0.0,
+                color: "#FF3B30FF".to_string(),
+            },
+            GradientStop {
+                offset: 0.5,
+                color: "#FFCC00FF".to_string(),
+            },
+            GradientStop {
+                offset: 1.0,
+                color: "#007AFFFF".to_string(),
+            },
+        ],
+    }));
     let linear_rect = Rona::new(
-        RonaKind::Element,
         "LinearGrad",
-        RonaBody::Rect {
+        RonaBody::Shape(ShapeGeometry::Rect {
             width: 216.0,
             height: 64.0,
-            corner_radius: [10.0; 4],
-            fill: Some(Bindable::Static(Paint::LinearGradient {
-                start: [0.0, 0.5],
-                end: [1.0, 0.5],
-                stops: vec![
-                    GradientStop {
-                        offset: 0.0,
-                        color: "#FF3B30FF".to_string(),
-                    },
-                    GradientStop {
-                        offset: 0.5,
-                        color: "#FFCC00FF".to_string(),
-                    },
-                    GradientStop {
-                        offset: 1.0,
-                        color: "#007AFFFF".to_string(),
-                    },
-                ],
-            })),
-            stroke: None,
-        },
+        }),
     )
-    .with_placement(RonaPlacement {
-        x: 0.0,
-        y: -76.0,
-        ..Default::default()
-    });
+    .with_style(linear_style)
+    .with_placement(RonaPlacement::at(0.0, -76.0));
 
+    let mut radial_style = RonaStyle::default();
+    radial_style.fills.push(Bindable::Static(Paint::RadialGradient {
+        center: [0.4, 0.4],
+        radius: 0.9,
+        focal: None,
+        stops: vec![
+            GradientStop {
+                offset: 0.0,
+                color: "#FFFFFFFF".to_string(),
+            },
+            GradientStop {
+                offset: 0.55,
+                color: "#34C759FF".to_string(),
+            },
+            GradientStop {
+                offset: 1.0,
+                color: "#0A2E1DFF".to_string(),
+            },
+        ],
+    }));
     let radial_circle = Rona::new(
-        RonaKind::Element,
         "RadialGrad",
-        RonaBody::Circle {
-            radius: 44.0,
-            fill: Some(Bindable::Static(Paint::RadialGradient {
-                center: [0.4, 0.4],
-                radius: 0.9,
-                focal: None,
-                stops: vec![
-                    GradientStop {
-                        offset: 0.0,
-                        color: "#FFFFFFFF".to_string(),
-                    },
-                    GradientStop {
-                        offset: 0.55,
-                        color: "#34C759FF".to_string(),
-                    },
-                    GradientStop {
-                        offset: 1.0,
-                        color: "#0A2E1DFF".to_string(),
-                    },
-                ],
-            })),
-            stroke: None,
-        },
+        RonaBody::Shape(ShapeGeometry::Circle { radius: 44.0 }),
     )
-    .with_placement(RonaPlacement {
-        x: -54.0,
-        y: 36.0,
-        ..Default::default()
-    });
+    .with_style(radial_style)
+    .with_placement(RonaPlacement::at(-54.0, 36.0));
 
+    let mut conic_style = RonaStyle::default();
+    conic_style.fills.push(Bindable::Static(Paint::ConicGradient {
+        center: [0.5, 0.5],
+        start_angle_deg: 25.0,
+        stops: vec![
+            GradientStop {
+                offset: 0.0,
+                color: "#AF52DEFF".to_string(),
+            },
+            GradientStop {
+                offset: 0.33,
+                color: "#FF2D55FF".to_string(),
+            },
+            GradientStop {
+                offset: 0.66,
+                color: "#5AC8FAFF".to_string(),
+            },
+            GradientStop {
+                offset: 1.0,
+                color: "#AF52DEFF".to_string(),
+            },
+        ],
+    }));
     let conic_circle = Rona::new(
-        RonaKind::Element,
         "ConicGrad",
-        RonaBody::Circle {
-            radius: 44.0,
-            fill: Some(Bindable::Static(Paint::ConicGradient {
-                center: [0.5, 0.5],
-                start_angle_deg: 25.0,
-                stops: vec![
-                    GradientStop {
-                        offset: 0.0,
-                        color: "#AF52DEFF".to_string(),
-                    },
-                    GradientStop {
-                        offset: 0.33,
-                        color: "#FF2D55FF".to_string(),
-                    },
-                    GradientStop {
-                        offset: 0.66,
-                        color: "#5AC8FAFF".to_string(),
-                    },
-                    GradientStop {
-                        offset: 1.0,
-                        color: "#AF52DEFF".to_string(),
-                    },
-                ],
-            })),
-            stroke: None,
-        },
+        RonaBody::Shape(ShapeGeometry::Circle { radius: 44.0 }),
     )
-    .with_placement(RonaPlacement {
-        x: 54.0,
-        y: 36.0,
-        ..Default::default()
-    });
+    .with_style(conic_style)
+    .with_placement(RonaPlacement::at(54.0, 36.0));
 
     let root = base_project("Gradients")
         .with_child(linear_rect)
@@ -280,80 +265,72 @@ fn golden_01_gradients_linear_radial_conic() {
 
 #[test]
 fn golden_02_shapes_rounded_rect_polygon_path_trim() {
+    let mut rounded_style = RonaStyle::default();
+    rounded_style.corners = CornerSpec {
+        radius: [22.0, 6.0, 22.0, 6.0],
+        smoothing: 0.0,
+    };
+    rounded_style.fills.push(Bindable::Static(Paint::Solid("#2D7FF9FF".to_string())));
+    rounded_style.strokes.push(StrokeSpec {
+        paint: Paint::Solid("#FFFFFFFF".to_string()),
+        width: 3.0,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        miter_limit: 4.0,
+        dash: None,
+        align: StrokeAlign::Center,
+    });
     let rounded = Rona::new(
-        RonaKind::Element,
         "RoundedRect",
-        RonaBody::Rect {
+        RonaBody::Shape(ShapeGeometry::Rect {
             width: 96.0,
             height: 76.0,
-            corner_radius: [22.0, 6.0, 22.0, 6.0],
-            fill: Some(Bindable::Static(Paint::Solid("#2D7FF9FF".to_string()))),
-            stroke: Some(StrokeSpec {
-                paint: Paint::Solid("#FFFFFFFF".to_string()),
-                width: 3.0,
-                line_cap: LineCap::Round,
-                line_join: LineJoin::Round,
-                miter_limit: 4.0,
-                dash_array: Vec::new(),
-                dash_offset: 0.0,
-                align: StrokeAlign::Center,
-            }),
-        },
+        }),
     )
-    .with_placement(RonaPlacement {
-        x: -56.0,
-        y: -48.0,
+    .with_style(rounded_style)
+    .with_placement(RonaPlacement::at(-56.0, -48.0));
+
+    let mut star_style = RonaStyle::default();
+    star_style.fills.push(Bindable::Static(Paint::Solid("#FFB020FF".to_string())));
+    star_style.strokes.push(StrokeSpec {
+        paint: Paint::Solid("#7A3E00FF".to_string()),
+        width: 2.5,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
         ..Default::default()
     });
-
     let star = Rona::new(
-        RonaKind::Element,
         "StarPoly",
-        RonaBody::Polygon {
+        RonaBody::Shape(ShapeGeometry::Polygon {
             sides: 5,
             radius: 44.0,
             inner_radius: Some(20.0),
             corner_rounding: 4.0,
-            fill: Some(Bindable::Static(Paint::Solid("#FFB020FF".to_string()))),
-            stroke: Some(StrokeSpec {
-                paint: Paint::Solid("#7A3E00FF".to_string()),
-                width: 2.5,
-                line_cap: LineCap::Round,
-                line_join: LineJoin::Round,
-                ..Default::default()
-            }),
-        },
+        }),
     )
-    .with_placement(RonaPlacement {
-        x: 56.0,
-        y: -44.0,
+    .with_style(star_style)
+    .with_placement(RonaPlacement::at(56.0, -44.0));
+
+    let mut path_style = RonaStyle::default();
+    path_style.strokes.push(StrokeSpec {
+        paint: Paint::Solid("#00E5A0FF".to_string()),
+        width: 8.0,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
         ..Default::default()
     });
-
     let trimmed_path = Rona::new(
-        RonaKind::Element,
         "TrimmedPath",
-        RonaBody::Path {
+        RonaBody::Shape(ShapeGeometry::Path {
             d: Bindable::Static("M -90 0 C -40 -60, 40 60, 90 0".to_string()),
-            fill: None,
-            stroke: Some(StrokeSpec {
-                paint: Paint::Solid("#00E5A0FF".to_string()),
-                width: 8.0,
-                line_cap: LineCap::Round,
-                line_join: LineJoin::Round,
-                ..Default::default()
-            }),
             trim_start: 0.12,
             trim_end: 0.84,
             trim_offset: 0.0,
             fill_rule: FillRule::NonZero,
-        },
+        }),
     )
-    .with_placement(RonaPlacement {
-        x: 0.0,
-        y: 58.0,
-        ..Default::default()
-    });
+    .with_style(path_style)
+    .with_placement(RonaPlacement::at(0.0, 58.0));
 
     let root = base_project("Shapes")
         .with_child(rounded)
@@ -373,58 +350,44 @@ fn golden_02_shapes_rounded_rect_polygon_path_trim() {
 #[test]
 fn golden_03_shadows_drop_and_inner() {
     let mut drop_style = RonaStyle::default();
-    drop_style.drop_shadows.push(DropShadow {
-        color: "#000000AA".to_string(),
-        offset_x: 8.0,
-        offset_y: 10.0,
-        blur: 14.0,
-        spread: 2.0,
-    });
+    drop_style.corners = CornerSpec::all(16.0);
+    drop_style.fills.push(Bindable::Static(Paint::Solid("#FFFFFFFF".to_string())));
+    drop_style.shadows.push(ShadowSpec::drop(
+        "#000000AA",
+        Vec2::new(8.0, 10.0),
+        14.0,
+        2.0,
+    ));
 
     let drop_card = Rona::new(
-        RonaKind::Element,
         "DropShadowCard",
-        RonaBody::Rect {
+        RonaBody::Shape(ShapeGeometry::Rect {
             width: 88.0,
             height: 112.0,
-            corner_radius: [16.0; 4],
-            fill: Some(Bindable::Static(Paint::Solid("#FFFFFFFF".to_string()))),
-            stroke: None,
-        },
+        }),
     )
     .with_style(drop_style)
-    .with_placement(RonaPlacement {
-        x: -54.0,
-        y: 0.0,
-        ..Default::default()
-    });
+    .with_placement(RonaPlacement::at(-54.0, 0.0));
 
     let mut inner_style = RonaStyle::default();
-    inner_style.inner_shadows.push(InnerShadow {
-        color: "#1B2A4ACC".to_string(),
-        offset_x: 6.0,
-        offset_y: 8.0,
-        blur: 10.0,
-        choke: 0.0,
-    });
+    inner_style.corners = CornerSpec::all(16.0);
+    inner_style.fills.push(Bindable::Static(Paint::Solid("#62B6FFFF".to_string())));
+    inner_style.shadows.push(ShadowSpec::inner(
+        "#1B2A4ACC",
+        Vec2::new(6.0, 8.0),
+        10.0,
+        0.0,
+    ));
 
     let inner_card = Rona::new(
-        RonaKind::Element,
         "InnerShadowCard",
-        RonaBody::Rect {
+        RonaBody::Shape(ShapeGeometry::Rect {
             width: 88.0,
             height: 112.0,
-            corner_radius: [16.0; 4],
-            fill: Some(Bindable::Static(Paint::Solid("#62B6FFFF".to_string()))),
-            stroke: None,
-        },
+        }),
     )
     .with_style(inner_style)
-    .with_placement(RonaPlacement {
-        x: 54.0,
-        y: 0.0,
-        ..Default::default()
-    });
+    .with_placement(RonaPlacement::at(54.0, 0.0));
 
     let root = base_project("Shadows")
         .with_child(drop_card)
@@ -443,9 +406,7 @@ fn golden_03_shadows_drop_and_inner() {
 #[test]
 fn golden_04_text_alignment_and_spacing() {
     let make_text = |name: &str, text: &str, align: TextAlign, spacing: f32, y: f32, color: &str| {
-        Rona::new(
-            RonaKind::Text,
-            name,
+        Rona::new(name,
             RonaBody::Text(TextDoc {
                 spans: vec![TextSpan::plain(text)],
                 font_family: "Default".to_string(),
@@ -464,9 +425,9 @@ fn golden_04_text_alignment_and_spacing() {
             }),
         )
         .with_placement(RonaPlacement {
-            x: 0.0,
-            y,
-            width: Some(210.0),
+            x: Length::Px(0.0),
+            y: Length::Px(y),
+            width: SizeSpec::px(210.0),
             ..Default::default()
         })
     };
@@ -509,9 +470,7 @@ fn golden_04_text_alignment_and_spacing() {
 
 #[test]
 fn golden_05_richtext_multiline_wrap() {
-    let rich = Rona::new(
-        RonaKind::Text,
-        "RichBlock",
+    let rich = Rona::new("RichBlock",
         RonaBody::Text(TextDoc {
             spans: vec![
                 TextSpan {
@@ -550,7 +509,7 @@ fn golden_05_richtext_multiline_wrap() {
         }),
     )
     .with_placement(RonaPlacement {
-        width: Some(196.0),
+        width: SizeSpec::px(196.0),
         ..Default::default()
     });
 
@@ -568,17 +527,16 @@ fn golden_05_richtext_multiline_wrap() {
 #[test]
 fn golden_06_masks_alpha_inverted_luminance_feathered() {
     // 1. Alpha mask (top-left)
+    let mut am_style = RonaStyle::default();
+    am_style.fills.push(Bindable::Static(Paint::Solid("#FFFFFFFF".to_string())));
     let alpha_mask = Rona::new(
-        RonaKind::Element,
         "AlphaMaskCircle",
-        RonaBody::Circle {
-            radius: 30.0,
-            fill: Some(Bindable::Static(Paint::Solid("#FFFFFFFF".to_string()))),
-            stroke: None,
-        },
-    );
+        RonaBody::Shape(ShapeGeometry::Circle { radius: 30.0 }),
+    )
+    .with_style(am_style);
     let alpha_mask_id = alpha_mask.id;
     let mut alpha_style = RonaStyle::default();
+    alpha_style.fills.push(Bindable::Static(Paint::Solid("#FF4D6DFF".to_string())));
     alpha_style.masks.push(MaskSpec {
         mask_node_id: Some(alpha_mask_id),
         kind: MaskKind::Alpha,
@@ -587,36 +545,28 @@ fn golden_06_masks_alpha_inverted_luminance_feathered() {
         keep_mask_visible: false,
     });
     let alpha_target = Rona::new(
-        RonaKind::Element,
         "AlphaTarget",
-        RonaBody::Rect {
+        RonaBody::Shape(ShapeGeometry::Rect {
             width: 84.0,
             height: 84.0,
-            corner_radius: [0.0; 4],
-            fill: Some(Bindable::Static(Paint::Solid("#FF4D6DFF".to_string()))),
-            stroke: None,
-        },
+        }),
     )
     .with_style(alpha_style)
-    .with_placement(RonaPlacement {
-        x: -56.0,
-        y: -52.0,
-        ..Default::default()
-    })
+    .with_placement(RonaPlacement::at(-56.0, -52.0))
     .with_child(alpha_mask);
 
     // 2. InvertedAlpha mask (top-right)
+    let mut im_style = RonaStyle::default();
+    im_style.fills.push(Bindable::Static(Paint::Solid("#FFFFFFFF".to_string())));
     let inv_mask = Rona::new(
-        RonaKind::Element,
         "InvMaskCircle",
-        RonaBody::Circle {
-            radius: 24.0,
-            fill: Some(Bindable::Static(Paint::Solid("#FFFFFFFF".to_string()))),
-            stroke: None,
-        },
-    );
+        RonaBody::Shape(ShapeGeometry::Circle { radius: 24.0 }),
+    )
+    .with_style(im_style);
     let inv_mask_id = inv_mask.id;
     let mut inv_style = RonaStyle::default();
+    inv_style.corners = CornerSpec::all(8.0);
+    inv_style.fills.push(Bindable::Static(Paint::Solid("#4CC9F0FF".to_string())));
     inv_style.masks.push(MaskSpec {
         mask_node_id: Some(inv_mask_id),
         kind: MaskKind::InvertedAlpha,
@@ -625,51 +575,44 @@ fn golden_06_masks_alpha_inverted_luminance_feathered() {
         keep_mask_visible: false,
     });
     let inv_target = Rona::new(
-        RonaKind::Element,
         "InvTarget",
-        RonaBody::Rect {
+        RonaBody::Shape(ShapeGeometry::Rect {
             width: 84.0,
             height: 84.0,
-            corner_radius: [8.0; 4],
-            fill: Some(Bindable::Static(Paint::Solid("#4CC9F0FF".to_string()))),
-            stroke: None,
-        },
+        }),
     )
     .with_style(inv_style)
-    .with_placement(RonaPlacement {
-        x: 56.0,
-        y: -52.0,
-        ..Default::default()
-    })
+    .with_placement(RonaPlacement::at(56.0, -52.0))
     .with_child(inv_mask);
 
     // 3. Luminance + feathered mask (bottom center)
+    let mut lm_style = RonaStyle::default();
+    lm_style.corners = CornerSpec::all(10.0);
+    lm_style.fills.push(Bindable::Static(Paint::LinearGradient {
+        start: [0.0, 0.5],
+        end: [1.0, 0.5],
+        stops: vec![
+            GradientStop {
+                offset: 0.0,
+                color: "#000000FF".to_string(),
+            },
+            GradientStop {
+                offset: 1.0,
+                color: "#FFFFFFFF".to_string(),
+            },
+        ],
+    }));
     let lum_mask = Rona::new(
-        RonaKind::Element,
         "LumMaskGrad",
-        RonaBody::Rect {
+        RonaBody::Shape(ShapeGeometry::Rect {
             width: 150.0,
             height: 60.0,
-            corner_radius: [10.0; 4],
-            fill: Some(Bindable::Static(Paint::LinearGradient {
-                start: [0.0, 0.5],
-                end: [1.0, 0.5],
-                stops: vec![
-                    GradientStop {
-                        offset: 0.0,
-                        color: "#000000FF".to_string(),
-                    },
-                    GradientStop {
-                        offset: 1.0,
-                        color: "#FFFFFFFF".to_string(),
-                    },
-                ],
-            })),
-            stroke: None,
-        },
-    );
+        }),
+    )
+    .with_style(lm_style);
     let lum_mask_id = lum_mask.id;
     let mut lum_style = RonaStyle::default();
+    lum_style.fills.push(Bindable::Static(Paint::Solid("#FFD166FF".to_string())));
     lum_style.masks.push(MaskSpec {
         mask_node_id: Some(lum_mask_id),
         kind: MaskKind::Luminance,
@@ -678,22 +621,14 @@ fn golden_06_masks_alpha_inverted_luminance_feathered() {
         keep_mask_visible: false,
     });
     let lum_target = Rona::new(
-        RonaKind::Element,
         "LumTarget",
-        RonaBody::Rect {
+        RonaBody::Shape(ShapeGeometry::Rect {
             width: 180.0,
             height: 76.0,
-            corner_radius: [0.0; 4],
-            fill: Some(Bindable::Static(Paint::Solid("#FFD166FF".to_string()))),
-            stroke: None,
-        },
+        }),
     )
     .with_style(lum_style)
-    .with_placement(RonaPlacement {
-        x: 0.0,
-        y: 56.0,
-        ..Default::default()
-    })
+    .with_placement(RonaPlacement::at(0.0, 56.0))
     .with_child(lum_mask);
 
     let root = base_project("Masks")
@@ -713,56 +648,34 @@ fn golden_06_masks_alpha_inverted_luminance_feathered() {
 
 #[test]
 fn golden_07_blend_modes_multiply_screen() {
+    let mut base_style = RonaStyle::default();
+    base_style.fills.push(Bindable::Static(Paint::Solid("#FF595EFF".to_string())));
     let base_circle = Rona::new(
-        RonaKind::Element,
         "BaseCircle",
-        RonaBody::Circle {
-            radius: 68.0,
-            fill: Some(Bindable::Static(Paint::Solid("#FF595EFF".to_string()))),
-            stroke: None,
-        },
+        RonaBody::Shape(ShapeGeometry::Circle { radius: 68.0 }),
     )
-    .with_placement(RonaPlacement {
-        x: 0.0,
-        y: -26.0,
-        ..Default::default()
-    });
+    .with_style(base_style)
+    .with_placement(RonaPlacement::at(0.0, -26.0));
 
     let mut mul_style = RonaStyle::default();
     mul_style.blend_mode = BlendMode::Multiply;
+    mul_style.fills.push(Bindable::Static(Paint::Solid("#1982C4FF".to_string())));
     let mul_circle = Rona::new(
-        RonaKind::Element,
         "MultiplyCircle",
-        RonaBody::Circle {
-            radius: 64.0,
-            fill: Some(Bindable::Static(Paint::Solid("#1982C4FF".to_string()))),
-            stroke: None,
-        },
+        RonaBody::Shape(ShapeGeometry::Circle { radius: 64.0 }),
     )
     .with_style(mul_style)
-    .with_placement(RonaPlacement {
-        x: -44.0,
-        y: 34.0,
-        ..Default::default()
-    });
+    .with_placement(RonaPlacement::at(-44.0, 34.0));
 
     let mut scr_style = RonaStyle::default();
     scr_style.blend_mode = BlendMode::Screen;
+    scr_style.fills.push(Bindable::Static(Paint::Solid("#8AC926FF".to_string())));
     let scr_circle = Rona::new(
-        RonaKind::Element,
         "ScreenCircle",
-        RonaBody::Circle {
-            radius: 64.0,
-            fill: Some(Bindable::Static(Paint::Solid("#8AC926FF".to_string()))),
-            stroke: None,
-        },
+        RonaBody::Shape(ShapeGeometry::Circle { radius: 64.0 }),
     )
     .with_style(scr_style)
-    .with_placement(RonaPlacement {
-        x: 44.0,
-        y: 34.0,
-        ..Default::default()
-    });
+    .with_placement(RonaPlacement::at(44.0, 34.0));
 
     let root = base_project("BlendModes")
         .with_child(base_circle)
@@ -782,48 +695,49 @@ fn golden_07_blend_modes_multiply_screen() {
 #[test]
 fn golden_08_filters_blur_glow_adjust() {
     let mut blur_style = RonaStyle::default();
+    blur_style.corners = CornerSpec::all(12.0);
+    blur_style.fills.push(Bindable::Static(Paint::Solid("#3A86FFFF".to_string())));
     blur_style.filters.push(FilterEffect::Blur { radius: 8.0 });
     let blurred = Rona::new(
-        RonaKind::Element,
         "BlurredBox",
-        RonaBody::Rect {
+        RonaBody::Shape(ShapeGeometry::Rect {
             width: 72.0,
             height: 72.0,
-            corner_radius: [12.0; 4],
-            fill: Some(Bindable::Static(Paint::Solid("#3A86FFFF".to_string()))),
-            stroke: None,
-        },
+        }),
     )
     .with_style(blur_style)
-    .with_placement(RonaPlacement {
-        x: -60.0,
-        y: -48.0,
-        ..Default::default()
-    });
+    .with_placement(RonaPlacement::at(-60.0, -48.0));
 
     let mut glow_style = RonaStyle::default();
+    glow_style.fills.push(Bindable::Static(Paint::Solid("#FB5607FF".to_string())));
     glow_style.filters.push(FilterEffect::Glow {
         color: "#FFBE0BFF".to_string(),
         radius: 14.0,
         intensity: 1.2,
     });
     let glowing = Rona::new(
-        RonaKind::Element,
         "GlowingCircle",
-        RonaBody::Circle {
-            radius: 34.0,
-            fill: Some(Bindable::Static(Paint::Solid("#FB5607FF".to_string()))),
-            stroke: None,
-        },
+        RonaBody::Shape(ShapeGeometry::Circle { radius: 34.0 }),
     )
     .with_style(glow_style)
-    .with_placement(RonaPlacement {
-        x: 58.0,
-        y: -48.0,
-        ..Default::default()
-    });
+    .with_placement(RonaPlacement::at(58.0, -48.0));
 
     let mut adj_style = RonaStyle::default();
+    adj_style.corners = CornerSpec::all(12.0);
+    adj_style.fills.push(Bindable::Static(Paint::LinearGradient {
+        start: [0.0, 0.5],
+        end: [1.0, 0.5],
+        stops: vec![
+            GradientStop {
+                offset: 0.0,
+                color: "#336699FF".to_string(),
+            },
+            GradientStop {
+                offset: 1.0,
+                color: "#996633FF".to_string(),
+            },
+        ],
+    }));
     adj_style.set_color_adjust(Some(ColorAdjust {
         exposure: 0.25,
         contrast: 0.35,
@@ -832,35 +746,14 @@ fn golden_08_filters_blur_glow_adjust() {
         ..Default::default()
     }));
     let adjusted = Rona::new(
-        RonaKind::Element,
         "AdjustedBar",
-        RonaBody::Rect {
+        RonaBody::Shape(ShapeGeometry::Rect {
             width: 190.0,
             height: 58.0,
-            corner_radius: [12.0; 4],
-            fill: Some(Bindable::Static(Paint::LinearGradient {
-                start: [0.0, 0.5],
-                end: [1.0, 0.5],
-                stops: vec![
-                    GradientStop {
-                        offset: 0.0,
-                        color: "#336699FF".to_string(),
-                    },
-                    GradientStop {
-                        offset: 1.0,
-                        color: "#996633FF".to_string(),
-                    },
-                ],
-            })),
-            stroke: None,
-        },
+        }),
     )
     .with_style(adj_style)
-    .with_placement(RonaPlacement {
-        x: 0.0,
-        y: 58.0,
-        ..Default::default()
-    });
+    .with_placement(RonaPlacement::at(0.0, 58.0));
 
     let root = base_project("Filters")
         .with_child(blurred)
@@ -928,9 +821,7 @@ fn golden_09_transition_angled_slide_alpha() {
         }
     }
 
-    let tr_node = Rona::new(
-        RonaKind::Transition,
-        "AngledSlide",
+    let tr_node = Rona::new("AngledSlide",
         RonaBody::Transition {
             kind: TransitionKind::Slide,
             duration: 1.0,
@@ -962,38 +853,37 @@ fn golden_09_transition_angled_slide_alpha() {
 
 #[test]
 fn golden_10_component_ref_reveal_wipe() {
+    let mut card_style = RonaStyle::default();
+    card_style.corners = CornerSpec::all(18.0);
+    card_style.fills.push(Bindable::Static(Paint::LinearGradient {
+        start: [0.0, 0.0],
+        end: [1.0, 1.0],
+        stops: vec![
+            GradientStop {
+                offset: 0.0,
+                color: "#7209B7FF".to_string(),
+            },
+            GradientStop {
+                offset: 1.0,
+                color: "#F72585FF".to_string(),
+            },
+        ],
+    }));
+    card_style.strokes.push(StrokeSpec {
+        paint: Paint::Solid("#FFFFFFFF".to_string()),
+        width: 2.0,
+        ..Default::default()
+    });
     let comp_card = Rona::new(
-        RonaKind::Element,
         "BadgeBg",
-        RonaBody::Rect {
+        RonaBody::Shape(ShapeGeometry::Rect {
             width: 184.0,
             height: 88.0,
-            corner_radius: [18.0; 4],
-            fill: Some(Bindable::Static(Paint::LinearGradient {
-                start: [0.0, 0.0],
-                end: [1.0, 1.0],
-                stops: vec![
-                    GradientStop {
-                        offset: 0.0,
-                        color: "#7209B7FF".to_string(),
-                    },
-                    GradientStop {
-                        offset: 1.0,
-                        color: "#F72585FF".to_string(),
-                    },
-                ],
-            })),
-            stroke: Some(StrokeSpec {
-                paint: Paint::Solid("#FFFFFFFF".to_string()),
-                width: 2.0,
-                ..Default::default()
-            }),
-        },
-    );
+        }),
+    )
+    .with_style(card_style);
 
-    let comp_label = Rona::new(
-        RonaKind::Text,
-        "BadgeLabel",
+    let comp_label = Rona::new("BadgeLabel",
         RonaBody::Text(TextDoc {
             spans: vec![TextSpan {
                 text: Bindable::input("title", "RONA".to_string()),
@@ -1010,7 +900,7 @@ fn golden_10_component_ref_reveal_wipe() {
         }),
     );
 
-    let comp_root = Rona::new(RonaKind::Template, "ReusableBadge", RonaBody::Empty)
+    let comp_root = Rona::new("ReusableBadge", RonaBody::Empty)
         .with_canvas(CanvasSpec {
             width: 200,
             height: 100,
@@ -1037,9 +927,7 @@ fn golden_10_component_ref_reveal_wipe() {
         rona_core::serde_json::Value::String("WIPE IN".to_string()),
     );
 
-    let comp_ref = Rona::new(
-        RonaKind::Element,
-        "BadgeInstance",
+    let comp_ref = Rona::new("BadgeInstance",
         RonaBody::ComponentRef {
             target_id: comp_id,
             package_rel_path: None,
@@ -1074,48 +962,48 @@ fn golden_10_component_ref_reveal_wipe() {
 #[test]
 fn golden_11_nested_layout_row_in_column() {
     let chip = |name: &str, color: &str, w: f32, h: f32| {
+        let mut st = RonaStyle::default();
+        st.corners = CornerSpec::all(8.0);
+        st.fills.push(Bindable::Static(Paint::Solid(color.to_string())));
         Rona::new(
-            RonaKind::Element,
             name,
-            RonaBody::Rect {
+            RonaBody::Shape(ShapeGeometry::Rect {
                 width: w,
                 height: h,
-                corner_radius: [8.0; 4],
-                fill: Some(Bindable::Static(Paint::Solid(color.to_string()))),
-                stroke: None,
-            },
+            }),
         )
+        .with_style(st)
     };
 
-    let row_top = Rona::new(RonaKind::Group, "RowTop", RonaBody::Empty)
+    let row_top = Rona::new("RowTop", RonaBody::Empty)
         .with_layout(LayoutSpec {
             direction: LayoutDirection::Row,
             align: LayoutAlign::Center,
-            gap: 10.0,
-            padding: [6.0; 4],
+            gap: Vec2::splat(10.0),
+            padding: Edges::all(6.0),
             ..Default::default()
         })
         .with_child(chip("A1", "#EF476FFF", 52.0, 44.0))
         .with_child(chip("A2", "#FFD166FF", 52.0, 44.0))
         .with_child(chip("A3", "#06D6A0FF", 52.0, 44.0));
 
-    let row_bottom = Rona::new(RonaKind::Group, "RowBottom", RonaBody::Empty)
+    let row_bottom = Rona::new("RowBottom", RonaBody::Empty)
         .with_layout(LayoutSpec {
             direction: LayoutDirection::Row,
             align: LayoutAlign::Center,
-            gap: 12.0,
-            padding: [6.0; 4],
+            gap: Vec2::splat(12.0),
+            padding: Edges::all(6.0),
             ..Default::default()
         })
         .with_child(chip("B1", "#118AB2FF", 82.0, 52.0))
         .with_child(chip("B2", "#9B5DE5FF", 82.0, 52.0));
 
-    let col = Rona::new(RonaKind::Group, "OuterColumn", RonaBody::Empty)
+    let col = Rona::new("OuterColumn", RonaBody::Empty)
         .with_layout(LayoutSpec {
             direction: LayoutDirection::Column,
             align: LayoutAlign::Center,
-            gap: 16.0,
-            padding: [12.0; 4],
+            gap: Vec2::splat(16.0),
+            padding: Edges::all(12.0),
             ..Default::default()
         })
         .with_child(row_top)
@@ -1146,17 +1034,17 @@ fn golden_12_mask_feather_keyframe_animation() {
                 .with_f32(AnimProp::Blur, 20.0),
         );
 
+    let mut mask_style = RonaStyle::default();
+    mask_style.corners = CornerSpec::all(20.0);
+    mask_style.fills.push(Bindable::Static(Paint::Solid("#FFFFFFFF".to_string())));
     let mask_rect = Rona::new(
-        RonaKind::Element,
         "AnimatedFeatherMask",
-        RonaBody::Rect {
+        RonaBody::Shape(ShapeGeometry::Rect {
             width: 132.0,
             height: 132.0,
-            corner_radius: [20.0; 4],
-            fill: Some(Bindable::Static(Paint::Solid("#FFFFFFFF".to_string()))),
-            stroke: None,
-        },
+        }),
     )
+    .with_style(mask_style)
     .with_timing(RonaTiming {
         start: 0.0,
         duration: Some(1.0),
@@ -1166,6 +1054,20 @@ fn golden_12_mask_feather_keyframe_animation() {
     let mask_id = mask_rect.id;
 
     let mut target_style = RonaStyle::default();
+    target_style.fills.push(Bindable::Static(Paint::LinearGradient {
+        start: [0.0, 0.0],
+        end: [1.0, 1.0],
+        stops: vec![
+            GradientStop {
+                offset: 0.0,
+                color: "#00F5D4FF".to_string(),
+            },
+            GradientStop {
+                offset: 1.0,
+                color: "#00BBF9FF".to_string(),
+            },
+        ],
+    }));
     target_style.masks.push(MaskSpec {
         mask_node_id: Some(mask_id),
         kind: MaskKind::Alpha,
@@ -1175,28 +1077,11 @@ fn golden_12_mask_feather_keyframe_animation() {
     });
 
     let target = Rona::new(
-        RonaKind::Element,
         "MaskedTarget",
-        RonaBody::Rect {
+        RonaBody::Shape(ShapeGeometry::Rect {
             width: 220.0,
             height: 220.0,
-            corner_radius: [0.0; 4],
-            fill: Some(Bindable::Static(Paint::LinearGradient {
-                start: [0.0, 0.0],
-                end: [1.0, 1.0],
-                stops: vec![
-                    GradientStop {
-                        offset: 0.0,
-                        color: "#00F5D4FF".to_string(),
-                    },
-                    GradientStop {
-                        offset: 1.0,
-                        color: "#00BBF9FF".to_string(),
-                    },
-                ],
-            })),
-            stroke: None,
-        },
+        }),
     )
     .with_style(target_style)
     .with_timing(RonaTiming {
@@ -1225,6 +1110,25 @@ fn golden_13_chroma_key_and_karaoke_captions() {
 
     // Green-screen foreground card keyed out over a dark studio canvas + Lut3D graded accent
     let mut chroma_style = RonaStyle::default();
+    chroma_style.corners = CornerSpec::all(12.0);
+    chroma_style.fills.push(Bindable::Static(Paint::LinearGradient {
+        start: [0.0, 0.5],
+        end: [1.0, 0.5],
+        stops: vec![
+            GradientStop {
+                offset: 0.0,
+                color: "#00FF00FF".to_string(),
+            },
+            GradientStop {
+                offset: 0.5,
+                color: "#00FF00FF".to_string(),
+            },
+            GradientStop {
+                offset: 1.0,
+                color: "#FF3B30FF".to_string(),
+            },
+        ],
+    }));
     chroma_style.filters.push(FilterEffect::ChromaKey {
         color: "#00FF00FF".to_string(),
         similarity: 0.35,
@@ -1232,65 +1136,30 @@ fn golden_13_chroma_key_and_karaoke_captions() {
         spill: 0.35,
     });
     let chroma_plate = Rona::new(
-        RonaKind::Element,
         "GreenScreenPlate",
-        RonaBody::Rect {
+        RonaBody::Shape(ShapeGeometry::Rect {
             width: 180.0,
             height: 76.0,
-            corner_radius: [12.0; 4],
-            fill: Some(Bindable::Static(Paint::LinearGradient {
-                start: [0.0, 0.5],
-                end: [1.0, 0.5],
-                stops: vec![
-                    GradientStop {
-                        offset: 0.0,
-                        color: "#00FF00FF".to_string(),
-                    },
-                    GradientStop {
-                        offset: 0.5,
-                        color: "#00FF00FF".to_string(),
-                    },
-                    GradientStop {
-                        offset: 1.0,
-                        color: "#FF3B30FF".to_string(),
-                    },
-                ],
-            })),
-            stroke: None,
-        },
+        }),
     )
     .with_style(chroma_style)
-    .with_placement(RonaPlacement {
-        x: 0.0,
-        y: -52.0,
-        ..Default::default()
-    });
+    .with_placement(RonaPlacement::at(0.0, -52.0));
 
     let mut lut_style = RonaStyle::default();
+    lut_style.fills.push(Bindable::Static(Paint::Solid("#4CC9F0FF".to_string())));
     lut_style.filters.push(FilterEffect::Lut3D {
         asset_rel_path: "luts/cinematic_warm.cube".to_string(),
         intensity: 0.75,
     });
     let lut_badge = Rona::new(
-        RonaKind::Element,
         "LutGradedAccent",
-        RonaBody::Circle {
-            radius: 22.0,
-            fill: Some(Bindable::Static(Paint::Solid("#4CC9F0FF".to_string()))),
-            stroke: None,
-        },
+        RonaBody::Shape(ShapeGeometry::Circle { radius: 22.0 }),
     )
     .with_style(lut_style)
-    .with_placement(RonaPlacement {
-        x: 72.0,
-        y: -52.0,
-        ..Default::default()
-    });
+    .with_placement(RonaPlacement::at(72.0, -52.0));
 
     // Narrator karaoke caption with SpanTiming & SpanActiveStyle (active at t = 0.75s)
-    let karaoke = Rona::new(
-        RonaKind::Text,
-        "NarratorKaraoke",
+    let karaoke = Rona::new("NarratorKaraoke",
         RonaBody::Text(TextDoc {
             spans: vec![
                 TextSpan {
@@ -1344,28 +1213,19 @@ fn golden_13_chroma_key_and_karaoke_captions() {
             line_height: 1.3,
             background: Some(TextBackground {
                 paint: Paint::Solid("#00000088".to_string()),
-                padding_x: 10.0,
-                padding_y: 6.0,
+                padding: Vec2::new(10.0, 6.0),
                 corner_radius: 10.0,
                 mode: TextBackgroundMode::Box,
             }),
             ..Default::default()
         }),
     )
-    .with_placement(RonaPlacement {
-        width: Some(220.0),
-        ..Default::default()
-    })
     .with_timing(RonaTiming {
         start: 0.0,
         duration: Some(2.0),
         ..Default::default()
     })
-    .with_placement(RonaPlacement {
-        x: 0.0,
-        y: 54.0,
-        ..Default::default()
-    });
+    .with_placement(RonaPlacement::at(0.0, 54.0));
 
     let root = base_project("ChromaKeyAndKaraoke")
         .with_child(chroma_plate)
@@ -1380,4 +1240,247 @@ fn golden_13_chroma_key_and_karaoke_captions() {
         &[],
         None,
     );
+}
+
+#[test]
+fn golden_14_v2_layout_justify_wrap() {
+    let mut container = Rona::new("FlexWrapRow", RonaBody::Empty)
+        .with_placement(RonaPlacement {
+            position: PositionMode::Absolute,
+            x: Length::Px(0.0),
+            y: Length::Px(0.0),
+            width: SizeSpec::px(180.0),
+            height: SizeSpec::px(180.0),
+            ..Default::default()
+        })
+        .with_layout(
+            LayoutSpec::row(10.0)
+                .with_align(LayoutAlign::Center)
+                .with_justify(LayoutJustify::SpaceBetween)
+                .with_padding(Edges::all(8.0))
+                .with_wrap(true),
+        );
+
+    let colors = ["#EF4444FF", "#F59E0BFF", "#10B981FF", "#3B82F6FF", "#8B5CF6FF"];
+    for (i, hex) in colors.iter().enumerate() {
+        let mut st = RonaStyle::default();
+        st.fills.push(Bindable::Static(Paint::Solid((*hex).to_string())));
+        st.corners = CornerSpec::all(8.0);
+        let box_node = Rona::new(
+            format!("FlexChild_{i}"),
+            RonaBody::Shape(ShapeGeometry::Rect {
+                width: 48.0,
+                height: 48.0,
+            }),
+        )
+        .with_style(st);
+        container.children.push(box_node);
+    }
+
+    let root = base_project("V2LayoutJustifyWrap").with_child(container);
+    verify_golden(
+        "v2_layout_justify_wrap",
+        &root,
+        0.0,
+        Some("#0F172AFF"),
+        &[],
+        None,
+    );
+}
+
+#[test]
+fn golden_15_v2_repeat_grid_columns() {
+    let mut tpl_style = RonaStyle::default();
+    tpl_style.fills.push(Bindable::input(
+        "item.color",
+        Paint::Solid("#38BDF8FF".to_string()),
+    ));
+    tpl_style.corners = CornerSpec::all(10.0);
+    let cell = Rona::new(
+        "GridCell",
+        RonaBody::Shape(ShapeGeometry::Rect {
+            width: 46.0,
+            height: 46.0,
+        }),
+    )
+    .with_style(tpl_style);
+
+    let grid = Rona::new("RepeatGrid", RonaBody::Empty)
+        .with_placement(RonaPlacement::at(-64.0, -32.0))
+        .with_repeat(
+            RepeatSpec::new("cards")
+                .with_step(64.0, 64.0)
+                .with_columns(3),
+        )
+        .with_child(cell);
+
+    let mut root = base_project("V2RepeatGridColumns")
+        .with_input(InputDef {
+            key: "cards".to_string(),
+            label: "Cards".to_string(),
+            kind: InputKind::List {
+                item_fields: Vec::new(),
+            },
+            default_value: rona_core::serde_json::json!([
+                { "color": "#F43F5EFF" },
+                { "color": "#FB923CFF" },
+                { "color": "#FACC15FF" },
+                { "color": "#4ADE80FF" },
+                { "color": "#38BDF8FF" },
+                { "color": "#A78BFAFF" }
+            ]),
+            group: None,
+            description: None,
+        })
+        .with_child(grid);
+    root.timing.duration = Some(2.0);
+
+    verify_golden(
+        "v2_repeat_grid_columns",
+        &root,
+        0.0,
+        Some("#111827FF"),
+        &[],
+        None,
+    );
+}
+
+#[test]
+fn golden_16_v2_length_percent_sizing() {
+    let mut s1 = RonaStyle::default();
+    s1.fills.push(Bindable::Static(Paint::Solid("#EC4899FF".to_string())));
+    s1.corners = CornerSpec::all(12.0);
+    let top_left_pct = Rona::new(
+        "PctBoxA",
+        RonaBody::Shape(ShapeGeometry::Rect {
+            width: 60.0,
+            height: 60.0,
+        }),
+    )
+    .with_style(s1)
+    .with_placement(RonaPlacement {
+        x: Length::Percent(30.0),
+        y: Length::Percent(30.0),
+        width: SizeSpec::percent(25.0),
+        height: SizeSpec::percent(25.0),
+        ..Default::default()
+    });
+
+    let mut s2 = RonaStyle::default();
+    s2.fills.push(Bindable::Static(Paint::Solid("#22D3EEFF".to_string())));
+    let bottom_right_pct = Rona::new(
+        "PctCircleB",
+        RonaBody::Shape(ShapeGeometry::Circle { radius: 32.0 }),
+    )
+    .with_style(s2)
+    .with_placement(RonaPlacement {
+        x: Length::Percent(72.0),
+        y: Length::Percent(70.0),
+        ..Default::default()
+    });
+
+    let root = base_project("V2LengthPercent")
+        .with_child(top_left_pct)
+        .with_child(bottom_right_pct);
+
+    verify_golden(
+        "v2_length_percent_sizing",
+        &root,
+        0.0,
+        Some("#090D16FF"),
+        &[],
+        None,
+    );
+}
+
+#[test]
+fn v2_hierarchical_audio_and_video_mix_items() {
+    let mut bus = Rona::new("MasterBus", RonaBody::Empty).with_audio(RonaAudio {
+        muted: false,
+        volume: 0.5,
+        pan: -0.25,
+        eq: AudioEq {
+            gain_db: -6.0,
+            low_db: 2.0,
+            mid_db: 0.0,
+            high_db: 3.0,
+        },
+        ..Default::default()
+    });
+    let audio_clip = Rona::new(
+        "BGM",
+        RonaBody::Audio {
+            asset_id: None,
+            src: Bindable::Static("bgm.mp3".to_string()),
+            in_point: 0.0,
+            speed: 1.0,
+            loop_media: false,
+        },
+    )
+    .with_audio(RonaAudio {
+        volume: 0.8,
+        pan: 0.5,
+        eq: AudioEq {
+            gain_db: 0.0,
+            low_db: 1.0,
+            mid_db: 0.0,
+            high_db: -1.0,
+        },
+        ..Default::default()
+    })
+    .with_timing(RonaTiming {
+        start: 0.0,
+        duration: Some(4.0),
+        ..Default::default()
+    });
+
+    let video_clip = Rona::new(
+        "TalkingHead",
+        RonaBody::Video {
+            asset_id: None,
+            src: Bindable::Static("voice.mp4".to_string()),
+            width: 1080.0,
+            height: 1920.0,
+            fit: MediaFit::Contain,
+            in_point: 0.0,
+            speed: 1.0,
+            reversed: false,
+            loop_media: false,
+            freeze_frame: None,
+        },
+    )
+    .with_audio(RonaAudio {
+        volume: 1.0,
+        pan: 0.0,
+        ..Default::default()
+    })
+    .with_timing(RonaTiming {
+        start: 0.0,
+        duration: Some(4.0),
+        ..Default::default()
+    });
+
+    bus.children.push(audio_clip);
+    bus.children.push(video_clip);
+
+    let root = base_project("AudioBus").with_child(bus);
+    let plan = evaluate_rona(&root, 1.0, &HashMap::new());
+    assert_eq!(plan.audio_items.len(), 2, "Audio + Video children should both emit AudioMixItem");
+    let bgm = plan
+        .audio_items
+        .iter()
+        .find(|a| a.src == "bgm.mp3")
+        .expect("BGM audio item");
+    assert!((bgm.volume - 0.4).abs() < 1e-4, "expected 0.5 * 0.8 = 0.4, got {}", bgm.volume);
+    assert!((bgm.pan - 0.25).abs() < 1e-4, "expected -0.25 + 0.5 = 0.25, got {}", bgm.pan);
+    assert!((bgm.eq.low_db - 3.0).abs() < 1e-4);
+    assert!((bgm.eq.high_db - 2.0).abs() < 1e-4);
+
+    let vid_audio = plan
+        .audio_items
+        .iter()
+        .find(|a| a.src == "voice.mp4")
+        .expect("Video soundtrack audio item");
+    assert!((vid_audio.volume - 0.5).abs() < 1e-4);
+    assert!((vid_audio.pan - (-0.25)).abs() < 1e-4);
 }

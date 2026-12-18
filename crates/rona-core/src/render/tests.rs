@@ -1,10 +1,12 @@
+    use crate::primitives::{Edges, Length, SizeSpec, Vec2};
+    use crate::{ResolvedShapeGeometry, ShapeGeometry};
     use super::*;
     use crate::{
         apply_easing, eval_keyframes, lerp_hex_color, load_rona, resolve_loop_time, save_rona,
-        Bindable, EasingKind, FillRule, InputDef, InputKind, Keyframe, LayoutSpec, LoopMode,
-        MaskCombineMode, MaskKind, MotionPreset, MotionPresetKind, RepeatSpec, RonaAnimation,
-        RonaPackage, RonaPlacement, RonaStyle, RonaTarget, SpanActiveStyle, SpanTiming, TextDoc,
-        TextSpan,
+        Bindable, EasingKind, InputDef, InputKind, Keyframe, LayoutSpec, LoopMode,
+        MaskCombineMode, MediaFit, MotionPreset, MotionPresetKind, RepeatSpec, RonaAnimation,
+        RonaPackage, RonaPlacement, RonaStyle, RonaTarget, SpanActiveStyle, SpanTiming,
+        TextAlign, TextDoc, TextSpan, TransitionKind, VerticalAlign,
     };
 
     #[test]
@@ -46,9 +48,7 @@
 
     #[test]
     fn evaluate_rona_tree_and_rona_roundtrip() {
-        let text_node = Rona::new(
-            RonaKind::Text,
-            "Judul Utama",
+        let text_node = Rona::new("Judul Utama",
             RonaBody::Text(TextDoc {
                 spans: vec![TextSpan::plain("{{upper(title)}}")],
                 font_family: "Inter".into(),
@@ -67,8 +67,8 @@
             }),
         )
         .with_placement(RonaPlacement {
-            x: 20.0,
-            y: 30.0,
+            x: Length::Px(20.0),
+            y: Length::Px(30.0),
             ..Default::default()
         })
         .with_anim(RonaAnimation::new().with_in_preset(MotionPreset {
@@ -78,9 +78,7 @@
             ..Default::default()
         }));
 
-        let mut audio_node = Rona::new(
-            RonaKind::Audio,
-            "BGM",
+        let mut audio_node = Rona::new("BGM",
             RonaBody::Audio {
                 asset_id: None,
                 src: Bindable::Static("bgm.mp3".into()),
@@ -90,17 +88,17 @@
             },
         );
         audio_node.audio.volume = 0.8;
-        audio_node.audio.fade_in = 1.0;
+        audio_node.audio.fade.in_sec = 1.0;
 
-        let mut root = Rona::new(RonaKind::Template, "Template Teks", RonaBody::Empty)
+        let mut root = Rona::new("Template Teks", RonaBody::Empty)
             .with_timing(RonaTiming {
                 start: 0.0,
                 duration: Some(4.0),
                 ..Default::default()
             })
             .with_placement(RonaPlacement {
-                x: 100.0,
-                y: 200.0,
+                x: Length::Px(100.0),
+                y: Length::Px(200.0),
                 ..Default::default()
             })
             .with_child(text_node)
@@ -157,24 +155,15 @@
     fn parent_clip_color_solo_and_component_overrides_work() {
         use crate::{AnimProp, FillRule};
 
-        let path_child = Rona::new(
-            RonaKind::Element,
-            "Path",
-            RonaBody::Path {
-                d: Bindable::Static("M0 0 L10 10".into()),
-                fill: Some(Bindable::input("color", Paint::Solid("#ffffff".into()))),
-                stroke: Some(StrokeSpec::default()),
-                trim_start: 0.0,
-                trim_end: 1.0,
-                trim_offset: 0.0,
-                fill_rule: FillRule::NonZero,
-            },
+        let mut path_child = Rona::new("Path",
+            RonaBody::Shape(ShapeGeometry::Path { d: Bindable::Static("M0 0 L10 10".into()), trim_start: 0.0, trim_end: 1.0, trim_offset: 0.0, fill_rule: FillRule::NonZero }),
         )
         .with_anim(RonaAnimation {
             keyframes: vec![Keyframe::at(0.0).with_color(AnimProp::Color, "#ff0055")],
             ..Default::default()
         });
-        let parent_layer = Rona::new(RonaKind::Layer, "Reveal", RonaBody::Empty)
+        path_child.style.fills.push(Bindable::Static(Paint::Solid("#00ff00".into())));
+        let parent_layer = Rona::new("Reveal", RonaBody::Empty)
             .with_anim(RonaAnimation {
                 keyframes: vec![
                     Keyframe::at(0.0)
@@ -186,21 +175,11 @@
             })
             .with_child(path_child);
 
-        let muted_sibling = Rona::new(
-            RonaKind::Layer,
-            "NonSolo",
-            RonaBody::Rect {
-                width: 10.0,
-                height: 10.0,
-                corner_radius: [0.0; 4],
-                fill: None,
-                stroke: None,
-            },
+        let muted_sibling = Rona::new("NonSolo",
+            RonaBody::Shape(ShapeGeometry::Rect { width: 10.0, height: 10.0 }),
         );
 
-        let solo_layer = Rona::new(
-            RonaKind::Layer,
-            "Solo",
+        let solo_layer = Rona::new("Solo",
             RonaBody::ComponentRef {
                 target_id: Uuid::new_v4(),
                 package_rel_path: None,
@@ -218,9 +197,7 @@
 
         let parent_solo = parent_layer;
 
-        let rich = Rona::new(
-            RonaKind::Text,
-            "Rich",
+        let rich = Rona::new("Rich",
             RonaBody::Text(TextDoc {
                 spans: vec![TextSpan {
                     text: Bindable::input("label", "Default".into()),
@@ -242,7 +219,7 @@
 
         let mut hidden_sibling = muted_sibling;
         hidden_sibling.visible = false;
-        let root = Rona::new(RonaKind::Project, "Root", RonaBody::Empty)
+        let root = Rona::new("Root", RonaBody::Empty)
             .with_child(parent_solo)
             .with_child(hidden_sibling)
             .with_child(solo_layer)
@@ -264,7 +241,8 @@
         let path_item = plan.items.iter().find(|i| i.name == "Path").unwrap();
         assert!((path_item.transform.clip_left - 0.25).abs() < 1e-5);
         assert!((path_item.transform.clip_right - 0.75).abs() < 1e-5);
-        if let ResolvedNodeBody::Path { fill, .. } = &path_item.body {
+        if let ResolvedNodeBody::Shape(ResolvedShapeGeometry::Path { .. }) = &path_item.body {
+            let fill = path_item.style.primary_fill();
             assert_eq!(fill.as_ref().unwrap().primary_hex(), "#ff0055");
         } else {
             panic!("expected Path");
@@ -301,7 +279,6 @@
         let mut custom_data = HashMap::new();
         custom_data.insert("rows".into(), serde_json::json!(3));
         let custom_node = Rona::new(
-            RonaKind::Custom("chart".into()),
             "Chart",
             RonaBody::Custom {
                 kind: "bar_chart".into(),
@@ -322,35 +299,17 @@
                 .with_keyframe(Keyframe::at(0.0).with_f32(AnimProp::Custom("progress".into()), 0.5)),
         );
 
-        let rect_bound = Rona::new(
-            RonaKind::Element,
-            "BoundRect",
-            RonaBody::Rect {
-                width: 50.0,
-                height: 20.0,
-                corner_radius: [0.0; 4],
-                fill: None,
-                stroke: None,
-            },
+        let rect_bound = Rona::new("BoundRect",
+            RonaBody::Shape(ShapeGeometry::Rect { width: 50.0, height: 20.0 }),
         )
         .with_binding("width", "box_w")
         .with_binding("height", "box_h");
 
-        let box_b = Rona::new(
-            RonaKind::Element,
-            "BoxB",
-            RonaBody::Rect {
-                width: 80.0,
-                height: 40.0,
-                corner_radius: [0.0; 4],
-                fill: None,
-                stroke: None,
-            },
+        let box_b = Rona::new("BoxB",
+            RonaBody::Shape(ShapeGeometry::Rect { width: 80.0, height: 40.0 }),
         );
 
-        let shader = Rona::new(
-            RonaKind::Effect,
-            "Glow",
+        let shader = Rona::new("Glow",
             RonaBody::ShaderEffect {
                 name: "glow".into(),
                 source: crate::node::ShaderSource::default(),
@@ -367,18 +326,18 @@
             ),
         );
 
-        let row_container = Rona::new(RonaKind::Group, "Row", RonaBody::Empty)
+        let row_container = Rona::new("Row", RonaBody::Empty)
             .with_layout(LayoutSpec {
                 direction: LayoutDirection::Row,
                 align: LayoutAlign::Center,
-                gap: 10.0,
-                padding: [5.0, 0.0, 0.0, 10.0],
+                gap: Vec2::splat(10.0),
+                padding: Edges::from_array([5.0, 0.0, 0.0, 10.0]),
                 ..Default::default()
             })
             .with_child(rect_bound)
             .with_child(box_b);
 
-        let root = Rona::new(RonaKind::Project, "Root", RonaBody::Empty)
+        let root = Rona::new("Root", RonaBody::Empty)
             .with_timing(RonaTiming {
                 duration: Some(2.0),
                 ..Default::default()
@@ -402,7 +361,7 @@
 
         let plan = evaluate_rona(&root, 0.25, &params);
 
-        // Stacked in_presets: FadeIn (0.5) * SlideIn (0.75) = 0.375, and SlideIn shifts x > 0
+        // Stacked presets.enter: FadeIn (0.5) * SlideIn (0.75) = 0.375, and SlideIn shifts x > 0
         let chart = plan.items.iter().find(|i| i.name == "Chart").unwrap();
         assert!((chart.opacity - 0.375).abs() < 1e-4);
         assert!(chart.world_x > 10.0);
@@ -418,7 +377,7 @@
         // Centered origin_x = -75.0 -> BoundRect center = -75 + 10 + 25 = -40.0
         let br = plan.items.iter().find(|i| i.name == "BoundRect").unwrap();
         assert!((br.world_x - (-40.0)).abs() < 1e-4);
-        if let ResolvedNodeBody::Rect { width, height, .. } = &br.body {
+        if let ResolvedNodeBody::Shape(ResolvedShapeGeometry::Rect { width, height }) = &br.body {
             assert_eq!(*width, 100.0);
             assert_eq!(*height, 20.0);
         } else {
@@ -444,14 +403,8 @@
     fn canvas_background_and_mask_evaluation_work() {
         use crate::{CanvasSpec, MaskKind, MaskSpec};
 
-        let mask_circle = Rona::new(
-            RonaKind::Element,
-            "MaskShape",
-            RonaBody::Circle {
-                radius: 80.0,
-                fill: Some(Bindable::Static(Paint::Solid("#ffffffff".into()))),
-                stroke: None,
-            },
+        let mask_circle = Rona::new("MaskShape",
+            RonaBody::Shape(ShapeGeometry::Circle { radius: 80.0 }),
         );
         let mask_id = mask_circle.id;
 
@@ -463,16 +416,8 @@
             feather: 8.0,
             keep_mask_visible: false,
         });
-        let mask_rect2 = Rona::new(
-            RonaKind::Element,
-            "MaskShape2",
-            RonaBody::Rect {
-                width: 60.0,
-                height: 60.0,
-                corner_radius: [0.0; 4],
-                fill: Some(Bindable::Static(Paint::Solid("#ffffffff".into()))),
-                stroke: None,
-            },
+        let mask_rect2 = Rona::new("MaskShape2",
+            RonaBody::Shape(ShapeGeometry::Rect { width: 60.0, height: 60.0 }),
         );
         let mask_id2 = mask_rect2.id;
         target_style.masks.push(MaskSpec {
@@ -482,20 +427,12 @@
             feather: 2.0,
             keep_mask_visible: false,
         });
-        let target_rect = Rona::new(
-            RonaKind::Element,
-            "MaskedContent",
-            RonaBody::Rect {
-                width: 200.0,
-                height: 200.0,
-                corner_radius: [0.0; 4],
-                fill: Some(Bindable::Static(Paint::Solid("#ff0055ff".into()))),
-                stroke: None,
-            },
+        let target_rect = Rona::new("MaskedContent",
+            RonaBody::Shape(ShapeGeometry::Rect { width: 200.0, height: 200.0 }),
         )
         .with_style(target_style);
 
-        let root = Rona::new(RonaKind::Project, "MaskProject", RonaBody::Empty)
+        let root = Rona::new("MaskProject", RonaBody::Empty)
             .with_canvas(CanvasSpec {
                 width: 1080,
                 height: 1920,
@@ -547,7 +484,7 @@
             ..Default::default()
         }));
 
-        let node = Rona::new(RonaKind::Clip, "GradedVideo", RonaBody::Empty)
+        let node = Rona::new("GradedVideo", RonaBody::Empty)
             .with_timing(RonaTiming {
                 start: 0.0,
                 duration: Some(2.0),
@@ -579,24 +516,16 @@
 
     #[test]
     fn matrix_2d_transform_and_component_ref_resolver_work() {
-        let mut parent = Rona::new(RonaKind::Group, "RotScaledGroup", RonaBody::Empty);
-        parent.placement.rotation_deg = 90.0;
-        parent.placement.scale_x = 2.0;
-        parent.placement.scale_y = 1.0;
+        let mut parent = Rona::new("RotScaledGroup", RonaBody::Empty);
+        parent.placement.rotation = 90.0;
+        parent.placement.scale.x = 2.0;
+        parent.placement.scale.y = 1.0;
 
-        let mut child = Rona::new(
-            RonaKind::Layer,
-            "ChildRect",
-            RonaBody::Rect {
-                width: 40.0,
-                height: 20.0,
-                fill: None,
-                stroke: None,
-                corner_radius: [0.0; 4],
-            },
+        let mut child = Rona::new("ChildRect",
+            RonaBody::Shape(ShapeGeometry::Rect { width: 40.0, height: 20.0 }),
         );
-        child.placement.x = 10.0;
-        child.placement.y = 0.0;
+        child.placement.x = Length::Px(10.0);
+        child.placement.y = Length::Px(0.0);
         parent.children.push(child);
 
         let plan = evaluate_rona(&parent, 0.0, &HashMap::new());
@@ -610,23 +539,13 @@
         assert!((child_item.world_y - 20.0).abs() < 1e-3, "world_y={}", child_item.world_y);
 
         // Uji evaluate_rona_with_packages untuk ComponentRef
-        let mut pkg_root = Rona::new(RonaKind::Project, "Badge", RonaBody::Empty);
-        pkg_root.children.push(Rona::new(
-            RonaKind::Layer,
-            "InnerText",
-            RonaBody::Rect {
-                width: 100.0,
-                height: 50.0,
-                fill: None,
-                stroke: None,
-                corner_radius: [0.0; 4],
-            },
+        let mut pkg_root = Rona::new("Badge", RonaBody::Empty);
+        pkg_root.children.push(Rona::new("InnerText",
+            RonaBody::Shape(ShapeGeometry::Rect { width: 100.0, height: 50.0 }),
         ));
         let pkg = crate::RonaPackage::new(pkg_root);
         let pkg_id = pkg.manifest.id;
-        let host = Rona::new(
-            RonaKind::Layer,
-            "HostRef",
+        let host = Rona::new("HostRef",
             RonaBody::ComponentRef {
                 target_id: pkg_id,
                 package_rel_path: None,
@@ -646,58 +565,34 @@
     fn test_nested_layout_row_in_column() {
         use crate::LayoutSpec;
 
-        let row_a = Rona::new(
-            RonaKind::Element,
-            "RowA",
-            RonaBody::Rect {
-                width: 40.0,
-                height: 20.0,
-                corner_radius: [0.0; 4],
-                fill: None,
-                stroke: None,
-            },
+        let row_a = Rona::new("RowA",
+            RonaBody::Shape(ShapeGeometry::Rect { width: 40.0, height: 20.0 }),
         );
-        let row_b = Rona::new(
-            RonaKind::Element,
-            "RowB",
-            RonaBody::Rect {
-                width: 60.0,
-                height: 30.0,
-                corner_radius: [0.0; 4],
-                fill: None,
-                stroke: None,
-            },
+        let row_b = Rona::new("RowB",
+            RonaBody::Shape(ShapeGeometry::Rect { width: 60.0, height: 30.0 }),
         );
         // Row content size: w = 10 + 40 + 10 + 60 + 15 = 135, h = 5 + 30 + 5 = 40
-        let row = Rona::new(RonaKind::Group, "InnerRow", RonaBody::Empty)
+        let row = Rona::new("InnerRow", RonaBody::Empty)
             .with_layout(LayoutSpec {
                 direction: LayoutDirection::Row,
                 align: LayoutAlign::Center,
-                gap: 10.0,
-                padding: [5.0, 15.0, 5.0, 10.0],
+                gap: Vec2::splat(10.0),
+                padding: Edges::from_array([5.0, 15.0, 5.0, 10.0]),
                 ..Default::default()
             })
             .with_child(row_a)
             .with_child(row_b);
 
-        let footer = Rona::new(
-            RonaKind::Element,
-            "ColFooter",
-            RonaBody::Rect {
-                width: 100.0,
-                height: 50.0,
-                corner_radius: [0.0; 4],
-                fill: None,
-                stroke: None,
-            },
+        let footer = Rona::new("ColFooter",
+            RonaBody::Shape(ShapeGeometry::Rect { width: 100.0, height: 50.0 }),
         );
         // Column content size: w = 8 + max(135, 100) + 12 = 155, h = 10 + 40 + 20 + 50 + 14 = 134
-        let col = Rona::new(RonaKind::Group, "OuterCol", RonaBody::Empty)
+        let col = Rona::new("OuterCol", RonaBody::Empty)
             .with_layout(LayoutSpec {
                 direction: LayoutDirection::Column,
                 align: LayoutAlign::Center,
-                gap: 20.0,
-                padding: [10.0, 12.0, 14.0, 8.0],
+                gap: Vec2::splat(20.0),
+                padding: Edges::from_array([10.0, 12.0, 14.0, 8.0]),
                 ..Default::default()
             })
             .with_child(row)
@@ -733,24 +628,14 @@
         assert!((footer_top - row_bottom - 20.0).abs() < 1e-4);
 
         // Verify estimated bounds for Text, RichText, and Line
-        let line_node = Rona::new(
-            RonaKind::Element,
-            "Divider",
-            RonaBody::Line {
-                x1: -60.0,
-                y1: 5.0,
-                x2: 60.0,
-                y2: 15.0,
-                stroke: StrokeSpec::default(),
-            },
+        let line_node = Rona::new("Divider",
+            RonaBody::Shape(ShapeGeometry::Line { from: Vec2::new(-60.0, 5.0), to: Vec2::new(60.0, 15.0) }),
         );
         let (lw, lh) = node_layout_size(&line_node);
         assert!((lw - 120.0).abs() < 1e-4);
         assert!((lh - 10.0).abs() < 1e-4);
 
-        let text_node = Rona::new(
-            RonaKind::Text,
-            "Label",
+        let text_node = Rona::new("Label",
             RonaBody::Text(TextDoc {
                 spans: vec![TextSpan::plain("Hello\nWorld")],
                 font_size: 20.0,
@@ -763,9 +648,7 @@
         assert!(tw > 0.0, "text width should be positive: {tw}");
         assert!((th - 48.0).abs() < 1e-4, "two lines at 20*1.2 = 48.0, got {th}");
 
-        let rich_node = Rona::new(
-            RonaKind::Text,
-            "RichLabel",
+        let rich_node = Rona::new("RichLabel",
             RonaBody::Text(TextDoc {
                 spans: vec![TextSpan {
                     text: Bindable::Static("Rona Engine".into()),
@@ -779,7 +662,7 @@
             }),
         )
         .with_placement(crate::RonaPlacement {
-            width: Some(120.0),
+            width: SizeSpec::px(120.0),
             ..Default::default()
         });
         let (rw, rh) = node_layout_size(&rich_node);
@@ -825,14 +708,8 @@
     fn test_mask_blur_keyframe_animates_to_zero() {
         use crate::{AnimProp, MaskKind, MaskSpec};
 
-        let mask_node = Rona::new(
-            RonaKind::Element,
-            "AnimatedMask",
-            RonaBody::Circle {
-                radius: 50.0,
-                fill: Some(Bindable::Static(Paint::Solid("#ffffffff".into()))),
-                stroke: None,
-            },
+        let mask_node = Rona::new("AnimatedMask",
+            RonaBody::Shape(ShapeGeometry::Circle { radius: 50.0 }),
         )
         .with_timing(RonaTiming {
             start: 0.0,
@@ -856,16 +733,8 @@
             keep_mask_visible: false,
         });
 
-        let target = Rona::new(
-            RonaKind::Element,
-            "MaskedTarget",
-            RonaBody::Rect {
-                width: 200.0,
-                height: 200.0,
-                corner_radius: [0.0; 4],
-                fill: Some(Bindable::Static(Paint::Solid("#ff0055ff".into()))),
-                stroke: None,
-            },
+        let target = Rona::new("MaskedTarget",
+            RonaBody::Shape(ShapeGeometry::Rect { width: 200.0, height: 200.0 }),
         )
         .with_timing(RonaTiming {
             start: 0.0,
@@ -874,7 +743,7 @@
         })
         .with_style(target_style);
 
-        let root = Rona::new(RonaKind::Project, "MaskBlurProject", RonaBody::Empty)
+        let root = Rona::new("MaskBlurProject", RonaBody::Empty)
             .with_timing(RonaTiming {
                 start: 0.0,
                 duration: Some(2.0),
@@ -910,36 +779,14 @@
     fn test_clone_with_new_ids_remaps_masks_and_transitions() {
         use crate::{MaskKind, MaskSpec};
 
-        let clip_a = Rona::new(
-            RonaKind::Clip,
-            "ClipA",
-            RonaBody::Rect {
-                width: 100.0,
-                height: 100.0,
-                corner_radius: [0.0; 4],
-                fill: None,
-                stroke: None,
-            },
+        let clip_a = Rona::new("ClipA",
+            RonaBody::Shape(ShapeGeometry::Rect { width: 100.0, height: 100.0 }),
         );
-        let clip_b = Rona::new(
-            RonaKind::Clip,
-            "ClipB",
-            RonaBody::Rect {
-                width: 100.0,
-                height: 100.0,
-                corner_radius: [0.0; 4],
-                fill: None,
-                stroke: None,
-            },
+        let clip_b = Rona::new("ClipB",
+            RonaBody::Shape(ShapeGeometry::Rect { width: 100.0, height: 100.0 }),
         );
-        let mask_node = Rona::new(
-            RonaKind::Element,
-            "MaskNode",
-            RonaBody::Circle {
-                radius: 40.0,
-                fill: None,
-                stroke: None,
-            },
+        let mask_node = Rona::new("MaskNode",
+            RonaBody::Shape(ShapeGeometry::Circle { radius: 40.0 }),
         );
 
         let orig_a_id = clip_a.id;
@@ -954,12 +801,10 @@
             feather: 4.0,
             keep_mask_visible: false,
         });
-        let masked_layer = Rona::new(RonaKind::Layer, "MaskedLayer", RonaBody::Empty)
+        let masked_layer = Rona::new("MaskedLayer", RonaBody::Empty)
             .with_style(masked_style);
 
-        let transition = Rona::new(
-            RonaKind::Transition,
-            "Crossfade",
+        let transition = Rona::new("Crossfade",
             RonaBody::Transition {
                 kind: TransitionKind::Crossfade,
                 duration: 0.5,
@@ -972,7 +817,7 @@
             },
         );
 
-        let root = Rona::new(RonaKind::Project, "Timeline", RonaBody::Empty)
+        let root = Rona::new("Timeline", RonaBody::Empty)
             .with_child(clip_a)
             .with_child(clip_b)
             .with_child(mask_node)
@@ -1050,7 +895,7 @@
             ..Default::default()
         };
 
-        let node = Rona::new(RonaKind::Clip, "Karaoke", RonaBody::Text(doc)).with_timing(
+        let node = Rona::new("Karaoke", RonaBody::Text(doc)).with_timing(
             RonaTiming {
                 start: 0.0,
                 duration: Some(3.0),
@@ -1123,9 +968,7 @@
 
     #[test]
     fn test_rich_text_input_markup_expansion() {
-        let mut root = Rona::new(
-            RonaKind::Element,
-            "RichCard",
+        let mut root = Rona::new("RichCard",
             RonaBody::Text(TextDoc {
                 spans: vec![TextSpan {
                     text: crate::Bindable::input("headline", "Default".to_string()),
@@ -1187,20 +1030,12 @@
 
     #[test]
     fn test_visible_boolean_binding() {
-        let badge = Rona::new(
-            RonaKind::Element,
-            "Badge",
-            RonaBody::Rect {
-                width: 120.0,
-                height: 40.0,
-                corner_radius: [8.0; 4],
-                fill: Some(Bindable::Static(Paint::Solid("#FFAA00".into()))),
-                stroke: None,
-            },
+        let badge = Rona::new("Badge",
+            RonaBody::Shape(ShapeGeometry::Rect { width: 120.0, height: 40.0 }),
         )
         .with_binding("visible", "show_badge");
 
-        let root = Rona::new(RonaKind::Template, "Card", RonaBody::Empty)
+        let root = Rona::new("Card", RonaBody::Empty)
             .with_input(InputDef {
                 key: "show_badge".into(),
                 label: "Tampilkan Badge".into(),
@@ -1224,12 +1059,10 @@
 
     #[test]
     fn test_evaluate_batch_templates() {
-        let name_node = Rona::new(
-            RonaKind::Text,
-            "RecipientName",
+        let name_node = Rona::new("RecipientName",
             RonaBody::Text(TextDoc::plain("{{title(nama)}} - {{upper(peran)}}")),
         );
-        let root = Rona::new(RonaKind::Template, "Sertifikat", RonaBody::Empty)
+        let root = Rona::new("Sertifikat", RonaBody::Empty)
             .with_child(name_node);
 
         let rows: Vec<HashMap<String, Value>> = vec![
@@ -1270,9 +1103,7 @@
 
     #[test]
     fn test_text_overflow_shrink_to_fit_via_placement_width() {
-        let shrink_node = Rona::new(
-            RonaKind::Text,
-            "Title",
+        let shrink_node = Rona::new("Title",
             RonaBody::Text(crate::TextDoc {
                 spans: vec![crate::TextSpan::plain(
                     "Judul Sangat Panjang Untuk Template Forma",
@@ -1284,7 +1115,7 @@
             }),
         )
         .with_placement(crate::RonaPlacement {
-            width: Some(240.0),
+            width: SizeSpec::px(240.0),
             ..Default::default()
         });
         let (sw, sh) = node_layout_size(&shrink_node);
@@ -1295,20 +1126,17 @@
     #[test]
     fn test_image_asset_input_uuid_resolution() {
         let chosen_id = Uuid::new_v4();
-        let img = Rona::new(
-            RonaKind::Layer,
-            "PhotoSlot",
+        let img = Rona::new("PhotoSlot",
             RonaBody::Image {
                 asset_id: None,
                 src: crate::Bindable::input("photo", String::new()),
                 width: 400.0,
                 height: 300.0,
                 fit: MediaFit::Cover,
-                focal_point: [0.5, 0.5],
-                corner_radius: [0.0; 4],
+                focal: Vec2::HALF,
             },
         );
-        let root = Rona::new(RonaKind::Page, "Page", RonaBody::Empty).with_child(img);
+        let root = Rona::new("Page", RonaBody::Empty).with_child(img);
         let mut inputs = HashMap::new();
         inputs.insert("photo".to_string(), Value::String(chosen_id.to_string()));
         let plan = evaluate_rona(&root, 0.0, &inputs);
@@ -1328,9 +1156,7 @@
 
     #[test]
     fn test_rich_text_markup_in_template_placeholder_and_static_doc() {
-        let node = Rona::new(
-            RonaKind::Text,
-            "RichTitle",
+        let node = Rona::new("RichTitle",
             RonaBody::Text(crate::TextDoc {
                 spans: vec![crate::TextSpan::plain(
                     r##"Halo {{bold("Dunia")}} {{text_color("Rona", "#f5b33d")}} 2 * 3 = 6"##,
@@ -1340,7 +1166,7 @@
                 ..Default::default()
             }),
         );
-        let page = Rona::new(RonaKind::Page, "Page", RonaBody::Empty).with_child(node);
+        let page = Rona::new("Page", RonaBody::Empty).with_child(node);
         let plan = evaluate_rona(&page, 0.0, &HashMap::new());
         let item = plan
             .items
@@ -1383,9 +1209,7 @@
         assert!(s3.iter().any(|sp| sp.text.fallback().contains("*bintang*") && !sp.italic));
 
         // InputKind::Text must NOT parse rich text markup even if value contains **bold**
-        let node = Rona::new(
-            RonaKind::Text,
-            "PlainTitle",
+        let node = Rona::new("PlainTitle",
             RonaBody::Text(crate::TextDoc {
                 spans: vec![crate::TextSpan::plain("{{title}}")],
                 font_size: 40.0,
@@ -1393,7 +1217,7 @@
                 ..Default::default()
             }),
         );
-        let page = Rona::new(RonaKind::Page, "Page", RonaBody::Empty).with_child(node);
+        let page = Rona::new("Page", RonaBody::Empty).with_child(node);
         let extra_defs = vec![InputDef {
             key: "title".to_string(),
             label: "Judul".to_string(),
@@ -1415,24 +1239,21 @@
 
     #[test]
     fn test_repeat_spec_and_bindable_background() {
-        let rep_group = Rona::new(RonaKind::Group, "Rows", RonaBody::Empty)
+        let rep_group = Rona::new("Rows", RonaBody::Empty)
             .with_repeat(crate::RepeatSpec {
                 input_key: "items".into(),
                 limit: 3,
-                step_x: 0.0,
-                step_y: 100.0,
+                step: Vec2::new(0.0, 100.0),
                 ..Default::default()
             })
-            .with_child(Rona::new(
-                RonaKind::Text,
-                "RowLabel",
+            .with_child(Rona::new("RowLabel",
                 RonaBody::Text(crate::TextDoc {
                     spans: vec![crate::TextSpan::plain("{{item.name}}")],
                     ..Default::default()
                 }),
             ));
 
-        let page = Rona::new(RonaKind::Page, "Page", RonaBody::Empty)
+        let page = Rona::new("Page", RonaBody::Empty)
             .with_canvas(crate::CanvasSpec {
                 width: 1080,
                 height: 1350,
@@ -1552,8 +1373,7 @@
             .with_audio(crate::RonaAudio {
                 muted: false,
                 volume: 0.5,
-                fade_in: 2.0,
-                fade_out: 0.0,
+                fade: crate::AudioFade::new(2.0, 0.0),
                 pan: -0.25,
                 eq: crate::AudioEq {
                     gain_db: 3.0,
@@ -1563,7 +1383,7 @@
                 },
             });
 
-        let mut voice = Rona::from_body(
+        let mut voice = Rona::new(
             "Narator",
             RonaBody::Audio {
                 asset_id: None,
@@ -1577,7 +1397,7 @@
         voice.audio.pan = 0.5;
         voice.audio.eq.low_db = 1.5;
 
-        let mut vid = Rona::from_body(
+        let mut vid = Rona::new(
             "Broll",
             RonaBody::Video {
                 asset_id: None,
@@ -1594,7 +1414,7 @@
         );
         vid.audio.volume = 0.6;
 
-        let frozen_vid = Rona::from_body(
+        let frozen_vid = Rona::new(
             "StillFrame",
             RonaBody::Video {
                 asset_id: None,
@@ -1636,23 +1456,17 @@
     #[test]
     fn layout_justify_wrap_repeat_grid_and_height_ratio() {
         let make_chip = |name: &str, w: f32, h: f32| {
-            Rona::from_body(
+            Rona::new(
                 name,
-                RonaBody::Rect {
-                    width: w,
-                    height: h,
-                    corner_radius: [0.0; 4],
-                    fill: None,
-                    stroke: None,
-                },
+                RonaBody::Shape(ShapeGeometry::Rect { width: w, height: h }),
             )
         };
 
         // 1. SpaceBetween row inside 300px wide container with two 50px chips -> centers at -125 and +125
         let nav = Rona::group("Nav")
             .with_placement(RonaPlacement {
-                width: Some(300.0),
-                height: Some(40.0),
+                width: SizeSpec::px(300.0),
+                height: SizeSpec::px(40.0),
                 ..Default::default()
             })
             .with_layout(
@@ -1666,7 +1480,7 @@
         // 2. Flex-wrap row: max width 130px, three 50px chips with gap 10 -> line 1 has 2 chips, line 2 has 1 chip
         let wrapped = Rona::group("Wrapped")
             .with_placement(RonaPlacement {
-                width: Some(130.0),
+                width: SizeSpec::px(130.0),
                 ..Default::default()
             })
             .with_layout(LayoutSpec::row(10.0).with_wrap(true))
@@ -1680,7 +1494,7 @@
         // 3. Repeat grid (`columns: 2`) with primitive array `["Alpha", "Beta", "Gamma"]`
         let grid = Rona::group("BadgeGrid")
             .with_repeat(RepeatSpec::new("tags").with_step(120.0, 60.0).with_columns(2))
-            .with_child(Rona::from_body(
+            .with_child(Rona::new(
                 "BadgeText",
                 RonaBody::Text(TextDoc {
                     spans: vec![TextSpan::plain("{{item_index0}}:{{item}}/{{item_count}}")],
@@ -1689,19 +1503,13 @@
             ));
 
         // 4. Symmetric width_ratio + height_ratio on Rect inside 1000x500 canvas
-        let responsive_rect = Rona::from_body(
+        let responsive_rect = Rona::new(
             "Responsive",
-            RonaBody::Rect {
-                width: 10.0,
-                height: 10.0,
-                corner_radius: [0.0; 4],
-                fill: None,
-                stroke: None,
-            },
+            RonaBody::Shape(ShapeGeometry::Rect { width: 10.0, height: 10.0 }),
         )
         .with_placement(RonaPlacement {
-            width_ratio: Some(0.4),
-            height_ratio: Some(0.5),
+            width: SizeSpec::percent(40.0),
+            height: SizeSpec::percent(50.0),
             ..Default::default()
         });
 
@@ -1733,10 +1541,93 @@
         }
 
         let resp = plan.items.iter().find(|i| i.name == "Responsive").unwrap();
-        if let ResolvedNodeBody::Rect { width, height, .. } = resp.body {
+        if let ResolvedNodeBody::Shape(ResolvedShapeGeometry::Rect { width, height }) = resp.body {
             assert!((width - 400.0).abs() < 1e-4);
             assert!((height - 250.0).abs() < 1e-4);
         } else {
             panic!("expected Rect");
         }
+    }
+
+    #[test]
+    fn v2_geometry_world_bounds_hit_test_and_selection_bounds() {
+        let mut root = Rona::canvas_root("GeoTest", 1000, 1000, 30);
+        let mut rect = crate::helpers::new_rect_layer("Card", 200.0, 100.0, "#4F46E5", 12.0);
+        rect.placement.x = Length::Px(100.0);
+        rect.placement.y = Length::Px(50.0);
+        rect.placement.z = 1;
+        let rect_id = rect.id;
+
+        let mut circle = crate::helpers::new_circle_layer("Dot", 80.0, "#10B981");
+        circle.placement.x = Length::Px(100.0);
+        circle.placement.y = Length::Px(50.0);
+        circle.placement.z = 5;
+        let circle_id = circle.id;
+
+        root.children.push(rect);
+        root.children.push(circle);
+
+        let plan = evaluate_rona(&root, 0.0, &HashMap::new());
+        assert_eq!(plan.items.len(), 3);
+
+        // Topmost hit at (100, 50) should be the circle (z = 5 > z = 1)
+        let top = plan.hit_test(100.0, 50.0).expect("should hit topmost item");
+        assert_eq!(top.node_id, circle_id);
+
+        // Both items overlap at (100, 50)
+        let all = plan.hit_test_all(100.0, 50.0);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].node_id, circle_id);
+        assert_eq!(all[1].node_id, rect_id);
+
+        // Hit outside circle (radius 40) but inside rect (half-width 100) at (180, 50)
+        let edge = plan.hit_test(180.0, 50.0).expect("should hit rect edge");
+        assert_eq!(edge.node_id, rect_id);
+
+        // Miss far outside
+        assert!(plan.hit_test(900.0, 900.0).is_none());
+
+        // Selection bounds for both items equals rect's 200x100 centered at (100, 50)
+        let sel = plan.selection_bounds(&[rect_id, circle_id]).expect("selection bounds");
+        assert!((sel.min_x - 0.0).abs() < 1e-3);
+        assert!((sel.max_x - 200.0).abs() < 1e-3);
+        assert!((sel.min_y - 0.0).abs() < 1e-3);
+        assert!((sel.max_y - 100.0).abs() < 1e-3);
+
+        // RenderPlan JSON serialization roundtrip (for headless/FFI/WASM bridges)
+        let json = serde_json::to_string(&plan).expect("serialize RenderPlan");
+        let back: RenderPlan = serde_json::from_str(&json).expect("deserialize RenderPlan");
+        assert_eq!(back.items.len(), 3);
+        assert_eq!(back.items[0].node_id, plan.items[0].node_id);
+    }
+
+    #[test]
+    fn v2_placement_and_style_json_schema_is_clean_and_orthogonal() {
+        let mut node = crate::helpers::new_rect_layer("CleanBox", 300.0, 150.0, "#18181B", 16.0);
+        node.role = Some("card".to_string());
+        node.placement.x = Length::Px(40.0);
+        node.placement.y = Length::Percent(25.0);
+        node.placement.z = 3;
+        node.placement.width = SizeSpec::px(300.0)
+            .with_min(Length::Px(120.0))
+            .with_max(Length::Px(600.0));
+        node.placement.scale = Vec2::new(1.5, 1.5);
+        node.placement.skew = Vec2::new(4.0, 0.0);
+        node.style.corners.smoothing = 0.6;
+        node.style.shadows.push(crate::ShadowSpec::drop("#00000044", Vec2::new(0.0, 8.0), 20.0, 0.0));
+
+        let val = serde_json::to_value(&node).expect("serialize v2 node");
+        assert_eq!(val["role"], "card");
+        assert!(val.get("kind").is_none());
+        assert_eq!(val["placement"]["z"], 3);
+        assert_eq!(val["placement"]["scale"]["x"], 1.5);
+        assert_eq!(val["placement"]["skew"]["x"], 4.0);
+        assert_eq!(val["placement"]["width"]["min"]["px"], 120.0);
+        assert_eq!(val["placement"]["width"]["max"]["px"], 600.0);
+        assert!((val["style"]["corners"]["smoothing"].as_f64().unwrap() - 0.6).abs() < 1e-5);
+        assert_eq!(val["style"]["shadows"][0]["offset"]["y"], 8.0);
+        assert_eq!(val["body"]["type"], "shape");
+        assert_eq!(val["body"]["shape"], "rect");
+        assert!(val["body"].get("fill").is_none());
+        assert!(val["body"].get("stroke").is_none());
     }

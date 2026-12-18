@@ -255,7 +255,7 @@ pub fn delete_user_template(path: &Path) -> Result<(), std::io::Error> {
 mod tests {
     use super::*;
     use rona_core::{
-        ColorAdjust, Paint, RonaBody, RonaKind, SpanActiveStyle, TextDoc, TextSpan,
+        ColorAdjust, Paint, RonaBody, SpanActiveStyle, TextDoc, TextSpan,
     };
 
     #[test]
@@ -269,9 +269,7 @@ mod tests {
             scale: Some(1.18),
             ..Default::default()
         });
-        let sub_clip = Rona::new(
-            RonaKind::Clip,
-            "Karaoke Neon",
+        let sub_clip = Rona::new("Karaoke Neon",
             RonaBody::Text(TextDoc {
                 spans: vec![sub_span],
                 ..Default::default()
@@ -283,7 +281,7 @@ mod tests {
         assert!(saved_sub.path.exists());
 
         // 2. Adjustment template dengan ColorAdjust
-        let mut adj_clip = Rona::new(RonaKind::Clip, "Teal Orange", RonaBody::Adjustment);
+        let mut adj_clip = Rona::new("Teal Orange", RonaBody::Adjustment);
         adj_clip.style.set_color_adjust(Some(ColorAdjust {
             contrast: 1.25,
             temperature: 0.2,

@@ -5,18 +5,21 @@ use crate::components::panel::panel_title;
 use crate::state::FormaActions;
 use crate::theme;
 use egui::{RichText, Vec2};
-use rona_core::{Rona, RonaBody};
+use rona_core::{Rona, RonaBody, ShapeGeometry};
 use rona_forma::layer_bounds;
 
 fn layer_kind_label(layer: &Rona) -> &'static str {
     match &layer.body {
         RonaBody::Text(_) => "Teks",
         RonaBody::Image { .. } => "Gambar",
-        RonaBody::Rect { .. } => "Persegi",
-        RonaBody::Circle { .. } => "Lingkaran",
-        RonaBody::Ellipse { .. } => "Elips",
-        RonaBody::Polygon { .. } => "Poligon",
-        RonaBody::Path { .. } => "Path Vektor",
+        RonaBody::Shape(s) => match s {
+            ShapeGeometry::Rect { .. } => "Persegi",
+            ShapeGeometry::Circle { .. } => "Lingkaran",
+            ShapeGeometry::Ellipse { .. } => "Elips",
+            ShapeGeometry::Polygon { .. } => "Poligon",
+            ShapeGeometry::Line { .. } => "Garis",
+            ShapeGeometry::Path { .. } => "Path Vektor",
+        },
         RonaBody::ComponentRef { .. } => "Elemen",
         _ => "Lapisan",
     }
@@ -206,26 +209,26 @@ pub(super) fn show(
     ui.add_space(4.0);
 
     let (bw, bh) = layer_bounds(layer);
-    let eff_w = (bw * layer.placement.scale_x.abs()).round() as i32;
-    let eff_h = (bh * layer.placement.scale_y.abs()).round() as i32;
+    let eff_w = (bw * layer.placement.scale.x.abs()).round() as i32;
+    let eff_h = (bh * layer.placement.scale.y.abs()).round() as i32;
 
     panel_title(ui, "Geometri & Status");
     info_row(ui, "Ukuran", &format!("{} × {} px", eff_w, eff_h));
     info_row(
         ui,
         "Posisi",
-        &format!("{:.0}, {:.0} px", layer.placement.x, layer.placement.y),
+        &format!("{:.0}, {:.0} px", layer.placement.x_px(), layer.placement.y_px()),
     );
     info_row(
         ui,
         "Skala",
         &format!(
             "{:.0}% × {:.0}%",
-            layer.placement.scale_x * 100.0,
-            layer.placement.scale_y * 100.0
+            layer.placement.scale.x * 100.0,
+            layer.placement.scale.y * 100.0
         ),
     );
-    info_row(ui, "Rotasi", &format!("{:.1}°", layer.placement.rotation_deg));
+    info_row(ui, "Rotasi", &format!("{:.1}°", layer.placement.rotation));
     if switch_row(ui, (lid, "forma_layer_vis_sw"), "Tampilkan", &mut visible) {
         meta_changed = true;
     }

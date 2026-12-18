@@ -746,24 +746,24 @@ impl std::fmt::Write for OverlayDebugHasher<'_> {
 fn rona_tree_is_animating_at(node: &rona_core::Rona, local_t: f64, dur: f64) -> bool {
     if node
         .anim
-        .loop_presets
+        .presets.active
         .iter()
         .any(|p| p.kind != rona_core::MotionPresetKind::None)
     {
         return true;
     }
-    if node.anim.in_presets.iter().any(|p| {
+    if node.anim.presets.enter.iter().any(|p| {
         p.kind != rona_core::MotionPresetKind::None && local_t <= p.delay + p.duration + 0.05
     }) {
         return true;
     }
-    if node.anim.out_presets.iter().any(|p| {
+    if node.anim.presets.exit.iter().any(|p| {
         p.kind != rona_core::MotionPresetKind::None && local_t >= (dur - p.duration - 0.05).max(0.0)
     }) {
         return true;
     }
     if !node.anim.keyframes.is_empty() {
-        if node.anim.loop_mode != rona_core::LoopMode::Clamp {
+        if node.anim.looping.mode != rona_core::LoopMode::Clamp {
             return true;
         }
         let min_t = node

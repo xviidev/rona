@@ -1,0 +1,15 @@
+[package]
+name = "rona-script"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+boa_engine = { version = "0.20", default-features = false }
+boa_gc = "0.20"
+chrono.workspace = true
+rona-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true

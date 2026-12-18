@@ -1,6 +1,6 @@
 use rona_core::{
     eval_speed_at, has_speed_ramp, AnimProp, AnimValue, EasingKind, FilterEffect, Keyframe,
-    MaskCombineMode, MaskKind, MaskSpec, Rona, RonaBody, RonaKind, SpeedRampPreset,
+    MaskCombineMode, MaskKind, MaskSpec, Rona, RonaBody, SpeedRampPreset,
 };
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -90,7 +90,7 @@ pub(crate) fn timeline_tool_schemas() -> Vec<McpTool> {
         },
         McpTool {
             name: "create_compound_clip".to_string(),
-            description: "Groups one or more clips into a nested Compound Clip / Pre-Comp (RonaKind::Group), rebasing child start times relative to the compound clip start.".to_string(),
+            description: "Groups one or more clips into a nested Compound Clip / Pre-Comp (RonaBody::Empty), rebasing child start times relative to the compound clip start.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -108,7 +108,7 @@ pub(crate) fn timeline_tool_schemas() -> Vec<McpTool> {
         },
         McpTool {
             name: "ungroup_compound_clip".to_string(),
-            description: "Unpacks a Compound Clip (RonaKind::Group) back into its parent container, restoring each child's absolute timeline start time.".to_string(),
+            description: "Unpacks a Compound Clip (RonaBody::Empty) back into its parent container, restoring each child's absolute timeline start time.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -153,7 +153,8 @@ pub(crate) fn timeline_tool_schemas() -> Vec<McpTool> {
 impl RonaMcpSession {
     pub(crate) fn tool_add_track(&mut self, args: &Value) -> Result<Value, String> {
         let track_kind = args
-            .get("track_kind")
+            .get("slot")
+            .or_else(|| args.get("track_kind"))
             .and_then(Value::as_str)
             .unwrap_or("video")
             .trim()
@@ -166,7 +167,7 @@ impl RonaMcpSession {
             "adjustment" => ("Adjustment Track", 200),
             other => {
                 return Err(format!(
-                    "Invalid 'track_kind': '{other}' (expected video, audio, text, or adjustment)"
+                    "Invalid 'track_kind'/'slot': '{other}' (expected video, audio, text, or adjustment)"
                 ))
             }
         };
@@ -184,8 +185,11 @@ impl RonaMcpSession {
             _ => self.root.id,
         };
 
-        let mut track = Rona::new(RonaKind::Group, name.clone(), RonaBody::Empty);
-        track.placement.z_index = args
+        let mut track = Rona::new(name.clone(), RonaBody::Empty);
+        track
+            .extras
+            .insert(rona_core::ops::SLOT_KEY.to_string(), json!(track_kind));
+        track.placement.z = args
             .get("z_index")
             .and_then(Value::as_i64)
             .map(|z| z as i32)
@@ -199,9 +203,12 @@ impl RonaMcpSession {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         track.audio.muted = args.get("muted").and_then(Value::as_bool).unwrap_or(false);
+        if args.get("solo").and_then(Value::as_bool).unwrap_or(false) {
+            track.extras.insert("solo".to_string(), json!(true));
+        }
 
         let track_id = track.id;
-        let z_index = track.placement.z_index;
+        let z_index = track.placement.z;
 
         let parent = self
             .root
@@ -246,20 +253,29 @@ impl RonaMcpSession {
         if let Some(l) = args.get("locked").and_then(Value::as_bool) {
             node.locked = l;
         }
+        if let Some(s) = args.get("solo").and_then(Value::as_bool) {
+            if s {
+                node.extras.insert("solo".to_string(), json!(true));
+            } else {
+                node.extras.remove("solo");
+            }
+        }
         if let Some(m) = args.get("muted").and_then(Value::as_bool) {
             node.audio.muted = m;
         }
         if let Some(z) = args.get("z_index").and_then(Value::as_i64) {
-            node.placement.z_index = z as i32;
+            node.placement.z = z as i32;
         }
 
+        let solo = node.extras.get("solo").and_then(Value::as_bool).unwrap_or(false);
         Ok(json!({
             "track_id": node.id.to_string(),
             "name": node.name,
             "visible": node.visible,
             "locked": node.locked,
+            "solo": solo,
             "muted": node.audio.muted,
-            "z_index": node.placement.z_index,
+            "z_index": node.placement.z,
         }))
     }
 
@@ -299,10 +315,10 @@ impl RonaMcpSession {
             _ => self.root.id,
         };
 
-        let mut clip = Rona::new(RonaKind::Clip, name.clone(), RonaBody::Adjustment);
+        let mut clip = Rona::new(name.clone(), RonaBody::Adjustment);
         clip.timing.start = start;
         clip.timing.duration = Some(duration);
-        clip.placement.z_index = z_index;
+        clip.placement.z = z_index;
         clip.style.filters = filters;
 
         let node_id = clip.id;
@@ -486,7 +502,7 @@ impl RonaMcpSession {
         let comp_dur = (max_end - min_start).max(0.1);
         let z_index = extracted
             .iter()
-            .map(|c| c.placement.z_index)
+            .map(|c| c.placement.z)
             .max()
             .unwrap_or(0);
 
@@ -502,10 +518,10 @@ impl RonaMcpSession {
             .unwrap_or("Compound Clip")
             .to_string();
 
-        let mut compound = Rona::new(RonaKind::Group, name.clone(), RonaBody::Empty);
+        let mut compound = Rona::new(name.clone(), RonaBody::Empty);
         compound.timing.start = min_start;
         compound.timing.duration = Some(comp_dur);
-        compound.placement.z_index = z_index;
+        compound.placement.z = z_index;
         compound.children = extracted;
 
         let compound_id = compound.id;
@@ -543,10 +559,9 @@ impl RonaMcpSession {
                 .root
                 .find_by_id(target_id)
                 .ok_or_else(|| format!("Compound clip '{target_id}' not found"))?;
-            if target.kind != RonaKind::Group {
+            if !matches!(target.body, RonaBody::Empty) || target.children.is_empty() {
                 return Err(format!(
-                    "Node '{target_id}' is {:?}, not a Group/Compound Clip",
-                    target.kind
+                    "Node '{target_id}' is not a Group/Compound Clip"
                 ));
             }
         }

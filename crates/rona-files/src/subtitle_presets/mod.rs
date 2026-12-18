@@ -1,5 +1,5 @@
 use rona_core::{
-    Bindable, CanvasSpec, CaptionStyle, DropShadow, Paint, Rona, RonaBody, RonaKind, RonaManifest,
+    Bindable, CanvasSpec, CaptionStyle, ShadowSpec, Paint, Rona, RonaBody, RonaManifest,
     RonaPackage, RonaPlacement, RonaStyle, RonaTiming, SpanActiveStyle, SpanTiming, StrokeAlign,
     StrokeSpec, TextAlign, TextDoc, TextSpan,
 };
@@ -128,8 +128,8 @@ pub fn caption_style_from_template(
             .unwrap_or_else(|| Paint::Solid("#FFE600".to_string()));
         let active_highlight = active.and_then(|a| a.highlight.clone());
         let active_scale = active.and_then(|a| a.scale).unwrap_or(1.1);
-        let y_off = if pkg.root.placement.y.abs() > 1.0 {
-            pkg.root.placement.y
+        let y_off = if pkg.root.placement.y_px().abs() > 1.0 {
+            pkg.root.placement.y_px()
         } else {
             default_y
         };
@@ -149,7 +149,7 @@ pub fn caption_style_from_template(
             max_width: wrap,
             stroke: doc.stroke.clone(),
             background: doc.background.clone(),
-            drop_shadows: pkg.root.style.drop_shadows.clone(),
+            shadows: pkg.root.style.shadows.clone(),
             active_style: active.cloned(),
             y_offset: y_off,
         }
@@ -216,9 +216,9 @@ fn make_subtitle_template(
         background: None,
     };
 
-    let mut root = Rona::new(RonaKind::Element, name, RonaBody::Text(doc)).with_placement(
+    let mut root = Rona::new(name, RonaBody::Text(doc)).with_placement(
         rona_core::RonaPlacement {
-            width: Some(900.0),
+            width: rona_core::SizeSpec::px(900.0),
             ..Default::default()
         },
     );
@@ -228,14 +228,13 @@ fn make_subtitle_template(
         ..Default::default()
     };
     root.placement = RonaPlacement {
-        y: y_offset,
+        y: rona_core::Length::Px(y_offset),
         ..Default::default()
     };
     root.style = RonaStyle {
-        drop_shadows: vec![DropShadow {
+        shadows: vec![ShadowSpec {
             color: "#000000B0".to_string(),
-            offset_x: 0.0,
-            offset_y: 4.0,
+            inset: false, offset: rona_core::Vec2::new(0.0, 4.0),
             blur: 8.0,
             spread: 0.0,
         }],

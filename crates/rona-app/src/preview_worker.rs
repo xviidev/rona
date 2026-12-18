@@ -622,7 +622,7 @@ pub(crate) fn render_masked_or_blurred_preview(
         });
     let has_filters = !clip.style.filters.is_empty()
         || clip.style.color_adjust().as_ref().is_some_and(|a| !a.is_neutral());
-    let has_corner = clip.style.corner_radius.iter().any(|&r| r > 0.01);
+    let has_corner = !clip.style.corners.is_zero();
     if !has_mask && !has_blur && !has_filters && !has_corner && !force_render {
         return None;
     }
@@ -734,9 +734,7 @@ pub(crate) fn render_blurred_bg_preview(
         }
     }
 
-    let mut source_node = rona_core::Rona::new(
-        rona_core::RonaKind::Element,
-        "__bg_ref",
+    let mut source_node = rona_core::Rona::new("__bg_ref",
         rona_core::RonaBody::Video {
             asset_id: Some(asset_id),
             src: rona_core::Bindable::Static(String::new()),
@@ -757,9 +755,7 @@ pub(crate) fn render_blurred_bg_preview(
     });
     source_node.style.opacity = 0.0;
 
-    let root = rona_core::Rona::new(
-        rona_core::RonaKind::Project,
-        "__bg_preview",
+    let root = rona_core::Rona::new("__bg_preview",
         rona_core::RonaBody::Empty,
     )
     .with_canvas(rona_core::CanvasSpec {

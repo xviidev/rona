@@ -9,8 +9,9 @@ pub mod node;
 pub mod ops;
 pub mod package;
 pub mod prelude;
+pub mod primitives;
 pub mod render;
-pub mod script;
+pub mod script_runtime;
 pub mod style;
 pub mod tree;
 pub mod validate;
@@ -18,7 +19,7 @@ pub mod validate;
 pub use anim::{
     apply_easing, eval_animation, eval_keyframes, eval_speed_at, has_speed_ramp,
     integrate_speed_curve, resolve_loop_time, AnimProp, AnimValue, EasingKind, EvalTransform,
-    Keyframe, LoopMode, MotionPreset, MotionPresetKind, RonaAnimation, SpeedRampPreset,
+    Keyframe, AnimationPresets, LoopMode, LoopSpec, MotionPreset, MotionPresetKind, RonaAnimation, SpeedRampPreset,
 };
 pub use helpers::{
     build_caption_clips_from_words, group_local_bounds, new_circle_layer, new_element_layer,
@@ -28,10 +29,11 @@ pub use helpers::{
 };
 pub use node::{
     has_rich_text_markup, parse_rich_text_markup, text_doc_to_markup, FillRule, MediaFit,
-    RonaBody, ShaderRequirement, ShaderSource, ShaderUniform, SpanActiveStyle, SpanTiming,
+    RonaBody, ShapeGeometry, ShaderRequirement, ShaderSource, ShaderUniform, SpanActiveStyle, SpanTiming,
     TextAlign, TextBackground, TextBackgroundMode, TextDoc, TextOverflow, TextSpan, TextTransform,
     TransitionKind, VerticalAlign,
 };
+pub use primitives::{CornerSpec, Edges, FlexAlign, FlexItem, Length, PositionMode, SizeSpec, Vec2};
 pub use package::{
     default_elements_dir, default_rona_dir, default_templates_dir, load_rona, load_rona_bytes,
     migrate_rona_value, save_rona, save_rona_bytes, scan_rona_dir, RonaManifest, RonaPackage,
@@ -41,28 +43,24 @@ pub use render::{
     evaluate_batch, evaluate_rona, evaluate_rona_with_context, evaluate_rona_with_duration,
     evaluate_rona_with_input_defs, evaluate_rona_with_packages, expand_text_span_templates,
     interpolate_template, resolve_rona_script_state, resolve_rona_script_tree, AudioMixItem,
-    RenderItem, RenderPlan, ResolvedCanvasBackground, ResolvedMask, ResolvedNodeBody,
+    Rect2D, RenderItem, RenderPlan, ResolvedCanvasBackground, ResolvedMask, ResolvedNodeBody, ResolvedShapeGeometry,
     ResolvedTextDoc, ResolvedTextSpan, ScriptTransformLocks,
 };
-pub use script::{
-    eval_expr, eval_expr_with_host, eval_script, eval_script_entry_with_host,
-    eval_script_with_host, execute_rona_script_json, extract_script_declared_inputs,
-    extract_script_declared_inputs_with_values, get_project_assets, run_script_init,
-    run_script_init_force, script_completion_catalog, script_schema_fields_at, set_project_assets,
-    DocumentScriptHost, EmptyScriptHost, ScriptAssetInfo, ScriptCompletionSpec, ScriptDocInfo,
-    ScriptError, ScriptHost, ScriptInitResult, ScriptLimits, ScriptNodeInfo, ScriptOutput,
-    ScriptPackageInfo, ScriptProgram, ScriptValue,
+pub use script_runtime::{
+    active_script_runtime, clear_script_runtime, get_project_assets, register_script_runtime,
+    run_script_init, run_script_init_force, set_project_assets, ScriptAssetInfo, ScriptEvalContext,
+    ScriptInitResult, ScriptRuntime, ScriptRuntimeOutput,
 };
 pub use serde_json;
 pub use style::{
     format_rgba_hex, lerp_hex_color, parse_hex_rgba, AudioEq, Bindable, BlendMode, ColorAdjust,
-    CropRect, DropShadow, FilterEffect, GradientStop, InnerShadow, InputDef, InputKind, LineCap,
+    DashSpec, ShadowSpec, FilterEffect, GradientStop, InputDef, InputKind, LineCap,
     LineJoin, MaskCombineMode, MaskKind, MaskSpec, Paint, RichTextFeatures, RonaStyle,
     StrokeAlign, StrokeSpec,
 };
 pub use tree::{
-    CanvasBackground, CanvasSpec, FontSpec, LayoutAlign, LayoutDirection, LayoutJustify,
-    LayoutSpec, RepeatSpec, Rona, RonaAudio, RonaKind, RonaPlacement, RonaTiming,
+    CanvasBackground, CanvasSpec, FontSpec, LayoutAlign, LayoutDirection, LayoutMode, LayoutJustify,
+    LayoutSpec, RepeatSpec, Rona, AudioFade, RonaAudio, RonaPlacement, RonaTiming,
 };
 pub use validate::{ValidationCode, ValidationIssue, ValidationSeverity};
 

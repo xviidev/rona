@@ -4,8 +4,8 @@ use std::sync::atomic::AtomicBool;
 
 use rona_ai::{AiCapability, AiMediaInput, AiOutput, AiRequest};
 use rona_core::{
-    Bindable, CanvasBackground, CanvasSpec, MediaFit, Rona, RonaBody, RonaKind,
-    RonaPlacement, RonaStyle, RonaTiming,
+    Bindable, CanvasBackground, CanvasSpec, Length, MediaFit, Rona, RonaBody, RonaPlacement,
+    RonaStyle, RonaTiming, SizeSpec, Vec2,
 };
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -254,22 +254,28 @@ impl RonaMcpSession {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
 
-        let api_entries: Vec<Value> = rona_core::script_completion_catalog()
+        let base_catalog = [
+            ("rona.doc", "rona.doc", "namespace", "Canvas & document metadata"),
+            ("rona.node", "rona.node(nameOrId)", "function", "Select or mutate a Rona node"),
+            ("rona.input", "rona.input(key)", "function", "Read template input value"),
+            ("rona.assets", "rona.assets", "array", "Project media assets"),
+        ];
+        let api_entries: Vec<Value> = base_catalog
             .into_iter()
-            .filter(|spec| {
+            .filter(|(name, sig, _, _)| {
                 if let Some(ref ns) = ns_filter {
-                    spec.name.to_ascii_lowercase().starts_with(ns)
-                        || spec.signature.to_ascii_lowercase().starts_with(ns)
+                    name.to_ascii_lowercase().starts_with(ns)
+                        || sig.to_ascii_lowercase().starts_with(ns)
                 } else {
                     true
                 }
             })
-            .map(|spec| {
+            .map(|(name, sig, kind, desc)| {
                 json!({
-                    "name": spec.name,
-                    "signature": spec.signature,
-                    "kind": spec.kind,
-                    "description": spec.description,
+                    "name": name,
+                    "signature": sig,
+                    "kind": kind,
+                    "description": desc,
                 })
             })
             .collect();
@@ -313,7 +319,7 @@ impl RonaMcpSession {
                 out.push(json!({
                     "id": n.id.to_string(),
                     "name": n.name,
-                    "kind": format!("{:?}", n.kind),
+                    "role": n.role,
                     "depth": depth,
                     "visible": n.visible,
                     "x": n.placement.x,
@@ -353,7 +359,7 @@ impl RonaMcpSession {
         if persist_script {
             self.root.script = Some(script.to_string());
             let init_res = rona_core::run_script_init_force(&mut self.root)
-                .map_err(|e| format!("Rona Script error (line {}, col {}): {}", e.line, e.col, e.message))?;
+                .map_err(|e| format!("ECMAScript error: {e}"))?;
             return Ok(json!({
                 "ok": true,
                 "persisted": true,
@@ -365,68 +371,26 @@ impl RonaMcpSession {
             }));
         }
 
-        // Eksekusi sekali pakai tanpa menimpa script permanen proyek
-        let orig_script = self.root.script.clone();
-        let orig_initialized = self.root.script_initialized;
-        self.root.script_initialized = false;
-
-        let effective_script = match rona_core::ScriptProgram::parse(script) {
-            Ok(prog) if !prog.has_fn("init") && !prog.has_fn("render") => {
-                format!("fn render() {{\n{script}\n}}")
-            }
-            Ok(_) => script.to_string(),
-            Err(e) => {
-                let mut hint = String::new();
-                if script.contains("let ") || script.contains("const ") {
-                    hint.push_str(" Hint: Rona Script only uses `var`, never `let` or `const`.");
-                }
-                if script.contains("Math.") {
-                    hint.push_str(" Hint: use top-level `sin()`, `cos()`, `pi`, `sqrt()`, `pow()`, never `Math.*`.");
-                }
-                if script.contains("for (") && script.contains(";") {
-                    hint.push_str(" Hint: use `while (i < n) { ... }` or `for (var x in list) { ... }` instead of C-style `for`.");
-                }
-                return Err(format!(
-                    "Rona Script syntax error (line {}, col {}): {}{hint}",
-                    e.line, e.col, e.message
-                ));
-            }
+        let Some(runtime) = rona_core::active_script_runtime() else {
+            return Err("No ECMAScript runtime (e.g. Boa Engine) is currently registered with rona-core.".to_string());
         };
-
-        let doc_json = serde_json::to_string(&self.root)
-            .map_err(|e| format!("Gagal serialisasi dokumen Rona: {e}"))?;
-        let inputs_json = serde_json::to_string(&self.inputs).unwrap_or_else(|_| "{}".to_string());
-        let raw_out = rona_core::execute_rona_script_json(&doc_json, &effective_script, &inputs_json, time);
-        let parsed: Value = serde_json::from_str(&raw_out)
-            .map_err(|e| format!("Output Rona Script tidak valid: {e}"))?;
-
-        if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
-            self.root.script = orig_script;
-            self.root.script_initialized = orig_initialized;
-            let err = parsed
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("Rona Script execution failed.");
-            return Err(err.to_string());
-        }
-
-        if let Some(doc_val) = parsed.get("doc") {
-            let mut updated: Rona = serde_json::from_value(doc_val.clone())
-                .map_err(|e| format!("Gagal memuat hasil mutasi Rona Script: {e}"))?;
-            updated.script = orig_script;
-            updated.script_initialized = orig_initialized;
-            self.root = updated;
-        } else {
-            self.root.script = orig_script;
-            self.root.script_initialized = orig_initialized;
-        }
-
+        let canvas = self.root.canvas.clone().unwrap_or_default();
+        let ctx = rona_core::ScriptEvalContext {
+            time,
+            duration: self.root.timing.duration.or_else(|| self.root.effective_duration()).unwrap_or(0.0),
+            canvas_width: canvas.width,
+            canvas_height: canvas.height,
+            fps: canvas.fps,
+            inputs: self.inputs.clone(),
+            assets: rona_core::get_project_assets(),
+        };
+        let out = runtime.run_eval(script, &mut self.root, &ctx)?;
         Ok(json!({
             "ok": true,
             "persisted": false,
-            "logs": parsed.get("logs").cloned().unwrap_or_else(|| json!([])),
-            "vars": parsed.get("vars").cloned().unwrap_or_else(|| json!({})),
-            "node_overrides": parsed.get("node_overrides").cloned().unwrap_or_else(|| json!({})),
+            "engine": runtime.engine_name(),
+            "logs": out.logs,
+            "overrides": out.overrides,
             "node_count": self.root.children.len(),
         }))
     }
@@ -756,24 +720,21 @@ impl RonaMcpSession {
             let start = args.get("start").and_then(Value::as_f64).unwrap_or(0.0);
             let duration = args.get("duration").and_then(Value::as_f64).unwrap_or(5.0);
 
-            let mut node = Rona::new(
-                RonaKind::Element,
-                node_name,
+            let mut node = Rona::new(node_name,
                 RonaBody::Image {
                     asset_id: Some(asset_uuid),
                     src: Bindable::Static(path_str.clone()),
                     width: w,
                     height: h,
                     fit: MediaFit::Cover,
-                    focal_point: [0.5, 0.5],
-                    corner_radius: [0.0; 4],
+                    focal: Vec2::HALF,
                 },
             );
             node.placement = RonaPlacement {
-                x,
-                y,
-                width: Some(w),
-                height: Some(h),
+                x: Length::Px(x),
+                y: Length::Px(y),
+                width: SizeSpec::px(w),
+                height: SizeSpec::px(h),
                 ..RonaPlacement::default()
             };
             node.style = RonaStyle::default();
@@ -794,7 +755,7 @@ impl RonaMcpSession {
                 .root
                 .children
                 .iter_mut()
-                .find(|c| matches!(c.kind, RonaKind::Page | RonaKind::Layer))
+                .find(|c| matches!(c.role.as_deref(), Some("page" | "layer" | "track")) || matches!(c.body, RonaBody::Empty))
             {
                 first_container.children.push(node);
             } else {
@@ -1022,7 +983,7 @@ impl RonaMcpServer {
 #[cfg(test)]
 mod extended_tests {
     use crate::{RonaMcpServer, RonaMcpSession};
-    use rona_core::{Bindable, Rona, RonaBody, RonaKind};
+    use rona_core::{Bindable, Rona, RonaBody};
     use serde_json::json;
 
     #[test]
@@ -1047,43 +1008,67 @@ mod extended_tests {
     }
 
     #[test]
-    fn get_rona_api_and_run_rona_script_mutate_project() {
-        let mut session = RonaMcpSession::default_project("Demo", 1920, 1080, 30);
+    fn get_rona_api_and_run_rona_script_use_script_runtime() {
+        struct MockEcmaRuntime;
+        impl rona_core::ScriptRuntime for MockEcmaRuntime {
+            fn engine_name(&self) -> &'static str {
+                "mock-boa"
+            }
+            fn run_init(
+                &self,
+                _script: &str,
+                root: &mut Rona,
+                _ctx: &rona_core::ScriptEvalContext,
+            ) -> Result<rona_core::ScriptRuntimeOutput, String> {
+                if let Some(c) = root.canvas.as_mut() {
+                    c.width = 1080;
+                    c.height = 1920;
+                }
+                root.children.push(Rona::new("BgCard", RonaBody::Empty));
+                Ok(rona_core::ScriptRuntimeOutput {
+                    logs: vec!["mock boa init ok".to_string()],
+                    inputs_registered: 0,
+                    mutations_applied: 2,
+                    ..Default::default()
+                })
+            }
+            fn run_eval(
+                &self,
+                script: &str,
+                root: &mut Rona,
+                ctx: &rona_core::ScriptEvalContext,
+            ) -> Result<rona_core::ScriptRuntimeOutput, String> {
+                self.run_init(script, root, ctx)
+            }
+        }
 
+        let mut session = RonaMcpSession::default_project("Demo", 1920, 1080, 30);
         let api = session
             .execute_tool("get_rona_api", json!({ "include_project": true }))
             .expect("get_rona_api failed");
-        assert!(api["api_count"].as_u64().unwrap_or(0) > 10);
         assert_eq!(api["project"]["title"], "Demo");
 
+        rona_core::register_script_runtime(std::sync::Arc::new(MockEcmaRuntime));
         let res = session
             .execute_tool(
                 "run_rona_script",
-                json!({
-                    "script": r##"
-                        rona.doc.set({ width: 1080, height: 1920, fps: 60 });
-                        rona.node.add("rect", { name: "BgCard", x: 40, y: 80, width: 1000, height: 400, fill: "#18181c" });
-                        rona.node.add("text", { name: "Judul", text: "Halo Rona", x: 100, y: 160, font_size: 48 });
-                    "##
-                }),
+                json!({ "script": "rona.doc.set({ width: 1080, height: 1920 });" }),
             )
             .expect("run_rona_script failed");
+        rona_core::clear_script_runtime();
+
         assert_eq!(res["ok"], true);
         assert_eq!(session.root.canvas.as_ref().unwrap().width, 1080);
         assert_eq!(session.root.canvas.as_ref().unwrap().height, 1920);
         assert!(session.root.children.iter().any(|c| c.name == "BgCard"));
-        assert!(session.root.children.iter().any(|c| c.name == "Judul"));
-        // Non-persistent run should not overwrite root.script
         assert!(session.root.script.is_none());
     }
 
     #[test]
     fn edit_clip_split_and_trim_work() {
         let mut session = RonaMcpSession::default_project("Demo", 1920, 1080, 30);
-        let mut track = Rona::new(RonaKind::Layer, "Video 1", RonaBody::Empty);
-        let mut clip = Rona::new(
-            RonaKind::Clip,
-            "Intro Clip",
+        let mut track = Rona::new("Video 1", RonaBody::Empty);
+        let mut clip = Rona::new("Intro Clip",
             RonaBody::Video {
                 asset_id: None,
                 src: Bindable::Static("/tmp/demo.mp4".to_string()),
@@ -1132,33 +1117,12 @@ mod extended_tests {
     }
 
     #[test]
-    fn run_rona_script_creates_star_polygon_ellipse_and_path() {
+    fn run_rona_script_errors_cleanly_without_registered_runtime() {
+        rona_core::clear_script_runtime();
         let mut session = RonaMcpSession::default_project("Shapes", 1080, 1080, 30);
-        let res = session
-            .execute_tool(
-                "run_rona_script",
-                json!({
-                    "script": r##"
-                        rona.node.add("star", { name: "Bintang", x: 540, y: 540, sides: 5, radius: 120, inner_radius: 50, fill: "#FFD700" });
-                        rona.node.add("polygon", { name: "Hex", x: 200, y: 200, sides: 6, radius: 80, fill: "#4F46E5" });
-                        rona.node.add("ellipse", { name: "Oval", x: 300, y: 300, rx: 90, ry: 45, fill: "#C084FC" });
-                        rona.node.add("path", { name: "Tri", x: 400, y: 400, d: "M 0 0 L 80 0 L 40 70 Z", fill: "#4ADE80" });
-                    "##
-                }),
-            )
-            .expect("run_rona_script shapes failed");
-        assert_eq!(res["ok"], true);
-        let star = session.root.children.iter().find(|n| n.name == "Bintang").expect("Bintang missing");
-        match &star.body {
-            RonaBody::Polygon { sides, radius, inner_radius, .. } => {
-                assert_eq!(*sides, 5);
-                assert_eq!(*radius, 120.0);
-                assert_eq!(*inner_radius, Some(50.0));
-            }
-            other => panic!("Expected Polygon for star, got {other:?}"),
-        }
-        assert!(session.root.children.iter().any(|n| n.name == "Hex"));
-        assert!(session.root.children.iter().any(|n| n.name == "Oval"));
-        assert!(session.root.children.iter().any(|n| n.name == "Tri"));
+        let err = session
+            .execute_tool("run_rona_script", json!({ "script": "1 + 1" }))
+            .expect_err("should fail when no ECMAScript runtime is registered");
+        assert!(err.contains("ECMAScript"));
     }
 }

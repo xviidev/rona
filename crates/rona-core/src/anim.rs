@@ -292,25 +292,54 @@ impl MotionPreset {
     }
 }
 
-/// Gabungan animasi keyframe dan preset (In / Out / Loop) pada sebuah node `Rona`.
+/// Spesifikasi pengulangan animasi dalam rentang durasi node.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct LoopSpec {
+    #[serde(default)]
+    pub mode: LoopMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
+    #[serde(default)]
+    pub fit_to_duration: bool,
+}
+
+impl LoopSpec {
+    pub fn is_default(&self) -> bool {
+        self.mode == LoopMode::Clamp
+            && self.duration.is_none()
+            && self.count.is_none()
+            && !self.fit_to_duration
+    }
+}
+
+/// Kumpulan preset animasi terkelompok (`enter`, `exit`, `active`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct AnimationPresets {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enter: Vec<MotionPreset>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exit: Vec<MotionPreset>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active: Vec<MotionPreset>,
+}
+
+impl AnimationPresets {
+    pub fn is_empty(&self) -> bool {
+        self.enter.is_empty() && self.exit.is_empty() && self.active.is_empty()
+    }
+}
+
+/// Gabungan animasi keyframe dan preset (`enter` / `exit` / `active`) pada sebuah node `Rona` (Skema v2).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct RonaAnimation {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keyframes: Vec<Keyframe>,
-    #[serde(default)]
-    pub loop_mode: LoopMode,
-    #[serde(default)]
-    pub loop_duration: Option<f64>,
-    #[serde(default)]
-    pub loop_count: Option<u32>,
-    #[serde(default)]
-    pub fit_loop_to_duration: bool,
-    #[serde(default)]
-    pub in_presets: Vec<MotionPreset>,
-    #[serde(default)]
-    pub out_presets: Vec<MotionPreset>,
-    #[serde(default)]
-    pub loop_presets: Vec<MotionPreset>,
+    #[serde(default, skip_serializing_if = "LoopSpec::is_default")]
+    pub looping: LoopSpec,
+    #[serde(default, skip_serializing_if = "AnimationPresets::is_empty")]
+    pub presets: AnimationPresets,
 }
 
 impl RonaAnimation {
@@ -329,62 +358,62 @@ impl RonaAnimation {
     }
 
     pub fn with_loop_mode(mut self, loop_mode: LoopMode) -> Self {
-        self.loop_mode = loop_mode;
+        self.looping.mode = loop_mode;
         self
     }
 
     pub fn with_loop_duration(mut self, loop_duration: f64) -> Self {
-        self.loop_duration = Some(loop_duration.max(0.0));
+        self.looping.duration = Some(loop_duration.max(0.0));
         self
     }
 
     pub fn with_loop_count(mut self, loop_count: u32) -> Self {
-        self.loop_count = Some(loop_count);
+        self.looping.count = Some(loop_count);
         self
     }
 
     pub fn with_in_preset(mut self, preset: MotionPreset) -> Self {
-        self.in_presets.push(preset);
+        self.presets.enter.push(preset);
         self
     }
 
     pub fn with_out_preset(mut self, preset: MotionPreset) -> Self {
-        self.out_presets.push(preset);
+        self.presets.exit.push(preset);
         self
     }
 
     pub fn with_loop_preset(mut self, preset: MotionPreset) -> Self {
-        self.loop_presets.push(preset);
+        self.presets.active.push(preset);
         self
     }
 
     pub fn with_in_presets(mut self, presets: impl IntoIterator<Item = MotionPreset>) -> Self {
-        self.in_presets.extend(presets);
+        self.presets.enter.extend(presets);
         self
     }
 
     pub fn with_out_presets(mut self, presets: impl IntoIterator<Item = MotionPreset>) -> Self {
-        self.out_presets.extend(presets);
+        self.presets.exit.extend(presets);
         self
     }
 
     pub fn with_loop_presets(mut self, presets: impl IntoIterator<Item = MotionPreset>) -> Self {
-        self.loop_presets.extend(presets);
+        self.presets.active.extend(presets);
         self
     }
 
     /// Mengembalikan `true` jika tidak ada keyframe maupun preset aktif.
     pub fn is_empty(&self) -> bool {
         let is_active = |p: &MotionPreset| p.kind != MotionPresetKind::None;
-        let has_in = self.in_presets.iter().any(is_active);
-        let has_out = self.out_presets.iter().any(is_active);
-        let has_loop = self.loop_presets.iter().any(is_active);
+        let has_in = self.presets.enter.iter().any(is_active);
+        let has_out = self.presets.exit.iter().any(is_active);
+        let has_loop = self.presets.active.iter().any(is_active);
         self.keyframes.is_empty() && !has_in && !has_out && !has_loop
     }
 }
 
 /// Hasil evaluasi transformasi & properti animasi pada satu titik waktu.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvalTransform {
     pub x: f32,
     pub y: f32,
@@ -858,10 +887,10 @@ pub fn eval_animation(
     duration: f64,
     base: &EvalTransform,
 ) -> EvalTransform {
-    let loop_dur = anim.loop_duration.unwrap_or(duration);
+    let loop_dur = anim.looping.duration.unwrap_or(duration);
     let clamped_t = local_t.max(0.0);
-    let sample_t = if anim.fit_loop_to_duration && duration > 0.0 && loop_dur > 0.0 {
-        match anim.loop_mode {
+    let sample_t = if anim.looping.fit_to_duration && duration > 0.0 && loop_dur > 0.0 {
+        match anim.looping.mode {
             LoopMode::Repeat => {
                 let cycles = (duration / loop_dur).round().max(1.0);
                 clamped_t * (cycles * loop_dur / duration)
@@ -876,49 +905,49 @@ pub fn eval_animation(
     } else {
         clamped_t
     };
-    let is_repeat_cycle_end = anim.loop_mode == LoopMode::Repeat
+    let is_repeat_cycle_end = anim.looping.mode == LoopMode::Repeat
         && loop_dur > 0.0
         && sample_t > 0.0
         && {
             let k = (sample_t / loop_dur).round();
             k >= 1.0 && (sample_t - k * loop_dur).abs() < 1e-5
         };
-    let looped_t = if let Some(max_loops) = anim.loop_count {
+    let looped_t = if let Some(max_loops) = anim.looping.count {
         if max_loops == 0 || loop_dur <= 0.0 {
             0.0
         } else {
-            let period = match anim.loop_mode {
+            let period = match anim.looping.mode {
                 LoopMode::Clamp => loop_dur,
                 LoopMode::Repeat => loop_dur,
                 LoopMode::PingPong => loop_dur * 2.0,
             };
             let max_t = period * max_loops as f64;
             if sample_t >= max_t - 1e-6 {
-                match anim.loop_mode {
+                match anim.looping.mode {
                     LoopMode::PingPong => 0.0,
                     LoopMode::Clamp | LoopMode::Repeat => loop_dur,
                 }
             } else if is_repeat_cycle_end {
                 loop_dur
             } else {
-                resolve_loop_time(sample_t, loop_dur, anim.loop_mode)
+                resolve_loop_time(sample_t, loop_dur, anim.looping.mode)
             }
         }
     } else if is_repeat_cycle_end {
         loop_dur
     } else {
-        resolve_loop_time(sample_t, loop_dur, anim.loop_mode)
+        resolve_loop_time(sample_t, loop_dur, anim.looping.mode)
     };
     let mut out = eval_keyframes(&anim.keyframes, looped_t, loop_dur, base);
 
-    for preset in &anim.in_presets {
+    for preset in &anim.presets.enter {
         apply_in_preset(preset, local_t, &mut out);
     }
-    for preset in &anim.out_presets {
+    for preset in &anim.presets.exit {
         apply_out_preset(preset, local_t, duration, &mut out);
     }
-    for preset in &anim.loop_presets {
-        apply_loop_preset(preset, local_t, anim.loop_mode, anim.loop_count, &mut out);
+    for preset in &anim.presets.active {
+        apply_loop_preset(preset, local_t, anim.looping.mode, anim.looping.count, &mut out);
     }
     out
 }

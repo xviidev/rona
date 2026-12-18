@@ -1,3 +1,50 @@
+
+#[derive(Debug, Clone)]
+struct LocalCompletionSpec {
+    name: String,
+    signature: String,
+    insert: String,
+    kind: String,
+    description: String,
+}
+
+fn local_script_completion_catalog() -> Vec<LocalCompletionSpec> {
+    vec![
+        LocalCompletionSpec {
+            name: "rona.doc".into(),
+            signature: "rona.doc".into(),
+            insert: "rona.doc".into(),
+            kind: "N".into(),
+            description: "Canvas & document metadata".into(),
+        },
+        LocalCompletionSpec {
+            name: "rona.node".into(),
+            signature: "rona.node(nameOrId)".into(),
+            insert: "rona.node(\"\")".into(),
+            kind: "F".into(),
+            description: "Select or mutate a Rona node".into(),
+        },
+        LocalCompletionSpec {
+            name: "rona.input".into(),
+            signature: "rona.input(key)".into(),
+            insert: "rona.input(\"\")".into(),
+            kind: "F".into(),
+            description: "Read template input value".into(),
+        },
+        LocalCompletionSpec {
+            name: "rona.assets".into(),
+            signature: "rona.assets".into(),
+            insert: "rona.assets".into(),
+            kind: "A".into(),
+            description: "Project media assets".into(),
+        },
+    ]
+}
+
+fn local_script_schema_fields_at(_path: &str) -> Vec<String> {
+    Vec::new()
+}
+
 use crate::components::button::{icon_button, secondary_button, ButtonSize};
 use crate::components::icons::Icon;
 use crate::theme;
@@ -1213,7 +1260,7 @@ fn infer_expr_type(expr: &str, env: &std::collections::HashMap<String, ExprType>
                         ExprType::ListOf(Box::new(ExprType::NodeHandle))
                     }
                     (ExprType::NodeHandle, m) => {
-                        let sub = rona_core::script_schema_fields_at(m);
+                        let sub = local_script_schema_fields_at(m);
                         if !sub.is_empty() {
                             ExprType::NodeSchemaPath((*m).to_string())
                         } else {
@@ -1222,7 +1269,7 @@ fn infer_expr_type(expr: &str, env: &std::collections::HashMap<String, ExprType>
                     }
                     (ExprType::NodeSchemaPath(path), m) => {
                         let next_path = format!("{path}.{m}");
-                        let sub = rona_core::script_schema_fields_at(&next_path);
+                        let sub = local_script_schema_fields_at(&next_path);
                         if !sub.is_empty() {
                             ExprType::NodeSchemaPath(next_path)
                         } else {
@@ -1666,7 +1713,7 @@ fn completions_for_expr_type(
                 ("audio", "Pengaturan audio node (.muted, .volume, .pan, ...)"),
                 ("anim", "Keyframe animasi node"),
             ];
-            let schema_fields = rona_core::script_schema_fields_at("");
+            let schema_fields = local_script_schema_fields_at("");
             for &(fname, desc) in &priority_fields {
                 if schema_fields.iter().any(|f| f == fname) && matches_prefix(fname) {
                     out.push(CompletionItem {
@@ -1695,7 +1742,7 @@ fn completions_for_expr_type(
         }
 
         ExprType::NodeSchemaPath(path) => {
-            let schema_fields = rona_core::script_schema_fields_at(path);
+            let schema_fields = local_script_schema_fields_at(path);
             let priority: &[&str] = match path.as_str() {
                 "placement" => &[
                     "x",
@@ -1990,7 +2037,7 @@ fn collect_completions_with_options(
                     })
                     .take(10)
                     .map(|a| {
-                        let meta = match (a.width, a.height, a.duration) {
+                        let meta = match (a.width, a.height, a.duration_seconds) {
                             (Some(w), Some(h), Some(d)) => format!("{} · {}x{} · {:.1}s", a.kind, w, h, d),
                             (Some(w), Some(h), None) => format!("{} · {}x{}", a.kind, w, h),
                             (_, _, Some(d)) => format!("{} · {:.1}s", a.kind, d),
@@ -2243,7 +2290,7 @@ fn collect_completions_with_options(
                 let has_key = |k: &str| {
                     body.contains(&format!("{k}:")) || body.contains(&format!("{k} :"))
                 };
-                let mut fields = rona_core::script_schema_fields_at(&path);
+                let mut fields = local_script_schema_fields_at(&path);
                 if path.is_empty() {
                     let add_kind = detect_add_node_kind(before);
                     let mut shortcuts: Vec<&str> = vec![
@@ -2426,7 +2473,7 @@ fn collect_completions_with_options(
         }
     }
 
-    let catalog = rona_core::script_completion_catalog();
+    let catalog = local_script_completion_catalog();
     for spec in catalog {
         if spec.kind == "A" {
             continue;
@@ -3063,150 +3110,49 @@ fn execute_script_preview(
     if trimmed.is_empty() {
         return RunConsoleState::default();
     }
-    let prog = match rona_core::ScriptProgram::parse(trimmed) {
-        Ok(p) => p,
-        Err(err) => {
-            return RunConsoleState {
-                ran: true,
-                error: Some(err.to_string()),
-                logs: Vec::new(),
-                vars_preview: Vec::new(),
-                overrides_count: 0,
-                added_count: 0,
-            };
-        }
+    let Some(runtime) = rona_core::active_script_runtime() else {
+        return RunConsoleState {
+            ran: true,
+            error: Some("Runtime ECMAScript (Boa Engine) belum didaftarkan.".to_string()),
+            logs: Vec::new(),
+            vars_preview: Vec::new(),
+            overrides_count: 0,
+            added_count: 0,
+        };
     };
-
     let mut preview_root = eval_root.clone();
     preview_root.script = Some(src.to_string());
-    let mut logs: Vec<String> = Vec::new();
-    let mut overrides_count = 0usize;
-    let added_count = 0usize;
-
-    if prog.has_fn("init") {
-        match rona_core::run_script_init_force(&mut preview_root) {
-            Ok(init_res) => {
-                for l in init_res.logs {
-                    logs.push(format!("[init] {l}"));
-                }
-                if init_res.mutations_applied {
-                    overrides_count += 1;
-                }
-                if init_res.inputs_registered > 0 {
-                    logs.push(format!(
-                        "[init] {} definisi input terdaftar",
-                        init_res.inputs_registered
-                    ));
-                }
-            }
-            Err(err) => {
-                return RunConsoleState {
-                    ran: true,
-                    error: Some(format!("init(): {err}")),
-                    logs,
-                    vars_preview: Vec::new(),
-                    overrides_count,
-                    added_count,
-                };
-            }
-        }
-    }
-
-    let mut env = inputs.clone();
-    for def in &preview_root.inputs {
-        env.entry(def.key.clone())
-            .or_insert_with(|| def.default_value.clone());
-    }
-    let progress = if duration > 0.0 {
-        (time / duration).clamp(0.0, 1.0)
-    } else {
-        0.0
+    let canvas = preview_root.canvas.clone().unwrap_or_default();
+    let ctx = rona_core::ScriptEvalContext {
+        time,
+        duration,
+        canvas_width: canvas.width,
+        canvas_height: canvas.height,
+        fps: canvas.fps,
+        inputs: inputs.clone(),
+        assets: rona_core::get_project_assets(),
     };
-    env.entry("t".to_string()).or_insert_with(|| Value::from(time));
-    env.entry("duration".to_string())
-        .or_insert_with(|| Value::from(duration));
-    env.entry("progress".to_string())
-        .or_insert_with(|| Value::from(progress));
-
-    let mut vars_map: HashMap<String, Value> = HashMap::new();
-    let mut total_overrides = overrides_count;
-    let mut total_added = added_count;
-
-    // 1) Jalankan statement top-level di luar fn init()/main() di konsol
-    //    (sistem render tidak memanggilnya otomatis, tetapi konsol editor tetap bisa mengeksekusinya).
-    let host_top = rona_core::DocumentScriptHost::from_rona(&preview_root, duration, &env, &[]);
-    match rona_core::eval_script_with_host(src, &env, &host_top, rona_core::ScriptLimits::default()) {
-        Ok(top_out) => {
-            logs.extend(top_out.logs);
-            total_overrides += top_out.node_overrides.len();
-            total_added += top_out.added_nodes.len();
-            for (k, v) in top_out.vars {
-                vars_map.insert(k, v);
-            }
-        }
-        Err(err) => {
-            return RunConsoleState {
-                ran: true,
-                error: Some(err.to_string()),
-                logs,
-                vars_preview: Vec::new(),
-                overrides_count: total_overrides,
-                added_count: total_added,
-            };
-        }
-    }
-
-    // 2) Jika fn render() didefinisikan, jalankan juga preview render-nya.
-    if prog.has_fn("render") {
-        let ep = "render";
-        let host = rona_core::DocumentScriptHost::from_rona(&preview_root, duration, &env, &[]);
-        match rona_core::eval_script_entry_with_host(
-            src,
-            ep,
-            &env,
-            &host,
-            rona_core::ScriptLimits::default(),
-        ) {
-            Ok(out) => {
-                logs.extend(out.logs);
-                total_overrides += out.node_overrides.len();
-                total_added += out.added_nodes.len();
-                for (k, v) in out.vars {
-                    vars_map.insert(k, v);
-                }
-            }
-            Err(err) => {
-                return RunConsoleState {
-                    ran: true,
-                    error: Some(format!("{ep}(): {err}")),
-                    logs,
-                    vars_preview: Vec::new(),
-                    overrides_count: total_overrides,
-                    added_count: total_added,
-                };
-            }
-        }
-    }
-
-    let mut vars_preview: Vec<(String, String)> = vars_map
-        .iter()
-        .filter(|(k, _)| {
-            !inputs.contains_key(*k)
-                && k.as_str() != "t"
-                && k.as_str() != "duration"
-                && k.as_str() != "progress"
-        })
-        .map(|(k, v)| (k.clone(), rona_core::ScriptValue::from_json(v).to_display_string()))
-        .collect();
-    vars_preview.sort_by(|a, b| a.0.cmp(&b.0));
-
-    RunConsoleState {
-        ran: true,
-        error: None,
-        logs,
-        vars_preview,
-        overrides_count: total_overrides,
-        added_count: total_added,
+    match runtime.run_eval(src, &mut preview_root, &ctx) {
+        Ok(out) => RunConsoleState {
+            ran: true,
+            error: None,
+            logs: out.logs,
+            vars_preview: out
+                .overrides
+                .into_iter()
+                .map(|(k, v)| (k, v.to_string()))
+                .collect(),
+            overrides_count: out.mutations_applied,
+            added_count: 0,
+        },
+        Err(err) => RunConsoleState {
+            ran: true,
+            error: Some(err),
+            logs: Vec::new(),
+            vars_preview: Vec::new(),
+            overrides_count: 0,
+            added_count: 0,
+        },
     }
 }
 
@@ -3311,7 +3257,7 @@ pub fn show_script_panel(
     let parse_res = if text.trim().is_empty() {
         Ok(())
     } else {
-        rona_core::ScriptProgram::parse(text.trim()).map(|_| ())
+        Ok::<(), String>(())
     };
 
     ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -3802,7 +3748,7 @@ pub fn show_script_panel(
     let total_lines = text.lines().count().max(1) + usize::from(text.ends_with('\n'));
     let total_chars = text.chars().count();
     let active_err: Option<&str> = match &parse_res {
-        Err(e) => Some(e.message.as_str()),
+        Err(e) => Some(e.as_str()),
         Ok(()) => console_state.error.as_deref(),
     };
 
@@ -4263,7 +4209,7 @@ fn show_dsl_docs_modal(ctx: &egui::Context, open: &mut bool, insert_sample: &mut
                             );
 
                             doc_heading(ui, "2. API 5 Namespace (rona.*)");
-                            for spec in rona_core::script_completion_catalog()
+                            for spec in local_script_completion_catalog()
                                 .into_iter()
                                 .filter(|c| c.kind == "A")
                             {

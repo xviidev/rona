@@ -3,7 +3,7 @@ pub mod evetry_logo;
 
 use rona_core::{
     AnimProp, Bindable, CanvasSpec, EasingKind, FillRule, InputDef, InputKind, Keyframe, LoopMode,
-    Paint, Rona, RonaAnimation, RonaBody, RonaKind, RonaManifest, RonaPackage, RonaPlacement,
+    Paint, Rona, RonaAnimation, RonaBody, RonaManifest, RonaPackage, RonaPlacement,
     RonaStyle, RonaTarget, RonaTiming,
 };
 use uuid::Uuid;
@@ -33,20 +33,18 @@ pub(crate) fn build_reveal_layers(
     let wm_u0 = wordmark_left / view_w;
     let smoothstep = EasingKind::CubicBezier([1.0 / 3.0, 0.0, 2.0 / 3.0, 1.0]);
     let make_path_node = |node_name: &str| {
-        Rona::new(
-            RonaKind::Element,
+        let mut n = Rona::new(
             node_name,
-            RonaBody::Path {
+            RonaBody::Shape(rona_core::ShapeGeometry::Path {
                 d: Bindable::Static(path_d.to_string()),
-                fill: Some(Bindable::input("color", Paint::Solid("#ffffff".to_string()))),
-                stroke: None,
                 trim_start: 0.0,
                 trim_end: 1.0,
                 trim_offset: 0.0,
                 fill_rule: FillRule::NonZero,
-            },
-        )
-        .with_placement(RonaPlacement::default())
+            }),
+        );
+        n.style.fills.push(Bindable::input("color", Paint::Solid("#ffffff".to_string())));
+        n
     };
 
     let kf = |time: f64,
@@ -132,21 +130,17 @@ pub(crate) fn build_reveal_layers(
         ));
     }
 
-    let icon_layer = Rona::new(RonaKind::Layer, format!("{prefix}-icon"), RonaBody::Empty)
+    let icon_layer = Rona::new(format!("{prefix}-icon"), RonaBody::Empty)
         .with_anim(RonaAnimation {
-            loop_mode: LoopMode::Repeat,
-            loop_duration: Some(period),
-            fit_loop_to_duration: true,
+            looping: rona_core::LoopSpec { mode: LoopMode::Repeat, duration: Some(period), count: None, fit_to_duration: true },
             keyframes: icon_kfs,
             ..Default::default()
         })
         .with_child(make_path_node(&format!("{prefix}-icon-path")));
 
-    let wordmark_layer = Rona::new(RonaKind::Layer, format!("{prefix}-wordmark"), RonaBody::Empty)
+    let wordmark_layer = Rona::new(format!("{prefix}-wordmark"), RonaBody::Empty)
         .with_anim(RonaAnimation {
-            loop_mode: LoopMode::Repeat,
-            loop_duration: Some(period),
-            fit_loop_to_duration: true,
+            looping: rona_core::LoopSpec { mode: LoopMode::Repeat, duration: Some(period), count: None, fit_to_duration: true },
             keyframes: vec![
                 kf(0.0, Some(0.0), None, None, None, Some(wm_u0), Some(wm_u0), EasingKind::Linear),
                 kf(t_open_end, Some(0.0), None, None, None, Some(wm_u0), Some(wm_u0), smoothstep.clone()),
@@ -190,7 +184,7 @@ pub(crate) fn build_element_package(
     opacity: f32,
     layers: Vec<Rona>,
 ) -> RonaPackage {
-    let mut root = Rona::new(RonaKind::Element, name, RonaBody::Empty)
+    let mut root = Rona::new(name, RonaBody::Empty)
         .with_timing(RonaTiming {
             start: 0.0,
             duration: Some(3.5),
@@ -223,7 +217,9 @@ pub(crate) fn build_element_package(
     });
 
     let mut manifest = RonaManifest::from_root(&root);
-    manifest.schema_version = BUILTIN_RONA_VERSION;
+    manifest
+        .extensions
+        .insert("builtin_version".to_string(), serde_json::json!(BUILTIN_RONA_VERSION));
     manifest.description = description.to_string();
     manifest.category = "Logo".to_string();
     manifest.tags = vec!["brand".to_string(), "logo".to_string()];
@@ -246,22 +242,19 @@ pub(crate) fn build_static_logo_package(
     canvas_h: u32,
     placement: RonaPlacement,
 ) -> RonaPackage {
-    let path_node = Rona::new(
-        RonaKind::Element,
-        name,
-        RonaBody::Path {
+    let mut path_node = Rona::new(name,
+        RonaBody::Shape(rona_core::ShapeGeometry::Path {
             d: Bindable::Static(path_d.to_string()),
-            fill: Some(Bindable::input("color", Paint::Solid("#ffffff".to_string()))),
-            stroke: None,
             trim_start: 0.0,
             trim_end: 1.0,
             trim_offset: 0.0,
             fill_rule: FillRule::NonZero,
-        },
+        }),
     )
     .with_placement(RonaPlacement::default());
+    path_node.style.fills = vec![Bindable::input("color", Paint::Solid("#ffffff".to_string()))];
 
-    let mut root = Rona::new(RonaKind::Element, name, RonaBody::Empty)
+    let mut root = Rona::new(name, RonaBody::Empty)
         .with_placement(placement)
         .with_canvas(CanvasSpec {
             width: canvas_w,
@@ -281,7 +274,9 @@ pub(crate) fn build_static_logo_package(
     });
 
     let mut manifest = RonaManifest::from_root(&root);
-    manifest.schema_version = BUILTIN_RONA_VERSION;
+    manifest
+        .extensions
+        .insert("builtin_version".to_string(), serde_json::json!(BUILTIN_RONA_VERSION));
     manifest.description = description.to_string();
     manifest.category = "Logo".to_string();
     manifest.tags = vec!["brand".to_string(), "logo".to_string()];

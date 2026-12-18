@@ -7,7 +7,7 @@ use crate::node::{
     MediaFit, RonaBody, SpanActiveStyle, SpanTiming, TextAlign, TextDoc, TextSpan, TextTransform,
 };
 use crate::style::{Bindable, Paint, StrokeSpec};
-use crate::tree::{CanvasBackground, CanvasSpec, Rona, RonaKind, RonaPlacement, RonaTiming};
+use crate::tree::{CanvasBackground, CanvasSpec, Rona, RonaPlacement, RonaTiming};
 
 /// Satu kata beserta waktu mulai & selesai (detik) untuk generator caption karaoke.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -43,7 +43,7 @@ pub struct CaptionStyle {
     #[serde(default)]
     pub background: Option<crate::TextBackground>,
     #[serde(default)]
-    pub drop_shadows: Vec<crate::DropShadow>,
+    pub shadows: Vec<crate::ShadowSpec>,
     #[serde(default)]
     pub active_style: Option<SpanActiveStyle>,
     pub y_offset: f32,
@@ -92,7 +92,7 @@ impl Default for CaptionStyle {
                 ..Default::default()
             }),
             background: None,
-            drop_shadows: Vec::new(),
+            shadows: Vec::new(),
             active_style: None,
             y_offset: 560.0,
         }
@@ -155,9 +155,7 @@ pub fn build_caption_clips_from_words(
             background: style.background.clone(),
         };
 
-        let clip = Rona::new(
-            RonaKind::Clip,
-            format!("Caption {}", chunk_idx + 1),
+        let clip = Rona::new(format!("Caption {}", chunk_idx + 1),
             RonaBody::Text(doc),
         )
         .with_timing(RonaTiming {
@@ -166,12 +164,12 @@ pub fn build_caption_clips_from_words(
             ..Default::default()
         })
         .with_placement(RonaPlacement {
-            y: style.y_offset,
-            width: style.max_width,
+            y: crate::Length::Px(style.y_offset),
+            width: style.max_width.map(crate::SizeSpec::px).unwrap_or_default(),
             ..Default::default()
         })
         .with_style(crate::RonaStyle {
-            drop_shadows: style.drop_shadows.clone(),
+            shadows: style.shadows.clone(),
             ..Default::default()
         });
 
@@ -187,7 +185,7 @@ pub fn new_page(
     height: u32,
     bg_hex: impl Into<String>,
 ) -> Rona {
-    let mut page = Rona::new(RonaKind::Page, name, RonaBody::Empty);
+    let mut page = Rona::new(name, RonaBody::Empty).with_role("page");
     page.canvas = Some(CanvasSpec {
         width: width.max(64),
         height: height.max(64),
@@ -217,18 +215,10 @@ pub fn new_rect_layer(
     fill_hex: impl Into<String>,
     corner_radius: f32,
 ) -> Rona {
-    Rona::new(
-        RonaKind::Layer,
-        name,
-        RonaBody::Rect {
-            width: w,
-            height: h,
-            corner_radius: [corner_radius; 4],
-            fill: Some(Bindable::Static(Paint::Solid(fill_hex.into()))),
-            stroke: None,
-        },
-    )
-    .with_placement(RonaPlacement::default())
+    let mut node = Rona::new(name, RonaBody::Shape(crate::ShapeGeometry::Rect { width: w, height: h }));
+    node.style.fills.push(Bindable::Static(Paint::Solid(fill_hex.into())));
+    node.style.corners = crate::CornerSpec::all(corner_radius);
+    node
 }
 
 pub fn new_circle_layer(
@@ -236,16 +226,9 @@ pub fn new_circle_layer(
     diameter: f32,
     fill_hex: impl Into<String>,
 ) -> Rona {
-    Rona::new(
-        RonaKind::Layer,
-        name,
-        RonaBody::Circle {
-            radius: diameter * 0.5,
-            fill: Some(Bindable::Static(Paint::Solid(fill_hex.into()))),
-            stroke: None,
-        },
-    )
-    .with_placement(RonaPlacement::default())
+    let mut node = Rona::new(name, RonaBody::Shape(crate::ShapeGeometry::Circle { radius: diameter * 0.5 }));
+    node.style.fills.push(Bindable::Static(Paint::Solid(fill_hex.into())));
+    node
 }
 
 pub fn new_polygon_layer(
@@ -254,19 +237,17 @@ pub fn new_polygon_layer(
     diameter: f32,
     fill_hex: impl Into<String>,
 ) -> Rona {
-    Rona::new(
-        RonaKind::Layer,
+    let mut node = Rona::new(
         name,
-        RonaBody::Polygon {
+        RonaBody::Shape(crate::ShapeGeometry::Polygon {
             sides: sides.max(3),
             radius: diameter * 0.5,
             inner_radius: None,
             corner_rounding: 0.0,
-            fill: Some(Bindable::Static(Paint::Solid(fill_hex.into()))),
-            stroke: None,
-        },
-    )
-    .with_placement(RonaPlacement::default())
+        }),
+    );
+    node.style.fills.push(Bindable::Static(Paint::Solid(fill_hex.into())));
+    node
 }
 
 pub fn new_text_layer(
@@ -292,37 +273,32 @@ pub fn new_text_layer(
         text_transform: TextTransform::None,
         background: None,
     };
-    Rona::new(RonaKind::Text, name, RonaBody::Text(doc)).with_placement(RonaPlacement {
-        width: Some(860.0),
+    Rona::new(name, RonaBody::Text(doc)).with_placement(RonaPlacement {
+        width: crate::SizeSpec::px(860.0),
         ..Default::default()
     })
 }
 
 pub fn new_image_layer(name: impl Into<String>, asset_id: Uuid, w: f32, h: f32) -> Rona {
-    Rona::new(
-        RonaKind::Layer,
-        name,
+    Rona::new(name,
         RonaBody::Image {
             asset_id: Some(asset_id),
             src: Bindable::Static(String::new()),
             width: w,
             height: h,
             fit: MediaFit::Contain,
-            focal_point: [0.5, 0.5],
-            corner_radius: [0.0; 4],
+            focal: crate::Vec2::HALF,
         },
     )
     .with_placement(RonaPlacement {
-        width: Some(w),
-        height: Some(h),
+        width: crate::SizeSpec::px(w),
+        height: crate::SizeSpec::px(h),
         ..Default::default()
     })
 }
 
 pub fn new_element_layer(name: impl Into<String>, element_id: Uuid, size: f32) -> Rona {
-    Rona::new(
-        RonaKind::Element,
-        name,
+    Rona::new(name,
         RonaBody::ComponentRef {
             target_id: element_id,
             package_rel_path: None,
@@ -330,8 +306,8 @@ pub fn new_element_layer(name: impl Into<String>, element_id: Uuid, size: f32) -
         },
     )
     .with_placement(RonaPlacement {
-        width: Some(size),
-        height: Some(size),
+        width: crate::SizeSpec::px(size),
+        height: crate::SizeSpec::px(size),
         ..Default::default()
     })
 }
@@ -366,9 +342,9 @@ pub fn group_local_bounds(node: &Rona) -> Option<(f32, f32, f32, f32)> {
             let (bw, bh) = node_bounds(ch);
             (0.0, 0.0, bw * 0.5, bh * 0.5)
         };
-        let sx = ch.placement.scale_x;
-        let sy = ch.placement.scale_y;
-        let (sin_r, cos_r) = ch.placement.rotation_deg.to_radians().sin_cos();
+        let sx = ch.placement.scale.x;
+        let sy = ch.placement.scale.y;
+        let (sin_r, cos_r) = ch.placement.rotation.to_radians().sin_cos();
         let corners = [
             (lcx - hw, lcy - hh),
             (lcx + hw, lcy - hh),
@@ -378,8 +354,8 @@ pub fn group_local_bounds(node: &Rona) -> Option<(f32, f32, f32, f32)> {
         for (lx, ly) in corners {
             let ex = lx * sx;
             let ey = ly * sy;
-            let wx = ch.placement.x + ex * cos_r - ey * sin_r;
-            let wy = ch.placement.y + ex * sin_r + ey * cos_r;
+            let wx = ch.placement.x_px() + ex * cos_r - ey * sin_r;
+            let wy = ch.placement.y_px() + ex * sin_r + ey * cos_r;
             min_x = min_x.min(wx);
             min_y = min_y.min(wy);
             max_x = max_x.max(wx);
@@ -401,29 +377,29 @@ pub fn node_bounds(node: &Rona) -> (f32, f32) {
         }
     }
     match &node.body {
-        RonaBody::Rect { width, height, .. } => (*width, *height),
-        RonaBody::Circle { radius, .. } => (radius * 2.0, radius * 2.0),
-        RonaBody::Ellipse { rx, ry, .. } => (rx * 2.0, ry * 2.0),
-        RonaBody::Polygon { radius, .. } => (radius * 2.0, radius * 2.0),
+        RonaBody::Shape(crate::ShapeGeometry::Rect { width, height }) => (*width, *height),
+        RonaBody::Shape(crate::ShapeGeometry::Circle { radius }) => (radius * 2.0, radius * 2.0),
+        RonaBody::Shape(crate::ShapeGeometry::Ellipse { rx, ry }) => (rx * 2.0, ry * 2.0),
+        RonaBody::Shape(crate::ShapeGeometry::Polygon { radius, .. }) => (radius * 2.0, radius * 2.0),
         RonaBody::Text(doc) => {
             let full = doc.plain_text();
             let lines = full.lines().count().max(1) as f32;
             let approx_w = (full.chars().count() as f32 * doc.font_size * 0.56)
-                .clamp(80.0, node.placement.width.unwrap_or(860.0));
+                .clamp(80.0, node.placement.width_px().unwrap_or(860.0));
             let approx_h = (lines * doc.font_size * 1.25).max(doc.font_size * 1.3);
             (approx_w, approx_h)
         }
         RonaBody::Image { width, height, .. } => (
-            node.placement.width.unwrap_or(*width),
-            node.placement.height.unwrap_or(*height),
+            node.placement.width_px().unwrap_or(*width),
+            node.placement.height_px().unwrap_or(*height),
         ),
-        RonaBody::Path { .. } => (
-            node.placement.width.unwrap_or(240.0),
-            node.placement.height.unwrap_or(240.0),
+        RonaBody::Shape(crate::ShapeGeometry::Path { .. }) => (
+            node.placement.width_px().unwrap_or(240.0),
+            node.placement.height_px().unwrap_or(240.0),
         ),
         RonaBody::ComponentRef { .. } => (
-            node.placement.width.unwrap_or(360.0),
-            node.placement.height.unwrap_or(360.0),
+            node.placement.width_px().unwrap_or(360.0),
+            node.placement.height_px().unwrap_or(360.0),
         ),
         _ => (200.0, 200.0),
     }
@@ -432,49 +408,29 @@ pub fn node_bounds(node: &Rona) -> (f32, f32) {
 pub fn set_node_fill_hex(node: &mut Rona, hex: &str) {
     let paint = Paint::Solid(hex.to_string());
     match &mut node.body {
-        RonaBody::Rect { fill, .. }
-        | RonaBody::Circle { fill, .. }
-        | RonaBody::Ellipse { fill, .. }
-        | RonaBody::Polygon { fill, .. }
-        | RonaBody::Path { fill, .. } => *fill = Some(Bindable::Static(paint)),
         RonaBody::Text(doc) => doc.fill = paint,
-        _ => {}
+        _ => node.style.set_primary_fill(Some(Bindable::Static(paint))),
     }
 }
 
 pub fn node_fill_hex(node: &Rona) -> Option<&str> {
     match &node.body {
-        RonaBody::Rect { fill, .. }
-        | RonaBody::Circle { fill, .. }
-        | RonaBody::Ellipse { fill, .. }
-        | RonaBody::Polygon { fill, .. }
-        | RonaBody::Path { fill, .. } => fill.as_ref().map(|f| f.fallback().primary_hex()),
         RonaBody::Text(doc) => Some(doc.fill.primary_hex()),
-        _ => None,
+        _ => node.style.primary_fill().map(|p| p.primary_hex()),
     }
 }
 
 pub fn set_node_stroke(node: &mut Rona, stroke_spec: Option<StrokeSpec>) {
     match &mut node.body {
-        RonaBody::Rect { stroke, .. }
-        | RonaBody::Circle { stroke, .. }
-        | RonaBody::Ellipse { stroke, .. }
-        | RonaBody::Polygon { stroke, .. }
-        | RonaBody::Path { stroke, .. } => *stroke = stroke_spec,
         RonaBody::Text(doc) => doc.stroke = stroke_spec,
-        _ => {}
+        _ => node.style.set_primary_stroke(stroke_spec),
     }
 }
 
 pub fn node_stroke(node: &Rona) -> Option<&StrokeSpec> {
     match &node.body {
-        RonaBody::Rect { stroke, .. }
-        | RonaBody::Circle { stroke, .. }
-        | RonaBody::Ellipse { stroke, .. }
-        | RonaBody::Polygon { stroke, .. } => stroke.as_ref(),
-        RonaBody::Path { stroke, .. } => stroke.as_ref(),
         RonaBody::Text(doc) => doc.stroke.as_ref(),
-        _ => None,
+        _ => node.style.primary_stroke(),
     }
 }
 
@@ -511,10 +467,9 @@ mod tests {
         assert_eq!(clips.len(), 2);
 
         // Clip 1: 3 words, start=1.0, duration=1.6
-        assert_eq!(clips[0].kind, RonaKind::Clip);
-        assert!((clips[0].timing.start - 1.0).abs() < 1e-6);
+                assert!((clips[0].timing.start - 1.0).abs() < 1e-6);
         assert!((clips[0].timing.duration.unwrap() - 1.6).abs() < 1e-6);
-        assert!((clips[0].placement.y - style.y_offset).abs() < 1e-4);
+        assert!((clips[0].placement.y_px() - style.y_offset).abs() < 1e-4);
 
         match &clips[0].body {
             RonaBody::Text(doc) => {

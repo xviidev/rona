@@ -155,11 +155,11 @@ fn handle_forma_shortcuts(
                         .map(|l| {
                             (
                                 l.id,
-                                l.placement.x + dx,
-                                l.placement.y + dy,
-                                l.placement.scale_x,
-                                l.placement.scale_y,
-                                l.placement.rotation_deg,
+                                l.placement.x_px() + dx,
+                                l.placement.y_px() + dy,
+                                l.placement.scale.x,
+                                l.placement.scale.y,
+                                l.placement.rotation,
                             )
                         })
                         .collect();
@@ -208,7 +208,8 @@ fn handle_forma_shortcuts(
                 dy += step;
             }
             if dx.abs() > 0.0 || dy.abs() > 0.0 {
-                actions.move_layer_pos = Some((lid, layer.placement.x + dx, layer.placement.y + dy));
+                actions.move_layer_pos =
+                    Some((lid, layer.placement.x_px() + dx, layer.placement.y_px() + dy));
             }
         }
     }

@@ -1,6 +1,6 @@
 use rona_core::{
-    Bindable, FillRule, GradientStop, LineCap, LineJoin, Paint, Rona, RonaBody, RonaKind,
-    StrokeSpec, TextAlign, TextDoc, TextSpan,
+    Bindable, CornerSpec, DashSpec, FillRule, GradientStop, Length, LineCap, LineJoin, Paint, Rona,
+    RonaBody, ShapeGeometry, SizeSpec, StrokeSpec, TextAlign, TextDoc, TextSpan, Vec2,
 };
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -458,12 +458,20 @@ impl InheritedStyle {
     ) -> Option<StrokeSpec> {
         let paint = Self::resolve_paint(&self.stroke, self.stroke_opacity, gradients)?;
         let w = (self.stroke_width * scale).max(0.5);
+        let pattern: Vec<f32> = self.dash_array.iter().map(|d| d * scale).collect();
         Some(StrokeSpec {
             paint,
             width: w,
             line_cap: self.line_cap,
             line_join: self.line_join,
-            dash_array: self.dash_array.iter().map(|d| d * scale).collect(),
+            dash: if pattern.is_empty() {
+                None
+            } else {
+                Some(DashSpec {
+                    pattern,
+                    offset: 0.0,
+                })
+            },
             ..Default::default()
         })
     }
@@ -748,13 +756,9 @@ fn convert_svg_element(
             let (bw, bh) = compute_children_bounds(&children);
             let idx = *counter;
             *counter += 1;
-            let mut grp = Rona::new(
-                RonaKind::Group,
-                node_label(node, "Grup", idx),
-                RonaBody::Empty,
-            );
-            grp.placement.width = Some(bw);
-            grp.placement.height = Some(bh);
+            let mut grp = Rona::new(node_label(node, "Grup", idx), RonaBody::Empty);
+            grp.placement.width = SizeSpec::px(bw);
+            grp.placement.height = SizeSpec::px(bh);
             grp.style.opacity = 1.0;
             grp.children = children;
             Some(grp)
@@ -787,42 +791,50 @@ fn convert_svg_element(
                 let rh = (y1 - y0).abs().max(1.0);
                 let r = (rx * scale).min(rw * 0.5).min(rh * 0.5);
                 let mut layer = Rona::new(
-                    RonaKind::Layer,
                     node_label(node, "Kotak", idx),
-                    RonaBody::Rect {
+                    RonaBody::Shape(ShapeGeometry::Rect {
                         width: rw,
                         height: rh,
-                        corner_radius: [r, r, r, r],
-                        fill,
-                        stroke,
-                    },
+                    }),
                 );
-                layer.placement.x = (x0 + x1) * 0.5 - origin_cx;
-                layer.placement.y = (y0 + y1) * 0.5 - origin_cy;
-                layer.placement.width = Some(rw);
-                layer.placement.height = Some(rh);
+                if let Some(f) = fill {
+                    layer.style.fills.push(f);
+                }
+                if let Some(st) = stroke {
+                    layer.style.strokes.push(st);
+                }
+                if r > 0.0 {
+                    layer.style.corners = CornerSpec::all(r);
+                }
+                layer.placement.x = Length::Px((x0 + x1) * 0.5 - origin_cx);
+                layer.placement.y = Length::Px((y0 + y1) * 0.5 - origin_cy);
+                layer.placement.width = SizeSpec::px(rw);
+                layer.placement.height = SizeSpec::px(rh);
                 layer.style.opacity = style.opacity;
                 Some(layer)
             } else {
                 let geom = format!(r#"x="{x}" y="{y}" width="{w}" height="{h}" rx="{rx}""#);
                 let (d, cx, cy, bw, bh) = resolve_single_svg_path_geometry("rect", &geom, tf)?;
                 let mut layer = Rona::new(
-                    RonaKind::Layer,
                     node_label(node, "Kotak", idx),
-                    RonaBody::Path {
+                    RonaBody::Shape(ShapeGeometry::Path {
                         d: Bindable::Static(d),
-                        fill,
-                        stroke,
                         trim_start: 0.0,
                         trim_end: 1.0,
                         trim_offset: 0.0,
                         fill_rule: style.fill_rule,
-                    },
+                    }),
                 );
-                layer.placement.x = cx - origin_cx;
-                layer.placement.y = cy - origin_cy;
-                layer.placement.width = Some(bw);
-                layer.placement.height = Some(bh);
+                if let Some(f) = fill {
+                    layer.style.fills.push(f);
+                }
+                if let Some(st) = stroke {
+                    layer.style.strokes.push(st);
+                }
+                layer.placement.x = Length::Px(cx - origin_cx);
+                layer.placement.y = Length::Px(cy - origin_cy);
+                layer.placement.width = SizeSpec::px(bw);
+                layer.placement.height = SizeSpec::px(bh);
                 layer.style.opacity = style.opacity;
                 Some(layer)
             }
@@ -846,30 +858,30 @@ fn convert_svg_element(
             let ry = r * (tf.c * tf.c + tf.d * tf.d).sqrt();
             let mut layer = if (rx - ry).abs() < 0.5 {
                 Rona::new(
-                    RonaKind::Layer,
                     node_label(node, "Lingkaran", idx),
-                    RonaBody::Circle {
+                    RonaBody::Shape(ShapeGeometry::Circle {
                         radius: rx.max(0.5),
-                        fill,
-                        stroke,
-                    },
+                    }),
                 )
             } else {
                 Rona::new(
-                    RonaKind::Layer,
                     node_label(node, "Elips", idx),
-                    RonaBody::Ellipse {
+                    RonaBody::Shape(ShapeGeometry::Ellipse {
                         rx: rx.max(0.5),
                         ry: ry.max(0.5),
-                        fill,
-                        stroke,
-                    },
+                    }),
                 )
             };
-            layer.placement.x = mcx - origin_cx;
-            layer.placement.y = mcy - origin_cy;
-            layer.placement.width = Some((rx * 2.0).max(1.0));
-            layer.placement.height = Some((ry * 2.0).max(1.0));
+            if let Some(f) = fill {
+                layer.style.fills.push(f);
+            }
+            if let Some(st) = stroke {
+                layer.style.strokes.push(st);
+            }
+            layer.placement.x = Length::Px(mcx - origin_cx);
+            layer.placement.y = Length::Px(mcy - origin_cy);
+            layer.placement.width = SizeSpec::px((rx * 2.0).max(1.0));
+            layer.placement.height = SizeSpec::px((ry * 2.0).max(1.0));
             layer.style.opacity = style.opacity;
             Some(layer)
         }
@@ -892,19 +904,19 @@ fn convert_svg_element(
             let srx = (rx * (tf.a * tf.a + tf.b * tf.b).sqrt()).max(0.5);
             let sry = (ry * (tf.c * tf.c + tf.d * tf.d).sqrt()).max(0.5);
             let mut layer = Rona::new(
-                RonaKind::Layer,
                 node_label(node, "Elips", idx),
-                RonaBody::Ellipse {
-                    rx: srx,
-                    ry: sry,
-                    fill,
-                    stroke,
-                },
+                RonaBody::Shape(ShapeGeometry::Ellipse { rx: srx, ry: sry }),
             );
-            layer.placement.x = mcx - origin_cx;
-            layer.placement.y = mcy - origin_cy;
-            layer.placement.width = Some((srx * 2.0).max(1.0));
-            layer.placement.height = Some((sry * 2.0).max(1.0));
+            if let Some(f) = fill {
+                layer.style.fills.push(f);
+            }
+            if let Some(st) = stroke {
+                layer.style.strokes.push(st);
+            }
+            layer.placement.x = Length::Px(mcx - origin_cx);
+            layer.placement.y = Length::Px(mcy - origin_cy);
+            layer.placement.width = SizeSpec::px((srx * 2.0).max(1.0));
+            layer.placement.height = SizeSpec::px((sry * 2.0).max(1.0));
             layer.style.opacity = style.opacity;
             Some(layer)
         }
@@ -921,20 +933,17 @@ fn convert_svg_element(
             let idx = *counter;
             *counter += 1;
             let mut layer = Rona::new(
-                RonaKind::Layer,
                 node_label(node, "Garis", idx),
-                RonaBody::Line {
-                    x1: mx1 - cx,
-                    y1: my1 - cy,
-                    x2: mx2 - cx,
-                    y2: my2 - cy,
-                    stroke,
-                },
+                RonaBody::Shape(ShapeGeometry::Line {
+                    from: Vec2::new(mx1 - cx, my1 - cy),
+                    to: Vec2::new(mx2 - cx, my2 - cy),
+                }),
             );
-            layer.placement.x = cx - origin_cx;
-            layer.placement.y = cy - origin_cy;
-            layer.placement.width = Some((mx2 - mx1).abs().max(2.0));
-            layer.placement.height = Some((my2 - my1).abs().max(2.0));
+            layer.style.strokes.push(stroke);
+            layer.placement.x = Length::Px(cx - origin_cx);
+            layer.placement.y = Length::Px(cy - origin_cy);
+            layer.placement.width = SizeSpec::px((mx2 - mx1).abs().max(2.0));
+            layer.placement.height = SizeSpec::px((my2 - my1).abs().max(2.0));
             layer.style.opacity = style.opacity;
             Some(layer)
         }
@@ -966,22 +975,25 @@ fn convert_svg_element(
                 _ => "Path",
             };
             let mut layer = Rona::new(
-                RonaKind::Layer,
                 node_label(node, fallback, idx),
-                RonaBody::Path {
+                RonaBody::Shape(ShapeGeometry::Path {
                     d: Bindable::Static(d),
-                    fill,
-                    stroke,
                     trim_start: 0.0,
                     trim_end: 1.0,
                     trim_offset: 0.0,
                     fill_rule: style.fill_rule,
-                },
+                }),
             );
-            layer.placement.x = cx - origin_cx;
-            layer.placement.y = cy - origin_cy;
-            layer.placement.width = Some(bw);
-            layer.placement.height = Some(bh);
+            if let Some(f) = fill {
+                layer.style.fills.push(f);
+            }
+            if let Some(st) = stroke {
+                layer.style.strokes.push(st);
+            }
+            layer.placement.x = Length::Px(cx - origin_cx);
+            layer.placement.y = Length::Px(cy - origin_cy);
+            layer.placement.width = SizeSpec::px(bw);
+            layer.placement.height = SizeSpec::px(bh);
             layer.style.opacity = style.opacity;
             Some(layer)
         }
@@ -1009,15 +1021,11 @@ fn convert_svg_element(
             let est_h = (content.lines().count().max(1) as f32 * font_size * 1.25).max(font_size);
             let idx = *counter;
             *counter += 1;
-            let mut layer = Rona::new(
-                RonaKind::Layer,
-                node_label(node, "Teks", idx),
-                RonaBody::Text(doc),
-            );
-            layer.placement.x = mx - origin_cx;
-            layer.placement.y = (my - font_size * 0.35) - origin_cy;
-            layer.placement.width = Some(est_w);
-            layer.placement.height = Some(est_h);
+            let mut layer = Rona::new(node_label(node, "Teks", idx), RonaBody::Text(doc));
+            layer.placement.x = Length::Px(mx - origin_cx);
+            layer.placement.y = Length::Px((my - font_size * 0.35) - origin_cy);
+            layer.placement.width = SizeSpec::px(est_w);
+            layer.placement.height = SizeSpec::px(est_h);
             layer.style.opacity = style.opacity;
             Some(layer)
         }
@@ -1031,12 +1039,12 @@ fn compute_children_bounds(children: &[Rona]) -> (f32, f32) {
     let mut min_y = f32::INFINITY;
     let mut max_y = f32::NEG_INFINITY;
     for ch in children {
-        let w = ch.placement.width.unwrap_or(100.0);
-        let h = ch.placement.height.unwrap_or(100.0);
-        min_x = min_x.min(ch.placement.x - w * 0.5);
-        max_x = max_x.max(ch.placement.x + w * 0.5);
-        min_y = min_y.min(ch.placement.y - h * 0.5);
-        max_y = max_y.max(ch.placement.y + h * 0.5);
+        let w = ch.placement.width_px().unwrap_or(100.0);
+        let h = ch.placement.height_px().unwrap_or(100.0);
+        min_x = min_x.min(ch.placement.x_px() - w * 0.5);
+        max_x = max_x.max(ch.placement.x_px() + w * 0.5);
+        min_y = min_y.min(ch.placement.y_px() - h * 0.5);
+        max_y = max_y.max(ch.placement.y_px() + h * 0.5);
     }
     if !min_x.is_finite() {
         return (100.0, 100.0);
@@ -1045,7 +1053,7 @@ fn compute_children_bounds(children: &[Rona]) -> (f32, f32) {
 }
 
 /// Mengonversi string SVG menjadi pohon shape asli `Rona` (`Rect`, `Circle`, `Ellipse`, `Line`,
-/// `Text`, `Path`) yang terstruktur rapi dalam `RonaKind::Group`.
+/// `Text`, `Path`) yang terstruktur rapi dalam grup `RonaBody::Empty`.
 pub fn svg_to_rona(svg_str: &str, name: impl Into<String>) -> Result<Rona, String> {
     let doc = roxmltree::Document::parse(svg_str)
         .map_err(|e| format!("Gagal mem-parse XML SVG: {e}"))?;
@@ -1102,16 +1110,16 @@ pub fn svg_to_rona(svg_str: &str, name: impl Into<String>) -> Result<Rona, Strin
         label
     };
 
-    if children.len() == 1 && children[0].kind == RonaKind::Group {
+    if children.len() == 1 && matches!(children[0].body, RonaBody::Empty) && !children[0].children.is_empty() {
         let mut grp = children.remove(0);
         grp.name = group_name;
         return Ok(grp);
     }
 
     let (bw, bh) = compute_children_bounds(&children);
-    let mut group = Rona::new(RonaKind::Group, group_name, RonaBody::Empty);
-    group.placement.width = Some(bw.max(vb_w));
-    group.placement.height = Some(bh.max(vb_h));
+    let mut group = Rona::new(group_name, RonaBody::Empty);
+    group.placement.width = SizeSpec::px(bw.max(vb_w));
+    group.placement.height = SizeSpec::px(bh.max(vb_h));
     group.children = children;
     Ok(group)
 }
@@ -1138,24 +1146,19 @@ mod tests {
         </svg>"##;
 
         let root = svg_to_rona(svg, "Banner SVG").expect("svg_to_rona should succeed");
-        assert_eq!(root.kind, RonaKind::Group);
+        assert!(matches!(root.body, RonaBody::Empty));
         assert_eq!(root.name, "Banner SVG");
         assert_eq!(root.children.len(), 3);
 
         // 1. Native Rect with LinearGradient fill and corner_radius 16
-        match &root.children[0].body {
-            RonaBody::Rect {
-                width,
-                height,
-                corner_radius,
-                fill,
-                ..
-            } => {
+        let rect_node = &root.children[0];
+        match &rect_node.body {
+            RonaBody::Shape(ShapeGeometry::Rect { width, height }) => {
                 assert!((*width - 360.0).abs() < 0.1);
                 assert!((*height - 160.0).abs() < 0.1);
-                assert!((corner_radius[0] - 16.0).abs() < 0.1);
+                assert!((rect_node.style.corners.radius[0] - 16.0).abs() < 0.1);
                 assert!(matches!(
-                    fill,
+                    rect_node.style.fills.first(),
                     Some(Bindable::Static(Paint::LinearGradient { .. }))
                 ));
             }
@@ -1164,10 +1167,13 @@ mod tests {
 
         // 2. Nested <g id="badge"> preserving Circle + Text
         let badge = &root.children[1];
-        assert_eq!(badge.kind, RonaKind::Group);
+        assert!(matches!(badge.body, RonaBody::Empty));
         assert_eq!(badge.name, "badge");
         assert_eq!(badge.children.len(), 2);
-        assert!(matches!(badge.children[0].body, RonaBody::Circle { .. }));
+        assert!(matches!(
+            badge.children[0].body,
+            RonaBody::Shape(ShapeGeometry::Circle { .. })
+        ));
         match &badge.children[1].body {
             RonaBody::Text(doc) => {
                 assert_eq!(doc.font_weight, 700);
@@ -1177,6 +1183,9 @@ mod tests {
         }
 
         // 3. Path element
-        assert!(matches!(root.children[2].body, RonaBody::Path { .. }));
+        assert!(matches!(
+            root.children[2].body,
+            RonaBody::Shape(ShapeGeometry::Path { .. })
+        ));
     }
 }

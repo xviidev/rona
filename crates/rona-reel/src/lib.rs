@@ -15,9 +15,10 @@ use std::path::{Path, PathBuf};
 
 use rona_core::{
     apply_easing, eval_animation, evaluate_rona, load_rona as core_load_rona, parse_hex_rgba,
-    save_rona as core_save_rona, AnimProp, Bindable, CanvasSpec, DropShadow, EasingKind,
-    EvalTransform, Keyframe, Paint, RenderPlan, Rona, RonaBody, RonaKind, RonaPackage, RonaTarget,
-    RonaTiming, ShaderUniform, StrokeSpec, TextAlign, TextBackground, TextDoc, TextSpan, TransitionKind,
+    save_rona as core_save_rona, AnimProp, Bindable, CanvasSpec, EasingKind, EvalTransform,
+    Keyframe, Paint, RenderPlan, Rona, RonaBody, RonaPackage, RonaTarget, RonaTiming,
+    ShaderUniform, ShadowSpec, StrokeSpec, TextAlign, TextBackground, TextDoc, TextSpan,
+    TransitionKind, Vec2,
 };
 use rona_core::RonaError;
 use serde::{Deserialize, Serialize};
@@ -59,7 +60,7 @@ pub struct ReelWorkspace {
 
 impl Default for ReelWorkspace {
     fn default() -> Self {
-        let mut root = Rona::new(RonaKind::Project, "Proyek Reel", RonaBody::Empty)
+        let mut root = Rona::new("Proyek Reel", RonaBody::Empty)
             .with_timing(RonaTiming {
                 start: 0.0,
                 duration: Some(15.0),
@@ -165,27 +166,27 @@ fn bundle_media_tree_assets(
 }
 
 pub fn make_track(name: impl Into<String>, kind: TrackKind, z_index: i32) -> Rona {
-    let mut layer = Rona::new(RonaKind::Layer, name, RonaBody::Empty);
-    layer.placement.z_index = z_index;
+    let mut layer = Rona::new(name, RonaBody::Empty);
+    layer.placement.z = z_index;
     set_track_kind(&mut layer, kind);
     layer
 }
 
 pub fn set_track_kind(track: &mut Rona, kind: TrackKind) {
     if let Ok(val) = serde_json::to_value(kind) {
-        track.extra.insert(EXTRA_TRACK_KIND.to_string(), val);
+        track.extras.insert(EXTRA_TRACK_KIND.to_string(), val);
     }
 }
 
 pub fn track_kind(track: &Rona) -> TrackKind {
-    if let Some(val) = track.extra.get(EXTRA_TRACK_KIND) {
+    if let Some(val) = track.extras.get(EXTRA_TRACK_KIND) {
         if let Ok(kind) = serde_json::from_value::<TrackKind>(val.clone()) {
             return kind;
         }
     }
-    match track.kind {
-        RonaKind::Audio => TrackKind::Audio,
-        RonaKind::Text => TrackKind::Text,
+    match track.role.as_deref() {
+        Some("audio") => TrackKind::Audio,
+        Some("text") => TrackKind::Text,
         _ => TrackKind::Video,
     }
 }
@@ -212,9 +213,7 @@ pub fn default_text_body(text: impl Into<String>) -> RonaBody {
 
 /// Mengecek apakah node klip merupakan Compound Clip / Pre-Comp (`RonaKind::Group` dengan anak).
 pub fn is_compound_clip(clip: &Rona) -> bool {
-    clip.kind == RonaKind::Group
-        && matches!(clip.body, RonaBody::Empty)
-        && !clip.children.is_empty()
+    matches!(clip.body, RonaBody::Empty) && !clip.children.is_empty()
 }
 
 /// Preset starter shader WGSL compute siap pakai untuk `RonaBody::ShaderEffect`.
@@ -504,9 +503,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 /// Membuat node klip efek shader WGSL berbasis `RonaBody::ShaderEffect`.
 pub fn new_shader_effect_clip(preset: ShaderStarterPreset, duration: f64) -> Rona {
-    let mut node = Rona::new(
-        RonaKind::Clip,
-        preset.label(),
+    let mut node = Rona::new(preset.label(),
         RonaBody::ShaderEffect {
             name: preset.label().to_string(),
             source: rona_core::ShaderSource::wgsl(preset.wgsl()),
@@ -526,7 +523,7 @@ pub fn new_shader_effect_clip(preset: ShaderStarterPreset, duration: f64) -> Ron
 
 /// Membuat node klip Adjustment Layer berbasis `RonaBody::Adjustment`.
 pub fn new_adjustment_clip(name: impl Into<String>, duration: f64) -> Rona {
-    Rona::new(RonaKind::Clip, name, RonaBody::Adjustment).with_timing(RonaTiming {
+    Rona::new(name, RonaBody::Adjustment).with_timing(RonaTiming {
         start: 0.0,
         duration: Some(duration.max(0.2)),
         ..Default::default()
@@ -536,9 +533,7 @@ pub fn new_adjustment_clip(name: impl Into<String>, duration: f64) -> Rona {
 /// Membuat node klip video/elemen berbasis `Rona`.
 pub fn new_video_clip(name: impl Into<String>, asset_id: Option<Uuid>, duration: f64) -> Rona {
     let name_s = name.into();
-    Rona::new(
-        RonaKind::Clip,
-        name_s,
+    Rona::new(name_s,
         RonaBody::Video {
             asset_id,
             src: Bindable::Static(String::new()),
@@ -561,9 +556,7 @@ pub fn new_video_clip(name: impl Into<String>, asset_id: Option<Uuid>, duration:
 
 /// Membuat node klip audio berbasis `Rona`.
 pub fn new_audio_clip(name: impl Into<String>, asset_id: Option<Uuid>, duration: f64) -> Rona {
-    Rona::new(
-        RonaKind::Audio,
-        name,
+    Rona::new(name,
         RonaBody::Audio {
             asset_id,
             src: Bindable::Static(String::new()),
@@ -591,9 +584,7 @@ pub fn new_text_clip(text: impl Into<String>, body: RonaBody, duration: f64) -> 
         other => other,
     };
 
-    Rona::new(
-        RonaKind::Text,
-        if label.is_empty() {
+    Rona::new(if label.is_empty() {
             "Teks".to_string()
         } else {
             label
@@ -622,9 +613,7 @@ pub fn clip_duration(clip: &Rona) -> f64 {
 #[inline]
 /// Membuat node klip elemen `.rona` berbasis `RonaBody::ComponentRef`.
 pub fn new_element_clip(name: impl Into<String>, element_id: Uuid, duration: f64) -> Rona {
-    Rona::new(
-        RonaKind::Clip,
-        name,
+    Rona::new(name,
         RonaBody::ComponentRef {
             target_id: element_id,
             package_rel_path: None,
@@ -716,12 +705,12 @@ pub fn set_clip_reversed(clip: &mut Rona, val: bool) {
 
 /// Mengambil `(fade_in, fade_out, pan)` dari `node.audio`.
 pub fn clip_audio_params(clip: &Rona) -> (f64, f64, f32) {
-    (clip.audio.fade_in, clip.audio.fade_out, clip.audio.pan)
+    (clip.audio.fade.in_sec, clip.audio.fade.out_sec, clip.audio.pan)
 }
 
 pub fn set_audio_fade_and_pan(clip: &mut Rona, fade_in_val: f64, fade_out_val: f64, pan_val: f32) {
-    clip.audio.fade_in = fade_in_val.max(0.0);
-    clip.audio.fade_out = fade_out_val.max(0.0);
+    clip.audio.fade.in_sec = fade_in_val.max(0.0);
+    clip.audio.fade.out_sec = fade_out_val.max(0.0);
     clip.audio.pan = pan_val.clamp(-1.0, 1.0);
 }
 
@@ -734,9 +723,7 @@ pub fn new_transition_clip(
     easing: EasingKind,
 ) -> Rona {
     let dur = duration.clamp(0.15, 5.0);
-    Rona::new(
-        RonaKind::Transition,
-        name,
+    Rona::new(name,
         RonaBody::Transition {
             kind,
             duration: dur,
@@ -886,7 +873,7 @@ pub fn clip_text(clip: &Rona) -> Option<String> {
     }
 }
 
-/// Mengambil nilai input klip dari `ComponentRef.input_overrides` (atau fallback `clip.extra["input_values"]` / `clip.extra["param_values"]`).
+/// Mengambil nilai input klip dari `ComponentRef.input_overrides` (atau fallback `clip.extras["input_values"]` / `clip.extras["param_values"]`).
 pub fn clip_input_values(clip: &Rona) -> HashMap<String, serde_json::Value> {
     if let RonaBody::ComponentRef {
         input_overrides, ..
@@ -896,9 +883,9 @@ pub fn clip_input_values(clip: &Rona) -> HashMap<String, serde_json::Value> {
             return input_overrides.clone();
         }
     }
-    clip.extra
+    clip.extras
         .get("input_values")
-        .or_else(|| clip.extra.get("param_values"))
+        .or_else(|| clip.extras.get("param_values"))
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default()
 }
@@ -914,7 +901,7 @@ pub fn set_clip_input_value(clip: &mut Rona, key: &str, value: serde_json::Value
     let mut map = clip_input_values(clip);
     map.insert(key.to_string(), value);
     if let Ok(v) = serde_json::to_value(map) {
-        clip.extra.insert("input_values".to_string(), v);
+        clip.extras.insert("input_values".to_string(), v);
     }
 }
 
@@ -923,15 +910,15 @@ pub fn eval_clip_anim(clip: &Rona, timeline_time: f64) -> EvalTransform {
     let dur = clip_duration(clip);
     let local_t = (timeline_time - clip.timing.start).clamp(0.0, dur);
     let base = EvalTransform {
-        x: clip.placement.x,
-        y: clip.placement.y,
-        scale_x: clip.placement.scale_x,
-        scale_y: clip.placement.scale_y,
-        rotation_deg: clip.placement.rotation_deg,
-        skew_x: clip.placement.skew_x,
-        skew_y: clip.placement.skew_y,
-        anchor_x: clip.placement.anchor_x,
-        anchor_y: clip.placement.anchor_y,
+        x: clip.placement.x_px(),
+        y: clip.placement.y_px(),
+        scale_x: clip.placement.scale.x,
+        scale_y: clip.placement.scale.y,
+        rotation_deg: clip.placement.rotation,
+        skew_x: clip.placement.skew.x,
+        skew_y: clip.placement.skew.y,
+        anchor_x: clip.placement.anchor.x,
+        anchor_y: clip.placement.anchor.y,
         opacity: clip.style.opacity.clamp(0.0, 1.0),
         volume: Some(clip_volume(clip)),
         ..Default::default()
@@ -990,7 +977,7 @@ pub fn upsert_clip_keyframe(
 ) {
     let dur = clip_duration(clip);
     let clamped_t = local_t.clamp(0.0, dur);
-    let rot = clip.placement.rotation_deg;
+    let rot = clip.placement.rotation;
     let vol = clip_volume(clip);
     if let Some(existing) = clip
         .anim
@@ -1273,10 +1260,10 @@ impl ReelWorkspace {
     pub fn sync_track_z_indices(&mut self) {
         let total = self.root.children.len() as i32;
         for (idx, tr) in self.root.children.iter_mut().enumerate() {
-            tr.placement.z_index = (total - idx as i32) * 10;
+            tr.placement.z = (total - idx as i32) * 10;
             for child in &mut tr.children {
-                if matches!(child.body, RonaBody::Transition { .. }) && child.placement.z_index >= 10 {
-                    child.placement.z_index = 1;
+                if matches!(child.body, RonaBody::Transition { .. }) && child.placement.z >= 10 {
+                    child.placement.z = 1;
                 }
             }
         }
@@ -1354,6 +1341,12 @@ impl ReelWorkspace {
 
     pub fn toggle_track_solo(&mut self, track_idx: usize) -> bool {
         if let Some(tr) = self.root.children.get_mut(track_idx) {
+            let next = !tr.extras.get("solo").and_then(|v| v.as_bool()).unwrap_or(false);
+            if next {
+                tr.extras.insert("solo".to_string(), rona_core::serde_json::json!(true));
+            } else {
+                tr.extras.remove("solo");
+            }
             true
         } else {
             false
@@ -1431,7 +1424,7 @@ impl ReelWorkspace {
         let mut collected: Vec<(usize, TrackKind, i32, Rona)> = Vec::new();
         for (t_idx, tr) in self.root.children.iter().enumerate() {
             let kind = track_kind(tr);
-            let z = tr.placement.z_index;
+            let z = tr.placement.z;
             for clip in &tr.children {
                 if unique_ids.contains(&clip.id)
                     && !matches!(clip.body, RonaBody::Transition { .. })
@@ -1468,14 +1461,14 @@ impl ReelWorkspace {
         let mut children: Vec<Rona> = Vec::with_capacity(collected.len());
         for (_, kind, tr_z, mut clip) in collected {
             clip.timing.start = (clip.timing.start - min_start).max(0.0);
-            clip.placement.z_index = tr_z;
+            clip.placement.z = tr_z;
             if let Ok(val) = serde_json::to_value(kind) {
-                clip.extra.insert(EXTRA_COMPOUND_SRC_KIND.to_string(), val);
+                clip.extras.insert(EXTRA_COMPOUND_SRC_KIND.to_string(), val);
             }
             children.push(clip);
         }
 
-        let mut comp = Rona::new(RonaKind::Group, name, RonaBody::Empty).with_timing(RonaTiming {
+        let mut comp = Rona::new(name, RonaBody::Empty).with_timing(RonaTiming {
             start: min_start.max(0.0),
             duration: Some(comp_dur),
             ..Default::default()
@@ -1514,7 +1507,7 @@ impl ReelWorkspace {
 
         for mut child in comp.children {
             let src_kind = child
-                .extra
+                .extras
                 .remove(EXTRA_COMPOUND_SRC_KIND)
                 .and_then(|v| serde_json::from_value::<TrackKind>(v).ok());
             child.timing.start = (base_start + child.timing.start).max(0.0);
@@ -1587,7 +1580,7 @@ impl ReelWorkspace {
         self.root.children.swap(track_idx, new_idx);
         let total = self.root.children.len();
         for (i, tr) in self.root.children.iter_mut().enumerate() {
-            tr.placement.z_index = ((total - i) as i32) * 10;
+            tr.placement.z = ((total - i) as i32) * 10;
         }
         if self.selected_track == track_idx {
             self.selected_track = new_idx;
@@ -1730,8 +1723,8 @@ impl ReelWorkspace {
     fn align_track_transitions(visuals: &[Rona], transitions: Vec<Rona>, total_dur: f64) -> Vec<Rona> {
         let mut aligned = Vec::new();
         for mut tr in transitions {
-            if tr.placement.z_index >= 10 {
-                tr.placement.z_index = 1;
+            if tr.placement.z >= 10 {
+                tr.placement.z = 1;
             }
             let (target_a, target_b, tr_dur) = match &tr.body {
                 RonaBody::Transition {
@@ -2199,8 +2192,7 @@ impl ReelWorkspace {
 pub fn make_text_bg(color: &str, radius: f32) -> TextBackground {
     TextBackground {
         paint: Paint::Solid(color.to_string()),
-        padding_x: 16.0,
-        padding_y: 8.0,
+        padding: Vec2::new(16.0, 8.0),
         corner_radius: radius,
         mode: Default::default(),
     }
@@ -2214,11 +2206,11 @@ pub fn make_text_stroke(color: &str, width: f32) -> StrokeSpec {
     }
 }
 
-pub fn make_text_shadow() -> DropShadow {
-    DropShadow {
+pub fn make_text_shadow() -> ShadowSpec {
+    ShadowSpec {
+        inset: false,
         color: "#000000AA".to_string(),
-        offset_x: 2.0,
-        offset_y: 2.0,
+        offset: Vec2::new(2.0, 2.0),
         blur: 4.0,
         spread: 0.0,
     }
@@ -2343,9 +2335,7 @@ mod tests {
         let tr_id = legacy_tr.id;
         ws.root.children[v_idx].children.push(legacy_tr);
 
-        let ov_node = rona_core::Rona::new(
-            rona_core::RonaKind::Element,
-            "OverlayBox",
+        let ov_node = rona_core::Rona::new("OverlayBox",
             rona_core::RonaBody::Rect {
                 width: 100.0,
                 height: 40.0,
@@ -2480,8 +2470,8 @@ pub fn mixdown_workspace_audio_f32(
                 _ => continue,
             };
             let vol = node.audio.volume;
-            let fade_in = node.audio.fade_in;
-            let fade_out = node.audio.fade_out;
+            let fade_in = node.audio.fade.in_sec;
+            let fade_out = node.audio.fade.out_sec;
             let pan = node.audio.pan;
             if vol <= 0.0001 {
                 continue;

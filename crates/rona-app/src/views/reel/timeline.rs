@@ -1,4 +1,4 @@
-﻿use crate::components::button::{icon_button, symbol_button, ButtonSize, IconButtonSize};
+use crate::components::button::{icon_button, symbol_button, ButtonSize, IconButtonSize};
 use crate::components::icons::Icon;
 use crate::reel_command::ReelCommand;
 use crate::state::{MediaItemUi, ReelActions, ReelUiState};

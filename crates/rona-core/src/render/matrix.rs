@@ -62,6 +62,41 @@ impl Mat2D {
         }
     }
 
+    pub(super) fn transform_point(&self, x: f32, y: f32) -> [f32; 2] {
+        let xf = x as f64;
+        let yf = y as f64;
+        [
+            (self.a * xf + self.c * yf + self.tx) as f32,
+            (self.b * xf + self.d * yf + self.ty) as f32,
+        ]
+    }
+
+    pub(super) fn inverse(&self) -> Option<Self> {
+        let det = self.a * self.d - self.b * self.c;
+        if det.abs() <= 1e-12 {
+            return None;
+        }
+        let inv_det = 1.0 / det;
+        let a = self.d * inv_det;
+        let b = -self.b * inv_det;
+        let c = -self.c * inv_det;
+        let d = self.a * inv_det;
+        let tx = -(a * self.tx + c * self.ty);
+        let ty = -(b * self.tx + d * self.ty);
+        Some(Self { a, b, c, d, tx, ty })
+    }
+
+    pub(super) fn to_array(&self) -> [f32; 6] {
+        [
+            self.a as f32,
+            self.b as f32,
+            self.c as f32,
+            self.d as f32,
+            self.tx as f32,
+            self.ty as f32,
+        ]
+    }
+
     pub(super) fn is_pure_translation(&self) -> bool {
         (self.a - 1.0).abs() < 1e-9
             && self.b.abs() < 1e-9

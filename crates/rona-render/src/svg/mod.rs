@@ -1,8 +1,8 @@
 use crate::text::fonts::FontRegistry;
 use vello::kurbo::Shape;
 use rona_core::{
-    evaluate_rona, evaluate_rona_with_duration, page_spec, parse_hex_rgba, BlendMode, DropShadow,
-    FillRule, FilterEffect, LineCap, LineJoin, Paint, RenderItem, RenderPlan, ResolvedNodeBody,
+    evaluate_rona, evaluate_rona_with_duration, page_spec, parse_hex_rgba, BlendMode, ShadowSpec,
+    FillRule, FilterEffect, LineCap, LineJoin, Paint, RenderItem, RenderPlan, ResolvedNodeBody, ResolvedShapeGeometry,
     Rona, RonaPackage, StrokeSpec, TextAlign, TextBackgroundMode, TextOverflow,
 };
 
@@ -144,14 +144,14 @@ fn svg_item_bounds_size(
     fonts: &mut FontRegistry,
 ) -> (f32, f32) {
     match &item.body {
-        ResolvedNodeBody::Rect { width, height, .. }
+        ResolvedNodeBody::Shape(ResolvedShapeGeometry::Rect { width, height })
         | ResolvedNodeBody::Image { width, height, .. }
         | ResolvedNodeBody::Video { width, height, .. } => (*width, *height),
-        ResolvedNodeBody::Circle { radius, .. } => (*radius * 2.0, *radius * 2.0),
-        ResolvedNodeBody::Ellipse { rx, ry, .. } => (*rx * 2.0, *ry * 2.0),
-        ResolvedNodeBody::Polygon { radius, .. } => (*radius * 2.0, *radius * 2.0),
-        ResolvedNodeBody::Line { x1, y1, x2, y2, .. } => ((x2 - x1).abs(), (y2 - y1).abs()),
-        ResolvedNodeBody::Path { d, .. } => vello::kurbo::BezPath::from_svg(d).ok()
+        ResolvedNodeBody::Shape(ResolvedShapeGeometry::Circle { radius }) => (*radius * 2.0, *radius * 2.0),
+        ResolvedNodeBody::Shape(ResolvedShapeGeometry::Ellipse { rx, ry }) => (*rx * 2.0, *ry * 2.0),
+        ResolvedNodeBody::Shape(ResolvedShapeGeometry::Polygon { radius, .. }) => (*radius * 2.0, *radius * 2.0),
+        ResolvedNodeBody::Shape(ResolvedShapeGeometry::Line { from, to }) => ((to.x - from.x).abs(), (to.y - from.y).abs()),
+        ResolvedNodeBody::Shape(ResolvedShapeGeometry::Path { d, .. }) => vello::kurbo::BezPath::from_svg(d).ok()
             .map(|p| {
                 let bb = p.bounding_box();
                 (bb.width() as f32, bb.height() as f32)
@@ -262,28 +262,25 @@ fn render_items_to_svg_inner(
         }
 
         let filter_attr = build_svg_filter_attr(
-            &item.style.drop_shadows,
+            &item.style.shadows,
             &item.filters,
             &mut defs,
             &mut grad_idx,
         );
         let blend_attr = svg_blend_mode_attr(item.style.blend_mode);
 
+        let primary_fill: Option<&Paint> = item.style.fills.first().map(|b| match b {
+            rona_core::Bindable::Static(p) | rona_core::Bindable::Input { fallback: p, .. } => p,
+        });
+        let primary_stroke: Option<&StrokeSpec> = item.style.strokes.first();
         match &item.body {
-            ResolvedNodeBody::Rect {
+            ResolvedNodeBody::Shape(ResolvedShapeGeometry::Rect {
                 width,
                 height,
-                corner_radius,
-                fill,
-                stroke,
-            } => {
-                let st_attr = format_stroke_spec(stroke.as_ref(), &mut defs, &mut grad_idx);
-                let fill_attr = format_fill_attr(fill.as_ref(), &mut defs, &mut grad_idx);
-                let eff_cr = if corner_radius.iter().any(|&v| v > 0.01) {
-                    *corner_radius
-                } else {
-                    item.style.corner_radius
-                };
+            }) => {
+                let st_attr = format_stroke_spec(primary_stroke, &mut defs, &mut grad_idx);
+                let fill_attr = format_fill_attr(primary_fill, &mut defs, &mut grad_idx);
+                let eff_cr = item.style.corners.radius;
                 let [r_tl, r_tr, r_br, r_bl] = eff_cr;
                 let shape_el = if (r_tl - r_tr).abs() < 0.05
                     && (r_tl - r_br).abs() < 0.05
@@ -302,41 +299,35 @@ fn render_items_to_svg_inner(
                     transform, op, filter_attr, blend_attr, shape_el
                 ));
             }
-            ResolvedNodeBody::Circle {
+            ResolvedNodeBody::Shape(ResolvedShapeGeometry::Circle {
                 radius,
-                fill,
-                stroke,
-            } => {
-                let st_attr = format_stroke_spec(stroke.as_ref(), &mut defs, &mut grad_idx);
-                let fill_attr = format_fill_attr(fill.as_ref(), &mut defs, &mut grad_idx);
+            }) => {
+                let st_attr = format_stroke_spec(primary_stroke, &mut defs, &mut grad_idx);
+                let fill_attr = format_fill_attr(primary_fill, &mut defs, &mut grad_idx);
                 body_svg.push_str(&format!(
                     "<g transform=\"{}\" opacity=\"{:.3}\"{}{}><circle cx=\"0\" cy=\"0\" r=\"{:.2}\" {} {}/></g>",
                     transform, op, filter_attr, blend_attr, radius, fill_attr, st_attr
                 ));
             }
-            ResolvedNodeBody::Ellipse {
+            ResolvedNodeBody::Shape(ResolvedShapeGeometry::Ellipse {
                 rx,
                 ry,
-                fill,
-                stroke,
-            } => {
-                let st_attr = format_stroke_spec(stroke.as_ref(), &mut defs, &mut grad_idx);
-                let fill_attr = format_fill_attr(fill.as_ref(), &mut defs, &mut grad_idx);
+            }) => {
+                let st_attr = format_stroke_spec(primary_stroke, &mut defs, &mut grad_idx);
+                let fill_attr = format_fill_attr(primary_fill, &mut defs, &mut grad_idx);
                 body_svg.push_str(&format!(
                     "<g transform=\"{}\" opacity=\"{:.3}\"{}{}><ellipse cx=\"0\" cy=\"0\" rx=\"{:.2}\" ry=\"{:.2}\" {} {}/></g>",
                     transform, op, filter_attr, blend_attr, rx, ry, fill_attr, st_attr
                 ));
             }
-            ResolvedNodeBody::Polygon {
+            ResolvedNodeBody::Shape(ResolvedShapeGeometry::Polygon {
                 sides,
                 radius,
                 inner_radius,
                 corner_rounding,
-                fill,
-                stroke,
-            } => {
-                let st_attr = format_stroke_spec(stroke.as_ref(), &mut defs, &mut grad_idx);
-                let fill_attr = format_fill_attr(fill.as_ref(), &mut defs, &mut grad_idx);
+            }) => {
+                let st_attr = format_stroke_spec(primary_stroke, &mut defs, &mut grad_idx);
+                let fill_attr = format_fill_attr(primary_fill, &mut defs, &mut grad_idx);
                 let count = (*sides).max(3);
                 let raw_pts: Vec<[f32; 2]> = if let Some(ir) = inner_radius {
                     let total = count * 2;
@@ -376,36 +367,29 @@ fn render_items_to_svg_inner(
                     transform, op, filter_attr, blend_attr, shape_el
                 ));
             }
-            ResolvedNodeBody::Line {
-                x1,
-                y1,
-                x2,
-                y2,
-                stroke,
-            } => {
-                let st_attr = format_stroke_spec(Some(stroke), &mut defs, &mut grad_idx);
+            ResolvedNodeBody::Shape(ResolvedShapeGeometry::Line { from, to }) => {
+
+                let st_attr = format_stroke_spec(primary_stroke, &mut defs, &mut grad_idx);
                 body_svg.push_str(&format!(
                     "<g transform=\"{}\" opacity=\"{:.3}\"{}{}><line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" {}/></g>",
-                    transform, op, filter_attr, blend_attr, x1, y1, x2, y2, st_attr
+                    transform, op, filter_attr, blend_attr, from.x, from.y, to.x, to.y, st_attr
                 ));
             }
-            ResolvedNodeBody::Path {
+            ResolvedNodeBody::Shape(ResolvedShapeGeometry::Path {
                 d,
-                fill,
-                stroke,
                 trim_start,
                 trim_end,
                 trim_offset,
                 fill_rule,
-            } => {
+            }) => {
                 let is_trimmed = *trim_start > 0.001 || *trim_end < 0.999;
                 let st_attr = format_stroke_spec_ex(
-                    stroke.as_ref(),
+                    primary_stroke,
                     &mut defs,
                     &mut grad_idx,
                     !is_trimmed,
                 );
-                let fill_attr = format_fill_attr(fill.as_ref(), &mut defs, &mut grad_idx);
+                let fill_attr = format_fill_attr(primary_fill, &mut defs, &mut grad_idx);
                 let rule = match fill_rule {
                     FillRule::EvenOdd => "evenodd",
                     FillRule::NonZero => "nonzero",
@@ -615,19 +599,19 @@ fn render_items_to_svg_inner(
                     let rx = bg.corner_radius.max(0.0);
                     match bg.mode {
                         TextBackgroundMode::Box => {
-                            let est_block_w = max_line_w + bg.padding_x * 2.0;
+                            let est_block_w = max_line_w + bg.padding.x * 2.0;
                             let bx = match doc.align {
-                                TextAlign::Left | TextAlign::Justify => -bg.padding_x,
+                                TextAlign::Left | TextAlign::Justify => -bg.padding.x,
                                 TextAlign::Center => -est_block_w * 0.5,
-                                TextAlign::Right => -est_block_w + bg.padding_x,
+                                TextAlign::Right => -est_block_w + bg.padding.x,
                             };
-                            let by = y0 - base_size * 0.78 - bg.padding_y;
+                            let by = y0 - base_size * 0.78 - bg.padding.y;
                             body_svg.push_str(&format!(
                                 "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" rx=\"{:.2}\" {}/>",
                                 bx,
                                 by,
                                 est_block_w,
-                                total_h + bg.padding_y * 2.0,
+                                total_h + bg.padding.y * 2.0,
                                 rx,
                                 bg_fill_attr
                             ));
@@ -637,15 +621,15 @@ fn render_items_to_svg_inner(
                                 if wrapped_lines[li].is_empty() {
                                     continue;
                                 }
-                                let lw = raw_lw.max(1.0) + bg.padding_x * 2.0;
-                                let lh = line_h + bg.padding_y * 1.1;
+                                let lw = raw_lw.max(1.0) + bg.padding.x * 2.0;
+                                let lh = line_h + bg.padding.y * 1.1;
                                 let lx = match doc.align {
-                                    TextAlign::Left | TextAlign::Justify => -bg.padding_x,
+                                    TextAlign::Left | TextAlign::Justify => -bg.padding.x,
                                     TextAlign::Center => -lw * 0.5,
-                                    TextAlign::Right => -lw + bg.padding_x,
+                                    TextAlign::Right => -lw + bg.padding.x,
                                 };
                                 let ly =
-                                    y0 + li as f32 * line_h - base_size * 0.78 - bg.padding_y * 0.55;
+                                    y0 + li as f32 * line_h - base_size * 0.78 - bg.padding.y * 0.55;
                                 body_svg.push_str(&format!(
                                     "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" rx=\"{:.2}\" {}/>",
                                     lx, ly, lw, lh, rx, bg_fill_attr
@@ -755,7 +739,12 @@ fn render_items_to_svg_inner(
                     );
                     let mut sub_svg = String::new();
                     let all_paths = sub_plan.items.iter().all(|s| {
-                        matches!(s.body, ResolvedNodeBody::Empty | ResolvedNodeBody::Path { .. })
+                        matches!(
+                            s.body,
+                            ResolvedNodeBody::Empty
+                                | ResolvedNodeBody::Shape(ResolvedShapeGeometry::Path { .. })
+                        ) && s.style.fills.len() <= 1
+                            && s.style.strokes.len() <= 1
                     });
                     if all_paths {
                         for sub_item in &sub_plan.items {
@@ -763,18 +752,18 @@ fn render_items_to_svg_inner(
                             if sop <= 0.005 {
                                 continue;
                             }
-                            if let ResolvedNodeBody::Path {
+                            if let ResolvedNodeBody::Shape(ResolvedShapeGeometry::Path {
                                 d,
-                                fill,
-                                stroke,
                                 fill_rule,
                                 ..
-                            } = &sub_item.body
+                            }) = &sub_item.body
                             {
+                                let stroke = sub_item.style.primary_stroke();
+                                let fill = sub_item.style.primary_fill();
                                 let st_attr =
-                                    format_stroke_spec(stroke.as_ref(), &mut defs, &mut grad_idx);
+                                    format_stroke_spec(stroke, &mut defs, &mut grad_idx);
                                 let fill_attr =
-                                    format_fill_attr(fill.as_ref(), &mut defs, &mut grad_idx);
+                                    format_fill_attr(fill, &mut defs, &mut grad_idx);
                                 let rule = match fill_rule {
                                     FillRule::EvenOdd => "evenodd",
                                     FillRule::NonZero => "nonzero",
@@ -997,23 +986,25 @@ fn format_stroke_spec_ex(
         "stroke=\"{}\"{} stroke-width=\"{:.2}\" stroke-linecap=\"{}\" stroke-linejoin=\"{}\" stroke-miterlimit=\"{:.2}\"",
         paint_val, op_attr, s.width, cap, join, s.miter_limit
     );
-    if include_dash && !s.dash_array.is_empty() {
-        let arr = s
-            .dash_array
-            .iter()
-            .map(|d| format!("{:.2}", d))
-            .collect::<Vec<_>>()
-            .join(",");
-        out.push_str(&format!(
-            " stroke-dasharray=\"{}\" stroke-dashoffset=\"{:.2}\"",
-            arr, s.dash_offset
-        ));
+    if let Some(ref dash) = s.dash {
+        if include_dash && !dash.pattern.is_empty() {
+            let arr = dash
+                .pattern
+                .iter()
+                .map(|d| format!("{:.2}", d))
+                .collect::<Vec<_>>()
+                .join(",");
+            out.push_str(&format!(
+                " stroke-dasharray=\"{}\" stroke-dashoffset=\"{:.2}\"",
+                arr, dash.offset
+            ));
+        }
     }
     out
 }
 
 fn build_svg_filter_attr(
-    shadows: &[DropShadow],
+    shadows: &[ShadowSpec],
     filters: &[FilterEffect],
     defs: &mut String,
     grad_idx: &mut usize,
@@ -1032,10 +1023,10 @@ fn build_svg_filter_attr(
         let res = format!("f_{}", step);
         step += 1;
         ops.push_str(&format!(
-            "<feDropShadow in=\"{}\" dx=\"{:.2}\" dy=\"{:.2}\" stdDeviation=\"{:.2}\" flood-color=\"{}\"{} result=\"{}\"/>",
+            "<feShadowSpec in=\"{}\" dx=\"{:.2}\" dy=\"{:.2}\" stdDeviation=\"{:.2}\" flood-color=\"{}\"{} result=\"{}\"/>",
             current,
-            sh.offset_x,
-            sh.offset_y,
+            sh.offset.x,
+            sh.offset.y,
             (sh.blur * 0.5).max(0.0),
             rgb,
             flood_op,
@@ -1056,7 +1047,7 @@ fn build_svg_filter_attr(
                 let res = format!("f_{}", step);
                 step += 1;
                 ops.push_str(&format!(
-                    "<feDropShadow in=\"{}\" dx=\"0\" dy=\"0\" stdDeviation=\"{:.2}\" flood-color=\"{}\" flood-opacity=\"{:.3}\" result=\"{}\"/>",
+                    "<feShadowSpec in=\"{}\" dx=\"0\" dy=\"0\" stdDeviation=\"{:.2}\" flood-color=\"{}\" flood-opacity=\"{:.3}\" result=\"{}\"/>",
                     current,
                     radius * 0.5,
                     rgb,

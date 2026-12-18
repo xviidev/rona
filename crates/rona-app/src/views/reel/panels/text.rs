@@ -183,7 +183,7 @@ pub(crate) fn draw_text_template_thumb(
             let pill = egui::Rect::from_center_size(rect.center(), Vec2::new(46.0, 26.0));
             p.rect_filled(pill, CornerRadius::same(bg.corner_radius.min(10.0) as u8), bg_c);
         }
-        if !pkg.root.style.drop_shadows.is_empty() {
+        if pkg.root.style.shadows.iter().any(|s| !s.inset) {
             p.text(
                 rect.center() + egui::vec2(1.5, 1.5),
                 egui::Align2::CENTER_CENTER,

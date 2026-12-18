@@ -6,7 +6,7 @@ use crate::state::ReelActions;
 use crate::theme;
 use egui::{Color32, ColorImage, CornerRadius, RichText, Stroke, TextureHandle, TextureOptions, Vec2};
 use rona_core::{
-    evaluate_rona, Paint, Rona, RonaBody, RonaKind, RonaTiming, ShaderUniform,
+    evaluate_rona, Paint, Rona, RonaBody, RonaTiming, ShaderUniform,
 };
 use rona_reel::ShaderStarterPreset;
 use rona_render::{AssetStore, RenderConfig, RenderContext};
@@ -38,22 +38,23 @@ struct ShaderPreviewWorker {
 /// Membangun adegan sampel warna-warni 160×96 + shader asli agar preview kartu benar-benar
 /// hasil render WGSL nyata di GPU (bukan gambar vektor abstrak).
 fn build_sample_shader_scene(preset: ShaderStarterPreset) -> Rona {
-    let mut root = Rona::new(RonaKind::Page, "FxSample", RonaBody::Empty);
+    let mut root = Rona::new("FxSample", RonaBody::Empty);
 
     let make_rect = |name: &str, x: f32, y: f32, w: f32, h: f32, r: f32, hex: &str| {
         let mut n = Rona::new(
-            RonaKind::Element,
             name,
-            RonaBody::Rect {
+            RonaBody::Shape(rona_core::ShapeGeometry::Rect {
                 width: w,
                 height: h,
-                corner_radius: [r; 4],
-                fill: Some(rona_core::Bindable::static_val(Paint::Solid(hex.to_string()))),
-                stroke: None,
-            },
+            }),
         );
-        n.placement.x = x;
-        n.placement.y = y;
+        n.style
+            .set_primary_fill(Some(rona_core::Bindable::Static(Paint::Solid(
+                hex.to_string(),
+            ))));
+        n.style.corners = rona_core::CornerSpec::all(r);
+        n.placement.set_x_px(x);
+        n.placement.set_y_px(y);
         n.timing = RonaTiming {
             start: 0.0,
             duration: Some(1000.0),
@@ -63,17 +64,18 @@ fn build_sample_shader_scene(preset: ShaderStarterPreset) -> Rona {
     };
     let make_ellipse = |name: &str, x: f32, y: f32, w: f32, h: f32, hex: &str| {
         let mut n = Rona::new(
-            RonaKind::Element,
             name,
-            RonaBody::Ellipse {
+            RonaBody::Shape(rona_core::ShapeGeometry::Ellipse {
                 rx: w * 0.5,
                 ry: h * 0.5,
-                fill: Some(rona_core::Bindable::static_val(Paint::Solid(hex.to_string()))),
-                stroke: None,
-            },
+            }),
         );
-        n.placement.x = x + w * 0.5;
-        n.placement.y = y + h * 0.5;
+        n.style
+            .set_primary_fill(Some(rona_core::Bindable::Static(Paint::Solid(
+                hex.to_string(),
+            ))));
+        n.placement.set_x_px(x + w * 0.5);
+        n.placement.set_y_px(y + h * 0.5);
         n.timing = RonaTiming {
             start: 0.0,
             duration: Some(1000.0),
@@ -92,9 +94,7 @@ fn build_sample_shader_scene(preset: ShaderStarterPreset) -> Rona {
     root.children.push(make_rect("Subject", 24.0, 30.0, 24.0, 38.0, 6.0, "#38bdf8ff"));
     root.children.push(make_rect("Highlight", 114.0, 22.0, 20.0, 20.0, 3.0, "#ffffffff"));
 
-    let mut fx = Rona::new(
-        RonaKind::Effect,
-        preset.label(),
+    let mut fx = Rona::new(preset.label(),
         RonaBody::ShaderEffect {
             name: preset.label().to_string(),
             source: rona_core::ShaderSource::wgsl(preset.wgsl()),

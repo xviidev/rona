@@ -1,6 +1,6 @@
 use egui::{ColorImage, TextureHandle, TextureOptions};
 use rona_core::{
-    Rona, RonaBody, RonaKind, RonaPackage, RonaPlacement, RonaTiming,
+    Rona, RonaBody, RonaPackage, RonaPlacement, RonaTiming,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -98,9 +98,7 @@ pub(crate) fn build_element_preview_scene(
         .map(|d| (d * 0.5).clamp(0.0, 2.0))
         .unwrap_or(1.0);
 
-    let comp_ref = Rona::new(
-        RonaKind::Element,
-        "__preview_ref",
+    let comp_ref = Rona::new("__preview_ref",
         RonaBody::ComponentRef {
             target_id: preview_pkg.manifest.id,
             package_rel_path: None,
@@ -114,7 +112,7 @@ pub(crate) fn build_element_preview_scene(
         ..Default::default()
     });
 
-    let wrapper = Rona::new(RonaKind::Project, "__element_preview_doc", RonaBody::Empty)
+    let wrapper = Rona::new("__element_preview_doc", RonaBody::Empty)
         .with_canvas(rona_core::CanvasSpec {
             width: cw,
             height: ch,

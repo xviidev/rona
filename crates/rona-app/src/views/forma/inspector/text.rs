@@ -13,7 +13,7 @@ use crate::components::typography::{
 use crate::state::FormaActions;
 use crate::theme;
 use rona_core::{
-    Bindable, DropShadow, InnerShadow, Paint, Rona, RonaBody, StrokeAlign, StrokeSpec, TextAlign,
+    Bindable, Paint, Rona, RonaBody, ShadowSpec, StrokeAlign, StrokeSpec, TextAlign,
     TextBackground, TextBackgroundMode, TextOverflow, VerticalAlign,
 };
 use rona_forma::FormaWorkspace;
@@ -194,8 +194,8 @@ pub(super) fn show(
                 changed = true;
             }
 
-            let has_box_w = layer.placement.width.is_some();
-            let has_box_h = layer.placement.height.is_some();
+            let has_box_w = layer.placement.width_px().is_some();
+            let has_box_h = layer.placement.height_px().is_some();
             if !has_box_w && !has_box_h {
                 ui.label(
                     egui::RichText::new("Atur Lebar/Tinggi di Transformasi untuk mengaktifkan kotak teks.")
@@ -277,8 +277,7 @@ pub(super) fn show(
             let mut has_bg = doc.background.is_some();
             let mut bg_edit = doc.background.clone().unwrap_or(TextBackground {
                 paint: Paint::Solid("#000000B0".to_string()),
-                padding_x: 12.0,
-                padding_y: 6.0,
+                padding: rona_core::Vec2::new(12.0, 6.0),
                 corner_radius: 10.0,
                 mode: TextBackgroundMode::Box,
             });
@@ -328,7 +327,7 @@ pub(super) fn show(
                 if compact_number_row(
                     ui,
                     "Padding X",
-                    &mut bg_edit.padding_x,
+                    &mut bg_edit.padding.x,
                     0.0..=64.0,
                     1.0,
                     "px",
@@ -340,7 +339,7 @@ pub(super) fn show(
                 if compact_number_row(
                     ui,
                     "Padding Y",
-                    &mut bg_edit.padding_y,
+                    &mut bg_edit.padding.y,
                     0.0..=48.0,
                     1.0,
                     "px",
@@ -358,31 +357,25 @@ pub(super) fn show(
     );
 
     // 5. Section Bayangan & Garis Tepi Teks
-    let mut ds_enabled = !layer.style.drop_shadows.is_empty();
+    let mut ds_enabled = layer.style.shadows.iter().any(|s| !s.inset);
     let mut ds = layer
         .style
-        .drop_shadows
-        .first()
+        .shadows
+        .iter()
+        .find(|s| !s.inset)
         .cloned()
-        .unwrap_or(DropShadow {
-            color: "#000000B0".to_string(),
-            offset_x: 0.0,
-            offset_y: 6.0,
-            blur: 12.0,
-            spread: 0.0,
+        .unwrap_or_else(|| {
+            ShadowSpec::drop("#000000B0", rona_core::Vec2::new(0.0, 6.0), 12.0, 0.0)
         });
-    let mut is_enabled = !layer.style.inner_shadows.is_empty();
+    let mut is_enabled = layer.style.shadows.iter().any(|s| s.inset);
     let mut inner_sh = layer
         .style
-        .inner_shadows
-        .first()
+        .shadows
+        .iter()
+        .find(|s| s.inset)
         .cloned()
-        .unwrap_or(InnerShadow {
-            color: "#00000080".to_string(),
-            offset_x: 0.0,
-            offset_y: 4.0,
-            blur: 10.0,
-            choke: 0.0,
+        .unwrap_or_else(|| {
+            ShadowSpec::inner("#00000080", rona_core::Vec2::new(0.0, 4.0), 10.0, 0.0)
         });
     let mut st_enabled = doc.stroke.is_some();
     let mut st = doc.stroke.clone().unwrap_or(StrokeSpec {
@@ -430,7 +423,7 @@ pub(super) fn show(
                 if compact_number_row(
                     ui,
                     "Offset X",
-                    &mut ds.offset_x,
+                    &mut ds.offset.x,
                     -200.0..=200.0,
                     1.0,
                     "px",
@@ -442,7 +435,7 @@ pub(super) fn show(
                 if compact_number_row(
                     ui,
                     "Offset Y",
-                    &mut ds.offset_y,
+                    &mut ds.offset.y,
                     -200.0..=200.0,
                     1.0,
                     "px",
@@ -499,7 +492,7 @@ pub(super) fn show(
                 if compact_number_row(
                     ui,
                     "Inner X",
-                    &mut inner_sh.offset_x,
+                    &mut inner_sh.offset.x,
                     -120.0..=120.0,
                     1.0,
                     "px",
@@ -511,7 +504,7 @@ pub(super) fn show(
                 if compact_number_row(
                     ui,
                     "Inner Y",
-                    &mut inner_sh.offset_y,
+                    &mut inner_sh.offset.y,
                     -120.0..=120.0,
                     1.0,
                     "px",
@@ -534,13 +527,13 @@ pub(super) fn show(
                 }
                 if compact_number_row(
                     ui,
-                    "Choke",
-                    &mut inner_sh.choke,
-                    0.0..=1.0,
-                    0.02,
-                    "",
+                    "Spread",
+                    &mut inner_sh.spread,
+                    -40.0..=80.0,
+                    0.5,
+                    "px",
                     UnitPlacement::End,
-                    2,
+                    1,
                 ) {
                     shadow_changed = true;
                 }

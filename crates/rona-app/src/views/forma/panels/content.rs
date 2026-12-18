@@ -24,11 +24,7 @@ pub fn show(
 
     panel_content(ui, ("forma_content_scroll", page.id), |ui, avail_w| {
         let eff_inputs = workspace.effective_inputs();
-        let mut script_declared = rona_core::extract_script_declared_inputs_with_values(
-            page,
-            workspace.root.script.as_deref(),
-            &eff_inputs,
-        );
+        let mut script_declared: Vec<rona_core::InputDef> = Vec::new();
         for def in &mut script_declared {
             if def.group.is_none() {
                 def.group = Some("Input Skrip".to_string());

@@ -5,12 +5,17 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
+[features]
+default = ["ffmpeg"]
+ffmpeg = ["rona-media/ffmpeg"]
+
 [dependencies]
 rona-core.workspace = true
+rona-script.workspace = true
 rona-files.workspace = true
 rona-render.workspace = true
 rona-audio.workspace = true
-rona-media.workspace = true
+rona-media = { path = "../rona-media", default-features = false }
 rona-ai.workspace = true
 rona-mcp.workspace = true
 rona-forma.workspace = true

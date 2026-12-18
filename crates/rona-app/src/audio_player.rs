@@ -192,8 +192,8 @@ impl AudioPreviewPlayer {
                     _ => continue,
                 };
                 let vol = node.audio.volume;
-                let fade_in = node.audio.fade_in;
-                let fade_out = node.audio.fade_out;
+                let fade_in = node.audio.fade.in_sec;
+                let fade_out = node.audio.fade.out_sec;
                 let pan = node.audio.pan;
                 if node.audio.muted || vol <= 0.0001 {
                     continue;
