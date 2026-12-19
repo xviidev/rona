@@ -17,8 +17,8 @@ use vello::kurbo::Affine;
 pub(crate) fn try_build_video_quad_params(
     item: &RenderItem,
     doc_w: u32,
-    out_w: u32,
-    out_h: u32,
+    _out_w: u32,
+    _out_h: u32,
     sx_scale: f32,
     sy_scale: f32,
     parent_tr: Option<Affine>,
@@ -42,8 +42,8 @@ pub(crate) fn try_build_video_quad_params(
     } else {
         build_item_affine(
             item,
-            out_w as f64 * 0.5,
-            out_h as f64 * 0.5,
+            0.0,
+            0.0,
             sx_scale as f64,
             sy_scale as f64,
             doc_w,

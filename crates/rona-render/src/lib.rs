@@ -214,7 +214,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         };
 
         let mut mask_node = Node::new("CircleMask", Content::Shape(ShapeGeometry::Ellipse));
-        mask_node.frame = Frame::sized(32.0, 32.0);
+        mask_node.frame = Frame::rect(16.0, 16.0, 32.0, 32.0);
         mask_node
             .style
             .fills

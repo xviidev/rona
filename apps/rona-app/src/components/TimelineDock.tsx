@@ -1,0 +1,1717 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { motion, AnimatePresence } from "motion/react";
+import { HugeiconsIcon } from "@hugeicons/react";
+import {
+  ArrowLeft01Icon,
+  ArrowRight01Icon,
+  Cancel01Icon,
+  Copy01Icon,
+  Delete02Icon,
+  EaseInOutIcon,
+  Folder01Icon,
+  KeyframeAddIcon,
+  KeyframeRemoveIcon,
+  LockIcon,
+  MusicNote01Icon,
+  PauseIcon,
+  PlayIcon,
+  Scissor01Icon,
+  SparklesIcon,
+  SquareUnlock01Icon,
+  TextIcon,
+  UngroupItemsIcon,
+  Video01Icon,
+  ViewIcon,
+  ViewOffIcon,
+  VolumeHighIcon,
+  VolumeMute02Icon,
+  ZoomInAreaIcon,
+  ZoomOutAreaIcon,
+} from "@hugeicons/core-free-icons";
+import {
+  findLayerWithAbsStart,
+  type KeyframeSummary,
+  type StudioLayer,
+  type StudioMedia,
+  type StudioState,
+} from "@/lib/rona-types";
+
+const MIN_ZOOM = 24; // px per second
+const MAX_ZOOM = 420;
+const DEFAULT_ZOOM = 96;
+const TRACK_HEADER_W = 148;
+const RULER_H = 24;
+const SNAP_PX = 8;
+const MIN_DOCK_H = 132;
+const MAX_DOCK_H = 420;
+const DEFAULT_DOCK_H = 180;
+
+type DragKind = "move" | "trim_l" | "trim_r";
+
+interface DragPreview {
+  id: string;
+  kind: DragKind;
+  start: number; // relatif terhadap parent (root = 0, atau group.start)
+  duration: number;
+  snapLineTime: number | null;
+}
+
+interface KeyframeDragPreview {
+  nodeId: string;
+  origTime: number;
+  currentTime: number;
+}
+
+interface VideoReorderState {
+  clipId: string;
+  orderedIds: string[];
+  anchorX: number;
+  pointerX: number;
+  targetIdx: number;
+}
+
+type TrackGroupKey = "overlay" | "video" | "audio";
+
+interface TrackGroup {
+  key: TrackGroupKey;
+  label: string;
+  laneH: number;
+  clips: StudioLayer[];
+  clipLanes: Map<string, number>;
+  laneCount: number;
+}
+
+export const EASING_PRESETS: Array<{ id: string; label: string; path: string }> = [
+  { id: "linear", label: "Linear", path: "M2 14 L14 2" },
+  { id: "ease_in", label: "Ease In", path: "M2 14 C8 14 14 8 14 2" },
+  { id: "ease_out", label: "Ease Out", path: "M2 14 C2 8 8 2 14 2" },
+  { id: "ease_in_out", label: "Ease In-Out", path: "M2 14 C8 14 8 2 14 2" },
+  { id: "ease_out_cubic", label: "Cubic Out", path: "M2 14 C2 4 6 2 14 2" },
+  { id: "ease_out_back", label: "Overshoot", path: "M2 14 C3 1 9 0.5 14 2" },
+  { id: "ease_out_bounce", label: "Bounce", path: "M2 14 Q6 2 8 8 Q10 3 12 6 Q13 3 14 2" },
+  { id: "spring", label: "Spring", path: "M2 14 C5 0 8 5 11 1.5 C12.5 2.5 13.5 2 14 2" },
+  { id: "hold", label: "Hold", path: "M2 14 L14 14 L14 2" },
+];
+
+interface TimelineDockProps {
+  state: StudioState | null;
+  activeCompoundId: string | null;
+  curveMode: boolean;
+  onActiveCompoundChange: (groupId: string | null) => void;
+  onCurveModeChange: (active: boolean) => void;
+  onPlayToggle: () => void;
+  onSeek: (time: number) => void | Promise<void>;
+  onSelectNode: (id: string, additive?: boolean) => void;
+  onSplitSelected: () => void;
+  onDuplicateSelected: () => void;
+  onDeleteSelected: () => void;
+  onGroupSelected: () => void;
+  onUngroupSelected: () => void;
+  onAddAdjustment: () => void;
+  onToggleVisible: (id: string, visible: boolean) => void;
+  onToggleLock: (id: string, locked: boolean) => void;
+  onSetTiming: (nodeId: string, start: number, duration: number | null) => void | Promise<void>;
+  onToggleKeyframe: (nodeId: string) => void;
+  onMoveKeyframe: (nodeId: string, fromTime: number, toTime: number) => void | Promise<void>;
+  onSetKeyframeEasing: (nodeId: string, time: number, easing: string) => void;
+  onReorderVideoClip: (nodeId: string, targetIndex: number) => void | Promise<void>;
+}
+
+function fmtTime(t: number): string {
+  const s = Math.max(0, t);
+  const mins = Math.floor(s / 60);
+  const secs = s % 60;
+  return `${String(mins).padStart(2, "0")}:${secs.toFixed(2).padStart(5, "0")}`;
+}
+
+function rulerStepSpec(zoom: number): [number, number] {
+  if (zoom >= 240) return [0.5, 5];
+  if (zoom >= 110) return [1, 5];
+  if (zoom >= 45) return [2, 4];
+  if (zoom >= 24) return [5, 5];
+  return [10, 5];
+}
+
+function fmtRulerTick(t: number, majorStep: number): string {
+  if (majorStep < 1) return `${t.toFixed(1)}s`;
+  const total = Math.round(t);
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  return mins > 0 ? `${mins}:${String(secs).padStart(2, "0")}` : `${secs}s`;
+}
+
+function trackKeyForKind(kind: string): TrackGroupKey {
+  if (kind === "audio") return "audio";
+  if (kind === "video") return "video";
+  return "overlay";
+}
+
+function isCompoundLayer(layer: StudioLayer): boolean {
+  return layer.kind === "group" && (layer.child_count > 0 || (layer.children?.length ?? 0) > 0);
+}
+
+function intervalsOverlap(intervals: Array<[number, number]>, s: number, e: number): boolean {
+  return intervals.some(([a, b]) => s < b - 1e-4 && e > a + 1e-4);
+}
+
+function packLanes(
+  clips: StudioLayer[],
+  sceneDur: number,
+  drag: DragPreview | null,
+  stackable: boolean
+): { clipLanes: Map<string, number>; laneCount: number } {
+  const clipLanes = new Map<string, number>();
+  if (!stackable) {
+    for (const c of clips) clipLanes.set(c.id, 0);
+    return { clipLanes, laneCount: 1 };
+  }
+
+  const laneIntervals: Array<Array<[number, number]>> = [];
+  const ordered = [...clips].sort((a, b) => {
+    const sa = drag?.id === a.id ? drag.start : Math.max(0, a.start || 0);
+    const sb = drag?.id === b.id ? drag.start : Math.max(0, b.start || 0);
+    return sa - sb;
+  });
+
+  for (const c of ordered) {
+    const s = drag?.id === c.id ? drag.start : Math.max(0, c.start || 0);
+    const d = drag?.id === c.id ? drag.duration : c.duration ?? Math.max(0.2, sceneDur - s);
+    const e = s + Math.max(0.1, d);
+    let assigned = -1;
+    for (let i = 0; i < laneIntervals.length; i++) {
+      if (!intervalsOverlap(laneIntervals[i], s, e)) {
+        laneIntervals[i].push([s, e]);
+        assigned = i;
+        break;
+      }
+    }
+    if (assigned === -1) {
+      assigned = laneIntervals.length;
+      laneIntervals.push([[s, e]]);
+    }
+    clipLanes.set(c.id, assigned);
+  }
+
+  return { clipLanes, laneCount: Math.max(1, laneIntervals.length) };
+}
+
+function snapEdge(val: number, points: number[], thresholdSec: number): [number, number | null] {
+  let best = val;
+  let bestDist = thresholdSec;
+  let hit: number | null = null;
+  for (const p of points) {
+    const dist = Math.abs(val - p);
+    if (dist <= bestDist) {
+      bestDist = dist;
+      best = p;
+      hit = p;
+    }
+  }
+  return [best, hit];
+}
+
+// 3 Track Utama rapi (Overlay, Video Utama, Audio / Musik) dengan aksen warna kaya ala shadcn/ui
+function trackMeta(key: TrackGroupKey) {
+  switch (key) {
+    case "video":
+      return {
+        label: "Video Utama",
+        laneH: 30,
+        icon: Video01Icon,
+        iconClass: "text-sky-400",
+      };
+    case "audio":
+      return {
+        label: "Audio / Musik",
+        laneH: 26,
+        icon: MusicNote01Icon,
+        iconClass: "text-emerald-400",
+      };
+    default:
+      return {
+        label: "Overlay",
+        laneH: 26,
+        icon: TextIcon,
+        iconClass: "text-teal-400",
+      };
+  }
+}
+
+// Palet klip kaya & jernih ala shadcn/ui dark theme
+function clipTone(kind: string, selected = false) {
+  switch (kind) {
+    case "video":
+      return selected
+        ? "bg-sky-500/30 border-sky-400 text-sky-50 shadow-[0_0_0_1px_rgba(56,189,248,0.45)]"
+        : "bg-sky-500/20 hover:bg-sky-500/28 border-sky-500/50 hover:border-sky-400/75 text-sky-100";
+    case "audio":
+      return selected
+        ? "bg-emerald-500/30 border-emerald-400 text-emerald-50 shadow-[0_0_0_1px_rgba(52,211,153,0.45)]"
+        : "bg-emerald-500/20 hover:bg-emerald-500/28 border-emerald-500/50 hover:border-emerald-400/75 text-emerald-100";
+    case "effect":
+      return selected
+        ? "bg-amber-500/30 border-amber-400 text-amber-50 shadow-[0_0_0_1px_rgba(251,191,36,0.45)]"
+        : "bg-amber-500/20 hover:bg-amber-500/28 border-amber-500/50 hover:border-amber-400/75 text-amber-100";
+    case "text":
+      return selected
+        ? "bg-teal-500/30 border-teal-400 text-teal-50 shadow-[0_0_0_1px_rgba(45,212,191,0.45)]"
+        : "bg-teal-500/20 hover:bg-teal-500/28 border-teal-500/50 hover:border-teal-400/75 text-teal-100";
+    default:
+      return selected
+        ? "bg-violet-500/30 border-violet-400 text-violet-50 shadow-[0_0_0_1px_rgba(167,139,250,0.45)]"
+        : "bg-violet-500/20 hover:bg-violet-500/28 border-violet-500/50 hover:border-violet-400/75 text-violet-100";
+  }
+}
+
+function ToolButton({
+  onClick,
+  disabled,
+  active,
+  danger,
+  title,
+  children,
+}: {
+  onClick: () => void;
+  disabled?: boolean;
+  active?: boolean;
+  danger?: boolean;
+  title: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      title={title}
+      className={`inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors disabled:pointer-events-none disabled:opacity-35 ${
+        active
+          ? "bg-zinc-100 text-zinc-950 shadow-xs"
+          : danger
+            ? "cursor-pointer text-zinc-400 hover:bg-red-500/10 hover:text-red-400"
+            : "cursor-pointer text-zinc-400 hover:bg-zinc-800/90 hover:text-zinc-100"
+      }`}
+    >
+      {children}
+    </button>
+  );
+}
+
+export function TimelineDock({
+  state,
+  activeCompoundId,
+  curveMode,
+  onActiveCompoundChange,
+  onCurveModeChange,
+  onPlayToggle,
+  onSeek,
+  onSelectNode,
+  onSplitSelected,
+  onDuplicateSelected,
+  onDeleteSelected,
+  onGroupSelected,
+  onUngroupSelected,
+  onAddAdjustment,
+  onToggleVisible,
+  onToggleLock,
+  onSetTiming,
+  onToggleKeyframe,
+  onMoveKeyframe,
+  onSetKeyframeEasing,
+  onReorderVideoClip,
+}: TimelineDockProps) {
+  const [dockHeight, setDockHeight] = useState(DEFAULT_DOCK_H);
+  const [pxPerSec, setPxPerSec] = useState(DEFAULT_ZOOM);
+  const [drag, setDrag] = useState<DragPreview | null>(null);
+  const [kfDrag, setKfDrag] = useState<KeyframeDragPreview | null>(null);
+  const [videoReorder, setVideoReorder] = useState<VideoReorderState | null>(null);
+  const [scrubbing, setScrubbing] = useState(false);
+  const [scrubTime, setScrubTime] = useState<number | null>(null);
+  const [viewportW, setViewportW] = useState(1200);
+
+  const scrubbingRef = useRef(false);
+  const seekInFlightRef = useRef(false);
+  const seekPendingRef = useRef<number | null>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const rulerRef = useRef<HTMLDivElement>(null);
+  const pxPerSecRef = useRef(pxPerSec);
+  pxPerSecRef.current = pxPerSec;
+  const zoomScrollRafRef = useRef(0);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const headerListRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const syncW = () => setViewportW(Math.max(320, el.clientWidth));
+    syncW();
+    const ro = new ResizeObserver(syncW);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const dur = Math.max(0.1, state?.scene.duration ?? 6);
+  const cur = scrubTime ?? (state?.clock.time ?? 0);
+  const fps = state?.clock.fps ?? 30;
+  const step = 1 / fps;
+  const playing = state?.clock.is_playing ?? false;
+  const selectedIds = state?.selected ?? [];
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const layers = state?.layers ?? [];
+  const zoomPct = Math.round((pxPerSec / DEFAULT_ZOOM) * 100);
+  const contentW = Math.max(viewportW, Math.ceil((dur + 4) * pxPerSec));
+
+  // Pastikan scrubTime tidak pernah mengunci playhead saat playback aktif
+  useEffect(() => {
+    if (playing && !scrubbingRef.current) {
+      setScrubTime(null);
+    }
+  }, [playing]);
+
+  const mediaByName = useMemo(() => {
+    const m = new Map<string, StudioMedia>();
+    for (const item of state?.media ?? []) m.set(item.name, item);
+    return m;
+  }, [state?.media]);
+
+  const selectedInfo = useMemo(
+    () => (selectedIds.length === 1 ? findLayerWithAbsStart(layers, selectedIds[0]) ?? null : null),
+    [layers, selectedIds]
+  );
+  const selectedLayer = selectedInfo?.layer ?? null;
+  const selectedAbsStart = selectedInfo?.absStart ?? 0;
+
+  const activeCompoundLayer = useMemo(
+    () => (activeCompoundId ? layers.find((l) => l.id === activeCompoundId && isCompoundLayer(l)) ?? null : null),
+    [layers, activeCompoundId]
+  );
+
+  const isSelectedGroup = Boolean(selectedLayer && isCompoundLayer(selectedLayer));
+  const isVisualSelected = Boolean(
+    selectedLayer && selectedLayer.kind !== "audio" && selectedLayer.kind !== "transition"
+  );
+
+  const selectedDur = selectedLayer
+    ? selectedLayer.duration ?? Math.max(0.2, dur - selectedAbsStart)
+    : 0;
+  const localTimeOnSelected = cur - selectedAbsStart;
+  const playheadInsideSelected = Boolean(
+    selectedLayer && localTimeOnSelected >= -0.02 && localTimeOnSelected <= selectedDur + 0.02
+  );
+  const selectedKeyframes = selectedLayer?.keyframes ?? [];
+  const hasKeyframeAtPlayhead = useMemo(
+    () =>
+      Boolean(
+        selectedLayer &&
+          selectedKeyframes.some((kf) => Math.abs(kf.time - localTimeOnSelected) <= 0.05)
+      ),
+    [selectedLayer, selectedKeyframes, localTimeOnSelected]
+  );
+
+  const activeEasingTarget = useMemo(() => {
+    if (!selectedLayer || selectedKeyframes.length === 0) return null;
+    const exact = selectedKeyframes.find((kf) => Math.abs(kf.time - localTimeOnSelected) <= 0.05);
+    if (exact) return exact;
+    const prev = [...selectedKeyframes].reverse().find((kf) => kf.time <= localTimeOnSelected + 0.05);
+    return prev ?? selectedKeyframes[0];
+  }, [selectedLayer, selectedKeyframes, localTimeOnSelected]);
+
+  // Selalu tampilkan 3 track utama yang konsisten & rapi: Overlay, Video Utama, Audio / Musik
+  const tracks = useMemo<TrackGroup[]>(() => {
+    const order: TrackGroupKey[] = ["overlay", "video", "audio"];
+    const buckets: Record<TrackGroupKey, StudioLayer[]> = {
+      overlay: [],
+      video: [],
+      audio: [],
+    };
+    for (const l of layers) {
+      buckets[trackKeyForKind(l.kind)].push(l);
+    }
+    return order.map((key) => {
+      const clips = buckets[key];
+      const meta = trackMeta(key);
+      const stackable = key !== "video";
+      const { clipLanes, laneCount } = packLanes(clips, dur, drag, stackable);
+      return {
+        key,
+        label: meta.label,
+        laneH: meta.laneH,
+        clips,
+        clipLanes,
+        laneCount,
+      };
+    });
+  }, [layers, dur, drag]);
+
+  const [majorStep, subDivs] = useMemo(() => rulerStepSpec(pxPerSec), [pxPerSec]);
+
+  const rulerTicks = useMemo(() => {
+    const minorStep = majorStep / subDivs;
+    const maxSec = Math.ceil(contentW / pxPerSec);
+    const totalSub = Math.ceil(maxSec / minorStep);
+    const out: Array<{ t: number; major: boolean }> = [];
+    for (let i = 0; i <= totalSub; i++) {
+      out.push({ t: i * minorStep, major: i % subDivs === 0 });
+    }
+    return out;
+  }, [majorStep, subDivs, contentW, pxPerSec]);
+
+  const collectSnapPoints = useCallback(
+    (excludeId: string): number[] => {
+      const pts: number[] = [0, cur, dur];
+      const pushNode = (node: StudioLayer, parentStart: number) => {
+        if (node.id === excludeId) return;
+        const s = parentStart + Math.max(0, node.start || 0);
+        const d = node.duration ?? Math.max(0.2, dur - s);
+        pts.push(s, s + d);
+        if (node.children) {
+          for (const ch of node.children) pushNode(ch, s);
+        }
+      };
+      for (const l of layers) pushNode(l, 0);
+      return pts;
+    },
+    [layers, cur, dur]
+  );
+
+  // Resize dock height secara vertikal dari border atas
+  const startDockResize = (e: React.PointerEvent) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = dockHeight;
+    const onMove = (me: PointerEvent) => {
+      const next = Math.max(MIN_DOCK_H, Math.min(MAX_DOCK_H, startH + (startY - me.clientY)));
+      setDockHeight(next);
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
+  // Fit seluruh durasi scene agar pas di lebar viewport timeline
+  const fitTimelineToView = useCallback(() => {
+    const scroller = scrollRef.current;
+    if (!scroller) return;
+    const availW = Math.max(320, scroller.clientWidth - 48);
+    const targetZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, availW / Math.max(2, dur)));
+    pxPerSecRef.current = targetZoom;
+    setPxPerSec(targetZoom);
+    scroller.scrollLeft = 0;
+  }, [dur]);
+
+  // Native non-passive wheel listener: Scroll di ruler atau Ctrl+Wheel = zoom anchored di kursor, Shift+Wheel = scroll horizontal
+  useEffect(() => {
+    const body = bodyRef.current;
+    if (!body) return;
+    const onWheel = (e: WheelEvent) => {
+      const scroller = scrollRef.current;
+      if (!scroller) return;
+      const scale = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1;
+      const dy = e.deltaY * scale;
+      const isOverRuler = Boolean(
+        rulerRef.current && e.target instanceof Node && rulerRef.current.contains(e.target)
+      );
+
+      if (isOverRuler || e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        if (dy === 0) return;
+        const rect = scroller.getBoundingClientRect();
+        const relX = e.clientX - rect.left;
+        const oldZoom = pxPerSecRef.current;
+        const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, oldZoom * Math.exp(-dy * 0.002)));
+        if (Math.abs(nextZoom - oldZoom) < 1e-4) return;
+        const timeAtCursor = Math.max(0, (relX + scroller.scrollLeft) / oldZoom);
+        pxPerSecRef.current = nextZoom;
+        setPxPerSec(nextZoom);
+        if (zoomScrollRafRef.current) cancelAnimationFrame(zoomScrollRafRef.current);
+        zoomScrollRafRef.current = requestAnimationFrame(() => {
+          zoomScrollRafRef.current = 0;
+          scroller.scrollLeft = Math.max(0, timeAtCursor * nextZoom - relX);
+        });
+      } else if (e.shiftKey && Math.abs(dy) > 0) {
+        e.preventDefault();
+        scroller.scrollLeft += dy;
+      }
+    };
+    body.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      body.removeEventListener("wheel", onWheel);
+      if (zoomScrollRafRef.current) cancelAnimationFrame(zoomScrollRafRef.current);
+    };
+  }, []);
+
+  const syncHeaderScroll = () => {
+    if (headerListRef.current && scrollRef.current) {
+      headerListRef.current.scrollTop = scrollRef.current.scrollTop;
+    }
+  };
+
+  // Coalesced single-flight seek agar scrub cepat di ruler mulus tanpa pernah mengunci scrubTime
+  const flushSeek = useCallback(async () => {
+    if (seekInFlightRef.current || seekPendingRef.current === null) return;
+    seekInFlightRef.current = true;
+    try {
+      while (seekPendingRef.current !== null) {
+        const target = seekPendingRef.current;
+        seekPendingRef.current = null;
+        await Promise.resolve(onSeek(target));
+      }
+    } finally {
+      seekInFlightRef.current = false;
+      if (!scrubbingRef.current && seekPendingRef.current === null) {
+        setScrubTime(null);
+      }
+    }
+  }, [onSeek]);
+
+  const calcTimeFromClientX = useCallback(
+    (clientX: number): number | null => {
+      const scroller = scrollRef.current;
+      if (!scroller) return null;
+      const rect = scroller.getBoundingClientRect();
+      const x = clientX - rect.left + scroller.scrollLeft;
+      return Math.max(0, Math.min(dur, x / pxPerSec));
+    },
+    [dur, pxPerSec]
+  );
+
+  const startRulerScrub = (e: React.PointerEvent) => {
+    e.preventDefault();
+    scrubbingRef.current = true;
+    setScrubbing(true);
+    const pushTime = (clientX: number) => {
+      const t = calcTimeFromClientX(clientX);
+      if (t === null) return;
+      setScrubTime(t);
+      seekPendingRef.current = t;
+      void flushSeek();
+    };
+    pushTime(e.clientX);
+    const onMove = (me: PointerEvent) => pushTime(me.clientX);
+    const onUp = () => {
+      scrubbingRef.current = false;
+      setScrubbing(false);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      if (!seekInFlightRef.current && seekPendingRef.current === null) {
+        setScrubTime(null);
+      } else {
+        void flushSeek();
+      }
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  };
+
+  // Mode Susun Ulang ala CapCut untuk Track Video Utama
+  const startVideoReorder = (
+    e: React.PointerEvent,
+    layer: StudioLayer,
+    videoClips: StudioLayer[],
+    laneH: number
+  ) => {
+    if (layer.locked) return;
+    e.stopPropagation();
+    e.preventDefault();
+    onSelectNode(layer.id, false);
+
+    const scroller = scrollRef.current;
+    if (!scroller) return;
+    const rect = scroller.getBoundingClientRect();
+    const sorted = [...videoClips].sort((a, b) => (a.start || 0) - (b.start || 0));
+    const orderedIds = sorted.map((c) => c.id);
+    const cardSize = Math.max(34, laneH - 6);
+    const gap = 6;
+    const stepPx = cardSize + gap;
+    const anchorX = scroller.scrollLeft + 10;
+    const origIdx = Math.max(0, orderedIds.indexOf(layer.id));
+
+    let latestTarget = origIdx;
+    const calcX = (clientX: number) => clientX - rect.left + scroller.scrollLeft;
+    const initialPx = calcX(e.clientX);
+
+    setVideoReorder({
+      clipId: layer.id,
+      orderedIds,
+      anchorX,
+      pointerX: initialPx,
+      targetIdx: origIdx,
+    });
+
+    const onMove = (me: PointerEvent) => {
+      const px = calcX(me.clientX);
+      const rawIdx = Math.round((px - (anchorX + cardSize * 0.5)) / stepPx);
+      latestTarget = Math.max(0, Math.min(orderedIds.length - 1, rawIdx));
+      setVideoReorder({
+        clipId: layer.id,
+        orderedIds,
+        anchorX,
+        pointerX: px,
+        targetIdx: latestTarget,
+      });
+    };
+
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      if (latestTarget !== origIdx) {
+        void Promise.resolve(onReorderVideoClip(layer.id, latestTarget)).finally(() => {
+          setVideoReorder((curReorder) => (curReorder && curReorder.clipId === layer.id ? null : curReorder));
+        });
+      } else {
+        setVideoReorder(null);
+      }
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
+  // Real-time 60fps drag move & trim (optimistic commit tanpa flicker)
+  const startClipDrag = (
+    e: React.PointerEvent,
+    layer: StudioLayer,
+    kind: DragKind,
+    origStart: number,
+    origDur: number,
+    parentOffset = 0
+  ) => {
+    if (layer.locked) return;
+    e.stopPropagation();
+    e.preventDefault();
+    onSelectNode(layer.id, e.shiftKey);
+
+    const startX = e.clientX;
+    const snapPts = collectSnapPoints(layer.id);
+    const snapThresholdSec = SNAP_PX / pxPerSec;
+
+    let latestStart = origStart;
+    let latestDur = origDur;
+
+    setDrag({ id: layer.id, kind, start: origStart, duration: origDur, snapLineTime: null });
+
+    const onMove = (me: PointerEvent) => {
+      const dt = (me.clientX - startX) / pxPerSec;
+      let snapLine: number | null = null;
+      const bypassSnap = me.altKey || me.ctrlKey;
+
+      if (kind === "move") {
+        let rawAbsStart = Math.max(parentOffset, parentOffset + origStart + dt);
+        if (!bypassSnap) {
+          const [sLeft, lHit] = snapEdge(rawAbsStart, snapPts, snapThresholdSec);
+          const [sRight, rHit] = snapEdge(rawAbsStart + origDur, snapPts, snapThresholdSec);
+          if (
+            lHit !== null &&
+            (rHit === null || Math.abs(sLeft - rawAbsStart) <= Math.abs(sRight - (rawAbsStart + origDur)))
+          ) {
+            rawAbsStart = Math.max(parentOffset, sLeft);
+            snapLine = lHit;
+          } else if (rHit !== null) {
+            rawAbsStart = Math.max(parentOffset, sRight - origDur);
+            snapLine = rHit;
+          }
+        }
+        latestStart = Math.max(0, rawAbsStart - parentOffset);
+        latestDur = origDur;
+      } else if (kind === "trim_l") {
+        const maxStart = origStart + origDur - 0.1;
+        let rawAbsStart = Math.max(parentOffset, Math.min(parentOffset + maxStart, parentOffset + origStart + dt));
+        if (!bypassSnap) {
+          const [snapped, hit] = snapEdge(rawAbsStart, snapPts, snapThresholdSec);
+          if (hit !== null) {
+            rawAbsStart = Math.max(parentOffset, Math.min(parentOffset + maxStart, snapped));
+            snapLine = hit;
+          }
+        }
+        const nextRelStart = Math.max(0, rawAbsStart - parentOffset);
+        latestDur = Math.max(0.1, origDur - (nextRelStart - origStart));
+        latestStart = nextRelStart;
+      } else {
+        let rawAbsEnd = Math.max(parentOffset + origStart + 0.1, parentOffset + origStart + origDur + dt);
+        if (!bypassSnap) {
+          const [snapped, hit] = snapEdge(rawAbsEnd, snapPts, snapThresholdSec);
+          if (hit !== null) {
+            rawAbsEnd = Math.max(parentOffset + origStart + 0.1, snapped);
+            snapLine = hit;
+          }
+        }
+        latestStart = origStart;
+        latestDur = Math.max(0.1, rawAbsEnd - (parentOffset + origStart));
+      }
+
+      setDrag({ id: layer.id, kind, start: latestStart, duration: latestDur, snapLineTime: snapLine });
+    };
+
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      if (Math.abs(latestStart - origStart) > 0.005 || Math.abs(latestDur - origDur) > 0.005) {
+        setDrag({ id: layer.id, kind, start: latestStart, duration: latestDur, snapLineTime: null });
+        void Promise.resolve(
+          onSetTiming(layer.id, Number(latestStart.toFixed(3)), Number(latestDur.toFixed(3)))
+        ).finally(() => {
+          setDrag((curDrag) => (curDrag && curDrag.id === layer.id ? null : curDrag));
+        });
+      } else {
+        setDrag(null);
+      }
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
+  // Drag keyframe diamond langsung di atas klip
+  const startKeyframeDrag = (
+    e: React.PointerEvent,
+    layer: StudioLayer,
+    kf: KeyframeSummary,
+    clipAbsStart: number,
+    clipDur: number
+  ) => {
+    e.stopPropagation();
+    e.preventDefault();
+    onSelectNode(layer.id, false);
+    const startX = e.clientX;
+    let moved = false;
+    let latestT = kf.time;
+
+    setKfDrag({ nodeId: layer.id, origTime: kf.time, currentTime: kf.time });
+
+    const onMove = (me: PointerEvent) => {
+      if (Math.abs(me.clientX - startX) > 3) moved = true;
+      const dt = (me.clientX - startX) / pxPerSec;
+      latestT = Math.max(0, Math.min(clipDur, kf.time + dt));
+      setKfDrag({ nodeId: layer.id, origTime: kf.time, currentTime: latestT });
+    };
+
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      if (!moved) {
+        setKfDrag(null);
+        void Promise.resolve(onSeek(Math.max(0, Math.min(dur, clipAbsStart + kf.time))));
+      } else if (Math.abs(latestT - kf.time) > 0.01) {
+        setKfDrag({ nodeId: layer.id, origTime: kf.time, currentTime: latestT });
+        void Promise.resolve(
+          onMoveKeyframe(layer.id, kf.time, Number(latestT.toFixed(3)))
+        ).finally(() => {
+          setKfDrag((curKf) => (curKf && curKf.nodeId === layer.id ? null : curKf));
+        });
+      } else {
+        setKfDrag(null);
+      }
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
+  const enterCompoundEdit = (group: StudioLayer) => {
+    onActiveCompoundChange(group.id);
+    if (group.children?.length) {
+      onSelectNode(group.children[0].id, false);
+    }
+  };
+
+  const exitCompoundEdit = () => {
+    const prevId = activeCompoundId;
+    onActiveCompoundChange(null);
+    if (prevId) onSelectNode(prevId, false);
+  };
+
+  const renderKeyframeDiamonds = (
+    layer: StudioLayer,
+    clipAbsStart: number,
+    clipDur: number
+  ) => {
+    const kfs = layer.keyframes;
+    if (!kfs || kfs.length === 0) return null;
+    return kfs.map((kf, idx) => {
+      const isDraggingThis =
+        kfDrag?.nodeId === layer.id && Math.abs(kfDrag.origTime - kf.time) < 0.01;
+      const displayT = isDraggingThis ? kfDrag.currentTime : kf.time;
+      const xPx = Math.max(5, Math.min(clipDur * pxPerSec - 5, displayT * pxPerSec));
+      const isNearPlayhead = Math.abs(clipAbsStart + displayT - cur) <= 0.05;
+      return (
+        <button
+          key={`${layer.id}-kf-${idx}`}
+          type="button"
+          style={{ left: xPx }}
+          title={`Keyframe ${displayT.toFixed(2)}s (${kf.easing}) — klik untuk seek, geser untuk pindah`}
+          onPointerDown={(e) => startKeyframeDrag(e, layer, kf, clipAbsStart, clipDur)}
+          className="group/kf absolute top-1/2 z-30 flex h-4 w-4 -translate-x-1/2 -translate-y-1/2 cursor-ew-resize items-center justify-center focus:outline-none"
+        >
+          <svg
+            viewBox="0 0 12 12"
+            aria-hidden="true"
+            className={`h-3 w-3 transition-transform group-hover/kf:scale-125 ${
+              isDraggingThis ? "scale-125 drop-shadow-[0_0_4px_rgba(251,191,36,0.9)]" : ""
+            }`}
+          >
+            <path
+              d="M6 1L11 6L6 11L1 6Z"
+              className={
+                isDraggingThis
+                  ? "fill-amber-300 stroke-white"
+                  : isNearPlayhead
+                    ? "fill-amber-400 stroke-white"
+                    : "fill-amber-400 stroke-zinc-950 group-hover/kf:fill-amber-300"
+              }
+              strokeWidth="1.2"
+              strokeLinejoin="miter"
+            />
+          </svg>
+        </button>
+      );
+    });
+  };
+
+  // Trim handle pill putih persis gaya egui (muncul saat dipilih atau di-hover)
+  const renderTrimHandles = (
+    layer: StudioLayer,
+    origStart: number,
+    origDur: number,
+    parentOffset: number,
+    isSelected: boolean
+  ) => {
+    if (layer.locked) return null;
+    const visClass = isSelected
+      ? "opacity-100"
+      : "opacity-0 group-hover/clip:opacity-100";
+    return (
+      <>
+        <div
+          onPointerDown={(e) => startClipDrag(e, layer, "trim_l", origStart, origDur, parentOffset)}
+          className={`absolute inset-y-0 left-0 z-20 flex w-2.5 cursor-ew-resize items-center justify-center transition-opacity ${visClass}`}
+        >
+          <span className="h-3 w-[2.5px] rounded-full bg-white shadow-xs" />
+        </div>
+        <div
+          onPointerDown={(e) => startClipDrag(e, layer, "trim_r", origStart, origDur, parentOffset)}
+          className={`absolute inset-y-0 right-0 z-20 flex w-2.5 cursor-ew-resize items-center justify-center transition-opacity ${visClass}`}
+        >
+          <span className="h-3 w-[2.5px] rounded-full bg-white shadow-xs" />
+        </div>
+      </>
+    );
+  };
+
+  const renderWaveform = (layer: StudioLayer, widthPx: number) => {
+    const media = layer.asset_name ? mediaByName.get(layer.asset_name) : undefined;
+    const peaks = media?.waveform_peaks;
+    if (!peaks || peaks.length === 0) return null;
+    const maxBars = Math.max(8, Math.min(peaks.length, Math.floor(widthPx / 3.5)));
+    const stride = peaks.length / maxBars;
+    return (
+      <div className="pointer-events-none absolute inset-x-1.5 bottom-1 top-3.5 flex items-end gap-[1.5px] opacity-40">
+        {Array.from({ length: maxBars }, (_, i) => {
+          const peak = peaks[Math.min(peaks.length - 1, Math.floor(i * stride))] ?? 0;
+          const pct = Math.max(12, Math.round(peak * 100));
+          return (
+            <div
+              key={i}
+              style={{ height: `${pct}%` }}
+              className="min-w-[1.5px] flex-1 rounded-t-[1px] bg-emerald-400"
+            />
+          );
+        })}
+      </div>
+    );
+  };
+
+  return (
+    <section
+      style={{ height: dockHeight }}
+      className="relative flex shrink-0 flex-col border-t border-zinc-800 bg-[#0d0e12] select-none"
+    >
+      {/* Top Vertical Resize Handle */}
+      <div
+        onPointerDown={startDockResize}
+        title="Geser untuk mengubah tinggi Timeline"
+        className="group absolute inset-x-0 -top-1 z-40 flex h-2 cursor-ns-resize items-center justify-center"
+      >
+        <div className="h-[2px] w-10 rounded-full bg-transparent transition-colors group-hover:bg-zinc-500" />
+      </div>
+
+      {/* Header Toolbar — Minimal shadcn/ui 3-Cluster Layout */}
+      <div className="no-scrollbar flex h-10 shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-zinc-800/80 bg-zinc-950 px-2.5">
+        {/* Kiri: Aksi Klip & Breadcrumb Edit Grup */}
+        <div className="flex shrink-0 items-center gap-0.5">
+          {activeCompoundLayer ? (
+            <div className="flex items-center gap-1.5 rounded-md border border-indigo-500/50 bg-indigo-500/10 px-2 py-1 text-xs">
+              <button
+                type="button"
+                onClick={exitCompoundEdit}
+                className="cursor-pointer text-zinc-400 transition-colors hover:text-zinc-100"
+              >
+                Timeline
+              </button>
+              <span className="text-zinc-600">/</span>
+              <span className="flex items-center gap-1 font-medium text-indigo-200">
+                <HugeiconsIcon icon={Folder01Icon} size={12} strokeWidth={1.8} className="text-indigo-400" />
+                <span className="max-w-[120px] truncate">{activeCompoundLayer.name}</span>
+              </span>
+              <button
+                type="button"
+                onClick={exitCompoundEdit}
+                title="Keluar mode edit grup (Esc)"
+                className="ml-1 inline-flex cursor-pointer items-center rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-200 hover:bg-zinc-700 hover:text-white"
+              >
+                Esc
+              </button>
+            </div>
+          ) : (
+            <>
+              <ToolButton
+                onClick={onSplitSelected}
+                disabled={selectedIds.length !== 1}
+                title="Potong klip di playhead (S)"
+              >
+                <HugeiconsIcon icon={Scissor01Icon} size={14} strokeWidth={1.75} />
+              </ToolButton>
+              <ToolButton
+                onClick={onDuplicateSelected}
+                disabled={selectedIds.length === 0}
+                title="Duplikat klip terpilih (Ctrl+D)"
+              >
+                <HugeiconsIcon icon={Copy01Icon} size={14} strokeWidth={1.75} />
+              </ToolButton>
+              <div className="mx-1 h-4 w-px bg-zinc-800" />
+              <ToolButton
+                onClick={onGroupSelected}
+                disabled={selectedIds.length < 2}
+                title="Buat Compound Clip / Grup (Ctrl+G)"
+              >
+                <HugeiconsIcon icon={Folder01Icon} size={14} strokeWidth={1.75} />
+              </ToolButton>
+              <ToolButton
+                onClick={onUngroupSelected}
+                disabled={selectedIds.length !== 1 || !isSelectedGroup}
+                title="Pisahkan Grup (Ctrl+Shift+G)"
+              >
+                <HugeiconsIcon icon={UngroupItemsIcon} size={14} strokeWidth={1.75} />
+              </ToolButton>
+              {isSelectedGroup && selectedLayer && (
+                <ToolButton
+                  onClick={() => enterCompoundEdit(selectedLayer)}
+                  title="Masuk mode edit isi grup (Double-click)"
+                >
+                  <span className="text-[11px] text-indigo-300">Edit Group</span>
+                </ToolButton>
+              )}
+              <div className="mx-1 h-4 w-px bg-zinc-800" />
+              <ToolButton onClick={onAddAdjustment} title="Tambah Adjustment / Effect Layer">
+                <HugeiconsIcon icon={SparklesIcon} size={14} strokeWidth={1.75} />
+              </ToolButton>
+              <ToolButton
+                onClick={onDeleteSelected}
+                disabled={selectedIds.length === 0}
+                danger
+                title="Hapus klip terpilih (Del)"
+              >
+                <HugeiconsIcon icon={Delete02Icon} size={14} strokeWidth={1.75} />
+              </ToolButton>
+            </>
+          )}
+        </div>
+
+        {/* Tengah: Transport & Timecode (simpel ala shadcn/ui) */}
+        <div className="flex shrink-0 items-center gap-2">
+          <div className="flex items-center gap-0.5">
+            <button
+              type="button"
+              onClick={() => void Promise.resolve(onSeek(Math.max(0, cur - step)))}
+              title="Mundur 1 frame"
+              className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
+            >
+              <HugeiconsIcon icon={ArrowLeft01Icon} size={14} strokeWidth={1.8} />
+            </button>
+            <button
+              type="button"
+              onClick={onPlayToggle}
+              title="Play / Pause (Space)"
+              className={`inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md transition-colors ${
+                playing
+                  ? "bg-indigo-500 text-white hover:bg-indigo-400"
+                  : "bg-zinc-100 text-zinc-950 hover:bg-white"
+              }`}
+            >
+              <HugeiconsIcon icon={playing ? PauseIcon : PlayIcon} size={13} strokeWidth={2.2} />
+            </button>
+            <button
+              type="button"
+              onClick={() => void Promise.resolve(onSeek(Math.min(dur, cur + step)))}
+              title="Maju 1 frame"
+              className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
+            >
+              <HugeiconsIcon icon={ArrowRight01Icon} size={14} strokeWidth={1.8} />
+            </button>
+          </div>
+
+          <div className="mono flex items-center gap-1 text-[11px] tabular-nums">
+            <span className="font-medium text-zinc-100">{fmtTime(cur)}</span>
+            <span className="text-zinc-600">/</span>
+            <span className="text-zinc-500">{fmtTime(dur)}</span>
+          </div>
+        </div>
+
+        {/* Kanan: Keyframe, Easing Curve & Zoom Controls */}
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            disabled={!isVisualSelected || !playheadInsideSelected}
+            onClick={() => {
+              if (selectedLayer) onToggleKeyframe(selectedLayer.id);
+            }}
+            title={
+              !isVisualSelected
+                ? "Pilih layer visual untuk keyframe"
+                : hasKeyframeAtPlayhead
+                  ? "Hapus keyframe di playhead"
+                  : "Tambah keyframe di playhead"
+            }
+            className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors disabled:pointer-events-none disabled:opacity-35 ${
+              hasKeyframeAtPlayhead
+                ? "cursor-pointer bg-amber-500/20 text-amber-300 hover:bg-amber-500/30"
+                : "cursor-pointer text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+            }`}
+          >
+            <HugeiconsIcon
+              icon={hasKeyframeAtPlayhead ? KeyframeRemoveIcon : KeyframeAddIcon}
+              size={14}
+              strokeWidth={1.8}
+            />
+          </button>
+
+          <ToolButton
+            onClick={() => onCurveModeChange(!curveMode)}
+            active={curveMode}
+            title="Mode Kurva Easing Keyframe"
+          >
+            <HugeiconsIcon icon={EaseInOutIcon} size={14} strokeWidth={1.8} />
+          </ToolButton>
+
+          <div className="mx-1 h-4 w-px bg-zinc-800" />
+
+          {/* Zoom Controls */}
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setPxPerSec((z) => Math.max(MIN_ZOOM, z / 1.25))}
+              title="Perkecil timeline"
+              className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+            >
+              <HugeiconsIcon icon={ZoomOutAreaIcon} size={13} strokeWidth={1.8} />
+            </button>
+            <input
+              type="range"
+              min={MIN_ZOOM}
+              max={MAX_ZOOM}
+              step={2}
+              value={Math.round(pxPerSec)}
+              onChange={(e) => {
+                const next = Number(e.target.value);
+                pxPerSecRef.current = next;
+                setPxPerSec(next);
+              }}
+              aria-label="Timeline zoom"
+              className="h-1 w-16 cursor-pointer accent-indigo-400"
+            />
+            <button
+              type="button"
+              onClick={() => setPxPerSec((z) => Math.min(MAX_ZOOM, z * 1.25))}
+              title="Perbesar timeline"
+              className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+            >
+              <HugeiconsIcon icon={ZoomInAreaIcon} size={13} strokeWidth={1.8} />
+            </button>
+            <button
+              type="button"
+              onClick={fitTimelineToView}
+              title="Pas-kan durasi ke lebar layar"
+              className="mono cursor-pointer rounded border border-zinc-800 bg-zinc-900/70 px-1.5 py-0.5 text-[10px] text-zinc-400 transition-colors hover:border-zinc-700 hover:text-zinc-100"
+            >
+              {zoomPct}%
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Inline Easing Curve Bar (muncul rapi hanya saat Curve Mode aktif) */}
+      <AnimatePresence initial={false}>
+        {curveMode && (
+          <motion.div
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: "auto", opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={{ duration: 0.14 }}
+            className="shrink-0 overflow-hidden border-b border-zinc-800/80 bg-zinc-900/50"
+          >
+            <div className="no-scrollbar flex items-center gap-2 overflow-x-auto px-3 py-1.5">
+              <span className="flex shrink-0 items-center gap-1.5 text-[11px] font-medium text-zinc-300">
+                <HugeiconsIcon icon={EaseInOutIcon} size={12} strokeWidth={1.8} className="text-zinc-400" />
+                Easing
+                {activeEasingTarget && (
+                  <span className="mono rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                    {activeEasingTarget.time.toFixed(2)}s
+                  </span>
+                )}
+              </span>
+              <div className="flex items-center gap-1">
+                {EASING_PRESETS.map((preset) => {
+                  const isActive = activeEasingTarget?.easing === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      disabled={!selectedLayer || !activeEasingTarget}
+                      onClick={() => {
+                        if (selectedLayer && activeEasingTarget) {
+                          onSetKeyframeEasing(selectedLayer.id, activeEasingTarget.time, preset.id);
+                        }
+                      }}
+                      className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-0.5 text-[10px] font-medium transition-colors disabled:pointer-events-none disabled:opacity-35 ${
+                        isActive
+                          ? "border-zinc-200 bg-zinc-100 text-zinc-950"
+                          : "border-zinc-800 bg-zinc-950/70 text-zinc-400 hover:border-zinc-700 hover:text-zinc-100"
+                      }`}
+                    >
+                      <svg width="13" height="13" viewBox="0 0 16 16" className="shrink-0">
+                        <path
+                          d={preset.path}
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.6"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      </svg>
+                      <span>{preset.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+              <button
+                type="button"
+                onClick={() => onCurveModeChange(false)}
+                title="Tutup panel kurva"
+                className="ml-auto shrink-0 cursor-pointer rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+              >
+                <HugeiconsIcon icon={Cancel01Icon} size={12} strokeWidth={1.8} />
+              </button>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Body: Kolom Track Header (kiri) + Ruler & Lanes (kanan) */}
+      <div ref={bodyRef} className="flex min-h-0 flex-1 overflow-hidden">
+        {/* Kolom Header Track (3 track bersih ala shadcn/ui) */}
+        <div
+          style={{ width: TRACK_HEADER_W }}
+          className="flex shrink-0 flex-col border-r border-zinc-800 bg-zinc-950"
+        >
+          {/* Sudut kiri atas sejajar ruler */}
+          <div
+            style={{ height: RULER_H }}
+            className="flex shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-900/70 px-3 text-[10px] font-medium text-zinc-400"
+          >
+            <span>Tracks</span>
+            <span className="mono text-[9.5px] text-zinc-500">{layers.length}</span>
+          </div>
+
+          {/* List header per track */}
+          <div ref={headerListRef} className="flex-1 overflow-y-hidden">
+            {tracks.map((tr) => {
+              const meta = trackMeta(tr.key);
+              const hasClips = tr.clips.length > 0;
+              const allVisible = !hasClips || tr.clips.every((c) => c.visible);
+              const allLocked = hasClips && tr.clips.every((c) => c.locked);
+              const isAudio = tr.key === "audio";
+              return (
+                <div
+                  key={tr.key}
+                  style={{ height: tr.laneH * tr.laneCount + 8 }}
+                  className="flex items-center justify-between border-b border-zinc-800/70 bg-zinc-950 px-2.5"
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <HugeiconsIcon
+                      icon={meta.icon}
+                      size={13}
+                      strokeWidth={1.8}
+                      className={`shrink-0 ${meta.iconClass}`}
+                    />
+                    <span className="truncate text-[11px] font-medium text-zinc-200">
+                      {meta.label}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-0.5">
+                    <button
+                      type="button"
+                      disabled={!hasClips}
+                      onClick={() => {
+                        for (const c of tr.clips) onToggleVisible(c.id, !allVisible);
+                      }}
+                      title={
+                        isAudio
+                          ? allVisible
+                            ? "Bisukan track audio"
+                            : "Aktifkan track audio"
+                          : allVisible
+                            ? "Sembunyikan track"
+                            : "Tampilkan track"
+                      }
+                      className={`cursor-pointer rounded p-1 transition-colors hover:bg-zinc-800 disabled:pointer-events-none disabled:opacity-30 ${
+                        allVisible
+                          ? "text-zinc-500 hover:text-zinc-200"
+                          : "text-zinc-300"
+                      }`}
+                    >
+                      <HugeiconsIcon
+                        icon={
+                          isAudio
+                            ? allVisible
+                              ? VolumeHighIcon
+                              : VolumeMute02Icon
+                            : allVisible
+                              ? ViewIcon
+                              : ViewOffIcon
+                        }
+                        size={12}
+                        strokeWidth={1.75}
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!hasClips}
+                      onClick={() => {
+                        for (const c of tr.clips) onToggleLock(c.id, !allLocked);
+                      }}
+                      title={allLocked ? "Buka kunci track" : "Kunci track"}
+                      className={`cursor-pointer rounded p-1 transition-colors hover:bg-zinc-800 disabled:pointer-events-none disabled:opacity-30 ${
+                        allLocked
+                          ? "text-amber-400"
+                          : "text-zinc-500 hover:text-zinc-200"
+                      }`}
+                    >
+                      <HugeiconsIcon
+                        icon={allLocked ? LockIcon : SquareUnlock01Icon}
+                        size={12}
+                        strokeWidth={1.75}
+                      />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Area Scrollable Ruler + Track Lanes */}
+        <div
+          ref={scrollRef}
+          onScroll={syncHeaderScroll}
+          className="relative flex-1 overflow-auto bg-zinc-950"
+        >
+          <div style={{ width: contentW }} className="relative min-h-full">
+            {/* Time Ruler (sticky di atas, full-width, scroll = zoom, playhead cap sticky di sini) */}
+            <div
+              ref={rulerRef}
+              style={{ height: RULER_H }}
+              onPointerDown={startRulerScrub}
+              onDoubleClick={fitTimelineToView}
+              title="Klik/geser untuk scrub • Scroll untuk zoom • Double-click untuk Fit"
+              className={`sticky top-0 z-40 border-b border-zinc-800 bg-zinc-900/95 backdrop-blur-xs ${
+                scrubbing ? "cursor-grabbing" : "cursor-ew-resize"
+              }`}
+            >
+              {rulerTicks.map((tk, i) => (
+                <div
+                  key={i}
+                  style={{ left: tk.t * pxPerSec }}
+                  className="pointer-events-none absolute bottom-0"
+                >
+                  <div
+                    className={`w-px ${
+                      tk.major ? "h-2.5 bg-zinc-500/80" : "h-1.5 bg-zinc-700/70"
+                    }`}
+                  />
+                  {tk.major && (
+                    <span className="mono absolute -top-3.5 left-1.5 whitespace-nowrap text-[10px] text-zinc-400">
+                      {fmtRulerTick(tk.t, majorStep)}
+                    </span>
+                  )}
+                </div>
+              ))}
+              {/* Batas akhir durasi scene */}
+              <div
+                style={{ left: dur * pxPerSec }}
+                className="pointer-events-none absolute inset-y-0 w-px bg-indigo-400/50"
+              />
+              {/* Sticky Playhead Cap (tidak pernah hilang saat scroll vertikal) */}
+              <div
+                style={{ left: cur * pxPerSec }}
+                onPointerDown={startRulerScrub}
+                className="pointer-events-auto absolute bottom-0 z-50 -translate-x-1/2 cursor-ew-resize"
+              >
+                <svg
+                  viewBox="0 0 12 14"
+                  aria-hidden="true"
+                  className="block h-[13px] w-[11px] drop-shadow-[0_1px_4px_rgba(99,102,241,0.75)]"
+                >
+                  <path
+                    d="M1 2.5C1 1.67 1.67 1 2.5 1H9.5C10.33 1 11 1.67 11 2.5V8L6 13.5L1 8V2.5Z"
+                    className="fill-indigo-400 stroke-indigo-200"
+                    strokeWidth="0.9"
+                  />
+                </svg>
+                {scrubbing && (
+                  <div className="mono pointer-events-none absolute top-4 left-2.5 rounded border border-zinc-700 bg-zinc-900/95 px-1.5 py-0.5 text-[9.5px] text-zinc-100 shadow-md">
+                    {fmtTime(cur)}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Track Lanes */}
+            <div className="relative">
+              {tracks.map((tr) => {
+                const rowH = tr.laneH * tr.laneCount + 8;
+                const isVideoReorderTrack = tr.key === "video" && videoReorder !== null;
+                const videoClipsSorted =
+                  tr.key === "video"
+                    ? [...tr.clips].sort((a, b) => (a.start || 0) - (b.start || 0))
+                    : [];
+
+                return (
+                  <div
+                    key={tr.key}
+                    style={{ height: rowH }}
+                    className="relative border-b border-zinc-800/70 bg-zinc-950"
+                  >
+                    {/* Garis grid vertikal halus per major tick */}
+                    {rulerTicks
+                      .filter((tk) => tk.major && tk.t > 0)
+                      .map((tk, i) => (
+                        <div
+                          key={i}
+                          style={{ left: tk.t * pxPerSec }}
+                          className="pointer-events-none absolute inset-y-0 w-px bg-zinc-800/40"
+                        />
+                      ))}
+
+                    {/* Area di luar durasi scene sedikit diredupkan */}
+                    <div
+                      style={{ left: dur * pxPerSec }}
+                      className="pointer-events-none absolute inset-y-0 right-0 bg-zinc-950/45"
+                    />
+
+                    {/* Mode Susun Ulang CapCut pada Track Video Utama */}
+                    {isVideoReorderTrack && videoReorder ? (
+                      <div className="absolute inset-0 z-20 flex items-center bg-zinc-950/90">
+                        {(() => {
+                          const cardSize = Math.max(34, tr.laneH - 6);
+                          const gap = 6;
+                          const stepPx = cardSize + gap;
+                          const others = videoReorder.orderedIds.filter(
+                            (id) => id !== videoReorder.clipId
+                          );
+                          const clipMap = new Map(tr.clips.map((c) => [c.id, c]));
+                          const dropX =
+                            videoReorder.anchorX + videoReorder.targetIdx * stepPx - gap * 0.5;
+                          const draggedLayer = clipMap.get(videoReorder.clipId);
+
+                          return (
+                            <>
+                              {others.map((oid, idx) => {
+                                const slot = idx >= videoReorder.targetIdx ? idx + 1 : idx;
+                                const x = videoReorder.anchorX + slot * stepPx;
+                                const cl = clipMap.get(oid);
+                                return (
+                                  <div
+                                    key={oid}
+                                    style={{
+                                      left: x,
+                                      width: cardSize,
+                                      height: cardSize,
+                                    }}
+                                    className="absolute flex flex-col items-center justify-center rounded-md border border-zinc-700 bg-zinc-900 px-1 text-center text-[9px] text-zinc-200"
+                                  >
+                                    <HugeiconsIcon
+                                      icon={Video01Icon}
+                                      size={12}
+                                      strokeWidth={1.75}
+                                      className="text-sky-400"
+                                    />
+                                    <span className="mt-0.5 w-full truncate">{cl?.name}</span>
+                                  </div>
+                                );
+                              })}
+                              <div
+                                style={{ left: dropX, height: cardSize + 4 }}
+                                className="pointer-events-none absolute w-0.5 rounded-full bg-indigo-400"
+                              />
+                              {draggedLayer && (
+                                <div
+                                  style={{
+                                    left: videoReorder.pointerX - cardSize * 0.5,
+                                    width: cardSize,
+                                    height: cardSize,
+                                  }}
+                                  className="pointer-events-none absolute z-30 flex flex-col items-center justify-center rounded-md border border-indigo-400 bg-zinc-800 px-1 text-center text-[9px] font-medium text-white shadow-lg"
+                                >
+                                  <HugeiconsIcon
+                                    icon={Video01Icon}
+                                    size={12}
+                                    strokeWidth={1.8}
+                                    className="text-sky-300"
+                                  />
+                                  <span className="mt-0.5 w-full truncate">
+                                    {draggedLayer.name}
+                                  </span>
+                                </div>
+                              )}
+                            </>
+                          );
+                        })()}
+                      </div>
+                    ) : (
+                      tr.clips.map((layer) => {
+                        const isDragging = drag?.id === layer.id;
+                        const origStart = Math.max(0, layer.start || 0);
+                        const origDur = layer.duration ?? Math.max(0.2, dur - origStart);
+                        const s = isDragging ? drag.start : origStart;
+                        const d = isDragging ? drag.duration : origDur;
+                        const leftPx = s * pxPerSec;
+                        const widthPx = Math.max(24, d * pxPerSec);
+                        const laneIdx = tr.clipLanes.get(layer.id) ?? 0;
+                        const topPx = 4 + laneIdx * tr.laneH;
+                        const isSelected = selectedSet.has(layer.id);
+                        const isCompound = isCompoundLayer(layer);
+                        const isActiveCompound = activeCompoundId === layer.id;
+                        const isDimmedByIsolation =
+                          activeCompoundId !== null && !isActiveCompound;
+
+                        // ==============================================================
+                        // COMPOUND CLIP / GROUP (persis konsep egui):
+                        // - Selalu menampakkan child-child di dalam bingkai grup!
+                        // - Mode normal: geser/trim seluruh grup; double-click masuk Edit Group.
+                        // - Mode Edit Group: setiap child bisa diklik, digeser, di-trim, & keyframe!
+                        // ==============================================================
+                        if (isCompound && layer.children && layer.children.length > 0) {
+                          const groupChildren = layer.children;
+                          return (
+                            <div
+                              key={layer.id}
+                              style={{
+                                left: leftPx,
+                                top: topPx,
+                                width: widthPx,
+                                height: tr.laneH - 4,
+                              }}
+                              onDoubleClick={(e) => {
+                                e.stopPropagation();
+                                if (!isActiveCompound) enterCompoundEdit(layer);
+                              }}
+                              onPointerDown={(e) => {
+                                if (!isActiveCompound) {
+                                  startClipDrag(e, layer, "move", origStart, origDur, 0);
+                                }
+                              }}
+                              title={
+                                isActiveCompound
+                                  ? `Mode Edit Grup: ${layer.name} (Esc untuk keluar)`
+                                  : `Grup ${layer.name} (${groupChildren.length} klip) — double-click untuk edit isi`
+                              }
+                              className={`group/clip absolute overflow-hidden rounded-md border-[1.5px] transition-colors ${
+                                isActiveCompound
+                                  ? "z-30 border-indigo-400 bg-zinc-950/95 shadow-[0_0_0_1px_rgba(129,140,248,0.5)]"
+                                  : isSelected
+                                    ? "z-20 border-indigo-400 bg-indigo-500/20 shadow-[0_0_0_1px_rgba(129,140,248,0.5)]"
+                                    : "border-indigo-500/55 bg-indigo-500/12 hover:border-indigo-400/80"
+                              } ${
+                                isDimmedByIsolation
+                                  ? "opacity-25"
+                                  : !layer.visible
+                                    ? "opacity-40"
+                                    : ""
+                              } ${
+                                !isActiveCompound
+                                  ? layer.locked
+                                    ? "cursor-not-allowed"
+                                    : isDragging
+                                      ? "cursor-grabbing"
+                                      : "cursor-grab"
+                                  : ""
+                              }`}
+                            >
+                              {/* Render seluruh child di dalam bingkai grup */}
+                              {groupChildren.map((ch) => {
+                                const chDragging = drag?.id === ch.id;
+                                const chOrigStart = Math.max(0, ch.start || 0);
+                                const chOrigDur =
+                                  ch.duration ?? Math.max(0.2, d - chOrigStart);
+                                const cs = chDragging ? drag.start : chOrigStart;
+                                const cd = chDragging ? drag.duration : chOrigDur;
+                                const chLeft = cs * pxPerSec;
+                                const chWidth = Math.max(20, cd * pxPerSec);
+                                const chSelected = selectedSet.has(ch.id);
+
+                                return (
+                                  <div
+                                    key={ch.id}
+                                    style={{
+                                      left: chLeft,
+                                      width: chWidth,
+                                      top: 1,
+                                      bottom: 1,
+                                    }}
+                                    onPointerDown={(e) => {
+                                      if (isActiveCompound) {
+                                        startClipDrag(e, ch, "move", chOrigStart, chOrigDur, s);
+                                      }
+                                    }}
+                                    className={`group/clip absolute flex items-center overflow-hidden rounded-[4px] border px-2 text-[10.5px] transition-colors ${clipTone(
+                                      ch.kind,
+                                      isActiveCompound && chSelected
+                                    )} ${
+                                      isActiveCompound
+                                        ? chSelected
+                                          ? "z-20"
+                                          : ""
+                                        : "pointer-events-none"
+                                    } ${
+                                      isActiveCompound
+                                        ? ch.locked
+                                          ? "cursor-not-allowed opacity-50"
+                                          : "cursor-grab active:cursor-grabbing"
+                                        : ""
+                                    }`}
+                                  >
+                                    <span className="truncate font-normal text-zinc-200">
+                                      {ch.name} ({cd.toFixed(1)}s)
+                                    </span>
+                                    {isActiveCompound && renderKeyframeDiamonds(ch, s + cs, cd)}
+                                    {isActiveCompound &&
+                                      renderTrimHandles(ch, chOrigStart, chOrigDur, s, chSelected)}
+                                  </div>
+                                );
+                              })}
+
+                              {/* Trim handles luar milik grup (saat mode normal) */}
+                              {!isActiveCompound &&
+                                renderTrimHandles(layer, origStart, origDur, 0, isSelected)}
+
+                              {/* Live timing badge saat grup digeser/di-trim */}
+                              {isDragging && !isActiveCompound && (
+                                <span className="mono pointer-events-none absolute right-2 top-1/2 z-30 -translate-y-1/2 rounded bg-zinc-950/90 px-1.5 py-0.5 text-[9.5px] text-zinc-200">
+                                  {s.toFixed(2)}s • {d.toFixed(2)}s
+                                </span>
+                              )}
+                            </div>
+                          );
+                        }
+
+                        // Klip tunggal standar
+                        return (
+                          <div
+                            key={layer.id}
+                            style={{
+                              left: leftPx,
+                              top: topPx,
+                              width: widthPx,
+                              height: tr.laneH - 4,
+                            }}
+                            onPointerDown={(e) => {
+                              if (
+                                tr.key === "video" &&
+                                videoClipsSorted.length >= 2 &&
+                                !e.altKey &&
+                                !e.shiftKey
+                              ) {
+                                startVideoReorder(e, layer, videoClipsSorted, tr.laneH);
+                              } else {
+                                startClipDrag(e, layer, "move", origStart, origDur, 0);
+                              }
+                            }}
+                            className={`group/clip absolute flex items-center overflow-hidden rounded-md border px-2 text-[10.5px] transition-colors ${clipTone(
+                              layer.kind,
+                              isSelected
+                            )} ${isSelected ? "z-20" : ""} ${
+                              isDimmedByIsolation
+                                ? "opacity-25"
+                                : !layer.visible
+                                  ? "opacity-40"
+                                  : ""
+                            } ${
+                              layer.locked
+                                ? "cursor-not-allowed"
+                                : isDragging
+                                  ? "cursor-grabbing"
+                                  : "cursor-grab"
+                            }`}
+                          >
+                            {/* Audio waveform */}
+                            {layer.kind === "audio" && renderWaveform(layer, widthPx)}
+
+                            {/* Label klip bersih: Nama (3.0s) */}
+                            <div className="relative z-10 flex min-w-0 flex-1 items-center gap-1.5">
+                              <span className="truncate font-normal text-zinc-200">
+                                {layer.name} ({d.toFixed(1)}s)
+                              </span>
+                              {layer.locked && (
+                                <HugeiconsIcon
+                                  icon={LockIcon}
+                                  size={10}
+                                  strokeWidth={1.8}
+                                  className="shrink-0 text-amber-400"
+                                />
+                              )}
+                            </div>
+
+                            {/* Live timing badge saat drag/trim */}
+                            {isDragging && (
+                              <span className="mono relative z-20 ml-1 shrink-0 rounded bg-zinc-950/90 px-1.5 py-0.5 text-[9.5px] text-zinc-200">
+                                {s.toFixed(2)}s • {d.toFixed(2)}s
+                              </span>
+                            )}
+
+                            {/* Keyframe diamonds */}
+                            {renderKeyframeDiamonds(layer, s, d)}
+
+                            {/* Trim handle pill putih kiri & kanan */}
+                            {renderTrimHandles(layer, origStart, origDur, 0, isSelected)}
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                );
+              })}
+
+              {/* Snap Guide Line (amber tipis saat magnet aktif) */}
+              {drag?.snapLineTime != null && (
+                <div
+                  style={{ left: drag.snapLineTime * pxPerSec }}
+                  className="pointer-events-none absolute inset-y-0 z-30 w-px bg-amber-400"
+                />
+              )}
+            </div>
+
+            {/* Playhead Hairline — selalu sejajar dengan sticky playhead cap di ruler */}
+            <div
+              style={{ left: cur * pxPerSec }}
+              className="pointer-events-none absolute top-[24px] bottom-0 z-30 w-[1.5px] -translate-x-1/2 bg-indigo-400/95"
+            />
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}

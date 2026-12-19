@@ -7,29 +7,44 @@ use uuid::Uuid;
 
 use crate::gizmo::{CursorHint, NodeDelta};
 
+/// Semantic interaction intents mapped by the host UI from user-configurable shortcuts.
+///
+/// Keeping physical keys (`Shift`, `Alt`, `Ctrl`, `Meta`) out of `rona-viewport`
+/// lets users and host applications freely customize keybindings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Modifiers {
-    pub shift: bool,
-    pub alt: bool,
-    pub ctrl: bool,
-    pub meta: bool,
+    /// Add or toggle items in the current selection instead of replacing it.
+    #[serde(default)]
+    pub additive_select: bool,
+    /// Constrain the active drag (axis-lock move, toggle aspect lock on resize, or angle-step rotate).
+    #[serde(default)]
+    pub constrain: bool,
+    /// Resize symmetrically from the center instead of pinning the opposite edge.
+    #[serde(default)]
+    pub from_center: bool,
+    /// Temporarily bypass magnetic snapping during move or rotate.
+    #[serde(default)]
+    pub bypass_snap: bool,
 }
 
-impl Modifiers {
-    /// Mengembalikan `true` jika pengguna menahan tombol *override* magnet (`Alt` atau `Ctrl`/`Cmd`).
-    #[inline]
-    pub fn bypass_snap(&self) -> bool {
-        self.alt || self.ctrl || self.meta
-    }
-}
-
+/// Tingkat kualitas preview untuk menyeimbangkan ketajaman vs kecepatan pada scene kompleks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum PointerButton {
+pub enum PreviewQuality {
+    Quarter,
+    Half,
     #[default]
-    Primary,
-    Secondary,
-    Middle,
+    Full,
+}
+
+impl PreviewQuality {
+    pub fn factor(self) -> f32 {
+        match self {
+            Self::Quarter => 0.25,
+            Self::Half => 0.5,
+            Self::Full => 1.0,
+        }
+    }
 }
 
 /// Input netral dari host UI ke `ViewportSession`.
@@ -43,7 +58,10 @@ pub enum ViewportInput {
     },
     PointerDown {
         pos: Vec2,
-        button: PointerButton,
+        /// `true` when the host binding requests camera panning (e.g., middle click,
+        /// Space+drag, Hand tool, or two-finger drag).
+        #[serde(default)]
+        pan: bool,
         modifiers: Modifiers,
     },
     PointerMove {
@@ -52,14 +70,16 @@ pub enum ViewportInput {
     },
     PointerUp {
         pos: Vec2,
-        button: PointerButton,
         modifiers: Modifiers,
     },
-    Wheel {
-        pos: Vec2,
+    /// Pan the camera by a screen-space delta (pixels).
+    Pan {
         delta: Vec2,
-        /// `true` untuk zoom (pinch atau Ctrl+Wheel), `false` untuk pan.
-        zoom: bool,
+    },
+    /// Zoom the camera around a screen-space anchor point by a multiplicative factor.
+    ZoomAt {
+        pos: Vec2,
+        factor: f32,
     },
     FitScene {
         padding_px: f32,
@@ -80,6 +100,25 @@ pub enum ViewportInput {
     SelectNodes {
         ids: Vec<Uuid>,
     },
+    /// Membatalkan drag/resize/rotate aktif dan mengembalikan transformasi ke posisi awal.
+    /// Tombol pemicunya sepenuhnya diatur oleh host/user (mis. `Esc` atau klik kanan).
+    CancelDrag,
+    /// Double-click pada posisi layar (mis. masuk ke grup/compound clip atau keluar scope).
+    DoubleClick {
+        pos: Vec2,
+    },
+    /// Mengatur ruang lingkup edit (isolasi grup) secara eksplisit.
+    SetEditScope {
+        group_id: Option<Uuid>,
+    },
+    /// Mengaktifkan/mematikan auto-keyframing saat transformasi objek di viewport.
+    SetAutoKeyframe {
+        enabled: bool,
+    },
+    /// Mengatur resolusi kualitas preview (`quarter`, `half`, `full`).
+    SetPreviewQuality {
+        quality: PreviewQuality,
+    },
 }
 
 /// Umpan balik terstruktur dari `ViewportSession` ke host UI.
@@ -93,4 +132,6 @@ pub enum ViewportEvent {
     TransformCommitted { deltas: Vec<NodeDelta> },
     CameraChanged { pan: Vec2, zoom: f32 },
     TimeChanged { time: f64 },
+    DragCancelled,
+    EditScopeChanged { group_id: Option<Uuid> },
 }

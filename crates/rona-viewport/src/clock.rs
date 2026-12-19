@@ -100,7 +100,13 @@ impl PlaybackClock {
                     self.is_playing = false;
                 }
             } else if next < lo {
-                next = if self.loop_playback { hi } else { lo };
+                if self.loop_playback {
+                    let span = hi - lo;
+                    next = hi - ((lo - next) % span);
+                } else {
+                    next = lo;
+                    self.is_playing = false;
+                }
             }
         } else if let Some(dur) = self.duration {
             if dur > 0.0 {

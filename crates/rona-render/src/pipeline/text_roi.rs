@@ -54,8 +54,8 @@ pub(crate) fn try_composite_text_roi<'f>(
     // Fast path 1: 100% GPU Glyph Atlas (1 instanced RenderPass draw call, 0 Vello!)
     let tr_atlas = build_item_affine(
         item,
-        out_w as f64 * 0.5,
-        out_h as f64 * 0.5,
+        0.0,
+        0.0,
         sx_scale as f64,
         sy_scale as f64,
         doc_w,
@@ -101,8 +101,8 @@ pub(crate) fn try_composite_text_roi<'f>(
 
     let tr = build_item_affine(
         item,
-        out_w as f64 * 0.5,
-        out_h as f64 * 0.5,
+        0.0,
+        0.0,
         sx_scale as f64,
         sy_scale as f64,
         doc_w,
@@ -140,8 +140,8 @@ pub(crate) fn try_composite_text_roi<'f>(
 
     gpu_accum.flush_scene(engine, scene, out_w, out_h)?;
     let roi_parent = Affine::translate((
-        out_w as f64 * 0.5 - rx0 as f64,
-        out_h as f64 * 0.5 - ry0 as f64,
+        -(rx0 as f64),
+        -(ry0 as f64),
     )) * Affine::scale_non_uniform(sx_scale as f64, sy_scale as f64);
     let mut roi_scene = vello::Scene::new();
     draw_item_into_scene(

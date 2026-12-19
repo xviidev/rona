@@ -255,8 +255,8 @@ pub(crate) fn draw_item_into_scene<'f>(
                     } else {
                         build_item_affine(
                             &resolved_mask.item,
-                            out_w as f64 * 0.5,
-                            out_h as f64 * 0.5,
+                            0.0,
+                            0.0,
                             sx_scale as f64,
                             sy_scale as f64,
                             doc_w,
@@ -356,8 +356,8 @@ pub(crate) fn draw_item_into_scene<'f>(
     } else {
         build_item_affine(
             item,
-            out_w as f64 * 0.5,
-            out_h as f64 * 0.5,
+            0.0,
+            0.0,
             sx_scale as f64,
             sy_scale as f64,
             doc_w,

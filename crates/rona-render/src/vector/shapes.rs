@@ -50,26 +50,23 @@ pub(crate) fn build_item_affine(
     fonts: &mut FontRegistry,
     cache: &mut VectorCache,
 ) -> Affine {
-    let lx = cx + (item.world_pos.x as f64) * sx_scale;
-    let ly = cy + (item.world_pos.y as f64) * sy_scale;
-    let rot = (item.rotation as f64).to_radians();
-    let mut tr = Affine::translate((lx, ly))
+    // `rona-core` v1 mengevaluasi `world_matrix` dalam ruang kanvas Top-Left `[0..doc_w, 0..doc_h]`.
+    // Geometri lokal di `rona-render` berpusat di `(0, 0)` (`[-bw/2..+bw/2, -bh/2..+bh/2]`),
+    // sehingga menggeser `+bw/2, +bh/2` sebelum `world_matrix` menyelaraskan render 1:1 dengan gizmo.
+    let (bw, bh) = item_local_bounds_size(item, doc_w, elements, fonts, cache);
+    let m = item.world_matrix;
+    let world_aff = Affine::new([
+        m[0] as f64,
+        m[1] as f64,
+        m[2] as f64,
+        m[3] as f64,
+        m[4] as f64,
+        m[5] as f64,
+    ]);
+    Affine::translate((cx, cy))
         * Affine::scale_non_uniform(sx_scale, sy_scale)
-        * Affine::rotate(rot);
-    if item.skew.x.abs() > 0.01 || item.skew.y.abs() > 0.01 {
-        let kx = (item.skew.x as f64).to_radians().tan();
-        let ky = (item.skew.y as f64).to_radians().tan();
-        tr = tr * Affine::new([1.0, ky, kx, 1.0, 0.0, 0.0]);
-    }
-    tr = tr * Affine::scale_non_uniform(item.scale.x as f64, item.scale.y as f64);
-    if (item.anchor.x - 0.5).abs() > 0.01 || (item.anchor.y - 0.5).abs() > 0.01 {
-        let (bw, bh) = item_local_bounds_size(item, doc_w, elements, fonts, cache);
-        tr = tr * Affine::translate((
-            -(item.anchor.x as f64 - 0.5) * bw,
-            -(item.anchor.y as f64 - 0.5) * bh,
-        ));
-    }
-    tr
+        * world_aff
+        * Affine::translate((bw * 0.5, bh * 0.5))
 }
 
 pub(crate) fn effective_crop_bounds(item: &RenderItem) -> (f64, f64, f64, f64) {

@@ -16,24 +16,28 @@ pub struct SnapConfig {
     pub snap_equal_spacing: bool,
     /// Margin *safe area* proporsional terhadap ukuran Scene (mis. `Some(0.05)` = 5% dari tepi).
     pub safe_area_ratio: Option<f32>,
-    /// Ambang magnet halus untuk sudut utama (`0°, 90°, 180°, 270°`) dalam derajat.
+    /// Ambang magnet halus untuk sudut kelipatan `45°` (`0°, 45°, 90°, ..., 315°`) dalam derajat.
     pub angle_magnet_deg: f32,
-    /// Langkah sudut saat menahan `Shift` (default `15.0°`).
+    /// Langkah sudut saat intent `constrain` aktif (default `15.0°`).
     pub angle_step_deg: f32,
+    /// Interval grid kustom (px dunia) untuk snap ke grid (mis. `Some(16.0)` atau `Some(32.0)`).
+    #[serde(default)]
+    pub grid_step_px: Option<f32>,
 }
 
 impl Default for SnapConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            threshold_px: 6.0,
+            threshold_px: 9.0,
             snap_scene_edges: true,
             snap_scene_center: true,
             snap_objects: true,
             snap_equal_spacing: true,
             safe_area_ratio: None,
-            angle_magnet_deg: 3.0,
+            angle_magnet_deg: 6.5,
             angle_step_deg: 15.0,
+            grid_step_px: None,
         }
     }
 }
@@ -48,6 +52,8 @@ pub enum GuideKind {
     ObjectEdge,
     ObjectCenter,
     EqualSpacing,
+    AngleSnap,
+    Grid,
 }
 
 /// Satu garis petunjuk di koordinat dunia `Scene` (dikonversi ke koordinat layar di `OverlayFrame`).
@@ -196,6 +202,40 @@ impl SnapEngine {
             }
         }
 
+        // Snap ke grid kustom bila diaktifkan dan belum tertarik objek/scene yang lebih dekat
+        if let Some(step) = self.config.grid_step_px.filter(|v| v.is_finite() && *v >= 1.0) {
+            if best_dx.is_none() {
+                let gx = (moving_rect.min_x / step).round() * step;
+                let diff = gx - moving_rect.min_x;
+                if diff.abs() <= thresh {
+                    best_dx = Some((
+                        diff,
+                        GuideLine {
+                            from: Vec2::new(gx, 0.0),
+                            to: Vec2::new(gx, sh),
+                            kind: GuideKind::Grid,
+                            label: None,
+                        },
+                    ));
+                }
+            }
+            if best_dy.is_none() {
+                let gy = (moving_rect.min_y / step).round() * step;
+                let diff = gy - moving_rect.min_y;
+                if diff.abs() <= thresh {
+                    best_dy = Some((
+                        diff,
+                        GuideLine {
+                            from: Vec2::new(0.0, gy),
+                            to: Vec2::new(sw, gy),
+                            kind: GuideKind::Grid,
+                            label: None,
+                        },
+                    ));
+                }
+            }
+        }
+
         let mut guides = Vec::new();
         let mut adj_x = 0.0_f32;
         let mut adj_y = 0.0_f32;
@@ -236,10 +276,12 @@ impl SnapEngine {
             let step = self.config.angle_step_deg;
             return (raw_deg / step).round() * step;
         }
-        let norm = raw_deg.rem_euclid(360.0);
-        for cardinal in [0.0_f32, 90.0, 180.0, 270.0, 360.0] {
+        // Pertahankan jumlah putaran penuh (winding) agar rotasi >360° / <0° tidak melompat balik ke 0°
+        let turns = (raw_deg / 360.0).floor() * 360.0;
+        let norm = raw_deg - turns;
+        for cardinal in [0.0_f32, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0, 360.0] {
             if (norm - cardinal).abs() <= self.config.angle_magnet_deg {
-                return if cardinal >= 360.0 { 0.0 } else { cardinal };
+                return turns + cardinal;
             }
         }
         raw_deg

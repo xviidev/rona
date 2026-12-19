@@ -20,8 +20,8 @@ use vello::kurbo::Affine;
 fn try_build_sdf_mask_desc(
     resolved_mask: &rona_core::ResolvedMask,
     doc_w: u32,
-    out_w: u32,
-    out_h: u32,
+    _out_w: u32,
+    _out_h: u32,
     sx_scale: f32,
     sy_scale: f32,
     parent_tr: Option<Affine>,
@@ -128,8 +128,8 @@ fn try_build_sdf_mask_desc(
     } else {
         build_item_affine(
             m_item,
-            out_w as f64 * 0.5,
-            out_h as f64 * 0.5,
+            0.0,
+            0.0,
             sx_scale as f64,
             sy_scale as f64,
             doc_w,

@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Rona Studio — Schema v1</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="app">
+    <header class="toolbar">
+      <div class="toolbar-group">
+        <span class="brand">RONA STUDIO <span class="badge">v1</span></span>
+        <button id="btn-add-rect" class="btn">+ Rect</button>
+        <button id="btn-add-ellipse" class="btn">+ Ellipse</button>
+        <button id="btn-add-text" class="btn">+ Text</button>
+        <button id="btn-import-media" class="btn" title="Import Gambar / Video / Audio (atau drag & drop ke kanvas)">+ Media</button>
+        <select id="select-effect" class="select" title="Tambah efek base:*">
+          <option value="">+ Effect (base:*)</option>
+        </select>
+      </div>
+      <div class="toolbar-group">
+        <button id="btn-undo" class="btn" title="Undo (Ctrl+Z)" disabled>Undo</button>
+        <button id="btn-redo" class="btn" title="Redo (Ctrl+Shift+Z)" disabled>Redo</button>
+        <button id="btn-open" class="btn" title="Buka proyek .rona (Ctrl+O)">Open</button>
+        <button id="btn-save" class="btn" title="Simpan proyek .rona (Ctrl+S)">Save</button>
+        <button id="btn-duplicate" class="btn" title="Duplikat layer terpilih (Ctrl+D)">Dup</button>
+        <button id="btn-group" class="btn" title="Group layer terpilih (Ctrl+G)">Group</button>
+        <button id="btn-ungroup" class="btn" title="Ungroup layer terpilih (Ctrl+Shift+G)">Ungroup</button>
+        <button id="btn-scene-settings" class="btn" title="Pengaturan Scene (Resolusi, FPS, Durasi)">Scene</button>
+        <button id="btn-zoom-out" class="btn" title="Zoom Out">-</button>
+        <button id="btn-fit" class="btn" title="Fit Scene (0)">Fit</button>
+        <button id="btn-zoom-in" class="btn" title="Zoom In">+</button>
+        <button id="btn-snap" class="btn active" title="Toggle magnet & smart guides">Magnet: ON</button>
+        <button id="btn-delete" class="btn btn-danger" title="Hapus node terpilih (Del)">Delete</button>
+        <select id="select-export" class="select select-primary" title="Export">
+          <option value="">Export...</option>
+          <option value="png">Export PNG</option>
+          <option value="wav">Export Audio WAV</option>
+          <option value="seq">Export PNG Sequence</option>
+        </select>
+        <button id="btn-reset" class="btn">Reset</button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <aside class="panel panel-left">
+        <div class="panel-tabs">
+          <button id="tab-layers" class="tab-btn active">Layers <span id="layer-count" class="muted">0</span></button>
+          <button id="tab-media" class="tab-btn">Media <span id="media-count" class="muted">0</span></button>
+        </div>
+        <div id="layer-list" class="layer-list"></div>
+        <div id="media-list" class="media-list" style="display:none;"></div>
+      </aside>
+
+      <section id="viewport-container" class="viewport">
+        <canvas id="stage-canvas"></canvas>
+        <svg id="overlay-svg" xmlns="http://www.w3.org/2000/svg"></svg>
+        <div id="viewport-hud" class="viewport-hud">
+          <span id="hud-zoom">100%</span>
+          <span class="sep">•</span>
+          <span id="hud-scene">1280×720</span>
+          <span class="sep">•</span>
+          <span id="hud-status">Ready</span>
+        </div>
+      </section>
+
+      <aside class="panel panel-right">
+        <div class="panel-header">
+          <span>Inspector</span>
+          <span id="inspector-kind" class="muted">—</span>
+        </div>
+        <div id="inspector-body" class="inspector-body">
+          <p class="empty-hint">Klik objek di kanvas atau daftar layer untuk mengedit properti.</p>
+        </div>
+      </aside>
+    </main>
+
+    <footer class="playback-bar">
+      <div class="playback-controls">
+        <button id="btn-play" class="btn btn-primary">▶ Play</button>
+        <button id="btn-step-back" class="btn" title="Mundur 1 frame">◀</button>
+        <button id="btn-step-fwd" class="btn" title="Maju 1 frame">▶</button>
+        <span id="time-readout" class="mono">0.00s / 6.00s</span>
+      </div>
+      <input id="time-scrubber" type="range" min="0" max="6" step="0.01" value="0" />
+      <div class="playback-meta mono">
+        <span id="fps-readout">30 fps</span>
+      </div>
+    </footer>
+    <div id="timeline-tracks" class="timeline-tracks"></div>
+  </div>
+
+  <div id="scene-modal" class="modal-backdrop" style="display:none;">
+    <div class="modal-card">
+      <div class="modal-header">
+        <span>Scene Settings</span>
+        <button id="btn-close-scene-modal" class="btn">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="preset-row">
+          <button class="btn preset-btn" data-w="1920" data-h="1080">16:9 FHD</button>
+          <button class="btn preset-btn" data-w="1280" data-h="720">16:9 HD</button>
+          <button class="btn preset-btn" data-w="1080" data-h="1920">9:16 Reels</button>
+          <button class="btn preset-btn" data-w="1080" data-h="1080">1:1 Square</button>
+        </div>
+        <div class="field-row">
+          <label>Name <input id="scene-name-input" type="text" /></label>
+        </div>
+        <div class="field-grid-2">
+          <label>Width <input id="scene-w-input" type="number" min="64" max="7680" /></label>
+          <label>Height <input id="scene-h-input" type="number" min="64" max="4320" /></label>
+          <label>FPS <input id="scene-fps-input" type="number" min="1" max="120" /></label>
+          <label>Duration (s) <input id="scene-dur-input" type="number" step="0.1" min="0.5" /></label>
+        </div>
+        <div class="field-row">
+          <label>Background <input id="scene-bg-input" type="color" value="#0e131f" /></label>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-apply-scene" class="btn btn-primary">Apply</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

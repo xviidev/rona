@@ -6,7 +6,7 @@ use rona_core::{
 };
 
 use crate::{
-    Camera2D, GuideKind, Modifiers, PlaybackClock, PointerButton, SnapConfig, SnapEngine,
+    Camera2D, GuideKind, Modifiers, PlaybackClock, SnapConfig, SnapEngine,
     ViewportEvent, ViewportInput, ViewportSession,
 };
 
@@ -97,7 +97,7 @@ fn viewport_session_selects_drags_with_magnet_and_builds_overlay() {
     // Klik di tengah Card (200, 150)
     let evs = session.apply_input(ViewportInput::PointerDown {
         pos: Vec2::new(200.0, 150.0),
-        button: PointerButton::Primary,
+        pan: false,
         modifiers: Modifiers::default(),
     });
     assert!(evs.iter().any(|e| matches!(
@@ -122,7 +122,6 @@ fn viewport_session_selects_drags_with_magnet_and_builds_overlay() {
     // Lepas pointer → commit transform
     let up_evs = session.apply_input(ViewportInput::PointerUp {
         pos: Vec2::new(498.0, 150.0),
-        button: PointerButton::Primary,
         modifiers: Modifiers::default(),
     });
     assert!(up_evs
@@ -152,7 +151,7 @@ fn viewport_marquee_selects_multiple_nodes() {
 
     session.apply_input(ViewportInput::PointerDown {
         pos: Vec2::new(50.0, 50.0),
-        button: PointerButton::Primary,
+        pan: false,
         modifiers: Modifiers::default(),
     });
     session.apply_input(ViewportInput::PointerMove {
@@ -163,11 +162,106 @@ fn viewport_marquee_selects_multiple_nodes() {
 
     let up = session.apply_input(ViewportInput::PointerUp {
         pos: Vec2::new(400.0, 300.0),
-        button: PointerButton::Primary,
         modifiers: Modifiers::default(),
     });
     assert!(up.iter().any(|e| matches!(
         e,
         ViewportEvent::SelectionChanged { ids } if ids.len() == 2 && ids.contains(&id_a) && ids.contains(&id_b)
     )));
+}
+
+
+#[test]
+fn snap_angle_preserves_full_turn_winding() {
+    let engine = SnapEngine::default();
+    assert!((engine.snap_angle_deg(362.0, false, false) - 360.0).abs() < 1e-4);
+    assert!((engine.snap_angle_deg(-2.0, false, false) - 0.0).abs() < 1e-4);
+    assert!((engine.snap_angle_deg(722.0, false, false) - 720.0).abs() < 1e-4);
+}
+
+#[test]
+fn clock_reverse_loop_range_stops_when_not_looping() {
+    let mut clock = PlaybackClock::new(30, Some(10.0));
+    clock.loop_range = Some((2.0, 5.0));
+    clock.loop_playback = false;
+    clock.set_rate(-1.0);
+    clock.seek(2.5);
+    clock.play();
+
+    clock.tick(1.0);
+    assert!((clock.time - 2.0).abs() < 1e-6);
+    assert!(!clock.is_playing);
+}
+
+#[test]
+fn camera_ignores_nan_inputs_and_computes_scene_crop() {
+    let mut cam = Camera2D::new(800, 600);
+    cam.set_viewport(800, 600, f32::NAN);
+    assert!(cam.scale_factor.is_finite());
+    cam.pan_by(Vec2::new(f32::NAN, 10.0));
+    assert!(cam.pan.x.is_finite() && cam.pan.y.is_finite());
+    cam.zoom_at(Vec2::new(f32::NAN, 100.0), 2.0);
+    assert!(cam.zoom.is_finite());
+
+    cam.fit_scene(1920, 1080, 0.0);
+    let crop = cam.visible_scene_crop(1920, 1080).expect("crop visible");
+    assert!(crop.min_x >= 0.0 && crop.max_x <= 1920.0);
+}
+
+#[test]
+fn cancel_drag_restores_original_node_position() {
+    let mut scene = Scene::new("cancel-test", 1000, 1000);
+    let node = make_box_node("Box", 100.0, 100.0, 200.0, 120.0);
+    scene.root.children.push(node);
+
+    let mut session = ViewportSession::new(scene, 1000, 1000);
+    session.camera.zoom = 1.0;
+    session.camera.pan = Vec2::ZERO;
+
+    session.apply_input(ViewportInput::PointerDown {
+        pos: Vec2::new(150.0, 150.0),
+        pan: false,
+        modifiers: Modifiers::default(),
+    });
+    session.apply_input(ViewportInput::PointerMove {
+        pos: Vec2::new(350.0, 250.0),
+        modifiers: Modifiers::default(),
+    });
+    let cancel_ev = session.apply_input(ViewportInput::CancelDrag);
+    assert!(cancel_ev.iter().any(|e| matches!(e, ViewportEvent::DragCancelled)));
+    assert_eq!(session.scene.root.children[0].frame.x, Length::Px(100.0));
+    assert_eq!(session.scene.root.children[0].frame.y, Length::Px(100.0));
+}
+
+#[test]
+fn auto_keyframe_and_percent_units_update_on_drag() {
+    let mut scene = Scene::new("percent-kf", 1000, 1000);
+    let mut node = make_box_node("Pct", 0.0, 0.0, 200.0, 100.0);
+    node.frame.x = Length::Percent(10.0);
+    node.frame.y = Length::Percent(20.0);
+    scene.root.children.push(node);
+
+    let mut session = ViewportSession::new(scene, 1000, 1000);
+    session.camera.zoom = 1.0;
+    session.camera.pan = Vec2::ZERO;
+    session.apply_input(ViewportInput::SetAutoKeyframe { enabled: true });
+    session.apply_input(ViewportInput::Seek { time: 1.0 });
+
+    session.apply_input(ViewportInput::PointerDown {
+        pos: Vec2::new(150.0, 240.0),
+        pan: false,
+        modifiers: Modifiers::default(),
+    });
+    session.apply_input(ViewportInput::PointerMove {
+        pos: Vec2::new(250.0, 240.0),
+        modifiers: Modifiers { bypass_snap: true, ..Modifiers::default() },
+    });
+    session.apply_input(ViewportInput::PointerUp {
+        pos: Vec2::new(250.0, 240.0),
+        modifiers: Modifiers::default(),
+    });
+
+    let n = &session.scene.root.children[0];
+    assert!(matches!(n.frame.x, Length::Percent(p) if (p - 20.0).abs() < 0.5));
+    assert!(n.anim.tracks.contains_key(rona_core::anim::prop::FRAME_X));
 }

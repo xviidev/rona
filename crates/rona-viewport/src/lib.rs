@@ -18,9 +18,9 @@ mod tests;
 pub use camera::Camera2D;
 pub use clock::PlaybackClock;
 pub use gizmo::{
-    CursorHint, DragMode, GizmoController, GizmoHandle, GizmoHandleKind, NodeDelta, OverlayBox,
+    CursorHint, DragMode, GizmoConfig, GizmoController, GizmoHandle, GizmoHandleKind, RotatePlacement, GizmoHud, GizmoHudPlacement, NodeDelta, OverlayBox,
     OverlayFrame,
 };
-pub use input::{Modifiers, PointerButton, ViewportEvent, ViewportInput};
+pub use input::{Modifiers, PreviewQuality, ViewportEvent, ViewportInput};
 pub use session::{ViewportError, ViewportSession};
 pub use snap::{GuideKind, GuideLine, SnapConfig, SnapEngine, SnapResult};

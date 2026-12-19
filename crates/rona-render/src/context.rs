@@ -177,6 +177,10 @@ impl RenderContext {
         self.config.out_height = out_h.max(1);
     }
 
+    pub fn set_background_hex(&mut self, bg_hex: Option<String>) {
+        self.config.background_hex = bg_hex;
+    }
+
     /// Returns the active `EffectRegistry` (`base:*` and registered `vendor:*` effects/transitions).
     pub fn registry(&self) -> &EffectRegistry {
         &self.registry

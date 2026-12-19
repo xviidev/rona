@@ -41,7 +41,9 @@ impl Camera2D {
 
     pub fn set_viewport(&mut self, width: u32, height: u32, scale_factor: f32) {
         self.viewport_size = (width.max(1), height.max(1));
-        self.scale_factor = scale_factor.clamp(0.5, 8.0);
+        if scale_factor.is_finite() {
+            self.scale_factor = scale_factor.clamp(0.5, 8.0);
+        }
     }
 
     /// Ukuran fisik buffer render (px) dengan memperhitungkan `scale_factor`.
@@ -67,13 +69,19 @@ impl Camera2D {
 
     /// Menggeser kamera sebesar `delta_screen` (piksel layar logis).
     pub fn pan_by(&mut self, delta_screen: Vec2) {
-        self.pan.x += delta_screen.x;
-        self.pan.y += delta_screen.y;
+        if delta_screen.x.is_finite() && delta_screen.y.is_finite() {
+            self.pan.x += delta_screen.x;
+            self.pan.y += delta_screen.y;
+        }
     }
 
     /// Melakukan zoom relatif terhadap titik kursor `screen_anchor` agar titik di bawah kursor tetap diam.
     pub fn zoom_at(&mut self, screen_anchor: Vec2, zoom_factor: f32) {
-        if !zoom_factor.is_finite() || zoom_factor <= 0.0 {
+        if !zoom_factor.is_finite()
+            || zoom_factor <= 0.0
+            || !screen_anchor.x.is_finite()
+            || !screen_anchor.y.is_finite()
+        {
             return;
         }
         let world_before = self.screen_to_world(screen_anchor);
@@ -118,5 +126,20 @@ impl Camera2D {
             self.viewport_size.1 as f32,
         ));
         Rect2D::new(tl.x, tl.y, br.x, br.y)
+    }
+
+    /// Irisan area layar yang terlihat dengan batas kotak `Scene` (`0..scene_w`, `0..scene_h`),
+    /// berguna untuk viewport-clipped / tiled rendering pada zoom tinggi.
+    pub fn visible_scene_crop(&self, scene_w: u32, scene_h: u32) -> Option<Rect2D> {
+        let vis = self.visible_world_bounds();
+        let min_x = vis.min_x.max(0.0);
+        let min_y = vis.min_y.max(0.0);
+        let max_x = vis.max_x.min(scene_w.max(1) as f32);
+        let max_y = vis.max_y.min(scene_h.max(1) as f32);
+        if max_x > min_x && max_y > min_y {
+            Some(Rect2D::new(min_x, min_y, max_x, max_y))
+        } else {
+            None
+        }
     }
 }

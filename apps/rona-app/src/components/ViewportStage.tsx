@@ -1,0 +1,524 @@
+import { useCallback, useEffect, useRef } from "react";
+import { ronaBridge } from "@/lib/rona-bridge";
+import type { KeymapConfig, Modifiers, OverlayBox, OverlayFrame, StudioState, ViewportInput } from "@/lib/rona-types";
+
+// Host-side keybinding map: user/settings dapat mengubah ini tanpa menyentuh Rust.
+export const KEYMAP = {
+  additiveSelect: (ev: { shiftKey: boolean }) => !!ev.shiftKey,
+  constrain: (ev: { shiftKey: boolean }) => !!ev.shiftKey,
+  fromCenter: (ev: { altKey: boolean }) => !!ev.altKey,
+  bypassSnap: (ev: { altKey: boolean; ctrlKey: boolean; metaKey: boolean }) =>
+    !!ev.altKey || !!ev.ctrlKey || !!ev.metaKey,
+  panPointer: (ev: { button: number }) => ev.button === 1,
+  zoomWheel: (ev: { ctrlKey: boolean; metaKey: boolean }) => !!ev.ctrlKey || !!ev.metaKey,
+};
+
+const GUIDE_COLOR: Record<string, string> = {
+  scene_center: "#d946ef",
+  scene_edge: "#38bdf8",
+  safe_area: "#f59e0b",
+  object_edge: "#f43f5e",
+  object_center: "#a855f7",
+  equal_spacing: "#06b6d4",
+  angle_snap: "#f59e0b",
+  grid: "#52525b",
+};
+
+function getModifiers(ev: { shiftKey: boolean; altKey: boolean; ctrlKey: boolean; metaKey: boolean }): Modifiers {
+  return {
+    additive_select: KEYMAP.additiveSelect(ev),
+    constrain: KEYMAP.constrain(ev),
+    from_center: KEYMAP.fromCenter(ev),
+    bypass_snap: KEYMAP.bypassSnap(ev),
+  };
+}
+
+function cornersPoints(box: OverlayBox): string {
+  return box.corners.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(" ");
+}
+
+interface ViewportStageProps {
+  state: StudioState | null;
+  statusText: string;
+  keymap?: KeymapConfig;
+  onState: (next: StudioState) => void;
+  onInput: (input: ViewportInput) => Promise<void>;
+}
+
+function keyActive(ev: { shiftKey: boolean; altKey: boolean; ctrlKey: boolean; metaKey: boolean }, choice: string): boolean {
+  if (choice === "shift") return ev.shiftKey;
+  if (choice === "alt") return ev.altKey;
+  if (choice === "ctrl") return ev.ctrlKey || ev.metaKey;
+  if (choice === "meta") return ev.metaKey;
+  return false;
+}
+
+export function ViewportStage({ state, statusText, keymap, onInput }: ViewportStageProps) {
+  const containerRef = useRef<HTMLElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const pendingOverlayRef = useRef<OverlayFrame | null>(null);
+  const renderInFlightRef = useRef(false);
+  const renderQueuedRef = useRef(false);
+  // Satu antrean sequential terpadu untuk pointer, wheel, dan resize agar urutan IPC 100% deterministik
+  const queueInFlightRef = useRef(false);
+  const wheelRafRef = useRef(0);
+  const queueRef = useRef<ViewportInput[]>([]);
+  const onInputRef = useRef(onInput);
+  onInputRef.current = onInput;
+
+  const flushQueue = async () => {
+    if (queueInFlightRef.current) return;
+    queueInFlightRef.current = true;
+    try {
+      while (queueRef.current.length > 0) {
+        const next = queueRef.current.shift()!;
+        if (next.type === "zoom_at") {
+          next.factor = Math.max(0.35, Math.min(2.85, next.factor));
+        }
+        await onInputRef.current(next);
+      }
+    } finally {
+      queueInFlightRef.current = false;
+      if (queueRef.current.length > 0) {
+        void flushQueue();
+      }
+    }
+  };
+
+  const enqueueInput = (input: ViewportInput) => {
+    const q = queueRef.current;
+    const last = q.length > 0 ? q[q.length - 1] : null;
+    if (last && last.type === "pointer_move" && input.type === "pointer_move") {
+      q[q.length - 1] = input;
+    } else if (last && last.type === "resize" && input.type === "resize") {
+      q[q.length - 1] = input;
+    } else if (last && last.type === "zoom_at" && input.type === "zoom_at") {
+      last.factor *= input.factor;
+      last.pos = input.pos;
+    } else if (last && last.type === "pan" && input.type === "pan") {
+      last.delta = { x: last.delta.x + input.delta.x, y: last.delta.y + input.delta.y };
+    } else {
+      q.push(input);
+    }
+    if (input.type === "zoom_at" || input.type === "pan") {
+      if (!queueInFlightRef.current && !wheelRafRef.current) {
+        wheelRafRef.current = requestAnimationFrame(() => {
+          wheelRafRef.current = 0;
+          void flushQueue();
+        });
+      }
+    } else {
+      void flushQueue();
+    }
+  };
+  const enqueueRef = useRef(enqueueInput);
+  enqueueRef.current = enqueueInput;
+  const stateRef = useRef<StudioState | null>(state);
+  stateRef.current = state;
+  const lastFrameRef = useRef<{ w: number; h: number; bitmap: ImageBitmap } | null>(null);
+  const renderedScaleRef = useRef(1);
+  const queuedScaleRef = useRef<number | null>(null);
+  const zoomSettleTimerRef = useRef<number | null>(null);
+
+  const computeTargetScale = useCallback((st: StudioState | null): number => {
+    if (!st || st.clock.is_playing) return 1;
+    const dpr = window.devicePixelRatio || 1;
+    const effective = st.camera.zoom * dpr;
+    if (effective <= 1.15) return 1;
+    if (effective <= 1.65) return 1.5;
+    if (effective <= 2.15) return 2;
+    if (effective <= 2.65) return 2.5;
+    return 3;
+  }, []);
+
+  // Selalu baca stateRef.current agar tidak pernah terkena stale closure saat renderFrame() selesai terlambat
+  const drawStage = useCallback(() => {
+    const curState = stateRef.current;
+    const container = containerRef.current;
+    const canvas = canvasRef.current;
+    if (!container || !canvas || !curState) return;
+    const dpr = window.devicePixelRatio || 1;
+    const vw = Math.max(1, container.clientWidth);
+    const vh = Math.max(1, container.clientHeight);
+    if (canvas.width !== Math.round(vw * dpr) || canvas.height !== Math.round(vh * dpr)) {
+      canvas.width = Math.round(vw * dpr);
+      canvas.height = Math.round(vh * dpr);
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, vw, vh);
+
+    const sr = curState.overlay.scene_rect;
+    const sw = Math.max(1, sr.max_x - sr.min_x);
+    const sh = Math.max(1, sr.max_y - sr.min_y);
+    ctx.fillStyle = curState.scene.bg_hex || "#0e131f";
+    ctx.fillRect(sr.min_x, sr.min_y, sw, sh);
+
+    if (lastFrameRef.current) {
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(lastFrameRef.current.bitmap, sr.min_x, sr.min_y, sw, sh);
+    }
+  }, []);
+
+  const requestRender = useCallback(async (scale?: number) => {
+    if (!ronaBridge.isAvailable()) return;
+    const targetScale = scale ?? computeTargetScale(stateRef.current);
+    if (renderInFlightRef.current) {
+      renderQueuedRef.current = true;
+      queuedScaleRef.current = targetScale;
+      return;
+    }
+    renderInFlightRef.current = true;
+    try {
+      const buf = await ronaBridge.renderFrame(targetScale);
+      const view = new DataView(buf);
+      const w = view.getUint32(0, true);
+      const h = view.getUint32(4, true);
+      const rgba = new Uint8ClampedArray(buf, 8);
+      const imgData = new ImageData(rgba, w, h);
+      const bmp = await createImageBitmap(imgData);
+      lastFrameRef.current?.bitmap.close();
+      lastFrameRef.current = { w, h, bitmap: bmp };
+      renderedScaleRef.current = targetScale;
+      drawStage();
+      pendingOverlayRef.current = null;
+    } catch {
+      // Abaikan kegagalan render sementara selama resize awal
+    } finally {
+      renderInFlightRef.current = false;
+      if (renderQueuedRef.current) {
+        renderQueuedRef.current = false;
+        const nextScale = queuedScaleRef.current ?? computeTargetScale(stateRef.current);
+        queuedScaleRef.current = null;
+        void requestRender(nextScale);
+      }
+    }
+  }, [computeTargetScale, drawStage]);
+
+  useEffect(() => {
+    drawStage();
+    if (!state) return;
+    if (state.needs_render || !lastFrameRef.current) {
+      pendingOverlayRef.current = state.overlay;
+      void requestRender(computeTargetScale(state));
+    }
+  }, [state, computeTargetScale, drawStage, requestRender]);
+
+  // Saat zoom berhenti (idle 180ms), render ulang preview versi resolusi tinggi (1.5x–3x) agar vektor & teks tajam
+  useEffect(() => {
+    if (!state || state.clock.is_playing) return;
+    const desired = computeTargetScale(state);
+    if (zoomSettleTimerRef.current !== null) {
+      window.clearTimeout(zoomSettleTimerRef.current);
+      zoomSettleTimerRef.current = null;
+    }
+    if (desired !== renderedScaleRef.current && lastFrameRef.current) {
+      zoomSettleTimerRef.current = window.setTimeout(() => {
+        zoomSettleTimerRef.current = null;
+        const latest = stateRef.current;
+        if (!latest || latest.clock.is_playing) return;
+        const nextScale = computeTargetScale(latest);
+        if (nextScale !== renderedScaleRef.current) {
+          void requestRender(nextScale);
+        }
+      }, 180);
+    }
+    return () => {
+      if (zoomSettleTimerRef.current !== null) {
+        window.clearTimeout(zoomSettleTimerRef.current);
+        zoomSettleTimerRef.current = null;
+      }
+    };
+  }, [state?.camera.zoom, state?.clock.is_playing, computeTargetScale, requestRender]);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => {
+      const w = Math.max(1, Math.round(el.clientWidth));
+      const h = Math.max(1, Math.round(el.clientHeight));
+      enqueueRef.current({ type: "resize", width: w, height: h, scale_factor: window.devicePixelRatio || 1 });
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Native non-passive wheel listener masuk ke antrean terpadu agar scroll kencang di Windows/WebView2 stabil
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
+    const onWheel = (ev: WheelEvent) => {
+      ev.preventDefault();
+      // Normalisasi deltaMode (0 = pixel, 1 = line, 2 = page) agar konsisten antar mouse & trackpad Windows
+      const scale = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? 400 : 1;
+      const dx = ev.deltaX * scale;
+      const dy = ev.deltaY * scale;
+      if (dx === 0 && dy === 0) return;
+
+      const isZoom = KEYMAP.zoomWheel(ev) || (Math.abs(dx) <= 1.5 && Math.abs(dy) > 0);
+      if (isZoom) {
+        const rect = el.getBoundingClientRect();
+        const pos = { x: ev.clientX - rect.left, y: ev.clientY - rect.top };
+        enqueueRef.current({ type: "zoom_at", pos, factor: Math.exp(-dy * 0.0018) });
+      } else {
+        enqueueRef.current({ type: "pan", delta: { x: -dx, y: -dy } });
+      }
+    };
+
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, []);
+
+  const getLocalPos = (ev: React.PointerEvent | React.WheelEvent) => {
+    const rect = containerRef.current!.getBoundingClientRect();
+    return { x: ev.clientX - rect.left, y: ev.clientY - rect.top };
+  };
+
+  const overlay = state?.overlay;
+  const cursorMap: Record<string, string> = {
+    default: "default",
+    pointer: "pointer",
+    grab: "grab",
+    grabbing: "grabbing",
+    move: "move",
+    rotate: "grab",
+    resize_nw_se: "nwse-resize",
+    resize_ne_sw: "nesw-resize",
+    resize_ns: "ns-resize",
+    resize_ew: "ew-resize",
+  };
+
+  return (
+    <section
+      ref={containerRef}
+      style={{ cursor: cursorMap[overlay?.cursor ?? "default"] ?? "default" }}
+      className="relative h-full w-full overflow-hidden bg-[radial-gradient(#27272a_1px,transparent_1px)] [background-size:16px_16px] bg-zinc-950"
+      onPointerDown={(ev) => {
+        ev.currentTarget.setPointerCapture(ev.pointerId);
+        enqueueInput({
+          type: "pointer_down",
+          pos: getLocalPos(ev),
+          pan: KEYMAP.panPointer(ev),
+          modifiers: keymap
+            ? {
+                additive_select: keyActive(ev, keymap.additive_select),
+                constrain: keyActive(ev, keymap.constrain),
+                from_center: keyActive(ev, keymap.from_center),
+                bypass_snap: keyActive(ev, keymap.bypass_snap),
+              }
+            : getModifiers(ev),
+        });
+      }}
+      onPointerMove={(ev) => {
+        enqueueInput({
+          type: "pointer_move",
+          pos: getLocalPos(ev),
+          modifiers: keymap
+            ? {
+                additive_select: keyActive(ev, keymap.additive_select),
+                constrain: keyActive(ev, keymap.constrain),
+                from_center: keyActive(ev, keymap.from_center),
+                bypass_snap: keyActive(ev, keymap.bypass_snap),
+              }
+            : getModifiers(ev),
+        });
+      }}
+      onPointerUp={(ev) => {
+        if (ev.currentTarget.hasPointerCapture(ev.pointerId)) {
+          ev.currentTarget.releasePointerCapture(ev.pointerId);
+        }
+        enqueueInput({
+          type: "pointer_up",
+          pos: getLocalPos(ev),
+          modifiers: keymap
+            ? {
+                additive_select: keyActive(ev, keymap.additive_select),
+                constrain: keyActive(ev, keymap.constrain),
+                from_center: keyActive(ev, keymap.from_center),
+                bypass_snap: keyActive(ev, keymap.bypass_snap),
+              }
+            : getModifiers(ev),
+        });
+      }}
+    >
+      <canvas ref={canvasRef} className="pointer-events-none absolute inset-0 h-full w-full" />
+
+      {overlay && (
+        <svg className="pointer-events-none absolute inset-0 h-full w-full" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <filter id="gizmo-shadow" x="-30%" y="-30%" width="160%" height="160%">
+              <feDropShadow dx="0" dy="1" stdDeviation="1.5" floodColor="#000000" floodOpacity="0.45" />
+            </filter>
+          </defs>
+
+          {/* Scene outline */}
+          <rect
+            x={overlay.scene_rect.min_x}
+            y={overlay.scene_rect.min_y}
+            width={Math.max(1, overlay.scene_rect.max_x - overlay.scene_rect.min_x)}
+            height={Math.max(1, overlay.scene_rect.max_y - overlay.scene_rect.min_y)}
+            fill="none"
+            stroke="rgba(255,255,255,0.18)"
+            strokeWidth={1}
+          />
+
+          {/* Hover box */}
+          {overlay.hover_box && (
+            <polygon
+              points={cornersPoints(overlay.hover_box)}
+              fill="none"
+              stroke="rgba(255,255,255,0.55)"
+              strokeWidth={1}
+            />
+          )}
+
+          {/* Member boxes */}
+          {overlay.member_boxes.map((mb, i) => (
+            <polygon
+              key={mb.node_id ?? i}
+              points={cornersPoints(mb)}
+              fill="none"
+              stroke="rgba(255,255,255,0.45)"
+              strokeWidth={1}
+            />
+          ))}
+
+          {/* Smart guides & angle snap guide */}
+          {overlay.guides.map((g, i) => (
+            <line
+              key={i}
+              x1={g.from.x}
+              y1={g.from.y}
+              x2={g.to.x}
+              y2={g.to.y}
+              stroke={GUIDE_COLOR[g.kind] ?? "#f43f5e"}
+              strokeWidth={1}
+              strokeDasharray={g.kind === "safe_area" ? "5 4" : undefined}
+            />
+          ))}
+
+          {/* Marquee */}
+          {overlay.marquee_rect && (
+            <rect
+              x={overlay.marquee_rect.min_x}
+              y={overlay.marquee_rect.min_y}
+              width={Math.max(0, overlay.marquee_rect.max_x - overlay.marquee_rect.min_x)}
+              height={Math.max(0, overlay.marquee_rect.max_y - overlay.marquee_rect.min_y)}
+              fill="rgba(59,130,246,0.14)"
+              stroke="#60a5fa"
+              strokeWidth={1}
+            />
+          )}
+
+          {/* Selection OBB double hairline */}
+          {overlay.selection_box && (
+            <>
+              <polygon
+                points={cornersPoints(overlay.selection_box)}
+                fill="none"
+                stroke="rgba(0,0,0,0.55)"
+                strokeWidth={2.5}
+              />
+              <polygon
+                points={cornersPoints(overlay.selection_box)}
+                fill="none"
+                stroke="#ffffff"
+                strokeWidth={1.25}
+              />
+            </>
+          )}
+
+          {/* Handles */}
+          {overlay.handles.map((h, i) => {
+            const { x, y } = h.screen_pos;
+            if (h.kind === "pivot") {
+              return (
+                <g key={i} filter="url(#gizmo-shadow)">
+                  <circle cx={x} cy={y} r={5} fill="none" stroke="#ffffff" strokeWidth={1.5} />
+                  <circle cx={x} cy={y} r={1.8} fill="#ffffff" />
+                </g>
+              );
+            }
+            if (h.kind === "rotate") {
+              return (
+                <g key={i} transform={`translate(${x},${y})`} filter="url(#gizmo-shadow)">
+                  <circle r={12} fill="#18181b" stroke="rgba(255,255,255,0.65)" strokeWidth={1} />
+                  <path
+                    d="M-4.5-1.5A5 5 0 1 1-2.5 4.2M-4.5-5v3.5h3.5"
+                    fill="none"
+                    stroke="#ffffff"
+                    strokeWidth={1.4}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </g>
+              );
+            }
+            if (h.kind === "n" || h.kind === "s" || h.kind === "e" || h.kind === "w") {
+              const vertical = h.kind === "e" || h.kind === "w";
+              const rw = vertical ? 5 : 18;
+              const rh = vertical ? 18 : 5;
+              return (
+                <rect
+                  key={i}
+                  x={-rw / 2}
+                  y={-rh / 2}
+                  width={rw}
+                  height={rh}
+                  rx={2.5}
+                  fill="#ffffff"
+                  stroke="rgba(24,24,27,0.4)"
+                  strokeWidth={1}
+                  transform={`translate(${x},${y}) rotate(${h.rotation_deg})`}
+                  filter="url(#gizmo-shadow)"
+                />
+              );
+            }
+            return (
+              <circle
+                key={i}
+                cx={x}
+                cy={y}
+                r={5.5}
+                fill="#ffffff"
+                stroke="rgba(24,24,27,0.4)"
+                strokeWidth={1}
+                filter="url(#gizmo-shadow)"
+              />
+            );
+          })}
+        </svg>
+      )}
+
+      {/* Gizmo HUD dirender sebagai HTML murni dengan CSS presisi */}
+      {overlay?.hud && (
+        <div
+          style={{
+            transform: `translate3d(${overlay.hud.anchor.x}px, ${overlay.hud.anchor.y}px, 0) translate(-50%, -50%)`,
+          }}
+          className={`mono pointer-events-none absolute left-0 top-0 rounded-md border px-2 py-0.5 text-[11px] font-medium shadow-md ${
+            overlay.hud.snapped
+              ? "border-amber-500 bg-amber-400 text-zinc-950"
+              : "border-white/25 bg-zinc-900/90 text-zinc-100 backdrop-blur-sm"
+          }`}
+        >
+          {overlay.hud.text}
+        </div>
+      )}
+
+      {/* Viewport Bottom Status Pill */}
+      <div className="mono pointer-events-none absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-2 rounded-full border border-zinc-700/80 bg-zinc-900/85 px-3 py-1 text-[11px] text-zinc-300 backdrop-blur">
+        <span>{Math.round((state?.camera.zoom ?? 1) * 100)}%</span>
+        <span className="text-zinc-600">•</span>
+        <span>
+          {state?.scene.width ?? 1280}×{state?.scene.height ?? 720}
+        </span>
+        <span className="text-zinc-600">•</span>
+        <span className="text-zinc-100">{statusText}</span>
+      </div>
+    </section>
+  );
+}
