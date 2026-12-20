@@ -52,6 +52,7 @@ pub enum GuideKind {
     ObjectEdge,
     ObjectCenter,
     EqualSpacing,
+    EqualSize,
     AngleSnap,
     Grid,
 }
@@ -72,6 +73,25 @@ pub struct SnapResult {
     /// Koreksi `(dx, dy)` dalam koordinat dunia yang harus ditambahkan ke posisi target.
     pub adjustment: Vec2,
     /// Garis petunjuk aktif dalam koordinat dunia.
+    pub guides: Vec<GuideLine>,
+}
+
+/// Sisi kotak seleksi mana yang sedang digerakkan saat resize melalui gizmo.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ResizeSnapAxes {
+    pub left: bool,
+    pub right: bool,
+    pub top: bool,
+    pub bottom: bool,
+    pub from_center: bool,
+}
+
+/// Hasil perhitungan magnet saat mengubah ukuran (resize) melalui gizmo.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResizeSnapResult {
+    pub rect: Rect2D,
+    pub snapped_x: bool,
+    pub snapped_y: bool,
     pub guides: Vec<GuideLine>,
 }
 
@@ -262,6 +282,305 @@ impl SnapEngine {
 
         SnapResult {
             adjustment: Vec2::new(adj_x, adj_y),
+            guides,
+        }
+    }
+
+    /// Menghitung tarikan magnet saat mengubah ukuran `candidate` via gizmo:
+    /// - Menyelaraskan tepi yang sedang ditarik ke tepi/tengah Scene, safe area, grid, dan tepi/tengah objek lain.
+    /// - Menyelaraskan lebar atau tinggi (`EqualSize`) ketika pas dengan dimensi objek di sekitarnya.
+    pub fn snap_resize(
+        &self,
+        candidate: Rect2D,
+        axes: ResizeSnapAxes,
+        scene_size: (u32, u32),
+        other_rects: &[Rect2D],
+        zoom: f32,
+        bypass: bool,
+    ) -> ResizeSnapResult {
+        if !self.config.enabled || bypass || (!axes.left && !axes.right && !axes.top && !axes.bottom) {
+            return ResizeSnapResult {
+                rect: candidate,
+                snapped_x: false,
+                snapped_y: false,
+                guides: Vec::new(),
+            };
+        }
+
+        let thresh = self.config.threshold_px / zoom.max(1e-4);
+        let sw = scene_size.0.max(1) as f32;
+        let sh = scene_size.1.max(1) as f32;
+        let mut rect = candidate;
+        let mut guides = Vec::new();
+        let mut snapped_x = false;
+        let mut snapped_y = false;
+
+        // Kumpulkan target garis vertikal (X) & horizontal (Y)
+        let mut x_targets: Vec<(f32, GuideKind, f32, f32)> = Vec::new();
+        let mut y_targets: Vec<(f32, GuideKind, f32, f32)> = Vec::new();
+
+        if self.config.snap_scene_edges {
+            x_targets.push((0.0, GuideKind::SceneEdge, 0.0, sh));
+            x_targets.push((sw, GuideKind::SceneEdge, 0.0, sh));
+            y_targets.push((0.0, GuideKind::SceneEdge, 0.0, sw));
+            y_targets.push((sh, GuideKind::SceneEdge, 0.0, sw));
+        }
+        if self.config.snap_scene_center {
+            x_targets.push((sw * 0.5, GuideKind::SceneCenter, 0.0, sh));
+            y_targets.push((sh * 0.5, GuideKind::SceneCenter, 0.0, sw));
+        }
+        if let Some(ratio) = self.config.safe_area_ratio {
+            let r = ratio.clamp(0.01, 0.4);
+            let sx = sw * r;
+            let sy = sh * r;
+            x_targets.push((sx, GuideKind::SafeArea, sy, sh - sy));
+            x_targets.push((sw - sx, GuideKind::SafeArea, sy, sh - sy));
+            y_targets.push((sy, GuideKind::SafeArea, sx, sw - sx));
+            y_targets.push((sh - sy, GuideKind::SafeArea, sx, sw - sx));
+        }
+        if self.config.snap_objects {
+            for r in other_rects {
+                let ocx = (r.min_x + r.max_x) * 0.5;
+                let ocy = (r.min_y + r.max_y) * 0.5;
+                let y0 = r.min_y.min(candidate.min_y);
+                let y1 = r.max_y.max(candidate.max_y);
+                let x0 = r.min_x.min(candidate.min_x);
+                let x1 = r.max_x.max(candidate.max_x);
+                x_targets.push((r.min_x, GuideKind::ObjectEdge, y0, y1));
+                x_targets.push((r.max_x, GuideKind::ObjectEdge, y0, y1));
+                x_targets.push((ocx, GuideKind::ObjectCenter, y0, y1));
+                y_targets.push((r.min_y, GuideKind::ObjectEdge, x0, x1));
+                y_targets.push((r.max_y, GuideKind::ObjectEdge, x0, x1));
+                y_targets.push((ocy, GuideKind::ObjectCenter, x0, x1));
+            }
+        }
+
+        // --- SUMBU X (Lebar / Tepi Kiri-Kanan) ---
+        if axes.left || axes.right {
+            let moving_x = if axes.right { candidate.max_x } else { candidate.min_x };
+            let mut best_edge_x: Option<(f32, f32, GuideLine)> = None; // (abs_err, target_x, guide)
+            for &(tx, kind, y0, y1) in &x_targets {
+                let err = (tx - moving_x).abs();
+                if err <= thresh && best_edge_x.as_ref().is_none_or(|(b, _, _)| err < *b) {
+                    best_edge_x = Some((
+                        err,
+                        tx,
+                        GuideLine {
+                            from: Vec2::new(tx, y0),
+                            to: Vec2::new(tx, y1),
+                            kind,
+                            label: None,
+                        },
+                    ));
+                }
+            }
+            if best_edge_x.is_none() {
+                if let Some(step) = self.config.grid_step_px.filter(|v| v.is_finite() && *v >= 1.0) {
+                    let gx = (moving_x / step).round() * step;
+                    let err = (gx - moving_x).abs();
+                    if err <= thresh {
+                        best_edge_x = Some((
+                            err,
+                            gx,
+                            GuideLine {
+                                from: Vec2::new(gx, 0.0),
+                                to: Vec2::new(gx, sh),
+                                kind: GuideKind::Grid,
+                                label: None,
+                            },
+                        ));
+                    }
+                }
+            }
+
+            // Cek kecocokan lebar (Equal Width) dengan objek sekitar
+            let cand_w = candidate.width();
+            let mut best_eq_w: Option<(f32, Rect2D)> = None;
+            if self.config.snap_objects {
+                for &other in other_rects {
+                    let ow = other.width();
+                    if ow < 4.0 {
+                        continue;
+                    }
+                    let err = (ow - cand_w).abs();
+                    if err <= thresh && best_eq_w.as_ref().is_none_or(|(b, _)| err < *b) {
+                        best_eq_w = Some((err, other));
+                    }
+                }
+            }
+
+            let use_eq_w = match (&best_edge_x, &best_eq_w) {
+                (Some((e_edge, _, _)), Some((e_eq, _))) => *e_eq <= *e_edge,
+                (None, Some(_)) => true,
+                _ => false,
+            };
+
+            if use_eq_w {
+                if let Some((_, matched)) = best_eq_w {
+                    let target_w = matched.width().max(4.0);
+                    if axes.from_center {
+                        let cx = (candidate.min_x + candidate.max_x) * 0.5;
+                        rect.min_x = cx - target_w * 0.5;
+                        rect.max_x = cx + target_w * 0.5;
+                    } else if axes.right {
+                        rect.max_x = rect.min_x + target_w;
+                    } else {
+                        rect.min_x = rect.max_x - target_w;
+                    }
+                    snapped_x = true;
+                    let lbl = Some(format!("{:.0} px", target_w.round()));
+                    let cy_cur = (rect.min_y + rect.max_y) * 0.5;
+                    let cy_other = (matched.min_y + matched.max_y) * 0.5;
+                    guides.push(GuideLine {
+                        from: Vec2::new(rect.min_x, cy_cur),
+                        to: Vec2::new(rect.max_x, cy_cur),
+                        kind: GuideKind::EqualSize,
+                        label: lbl.clone(),
+                    });
+                    guides.push(GuideLine {
+                        from: Vec2::new(matched.min_x, cy_other),
+                        to: Vec2::new(matched.max_x, cy_other),
+                        kind: GuideKind::EqualSize,
+                        label: lbl,
+                    });
+                }
+            } else if let Some((_, tx, guide)) = best_edge_x {
+                if axes.from_center {
+                    let cx = (candidate.min_x + candidate.max_x) * 0.5;
+                    let half = (tx - cx).abs().max(2.0);
+                    rect.min_x = cx - half;
+                    rect.max_x = cx + half;
+                    snapped_x = true;
+                    guides.push(guide);
+                } else if axes.right {
+                    if tx - rect.min_x >= 4.0 {
+                        rect.max_x = tx;
+                        snapped_x = true;
+                        guides.push(guide);
+                    }
+                } else if rect.max_x - tx >= 4.0 {
+                    rect.min_x = tx;
+                    snapped_x = true;
+                    guides.push(guide);
+                }
+            }
+        }
+
+        // --- SUMBU Y (Tinggi / Tepi Atas-Bawah) ---
+        if axes.top || axes.bottom {
+            let moving_y = if axes.bottom { candidate.max_y } else { candidate.min_y };
+            let mut best_edge_y: Option<(f32, f32, GuideLine)> = None;
+            for &(ty, kind, x0, x1) in &y_targets {
+                let err = (ty - moving_y).abs();
+                if err <= thresh && best_edge_y.as_ref().is_none_or(|(b, _, _)| err < *b) {
+                    best_edge_y = Some((
+                        err,
+                        ty,
+                        GuideLine {
+                            from: Vec2::new(x0, ty),
+                            to: Vec2::new(x1, ty),
+                            kind,
+                            label: None,
+                        },
+                    ));
+                }
+            }
+            if best_edge_y.is_none() {
+                if let Some(step) = self.config.grid_step_px.filter(|v| v.is_finite() && *v >= 1.0) {
+                    let gy = (moving_y / step).round() * step;
+                    let err = (gy - moving_y).abs();
+                    if err <= thresh {
+                        best_edge_y = Some((
+                            err,
+                            gy,
+                            GuideLine {
+                                from: Vec2::new(0.0, gy),
+                                to: Vec2::new(sw, gy),
+                                kind: GuideKind::Grid,
+                                label: None,
+                            },
+                        ));
+                    }
+                }
+            }
+
+            // Cek kecocokan tinggi (Equal Height) dengan objek sekitar
+            let cand_h = candidate.height();
+            let mut best_eq_h: Option<(f32, Rect2D)> = None;
+            if self.config.snap_objects {
+                for &other in other_rects {
+                    let oh = other.height();
+                    if oh < 4.0 {
+                        continue;
+                    }
+                    let err = (oh - cand_h).abs();
+                    if err <= thresh && best_eq_h.as_ref().is_none_or(|(b, _)| err < *b) {
+                        best_eq_h = Some((err, other));
+                    }
+                }
+            }
+
+            let use_eq_h = match (&best_edge_y, &best_eq_h) {
+                (Some((e_edge, _, _)), Some((e_eq, _))) => *e_eq <= *e_edge,
+                (None, Some(_)) => true,
+                _ => false,
+            };
+
+            if use_eq_h {
+                if let Some((_, matched)) = best_eq_h {
+                    let target_h = matched.height().max(4.0);
+                    if axes.from_center {
+                        let cy = (candidate.min_y + candidate.max_y) * 0.5;
+                        rect.min_y = cy - target_h * 0.5;
+                        rect.max_y = cy + target_h * 0.5;
+                    } else if axes.bottom {
+                        rect.max_y = rect.min_y + target_h;
+                    } else {
+                        rect.min_y = rect.max_y - target_h;
+                    }
+                    snapped_y = true;
+                    let lbl = Some(format!("{:.0} px", target_h.round()));
+                    let cx_cur = (rect.min_x + rect.max_x) * 0.5;
+                    let cx_other = (matched.min_x + matched.max_x) * 0.5;
+                    guides.push(GuideLine {
+                        from: Vec2::new(cx_cur, rect.min_y),
+                        to: Vec2::new(cx_cur, rect.max_y),
+                        kind: GuideKind::EqualSize,
+                        label: lbl.clone(),
+                    });
+                    guides.push(GuideLine {
+                        from: Vec2::new(cx_other, matched.min_y),
+                        to: Vec2::new(cx_other, matched.max_y),
+                        kind: GuideKind::EqualSize,
+                        label: lbl,
+                    });
+                }
+            } else if let Some((_, ty, guide)) = best_edge_y {
+                if axes.from_center {
+                    let cy = (candidate.min_y + candidate.max_y) * 0.5;
+                    let half = (ty - cy).abs().max(2.0);
+                    rect.min_y = cy - half;
+                    rect.max_y = cy + half;
+                    snapped_y = true;
+                    guides.push(guide);
+                } else if axes.bottom {
+                    if ty - rect.min_y >= 4.0 {
+                        rect.max_y = ty;
+                        snapped_y = true;
+                        guides.push(guide);
+                    }
+                } else if rect.max_y - ty >= 4.0 {
+                    rect.min_y = ty;
+                    snapped_y = true;
+                    guides.push(guide);
+                }
+            }
+        }
+
+        ResizeSnapResult {
+            rect,
+            snapped_x,
+            snapped_y,
             guides,
         }
     }

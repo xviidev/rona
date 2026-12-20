@@ -84,6 +84,21 @@ pub enum ViewportInput {
     FitScene {
         padding_px: f32,
     },
+    /// Fokus & pas-kan kamera pada objek yang sedang dipilih (mis. `Shift+2`).
+    ZoomToSelection {
+        padding_px: f32,
+    },
+    /// Mengatur zoom absolut (mis. `1.0` = 100%) dengan pusat layar tetap diam (`Shift+0` / `Ctrl+0`).
+    SetZoom {
+        zoom: f32,
+    },
+    /// Mengatur posisi scroll kamera secara ternormalisasi (`0.0..=1.0`) dari drag scrollbar frontend.
+    SetScroll {
+        #[serde(default)]
+        norm_x: Option<f32>,
+        #[serde(default)]
+        norm_y: Option<f32>,
+    },
     Seek {
         time: f64,
     },

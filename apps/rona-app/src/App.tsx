@@ -444,10 +444,19 @@ export default function App() {
           ev.shiftKey ? ronaBridge.ungroupSelected() : ronaBridge.groupSelected()
         );
       } else if (ev.code === "Space") {
+        // Cegah scroll halaman; untuk Reel, Play/Pause dipicu saat keyup jika tidak dipakai untuk Space+Drag pan.
         ev.preventDefault();
-        if (state) void handleInput({ type: "set_playing", playing: !state.clock.is_playing });
       } else if (ev.key === "Delete" || ev.key === "Backspace") {
         void runAction("Deleted", () => ronaBridge.deleteSelected());
+      } else if ((ev.shiftKey && ev.code === "Digit0") || (mod && ev.code === "Digit0")) {
+        ev.preventDefault();
+        void handleInput({ type: "set_zoom", zoom: 1.0 });
+      } else if (ev.shiftKey && ev.code === "Digit1") {
+        ev.preventDefault();
+        void handleInput({ type: "fit_scene", padding_px: 32 });
+      } else if (ev.shiftKey && ev.code === "Digit2") {
+        ev.preventDefault();
+        void handleInput({ type: "zoom_to_selection", padding_px: 48 });
       } else if (ev.key === "0") {
         void handleInput({ type: "fit_scene", padding_px: 32 });
       } else if (mod && ev.key.toLowerCase() === "a") {
@@ -530,9 +539,31 @@ export default function App() {
         void runAction("Nudged", () => ronaBridge.updateNode(layer.id, patch));
       }
     };
+    const onKeyUp = (ev: KeyboardEvent) => {
+      if (ev.code !== "Space") return;
+      const target = ev.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const panned = Boolean((window as unknown as { __ronaSpacePanned?: boolean }).__ronaSpacePanned);
+      (window as unknown as { __ronaSpacePanned?: boolean }).__ronaSpacePanned = false;
+      if (!panned && mode === "reel" && state) {
+        void handleInput({ type: "set_playing", playing: !state.clock.is_playing });
+      }
+    };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [state, aiOpen, activeCompoundId, runAction, handleInput]);
+    window.addEventListener("keyup", onKeyUp);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keyup", onKeyUp);
+    };
+  }, [state, mode, aiOpen, activeCompoundId, runAction, handleInput]);
 
   const curTime = state?.clock.time ?? 0;
   const totalDur = Math.max(0.1, state?.scene.duration ?? 6);

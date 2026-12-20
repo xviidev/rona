@@ -25,6 +25,9 @@ export type ViewportInput =
   | { type: "pan"; delta: Vec2 }
   | { type: "zoom_at"; pos: Vec2; factor: number }
   | { type: "fit_scene"; padding_px: number }
+  | { type: "zoom_to_selection"; padding_px: number }
+  | { type: "set_zoom"; zoom: number }
+  | { type: "set_scroll"; norm_x?: number | null; norm_y?: number | null }
   | { type: "seek"; time: number }
   | { type: "set_playing"; playing: boolean }
   | { type: "tick"; dt_secs: number }
@@ -69,6 +72,17 @@ export interface OverlayPathGuide {
   closed: boolean;
 }
 
+export interface ScrollbarAxis {
+  visible: boolean;
+  thumb_start: number;
+  thumb_size: number;
+}
+
+export interface ViewportScrollbars {
+  x: ScrollbarAxis;
+  y: ScrollbarAxis;
+}
+
 export interface OverlayFrame {
   scene_rect: Rect2D;
   hover_box?: OverlayBox | null;
@@ -79,6 +93,7 @@ export interface OverlayFrame {
   path_guides?: OverlayPathGuide[];
   marquee_rect?: Rect2D | null;
   hud?: GizmoHud | null;
+  scrollbars?: ViewportScrollbars | null;
   cursor: string;
 }
 

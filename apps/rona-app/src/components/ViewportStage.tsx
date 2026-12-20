@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ronaBridge } from "@/lib/rona-bridge";
 import type { KeymapConfig, Modifiers, OverlayBox, OverlayFrame, StudioState, ViewportInput } from "@/lib/rona-types";
 
@@ -26,6 +26,7 @@ const GUIDE_STYLE: Record<string, GuideStyle> = {
   scene_edge: { stroke: "rgba(228,228,231,0.82)", dash: "4 3", halo: true },
   object_edge: { stroke: "rgba(228,228,231,0.82)", dash: "4 3", halo: true },
   equal_spacing: { stroke: "rgba(228,228,231,0.85)", dash: "2 2", halo: true },
+  equal_size: { stroke: "rgba(250,250,250,0.92)", dash: "3 2", halo: true },
   safe_area: { stroke: "rgba(161,161,170,0.55)", dash: "6 4", halo: false },
   grid: { stroke: "rgba(113,113,122,0.32)", halo: false },
 };
@@ -105,10 +106,16 @@ export function ViewportStage({ state, nativeGpu = false, statusText, keymap, on
       last.pos = input.pos;
     } else if (last && last.type === "pan" && input.type === "pan") {
       last.delta = { x: last.delta.x + input.delta.x, y: last.delta.y + input.delta.y };
+    } else if (last && last.type === "set_scroll" && input.type === "set_scroll") {
+      q[q.length - 1] = {
+        type: "set_scroll",
+        norm_x: input.norm_x ?? last.norm_x,
+        norm_y: input.norm_y ?? last.norm_y,
+      };
     } else {
       q.push(input);
     }
-    if (input.type === "zoom_at" || input.type === "pan") {
+    if (input.type === "zoom_at" || input.type === "pan" || input.type === "set_scroll") {
       if (!queueInFlightRef.current && !wheelRafRef.current) {
         wheelRafRef.current = requestAnimationFrame(() => {
           wheelRafRef.current = 0;
@@ -319,6 +326,12 @@ export function ViewportStage({ state, nativeGpu = false, statusText, keymap, on
       const dy = ev.deltaY * scale;
       if (dx === 0 && dy === 0) return;
 
+      const isShiftHoriz = ev.shiftKey && !KEYMAP.zoomWheel(ev);
+      if (isShiftHoriz) {
+        const horiz = Math.abs(dx) > 0.5 ? dx : dy;
+        enqueueRef.current({ type: "pan", delta: { x: -horiz, y: 0 } });
+        return;
+      }
       const isZoom = KEYMAP.zoomWheel(ev) || (Math.abs(dx) <= 1.5 && Math.abs(dy) > 0);
       if (isZoom) {
         const rect = el.getBoundingClientRect();
@@ -331,6 +344,63 @@ export function ViewportStage({ state, nativeGpu = false, statusText, keymap, on
 
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => el.removeEventListener("wheel", onWheel);
+  }, []);
+
+  // Space + drag (klik kiri) untuk menggeser/pan kanvas dari frontend (ala Figma / Photoshop)
+  const [spaceHeld, setSpaceHeld] = useState(false);
+  const [handTool, setHandTool] = useState(false);
+  const [spacePanning, setSpacePanning] = useState(false);
+  const spaceHeldRef = useRef(false);
+  const handToolRef = useRef(false);
+
+  useEffect(() => {
+    const isTextTarget = (t: EventTarget | null) =>
+      t instanceof HTMLElement &&
+      (t.tagName === "INPUT" ||
+        t.tagName === "TEXTAREA" ||
+        t.tagName === "SELECT" ||
+        t.isContentEditable);
+
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (isTextTarget(ev.target)) return;
+      if (!ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+        if (ev.key === "h" || ev.key === "H") {
+          handToolRef.current = true;
+          setHandTool(true);
+          return;
+        }
+        if (ev.key === "v" || ev.key === "V") {
+          handToolRef.current = false;
+          setHandTool(false);
+          return;
+        }
+      }
+      if (ev.code !== "Space") return;
+      if (!spaceHeldRef.current) {
+        spaceHeldRef.current = true;
+        setSpaceHeld(true);
+        (window as unknown as { __ronaSpacePanned?: boolean }).__ronaSpacePanned = false;
+      }
+    };
+    const onKeyUp = (ev: KeyboardEvent) => {
+      if (ev.code !== "Space") return;
+      spaceHeldRef.current = false;
+      setSpaceHeld(false);
+      setSpacePanning(false);
+    };
+    const onBlur = () => {
+      spaceHeldRef.current = false;
+      setSpaceHeld(false);
+      setSpacePanning(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+    };
   }, []);
 
   const getLocalPos = (ev: React.PointerEvent | React.WheelEvent) => {
@@ -356,15 +426,20 @@ export function ViewportStage({ state, nativeGpu = false, statusText, keymap, on
   return (
     <section
       ref={containerRef}
-      style={{ cursor: cursorMap[activeCursor] ?? "default" }}
+      style={{ cursor: spacePanning ? "grabbing" : (spaceHeld || handTool) ? "grab" : (cursorMap[activeCursor] ?? "default") }}
       className={`relative h-full w-full overflow-hidden ${nativeGpu ? "bg-transparent" : "bg-[radial-gradient(#27272a_1px,transparent_1px)] [background-size:16px_16px] bg-zinc-950"}`}
       onPointerDown={(ev) => {
         isDraggingRef.current = true;
         ev.currentTarget.setPointerCapture(ev.pointerId);
+        const isSpacePan = (spaceHeldRef.current || handToolRef.current) && ev.button === 0;
+        if (isSpacePan) {
+          setSpacePanning(true);
+          (window as unknown as { __ronaSpacePanned?: boolean }).__ronaSpacePanned = true;
+        }
         enqueueInput({
           type: "pointer_down",
           pos: getLocalPos(ev),
-          pan: KEYMAP.panPointer(ev),
+          pan: KEYMAP.panPointer(ev) || isSpacePan,
           modifiers: keymap
             ? {
                 additive_select: keyActive(ev, keymap.additive_select),
@@ -391,6 +466,7 @@ export function ViewportStage({ state, nativeGpu = false, statusText, keymap, on
       }}
       onPointerUp={(ev) => {
         isDraggingRef.current = false;
+        setSpacePanning(false);
         if (ev.currentTarget.hasPointerCapture(ev.pointerId)) {
           ev.currentTarget.releasePointerCapture(ev.pointerId);
         }
@@ -481,6 +557,35 @@ export function ViewportStage({ state, nativeGpu = false, statusText, keymap, on
                   strokeWidth={1}
                   strokeDasharray={style.dash}
                 />
+                {g.label && (() => {
+                  const mx = (g.from.x + g.to.x) * 0.5;
+                  const my = (g.from.y + g.to.y) * 0.5;
+                  const bw = Math.max(36, g.label.length * 6.2 + 10);
+                  return (
+                    <g>
+                      <rect
+                        x={mx - bw * 0.5}
+                        y={my - 9}
+                        width={bw}
+                        height={18}
+                        rx={4}
+                        fill="rgba(9,9,11,0.88)"
+                        stroke="rgba(63,63,70,0.85)"
+                        strokeWidth={1}
+                      />
+                      <text
+                        x={mx}
+                        y={my + 3.5}
+                        textAnchor="middle"
+                        fill="#fafafa"
+                        fontSize={10}
+                        fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                      >
+                        {g.label}
+                      </text>
+                    </g>
+                  );
+                })()}
               </g>
             );
           })}
@@ -637,15 +742,130 @@ export function ViewportStage({ state, nativeGpu = false, statusText, keymap, on
         </div>
       )}
 
-      {/* Viewport Bottom Status Pill */}
-      <div className="mono pointer-events-none absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-2 rounded-full border border-zinc-700/80 bg-zinc-900/85 px-3 py-1 text-[11px] text-zinc-300 backdrop-blur">
-        <span>{Math.round((state?.camera.zoom ?? 1) * 100)}%</span>
-        <span className="text-zinc-600">•</span>
+      {/* Floating Horizontal Scrollbar (data dari OverlayFrame.scrollbars.x) */}
+      {overlay?.scrollbars?.x.visible && (() => {
+        const sb = overlay.scrollbars.x;
+        const startDrag = (ev: React.PointerEvent<HTMLDivElement>) => {
+          ev.stopPropagation();
+          const track = ev.currentTarget;
+          const rect = track.getBoundingClientRect();
+          const usable = Math.max(1, rect.width * (1 - sb.thumb_size));
+          const applyClientX = (clientX: number) => {
+            const rel = (clientX - rect.left - (rect.width * sb.thumb_size) * 0.5) / usable;
+            enqueueInput({ type: "set_scroll", norm_x: Math.max(0, Math.min(1, rel)) });
+          };
+          track.setPointerCapture(ev.pointerId);
+          applyClientX(ev.clientX);
+          const onMove = (me: PointerEvent) => applyClientX(me.clientX);
+          const onUp = () => {
+            window.removeEventListener("pointermove", onMove);
+            window.removeEventListener("pointerup", onUp);
+          };
+          window.addEventListener("pointermove", onMove);
+          window.addEventListener("pointerup", onUp);
+        };
+        return (
+          <div
+            onPointerDown={startDrag}
+            className="absolute bottom-1 left-2 right-4 z-20 h-2.5 cursor-pointer select-none"
+          >
+            <div className="relative h-full w-full rounded-full bg-transparent">
+              <div
+                style={{
+                  left: `${sb.thumb_start * 100}%`,
+                  width: `${sb.thumb_size * 100}%`,
+                }}
+                className="absolute top-[2px] h-[6px] rounded-full bg-zinc-400/35 transition-colors hover:bg-zinc-200/60"
+              />
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Floating Vertical Scrollbar (data dari OverlayFrame.scrollbars.y) */}
+      {overlay?.scrollbars?.y.visible && (() => {
+        const sb = overlay.scrollbars.y;
+        const startDrag = (ev: React.PointerEvent<HTMLDivElement>) => {
+          ev.stopPropagation();
+          const track = ev.currentTarget;
+          const rect = track.getBoundingClientRect();
+          const usable = Math.max(1, rect.height * (1 - sb.thumb_size));
+          const applyClientY = (clientY: number) => {
+            const rel = (clientY - rect.top - (rect.height * sb.thumb_size) * 0.5) / usable;
+            enqueueInput({ type: "set_scroll", norm_y: Math.max(0, Math.min(1, rel)) });
+          };
+          track.setPointerCapture(ev.pointerId);
+          applyClientY(ev.clientY);
+          const onMove = (me: PointerEvent) => applyClientY(me.clientY);
+          const onUp = () => {
+            window.removeEventListener("pointermove", onMove);
+            window.removeEventListener("pointerup", onUp);
+          };
+          window.addEventListener("pointermove", onMove);
+          window.addEventListener("pointerup", onUp);
+        };
+        return (
+          <div
+            onPointerDown={startDrag}
+            className="absolute bottom-4 right-1 top-2 z-20 w-2.5 cursor-pointer select-none"
+          >
+            <div className="relative h-full w-full rounded-full bg-transparent">
+              <div
+                style={{
+                  top: `${sb.thumb_start * 100}%`,
+                  height: `${sb.thumb_size * 100}%`,
+                }}
+                className="absolute left-[2px] w-[6px] rounded-full bg-zinc-400/35 transition-colors hover:bg-zinc-200/60"
+              />
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Viewport Bottom Status Pill (klik Zoom untuk 100%, tombol Fit untuk Scroll-to-Fit) */}
+      <div
+        onPointerDown={(ev) => ev.stopPropagation()}
+        className="mono absolute bottom-4 left-1/2 z-20 flex -translate-x-1/2 items-center gap-2 rounded-full border border-[#202026] bg-[#141417]/90 px-3 py-1 text-[11px] text-[#8a8a93] backdrop-blur"
+      >
+        <button
+          type="button"
+          title="Zoom 100% (Shift+0)"
+          onClick={() => enqueueInput({ type: "set_zoom", zoom: 1 })}
+          className="cursor-pointer text-[#fafafa] transition-colors hover:text-white"
+        >
+          {Math.round((state?.camera.zoom ?? 1) * 100)}%
+        </button>
+        <span className="text-[#52525b]">•</span>
+        <button
+          type="button"
+          title="Pas-kan kanvas ke layar (0 / Shift+1)"
+          onClick={() => enqueueInput({ type: "fit_scene", padding_px: 32 })}
+          className="cursor-pointer transition-colors hover:text-[#fafafa]"
+        >
+          Fit
+        </button>
+        {handTool && (
+          <>
+            <span className="text-[#52525b]">•</span>
+            <button
+              type="button"
+              title="Mode Tangan aktif — klik atau tekan V untuk kembali ke Select"
+              onClick={() => {
+                handToolRef.current = false;
+                setHandTool(false);
+              }}
+              className="cursor-pointer text-[#fafafa]"
+            >
+              Hand
+            </button>
+          </>
+        )}
+        <span className="text-[#52525b]">•</span>
         <span>
           {state?.scene.width ?? 1280}×{state?.scene.height ?? 720}
         </span>
-        <span className="text-zinc-600">•</span>
-        <span className="text-zinc-100">{statusText}</span>
+        <span className="text-[#52525b]">•</span>
+        <span className="text-[#d4d4d8]">{statusText}</span>
       </div>
     </section>
   );

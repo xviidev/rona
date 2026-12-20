@@ -317,6 +317,51 @@ impl ViewportSession {
                     zoom: self.camera.zoom,
                 });
             }
+            ViewportInput::ZoomToSelection { padding_px } => {
+                let _ = self.evaluate();
+                let target_rect = self
+                    .cached_plan
+                    .as_ref()
+                    .and_then(|plan| plan.selection_bounds(&self.gizmo.selected));
+                if let Some(rect) = target_rect {
+                    self.camera.fit_rect(rect, padding_px);
+                } else {
+                    self.camera
+                        .fit_scene(self.scene.width, self.scene.height, padding_px);
+                }
+                self.dirty_render = true;
+                events.push(ViewportEvent::CameraChanged {
+                    pan: self.camera.pan,
+                    zoom: self.camera.zoom,
+                });
+            }
+            ViewportInput::SetZoom { zoom } => {
+                self.camera.set_zoom_centered(zoom);
+                self.dirty_render = true;
+                events.push(ViewportEvent::CameraChanged {
+                    pan: self.camera.pan,
+                    zoom: self.camera.zoom,
+                });
+            }
+            ViewportInput::SetScroll { norm_x, norm_y } => {
+                let _ = self.evaluate();
+                let content_bounds = self
+                    .cached_plan
+                    .as_ref()
+                    .map(crate::gizmo::workspace_content_bounds)
+                    .unwrap_or_else(|| {
+                        rona_core::Rect2D::from_size(
+                            self.scene.width.max(1) as f32,
+                            self.scene.height.max(1) as f32,
+                        )
+                    });
+                self.camera.scroll_to_norm(content_bounds, norm_x, norm_y);
+                self.dirty_render = true;
+                events.push(ViewportEvent::CameraChanged {
+                    pan: self.camera.pan,
+                    zoom: self.camera.zoom,
+                });
+            }
             ViewportInput::Pan { delta } => {
                 if self.gizmo.interaction.allow_pan {
                     self.camera.pan_by(delta);

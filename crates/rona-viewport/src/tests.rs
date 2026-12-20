@@ -595,3 +595,85 @@ fn text_uses_6_handles_in_auto_mode_and_scales_font_on_fixed_box_corner_drag() {
         panic!("expected text");
     }
 }
+
+#[test]
+fn snap_resize_snaps_edges_and_equal_dimensions() {
+    let snap = SnapEngine::new(SnapConfig::default());
+    let sibling = Rect2D::new(50.0, 300.0, 250.0, 420.0); // width = 200, height = 120
+
+    // 1. Equal width snap: candidate width 196 -> snaps to sibling width 200
+    let cand_w = Rect2D::new(400.0, 100.0, 596.0, 200.0);
+    let res_w = snap.snap_resize(
+        cand_w,
+        crate::ResizeSnapAxes {
+            right: true,
+            ..Default::default()
+        },
+        (1000, 1000),
+        &[sibling],
+        1.0,
+        false,
+    );
+    assert!(res_w.snapped_x);
+    assert!((res_w.rect.width() - 200.0).abs() < 1e-3);
+    assert!(res_w.guides.iter().any(|g| g.kind == GuideKind::EqualSize));
+
+    // 2. Equal height snap: candidate height 124 -> snaps to sibling height 120
+    let cand_h = Rect2D::new(400.0, 100.0, 550.0, 224.0);
+    let res_h = snap.snap_resize(
+        cand_h,
+        crate::ResizeSnapAxes {
+            bottom: true,
+            ..Default::default()
+        },
+        (1000, 1000),
+        &[sibling],
+        1.0,
+        false,
+    );
+    assert!(res_h.snapped_y);
+    assert!((res_h.rect.height() - 120.0).abs() < 1e-3);
+    assert!(res_h.guides.iter().any(|g| g.kind == GuideKind::EqualSize));
+
+    // 3. Edge alignment snap: right edge near sibling.max_x (250)
+    let cand_edge = Rect2D::new(120.0, 100.0, 246.0, 180.0);
+    let res_edge = snap.snap_resize(
+        cand_edge,
+        crate::ResizeSnapAxes {
+            right: true,
+            ..Default::default()
+        },
+        (1000, 1000),
+        &[sibling],
+        1.0,
+        false,
+    );
+    assert!(res_edge.snapped_x);
+    assert!((res_edge.rect.max_x - 250.0).abs() < 1e-3);
+    assert!(res_edge.guides.iter().any(|g| g.kind == GuideKind::ObjectEdge));
+}
+
+#[test]
+fn camera_scrollbars_and_scroll_to_norm_roundtrip() {
+    let mut cam = Camera2D::new(800, 600);
+    let content = Rect2D::from_size(1920.0, 1080.0);
+
+    // Fit scene -> seluruh scene masuk viewport -> scrollbar tidak perlu tampil
+    cam.fit_scene(1920, 1080, 32.0);
+    let sb_fit = cam.compute_scrollbars(content);
+    assert!(!sb_fit.x.visible);
+    assert!(!sb_fit.y.visible);
+
+    // Zoom 100% -> 1920x1080 lebih besar dari 800x600 -> kedua scrollbar tampil
+    cam.set_zoom_centered(1.0);
+    let sb_100 = cam.compute_scrollbars(content);
+    assert!(sb_100.x.visible);
+    assert!(sb_100.y.visible);
+    assert!(sb_100.x.thumb_size > 0.08 && sb_100.x.thumb_size < 1.0);
+
+    // Scroll ke ujung kanan (norm_x = 1.0) -> thumb_start + thumb_size ~= 1.0
+    cam.scroll_to_norm(content, Some(1.0), Some(0.0));
+    let sb_end = cam.compute_scrollbars(content);
+    assert!(((sb_end.x.thumb_start + sb_end.x.thumb_size) - 1.0).abs() < 1e-2);
+    assert!(sb_end.y.thumb_start.abs() < 1e-2);
+}

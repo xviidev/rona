@@ -16,7 +16,7 @@ pub mod snap;
 #[cfg(test)]
 mod tests;
 
-pub use camera::Camera2D;
+pub use camera::{Camera2D, ScrollbarAxis, ViewportScrollbars};
 pub use clock::PlaybackClock;
 pub use config::{CameraConfig, InteractionConfig, TextResizeBehavior, ViewportConfig};
 pub use gizmo::{
@@ -25,4 +25,4 @@ pub use gizmo::{
 };
 pub use input::{Modifiers, PreviewQuality, ViewportEvent, ViewportInput};
 pub use session::{ViewportError, ViewportSession};
-pub use snap::{GuideKind, GuideLine, SnapConfig, SnapEngine, SnapResult};
+pub use snap::{GuideKind, GuideLine, ResizeSnapAxes, ResizeSnapResult, SnapConfig, SnapEngine, SnapResult};
