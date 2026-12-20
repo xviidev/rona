@@ -8,7 +8,7 @@ authors = ["Evetry"]
 license = "MIT OR Apache-2.0"
 
 [features]
-default = ["audio-output"]
+default = ["audio-output", "ffmpeg"]
 audio-output = ["rona-audio/cpal-output"]
 ffmpeg = ["rona-media/ffmpeg"]
 
@@ -33,3 +33,4 @@ rona-viewport = { path = "../../../crates/rona-viewport" }
 rona-script = { path = "../../../crates/rona-script" }
 rona-audio = { path = "../../../crates/rona-audio", default-features = false }
 rona-media = { path = "../../../crates/rona-media", default-features = false }
+rona-export = { path = "../../../crates/rona-export" }

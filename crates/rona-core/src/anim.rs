@@ -46,35 +46,26 @@ pub mod prop {
     }
 }
 
-/// Kurva easing untuk interpolasi antar keyframe dan transisi.
+/// Primitif matematika kurva easing untuk interpolasi keyframe & transisi (Schema v1).
+///
+/// Preset bernama (`EaseIn`, `EaseOutCubic`, `EaseOutBack`, `Spring` default, dll.)
+/// hidup di `rona_base::presets::easing` agar `rona-core` tetap minimal dan forward-compatible.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum EasingKind {
     #[default]
     Linear,
-    EaseIn,
-    EaseOut,
-    EaseInOut,
-    EaseInCubic,
-    EaseOutCubic,
-    EaseInOutCubic,
-    EaseInBack,
-    EaseOutBack,
-    EaseInOutBack,
-    EaseOutBounce,
-    EaseOutElastic,
-    Spring,
-    SpringPhysics {
-        stiffness: f32,
-        damping: f32,
-        mass: f32,
-    },
     Hold,
     CubicBezier([f32; 4]),
     Steps {
         count: u32,
         #[serde(default)]
         jump_start: bool,
+    },
+    Spring {
+        stiffness: f32,
+        damping: f32,
+        mass: f32,
     },
 }
 
@@ -420,60 +411,6 @@ pub fn apply_easing(t: f32, easing: &EasingKind) -> f32 {
                 0.0
             }
         }
-        EasingKind::EaseIn => t * t,
-        EasingKind::EaseOut => 1.0 - (1.0 - t) * (1.0 - t),
-        EasingKind::EaseInOut => {
-            if t < 0.5 {
-                2.0 * t * t
-            } else {
-                1.0 - (-2.0 * t + 2.0).powi(2) / 2.0
-            }
-        }
-        EasingKind::EaseInCubic => t * t * t,
-        EasingKind::EaseOutCubic => 1.0 - (1.0 - t).powi(3),
-        EasingKind::EaseInOutCubic => {
-            if t < 0.5 {
-                4.0 * t * t * t
-            } else {
-                1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
-            }
-        }
-        EasingKind::EaseInBack => {
-            let c1 = 1.70158_f32;
-            let c3 = c1 + 1.0;
-            c3 * t * t * t - c1 * t * t
-        }
-        EasingKind::EaseOutBack => {
-            let c1 = 1.70158_f32;
-            let c3 = c1 + 1.0;
-            1.0 + c3 * (t - 1.0).powi(3) + c1 * (t - 1.0).powi(2)
-        }
-        EasingKind::EaseInOutBack => {
-            let c1 = 1.70158_f32;
-            let c2 = c1 * 1.525;
-            if t < 0.5 {
-                ((2.0 * t).powi(2) * ((c2 + 1.0) * 2.0 * t - c2)) / 2.0
-            } else {
-                ((2.0 * t - 2.0).powi(2) * ((c2 + 1.0) * (t * 2.0 - 2.0) + c2) + 2.0) / 2.0
-            }
-        }
-        EasingKind::EaseOutBounce => ease_out_bounce(t),
-        EasingKind::EaseOutElastic => {
-            if t <= 0.0 {
-                0.0
-            } else if t >= 1.0 {
-                1.0
-            } else {
-                let c4 = (2.0 * std::f32::consts::PI) / 3.0;
-                2.0_f32.powf(-10.0 * t) * ((t * 10.0 - 0.75) * c4).sin() + 1.0
-            }
-        }
-        EasingKind::Spring => spring_eval(t, 180.0, 14.0, 1.0),
-        EasingKind::SpringPhysics {
-            stiffness,
-            damping,
-            mass,
-        } => spring_eval(t, *stiffness, *damping, *mass),
         EasingKind::CubicBezier([x1, y1, x2, y2]) => cubic_bezier_eval(t, *x1, *y1, *x2, *y2),
         EasingKind::Steps { count, jump_start } => {
             let n = (*count).max(1) as f32;
@@ -483,23 +420,11 @@ pub fn apply_easing(t: f32, easing: &EasingKind) -> f32 {
                 ((t * n).floor() / n).clamp(0.0, 1.0)
             }
         }
-    }
-}
-
-fn ease_out_bounce(mut x: f32) -> f32 {
-    let n1 = 7.5625_f32;
-    let d1 = 2.75_f32;
-    if x < 1.0 / d1 {
-        n1 * x * x
-    } else if x < 2.0 / d1 {
-        x -= 1.5 / d1;
-        n1 * x * x + 0.75
-    } else if x < 2.5 / d1 {
-        x -= 2.25 / d1;
-        n1 * x * x + 0.9375
-    } else {
-        x -= 2.625 / d1;
-        n1 * x * x + 0.984375
+        EasingKind::Spring {
+            stiffness,
+            damping,
+            mass,
+        } => spring_eval(t, *stiffness, *damping, *mass),
     }
 }
 

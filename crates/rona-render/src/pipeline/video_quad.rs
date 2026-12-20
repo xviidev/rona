@@ -134,6 +134,37 @@ pub(crate) fn try_composite_gpu_video_quad<'f>(
         )?;
         return Ok(true);
     }
+    if let Some((src_w, src_h, nv12, bt709, tv_range)) =
+        fp.sample_video_frame_nv12_native(aid, media_time)
+    {
+        let src_aspect = src_w.max(1) as f32 / src_h.max(1) as f32;
+        let box_aspect = quad.lbw.max(1.0) / quad.lbh.max(1.0);
+        let aspect_matches = (src_aspect - box_aspect).abs() <= 0.015 * src_aspect.max(1.0);
+        let can_direct_quad = fit == rona_core::MediaFit::Fill || aspect_matches;
+        if can_direct_quad
+            && src_w >= 4
+            && src_h >= 2
+            && src_w % 4 == 0
+            && src_h % 2 == 0
+            && nv12.len() >= (src_w as usize) * (src_h as usize) * 3 / 2
+        {
+            gpu_accum.flush_scene(engine, scene, out_w, out_h)?;
+            engine.gpu_accum_composite_video_quad_nv12(
+                &nv12,
+                src_w,
+                src_h,
+                bt709,
+                tv_range,
+                out_w,
+                out_h,
+                quad,
+                filters,
+                item.style.blend_mode,
+                opacity,
+            )?;
+            return Ok(true);
+        }
+    }
     if base_w % 4 == 0 && base_h % 2 == 0 {
         if let Some((nv12, bt709, tv_range)) =
             fp.sample_video_frame_nv12_fit(aid, media_time, base_w, base_h, fit)

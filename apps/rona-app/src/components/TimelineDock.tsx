@@ -2,8 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { motion, AnimatePresence } from "motion/react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import {
-  ArrowLeft01Icon,
-  ArrowRight01Icon,
   Cancel01Icon,
   Copy01Icon,
   Delete02Icon,
@@ -13,8 +11,6 @@ import {
   KeyframeRemoveIcon,
   LockIcon,
   MusicNote01Icon,
-  PauseIcon,
-  PlayIcon,
   Scissor01Icon,
   SparklesIcon,
   SquareUnlock01Icon,
@@ -25,8 +21,6 @@ import {
   ViewOffIcon,
   VolumeHighIcon,
   VolumeMute02Icon,
-  ZoomInAreaIcon,
-  ZoomOutAreaIcon,
 } from "@hugeicons/core-free-icons";
 import {
   findLayerWithAbsStart,
@@ -51,6 +45,9 @@ type DragKind = "move" | "trim_l" | "trim_r";
 interface DragPreview {
   id: string;
   kind: DragKind;
+  trackKey: TrackGroupKey;
+  origLane: number;
+  targetLane: number;
   start: number; // relatif terhadap parent (root = 0, atau group.start)
   duration: number;
   snapLineTime: number | null;
@@ -110,7 +107,12 @@ interface TimelineDockProps {
   onAddAdjustment: () => void;
   onToggleVisible: (id: string, visible: boolean) => void;
   onToggleLock: (id: string, locked: boolean) => void;
-  onSetTiming: (nodeId: string, start: number, duration: number | null) => void | Promise<void>;
+  onSetTiming: (
+    nodeId: string,
+    start: number,
+    duration: number | null,
+    preview?: boolean
+  ) => void | Promise<void>;
   onToggleKeyframe: (nodeId: string) => void;
   onMoveKeyframe: (nodeId: string, fromTime: number, toTime: number) => void | Promise<void>;
   onSetKeyframeEasing: (nodeId: string, time: number, easing: string) => void;
@@ -154,10 +156,20 @@ function intervalsOverlap(intervals: Array<[number, number]>, s: number, e: numb
   return intervals.some(([a, b]) => s < b - 1e-4 && e > a + 1e-4);
 }
 
-function packLanes(
+/**
+ * Port 1:1 dari `assign_stackable_lanes` versi egui:
+ * - Saat drag berlangsung: klip yang sedang di-drag bebas naik/turun mengikuti `drag.targetLane`,
+ *   sementara semua klip lain dikunci di lane persistennya agar tidak lompat naik-turun.
+ * - Setelah dilepas: klip yang baru dijatuhkan mendapat prioritas lane, klip lain mempertahankan
+ *   lane sebelumnya bila tidak bertabrakan, lalu lane yang benar-benar kosong dirapatkan.
+ */
+function assignStackableLanes(
+  trackKey: TrackGroupKey,
   clips: StudioLayer[],
   sceneDur: number,
+  clipLanesState: Map<string, number>,
   drag: DragPreview | null,
+  priorityClip: { trackKey: TrackGroupKey; id: string } | null,
   stackable: boolean
 ): { clipLanes: Map<string, number>; laneCount: number } {
   const clipLanes = new Map<string, number>();
@@ -166,33 +178,98 @@ function packLanes(
     return { clipLanes, laneCount: 1 };
   }
 
-  const laneIntervals: Array<Array<[number, number]>> = [];
-  const ordered = [...clips].sort((a, b) => {
-    const sa = drag?.id === a.id ? drag.start : Math.max(0, a.start || 0);
-    const sb = drag?.id === b.id ? drag.start : Math.max(0, b.start || 0);
-    return sa - sb;
-  });
+  const activeForTrack =
+    drag && drag.trackKey === trackKey && clips.some((c) => c.id === drag.id) ? drag : null;
 
-  for (const c of ordered) {
-    const s = drag?.id === c.id ? drag.start : Math.max(0, c.start || 0);
-    const d = drag?.id === c.id ? drag.duration : c.duration ?? Math.max(0.2, sceneDur - s);
-    const e = s + Math.max(0.1, d);
-    let assigned = -1;
-    for (let i = 0; i < laneIntervals.length; i++) {
-      if (!intervalsOverlap(laneIntervals[i], s, e)) {
-        laneIntervals[i].push([s, e]);
-        assigned = i;
-        break;
+  if (activeForTrack) {
+    const laneIntervals: Array<Array<[number, number]>> = [];
+    for (const c of clips) {
+      const s = c.id === activeForTrack.id ? activeForTrack.start : Math.max(0, c.start || 0);
+      const d =
+        c.id === activeForTrack.id
+          ? activeForTrack.duration
+          : c.duration ?? Math.max(0.2, sceneDur - s);
+      const e = s + Math.max(0.1, d);
+
+      let lane: number;
+      if (c.id === activeForTrack.id) {
+        lane = activeForTrack.kind === "move" ? activeForTrack.targetLane : activeForTrack.origLane;
+      } else {
+        const saved = clipLanesState.get(c.id);
+        if (saved !== undefined) {
+          lane = saved;
+        } else {
+          const freeIdx = laneIntervals.findIndex((iv) => !intervalsOverlap(iv, s, e));
+          lane = freeIdx === -1 ? laneIntervals.length : freeIdx;
+        }
+      }
+
+      while (laneIntervals.length <= lane) laneIntervals.push([]);
+      laneIntervals[lane].push([s, e]);
+      clipLanes.set(c.id, lane);
+      if (c.id !== activeForTrack.id) {
+        clipLanesState.set(c.id, lane);
       }
     }
-    if (assigned === -1) {
-      assigned = laneIntervals.length;
-      laneIntervals.push([[s, e]]);
+    let maxLane = 0;
+    for (const l of clipLanes.values()) {
+      if (l > maxLane) maxLane = l;
     }
-    clipLanes.set(c.id, assigned);
+    return { clipLanes, laneCount: maxLane + 1 };
   }
 
-  return { clipLanes, laneCount: Math.max(1, laneIntervals.length) };
+  const prioId = priorityClip?.trackKey === trackKey ? priorityClip.id : null;
+  const ordered = clips.map((clip, idx) => ({
+    idx,
+    clip,
+    prev: clipLanesState.get(clip.id),
+  }));
+  ordered.sort((a, b) => {
+    const aNotPrio = prioId === a.clip.id ? 0 : 1;
+    const bNotPrio = prioId === b.clip.id ? 0 : 1;
+    if (aNotPrio !== bNotPrio) return aNotPrio - bNotPrio;
+    const aPrev = a.prev ?? Number.MAX_SAFE_INTEGER;
+    const bPrev = b.prev ?? Number.MAX_SAFE_INTEGER;
+    if (aPrev !== bPrev) return aPrev - bPrev;
+    return a.idx - b.idx;
+  });
+
+  const laneIntervals: Array<Array<[number, number]>> = [];
+  for (const { clip, prev } of ordered) {
+    const s = Math.max(0, clip.start || 0);
+    const d = clip.duration ?? Math.max(0.2, sceneDur - s);
+    const e = s + Math.max(0.1, d);
+
+    let lane: number;
+    if (prev !== undefined) {
+      if (prev < laneIntervals.length && intervalsOverlap(laneIntervals[prev], s, e)) {
+        const freeIdx = laneIntervals.findIndex((iv) => !intervalsOverlap(iv, s, e));
+        lane = freeIdx === -1 ? laneIntervals.length : freeIdx;
+      } else {
+        lane = prev;
+      }
+    } else {
+      const freeIdx = laneIntervals.findIndex((iv) => !intervalsOverlap(iv, s, e));
+      lane = freeIdx === -1 ? laneIntervals.length : freeIdx;
+    }
+
+    while (laneIntervals.length <= lane) laneIntervals.push([]);
+    laneIntervals[lane].push([s, e]);
+    clipLanes.set(clip.id, lane);
+  }
+
+  // Rapatkan lane yang benar-benar kosong (mis. setelah klip di lane atas dihapus/dipindah)
+  const usedLanes = Array.from(new Set(clipLanes.values())).sort((a, b) => a - b);
+  const remap = new Map<number, number>();
+  usedLanes.forEach((oldIdx, newIdx) => remap.set(oldIdx, newIdx));
+
+  for (const [id, oldLane] of clipLanes.entries()) {
+    const nextLane = remap.get(oldLane) ?? 0;
+    clipLanes.set(id, nextLane);
+    clipLanesState.set(id, nextLane);
+  }
+
+  return { clipLanes, laneCount: Math.max(1, usedLanes.length) };
 }
 
 function snapEdge(val: number, points: number[], thresholdSec: number): [number, number | null] {
@@ -210,7 +287,7 @@ function snapEdge(val: number, points: number[], thresholdSec: number): [number,
   return [best, hit];
 }
 
-// 3 Track Utama rapi (Overlay, Video Utama, Audio / Musik) dengan aksen warna kaya ala shadcn/ui
+// 3 Track Utama monokrom elegan ala shadcn/ui zinc dark
 function trackMeta(key: TrackGroupKey) {
   switch (key) {
     case "video":
@@ -218,48 +295,39 @@ function trackMeta(key: TrackGroupKey) {
         label: "Video Utama",
         laneH: 30,
         icon: Video01Icon,
-        iconClass: "text-sky-400",
+        iconClass: "text-zinc-400",
       };
     case "audio":
       return {
         label: "Audio / Musik",
         laneH: 26,
         icon: MusicNote01Icon,
-        iconClass: "text-emerald-400",
+        iconClass: "text-zinc-400",
       };
     default:
       return {
         label: "Overlay",
         laneH: 26,
         icon: TextIcon,
-        iconClass: "text-teal-400",
+        iconClass: "text-zinc-400",
       };
   }
 }
 
-// Palet klip kaya & jernih ala shadcn/ui dark theme
+// Palet klip monokrom modern & elegan ala shadcn/ui (tanpa warna-warni mencolok)
 function clipTone(kind: string, selected = false) {
+  if (selected) {
+    return "bg-zinc-800/95 border-indigo-400 text-zinc-50 shadow-[0_0_0_1px_rgba(129,140,248,0.45)]";
+  }
   switch (kind) {
     case "video":
-      return selected
-        ? "bg-sky-500/30 border-sky-400 text-sky-50 shadow-[0_0_0_1px_rgba(56,189,248,0.45)]"
-        : "bg-sky-500/20 hover:bg-sky-500/28 border-sky-500/50 hover:border-sky-400/75 text-sky-100";
+      return "bg-zinc-900 hover:bg-zinc-800/90 border-zinc-700/80 hover:border-zinc-600 text-zinc-200";
     case "audio":
-      return selected
-        ? "bg-emerald-500/30 border-emerald-400 text-emerald-50 shadow-[0_0_0_1px_rgba(52,211,153,0.45)]"
-        : "bg-emerald-500/20 hover:bg-emerald-500/28 border-emerald-500/50 hover:border-emerald-400/75 text-emerald-100";
+      return "bg-zinc-900/90 hover:bg-zinc-800/80 border-zinc-800 hover:border-zinc-600 text-zinc-300";
     case "effect":
-      return selected
-        ? "bg-amber-500/30 border-amber-400 text-amber-50 shadow-[0_0_0_1px_rgba(251,191,36,0.45)]"
-        : "bg-amber-500/20 hover:bg-amber-500/28 border-amber-500/50 hover:border-amber-400/75 text-amber-100";
-    case "text":
-      return selected
-        ? "bg-teal-500/30 border-teal-400 text-teal-50 shadow-[0_0_0_1px_rgba(45,212,191,0.45)]"
-        : "bg-teal-500/20 hover:bg-teal-500/28 border-teal-500/50 hover:border-teal-400/75 text-teal-100";
+      return "bg-zinc-900/95 hover:bg-zinc-800/90 border-zinc-700/75 hover:border-zinc-500 text-zinc-200";
     default:
-      return selected
-        ? "bg-violet-500/30 border-violet-400 text-violet-50 shadow-[0_0_0_1px_rgba(167,139,250,0.45)]"
-        : "bg-violet-500/20 hover:bg-violet-500/28 border-violet-500/50 hover:border-violet-400/75 text-violet-100";
+      return "bg-zinc-900 hover:bg-zinc-800/90 border-zinc-700/75 hover:border-zinc-600 text-zinc-200";
   }
 }
 
@@ -303,7 +371,7 @@ export function TimelineDock({
   curveMode,
   onActiveCompoundChange,
   onCurveModeChange,
-  onPlayToggle,
+  onPlayToggle: _onPlayToggle,
   onSeek,
   onSelectNode,
   onSplitSelected,
@@ -339,6 +407,15 @@ export function TimelineDock({
   const zoomScrollRafRef = useRef(0);
   const scrollRef = useRef<HTMLDivElement>(null);
   const headerListRef = useRef<HTMLDivElement>(null);
+  const clipLanesStateRef = useRef<Map<string, number>>(new Map());
+  const priorityClipRef = useRef<{ trackKey: TrackGroupKey; id: string } | null>(null);
+  const laneElRefs = useRef<Record<TrackGroupKey, HTMLDivElement | null>>({
+    overlay: null,
+    video: null,
+    audio: null,
+  });
+  const timingInFlightRef = useRef(false);
+  const timingPendingRef = useRef<{ id: string; start: number; duration: number; preview: boolean } | null>(null);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -352,8 +429,6 @@ export function TimelineDock({
 
   const dur = Math.max(0.1, state?.scene.duration ?? 6);
   const cur = scrubTime ?? (state?.clock.time ?? 0);
-  const fps = state?.clock.fps ?? 30;
-  const step = 1 / fps;
   const playing = state?.clock.is_playing ?? false;
   const selectedIds = state?.selected ?? [];
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
@@ -427,11 +502,25 @@ export function TimelineDock({
     for (const l of layers) {
       buckets[trackKeyForKind(l.kind)].push(l);
     }
+    // Bersihkan entri lane untuk klip yang sudah dihapus
+    const liveIds = new Set(layers.map((l) => l.id));
+    for (const id of Array.from(clipLanesStateRef.current.keys())) {
+      if (!liveIds.has(id)) clipLanesStateRef.current.delete(id);
+    }
+
     return order.map((key) => {
       const clips = buckets[key];
       const meta = trackMeta(key);
       const stackable = key !== "video";
-      const { clipLanes, laneCount } = packLanes(clips, dur, drag, stackable);
+      const { clipLanes, laneCount } = assignStackableLanes(
+        key,
+        clips,
+        dur,
+        clipLanesStateRef.current,
+        drag,
+        priorityClipRef.current,
+        stackable
+      );
       return {
         key,
         label: meta.label,
@@ -672,14 +761,39 @@ export function TimelineDock({
     window.addEventListener("pointerup", onUp);
   };
 
-  // Real-time 60fps drag move & trim (optimistic commit tanpa flicker)
+  const flushTimingQueue = useCallback(async () => {
+    if (timingInFlightRef.current) return;
+    timingInFlightRef.current = true;
+    try {
+      while (timingPendingRef.current !== null) {
+        const next = timingPendingRef.current;
+        timingPendingRef.current = null;
+        await Promise.resolve(
+          onSetTiming(
+            next.id,
+            Number(next.start.toFixed(3)),
+            Number(next.duration.toFixed(3)),
+            next.preview
+          )
+        );
+      }
+    } finally {
+      timingInFlightRef.current = false;
+    }
+  }, [onSetTiming]);
+
+  // Real-time 60fps drag move (horizontal + vertikal antar-lane) & trim + live preview kanvas
   const startClipDrag = (
     e: React.PointerEvent,
     layer: StudioLayer,
     kind: DragKind,
     origStart: number,
     origDur: number,
-    parentOffset = 0
+    parentOffset = 0,
+    trackKey: TrackGroupKey = trackKeyForKind(layer.kind),
+    origLane = 0,
+    laneH = 26,
+    otherMaxLane = -1
   ) => {
     if (layer.locked) return;
     e.stopPropagation();
@@ -687,13 +801,29 @@ export function TimelineDock({
     onSelectNode(layer.id, e.shiftKey);
 
     const startX = e.clientX;
+    const startY = e.clientY;
     const snapPts = collectSnapPoints(layer.id);
     const snapThresholdSec = SNAP_PX / pxPerSec;
+    const canDragVertical = kind === "move" && parentOffset === 0 && trackKey !== "video";
+    const maxAllowedLane = otherMaxLane >= 0 ? otherMaxLane + 1 : 0;
+    const verticalThresholdPx = Math.max(16, laneH * 0.65);
 
     let latestStart = origStart;
     let latestDur = origDur;
+    let latestTargetLane = origLane;
+    let verticalUnlocked = false;
+    let sentPreview = false;
 
-    setDrag({ id: layer.id, kind, start: origStart, duration: origDur, snapLineTime: null });
+    setDrag({
+      id: layer.id,
+      kind,
+      trackKey,
+      origLane,
+      targetLane: origLane,
+      start: origStart,
+      duration: origDur,
+      snapLineTime: null,
+    });
 
     const onMove = (me: PointerEvent) => {
       const dt = (me.clientX - startX) / pxPerSec;
@@ -718,6 +848,27 @@ export function TimelineDock({
         }
         latestStart = Math.max(0, rawAbsStart - parentOffset);
         latestDur = origDur;
+
+        if (canDragVertical) {
+          if (!verticalUnlocked && Math.abs(me.clientY - startY) >= verticalThresholdPx) {
+            verticalUnlocked = true;
+          }
+          if (verticalUnlocked) {
+            const laneEl = laneElRefs.current[trackKey];
+            if (laneEl) {
+              const relY = me.clientY - laneEl.getBoundingClientRect().top - 4;
+              const rawLane = Math.floor(relY / laneH);
+              const candidate = Math.min(maxAllowedLane, Math.max(0, rawLane));
+              // Hysteresis kecil di batas antar-baris agar tidak bergetar/lompat saat pointer di garis tepi
+              const borderY = (latestTargetLane + (candidate > latestTargetLane ? 1 : 0)) * laneH;
+              if (candidate !== latestTargetLane && Math.abs(relY - borderY) >= 4) {
+                latestTargetLane = candidate;
+              }
+            }
+          } else {
+            latestTargetLane = origLane;
+          }
+        }
       } else if (kind === "trim_l") {
         const maxStart = origStart + origDur - 0.1;
         let rawAbsStart = Math.max(parentOffset, Math.min(parentOffset + maxStart, parentOffset + origStart + dt));
@@ -744,17 +895,61 @@ export function TimelineDock({
         latestDur = Math.max(0.1, rawAbsEnd - (parentOffset + origStart));
       }
 
-      setDrag({ id: layer.id, kind, start: latestStart, duration: latestDur, snapLineTime: snapLine });
+      setDrag({
+        id: layer.id,
+        kind,
+        trackKey,
+        origLane,
+        targetLane: latestTargetLane,
+        start: latestStart,
+        duration: latestDur,
+        snapLineTime: snapLine,
+      });
+
+      // Live preview ke Rona saat timing berubah (coalesced single-flight, tanpa menumpuk Undo)
+      if (Math.abs(latestStart - origStart) > 0.005 || Math.abs(latestDur - origDur) > 0.005) {
+        sentPreview = true;
+        timingPendingRef.current = {
+          id: layer.id,
+          start: latestStart,
+          duration: latestDur,
+          preview: true,
+        };
+        void flushTimingQueue();
+      }
     };
 
     const onUp = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
-      if (Math.abs(latestStart - origStart) > 0.005 || Math.abs(latestDur - origDur) > 0.005) {
-        setDrag({ id: layer.id, kind, start: latestStart, duration: latestDur, snapLineTime: null });
-        void Promise.resolve(
-          onSetTiming(layer.id, Number(latestStart.toFixed(3)), Number(latestDur.toFixed(3)))
-        ).finally(() => {
+      window.removeEventListener("pointercancel", onUp);
+
+      if (canDragVertical) {
+        clipLanesStateRef.current.set(layer.id, latestTargetLane);
+        priorityClipRef.current = { trackKey, id: layer.id };
+      }
+
+      const timingChanged =
+        Math.abs(latestStart - origStart) > 0.005 || Math.abs(latestDur - origDur) > 0.005;
+
+      if (timingChanged || sentPreview) {
+        setDrag({
+          id: layer.id,
+          kind,
+          trackKey,
+          origLane,
+          targetLane: latestTargetLane,
+          start: latestStart,
+          duration: latestDur,
+          snapLineTime: null,
+        });
+        timingPendingRef.current = {
+          id: layer.id,
+          start: latestStart,
+          duration: latestDur,
+          preview: false,
+        };
+        void flushTimingQueue().finally(() => {
           setDrag((curDrag) => (curDrag && curDrag.id === layer.id ? null : curDrag));
         });
       } else {
@@ -764,6 +959,7 @@ export function TimelineDock({
 
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
   };
 
   // Drag keyframe diamond langsung di atas klip
@@ -851,17 +1047,17 @@ export function TimelineDock({
             viewBox="0 0 12 12"
             aria-hidden="true"
             className={`h-3 w-3 transition-transform group-hover/kf:scale-125 ${
-              isDraggingThis ? "scale-125 drop-shadow-[0_0_4px_rgba(251,191,36,0.9)]" : ""
+              isDraggingThis ? "scale-125" : ""
             }`}
           >
             <path
               d="M6 1L11 6L6 11L1 6Z"
               className={
                 isDraggingThis
-                  ? "fill-amber-300 stroke-white"
+                  ? "fill-indigo-400 stroke-white"
                   : isNearPlayhead
-                    ? "fill-amber-400 stroke-white"
-                    : "fill-amber-400 stroke-zinc-950 group-hover/kf:fill-amber-300"
+                    ? "fill-indigo-400 stroke-white"
+                    : "fill-zinc-200 stroke-zinc-950 group-hover/kf:fill-white"
               }
               strokeWidth="1.2"
               strokeLinejoin="miter"
@@ -878,7 +1074,10 @@ export function TimelineDock({
     origStart: number,
     origDur: number,
     parentOffset: number,
-    isSelected: boolean
+    isSelected: boolean,
+    trackKey: TrackGroupKey,
+    origLane: number,
+    laneH: number
   ) => {
     if (layer.locked) return null;
     const visClass = isSelected
@@ -887,13 +1086,17 @@ export function TimelineDock({
     return (
       <>
         <div
-          onPointerDown={(e) => startClipDrag(e, layer, "trim_l", origStart, origDur, parentOffset)}
+          onPointerDown={(e) =>
+            startClipDrag(e, layer, "trim_l", origStart, origDur, parentOffset, trackKey, origLane, laneH, -1)
+          }
           className={`absolute inset-y-0 left-0 z-20 flex w-2.5 cursor-ew-resize items-center justify-center transition-opacity ${visClass}`}
         >
           <span className="h-3 w-[2.5px] rounded-full bg-white shadow-xs" />
         </div>
         <div
-          onPointerDown={(e) => startClipDrag(e, layer, "trim_r", origStart, origDur, parentOffset)}
+          onPointerDown={(e) =>
+            startClipDrag(e, layer, "trim_r", origStart, origDur, parentOffset, trackKey, origLane, laneH, -1)
+          }
           className={`absolute inset-y-0 right-0 z-20 flex w-2.5 cursor-ew-resize items-center justify-center transition-opacity ${visClass}`}
         >
           <span className="h-3 w-[2.5px] rounded-full bg-white shadow-xs" />
@@ -917,7 +1120,7 @@ export function TimelineDock({
             <div
               key={i}
               style={{ height: `${pct}%` }}
-              className="min-w-[1.5px] flex-1 rounded-t-[1px] bg-emerald-400"
+              className="min-w-[1.5px] flex-1 rounded-t-[1px] bg-zinc-400/70"
             />
           );
         })}
@@ -939,12 +1142,12 @@ export function TimelineDock({
         <div className="h-[2px] w-10 rounded-full bg-transparent transition-colors group-hover:bg-zinc-500" />
       </div>
 
-      {/* Header Toolbar — Minimal shadcn/ui 3-Cluster Layout */}
-      <div className="no-scrollbar flex h-10 shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-zinc-800/80 bg-zinc-950 px-2.5">
-        {/* Kiri: Aksi Klip & Breadcrumb Edit Grup */}
+      {/* Header Toolbar — Minimal 2-Cluster ala egui + shadcn/ui (Transport ada di Floating Pill Viewport) */}
+      <div className="no-scrollbar flex h-9 shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-zinc-800/80 bg-zinc-950 px-2.5">
+        {/* Kiri: Aksi Klip, Keyframe, Easing, Grup & Breadcrumb */}
         <div className="flex shrink-0 items-center gap-0.5">
           {activeCompoundLayer ? (
-            <div className="flex items-center gap-1.5 rounded-md border border-indigo-500/50 bg-indigo-500/10 px-2 py-1 text-xs">
+            <div className="flex items-center gap-1.5 rounded-md border border-indigo-500/50 bg-indigo-500/10 px-2 py-0.5 text-xs">
               <button
                 type="button"
                 onClick={exitCompoundEdit}
@@ -954,7 +1157,12 @@ export function TimelineDock({
               </button>
               <span className="text-zinc-600">/</span>
               <span className="flex items-center gap-1 font-medium text-indigo-200">
-                <HugeiconsIcon icon={Folder01Icon} size={12} strokeWidth={1.8} className="text-indigo-400" />
+                <HugeiconsIcon
+                  icon={Folder01Icon}
+                  size={12}
+                  strokeWidth={1.8}
+                  className="text-indigo-400"
+                />
                 <span className="max-w-[120px] truncate">{activeCompoundLayer.name}</span>
               </span>
               <button
@@ -982,7 +1190,55 @@ export function TimelineDock({
               >
                 <HugeiconsIcon icon={Copy01Icon} size={14} strokeWidth={1.75} />
               </ToolButton>
+              <ToolButton
+                onClick={onDeleteSelected}
+                disabled={selectedIds.length === 0}
+                danger
+                title="Hapus klip terpilih (Del)"
+              >
+                <HugeiconsIcon icon={Delete02Icon} size={14} strokeWidth={1.75} />
+              </ToolButton>
+
               <div className="mx-1 h-4 w-px bg-zinc-800" />
+
+              <button
+                type="button"
+                disabled={!isVisualSelected || !playheadInsideSelected}
+                onClick={() => {
+                  if (selectedLayer) onToggleKeyframe(selectedLayer.id);
+                }}
+                title={
+                  !isVisualSelected
+                    ? "Pilih layer visual untuk keyframe"
+                    : hasKeyframeAtPlayhead
+                      ? "Hapus keyframe di playhead"
+                      : "Tambah keyframe di playhead"
+                }
+                className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors disabled:pointer-events-none disabled:opacity-35 ${
+                  hasKeyframeAtPlayhead
+                    ? "cursor-pointer bg-indigo-500/20 text-indigo-300 hover:bg-indigo-500/30"
+                    : "cursor-pointer text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                }`}
+              >
+                <HugeiconsIcon
+                  icon={hasKeyframeAtPlayhead ? KeyframeRemoveIcon : KeyframeAddIcon}
+                  size={14}
+                  strokeWidth={1.8}
+                />
+              </button>
+              <ToolButton
+                onClick={() => onCurveModeChange(!curveMode)}
+                active={curveMode}
+                title="Mode Kurva Easing Keyframe"
+              >
+                <HugeiconsIcon icon={EaseInOutIcon} size={14} strokeWidth={1.8} />
+              </ToolButton>
+              <ToolButton onClick={onAddAdjustment} title="Tambah Adjustment / Effect Layer">
+                <HugeiconsIcon icon={SparklesIcon} size={14} strokeWidth={1.75} />
+              </ToolButton>
+
+              <div className="mx-1 h-4 w-px bg-zinc-800" />
+
               <ToolButton
                 onClick={onGroupSelected}
                 disabled={selectedIds.length < 2}
@@ -1005,141 +1261,37 @@ export function TimelineDock({
                   <span className="text-[11px] text-indigo-300">Edit Group</span>
                 </ToolButton>
               )}
-              <div className="mx-1 h-4 w-px bg-zinc-800" />
-              <ToolButton onClick={onAddAdjustment} title="Tambah Adjustment / Effect Layer">
-                <HugeiconsIcon icon={SparklesIcon} size={14} strokeWidth={1.75} />
-              </ToolButton>
-              <ToolButton
-                onClick={onDeleteSelected}
-                disabled={selectedIds.length === 0}
-                danger
-                title="Hapus klip terpilih (Del)"
-              >
-                <HugeiconsIcon icon={Delete02Icon} size={14} strokeWidth={1.75} />
-              </ToolButton>
             </>
           )}
         </div>
 
-        {/* Tengah: Transport & Timecode (simpel ala shadcn/ui) */}
-        <div className="flex shrink-0 items-center gap-2">
-          <div className="flex items-center gap-0.5">
-            <button
-              type="button"
-              onClick={() => void Promise.resolve(onSeek(Math.max(0, cur - step)))}
-              title="Mundur 1 frame"
-              className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
-            >
-              <HugeiconsIcon icon={ArrowLeft01Icon} size={14} strokeWidth={1.8} />
-            </button>
-            <button
-              type="button"
-              onClick={onPlayToggle}
-              title="Play / Pause (Space)"
-              className={`inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md transition-colors ${
-                playing
-                  ? "bg-indigo-500 text-white hover:bg-indigo-400"
-                  : "bg-zinc-100 text-zinc-950 hover:bg-white"
-              }`}
-            >
-              <HugeiconsIcon icon={playing ? PauseIcon : PlayIcon} size={13} strokeWidth={2.2} />
-            </button>
-            <button
-              type="button"
-              onClick={() => void Promise.resolve(onSeek(Math.min(dur, cur + step)))}
-              title="Maju 1 frame"
-              className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
-            >
-              <HugeiconsIcon icon={ArrowRight01Icon} size={14} strokeWidth={1.8} />
-            </button>
-          </div>
-
-          <div className="mono flex items-center gap-1 text-[11px] tabular-nums">
-            <span className="font-medium text-zinc-100">{fmtTime(cur)}</span>
-            <span className="text-zinc-600">/</span>
-            <span className="text-zinc-500">{fmtTime(dur)}</span>
-          </div>
-        </div>
-
-        {/* Kanan: Keyframe, Easing Curve & Zoom Controls */}
-        <div className="flex shrink-0 items-center gap-1">
+        {/* Kanan: Jumlah Klip & Zoom Timeline */}
+        <div className="flex shrink-0 items-center gap-1.5 text-[11px] text-zinc-400">
+          <span className="mr-1 text-zinc-500">{layers.length} klip</span>
           <button
             type="button"
-            disabled={!isVisualSelected || !playheadInsideSelected}
-            onClick={() => {
-              if (selectedLayer) onToggleKeyframe(selectedLayer.id);
-            }}
-            title={
-              !isVisualSelected
-                ? "Pilih layer visual untuk keyframe"
-                : hasKeyframeAtPlayhead
-                  ? "Hapus keyframe di playhead"
-                  : "Tambah keyframe di playhead"
-            }
-            className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors disabled:pointer-events-none disabled:opacity-35 ${
-              hasKeyframeAtPlayhead
-                ? "cursor-pointer bg-amber-500/20 text-amber-300 hover:bg-amber-500/30"
-                : "cursor-pointer text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
-            }`}
+            onClick={() => setPxPerSec((z) => Math.max(MIN_ZOOM, z / 1.25))}
+            title="Perkecil timeline"
+            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
           >
-            <HugeiconsIcon
-              icon={hasKeyframeAtPlayhead ? KeyframeRemoveIcon : KeyframeAddIcon}
-              size={14}
-              strokeWidth={1.8}
-            />
+            −
           </button>
-
-          <ToolButton
-            onClick={() => onCurveModeChange(!curveMode)}
-            active={curveMode}
-            title="Mode Kurva Easing Keyframe"
+          <button
+            type="button"
+            onClick={fitTimelineToView}
+            title="Pas-kan durasi ke lebar layar"
+            className="mono min-w-[40px] cursor-pointer rounded-md px-1 py-0.5 text-center text-zinc-200 transition-colors hover:bg-zinc-800 hover:text-white"
           >
-            <HugeiconsIcon icon={EaseInOutIcon} size={14} strokeWidth={1.8} />
-          </ToolButton>
-
-          <div className="mx-1 h-4 w-px bg-zinc-800" />
-
-          {/* Zoom Controls */}
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={() => setPxPerSec((z) => Math.max(MIN_ZOOM, z / 1.25))}
-              title="Perkecil timeline"
-              className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
-            >
-              <HugeiconsIcon icon={ZoomOutAreaIcon} size={13} strokeWidth={1.8} />
-            </button>
-            <input
-              type="range"
-              min={MIN_ZOOM}
-              max={MAX_ZOOM}
-              step={2}
-              value={Math.round(pxPerSec)}
-              onChange={(e) => {
-                const next = Number(e.target.value);
-                pxPerSecRef.current = next;
-                setPxPerSec(next);
-              }}
-              aria-label="Timeline zoom"
-              className="h-1 w-16 cursor-pointer accent-indigo-400"
-            />
-            <button
-              type="button"
-              onClick={() => setPxPerSec((z) => Math.min(MAX_ZOOM, z * 1.25))}
-              title="Perbesar timeline"
-              className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
-            >
-              <HugeiconsIcon icon={ZoomInAreaIcon} size={13} strokeWidth={1.8} />
-            </button>
-            <button
-              type="button"
-              onClick={fitTimelineToView}
-              title="Pas-kan durasi ke lebar layar"
-              className="mono cursor-pointer rounded border border-zinc-800 bg-zinc-900/70 px-1.5 py-0.5 text-[10px] text-zinc-400 transition-colors hover:border-zinc-700 hover:text-zinc-100"
-            >
-              {zoomPct}%
-            </button>
-          </div>
+            {zoomPct}%
+          </button>
+          <button
+            type="button"
+            onClick={() => setPxPerSec((z) => Math.min(MAX_ZOOM, z * 1.25))}
+            title="Perbesar timeline"
+            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+          >
+            +
+          </button>
         </div>
       </div>
 
@@ -1392,9 +1544,26 @@ export function TimelineDock({
                 return (
                   <div
                     key={tr.key}
+                    ref={(el) => {
+                      laneElRefs.current[tr.key] = el;
+                    }}
                     style={{ height: rowH }}
                     className="relative border-b border-zinc-800/70 bg-zinc-950"
                   >
+                    {/* Highlight lane target hanya saat klip benar-benar diseret pindah baris */}
+                    {drag &&
+                      drag.kind === "move" &&
+                      drag.trackKey === tr.key &&
+                      drag.targetLane !== drag.origLane &&
+                      tr.key !== "video" && (
+                        <div
+                          style={{
+                            top: 4 + drag.targetLane * tr.laneH,
+                            height: tr.laneH - 4,
+                          }}
+                          className="pointer-events-none absolute inset-x-0 z-10 border-y border-zinc-500/50 bg-zinc-800/35"
+                        />
+                      )}
                     {/* Garis grid vertikal halus per major tick */}
                     {rulerTicks
                       .filter((tk) => tk.major && tk.t > 0)
@@ -1491,6 +1660,10 @@ export function TimelineDock({
                         const leftPx = s * pxPerSec;
                         const widthPx = Math.max(24, d * pxPerSec);
                         const laneIdx = tr.clipLanes.get(layer.id) ?? 0;
+                        let otherMaxLane = -1;
+                        for (const [cid, clane] of tr.clipLanes.entries()) {
+                          if (cid !== layer.id && clane > otherMaxLane) otherMaxLane = clane;
+                        }
                         const topPx = 4 + laneIdx * tr.laneH;
                         const isSelected = selectedSet.has(layer.id);
                         const isCompound = isCompoundLayer(layer);
@@ -1521,7 +1694,18 @@ export function TimelineDock({
                               }}
                               onPointerDown={(e) => {
                                 if (!isActiveCompound) {
-                                  startClipDrag(e, layer, "move", origStart, origDur, 0);
+                                  startClipDrag(
+                                    e,
+                                    layer,
+                                    "move",
+                                    origStart,
+                                    origDur,
+                                    0,
+                                    tr.key,
+                                    laneIdx,
+                                    tr.laneH,
+                                    otherMaxLane
+                                  );
                                 }
                               }}
                               title={
@@ -1533,8 +1717,8 @@ export function TimelineDock({
                                 isActiveCompound
                                   ? "z-30 border-indigo-400 bg-zinc-950/95 shadow-[0_0_0_1px_rgba(129,140,248,0.5)]"
                                   : isSelected
-                                    ? "z-20 border-indigo-400 bg-indigo-500/20 shadow-[0_0_0_1px_rgba(129,140,248,0.5)]"
-                                    : "border-indigo-500/55 bg-indigo-500/12 hover:border-indigo-400/80"
+                                    ? "z-20 border-indigo-400 bg-zinc-900 shadow-[0_0_0_1px_rgba(129,140,248,0.45)]"
+                                    : "border-zinc-700 bg-zinc-900/90 hover:border-zinc-500"
                               } ${
                                 isDimmedByIsolation
                                   ? "opacity-25"
@@ -1574,7 +1758,18 @@ export function TimelineDock({
                                     }}
                                     onPointerDown={(e) => {
                                       if (isActiveCompound) {
-                                        startClipDrag(e, ch, "move", chOrigStart, chOrigDur, s);
+                                        startClipDrag(
+                                          e,
+                                          ch,
+                                          "move",
+                                          chOrigStart,
+                                          chOrigDur,
+                                          s,
+                                          tr.key,
+                                          laneIdx,
+                                          tr.laneH,
+                                          -1
+                                        );
                                       }
                                     }}
                                     className={`group/clip absolute flex items-center overflow-hidden rounded-[4px] border px-2 text-[10.5px] transition-colors ${clipTone(
@@ -1599,14 +1794,32 @@ export function TimelineDock({
                                     </span>
                                     {isActiveCompound && renderKeyframeDiamonds(ch, s + cs, cd)}
                                     {isActiveCompound &&
-                                      renderTrimHandles(ch, chOrigStart, chOrigDur, s, chSelected)}
+                                      renderTrimHandles(
+                                        ch,
+                                        chOrigStart,
+                                        chOrigDur,
+                                        s,
+                                        chSelected,
+                                        tr.key,
+                                        laneIdx,
+                                        tr.laneH
+                                      )}
                                   </div>
                                 );
                               })}
 
                               {/* Trim handles luar milik grup (saat mode normal) */}
                               {!isActiveCompound &&
-                                renderTrimHandles(layer, origStart, origDur, 0, isSelected)}
+                                renderTrimHandles(
+                                  layer,
+                                  origStart,
+                                  origDur,
+                                  0,
+                                  isSelected,
+                                  tr.key,
+                                  laneIdx,
+                                  tr.laneH
+                                )}
 
                               {/* Live timing badge saat grup digeser/di-trim */}
                               {isDragging && !isActiveCompound && (
@@ -1637,7 +1850,18 @@ export function TimelineDock({
                               ) {
                                 startVideoReorder(e, layer, videoClipsSorted, tr.laneH);
                               } else {
-                                startClipDrag(e, layer, "move", origStart, origDur, 0);
+                                startClipDrag(
+                                  e,
+                                  layer,
+                                  "move",
+                                  origStart,
+                                  origDur,
+                                  0,
+                                  tr.key,
+                                  laneIdx,
+                                  tr.laneH,
+                                  otherMaxLane
+                                );
                               }
                             }}
                             className={`group/clip absolute flex items-center overflow-hidden rounded-md border px-2 text-[10.5px] transition-colors ${clipTone(
@@ -1686,7 +1910,16 @@ export function TimelineDock({
                             {renderKeyframeDiamonds(layer, s, d)}
 
                             {/* Trim handle pill putih kiri & kanan */}
-                            {renderTrimHandles(layer, origStart, origDur, 0, isSelected)}
+                            {renderTrimHandles(
+                              layer,
+                              origStart,
+                              origDur,
+                              0,
+                              isSelected,
+                              tr.key,
+                              laneIdx,
+                              tr.laneH
+                            )}
                           </div>
                         );
                       })
@@ -1695,11 +1928,11 @@ export function TimelineDock({
                 );
               })}
 
-              {/* Snap Guide Line (amber tipis saat magnet aktif) */}
+              {/* Snap Guide Line (garis tipis elegan saat magnet aktif) */}
               {drag?.snapLineTime != null && (
                 <div
                   style={{ left: drag.snapLineTime * pxPerSec }}
-                  className="pointer-events-none absolute inset-y-0 z-30 w-px bg-amber-400"
+                  className="pointer-events-none absolute inset-y-0 z-30 w-px bg-zinc-300/80"
                 />
               )}
             </div>

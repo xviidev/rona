@@ -63,6 +63,12 @@ export interface GizmoHud {
   snapped: boolean;
 }
 
+export interface OverlayPathGuide {
+  node_id: string;
+  points: Vec2[];
+  closed: boolean;
+}
+
 export interface OverlayFrame {
   scene_rect: Rect2D;
   hover_box?: OverlayBox | null;
@@ -70,6 +76,7 @@ export interface OverlayFrame {
   selection_box?: OverlayBox | null;
   handles: GizmoHandle[];
   guides: GuideLine[];
+  path_guides?: OverlayPathGuide[];
   marquee_rect?: Rect2D | null;
   hud?: GizmoHud | null;
   cursor: string;
@@ -86,13 +93,51 @@ export interface LayerSummary {
   w: number;
   h: number;
   rotation: number;
+  scale_x?: number;
+  scale_y?: number;
   anchor_x: number;
   anchor_y: number;
   opacity: number;
+  blend_mode?: string;
+  clip_content?: boolean;
   corner_radius: number;
   fill_hex?: string | null;
+  stroke_width?: number;
+  stroke_hex?: string | null;
+  shadow_enabled?: boolean;
+  shadow_blur?: number;
+  shadow_offset_x?: number;
+  shadow_offset_y?: number;
+  shadow_hex?: string | null;
   text?: string | null;
   font_size?: number | null;
+  font_family?: string | null;
+  font_weight?: number | null;
+  italic?: boolean | null;
+  line_height?: number | null;
+  letter_spacing?: number | null;
+  text_align?: "left" | "center" | "right" | "justify" | null;
+  vertical_align?: "top" | "middle" | "bottom" | null;
+  text_transform?: "none" | "uppercase" | "lowercase" | "capitalize" | "title_case" | null;
+  text_sizing?: "auto_width" | "auto_height" | "fixed" | null;
+  text_path_d?: string | null;
+  text_path_offset?: number | null;
+  text_path_baseline?: number | null;
+  text_path_align?: "baseline" | "center" | "ascender" | "descender" | null;
+  text_path_side?: "outside" | "inside" | null;
+  text_path_effect?: "rainbow" | "stair_step" | "skew" | null;
+  text_path_fit?: boolean | null;
+  text_path_flip?: boolean | null;
+  has_warp?: boolean | null;
+  warp_intensity?: number | null;
+  warp_cols?: number | null;
+  warp_rows?: number | null;
+  audio_pan?: number;
+  audio_fade_in?: number;
+  audio_fade_out?: number;
+  video_speed?: number | null;
+  video_reversed?: boolean | null;
+  video_loop?: boolean | null;
   start: number;
   duration?: number | null;
   child_count: number;
@@ -100,7 +145,10 @@ export interface LayerSummary {
   script?: string | null;
   audio_volume?: number;
   audio_muted?: boolean;
+  asset_name?: string | null;
+  media_fit?: "contain" | "cover" | "fill" | "none" | null;
   effect_params?: Record<string, unknown> | null;
+  mask?: MaskSummary | null;
   keyframes?: KeyframeSummary[];
   children?: LayerSummary[];
 }
@@ -108,6 +156,21 @@ export interface LayerSummary {
 export interface KeyframeSummary {
   time: number;
   easing: string;
+  points?: [number, number, number, number] | null;
+}
+
+export interface SceneInputDef {
+  key: string;
+  label: string;
+  kind:
+    | { type: "text" }
+    | { type: "color" }
+    | { type: "boolean" }
+    | { type: "number"; min: number; max: number; step: number }
+    | { type: string; [key: string]: unknown };
+  default_value: unknown;
+  group?: string | null;
+  description?: string | null;
 }
 
 export type StudioLayer = LayerSummary;
@@ -174,11 +237,63 @@ export interface KeymapConfig {
   pan_button: "middle" | "right";
 }
 
+export type TextResizeBehavior = "hybrid" | "box_only";
+
+export interface InteractionConfig {
+  read_only: boolean;
+  allow_select: boolean;
+  allow_multiselect: boolean;
+  allow_marquee: boolean;
+  allow_move: boolean;
+  allow_resize: boolean;
+  allow_rotate: boolean;
+  allow_pivot: boolean;
+  allow_pan: boolean;
+  allow_zoom: boolean;
+  allow_double_click_scope: boolean;
+  text_resize_behavior: TextResizeBehavior;
+}
+
+export interface GizmoConfig {
+  show_selection_box?: boolean;
+  show_hover_box?: boolean;
+  show_member_boxes?: boolean;
+  show_corner_handles: boolean;
+  show_edge_handles: boolean;
+  show_rotate_handle: boolean;
+  show_pivot_handle: boolean;
+  show_hud?: boolean;
+  show_guides?: boolean;
+  show_path_guides?: boolean;
+  rotate_placement: "top" | "bottom";
+  lock_aspect_ratio: boolean;
+  handle_hit_radius_px?: number;
+  rotate_stem_px?: number;
+}
+
 export interface AppSettings {
   default_mode: "forma" | "reel";
   snap_threshold_px: number;
   angle_magnet_deg: number;
+  gizmo?: GizmoConfig;
+  interaction?: InteractionConfig;
   keymap: KeymapConfig;
+}
+
+export interface MaskSummary {
+  mask_node_id: string | null;
+  kind: "alpha" | "luminance" | "inverted_alpha" | "inverted_luminance";
+  feather: number;
+  keep_mask_visible: boolean;
+}
+
+export interface ExportProgress {
+  current: number;
+  total: number;
+  percent: number;
+  fps?: number;
+  stage: string;
+  encoder?: string | null;
 }
 
 export interface MediaItem {
@@ -190,6 +305,7 @@ export interface MediaItem {
   height?: number | null;
   duration_secs?: number | null;
   waveform_peaks: number[];
+  thumbnail_data_url?: string | null;
 }
 
 export interface EffectParamSchema {
@@ -214,6 +330,8 @@ export interface StudioState {
     fps: number;
     duration: number;
     bg_hex?: string;
+    root_script?: string | null;
+    inputs?: SceneInputDef[];
   };
   clock: {
     time: number;
@@ -230,6 +348,7 @@ export interface StudioState {
   snap_enabled: boolean;
   snap_threshold_px?: number;
   angle_magnet_deg?: number;
+  gizmo_config?: GizmoConfig;
   templates?: TemplateEntry[];
   brand_kit?: BrandKit;
   recent_projects?: RecentProjectEntry[];
@@ -245,4 +364,33 @@ export interface StudioState {
   redo_count: number;
   project_path?: string | null;
   catalog: EffectDescriptor[];
+}
+
+export type VideoExportFormat = "mp4" | "mov" | "webm" | "gif";
+export type ImageExportFormat = "png" | "jpeg" | "webp" | "svg";
+export type VideoQualityPreset = "draft" | "medium" | "high" | "ultra";
+export type VideoEncoderPref = "auto" | "cpu";
+
+export interface VideoExportOptions {
+  format: VideoExportFormat;
+  width?: number | null;
+  height?: number | null;
+  fps?: number | null;
+  quality: VideoQualityPreset;
+  encoder: VideoEncoderPref;
+  include_audio: boolean;
+  audio_bitrate_kbps: number;
+}
+
+export interface ImageExportOptions {
+  format: ImageExportFormat;
+  scale: number;
+  quality: number;
+}
+
+export interface ViewportBackendInfo {
+  native_gpu: boolean;
+  adapter: string | null;
+  backend: string;
+  error: string | null;
 }

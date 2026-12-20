@@ -500,6 +500,14 @@ fn compute_overlay_cache_key(
         }
         use std::fmt::Write as _;
         it.node_id.hash(&mut hasher);
+        it.local_bounds.min_x.to_bits().hash(&mut hasher);
+        it.local_bounds.min_y.to_bits().hash(&mut hasher);
+        it.local_bounds.max_x.to_bits().hash(&mut hasher);
+        it.local_bounds.max_y.to_bits().hash(&mut hasher);
+        it.world_bounds.min_x.to_bits().hash(&mut hasher);
+        it.world_bounds.min_y.to_bits().hash(&mut hasher);
+        it.world_bounds.max_x.to_bits().hash(&mut hasher);
+        it.world_bounds.max_y.to_bits().hash(&mut hasher);
         it.world_pos.x.to_bits().hash(&mut hasher);
         it.world_pos.y.to_bits().hash(&mut hasher);
         it.scale.x.to_bits().hash(&mut hasher);
@@ -550,6 +558,7 @@ pub(crate) fn try_fused_nv12_export<'f>(
                     submission_index: None,
                     rx: None,
                     pre_encoded: Some(nv12),
+                    readback_buf: None,
                 }));
             }
         }

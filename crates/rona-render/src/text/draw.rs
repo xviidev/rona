@@ -1,6 +1,6 @@
 //! Text rendering into Vello scenes and GPU glyph atlas fast paths.
 
-use super::fonts::{FontRegistry, GpuGlyphRun};
+use super::fonts::{is_color_or_bitmap_glyph, FontRegistry, GpuGlyphRun};
 use super::layout::{
     compute_text_doc_visual_metrics, layout_text_doc_lines, seg_vertical_extents, TextDocSegment,
 };
@@ -10,11 +10,11 @@ use crate::registry::GpuEffectOp;
 use crate::vector::cache::VectorCache;
 use crate::vector::effects::draw_blurred_glyph_shadow;
 use crate::vector::shapes::{
-    draw_paint_fill, effective_crop_bounds, map_stroke_spec_with_width, paint_to_peniko_gradient,
+    draw_paint_fill, draw_stroke, effective_crop_bounds, map_stroke_spec_with_width, paint_to_peniko_gradient, unwarped_item_size, warp_bezpath,
 };
 use rona_core::{
-    Color as RonaColor, Paint, RenderItem, ResolvedShadow, ResolvedTextDoc, StrokeAlign,
-    TextAlign, TextBackgroundMode, VerticalAlign,
+    Color as RonaColor, Paint, RenderItem, ResolvedShadow, ResolvedTextDoc, ResolvedTextPath, ResolvedWarpMesh, StrokeAlign,
+    TextAlign, TextBackgroundMode, TextPathAlign, TextPathEffect, TextPathSide, VerticalAlign,
 };
 use vello::kurbo::{self, Affine, BezPath, Rect, RoundedRect, Stroke};
 use vello::peniko::{Color, Fill, FontData, Mix};
@@ -35,6 +35,19 @@ pub(crate) fn draw_text_doc_into_scene(
     item_opacity: f32,
     gpu_accum: &mut Option<&mut GpuAccumState<'_>>,
 ) {
+    if let Some(ref path_spec) = doc.path {
+        if !path_spec.d.trim().is_empty() {
+            draw_text_on_path_into_scene(scene, tr, item, doc, path_spec, fonts, cache, item_opacity);
+            return;
+        }
+    }
+    if let Some(ref warp) = item.style.warp {
+        if warp.is_valid() {
+            draw_warped_text_doc_into_scene(scene, tr, item, doc, warp, fonts, item_opacity);
+            return;
+        }
+    }
+
     let layout = layout_text_doc_lines(doc, fonts);
     let has_any_segment = layout.lines.iter().any(|l| !l.segments.is_empty());
     if !has_any_segment {
@@ -810,6 +823,7 @@ pub(crate) fn try_draw_text_doc_glyph_atlas(
         if sp.stroke.is_some()
             || sp.drop_shadow.is_some()
             || sp.background.is_some()
+            || sp.highlight.is_some()
             || sp.rotation.abs() > 0.05
         {
             return Ok(false);
@@ -820,24 +834,43 @@ pub(crate) fn try_draw_text_doc_glyph_atlas(
     }
 
     let layout = layout_text_doc_lines(doc, fonts);
-    if layout.lines.is_empty() {
+    let has_any_segment = layout.lines.iter().any(|l| !l.segments.is_empty());
+    if !has_any_segment {
         return Ok(true);
     }
-    let mw = doc
-        .max_width
-        .filter(|w| *w > 1.0)
-        .map(|w| w as f64)
-        .unwrap_or(layout.max_line_w)
-        .max(1.0);
-    let total_h = layout.block_h.max(1.0);
+    let (vis_top, vis_bot, _) = compute_text_doc_visual_metrics(&layout);
+    let vis_h = (vis_bot - vis_top).max(1.0);
+    let vis_mid_y = (vis_top + vis_bot) * 0.5;
+    let mw = if doc.align != TextAlign::Center {
+        doc.max_width
+            .filter(|&w| w > 1.0)
+            .map(|w| (w as f64).max(layout.max_line_w))
+            .unwrap_or(layout.max_line_w.max(1.0))
+    } else {
+        layout.max_line_w.max(1.0)
+    };
     let x0 = -mw * 0.5;
-    let y0 = match doc.vertical_align {
-        VerticalAlign::Top => -total_h * 0.5,
-        VerticalAlign::Middle => -total_h * 0.5,
-        VerticalAlign::Bottom => -total_h * 0.5,
+    let y0 = if let Some(mh) = doc.max_height.filter(|&h| h > 1.0) {
+        let box_h = (mh as f64).max(vis_h);
+        match doc.vertical_align {
+            VerticalAlign::Top => -box_h * 0.5 - vis_top,
+            VerticalAlign::Middle => -vis_mid_y,
+            VerticalAlign::Bottom => box_h * 0.5 - vis_bot,
+        }
+    } else {
+        -vis_mid_y
     };
 
-    let mut cmds: Vec<crate::gpu::glyph_atlas::GlyphAtlasDrawCmd<'_>> = Vec::new();
+    struct AtlasPositionedSeg<'a> {
+        seg: &'a TextDocSegment<'a>,
+        span_tr: Affine,
+        sw: f64,
+        eff_scale: f32,
+        color: [f32; 4],
+        is_active: bool,
+    }
+
+    let mut positioned: Vec<AtlasPositionedSeg<'_>> = Vec::new();
     let mut cursor_y = y0;
     for line in &layout.lines {
         let line_x0 = match doc.align {
@@ -878,6 +911,18 @@ pub(crate) fn try_draw_text_doc_glyph_atlas(
 
             let sc = span_tr.as_coeffs();
             let eff_scale = ((sc[0].abs() + sc[3].abs()) * 0.5) as f32;
+            // Fallback otomatis ke vektor Vello jika teks raksasa (> 180px) atau mengandung Color Emoji
+            for run in &seg.runs {
+                if run.font_size * eff_scale > crate::gpu::glyph_atlas::MAX_ATLAS_FONT_SIZE {
+                    return Ok(false);
+                }
+                for g in &run.glyphs {
+                    if is_color_or_bitmap_glyph(&run.font_bytes, run.face_index, g.id) {
+                        return Ok(false);
+                    }
+                }
+            }
+
             let rgba = match &seg.span.fill {
                 Paint::Solid(c) => c.to_rgba8().unwrap_or(base_rgba),
                 _ => base_rgba,
@@ -889,26 +934,631 @@ pub(crate) fn try_draw_text_doc_glyph_atlas(
                 rgba[2] as f32 / 255.0,
                 (rgba[3] as f32 / 255.0) * span_op,
             ];
-            for run in &seg.runs {
-                let scaled_fs = run.font_size * eff_scale;
-                for g in &run.glyphs {
-                    let pt = span_tr * vello::kurbo::Point::new(g.x as f64, g.y as f64);
-                    cmds.push(crate::gpu::glyph_atlas::GlyphAtlasDrawCmd {
-                        font_bytes: run.font_bytes.as_slice(),
-                        face_index: run.face_index,
-                        glyph_id: g.id,
-                        font_size: scaled_fs,
-                        x: pt.x as f32,
-                        y: pt.y as f32,
-                        color,
-                    });
-                }
-            }
+            positioned.push(AtlasPositionedSeg {
+                seg,
+                span_tr,
+                sw,
+                eff_scale,
+                color,
+                is_active: seg.span.active_progress > 0.001,
+            });
             cursor_x += seg.width;
         }
         cursor_y += line.height;
     }
 
+    let mut cmds: Vec<crate::gpu::glyph_atlas::GlyphAtlasDrawCmd<'_>> = Vec::new();
+    // Z-ordered karaoke passes: inactive words first, active karaoke words on top
+    for pass_active in [false, true] {
+        for ps in &positioned {
+            if ps.is_active != pass_active {
+                continue;
+            }
+            for run in &ps.seg.runs {
+                let scaled_fs = run.font_size * ps.eff_scale;
+                for g in &run.glyphs {
+                    let pt = ps.span_tr * vello::kurbo::Point::new(g.x as f64, g.y as f64);
+                    cmds.push(crate::gpu::glyph_atlas::GlyphAtlasDrawCmd::Glyph {
+                        font_bytes: run.font_bytes.as_slice(),
+                        face_index: run.face_index,
+                        glyph_id: g.id,
+                        font_size: scaled_fs,
+                        normalized_coords: run.normalized_coords.as_slice(),
+                        x: pt.x as f32,
+                        y: pt.y as f32,
+                        color: ps.color,
+                    });
+                }
+            }
+            if ps.seg.span.underline || ps.seg.span.strikethrough {
+                let thick = (ps.seg.font_size as f64 * 0.07).max(1.5);
+                let base_y = ps.seg.font_size as f64 * 0.92;
+                if ps.seg.span.underline {
+                    let p0 = ps.span_tr * vello::kurbo::Point::new(0.0, base_y + thick);
+                    let p1 = ps.span_tr * vello::kurbo::Point::new(ps.sw, base_y + thick * 2.0);
+                    cmds.push(crate::gpu::glyph_atlas::GlyphAtlasDrawCmd::Rect {
+                        x0: p0.x as f32,
+                        y0: p0.y as f32,
+                        x1: p1.x as f32,
+                        y1: p1.y as f32,
+                        color: ps.color,
+                    });
+                }
+                if ps.seg.span.strikethrough {
+                    let sy = base_y - ps.seg.font_size as f64 * 0.32;
+                    let p0 = ps.span_tr * vello::kurbo::Point::new(0.0, sy);
+                    let p1 = ps.span_tr * vello::kurbo::Point::new(ps.sw, sy + thick);
+                    cmds.push(crate::gpu::glyph_atlas::GlyphAtlasDrawCmd::Rect {
+                        x0: p0.x as f32,
+                        y0: p0.y as f32,
+                        x1: p1.x as f32,
+                        y1: p1.y as f32,
+                        color: ps.color,
+                    });
+                }
+            }
+        }
+    }
+
     engine.gpu_accum_draw_glyph_atlas(out_w, out_h, &cmds)?;
     Ok(true)
+}
+
+fn sample_polyline_at(pts: &[(kurbo::Point, f64)], dist: f64) -> Option<(kurbo::Point, f64)> {
+    if pts.len() < 2 {
+        return None;
+    }
+    let total = pts.last()?.1;
+    if total <= 1e-4 {
+        return None;
+    }
+    let d = dist.clamp(0.0, total);
+    let idx = pts
+        .partition_point(|(_, acc)| *acc < d)
+        .clamp(1, pts.len() - 1);
+    let (p0, d0) = pts[idx - 1];
+    let (p1, d1) = pts[idx];
+    let seg_len = (d1 - d0).max(1e-6);
+    let t = ((d - d0) / seg_len).clamp(0.0, 1.0);
+    let pos = kurbo::Point::new(p0.x + (p1.x - p0.x) * t, p0.y + (p1.y - p0.y) * t);
+    let angle = (p1.y - p0.y).atan2(p1.x - p0.x);
+    Some((pos, angle))
+}
+
+pub(crate) struct TextPathGeometry {
+    pub samples: Vec<(kurbo::Point, f64)>,
+    pub total_len: f64,
+    pub closed: bool,
+    pub center: kurbo::Point,
+    pub size: kurbo::Size,
+}
+
+#[inline]
+fn effective_path_baseline_shift(
+    baseline_offset: f32,
+    align: TextPathAlign,
+    side: TextPathSide,
+    font_size: f32,
+) -> f64 {
+    let fs = font_size.max(8.0) as f64;
+    let align_shift = match align {
+        TextPathAlign::Baseline => 0.0,
+        TextPathAlign::Center => fs * 0.34,
+        TextPathAlign::Ascender => fs * 0.78,
+        TextPathAlign::Descender => -fs * 0.22,
+    };
+    let side_shift = match side {
+        TextPathSide::Outside => 0.0,
+        TextPathSide::Inside => fs * 0.82,
+    };
+    let signed_off = match side {
+        TextPathSide::Outside => -(baseline_offset as f64),
+        TextPathSide::Inside => baseline_offset as f64,
+    };
+    signed_off + align_shift + side_shift
+}
+
+/// Sumber kebenaran tunggal polyline arc-length + pusat & bounding box kurva `Text on Path`.
+/// Jika `target_size` diisi (mis. hasil resize gizmo `local_bounds`), kurva diskalakan dulu
+/// sebelum arc-length & tangen dihitung agar teks 1:1 dengan garis panduan viewport.
+pub(crate) fn build_text_path_geometry(
+    d: &str,
+    flip: bool,
+    target_size: Option<(f64, f64)>,
+) -> Option<TextPathGeometry> {
+    let bez = BezPath::from_svg(d).ok()?;
+    let mut raw_pts: Vec<kurbo::Point> = Vec::new();
+    let mut cur = kurbo::Point::ZERO;
+    let mut start_pt = kurbo::Point::ZERO;
+    kurbo::flatten(bez.elements().iter().copied(), 0.35, |el| match el {
+        kurbo::PathEl::MoveTo(p) => {
+            cur = p;
+            start_pt = p;
+            raw_pts.push(p);
+        }
+        kurbo::PathEl::LineTo(p) => {
+            if raw_pts.is_empty() {
+                raw_pts.push(cur);
+            }
+            cur = p;
+            raw_pts.push(p);
+        }
+        kurbo::PathEl::ClosePath => {
+            if cur.distance(start_pt) > 1e-3 {
+                raw_pts.push(start_pt);
+            }
+            cur = start_pt;
+        }
+        _ => {}
+    });
+    if raw_pts.len() < 2 {
+        return None;
+    }
+    let closed = raw_pts
+        .first()
+        .zip(raw_pts.last())
+        .is_some_and(|(a, b)| a.distance(*b) < 2.0);
+    if flip {
+        raw_pts.reverse();
+    }
+
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &p in &raw_pts {
+        if p.x < min_x { min_x = p.x; }
+        if p.x > max_x { max_x = p.x; }
+        if p.y < min_y { min_y = p.y; }
+        if p.y > max_y { max_y = p.y; }
+    }
+    if !min_x.is_finite() || !max_x.is_finite() {
+        return None;
+    }
+    let center = kurbo::Point::new((min_x + max_x) * 0.5, (min_y + max_y) * 0.5);
+    let raw_w = (max_x - min_x).max(24.0);
+    let raw_h = (max_y - min_y).max(24.0);
+
+    let size = if let Some((tw, th)) = target_size {
+        let tw = tw.max(24.0);
+        let th = th.max(24.0);
+        let sx = tw / raw_w;
+        let sy = th / raw_h;
+        if (sx - 1.0).abs() > 1e-4 || (sy - 1.0).abs() > 1e-4 {
+            for p in &mut raw_pts {
+                p.x = center.x + (p.x - center.x) * sx;
+                p.y = center.y + (p.y - center.y) * sy;
+            }
+        }
+        kurbo::Size::new(tw, th)
+    } else {
+        kurbo::Size::new(raw_w, raw_h)
+    };
+
+    let mut samples: Vec<(kurbo::Point, f64)> = Vec::with_capacity(raw_pts.len());
+    let mut acc = 0.0_f64;
+    samples.push((raw_pts[0], 0.0));
+    for w in raw_pts.windows(2) {
+        let step = w[0].distance(w[1]);
+        if step > 1e-4 {
+            acc += step;
+            samples.push((w[1], acc));
+        }
+    }
+    let total_len = acc;
+    if total_len < 1.0 || samples.len() < 2 {
+        return None;
+    }
+
+    Some(TextPathGeometry {
+        samples,
+        total_len,
+        closed,
+        center,
+        size,
+    })
+}
+
+/// Mengambil titik polyline kurva `Text on Path` dalam ruang lokal Top-Left `[0..w, 0..h]`
+/// yang 1:1 dengan `RenderItem.local_bounds` untuk ditampilkan sebagai garis panduan di viewport.
+pub fn sample_text_path_local_points(d: &str, flip: bool) -> Option<(Vec<rona_core::Vec2>, bool, rona_core::Vec2)> {
+    let geom = build_text_path_geometry(d, flip, None)?;
+    let half_w = geom.size.width * 0.5;
+    let half_h = geom.size.height * 0.5;
+    let stride = (geom.samples.len() / 128).max(1);
+    let mut pts = Vec::with_capacity(geom.samples.len() / stride + 2);
+    for (idx, &(p, _)) in geom.samples.iter().enumerate() {
+        if idx % stride == 0 || idx + 1 == geom.samples.len() {
+            pts.push(rona_core::Vec2::new(
+                (p.x - geom.center.x + half_w) as f32,
+                (p.y - geom.center.y + half_h) as f32,
+            ));
+        }
+    }
+    Some((
+        pts,
+        geom.closed,
+        rona_core::Vec2::new(geom.size.width as f32, geom.size.height as f32),
+    ))
+}
+
+/// Pen yang mengekstrak outline vektor glyph `skrifa` langsung ke `kurbo::BezPath`.
+struct KurboOutlinePen {
+    path: BezPath,
+    ox: f64,
+    oy: f64,
+}
+
+impl skrifa::outline::OutlinePen for KurboOutlinePen {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.path.move_to((self.ox + x as f64, self.oy - y as f64));
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.path.line_to((self.ox + x as f64, self.oy - y as f64));
+    }
+    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+        self.path.quad_to(
+            (self.ox + cx0 as f64, self.oy - cy0 as f64),
+            (self.ox + x as f64, self.oy - y as f64),
+        );
+    }
+    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        self.path.curve_to(
+            (self.ox + cx0 as f64, self.oy - cy0 as f64),
+            (self.ox + cx1 as f64, self.oy - cy1 as f64),
+            (self.ox + x as f64, self.oy - y as f64),
+        );
+    }
+    fn close(&mut self) {
+        self.path.close_path();
+    }
+}
+
+fn extract_glyph_bezpath(
+    font_bytes: &[u8],
+    face_index: u32,
+    glyph_id: u32,
+    font_size: f32,
+    norm_coords: &[i16],
+    ox: f64,
+    oy: f64,
+) -> Option<BezPath> {
+    use skrifa::instance::{LocationRef, NormalizedCoord, Size};
+    use skrifa::outline::DrawSettings;
+    use skrifa::{FontRef, GlyphId, MetadataProvider};
+
+    let font_ref = FontRef::from_index(font_bytes, face_index).ok()?;
+    let outlines = font_ref.outline_glyphs();
+    let outline = outlines.get(GlyphId::new(glyph_id))?;
+    let coords: Vec<NormalizedCoord> = norm_coords
+        .iter()
+        .map(|&c| NormalizedCoord::from_bits(c))
+        .collect();
+    let settings = DrawSettings::unhinted(Size::new(font_size), LocationRef::new(&coords));
+    let mut pen = KurboOutlinePen {
+        path: BezPath::new(),
+        ox,
+        oy,
+    };
+    outline.draw(settings, &mut pen).ok()?;
+    if pen.path.elements().is_empty() {
+        None
+    } else {
+        Some(pen.path)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_on_path_into_scene(
+    scene: &mut vello::Scene,
+    tr: Affine,
+    item: &RenderItem,
+    doc: &ResolvedTextDoc,
+    path_spec: &ResolvedTextPath,
+    fonts: &mut FontRegistry,
+    cache: &mut VectorCache,
+    item_opacity: f32,
+) {
+    let target_sz = unwarped_item_size(item);
+    let Some(geom) = build_text_path_geometry(&path_spec.d, path_spec.flip, Some(target_sz)) else {
+        return;
+    };
+    let samples = &geom.samples;
+    let total_len = geom.total_len;
+    let closed = geom.closed;
+    let center = geom.center;
+    let bounds = Rect::new(
+        -geom.size.width * 0.5,
+        -geom.size.height * 0.5,
+        geom.size.width * 0.5,
+        geom.size.height * 0.5,
+    );
+
+    let mut flat_doc = doc.clone();
+    flat_doc.max_width = None;
+    flat_doc.max_height = None;
+    let layout = layout_text_doc_lines(&flat_doc, fonts);
+    let total_text_w: f64 = layout
+        .lines
+        .iter()
+        .flat_map(|l| l.segments.iter())
+        .map(|s| s.width)
+        .sum();
+    if total_text_w <= 0.1 {
+        return;
+    }
+
+    let total_glyphs: usize = layout
+        .lines
+        .iter()
+        .flat_map(|l| l.segments.iter())
+        .flat_map(|s| s.runs.iter())
+        .map(|r| r.glyphs.len())
+        .sum();
+
+    let extra_per_glyph = if path_spec.fit_to_path && total_glyphs > 1 {
+        ((total_len - total_text_w) / (total_glyphs - 1) as f64).max(0.0)
+    } else {
+        0.0
+    };
+    let eff_text_w = total_text_w + extra_per_glyph * total_glyphs.saturating_sub(1) as f64;
+
+    let align_offset = if path_spec.fit_to_path {
+        0.0
+    } else {
+        match doc.align {
+            TextAlign::Center => ((total_len - eff_text_w) * 0.5).max(0.0),
+            TextAlign::Right => (total_len - eff_text_w).max(0.0),
+            _ => 0.0,
+        }
+    };
+    let start_dist = path_spec.start_offset as f64 * total_len + align_offset;
+    let base_shift = effective_path_baseline_shift(
+        path_spec.baseline_offset,
+        path_spec.align,
+        path_spec.side,
+        doc.font_size,
+    );
+
+    let mut cursor_x = 0.0_f64;
+    let mut glyph_idx_global = 0usize;
+    for line in &layout.lines {
+        for seg in &line.segments {
+            let eff_opacity = (seg.span.opacity * item_opacity).clamp(0.0, 1.0);
+            let is_gradient = !matches!(seg.span.fill, Paint::Solid(_));
+            let solid_color = match &seg.span.fill {
+                Paint::Solid(c) => c
+                    .to_rgba8()
+                    .map(|[r, g, b, a]| {
+                        let af = (a as f32 / 255.0) * eff_opacity;
+                        Color::from_rgba8(r, g, b, (af * 255.0).round() as u8)
+                    })
+                    .unwrap_or(Color::WHITE),
+                _ => Color::WHITE,
+            };
+            let stroke_spec = seg
+                .span
+                .stroke
+                .as_ref()
+                .or(doc.stroke.as_ref())
+                .filter(|st| st.width > 0.01);
+
+            for run in &seg.runs {
+                let blob = cache.cached_font_blob(&run.font_bytes);
+                let font = FontData::new(blob, run.face_index);
+                let gcount = run.glyphs.len();
+                for (gi, g) in run.glyphs.iter().enumerate() {
+                    let next_x = if gi + 1 < gcount {
+                        run.glyphs[gi + 1].x as f64
+                    } else {
+                        seg.width.max(g.x as f64 + run.font_size as f64 * 0.45)
+                    };
+                    let half_adv = ((next_x - g.x as f64).max(0.0) * 0.5).min(run.font_size as f64);
+                    let mut dist = start_dist
+                        + cursor_x
+                        + g.x as f64
+                        + half_adv
+                        + extra_per_glyph * glyph_idx_global as f64;
+                    glyph_idx_global += 1;
+
+                    if closed {
+                        dist = dist.rem_euclid(total_len);
+                    } else if dist < 0.0 || dist > total_len {
+                        continue;
+                    }
+                    let Some((pos, angle)) = sample_polyline_at(samples, dist) else {
+                        continue;
+                    };
+
+                    let orient = match path_spec.effect {
+                        TextPathEffect::Rainbow => Affine::rotate(angle),
+                        TextPathEffect::StairStep => Affine::IDENTITY,
+                        TextPathEffect::Skew => {
+                            let tan_a = angle.tan().clamp(-1.4, 1.4);
+                            Affine::new([1.0, tan_a, 0.0, 1.0, 0.0, 0.0])
+                        }
+                    };
+                    let local_glyph_aff = Affine::translate((pos.x - center.x, pos.y - center.y))
+                        * orient
+                        * Affine::translate((-half_adv, base_shift));
+                    let glyph_tr = tr * local_glyph_aff;
+
+                    // Drop shadow per glyph (node.style.shadows)
+                    for sh in &item.style.shadows {
+                        if sh.inset {
+                            continue;
+                        }
+                        if let Some([r, g_c, b, a]) = sh.color.to_rgba8() {
+                            let sh_col = Color::from_rgba8(
+                                r,
+                                g_c,
+                                b,
+                                ((a as f32 / 255.0) * eff_opacity * 255.0).round() as u8,
+                            );
+                            let sh_tr = tr
+                                * Affine::translate((sh.offset.x as f64, sh.offset.y as f64))
+                                * local_glyph_aff;
+                            let single = std::iter::once(vello::Glyph { id: g.id, x: 0.0, y: 0.0 });
+                            scene
+                                .draw_glyphs(&font)
+                                .font_size(run.font_size)
+                                .normalized_coords(&run.normalized_coords)
+                                .brush(sh_col)
+                                .transform(sh_tr)
+                                .draw(Fill::NonZero, single);
+                        }
+                    }
+
+                    if is_gradient {
+                        if let Some(mut gpath) = extract_glyph_bezpath(
+                            &run.font_bytes,
+                            run.face_index,
+                            g.id,
+                            run.font_size,
+                            &run.normalized_coords,
+                            0.0,
+                            0.0,
+                        ) {
+                            gpath.apply_affine(local_glyph_aff);
+                            if let Some(st) = stroke_spec {
+                                draw_stroke(scene, st, tr, &gpath, bounds, eff_opacity);
+                            }
+                            draw_paint_fill(scene, &seg.span.fill, Fill::NonZero, tr, &gpath, bounds, eff_opacity);
+                            continue;
+                        }
+                    }
+
+                    let single = std::iter::once(vello::Glyph { id: g.id, x: 0.0, y: 0.0 });
+                    if let Some(st) = stroke_spec {
+                        let st_color = match &st.paint {
+                            Paint::Solid(c) => c
+                                .to_rgba8()
+                                .map(|[r, g_c, b, a]| Color::from_rgba8(r, g_c, b, a))
+                                .unwrap_or(Color::BLACK),
+                            _ => Color::BLACK,
+                        };
+                        let vello_stroke = Stroke::new(st.width as f64);
+                        scene
+                            .draw_glyphs(&font)
+                            .font_size(run.font_size)
+                            .normalized_coords(&run.normalized_coords)
+                            .brush(st_color)
+                            .transform(glyph_tr)
+                            .draw(&vello_stroke, single.clone());
+                    }
+                    scene
+                        .draw_glyphs(&font)
+                        .font_size(run.font_size)
+                        .normalized_coords(&run.normalized_coords)
+                        .brush(solid_color)
+                        .transform(glyph_tr)
+                        .draw(Fill::NonZero, single);
+                }
+            }
+            cursor_x += seg.width;
+        }
+    }
+}
+
+/// Merender `TextDoc` dengan distorsi vektor sejati (`Style.warp: ResolvedWarpMesh`)
+/// melalui ekstraksi outline `skrifa` → `warp_bezpath` → Vello (tajam di semua zoom).
+#[allow(clippy::too_many_arguments)]
+fn draw_warped_text_doc_into_scene(
+    scene: &mut vello::Scene,
+    tr: Affine,
+    item: &RenderItem,
+    doc: &ResolvedTextDoc,
+    warp: &ResolvedWarpMesh,
+    fonts: &mut FontRegistry,
+    item_opacity: f32,
+) {
+    let layout = layout_text_doc_lines(doc, fonts);
+    if !layout.lines.iter().any(|l| !l.segments.is_empty()) {
+        return;
+    }
+    let (vis_top, vis_bot, _) = compute_text_doc_visual_metrics(&layout);
+    let vis_h = (vis_bot - vis_top).max(1.0);
+    let vis_mid_y = (vis_top + vis_bot) * 0.5;
+    let mw = if doc.align != TextAlign::Center {
+        doc.max_width
+            .filter(|&w| w > 1.0)
+            .map(|w| (w as f64).max(layout.max_line_w))
+            .unwrap_or(layout.max_line_w.max(1.0))
+    } else {
+        layout.max_line_w.max(1.0)
+    };
+    let x0 = -mw * 0.5;
+    let y0 = if let Some(mh) = doc.max_height.filter(|&h| h > 1.0) {
+        let box_h = (mh as f64).max(vis_h);
+        match doc.vertical_align {
+            VerticalAlign::Top => -box_h * 0.5 - vis_top,
+            VerticalAlign::Middle => -vis_mid_y,
+            VerticalAlign::Bottom => box_h * 0.5 - vis_bot,
+        }
+    } else {
+        -vis_mid_y
+    };
+    let (uw, uh) = unwarped_item_size(item);
+    let bounds = Rect::new(-uw * 0.5, -uh * 0.5, uw * 0.5, uh * 0.5);
+
+    let mut cur_y = 0.0_f64;
+    for line in &layout.lines {
+        let lw = line.width.max(1.0);
+        let mut cur_x = match doc.align {
+            TextAlign::Left | TextAlign::Justify => x0,
+            TextAlign::Center => x0 + (mw - lw) * 0.5,
+            TextAlign::Right => x0 + (mw - lw),
+        };
+        for seg in &line.segments {
+            let baseline_off = ((line.max_font_size - seg.font_size) as f64) * 0.80;
+            let eff_opacity = (seg.span.opacity * item_opacity).clamp(0.0, 1.0);
+            let stroke_spec = seg
+                .span
+                .stroke
+                .as_ref()
+                .or(doc.stroke.as_ref())
+                .filter(|st| st.width > 0.01);
+
+            let mut seg_path = BezPath::new();
+            for run in &seg.runs {
+                for g in &run.glyphs {
+                    if let Some(gp) = extract_glyph_bezpath(
+                        &run.font_bytes,
+                        run.face_index,
+                        g.id,
+                        run.font_size,
+                        &run.normalized_coords,
+                        cur_x + seg.span.offset.x as f64 + g.x as f64,
+                        y0 + cur_y + baseline_off + seg.span.offset.y as f64 + g.y as f64,
+                    ) {
+                        seg_path.extend(gp.elements().iter().copied());
+                    }
+                }
+            }
+            if !seg_path.elements().is_empty() {
+                let warped = warp_bezpath(&seg_path, bounds, warp);
+                for sh in &item.style.shadows {
+                    if sh.inset {
+                        continue;
+                    }
+                    if let Some([r, g_c, b, a]) = sh.color.to_rgba8() {
+                        let sh_col = Color::from_rgba8(
+                            r,
+                            g_c,
+                            b,
+                            ((a as f32 / 255.0) * eff_opacity * 255.0).round() as u8,
+                        );
+                        let sh_tr = tr * Affine::translate((sh.offset.x as f64, sh.offset.y as f64));
+                        scene.fill(Fill::NonZero, sh_tr, sh_col, None, &warped);
+                    }
+                }
+                if let Some(st) = stroke_spec {
+                    draw_stroke(scene, st, tr, &warped, bounds, eff_opacity);
+                }
+                draw_paint_fill(scene, &seg.span.fill, Fill::NonZero, tr, &warped, bounds, eff_opacity);
+            }
+            cur_x += seg.width;
+        }
+        cur_y += line.height;
+    }
 }

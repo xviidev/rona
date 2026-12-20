@@ -229,8 +229,6 @@ pub enum TextTransform {
     Lowercase,
     TitleCase,
     Capitalize,
-    SentenceCase,
-    ToggleCase,
 }
 
 impl TextTransform {
@@ -259,36 +257,93 @@ impl TextTransform {
                 }
                 out
             }
-            Self::SentenceCase => {
-                let mut out = String::with_capacity(text.len());
-                let mut start_sentence = true;
-                for ch in text.chars() {
-                    if start_sentence && ch.is_alphabetic() {
-                        for up in ch.to_uppercase() {
-                            out.push(up);
-                        }
-                        start_sentence = false;
-                    } else {
-                        for lo in ch.to_lowercase() {
-                            out.push(lo);
-                        }
-                        if matches!(ch, '.' | '!' | '?') {
-                            start_sentence = true;
-                        }
-                    }
-                }
-                out
-            }
-            Self::ToggleCase => text
-                .chars()
-                .flat_map(|ch| {
-                    if ch.is_uppercase() {
-                        ch.to_lowercase().collect::<Vec<_>>()
-                    } else {
-                        ch.to_uppercase().collect::<Vec<_>>()
-                    }
-                })
-                .collect(),
+
+        }
+    }
+}
+
+/// Perataan vertikal huruf terhadap garis kurva pada `Text on Path`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextPathAlign {
+    /// Garis dasar huruf menempel tepat di kurva (default).
+    #[default]
+    Baseline,
+    /// Bagian tengah vertikal huruf (cap-height/2) berada tepat di kurva.
+    Center,
+    /// Puncak huruf (*ascender*) menempel di kurva (teks menggantung di sisi dalam).
+    Ascender,
+    /// Ujung bawah huruf (*descender*) menempel di kurva (teks bertumpu di sisi luar).
+    Descender,
+}
+
+/// Sisi kurva tempat huruf ditempatkan pada `Text on Path`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextPathSide {
+    /// Sisi luar / atas kurva searah normal standar.
+    #[default]
+    Outside,
+    /// Sisi dalam / bawah kurva (membalik sisi normal tanpa mengubah arah lintasan kecuali `flip`).
+    Inside,
+}
+
+/// Mode orientasi huruf sepanjang kurva (`Type on a Path Effect`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextPathEffect {
+    /// Huruf berputar mengikuti tangen kurva (default).
+    #[default]
+    Rainbow,
+    /// Huruf tetap tegak `0°`, hanya posisinya naik-turun mengikuti kurva.
+    StairStep,
+    /// Huruf miring (*skew*) mengikuti kemiringan kurva sambil mempertahankan sumbu vertikal.
+    Skew,
+}
+
+/// Primitif penempatan teks di atas kurva SVG (`Text on Path`).
+///
+/// Seluruh bentuk populer (lingkaran, busur, gelombang, spiral) dihasilkan sebagai
+/// path SVG `d` oleh preset `rona-base` tanpa mengunci enum di `rona-core`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TextPathSpec {
+    /// Kurva path SVG (`M ... C ...` / `A ...`) dalam koordinat lokal node.
+    pub d: String,
+    /// Offset awal sepanjang kurva dalam fraksi `0.0..=1.0` (dapat diikat / dianimasikan).
+    #[serde(default)]
+    pub start_offset: Bindable<f32>,
+    /// Pergeseran halus tegak lurus kurva dalam piksel (dapat diikat / dianimasikan).
+    #[serde(default)]
+    pub baseline_offset: Bindable<f32>,
+    /// Perataan vertikal huruf terhadap garis kurva (`baseline`, `center`, `ascender`, `descender`).
+    #[serde(default)]
+    pub align: TextPathAlign,
+    /// Sisi kurva (`outside` vs `inside`).
+    #[serde(default)]
+    pub side: TextPathSide,
+    /// Mode orientasi huruf (`rainbow`, `stair_step`, `skew`).
+    #[serde(default)]
+    pub effect: TextPathEffect,
+    /// Jika `true`, jarak antar-huruf direntangkan merata untuk memenuhi panjang kurva.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fit_to_path: bool,
+    /// Membalik arah lintasan pembacaan sepanjang kurva.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub flip: bool,
+}
+
+impl Default for TextPathSpec {
+    fn default() -> Self {
+        Self {
+            d: String::new(),
+            start_offset: Bindable::Static(0.0),
+            baseline_offset: Bindable::Static(0.0),
+            align: TextPathAlign::Baseline,
+            side: TextPathSide::Outside,
+            effect: TextPathEffect::Rainbow,
+            fit_to_path: false,
+            flip: false,
         }
     }
 }
@@ -322,6 +377,8 @@ pub struct TextDoc {
     pub text_transform: TextTransform,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<TextBackground>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<TextPathSpec>,
 }
 
 fn default_font_family() -> String {
@@ -355,6 +412,7 @@ impl Default for TextDoc {
             overflow: TextOverflow::default(),
             text_transform: TextTransform::default(),
             background: None,
+            path: None,
         }
     }
 }
@@ -538,6 +596,86 @@ pub enum ShapeGeometry {
         #[serde(default)]
         fill_rule: FillRule,
     },
+}
+
+impl ShapeGeometry {
+    /// Konversi geometri `ShapeGeometry` menjadi string path SVG (`d`) di ruang lokal
+    /// `0..width × 0..height` sehingga bentuk apa pun di scene dapat langsung dipakai
+    /// sebagai kurva `TextPathSpec` atau ekspor vektor.
+    pub fn to_svg_path(&self, width: f32, height: f32, corner_radius: f32) -> String {
+        let w = width.max(2.0);
+        let h = height.max(2.0);
+        match self {
+            Self::Rect => {
+                let r = corner_radius.clamp(0.0, (w * 0.5).min(h * 0.5));
+                if r > 0.5 {
+                    format!(
+                        "M {r:.2} 0 L {wr:.2} 0 A {r:.2} {r:.2} 0 0 1 {w:.2} {r:.2} L {w:.2} {hr:.2} A {r:.2} {r:.2} 0 0 1 {wr:.2} {h:.2} L {r:.2} {h:.2} A {r:.2} {r:.2} 0 0 1 0 {hr:.2} L 0 {r:.2} A {r:.2} {r:.2} 0 0 1 {r:.2} 0 Z",
+                        r = r,
+                        w = w,
+                        h = h,
+                        wr = w - r,
+                        hr = h - r,
+                    )
+                } else {
+                    format!("M 0 0 L {w:.2} 0 L {w:.2} {h:.2} L 0 {h:.2} Z")
+                }
+            }
+            Self::Ellipse => {
+                let rx = (w * 0.5).max(1.0);
+                let ry = (h * 0.5).max(1.0);
+                format!(
+                    "M {rx:.2} 0 A {rx:.2} {ry:.2} 0 1 1 {rx:.2} {h:.2} A {rx:.2} {ry:.2} 0 1 1 {rx:.2} 0 Z"
+                )
+            }
+            Self::Polygon {
+                sides,
+                inner_radius,
+                ..
+            } => {
+                let n = (*sides).max(3) as usize;
+                let cx = w * 0.5;
+                let cy = h * 0.5;
+                let rx = cx.max(1.0);
+                let ry = cy.max(1.0);
+                let mut out = String::new();
+                if let Some(ir) = inner_radius {
+                    let ir = ir.clamp(0.05, 0.99);
+                    let total = n * 2;
+                    for i in 0..total {
+                        let angle = -std::f32::consts::FRAC_PI_2
+                            + (i as f32) * std::f32::consts::TAU / (total as f32);
+                        let scale = if i % 2 == 0 { 1.0 } else { ir };
+                        let px = cx + rx * scale * angle.cos();
+                        let py = cy + ry * scale * angle.sin();
+                        if i == 0 {
+                            out.push_str(&format!("M {px:.2} {py:.2}"));
+                        } else {
+                            out.push_str(&format!(" L {px:.2} {py:.2}"));
+                        }
+                    }
+                } else {
+                    for i in 0..n {
+                        let angle = -std::f32::consts::FRAC_PI_2
+                            + (i as f32) * std::f32::consts::TAU / (n as f32);
+                        let px = cx + rx * angle.cos();
+                        let py = cy + ry * angle.sin();
+                        if i == 0 {
+                            out.push_str(&format!("M {px:.2} {py:.2}"));
+                        } else {
+                            out.push_str(&format!(" L {px:.2} {py:.2}"));
+                        }
+                    }
+                }
+                out.push_str(" Z");
+                out
+            }
+            Self::Line { from, to } => {
+                format!("M {:.2} {:.2} L {:.2} {:.2}", from.x, from.y, to.x, to.y)
+            }
+            Self::Path { d, .. } => d.fallback().trim().to_string(),
+        }
+    }
 }
 
 fn default_one() -> f32 {

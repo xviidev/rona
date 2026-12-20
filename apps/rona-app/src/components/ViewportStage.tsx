@@ -13,15 +13,21 @@ export const KEYMAP = {
   zoomWheel: (ev: { ctrlKey: boolean; metaKey: boolean }) => !!ev.ctrlKey || !!ev.metaKey,
 };
 
-const GUIDE_COLOR: Record<string, string> = {
-  scene_center: "#d946ef",
-  scene_edge: "#38bdf8",
-  safe_area: "#f59e0b",
-  object_edge: "#f43f5e",
-  object_center: "#a855f7",
-  equal_spacing: "#06b6d4",
-  angle_snap: "#f59e0b",
-  grid: "#52525b",
+interface GuideStyle {
+  stroke: string;
+  dash?: string;
+  halo?: boolean;
+}
+
+const GUIDE_STYLE: Record<string, GuideStyle> = {
+  scene_center: { stroke: "rgba(250,250,250,0.92)", halo: true },
+  object_center: { stroke: "rgba(250,250,250,0.92)", halo: true },
+  angle_snap: { stroke: "rgba(250,250,250,0.92)", halo: true },
+  scene_edge: { stroke: "rgba(228,228,231,0.82)", dash: "4 3", halo: true },
+  object_edge: { stroke: "rgba(228,228,231,0.82)", dash: "4 3", halo: true },
+  equal_spacing: { stroke: "rgba(228,228,231,0.85)", dash: "2 2", halo: true },
+  safe_area: { stroke: "rgba(161,161,170,0.55)", dash: "6 4", halo: false },
+  grid: { stroke: "rgba(113,113,122,0.32)", halo: false },
 };
 
 function getModifiers(ev: { shiftKey: boolean; altKey: boolean; ctrlKey: boolean; metaKey: boolean }): Modifiers {
@@ -39,6 +45,7 @@ function cornersPoints(box: OverlayBox): string {
 
 interface ViewportStageProps {
   state: StudioState | null;
+  nativeGpu?: boolean;
   statusText: string;
   keymap?: KeymapConfig;
   onState: (next: StudioState) => void;
@@ -53,9 +60,10 @@ function keyActive(ev: { shiftKey: boolean; altKey: boolean; ctrlKey: boolean; m
   return false;
 }
 
-export function ViewportStage({ state, statusText, keymap, onInput }: ViewportStageProps) {
+export function ViewportStage({ state, nativeGpu = false, statusText, keymap, onInput }: ViewportStageProps) {
   const containerRef = useRef<HTMLElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const isDraggingRef = useRef(false);
   const pendingOverlayRef = useRef<OverlayFrame | null>(null);
   const renderInFlightRef = useRef(false);
   const renderQueuedRef = useRef(false);
@@ -118,10 +126,20 @@ export function ViewportStage({ state, statusText, keymap, onInput }: ViewportSt
   const lastFrameRef = useRef<{ w: number; h: number; bitmap: ImageBitmap } | null>(null);
   const renderedScaleRef = useRef(1);
   const queuedScaleRef = useRef<number | null>(null);
+  const queuedForceRef = useRef(false);
+  const nativeGpuRef = useRef(nativeGpu);
+  nativeGpuRef.current = nativeGpu;
+  const hasPresentedNativeRef = useRef(false);
   const zoomSettleTimerRef = useRef<number | null>(null);
 
   const computeTargetScale = useCallback((st: StudioState | null): number => {
-    if (!st || st.clock.is_playing) return 1;
+    if (!st) return 1;
+    const maxEdge = Math.max(st.scene.width || 1, st.scene.height || 1);
+    // Saat playback atau drag/resize aktif, batasi sisi terpanjang preview ke 720px (seperti preview_dims_for_canvas egui)
+    // agar GPU readback + IPC + createImageBitmap ~7x lebih cepat dan elemen menempel erat ke gizmo.
+    if (st.clock.is_playing || isDraggingRef.current) {
+      return Math.max(0.25, Math.min(1, 720 / maxEdge));
+    }
     const dpr = window.devicePixelRatio || 1;
     const effective = st.camera.zoom * dpr;
     if (effective <= 1.15) return 1;
@@ -162,21 +180,35 @@ export function ViewportStage({ state, statusText, keymap, onInput }: ViewportSt
     }
   }, []);
 
-  const requestRender = useCallback(async (scale?: number) => {
+  const requestRender = useCallback(async (scale?: number, force = false) => {
     if (!ronaBridge.isAvailable()) return;
     const targetScale = scale ?? computeTargetScale(stateRef.current);
     if (renderInFlightRef.current) {
       renderQueuedRef.current = true;
       queuedScaleRef.current = targetScale;
+      queuedForceRef.current = queuedForceRef.current || force;
       return;
     }
     renderInFlightRef.current = true;
     try {
+      if (nativeGpuRef.current) {
+        const presented = await ronaBridge.presentNativeFrame(targetScale, force);
+        if (presented) {
+          hasPresentedNativeRef.current = true;
+          if (force || stateRef.current?.needs_render) {
+            renderedScaleRef.current = targetScale;
+          }
+          pendingOverlayRef.current = null;
+          return;
+        }
+      }
       const buf = await ronaBridge.renderFrame(targetScale);
+      if (buf.byteLength < 8) return;
       const view = new DataView(buf);
-      const w = view.getUint32(0, true);
-      const h = view.getUint32(4, true);
-      const rgba = new Uint8ClampedArray(buf, 8);
+      const payloadBytes = buf.byteLength - 8;
+      const w = view.getUint32(payloadBytes, true);
+      const h = view.getUint32(payloadBytes + 4, true);
+      const rgba = new Uint8ClampedArray(buf, 0, payloadBytes);
       const imgData = new ImageData(rgba, w, h);
       const bmp = await createImageBitmap(imgData);
       lastFrameRef.current?.bitmap.close();
@@ -191,20 +223,30 @@ export function ViewportStage({ state, statusText, keymap, onInput }: ViewportSt
       if (renderQueuedRef.current) {
         renderQueuedRef.current = false;
         const nextScale = queuedScaleRef.current ?? computeTargetScale(stateRef.current);
+        const nextForce = queuedForceRef.current;
         queuedScaleRef.current = null;
-        void requestRender(nextScale);
+        queuedForceRef.current = false;
+        void requestRender(nextScale, nextForce);
       }
     }
   }, [computeTargetScale, drawStage]);
 
   useEffect(() => {
-    drawStage();
-    if (!state) return;
-    if (state.needs_render || !lastFrameRef.current) {
-      pendingOverlayRef.current = state.overlay;
-      void requestRender(computeTargetScale(state));
+    if (!nativeGpu) {
+      drawStage();
     }
-  }, [state, computeTargetScale, drawStage, requestRender]);
+    if (!state) return;
+    if (nativeGpu) {
+      const mustRerender = state.needs_render || !hasPresentedNativeRef.current;
+      if (mustRerender) {
+        pendingOverlayRef.current = state.overlay;
+      }
+      void requestRender(computeTargetScale(state), mustRerender);
+    } else if (state.needs_render || !lastFrameRef.current) {
+      pendingOverlayRef.current = state.overlay;
+      void requestRender(computeTargetScale(state), true);
+    }
+  }, [state, nativeGpu, computeTargetScale, drawStage, requestRender]);
 
   // Saat zoom berhenti (idle 180ms), render ulang preview versi resolusi tinggi (1.5x–3x) agar vektor & teks tajam
   useEffect(() => {
@@ -214,14 +256,15 @@ export function ViewportStage({ state, statusText, keymap, onInput }: ViewportSt
       window.clearTimeout(zoomSettleTimerRef.current);
       zoomSettleTimerRef.current = null;
     }
-    if (desired !== renderedScaleRef.current && lastFrameRef.current) {
+    const hasFrame = nativeGpu ? hasPresentedNativeRef.current : Boolean(lastFrameRef.current);
+    if (desired !== renderedScaleRef.current && hasFrame) {
       zoomSettleTimerRef.current = window.setTimeout(() => {
         zoomSettleTimerRef.current = null;
         const latest = stateRef.current;
         if (!latest || latest.clock.is_playing) return;
         const nextScale = computeTargetScale(latest);
         if (nextScale !== renderedScaleRef.current) {
-          void requestRender(nextScale);
+          void requestRender(nextScale, true);
         }
       }, 180);
     }
@@ -231,19 +274,37 @@ export function ViewportStage({ state, statusText, keymap, onInput }: ViewportSt
         zoomSettleTimerRef.current = null;
       }
     };
-  }, [state?.camera.zoom, state?.clock.is_playing, computeTargetScale, requestRender]);
+  }, [state?.camera.zoom, state?.clock.is_playing, nativeGpu, computeTargetScale, requestRender]);
 
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
-    const ro = new ResizeObserver(() => {
+    const syncLayout = () => {
       const w = Math.max(1, Math.round(el.clientWidth));
       const h = Math.max(1, Math.round(el.clientHeight));
-      enqueueRef.current({ type: "resize", width: w, height: h, scale_factor: window.devicePixelRatio || 1 });
-    });
+      const dpr = window.devicePixelRatio || 1;
+      enqueueRef.current({ type: "resize", width: w, height: h, scale_factor: dpr });
+      if (nativeGpuRef.current && ronaBridge.isAvailable()) {
+        const rect = el.getBoundingClientRect();
+        void ronaBridge
+          .setViewportSurfaceLayout(rect.left, rect.top, rect.width, rect.height, dpr, true)
+          .catch(() => {});
+      }
+    };
+    syncLayout();
+    const ro = new ResizeObserver(syncLayout);
     ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
+    window.addEventListener("resize", syncLayout);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", syncLayout);
+      if (nativeGpuRef.current && ronaBridge.isAvailable()) {
+        void ronaBridge
+          .setViewportSurfaceLayout(0, 0, 0, 0, window.devicePixelRatio || 1, false)
+          .catch(() => {});
+      }
+    };
+  }, [nativeGpu]);
 
   // Native non-passive wheel listener masuk ke antrean terpadu agar scroll kencang di Windows/WebView2 stabil
   useEffect(() => {
@@ -278,6 +339,7 @@ export function ViewportStage({ state, statusText, keymap, onInput }: ViewportSt
   };
 
   const overlay = state?.overlay;
+  const activeCursor = overlay?.cursor ?? "default";
   const cursorMap: Record<string, string> = {
     default: "default",
     pointer: "pointer",
@@ -294,9 +356,10 @@ export function ViewportStage({ state, statusText, keymap, onInput }: ViewportSt
   return (
     <section
       ref={containerRef}
-      style={{ cursor: cursorMap[overlay?.cursor ?? "default"] ?? "default" }}
-      className="relative h-full w-full overflow-hidden bg-[radial-gradient(#27272a_1px,transparent_1px)] [background-size:16px_16px] bg-zinc-950"
+      style={{ cursor: cursorMap[activeCursor] ?? "default" }}
+      className={`relative h-full w-full overflow-hidden ${nativeGpu ? "bg-transparent" : "bg-[radial-gradient(#27272a_1px,transparent_1px)] [background-size:16px_16px] bg-zinc-950"}`}
       onPointerDown={(ev) => {
+        isDraggingRef.current = true;
         ev.currentTarget.setPointerCapture(ev.pointerId);
         enqueueInput({
           type: "pointer_down",
@@ -327,6 +390,7 @@ export function ViewportStage({ state, statusText, keymap, onInput }: ViewportSt
         });
       }}
       onPointerUp={(ev) => {
+        isDraggingRef.current = false;
         if (ev.currentTarget.hasPointerCapture(ev.pointerId)) {
           ev.currentTarget.releasePointerCapture(ev.pointerId);
         }
@@ -342,9 +406,16 @@ export function ViewportStage({ state, statusText, keymap, onInput }: ViewportSt
               }
             : getModifiers(ev),
         });
+        // Setelah drag selesai, render ulang di resolusi tajam penuh
+        const latest = stateRef.current;
+        if (latest && !latest.clock.is_playing) {
+          void requestRender(computeTargetScale(latest), true);
+        }
       }}
     >
-      <canvas ref={canvasRef} className="pointer-events-none absolute inset-0 h-full w-full" />
+      {!nativeGpu && (
+        <canvas ref={canvasRef} className="pointer-events-none absolute inset-0 h-full w-full" />
+      )}
 
       {overlay && (
         <svg className="pointer-events-none absolute inset-0 h-full w-full" xmlns="http://www.w3.org/2000/svg">
@@ -386,19 +457,33 @@ export function ViewportStage({ state, statusText, keymap, onInput }: ViewportSt
             />
           ))}
 
-          {/* Smart guides & angle snap guide */}
-          {overlay.guides.map((g, i) => (
-            <line
-              key={i}
-              x1={g.from.x}
-              y1={g.from.y}
-              x2={g.to.x}
-              y2={g.to.y}
-              stroke={GUIDE_COLOR[g.kind] ?? "#f43f5e"}
-              strokeWidth={1}
-              strokeDasharray={g.kind === "safe_area" ? "5 4" : undefined}
-            />
-          ))}
+          {/* Smart guides & angle snap guide (monochrome shadcn style) */}
+          {overlay.guides.map((g, i) => {
+            const style = GUIDE_STYLE[g.kind] ?? { stroke: "rgba(228,228,231,0.82)", halo: true };
+            return (
+              <g key={i}>
+                {style.halo && (
+                  <line
+                    x1={g.from.x}
+                    y1={g.from.y}
+                    x2={g.to.x}
+                    y2={g.to.y}
+                    stroke="rgba(9,9,11,0.45)"
+                    strokeWidth={2.25}
+                  />
+                )}
+                <line
+                  x1={g.from.x}
+                  y1={g.from.y}
+                  x2={g.to.x}
+                  y2={g.to.y}
+                  stroke={style.stroke}
+                  strokeWidth={1}
+                  strokeDasharray={style.dash}
+                />
+              </g>
+            );
+          })}
 
           {/* Marquee */}
           {overlay.marquee_rect && (
@@ -407,11 +492,54 @@ export function ViewportStage({ state, statusText, keymap, onInput }: ViewportSt
               y={overlay.marquee_rect.min_y}
               width={Math.max(0, overlay.marquee_rect.max_x - overlay.marquee_rect.min_x)}
               height={Math.max(0, overlay.marquee_rect.max_y - overlay.marquee_rect.min_y)}
-              fill="rgba(59,130,246,0.14)"
-              stroke="#60a5fa"
+              fill="rgba(255,255,255,0.08)"
+              stroke="rgba(250,250,250,0.75)"
               strokeWidth={1}
             />
           )}
+
+          {/* Text on Path curve guide (visible in select mode) */}
+          {(overlay.path_guides ?? []).map((pg, i) => {
+            if (!pg.points || pg.points.length < 2) return null;
+            const pts = pg.points.map((pt) => `${pt.x},${pt.y}`).join(" ");
+            return pg.closed ? (
+              <g key={`pg-${pg.node_id}-${i}`}>
+                <polygon
+                  points={pts}
+                  fill="none"
+                  stroke="rgba(9,9,11,0.55)"
+                  strokeWidth={2.5}
+                />
+                <polygon
+                  points={pts}
+                  fill="none"
+                  stroke="rgba(250,250,250,0.88)"
+                  strokeWidth={1.25}
+                  strokeDasharray="4 3"
+                />
+              </g>
+            ) : (
+              <g key={`pg-${pg.node_id}-${i}`}>
+                <polyline
+                  points={pts}
+                  fill="none"
+                  stroke="rgba(9,9,11,0.55)"
+                  strokeWidth={2.5}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+                <polyline
+                  points={pts}
+                  fill="none"
+                  stroke="rgba(250,250,250,0.88)"
+                  strokeWidth={1.25}
+                  strokeDasharray="4 3"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </g>
+            );
+          })}
 
           {/* Selection OBB double hairline */}
           {overlay.selection_box && (
@@ -501,7 +629,7 @@ export function ViewportStage({ state, statusText, keymap, onInput }: ViewportSt
           }}
           className={`mono pointer-events-none absolute left-0 top-0 rounded-md border px-2 py-0.5 text-[11px] font-medium shadow-md ${
             overlay.hud.snapped
-              ? "border-amber-500 bg-amber-400 text-zinc-950"
+              ? "border-zinc-200 bg-zinc-100 text-zinc-950"
               : "border-white/25 bg-zinc-900/90 text-zinc-100 backdrop-blur-sm"
           }`}
         >

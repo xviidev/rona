@@ -44,6 +44,33 @@ impl ThumbnailGenerator {
         Ok(resized.to_rgba8().into_raw())
     }
 
+    /// Membaca dimensi asli gambar dari header berkas tanpa decode piksel penuh.
+    pub fn probe_image_dimensions<P: AsRef<Path>>(image_path: P) -> Option<(u32, u32)> {
+        image::image_dimensions(image_path.as_ref()).ok()
+    }
+
+    /// Menghasilkan byte PNG thumbnail kecil di memori (untuk preview UI/WebView).
+    pub fn encode_image_thumbnail_png<P: AsRef<Path>>(
+        image_path: P,
+        max_dim: u32,
+    ) -> Result<Vec<u8>, MediaError> {
+        let img = image::open(image_path.as_ref())?;
+        let thumb = img.thumbnail(max_dim.max(16), max_dim.max(16));
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        thumb.write_to(&mut cursor, image::ImageFormat::Png)?;
+        Ok(cursor.into_inner())
+    }
+
+    /// Mengenkode buffer RGBA8 langsung menjadi byte PNG di memori (mis. untuk thumbnail video).
+    pub fn encode_rgba_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, MediaError> {
+        let img = image::RgbaImage::from_raw(width.max(1), height.max(1), rgba.to_vec())
+            .ok_or_else(|| MediaError::DecodeFailed("Buffer RGBA thumbnail tidak valid".into()))?;
+        let dyn_img = image::DynamicImage::ImageRgba8(img);
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        dyn_img.write_to(&mut cursor, image::ImageFormat::Png)?;
+        Ok(cursor.into_inner())
+    }
+
     /// Memuat piksel RGBA dari berkas gambar.
     pub fn load_rgba_pixels<P: AsRef<Path>>(
         image_path: P,

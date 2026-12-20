@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use rona_core::anim::{prop as anim_prop, Animation, EasingKind, TrackKeyframe};
 use rona_core::{
-    evaluate_scene, EvalContext, Frame, Length, Node, Rect2D, RenderPlan, Scene, ScriptRuntime,
-    Transform, Vec2,
+    evaluate_scene, Content, EvalContext, Frame, Length, Node, Rect2D, RenderPlan, Scene,
+    ScriptRuntime, SizeSpec, TextMeasurer, Transform, Vec2,
 };
 use rona_render::{AssetStore, FrameProvider, RenderConfig, RenderContext, RenderError};
 use serde_json::Value;
@@ -16,9 +16,10 @@ use uuid::Uuid;
 
 use crate::camera::Camera2D;
 use crate::clock::PlaybackClock;
-use crate::gizmo::{CursorHint, GizmoController, NodeDelta, OverlayFrame};
+use crate::config::{CameraConfig, InteractionConfig, TextResizeBehavior, ViewportConfig};
+use crate::gizmo::{CursorHint, GizmoConfig, GizmoController, NodeDelta, OverlayFrame};
 use crate::input::{PreviewQuality, ViewportEvent, ViewportInput};
-use crate::snap::SnapEngine;
+use crate::snap::{SnapConfig, SnapEngine};
 
 #[derive(Debug, Error)]
 pub enum ViewportError {
@@ -45,6 +46,8 @@ pub struct ViewportSession {
     pub wireframe: bool,
     /// Hint visual untuk host agar menampilkan grid kanvas.
     pub show_grid: bool,
+    /// Padding default (px) untuk `Camera2D::fit_scene`.
+    pub fit_padding_px: f32,
     renderer: Option<RenderContext>,
     cached_plan: Option<RenderPlan>,
     last_pointer_screen: Option<Vec2>,
@@ -74,6 +77,7 @@ impl ViewportSession {
             preview_quality: PreviewQuality::Full,
             wireframe: false,
             show_grid: false,
+            fit_padding_px: 32.0,
             renderer: None,
             cached_plan: None,
             last_pointer_screen: None,
@@ -92,6 +96,17 @@ impl ViewportSession {
         }
         self.renderer = Some(renderer);
         self.dirty_render = true;
+    }
+
+    /// Mengembalikan `true` bila `RenderContext` (termasuk shared surface device) sudah terpasang.
+    pub fn has_renderer(&self) -> bool {
+        self.renderer.is_some()
+    }
+
+    /// Mengambil kepemilikan `RenderContext` agar bisa dipindahkan saat `ViewportSession` diganti
+    /// (mis. `apply_template`, `open_project`, `reset_demo`) tanpa memutus shared `wgpu::Device`.
+    pub fn take_renderer(&mut self) -> Option<RenderContext> {
+        self.renderer.take()
     }
 
     /// Menyuntikkan `ScriptRuntime` secara *stateless* (mis. `BoaScriptRuntime` dari `rona-script`).
@@ -118,6 +133,63 @@ impl ViewportSession {
         self.show_grid = self.snap.config.grid_step_px.is_some();
     }
 
+    /// Mengembalikan snapshot konfigurasi terpadu `ViewportConfig` (interaksi, gizmo, snap, kamera).
+    pub fn config(&self) -> ViewportConfig {
+        ViewportConfig {
+            interaction: self.gizmo.interaction,
+            gizmo: self.gizmo.config,
+            snap: self.snap.config,
+            camera: CameraConfig {
+                min_zoom: self.camera.min_zoom,
+                max_zoom: self.camera.max_zoom,
+                fit_padding_px: self.fit_padding_px,
+            },
+        }
+    }
+
+    /// Menerapkan seluruh konfigurasi `ViewportConfig` secara atomik (termasuk preset).
+    pub fn apply_config(&mut self, cfg: ViewportConfig) {
+        self.set_interaction_config(cfg.interaction);
+        self.set_gizmo_config(cfg.gizmo);
+        self.set_snap_config(cfg.snap);
+        self.set_camera_config(cfg.camera);
+    }
+
+    /// Mengatur aturan izin & perilaku interaksi viewport secara langsung.
+    pub fn set_interaction_config(&mut self, interaction: InteractionConfig) {
+        self.gizmo.interaction = interaction;
+        if !interaction.can_select() {
+            self.gizmo.cancel_drag();
+            self.gizmo.clear_selection();
+            self.gizmo.hovered = None;
+        } else if !interaction.can_multiselect() && self.gizmo.selected.len() > 1 {
+            self.gizmo.selected.truncate(1);
+        }
+    }
+
+    /// Mengatur konfigurasi visual & geometri gizmo viewport.
+    pub fn set_gizmo_config(&mut self, mut gizmo: GizmoConfig) {
+        gizmo.handle_hit_radius_px = gizmo.handle_hit_radius_px.clamp(4.0, 48.0);
+        gizmo.rotate_stem_px = gizmo.rotate_stem_px.clamp(8.0, 120.0);
+        self.gizmo.config = gizmo;
+    }
+
+    /// Mengatur konfigurasi magnet & smart guides.
+    pub fn set_snap_config(&mut self, snap: SnapConfig) {
+        self.snap.config = snap;
+        self.show_grid = self.snap.config.grid_step_px.is_some();
+    }
+
+    /// Mengatur batas zoom & padding default kamera.
+    pub fn set_camera_config(&mut self, camera: CameraConfig) {
+        let min_z = camera.min_zoom.clamp(0.01, 4.0);
+        let max_z = camera.max_zoom.clamp(min_z.max(0.5), 64.0);
+        self.camera.min_zoom = min_z;
+        self.camera.max_zoom = max_z;
+        self.camera.zoom = self.camera.zoom.clamp(min_z, max_z);
+        self.fit_padding_px = camera.fit_padding_px.clamp(0.0, 256.0);
+    }
+
     /// Mengembalikan irisan area scene yang saat ini terlihat di layar (untuk culling/tiled render).
     pub fn visible_scene_crop(&self) -> Option<Rect2D> {
         self.camera
@@ -142,7 +214,20 @@ impl ViewportSession {
             if let Some(ref rt) = self.script_runtime {
                 ctx = ctx.with_script_runtime(rt.as_ref());
             }
-            self.cached_plan = Some(evaluate_scene(&self.scene, self.clock.time, &ctx));
+            let plan = if let Some(ref mut renderer) = self.renderer {
+                struct RendererTextMeasurer<'r>(std::cell::RefCell<&'r mut RenderContext>);
+                impl TextMeasurer for RendererTextMeasurer<'_> {
+                    fn measure_text(&self, doc: &rona_core::TextDoc, max_width: Option<f32>) -> Vec2 {
+                        self.0.borrow_mut().measure_text_doc_for_layout(doc, max_width)
+                    }
+                }
+                let measurer = RendererTextMeasurer(std::cell::RefCell::new(renderer));
+                ctx = ctx.with_text_measurer(&measurer);
+                evaluate_scene(&self.scene, self.clock.time, &ctx)
+            } else {
+                evaluate_scene(&self.scene, self.clock.time, &ctx)
+            };
+            self.cached_plan = Some(plan);
             self.dirty_eval = false;
             self.dirty_render = true;
         }
@@ -203,18 +288,22 @@ impl ViewportSession {
                 });
             }
             ViewportInput::Pan { delta } => {
-                self.camera.pan_by(delta);
-                events.push(ViewportEvent::CameraChanged {
-                    pan: self.camera.pan,
-                    zoom: self.camera.zoom,
-                });
+                if self.gizmo.interaction.allow_pan {
+                    self.camera.pan_by(delta);
+                    events.push(ViewportEvent::CameraChanged {
+                        pan: self.camera.pan,
+                        zoom: self.camera.zoom,
+                    });
+                }
             }
             ViewportInput::ZoomAt { pos, factor } => {
-                self.camera.zoom_at(pos, factor.clamp(0.1, 10.0));
-                events.push(ViewportEvent::CameraChanged {
-                    pan: self.camera.pan,
-                    zoom: self.camera.zoom,
-                });
+                if self.gizmo.interaction.allow_zoom {
+                    self.camera.zoom_at(pos, factor.clamp(0.1, 10.0));
+                    events.push(ViewportEvent::CameraChanged {
+                        pan: self.camera.pan,
+                        zoom: self.camera.zoom,
+                    });
+                }
             }
             ViewportInput::PointerDown {
                 pos,
@@ -254,14 +343,35 @@ impl ViewportSession {
                     let scene_w = self.scene.width.max(1) as f32;
                     let scene_h = self.scene.height.max(1) as f32;
                     let scene_dur = self.scene.effective_duration().unwrap_or(6.0);
+                    let eval_sizes: HashMap<Uuid, (f32, f32)> = self
+                        .cached_plan
+                        .as_ref()
+                        .map(|p| {
+                            p.items
+                                .iter()
+                                .map(|it| {
+                                    let (du, dv) = crate::gizmo::warp_scale_factors(it);
+                                    (
+                                        it.node_id,
+                                        (
+                                            (it.local_bounds.width() / du).max(1.0),
+                                            (it.local_bounds.height() / dv).max(1.0),
+                                        ),
+                                    )
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     apply_deltas_to_scene(
                         &mut self.scene.root,
                         &deltas,
+                        &eval_sizes,
                         scene_w,
                         scene_h,
                         self.clock.time,
                         scene_dur,
                         self.auto_keyframe,
+                        self.gizmo.interaction.text_resize_behavior,
                     );
                     self.mark_dirty();
                     events.push(ViewportEvent::NodesTransformed { deltas });
@@ -310,6 +420,9 @@ impl ViewportSession {
             }
             ViewportInput::DoubleClick { pos } => {
                 self.last_pointer_screen = Some(pos);
+                if !self.gizmo.interaction.can_double_click_scope() {
+                    return events;
+                }
                 let world_pos = self.camera.screen_to_world(pos);
                 let _ = self.evaluate();
                 let plan = self.cached_plan.as_ref().expect("cached_plan populated");
@@ -391,7 +504,12 @@ impl ViewportSession {
                     events.push(ViewportEvent::SelectionChanged { ids: Vec::new() });
                 }
             }
-            ViewportInput::SelectNodes { ids } => {
+            ViewportInput::SelectNodes { mut ids } => {
+                if !self.gizmo.interaction.can_select() {
+                    ids.clear();
+                } else if !self.gizmo.interaction.can_multiselect() && ids.len() > 1 {
+                    ids.truncate(1);
+                }
                 self.gizmo.set_selection(ids.clone());
                 events.push(ViewportEvent::SelectionChanged { ids });
             }
@@ -427,6 +545,43 @@ impl ViewportSession {
         renderer.render_to_texture(&plan, video_provider, assets, target_view)?;
         self.dirty_render = false;
         Ok(())
+    }
+
+    /// Merender frame aktif langsung ke `wgpu::TextureView` pada ukuran output tertentu `(out_w, out_h)`
+    /// (zero-copy, zero CPU readback — untuk native `SurfacePresenter` Tauri & WebGPU).
+    pub fn render_to_texture_scaled(
+        &mut self,
+        out_w: u32,
+        out_h: u32,
+        video_provider: Option<&mut dyn FrameProvider>,
+        assets: &AssetStore<'_>,
+        target_view: &wgpu::TextureView,
+    ) -> Result<(), ViewportError> {
+        let _ = self.evaluate();
+        let plan = self.cached_plan.clone().expect("cached_plan populated");
+        let doc_w = self.scene.width.max(1);
+        let doc_h = self.scene.height.max(1);
+        let renderer = self.ensure_headless_renderer()?;
+        renderer.resize(doc_w, doc_h, out_w.max(1), out_h.max(1));
+        renderer.render_to_texture(&plan, video_provider, assets, target_view)?;
+        self.dirty_render = false;
+        Ok(())
+    }
+
+    /// Menghitung dimensi tekstur preview `(out_w, out_h)` berdasarkan faktor skala dan `preview_quality`.
+    pub fn compute_scaled_dims(&self, scale: f32) -> (u32, u32) {
+        let doc_w = self.scene.width.max(1);
+        let doc_h = self.scene.height.max(1);
+        let effective_scale = if scale.is_finite() {
+            (scale * self.preview_quality.factor()).clamp(0.25, 3.0)
+        } else {
+            self.preview_quality.factor()
+        };
+        let max_dim = doc_w.max(doc_h) as f32;
+        let cap_scale = (3840.0 / max_dim).min(effective_scale).max(0.25);
+        let out_w = ((doc_w as f32 * cap_scale).round() as u32).max(1);
+        let out_h = ((doc_h as f32 * cap_scale).round() as u32).max(1);
+        (out_w, out_h)
     }
 
     /// Merender frame aktif ke buffer RGBA8 pada resolusi dokumen 1:1 (dikalikan `preview_quality`).
@@ -479,14 +634,17 @@ struct ParentCtx {
     abs_start: f64,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_deltas_to_scene(
     root: &mut Node,
     deltas: &[NodeDelta],
+    eval_sizes: &HashMap<Uuid, (f32, f32)>,
     scene_w: f32,
     scene_h: f32,
     clock_time: f64,
     scene_dur: f64,
     auto_keyframe: bool,
+    text_resize_behavior: TextResizeBehavior,
 ) {
     let root_ctx = ParentCtx {
         width: scene_w.max(1.0),
@@ -497,17 +655,20 @@ fn apply_deltas_to_scene(
         abs_start: 0.0,
     };
     for d in deltas {
-        apply_single_delta(root, d, root_ctx, clock_time, scene_dur, auto_keyframe);
+        apply_single_delta(root, d, eval_sizes, root_ctx, clock_time, scene_dur, auto_keyframe, text_resize_behavior);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_single_delta(
     parent: &mut Node,
     d: &NodeDelta,
+    eval_sizes: &HashMap<Uuid, (f32, f32)>,
     ctx: ParentCtx,
     clock_time: f64,
     scene_dur: f64,
     auto_keyframe: bool,
+    text_resize_behavior: TextResizeBehavior,
 ) -> bool {
     for child in &mut parent.children {
         let child_abs_start = ctx.abs_start + child.timing.start.max(0.0);
@@ -562,7 +723,67 @@ fn apply_single_delta(
                     maybe_upsert_keyframe(&mut child.anim, anim_prop::FRAME_Y, local_t, node_dur, val, auto_keyframe);
                 }
             }
-            if local_dw != 0.0 {
+            let mut handled_text_resize = false;
+            if (local_dw != 0.0 || local_dh != 0.0) && matches!(child.content, Content::Text(_)) {
+                let (cur_w, cur_h) = eval_sizes
+                    .get(&child.id)
+                    .copied()
+                    .unwrap_or((child_w, child_h));
+                let has_path = matches!(&child.content, Content::Text(doc) if doc.path.is_some());
+                let w_auto = child.frame.width.is_auto();
+                let h_auto = child.frame.height.is_auto();
+                let scale_text_font = d.is_group_resize
+                    || (d.is_corner_resize && text_resize_behavior == TextResizeBehavior::Hybrid);
+                if scale_text_font {
+                    let ratio_w = if cur_w > 1.0 { (cur_w + local_dw) / cur_w } else { 1.0 };
+                    let ratio_h = if cur_h > 1.0 { (cur_h + local_dh) / cur_h } else { 1.0 };
+                    let scale = if (ratio_w - 1.0).abs() >= (ratio_h - 1.0).abs() { ratio_w } else { ratio_h };
+                    if scale.is_finite() && scale > 0.05 {
+                        if let Content::Text(ref mut doc) = child.content {
+                            doc.font_size = (doc.font_size * scale).clamp(8.0, 400.0);
+                            for sp in &mut doc.spans {
+                                if let Some(ref mut sfs) = sp.font_size {
+                                    *sfs = (*sfs * scale).clamp(8.0, 400.0);
+                                }
+                            }
+                            maybe_upsert_keyframe(&mut child.anim, anim_prop::TEXT_FONT_SIZE, local_t, node_dur, doc.font_size, auto_keyframe);
+                        }
+                        if has_path || !w_auto {
+                            let nw = if d.is_group_resize || has_path {
+                                (cur_w + local_dw).max(24.0)
+                            } else {
+                                (cur_w * scale).max(24.0)
+                            };
+                            child.frame.width = SizeSpec::px(nw);
+                            maybe_upsert_keyframe(&mut child.anim, anim_prop::FRAME_WIDTH, local_t, node_dur, nw, auto_keyframe);
+                        }
+                        if has_path || !h_auto {
+                            let nh = if d.is_group_resize || has_path {
+                                (cur_h + local_dh).max(24.0)
+                            } else {
+                                (cur_h * scale).max(24.0)
+                            };
+                            child.frame.height = SizeSpec::px(nh);
+                            maybe_upsert_keyframe(&mut child.anim, anim_prop::FRAME_HEIGHT, local_t, node_dur, nh, auto_keyframe);
+                        }
+                    }
+                    handled_text_resize = true;
+                } else if !d.is_corner_resize && local_dw != 0.0 && w_auto {
+                    let nw = (cur_w + local_dw).max(24.0);
+                    child.frame.width = SizeSpec::px(nw);
+                    maybe_upsert_keyframe(&mut child.anim, anim_prop::FRAME_WIDTH, local_t, node_dur, nw, auto_keyframe);
+                    handled_text_resize = true;
+                } else if !d.is_corner_resize && local_dh != 0.0 && h_auto {
+                    if w_auto {
+                        child.frame.width = SizeSpec::px(cur_w.max(24.0));
+                    }
+                    let nh = (cur_h + local_dh).max(16.0);
+                    child.frame.height = SizeSpec::px(nh);
+                    maybe_upsert_keyframe(&mut child.anim, anim_prop::FRAME_HEIGHT, local_t, node_dur, nh, auto_keyframe);
+                    handled_text_resize = true;
+                }
+            }
+            if !handled_text_resize && local_dw != 0.0 {
                 let next_w = match child.frame.width.value {
                     Length::Px(ref mut w) => {
                         *w = (*w + local_dw).max(1.0);
@@ -578,7 +799,7 @@ fn apply_single_delta(
                     maybe_upsert_keyframe(&mut child.anim, anim_prop::FRAME_WIDTH, local_t, node_dur, val, auto_keyframe);
                 }
             }
-            if local_dh != 0.0 {
+            if !handled_text_resize && local_dh != 0.0 {
                 let next_h = match child.frame.height.value {
                     Length::Px(ref mut h) => {
                         *h = (*h + local_dh).max(1.0);
@@ -641,7 +862,7 @@ fn apply_single_delta(
                 scale_y: ctx.scale_y * child.transform.scale.y,
                 abs_start: child_abs_start,
             };
-            if apply_single_delta(child, d, child_ctx, clock_time, scene_dur, auto_keyframe) {
+            if apply_single_delta(child, d, eval_sizes, child_ctx, clock_time, scene_dur, auto_keyframe, text_resize_behavior) {
                 return true;
             }
         }
@@ -675,7 +896,7 @@ fn maybe_upsert_keyframe(
         existing.value = value.into();
     } else {
         tr.keyframes
-            .push(TrackKeyframe::new(local_t, value).with_easing(EasingKind::EaseInOut));
+            .push(TrackKeyframe::new(local_t, value).with_easing(EasingKind::CubicBezier([0.42, 0.0, 0.58, 1.0])));
         tr.keyframes.sort_by(|a, b| {
             a.resolved_time(node_dur)
                 .total_cmp(&b.resolved_time(node_dur))

@@ -4,7 +4,7 @@ use crate::provider::{AssetStore, FrameProvider};
 use crate::registry::EffectRegistry;
 use crate::target::{AsyncExportTicket, ExportFormat, RenderOutput, RenderTarget};
 use crate::text::fonts::{FontRegistry, TextLayoutMetrics, TextStyleSpec};
-use crate::text::layout::measure_text_doc_bounds;
+use crate::text::layout::{measure_text_doc_bounds, measure_text_doc_for_layout};
 use crate::vector::cache::VectorCache;
 use rona_core::{RenderPlan, TextDoc};
 use vello::kurbo::Affine;
@@ -508,6 +508,14 @@ impl RenderContext {
         box_h: Option<f32>,
     ) -> (f32, f32) {
         measure_text_doc_bounds(doc, box_w, box_h, &mut self.fonts)
+    }
+
+    pub fn measure_text_doc_for_layout(
+        &mut self,
+        doc: &TextDoc,
+        max_width: Option<f32>,
+    ) -> rona_core::Vec2 {
+        measure_text_doc_for_layout(doc, max_width, &mut self.fonts)
     }
 
     /// Rasterizes a single SVG path (`d`) as white straight-RGBA8 on GPU via Vello.

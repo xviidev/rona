@@ -1,0 +1,16 @@
+[package]
+name = "rona-export"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+rona-core.workspace = true
+rona-render.workspace = true
+rona-audio = { path = "../rona-audio", default-features = false }
+rona-media = { path = "../rona-media", default-features = false }
+image.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

@@ -1,29 +1,26 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import {
+  ArrowLeft01Icon,
+  ArrowRight01Icon,
   CircleIcon,
-  Copy01Icon,
-  Delete02Icon,
   Download01Icon,
-  Folder01Icon,
   FolderOpenIcon,
   Home01Icon,
   Image01Icon,
   MagnetIcon,
+  PauseIcon,
+  PlayIcon,
   RedoIcon,
-  RefreshIcon,
   Settings01Icon,
   SlidersHorizontalIcon,
   SparklesIcon,
   SquareIcon,
   TextIcon,
   UndoIcon,
-  UngroupItemsIcon,
-  ZoomInAreaIcon,
-  ZoomOutAreaIcon,
 } from "@hugeicons/core-free-icons";
 import { AssistantPanel } from "@/components/AssistantPanel";
-import { ExportDialog, type ExportFormat } from "@/components/ExportDialog";
+import { ExportPanel } from "@/components/ExportPanel";
 import { InspectorPanel } from "@/components/InspectorPanel";
 import { LauncherView } from "@/components/LauncherView";
 import { LayersAndMedia } from "@/components/LayersAndMedia";
@@ -36,14 +33,53 @@ import { ronaBridge } from "@/lib/rona-bridge";
 import {
   findLayerById,
   type AppSettings,
+  type ExportProgress,
+  type ImageExportOptions,
+  type VideoExportOptions,
   type StudioState,
   type ViewportInput,
 } from "@/lib/rona-types";
+
+function fmtTimecode(sec: number): string {
+  const s = Math.max(0, Number.isFinite(sec) ? sec : 0);
+  const mins = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${String(mins).padStart(2, "0")}:${rem.toFixed(2).padStart(5, "0")}`;
+}
 
 const DEFAULT_SETTINGS: AppSettings = {
   default_mode: "forma",
   snap_threshold_px: 9.0,
   angle_magnet_deg: 6.5,
+  gizmo: {
+    show_selection_box: true,
+    show_hover_box: true,
+    show_member_boxes: true,
+    show_corner_handles: true,
+    show_edge_handles: true,
+    show_rotate_handle: true,
+    show_pivot_handle: true,
+    show_hud: true,
+    show_guides: true,
+    rotate_placement: "top",
+    lock_aspect_ratio: false,
+    handle_hit_radius_px: 12,
+    rotate_stem_px: 30,
+  },
+  interaction: {
+    read_only: false,
+    allow_select: true,
+    allow_multiselect: true,
+    allow_marquee: true,
+    allow_move: true,
+    allow_resize: true,
+    allow_rotate: true,
+    allow_pivot: true,
+    allow_pan: true,
+    allow_zoom: true,
+    allow_double_click_scope: true,
+    text_resize_behavior: "hybrid",
+  },
   keymap: {
     additive_select: "shift",
     constrain: "shift",
@@ -56,12 +92,15 @@ const DEFAULT_SETTINGS: AppSettings = {
 export default function App() {
   const [state, setState] = useState<StudioState | null>(null);
   const [status, setStatus] = useState("Ready");
+  const [nativeGpu, setNativeGpu] = useState(false);
   const [mode, setMode] = useState<"launcher" | "forma" | "reel">("forma");
   const [sceneOpen, setSceneOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [aiOpen, setAiOpen] = useState(false);
-  const [exportFormat, setExportFormat] = useState<ExportFormat | null>(null);
+  const [exportPanelOpen, setExportPanelOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
+  const [exportMessage, setExportMessage] = useState("");
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [activeCompoundId, setActiveCompoundId] = useState<string | null>(null);
   const [curveMode, setCurveMode] = useState(false);
@@ -86,6 +125,104 @@ export default function App() {
       setStatus(String(err));
     }
   }, [applyState]);
+
+  useEffect(() => {
+    let active = true;
+    void ronaBridge
+      .getViewportBackend()
+      .then((info) => {
+        if (!active) return;
+        setNativeGpu(Boolean(info.native_gpu));
+      })
+      .catch(() => {
+        if (active) setNativeGpu(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const showNativeHole = nativeGpu && mode !== "launcher";
+    document.documentElement.classList.toggle("native-gpu-viewport", showNativeHole);
+    if (nativeGpu && mode === "launcher") {
+      void ronaBridge.setViewportSurfaceLayout(0, 0, 0, 0, window.devicePixelRatio || 1, false).catch(() => {});
+    }
+    return () => {
+      document.documentElement.classList.remove("native-gpu-viewport");
+    };
+  }, [nativeGpu, mode]);
+
+  const switchEditorMode = useCallback(
+    async (nextMode: "forma" | "reel") => {
+      setMode(nextMode);
+      setExportPanelOpen(false);
+      setActiveCompoundId(null);
+      if (!ronaBridge.isAvailable()) return;
+      await runAction(nextMode === "reel" ? "Editor Reel" : "Editor Forma", () =>
+        ronaBridge.setActiveEditor(nextMode)
+      );
+    },
+    [runAction]
+  );
+
+  const handleExportVideo = useCallback(
+    async (options: VideoExportOptions) => {
+      if (exporting) return;
+      const ext = options.format;
+      const baseName = (state?.scene.name || "output").replace(/[^a-zA-Z0-9_-]+/g, "_");
+      const targetPath = await ronaBridge.pickExportFile(ext, `${baseName}.${ext}`);
+      if (!targetPath) return;
+      setExporting(true);
+      setExportMessage("");
+      setExportProgress({
+        current: 0,
+        total: 0,
+        percent: 0,
+        fps: 0,
+        stage: `Menyiapkan ekspor ${ext.toUpperCase()}...`,
+        encoder: null,
+      });
+      setStatus(`Mengekspor ${ext.toUpperCase()}...`);
+      try {
+        const res = await ronaBridge.exportVideo(targetPath, options);
+        setExportMessage(`Selesai: ${res}`);
+        setStatus(`Ekspor selesai: ${res}`);
+      } catch (err) {
+        const msg = `Gagal ekspor: ${err}`;
+        setExportMessage(msg);
+        setStatus(msg);
+      } finally {
+        setExporting(false);
+      }
+    },
+    [exporting, state?.scene.name]
+  );
+
+  const handleExportImage = useCallback(
+    async (options: ImageExportOptions) => {
+      if (exporting) return;
+      const ext = options.format === "jpeg" ? "jpg" : options.format;
+      const baseName = (state?.scene.name || "desain").replace(/[^a-zA-Z0-9_-]+/g, "_");
+      const targetPath = await ronaBridge.pickExportFile(ext, `${baseName}.${ext}`);
+      if (!targetPath) return;
+      setExporting(true);
+      setExportMessage("");
+      setStatus(`Mengekspor ${options.format.toUpperCase()}...`);
+      try {
+        const res = await ronaBridge.exportImage(targetPath, options);
+        setExportMessage(`Tersimpan: ${res}`);
+        setStatus(`Ekspor ${options.format.toUpperCase()}: ${res}`);
+      } catch (err) {
+        const msg = `Gagal ekspor: ${err}`;
+        setExportMessage(msg);
+        setStatus(msg);
+      } finally {
+        setExporting(false);
+      }
+    },
+    [exporting, state?.scene.name]
+  );
 
   const handleInput = useCallback(async (input: ViewportInput) => {
     if (!ronaBridge.isAvailable()) return;
@@ -172,13 +309,41 @@ export default function App() {
     }
     void runAction("Ready", () => ronaBridge.getState());
     void ronaBridge.getSettings().then((s) => {
-      if (s?.keymap) setSettings(s);
+      if (s?.keymap) {
+        setSettings({
+          ...DEFAULT_SETTINGS,
+          ...s,
+          gizmo: { ...DEFAULT_SETTINGS.gizmo!, ...(s.gizmo ?? {}) },
+          keymap: { ...DEFAULT_SETTINGS.keymap, ...s.keymap },
+        });
+      }
     }).catch(() => {});
-    return ronaBridge.onDropFiles(async (paths) => {
+    const unsubDrop = ronaBridge.onDropFiles(async (paths) => {
       for (const p of paths) {
         await runAction(`Imported: ${p.split(/[\\/]/).pop()}`, () => ronaBridge.importMedia(p));
       }
     });
+    const unsubProgress = ronaBridge.onExportProgress((p) => {
+      setExportProgress(p);
+      const fpsLabel = p.fps && p.fps > 0 ? ` • ${p.fps.toFixed(1)} fps` : "";
+      const frameLabel = p.total > 0 ? ` ${p.current}/${p.total} frame` : "";
+      setStatus(`${p.stage}${frameLabel} (${p.percent}%)${fpsLabel}`);
+    });
+    return () => {
+      unsubDrop();
+      unsubProgress();
+    };
+  }, [runAction]);
+
+  const handleImportMedia = useCallback(async () => {
+    try {
+      const paths = await ronaBridge.pickOpenMedia();
+      for (const p of paths) {
+        await runAction(`Imported: ${p.split(/[\\/]/).pop()}`, () => ronaBridge.importMedia(p));
+      }
+    } catch (err) {
+      setStatus(`Import error: ${err}`);
+    }
   }, [runAction]);
 
   // Clipboard image paste (Ctrl+V)
@@ -285,6 +450,58 @@ export default function App() {
         void runAction("Deleted", () => ronaBridge.deleteSelected());
       } else if (ev.key === "0") {
         void handleInput({ type: "fit_scene", padding_px: 32 });
+      } else if (mod && ev.key.toLowerCase() === "a") {
+        ev.preventDefault();
+        const allIds = (state?.layers ?? []).map((l) => l.id);
+        if (allIds.length > 0) void handleInput({ type: "select_nodes", ids: allIds });
+      } else if (!mod && (ev.key.toLowerCase() === "k") && mode === "reel") {
+        ev.preventDefault();
+        if (state?.clock.is_playing) void handleInput({ type: "set_playing", playing: false });
+      } else if (!mod && (ev.key.toLowerCase() === "l") && mode === "reel") {
+        ev.preventDefault();
+        if (state && !state.clock.is_playing) {
+          void handleInput({ type: "set_playing", playing: true });
+        } else if (state) {
+          const dur = Math.max(0.1, state.scene.duration ?? 6);
+          void handleInput({ type: "seek", time: Math.min(dur, state.clock.time + 0.5) });
+        }
+      } else if (!mod && (ev.key.toLowerCase() === "j") && mode === "reel") {
+        ev.preventDefault();
+        if (state) {
+          void handleInput({ type: "set_playing", playing: false });
+          void handleInput({ type: "seek", time: Math.max(0, state.clock.time - 0.5) });
+        }
+      } else if (!mod && ev.key === "," && mode === "reel") {
+        ev.preventDefault();
+        if (state) {
+          const step = 1 / Math.max(1, state.clock.fps || 30);
+          void handleInput({ type: "seek", time: Math.max(0, state.clock.time - step) });
+        }
+      } else if (!mod && ev.key === "." && mode === "reel") {
+        ev.preventDefault();
+        if (state) {
+          const step = 1 / Math.max(1, state.clock.fps || 30);
+          const dur = Math.max(0.1, state.scene.duration ?? 6);
+          void handleInput({ type: "seek", time: Math.min(dur, state.clock.time + step) });
+        }
+      } else if (ev.key === "Home" && mode === "reel") {
+        ev.preventDefault();
+        void handleInput({ type: "seek", time: 0 });
+      } else if (ev.key === "End" && mode === "reel") {
+        ev.preventDefault();
+        if (state) void handleInput({ type: "seek", time: Math.max(0.1, state.scene.duration ?? 6) });
+      } else if (!mod && (ev.key === "[" || ev.key === "]")) {
+        const sel = state?.selected ?? [];
+        if (sel.length === 1 && state) {
+          const idx = state.layers.findIndex((l) => l.id === sel[0]);
+          if (idx >= 0) {
+            const target = ev.key === "]" ? Math.min(state.layers.length - 1, idx + 1) : Math.max(0, idx - 1);
+            if (target !== idx) {
+              ev.preventDefault();
+              void runAction("Reordered", () => ronaBridge.reorderNode(sel[0], target));
+            }
+          }
+        }
       } else if (ev.key === "Escape") {
         void handleInput({ type: "cancel_drag" });
         if (aiOpen) {
@@ -317,31 +534,57 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [state, aiOpen, activeCompoundId, runAction, handleInput]);
 
+  const curTime = state?.clock.time ?? 0;
+  const totalDur = Math.max(0.1, state?.scene.duration ?? 6);
+  const fps = state?.clock.fps ?? 30;
+  const frameStep = 1 / fps;
+  const isPlaying = state?.clock.is_playing ?? false;
+  const canvasZoomPct = Math.round((state?.camera.zoom ?? 1) * 100);
+
+  const zoomCanvasBy = (factor: number) => {
+    void handleInput({
+      type: "zoom_at",
+      pos: {
+        x: (state?.camera.viewport_w ?? 800) / 2,
+        y: (state?.camera.viewport_h ?? 500) / 2,
+      },
+      factor,
+    });
+  };
+
+  const fitCanvas = () => {
+    void handleInput({ type: "fit_scene", padding_px: 32 });
+  };
+
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-zinc-950 text-zinc-100">
-      <header className="flex h-11 shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-zinc-800 bg-zinc-950 px-3 no-scrollbar">
+    <div className={`flex h-screen w-screen flex-col overflow-hidden text-zinc-100 ${nativeGpu && mode !== "launcher" ? "bg-transparent" : "bg-zinc-950"}`}>
+      {/* Minimal Topbar ala egui + shadcn/ui */}
+      <header className="no-scrollbar flex h-11 shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-zinc-800/90 bg-zinc-950 px-3">
         <div className="flex shrink-0 items-center gap-1.5">
           <Button
             size="icon"
             variant={mode === "launcher" ? "active" : "ghost"}
-            title="Launcher / Recent Projects"
+            title="Launcher / Proyek Terbaru"
             onClick={() => setMode("launcher")}
           >
             <HugeiconsIcon icon={Home01Icon} size={14} strokeWidth={1.8} />
           </Button>
+
           <div className="flex rounded-md border border-zinc-800 bg-zinc-900 p-0.5 text-[11px]">
             <button
-              onClick={() => setMode("forma")}
+              type="button"
+              onClick={() => void switchEditorMode("forma")}
               className={`cursor-pointer rounded px-2.5 py-0.5 font-medium transition-colors ${
-                mode === "forma" ? "bg-zinc-700 text-white" : "text-zinc-400 hover:text-zinc-200"
+                mode === "forma" ? "bg-zinc-800 text-zinc-100" : "text-zinc-400 hover:text-zinc-200"
               }`}
             >
               Forma
             </button>
             <button
-              onClick={() => setMode("reel")}
+              type="button"
+              onClick={() => void switchEditorMode("reel")}
               className={`cursor-pointer rounded px-2.5 py-0.5 font-medium transition-colors ${
-                mode === "reel" ? "bg-zinc-700 text-white" : "text-zinc-400 hover:text-zinc-200"
+                mode === "reel" ? "bg-zinc-800 text-zinc-100" : "text-zinc-400 hover:text-zinc-200"
               }`}
             >
               Reel
@@ -350,262 +593,101 @@ export default function App() {
 
           {mode !== "launcher" && (
             <>
-              <div className="mx-0.5 h-4 w-px bg-zinc-800" />
-              <Button onClick={() => void runAction("Added Rect", () => ronaBridge.addNode("rect"))}>
-                <HugeiconsIcon icon={SquareIcon} size={13} strokeWidth={1.8} /> Rect
-              </Button>
-              <Button onClick={() => void runAction("Added Ellipse", () => ronaBridge.addNode("ellipse"))}>
-                <HugeiconsIcon icon={CircleIcon} size={13} strokeWidth={1.8} /> Ellipse
-              </Button>
-              <Button onClick={() => void runAction("Added Text", () => ronaBridge.addNode("text"))}>
-                <HugeiconsIcon icon={TextIcon} size={13} strokeWidth={1.8} /> Text
+              <div className="mx-1 h-4 w-px bg-zinc-800" />
+              <Button
+                size="icon"
+                variant="ghost"
+                disabled={!state?.can_undo}
+                title="Undo (Ctrl+Z)"
+                onClick={() => void runAction("Undo", () => ronaBridge.undo())}
+              >
+                <HugeiconsIcon icon={UndoIcon} size={14} strokeWidth={1.8} />
               </Button>
               <Button
+                size="icon"
+                variant="ghost"
+                disabled={!state?.can_redo}
+                title="Redo (Ctrl+Shift+Z)"
+                onClick={() => void runAction("Redo", () => ronaBridge.redo())}
+              >
+                <HugeiconsIcon icon={RedoIcon} size={14} strokeWidth={1.8} />
+              </Button>
+              <div className="mx-1 h-4 w-px bg-zinc-800" />
+              <Button
+                size="icon"
+                variant="ghost"
+                title="Buka .rona (Ctrl+O)"
                 onClick={() => {
                   void (async () => {
-                    try {
-                      const paths = await ronaBridge.pickOpenMedia();
-                      for (const p of paths) {
-                        await runAction(`Imported: ${p.split(/[\\/]/).pop()}`, () =>
-                          ronaBridge.importMedia(p)
-                        );
-                      }
-                    } catch (err) {
-                      setStatus(`Import error: ${err}`);
+                    const p = await ronaBridge.pickOpenProject();
+                    if (p) {
+                      await runAction(`Opened: ${p}`, () => ronaBridge.openProject(p));
+                      setMode("forma");
                     }
                   })();
                 }}
               >
-                <HugeiconsIcon icon={Image01Icon} size={13} strokeWidth={1.8} /> Media
+                <HugeiconsIcon icon={FolderOpenIcon} size={14} strokeWidth={1.8} />
+              </Button>
+              <Button
+                size="icon"
+                variant="ghost"
+                title="Simpan .rona (Ctrl+S)"
+                onClick={() => {
+                  void (async () => {
+                    const p =
+                      state?.project_path ?? (await ronaBridge.pickSaveProject("project.rona"));
+                    if (p) await runAction(`Saved: ${p}`, () => ronaBridge.saveProject(p));
+                  })();
+                }}
+              >
+                <HugeiconsIcon icon={Download01Icon} size={14} strokeWidth={1.8} />
               </Button>
             </>
           )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="flex shrink-0 items-center gap-1.5">
+          {mode !== "launcher" && (
+            <button
+              type="button"
+              onClick={() => setExportPanelOpen((v) => !v)}
+              className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors ${
+                exportPanelOpen
+                  ? "bg-indigo-400 text-white ring-1 ring-indigo-300/60"
+                  : "bg-indigo-500 text-white hover:bg-indigo-400"
+              }`}
+            >
+              <HugeiconsIcon icon={Download01Icon} size={13} strokeWidth={2} />
+              <span>{exporting ? `${exportProgress?.percent ?? 0}%` : "Ekspor"}</span>
+            </button>
+          )}
+
+          <div className="mx-0.5 h-4 w-px bg-zinc-800" />
+
           <Button
             size="icon"
-            variant={aiOpen ? "active" : "default"}
+            variant={aiOpen ? "active" : "ghost"}
             title="AI Command (Ctrl+K)"
             onClick={() => setAiOpen((v) => !v)}
           >
             <HugeiconsIcon icon={SparklesIcon} size={14} strokeWidth={1.8} />
           </Button>
-
-          <div className="mx-0.5 h-4 w-px bg-zinc-800" />
-
           <Button
             size="icon"
-            disabled={!state?.can_undo}
-            title="Undo (Ctrl+Z)"
-            onClick={() => void runAction("Undo", () => ronaBridge.undo())}
-          >
-            <HugeiconsIcon icon={UndoIcon} size={14} strokeWidth={1.8} />
-          </Button>
-          <Button
-            size="icon"
-            disabled={!state?.can_redo}
-            title="Redo (Ctrl+Shift+Z)"
-            onClick={() => void runAction("Redo", () => ronaBridge.redo())}
-          >
-            <HugeiconsIcon icon={RedoIcon} size={14} strokeWidth={1.8} />
-          </Button>
-
-          <div className="mx-0.5 h-4 w-px bg-zinc-800" />
-
-          <Button
-            size="icon"
-            title="Open .rona (Ctrl+O)"
-            onClick={() => {
-              void (async () => {
-                const p = await ronaBridge.pickOpenProject();
-                if (p) {
-                  await runAction(`Opened: ${p}`, () => ronaBridge.openProject(p));
-                  setMode("forma");
-                }
-              })();
-            }}
-          >
-            <HugeiconsIcon icon={FolderOpenIcon} size={14} strokeWidth={1.8} />
-          </Button>
-          <Button
-            size="icon"
-            title="Save .rona (Ctrl+S)"
-            onClick={() => {
-              void (async () => {
-                const p = state?.project_path ?? (await ronaBridge.pickSaveProject("project.rona"));
-                if (p) await runAction(`Saved: ${p}`, () => ronaBridge.saveProject(p));
-              })();
-            }}
-          >
-            <HugeiconsIcon icon={Download01Icon} size={14} strokeWidth={1.8} />
-          </Button>
-
-          <div className="mx-0.5 h-4 w-px bg-zinc-800" />
-
-          <Button
-            size="icon"
-            title="Duplicate (Ctrl+D)"
-            onClick={() => void runAction("Duplicated", () => ronaBridge.duplicateSelected())}
-          >
-            <HugeiconsIcon icon={Copy01Icon} size={14} strokeWidth={1.8} />
-          </Button>
-          <Button
-            size="icon"
-            title="Group (Ctrl+G)"
-            onClick={() => void runAction("Grouped", () => ronaBridge.groupSelected())}
-          >
-            <HugeiconsIcon icon={Folder01Icon} size={14} strokeWidth={1.8} />
-          </Button>
-          <Button
-            size="icon"
-            title="Ungroup (Ctrl+Shift+G)"
-            onClick={() => {
-              setActiveCompoundId(null);
-              void runAction("Ungrouped", () => ronaBridge.ungroupSelected());
-            }}
-          >
-            <HugeiconsIcon icon={UngroupItemsIcon} size={14} strokeWidth={1.8} />
-          </Button>
-
-          <div className="mx-0.5 h-4 w-px bg-zinc-800" />
-
-          <Button
-            size="icon"
-            title="Scene Settings"
+            variant="ghost"
+            title="Pengaturan Kanvas / Scene"
             onClick={() => setSceneOpen(true)}
-          >
-            <HugeiconsIcon icon={Settings01Icon} size={14} strokeWidth={1.8} />
-          </Button>
-          <Button
-            size="icon"
-            title="Preferences & Shortcuts"
-            onClick={() => setSettingsOpen(true)}
           >
             <HugeiconsIcon icon={SlidersHorizontalIcon} size={14} strokeWidth={1.8} />
           </Button>
-
-          <div className="mx-0.5 h-4 w-px bg-zinc-800" />
-
           <Button
             size="icon"
-            title="Zoom Out"
-            onClick={() =>
-              void handleInput({
-                type: "zoom_at",
-                pos: {
-                  x: (state?.camera.viewport_w ?? 800) / 2,
-                  y: (state?.camera.viewport_h ?? 500) / 2,
-                },
-                factor: 0.833,
-              })
-            }
+            variant="ghost"
+            title="Pengaturan & Shortcut"
+            onClick={() => setSettingsOpen(true)}
           >
-            <HugeiconsIcon icon={ZoomOutAreaIcon} size={14} strokeWidth={1.8} />
-          </Button>
-          <Button size="sm" title="Fit Scene (0)" onClick={() => void handleInput({ type: "fit_scene", padding_px: 32 })}>
-            Fit
-          </Button>
-          <Button
-            size="icon"
-            title="Zoom In"
-            onClick={() =>
-              void handleInput({
-                type: "zoom_at",
-                pos: {
-                  x: (state?.camera.viewport_w ?? 800) / 2,
-                  y: (state?.camera.viewport_h ?? 500) / 2,
-                },
-                factor: 1.2,
-              })
-            }
-          >
-            <HugeiconsIcon icon={ZoomInAreaIcon} size={14} strokeWidth={1.8} />
-          </Button>
-          <Button
-            size="icon"
-            title="Toggle Magnet Snapping"
-            variant={state?.snap_enabled ? "active" : "default"}
-            onClick={() =>
-              void runAction("Magnet toggled", () =>
-                ronaBridge.setSnapEnabled(!(state?.snap_enabled ?? true))
-              )
-            }
-          >
-            <HugeiconsIcon icon={MagnetIcon} size={14} strokeWidth={1.8} />
-          </Button>
-          <Button
-            variant="danger"
-            size="icon"
-            title="Delete (Del)"
-            onClick={() => void runAction("Deleted", () => ronaBridge.deleteSelected())}
-          >
-            <HugeiconsIcon icon={Delete02Icon} size={14} strokeWidth={1.8} />
-          </Button>
-
-          <div className="mx-0.5 h-4 w-px bg-zinc-800" />
-
-          <select
-            disabled={exporting}
-            className="h-7 cursor-pointer rounded-md border border-blue-500 bg-blue-600 px-2 text-xs font-medium text-white disabled:opacity-60"
-            value=""
-            onChange={(e) => {
-              const ex = e.target.value as ExportFormat | "";
-              if (!ex) return;
-              void (async () => {
-                if (!ronaBridge.isAvailable()) {
-                  setExportFormat(ex);
-                  return;
-                }
-                const targetPath = await ronaBridge.pickExportTarget(ex);
-                if (!targetPath) return;
-                setExporting(true);
-                setStatus(`Exporting ${ex.toUpperCase()}...`);
-                try {
-                  if (ex === "png") {
-                    setStatus(`PNG: ${await ronaBridge.exportPng(targetPath)}`);
-                  } else if (ex === "wav") {
-                    setStatus(`WAV: ${await ronaBridge.exportWav(targetPath)}`);
-                  } else if (ex === "mp4") {
-                    setStatus(`MP4: ${await ronaBridge.exportMp4(targetPath)}`);
-                  } else if (ex === "seq") {
-                    const r = await ronaBridge.exportImageSequence(targetPath);
-                    setStatus(`Exported ${r.frames} frames @ ${r.fps}fps`);
-                  }
-                } catch (err) {
-                  setStatus(`Export error: ${err}`);
-                } finally {
-                  setExporting(false);
-                }
-              })();
-            }}
-          >
-            <option value="" className="bg-zinc-900 text-zinc-100">
-              {exporting ? "Exporting..." : "Export..."}
-            </option>
-            <option value="png" className="bg-zinc-900 text-zinc-100">
-              Export PNG
-            </option>
-            <option value="mp4" className="bg-zinc-900 text-zinc-100">
-              Export Video MP4
-            </option>
-            <option value="wav" className="bg-zinc-900 text-zinc-100">
-              Export Audio WAV
-            </option>
-            <option value="seq" className="bg-zinc-900 text-zinc-100">
-              Export PNG Sequence
-            </option>
-          </select>
-          <Button
-            size="icon"
-            title="Reset Demo"
-            onClick={() => {
-              setActiveCompoundId(null);
-              setCurveMode(false);
-              void runAction("Demo reset", () => ronaBridge.resetDemo());
-            }}
-          >
-            <HugeiconsIcon icon={RefreshIcon} size={14} strokeWidth={1.8} />
+            <HugeiconsIcon icon={Settings01Icon} size={14} strokeWidth={1.8} />
           </Button>
         </div>
       </header>
@@ -614,7 +696,7 @@ export default function App() {
         <LauncherView
           recent={state?.recent_projects ?? []}
           templates={state?.templates ?? []}
-          onStartMode={(m) => setMode(m)}
+          onStartMode={(m) => void switchEditorMode(m)}
           onOpenProject={(p) => {
             void (async () => {
               const target = p ?? (await ronaBridge.pickOpenProject());
@@ -625,139 +707,400 @@ export default function App() {
             })();
           }}
           onApplyTemplate={(tid, m) => {
-            setActiveCompoundId(null);
-            void runAction("Template applied", () => ronaBridge.applyTemplate(tid));
-            setMode(m);
+            void (async () => {
+              await switchEditorMode(m);
+              await runAction("Template applied", () => ronaBridge.applyTemplate(tid));
+            })();
           }}
         />
       ) : (
-        <>
-          <main className="flex min-h-0 flex-1 overflow-hidden">
-            <LayersAndMedia
-              state={state}
-              onSelect={(ids) => void handleInput({ type: "select_nodes", ids })}
-              onToggleVisible={(id, visible) =>
-                void runAction("Visibility updated", () => ronaBridge.updateNode(id, { visible }))
-              }
-              onToggleLock={(id, locked) =>
-                void runAction("Lock updated", () => ronaBridge.updateNode(id, { locked }))
-              }
-              onReorder={(id, targetIndex) =>
-                void runAction("Reordered", () => ronaBridge.reorderNode(id, targetIndex))
-              }
-              onAddNode={(kind, name) =>
-                void runAction(`Added ${kind}`, () => ronaBridge.addNode(kind, name ?? null))
-              }
-              onApplyTemplate={(tid) => {
-                setActiveCompoundId(null);
-                void runAction("Template applied", () => ronaBridge.applyTemplate(tid));
-              }}
-              onApplyBrandColor={(hex) => {
-                const sel = state?.selected ?? [];
-                if (sel.length === 1)
-                  void runAction(`Applied ${hex}`, () =>
-                    ronaBridge.updateNode(sel[0], { fill_hex: hex })
-                  );
-              }}
-              onSaveBrandKit={(kit) => void ronaBridge.saveBrandKit(kit)}
-            />
-            <ViewportStage
-              state={state}
-              statusText={status}
-              keymap={settings.keymap}
-              onState={setState}
-              onInput={handleInput}
-            />
-            <InspectorPanel
-              state={state}
-              curveMode={curveMode}
-              onUpdateNode={handleUpdateNode}
-              onSetTiming={(id, start, duration) =>
-                void runAction("Timing updated", () =>
-                  ronaBridge.setNodeTiming(id, start, duration)
-                )
-              }
-              onToggleKeyframe={(id) =>
-                void runAction("Keyframe toggled", () => ronaBridge.toggleKeyframeAtPlayhead(id))
-              }
-              onSetKeyframeEasing={(id, time, easing) =>
-                void runAction(`Easing: ${easing}`, () =>
-                  ronaBridge.setKeyframeEasing(id, time, easing)
-                )
-              }
-            />
-          </main>
-
-          <TimelineDock
+        /* Unified 3-Column Full-Height Shell (persis layout Reel & Forma egui) */
+        <main className={`flex min-h-0 flex-1 overflow-hidden ${nativeGpu ? "bg-transparent" : "bg-zinc-950"}`}>
+          {/* Kolom Kiri (Full Height) */}
+          <LayersAndMedia
+            mode={mode}
             state={state}
-            activeCompoundId={activeCompoundId}
-            curveMode={curveMode}
-            onActiveCompoundChange={(gid) => {
-              setActiveCompoundId(gid);
-              void handleInput({ type: "set_edit_scope", group_id: gid });
-            }}
-            onCurveModeChange={setCurveMode}
-            onPlayToggle={() => {
-              if (state) void handleInput({ type: "set_playing", playing: !state.clock.is_playing });
-            }}
-            onSeek={(time) => handleInput({ type: "seek", time })}
-            onSelectNode={(id, additive) => {
-              const current = state?.selected ?? [];
-              const ids = additive
-                ? current.includes(id)
-                  ? current.filter((x) => x !== id)
-                  : [...current, id]
-                : [id];
-              void handleInput({ type: "select_nodes", ids });
-            }}
-            onSplitSelected={() => {
-              const sel = state?.selected ?? [];
-              if (sel.length === 1)
-                void runAction("Split clip", () => ronaBridge.splitNodeAtPlayhead(sel[0]));
-            }}
-            onDuplicateSelected={() =>
-              void runAction("Duplicated", () => ronaBridge.duplicateSelected())
-            }
-            onDeleteSelected={() => void runAction("Deleted", () => ronaBridge.deleteSelected())}
-            onGroupSelected={() => void runAction("Grouped", () => ronaBridge.groupSelected())}
-            onUngroupSelected={() =>
-              void runAction("Ungrouped", () => ronaBridge.ungroupSelected())
-            }
-            onAddAdjustment={() => {
-              const firstFx = state?.catalog?.[0]?.id;
-              void runAction("Added Adjustment", () =>
-                ronaBridge.addNode(firstFx ? `effect:${firstFx}` : "rect", "Adjustment")
-              );
-            }}
+            onSelect={(ids) => void handleInput({ type: "select_nodes", ids })}
             onToggleVisible={(id, visible) =>
               void runAction("Visibility updated", () => ronaBridge.updateNode(id, { visible }))
             }
             onToggleLock={(id, locked) =>
               void runAction("Lock updated", () => ronaBridge.updateNode(id, { locked }))
             }
-            onSetTiming={(id, start, duration) =>
-              runAction("Clip updated", () => ronaBridge.setNodeTiming(id, start, duration))
+            onReorder={(id, targetIndex) =>
+              void runAction("Reordered", () => ronaBridge.reorderNode(id, targetIndex))
             }
-            onToggleKeyframe={(id) =>
-              void runAction("Keyframe toggled", () => ronaBridge.toggleKeyframeAtPlayhead(id))
+            onAddNode={(kind, name) =>
+              void runAction(`Added ${kind}`, () => ronaBridge.addNode(kind, name ?? null))
             }
-            onMoveKeyframe={(id, fromTime, toTime) =>
-              runAction("Keyframe moved", () =>
-                ronaBridge.moveKeyframe(id, fromTime, toTime)
-              )
+            onImportMedia={() => void handleImportMedia()}
+            onApplyTemplate={(tid) => {
+              setActiveCompoundId(null);
+              void runAction("Template applied", () => ronaBridge.applyTemplate(tid));
+            }}
+            onApplyBrandColor={(hex) => {
+              const sel = state?.selected ?? [];
+              if (sel.length === 1)
+                void runAction(`Applied ${hex}`, () =>
+                  ronaBridge.updateNode(sel[0], { fill_hex: hex })
+                );
+            }}
+            onSaveBrandKit={(kit) => void ronaBridge.saveBrandKit(kit)}
+            onUpdateScene={(patch) =>
+              void runAction("Scene updated", () => ronaBridge.updateSceneSettings(patch))
             }
-            onSetKeyframeEasing={(id, time, easing) =>
-              void runAction(`Easing: ${easing}`, () =>
-                ronaBridge.setKeyframeEasing(id, time, easing)
-              )
-            }
-            onReorderVideoClip={(id, targetIndex) =>
-              runAction("Video reordered", () =>
-                ronaBridge.reorderVideoClip(id, targetIndex)
-              )
-            }
+            onResetDemo={() => {
+              setActiveCompoundId(null);
+              void runAction("Proyek baru dibuat", () => ronaBridge.resetDemo());
+            }}
+            onOpenProjectDialog={() => {
+              void (async () => {
+                const path = await ronaBridge.pickOpenProject();
+                if (path) await runAction(`Opened: ${path}`, () => ronaBridge.openProject(path));
+              })();
+            }}
+            onSaveProject={() => {
+              void (async () => {
+                const path = state?.project_path ?? (await ronaBridge.pickSaveProject(state?.project_path ?? "project.rona"));
+                if (path) await runAction(`Saved: ${path}`, () => ronaBridge.saveProject(path));
+              })();
+            }}
+            onOpenRecentProject={(path) => {
+              setActiveCompoundId(null);
+              void runAction(`Opened: ${path}`, () => ronaBridge.openProject(path));
+            }}
           />
-        </>
+
+          {/* Area Kanan: [Viewport + Panel Kanan (berhenti di atas Dock)] + Bottom Dock penuh di bawah */}
+          <div className={`flex min-w-0 flex-1 flex-col overflow-hidden ${nativeGpu ? "bg-transparent" : "bg-zinc-950"}`}>
+            <div className="flex min-h-0 flex-1 overflow-hidden">
+              <div className="relative flex min-w-0 flex-1 overflow-hidden">
+              <ViewportStage
+                state={state}
+                nativeGpu={nativeGpu}
+                statusText={status}
+                keymap={settings.keymap}
+                onState={setState}
+                onInput={handleInput}
+              />
+
+              {/* Floating Transport & Zoom Pill di bawah tengah Viewport (Mode Reel) */}
+              {mode === "reel" && (
+                <div className="pointer-events-auto absolute bottom-3 left-1/2 z-30 flex -translate-x-1/2 items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-950/90 px-3 py-1.5 shadow-xl backdrop-blur-md">
+                  <div className="mono flex items-center gap-1 text-[11px] tabular-nums">
+                    <span className="font-medium text-zinc-100">{fmtTimecode(curTime)}</span>
+                    <span className="text-zinc-600">/</span>
+                    <span className="text-zinc-500">{fmtTimecode(totalDur)}</span>
+                  </div>
+
+                  <div className="h-4 w-px bg-zinc-800" />
+
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleInput({ type: "seek", time: Math.max(0, curTime - frameStep) })
+                      }
+                      title="Mundur 1 frame"
+                      className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
+                    >
+                      <HugeiconsIcon icon={ArrowLeft01Icon} size={13} strokeWidth={1.8} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (state)
+                          void handleInput({ type: "set_playing", playing: !isPlaying });
+                      }}
+                      title="Play / Pause (Space)"
+                      className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full bg-indigo-500 text-white shadow-sm transition-colors hover:bg-indigo-400"
+                    >
+                      <HugeiconsIcon
+                        icon={isPlaying ? PauseIcon : PlayIcon}
+                        size={13}
+                        strokeWidth={2.2}
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleInput({
+                          type: "seek",
+                          time: Math.min(totalDur, curTime + frameStep),
+                        })
+                      }
+                      title="Maju 1 frame"
+                      className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
+                    >
+                      <HugeiconsIcon icon={ArrowRight01Icon} size={13} strokeWidth={1.8} />
+                    </button>
+                  </div>
+
+                  <div className="h-4 w-px bg-zinc-800" />
+
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => zoomCanvasBy(0.85)}
+                      title="Perkecil kanvas"
+                      className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-xs text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
+                    >
+                      −
+                    </button>
+                    <button
+                      type="button"
+                      onClick={fitCanvas}
+                      title="Pas-kan kanvas ke layar (0)"
+                      className="mono min-w-[44px] cursor-pointer rounded-md border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-center text-[11px] text-zinc-200 transition-colors hover:border-zinc-700 hover:text-white"
+                    >
+                      {canvasZoomPct}%
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => zoomCanvasBy(1.18)}
+                      title="Perbesar kanvas"
+                      className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-xs text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
+                    >
+                      +
+                    </button>
+                  </div>
+                </div>
+              )}
+              </div>
+
+              {/* Panel Kanan kontekstual (berhenti di atas Bottom Dock persis egui) */}
+              {exportPanelOpen ? (
+                <ExportPanel
+                  mode={mode}
+                  state={state}
+                  exporting={exporting}
+                  progress={exportProgress}
+                  lastMessage={exportMessage}
+                  onClose={() => setExportPanelOpen(false)}
+                  onExportVideo={(opts) => void handleExportVideo(opts)}
+                  onExportImage={(opts) => void handleExportImage(opts)}
+                />
+              ) : (
+                <InspectorPanel
+                  mode={mode}
+                  state={state}
+                  curveMode={curveMode}
+                  onUpdateNode={handleUpdateNode}
+                  onAddNode={(kind, name) =>
+                    void runAction(`Added ${kind}`, () => ronaBridge.addNode(kind, name ?? null))
+                  }
+                  onSetTiming={(id, start, duration) =>
+                    void runAction("Timing updated", () =>
+                      ronaBridge.setNodeTiming(id, start, duration)
+                    )
+                  }
+                  onToggleKeyframe={(id) =>
+                    void runAction("Keyframe toggled", () => ronaBridge.toggleKeyframeAtPlayhead(id))
+                  }
+                  onSetKeyframeEasing={(id, time, easing) =>
+                    void runAction(`Easing: ${easing}`, () =>
+                      ronaBridge.setKeyframeEasing(id, time, easing)
+                    )
+                  }
+                />
+              )}
+            </div>
+
+            {/* Bottom Dock penuh di bawah Viewport + Panel Kanan */}
+            {mode === "reel" ? (
+              <TimelineDock
+                state={state}
+                activeCompoundId={activeCompoundId}
+                curveMode={curveMode}
+                onActiveCompoundChange={(gid) => {
+                  setActiveCompoundId(gid);
+                  void handleInput({ type: "set_edit_scope", group_id: gid });
+                }}
+                onCurveModeChange={setCurveMode}
+                onPlayToggle={() => {
+                  if (state)
+                    void handleInput({ type: "set_playing", playing: !state.clock.is_playing });
+                }}
+                onSeek={(time) => handleInput({ type: "seek", time })}
+                onSelectNode={(id, additive) => {
+                  const current = state?.selected ?? [];
+                  const ids = additive
+                    ? current.includes(id)
+                      ? current.filter((x) => x !== id)
+                      : [...current, id]
+                    : [id];
+                  void handleInput({ type: "select_nodes", ids });
+                }}
+                onSplitSelected={() => {
+                  const sel = state?.selected ?? [];
+                  if (sel.length === 1)
+                    void runAction("Split clip", () => ronaBridge.splitNodeAtPlayhead(sel[0]));
+                }}
+                onDuplicateSelected={() =>
+                  void runAction("Duplicated", () => ronaBridge.duplicateSelected())
+                }
+                onDeleteSelected={() =>
+                  void runAction("Deleted", () => ronaBridge.deleteSelected())
+                }
+                onGroupSelected={() =>
+                  void runAction("Grouped", () => ronaBridge.groupSelected())
+                }
+                onUngroupSelected={() =>
+                  void runAction("Ungrouped", () => ronaBridge.ungroupSelected())
+                }
+                onAddAdjustment={() => {
+                  const firstFx = state?.catalog?.[0]?.id;
+                  void runAction("Added Adjustment", () =>
+                    ronaBridge.addNode(firstFx ? `effect:${firstFx}` : "rect", "Adjustment")
+                  );
+                }}
+                onToggleVisible={(id, visible) =>
+                  void runAction("Visibility updated", () =>
+                    ronaBridge.updateNode(id, { visible })
+                  )
+                }
+                onToggleLock={(id, locked) =>
+                  void runAction("Lock updated", () => ronaBridge.updateNode(id, { locked }))
+                }
+                onSetTiming={(id, start, duration, preview) =>
+                  runAction(preview ? "Updating clip" : "Clip updated", () =>
+                    ronaBridge.setNodeTiming(id, start, duration, Boolean(preview))
+                  )
+                }
+                onToggleKeyframe={(id) =>
+                  void runAction("Keyframe toggled", () =>
+                    ronaBridge.toggleKeyframeAtPlayhead(id)
+                  )
+                }
+                onMoveKeyframe={(id, fromTime, toTime) =>
+                  runAction("Keyframe moved", () =>
+                    ronaBridge.moveKeyframe(id, fromTime, toTime)
+                  )
+                }
+                onSetKeyframeEasing={(id, time, easing) =>
+                  void runAction(`Easing: ${easing}`, () =>
+                    ronaBridge.setKeyframeEasing(id, time, easing)
+                  )
+                }
+                onReorderVideoClip={(id, targetIndex) =>
+                  runAction("Video reordered", () =>
+                    ronaBridge.reorderVideoClip(id, targetIndex)
+                  )
+                }
+              />
+            ) : (
+              /* Forma Pages Dock (persis referensi Forma egui) */
+              <section className="flex shrink-0 flex-col border-t border-zinc-800 bg-zinc-950 select-none">
+                <div className="flex h-9 items-center justify-between border-b border-zinc-800/80 px-3">
+                  <div className="flex items-center gap-1">
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      title="Tambah Persegi"
+                      onClick={() => void runAction("Added Rect", () => ronaBridge.addNode("rect"))}
+                    >
+                      <HugeiconsIcon icon={SquareIcon} size={14} strokeWidth={1.8} />
+                    </Button>
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      title="Tambah Lingkaran"
+                      onClick={() =>
+                        void runAction("Added Ellipse", () => ronaBridge.addNode("ellipse"))
+                      }
+                    >
+                      <HugeiconsIcon icon={CircleIcon} size={14} strokeWidth={1.8} />
+                    </Button>
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      title="Tambah Teks"
+                      onClick={() => void runAction("Added Text", () => ronaBridge.addNode("text"))}
+                    >
+                      <HugeiconsIcon icon={TextIcon} size={14} strokeWidth={1.8} />
+                    </Button>
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      title="Impor Media"
+                      onClick={() => void handleImportMedia()}
+                    >
+                      <HugeiconsIcon icon={Image01Icon} size={14} strokeWidth={1.8} />
+                    </Button>
+                    <div className="mx-1 h-4 w-px bg-zinc-800" />
+                    <Button
+                      size="icon"
+                      variant={state?.snap_enabled ? "active" : "ghost"}
+                      title="Toggle Magnet Snapping"
+                      onClick={() =>
+                        void runAction("Magnet toggled", () =>
+                          ronaBridge.setSnapEnabled(!(state?.snap_enabled ?? true))
+                        )
+                      }
+                    >
+                      <HugeiconsIcon icon={MagnetIcon} size={14} strokeWidth={1.8} />
+                    </Button>
+                  </div>
+
+                  <div className="flex items-center gap-2 text-[11px] text-zinc-400">
+                    <span>1 halaman</span>
+                    <button
+                      type="button"
+                      onClick={() => zoomCanvasBy(0.85)}
+                      title="Perkecil kanvas"
+                      className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                    >
+                      −
+                    </button>
+                    <button
+                      type="button"
+                      onClick={fitCanvas}
+                      title="Pas-kan kanvas ke layar (0)"
+                      className="mono min-w-[40px] cursor-pointer rounded-md px-1 py-0.5 text-center text-zinc-200 hover:bg-zinc-800"
+                    >
+                      {canvasZoomPct}%
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => zoomCanvasBy(1.18)}
+                      title="Perbesar kanvas"
+                      className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                    >
+                      +
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex h-[96px] items-center gap-2.5 overflow-x-auto px-3 py-2">
+                  <button
+                    type="button"
+                    onClick={() => setSceneOpen(true)}
+                    title="Klik untuk pengaturan halaman / ukuran kanvas"
+                    className="relative flex h-[78px] w-[78px] shrink-0 cursor-pointer flex-col items-center justify-end rounded-lg border-2 border-indigo-500 bg-zinc-900 p-1.5 transition-colors hover:bg-zinc-800/80"
+                  >
+                    <span className="absolute left-1.5 top-1.5 inline-flex h-4 min-w-4 items-center justify-center rounded bg-indigo-500 px-1 text-[9.5px] font-semibold text-white">
+                      1
+                    </span>
+                    <span className="w-full truncate text-center text-[10px] text-zinc-300">
+                      {state?.scene.name || "Halaman #1"}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setSceneOpen(true)}
+                    title="Pengaturan ukuran kanvas / halaman"
+                    className="flex h-[78px] w-[78px] shrink-0 cursor-pointer flex-col items-center justify-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 text-zinc-400 transition-colors hover:border-zinc-700 hover:bg-zinc-900 hover:text-zinc-200"
+                  >
+                    <span className="text-base leading-none">+</span>
+                    <span className="text-[10px]">Tambah</span>
+                  </button>
+                </div>
+              </section>
+            )}
+          </div>
+
+        </main>
       )}
 
       <SceneSettingsDialog
@@ -774,37 +1117,21 @@ export default function App() {
           setSettings(next);
           void ronaBridge.saveSettings(next).catch(() => {});
           const seq = ++stateSeqRef.current;
-          void ronaBridge
-            .setSnapConfig(next.snap_threshold_px, next.angle_magnet_deg)
-            .then((st) => applyState(seq, st))
-            .catch(() => {});
-          setStatus("Settings saved");
-        }}
-      />
-      <ExportDialog
-        format={exportFormat}
-        exporting={exporting}
-        onClose={() => setExportFormat(null)}
-        onConfirm={async (fmt, targetPath) => {
-          setExporting(true);
-          setStatus(`Exporting ${fmt.toUpperCase()}...`);
-          try {
-            if (fmt === "png") {
-              setStatus(`PNG: ${await ronaBridge.exportPng(targetPath)}`);
-            } else if (fmt === "wav") {
-              setStatus(`WAV: ${await ronaBridge.exportWav(targetPath)}`);
-            } else if (fmt === "mp4") {
-              setStatus(`MP4: ${await ronaBridge.exportMp4(targetPath)}`);
-            } else if (fmt === "seq") {
-              const r = await ronaBridge.exportImageSequence(targetPath);
-              setStatus(`Exported ${r.frames} frames @ ${r.fps}fps`);
+          void (async () => {
+            try {
+              let st = await ronaBridge.setSnapConfig(next.snap_threshold_px, next.angle_magnet_deg);
+              if (next.gizmo) {
+                st = await ronaBridge.setGizmoConfig(next.gizmo);
+              }
+              if (next.interaction) {
+                st = await ronaBridge.setInteractionConfig(next.interaction);
+              }
+              applyState(seq, st);
+            } catch {
+              // Abaikan kegagalan sinkronisasi sementara
             }
-            setExportFormat(null);
-          } catch (err) {
-            setStatus(`Export error: ${err}`);
-          } finally {
-            setExporting(false);
-          }
+          })();
+          setStatus("Settings saved");
         }}
       />
       <AssistantPanel

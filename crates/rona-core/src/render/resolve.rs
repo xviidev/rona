@@ -11,7 +11,7 @@ use crate::style::{Paint, StrokeSpec};
 
 use super::types::{
     ResolvedEffect, ResolvedShadow, ResolvedShapeGeometry, ResolvedStroke,
-    ResolvedStyle, ResolvedTextBackground, ResolvedTextDoc, ResolvedTextSpan, ResolvedTransition,
+    ResolvedStyle, ResolvedTextBackground, ResolvedTextDoc, ResolvedTextPath, ResolvedTextSpan, ResolvedTransition, ResolvedWarpMesh,
 };
 use super::interpolate_template;
 
@@ -64,6 +64,18 @@ pub(super) fn resolve_style(
         corners,
         clip_content: style.clip_content,
         crop: style.crop,
+        warp: style.warp.as_ref().filter(|w| w.is_valid()).map(|w| {
+            let intensity = sanitize_f32(
+                anim.get_f32("style.warp.intensity")
+                    .unwrap_or_else(|| w.intensity.resolve_f32(inputs)),
+            );
+            ResolvedWarpMesh {
+                cols: w.cols,
+                rows: w.rows,
+                points: w.points.clone(),
+                intensity,
+            }
+        }),
     }
 }
 
@@ -286,6 +298,22 @@ pub(super) fn resolve_text_doc(
         overflow: doc.overflow,
         background: doc_bg,
         text_reveal,
+        path: doc.path.as_ref().filter(|p| !p.d.trim().is_empty()).map(|p| ResolvedTextPath {
+            d: p.d.clone(),
+            start_offset: sanitize_f32(
+                anim.get_f32("text.path.offset")
+                    .unwrap_or_else(|| p.start_offset.resolve_f32(inputs)),
+            ),
+            baseline_offset: sanitize_f32(
+                anim.get_f32("text.path.baseline_offset")
+                    .unwrap_or_else(|| p.baseline_offset.resolve_f32(inputs)),
+            ),
+            align: p.align,
+            side: p.side,
+            effect: p.effect,
+            fit_to_path: p.fit_to_path,
+            flip: p.flip,
+        }),
     }
 }
 

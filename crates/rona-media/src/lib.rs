@@ -3,6 +3,7 @@ pub mod backends;
 pub mod manager;
 pub mod proxy;
 pub mod registry;
+pub mod stream_pool;
 pub mod thumbnail;
 pub mod types;
 
@@ -19,6 +20,7 @@ pub use registry::{
     active_backend, clear_active_backend, default_backend, hardware_accel_preference,
     set_active_backend, set_hardware_accel_preference,
 };
+pub use stream_pool::{preview_video_dims, VideoStreamPool};
 pub use thumbnail::ThumbnailGenerator;
 pub use types::{
     DecodedAudioPcm, DecodedVideoFrame, HardwareAccelPreference, MediaError, RealMediaAsset,

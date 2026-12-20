@@ -11,13 +11,14 @@ use crate::vector::cache::{
 };
 use crate::vector::effects::{draw_drop_shadows_for_shape, draw_inner_shadows_for_shape};
 use crate::vector::shapes::{
+    unwarped_item_size,
     build_item_affine, build_polygon_path, build_rounded_rect_path,
     build_rounded_rect_path_from_rect, cropped_local_rect, draw_paint_fill, draw_paint_stroke,
     draw_stroke, draw_stroke_with_width, effective_crop_bounds,
-    map_stroke_spec,
+    map_stroke_spec, warp_bezpath,
 };
 use rona_core::{
-    BlendMode, FillRule, Paint, RenderItem, ResolvedContent, ResolvedShapeGeometry,
+    BlendMode, FillRule, MediaFit, Paint, RenderItem, ResolvedContent, ResolvedShapeGeometry,
     ResolvedStroke, StrokeAlign,
 };
 use std::path::PathBuf;
@@ -414,6 +415,13 @@ pub(crate) fn draw_item_into_scene<'f>(
                                  shadow_radius: f64,
                                  body_fill: Option<&Paint>,
                                  body_stroke: Option<&ResolvedStroke>| {
+        let warped_storage: Option<kurbo::BezPath> = item
+            .style
+            .warp
+            .as_ref()
+            .filter(|w| w.is_valid())
+            .map(|w| warp_bezpath(shape, bounds, w));
+        let shape: &kurbo::BezPath = warped_storage.as_ref().unwrap_or(shape);
         let bw = bounds.width().max(1.0);
         let bh = bounds.height().max(1.0);
         if is_cropped {
@@ -459,8 +467,7 @@ pub(crate) fn draw_item_into_scene<'f>(
 
     match &item.content {
         ResolvedContent::Shape(ResolvedShapeGeometry::Rect) => {
-            let bw = item.local_bounds.width() as f64;
-            let bh = item.local_bounds.height() as f64;
+            let (bw, bh) = unwarped_item_size(item);
             let effective_cr = item.style.corners.radius;
             let shape = build_rounded_rect_path(bw, bh, effective_cr);
             let bounds = Rect::new(-bw * 0.5, -bh * 0.5, bw * 0.5, bh * 0.5);
@@ -478,8 +485,9 @@ pub(crate) fn draw_item_into_scene<'f>(
             );
         }
         ResolvedContent::Shape(ResolvedShapeGeometry::Ellipse) => {
-            let erx = (item.local_bounds.width() * 0.5).max(0.0) as f64;
-            let ery = (item.local_bounds.height() * 0.5).max(0.0) as f64;
+            let (uw, uh) = unwarped_item_size(item);
+            let erx = (uw * 0.5).max(0.0);
+            let ery = (uh * 0.5).max(0.0);
             let ellipse = kurbo::Ellipse::new(Point::ZERO, (erx, ery), 0.0).to_path(0.1);
             let bounds = Rect::new(-erx, -ery, erx, ery);
             draw_shape_with_style(
@@ -498,7 +506,8 @@ pub(crate) fn draw_item_into_scene<'f>(
             corner_rounding,
         }) => {
             let count = (*sides).max(3);
-            let outer_r = (item.local_bounds.width().min(item.local_bounds.height()) * 0.5).max(0.0);
+            let (uw, uh) = unwarped_item_size(item);
+            let outer_r = (uw.min(uh) * 0.5).max(0.0) as f32;
             let raw_pts: Vec<[f64; 2]> = if let Some(ir) = inner_radius {
                 let total = count * 2;
                 (0..total)
@@ -677,12 +686,28 @@ pub(crate) fn draw_item_into_scene<'f>(
                     None
                 });
             if let Some(img) = img_opt {
-                let base_w = (bw * sx_scale).round().max(1.0) as u32;
-                let base_h = (bh * sy_scale).round().max(1.0) as u32;
-                let resized =
-                    cache.fit_resize_rgba(cache_id, &img, base_w, base_h, *fit, [focal.x, focal.y]);
-                let lbw = *bw as f64;
-                let lbh = *bh as f64;
+                let sw = img.width.max(1) as f64;
+                let sh = img.height.max(1) as f64;
+                let lbw = (*bw as f64).max(1e-3);
+                let lbh = (*bh as f64).max(1e-3);
+                let fx = focal.x.clamp(0.0, 1.0) as f64;
+                let fy = focal.y.clamp(0.0, 1.0) as f64;
+                let (draw_w, draw_h, ox, oy) = match *fit {
+                    MediaFit::Fill => (lbw, lbh, 0.0, 0.0),
+                    MediaFit::Contain => {
+                        let s = (lbw / sw).min(lbh / sh);
+                        let rw = sw * s;
+                        let rh = sh * s;
+                        (rw, rh, (lbw - rw) * 0.5, (lbh - rh) * 0.5)
+                    }
+                    MediaFit::Cover => {
+                        let s = (lbw / sw).max(lbh / sh);
+                        let rw = sw * s;
+                        let rh = sh * s;
+                        (rw, rh, (lbw - rw) * fx, (lbh - rh) * fy)
+                    }
+                    MediaFit::None => (sw, sh, (lbw - sw) * 0.5, (lbh - sh) * 0.5),
+                };
                 let effective_cr = item.style.corners.radius;
                 let clip_shape = if is_cropped {
                     build_rounded_rect_path_from_rect(
@@ -711,20 +736,22 @@ pub(crate) fn draw_item_into_scene<'f>(
                     }
                 }
                 let clip_img = is_cropped
+                    || matches!(*fit, MediaFit::Cover | MediaFit::None)
                     || effective_cr.iter().any(|&r| r > 0.01)
                     || !item.style.shadows.is_empty();
                 if clip_img {
                     scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, tr, &clip_shape);
                 }
+                // GPU-side Affine scaling & MediaFit positioning (0 CPU resize, 100% static Blob cache hit)
                 let img_tr = tr
-                    * Affine::translate((-lbw * 0.5, -lbh * 0.5))
-                    * Affine::scale_non_uniform(lbw / base_w as f64, lbh / base_h as f64);
+                    * Affine::translate((-lbw * 0.5 + ox, -lbh * 0.5 + oy))
+                    * Affine::scale_non_uniform(draw_w / sw, draw_h / sh);
                 draw_static_rgba_into_scene(
                     scene,
                     cache,
-                    Arc::clone(&resized),
-                    base_w,
-                    base_h,
+                    Arc::clone(&img.rgba),
+                    img.width,
+                    img.height,
                     img_tr,
                     1.0,
                 );
@@ -783,13 +810,42 @@ pub(crate) fn draw_item_into_scene<'f>(
                     src.hash(&mut h);
                     Uuid::from_u128(h.finish() as u128)
                 });
-                let base_w = (bw * sx_scale).round().max(1.0) as u32;
-                let base_h = (bh * sy_scale).round().max(1.0) as u32;
-                if let Some(vbuf_arc) =
-                    fp.sample_video_frame_fit(aid, *media_time, base_w, base_h, *fit)
-                {
-                    let lbw = *bw as f64;
-                    let lbh = *bh as f64;
+                let sampled_video: Option<(u32, u32, Arc<Vec<u8>>, bool)> =
+                    if let Some((src_w, src_h, vbuf_arc)) =
+                        fp.sample_video_frame_native(aid, *media_time)
+                    {
+                        Some((src_w, src_h, vbuf_arc, true))
+                    } else {
+                        let base_w = (bw * sx_scale).round().max(1.0) as u32;
+                        let base_h = (bh * sy_scale).round().max(1.0) as u32;
+                        fp.sample_video_frame_fit(aid, *media_time, base_w, base_h, *fit)
+                            .map(|vbuf_arc| (base_w, base_h, vbuf_arc, false))
+                    };
+                if let Some((vid_w, vid_h, vbuf_arc, is_native)) = sampled_video {
+                    let lbw = (*bw as f64).max(1e-3);
+                    let lbh = (*bh as f64).max(1e-3);
+                    let sw = vid_w.max(1) as f64;
+                    let sh = vid_h.max(1) as f64;
+                    let (draw_w, draw_h, ox, oy) = if is_native {
+                        match *fit {
+                            MediaFit::Fill => (lbw, lbh, 0.0, 0.0),
+                            MediaFit::Contain => {
+                                let s = (lbw / sw).min(lbh / sh);
+                                let rw = sw * s;
+                                let rh = sh * s;
+                                (rw, rh, (lbw - rw) * 0.5, (lbh - rh) * 0.5)
+                            }
+                            MediaFit::Cover => {
+                                let s = (lbw / sw).max(lbh / sh);
+                                let rw = sw * s;
+                                let rh = sh * s;
+                                (rw, rh, (lbw - rw) * 0.5, (lbh - rh) * 0.5)
+                            }
+                            MediaFit::None => (sw, sh, (lbw - sw) * 0.5, (lbh - sh) * 0.5),
+                        }
+                    } else {
+                        (lbw, lbh, 0.0, 0.0)
+                    };
                     let has_cr = item.style.corners.radius.iter().any(|&v| v > 0.01);
                     let clip_shape = if is_cropped {
                         build_rounded_rect_path_from_rect(
@@ -825,15 +881,20 @@ pub(crate) fn draw_item_into_scene<'f>(
                             );
                         }
                     }
-                    let clip_vid = is_cropped || has_cr || item.style.clip_content;
+                    let clip_vid = is_cropped
+                        || (is_native && matches!(*fit, MediaFit::Cover | MediaFit::None))
+                        || has_cr
+                        || item.style.clip_content
+                        || !item.style.shadows.is_empty();
                     if clip_vid {
                         scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, tr, &clip_shape);
                     }
+                    // GPU-side Affine scaling & MediaFit positioning (0 CPU swscale on resize!)
                     let vid_tr = tr
-                        * Affine::translate((-lbw * 0.5, -lbh * 0.5))
-                        * Affine::scale_non_uniform(lbw / base_w as f64, lbh / base_h as f64);
+                        * Affine::translate((-lbw * 0.5 + ox, -lbh * 0.5 + oy))
+                        * Affine::scale_non_uniform(draw_w / sw, draw_h / sh);
                     // Transient video frame: never pollutes static RGBA blob cache
-                    draw_transient_video_into_scene(scene, vbuf_arc, base_w, base_h, vid_tr, 1.0);
+                    draw_transient_video_into_scene(scene, vbuf_arc, vid_w, vid_h, vid_tr, 1.0);
                     draw_inner_shadows_for_shape(
                         scene,
                         &clip_shape,

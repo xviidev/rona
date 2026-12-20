@@ -41,6 +41,9 @@ pub(crate) fn try_composite_text_roi<'f>(
     let ResolvedContent::Text(ref doc) = item.content else {
         return Ok(false);
     };
+    if doc.path.is_some() || item.style.warp.as_ref().is_some_and(|w| w.is_valid()) {
+        return Ok(false);
+    }
     // Never route blurred text shadows through `draw_item_into_scene(..., None)`, which would
     // disable GPU Gaussian blur and render razor-sharp unblurred shadows.
     let has_blurred_shadow = item.style.shadows.iter().any(|sh| sh.blur > 0.5)

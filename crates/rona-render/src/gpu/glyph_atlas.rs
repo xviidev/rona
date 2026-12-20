@@ -1,10 +1,19 @@
 use super::pool::TexSurface;
 use super::GpuEngine;
-use crate::text::fonts::rasterize_glyph_coverage;
+use crate::text::fonts::rasterize_glyph_coverage_ext;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 
-pub(crate) const GLYPH_ATLAS_SIZE: u32 = 1024;
+/// `2048x2048` `R8Unorm` GPU Glyph Atlas (4 MiB VRAM, 4x kapasitas 1024x1024).
+pub(crate) const GLYPH_ATLAS_SIZE: u32 = 2048;
+/// Batas ukuran font maksimum di atlas; di atas ini otomatis fallback ke vektor Vello agar tetap tajam.
+pub(crate) const MAX_ATLAS_FONT_SIZE: f32 = 180.0;
+/// Kapasitas instance per satu batch RenderPass (jika lebih besar, otomatis di-flush bertahap tanpa pemotongan).
 const MAX_GLYPH_INSTANCES: usize = 4096;
+/// Koordinat UV tengah blok texel putih solid `2x2` di `(1..3, 1..3)` untuk menggambar underline/strikethrough/rect.
+const WHITE_UV: f32 = 2.0 / GLYPH_ATLAS_SIZE as f32;
+/// Baris Y awal shelf setelah area cadangan blok putih `(0..4, 0..4)`.
+const FIRST_SHELF_Y: u32 = 5;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -24,6 +33,7 @@ pub(crate) struct AtlasEntry {
     pub(crate) offset_y: i32,
     pub(crate) width: u32,
     pub(crate) height: u32,
+    pub(crate) cached_size: f32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -31,21 +41,115 @@ pub(crate) struct GlyphAtlasKey {
     pub(crate) font_ptr: usize,
     pub(crate) face_index: u32,
     pub(crate) glyph_id: u32,
-    pub(crate) size_tenths: u32,
+    pub(crate) size_key: u32,
+    pub(crate) coords_hash: u64,
+    pub(crate) subpixel_bin: u8,
 }
 
-/// GPU-resident `1024x1024` `R8Unorm` shelf-packed glyph atlas + instanced RenderPass buffer.
-/// Rasterizes each unique `(font, glyph_id, size)` once via `skrifa`, uploads once via `write_texture`,
-/// and draws all glyphs of a TextDoc / karaoke subtitle in 1 hardware-blended draw call (0 Vello!).
+/// Kuantisasi ukuran font yang hemat ruang atlas sambil tetap halus saat animasi scale
+/// (selisih skala halus diatasi lewat `actual_fs / cached_size` pada `dst_rect`).
+pub(crate) fn quantize_atlas_size(font_size: f32) -> (u32, f32) {
+    let clamped = font_size.clamp(4.0, MAX_ATLAS_FONT_SIZE);
+    if clamped <= 32.0 {
+        let half_px = (clamped * 2.0).round() as u32;
+        (half_px, half_px as f32 * 0.5)
+    } else if clamped <= 96.0 {
+        let px = clamped.round() as u32;
+        (px * 2, px as f32)
+    } else {
+        let two_px = (clamped * 0.5).round().max(1.0) as u32 * 2;
+        (two_px * 2, two_px as f32)
+    }
+}
+
+/// Menghitung posisi dasar X dan bin subpixel horizontal (4 bin untuk `font_size <= 32px`).
+pub(crate) fn subpixel_bin(x: f32, font_size: f32) -> (f32, u8, f32) {
+    if font_size <= 32.0 {
+        let floor_x = x.floor();
+        let frac = (x - floor_x).clamp(0.0, 0.9999);
+        let bin = ((frac * 4.0).floor() as u8).min(3);
+        (floor_x, bin, bin as f32 * 0.25)
+    } else {
+        (x.round(), 0, 0.0)
+    }
+}
+
+/// Hash deterministik untuk koordinat sumbu Variable Font (`normalized_coords`).
+pub(crate) fn hash_coords(coords: &[i16]) -> u64 {
+    if coords.is_empty() {
+        return 0;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    coords.hash(&mut h);
+    h.finish()
+}
+
+/// Shelf packer murni dengan ruang cadangan texel putih di `(0..4, 0..4)`.
+#[derive(Debug, Clone)]
+pub(crate) struct ShelfPacker {
+    size: u32,
+    cursor_x: u32,
+    cursor_y: u32,
+    shelf_h: u32,
+}
+
+impl ShelfPacker {
+    pub(crate) fn new(size: u32) -> Self {
+        Self {
+            size,
+            cursor_x: 1,
+            cursor_y: FIRST_SHELF_Y,
+            shelf_h: 0,
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.cursor_x = 1;
+        self.cursor_y = FIRST_SHELF_Y;
+        self.shelf_h = 0;
+    }
+
+    /// Mengalokasikan persegi `(w, h)` di atlas. Mengembalikan `None` jika atlas penuh
+    /// sehingga pemanggil bisa me-flush batch yang sedang berjalan sebelum `reset()`.
+    pub(crate) fn allocate(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
+        if w == 0 || h == 0 || w + 2 > self.size || h + FIRST_SHELF_Y + 1 > self.size {
+            return None;
+        }
+        let mut x = self.cursor_x;
+        let mut y = self.cursor_y;
+        let mut sh = self.shelf_h;
+        if x + w > self.size {
+            x = 1;
+            y += sh + 1;
+            sh = 0;
+        }
+        if y + h > self.size {
+            return None;
+        }
+        self.cursor_x = x + w + 1;
+        self.cursor_y = y;
+        self.shelf_h = sh.max(h);
+        Some((x, y))
+    }
+}
+
+pub(crate) enum AtlasLookup {
+    Hit(Option<AtlasEntry>),
+    NeedsFlush,
+}
+
+/// GPU-resident `2048x2048` `R8Unorm` shelf-packed glyph atlas + instanced RenderPass buffer.
+/// Mendukung Variable Font (`normalized_coords`), 4x horizontal subpixel bins, hinting teks kecil,
+/// 1px transparent gutter anti-bleeding, solid white texel untuk underline/strikethrough/rect,
+/// dan automatic batch flush sebelum reset agar tidak pernah terjadi korup UV di tengah frame.
 pub(crate) struct GpuGlyphAtlas {
     pub(crate) tex: TexSurface,
     pub(crate) uniform_buf: wgpu::Buffer,
     pub(crate) instance_buf: wgpu::Buffer,
     pub(crate) bind_group: wgpu::BindGroup,
     entries: HashMap<GlyphAtlasKey, Option<AtlasEntry>>,
-    cursor_x: u32,
-    cursor_y: u32,
-    shelf_h: u32,
+    packer: ShelfPacker,
+    white_uploaded: bool,
 }
 
 impl GpuGlyphAtlas {
@@ -100,61 +204,103 @@ impl GpuGlyphAtlas {
             instance_buf,
             bind_group,
             entries: HashMap::new(),
-            cursor_x: 1,
-            cursor_y: 1,
-            shelf_h: 0,
+            packer: ShelfPacker::new(GLYPH_ATLAS_SIZE),
+            white_uploaded: false,
         }
     }
 
-    fn reset(&mut self) {
-        self.entries.clear();
-        self.cursor_x = 1;
-        self.cursor_y = 1;
-        self.shelf_h = 0;
+    fn ensure_white_texel(&mut self, queue: &wgpu::Queue) {
+        if self.white_uploaded {
+            return;
+        }
+        // Blok 4x4 di (0,0): border 1px nol + blok 2x2 putih (255) di (1..3, 1..3)
+        let block: [u8; 16] = [
+            0, 0, 0, 0,
+            0, 255, 255, 0,
+            0, 255, 255, 0,
+            0, 0, 0, 0,
+        ];
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.tex.tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: 0, y: 0, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &block,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(4),
+            },
+            wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.white_uploaded = true;
     }
 
-    pub(crate) fn get_or_upload(
+    fn reset(&mut self, queue: &wgpu::Queue) {
+        self.entries.clear();
+        self.packer.reset();
+        self.white_uploaded = false;
+        self.ensure_white_texel(queue);
+    }
+
+    pub(crate) fn try_get_or_upload(
         &mut self,
         queue: &wgpu::Queue,
         font_bytes: &[u8],
         face_index: u32,
         glyph_id: u32,
         font_size: f32,
-    ) -> Option<AtlasEntry> {
-        let size_tenths = (font_size.clamp(4.0, 256.0) * 10.0).round() as u32;
+        normalized_coords: &[i16],
+        subpixel_bin: u8,
+        subpixel_x: f32,
+    ) -> AtlasLookup {
+        let (size_key, cached_size) = quantize_atlas_size(font_size);
         let key = GlyphAtlasKey {
             font_ptr: font_bytes.as_ptr() as usize,
             face_index,
             glyph_id,
-            size_tenths,
+            size_key,
+            coords_hash: hash_coords(normalized_coords),
+            subpixel_bin,
         };
         if let Some(hit) = self.entries.get(&key) {
-            return *hit;
+            return AtlasLookup::Hit(*hit);
         }
-        let Some(bm) =
-            rasterize_glyph_coverage(font_bytes, face_index, glyph_id, size_tenths as f32 * 0.1)
-        else {
+        let Some(bm) = rasterize_glyph_coverage_ext(
+            font_bytes,
+            face_index,
+            glyph_id,
+            cached_size,
+            normalized_coords,
+            subpixel_x,
+            cached_size <= 24.0,
+        ) else {
             self.entries.insert(key, None);
-            return None;
+            return AtlasLookup::Hit(None);
         };
-        let pad = 1u32;
-        let need_w = bm.width + pad;
-        let need_h = bm.height + pad;
-        if need_w >= GLYPH_ATLAS_SIZE || need_h >= GLYPH_ATLAS_SIZE {
-            return None;
+        // Tambahkan 1px gutter transparan di keempat sisi agar linear_sampler tidak bleeding antar glyph
+        let upload_w = bm.width + 2;
+        let upload_h = bm.height + 2;
+        if upload_w + 2 >= GLYPH_ATLAS_SIZE || upload_h + FIRST_SHELF_Y + 2 >= GLYPH_ATLAS_SIZE {
+            return AtlasLookup::Hit(None);
         }
-        if self.cursor_x + need_w > GLYPH_ATLAS_SIZE {
-            self.cursor_x = 1;
-            self.cursor_y += self.shelf_h + pad;
-            self.shelf_h = 0;
+        let Some((ax, ay)) = self.packer.allocate(upload_w, upload_h) else {
+            return AtlasLookup::NeedsFlush;
+        };
+
+        let mut padded = vec![0u8; (upload_w as usize) * (upload_h as usize)];
+        for row in 0..bm.height as usize {
+            let src_off = row * (bm.width as usize);
+            let dst_off = (row + 1) * (upload_w as usize) + 1;
+            padded[dst_off..dst_off + bm.width as usize]
+                .copy_from_slice(&bm.coverage[src_off..src_off + bm.width as usize]);
         }
-        if self.cursor_y + need_h > GLYPH_ATLAS_SIZE {
-            self.reset();
-        }
-        let ax = self.cursor_x;
-        let ay = self.cursor_y;
-        self.cursor_x += need_w;
-        self.shelf_h = self.shelf_h.max(bm.height);
 
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -163,48 +309,107 @@ impl GpuGlyphAtlas {
                 origin: wgpu::Origin3d { x: ax, y: ay, z: 0 },
                 aspect: wgpu::TextureAspect::All,
             },
-            &bm.coverage,
+            &padded,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(bm.width),
-                rows_per_image: Some(bm.height),
+                bytes_per_row: Some(upload_w),
+                rows_per_image: Some(upload_h),
             },
             wgpu::Extent3d {
-                width: bm.width,
-                height: bm.height,
+                width: upload_w,
+                height: upload_h,
                 depth_or_array_layers: 1,
             },
         );
         let inv = 1.0 / GLYPH_ATLAS_SIZE as f32;
+        let inner_x = (ax + 1) as f32;
+        let inner_y = (ay + 1) as f32;
         let entry = AtlasEntry {
-            u0: ax as f32 * inv,
-            v0: ay as f32 * inv,
-            u1: (ax + bm.width) as f32 * inv,
-            v1: (ay + bm.height) as f32 * inv,
+            u0: inner_x * inv,
+            v0: inner_y * inv,
+            u1: (inner_x + bm.width as f32) * inv,
+            v1: (inner_y + bm.height as f32) * inv,
             offset_x: bm.offset_x,
             offset_y: bm.offset_y,
             width: bm.width,
             height: bm.height,
+            cached_size,
         };
         self.entries.insert(key, Some(entry));
-        Some(entry)
+        AtlasLookup::Hit(Some(entry))
     }
 }
 
-/// Request for a single positioned glyph to be drawn via `GpuGlyphAtlas`.
-pub(crate) struct GlyphAtlasDrawCmd<'a> {
-    pub(crate) font_bytes: &'a [u8],
-    pub(crate) face_index: u32,
-    pub(crate) glyph_id: u32,
-    pub(crate) font_size: f32,
-    pub(crate) x: f32,
-    pub(crate) y: f32,
-    pub(crate) color: [f32; 4],
+/// Perintah gambar untuk `GpuGlyphAtlas`: glyph teks atau persegi solid (underline/strikethrough/rect).
+pub(crate) enum GlyphAtlasDrawCmd<'a> {
+    Glyph {
+        font_bytes: &'a [u8],
+        face_index: u32,
+        glyph_id: u32,
+        font_size: f32,
+        normalized_coords: &'a [i16],
+        x: f32,
+        y: f32,
+        color: [f32; 4],
+    },
+    Rect {
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        color: [f32; 4],
+    },
+}
+
+fn flush_glyph_batch(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    pipeline: &wgpu::RenderPipeline,
+    accum_view: &wgpu::TextureView,
+    atlas: &GpuGlyphAtlas,
+    w: u32,
+    h: u32,
+    insts: &[GlyphInstance],
+) {
+    if insts.is_empty() {
+        return;
+    }
+    let vp: [f32; 4] = [w as f32, h as f32, 0.0, 0.0];
+    queue.write_buffer(&atlas.uniform_buf, 0, bytemuck::cast_slice(&vp));
+    queue.write_buffer(&atlas.instance_buf, 0, bytemuck::cast_slice(insts));
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("rona_glyph_atlas_enc"),
+    });
+    {
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("rona_glyph_atlas_rpass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: accum_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        rpass.set_viewport(0.0, 0.0, w as f32, h as f32, 0.0, 1.0);
+        rpass.set_pipeline(pipeline);
+        rpass.set_bind_group(0, &atlas.bind_group, &[]);
+        rpass.draw(0..6, 0..insts.len() as u32);
+    }
+    queue.submit(Some(encoder.finish()));
 }
 
 impl GpuEngine {
-    /// Uploads any missing glyphs into `GpuGlyphAtlas` (`R8Unorm`) and draws ALL glyphs
-    /// directly onto `accum` in 1 hardware alpha-blended `RenderPass` draw call (0 Vello!).
+    /// Uploads any missing glyphs into `GpuGlyphAtlas` (`2048x2048` `R8Unorm`) and draws ALL
+    /// glyphs and solid decorations (`underline`/`strikethrough`) directly onto `accum`.
+    /// Otomatis me-flush batch jika buffer instance atau halaman atlas penuh (0 korup UV, 0 batas 4096).
     pub(crate) fn gpu_accum_draw_glyph_atlas(
         &self,
         width: u32,
@@ -224,67 +429,186 @@ impl GpuEngine {
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
         let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
         pool.ensure_glyph_atlas(&self.device, &self.pipelines);
-        let instances: Vec<GlyphInstance> = {
-            let atlas = pool.glyph_atlas.as_mut().unwrap();
-            let mut insts = Vec::with_capacity(cmds.len().min(MAX_GLYPH_INSTANCES));
-            for cmd in cmds.iter().take(MAX_GLYPH_INSTANCES) {
-                let Some(e) = atlas.get_or_upload(
-                    &self.queue,
-                    cmd.font_bytes,
-                    cmd.face_index,
-                    cmd.glyph_id,
-                    cmd.font_size,
-                ) else {
-                    continue;
-                };
-                let x0 = cmd.x.round() + e.offset_x as f32;
-                let y0 = cmd.y.round() + e.offset_y as f32;
-                insts.push(GlyphInstance {
-                    dst_rect: [x0, y0, x0 + e.width as f32, y0 + e.height as f32],
-                    uv_rect: [e.u0, e.v0, e.u1, e.v1],
-                    color: cmd.color,
-                });
-            }
-            if insts.is_empty() {
-                return Ok(());
-            }
-            let vp: [f32; 4] = [w as f32, h as f32, 0.0, 0.0];
-            self.queue
-                .write_buffer(&atlas.uniform_buf, 0, bytemuck::cast_slice(&vp));
-            self.queue
-                .write_buffer(&atlas.instance_buf, 0, bytemuck::cast_slice(&insts));
-            insts
-        };
-        let atlas = pool.glyph_atlas.as_ref().unwrap();
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("rona_glyph_atlas_enc"),
-            });
+        let mut insts: Vec<GlyphInstance> = Vec::with_capacity(cmds.len().min(MAX_GLYPH_INSTANCES));
         {
-            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("rona_glyph_atlas_rpass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &pool.current_accum().view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            rpass.set_viewport(0.0, 0.0, w as f32, h as f32, 0.0, 1.0);
-            rpass.set_pipeline(&self.pipelines.glyph_atlas.1);
-            rpass.set_bind_group(0, &atlas.bind_group, &[]);
-            rpass.draw(0..6, 0..instances.len() as u32);
+            let accum_view = if pool.accum_is_a {
+                &pool.accum_a.view
+            } else {
+                &pool.accum_b.view
+            };
+            let atlas = pool.glyph_atlas.as_mut().unwrap();
+            atlas.ensure_white_texel(&self.queue);
+
+            for cmd in cmds {
+                if insts.len() >= MAX_GLYPH_INSTANCES {
+                    flush_glyph_batch(
+                        &self.device,
+                        &self.queue,
+                        &self.pipelines.glyph_atlas.1,
+                        accum_view,
+                        atlas,
+                        w,
+                        h,
+                        &insts,
+                    );
+                    insts.clear();
+                }
+
+                match *cmd {
+                    GlyphAtlasDrawCmd::Rect {
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        color,
+                    } => {
+                        if x1 > x0 && y1 > y0 {
+                            insts.push(GlyphInstance {
+                                dst_rect: [x0, y0, x1, y1],
+                                uv_rect: [WHITE_UV, WHITE_UV, WHITE_UV, WHITE_UV],
+                                color,
+                            });
+                        }
+                    }
+                    GlyphAtlasDrawCmd::Glyph {
+                        font_bytes,
+                        face_index,
+                        glyph_id,
+                        font_size,
+                        normalized_coords,
+                        x,
+                        y,
+                        color,
+                    } => {
+                        let (base_x, sp_bin, sp_x) = subpixel_bin(x, font_size);
+                        let entry = match atlas.try_get_or_upload(
+                            &self.queue,
+                            font_bytes,
+                            face_index,
+                            glyph_id,
+                            font_size,
+                            normalized_coords,
+                            sp_bin,
+                            sp_x,
+                        ) {
+                            AtlasLookup::Hit(e) => e,
+                            AtlasLookup::NeedsFlush => {
+                                flush_glyph_batch(
+                                    &self.device,
+                                    &self.queue,
+                                    &self.pipelines.glyph_atlas.1,
+                                    accum_view,
+                                    atlas,
+                                    w,
+                                    h,
+                                    &insts,
+                                );
+                                insts.clear();
+                                atlas.reset(&self.queue);
+                                match atlas.try_get_or_upload(
+                                    &self.queue,
+                                    font_bytes,
+                                    face_index,
+                                    glyph_id,
+                                    font_size,
+                                    normalized_coords,
+                                    sp_bin,
+                                    sp_x,
+                                ) {
+                                    AtlasLookup::Hit(e) => e,
+                                    AtlasLookup::NeedsFlush => None,
+                                }
+                            }
+                        };
+                        let Some(e) = entry else {
+                            continue;
+                        };
+                        let scale = if e.cached_size > 0.0 {
+                            font_size / e.cached_size
+                        } else {
+                            1.0
+                        };
+                        let x0 = base_x + e.offset_x as f32 * scale;
+                        let y0 = y.round() + e.offset_y as f32 * scale;
+                        let rw = e.width as f32 * scale;
+                        let rh = e.height as f32 * scale;
+                        insts.push(GlyphInstance {
+                            dst_rect: [x0, y0, x0 + rw, y0 + rh],
+                            uv_rect: [e.u0, e.v0, e.u1, e.v1],
+                            color,
+                        });
+                    }
+                }
+            }
+
+            if !insts.is_empty() {
+                flush_glyph_batch(
+                    &self.device,
+                    &self.queue,
+                    &self.pipelines.glyph_atlas.1,
+                    accum_view,
+                    atlas,
+                    w,
+                    h,
+                    &insts,
+                );
+            }
         }
-        self.queue.submit(Some(encoder.finish()));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn size_quantization_tiers_are_monotonic_and_bounded() {
+        let (_, s1) = quantize_atlas_size(14.3);
+        assert!((s1 - 14.5).abs() < 1e-4);
+        let (_, s2) = quantize_atlas_size(48.4);
+        assert!((s2 - 48.0).abs() < 1e-4);
+        let (_, s3) = quantize_atlas_size(131.2);
+        assert!((s3 - 132.0).abs() < 1e-4);
+        let (_, s4) = quantize_atlas_size(500.0);
+        assert!((s4 - MAX_ATLAS_FONT_SIZE).abs() < 1e-4);
+    }
+
+    #[test]
+    fn subpixel_bin_splits_small_text_into_four_bins_only() {
+        let (bx0, b0, sx0) = subpixel_bin(10.1, 16.0);
+        assert_eq!((bx0, b0, sx0), (10.0, 0, 0.0));
+        let (bx1, b1, sx1) = subpixel_bin(10.3, 16.0);
+        assert_eq!((bx1, b1, sx1), (10.0, 1, 0.25));
+        let (bx2, b2, sx2) = subpixel_bin(10.6, 16.0);
+        assert_eq!((bx2, b2, sx2), (10.0, 2, 0.50));
+        let (bx3, b3, sx3) = subpixel_bin(10.9, 16.0);
+        assert_eq!((bx3, b3, sx3), (10.0, 3, 0.75));
+        // Large text uses single bin
+        let (lbx, lb, lsx) = subpixel_bin(10.6, 48.0);
+        assert_eq!((lbx, lb, lsx), (11.0, 0, 0.0));
+    }
+
+    #[test]
+    fn shelf_packer_reserves_white_texel_and_signals_full_cleanly() {
+        let mut packer = ShelfPacker::new(64);
+        let first = packer.allocate(20, 20).expect("first alloc");
+        assert_eq!(first, (1, FIRST_SHELF_Y));
+        let mut count = 1;
+        while packer.allocate(20, 20).is_some() {
+            count += 1;
+        }
+        assert!(count >= 4);
+        // After reset, allocates cleanly from the top shelf again
+        packer.reset();
+        assert_eq!(packer.allocate(20, 20), Some((1, FIRST_SHELF_Y)));
+    }
+
+    #[test]
+    fn variable_font_coords_hash_distinguishes_weights() {
+        assert_eq!(hash_coords(&[]), 0);
+        assert_ne!(hash_coords(&[0]), hash_coords(&[4096]));
+        assert_ne!(hash_coords(&[4096]), hash_coords(&[-4096]));
     }
 }

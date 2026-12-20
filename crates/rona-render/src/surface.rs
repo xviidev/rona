@@ -1,0 +1,587 @@
+//! Native `wgpu::Surface` presenter for zero-readback live viewport rendering.
+//!
+//! Shared across Desktop (Tauri v2 window HWND/NSView behind transparent WebView)
+//! and Web/WASM (`<canvas>` WebGPU/WebGL2 target). Renders `RenderContext` output
+//! into a persistent GPU-resident `Rgba8Unorm` storage texture and blits it onto
+//! the swapchain at the exact viewport & scene rectangle with zero CPU readback.
+
+use crate::context::{RenderConfig, RenderContext, RenderError};
+use bytemuck::{Pod, Zeroable};
+
+/// Parameters controlling where and how the rendered canvas is blitted onto the `wgpu::Surface`.
+#[derive(Debug, Clone, Copy)]
+pub struct PresentParams {
+    /// Physical pixel rectangle `[x, y, w, h]` of the viewport pane inside the window.
+    /// Everything outside this rectangle is cleared to `stage_bg_rgba` so canvas never
+    /// bleeds under surrounding UI panels.
+    pub viewport_rect: [f32; 4],
+    /// Physical pixel rectangle `[x, y, w, h]` of the document canvas inside the window.
+    pub scene_rect: [f32; 4],
+    /// Document background fill color in sRGB `0.0..=1.0` RGBA.
+    pub scene_bg_rgba: [f32; 4],
+    /// Stage backdrop fill color in sRGB `0.0..=1.0` RGBA (default `#09090b`).
+    pub stage_bg_rgba: [f32; 4],
+    /// Device pixel ratio (`window.devicePixelRatio`) for crisp 16px CSS dot grid.
+    pub dpr: f32,
+    /// When `false` (e.g. Launcher view active), clears the entire surface to `stage_bg_rgba`.
+    pub show_canvas: bool,
+}
+
+impl Default for PresentParams {
+    fn default() -> Self {
+        Self {
+            viewport_rect: [0.0, 0.0, 1.0, 1.0],
+            scene_rect: [0.0, 0.0, 1.0, 1.0],
+            scene_bg_rgba: [14.0 / 255.0, 19.0 / 255.0, 31.0 / 255.0, 1.0],
+            stage_bg_rgba: [9.0 / 255.0, 9.0 / 255.0, 11.0 / 255.0, 1.0],
+            dpr: 1.0,
+            show_canvas: false,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct BlitUniforms {
+    viewport_rect: [f32; 4],
+    scene_rect: [f32; 4],
+    scene_bg: [f32; 4],
+    stage_bg: [f32; 4],
+    /// `[dpr, is_srgb_surface (0/1), show_canvas (0/1), has_texture (0/1)]`
+    flags: [f32; 4],
+}
+
+const SURFACE_BLIT_WGSL: &str = r#"
+struct BlitUniforms {
+    viewport_rect: vec4<f32>,
+    scene_rect: vec4<f32>,
+    scene_bg: vec4<f32>,
+    stage_bg: vec4<f32>,
+    flags: vec4<f32>,
+};
+
+@group(0) @binding(0) var canvas_tex: texture_2d<f32>;
+@group(0) @binding(1) var canvas_sampler: sampler;
+@group(0) @binding(2) var<uniform> u: BlitUniforms;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+    var out: VsOut;
+    let x = f32((vid << 1u) & 2u) * 2.0 - 1.0;
+    let y = 1.0 - f32(vid & 2u) * 2.0;
+    out.pos = vec4<f32>(x, y, 0.0, 1.0);
+    return out;
+}
+
+fn srgb_to_linear_ch(c: f32) -> f32 {
+    if (c <= 0.04045) {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn maybe_linear(rgb: vec3<f32>, is_srgb: f32) -> vec3<f32> {
+    if (is_srgb > 0.5) {
+        return vec3<f32>(
+            srgb_to_linear_ch(rgb.x),
+            srgb_to_linear_ch(rgb.y),
+            srgb_to_linear_ch(rgb.z)
+        );
+    }
+    return rgb;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let p = in.pos.xy;
+    let dpr = max(u.flags.x, 1.0);
+    let is_srgb = u.flags.y;
+    let show_canvas = u.flags.z > 0.5;
+    let has_tex = u.flags.w > 0.5;
+
+    var color = u.stage_bg.rgb;
+
+    if (show_canvas) {
+        let vx0 = u.viewport_rect.x;
+        let vy0 = u.viewport_rect.y;
+        let vx1 = vx0 + max(u.viewport_rect.z, 0.0);
+        let vy1 = vy0 + max(u.viewport_rect.w, 0.0);
+
+        if (p.x >= vx0 && p.x <= vx1 && p.y >= vy0 && p.y <= vy1) {
+            // Subtle 16px CSS dot grid (#27272a) matching ViewportStage backdrop
+            let local = (p - vec2<f32>(vx0, vy0)) / dpr;
+            let cell = fract(local / 16.0) * 16.0 - vec2<f32>(8.0, 8.0);
+            if (dot(cell, cell) <= 0.85) {
+                color = vec3<f32>(39.0 / 255.0, 39.0 / 255.0, 42.0 / 255.0);
+            }
+
+            let sx0 = u.scene_rect.x;
+            let sy0 = u.scene_rect.y;
+            let sw = u.scene_rect.z;
+            let sh = u.scene_rect.w;
+            if (sw > 0.5 && sh > 0.5 && p.x >= sx0 && p.x <= sx0 + sw && p.y >= sy0 && p.y <= sy0 + sh) {
+                color = u.scene_bg.rgb;
+                if (has_tex) {
+                    let uv = clamp((p - vec2<f32>(sx0, sy0)) / vec2<f32>(sw, sh), vec2<f32>(0.0), vec2<f32>(1.0));
+                    let tex = textureSample(canvas_tex, canvas_sampler, uv);
+                    // Vello / render_to_texture outputs premultiplied RGBA8
+                    color = clamp(tex.rgb + color * (1.0 - tex.a), vec3<f32>(0.0), vec3<f32>(1.0));
+                }
+            }
+        }
+    }
+
+    return vec4<f32>(maybe_linear(color, is_srgb), 1.0);
+}
+"#;
+
+struct CanvasTexSlot {
+    width: u32,
+    height: u32,
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
+}
+
+/// Zero-readback native `wgpu::Surface` presenter that shares its `wgpu::Device` & `wgpu::Queue`
+/// with one or more `RenderContext` instances.
+pub struct SurfacePresenter {
+    _instance: wgpu::Instance,
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    adapter_name: String,
+    backend_name: String,
+    is_srgb_surface: bool,
+    blit_pipeline: wgpu::RenderPipeline,
+    blit_bgl: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    uniform_buf: wgpu::Buffer,
+    canvas_slot: CanvasTexSlot,
+    has_rendered_frame: bool,
+}
+
+impl SurfacePresenter {
+    /// Synchronously creates a `SurfacePresenter` bound to a native window (`tauri::WebviewWindow`, `winit`, etc.).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new_for_window<W>(window: W, width: u32, height: u32) -> Result<Self, RenderError>
+    where
+        W: Into<wgpu::SurfaceTarget<'static>>,
+    {
+        crate::gpu::pipelines::block_on_sync(Self::new_for_target_async(window, width, height))
+    }
+
+    /// Asynchronously creates a `SurfacePresenter` bound to a native window or web `<canvas>`.
+    pub async fn new_for_target_async<W>(
+        target: W,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, RenderError>
+    where
+        W: Into<wgpu::SurfaceTarget<'static>>,
+    {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let surface = instance
+            .create_surface(target)
+            .map_err(|e| RenderError::GpuUnavailable(format!("create_surface failed: {e}")))?;
+
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            })
+            .await
+            .map_err(|e| {
+                RenderError::GpuUnavailable(format!("No surface-compatible wgpu adapter: {e:?}"))
+            })?;
+
+        let info = adapter.get_info();
+        let adapter_name = info.name.clone();
+        let backend_name = format!("{:?}", info.backend);
+        tracing::info!(
+            "rona-render SurfacePresenter GPU adapter: {} (type={:?}, backend={})",
+            adapter_name,
+            info.device_type,
+            backend_name
+        );
+
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("rona_surface_wgpu"),
+                required_features: wgpu::Features::empty(),
+                required_limits: adapter.limits(),
+                memory_hints: Default::default(),
+                trace: Default::default(),
+                experimental_features: Default::default(),
+            })
+            .await
+            .map_err(|e| RenderError::GpuUnavailable(format!("request_device failed: {e}")))?;
+
+        let caps = surface.get_capabilities(&adapter);
+        // Prefer non-sRGB BGRA8/RGBA8 so sRGB values from Vello match CSS colors 1:1
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm))
+            .or_else(|| caps.formats.first().copied())
+            .ok_or_else(|| RenderError::GpuUnavailable("Surface has no supported formats".into()))?;
+        let is_srgb_surface = format.is_srgb();
+
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
+        } else if caps.present_modes.contains(&wgpu::PresentMode::Fifo) {
+            wgpu::PresentMode::Fifo
+        } else {
+            caps.present_modes
+                .first()
+                .copied()
+                .unwrap_or(wgpu::PresentMode::Fifo)
+        };
+
+        let alpha_mode = if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
+            wgpu::CompositeAlphaMode::Opaque
+        } else {
+            caps.alpha_modes
+                .first()
+                .copied()
+                .unwrap_or(wgpu::CompositeAlphaMode::Auto)
+        };
+
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: width.max(1),
+            height: height.max(1),
+            present_mode,
+            desired_maximum_frame_latency: 2,
+            alpha_mode,
+            view_formats: vec![],
+            color_space: Default::default(),
+        };
+        surface.configure(&device, &config);
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rona_surface_blit_shader"),
+            source: wgpu::ShaderSource::Wgsl(SURFACE_BLIT_WGSL.into()),
+        });
+
+        let blit_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("rona_surface_blit_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("rona_surface_blit_layout"),
+            bind_group_layouts: &[Some(&blit_bgl)],
+            immediate_size: 0,
+        });
+
+        let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("rona_surface_blit_pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("rona_surface_blit_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+
+        let init_uniform = BlitUniforms {
+            viewport_rect: [0.0, 0.0, width.max(1) as f32, height.max(1) as f32],
+            scene_rect: [0.0, 0.0, 0.0, 0.0],
+            scene_bg: [0.0, 0.0, 0.0, 1.0],
+            stage_bg: [9.0 / 255.0, 9.0 / 255.0, 11.0 / 255.0, 1.0],
+            flags: [1.0, if is_srgb_surface { 1.0 } else { 0.0 }, 0.0, 0.0],
+        };
+        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rona_surface_blit_uniforms"),
+            size: std::mem::size_of::<BlitUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&uniform_buf, 0, bytemuck::bytes_of(&init_uniform));
+
+        let canvas_slot =
+            Self::alloc_canvas_slot(&device, &blit_bgl, &sampler, &uniform_buf, 2, 2);
+
+        Ok(Self {
+            _instance: instance,
+            surface,
+            device,
+            queue,
+            config,
+            adapter_name,
+            backend_name,
+            is_srgb_surface,
+            blit_pipeline,
+            blit_bgl,
+            sampler,
+            uniform_buf,
+            canvas_slot,
+            has_rendered_frame: false,
+        })
+    }
+
+    fn alloc_canvas_slot(
+        device: &wgpu::Device,
+        bgl: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        uniform_buf: &wgpu::Buffer,
+        width: u32,
+        height: u32,
+    ) -> CanvasTexSlot {
+        let w = width.max(1);
+        let h = height.max(1);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("rona_surface_canvas_tex"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rona_surface_blit_bg"),
+            layout: bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+            ],
+        });
+        CanvasTexSlot {
+            width: w,
+            height: h,
+            _texture: texture,
+            view,
+            bind_group,
+        }
+    }
+
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    pub fn adapter_name(&self) -> &str {
+        &self.adapter_name
+    }
+
+    pub fn backend_name(&self) -> &str {
+        &self.backend_name
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.config.width, self.config.height)
+    }
+
+    /// Creates a `RenderContext` sharing this presenter's `wgpu::Device` & `wgpu::Queue`
+    /// so `render_to_texture` writes directly to `canvas_texture_view` with zero copies.
+    pub fn create_render_context(&self, config: RenderConfig) -> Result<RenderContext, RenderError> {
+        RenderContext::from_wgpu(self.device.clone(), self.queue.clone(), config)
+    }
+
+    /// Resizes the underlying swapchain surface when the host window size changes.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        let w = width.max(1);
+        let h = height.max(1);
+        if self.config.width == w && self.config.height == h {
+            return;
+        }
+        self.config.width = w;
+        self.config.height = h;
+        self.surface.configure(&self.device, &self.config);
+    }
+
+    /// Ensures the persistent GPU canvas texture matches `(width, height)` and returns its view
+    /// ready for `RenderContext::render_to_texture` or `ViewportSession::render_to_texture_scaled`.
+    pub fn ensure_canvas_texture(&mut self, width: u32, height: u32) -> &wgpu::TextureView {
+        let w = width.max(1);
+        let h = height.max(1);
+        if self.canvas_slot.width != w || self.canvas_slot.height != h {
+            self.canvas_slot = Self::alloc_canvas_slot(
+                &self.device,
+                &self.blit_bgl,
+                &self.sampler,
+                &self.uniform_buf,
+                w,
+                h,
+            );
+        }
+        self.has_rendered_frame = true;
+        &self.canvas_slot.view
+    }
+
+    pub fn invalidate_canvas(&mut self) {
+        self.has_rendered_frame = false;
+    }
+
+    /// Blits the current GPU canvas texture onto the swapchain surface and presents it.
+    pub fn present(&mut self, params: PresentParams) -> Result<(), RenderError> {
+        let uniform = BlitUniforms {
+            viewport_rect: params.viewport_rect,
+            scene_rect: params.scene_rect,
+            scene_bg: params.scene_bg_rgba,
+            stage_bg: params.stage_bg_rgba,
+            flags: [
+                params.dpr.max(1.0),
+                if self.is_srgb_surface { 1.0 } else { 0.0 },
+                if params.show_canvas { 1.0 } else { 0.0 },
+                if self.has_rendered_frame { 1.0 } else { 0.0 },
+            ],
+        };
+        self.queue
+            .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniform));
+
+        let output = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(tex) => tex,
+            wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.surface.configure(&self.device, &self.config);
+                match self.surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(tex)
+                    | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
+                    other => {
+                        return Err(RenderError::Gpu(format!(
+                            "Surface acquire retry failed: {other:?}"
+                        )));
+                    }
+                }
+            }
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                return Ok(());
+            }
+            other => {
+                return Err(RenderError::Gpu(format!(
+                    "Surface acquire failed: {other:?}"
+                )));
+            }
+        };
+
+        let view = output
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rona_surface_blit_encoder"),
+            });
+
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("rona_surface_blit_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: params.stage_bg_rgba[0] as f64,
+                            g: params.stage_bg_rgba[1] as f64,
+                            b: params.stage_bg_rgba[2] as f64,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+            rpass.set_pipeline(&self.blit_pipeline);
+            rpass.set_bind_group(0, &self.canvas_slot.bind_group, &[]);
+            rpass.draw(0..3, 0..1);
+        }
+
+        self.queue.submit(std::iter::once(encoder.finish()));
+        self.queue.present(output);
+        Ok(())
+    }
+}

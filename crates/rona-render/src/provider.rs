@@ -41,6 +41,16 @@ pub trait FrameProvider {
         self.sample_video_frame(asset_id, media_time, width, height)
     }
 
+    /// Optional native-resolution RGBA8 path: returns `(src_w, src_h, rgba_bytes)` independent of
+    /// gizmo/box size so scaling and `MediaFit` run 100% on GPU via `Affine` (0 CPU resize on drag).
+    fn sample_video_frame_native(
+        &mut self,
+        _asset_id: Uuid,
+        _media_time: f64,
+    ) -> Option<(u32, u32, Arc<Vec<u8>>)> {
+        None
+    }
+
     /// Optional zero-swscale NV12 upload path: returns `(nv12_bytes, bt709, tv_range)`
     /// (`width * height * 3 / 2` bytes) for GPU-side NV12 -> RGBA conversion (2.67x less PCIe traffic).
     fn sample_video_frame_nv12_fit(
@@ -51,6 +61,16 @@ pub trait FrameProvider {
         _height: u32,
         _fit: MediaFit,
     ) -> Option<(Arc<Vec<u8>>, bool, bool)> {
+        None
+    }
+
+    /// Optional native-resolution NV12 path: returns `(src_w, src_h, nv12_bytes, bt709, tv_range)`
+    /// (`src_w % 4 == 0 && src_h % 2 == 0`) independent of gizmo/box size for 100% GPU scaling + YUV->RGBA.
+    fn sample_video_frame_nv12_native(
+        &mut self,
+        _asset_id: Uuid,
+        _media_time: f64,
+    ) -> Option<(u32, u32, Arc<Vec<u8>>, bool, bool)> {
         None
     }
 

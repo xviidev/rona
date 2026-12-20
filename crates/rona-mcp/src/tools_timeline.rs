@@ -2,7 +2,7 @@
 //! compound clip, dan track matte di atas `Scene` Schema v1.
 
 use rona_core::{
-    prop, AnimValue, Content, EasingKind, EffectSpec, MaskCombineMode, MaskKind, MaskSpec, Node,
+    prop, AnimValue, Content, EffectSpec, MaskCombineMode, MaskKind, MaskSpec, Node,
     Track, TrackKeyframe,
 };
 use serde_json::{json, Value};
@@ -70,7 +70,7 @@ fn speed_ramp_preset_keyframes(preset: &str, dur: f64) -> Result<Vec<TrackKeyfra
     };
     Ok(pts
         .into_iter()
-        .map(|(t, v)| TrackKeyframe::new(t, AnimValue::Float(v)).with_easing(EasingKind::EaseInOut))
+        .map(|(t, v)| TrackKeyframe::new(t, AnimValue::Float(v)).with_easing(rona_base::presets::easing::ease_in_out()))
         .collect())
 }
 
@@ -287,7 +287,7 @@ impl RonaMcpSession {
                     .unwrap_or(1.0) as f32;
                 out.push(
                     TrackKeyframe::new(t, AnimValue::Float(v.clamp(0.05, 16.0)))
-                        .with_easing(EasingKind::EaseInOut),
+                        .with_easing(rona_base::presets::easing::ease_in_out()),
                 );
             }
             out

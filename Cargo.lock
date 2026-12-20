@@ -2267,6 +2267,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rona-export"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "rona-audio",
+ "rona-core",
+ "rona-media",
+ "rona-render",
+ "serde",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
 name = "rona-mcp"
 version = "0.1.0"
 dependencies = [
@@ -2319,6 +2333,7 @@ dependencies = [
  "boa_engine",
  "boa_gc",
  "chrono",
+ "rona-base",
  "rona-core",
  "serde",
  "serde_json",

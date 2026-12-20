@@ -6,6 +6,7 @@ members = [
     "crates/rona-render",
     "crates/rona-audio",
     "crates/rona-media",
+    "crates/rona-export",
     "crates/rona-script",
     "crates/rona-viewport",
     "crates/rona-ai",
@@ -56,6 +57,9 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.rona-media]
+opt-level = 2
+
+[profile.dev.package.rona-export]
 opt-level = 2
 
 [profile.dev.package.rona-viewport]

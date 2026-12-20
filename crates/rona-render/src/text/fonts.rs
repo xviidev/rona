@@ -147,6 +147,24 @@ pub(crate) fn parse_sfnt_vertical_metrics(data: &[u8], face_index: u32) -> FontV
     FontVerticalMetrics::default()
 }
 
+/// Returns `true` if the glyph uses a color table (`COLR`) or embedded bitmap strike
+/// without a standard monochrome outline, so callers can route color emoji to Vello.
+pub fn is_color_or_bitmap_glyph(font_bytes: &[u8], face_index: u32, glyph_id: u32) -> bool {
+    use skrifa::{FontRef, GlyphId, MetadataProvider};
+
+    let Ok(font) = FontRef::from_index(font_bytes, face_index) else {
+        return false;
+    };
+    let gid = GlyphId::new(glyph_id);
+    if font.color_glyphs().get(gid).is_some() {
+        return true;
+    }
+    if font.outline_glyphs().get(gid).is_none() && !font.bitmap_strikes().is_empty() {
+        return true;
+    }
+    false
+}
+
 /// Pure-Rust `skrifa` outline extractor + 4x4 supersampled non-zero winding scanline rasterizer.
 /// Zero external rasterizer crate dependencies; feeds both GPU Glyph Atlas and CPU UI font previews.
 pub fn rasterize_glyph_coverage(
@@ -155,8 +173,22 @@ pub fn rasterize_glyph_coverage(
     glyph_id: u32,
     font_size: f32,
 ) -> Option<RasterizedGlyph> {
-    use skrifa::instance::{LocationRef, Size};
-    use skrifa::outline::{DrawSettings, OutlinePen};
+    rasterize_glyph_coverage_ext(font_bytes, face_index, glyph_id, font_size, &[], 0.0, false)
+}
+
+/// Extended `skrifa` glyph rasterizer with variable font coordinates (`normalized_coords`),
+/// horizontal subpixel offset (`subpixel_x`), and smooth hinting for small text sizes (`<= 24px`).
+pub fn rasterize_glyph_coverage_ext(
+    font_bytes: &[u8],
+    face_index: u32,
+    glyph_id: u32,
+    font_size: f32,
+    normalized_coords: &[i16],
+    subpixel_x: f32,
+    hint: bool,
+) -> Option<RasterizedGlyph> {
+    use skrifa::instance::{LocationRef, NormalizedCoord, Size};
+    use skrifa::outline::{DrawSettings, HintingInstance, HintingMode, OutlinePen};
     use skrifa::{FontRef, GlyphId, MetadataProvider};
 
     let font = FontRef::from_index(font_bytes, face_index).ok()?;
@@ -168,18 +200,20 @@ pub fn rasterize_glyph_coverage(
         cur: (f32, f32),
         start: (f32, f32),
         has_start: bool,
+        subpixel_x: f32,
         min_x: f32,
         min_y: f32,
         max_x: f32,
         max_y: f32,
     }
     impl EdgePen {
-        fn new() -> Self {
+        fn new(subpixel_x: f32) -> Self {
             Self {
                 edges: Vec::with_capacity(64),
                 cur: (0.0, 0.0),
                 start: (0.0, 0.0),
                 has_start: false,
+                subpixel_x,
                 min_x: f32::INFINITY,
                 min_y: f32::INFINITY,
                 max_x: f32::NEG_INFINITY,
@@ -202,6 +236,7 @@ pub fn rasterize_glyph_coverage(
     }
     impl OutlinePen for EdgePen {
         fn move_to(&mut self, x: f32, y: f32) {
+            let x = x + self.subpixel_x;
             let y = -y; // skrifa Y-up -> screen Y-down
             self.cur = (x, y);
             self.start = (x, y);
@@ -209,12 +244,15 @@ pub fn rasterize_glyph_coverage(
             self.include(x, y);
         }
         fn line_to(&mut self, x: f32, y: f32) {
+            let x = x + self.subpixel_x;
             let y = -y;
             let (x0, y0) = self.cur;
             self.push_seg(x0, y0, x, y);
             self.cur = (x, y);
         }
         fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+            let cx0 = cx0 + self.subpixel_x;
+            let x = x + self.subpixel_x;
             let cy0 = -cy0;
             let y = -y;
             let (x0, y0) = self.cur;
@@ -234,6 +272,9 @@ pub fn rasterize_glyph_coverage(
             self.cur = (x, y);
         }
         fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+            let cx0 = cx0 + self.subpixel_x;
+            let cx1 = cx1 + self.subpixel_x;
+            let x = x + self.subpixel_x;
             let cy0 = -cy0;
             let cy1 = -cy1;
             let y = -y;
@@ -273,9 +314,34 @@ pub fn rasterize_glyph_coverage(
         }
     }
 
-    let mut pen = EdgePen::new();
-    let settings = DrawSettings::unhinted(Size::new(font_size.max(1.0)), LocationRef::default());
-    outline.draw(settings, &mut pen).ok()?;
+    let coords_buf: Vec<NormalizedCoord> = normalized_coords
+        .iter()
+        .map(|&c| NormalizedCoord::from_bits(c))
+        .collect();
+    let location = if coords_buf.is_empty() {
+        LocationRef::default()
+    } else {
+        LocationRef::new(&coords_buf)
+    };
+    let eff_size = Size::new(font_size.max(1.0));
+    let mut pen = EdgePen::new(subpixel_x);
+    if hint && font_size <= 24.0 {
+        if let Ok(hint_inst) = HintingInstance::new(
+            &outlines,
+            eff_size,
+            location,
+            HintingMode::Smooth {
+                lcd_subpixel: None,
+                preserve_linear_metrics: true,
+            },
+        ) {
+            outline.draw(DrawSettings::hinted(&hint_inst, false), &mut pen).ok()?;
+        } else {
+            outline.draw(DrawSettings::unhinted(eff_size, location), &mut pen).ok()?;
+        }
+    } else {
+        outline.draw(DrawSettings::unhinted(eff_size, location), &mut pen).ok()?;
+    }
     if pen.edges.is_empty() || !pen.min_x.is_finite() {
         return None;
     }
@@ -957,8 +1023,15 @@ impl FontRegistry {
 
         for run in &runs {
             for g in &run.glyphs {
-                let Some(bm) =
-                    rasterize_glyph_coverage(&run.font_bytes, run.face_index, g.id, run.font_size)
+                let Some(bm) = rasterize_glyph_coverage_ext(
+                    &run.font_bytes,
+                    run.face_index,
+                    g.id,
+                    run.font_size,
+                    &run.normalized_coords,
+                    0.0,
+                    run.font_size <= 24.0,
+                )
                 else {
                     continue;
                 };

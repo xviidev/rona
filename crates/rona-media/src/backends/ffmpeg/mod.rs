@@ -4,9 +4,9 @@
 //! terisolasi penuh di dalam modul ini dan tidak pernah bocor ke kode inti Rona.
 
 mod audio;
-mod decode;
+pub mod decode;
 mod encode;
-mod probe;
+pub mod probe;
 mod proxy;
 
 use std::path::Path;

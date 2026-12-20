@@ -2,11 +2,27 @@ use super::cache::VectorCache;
 use crate::text::fonts::FontRegistry;
 use crate::text::layout::cached_text_doc_bounds;
 use rona_core::{
-    LineCap, LineJoin, Paint, RenderItem, ResolvedContent, ResolvedShapeGeometry, ResolvedStroke,
+    LineCap, LineJoin, Paint, RenderItem, ResolvedContent, ResolvedShapeGeometry, ResolvedStroke, ResolvedWarpMesh,
     Package,
 };
 use vello::kurbo::{Affine, BezPath, Cap, Join, Rect, RoundedRect, Shape, Stroke};
 use vello::peniko::{self, Color, Extend, Fill, Gradient};
+
+/// Mengembalikan ukuran kotak dasar (sebelum ekspansi `Style.warp`) agar origin lokal `(0, 0)`
+/// pada `rona-render` selaras 1:1 dengan `(base_w * 0.5, base_h * 0.5)` milik `rona-core`.
+pub(crate) fn unwarped_item_size(item: &RenderItem) -> (f64, f64) {
+    let lbw = item.local_bounds.width() as f64;
+    let lbh = item.local_bounds.height() as f64;
+    if let Some(ref warp) = item.style.warp {
+        if warp.is_valid() {
+            let (min_u, min_v, max_u, max_v) = warp.deformed_bounds();
+            let du = (max_u - min_u).max(0.05) as f64;
+            let dv = (max_v - min_v).max(0.05) as f64;
+            return (lbw / du, lbh / dv);
+        }
+    }
+    (lbw, lbh)
+}
 
 pub(crate) fn item_local_bounds_size(
     item: &RenderItem,
@@ -15,8 +31,7 @@ pub(crate) fn item_local_bounds_size(
     fonts: &mut FontRegistry,
     cache: &mut VectorCache,
 ) -> (f64, f64) {
-    let lbw = item.local_bounds.width() as f64;
-    let lbh = item.local_bounds.height() as f64;
+    let (lbw, lbh) = unwarped_item_size(item);
     match &item.content {
         ResolvedContent::Shape(ResolvedShapeGeometry::Rect)
         | ResolvedContent::Shape(ResolvedShapeGeometry::Ellipse)
@@ -33,7 +48,13 @@ pub(crate) fn item_local_bounds_size(
                 (bb.width(), bb.height())
             })
             .unwrap_or((lbw, lbh)),
-        ResolvedContent::Text(doc) => cached_text_doc_bounds(doc, fonts),
+        ResolvedContent::Text(doc) => {
+            if doc.path.is_some() || item.style.warp.is_some() {
+                (lbw, lbh)
+            } else {
+                cached_text_doc_bounds(doc, fonts)
+            }
+        }
         _ => (lbw, lbh),
     }
 }
@@ -345,4 +366,59 @@ pub(crate) fn draw_paint_stroke(
             }
         }
     }
+}
+
+/// Mendistorsi `kurbo::BezPath` menggunakan permukaan `ResolvedWarpMesh` dalam koordinat `bounds`.
+/// Garis lurus panjang disubdivisi otomatis (langkah maks `4.0px`) agar tetap melengkung halus.
+pub(crate) fn warp_bezpath(path: &BezPath, bounds: Rect, warp: &ResolvedWarpMesh) -> BezPath {
+    if !warp.is_valid() {
+        return path.clone();
+    }
+    let bw = bounds.width().max(1.0);
+    let bh = bounds.height().max(1.0);
+    let map_pt = |p: vello::kurbo::Point| -> vello::kurbo::Point {
+        let u = ((p.x - bounds.x0) / bw) as f32;
+        let v = ((p.y - bounds.y0) / bh) as f32;
+        let w = warp.eval(u, v);
+        vello::kurbo::Point::new(
+            bounds.x0 + (w.x as f64) * bw,
+            bounds.y0 + (w.y as f64) * bh,
+        )
+    };
+
+    let mut out = BezPath::new();
+    let mut cur = vello::kurbo::Point::ZERO;
+    let mut sub_start = vello::kurbo::Point::ZERO;
+    const MAX_STEP: f64 = 4.0;
+
+    let push_subdivided_line = |out: &mut BezPath, a: vello::kurbo::Point, b: vello::kurbo::Point| {
+        let dist = a.distance(b);
+        let steps = ((dist / MAX_STEP).ceil() as usize).clamp(1, 64);
+        for s in 1..=steps {
+            let t = s as f64 / steps as f64;
+            let p = vello::kurbo::Point::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+            out.line_to(map_pt(p));
+        }
+    };
+
+    vello::kurbo::flatten(path.elements().iter().copied(), 0.25, |el| match el {
+        vello::kurbo::PathEl::MoveTo(p) => {
+            cur = p;
+            sub_start = p;
+            out.move_to(map_pt(p));
+        }
+        vello::kurbo::PathEl::LineTo(p) => {
+            push_subdivided_line(&mut out, cur, p);
+            cur = p;
+        }
+        vello::kurbo::PathEl::ClosePath => {
+            if cur.distance(sub_start) > 1e-3 {
+                push_subdivided_line(&mut out, cur, sub_start);
+            }
+            out.close_path();
+            cur = sub_start;
+        }
+        _ => {}
+    });
+    out
 }

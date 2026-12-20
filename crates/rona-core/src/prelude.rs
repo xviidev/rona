@@ -6,7 +6,7 @@ pub use crate::anim::{
 };
 pub use crate::content::{
     base_id, Content, EffectSpec, FillRule, MediaFit, ShaderSource, ShapeGeometry, SpanActiveStyle,
-    SpanTiming, TextAlign, TextBackground, TextBackgroundMode, TextDoc, TextOverflow, TextSpan,
+    SpanTiming, TextAlign, TextBackground, TextBackgroundMode, TextDoc, TextPathAlign, TextPathEffect, TextPathSide, TextPathSpec, TextOverflow, TextSpan,
     TextTransform, TransitionSpec, VerticalAlign,
 };
 pub use crate::ops::{
@@ -22,9 +22,9 @@ pub use crate::primitives::{
 };
 pub use crate::render::{
     evaluate_batch, evaluate_scene, evaluate_scene_simple, interpolate_template, AudioMixItem,
-    EvalContext, Rect2D, RenderItem, RenderPlan, ResolvedContent, ResolvedEffect, ResolvedMask,
+    EvalContext, TextMeasurer, Rect2D, RenderItem, RenderPlan, ResolvedContent, ResolvedEffect, ResolvedMask,
     ResolvedShadow, ResolvedShapeGeometry, ResolvedStroke, ResolvedStyle, ResolvedTextBackground,
-    ResolvedTextDoc, ResolvedTextSpan, ResolvedTransition,
+    ResolvedTextDoc, ResolvedTextPath, ResolvedTextSpan, ResolvedTransition, ResolvedWarpMesh,
 };
 pub use crate::script_runtime::{
     ScriptAssetInfo, ScriptEvalContext, ScriptRuntime, ScriptRuntimeOutput,
@@ -36,7 +36,7 @@ pub use crate::scene::{
 pub use crate::style::{
     Bindable, BlendMode, DashSpec, GradientStop, InputDef, InputKind, LineCap, LineJoin,
     MaskCombineMode, MaskKind, MaskSpec, Paint, RichTextFeatures, ShadowSpec, StrokeAlign,
-    StrokeSpec, Style,
+    StrokeSpec, Style, WarpMesh, eval_warp_surface,
 };
 pub use crate::validate::{ValidationCode, ValidationIssue, ValidationSeverity};
 pub use crate::{AssetKind, RonaError, SharedAsset};

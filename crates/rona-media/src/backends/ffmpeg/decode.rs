@@ -17,6 +17,7 @@ pub fn decode_frame_at(
     height: u32,
     decode_threads: usize,
 ) -> Result<Vec<u8>, MediaError> {
+    super::ensure_initialized()?;
     let req = VideoDecodeRequest::new(path, width, height, 30)
         .with_start_time(time_secs.max(0.0))
         .with_fit(MediaFit::Contain);
@@ -39,6 +40,46 @@ pub fn decode_frame_at(
     }
     Err(MediaError::DecodeFailed(format!(
         "Tidak ada frame video yang dapat didekode dari '{}'",
+        path.display()
+    )))
+}
+
+/// Mendekode satu frame video pada `time_secs` langsung ke format 2-plane NV12 (`w % 4 == 0`, `h % 2 == 0`)
+/// agar konversi YUV->RGBA dan scaling berjalan 100% di GPU (`video_quad.wgsl`).
+pub fn decode_frame_nv12_at(
+    path: &Path,
+    time_secs: f64,
+    width: u32,
+    height: u32,
+    decode_threads: usize,
+) -> Result<(u32, u32, Vec<u8>, bool, bool), MediaError> {
+    super::ensure_initialized()?;
+    let aligned_w = (width & !3).max(4);
+    let aligned_h = (height & !1).max(2);
+    let req = VideoDecodeRequest::new(path, aligned_w, aligned_h, 30)
+        .with_start_time(time_secs.max(0.0))
+        .with_fit(MediaFit::Fill)
+        .with_prefer_nv12(true);
+    let mut stream = FfmpegDecodeStream::open(&req, decode_threads)?;
+    if let Some(frame) = stream.next_frame() {
+        if let VideoPixelFormat::Nv12 { bt709, tv_range } = frame.format {
+            return Ok((frame.width, frame.height, (*frame.data).clone(), bt709, tv_range));
+        }
+    }
+    if time_secs > 0.0 {
+        let req0 = VideoDecodeRequest::new(path, aligned_w, aligned_h, 30)
+            .with_start_time(0.0)
+            .with_fit(MediaFit::Fill)
+            .with_prefer_nv12(true);
+        let mut stream0 = FfmpegDecodeStream::open(&req0, decode_threads)?;
+        if let Some(frame) = stream0.next_frame() {
+            if let VideoPixelFormat::Nv12 { bt709, tv_range } = frame.format {
+                return Ok((frame.width, frame.height, (*frame.data).clone(), bt709, tv_range));
+            }
+        }
+    }
+    Err(MediaError::DecodeFailed(format!(
+        "Tidak ada frame NV12 yang dapat didekode dari '{}'",
         path.display()
     )))
 }
@@ -93,13 +134,11 @@ impl FfmpegDecodeStream {
         let mut dec_ctx = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
             .map_err(|e| MediaError::DecodeFailed(format!("Parameter video invalid: {e}")))?;
 
-        if decode_threads > 0 {
-            dec_ctx.set_threading(ffmpeg::threading::Config {
-                kind: ffmpeg::threading::Type::Frame,
-                count: decode_threads,
-                ..Default::default()
-            });
-        }
+        dec_ctx.set_threading(ffmpeg::threading::Config {
+            kind: ffmpeg::threading::Type::Frame,
+            count: decode_threads,
+            ..Default::default()
+        });
 
         let decoder = dec_ctx
             .decoder()
@@ -190,10 +229,14 @@ impl FfmpegDecodeStream {
         if use_nv12 {
             let dst_w = (self.target_w & !1).max(2);
             let dst_h = (self.target_h & !1).max(2);
-            self.ensure_scaler(src_fmt, src_w, src_h, dst_w, dst_h, Pixel::NV12)?;
-            let scaler = self.scaler.as_mut()?;
-            scaler.run(&self.decoded_buf, &mut self.scaled_buf).ok()?;
-            let nv12 = pack_nv12(&self.scaled_buf, dst_w, dst_h);
+            let nv12 = if src_fmt == Pixel::NV12 && src_w == dst_w && src_h == dst_h {
+                pack_nv12(&self.decoded_buf, dst_w, dst_h)
+            } else {
+                self.ensure_scaler(src_fmt, src_w, src_h, dst_w, dst_h, Pixel::NV12)?;
+                let scaler = self.scaler.as_mut()?;
+                scaler.run(&self.decoded_buf, &mut self.scaled_buf).ok()?;
+                pack_nv12(&self.scaled_buf, dst_w, dst_h)
+            };
             return Some(DecodedVideoFrame {
                 data: Arc::new(nv12),
                 width: dst_w,

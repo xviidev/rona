@@ -19,7 +19,7 @@ use super::resolve::{
     resolve_transition, sanitize_f32, sanitize_non_neg,
 };
 use super::types::{AudioMixItem, RenderItem, ResolvedContent, ResolvedEffect, ResolvedMask};
-use super::{eval_node_timing, interpolate_template};
+use super::{eval_node_timing, interpolate_template, TextMeasurer};
 
 #[derive(Debug, Clone)]
 pub(super) struct ParentCtx {
@@ -92,6 +92,7 @@ pub(super) fn eval_node(
     parent: &ParentCtx,
     parent_local_t: f64,
     inputs: &HashMap<String, Value>,
+    text_measurer: Option<&dyn TextMeasurer>,
     items: &mut Vec<RenderItem>,
     audio_items: &mut Vec<AudioMixItem>,
     layout_override: Option<(Vec2, Vec2)>,
@@ -109,6 +110,30 @@ pub(super) fn eval_node(
     // 1. Selesaikan ukuran kotak (`Frame`) — satu sumber kebenaran.
     let (base_w, base_h) = if let Some((_, size)) = layout_override {
         (size.x, size.y)
+    } else if let Content::Text(ref doc) = node.content {
+        if let Some(measurer) = text_measurer {
+            if node.frame.width.is_auto() {
+                let measured = measurer.measure_text(doc, None);
+                let w = node.frame.width.resolve(parent.parent_size.x, measured.x);
+                let h = node.frame.height.resolve(parent.parent_size.y, measured.y);
+                (w, h)
+            } else if node.frame.height.is_auto() {
+                let w = node.frame.width.resolve(parent.parent_size.x, parent.parent_size.x);
+                let measured = measurer.measure_text(doc, Some(w));
+                let h = node.frame.height.resolve(parent.parent_size.y, measured.y);
+                (w, h)
+            } else {
+                let fallback_size = default_content_size(&node.content, parent.parent_size);
+                let w = node.frame.width.resolve(parent.parent_size.x, fallback_size.x);
+                let h = node.frame.height.resolve(parent.parent_size.y, fallback_size.y);
+                (w, h)
+            }
+        } else {
+            let fallback_size = default_content_size(&node.content, parent.parent_size);
+            let w = node.frame.width.resolve(parent.parent_size.x, fallback_size.x);
+            let h = node.frame.height.resolve(parent.parent_size.y, fallback_size.y);
+            (w, h)
+        }
     } else {
         let fallback_size = default_content_size(&node.content, parent.parent_size);
         let w = node.frame.width.resolve(parent.parent_size.x, fallback_size.x);
@@ -146,7 +171,13 @@ pub(super) fn eval_node(
         sanitize_f32(anim.get_f32(prop::TRANSFORM_ANCHOR_Y).unwrap_or(node.transform.anchor.y)),
     );
 
-    let local_bounds = match &node.content {
+    // 4. Selesaikan Style & Opacity lebih awal agar `Style.warp` dapat menentukan `local_bounds` 1:1.
+    let node_opacity = sanitize_f32(anim.get_f32(prop::STYLE_OPACITY).unwrap_or(node.style.opacity))
+        .clamp(0.0, 1.0);
+    let effective_opacity = (parent.opacity * node_opacity).clamp(0.0, 1.0);
+    let resolved_style = resolve_style(&node.style, &anim, inputs, effective_opacity);
+
+    let base_bounds = match &node.content {
         Content::Shape(ShapeGeometry::Line { from, to }) => Rect2D::new(
             from.x.min(to.x),
             from.y.min(to.y),
@@ -156,9 +187,28 @@ pub(super) fn eval_node(
         _ => Rect2D::from_size(width, height),
     };
 
+    // Pivot tetap mengacu pada kotak dasar agar mengubah intensitas warp tidak menggeser posisi node.
+    let pivot_x = base_bounds.min_x + base_bounds.width() * anchor.x;
+    let pivot_y = base_bounds.min_y + base_bounds.height() * anchor.y;
+    let local_bounds = if let Some(ref warp) = resolved_style.warp {
+        if warp.is_valid() {
+            let (min_u, min_v, max_u, max_v) = warp.deformed_bounds();
+            let bw = base_bounds.width();
+            let bh = base_bounds.height();
+            Rect2D::new(
+                base_bounds.min_x + min_u * bw,
+                base_bounds.min_y + min_v * bh,
+                base_bounds.min_x + max_u * bw,
+                base_bounds.min_y + max_v * bh,
+            )
+        } else {
+            base_bounds
+        }
+    } else {
+        base_bounds
+    };
+
     // Bangun matriks lokal: T(local_x + pivot) * R * Skew * S * T(-pivot)
-    let pivot_x = local_bounds.min_x + local_bounds.width() * anchor.x;
-    let pivot_y = local_bounds.min_y + local_bounds.height() * anchor.y;
     let trs = Mat2D::from_trs(
         local_x + pivot_x,
         local_y + pivot_y,
@@ -182,12 +232,6 @@ pub(super) fn eval_node(
 
     let world_bounds = compute_world_bounds(&world_mat, &local_bounds);
     let (wx, wy, sx, sy, rot, skx, sky) = world_mat.decompose();
-
-    // 4. Selesaikan Style & Opacity.
-    let node_opacity = sanitize_f32(anim.get_f32(prop::STYLE_OPACITY).unwrap_or(node.style.opacity))
-        .clamp(0.0, 1.0);
-    let effective_opacity = (parent.opacity * node_opacity).clamp(0.0, 1.0);
-    let resolved_style = resolve_style(&node.style, &anim, inputs, effective_opacity);
 
     // 5. Selesaikan Audio hierarkis (+ kumpulkan efek audio anak langsung).
     let muted = parent.muted || node.audio.muted;
@@ -233,6 +277,7 @@ pub(super) fn eval_node(
                         parent,
                         parent_local_t,
                         inputs,
+                        text_measurer,
                         &mut mask_items,
                         &mut dummy_audio,
                         None,
@@ -261,8 +306,8 @@ pub(super) fn eval_node(
             &anim,
             local_t,
             inputs,
-            width,
-            height,
+            if node.frame.width.is_auto() { 0.0 } else { width },
+            if node.frame.height.is_auto() { 0.0 } else { height },
         ))),
         Content::Image {
             asset_id,
@@ -426,6 +471,7 @@ pub(super) fn eval_node(
             &child_parent,
             local_t,
             inputs,
+            text_measurer,
             items,
             audio_items,
             override_rect,

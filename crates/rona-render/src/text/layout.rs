@@ -546,6 +546,7 @@ pub fn measure_text_doc_bounds(
             mode: bg.mode,
         }),
         text_reveal: 1.0,
+        path: None,
     };
     let layout = layout_text_doc_lines(&resolved, fonts);
     let (vis_top, vis_bot, _) = compute_text_doc_visual_metrics(&layout);
@@ -578,3 +579,25 @@ pub fn measure_text_doc_bounds(
     )
 }
 
+
+/// Mengukur ukuran visual `TextDoc` untuk layout `SizeSpec::Auto` (termasuk `Text on Path`).
+pub fn measure_text_doc_for_layout(
+    doc: &TextDoc,
+    max_width: Option<f32>,
+    fonts: &mut FontRegistry,
+) -> Vec2 {
+    if let Some(ref p) = doc.path {
+        if !p.d.trim().is_empty() {
+            if let Some(geom) = super::draw::build_text_path_geometry(&p.d, p.flip, None) {
+                return Vec2::new(
+                    (geom.size.width as f32).max(24.0),
+                    (geom.size.height as f32).max(24.0),
+                );
+            }
+        }
+    }
+    let (w, h) = measure_text_doc_bounds(doc, max_width, None, fonts);
+    let min_w = (doc.font_size * 0.6).max(16.0);
+    let min_h = (doc.font_size * doc.line_height.max(1.0)).max(16.0);
+    Vec2::new(w.max(min_w), h.max(min_h))
+}

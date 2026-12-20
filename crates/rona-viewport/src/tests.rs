@@ -10,6 +10,18 @@ use crate::{
     ViewportEvent, ViewportInput, ViewportSession,
 };
 
+
+fn make_two_box_scene() -> (Scene, uuid::Uuid, uuid::Uuid) {
+    let mut scene = Scene::new("two-boxes", 1000, 1000, 30);
+    let a = make_box_node("A", 200.0, 200.0, 120.0, 120.0);
+    let b = make_box_node("B", 500.0, 200.0, 120.0, 120.0);
+    let id_a = a.id;
+    let id_b = b.id;
+    scene.root.children.push(a);
+    scene.root.children.push(b);
+    (scene, id_a, id_b)
+}
+
 fn make_box_node(name: &str, x: f32, y: f32, w: f32, h: f32) -> Node {
     let mut n = Node::new(name, Content::Shape(ShapeGeometry::Rect));
     n.frame = Frame::sized(w, h);
@@ -210,7 +222,7 @@ fn camera_ignores_nan_inputs_and_computes_scene_crop() {
 
 #[test]
 fn cancel_drag_restores_original_node_position() {
-    let mut scene = Scene::new("cancel-test", 1000, 1000);
+    let mut scene = Scene::new("cancel-test", 1000, 1000, 30);
     let node = make_box_node("Box", 100.0, 100.0, 200.0, 120.0);
     scene.root.children.push(node);
 
@@ -235,7 +247,7 @@ fn cancel_drag_restores_original_node_position() {
 
 #[test]
 fn auto_keyframe_and_percent_units_update_on_drag() {
-    let mut scene = Scene::new("percent-kf", 1000, 1000);
+    let mut scene = Scene::new("percent-kf", 1000, 1000, 30);
     let mut node = make_box_node("Pct", 0.0, 0.0, 200.0, 100.0);
     node.frame.x = Length::Percent(10.0);
     node.frame.y = Length::Percent(20.0);
@@ -264,4 +276,322 @@ fn auto_keyframe_and_percent_units_update_on_drag() {
     let n = &session.scene.root.children[0];
     assert!(matches!(n.frame.x, Length::Percent(p) if (p - 20.0).abs() < 0.5));
     assert!(n.anim.tracks.contains_key(rona_core::anim::prop::FRAME_X));
+}
+
+#[test]
+fn viewport_config_controls_multiselect_marquee_and_readonly() {
+    use crate::{InteractionConfig, ViewportConfig};
+
+    let (scene, id_a, id_b) = make_two_box_scene();
+    let mut sess = ViewportSession::new(scene, 800, 600);
+    sess.apply_config(ViewportConfig::simple());
+
+    // Single-select only: SelectNodes dengan 2 ID otomatis dipangkas ke 1
+    sess.apply_input(ViewportInput::SelectNodes {
+        ids: vec![id_a, id_b],
+    });
+    assert_eq!(sess.gizmo.selected.len(), 1);
+    assert_eq!(sess.gizmo.selected[0], id_a);
+
+    // Marquee nonaktif: drag di area kosong tidak boleh masuk mode Marquee
+    let empty_pos = sess.camera.world_to_screen(Vec2::new(50.0, 50.0));
+    sess.apply_input(ViewportInput::PointerDown {
+        pos: empty_pos,
+        pan: false,
+        modifiers: Modifiers::default(),
+    });
+    assert_eq!(sess.gizmo.drag_mode(), crate::DragMode::None);
+
+    // Read-only + locked preview: pan, zoom, dan select semuanya diblokir
+    sess.apply_config(ViewportConfig::locked_preview());
+    let prev_zoom = sess.camera.zoom;
+    let prev_pan = sess.camera.pan;
+    sess.apply_input(ViewportInput::ZoomAt {
+        pos: Vec2::new(400.0, 300.0),
+        factor: 2.0,
+    });
+    sess.apply_input(ViewportInput::Pan {
+        delta: Vec2::new(40.0, 20.0),
+    });
+    sess.apply_input(ViewportInput::SelectNodes { ids: vec![id_a] });
+    assert!((sess.camera.zoom - prev_zoom).abs() < 1e-6);
+    assert_eq!(sess.camera.pan, prev_pan);
+    assert!(sess.gizmo.selected.is_empty());
+
+    // Backward-compatible deserialization dari JSON parsial
+    let partial: InteractionConfig =
+        serde_json::from_str(r#"{"allow_multiselect": false}"#).expect("partial json ok");
+    assert!(!partial.allow_multiselect);
+    assert!(partial.allow_select);
+    assert!(partial.allow_move);
+
+    // Roundtrip full ViewportConfig
+    let cfg = ViewportConfig::video();
+    let json = serde_json::to_string(&cfg).expect("serialize ViewportConfig");
+    let decoded: ViewportConfig = serde_json::from_str(&json).expect("deserialize ViewportConfig");
+    assert_eq!(cfg, decoded);
+}
+
+#[test]
+fn gizmo_config_toggles_overlay_elements() {
+    use crate::ViewportConfig;
+
+    let (scene, id_a, _) = make_two_box_scene();
+    let mut sess = ViewportSession::new(scene, 800, 600);
+    let mut cfg = ViewportConfig::design();
+    cfg.gizmo.show_selection_box = false;
+    cfg.gizmo.show_member_boxes = false;
+    cfg.gizmo.show_hover_box = false;
+    cfg.gizmo.show_corner_handles = false;
+    cfg.gizmo.show_edge_handles = false;
+    cfg.gizmo.show_rotate_handle = false;
+    cfg.gizmo.show_pivot_handle = false;
+    sess.apply_config(cfg);
+    sess.apply_input(ViewportInput::SelectNodes { ids: vec![id_a] });
+
+    let ov = sess.overlay();
+    assert!(ov.selection_box.is_none());
+    assert!(ov.member_boxes.is_empty());
+    assert!(ov.hover_box.is_none());
+    assert!(ov.handles.is_empty());
+}
+
+#[test]
+fn multiselect_resize_scales_positions_and_sizes_proportionally() {
+    let mut scene = Scene::new("multi-resize", 1000, 1000, 30);
+    let a = make_box_node("A", 200.0, 200.0, 100.0, 100.0);
+    let b = make_box_node("B", 400.0, 200.0, 200.0, 100.0);
+    let id_a = a.id;
+    let id_b = b.id;
+    scene.root.children.push(a);
+    scene.root.children.push(b);
+
+    let mut sess = ViewportSession::new(scene, 1000, 1000);
+    sess.camera.zoom = 1.0;
+    sess.camera.pan = Vec2::ZERO;
+    sess.apply_input(ViewportInput::SelectNodes {
+        ids: vec![id_a, id_b],
+    });
+
+    // Grup awal: x ∈ [200, 600] (W=400), y ∈ [200, 300] (H=100).
+    // Tarik handle East (600, 250) ke kanan sejauh +200px → W=600 (sx = 1.5).
+    sess.apply_input(ViewportInput::PointerDown {
+        pos: Vec2::new(600.0, 250.0),
+        pan: false,
+        modifiers: Modifiers::default(),
+    });
+    sess.apply_input(ViewportInput::PointerMove {
+        pos: Vec2::new(800.0, 250.0),
+        modifiers: Modifiers::default(),
+    });
+    let ov = sess.overlay();
+    assert_eq!(ov.hud.as_ref().map(|h| h.text.as_str()), Some("W: 600 × H: 100"));
+
+    sess.apply_input(ViewportInput::PointerUp {
+        pos: Vec2::new(800.0, 250.0),
+        modifiers: Modifiers::default(),
+    });
+
+    let node_a = sess.scene.root.children.iter().find(|n| n.id == id_a).unwrap();
+    let node_b = sess.scene.root.children.iter().find(|n| n.id == id_b).unwrap();
+
+    // Box A tetap di x=200, lebar jadi 150 (100 * 1.5)
+    assert!((node_a.frame.x.resolve_or(1000.0, 0.0) - 200.0).abs() < 1e-2);
+    assert!((node_a.frame.width.value.resolve_or(1000.0, 0.0) - 150.0).abs() < 1e-2);
+    // Box B bergeser ke x=500 (200 + 200*1.5), lebar jadi 300 (200 * 1.5)
+    assert!((node_b.frame.x.resolve_or(1000.0, 0.0) - 500.0).abs() < 1e-2);
+    assert!((node_b.frame.width.value.resolve_or(1000.0, 0.0) - 300.0).abs() < 1e-2);
+}
+
+#[test]
+fn selected_text_on_path_emits_screen_path_guide_overlay() {
+    let mut scene = Scene::new("PathGuideTest", 1080, 1080, 30);
+    let mut doc = rona_core::TextDoc::plain("RONA PATH");
+    doc.path = Some(rona_core::TextPathSpec {
+        d: "M 0 120 Q 180 0 360 120".into(),
+        ..Default::default()
+    });
+    let node = Node::new("CurvedTitle", Content::Text(doc))
+        .with_frame(Frame::at(200.0, 200.0))
+        .with_timing(0.0, Some(5.0));
+    let nid = node.id;
+    scene.root.children.push(node);
+
+    let mut session = ViewportSession::new(scene, 1280, 720);
+    session.gizmo.selected = vec![nid];
+
+    let overlay = session.overlay();
+    assert_eq!(overlay.path_guides.len(), 1);
+    assert_eq!(overlay.path_guides[0].node_id, nid);
+    assert!(overlay.path_guides[0].points.len() >= 4);
+    assert!(!overlay.path_guides[0].closed);
+}
+
+#[test]
+fn multiselect_resize_scales_text_font_size_even_for_fixed_box_text() {
+    let mut scene = Scene::new("MultiTextResize", 1000, 1000, 30);
+    let card = make_box_node("Card", 100.0, 100.0, 200.0, 100.0);
+    let mut doc = rona_core::TextDoc::plain("JUDUL BESAR");
+    doc.font_size = 40.0;
+    let text = Node::new("Title", Content::Text(doc))
+        .with_frame(Frame::rect(100.0, 220.0, 200.0, 80.0))
+        .with_timing(0.0, Some(5.0));
+    let id_card = card.id;
+    let id_text = text.id;
+    scene.root.children.push(card);
+    scene.root.children.push(text);
+
+    let mut sess = ViewportSession::new(scene, 1000, 1000);
+    sess.camera.zoom = 1.0;
+    sess.camera.pan = Vec2::ZERO;
+    sess.apply_input(ViewportInput::SelectNodes {
+        ids: vec![id_card, id_text],
+    });
+    let overlay = sess.overlay();
+    let se = overlay
+        .handles
+        .iter()
+        .find(|h| h.kind == crate::GizmoHandleKind::SouthEast)
+        .expect("SE handle")
+        .screen_pos;
+
+    // Drag SE corner +100px horizontally (200 -> 300 = 1.5x)
+    sess.apply_input(ViewportInput::PointerDown {
+        pos: se,
+        pan: false,
+        modifiers: Modifiers::default(),
+    });
+    sess.apply_input(ViewportInput::PointerMove {
+        pos: Vec2::new(se.x + 100.0, se.y + 100.0),
+        modifiers: Modifiers::default(),
+    });
+    sess.apply_input(ViewportInput::PointerUp {
+        pos: Vec2::new(se.x + 100.0, se.y + 100.0),
+        modifiers: Modifiers::default(),
+    });
+
+    let text_node = sess
+        .scene
+        .root
+        .children
+        .iter()
+        .find(|n| n.id == id_text)
+        .expect("text node");
+    if let Content::Text(ref td) = text_node.content {
+        assert!(
+            td.font_size > 55.0 && td.font_size < 65.0,
+            "expected font_size scaled ~1.5x to ~60.0, got {}",
+            td.font_size
+        );
+    } else {
+        panic!("expected text");
+    }
+    let w = text_node.frame.width.value.resolve_or(1000.0, 0.0);
+    assert!((w - 300.0).abs() < 2.0, "expected fixed text width ~300.0, got {w}");
+}
+
+#[test]
+fn warped_node_resize_normalizes_by_warp_deformed_bounds() {
+    let mut scene = Scene::new("WarpedResize", 1000, 1000, 30);
+    let mut card = make_box_node("WarpedCard", 200.0, 200.0, 200.0, 100.0);
+    let mut mesh = rona_core::WarpMesh::identity(4, 4);
+    for c in 0..4usize {
+        mesh.points[c].y -= 0.4; // deformed height = 1.4x base height (140px)
+    }
+    card.style.warp = Some(mesh);
+    let id = card.id;
+    scene.root.children.push(card);
+
+    let mut sess = ViewportSession::new(scene, 1000, 1000);
+    sess.camera.zoom = 1.0;
+    sess.camera.pan = Vec2::ZERO;
+    sess.apply_input(ViewportInput::SelectNodes { ids: vec![id] });
+    let overlay = sess.overlay();
+    let south = overlay
+        .handles
+        .iter()
+        .find(|h| h.kind == crate::GizmoHandleKind::South)
+        .expect("South handle")
+        .screen_pos;
+
+    // Drag South edge down by +14 world px => base height should grow by ~10px (14 / 1.4), NOT 14px
+    sess.apply_input(ViewportInput::PointerDown {
+        pos: south,
+        pan: false,
+        modifiers: Modifiers::default(),
+    });
+    sess.apply_input(ViewportInput::PointerMove {
+        pos: Vec2::new(south.x, south.y + 14.0),
+        modifiers: Modifiers::default(),
+    });
+    sess.apply_input(ViewportInput::PointerUp {
+        pos: Vec2::new(south.x, south.y + 14.0),
+        modifiers: Modifiers::default(),
+    });
+
+    let card_node = &sess.scene.root.children[0];
+    let h = card_node.frame.height.value.resolve_or(1000.0, 0.0);
+    assert!(
+        (h - 110.0).abs() < 1.5,
+        "expected base height ~110.0 (100 + 14/1.4), got {h}"
+    );
+}
+
+#[test]
+fn text_uses_6_handles_in_auto_mode_and_scales_font_on_fixed_box_corner_drag() {
+    let mut scene = Scene::new("SixHandleText", 1000, 1000, 30);
+    let auto_text = Node::new("AutoText", Content::Text(rona_core::TextDoc::plain("Auto")))
+        .with_frame(Frame::at(100.0, 100.0))
+        .with_timing(0.0, Some(5.0));
+    let mut fixed_doc = rona_core::TextDoc::plain("Fixed Box");
+    fixed_doc.font_size = 40.0;
+    let fixed_text = Node::new("FixedText", Content::Text(fixed_doc))
+        .with_frame(Frame::rect(100.0, 300.0, 200.0, 100.0))
+        .with_timing(0.0, Some(5.0));
+    let id_auto = auto_text.id;
+    let id_fixed = fixed_text.id;
+    scene.root.children.push(auto_text);
+    scene.root.children.push(fixed_text);
+
+    let mut sess = ViewportSession::new(scene, 1000, 1000);
+    sess.camera.zoom = 1.0;
+    sess.camera.pan = Vec2::ZERO;
+
+    // Auto text hides North & South handles (6 resize handles: 4 corners + East/West)
+    sess.apply_input(ViewportInput::SelectNodes { ids: vec![id_auto] });
+    let ov_auto = sess.overlay();
+    assert!(!ov_auto.handles.iter().any(|h| matches!(h.kind, crate::GizmoHandleKind::North | crate::GizmoHandleKind::South)));
+    assert!(ov_auto.handles.iter().any(|h| h.kind == crate::GizmoHandleKind::East));
+    assert!(ov_auto.handles.iter().any(|h| h.kind == crate::GizmoHandleKind::West));
+
+    // Fixed Box text shows North & South handles, AND corner drag still scales font_size proportionally
+    sess.apply_input(ViewportInput::SelectNodes { ids: vec![id_fixed] });
+    let ov_fixed = sess.overlay();
+    assert!(ov_fixed.handles.iter().any(|h| h.kind == crate::GizmoHandleKind::North));
+    assert!(ov_fixed.handles.iter().any(|h| h.kind == crate::GizmoHandleKind::South));
+    let se = ov_fixed
+        .handles
+        .iter()
+        .find(|h| h.kind == crate::GizmoHandleKind::SouthEast)
+        .expect("SE")
+        .screen_pos;
+    sess.apply_input(ViewportInput::PointerDown {
+        pos: se,
+        pan: false,
+        modifiers: Modifiers::default(),
+    });
+    sess.apply_input(ViewportInput::PointerMove {
+        pos: Vec2::new(se.x + 100.0, se.y + 50.0),
+        modifiers: Modifiers::default(),
+    });
+    sess.apply_input(ViewportInput::PointerUp {
+        pos: Vec2::new(se.x + 100.0, se.y + 50.0),
+        modifiers: Modifiers::default(),
+    });
+    let fixed_node = sess.scene.root.children.iter().find(|n| n.id == id_fixed).unwrap();
+    if let Content::Text(ref td) = fixed_node.content {
+        assert!(td.font_size > 55.0 && td.font_size < 65.0, "expected ~60.0, got {}", td.font_size);
+    } else {
+        panic!("expected text");
+    }
 }

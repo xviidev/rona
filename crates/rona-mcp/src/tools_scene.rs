@@ -414,8 +414,12 @@ impl RonaMcpSession {
             let easing = kf
                 .get("easing")
                 .cloned()
-                .and_then(|v| serde_json::from_value::<EasingKind>(v).ok())
-                .unwrap_or(EasingKind::EaseInOut);
+                .and_then(|v| {
+                    v.as_str()
+                        .and_then(rona_base::presets::easing::resolve)
+                        .or_else(|| serde_json::from_value::<EasingKind>(v).ok())
+                })
+                .unwrap_or_else(rona_base::presets::easing::ease_in_out);
             kfs.push(TrackKeyframe::new(time, AnimValue::Float(val)).with_easing(easing));
         }
 

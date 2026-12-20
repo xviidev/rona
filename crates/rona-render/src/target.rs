@@ -33,6 +33,7 @@ pub struct AsyncExportTicket {
     pub(crate) submission_index: Option<wgpu::SubmissionIndex>,
     pub(crate) rx: Option<std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>>,
     pub(crate) pre_encoded: Option<std::sync::Arc<Vec<u8>>>,
+    pub(crate) readback_buf: Option<wgpu::Buffer>,
 }
 
 /// Output returned by `RenderContext::render_to_target`.

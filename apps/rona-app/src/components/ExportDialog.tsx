@@ -11,12 +11,14 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import type { ExportProgress } from "@/lib/rona-types";
 
 export type ExportFormat = "png" | "mp4" | "wav" | "seq";
 
 interface ExportDialogProps {
   format: ExportFormat | null;
   exporting: boolean;
+  progress?: ExportProgress | null;
   onClose: () => void;
   onConfirm: (format: ExportFormat, targetPath: string) => void;
 }
@@ -51,6 +53,7 @@ const META: Record<ExportFormat, { title: string; label: string; defaultPath: st
 export function ExportDialog({
   format,
   exporting,
+  progress = null,
   onClose,
   onConfirm,
 }: ExportDialogProps) {
@@ -109,6 +112,31 @@ export function ExportDialog({
               />
             </label>
             <p className="text-[11px] text-zinc-400">{meta?.hint}</p>
+            {exporting && (
+              <div className="space-y-1.5 rounded-md border border-zinc-800 bg-zinc-900/70 p-2.5">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-zinc-300">{progress?.stage ?? "Merender..."}</span>
+                  <span className="mono font-medium text-indigo-300">
+                    {progress ? `${progress.percent}%` : "..."}
+                  </span>
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+                  <div
+                    className="h-full rounded-full bg-indigo-500 transition-[width] duration-150"
+                    style={{ width: `${Math.max(3, progress?.percent ?? 5)}%` }}
+                  />
+                </div>
+                {progress && progress.total > 0 && (
+                  <div className="mono flex items-center justify-between text-[10px] text-zinc-400">
+                    <span>
+                      {progress.current} / {progress.total} frame
+                      {progress.fps != null && progress.fps > 0 ? ` • ${progress.fps.toFixed(1)} fps` : ""}
+                    </span>
+                    {progress.encoder && <span className="text-zinc-500">{progress.encoder}</span>}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           <DialogFooter>

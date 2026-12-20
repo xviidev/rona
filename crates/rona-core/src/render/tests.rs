@@ -81,7 +81,7 @@ fn per_property_tracks_have_independent_easing_and_looping() {
         .with_track(
             prop::FRAME_WIDTH,
             Track::from_keyframes([
-                TrackKeyframe::new(0.0, 100.0_f32).with_easing(EasingKind::EaseOut),
+                TrackKeyframe::new(0.0, 100.0_f32).with_easing(EasingKind::CubicBezier([0.0, 0.0, 0.58, 1.0])),
                 TrackKeyframe::new(2.0, 300.0_f32),
             ]),
         )

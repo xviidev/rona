@@ -6,6 +6,7 @@ use ffmpeg_next::media::Type;
 use crate::{MediaError, VideoMetadata};
 
 pub fn probe_video(path: &Path) -> Result<VideoMetadata, MediaError> {
+    super::ensure_initialized()?;
     if !path.exists() {
         return Err(MediaError::NotFound(path.to_string_lossy().to_string()));
     }

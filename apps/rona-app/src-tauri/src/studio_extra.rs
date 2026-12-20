@@ -135,6 +135,14 @@ pub fn load_settings() -> Value {
                 "default_mode": "forma",
                 "snap_threshold_px": 9.0,
                 "angle_magnet_deg": 6.5,
+                "gizmo": {
+                    "show_corner_handles": true,
+                    "show_edge_handles": true,
+                    "show_rotate_handle": true,
+                    "show_pivot_handle": true,
+                    "rotate_placement": "top",
+                    "lock_aspect_ratio": false
+                },
                 "keymap": {
                     "additive_select": "shift",
                     "constrain": "shift",

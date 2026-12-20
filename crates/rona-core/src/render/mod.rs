@@ -14,7 +14,7 @@ pub use geometry::Rect2D;
 pub use types::{
     AudioMixItem, RenderItem, RenderPlan, ResolvedContent, ResolvedEffect, ResolvedMask,
     ResolvedShadow, ResolvedShapeGeometry, ResolvedStroke, ResolvedStyle, ResolvedTextBackground,
-    ResolvedTextDoc, ResolvedTextSpan, ResolvedTransition,
+    ResolvedTextDoc, ResolvedTextPath, ResolvedTextSpan, ResolvedTransition, ResolvedWarpMesh,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -29,12 +29,20 @@ use crate::script_runtime::{ScriptAssetInfo, ScriptEvalContext, ScriptRuntime};
 use eval::{collect_hidden_mask_ids, eval_node, has_any_script, run_scripts_recursive, ParentCtx};
 use matrix::Mat2D;
 
+/// Hook opsional untuk mengukur ukuran visual aktual `TextDoc` (mis. lewat `parley` di `rona-render`).
+///
+/// Jika tidak disuntikkan, evaluator fallback ke estimasi geometris ringan di `rona-core`.
+pub trait TextMeasurer {
+    fn measure_text(&self, doc: &crate::content::TextDoc, max_width: Option<f32>) -> Vec2;
+}
+
 /// Konteks evaluasi eksplisit (*zero global state*).
 #[derive(Default)]
 pub struct EvalContext<'a> {
     pub inputs: HashMap<String, Value>,
     pub assets: &'a [ScriptAssetInfo],
     pub script_runtime: Option<&'a dyn ScriptRuntime>,
+    pub text_measurer: Option<&'a dyn TextMeasurer>,
 }
 
 impl<'a> EvalContext<'a> {
@@ -54,6 +62,11 @@ impl<'a> EvalContext<'a> {
 
     pub fn with_script_runtime(mut self, runtime: &'a dyn ScriptRuntime) -> Self {
         self.script_runtime = Some(runtime);
+        self
+    }
+
+    pub fn with_text_measurer(mut self, measurer: &'a dyn TextMeasurer) -> Self {
+        self.text_measurer = Some(measurer);
         self
     }
 }
@@ -185,6 +198,7 @@ pub fn evaluate_scene(scene: &Scene, time: f64, ctx: &EvalContext<'_>) -> Render
         &root_ctx,
         time,
         &merged_inputs,
+        ctx.text_measurer,
         &mut items,
         &mut audio_items,
         None,
@@ -220,6 +234,7 @@ pub fn evaluate_batch(
                 inputs: inputs.clone(),
                 assets,
                 script_runtime,
+                text_measurer: None,
             };
             evaluate_scene(scene, time, &ctx)
         })

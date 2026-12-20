@@ -3,6 +3,7 @@ pub mod provider;
 pub mod registry;
 #[cfg(feature = "svg")]
 pub mod svg;
+pub mod surface;
 pub mod target;
 pub mod text;
 
@@ -18,6 +19,7 @@ pub use registry::EffectRegistry;
 pub use svg::{
     render_items_to_svg, render_items_to_svg_with_fonts, render_plan_to_svg, scene_to_svg,
 };
+pub use surface::{PresentParams, SurfacePresenter};
 pub use target::{AsyncExportTicket, ExportFormat, RenderOutput, RenderTarget};
 pub use text::{
     FontRegistry, GpuGlyph, GpuGlyphRun, TextLayoutMetrics, TextLineMetrics, TextStyleSpec,
@@ -29,6 +31,7 @@ pub mod prelude {
     pub use crate::context::{RenderConfig, RenderContext, RenderError};
     pub use crate::provider::{AssetStore, FrameProvider, TransitionSource};
     pub use crate::registry::EffectRegistry;
+    pub use crate::surface::{PresentParams, SurfacePresenter};
     pub use crate::target::{AsyncExportTicket, ExportFormat, RenderOutput, RenderTarget};
     pub use crate::text::{FontRegistry, TextLayoutMetrics, TextLineMetrics, TextStyleSpec};
 }
@@ -288,3 +291,5 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         assert_eq!(out.len(), 64 * 64 * 4);
     }
 }
+
+pub use crate::text::draw::sample_text_path_local_points;

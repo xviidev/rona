@@ -61,3 +61,10 @@ body,
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-variant-numeric: tabular-nums;
 }
+
+/* Saat native wgpu::Surface aktif di belakang WebView, buat root transparan agar viewport langsung terlihat */
+html.native-gpu-viewport,
+html.native-gpu-viewport body,
+html.native-gpu-viewport #root {
+  background: transparent !important;
+}

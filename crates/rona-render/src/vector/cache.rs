@@ -1,4 +1,4 @@
-use rona_core::{BlendMode, MediaFit};
+use rona_core::BlendMode;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::Arc;
@@ -123,7 +123,15 @@ impl<V: Clone> LruCache<V> {
     }
 }
 
-/// Per-session cache for static assets (images, resized images, static RGBA blobs, font blobs,
+/// Decoded static RGBA8 image cached once per asset; scaling & `MediaFit` run 100% on GPU via `Affine`.
+#[derive(Clone)]
+pub(crate) struct CachedRgbaImage {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) rgba: Arc<Vec<u8>>,
+}
+
+/// Per-session cache for static assets (decoded RGBA8 images, static RGBA blobs, font blobs,
 /// parsed SVG paths, and external `.rona` packages). Owned by `RenderContext` — zero `OnceLock`!
 ///
 /// Transient video frames NEVER enter `static_rgba_blobs`, keeping static images/elements hot.
@@ -131,9 +139,8 @@ pub(crate) struct VectorCache {
     static_rgba_blobs: LruCache<Blob<u8>>,
     font_blobs: LruCache<Blob<u8>>,
     #[cfg(not(target_arch = "wasm32"))]
-    disk_images: LruCache<(Instant, u64, Option<SystemTime>, Arc<image::DynamicImage>)>,
-    bytes_images: LruCache<Arc<image::DynamicImage>>,
-    resized_images: LruCache<Arc<Vec<u8>>>,
+    disk_images: LruCache<(Instant, u64, Option<SystemTime>, CachedRgbaImage)>,
+    bytes_images: LruCache<CachedRgbaImage>,
     svg_paths: LruCache<Arc<BezPath>>,
 }
 
@@ -151,9 +158,8 @@ impl VectorCache {
             static_rgba_blobs: LruCache::new(64, mb(256)),
             font_blobs: LruCache::new(128, mb(64)),
             #[cfg(not(target_arch = "wasm32"))]
-            disk_images: LruCache::new(32, mb(128)),
-            bytes_images: LruCache::new(32, mb(128)),
-            resized_images: LruCache::new(48, mb(192)),
+            disk_images: LruCache::new(48, mb(256)),
+            bytes_images: LruCache::new(48, mb(256)),
             svg_paths: LruCache::new(512, mb(16)),
         }
     }
@@ -164,7 +170,6 @@ impl VectorCache {
         #[cfg(not(target_arch = "wasm32"))]
         self.disk_images.clear();
         self.bytes_images.clear();
-        self.resized_images.clear();
         self.svg_paths.clear();
     }
 
@@ -207,12 +212,12 @@ impl VectorCache {
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub(crate) fn load_image(&mut self, _asset_id: Uuid, _path: &Path) -> Option<Arc<image::DynamicImage>> {
+    pub(crate) fn load_image(&mut self, _asset_id: Uuid, _path: &Path) -> Option<CachedRgbaImage> {
         None
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn load_image(&mut self, asset_id: Uuid, path: &Path) -> Option<Arc<image::DynamicImage>> {
+    pub(crate) fn load_image(&mut self, asset_id: Uuid, path: &Path) -> Option<CachedRgbaImage> {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         asset_id.hash(&mut hasher);
         path.hash(&mut hasher);
@@ -227,28 +232,35 @@ impl VectorCache {
             let file_len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
             let mtime = meta.and_then(|m| m.modified().ok());
             if cached_len == file_len && cached_mtime == mtime {
-                let bytes = (hit.width() as usize) * (hit.height() as usize) * 4;
+                let bytes = hit.rgba.len();
                 self.disk_images
-                    .insert(key, bytes, (now, cached_len, cached_mtime, Arc::clone(&hit)));
+                    .insert(key, bytes, (now, cached_len, cached_mtime, hit.clone()));
                 return Some(hit);
             }
         }
         let meta = std::fs::metadata(path).ok();
         let file_len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
         let mtime = meta.and_then(|m| m.modified().ok());
-        let img = image::open(path).ok()?;
-        let bytes = (img.width() as usize) * (img.height() as usize) * 4;
-        let arc = Arc::new(img);
+        let rgba_img = image::open(path).ok()?.to_rgba8();
+        let width = rgba_img.width();
+        let height = rgba_img.height();
+        let raw = rgba_img.into_raw();
+        let bytes = raw.len();
+        let cached = CachedRgbaImage {
+            width,
+            height,
+            rgba: Arc::new(raw),
+        };
         self.disk_images
-            .insert(key, bytes, (now, file_len, mtime, arc.clone()));
-        Some(arc)
+            .insert(key, bytes, (now, file_len, mtime, cached.clone()));
+        Some(cached)
     }
 
     pub(crate) fn load_image_from_bytes(
         &mut self,
         asset_id: Uuid,
         raw: &[u8],
-    ) -> Option<Arc<image::DynamicImage>> {
+    ) -> Option<CachedRgbaImage> {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         asset_id.hash(&mut hasher);
         raw.len().hash(&mut hasher);
@@ -266,104 +278,18 @@ impl VectorCache {
         if let Some(hit) = self.bytes_images.get(key) {
             return Some(hit);
         }
-        let img = image::load_from_memory(raw).ok()?;
-        let bytes = (img.width() as usize) * (img.height() as usize) * 4;
-        let arc = Arc::new(img);
-        self.bytes_images.insert(key, bytes, arc.clone());
-        Some(arc)
-    }
-
-    pub(crate) fn fit_resize_rgba(
-        &mut self,
-        asset_id: Uuid,
-        img: &image::DynamicImage,
-        tw: u32,
-        th: u32,
-        fit: MediaFit,
-        focal_point: [f32; 2],
-    ) -> Arc<Vec<u8>> {
-        let sw = img.width().max(1);
-        let sh = img.height().max(1);
-        let fit_tag: u8 = match fit {
-            MediaFit::Contain => 0,
-            MediaFit::Cover => 1,
-            MediaFit::Fill => 2,
-            MediaFit::None => 3,
+        let rgba_img = image::load_from_memory(raw).ok()?.to_rgba8();
+        let width = rgba_img.width();
+        let height = rgba_img.height();
+        let raw_rgba = rgba_img.into_raw();
+        let bytes = raw_rgba.len();
+        let cached = CachedRgbaImage {
+            width,
+            height,
+            rgba: Arc::new(raw_rgba),
         };
-        let fx = focal_point[0].clamp(0.0, 1.0);
-        let fy = focal_point[1].clamp(0.0, 1.0);
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        asset_id.hash(&mut hasher);
-        sw.hash(&mut hasher);
-        sh.hash(&mut hasher);
-        tw.hash(&mut hasher);
-        th.hash(&mut hasher);
-        fit_tag.hash(&mut hasher);
-        ((fx * 1000.0).round() as i32).hash(&mut hasher);
-        ((fy * 1000.0).round() as i32).hash(&mut hasher);
-        let key = hasher.finish();
-
-        if let Some(hit) = self.resized_images.get(key) {
-            return hit;
-        }
-
-        let (rw, rh, ox, oy) = match fit {
-            MediaFit::Fill => (tw, th, 0i32, 0i32),
-            MediaFit::Contain => {
-                let s = (tw as f32 / sw as f32).min(th as f32 / sh as f32);
-                let rw = ((sw as f32 * s).round() as u32).max(1);
-                let rh = ((sh as f32 * s).round() as u32).max(1);
-                (rw, rh, (tw as i32 - rw as i32) / 2, (th as i32 - rh as i32) / 2)
-            }
-            MediaFit::Cover => {
-                let s = (tw as f32 / sw as f32).max(th as f32 / sh as f32);
-                let rw = ((sw as f32 * s).round() as u32).max(1);
-                let rh = ((sh as f32 * s).round() as u32).max(1);
-                let ox = ((tw as f32 - rw as f32) * fx).round() as i32;
-                let oy = ((th as f32 - rh as f32) * fy).round() as i32;
-                (rw, rh, ox, oy)
-            }
-            MediaFit::None => (sw, sh, (tw as i32 - sw as i32) / 2, (th as i32 - sh as i32) / 2),
-        };
-
-        let resized = if rw == sw && rh == sh {
-            img.to_rgba8()
-        } else if sw > rw.saturating_mul(2) && sh > rh.saturating_mul(2) {
-            let mid_w = (rw.saturating_mul(2)).min(sw);
-            let mid_h = (rh.saturating_mul(2)).min(sh);
-            let pre = image::imageops::resize(img, mid_w, mid_h, image::imageops::FilterType::Nearest);
-            image::imageops::resize(&pre, rw, rh, image::imageops::FilterType::Triangle)
-        } else {
-            image::imageops::resize(img, rw, rh, image::imageops::FilterType::Triangle)
-        };
-        let out = if rw == tw && rh == th && ox == 0 && oy == 0 {
-            resized.into_raw()
-        } else {
-            let mut out = vec![0u8; (tw as usize) * (th as usize) * 4];
-            let src_raw = resized.as_raw();
-            let x_start = (-ox).max(0) as u32;
-            let x_end = (tw as i32 - ox).min(rw as i32).max(0) as u32;
-            let y_start = (-oy).max(0) as u32;
-            let y_end = (th as i32 - oy).min(rh as i32).max(0) as u32;
-            if x_start < x_end && y_start < y_end {
-                let copy_bytes = (x_end - x_start) as usize * 4;
-                let dst_x = (x_start as i32 + ox) as usize;
-                let src_x = x_start as usize;
-                for y in y_start..y_end {
-                    let dy = (y as i32 + oy) as usize;
-                    let src_off = (y as usize * rw as usize + src_x) * 4;
-                    let dst_off = (dy * tw as usize + dst_x) * 4;
-                    out[dst_off..dst_off + copy_bytes]
-                        .copy_from_slice(&src_raw[src_off..src_off + copy_bytes]);
-                }
-            }
-            out
-        };
-
-        let bytes = out.len();
-        let arc = Arc::new(out);
-        self.resized_images.insert(key, bytes, arc.clone());
-        arc
+        self.bytes_images.insert(key, bytes, cached.clone());
+        Some(cached)
     }
 }
 

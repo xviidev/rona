@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! Backend Tauri v2 untuk Rona Studio (Schema v1) berbasis `rona-viewport`.
 
 mod media_bridge;
@@ -6,71 +7,253 @@ mod studio_extra;
 
 use std::sync::Mutex;
 
-use rona_viewport::ViewportInput;
+use rona_viewport::{GizmoConfig, InteractionConfig, ViewportConfig, ViewportInput};
 use serde_json::Value;
 use tauri::ipc::Response;
-use tauri::State;
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
 use crate::studio::StudioController;
 
-pub struct AppState(pub Mutex<StudioController>);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorKind {
+    Forma,
+    Reel,
+}
+
+/// Dua editor terisolasi total dalam satu aplikasi (tanpa berbagi scene, media, undo, maupun file proyek).
+pub struct MultiEditorState {
+    pub active: EditorKind,
+    pub forma: StudioController,
+    pub reel: StudioController,
+}
+
+impl MultiEditorState {
+    pub fn new() -> Self {
+        Self {
+            active: EditorKind::Forma,
+            forma: StudioController::new_forma(),
+            reel: StudioController::new_reel(),
+        }
+    }
+
+    pub fn active(&self) -> &StudioController {
+        match self.active {
+            EditorKind::Forma => &self.forma,
+            EditorKind::Reel => &self.reel,
+        }
+    }
+
+    pub fn active_mut(&mut self) -> &mut StudioController {
+        match self.active {
+            EditorKind::Forma => &mut self.forma,
+            EditorKind::Reel => &mut self.reel,
+        }
+    }
+
+    pub fn switch(&mut self, mode: &str) -> &mut StudioController {
+        // Hentikan playback di editor yang ditinggalkan agar audio/decoder tidak bocor lintas editor
+        let prev = self.active_mut();
+        prev.session.clock.is_playing = false;
+        prev.media.set_playing(false);
+        self.active = match mode {
+            "reel" => EditorKind::Reel,
+            _ => EditorKind::Forma,
+        };
+        self.active_mut()
+    }
+}
+
+pub struct AppState(pub Mutex<MultiEditorState>);
+
+/// Runtime presenter native `wgpu::Surface` di belakang WebView transparan (nol readback & nol IPC frame).
+pub struct NativeViewportRuntime {
+    pub presenter: Option<rona_render::SurfacePresenter>,
+    pub viewport_rect: [f32; 4],
+    pub dpr: f32,
+    pub show_canvas: bool,
+    pub error: Option<String>,
+}
+
+impl Default for NativeViewportRuntime {
+    fn default() -> Self {
+        Self {
+            presenter: None,
+            viewport_rect: [0.0, 0.0, 1.0, 1.0],
+            dpr: 1.0,
+            show_canvas: false,
+            error: None,
+        }
+    }
+}
+
+pub struct NativeViewportState(pub Mutex<NativeViewportRuntime>);
+
+#[tauri::command]
+fn set_active_editor(
+    mode: String,
+    state: State<'_, AppState>,
+    native: State<'_, NativeViewportState>,
+) -> Result<Value, String> {
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.switch(&mode);
+    ctrl.session.mark_dirty();
+    if let Ok(mut rt) = native.0.lock() {
+        if let Some(presenter) = rt.presenter.as_mut() {
+            presenter.invalidate_canvas();
+        }
+    }
+    Ok(ctrl.snapshot())
+}
+
+/// Mengembalikan status apakah native `wgpu::Surface` aktif (bila tidak, frontend otomatis fallback ke Canvas 2D).
+#[tauri::command]
+fn get_viewport_backend(native: State<'_, NativeViewportState>) -> Result<Value, String> {
+    let rt = native.0.lock().map_err(|e| e.to_string())?;
+    if let Some(presenter) = rt.presenter.as_ref() {
+        Ok(serde_json::json!({
+            "native_gpu": true,
+            "adapter": presenter.adapter_name(),
+            "backend": presenter.backend_name(),
+            "error": Value::Null,
+        }))
+    } else {
+        Ok(serde_json::json!({
+            "native_gpu": false,
+            "adapter": Value::Null,
+            "backend": "canvas2d",
+            "error": rt.error,
+        }))
+    }
+}
+
+/// Memperbarui posisi/ukuran lubang viewport di WebView (koordinat CSS) dan langsung melakukan blit ulang.
+#[tauri::command]
+fn set_viewport_surface_layout(
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    dpr: f32,
+    visible: bool,
+    state: State<'_, AppState>,
+    native: State<'_, NativeViewportState>,
+) -> Result<bool, String> {
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let mut rt = native.0.lock().map_err(|e| e.to_string())?;
+    let dpr_safe = dpr.max(1.0);
+    rt.dpr = dpr_safe;
+    rt.viewport_rect = [
+        x.max(0.0) * dpr_safe,
+        y.max(0.0) * dpr_safe,
+        width.max(0.0) * dpr_safe,
+        height.max(0.0) * dpr_safe,
+    ];
+    rt.show_canvas = visible && width > 1.0 && height > 1.0;
+
+    let viewport_rect = rt.viewport_rect;
+    let show_canvas = rt.show_canvas;
+    let Some(presenter) = rt.presenter.as_mut() else {
+        return Ok(false);
+    };
+    let ctrl = editors.active_mut();
+    ctrl.render_to_surface(presenter, viewport_rect, dpr_safe, 1.0, show_canvas, false)?;
+    Ok(true)
+}
+
+/// Merender frame aktif langsung ke tekstur GPU `SurfacePresenter` dan present ke `wgpu::Surface`
+/// (nol CPU readback, nol transfer byte RGBA lewat IPC).
+#[tauri::command]
+fn present_native_frame(
+    scale: Option<f32>,
+    force: Option<bool>,
+    state: State<'_, AppState>,
+    native: State<'_, NativeViewportState>,
+) -> Result<bool, String> {
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let mut rt = native.0.lock().map_err(|e| e.to_string())?;
+    let viewport_rect = rt.viewport_rect;
+    let dpr = rt.dpr;
+    let show_canvas = rt.show_canvas;
+    let Some(presenter) = rt.presenter.as_mut() else {
+        return Ok(false);
+    };
+    let ctrl = editors.active_mut();
+    ctrl.render_to_surface(
+        presenter,
+        viewport_rect,
+        dpr,
+        scale.unwrap_or(1.0),
+        show_canvas,
+        force.unwrap_or(false),
+    )?;
+    Ok(true)
+}
 
 #[tauri::command]
 fn get_state(state: State<'_, AppState>) -> Result<Value, String> {
-    let mut ctrl = state.0.lock().map_err(|e| e.to_string())?;
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
     Ok(ctrl.snapshot())
 }
 
 #[tauri::command]
 fn send_input(input: ViewportInput, state: State<'_, AppState>) -> Result<Value, String> {
-    let mut ctrl = state.0.lock().map_err(|e| e.to_string())?;
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
     Ok(ctrl.handle_input(input))
 }
 
 /// Merender frame GPU aktif dari `ViewportSession` dan mengirimkannya sebagai biner mentah
-/// `[width_u32_le, height_u32_le, rgba8_bytes...]` (`ArrayBuffer` di JS, nol overhead Base64/PNG).
+/// `[rgba8_bytes..., width_u32_le, height_u32_le]` (`ArrayBuffer` di JS, nol double-copy & nol Base64/PNG).
 #[tauri::command]
 fn render_frame(scale: Option<f32>, state: State<'_, AppState>) -> Result<Response, String> {
-    let mut ctrl = state.0.lock().map_err(|e| e.to_string())?;
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
     let bytes = ctrl.render_rgba_packet(scale.unwrap_or(1.0))?;
     Ok(Response::new(bytes))
 }
 
 #[tauri::command]
 fn add_node(kind: String, name: Option<String>, state: State<'_, AppState>) -> Result<Value, String> {
-    let mut ctrl = state.0.lock().map_err(|e| e.to_string())?;
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
     ctrl.add_node(&kind, name.as_deref())
 }
 
 #[tauri::command]
 fn update_node(node_id: String, patch: Value, state: State<'_, AppState>) -> Result<Value, String> {
-    let mut ctrl = state.0.lock().map_err(|e| e.to_string())?;
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
     ctrl.update_node(&node_id, &patch)
 }
 
 #[tauri::command]
 fn delete_selected(state: State<'_, AppState>) -> Result<Value, String> {
-    let mut ctrl = state.0.lock().map_err(|e| e.to_string())?;
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
     Ok(ctrl.delete_selected())
 }
 
 #[tauri::command]
 fn set_snap_enabled(enabled: bool, state: State<'_, AppState>) -> Result<Value, String> {
-    let mut ctrl = state.0.lock().map_err(|e| e.to_string())?;
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
     ctrl.set_snap_enabled(enabled);
     Ok(ctrl.snapshot())
 }
 
 #[tauri::command]
 fn import_media(path: String, state: State<'_, AppState>) -> Result<Value, String> {
-    let mut ctrl = state.0.lock().map_err(|e| e.to_string())?;
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
     ctrl.import_media(&path)
 }
 
 #[tauri::command]
 async fn export_png(path: String, state: State<'_, AppState>) -> Result<String, String> {
     let snap = {
-        let ctrl = state.0.lock().map_err(|e| e.to_string())?;
+        let editors = state.0.lock().map_err(|e| e.to_string())?;
+        let ctrl = editors.active();
         ctrl.export_snapshot()
     };
     tauri::async_runtime::spawn_blocking(move || studio::run_export_png(snap, &path))
@@ -80,49 +263,57 @@ async fn export_png(path: String, state: State<'_, AppState>) -> Result<String, 
 
 #[tauri::command]
 fn undo(state: State<'_, AppState>) -> Result<Value, String> {
-    let mut ctrl = state.0.lock().map_err(|e| e.to_string())?;
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
     ctrl.undo()
 }
 
 #[tauri::command]
 fn redo(state: State<'_, AppState>) -> Result<Value, String> {
-    let mut ctrl = state.0.lock().map_err(|e| e.to_string())?;
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
     ctrl.redo()
 }
 
 #[tauri::command]
 fn save_project(path: Option<String>, state: State<'_, AppState>) -> Result<Value, String> {
-    let mut ctrl = state.0.lock().map_err(|e| e.to_string())?;
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
     ctrl.save_project(path.as_deref())
 }
 
 #[tauri::command]
 fn open_project(path: String, state: State<'_, AppState>) -> Result<Value, String> {
-    let mut ctrl = state.0.lock().map_err(|e| e.to_string())?;
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
     ctrl.open_project(&path)
 }
 
 #[tauri::command]
 fn reorder_node(node_id: String, target_index: usize, state: State<'_, AppState>) -> Result<Value, String> {
-    let mut ctrl = state.0.lock().map_err(|e| e.to_string())?;
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
     ctrl.reorder_node(&node_id, target_index)
 }
 
 #[tauri::command]
 fn duplicate_selected(state: State<'_, AppState>) -> Result<Value, String> {
-    let mut ctrl = state.0.lock().map_err(|e| e.to_string())?;
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
     ctrl.duplicate_selected()
 }
 
 #[tauri::command]
 fn group_selected(state: State<'_, AppState>) -> Result<Value, String> {
-    let mut ctrl = state.0.lock().map_err(|e| e.to_string())?;
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
     ctrl.group_selected()
 }
 
 #[tauri::command]
 fn ungroup_selected(state: State<'_, AppState>) -> Result<Value, String> {
-    let mut ctrl = state.0.lock().map_err(|e| e.to_string())?;
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
     ctrl.ungroup_selected()
 }
 
@@ -131,15 +322,18 @@ fn set_node_timing(
     node_id: String,
     start: f64,
     duration: Option<f64>,
+    preview: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<Value, String> {
-    let mut ctrl = state.0.lock().map_err(|e| e.to_string())?;
-    ctrl.set_node_timing(&node_id, start, duration)
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
+    ctrl.set_node_timing(&node_id, start, duration, preview.unwrap_or(false))
 }
 
 #[tauri::command]
 fn toggle_keyframe_at_playhead(node_id: String, state: State<'_, AppState>) -> Result<Value, String> {
-    let mut ctrl = state.0.lock().map_err(|e| e.to_string())?;
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
     ctrl.toggle_keyframe_at_playhead(&node_id)
 }
 
@@ -150,7 +344,8 @@ fn move_keyframe(
     to_time: f64,
     state: State<'_, AppState>,
 ) -> Result<Value, String> {
-    let mut ctrl = state.0.lock().map_err(|e| e.to_string())?;
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
     ctrl.move_keyframe(&node_id, from_time, to_time)
 }
 
@@ -161,7 +356,8 @@ fn set_keyframe_easing(
     easing: String,
     state: State<'_, AppState>,
 ) -> Result<Value, String> {
-    let mut ctrl = state.0.lock().map_err(|e| e.to_string())?;
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
     ctrl.set_keyframe_easing(&node_id, time, &easing)
 }
 
@@ -171,20 +367,23 @@ fn reorder_video_clip(
     target_index: usize,
     state: State<'_, AppState>,
 ) -> Result<Value, String> {
-    let mut ctrl = state.0.lock().map_err(|e| e.to_string())?;
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
     ctrl.reorder_video_clip(&node_id, target_index)
 }
 
 #[tauri::command]
 fn update_scene_settings(patch: Value, state: State<'_, AppState>) -> Result<Value, String> {
-    let mut ctrl = state.0.lock().map_err(|e| e.to_string())?;
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
     ctrl.update_scene_settings(&patch)
 }
 
 #[tauri::command]
 async fn export_wav(path: String, state: State<'_, AppState>) -> Result<String, String> {
     let snap = {
-        let ctrl = state.0.lock().map_err(|e| e.to_string())?;
+        let editors = state.0.lock().map_err(|e| e.to_string())?;
+        let ctrl = editors.active();
         ctrl.export_snapshot()
     };
     tauri::async_runtime::spawn_blocking(move || studio::run_export_wav(snap, &path))
@@ -193,84 +392,173 @@ async fn export_wav(path: String, state: State<'_, AppState>) -> Result<String, 
 }
 
 #[tauri::command]
-async fn export_image_sequence(dir: String, state: State<'_, AppState>) -> Result<Value, String> {
+async fn export_image_sequence(
+    dir: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
     let snap = {
-        let ctrl = state.0.lock().map_err(|e| e.to_string())?;
+        let editors = state.0.lock().map_err(|e| e.to_string())?;
+        let ctrl = editors.active();
         ctrl.export_snapshot()
     };
-    tauri::async_runtime::spawn_blocking(move || studio::run_export_image_sequence(snap, &dir))
-        .await
-        .map_err(|e| format!("Export task gagal: {e}"))?
+    let app_cb = app.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        studio::run_export_image_sequence_with_progress(snap, &dir, |progress| {
+            let _ = app_cb.emit("export-progress", &progress);
+        })
+    })
+    .await
+    .map_err(|e| format!("Export task gagal: {e}"))?;
+    res
 }
 
 #[tauri::command]
 fn pump_audio(state: State<'_, AppState>) -> Result<usize, String> {
-    let mut ctrl = state.0.lock().map_err(|e| e.to_string())?;
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
     Ok(ctrl.pump_audio())
 }
 
 #[tauri::command]
 fn split_node_at_playhead(node_id: String, state: State<'_, AppState>) -> Result<Value, String> {
-    let mut ctrl = state.0.lock().map_err(|e| e.to_string())?;
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
     ctrl.split_node_at_playhead(&node_id)
 }
 
 #[tauri::command]
 fn import_media_bytes(name: String, bytes: Vec<u8>, state: State<'_, AppState>) -> Result<Value, String> {
-    let mut ctrl = state.0.lock().map_err(|e| e.to_string())?;
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
     ctrl.import_media_bytes(&name, &bytes)
 }
 
 #[tauri::command]
 fn set_snap_config(threshold_px: f32, angle_magnet_deg: f32, state: State<'_, AppState>) -> Result<Value, String> {
-    let mut ctrl = state.0.lock().map_err(|e| e.to_string())?;
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
     Ok(ctrl.set_snap_config(threshold_px, angle_magnet_deg))
 }
 
 #[tauri::command]
-async fn export_mp4(path: String, state: State<'_, AppState>) -> Result<String, String> {
+fn set_gizmo_config(config: GizmoConfig, state: State<'_, AppState>) -> Result<Value, String> {
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
+    Ok(ctrl.set_gizmo_config(config))
+}
+
+#[tauri::command]
+fn set_interaction_config(config: InteractionConfig, state: State<'_, AppState>) -> Result<Value, String> {
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
+    Ok(ctrl.set_interaction_config(config))
+}
+
+#[tauri::command]
+fn set_viewport_config(config: ViewportConfig, state: State<'_, AppState>) -> Result<Value, String> {
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
+    Ok(ctrl.set_viewport_config(config))
+}
+
+#[tauri::command]
+async fn export_mp4(
+    path: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
     let snap = {
-        let ctrl = state.0.lock().map_err(|e| e.to_string())?;
+        let editors = state.0.lock().map_err(|e| e.to_string())?;
+        let ctrl = editors.active();
         ctrl.export_snapshot()
     };
-    tauri::async_runtime::spawn_blocking(move || studio::run_export_mp4(snap, &path))
+    let app_cb = app.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        studio::run_export_mp4_with_progress(snap, &path, |progress| {
+            let _ = app_cb.emit("export-progress", &progress);
+        })
+    })
+    .await
+    .map_err(|e| format!("Export task gagal: {e}"))?;
+    res
+}
+
+#[tauri::command]
+async fn export_image(
+    path: String,
+    options: studio::ImageExportParams,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let snap = {
+        let editors = state.0.lock().map_err(|e| e.to_string())?;
+        editors.active().export_snapshot()
+    };
+    tauri::async_runtime::spawn_blocking(move || studio::run_export_image(snap, &path, options))
         .await
         .map_err(|e| format!("Export task gagal: {e}"))?
 }
 
 #[tauri::command]
+async fn export_video(
+    path: String,
+    options: studio::VideoExportParams,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let snap = {
+        let editors = state.0.lock().map_err(|e| e.to_string())?;
+        editors.active().export_snapshot()
+    };
+    let app_cb = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        studio::run_export_video_with_progress(snap, &path, options, |progress| {
+            let _ = app_cb.emit("export-progress", &progress);
+        })
+    })
+    .await
+    .map_err(|e| format!("Export task gagal: {e}"))?
+}
+
+#[tauri::command]
 fn apply_template(template_id: String, state: State<'_, AppState>) -> Result<Value, String> {
-    let mut ctrl = state.0.lock().map_err(|e| e.to_string())?;
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
     ctrl.apply_template(&template_id)
 }
 
 #[tauri::command]
 fn save_brand_kit(kit: studio_extra::BrandKit, state: State<'_, AppState>) -> Result<studio_extra::BrandKit, String> {
-    let ctrl = state.0.lock().map_err(|e| e.to_string())?;
+    let editors = state.0.lock().map_err(|e| e.to_string())?;
+        let ctrl = editors.active();
     ctrl.save_brand_kit(kit)
 }
 
 #[tauri::command]
 fn get_settings(state: State<'_, AppState>) -> Result<Value, String> {
-    let ctrl = state.0.lock().map_err(|e| e.to_string())?;
+    let editors = state.0.lock().map_err(|e| e.to_string())?;
+        let ctrl = editors.active();
     Ok(ctrl.get_settings())
 }
 
 #[tauri::command]
 fn save_settings(settings: Value, state: State<'_, AppState>) -> Result<Value, String> {
-    let mut ctrl = state.0.lock().map_err(|e| e.to_string())?;
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
     ctrl.save_settings(settings)
 }
 
 #[tauri::command]
 fn run_ai_command(prompt: String, state: State<'_, AppState>) -> Result<Value, String> {
-    let mut ctrl = state.0.lock().map_err(|e| e.to_string())?;
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
     ctrl.run_ai_command(&prompt)
 }
 
 #[tauri::command]
 fn reset_demo_scene(state: State<'_, AppState>) -> Result<Value, String> {
-    let mut ctrl = state.0.lock().map_err(|e| e.to_string())?;
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
     ctrl.reset_demo();
     Ok(ctrl.snapshot())
 }
@@ -279,8 +567,62 @@ fn reset_demo_scene(state: State<'_, AppState>) -> Result<Value, String> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(AppState(Mutex::new(StudioController::new_demo())))
+        .manage(AppState(Mutex::new(MultiEditorState::new())))
+        .manage(NativeViewportState(Mutex::new(NativeViewportRuntime::default())))
+        .setup(|app| {
+            if let Some(window) = app.get_webview_window("main") {
+                let (w, h) = window
+                    .inner_size()
+                    .map(|s| (s.width.max(1), s.height.max(1)))
+                    .unwrap_or((1440, 900));
+                match rona_render::SurfacePresenter::new_for_window(window.clone(), w, h) {
+                    Ok(mut presenter) => {
+                        let _ = presenter.present(rona_render::PresentParams::default());
+                        // Pasang RenderContext bersama pada kedua editor (Forma & Reel) agar 100% zero-copy
+                        if let Ok(mut editors) = app.state::<AppState>().0.lock() {
+                            let fw = editors.forma.session.scene.width.max(1);
+                            let fh = editors.forma.session.scene.height.max(1);
+                            if let Ok(ctx) = presenter.create_render_context(rona_render::RenderConfig::new(fw, fh)) {
+                                editors.forma.attach_shared_renderer(ctx);
+                            }
+                            let rw = editors.reel.session.scene.width.max(1);
+                            let rh = editors.reel.session.scene.height.max(1);
+                            if let Ok(ctx) = presenter.create_render_context(rona_render::RenderConfig::new(rw, rh)) {
+                                editors.reel.attach_shared_renderer(ctx);
+                            }
+                        }
+                        if let Ok(mut rt) = app.state::<NativeViewportState>().0.lock() {
+                            rt.presenter = Some(presenter);
+                            rt.error = None;
+                        }
+                        let handle = app.handle().clone();
+                        window.on_window_event(move |event| {
+                            if let WindowEvent::Resized(size) = event {
+                                if size.width > 0 && size.height > 0 {
+                                    if let Ok(mut rt) = handle.state::<NativeViewportState>().0.lock() {
+                                        if let Some(p) = rt.presenter.as_mut() {
+                                            p.resize(size.width, size.height);
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        if let Ok(mut rt) = app.state::<NativeViewportState>().0.lock() {
+                            rt.presenter = None;
+                            rt.error = Some(err.to_string());
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
+            set_active_editor,
+            get_viewport_backend,
+            set_viewport_surface_layout,
+            present_native_frame,
             get_state,
             send_input,
             render_frame,
@@ -310,7 +652,12 @@ pub fn run() {
             split_node_at_playhead,
             import_media_bytes,
             set_snap_config,
+            set_gizmo_config,
+            set_interaction_config,
+            set_viewport_config,
             export_mp4,
+            export_video,
+            export_image,
             apply_template,
             save_brand_kit,
             get_settings,

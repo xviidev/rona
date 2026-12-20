@@ -374,7 +374,8 @@ impl GpuEngine {
 
         let submission_index = self.queue.submit(Some(encoder.finish()));
 
-        let slice = pool.readback_ring[slot_idx].slice(..byte_len);
+        let rb_buf = pool.readback_ring[slot_idx].clone();
+        let slice = rb_buf.slice(..byte_len);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
@@ -391,6 +392,7 @@ impl GpuEngine {
             submission_index: Some(submission_index),
             rx: Some(rx),
             pre_encoded: None,
+            readback_buf: Some(rb_buf),
         })
     }
 
@@ -578,7 +580,8 @@ impl GpuEngine {
 
         let submission_index = self.queue.submit(Some(encoder.finish()));
 
-        let slice = pool.readback_ring[slot_idx].slice(..byte_len);
+        let rb_buf = pool.readback_ring[slot_idx].clone();
+        let slice = rb_buf.slice(..byte_len);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
@@ -595,6 +598,7 @@ impl GpuEngine {
             submission_index: Some(submission_index),
             rx: Some(rx),
             pre_encoded: None,
+            readback_buf: Some(rb_buf),
         })
     }
 
@@ -621,12 +625,16 @@ impl GpuEngine {
         rx.recv()
             .map_err(|e| format!("wgpu async recv error: {e}"))?
             .map_err(|e| format!("wgpu async map_async error: {e:?}"))?;
-        let guard = self
-            .pool
-            .lock()
-            .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
-        let pool = guard.as_ref().ok_or("GPU surface pool missing")?;
-        let rb = &pool.readback_ring[ticket.slot % 3];
+        let rb = if let Some(buf) = ticket.readback_buf {
+            buf
+        } else {
+            let guard = self
+                .pool
+                .lock()
+                .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
+            let pool = guard.as_ref().ok_or("GPU surface pool missing")?;
+            pool.readback_ring[ticket.slot % 3].clone()
+        };
         let slice = rb.slice(..ticket.byte_len);
         let data = slice
             .get_mapped_range()

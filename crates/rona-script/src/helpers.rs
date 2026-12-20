@@ -185,18 +185,14 @@ fn fn_ease(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue
     let t = num_arg(args, 0, ctx)?.clamp(0.0, 1.0) as f32;
     let kind_val = js_to_json(args.get_or_undefined(1), ctx)?;
     let easing = if kind_val.is_null() {
-        EasingKind::EaseInOutCubic
+        rona_base::presets::easing::ease_in_out_cubic()
     } else if let Some(s) = kind_val.as_str() {
-        match s {
-            "linear" => EasingKind::Linear,
-            "ease_in" | "ease_in_quad" => EasingKind::EaseIn,
-            "ease_out" | "ease_out_quad" => EasingKind::EaseOut,
-            "ease_in_out" | "ease_in_out_quad" => EasingKind::EaseInOut,
-            _ => serde_json::from_value::<EasingKind>(Value::String(s.to_string()))
-                .unwrap_or(EasingKind::EaseInOutCubic),
-        }
+        rona_base::presets::easing::resolve(s)
+            .or_else(|| serde_json::from_value::<EasingKind>(Value::String(s.to_string())).ok())
+            .unwrap_or_else(rona_base::presets::easing::ease_in_out_cubic)
     } else {
-        serde_json::from_value::<EasingKind>(kind_val).unwrap_or(EasingKind::EaseInOutCubic)
+        serde_json::from_value::<EasingKind>(kind_val)
+            .unwrap_or_else(|_| rona_base::presets::easing::ease_in_out_cubic())
     };
     Ok(JsValue::from(f64::from(apply_easing(t, &easing))))
 }
@@ -238,7 +234,7 @@ fn fn_ease_in(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
     let t = num_arg(args, 0, ctx)?.clamp(0.0, 1.0) as f32;
     Ok(JsValue::from(f64::from(apply_easing(
         t,
-        &EasingKind::EaseInCubic,
+        &rona_base::presets::easing::ease_in_cubic(),
     ))))
 }
 
@@ -246,7 +242,7 @@ fn fn_ease_out(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
     let t = num_arg(args, 0, ctx)?.clamp(0.0, 1.0) as f32;
     Ok(JsValue::from(f64::from(apply_easing(
         t,
-        &EasingKind::EaseOutCubic,
+        &rona_base::presets::easing::ease_out_cubic(),
     ))))
 }
 
@@ -254,7 +250,7 @@ fn fn_ease_in_out(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<
     let t = num_arg(args, 0, ctx)?.clamp(0.0, 1.0) as f32;
     Ok(JsValue::from(f64::from(apply_easing(
         t,
-        &EasingKind::EaseInOutCubic,
+        &rona_base::presets::easing::ease_in_out_cubic(),
     ))))
 }
 

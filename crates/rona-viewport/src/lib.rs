@@ -7,6 +7,7 @@
 
 pub mod camera;
 pub mod clock;
+pub mod config;
 pub mod gizmo;
 pub mod input;
 pub mod session;
@@ -17,6 +18,7 @@ mod tests;
 
 pub use camera::Camera2D;
 pub use clock::PlaybackClock;
+pub use config::{CameraConfig, InteractionConfig, TextResizeBehavior, ViewportConfig};
 pub use gizmo::{
     CursorHint, DragMode, GizmoConfig, GizmoController, GizmoHandle, GizmoHandleKind, RotatePlacement, GizmoHud, GizmoHudPlacement, NodeDelta, OverlayBox,
     OverlayFrame,

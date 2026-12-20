@@ -1,9 +1,16 @@
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
-import type { AppSettings, BrandKit, StudioState, ViewportInput } from "./rona-types";
+import type { AppSettings, BrandKit, ExportProgress, GizmoConfig,
+  InteractionConfig, ImageExportOptions, StudioState, VideoExportOptions, ViewportBackendInfo, ViewportInput } from "./rona-types";
 
 interface TauriGlobal {
   core?: {
     invoke<T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T>;
+  };
+  event?: {
+    listen<T = unknown>(
+      event: string,
+      cb: (ev: { payload: T }) => void
+    ): Promise<() => void>;
   };
   webview?: {
     getCurrentWebview?: () => {
@@ -29,6 +36,30 @@ function invoke<T = unknown>(cmd: string, args?: Record<string, unknown>): Promi
 export const ronaBridge = {
   isAvailable(): boolean {
     return Boolean(getTauri()?.core?.invoke);
+  },
+  getViewportBackend(): Promise<ViewportBackendInfo> {
+    if (!this.isAvailable()) {
+      return Promise.resolve({
+        native_gpu: false,
+        adapter: null,
+        backend: "canvas2d",
+        error: null,
+      });
+    }
+    return invoke<ViewportBackendInfo>("get_viewport_backend");
+  },
+  setViewportSurfaceLayout(
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    dpr: number,
+    visible: boolean
+  ): Promise<boolean> {
+    return invoke<boolean>("set_viewport_surface_layout", { x, y, width, height, dpr, visible });
+  },
+  presentNativeFrame(scale = 1.0, force = false): Promise<boolean> {
+    return invoke<boolean>("present_native_frame", { scale, force });
   },
   // Native OS file dialogs (tanpa window.prompt)
   async pickOpenMedia(): Promise<string[]> {
@@ -94,6 +125,19 @@ export const ronaBridge = {
     return typeof selected === "string" ? selected : null;
   },
 
+  async pickExportFile(ext: string, defaultName: string): Promise<string | null> {
+    if (!this.isAvailable()) return null;
+    const upper = ext.toUpperCase();
+    const selected = await saveDialog({
+      title: `Ekspor ${upper}`,
+      defaultPath: defaultName,
+      filters: [{ name: `${upper} File`, extensions: [ext] }],
+    });
+    return typeof selected === "string" ? selected : null;
+  },
+
+  setActiveEditor: (mode: "forma" | "reel") =>
+    invoke<StudioState>("set_active_editor", { mode }),
   getState: () => invoke<StudioState>("get_state"),
   sendInput: (input: ViewportInput) =>
     invoke<{ events: unknown[]; state: StudioState }>("send_input", { input }),
@@ -108,8 +152,8 @@ export const ronaBridge = {
   ungroupSelected: () => invoke<StudioState>("ungroup_selected"),
   reorderNode: (nodeId: string, targetIndex: number) =>
     invoke<StudioState>("reorder_node", { nodeId, targetIndex }),
-  setNodeTiming: (nodeId: string, start: number, duration: number | null) =>
-    invoke<StudioState>("set_node_timing", { nodeId, start, duration }),
+  setNodeTiming: (nodeId: string, start: number, duration: number | null, preview = false) =>
+    invoke<StudioState>("set_node_timing", { nodeId, start, duration, preview }),
   toggleKeyframeAtPlayhead: (nodeId: string) =>
     invoke<StudioState>("toggle_keyframe_at_playhead", { nodeId }),
   moveKeyframe: (nodeId: string, fromTime: number, toTime: number) =>
@@ -124,12 +168,20 @@ export const ronaBridge = {
     invoke<StudioState>("set_snap_enabled", { enabled }),
   setSnapConfig: (thresholdPx: number, angleMagnetDeg: number) =>
     invoke<StudioState>("set_snap_config", { thresholdPx, angleMagnetDeg }),
+  setGizmoConfig: (config: GizmoConfig) =>
+    invoke<StudioState>("set_gizmo_config", { config }),
+  setInteractionConfig: (config: InteractionConfig) =>
+    invoke<StudioState>("set_interaction_config", { config }),
   importMedia: (path: string) => invoke<StudioState>("import_media", { path }),
   importMediaBytes: (name: string, bytes: number[]) =>
     invoke<StudioState>("import_media_bytes", { name, bytes }),
   exportPng: (path: string) => invoke<string>("export_png", { path }),
   exportWav: (path: string) => invoke<string>("export_wav", { path }),
   exportMp4: (path: string) => invoke<string>("export_mp4", { path }),
+  exportVideo: (path: string, options: VideoExportOptions) =>
+    invoke<string>("export_video", { path, options }),
+  exportImage: (path: string, options: ImageExportOptions) =>
+    invoke<string>("export_image", { path, options }),
   exportImageSequence: (dir: string) =>
     invoke<{ dir: string; frames: number; fps: number }>("export_image_sequence", { dir }),
   updateSceneSettings: (patch: Record<string, unknown>) =>
@@ -149,6 +201,19 @@ export const ronaBridge = {
   openProject: (path: string) => invoke<StudioState>("open_project", { path }),
   resetDemo: () => invoke<StudioState>("reset_demo_scene"),
   pumpAudio: () => invoke<number>("pump_audio"),
+  onExportProgress(handler: (progress: ExportProgress) => void): () => void {
+    const listen = getTauri()?.event?.listen;
+    if (!listen) return () => {};
+    let unlisten: (() => void) | undefined;
+    void listen<ExportProgress>("export-progress", (ev) => {
+      if (ev?.payload) handler(ev.payload);
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  },
   onDropFiles(handler: (paths: string[]) => void): () => void {
     const wv = getTauri()?.webview?.getCurrentWebview?.();
     if (!wv?.onDragDropEvent) return () => {};

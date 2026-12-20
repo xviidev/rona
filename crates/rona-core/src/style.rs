@@ -458,6 +458,191 @@ pub struct MaskSpec {
     pub keep_mask_visible: bool,
 }
 
+fn default_one_bindable() -> Bindable<f32> {
+    Bindable::Static(1.0)
+}
+
+/// Primitif distorsi permukaan 2D (`Envelope Warp / Mesh`) untuk `Style.warp`.
+///
+/// Mendukung ukuran grid bebas (`cols >= 2`, `rows >= 2`, `points.len() == cols * rows`):
+/// - `2×2`: Quad / Perspective (4 sudut)
+/// - `4×4`, `7×4`, `7×7`, dst. (`(n - 1) % 3 == 0`): Piecewise Bicubic Bezier Patch
+/// - `N×M` lainnya (`3×3`, `5×4`, dst.): Permukaan Bicubic Catmull-Rom halus
+///
+/// Seluruh preset bentuk populer (*Arc, Flag, Bulge, Fish, Rise, Wave, Perspective*)
+/// dihasilkan oleh `rona-base::presets::warp` tanpa mengunci enum di `rona-core`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WarpMesh {
+    pub cols: u8,
+    pub rows: u8,
+    /// Titik kontrol dalam koordinat ternormalisasi `[0..1] × [0..1]` (urutan row-major: `row * cols + col`).
+    pub points: Vec<Vec2>,
+    /// Kekuatan distorsi (`0.0` = datar tanpa distorsi, `1.0` = distorsi penuh; dapat dianimasikan).
+    #[serde(default = "default_one_bindable")]
+    pub intensity: Bindable<f32>,
+}
+
+impl WarpMesh {
+    /// Membuat grid identitas (tanpa distorsi) berukuran `cols × rows`.
+    pub fn identity(cols: u8, rows: u8) -> Self {
+        let c = cols.max(2);
+        let r = rows.max(2);
+        let mut points = Vec::with_capacity((c as usize) * (r as usize));
+        for j in 0..r {
+            let v = j as f32 / (r - 1) as f32;
+            for i in 0..c {
+                let u = i as f32 / (c - 1) as f32;
+                points.push(Vec2::new(u, v));
+            }
+        }
+        Self {
+            cols: c,
+            rows: r,
+            points,
+            intensity: Bindable::Static(1.0),
+        }
+    }
+
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        self.cols >= 2
+            && self.rows >= 2
+            && self.points.len() == (self.cols as usize) * (self.rows as usize)
+    }
+
+    /// Mengevaluasi pemetaan `(u, v) ∈ [0..1]^2` ke koordinat ternormalisasi hasil warp.
+    pub fn eval(&self, u: f32, v: f32, intensity: f32) -> Vec2 {
+        eval_warp_surface(self.cols, self.rows, &self.points, u, v, intensity)
+    }
+}
+
+/// Evaluasi permukaan warp universal (dipakai bersama oleh `WarpMesh` & `ResolvedWarpMesh`).
+pub fn eval_warp_surface(
+    cols: u8,
+    rows: u8,
+    points: &[Vec2],
+    u_raw: f32,
+    v_raw: f32,
+    intensity: f32,
+) -> Vec2 {
+    let c = cols as usize;
+    let r = rows as usize;
+    if c < 2 || r < 2 || points.len() != c * r || intensity.abs() <= 1e-6 {
+        return Vec2::new(u_raw, v_raw);
+    }
+    let u = u_raw.clamp(0.0, 1.0);
+    let v = v_raw.clamp(0.0, 1.0);
+    let at = |col: usize, row: usize| -> Vec2 { points[row * c + col] };
+
+    let warped = if c == 2 && r == 2 {
+        let p00 = at(0, 0);
+        let p10 = at(1, 0);
+        let p01 = at(0, 1);
+        let p11 = at(1, 1);
+        let top = Vec2::new(p00.x + (p10.x - p00.x) * u, p00.y + (p10.y - p00.y) * u);
+        let bot = Vec2::new(p01.x + (p11.x - p01.x) * u, p01.y + (p11.y - p01.y) * u);
+        Vec2::new(top.x + (bot.x - top.x) * v, top.y + (bot.y - top.y) * v)
+    } else if (c - 1) % 3 == 0 && (r - 1) % 3 == 0 {
+        let patches_x = (c - 1) / 3;
+        let patches_y = (r - 1) / 3;
+        let fx = u * patches_x as f32;
+        let fy = v * patches_y as f32;
+        let px = (fx.floor() as usize).min(patches_x - 1);
+        let py = (fy.floor() as usize).min(patches_y - 1);
+        let lu = (fx - px as f32).clamp(0.0, 1.0);
+        let lv = (fy - py as f32).clamp(0.0, 1.0);
+        let bu = bernstein3(lu);
+        let bv = bernstein3(lv);
+        let mut out = Vec2::ZERO;
+        for j in 0..4 {
+            let mut row_pt = Vec2::ZERO;
+            for i in 0..4 {
+                let p = at(px * 3 + i, py * 3 + j);
+                row_pt.x += p.x * bu[i];
+                row_pt.y += p.y * bu[i];
+            }
+            out.x += row_pt.x * bv[j];
+            out.y += row_pt.y * bv[j];
+        }
+        out
+    } else {
+        let cells_x = c - 1;
+        let cells_y = r - 1;
+        let fx = u * cells_x as f32;
+        let fy = v * cells_y as f32;
+        let ix = (fx.floor() as usize).min(cells_x - 1);
+        let iy = (fy.floor() as usize).min(cells_y - 1);
+        let lu = (fx - ix as f32).clamp(0.0, 1.0);
+        let lv = (fy - iy as f32).clamp(0.0, 1.0);
+
+        let sample_extrapolated = |col: isize, row: isize| -> Vec2 {
+            let sample_row = |col_i: isize, rr: usize| -> Vec2 {
+                if col_i < 0 {
+                    let a = at(0, rr);
+                    let b = at(1, rr);
+                    Vec2::new(2.0 * a.x - b.x, 2.0 * a.y - b.y)
+                } else if col_i >= c as isize {
+                    let a = at(c - 1, rr);
+                    let b = at(c - 2, rr);
+                    Vec2::new(2.0 * a.x - b.x, 2.0 * a.y - b.y)
+                } else {
+                    at(col_i as usize, rr)
+                }
+            };
+            if row < 0 {
+                let a = sample_row(col, 0);
+                let b = sample_row(col, 1);
+                Vec2::new(2.0 * a.x - b.x, 2.0 * a.y - b.y)
+            } else if row >= r as isize {
+                let a = sample_row(col, r - 1);
+                let b = sample_row(col, r - 2);
+                Vec2::new(2.0 * a.x - b.x, 2.0 * a.y - b.y)
+            } else {
+                sample_row(col, row as usize)
+            }
+        };
+        let mut col_pts = [Vec2::ZERO; 4];
+        for (kj, dr) in (-1isize..=2).enumerate() {
+            let p0 = sample_extrapolated(ix as isize - 1, iy as isize + dr);
+            let p1 = sample_extrapolated(ix as isize, iy as isize + dr);
+            let p2 = sample_extrapolated(ix as isize + 1, iy as isize + dr);
+            let p3 = sample_extrapolated(ix as isize + 2, iy as isize + dr);
+            col_pts[kj] = catmull_rom_vec2(p0, p1, p2, p3, lu);
+        }
+        catmull_rom_vec2(col_pts[0], col_pts[1], col_pts[2], col_pts[3], lv)
+    };
+
+    let t = intensity.clamp(-2.0, 2.0);
+    Vec2::new(
+        u_raw + (warped.x - u) * t,
+        v_raw + (warped.y - v) * t,
+    )
+}
+
+#[inline]
+fn bernstein3(t: f32) -> [f32; 4] {
+    let it = 1.0 - t;
+    [it * it * it, 3.0 * it * it * t, 3.0 * it * t * t, t * t * t]
+}
+
+#[inline]
+fn catmull_rom_f32(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    0.5 * ((2.0 * p1)
+        + (-p0 + p2) * t
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+}
+
+#[inline]
+fn catmull_rom_vec2(p0: Vec2, p1: Vec2, p2: Vec2, p3: Vec2, t: f32) -> Vec2 {
+    Vec2::new(
+        catmull_rom_f32(p0.x, p1.x, p2.x, p3.x, t),
+        catmull_rom_f32(p0.y, p1.y, p2.y, p3.y, t),
+    )
+}
+
 /// Gaya visual terpadu pada setiap `Node` (Schema v1).
 ///
 /// Seluruh efek visual/audio dikelola melalui `Content::Effect(EffectSpec)`, bukan di sini.
@@ -481,6 +666,8 @@ pub struct Style {
     pub crop: Option<Edges>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub masks: Vec<MaskSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warp: Option<WarpMesh>,
 }
 
 impl Default for Style {
@@ -495,6 +682,7 @@ impl Default for Style {
             clip_content: false,
             crop: None,
             masks: Vec::new(),
+            warp: None,
         }
     }
 }
@@ -646,4 +834,158 @@ impl InputKind {
 
 fn default_step() -> f64 {
     0.01
+}
+
+#[cfg(test)]
+mod warp_and_path_tests {
+    use super::*;
+    use crate::content::{TextDoc, TextPathAlign, TextPathEffect, TextPathSide, TextPathSpec};
+    use crate::render::evaluate_scene_simple;
+    use crate::scene::{Node, Scene};
+
+    #[test]
+    fn warp_mesh_identity_is_exact_across_all_grid_sizes() {
+        for (cols, rows) in [(2u8, 2u8), (4, 4), (5, 4), (7, 4)] {
+            let mesh = WarpMesh::identity(cols, rows);
+            assert!(mesh.is_valid(), "grid {cols}x{rows} should be valid");
+            for iu in 0..=4 {
+                for iv in 0..=4 {
+                    let u = iu as f32 / 4.0;
+                    let v = iv as f32 / 4.0;
+                    let pt = eval_warp_surface(mesh.cols, mesh.rows, &mesh.points, u, v, 1.0);
+                    assert!(
+                        (pt.x - u).abs() < 1e-4 && (pt.y - v).abs() < 1e-4,
+                        "grid {cols}x{rows} at ({u},{v}) got ({},{})",
+                        pt.x,
+                        pt.y
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn warp_mesh_deforms_with_intensity_and_interpolates_to_identity_at_zero() {
+        let mut mesh = WarpMesh::identity(4, 4);
+        // Dorong titik tengah ke atas (efek arch)
+        for r in 0..4usize {
+            for c in 1..=2usize {
+                mesh.points[r * 4 + c].y -= 0.25;
+            }
+        }
+        let zero = eval_warp_surface(4, 4, &mesh.points, 0.5, 0.5, 0.0);
+        assert!((zero.x - 0.5).abs() < 1e-5 && (zero.y - 0.5).abs() < 1e-5);
+
+        let full = eval_warp_surface(4, 4, &mesh.points, 0.5, 0.5, 1.0);
+        assert!(full.y < 0.4, "expected upward arch warp, got y={}", full.y);
+
+        let half = eval_warp_surface(4, 4, &mesh.points, 0.5, 0.5, 0.5);
+        assert!((half.y - (0.5 + (full.y - 0.5) * 0.5)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn text_path_spec_serde_roundtrip_and_legacy_backward_compat() {
+        // Legacy Patch 60 JSON tanpa field baru tetap ter-deserialize bersih
+        let legacy_json = r#"{"d":"M 0 100 Q 200 0 400 100","start_offset":0.25,"flip":true}"#;
+        let legacy: TextPathSpec = serde_json::from_str(legacy_json).expect("legacy parse");
+        assert_eq!(legacy.d, "M 0 100 Q 200 0 400 100");
+        assert_eq!(legacy.start_offset, Bindable::Static(0.25));
+        assert_eq!(legacy.baseline_offset, Bindable::Static(0.0));
+        assert_eq!(legacy.align, TextPathAlign::Baseline);
+        assert_eq!(legacy.side, TextPathSide::Outside);
+        assert_eq!(legacy.effect, TextPathEffect::Rainbow);
+        assert!(!legacy.fit_to_path);
+        assert!(legacy.flip);
+
+        // Full Patch 64 spec roundtrip + evaluasi ke RenderPlan
+        let mut doc = TextDoc::plain("RONA STUDIO");
+        doc.path = Some(TextPathSpec {
+            d: "M 0 120 Q 200 20 400 120".into(),
+            start_offset: Bindable::Static(0.1),
+            baseline_offset: Bindable::Static(-12.0),
+            align: TextPathAlign::Center,
+            side: TextPathSide::Inside,
+            effect: TextPathEffect::Skew,
+            fit_to_path: true,
+            flip: false,
+        });
+        let mut node = Node::new("PathText", crate::content::Content::Text(doc));
+        let mut warp = WarpMesh::identity(5, 4);
+        warp.intensity = Bindable::Static(0.75);
+        node.style.warp = Some(warp);
+
+        let mut scene = Scene::new("WarpPathTest", 1080, 1080, 30);
+        scene.root.children.push(node);
+
+        let plan = evaluate_scene_simple(&scene, 0.0);
+        let item = plan
+            .items
+            .iter()
+            .find(|i| i.name == "PathText")
+            .expect("evaluated item");
+        let resolved_warp = item.style.warp.as_ref().expect("resolved warp");
+        assert_eq!(resolved_warp.cols, 5);
+        assert_eq!(resolved_warp.rows, 4);
+        assert!((resolved_warp.intensity - 0.75).abs() < 1e-5);
+
+        if let crate::render::ResolvedContent::Text(td) = &item.content {
+            let rp = td.path.as_ref().expect("resolved text path");
+            assert_eq!(rp.align, TextPathAlign::Center);
+            assert_eq!(rp.side, TextPathSide::Inside);
+            assert_eq!(rp.effect, TextPathEffect::Skew);
+            assert!(rp.fit_to_path);
+            assert!((rp.start_offset - 0.1).abs() < 1e-5);
+            assert!((rp.baseline_offset - (-12.0)).abs() < 1e-5);
+        } else {
+            panic!("expected ResolvedContent::Text");
+        }
+    }
+
+    #[test]
+    fn shape_geometry_converts_cleanly_to_svg_path() {
+        use crate::content::ShapeGeometry;
+
+        let rect_d = ShapeGeometry::Rect.to_svg_path(200.0, 100.0, 16.0);
+        assert!(rect_d.starts_with("M ") && rect_d.contains("A 16.00 16.00") && rect_d.ends_with("Z"));
+
+        let ellipse_d = ShapeGeometry::Ellipse.to_svg_path(240.0, 240.0, 0.0);
+        assert!(ellipse_d.contains("A 120.00 120.00") && ellipse_d.ends_with("Z"));
+
+        let star_d = ShapeGeometry::Polygon {
+            sides: 5,
+            inner_radius: Some(0.45),
+            corner_rounding: 0.0,
+        }
+        .to_svg_path(200.0, 200.0, 0.0);
+        assert!(star_d.starts_with("M ") && star_d.ends_with("Z"));
+        assert_eq!(star_d.matches(" L ").count(), 9);
+
+        let line_d = ShapeGeometry::Line {
+            from: Vec2::new(10.0, 20.0),
+            to: Vec2::new(310.0, 20.0),
+        }
+        .to_svg_path(320.0, 40.0, 0.0);
+        assert_eq!(line_d, "M 10.00 20.00 L 310.00 20.00");
+    }
+
+    #[test]
+    fn evaluate_scene_expands_local_bounds_to_match_style_warp() {
+        let mut node = Node::new("WarpedBox", crate::content::Content::Shape(crate::content::ShapeGeometry::Rect))
+            .with_frame(crate::scene::Frame::rect(100.0, 200.0, 400.0, 100.0))
+            .with_timing(0.0, Some(5.0));
+        let mut mesh = WarpMesh::identity(4, 4);
+        for c in 0..4usize {
+            mesh.points[c].y -= 0.4; // dorong sisi atas ke y = -0.4
+        }
+        node.style.warp = Some(mesh);
+
+        let mut scene = Scene::new("WarpBoundsTest", 1080, 1080, 30);
+        scene.root.children.push(node);
+
+        let plan = evaluate_scene_simple(&scene, 0.0);
+        let item = plan.items.iter().find(|i| i.name == "WarpedBox").expect("item");
+        assert!(item.local_bounds.min_y < -30.0, "expected min_y ~ -40, got {}", item.local_bounds.min_y);
+        assert!((item.local_bounds.max_y - 100.0).abs() < 1.0);
+        assert!((item.local_bounds.width() - 400.0).abs() < 1.0);
+    }
 }

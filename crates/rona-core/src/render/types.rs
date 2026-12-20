@@ -7,12 +7,14 @@ use uuid::Uuid;
 
 use crate::anim::{EasingKind, EvalAnimation};
 use crate::content::{
-    FillRule, MediaFit, ShaderSource, TextAlign, TextBackgroundMode, TextOverflow, VerticalAlign,
+    FillRule, MediaFit, ShaderSource, TextAlign, TextBackgroundMode, TextOverflow, TextPathAlign,
+    TextPathEffect, TextPathSide, VerticalAlign,
 };
 use crate::primitives::{Color, CornerSpec, Edges, ParamValue, Vec2};
 use crate::render::geometry::Rect2D;
 use crate::style::{
     BlendMode, DashSpec, LineCap, LineJoin, MaskCombineMode, MaskKind, Paint, StrokeAlign,
+    eval_warp_surface,
 };
 
 /// Stroke yang sudah dievaluasi (seluruh `Bindable` sudah diselesaikan).
@@ -46,6 +48,72 @@ pub struct ResolvedTextBackground {
     pub mode: TextBackgroundMode,
 }
 
+/// Permukaan warp hasil evaluasi untuk `ResolvedStyle.warp`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedWarpMesh {
+    pub cols: u8,
+    pub rows: u8,
+    pub points: Vec<Vec2>,
+    pub intensity: f32,
+}
+
+impl ResolvedWarpMesh {
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        self.cols >= 2
+            && self.rows >= 2
+            && self.points.len() == (self.cols as usize) * (self.rows as usize)
+            && self.intensity.abs() > 1e-5
+    }
+
+    #[inline]
+    pub fn eval(&self, u: f32, v: f32) -> Vec2 {
+        eval_warp_surface(self.cols, self.rows, &self.points, u, v, self.intensity)
+    }
+
+    /// Menghitung kotak batas ternormalisasi `(min_u, min_v, max_u, max_v)` hasil distorsi
+    /// permukaan pada domain `[0, 1] × [0, 1]` agar `local_bounds` dan gizmo 1:1 dengan render.
+    pub fn deformed_bounds(&self) -> (f32, f32, f32, f32) {
+        if !self.is_valid() {
+            return (0.0, 0.0, 1.0, 1.0);
+        }
+        let mut min_u = f32::INFINITY;
+        let mut min_v = f32::INFINITY;
+        let mut max_u = f32::NEG_INFINITY;
+        let mut max_v = f32::NEG_INFINITY;
+        const STEPS: usize = 8;
+        for iy in 0..=STEPS {
+            let v = iy as f32 / STEPS as f32;
+            for ix in 0..=STEPS {
+                let u = ix as f32 / STEPS as f32;
+                let pt = self.eval(u, v);
+                if pt.x.is_finite() {
+                    min_u = min_u.min(pt.x);
+                    max_u = max_u.max(pt.x);
+                }
+                if pt.y.is_finite() {
+                    min_v = min_v.min(pt.y);
+                    max_v = max_v.max(pt.y);
+                }
+            }
+        }
+        if !min_u.is_finite() || !max_u.is_finite() || !min_v.is_finite() || !max_v.is_finite() {
+            return (0.0, 0.0, 1.0, 1.0);
+        }
+        if (max_u - min_u) < 0.05 {
+            let mid = (min_u + max_u) * 0.5;
+            min_u = mid - 0.025;
+            max_u = mid + 0.025;
+        }
+        if (max_v - min_v) < 0.05 {
+            let mid = (min_v + max_v) * 0.5;
+            min_v = mid - 0.025;
+            max_v = mid + 0.025;
+        }
+        (min_u, min_v, max_u, max_v)
+    }
+}
+
 /// Gaya visual akhir yang sudah dievaluasi.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResolvedStyle {
@@ -57,6 +125,8 @@ pub struct ResolvedStyle {
     pub corners: CornerSpec,
     pub clip_content: bool,
     pub crop: Option<Edges>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warp: Option<ResolvedWarpMesh>,
 }
 
 /// Hasil evaluasi masking yang terhubung ke item maskernya.
@@ -176,6 +246,22 @@ pub struct ResolvedTextSpan {
 
 /// Dokumen teks hasil evaluasi.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedTextPath {
+    pub d: String,
+    pub start_offset: f32,
+    pub baseline_offset: f32,
+    #[serde(default)]
+    pub align: TextPathAlign,
+    #[serde(default)]
+    pub side: TextPathSide,
+    #[serde(default)]
+    pub effect: TextPathEffect,
+    #[serde(default)]
+    pub fit_to_path: bool,
+    pub flip: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResolvedTextDoc {
     pub spans: Vec<ResolvedTextSpan>,
     pub font_family: String,
@@ -193,6 +279,8 @@ pub struct ResolvedTextDoc {
     pub overflow: TextOverflow,
     pub background: Option<ResolvedTextBackground>,
     pub text_reveal: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<ResolvedTextPath>,
 }
 
 impl ResolvedTextDoc {
