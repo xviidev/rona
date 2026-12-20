@@ -563,6 +563,24 @@ fn reset_demo_scene(state: State<'_, AppState>) -> Result<Value, String> {
     Ok(ctrl.snapshot())
 }
 
+#[tauri::command]
+fn list_system_fonts(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
+    Ok(ctrl.session.system_font_families())
+}
+
+#[tauri::command]
+fn register_font_bytes(bytes: Vec<u8>, state: State<'_, AppState>) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Err("Data font kosong".to_string());
+    }
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    editors.forma.session.register_font_bytes(bytes.clone());
+    editors.reel.session.register_font_bytes(bytes);
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -664,6 +682,8 @@ pub fn run() {
             save_settings,
             run_ai_command,
             reset_demo_scene,
+            list_system_fonts,
+            register_font_bytes,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Rona Studio Tauri application");

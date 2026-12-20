@@ -22,6 +22,7 @@ import {
   ViewOffIcon,
 } from "@hugeicons/core-free-icons";
 import { Button } from "@/components/ui/button";
+import { Panel, PanelContent } from "@/components/ui/panel";
 import type { BrandKit, LayerSummary, StudioState } from "@/lib/rona-types";
 
 export type LeftRailSection = "templates" | "layers" | "assets" | "text" | "brand" | "data" | "script" | "projects";
@@ -211,24 +212,16 @@ export function LayersAndMedia({
         })}
       </nav>
 
-      {/* Collapsible Drawer Panel */}
+      {/* Collapsible Left Panel persis egui panel() 310px */}
       {drawerOpen && (
-        <aside className="flex h-full w-64 shrink-0 flex-col border-r border-zinc-800 bg-zinc-950">
-          <div className="flex h-10 shrink-0 items-center justify-between border-b border-zinc-800/90 px-3">
-            <span className="text-[11px] font-semibold tracking-wide text-zinc-200">
-              {SECTION_TITLE[activeSection]}
-            </span>
-            <button
-              type="button"
-              onClick={() => setDrawerOpen(false)}
-              title="Tutup panel kiri"
-              className="cursor-pointer rounded p-1 text-zinc-500 transition-colors hover:bg-zinc-800 hover:text-zinc-200"
-            >
-              <HugeiconsIcon icon={Cancel01Icon} size={13} strokeWidth={1.8} />
-            </button>
-          </div>
-
-          <div className="min-h-0 flex-1 overflow-y-auto p-2.5">
+        <Panel
+          side="left"
+          title={SECTION_TITLE[activeSection]}
+          width={310}
+          onClose={() => setDrawerOpen(false)}
+          closeTitle="Tutup panel kiri"
+        >
+          <PanelContent>
             {activeSection === "layers" && (
               <div className="space-y-1">
                 {reversed.length === 0 ? (
@@ -867,8 +860,8 @@ export function LayersAndMedia({
                 </div>
               </div>
             )}
-          </div>
-        </aside>
+          </PanelContent>
+        </Panel>
       )}
     </div>
   );

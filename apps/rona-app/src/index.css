@@ -1,13 +1,47 @@
 @import "tailwindcss";
 
+/* ============================================================================
+ * TEMA & TOKEN WARNA RESMI RONA (Sinkron 1:1 dengan crates/rona-app/src/theme.rs)
+ * ============================================================================ */
 :root {
   color-scheme: dark;
-  --background: #09090b;
-  --foreground: #f4f4f5;
-  --card: #11131a;
-  --border: #27272a;
-  --primary: #2563eb;
-  --primary-foreground: #ffffff;
+
+  --rona-bg: #111114;
+  --rona-sidebar: #141417;
+  --rona-card: #18181c;
+  --rona-card-hover: #1e1e24;
+  --rona-input: #16161a;
+  --rona-popover: #1c1c22;
+  --rona-canvas: #0c0c0f;
+
+  --rona-border: #202026;
+  --rona-border-subtle: #1c1c22;
+  --rona-border-hover: #383845;
+  --rona-control-bg: #2a2a34;
+  --rona-hover-surface: #22222a;
+  --rona-hover-text: #d4d4d8;
+  --rona-keyframe-active: #fbbf24;
+
+  --rona-fg: #fafafa;
+  --rona-muted-fg: #8a8a93;
+  --rona-subtle-fg: #52525b;
+
+  --rona-primary: #4f46e5;
+  --rona-primary-hover: #4338ca;
+  --rona-primary-fg: #ffffff;
+  --rona-accent-active: #25252e;
+
+  --rona-radius-sm: 4px;
+  --rona-radius-md: 7px;
+  --rona-radius-lg: 9px;
+
+  /* Alias kompatibilitas shadcn/ui */
+  --background: var(--rona-bg);
+  --foreground: var(--rona-fg);
+  --card: var(--rona-card);
+  --border: var(--rona-border);
+  --primary: var(--rona-primary);
+  --primary-foreground: var(--rona-primary-fg);
 }
 
 html,
@@ -24,10 +58,10 @@ body,
   font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
 
-/* Hilangkan scrollbar kasar ala browser; hanya scrollbar super tipis bila diperlukan */
+/* Scrollbar super tipis ala egui ScrollStyle::floating() */
 * {
   scrollbar-width: thin;
-  scrollbar-color: rgba(113, 113, 122, 0.35) transparent;
+  scrollbar-color: rgba(138, 138, 147, 0.28) transparent;
 }
 
 *::-webkit-scrollbar {
@@ -40,12 +74,16 @@ body,
 }
 
 *::-webkit-scrollbar-thumb {
-  background: rgba(113, 113, 122, 0.35);
+  background: rgba(138, 138, 147, 0.28);
   border-radius: 999px;
 }
 
 *::-webkit-scrollbar-thumb:hover {
-  background: rgba(161, 161, 170, 0.55);
+  background: rgba(138, 138, 147, 0.52);
+}
+
+.rona-scroll {
+  scrollbar-gutter: stable;
 }
 
 .no-scrollbar {

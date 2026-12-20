@@ -7,7 +7,6 @@ import {
   KeyframeRemoveIcon,
   Layers01Icon,
   LockIcon,
-  SlidersHorizontalIcon,
   SparklesIcon,
   SquareUnlock01Icon,
   TextIcon,
@@ -17,8 +16,16 @@ import {
   VolumeMute02Icon,
 } from "@hugeicons/core-free-icons";
 import { CubicBezierEditor } from "@/components/CubicBezierEditor";
+import { FontPicker } from "@/components/FontPicker";
 import { EASING_PRESETS } from "@/components/TimelineDock";
 import { Input } from "@/components/ui/input";
+import {
+  Panel,
+  PanelContent,
+  PanelEmptyState,
+  PanelTab,
+  PanelTabs,
+} from "@/components/ui/panel";
 import { findLayerWithAbsStart, type LayerSummary, type StudioState } from "@/lib/rona-types";
 
 export type StudioMode = "reel" | "forma";
@@ -79,18 +86,6 @@ const BLEND_MODES: { value: string; label: string }[] = [
   { value: "color", label: "Color" },
   { value: "luminosity", label: "Luminosity" },
   { value: "plus_lighter", label: "Plus Lighter" },
-];
-
-const FONT_FAMILIES = [
-  "Inter",
-  "Plus Jakarta Sans",
-  "Poppins",
-  "Montserrat",
-  "Playfair Display",
-  "JetBrains Mono",
-  "Georgia",
-  "Arial",
-  "sans-serif",
 ];
 
 const FONT_WEIGHTS: { value: number; label: string }[] = [
@@ -256,71 +251,65 @@ export function InspectorPanel({
   const scaleY = layer?.scale_y ?? 1;
 
   return (
-    <aside className="flex h-full w-72 shrink-0 flex-col border-l border-zinc-800 bg-zinc-950/95">
-      {/* Header */}
-      <div className="flex h-9 shrink-0 items-center justify-between border-b border-zinc-800 px-3 text-xs font-semibold">
-        <span className="flex items-center gap-1.5 text-zinc-100">
-          <HugeiconsIcon icon={SlidersHorizontalIcon} size={13} strokeWidth={1.8} className="text-zinc-400" />
-          Inspector
-        </span>
-        <div className="flex items-center gap-1.5">
+    <Panel
+      side="right"
+      title={layer ? layer.name : "Inspector"}
+      width={300}
+      headerRight={
+        <div className="flex items-center gap-1">
           {layer && (
             <>
               <button
                 type="button"
                 title={layer.visible ? "Sembunyikan layer" : "Tampilkan layer"}
                 onClick={() => patchNode(layer.id, { visible: !layer.visible })}
-                className="cursor-pointer rounded p-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[4px] text-[#8a8a93] transition-colors hover:bg-[#22222a] hover:text-white"
               >
-                <HugeiconsIcon icon={layer.visible ? ViewIcon : ViewOffIcon} size={12} strokeWidth={1.8} />
+                <HugeiconsIcon icon={layer.visible ? ViewIcon : ViewOffIcon} size={13} strokeWidth={1.8} />
               </button>
               <button
                 type="button"
                 title={layer.locked ? "Buka kunci layer" : "Kunci layer"}
                 onClick={() => patchNode(layer.id, { locked: !layer.locked })}
-                className="cursor-pointer rounded p-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[4px] text-[#8a8a93] transition-colors hover:bg-[#22222a] hover:text-white"
               >
-                <HugeiconsIcon icon={layer.locked ? LockIcon : SquareUnlock01Icon} size={12} strokeWidth={1.8} />
+                <HugeiconsIcon icon={layer.locked ? LockIcon : SquareUnlock01Icon} size={13} strokeWidth={1.8} />
               </button>
             </>
           )}
-          <span className="truncate rounded bg-zinc-900 px-1.5 py-0.5 text-[10px] font-normal text-zinc-400">
+          <span className="truncate rounded-[4px] border border-[#202026] bg-[#18181c] px-1.5 py-0.5 text-[10px] font-normal text-[#8a8a93]">
             {layer?.kind ?? (selectedIds.length > 1 ? `${selectedIds.length} terpilih` : "—")}
           </span>
         </div>
-      </div>
-
+      }
+    >
       {!layer ? (
-        <div className="p-3.5 text-xs leading-relaxed text-zinc-500">
-          {selectedIds.length > 1
-            ? "Beberapa layer terpilih. Putar/geser bersama lewat gizmo atau klik Group (Ctrl+G)."
-            : "Klik objek di kanvas, daftar layer, atau timeline untuk mengedit properti."}
-        </div>
+        <PanelContent>
+          <PanelEmptyState
+            title={selectedIds.length > 1 ? `${selectedIds.length} layer terpilih` : "Belum ada pilihan"}
+            subtitle={
+              selectedIds.length > 1
+                ? "Putar atau geser bersama lewat gizmo, atau klik Group (Ctrl+G)."
+                : "Klik objek di kanvas, daftar layer, atau timeline untuk mengedit properti."
+            }
+          />
+        </PanelContent>
       ) : (
         <div className="flex min-h-0 flex-1 flex-col">
-          {/* Contextual egui-style Tab Strip */}
-          <div className="flex shrink-0 flex-wrap gap-0.5 border-b border-zinc-800 bg-zinc-950 px-1.5 py-1.5">
-            {visibleTabs.map((tab) => {
-              const active = activeTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setActiveTab(tab.id)}
-                  className={`cursor-pointer rounded px-2 py-1 text-[10.5px] font-medium transition-colors ${
-                    active
-                      ? "bg-indigo-500/20 text-indigo-300 ring-1 ring-inset ring-indigo-500/40"
-                      : "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              );
-            })}
-          </div>
+          {/* Tab Strip 1 baris ala egui panel_tabs() dengan sliding underline */}
+          <PanelTabs>
+            {visibleTabs.map((tab) => (
+              <PanelTab
+                key={tab.id}
+                label={tab.label}
+                active={activeTab === tab.id}
+                onClick={() => setActiveTab(tab.id)}
+              />
+            ))}
+          </PanelTabs>
 
-          {/* Scrollable Tab Body */}
-          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3 text-xs">
+          {/* Scrollable Tab Body ala egui panel_content() */}
+          <PanelContent>
             {/* ==================== TEKS ==================== */}
             {activeTab === "teks" && (
               <div className="space-y-3">
@@ -337,25 +326,15 @@ export function InspectorPanel({
                   />
                 </label>
 
-                <label className="block space-y-1">
-                  <span className="text-[11px] text-zinc-400">Font Family</span>
-                  <select
+                <div className="space-y-1">
+                  <span className="block text-[11px] text-zinc-400">Font Family</span>
+                  <FontPicker
                     value={layer.font_family ?? "Inter"}
-                    onChange={(e) => patchNode(layer.id, { font_family: e.target.value })}
-                    className="h-7 w-full cursor-pointer rounded border border-zinc-800 bg-zinc-900 px-2 text-xs text-zinc-100"
-                  >
-                    {!FONT_FAMILIES.includes(layer.font_family ?? "Inter") && layer.font_family && (
-                      <option value={layer.font_family} className="bg-zinc-900 text-zinc-100">
-                        {layer.font_family}
-                      </option>
-                    )}
-                    {FONT_FAMILIES.map((f) => (
-                      <option key={f} value={f} className="bg-zinc-900 text-zinc-100">
-                        {f}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                    weight={layer.font_weight ?? 400}
+                    italic={Boolean(layer.italic)}
+                    onChange={(fam) => patchNode(layer.id, { font_family: fam })}
+                  />
+                </div>
 
                 <div className="grid grid-cols-2 gap-2">
                   <label className="space-y-1">
@@ -1832,9 +1811,9 @@ export function InspectorPanel({
                 </div>
               </div>
             )}
-          </div>
+          </PanelContent>
         </div>
       )}
-    </aside>
+    </Panel>
   );
 }

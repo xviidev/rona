@@ -1,6 +1,12 @@
 import { useState } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { Cancel01Icon, Download01Icon } from "@hugeicons/core-free-icons";
+import { Download01Icon } from "@hugeicons/core-free-icons";
+import { Button } from "@/components/ui/button";
+import { SegmentedGroup } from "@/components/ui/input";
+import { Panel, PanelContent, PanelFooter, PanelSection } from "@/components/ui/panel";
+import { SelectRow } from "@/components/ui/select";
+import { StackedSliderRow } from "@/components/ui/slider";
+import { SwitchRow } from "@/components/ui/switch";
 import type {
   ExportProgress,
   ImageExportFormat,
@@ -64,49 +70,6 @@ function estimateSizeMb(
   return Math.max(0.1, ((baseMbps * fmtFactor + audioMbps) * Math.max(0.1, durationSecs)) / 8);
 }
 
-function SegmentedRow<T extends string | number>({
-  label,
-  value,
-  options,
-  disabled,
-  onChange,
-}: {
-  label?: string;
-  value: T;
-  options: Array<{ value: T; label: string }>;
-  disabled?: boolean;
-  onChange: (next: T) => void;
-}) {
-  return (
-    <div className="space-y-1.5">
-      {label && <div className="text-[11px] text-zinc-400">{label}</div>}
-      <div
-        className="grid gap-1 rounded-md border border-zinc-800 bg-zinc-900 p-0.5"
-        style={{ gridTemplateColumns: `repeat(${options.length}, minmax(0, 1fr))` }}
-      >
-        {options.map((opt) => {
-          const active = opt.value === value;
-          return (
-            <button
-              key={String(opt.value)}
-              type="button"
-              disabled={disabled}
-              onClick={() => onChange(opt.value)}
-              className={`cursor-pointer rounded px-2 py-1 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
-                active
-                  ? "bg-zinc-800 text-zinc-100 shadow-xs"
-                  : "text-zinc-400 hover:text-zinc-200"
-              }`}
-            >
-              {opt.label}
-            </button>
-          );
-        })}
-      </div>
-    </div>
-  );
-}
-
 export function ExportPanel({
   mode,
   state,
@@ -154,33 +117,25 @@ export function ExportPanel({
   const isSvg = imageFormat === "svg";
 
   return (
-    <aside className="flex h-full w-[300px] shrink-0 flex-col border-l border-zinc-800 bg-zinc-950 select-none">
-      {/* Header Panel Kanan ala egui */}
-      <div className="flex h-10 shrink-0 items-center justify-between border-b border-zinc-800/90 px-3">
-        <div className="flex items-center gap-2">
-          <span className="text-xs font-semibold text-zinc-100">Ekspor</span>
-          <span className="rounded bg-zinc-900 px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-zinc-400">
-            {mode === "reel" ? "Reel" : "Forma"}
-          </span>
-        </div>
-        <button
-          type="button"
-          onClick={onClose}
-          title="Tutup panel ekspor"
-          className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
-        >
-          <HugeiconsIcon icon={Cancel01Icon} size={13} strokeWidth={1.8} />
-        </button>
-      </div>
-
-      {/* Scrollable Body */}
-      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-3">
+    <Panel
+      side="right"
+      title="Ekspor"
+      width={300}
+      onClose={onClose}
+      closeTitle="Tutup panel ekspor"
+      headerRight={
+        <span className="rounded-[4px] border border-[#202026] bg-[#18181c] px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-[#8a8a93]">
+          {mode === "reel" ? "Reel" : "Forma"}
+        </span>
+      }
+    >
+      {/* Scrollable Body ala egui panel_content() */}
+      <PanelContent>
         {mode === "reel" ? (
           <>
             {/* Section: Format & Encoder */}
-            <section className="space-y-2.5 border-b border-zinc-800/70 pb-3.5">
-              <div className="text-[11px] font-medium text-zinc-300">Format &amp; Encoder</div>
-              <SegmentedRow
+            <PanelSection title="Format & Encoder">
+              <SegmentedGroup
                 value={videoFormat}
                 disabled={exporting}
                 options={[
@@ -193,7 +148,7 @@ export function ExportPanel({
               />
 
               {videoFormat === "mp4" || videoFormat === "mov" ? (
-                <SegmentedRow
+                <SegmentedGroup
                   label="Encoder"
                   value={encoder}
                   disabled={exporting}
@@ -210,33 +165,26 @@ export function ExportPanel({
                   Animasi GIF palet adaptif (tanpa audio)
                 </p>
               )}
-            </section>
+            </PanelSection>
 
             {/* Section: Resolusi & Frame Rate */}
-            <section className="space-y-2.5 border-b border-zinc-800/70 pb-3.5">
-              <div className="text-[11px] font-medium text-zinc-300">Resolusi &amp; Frame Rate</div>
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] text-zinc-400">Resolusi</span>
-                <select
-                  disabled={exporting}
-                  value={resPreset}
-                  onChange={(e) => setResPreset(e.target.value as ResolutionPreset)}
-                  className="h-7 rounded-md border border-zinc-800 bg-zinc-900 px-2 text-[11px] text-zinc-100 outline-none focus:border-zinc-700 disabled:opacity-50"
-                >
-                  {(["canvas", "720p", "1080p", "1440p", "4k"] as ResolutionPreset[]).map((p) => {
+            <PanelSection title="Resolusi & Frame Rate">
+              <SelectRow
+                label="Resolusi"
+                disabled={exporting}
+                value={resPreset}
+                controlWidth={154}
+                onChange={setResPreset}
+                options={(["canvas", "720p", "1080p", "1440p", "4k"] as ResolutionPreset[]).map(
+                  (p) => {
                     const [rw, rh] = resolveResolution(p, canvasW, canvasH);
-                    const lbl =
-                      p === "canvas" ? "Asli" : p === "4k" ? "4K" : p.toUpperCase();
-                    return (
-                      <option key={p} value={p} className="bg-zinc-900 text-zinc-100">
-                        {lbl} ({rw}×{rh})
-                      </option>
-                    );
-                  })}
-                </select>
-              </div>
+                    const lbl = p === "canvas" ? "Asli" : p === "4k" ? "4K" : p.toUpperCase();
+                    return { value: p, label: `${lbl} (${rw}×${rh})` };
+                  }
+                )}
+              />
 
-              <SegmentedRow
+              <SegmentedGroup
                 label="FPS"
                 value={fpsPreset}
                 disabled={exporting}
@@ -248,12 +196,11 @@ export function ExportPanel({
                 ]}
                 onChange={setFpsPreset}
               />
-            </section>
+            </PanelSection>
 
             {/* Section: Kualitas & Audio */}
-            <section className="space-y-2.5">
-              <div className="text-[11px] font-medium text-zinc-300">Kualitas &amp; Audio</div>
-              <SegmentedRow
+            <PanelSection title="Kualitas & Audio">
+              <SegmentedGroup
                 label="Kualitas"
                 value={quality}
                 disabled={exporting}
@@ -268,18 +215,14 @@ export function ExportPanel({
 
               {videoFormat !== "gif" && (
                 <>
-                  <label className="flex cursor-pointer items-center justify-between pt-1">
-                    <span className="text-[11px] text-zinc-400">Sertakan Audio</span>
-                    <input
-                      type="checkbox"
-                      disabled={exporting}
-                      checked={includeAudio}
-                      onChange={(e) => setIncludeAudio(e.target.checked)}
-                      className="h-3.5 w-3.5 accent-indigo-500"
-                    />
-                  </label>
+                  <SwitchRow
+                    label="Sertakan Audio"
+                    disabled={exporting}
+                    checked={includeAudio}
+                    onCheckedChange={setIncludeAudio}
+                  />
                   {includeAudio && (
-                    <SegmentedRow
+                    <SegmentedGroup
                       label="Bitrate Audio"
                       value={audioBitrate}
                       disabled={exporting}
@@ -293,14 +236,13 @@ export function ExportPanel({
                   )}
                 </>
               )}
-            </section>
+            </PanelSection>
           </>
         ) : (
           <>
             {/* Mode Forma: Format Berkas */}
-            <section className="space-y-2.5 border-b border-zinc-800/70 pb-3.5">
-              <div className="text-[11px] font-medium text-zinc-300">Format Berkas</div>
-              <SegmentedRow
+            <PanelSection title="Format Berkas">
+              <SegmentedGroup
                 value={imageFormat}
                 disabled={exporting}
                 options={[
@@ -311,12 +253,11 @@ export function ExportPanel({
                 ]}
                 onChange={setImageFormat}
               />
-            </section>
+            </PanelSection>
 
             {/* Mode Forma: Resolusi & Kualitas */}
-            <section className="space-y-3">
-              <div className="text-[11px] font-medium text-zinc-300">Resolusi &amp; Kualitas</div>
-              <SegmentedRow
+            <PanelSection title="Resolusi & Kualitas">
+              <SegmentedGroup
                 label="Skala"
                 value={imageScale}
                 disabled={exporting || isSvg}
@@ -336,30 +277,24 @@ export function ExportPanel({
               </div>
 
               {imageFormat === "jpeg" && (
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="text-zinc-400">Kualitas JPEG</span>
-                    <span className="mono text-zinc-200">{imageQuality}%</span>
-                  </div>
-                  <input
-                    type="range"
-                    min={60}
-                    max={100}
-                    step={1}
-                    disabled={exporting}
-                    value={imageQuality}
-                    onChange={(e) => setImageQuality(Number(e.target.value))}
-                    className="h-1.5 w-full cursor-pointer accent-indigo-500"
-                  />
-                </div>
+                <StackedSliderRow
+                  label="Kualitas JPEG"
+                  value={imageQuality}
+                  min={60}
+                  max={100}
+                  step={1}
+                  suffix="%"
+                  disabled={exporting}
+                  onChange={setImageQuality}
+                />
               )}
-            </section>
+            </PanelSection>
           </>
         )}
-      </div>
+      </PanelContent>
 
-      {/* Sticky Footer ala egui */}
-      <div className="shrink-0 space-y-2 border-t border-zinc-800 bg-zinc-950 p-3">
+      {/* Sticky Footer ala egui panel_footer() */}
+      <PanelFooter className="space-y-2">
         <div className="mono text-[10.5px] text-zinc-400">
           {mode === "reel"
             ? `${outW}×${outH} · ${outFps} FPS · ${duration.toFixed(1)} dtk · ~${estMb.toFixed(1)} MB`
@@ -402,8 +337,9 @@ export function ExportPanel({
           </div>
         )}
 
-        <button
+        <Button
           type="button"
+          variant="primary"
           disabled={exporting}
           onClick={() => {
             if (mode === "reel") {
@@ -425,7 +361,7 @@ export function ExportPanel({
               });
             }
           }}
-          className="flex h-8.5 w-full cursor-pointer items-center justify-center gap-1.5 rounded-md bg-indigo-500 px-3 text-xs font-medium text-white transition-colors hover:bg-indigo-400 disabled:cursor-not-allowed disabled:opacity-60"
+          className="h-[34px] w-full"
         >
           <HugeiconsIcon icon={Download01Icon} size={14} strokeWidth={2} />
           <span>
@@ -435,8 +371,8 @@ export function ExportPanel({
                 ? `Ekspor ${videoFormat.toUpperCase()}`
                 : `Ekspor ${imageFormat.toUpperCase()}`}
           </span>
-        </button>
-      </div>
-    </aside>
+        </Button>
+      </PanelFooter>
+    </Panel>
   );
 }

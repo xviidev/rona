@@ -56,6 +56,7 @@ pub struct ViewportSession {
     dirty_eval: bool,
     dirty_render: bool,
     background_hex: Option<String>,
+    registered_fonts: Vec<Vec<u8>>,
 }
 
 impl ViewportSession {
@@ -86,6 +87,7 @@ impl ViewportSession {
             dirty_eval: true,
             dirty_render: true,
             background_hex: None,
+            registered_fonts: Vec::new(),
         }
     }
 
@@ -94,7 +96,35 @@ impl ViewportSession {
         if self.background_hex.is_some() {
             renderer.set_background_hex(self.background_hex.clone());
         }
+        for font_bytes in &self.registered_fonts {
+            renderer.fonts_mut().load_font_bytes(font_bytes);
+        }
         self.renderer = Some(renderer);
+        self.dirty_render = true;
+    }
+
+    /// Mengembalikan daftar nama font sistem OS yang tersedia di `FontRegistry`.
+    pub fn system_font_families(&mut self) -> Vec<String> {
+        if let Some(ref mut renderer) = self.renderer {
+            return renderer.fonts_mut().system_font_families().to_vec();
+        }
+        let mut reg = rona_render::FontRegistry::new();
+        reg.system_font_families().to_vec()
+    }
+
+    /// Mendaftarkan byte font `.ttf`/`.otf` (mis. dari Fontsource atau file lokal) ke `FontRegistry`
+    /// sekaligus menyimpannya agar tetap aktif jika `RenderContext` dipasang ulang.
+    pub fn register_font_bytes(&mut self, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        if let Some(ref mut renderer) = self.renderer {
+            renderer.fonts_mut().load_font_bytes(&bytes);
+        }
+        if !self.registered_fonts.iter().any(|b| b.len() == bytes.len() && b == &bytes) {
+            self.registered_fonts.push(bytes);
+        }
+        self.dirty_eval = true;
         self.dirty_render = true;
     }
 

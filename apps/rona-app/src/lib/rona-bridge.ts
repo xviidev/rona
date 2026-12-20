@@ -200,6 +200,9 @@ export const ronaBridge = {
     invoke<StudioState>("save_project", { path }),
   openProject: (path: string) => invoke<StudioState>("open_project", { path }),
   resetDemo: () => invoke<StudioState>("reset_demo_scene"),
+  listSystemFonts: () => invoke<string[]>("list_system_fonts"),
+  registerFontBytes: (bytes: number[]) =>
+    invoke<void>("register_font_bytes", { bytes }),
   pumpAudio: () => invoke<number>("pump_audio"),
   onExportProgress(handler: (progress: ExportProgress) => void): () => void {
     const listen = getTauri()?.event?.listen;
