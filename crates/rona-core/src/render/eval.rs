@@ -49,27 +49,73 @@ pub(super) fn run_scripts_recursive(
     ctx: &ScriptEvalContext,
     merged_inputs: &mut HashMap<String, Value>,
 ) {
-    let scripts = collect_scripts(&scene.root);
-    for src in scripts {
-        if let Ok(out) = runtime.run_eval(&src, scene, ctx) {
+    // 1. Jalankan Scene Script (root.script) terlebih dahulu.
+    if let Some(root_src) = scene.root.script.clone() {
+        if !root_src.trim().is_empty() {
+            let mut root_ctx = ctx.clone();
+            root_ctx.inputs = merged_inputs.clone();
+            root_ctx.current_node_id = None;
+            root_ctx.local_time = ctx.time;
+            if let Ok(out) = runtime.run_eval(&root_src, scene, &root_ctx) {
+                for (k, v) in out.overrides {
+                    merged_inputs.insert(k, v);
+                }
+            }
+            for def in &scene.inputs {
+                merged_inputs
+                    .entry(def.key.clone())
+                    .or_insert_with(|| def.default_value.clone());
+            }
+        }
+    }
+
+    // 2. Kumpulkan Node Script anak yang aktif pada waktu `ctx.time` (time & visibility culling).
+    let root_dur = scene.effective_duration();
+    let mut active_node_scripts: Vec<(Uuid, f64, String)> = Vec::new();
+    for child in &scene.root.children {
+        collect_active_node_scripts(child, root_dur, ctx.time, &mut active_node_scripts);
+    }
+
+    // 3. Jalankan setiap Node Script secara top-down dengan `node` dan `localTime` masing-masing.
+    for (node_id, local_t, src) in active_node_scripts {
+        let mut node_ctx = ctx.clone();
+        node_ctx.inputs = merged_inputs.clone();
+        node_ctx.current_node_id = Some(node_id.to_string());
+        node_ctx.local_time = local_t;
+        if let Ok(out) = runtime.run_eval(&src, scene, &node_ctx) {
             for (k, v) in out.overrides {
                 merged_inputs.insert(k, v);
             }
         }
+        for def in &scene.inputs {
+            merged_inputs
+                .entry(def.key.clone())
+                .or_insert_with(|| def.default_value.clone());
+        }
     }
 }
 
-fn collect_scripts(node: &Node) -> Vec<String> {
-    let mut out = Vec::new();
+fn collect_active_node_scripts(
+    node: &Node,
+    parent_duration: Option<f64>,
+    parent_local_t: f64,
+    out: &mut Vec<(Uuid, f64, String)>,
+) {
+    if !node.visible {
+        return;
+    }
+    let Some((local_t, eff_dur)) = eval_node_timing(&node.timing, parent_duration, parent_local_t)
+    else {
+        return;
+    };
     if let Some(ref s) = node.script {
         if !s.trim().is_empty() {
-            out.push(s.clone());
+            out.push((node.id, local_t, s.clone()));
         }
     }
     for child in &node.children {
-        out.extend(collect_scripts(child));
+        collect_active_node_scripts(child, Some(eff_dur), local_t, out);
     }
-    out
 }
 
 pub(super) fn collect_hidden_mask_ids(node: &Node, hidden: &mut HashSet<Uuid>) {
@@ -87,12 +133,15 @@ pub(super) fn collect_hidden_mask_ids(node: &Node, hidden: &mut HashSet<Uuid>) {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn eval_node(
+    scene: &Scene,
     node: &Node,
     tree_root: &Node,
     parent: &ParentCtx,
     parent_local_t: f64,
     inputs: &HashMap<String, Value>,
     text_measurer: Option<&dyn TextMeasurer>,
+    script_runtime: Option<&dyn ScriptRuntime>,
+    base_script_ctx: Option<&ScriptEvalContext>,
     items: &mut Vec<RenderItem>,
     audio_items: &mut Vec<AudioMixItem>,
     layout_override: Option<(Vec2, Vec2)>,
@@ -272,12 +321,15 @@ pub(super) fn eval_node(
                     let mut mask_items = Vec::new();
                     let mut dummy_audio = Vec::new();
                     eval_node(
+                        scene,
                         mask_node,
                         tree_root,
                         parent,
                         parent_local_t,
                         inputs,
                         text_measurer,
+                        script_runtime,
+                        base_script_ctx,
                         &mut mask_items,
                         &mut dummy_audio,
                         None,
@@ -300,15 +352,26 @@ pub(super) fn eval_node(
     let resolved_content = match &node.content {
         Content::Empty => Some(ResolvedContent::Empty),
         Content::Shape(geom) => Some(ResolvedContent::Shape(resolve_shape(geom, &anim, inputs))),
-        Content::Text(doc) => Some(ResolvedContent::Text(resolve_text_doc(
-            doc,
-            &resolved_style,
-            &anim,
-            local_t,
-            inputs,
-            if node.frame.width.is_auto() { 0.0 } else { width },
-            if node.frame.height.is_auto() { 0.0 } else { height },
-        ))),
+        Content::Text(doc) => {
+            let node_sctx = base_script_ctx.map(|b| {
+                let mut c = b.clone();
+                c.current_node_id = Some(node.id.to_string());
+                c.local_time = local_t;
+                c
+            });
+            Some(ResolvedContent::Text(resolve_text_doc(
+                doc,
+                &resolved_style,
+                &anim,
+                local_t,
+                inputs,
+                Some(scene),
+                script_runtime,
+                node_sctx.as_ref(),
+                if node.frame.width.is_auto() { 0.0 } else { width },
+                if node.frame.height.is_auto() { 0.0 } else { height },
+            )))
+        }
         Content::Image {
             asset_id,
             src,
@@ -466,12 +529,15 @@ pub(super) fn eval_node(
             .as_ref()
             .and_then(|map| map.get(&idx).copied());
         eval_node(
+            scene,
             child,
             tree_root,
             &child_parent,
             local_t,
             inputs,
             text_measurer,
+            script_runtime,
+            base_script_ctx,
             items,
             audio_items,
             override_rect,

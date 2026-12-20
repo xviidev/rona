@@ -49,8 +49,8 @@ function fmtTimecode(sec: number): string {
 
 const DEFAULT_SETTINGS: AppSettings = {
   default_mode: "forma",
-  snap_threshold_px: 9.0,
-  angle_magnet_deg: 6.5,
+  snap_threshold_px: 5.5,
+  angle_magnet_deg: 3.5,
   gizmo: {
     show_selection_box: true,
     show_hover_box: true,
@@ -75,6 +75,7 @@ const DEFAULT_SETTINGS: AppSettings = {
     allow_resize: true,
     allow_rotate: true,
     allow_pivot: true,
+    require_modifier_for_pivot: true,
     allow_pan: true,
     allow_zoom: true,
     allow_double_click_scope: true,
@@ -85,6 +86,7 @@ const DEFAULT_SETTINGS: AppSettings = {
     constrain: "shift",
     from_center: "alt",
     bypass_snap: "ctrl",
+    edit_pivot: "alt",
     pan_button: "middle",
   },
 };

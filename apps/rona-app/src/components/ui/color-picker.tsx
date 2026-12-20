@@ -86,21 +86,22 @@ function hsvToRgb(h: number, s: number, v: number): [number, number, number] {
  * - Baris utama: label `11.5px #8a8a93` kiri + pill `[swatch | hex input]` kanan (`#16161a`, border `#202026`, radius `6px`)
  * - Popover: SV Square 2D, Hue Bar (+ EyeDropper jika tersedia di browser/WebView), Alpha Bar opsional, dan 8 preset warna
  */
-export interface ColorPickerRowProps {
-  label: string;
+export interface ColorSwatchPickerProps {
   value: string;
   allowAlpha?: boolean;
+  /** Jika true, hanya menampilkan kotak swatch (tanpa input hex inline) untuk baris sempit. */
+  compact?: boolean;
   onChange: (hex: string) => void;
   className?: string;
 }
 
-export function ColorPickerRow({
-  label,
+export function ColorSwatchPicker({
   value,
   allowAlpha = false,
+  compact = false,
   onChange,
   className,
-}: ColorPickerRowProps) {
+}: ColorSwatchPickerProps) {
   const [r, g, b, rawA] = parseHexRgba(value || "#ffffff");
   const a = allowAlpha ? rawA : 255;
   const [hsv, setHsv] = useState<[number, number, number]>(() => rgbToHsv(r, g, b));
@@ -139,14 +140,23 @@ export function ColorPickerRow({
     typeof window !== "undefined" && "EyeDropper" in window;
 
   return (
-    <div className={cn("flex h-[26px] w-full items-center justify-between gap-2", className)}>
-      <span className="min-w-0 truncate text-[11.5px] text-[#8a8a93]">{label}</span>
-
-      <BasePopover.Root open={open} onOpenChange={setOpen}>
+    <BasePopover.Root open={open} onOpenChange={setOpen}>
+      {compact ? (
+        <BasePopover.Trigger
+          title="Pilih warna"
+          className={cn(
+            "h-5 w-5 shrink-0 cursor-pointer rounded-[4px] border transition-colors",
+            open ? "border-[#4f46e5]" : "border-[#383845] hover:border-[#fafafa]/50",
+            className
+          )}
+          style={{ backgroundColor: swatchCss }}
+        />
+      ) : (
         <div
           className={cn(
             "inline-flex h-6 items-center gap-1.5 rounded-[6px] border bg-[#16161a] px-[5px] py-[3px] transition-colors",
-            open ? "border-[#4f46e5]" : "border-[#202026] hover:border-[#383845]"
+            open ? "border-[#4f46e5]" : "border-[#202026] hover:border-[#383845]",
+            className
           )}
         >
           <BasePopover.Trigger
@@ -169,6 +179,7 @@ export function ColorPickerRow({
             className="mono w-[68px] bg-transparent text-[11px] text-[#fafafa] focus:outline-none"
           />
         </div>
+      )}
 
         <BasePopover.Portal>
           <BasePopover.Positioner sideOffset={6} align="end" className="z-50">
@@ -292,7 +303,29 @@ export function ColorPickerRow({
             </BasePopover.Popup>
           </BasePopover.Positioner>
         </BasePopover.Portal>
-      </BasePopover.Root>
+    </BasePopover.Root>
+  );
+}
+
+export interface ColorPickerRowProps {
+  label: string;
+  value: string;
+  allowAlpha?: boolean;
+  onChange: (hex: string) => void;
+  className?: string;
+}
+
+export function ColorPickerRow({
+  label,
+  value,
+  allowAlpha = false,
+  onChange,
+  className,
+}: ColorPickerRowProps) {
+  return (
+    <div className={cn("flex h-[26px] w-full items-center justify-between gap-2", className)}>
+      <span className="min-w-0 truncate text-[11.5px] text-[#8a8a93]">{label}</span>
+      <ColorSwatchPicker value={value} allowAlpha={allowAlpha} onChange={onChange} />
     </div>
   );
 }

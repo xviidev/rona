@@ -15,6 +15,8 @@ export interface Modifiers {
   constrain: boolean;
   from_center: boolean;
   bypass_snap: boolean;
+  scale_mode?: boolean;
+  edit_pivot?: boolean;
 }
 
 export type ViewportInput =
@@ -27,7 +29,6 @@ export type ViewportInput =
   | { type: "fit_scene"; padding_px: number }
   | { type: "zoom_to_selection"; padding_px: number }
   | { type: "set_zoom"; zoom: number }
-  | { type: "set_scroll"; norm_x?: number | null; norm_y?: number | null }
   | { type: "seek"; time: number }
   | { type: "set_playing"; playing: boolean }
   | { type: "tick"; dt_secs: number }
@@ -72,17 +73,6 @@ export interface OverlayPathGuide {
   closed: boolean;
 }
 
-export interface ScrollbarAxis {
-  visible: boolean;
-  thumb_start: number;
-  thumb_size: number;
-}
-
-export interface ViewportScrollbars {
-  x: ScrollbarAxis;
-  y: ScrollbarAxis;
-}
-
 export interface OverlayFrame {
   scene_rect: Rect2D;
   hover_box?: OverlayBox | null;
@@ -93,7 +83,6 @@ export interface OverlayFrame {
   path_guides?: OverlayPathGuide[];
   marquee_rect?: Rect2D | null;
   hud?: GizmoHud | null;
-  scrollbars?: ViewportScrollbars | null;
   cursor: string;
 }
 
@@ -101,6 +90,7 @@ export interface LayerSummary {
   id: string;
   name: string;
   kind: string;
+  role?: string | null;
   visible: boolean;
   locked: boolean;
   x: number;
@@ -249,6 +239,7 @@ export interface KeymapConfig {
   constrain: KeyChoice;
   from_center: KeyChoice;
   bypass_snap: KeyChoice;
+  edit_pivot?: KeyChoice;
   pan_button: "middle" | "right";
 }
 
@@ -263,6 +254,7 @@ export interface InteractionConfig {
   allow_resize: boolean;
   allow_rotate: boolean;
   allow_pivot: boolean;
+  require_modifier_for_pivot?: boolean;
   allow_pan: boolean;
   allow_zoom: boolean;
   allow_double_click_scope: boolean;
@@ -408,4 +400,57 @@ export interface ViewportBackendInfo {
   adapter: string | null;
   backend: string;
   error: string | null;
+}
+
+export interface ScriptSymbolDoc {
+  name: string;
+  kind: string;
+  detail: string;
+  doc: string;
+  insert_text?: string | null;
+}
+
+export interface ScriptParamDoc {
+  key: string;
+  label: string;
+  kind: string;
+  default_value: unknown;
+  min?: number | null;
+  max?: number | null;
+  step?: number | null;
+  unit?: string | null;
+}
+
+export interface ScriptEffectDoc {
+  id: string;
+  label: string;
+  category: string;
+  domain: string;
+  params: ScriptParamDoc[];
+}
+
+export interface ScriptTransitionDoc {
+  id: string;
+  label: string;
+  params: ScriptParamDoc[];
+}
+
+export interface ScriptCatalog {
+  engine: string;
+  globals: ScriptSymbolDoc[];
+  scene_members: ScriptSymbolDoc[];
+  node_members: ScriptSymbolDoc[];
+  inputs_members: ScriptSymbolDoc[];
+  ease_members: ScriptSymbolDoc[];
+  sub_members: Record<string, ScriptSymbolDoc[]>;
+  node_types: string[];
+  effects: ScriptEffectDoc[];
+  transitions: ScriptTransitionDoc[];
+}
+
+export interface ScriptValidationResult {
+  ok: boolean;
+  message?: string | null;
+  line?: number | null;
+  column?: number | null;
 }

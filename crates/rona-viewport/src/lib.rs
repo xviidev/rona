@@ -16,7 +16,7 @@ pub mod snap;
 #[cfg(test)]
 mod tests;
 
-pub use camera::{Camera2D, ScrollbarAxis, ViewportScrollbars};
+pub use camera::Camera2D;
 pub use clock::PlaybackClock;
 pub use config::{CameraConfig, InteractionConfig, TextResizeBehavior, ViewportConfig};
 pub use gizmo::{

@@ -1,4 +1,4 @@
-//! Evaluator ekspresi template ringan untuk placeholder `{{...}}` di `TextDoc`.
+//! Evaluator ekspresi template ringan untuk placeholder `${...}` di `TextDoc`.
 //!
 //! Mendukung pembacaan variabel input, penggabungan string (`+`), transformasi teks
 //! (`upper`, `lower`, `title`, `trim`), serta pemformatan rich-text (`bold`, `italic`,
@@ -42,7 +42,11 @@ fn eval_single(expr: &str, inputs: &HashMap<String, Value>) -> Option<Value> {
             return eval_call(fn_name, &args, inputs);
         }
     }
-    inputs.get(expr).cloned()
+    let key = expr
+        .strip_prefix("scene.inputs.")
+        .or_else(|| expr.strip_prefix("inputs."))
+        .unwrap_or(expr);
+    inputs.get(key).cloned()
 }
 
 fn eval_call(name: &str, raw_args: &[&str], inputs: &HashMap<String, Value>) -> Option<Value> {

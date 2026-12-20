@@ -1,0 +1,373 @@
+//! Katalog metadata (`ScriptCatalog`) dan validator sintaks (`validate_script_syntax`)
+//! untuk menjembatani autocomplete real-time di CodeMirror 6 (frontend) dengan API `scene`
+//! DOM Tree, efek bawaan `base:*`, dan efek pihak ketiga `vendor:*` dari `rona-base`.
+
+use std::collections::HashMap;
+
+use boa_engine::{Context, Source};
+use rona_base::{EffectCatalog, EffectDomain, ParamSchema};
+use rona_core::ParamValue;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScriptSymbolDoc {
+    pub name: String,
+    pub kind: String,
+    pub detail: String,
+    pub doc: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insert_text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScriptParamDoc {
+    pub key: String,
+    pub label: String,
+    pub kind: String,
+    pub default_value: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScriptEffectDoc {
+    pub id: String,
+    pub label: String,
+    pub category: String,
+    pub domain: String,
+    pub params: Vec<ScriptParamDoc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScriptTransitionDoc {
+    pub id: String,
+    pub label: String,
+    pub params: Vec<ScriptParamDoc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScriptCatalog {
+    pub engine: String,
+    pub globals: Vec<ScriptSymbolDoc>,
+    pub scene_members: Vec<ScriptSymbolDoc>,
+    pub node_members: Vec<ScriptSymbolDoc>,
+    pub inputs_members: Vec<ScriptSymbolDoc>,
+    pub ease_members: Vec<ScriptSymbolDoc>,
+    pub sub_members: HashMap<String, Vec<ScriptSymbolDoc>>,
+    pub node_types: Vec<String>,
+    pub effects: Vec<ScriptEffectDoc>,
+    pub transitions: Vec<ScriptTransitionDoc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScriptValidationResult {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<u32>,
+}
+
+fn sym(name: &str, kind: &str, detail: &str, doc: &str, insert_text: Option<&str>) -> ScriptSymbolDoc {
+    ScriptSymbolDoc {
+        name: name.to_string(),
+        kind: kind.to_string(),
+        detail: detail.to_string(),
+        doc: doc.to_string(),
+        insert_text: insert_text.map(ToString::to_string),
+    }
+}
+
+fn param_value_kind_and_json(v: &ParamValue) -> (&'static str, Value) {
+    match v {
+        ParamValue::Float(f) => ("number", json!(f)),
+        ParamValue::Int(i) => ("number", json!(i)),
+        ParamValue::Bool(b) => ("boolean", json!(b)),
+        ParamValue::Vec2(v2) => ("vec2", json!([v2.x, v2.y])),
+        ParamValue::Vec3(v3) => ("vec3", json!(v3)),
+        ParamValue::Vec4(v4) => ("vec4", json!(v4)),
+        ParamValue::Color(c) => ("color", json!(c.0)),
+        ParamValue::String(s) => ("string", json!(s)),
+        ParamValue::Asset(id) => ("asset", json!(id.to_string())),
+    }
+}
+
+fn param_schema_to_doc(p: &ParamSchema) -> ScriptParamDoc {
+    let (kind, default_value) = param_value_kind_and_json(&p.default);
+    ScriptParamDoc {
+        key: p.key.clone(),
+        label: p.label.clone(),
+        kind: kind.to_string(),
+        default_value,
+        min: p.min,
+        max: p.max,
+        step: p.step,
+        unit: p.unit.clone(),
+    }
+}
+
+/// Membangun `ScriptCatalog` lengkap dari API `scene` DOM Tree v1 + seluruh efek & transisi
+/// (`base:*` maupun pihak ketiga `vendor:*`) yang terdaftar di `EffectCatalog`.
+pub fn build_script_catalog(effect_catalog: &EffectCatalog) -> ScriptCatalog {
+    let globals = vec![
+        sym("scene", "variable", "SceneRoot", "Root dokumen DOM Tree (setara document).", None),
+        sym("node", "variable", "SceneNode", "Node pemilik script saat ini (khusus Node Script).", None),
+        sym("inputs", "variable", "SceneInputs", "Objek input template aktif (baca nilai & definisi).", None),
+        sym("t", "variable", "number", "Waktu global timeline saat ini dalam detik.", None),
+        sym("localTime", "variable", "number", "Waktu lokal relatif terhadap node.timing.start.", None),
+        sym("duration", "variable", "number", "Durasi total scene dalam detik.", None),
+        sym("progress", "variable", "number", "Progres normalisasi 0..1 terhadap durasi scene.", None),
+        sym("fps", "variable", "number", "Frame rate scene (frame per detik).", None),
+        sym("clamp", "function", "(x, min, max) => number", "Membatasi angka x di antara min dan max.", Some("clamp(${1:x}, ${2:0}, ${3:1})")),
+        sym("lerp", "function", "(a, b, t) => number", "Interpolasi linear dari a ke b pada progres t.", Some("lerp(${1:0}, ${2:100}, ${3:t})")),
+        sym("remap", "function", "(v, inMin, inMax, outMin, outMax) => number", "Memetakan rentang nilai ke rentang baru.", None),
+        sym("ease", "function", "EaseNamespace", "Kurva easing: ease.outCubic(t), ease.outBack(t), dll.", None),
+        sym("rand", "function", "(seed) => number", "Angka acak deterministik 0..1 berdasarkan seed.", Some("rand(${1:1})")),
+        sym("noise", "function", "(x, y?) => number", "Value noise deterministik -1..1 (1D atau 2D).", Some("noise(${1:t})")),
+        sym("upper", "function", "(str) => string", "Mengubah teks menjadi huruf kapital.", None),
+        sym("lower", "function", "(str) => string", "Mengubah teks menjadi huruf kecil.", None),
+        sym("title", "function", "(str) => string", "Mengubah teks menjadi Title Case.", None),
+        sym("format_num", "function", "(n, decimals?, thousandSep?, decSep?) => string", "Memformat angka dengan pemisah ribuan.", None),
+        sym("rgba", "function", "(r, g, b, a?) => string", "Membentuk warna CSS rgba().", None),
+        sym("mix_color", "function", "(hexA, hexB, t) => string", "Mencampur dua warna hex pada rasio t.", None),
+        sym("console", "variable", "Console", "Logger debugging (console.log(...)).", None),
+    ];
+
+    let scene_members = vec![
+        sym("width", "property", "number", "Lebar kanvas scene (px).", None),
+        sym("height", "property", "number", "Tinggi kanvas scene (px).", None),
+        sym("fps", "property", "number", "Frame rate scene.", None),
+        sym("time", "property", "number", "Waktu global saat ini (detik).", None),
+        sym("duration", "property", "number", "Durasi efektif scene (detik).", None),
+        sym("progress", "property", "number", "Progres normalisasi 0..1.", None),
+        sym("root", "property", "SceneNode", "Node root paling atas di scene.", None),
+        sym("children", "property", "SceneNode[]", "Daftar anak langsung dari root scene.", None),
+        sym("assets", "property", "AssetInfo[]", "Daftar aset media proyek.", None),
+        sym("inputs", "property", "SceneInputs", "Akses & deklarasi input template.", None),
+        sym("querySelector", "method", "(selector: string) => SceneNode | null", "Cari node pertama dengan selector DOM (#Nama, .role, tag, A > B).", Some("querySelector(\"#\")")),
+        sym("querySelectorAll", "method", "(selector: string) => SceneNode[]", "Cari semua node yang cocok dengan selector DOM.", Some("querySelectorAll(\".\")")),
+        sym("getById", "method", "(idOrName: string) => SceneNode | null", "Cari node berdasarkan UUID atau nama.", None),
+        sym("createNode", "method", "(type: string, props?: object) => SceneNode", "Buat node baru (text, rect, ellipse, effect, group, dll.).", Some("createNode(\"effect\", { name: \"FX\", effectId: \"base:blur\", params: { radius: 8 } })")),
+        sym("defineInputs", "method", "(specMap: Record<string, InputSpec>) => Record<string, any>", "Deklarasikan input template secara batch dan kembalikan nilai aktifnya.", None),
+        sym("export", "method", "(key: string, value: any) => void", "Ekspor variabel override hasil evaluasi script.", None),
+    ];
+
+    let node_members = vec![
+        sym("id", "property", "string", "UUID unik node (read-only).", None),
+        sym("name", "property", "string", "Nama layer node.", None),
+        sym("role", "property", "string | null", "Role semantik node (untuk selector .role).", None),
+        sym("type", "property", "string", "Tipe konten node (text, shape, image, video, audio, effect, group).", None),
+        sym("visible", "property", "boolean", "Visibilitas node.", None),
+        sym("locked", "property", "boolean", "Status kunci node.", None),
+        sym("x", "property", "number", "Posisi horizontal node (px).", None),
+        sym("y", "property", "number", "Posisi vertikal node (px).", None),
+        sym("width", "property", "number", "Lebar kotak node (px).", None),
+        sym("height", "property", "number", "Tinggi kotak node (px).", None),
+        sym("z", "property", "number", "Urutan z-index node.", None),
+        sym("rotation", "property", "number", "Rotasi node dalam derajat.", None),
+        sym("scale", "property", "number", "Skala seragam X & Y.", None),
+        sym("opacity", "property", "number", "Opasitas node (0..1).", None),
+        sym("text", "property", "string", "Isi teks (khusus node bertipe text).", None),
+        sym("frame", "property", "FrameProxy", "Sub-properti tata letak { x, y, width, height, z }.", None),
+        sym("transform", "property", "TransformProxy", "Sub-properti transformasi { scaleX, scaleY, rotation, skewX, skewY }.", None),
+        sym("style", "property", "StyleProxy", "Sub-properti gaya { opacity, fill, radius }.", None),
+        sym("timing", "property", "TimingProxy", "Sub-properti waktu { start, duration }.", None),
+        sym("audio", "property", "AudioProxy", "Sub-properti audio { muted, volume }.", None),
+        sym("dataset", "property", "Record<string, any>", "Metadata kustom (node.extras).", None),
+        sym("parent", "property", "SceneNode | null", "Node induk langsung.", None),
+        sym("children", "property", "SceneNode[]", "Daftar anak langsung.", None),
+        sym("firstChild", "property", "SceneNode | null", "Anak pertama.", None),
+        sym("lastChild", "property", "SceneNode | null", "Anak terakhir.", None),
+        sym("nextSibling", "property", "SceneNode | null", "Saudara berikutnya.", None),
+        sym("prevSibling", "property", "SceneNode | null", "Saudara sebelumnya.", None),
+        sym("querySelector", "method", "(selector: string) => SceneNode | null", "Cari turunan pertama yang cocok selector.", None),
+        sym("querySelectorAll", "method", "(selector: string) => SceneNode[]", "Cari semua turunan yang cocok selector.", None),
+        sym("closest", "method", "(selector: string) => SceneNode | null", "Cari leluhur terdekat yang cocok selector.", None),
+        sym("append", "method", "(...nodes: SceneNode[]) => void", "Tambahkan node anak di akhir.", None),
+        sym("prepend", "method", "(...nodes: SceneNode[]) => void", "Sisipkan node anak di awal.", None),
+        sym("insertBefore", "method", "(newNode, refNode?) => void", "Sisipkan node sebelum refNode.", None),
+        sym("remove", "method", "() => boolean", "Hapus node ini dari pohon scene.", None),
+        sym("clone", "method", "(deep?: boolean) => SceneNode", "Duplikasi node dengan UUID baru.", None),
+        sym("set", "method", "(patch: object) => SceneNode", "Ubah beberapa properti sekaligus.", None),
+        sym("getBounds", "method", "() => { x, y, width, height }", "Ambil kotak batas (bounding box) node.", None),
+        sym("getData", "method", "(key: string) => any", "Baca nilai dari node.extras.", None),
+        sym("setData", "method", "(key: string, value: any) => void", "Simpan nilai ke node.extras.", None),
+        sym("defineInput", "method", "(key: string, spec: any) => any", "Daftarkan input dengan grup otomatis = node.name.", None),
+    ];
+
+    let inputs_members = vec![
+        sym("define", "method", "(key: string, spec: any) => any", "Definisikan input (inferensi tipe otomatis) & kembalikan nilainya.", None),
+        sym("text", "method", "(key: string, defaultVal?: string, opts?) => string", "Definisikan input teks.", None),
+        sym("number", "method", "(key: string, defaultVal?: number, opts?) => number", "Definisikan input angka (min, max, step).", None),
+        sym("color", "method", "(key: string, defaultHex?: string, opts?) => string", "Definisikan input warna hex.", None),
+        sym("boolean", "method", "(key: string, defaultVal?: boolean, opts?) => boolean", "Definisikan input toggle boolean.", None),
+        sym("select", "method", "(key: string, options: string[], defaultVal?, opts?) => string", "Definisikan input pilihan dropdown.", None),
+        sym("asset", "method", "(key: string, opts?) => string", "Definisikan input media/aset.", None),
+        sym("get", "method", "(key: string) => any", "Baca nilai aktif input.", None),
+        sym("has", "method", "(key: string) => boolean", "Cek apakah input key terdaftar.", None),
+        sym("list", "method", "() => InputInfo[]", "Daftar semua definisi input di scene.", None),
+        sym("remove", "method", "(key: string) => boolean", "Hapus definisi input.", None),
+        sym("value", "property", "Record<string, any>", "Peta seluruh nilai aktif input.", None),
+    ];
+
+    let ease_members = vec![
+        sym("linear", "method", "(t: number) => number", "Linear (tanpa percepatan).", None),
+        sym("inQuad", "method", "(t: number) => number", "Ease-in kuadratik.", None),
+        sym("outQuad", "method", "(t: number) => number", "Ease-out kuadratik.", None),
+        sym("inOutQuad", "method", "(t: number) => number", "Ease-in-out kuadratik.", None),
+        sym("inCubic", "method", "(t: number) => number", "Ease-in kubik.", None),
+        sym("outCubic", "method", "(t: number) => number", "Ease-out kubik halus.", None),
+        sym("inOutCubic", "method", "(t: number) => number", "Ease-in-out kubik.", None),
+        sym("outBack", "method", "(t: number) => number", "Ease-out dengan overshoot membal.", None),
+    ];
+
+    let mut sub_members = HashMap::new();
+    sub_members.insert(
+        "frame".to_string(),
+        vec![
+            sym("x", "property", "number", "Posisi X (px).", None),
+            sym("y", "property", "number", "Posisi Y (px).", None),
+            sym("width", "property", "number", "Lebar (px).", None),
+            sym("height", "property", "number", "Tinggi (px).", None),
+            sym("z", "property", "number", "Z-index.", None),
+        ],
+    );
+    sub_members.insert(
+        "transform".to_string(),
+        vec![
+            sym("scaleX", "property", "number", "Skala horizontal.", None),
+            sym("scaleY", "property", "number", "Skala vertikal.", None),
+            sym("rotation", "property", "number", "Rotasi (derajat).", None),
+            sym("skewX", "property", "number", "Skew horizontal (derajat).", None),
+            sym("skewY", "property", "number", "Skew vertikal (derajat).", None),
+        ],
+    );
+    sub_members.insert(
+        "style".to_string(),
+        vec![
+            sym("opacity", "property", "number", "Opasitas (0..1).", None),
+            sym("fill", "property", "string", "Warna isi solid hex (#RRGGBB).", None),
+            sym("radius", "property", "number", "Radius sudut seragam (px).", None),
+        ],
+    );
+    sub_members.insert(
+        "timing".to_string(),
+        vec![
+            sym("start", "property", "number", "Waktu mulai (detik).", None),
+            sym("duration", "property", "number | null", "Durasi node (detik).", None),
+        ],
+    );
+    sub_members.insert(
+        "audio".to_string(),
+        vec![
+            sym("muted", "property", "boolean", "Bisukan audio node.", None),
+            sym("volume", "property", "number", "Volume audio (0..4).", None),
+        ],
+    );
+
+    let mut effects: Vec<ScriptEffectDoc> = effect_catalog
+        .list_effects()
+        .into_iter()
+        .map(|d| ScriptEffectDoc {
+            id: d.id.clone(),
+            label: d.label.clone(),
+            category: d.category.clone(),
+            domain: match d.domain {
+                EffectDomain::Visual => "visual".to_string(),
+                EffectDomain::Audio => "audio".to_string(),
+            },
+            params: d.params.iter().map(param_schema_to_doc).collect(),
+        })
+        .collect();
+    effects.sort_by(|a, b| a.id.cmp(&b.id));
+
+    let mut transitions: Vec<ScriptTransitionDoc> = effect_catalog
+        .list_transitions()
+        .into_iter()
+        .map(|d| ScriptTransitionDoc {
+            id: d.id.clone(),
+            label: d.label.clone(),
+            params: d.params.iter().map(param_schema_to_doc).collect(),
+        })
+        .collect();
+    transitions.sort_by(|a, b| a.id.cmp(&b.id));
+
+    ScriptCatalog {
+        engine: "boa-ecmascript-scene-dom-v1".to_string(),
+        globals,
+        scene_members,
+        node_members,
+        inputs_members,
+        ease_members,
+        sub_members,
+        node_types: vec![
+            "group", "text", "rect", "ellipse", "polygon", "star", "image", "video", "audio",
+            "effect",
+        ]
+        .into_iter()
+        .map(ToString::to_string)
+        .collect(),
+        effects,
+        transitions,
+    }
+}
+
+/// Validasi sintaks ECMAScript cepat tanpa mengeksekusi atau memutasi `Scene`.
+pub fn validate_script_syntax(source: &str) -> ScriptValidationResult {
+    if source.trim().is_empty() {
+        return ScriptValidationResult {
+            ok: true,
+            message: None,
+            line: None,
+            column: None,
+        };
+    }
+    let wrapped = format!(
+        "(function(scene, node, inputs, t, localTime, duration, progress, fps) {{\n\"use strict\";\n{source}\n}})"
+    );
+    let mut ctx = Context::default();
+    match ctx.eval(Source::from_bytes(wrapped.as_bytes())) {
+        Ok(_) => ScriptValidationResult {
+            ok: true,
+            message: None,
+            line: None,
+            column: None,
+        },
+        Err(err) => {
+            let msg = err.to_string();
+            let (line, column) = parse_boa_line_col(&msg);
+            ScriptValidationResult {
+                ok: false,
+                message: Some(msg),
+                // Kurangi 2 baris karena header wrapper `(function(...) {\n"use strict";\n`
+                line: line.map(|l| l.saturating_sub(2).max(1)),
+                column,
+            }
+        }
+    }
+}
+
+fn parse_boa_line_col(msg: &str) -> (Option<u32>, Option<u32>) {
+    // Boa biasanya menyertakan `at line X, col Y`
+    if let Some(pos) = msg.find("line ") {
+        let rest = &msg[pos + 5..];
+        let line_str: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let line = line_str.parse::<u32>().ok();
+        let col = rest.find("col ").and_then(|cpos| {
+            let crest = &rest[cpos + 4..];
+            let col_str: String = crest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            col_str.parse::<u32>().ok()
+        });
+        return (line, col);
+    }
+    (None, None)
+}

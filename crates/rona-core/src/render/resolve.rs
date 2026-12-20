@@ -13,7 +13,9 @@ use super::types::{
     ResolvedEffect, ResolvedShadow, ResolvedShapeGeometry, ResolvedStroke,
     ResolvedStyle, ResolvedTextBackground, ResolvedTextDoc, ResolvedTextPath, ResolvedTextSpan, ResolvedTransition, ResolvedWarpMesh,
 };
-use super::interpolate_template;
+use crate::scene::Scene;
+use crate::script_runtime::{ScriptEvalContext, ScriptRuntime};
+use super::interpolate_template_with_runtime;
 
 pub(super) fn resolve_style(
     style: &crate::style::Style,
@@ -134,12 +136,16 @@ pub(super) fn resolve_shape(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_text_doc(
     doc: &TextDoc,
     style: &ResolvedStyle,
     anim: &EvalAnimation,
     local_t: f64,
     inputs: &HashMap<String, Value>,
+    scene: Option<&Scene>,
+    script_runtime: Option<&dyn ScriptRuntime>,
+    script_ctx: Option<&ScriptEvalContext>,
     max_w: f32,
     max_h: f32,
 ) -> ResolvedTextDoc {
@@ -165,7 +171,7 @@ pub(super) fn resolve_text_doc(
         .spans
         .iter()
         .map(|sp| {
-            let raw = interpolate_template(&sp.text.resolve(inputs), inputs);
+            let raw = interpolate_template_with_runtime(&sp.text.resolve(inputs), inputs, scene, script_runtime, script_ctx);
             let transformed = doc.text_transform.apply(&raw);
 
             let active_progress = sp

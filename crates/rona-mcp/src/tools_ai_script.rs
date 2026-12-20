@@ -87,6 +87,8 @@ impl RonaMcpSession {
             fps: self.scene.fps,
             inputs: self.inputs.clone(),
             assets: Vec::new(),
+            current_node_id: None,
+            local_time: time,
         };
 
         let out = runtime.run_eval(script, &mut self.scene, &ctx)?;

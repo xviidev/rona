@@ -29,13 +29,13 @@ impl Default for SnapConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            threshold_px: 9.0,
+            threshold_px: 5.5,
             snap_scene_edges: true,
             snap_scene_center: true,
             snap_objects: true,
             snap_equal_spacing: true,
             safe_area_ratio: None,
-            angle_magnet_deg: 6.5,
+            angle_magnet_deg: 3.5,
             angle_step_deg: 15.0,
             grid_step_px: None,
         }
@@ -108,6 +108,11 @@ impl SnapEngine {
 
     /// Menghitung tarikan magnet untuk `moving_rect` (posisi kandidat setelah drag) terhadap
     /// kotak `Scene` dan daftar `other_rects` (sibling/objek lain yang tidak sedang dipilih).
+    ///
+    /// Aturan desain ala Illustrator/Figma:
+    /// - Edge hanya cocok dengan Edge, Center hanya cocok dengan Center (membuang noise Center↔Edge).
+    /// - Prioritas kedekatan tetangga saat tie-break; garis alignment hanya merentang antar objek terkait.
+    /// - Equal Spacing penuh 3+ objek untuk Horizontal maupun Vertikal (posisi tengah, ujung kanan/bawah, ujung kiri/atas).
     pub fn snap_move(
         &self,
         moving_rect: Rect2D,
@@ -127,39 +132,31 @@ impl SnapEngine {
         let sw = scene_size.0.max(1) as f32;
         let sh = scene_size.1.max(1) as f32;
 
-        let mx = [
-            moving_rect.min_x,
-            (moving_rect.min_x + moving_rect.max_x) * 0.5,
-            moving_rect.max_x,
-        ];
-        let my = [
-            moving_rect.min_y,
-            (moving_rect.min_y + moving_rect.max_y) * 0.5,
-            moving_rect.max_y,
-        ];
+        let mv_cx = (moving_rect.min_x + moving_rect.max_x) * 0.5;
+        let mv_cy = (moving_rect.min_y + moving_rect.max_y) * 0.5;
 
-        // Kandidat garis vertikal (sumbu X): (x_target, kind, y_min, y_max)
-        let mut x_targets: Vec<(f32, GuideKind, f32, f32)> = Vec::new();
-        let mut y_targets: Vec<(f32, GuideKind, f32, f32)> = Vec::new();
+        // (target_coord, kind, span_start, span_end, is_center_only, perp_dist)
+        let mut x_targets: Vec<(f32, GuideKind, f32, f32, bool, f32)> = Vec::new();
+        let mut y_targets: Vec<(f32, GuideKind, f32, f32, bool, f32)> = Vec::new();
 
         if self.config.snap_scene_edges {
-            x_targets.push((0.0, GuideKind::SceneEdge, 0.0, sh));
-            x_targets.push((sw, GuideKind::SceneEdge, 0.0, sh));
-            y_targets.push((0.0, GuideKind::SceneEdge, 0.0, sw));
-            y_targets.push((sh, GuideKind::SceneEdge, 0.0, sw));
+            x_targets.push((0.0, GuideKind::SceneEdge, 0.0, sh, false, 0.0));
+            x_targets.push((sw, GuideKind::SceneEdge, 0.0, sh, false, 0.0));
+            y_targets.push((0.0, GuideKind::SceneEdge, 0.0, sw, false, 0.0));
+            y_targets.push((sh, GuideKind::SceneEdge, 0.0, sw, false, 0.0));
         }
         if self.config.snap_scene_center {
-            x_targets.push((sw * 0.5, GuideKind::SceneCenter, 0.0, sh));
-            y_targets.push((sh * 0.5, GuideKind::SceneCenter, 0.0, sw));
+            x_targets.push((sw * 0.5, GuideKind::SceneCenter, 0.0, sh, true, 0.0));
+            y_targets.push((sh * 0.5, GuideKind::SceneCenter, 0.0, sw, true, 0.0));
         }
         if let Some(ratio) = self.config.safe_area_ratio {
             let r = ratio.clamp(0.01, 0.4);
             let sx = sw * r;
             let sy = sh * r;
-            x_targets.push((sx, GuideKind::SafeArea, sy, sh - sy));
-            x_targets.push((sw - sx, GuideKind::SafeArea, sy, sh - sy));
-            y_targets.push((sy, GuideKind::SafeArea, sx, sw - sx));
-            y_targets.push((sh - sy, GuideKind::SafeArea, sx, sw - sx));
+            x_targets.push((sx, GuideKind::SafeArea, sy, sh - sy, false, 0.0));
+            x_targets.push((sw - sx, GuideKind::SafeArea, sy, sh - sy, false, 0.0));
+            y_targets.push((sy, GuideKind::SafeArea, sx, sw - sx, false, 0.0));
+            y_targets.push((sh - sy, GuideKind::SafeArea, sx, sw - sx, false, 0.0));
         }
         if self.config.snap_objects {
             for r in other_rects {
@@ -169,67 +166,100 @@ impl SnapEngine {
                 let y1 = r.max_y.max(moving_rect.max_y);
                 let x0 = r.min_x.min(moving_rect.min_x);
                 let x1 = r.max_x.max(moving_rect.max_x);
-                x_targets.push((r.min_x, GuideKind::ObjectEdge, y0, y1));
-                x_targets.push((r.max_x, GuideKind::ObjectEdge, y0, y1));
-                x_targets.push((ocx, GuideKind::ObjectCenter, y0, y1));
-                y_targets.push((r.min_y, GuideKind::ObjectEdge, x0, x1));
-                y_targets.push((r.max_y, GuideKind::ObjectEdge, x0, x1));
-                y_targets.push((ocy, GuideKind::ObjectCenter, x0, x1));
+                let perp_y = (ocy - mv_cy).abs();
+                let perp_x = (ocx - mv_cx).abs();
+                x_targets.push((r.min_x, GuideKind::ObjectEdge, y0, y1, false, perp_y));
+                x_targets.push((r.max_x, GuideKind::ObjectEdge, y0, y1, false, perp_y));
+                x_targets.push((ocx, GuideKind::ObjectCenter, y0, y1, true, perp_y));
+                y_targets.push((r.min_y, GuideKind::ObjectEdge, x0, x1, false, perp_x));
+                y_targets.push((r.max_y, GuideKind::ObjectEdge, x0, x1, false, perp_x));
+                y_targets.push((ocy, GuideKind::ObjectCenter, x0, x1, true, perp_x));
             }
         }
 
-        let mut best_dx: Option<(f32, GuideLine)> = None;
-        for &cand in &mx {
-            for &(tx, kind, y0, y1) in &x_targets {
+        // Edge cocok dengan Edge, Center cocok dengan Center (membuang noise Center↔Edge)
+        let mut best_dx: Option<(f32, f32, GuideLine)> = None; // (diff, score, guide)
+        for &(tx, kind, y0, y1, is_center, perp_dist) in &x_targets {
+            let cands: &[f32] = if is_center {
+                &[mv_cx]
+            } else {
+                &[moving_rect.min_x, moving_rect.max_x]
+            };
+            for &cand in cands {
                 let diff = tx - cand;
-                if diff.abs() <= thresh
-                    && best_dx
-                        .as_ref()
-                        .is_none_or(|(best, _)| diff.abs() < best.abs())
-                {
-                    best_dx = Some((
-                        diff,
-                        GuideLine {
-                            from: Vec2::new(tx, y0),
-                            to: Vec2::new(tx, y1),
-                            kind,
-                            label: None,
-                        },
-                    ));
+                if diff.abs() <= thresh {
+                    let score = diff.abs() + perp_dist * 0.0005;
+                    if best_dx.as_ref().is_none_or(|(_, bs, _)| score < *bs) {
+                        best_dx = Some((
+                            diff,
+                            score,
+                            GuideLine {
+                                from: Vec2::new(tx, y0),
+                                to: Vec2::new(tx, y1),
+                                kind,
+                                label: None,
+                            },
+                        ));
+                    }
                 }
             }
         }
 
-        let mut best_dy: Option<(f32, GuideLine)> = None;
-        for &cand in &my {
-            for &(ty, kind, x0, x1) in &y_targets {
+        let mut best_dy: Option<(f32, f32, GuideLine)> = None;
+        for &(ty, kind, x0, x1, is_center, perp_dist) in &y_targets {
+            let cands: &[f32] = if is_center {
+                &[mv_cy]
+            } else {
+                &[moving_rect.min_y, moving_rect.max_y]
+            };
+            for &cand in cands {
                 let diff = ty - cand;
-                if diff.abs() <= thresh
-                    && best_dy
-                        .as_ref()
-                        .is_none_or(|(best, _)| diff.abs() < best.abs())
-                {
-                    best_dy = Some((
-                        diff,
-                        GuideLine {
-                            from: Vec2::new(x0, ty),
-                            to: Vec2::new(x1, ty),
-                            kind,
-                            label: None,
-                        },
-                    ));
+                if diff.abs() <= thresh {
+                    let score = diff.abs() + perp_dist * 0.0005;
+                    if best_dy.as_ref().is_none_or(|(_, bs, _)| score < *bs) {
+                        best_dy = Some((
+                            diff,
+                            score,
+                            GuideLine {
+                                from: Vec2::new(x0, ty),
+                                to: Vec2::new(x1, ty),
+                                kind,
+                                label: None,
+                            },
+                        ));
+                    }
                 }
             }
         }
 
-        // Snap ke grid kustom bila diaktifkan dan belum tertarik objek/scene yang lebih dekat
+        // Equal Spacing 3+ objek (Horizontal & Vertikal — tengah, ujung kanan/bawah, ujung kiri/atas).
+        // Diprioritaskan di atas ObjectEdge/ObjectCenter agar jarak seragam antar 3 objek selalu mudah ditangkap.
+        let mut eq_x: Option<(f32, Vec<GuideLine>)> = None;
+        let mut eq_y: Option<(f32, Vec<GuideLine>)> = None;
+        if self.config.snap_equal_spacing && other_rects.len() >= 2 {
+            let allow_eq_x = best_dx
+                .as_ref()
+                .is_none_or(|(_, _, g)| !matches!(g.kind, GuideKind::SceneCenter | GuideKind::SceneEdge));
+            if allow_eq_x {
+                eq_x = detect_horizontal_equal_spacing(moving_rect, other_rects, thresh);
+            }
+            let allow_eq_y = best_dy
+                .as_ref()
+                .is_none_or(|(_, _, g)| !matches!(g.kind, GuideKind::SceneCenter | GuideKind::SceneEdge));
+            if allow_eq_y {
+                eq_y = detect_vertical_equal_spacing(moving_rect, other_rects, thresh);
+            }
+        }
+
+        // Snap ke grid kustom bila diaktifkan dan belum tertarik objek/scene/equal-spacing
         if let Some(step) = self.config.grid_step_px.filter(|v| v.is_finite() && *v >= 1.0) {
-            if best_dx.is_none() {
+            if best_dx.is_none() && eq_x.is_none() {
                 let gx = (moving_rect.min_x / step).round() * step;
                 let diff = gx - moving_rect.min_x;
                 if diff.abs() <= thresh {
                     best_dx = Some((
                         diff,
+                        diff.abs(),
                         GuideLine {
                             from: Vec2::new(gx, 0.0),
                             to: Vec2::new(gx, sh),
@@ -239,12 +269,13 @@ impl SnapEngine {
                     ));
                 }
             }
-            if best_dy.is_none() {
+            if best_dy.is_none() && eq_y.is_none() {
                 let gy = (moving_rect.min_y / step).round() * step;
                 let diff = gy - moving_rect.min_y;
                 if diff.abs() <= thresh {
                     best_dy = Some((
                         diff,
+                        diff.abs(),
                         GuideLine {
                             from: Vec2::new(0.0, gy),
                             to: Vec2::new(sw, gy),
@@ -260,24 +291,20 @@ impl SnapEngine {
         let mut adj_x = 0.0_f32;
         let mut adj_y = 0.0_f32;
 
-        let had_x_snap = best_dx.is_some();
-        if let Some((dx, g)) = best_dx {
+        if let Some((dx, sp_guides)) = eq_x {
+            adj_x = dx;
+            guides.extend(sp_guides);
+        } else if let Some((dx, _, g)) = best_dx {
             adj_x = dx;
             guides.push(g);
         }
-        if let Some((dy, g)) = best_dy {
+
+        if let Some((dy, sp_guides)) = eq_y {
+            adj_y = dy;
+            guides.extend(sp_guides);
+        } else if let Some((dy, _, g)) = best_dy {
             adj_y = dy;
             guides.push(g);
-        }
-
-        // Equal spacing horizontal sederhana: cek apakah moving_rect diapit 2 objek sejajar
-        if self.config.snap_equal_spacing && other_rects.len() >= 2 && !had_x_snap {
-            if let Some((dx, spacing_guides)) =
-                detect_horizontal_equal_spacing(moving_rect, other_rects, thresh)
-            {
-                adj_x = dx;
-                guides.extend(spacing_guides);
-            }
         }
 
         SnapResult {
@@ -340,18 +367,14 @@ impl SnapEngine {
         }
         if self.config.snap_objects {
             for r in other_rects {
-                let ocx = (r.min_x + r.max_x) * 0.5;
-                let ocy = (r.min_y + r.max_y) * 0.5;
                 let y0 = r.min_y.min(candidate.min_y);
                 let y1 = r.max_y.max(candidate.max_y);
                 let x0 = r.min_x.min(candidate.min_x);
                 let x1 = r.max_x.max(candidate.max_x);
                 x_targets.push((r.min_x, GuideKind::ObjectEdge, y0, y1));
                 x_targets.push((r.max_x, GuideKind::ObjectEdge, y0, y1));
-                x_targets.push((ocx, GuideKind::ObjectCenter, y0, y1));
                 y_targets.push((r.min_y, GuideKind::ObjectEdge, x0, x1));
                 y_targets.push((r.max_y, GuideKind::ObjectEdge, x0, x1));
-                y_targets.push((ocy, GuideKind::ObjectCenter, x0, x1));
             }
         }
 
@@ -403,7 +426,7 @@ impl SnapEngine {
                         continue;
                     }
                     let err = (ow - cand_w).abs();
-                    if err <= thresh && best_eq_w.as_ref().is_none_or(|(b, _)| err < *b) {
+                    if err <= thresh * 0.8 && best_eq_w.as_ref().is_none_or(|(b, _)| err < *b) {
                         best_eq_w = Some((err, other));
                     }
                 }
@@ -514,7 +537,7 @@ impl SnapEngine {
                         continue;
                     }
                     let err = (oh - cand_h).abs();
-                    if err <= thresh && best_eq_h.as_ref().is_none_or(|(b, _)| err < *b) {
+                    if err <= thresh * 0.8 && best_eq_h.as_ref().is_none_or(|(b, _)| err < *b) {
                         best_eq_h = Some((err, other));
                     }
                 }
@@ -585,25 +608,30 @@ impl SnapEngine {
         }
     }
 
-    /// Menyelaraskan sudut rotasi (derajat): kelipatan `angle_step_deg` jika `shift == true`,
-    /// atau magnet halus ke `0°/90°/180°/270°` jika tidak di-bypass.
-    pub fn snap_angle_deg(&self, raw_deg: f32, shift: bool, bypass: bool) -> f32 {
+    /// Menyelaraskan sudut rotasi absolut (derajat) dan mengembalikan `(sudut_hasil, apakah_snap)`.
+    pub fn snap_angle_deg_with_flag(&self, raw_deg: f32, shift: bool, bypass: bool) -> (f32, bool) {
         if !self.config.enabled || bypass {
-            return raw_deg;
+            return (raw_deg, false);
         }
         if shift && self.config.angle_step_deg > 0.0 {
             let step = self.config.angle_step_deg;
-            return (raw_deg / step).round() * step;
+            return ((raw_deg / step).round() * step, true);
         }
         // Pertahankan jumlah putaran penuh (winding) agar rotasi >360° / <0° tidak melompat balik ke 0°
         let turns = (raw_deg / 360.0).floor() * 360.0;
         let norm = raw_deg - turns;
         for cardinal in [0.0_f32, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0, 360.0] {
             if (norm - cardinal).abs() <= self.config.angle_magnet_deg {
-                return turns + cardinal;
+                return (turns + cardinal, true);
             }
         }
-        raw_deg
+        (raw_deg, false)
+    }
+
+    /// Menyelaraskan sudut rotasi (derajat): kelipatan `angle_step_deg` jika `shift == true`,
+    /// atau magnet halus ke `0°/45°/90°/.../315°` jika tidak di-bypass.
+    pub fn snap_angle_deg(&self, raw_deg: f32, shift: bool, bypass: bool) -> f32 {
+        self.snap_angle_deg_with_flag(raw_deg, shift, bypass).0
     }
 }
 
@@ -613,52 +641,158 @@ fn detect_horizontal_equal_spacing(
     thresh: f32,
 ) -> Option<(f32, Vec<GuideLine>)> {
     let mv_cy = (moving.min_y + moving.max_y) * 0.5;
-    let mut left_neighbor: Option<Rect2D> = None;
-    let mut right_neighbor: Option<Rect2D> = None;
-
-    for &r in others {
-        // Harus tumpang tindih secara vertikal agar relevan sebagai baris yang sama
-        if r.max_y < moving.min_y || r.min_y > moving.max_y {
-            continue;
-        }
-        if r.max_x <= moving.min_x
-            && left_neighbor.is_none_or(|prev| r.max_x > prev.max_x)
-        {
-            left_neighbor = Some(r);
-        } else if r.min_x >= moving.max_x
-            && right_neighbor.is_none_or(|prev| r.min_x < prev.min_x)
-        {
-            right_neighbor = Some(r);
-        }
-    }
-
-    let (l, r) = (left_neighbor?, right_neighbor?);
-    let gap_l = moving.min_x - l.max_x;
-    let gap_r = r.min_x - moving.max_x;
-    let diff = (gap_r - gap_l) * 0.5;
-    if diff.abs() > thresh {
+    let mut row: Vec<Rect2D> = others
+        .iter()
+        .copied()
+        .filter(|r| r.max_y >= moving.min_y && r.min_y <= moving.max_y)
+        .collect();
+    if row.len() < 2 {
         return None;
     }
+    row.sort_by(|a, b| a.min_x.total_cmp(&b.min_x));
 
-    let equal_gap = (gap_l + gap_r) * 0.5;
-    let label = Some(format!("{:.0} px", equal_gap.round()));
-    let new_min_x = moving.min_x + diff;
-    let new_max_x = moving.max_x + diff;
-    Some((
-        diff,
-        vec![
-            GuideLine {
-                from: Vec2::new(l.max_x, mv_cy),
-                to: Vec2::new(new_min_x, mv_cy),
-                kind: GuideKind::EqualSpacing,
-                label: label.clone(),
-            },
-            GuideLine {
-                from: Vec2::new(new_max_x, mv_cy),
-                to: Vec2::new(r.min_x, mv_cy),
-                kind: GuideKind::EqualSpacing,
-                label,
-            },
-        ],
-    ))
+    let mut best: Option<(f32, f32, Vec<GuideLine>)> = None; // (abs_diff, diff, guides)
+    let mut consider = |diff: f32, gap: f32, spans: [(f32, f32); 2]| {
+        if diff.abs() <= thresh && gap >= 0.5 && best.as_ref().is_none_or(|(b, _, _)| diff.abs() < *b) {
+            let label = Some(format!("{:.0} px", gap.round()));
+            best = Some((
+                diff.abs(),
+                diff,
+                vec![
+                    GuideLine {
+                        from: Vec2::new(spans[0].0, mv_cy),
+                        to: Vec2::new(spans[0].1, mv_cy),
+                        kind: GuideKind::EqualSpacing,
+                        label: label.clone(),
+                    },
+                    GuideLine {
+                        from: Vec2::new(spans[1].0, mv_cy),
+                        to: Vec2::new(spans[1].1, mv_cy),
+                        kind: GuideKind::EqualSpacing,
+                        label,
+                    },
+                ],
+            ));
+        }
+    };
+
+    // 1. Pola Tengah: A — [M] — B
+    let left_neighbor = row.iter().copied().filter(|r| r.max_x <= moving.min_x + thresh).last();
+    let right_neighbor = row.iter().copied().find(|r| r.min_x >= moving.max_x - thresh);
+    if let (Some(l), Some(r)) = (left_neighbor, right_neighbor) {
+        let gap_l = moving.min_x - l.max_x;
+        let gap_r = r.min_x - moving.max_x;
+        let diff = (gap_r - gap_l) * 0.5;
+        let equal_gap = (gap_l + gap_r) * 0.5;
+        consider(diff, equal_gap, [(l.max_x, moving.min_x + diff), (moving.max_x + diff, r.min_x)]);
+    }
+
+    // 2. Pola Ujung Kanan: A — B — [M]
+    let left_items: Vec<Rect2D> = row.iter().copied().filter(|r| r.max_x <= moving.min_x + thresh).collect();
+    if left_items.len() >= 2 {
+        let a = left_items[left_items.len() - 2];
+        let b = left_items[left_items.len() - 1];
+        let gap_ab = b.min_x - a.max_x;
+        if gap_ab >= 0.5 {
+            let target_min_x = b.max_x + gap_ab;
+            let diff = target_min_x - moving.min_x;
+            consider(diff, gap_ab, [(a.max_x, b.min_x), (b.max_x, target_min_x)]);
+        }
+    }
+
+    // 3. Pola Ujung Kiri: [M] — A — B
+    let right_items: Vec<Rect2D> = row.iter().copied().filter(|r| r.min_x >= moving.max_x - thresh).collect();
+    if right_items.len() >= 2 {
+        let a = right_items[0];
+        let b = right_items[1];
+        let gap_ab = b.min_x - a.max_x;
+        if gap_ab >= 0.5 {
+            let target_max_x = a.min_x - gap_ab;
+            let diff = target_max_x - moving.max_x;
+            consider(diff, gap_ab, [(target_max_x, a.min_x), (a.max_x, b.min_x)]);
+        }
+    }
+
+    best.map(|(_, diff, guides)| (diff, guides))
+}
+
+fn detect_vertical_equal_spacing(
+    moving: Rect2D,
+    others: &[Rect2D],
+    thresh: f32,
+) -> Option<(f32, Vec<GuideLine>)> {
+    let mv_cx = (moving.min_x + moving.max_x) * 0.5;
+    let mut col: Vec<Rect2D> = others
+        .iter()
+        .copied()
+        .filter(|r| r.max_x >= moving.min_x && r.min_x <= moving.max_x)
+        .collect();
+    if col.len() < 2 {
+        return None;
+    }
+    col.sort_by(|a, b| a.min_y.total_cmp(&b.min_y));
+
+    let mut best: Option<(f32, f32, Vec<GuideLine>)> = None;
+    let mut consider = |diff: f32, gap: f32, spans: [(f32, f32); 2]| {
+        if diff.abs() <= thresh && gap >= 0.5 && best.as_ref().is_none_or(|(b, _, _)| diff.abs() < *b) {
+            let label = Some(format!("{:.0} px", gap.round()));
+            best = Some((
+                diff.abs(),
+                diff,
+                vec![
+                    GuideLine {
+                        from: Vec2::new(mv_cx, spans[0].0),
+                        to: Vec2::new(mv_cx, spans[0].1),
+                        kind: GuideKind::EqualSpacing,
+                        label: label.clone(),
+                    },
+                    GuideLine {
+                        from: Vec2::new(mv_cx, spans[1].0),
+                        to: Vec2::new(mv_cx, spans[1].1),
+                        kind: GuideKind::EqualSpacing,
+                        label,
+                    },
+                ],
+            ));
+        }
+    };
+
+    // 1. Pola Tengah: Top — [M] — Bottom
+    let top_neighbor = col.iter().copied().filter(|r| r.max_y <= moving.min_y + thresh).last();
+    let bot_neighbor = col.iter().copied().find(|r| r.min_y >= moving.max_y - thresh);
+    if let (Some(t), Some(b)) = (top_neighbor, bot_neighbor) {
+        let gap_t = moving.min_y - t.max_y;
+        let gap_b = b.min_y - moving.max_y;
+        let diff = (gap_b - gap_t) * 0.5;
+        let equal_gap = (gap_t + gap_b) * 0.5;
+        consider(diff, equal_gap, [(t.max_y, moving.min_y + diff), (moving.max_y + diff, b.min_y)]);
+    }
+
+    // 2. Pola Ujung Bawah: A — B — [M]
+    let top_items: Vec<Rect2D> = col.iter().copied().filter(|r| r.max_y <= moving.min_y + thresh).collect();
+    if top_items.len() >= 2 {
+        let a = top_items[top_items.len() - 2];
+        let b = top_items[top_items.len() - 1];
+        let gap_ab = b.min_y - a.max_y;
+        if gap_ab >= 0.5 {
+            let target_min_y = b.max_y + gap_ab;
+            let diff = target_min_y - moving.min_y;
+            consider(diff, gap_ab, [(a.max_y, b.min_y), (b.max_y, target_min_y)]);
+        }
+    }
+
+    // 3. Pola Ujung Atas: [M] — A — B
+    let bot_items: Vec<Rect2D> = col.iter().copied().filter(|r| r.min_y >= moving.max_y - thresh).collect();
+    if bot_items.len() >= 2 {
+        let a = bot_items[0];
+        let b = bot_items[1];
+        let gap_ab = b.min_y - a.max_y;
+        if gap_ab >= 0.5 {
+            let target_max_y = a.min_y - gap_ab;
+            let diff = target_max_y - moving.max_y;
+            consider(diff, gap_ab, [(target_max_y, a.min_y), (a.max_y, b.min_y)]);
+        }
+    }
+
+    best.map(|(_, diff, guides)| (diff, guides))
 }

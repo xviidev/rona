@@ -582,6 +582,18 @@ fn register_font_bytes(bytes: Vec<u8>, state: State<'_, AppState>) -> Result<(),
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+
+#[tauri::command]
+fn get_script_catalog() -> rona_script::ScriptCatalog {
+    let catalog = rona_base::default_catalog();
+    rona_script::build_script_catalog(&catalog)
+}
+
+#[tauri::command]
+fn validate_script(source: String) -> rona_script::ScriptValidationResult {
+    rona_script::validate_script_syntax(&source)
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -684,6 +696,8 @@ pub fn run() {
             reset_demo_scene,
             list_system_fonts,
             register_font_bytes,
+            get_script_catalog,
+            validate_script,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Rona Studio Tauri application");

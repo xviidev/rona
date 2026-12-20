@@ -25,6 +25,12 @@ pub struct Modifiers {
     /// Temporarily bypass magnetic snapping during move or rotate.
     #[serde(default)]
     pub bypass_snap: bool,
+    /// Figma-style Scale tool (`K`): uniform proportional scaling of bounds, font size, stroke, corner radius, and shadows.
+    #[serde(default)]
+    pub scale_mode: bool,
+    /// Allow grabbing and dragging the anchor/pivot handle (prevents accidental pivot drags).
+    #[serde(default)]
+    pub edit_pivot: bool,
 }
 
 /// Tingkat kualitas preview untuk menyeimbangkan ketajaman vs kecepatan pada scene kompleks.
@@ -91,13 +97,6 @@ pub enum ViewportInput {
     /// Mengatur zoom absolut (mis. `1.0` = 100%) dengan pusat layar tetap diam (`Shift+0` / `Ctrl+0`).
     SetZoom {
         zoom: f32,
-    },
-    /// Mengatur posisi scroll kamera secara ternormalisasi (`0.0..=1.0`) dari drag scrollbar frontend.
-    SetScroll {
-        #[serde(default)]
-        norm_x: Option<f32>,
-        #[serde(default)]
-        norm_y: Option<f32>,
     },
     Seek {
         time: f64,

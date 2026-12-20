@@ -22,6 +22,9 @@ import {
   ViewOffIcon,
 } from "@hugeicons/core-free-icons";
 import { Button } from "@/components/ui/button";
+import { RonaCheckbox } from "@/components/ui/checkbox";
+import { ColorPickerRow } from "@/components/ui/color-picker";
+import { RonaSelect } from "@/components/ui/select";
 import { Panel, PanelContent } from "@/components/ui/panel";
 import type { BrandKit, LayerSummary, StudioState } from "@/lib/rona-types";
 
@@ -559,45 +562,35 @@ export function LayersAndMedia({
                             </button>
                           </div>
                           {ktype === "color" ? (
-                            <div className="flex items-center justify-between">
-                              <span className="mono text-[10px] text-zinc-400">
-                                {String(inp.default_value ?? "#6366F1")}
-                              </span>
-                              <input
-                                type="color"
-                                value={String(inp.default_value ?? "#6366F1").slice(0, 7)}
-                                onChange={(e) =>
-                                  onUpdateScene?.({
-                                    upsert_input: {
-                                      key: inp.key,
-                                      label: inp.label,
-                                      kind: "color",
-                                      default_value: e.target.value,
-                                    },
-                                  })
-                                }
-                                className="h-6 w-9 cursor-pointer rounded border border-zinc-700 bg-zinc-950"
-                              />
-                            </div>
+                            <ColorPickerRow
+                              label="Warna"
+                              value={String(inp.default_value ?? "#6366F1")}
+                              onChange={(hex) =>
+                                onUpdateScene?.({
+                                  upsert_input: {
+                                    key: inp.key,
+                                    label: inp.label,
+                                    kind: "color",
+                                    default_value: hex,
+                                  },
+                                })
+                              }
+                            />
                           ) : ktype === "boolean" ? (
-                            <label className="flex cursor-pointer items-center gap-2 text-[11px] text-zinc-300">
-                              <input
-                                type="checkbox"
-                                checked={Boolean(inp.default_value)}
-                                onChange={(e) =>
-                                  onUpdateScene?.({
-                                    upsert_input: {
-                                      key: inp.key,
-                                      label: inp.label,
-                                      kind: "boolean",
-                                      default_value: e.target.checked,
-                                    },
-                                  })
-                                }
-                                className="accent-indigo-500"
-                              />
-                              Aktif
-                            </label>
+                            <RonaCheckbox
+                              label="Aktif"
+                              checked={Boolean(inp.default_value)}
+                              onCheckedChange={(checked) =>
+                                onUpdateScene?.({
+                                  upsert_input: {
+                                    key: inp.key,
+                                    label: inp.label,
+                                    kind: "boolean",
+                                    default_value: checked,
+                                  },
+                                })
+                              }
+                            />
                           ) : ktype === "number" ? (
                             <input
                               type="number"
@@ -655,18 +648,18 @@ export function LayersAndMedia({
                     className="h-7 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-[11px] text-zinc-100"
                   />
                   <div className="flex gap-1.5">
-                    <select
-                      value={newInputKind}
-                      onChange={(e) =>
-                        setNewInputKind(e.target.value as "text" | "number" | "color" | "boolean")
-                      }
-                      className="h-7 flex-1 cursor-pointer rounded border border-zinc-800 bg-zinc-950 px-2 text-[11px] text-zinc-100"
-                    >
-                      <option value="text">Teks</option>
-                      <option value="number">Angka</option>
-                      <option value="color">Warna</option>
-                      <option value="boolean">Boolean</option>
-                    </select>
+                    <div className="flex-1">
+                      <RonaSelect
+                        value={newInputKind}
+                        onChange={(v) => setNewInputKind(v as "text" | "number" | "color" | "boolean")}
+                        options={[
+                          { value: "text", label: "Teks" },
+                          { value: "number", label: "Angka" },
+                          { value: "color", label: "Warna" },
+                          { value: "boolean", label: "Boolean" },
+                        ]}
+                      />
+                    </div>
                     <Button
                       size="sm"
                       variant="default"
@@ -818,20 +811,12 @@ export function LayersAndMedia({
                         </label>
                       )}
                     </div>
-                    <label className="flex items-center justify-between pt-1">
-                      <span className="text-[10px] text-zinc-400">Latar Kanvas</span>
-                      <div className="flex items-center gap-1.5">
-                        <span className="mono text-[10px] text-zinc-400">
-                          {(state.scene.bg_hex ?? "#0E131F").toUpperCase()}
-                        </span>
-                        <input
-                          type="color"
-                          value={(state.scene.bg_hex ?? "#0E131F").slice(0, 7)}
-                          onChange={(e) => onUpdateScene?.({ bg_hex: e.target.value })}
-                          className="h-6 w-8 cursor-pointer rounded border border-zinc-700 bg-zinc-950"
-                        />
-                      </div>
-                    </label>
+                    <ColorPickerRow
+                      label="Latar Kanvas"
+                      value={state.scene.bg_hex ?? "#0E131F"}
+                      onChange={(hex) => onUpdateScene?.({ bg_hex: hex })}
+                      className="pt-1"
+                    />
                   </div>
                 )}
 

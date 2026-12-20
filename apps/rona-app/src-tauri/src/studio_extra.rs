@@ -133,8 +133,8 @@ pub fn load_settings() -> Value {
         .unwrap_or_else(|| {
             json!({
                 "default_mode": "forma",
-                "snap_threshold_px": 9.0,
-                "angle_magnet_deg": 6.5,
+                "snap_threshold_px": 5.5,
+                "angle_magnet_deg": 3.5,
                 "gizmo": {
                     "show_corner_handles": true,
                     "show_edge_handles": true,
@@ -148,6 +148,7 @@ pub fn load_settings() -> Value {
                     "constrain": "shift",
                     "from_center": "alt",
                     "bypass_snap": "ctrl",
+                    "edit_pivot": "alt",
                     "pan_button": "middle"
                 }
             })

@@ -27,6 +27,34 @@ pub enum ViewportError {
     Render(#[from] RenderError),
 }
 
+#[derive(Debug, Clone)]
+struct TextDragOrigin {
+    font_size: f32,
+    span_font_sizes: Vec<Option<f32>>,
+    letter_spacing: f32,
+    bg_padding: Option<Vec2>,
+    bg_corner_radius: Option<f32>,
+}
+
+#[derive(Debug, Clone)]
+struct StyleDragOrigin {
+    stroke_widths: Vec<f32>,
+    corner_radii: [f32; 4],
+    shadows: Vec<(Vec2, f32, f32)>,
+}
+
+#[derive(Debug, Clone)]
+struct NodeDragSnapshot {
+    id: Uuid,
+    frame: Frame,
+    transform: Transform,
+    anim: Animation,
+    eval_w: f32,
+    eval_h: f32,
+    text_origin: Option<TextDragOrigin>,
+    style_origin: StyleDragOrigin,
+}
+
 /// Sesi preview universal yang siap ditempel ke HTML `<canvas>`, egui, Slint, Flutter, atau headless.
 pub struct ViewportSession {
     pub scene: Scene,
@@ -52,7 +80,7 @@ pub struct ViewportSession {
     cached_plan: Option<RenderPlan>,
     last_pointer_screen: Option<Vec2>,
     last_cursor: CursorHint,
-    drag_origin_nodes: Vec<(Uuid, Frame, Transform, Animation)>,
+    drag_origin_nodes: Vec<NodeDragSnapshot>,
     dirty_eval: bool,
     dirty_render: bool,
     background_hex: Option<String>,
@@ -282,14 +310,60 @@ impl ViewportSession {
 
     fn capture_drag_origins(&mut self) {
         self.drag_origin_nodes.clear();
+        let eval_map: HashMap<Uuid, (f32, f32)> = self
+            .cached_plan
+            .as_ref()
+            .map(|p| {
+                p.items
+                    .iter()
+                    .map(|it| {
+                        let (du, dv) = crate::gizmo::warp_scale_factors(it);
+                        (
+                            it.node_id,
+                            (
+                                (it.local_bounds.width() / du).max(1.0),
+                                (it.local_bounds.height() / dv).max(1.0),
+                            ),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
         for &id in &self.gizmo.selected {
             if let Some(node) = find_node_ref(&self.scene.root, id) {
-                self.drag_origin_nodes.push((
+                let (eval_w, eval_h) = eval_map.get(&id).copied().unwrap_or((100.0, 100.0));
+                let text_origin = if let Content::Text(ref doc) = node.content {
+                    Some(TextDragOrigin {
+                        font_size: doc.font_size,
+                        span_font_sizes: doc.spans.iter().map(|sp| sp.font_size).collect(),
+                        letter_spacing: doc.letter_spacing,
+                        bg_padding: doc.background.as_ref().map(|bg| bg.padding),
+                        bg_corner_radius: doc.background.as_ref().map(|bg| bg.corner_radius),
+                    })
+                } else {
+                    None
+                };
+                let style_origin = StyleDragOrigin {
+                    stroke_widths: node.style.strokes.iter().map(|s| s.width).collect(),
+                    corner_radii: node.style.corners.radius,
+                    shadows: node
+                        .style
+                        .shadows
+                        .iter()
+                        .map(|sh| (sh.offset, sh.blur, sh.spread))
+                        .collect(),
+                };
+                self.drag_origin_nodes.push(NodeDragSnapshot {
                     id,
-                    node.frame.clone(),
-                    node.transform.clone(),
-                    node.anim.clone(),
-                ));
+                    frame: node.frame.clone(),
+                    transform: node.transform.clone(),
+                    anim: node.anim.clone(),
+                    eval_w,
+                    eval_h,
+                    text_origin,
+                    style_origin,
+                });
             }
         }
     }
@@ -337,25 +411,6 @@ impl ViewportSession {
             }
             ViewportInput::SetZoom { zoom } => {
                 self.camera.set_zoom_centered(zoom);
-                self.dirty_render = true;
-                events.push(ViewportEvent::CameraChanged {
-                    pan: self.camera.pan,
-                    zoom: self.camera.zoom,
-                });
-            }
-            ViewportInput::SetScroll { norm_x, norm_y } => {
-                let _ = self.evaluate();
-                let content_bounds = self
-                    .cached_plan
-                    .as_ref()
-                    .map(crate::gizmo::workspace_content_bounds)
-                    .unwrap_or_else(|| {
-                        rona_core::Rect2D::from_size(
-                            self.scene.width.max(1) as f32,
-                            self.scene.height.max(1) as f32,
-                        )
-                    });
-                self.camera.scroll_to_norm(content_bounds, norm_x, norm_y);
                 self.dirty_render = true;
                 events.push(ViewportEvent::CameraChanged {
                     pan: self.camera.pan,
@@ -414,33 +469,15 @@ impl ViewportSession {
                         zoom: self.camera.zoom,
                     });
                 }
-                if !deltas.is_empty() {
+                let total_deltas = self.gizmo.active_total_deltas().to_vec();
+                if !total_deltas.is_empty() && !self.drag_origin_nodes.is_empty() {
                     let scene_w = self.scene.width.max(1) as f32;
                     let scene_h = self.scene.height.max(1) as f32;
                     let scene_dur = self.scene.effective_duration().unwrap_or(6.0);
-                    let eval_sizes: HashMap<Uuid, (f32, f32)> = self
-                        .cached_plan
-                        .as_ref()
-                        .map(|p| {
-                            p.items
-                                .iter()
-                                .map(|it| {
-                                    let (du, dv) = crate::gizmo::warp_scale_factors(it);
-                                    (
-                                        it.node_id,
-                                        (
-                                            (it.local_bounds.width() / du).max(1.0),
-                                            (it.local_bounds.height() / dv).max(1.0),
-                                        ),
-                                    )
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    apply_deltas_to_scene(
+                    apply_total_deltas_from_snapshots(
                         &mut self.scene.root,
-                        &deltas,
-                        &eval_sizes,
+                        &total_deltas,
+                        &self.drag_origin_nodes,
                         scene_w,
                         scene_h,
                         self.clock.time,
@@ -478,11 +515,31 @@ impl ViewportSession {
                 if self.gizmo.cancel_drag() {
                     let origins = std::mem::take(&mut self.drag_origin_nodes);
                     let mut restored = false;
-                    for (id, frame, transform, anim) in origins {
-                        if let Some(node) = find_node_mut(&mut self.scene.root, id) {
-                            node.frame = frame;
-                            node.transform = transform;
-                            node.anim = anim;
+                    for snap in origins {
+                        if let Some(node) = find_node_mut(&mut self.scene.root, snap.id) {
+                            node.frame = snap.frame;
+                            node.transform = snap.transform;
+                            node.anim = snap.anim;
+                            if let (Content::Text(ref mut doc), Some(torig)) = (&mut node.content, snap.text_origin) {
+                                doc.font_size = torig.font_size;
+                                doc.letter_spacing = torig.letter_spacing;
+                                for (sp, ofs) in doc.spans.iter_mut().zip(torig.span_font_sizes.into_iter()) {
+                                    sp.font_size = ofs;
+                                }
+                                if let (Some(ref mut bg), Some(pad), Some(cr)) = (&mut doc.background, torig.bg_padding, torig.bg_corner_radius) {
+                                    bg.padding = pad;
+                                    bg.corner_radius = cr;
+                                }
+                            }
+                            for (st, w) in node.style.strokes.iter_mut().zip(snap.style_origin.stroke_widths.into_iter()) {
+                                st.width = w;
+                            }
+                            node.style.corners.radius = snap.style_origin.corner_radii;
+                            for (sh, (off, blur, spread)) in node.style.shadows.iter_mut().zip(snap.style_origin.shadows.into_iter()) {
+                                sh.offset = off;
+                                sh.blur = blur;
+                                sh.spread = spread;
+                            }
                             restored = true;
                         }
                     }
@@ -710,10 +767,10 @@ struct ParentCtx {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_deltas_to_scene(
+fn apply_total_deltas_from_snapshots(
     root: &mut Node,
-    deltas: &[NodeDelta],
-    eval_sizes: &HashMap<Uuid, (f32, f32)>,
+    total_deltas: &[NodeDelta],
+    snapshots: &[NodeDragSnapshot],
     scene_w: f32,
     scene_h: f32,
     clock_time: f64,
@@ -729,16 +786,27 @@ fn apply_deltas_to_scene(
         scale_y: 1.0,
         abs_start: 0.0,
     };
-    for d in deltas {
-        apply_single_delta(root, d, eval_sizes, root_ctx, clock_time, scene_dur, auto_keyframe, text_resize_behavior);
+    for d in total_deltas {
+        if let Some(snap) = snapshots.iter().find(|s| s.id == d.node_id) {
+            apply_single_from_snapshot(
+                root,
+                d,
+                snap,
+                root_ctx,
+                clock_time,
+                scene_dur,
+                auto_keyframe,
+                text_resize_behavior,
+            );
+        }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_single_delta(
+fn apply_single_from_snapshot(
     parent: &mut Node,
     d: &NodeDelta,
-    eval_sizes: &HashMap<Uuid, (f32, f32)>,
+    snap: &NodeDragSnapshot,
     ctx: ParentCtx,
     clock_time: f64,
     scene_dur: f64,
@@ -751,7 +819,12 @@ fn apply_single_delta(
         let child_h = child.frame.height.value.resolve_or(ctx.height, ctx.height).max(1.0);
 
         if child.id == d.node_id {
-            // Konversi delta dunia (dx, dy) ke ruang lokal parent (inverse rotation + inverse scale)
+            // Mulai dari snapshot asal drag (nol feedback-loop, nol floating-point drift)
+            child.frame = snap.frame.clone();
+            child.transform = snap.transform.clone();
+            child.anim = snap.anim.clone();
+
+            // Konversi delta dunia kumulatif ke ruang lokal parent (inverse rotation + inverse scale)
             let rad = (-ctx.rot_deg).to_radians();
             let (sin_r, cos_r) = rad.sin_cos();
             let rot_dx = d.dx * cos_r - d.dy * sin_r;
@@ -766,7 +839,7 @@ fn apply_single_delta(
             let node_dur = child.timing.duration.unwrap_or(scene_dur).max(0.05);
             let local_t = (clock_time - child_abs_start).clamp(0.0, node_dur);
 
-            if local_dx != 0.0 {
+            if local_dx.abs() > 1e-6 {
                 let next_x = match child.frame.x {
                     Length::Px(ref mut x) => {
                         *x += local_dx;
@@ -782,7 +855,7 @@ fn apply_single_delta(
                     maybe_upsert_keyframe(&mut child.anim, anim_prop::FRAME_X, local_t, node_dur, val, auto_keyframe);
                 }
             }
-            if local_dy != 0.0 {
+            if local_dy.abs() > 1e-6 {
                 let next_y = match child.frame.y {
                     Length::Px(ref mut y) => {
                         *y += local_dy;
@@ -798,67 +871,87 @@ fn apply_single_delta(
                     maybe_upsert_keyframe(&mut child.anim, anim_prop::FRAME_Y, local_t, node_dur, val, auto_keyframe);
                 }
             }
+
+            let orig_w = snap.eval_w.max(1.0);
+            let orig_h = snap.eval_h.max(1.0);
             let mut handled_text_resize = false;
-            if (local_dw != 0.0 || local_dh != 0.0) && matches!(child.content, Content::Text(_)) {
-                let (cur_w, cur_h) = eval_sizes
-                    .get(&child.id)
-                    .copied()
-                    .unwrap_or((child_w, child_h));
+
+            if (local_dw.abs() > 1e-6 || local_dh.abs() > 1e-6 || d.target_scale.is_some())
+                && matches!(child.content, Content::Text(_))
+            {
                 let has_path = matches!(&child.content, Content::Text(doc) if doc.path.is_some());
-                let w_auto = child.frame.width.is_auto();
-                let h_auto = child.frame.height.is_auto();
-                let scale_text_font = d.is_group_resize
+                let w_auto = snap.frame.width.is_auto();
+                let h_auto = snap.frame.height.is_auto();
+                let scale_text_font = d.is_scale_tool
+                    || d.is_group_resize
                     || (d.is_corner_resize && text_resize_behavior == TextResizeBehavior::Hybrid);
+
                 if scale_text_font {
-                    let ratio_w = if cur_w > 1.0 { (cur_w + local_dw) / cur_w } else { 1.0 };
-                    let ratio_h = if cur_h > 1.0 { (cur_h + local_dh) / cur_h } else { 1.0 };
-                    let scale = if (ratio_w - 1.0).abs() >= (ratio_h - 1.0).abs() { ratio_w } else { ratio_h };
-                    if scale.is_finite() && scale > 0.05 {
-                        if let Content::Text(ref mut doc) = child.content {
-                            doc.font_size = (doc.font_size * scale).clamp(8.0, 400.0);
-                            for sp in &mut doc.spans {
-                                if let Some(ref mut sfs) = sp.font_size {
-                                    *sfs = (*sfs * scale).clamp(8.0, 400.0);
+                    let scale = d.target_scale.unwrap_or_else(|| {
+                        let rw = (orig_w + local_dw) / orig_w;
+                        let rh = (orig_h + local_dh) / orig_h;
+                        if (rw - 1.0).abs() >= (rh - 1.0).abs() { rw } else { rh }
+                    });
+                    if scale.is_finite() && scale >= 0.01 {
+                    let scale = scale.clamp(0.05, 50.0);
+                        if let (Content::Text(ref mut doc), Some(torig)) = (&mut child.content, &snap.text_origin) {
+                            doc.font_size = (torig.font_size * scale).clamp(4.0, 800.0);
+                            for (sp, ofs) in doc.spans.iter_mut().zip(torig.span_font_sizes.iter()) {
+                                if let Some(base_sfs) = ofs {
+                                    sp.font_size = Some((base_sfs * scale).clamp(4.0, 800.0));
+                                }
+                            }
+                            if d.is_scale_tool {
+                                doc.letter_spacing = torig.letter_spacing * scale;
+                                if let (Some(ref mut bg), Some(pad), Some(cr)) =
+                                    (&mut doc.background, torig.bg_padding, torig.bg_corner_radius)
+                                {
+                                    bg.padding.x = (pad.x * scale).clamp(0.0, 400.0);
+                                    bg.padding.y = (pad.y * scale).clamp(0.0, 400.0);
+                                    bg.corner_radius = (cr * scale).clamp(0.0, 400.0);
                                 }
                             }
                             maybe_upsert_keyframe(&mut child.anim, anim_prop::TEXT_FONT_SIZE, local_t, node_dur, doc.font_size, auto_keyframe);
                         }
                         if has_path || !w_auto {
+                            let base_w = snap.frame.width.value.resolve_or(ctx.width, orig_w).max(1.0);
                             let nw = if d.is_group_resize || has_path {
-                                (cur_w + local_dw).max(24.0)
+                                (base_w + local_dw).max(24.0)
                             } else {
-                                (cur_w * scale).max(24.0)
+                                (base_w * scale).max(24.0)
                             };
                             child.frame.width = SizeSpec::px(nw);
                             maybe_upsert_keyframe(&mut child.anim, anim_prop::FRAME_WIDTH, local_t, node_dur, nw, auto_keyframe);
                         }
                         if has_path || !h_auto {
+                            let base_h = snap.frame.height.value.resolve_or(ctx.height, orig_h).max(1.0);
                             let nh = if d.is_group_resize || has_path {
-                                (cur_h + local_dh).max(24.0)
+                                (base_h + local_dh).max(24.0)
                             } else {
-                                (cur_h * scale).max(24.0)
+                                (base_h * scale).max(24.0)
                             };
                             child.frame.height = SizeSpec::px(nh);
                             maybe_upsert_keyframe(&mut child.anim, anim_prop::FRAME_HEIGHT, local_t, node_dur, nh, auto_keyframe);
                         }
                     }
                     handled_text_resize = true;
-                } else if !d.is_corner_resize && local_dw != 0.0 && w_auto {
-                    let nw = (cur_w + local_dw).max(24.0);
+                } else if !d.is_corner_resize && local_dw.abs() > 1e-6 && w_auto {
+                    let nw = (orig_w + local_dw).max(24.0);
                     child.frame.width = SizeSpec::px(nw);
                     maybe_upsert_keyframe(&mut child.anim, anim_prop::FRAME_WIDTH, local_t, node_dur, nw, auto_keyframe);
                     handled_text_resize = true;
-                } else if !d.is_corner_resize && local_dh != 0.0 && h_auto {
+                } else if !d.is_corner_resize && local_dh.abs() > 1e-6 && h_auto {
                     if w_auto {
-                        child.frame.width = SizeSpec::px(cur_w.max(24.0));
+                        child.frame.width = SizeSpec::px(orig_w.max(24.0));
                     }
-                    let nh = (cur_h + local_dh).max(16.0);
+                    let nh = (orig_h + local_dh).max(16.0);
                     child.frame.height = SizeSpec::px(nh);
                     maybe_upsert_keyframe(&mut child.anim, anim_prop::FRAME_HEIGHT, local_t, node_dur, nh, auto_keyframe);
                     handled_text_resize = true;
                 }
             }
-            if !handled_text_resize && local_dw != 0.0 {
+
+            if !handled_text_resize && local_dw.abs() > 1e-6 {
                 let next_w = match child.frame.width.value {
                     Length::Px(ref mut w) => {
                         *w = (*w + local_dw).max(1.0);
@@ -874,7 +967,7 @@ fn apply_single_delta(
                     maybe_upsert_keyframe(&mut child.anim, anim_prop::FRAME_WIDTH, local_t, node_dur, val, auto_keyframe);
                 }
             }
-            if !handled_text_resize && local_dh != 0.0 {
+            if !handled_text_resize && local_dh.abs() > 1e-6 {
                 let next_h = match child.frame.height.value {
                     Length::Px(ref mut h) => {
                         *h = (*h + local_dh).max(1.0);
@@ -890,8 +983,36 @@ fn apply_single_delta(
                     maybe_upsert_keyframe(&mut child.anim, anim_prop::FRAME_HEIGHT, local_t, node_dur, val, auto_keyframe);
                 }
             }
-            if d.drotation_deg != 0.0 {
-                child.transform.rotation += d.drotation_deg;
+
+            if d.is_scale_tool && (local_dw.abs() > 1e-6 || local_dh.abs() > 1e-6 || d.target_scale.is_some()) {
+                let scale = d.target_scale.unwrap_or_else(|| {
+                    let rw = (orig_w + local_dw) / orig_w;
+                    let rh = (orig_h + local_dh) / orig_h;
+                    if (rw - 1.0).abs() >= (rh - 1.0).abs() { rw } else { rh }
+                });
+                if scale.is_finite() && scale >= 0.01 {
+                    let scale = scale.clamp(0.05, 50.0);
+                    for (stroke, base_w) in child.style.strokes.iter_mut().zip(snap.style_origin.stroke_widths.iter()) {
+                        stroke.width = (base_w * scale).clamp(0.25, 400.0);
+                    }
+                    for (r, base_r) in child.style.corners.radius.iter_mut().zip(snap.style_origin.corner_radii.iter()) {
+                        if *base_r > 0.0 {
+                            *r = (base_r * scale).clamp(0.0, 2000.0);
+                        }
+                    }
+                    for (sh, (base_off, base_blur, base_spread)) in
+                        child.style.shadows.iter_mut().zip(snap.style_origin.shadows.iter())
+                    {
+                        sh.offset.x = base_off.x * scale;
+                        sh.offset.y = base_off.y * scale;
+                        sh.blur = (base_blur * scale).clamp(0.0, 500.0);
+                        sh.spread = base_spread * scale;
+                    }
+                }
+            }
+
+            if d.drotation_deg.abs() > 1e-6 {
+                child.transform.rotation = snap.transform.rotation + d.drotation_deg;
                 maybe_upsert_keyframe(
                     &mut child.anim,
                     anim_prop::TRANSFORM_ROTATION,
@@ -901,10 +1022,11 @@ fn apply_single_delta(
                     auto_keyframe,
                 );
             }
-            if d.danchor_x != 0.0 || d.danchor_y != 0.0 {
-                child.transform.anchor.x = (child.transform.anchor.x + d.danchor_x).clamp(0.0, 1.0);
-                child.transform.anchor.y = (child.transform.anchor.y + d.danchor_y).clamp(0.0, 1.0);
-                if d.danchor_x != 0.0 {
+
+            if d.danchor_x.abs() > 1e-6 || d.danchor_y.abs() > 1e-6 {
+                child.transform.anchor.x = (snap.transform.anchor.x + d.danchor_x).clamp(0.0, 1.0);
+                child.transform.anchor.y = (snap.transform.anchor.y + d.danchor_y).clamp(0.0, 1.0);
+                if d.danchor_x.abs() > 1e-6 {
                     maybe_upsert_keyframe(
                         &mut child.anim,
                         anim_prop::TRANSFORM_ANCHOR_X,
@@ -914,7 +1036,7 @@ fn apply_single_delta(
                         auto_keyframe,
                     );
                 }
-                if d.danchor_y != 0.0 {
+                if d.danchor_y.abs() > 1e-6 {
                     maybe_upsert_keyframe(
                         &mut child.anim,
                         anim_prop::TRANSFORM_ANCHOR_Y,
@@ -937,7 +1059,16 @@ fn apply_single_delta(
                 scale_y: ctx.scale_y * child.transform.scale.y,
                 abs_start: child_abs_start,
             };
-            if apply_single_delta(child, d, eval_sizes, child_ctx, clock_time, scene_dur, auto_keyframe, text_resize_behavior) {
+            if apply_single_from_snapshot(
+                child,
+                d,
+                snap,
+                child_ctx,
+                clock_time,
+                scene_dur,
+                auto_keyframe,
+                text_resize_behavior,
+            ) {
                 return true;
             }
         }

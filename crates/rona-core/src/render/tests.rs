@@ -14,7 +14,7 @@ fn scene_background_is_just_a_node_and_serde_roundtrips() {
     bg.style
         .set_primary_fill(Some(Bindable::Static(Paint::solid("#111118"))));
 
-    let mut title = Node::new("Title", Content::Text(TextDoc::plain("Halo {{name}}")))
+    let mut title = Node::new("Title", Content::Text(TextDoc::plain("Halo ${name}")))
         .with_frame(Frame::rect(100.0, 200.0, 600.0, 120.0).with_z(1));
     title
         .style

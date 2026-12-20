@@ -21,25 +21,6 @@ pub struct Camera2D {
     pub scale_factor: f32,
 }
 
-
-/// Geometri satu sumbu scrollbar viewport dalam ruang ternormalisasi (`0.0..=1.0`)
-/// agar frontend (React/Tauri/WASM/egui) cukup memvisualisasikannya tanpa hitung ulang kamera.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-pub struct ScrollbarAxis {
-    pub visible: bool,
-    /// Posisi awal thumb (`0.0..=1.0 - thumb_size`).
-    pub thumb_start: f32,
-    /// Panjang proporsional thumb (`0.08..=1.0`).
-    pub thumb_size: f32,
-}
-
-/// Data scrollbar horizontal & vertikal siap-gambar dari `Camera2D`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-pub struct ViewportScrollbars {
-    pub x: ScrollbarAxis,
-    pub y: ScrollbarAxis,
-}
-
 impl Default for Camera2D {
     fn default() -> Self {
         Self::new(1280, 720)
@@ -118,86 +99,6 @@ impl Camera2D {
             anchor.x - world_center.x * self.zoom,
             anchor.y - world_center.y * self.zoom,
         );
-    }
-
-    /// Menghitung rentang virtual ruang kerja untuk scrollbar (union `content_bounds` + overscroll + area terlihat).
-    fn scroll_bounds(&self, content_bounds: Rect2D) -> (Rect2D, Rect2D) {
-        let vis = self.visible_world_bounds();
-        let pad_x = vis.width().max(1.0) * 0.35;
-        let pad_y = vis.height().max(1.0) * 0.35;
-        let total = Rect2D::new(
-            (content_bounds.min_x - pad_x).min(vis.min_x),
-            (content_bounds.min_y - pad_y).min(vis.min_y),
-            (content_bounds.max_x + pad_x).max(vis.max_x),
-            (content_bounds.max_y + pad_y).max(vis.max_y),
-        );
-        (vis, total)
-    }
-
-    /// Menghitung data scrollbar X/Y ternormalisasi untuk divisualisasikan oleh frontend.
-    pub fn compute_scrollbars(&self, content_bounds: Rect2D) -> ViewportScrollbars {
-        let (vis, total) = self.scroll_bounds(content_bounds);
-        let calc_axis = |vis_min: f32, vis_max: f32, content_min: f32, content_max: f32, tot_min: f32, tot_max: f32| {
-            let view_span = (vis_max - vis_min).max(1.0);
-            let tot_span = (tot_max - tot_min).max(view_span);
-            let overflows = content_min < vis_min - 1.0 || content_max > vis_max + 1.0;
-            if !overflows || tot_span <= view_span + 1.0 {
-                return ScrollbarAxis {
-                    visible: false,
-                    thumb_start: 0.0,
-                    thumb_size: 1.0,
-                };
-            }
-            let thumb_size = (view_span / tot_span).clamp(0.08, 1.0);
-            let max_scroll = (tot_span - view_span).max(1e-4);
-            let scroll_ratio = ((vis_min - tot_min) / max_scroll).clamp(0.0, 1.0);
-            ScrollbarAxis {
-                visible: true,
-                thumb_start: scroll_ratio * (1.0 - thumb_size),
-                thumb_size,
-            }
-        };
-
-        ViewportScrollbars {
-            x: calc_axis(
-                vis.min_x,
-                vis.max_x,
-                content_bounds.min_x,
-                content_bounds.max_x,
-                total.min_x,
-                total.max_x,
-            ),
-            y: calc_axis(
-                vis.min_y,
-                vis.max_y,
-                content_bounds.min_y,
-                content_bounds.max_y,
-                total.min_y,
-                total.max_y,
-            ),
-        }
-    }
-
-    /// Menggeser kamera ke posisi scroll ternormalisasi (`0.0..=1.0`, dari awal hingga akhir track).
-    pub fn scroll_to_norm(
-        &mut self,
-        content_bounds: Rect2D,
-        norm_x: Option<f32>,
-        norm_y: Option<f32>,
-    ) {
-        let (vis, total) = self.scroll_bounds(content_bounds);
-        if let Some(nx) = norm_x.filter(|v| v.is_finite()) {
-            let view_w = vis.width().max(1.0);
-            let max_scroll_x = (total.width() - view_w).max(0.0);
-            let target_vis_min_x = total.min_x + nx.clamp(0.0, 1.0) * max_scroll_x;
-            self.pan.x = -target_vis_min_x * self.zoom;
-        }
-        if let Some(ny) = norm_y.filter(|v| v.is_finite()) {
-            let view_h = vis.height().max(1.0);
-            let max_scroll_y = (total.height() - view_h).max(0.0);
-            let target_vis_min_y = total.min_y + ny.clamp(0.0, 1.0) * max_scroll_y;
-            self.pan.y = -target_vis_min_y * self.zoom;
-        }
     }
 
     /// Menggeser kamera sebesar `delta_screen` (piksel layar logis).

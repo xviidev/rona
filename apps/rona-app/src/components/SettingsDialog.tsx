@@ -2,6 +2,9 @@ import { useEffect, useState } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { Cancel01Icon, SlidersHorizontalIcon } from "@hugeicons/core-free-icons";
 import { Button } from "@/components/ui/button";
+import { RonaSelect } from "@/components/ui/select";
+import { StackedSliderRow } from "@/components/ui/slider";
+import { SwitchRow } from "@/components/ui/switch";
 import {
   Dialog,
   DialogClose,
@@ -52,6 +55,7 @@ const DEFAULT_INTERACTION: InteractionConfig = {
   allow_resize: true,
   allow_rotate: true,
   allow_pivot: true,
+  require_modifier_for_pivot: true,
   allow_pan: true,
   allow_zoom: true,
   allow_double_click_scope: true,
@@ -189,35 +193,31 @@ export function SettingsDialog({ open, onOpenChange, settings, onSave }: Setting
                 ["allow_resize", "Allow Resize Handles"],
                 ["allow_rotate", "Allow Rotate Handle"],
                 ["allow_pivot", "Allow Pivot Drag"],
+                ["require_modifier_for_pivot", "Require Key for Pivot"],
                 ["allow_pan", "Allow Camera Pan"],
                 ["allow_zoom", "Allow Camera Zoom"],
                 ["allow_double_click_scope", "Double-Click Enter Group Scope"],
               ] as const
             ).map(([field, label]) => (
-              <label key={field} className="flex cursor-pointer items-center justify-between gap-2 text-zinc-300">
-                <span>{label}</span>
-                <input
-                  type="checkbox"
-                  checked={interaction[field]}
-                  onChange={(e) => setInteraction(field, e.target.checked)}
-                  className="h-3.5 w-3.5 cursor-pointer rounded border-zinc-700 bg-zinc-950 accent-indigo-500"
-                />
-              </label>
+              <SwitchRow
+                key={field}
+                label={label}
+                checked={Boolean(interaction[field])}
+                onCheckedChange={(v) => setInteraction(field, v)}
+              />
             ))}
-            <div className="flex items-center justify-between pt-0.5">
-              <span className="text-zinc-300">Text Corner Resize</span>
-              <select
-                value={interaction.text_resize_behavior}
-                onChange={(e) => setInteraction("text_resize_behavior", e.target.value as TextResizeBehavior)}
-                className="h-7 cursor-pointer rounded border border-zinc-700 bg-zinc-950 px-2 text-xs text-zinc-100"
-              >
-                <option value="hybrid" className="bg-zinc-900 text-zinc-100">
-                  Hybrid (Scale Font Size)
-                </option>
-                <option value="box_only" className="bg-zinc-900 text-zinc-100">
-                  Box Only (Figma Style)
-                </option>
-              </select>
+            <div className="flex items-center justify-between gap-2 pt-0.5">
+              <span className="text-[11.5px] text-[#8a8a93]">Text Corner Resize</span>
+              <div className="w-[180px] shrink-0">
+                <RonaSelect
+                  value={interaction.text_resize_behavior}
+                  onChange={(v) => setInteraction("text_resize_behavior", v as TextResizeBehavior)}
+                  options={[
+                    { value: "hybrid", label: "Hybrid (Scale Font Size)" },
+                    { value: "box_only", label: "Box Only (Figma Style)" },
+                  ]}
+                />
+              </div>
             </div>
           </div>
 
@@ -239,101 +239,76 @@ export function SettingsDialog({ open, onOpenChange, settings, onSave }: Setting
                 ["show_guides", "Smart Guides Overlay"],
               ] as const
             ).map(([field, label]) => (
-              <label key={field} className="flex cursor-pointer items-center justify-between gap-2 text-zinc-300">
-                <span>{label}</span>
-                <input
-                  type="checkbox"
-                  checked={Boolean(gizmo[field])}
-                  onChange={(e) => setGizmo(field, e.target.checked)}
-                  className="h-3.5 w-3.5 cursor-pointer rounded border-zinc-700 bg-zinc-950 accent-indigo-500"
-                />
-              </label>
+              <SwitchRow
+                key={field}
+                label={label}
+                checked={Boolean(gizmo[field])}
+                onCheckedChange={(v) => setGizmo(field, v)}
+              />
             ))}
-            <div className="flex items-center justify-between pt-0.5">
-              <span className="text-zinc-300">Rotate Handle Position</span>
-              <select
-                value={gizmo.rotate_placement}
-                onChange={(e) => setGizmo("rotate_placement", e.target.value as "top" | "bottom")}
-                className="h-7 cursor-pointer rounded border border-zinc-700 bg-zinc-950 px-2 text-xs text-zinc-100"
-              >
-                <option value="top" className="bg-zinc-900 text-zinc-100">
-                  Top
-                </option>
-                <option value="bottom" className="bg-zinc-900 text-zinc-100">
-                  Bottom
-                </option>
-              </select>
+            <div className="flex items-center justify-between gap-2 pt-0.5">
+              <span className="text-[11.5px] text-[#8a8a93]">Rotate Handle Position</span>
+              <div className="w-[128px] shrink-0">
+                <RonaSelect
+                  value={gizmo.rotate_placement}
+                  onChange={(v) => setGizmo("rotate_placement", v as "top" | "bottom")}
+                  options={[
+                    { value: "top", label: "Top" },
+                    { value: "bottom", label: "Bottom" },
+                  ]}
+                />
+              </div>
             </div>
-            <label className="block space-y-1 pt-1">
-              <div className="flex justify-between text-zinc-300">
-                <span>Handle Hit Radius</span>
-                <span className="mono">{(gizmo.handle_hit_radius_px ?? 12).toFixed(0)} px</span>
-              </div>
-              <input
-                type="range"
-                min={6}
-                max={32}
-                step={1}
-                value={gizmo.handle_hit_radius_px ?? 12}
-                onChange={(e) => setGizmo("handle_hit_radius_px", Number(e.target.value))}
-                className="w-full cursor-pointer accent-indigo-500"
-              />
-            </label>
-            <label className="block space-y-1">
-              <div className="flex justify-between text-zinc-300">
-                <span>Rotate Stem Distance</span>
-                <span className="mono">{(gizmo.rotate_stem_px ?? 30).toFixed(0)} px</span>
-              </div>
-              <input
-                type="range"
-                min={14}
-                max={64}
-                step={2}
-                value={gizmo.rotate_stem_px ?? 30}
-                onChange={(e) => setGizmo("rotate_stem_px", Number(e.target.value))}
-                className="w-full cursor-pointer accent-indigo-500"
-              />
-            </label>
+            <StackedSliderRow
+              label="Handle Hit Radius"
+              value={gizmo.handle_hit_radius_px ?? 12}
+              min={6}
+              max={32}
+              step={1}
+              suffix=" px"
+              decimals={0}
+              onChange={(v) => setGizmo("handle_hit_radius_px", v)}
+            />
+            <StackedSliderRow
+              label="Rotate Stem Distance"
+              value={gizmo.rotate_stem_px ?? 30}
+              min={14}
+              max={64}
+              step={2}
+              suffix=" px"
+              decimals={0}
+              onChange={(v) => setGizmo("rotate_stem_px", v)}
+            />
           </div>
 
-          <div className="space-y-2 border-t border-zinc-800 pt-3">
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+          <div className="space-y-2 border-t border-[#202026] pt-3">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-[#8a8a93]">
               Magnet / Snapping
             </div>
-            <label className="block space-y-1">
-              <div className="flex justify-between text-zinc-300">
-                <span>Position Threshold</span>
-                <span className="mono">{draft.snap_threshold_px.toFixed(1)} px</span>
-              </div>
-              <input
-                type="range"
-                min={2}
-                max={24}
-                step={0.5}
-                value={draft.snap_threshold_px}
-                onChange={(e) => setDraft({ ...draft, snap_threshold_px: Number(e.target.value) })}
-                className="w-full cursor-pointer accent-blue-500"
-              />
-            </label>
-            <label className="block space-y-1">
-              <div className="flex justify-between text-zinc-300">
-                <span>Rotation Magnet (45° steps)</span>
-                <span className="mono">{draft.angle_magnet_deg.toFixed(1)}°</span>
-              </div>
-              <input
-                type="range"
-                min={1}
-                max={15}
-                step={0.5}
-                value={draft.angle_magnet_deg}
-                onChange={(e) => setDraft({ ...draft, angle_magnet_deg: Number(e.target.value) })}
-                className="w-full cursor-pointer accent-amber-400"
-              />
-            </label>
+            <StackedSliderRow
+              label="Position Threshold"
+              value={draft.snap_threshold_px}
+              min={2}
+              max={24}
+              step={0.5}
+              suffix=" px"
+              decimals={1}
+              onChange={(v) => setDraft({ ...draft, snap_threshold_px: v })}
+            />
+            <StackedSliderRow
+              label="Rotation Magnet (45° steps)"
+              value={draft.angle_magnet_deg}
+              min={1}
+              max={15}
+              step={0.5}
+              suffix="°"
+              decimals={1}
+              onChange={(v) => setDraft({ ...draft, angle_magnet_deg: v })}
+            />
           </div>
 
-          <div className="space-y-2 border-t border-zinc-800 pt-3">
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+          <div className="space-y-2 border-t border-[#202026] pt-3">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-[#8a8a93]">
               Gizmo Keymap (Host-side)
             </div>
             {(
@@ -342,21 +317,18 @@ export function SettingsDialog({ open, onOpenChange, settings, onSave }: Setting
                 ["constrain", "Constrain / Aspect Lock"],
                 ["from_center", "Resize From Center"],
                 ["bypass_snap", "Bypass Snap"],
+                ["edit_pivot", "Pivot Drag (Hold)"],
               ] as const
             ).map(([field, label]) => (
-              <div key={field} className="flex items-center justify-between">
-                <span className="text-zinc-300">{label}</span>
-                <select
-                  value={draft.keymap[field]}
-                  onChange={(e) => setKey(field, e.target.value)}
-                  className="h-7 cursor-pointer rounded border border-zinc-700 bg-zinc-950 px-2 text-xs text-zinc-100 uppercase"
-                >
-                  {KEY_OPTIONS.map((k) => (
-                    <option key={k} value={k} className="bg-zinc-900 text-zinc-100">
-                      {k}
-                    </option>
-                  ))}
-                </select>
+              <div key={field} className="flex items-center justify-between gap-2">
+                <span className="text-[11.5px] text-[#8a8a93]">{label}</span>
+                <div className="w-[128px] shrink-0">
+                  <RonaSelect
+                    value={draft.keymap[field] ?? "alt"}
+                    onChange={(v) => setKey(field, v)}
+                    options={KEY_OPTIONS.map((k) => ({ value: k, label: k.toUpperCase() }))}
+                  />
+                </div>
               </div>
             ))}
           </div>

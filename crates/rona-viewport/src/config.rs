@@ -61,6 +61,9 @@ pub struct InteractionConfig {
     /// Izinkan menggeser titik pivot/anchor objek.
     #[serde(default = "default_true")]
     pub allow_pivot: bool,
+    /// Wajib menahan tombol modifier (`edit_pivot`, default Alt) untuk menggeser titik anchor/pivot agar tidak terseret tak sengaja.
+    #[serde(default = "default_true")]
+    pub require_modifier_for_pivot: bool,
     /// Izinkan menggeser kamera (pan).
     #[serde(default = "default_true")]
     pub allow_pan: bool,
@@ -86,6 +89,7 @@ impl Default for InteractionConfig {
             allow_resize: true,
             allow_rotate: true,
             allow_pivot: true,
+            require_modifier_for_pivot: true,
             allow_pan: true,
             allow_zoom: true,
             allow_double_click_scope: true,

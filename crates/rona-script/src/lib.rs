@@ -1,25 +1,47 @@
-//! Runtime skrip ECMAScript (`boa_engine`) untuk ekosistem Rona Schema v1.
+//! Runtime skrip ECMAScript v1 (`boa_engine`) berbasis **`scene` DOM Tree** (Evetry / Rona Studio).
 //!
-//! Mengimplementasikan [`rona_core::ScriptRuntime`] menggunakan Boa 0.20 tanpa
-//! menambah dependensi engine JS ke `rona-core`.
+//! Fitur performa:
+//! - `ScriptSession` persisten per-thread (`thread_local!`) sehingga `boa_engine::Context`
+//!   dan seluruh helper hanya diinisialisasi **sekali per thread** (bukan per frame).
+//! - Kompilasi skrip & ekspresi `${...}` di-cache langsung di dalam objek JS ter-root GC
+//!   (`__evetry_fn_cache`) berdasarkan hash sumber, sehingga 100% aman dari koleksi GC Boa.
+//! - Zero `Scene::clone()` pada hot-path `run_eval` menggunakan `std::mem::swap`.
+//! - Evaluasi ekspresi teks `${...}` berjalan dalam mode **read-only** (`mutations_enabled = false`).
 
 mod helpers;
 mod host;
+pub mod manifest;
+mod selector;
 
 #[cfg(test)]
 mod tests;
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::mem::ManuallyDrop;
 use std::rc::Rc;
 
+use boa_engine::object::builtins::JsFunction;
+use boa_engine::object::ObjectInitializer;
 use boa_engine::property::Attribute;
 use boa_engine::{js_string, Context, JsValue, Source};
 use rona_core::{Scene, ScriptEvalContext, ScriptRuntime, ScriptRuntimeOutput};
 use serde_json::Value;
+use uuid::Uuid;
 
 use helpers::{js_to_json, json_to_js, register_helpers};
-use host::{register_rona_api, BridgeHolder, BridgeState};
+pub use manifest::{
+    build_script_catalog, validate_script_syntax, ScriptCatalog, ScriptEffectDoc, ScriptParamDoc,
+    ScriptSymbolDoc, ScriptTransitionDoc, ScriptValidationResult,
+};
+use host::{
+    build_inputs_object, build_node_proxy, build_scene_root_object, BridgeHolder, BridgeState,
+};
+
+const MAX_FN_CACHE_ENTRIES: usize = 512;
+const FN_CACHE_GLOBAL: &str = "__evetry_fn_cache";
 
 /// Batasan sandbox eksekusi ECMAScript untuk mencegah infinite loop / stack overflow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,7 +61,153 @@ impl Default for ScriptLimits {
     }
 }
 
-/// Implementasi `rona_core::ScriptRuntime` berbasis Boa ECMAScript Engine.
+/// Sesi VM persisten per-thread (1 Boa Context + cache fungsi ter-compile di dalam heap JS ter-root).
+struct ScriptSession {
+    ctx: Context,
+    bridge: Rc<RefCell<BridgeState>>,
+    cache_len: usize,
+}
+
+impl ScriptSession {
+    fn new() -> Result<Self, String> {
+        let mut ctx = Context::default();
+        let bridge = Rc::new(RefCell::new(BridgeState::default()));
+        ctx.insert_data(BridgeHolder {
+            inner: bridge.clone(),
+        });
+        register_helpers(&mut ctx).map_err(|e| format!("Init helpers error: {e}"))?;
+        let cache_obj = ObjectInitializer::new(&mut ctx).build();
+        ctx.register_global_property(js_string!(FN_CACHE_GLOBAL), cache_obj, Attribute::all())
+            .map_err(|e| format!("Init fn cache error: {e}"))?;
+        Ok(Self {
+            ctx,
+            bridge,
+            cache_len: 0,
+        })
+    }
+
+    fn apply_limits(&mut self, limits: ScriptLimits) {
+        let rl = self.ctx.runtime_limits_mut();
+        rl.set_loop_iteration_limit(limits.max_loop_iters);
+        rl.set_recursion_limit(limits.max_recursion);
+        rl.set_stack_size_limit(limits.max_stack_size);
+    }
+
+    fn hash_key(tag: u8, source: &str) -> String {
+        let mut h = DefaultHasher::new();
+        tag.hash(&mut h);
+        source.hash(&mut h);
+        format!("k_{tag}_{:016x}", h.finish())
+    }
+
+    fn get_cached_fn(&mut self, key: &str) -> Option<JsFunction> {
+        let cache_val = self
+            .ctx
+            .global_object()
+            .get(js_string!(FN_CACHE_GLOBAL), &mut self.ctx)
+            .ok()?;
+        let cache_obj = cache_val.as_object()?;
+        let entry = cache_obj.get(js_string!(key), &mut self.ctx).ok()?;
+        let obj = entry.as_object()?;
+        JsFunction::from_object(obj.clone())
+    }
+
+    fn put_cached_fn(&mut self, key: &str, func: &JsFunction) {
+        if self.cache_len >= MAX_FN_CACHE_ENTRIES {
+            let fresh = ObjectInitializer::new(&mut self.ctx).build();
+            let _ = self
+                .ctx
+                .global_object()
+                .set(js_string!(FN_CACHE_GLOBAL), fresh, false, &mut self.ctx);
+            self.cache_len = 0;
+        }
+        if let Ok(cache_val) = self
+            .ctx
+            .global_object()
+            .get(js_string!(FN_CACHE_GLOBAL), &mut self.ctx)
+        {
+            if let Some(cache_obj) = cache_val.as_object() {
+                let _ = cache_obj.set(js_string!(key), func.clone(), false, &mut self.ctx);
+                self.cache_len += 1;
+            }
+        }
+    }
+
+    fn get_or_compile_script(&mut self, source: &str) -> Result<JsFunction, String> {
+        let key = Self::hash_key(1, source);
+        if let Some(f) = self.get_cached_fn(&key) {
+            return Ok(f);
+        }
+        let wrapped = format!(
+            "(function(scene, node, inputs, t, localTime, duration, progress, fps) {{\n\
+             \"use strict\";\n\
+             {source}\n\
+             if (typeof onSetup === \"function\") {{ onSetup(scene); }}\n\
+             if (typeof onFrame === \"function\") {{ return onFrame(scene, t); }}\n\
+             return undefined;\n\
+             }})"
+        );
+        let val = self
+            .ctx
+            .eval(Source::from_bytes(wrapped.as_bytes()))
+            .map_err(|e| format!("Compile script error: {e}"))?;
+        let obj = val
+            .as_object()
+            .ok_or_else(|| "Compiled script bukan fungsi".to_string())?;
+        let func = JsFunction::from_object(obj.clone())
+            .ok_or_else(|| "Compiled script gagal dikonversi ke JsFunction".to_string())?;
+
+        self.put_cached_fn(&key, &func);
+        Ok(func)
+    }
+
+    fn get_or_compile_expr(&mut self, expr: &str) -> Result<JsFunction, String> {
+        let key = Self::hash_key(2, expr);
+        if let Some(f) = self.get_cached_fn(&key) {
+            return Ok(f);
+        }
+        let wrapped = format!(
+            "(function(scene, node, inputs, t, localTime, duration, progress, fps) {{\n\
+             return ({expr});\n\
+             }})"
+        );
+        let val = self
+            .ctx
+            .eval(Source::from_bytes(wrapped.as_bytes()))
+            .map_err(|e| format!("Compile expr error: {e}"))?;
+        let obj = val
+            .as_object()
+            .ok_or_else(|| "Compiled expr bukan fungsi".to_string())?;
+        let func = JsFunction::from_object(obj.clone())
+            .ok_or_else(|| "Compiled expr gagal dikonversi ke JsFunction".to_string())?;
+
+        self.put_cached_fn(&key, &func);
+        Ok(func)
+    }
+}
+
+// `ManuallyDrop` mencegah race urutan destruktor TLS antara `boa_gc` internal dan `ScriptSession`
+// saat worker thread keluar.
+thread_local! {
+    static THREAD_SESSION: RefCell<Option<ManuallyDrop<ScriptSession>>> = const { RefCell::new(None) };
+}
+
+fn with_session<R>(
+    limits: ScriptLimits,
+    f: impl FnOnce(&mut ScriptSession) -> Result<R, String>,
+) -> Result<R, String> {
+    THREAD_SESSION.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(ManuallyDrop::new(ScriptSession::new()?));
+        }
+        let session = slot.as_mut().expect("ScriptSession initialized");
+        session.apply_limits(limits);
+        f(session)
+    })
+}
+
+/// Implementasi `rona_core::ScriptRuntime` v1 berbasis Boa ECMAScript Engine (`scene` DOM Tree).
 #[derive(Debug, Clone)]
 pub struct BoaScriptRuntime {
     limits: ScriptLimits,
@@ -61,211 +229,278 @@ impl BoaScriptRuntime {
     pub fn with_limits(limits: ScriptLimits) -> Self {
         Self { limits }
     }
-
-    fn execute_phase(
-        &self,
-        source: &str,
-        scene: &mut Scene,
-        eval_ctx: &ScriptEvalContext,
-        allow_top_level_mutations: bool,
-    ) -> Result<(ScriptRuntimeOutput, Value), String> {
-        let mut boa_ctx = Context::default();
-        let limits = boa_ctx.runtime_limits_mut();
-        limits.set_loop_iteration_limit(self.limits.max_loop_iters);
-        limits.set_recursion_limit(self.limits.max_recursion);
-        limits.set_stack_size_limit(self.limits.max_stack_size);
-
-        let duration = if eval_ctx.duration > 0.0 {
-            eval_ctx.duration
-        } else {
-            scene.effective_duration().unwrap_or(0.0)
-        };
-        let progress = if duration > 0.0 {
-            (eval_ctx.time / duration).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-
-        let bridge = Rc::new(RefCell::new(BridgeState {
-            scene: scene.clone(),
-            eval_ctx: eval_ctx.clone(),
-            mutations_enabled: allow_top_level_mutations,
-            overrides: HashMap::new(),
-            logs: Vec::new(),
-            mutations_applied: 0,
-        }));
-
-        boa_ctx.insert_data(BridgeHolder {
-            inner: bridge.clone(),
-        });
-
-        register_helpers(&mut boa_ctx).map_err(|e| format!("Init helpers error: {e}"))?;
-        register_rona_api(&mut boa_ctx, &bridge).map_err(|e| format!("Init rona API error: {e}"))?;
-
-        boa_ctx
-            .register_global_property(js_string!("t"), eval_ctx.time, Attribute::all())
-            .map_err(|e| e.to_string())?;
-        boa_ctx
-            .register_global_property(js_string!("duration"), duration, Attribute::all())
-            .map_err(|e| e.to_string())?;
-        boa_ctx
-            .register_global_property(js_string!("progress"), progress, Attribute::all())
-            .map_err(|e| e.to_string())?;
-        boa_ctx
-            .register_global_property(
-                js_string!("fps"),
-                f64::from(eval_ctx.fps.max(1)),
-                Attribute::all(),
-            )
-            .map_err(|e| e.to_string())?;
-        boa_ctx
-            .register_global_property(
-                js_string!("width"),
-                f64::from(eval_ctx.scene_width),
-                Attribute::all(),
-            )
-            .map_err(|e| e.to_string())?;
-        boa_ctx
-            .register_global_property(
-                js_string!("height"),
-                f64::from(eval_ctx.scene_height),
-                Attribute::all(),
-            )
-            .map_err(|e| e.to_string())?;
-
-        for inp in &scene.inputs {
-            let v = eval_ctx
-                .inputs
-                .get(&inp.key)
-                .unwrap_or(&inp.default_value);
-            if let Ok(jv) = json_to_js(v, &mut boa_ctx) {
-                let _ = boa_ctx.register_global_property(
-                    js_string!(inp.key.clone()),
-                    jv,
-                    Attribute::all(),
-                );
-            }
-        }
-        for (k, v) in &eval_ctx.inputs {
-            if let Ok(jv) = json_to_js(v, &mut boa_ctx) {
-                let _ = boa_ctx.register_global_property(js_string!(k.clone()), jv, Attribute::all());
-            }
-        }
-
-        let baseline_keys: HashSet<String> = boa_ctx
-            .global_object()
-            .own_property_keys(&mut boa_ctx)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|k| k.to_string())
-            .collect();
-
-        let last_val = boa_ctx
-            .eval(Source::from_bytes(source.as_bytes()))
-            .map_err(|e| format!("ECMAScript error: {e}"))?;
-
-        let global = boa_ctx.global_object();
-        let render_val = global
-            .get(js_string!("render"), &mut boa_ctx)
-            .map_err(|e| format!("Lookup render error: {e}"))?;
-
-        let mut ret_val = last_val;
-        if let Some(render_fn) = render_val.as_callable() {
-            bridge.borrow_mut().mutations_enabled = true;
-            ret_val = render_fn
-                .call(&JsValue::undefined(), &[], &mut boa_ctx)
-                .map_err(|e| format!("render() error: {e}"))?;
-        }
-
-        let json_ret = js_to_json(&ret_val, &mut boa_ctx).unwrap_or(Value::Null);
-
-        // Tangkap variabel global baru yang dideklarasikan skrip (mis. top-level `var total = ...`)
-        let after_keys = global
-            .own_property_keys(&mut boa_ctx)
-            .unwrap_or_default();
-        for key in after_keys {
-            let k_str = key.to_string();
-            if baseline_keys.contains(&k_str) {
-                continue;
-            }
-            if let Ok(v) = global.get(key, &mut boa_ctx) {
-                if v.is_callable() || v.is_undefined() {
-                    continue;
-                }
-                if let Ok(jv) = js_to_json(&v, &mut boa_ctx) {
-                    bridge.borrow_mut().overrides.entry(k_str).or_insert(jv);
-                }
-            }
-        }
-
-        // Jika `render()` mengembalikan objek, gabungkan propertinya sebagai overrides
-        if let Value::Object(map) = &json_ret {
-            let mut b = bridge.borrow_mut();
-            for (k, v) in map {
-                b.overrides.insert(k.clone(), v.clone());
-            }
-        }
-
-        let state = bridge.borrow();
-        *scene = state.scene.clone();
-        let out = ScriptRuntimeOutput {
-            overrides: state.overrides.clone(),
-            mutations_applied: state.mutations_applied,
-            logs: state.logs.clone(),
-        };
-        Ok((out, json_ret))
-    }
 }
 
 impl ScriptRuntime for BoaScriptRuntime {
     fn engine_name(&self) -> &'static str {
-        "boa-ecmascript"
+        "boa-ecmascript-scene-dom-v1"
     }
 
     fn run_eval(
         &self,
         source: &str,
         scene: &mut Scene,
-        ctx: &ScriptEvalContext,
+        eval_ctx: &ScriptEvalContext,
     ) -> Result<ScriptRuntimeOutput, String> {
-        let (out, _) = self.execute_phase(source, scene, ctx, true)?;
-        Ok(out)
+        if source.trim().is_empty() {
+            return Ok(ScriptRuntimeOutput::default());
+        }
+
+        with_session(self.limits, |session| {
+            let func = session.get_or_compile_script(source)?;
+
+            let duration = if eval_ctx.duration > 0.0 {
+                eval_ctx.duration
+            } else {
+                scene.effective_duration().unwrap_or(0.0)
+            };
+            let progress = if duration > 0.0 {
+                (eval_ctx.time / duration).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let local_time = if eval_ctx.current_node_id.is_some() {
+                eval_ctx.local_time
+            } else {
+                eval_ctx.time
+            };
+
+            // Zero Scene::clone(): tukar `scene` masuk ke BridgeState untuk durasi pemanggilan ini.
+            {
+                let mut b = session.bridge.borrow_mut();
+                std::mem::swap(&mut b.scene, scene);
+                b.detached_nodes.clear();
+                b.eval_ctx = eval_ctx.clone();
+                b.mutations_enabled = true;
+                b.overrides.clear();
+                b.logs.clear();
+                b.mutations_applied = 0;
+                b.created_nodes_count = 0;
+            }
+
+            let scene_obj = build_scene_root_object(&mut session.ctx)
+                .map_err(|e| format!("Build scene object error: {e}"))?;
+            let inputs_obj = build_inputs_object(&mut session.ctx)
+                .map_err(|e| format!("Build inputs object error: {e}"))?;
+            let node_val = if let Some(ref nid) = eval_ctx.current_node_id {
+                if let Ok(uuid) = Uuid::parse_str(nid) {
+                    JsValue::from(build_node_proxy(uuid, &mut session.ctx))
+                } else {
+                    JsValue::null()
+                }
+            } else {
+                let root_id = session.bridge.borrow().scene.root.id;
+                JsValue::from(build_node_proxy(root_id, &mut session.ctx))
+            };
+
+            let args = [
+                JsValue::from(scene_obj),
+                node_val,
+                JsValue::from(inputs_obj),
+                JsValue::from(eval_ctx.time),
+                JsValue::from(local_time),
+                JsValue::from(duration),
+                JsValue::from(progress),
+                JsValue::from(f64::from(eval_ctx.fps.max(1))),
+            ];
+
+            let call_res = func.call(&JsValue::undefined(), &args, &mut session.ctx);
+
+            // Selalu tukar `scene` kembali ke pemanggil sebelum mengembalikan Result.
+            let (mut overrides, mutations_applied, logs) = {
+                let mut b = session.bridge.borrow_mut();
+                std::mem::swap(&mut b.scene, scene);
+                b.detached_nodes.clear();
+                (
+                    std::mem::take(&mut b.overrides),
+                    b.mutations_applied,
+                    std::mem::take(&mut b.logs),
+                )
+            };
+
+            let ret_val = call_res.map_err(|e| format!("Runtime script error: {e}"))?;
+            if let Ok(Value::Object(map)) = js_to_json(&ret_val, &mut session.ctx) {
+                for (k, v) in map {
+                    overrides.insert(k, v);
+                }
+            }
+
+            Ok(ScriptRuntimeOutput {
+                overrides,
+                mutations_applied,
+                logs,
+            })
+        })
+    }
+
+    fn eval_text_expr(
+        &self,
+        expr: &str,
+        scene: &Scene,
+        eval_ctx: &ScriptEvalContext,
+    ) -> Result<Option<Value>, String> {
+        let trimmed = expr.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+
+        with_session(self.limits, |session| {
+            let func = session.get_or_compile_expr(trimmed)?;
+
+            let duration = if eval_ctx.duration > 0.0 {
+                eval_ctx.duration
+            } else {
+                scene.effective_duration().unwrap_or(0.0)
+            };
+            let progress = if duration > 0.0 {
+                (eval_ctx.time / duration).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let local_time = if eval_ctx.current_node_id.is_some() {
+                eval_ctx.local_time
+            } else {
+                eval_ctx.time
+            };
+
+            {
+                let mut b = session.bridge.borrow_mut();
+                b.scene = scene.clone();
+                b.detached_nodes.clear();
+                b.eval_ctx = eval_ctx.clone();
+                b.mutations_enabled = false; // Read-only untuk ekspresi inline ${...}
+                b.overrides.clear();
+                b.logs.clear();
+                b.mutations_applied = 0;
+                b.created_nodes_count = 0;
+            }
+
+            let scene_obj = build_scene_root_object(&mut session.ctx)
+                .map_err(|e| format!("Build scene object error: {e}"))?;
+            let inputs_obj = build_inputs_object(&mut session.ctx)
+                .map_err(|e| format!("Build inputs object error: {e}"))?;
+            let node_val = if let Some(ref nid) = eval_ctx.current_node_id {
+                if let Ok(uuid) = Uuid::parse_str(nid) {
+                    JsValue::from(build_node_proxy(uuid, &mut session.ctx))
+                } else {
+                    JsValue::null()
+                }
+            } else {
+                JsValue::from(build_node_proxy(scene.root.id, &mut session.ctx))
+            };
+
+            let args = [
+                JsValue::from(scene_obj),
+                node_val,
+                JsValue::from(inputs_obj),
+                JsValue::from(eval_ctx.time),
+                JsValue::from(local_time),
+                JsValue::from(duration),
+                JsValue::from(progress),
+                JsValue::from(f64::from(eval_ctx.fps.max(1))),
+            ];
+
+            let ret = func
+                .call(&JsValue::undefined(), &args, &mut session.ctx)
+                .map_err(|e| format!("Eval expr error: {e}"))?;
+            if ret.is_undefined() {
+                return Ok(None);
+            }
+            let json_val = js_to_json(&ret, &mut session.ctx)
+                .map_err(|e| format!("Convert expr result error: {e}"))?;
+            Ok(Some(json_val))
+        })
     }
 }
 
-/// Evaluasi skrip ECMAScript standalone terhadap `inputs` dan kembalikan output + override global.
+/// Evaluasi satu ekspresi ECMAScript ringan dengan peta `inputs` (juga diekspos sebagai variabel langsung).
+pub fn eval_expr(expr: &str, inputs: &HashMap<String, Value>) -> Result<Value, String> {
+    with_session(ScriptLimits::default(), |session| {
+        let mut keys: Vec<&String> = inputs.keys().collect();
+        keys.sort();
+        let params: Vec<String> = keys
+            .iter()
+            .filter(|k| {
+                !k.is_empty()
+                    && k.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+            })
+            .map(|k| (*k).clone())
+            .collect();
+
+        let wrapped = if params.is_empty() {
+            format!("(function(inputs) {{ return ({expr}); }})")
+        } else {
+            format!(
+                "(function(inputs, {}) {{ return ({expr}); }})",
+                params.join(", ")
+            )
+        };
+
+        let val = session
+            .ctx
+            .eval(Source::from_bytes(wrapped.as_bytes()))
+            .map_err(|e| format!("Compile expr error: {e}"))?;
+        let obj = val
+            .as_object()
+            .ok_or_else(|| "Compiled expr bukan fungsi".to_string())?;
+        let func = JsFunction::from_object(obj.clone())
+            .ok_or_else(|| "Compiled expr gagal dikonversi ke JsFunction".to_string())?;
+
+        let inputs_map: serde_json::Map<String, Value> = inputs
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let mut args = Vec::with_capacity(1 + params.len());
+        args.push(
+            json_to_js(&Value::Object(inputs_map), &mut session.ctx)
+                .map_err(|e| e.to_string())?,
+        );
+        for p in &params {
+            let v = inputs.get(p).unwrap_or(&Value::Null);
+            args.push(json_to_js(v, &mut session.ctx).map_err(|e| e.to_string())?);
+        }
+
+        let res = func
+            .call(&JsValue::undefined(), &args, &mut session.ctx)
+            .map_err(|e| format!("Eval expr error: {e}"))?;
+        js_to_json(&res, &mut session.ctx).map_err(|e| format!("Convert expr error: {e}"))
+    })
+}
+
+/// Evaluasi skrip mandiri dengan `Scene` kosong dan peta `inputs`.
 pub fn eval_script(
     source: &str,
     inputs: &HashMap<String, Value>,
 ) -> Result<ScriptRuntimeOutput, String> {
-    let mut scene = Scene::new("ScriptScratch", 1080, 1920, 30);
+    let rt = BoaScriptRuntime::new();
+    let mut scene = Scene::new("ScriptSandbox", 1920, 1080, 30);
     let ctx = ScriptEvalContext {
         time: 0.0,
-        duration: 0.0,
-        scene_width: 1080,
-        scene_height: 1920,
+        duration: 10.0,
+        scene_width: 1920,
+        scene_height: 1080,
         fps: 30,
         inputs: inputs.clone(),
         assets: Vec::new(),
+        current_node_id: None,
+        local_time: 0.0,
     };
-    let rt = BoaScriptRuntime::new();
-    let (out, _) = rt.execute_phase(source, &mut scene, &ctx, true)?;
-    Ok(out)
+    rt.run_eval(source, &mut scene, &ctx)
 }
 
-/// Evaluasi ekspresi tunggal ECMAScript dan kembalikan nilainya sebagai `serde_json::Value`.
-pub fn eval_expr(expr: &str, inputs: &HashMap<String, Value>) -> Result<Value, String> {
-    let mut scene = Scene::new("ExprScratch", 1080, 1920, 30);
-    let ctx = ScriptEvalContext {
-        time: 0.0,
-        duration: 0.0,
-        scene_width: 1080,
-        scene_height: 1920,
-        fps: 30,
-        inputs: inputs.clone(),
-        assets: Vec::new(),
-    };
-    let rt = BoaScriptRuntime::new();
-    let (_, val) = rt.execute_phase(expr, &mut scene, &ctx, true)?;
-    Ok(val)
+/// Menghapus cache kompilasi pada thread saat ini (opsional untuk pengujian).
+pub fn clear_thread_script_cache() {
+    THREAD_SESSION.with(|cell| {
+        if let Some(session) = cell.borrow_mut().as_mut() {
+            let fresh = ObjectInitializer::new(&mut session.ctx).build();
+            let _ = session.ctx.global_object().set(
+                js_string!(FN_CACHE_GLOBAL),
+                fresh,
+                false,
+                &mut session.ctx,
+            );
+            session.cache_len = 0;
+        }
+    });
 }

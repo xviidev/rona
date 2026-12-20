@@ -103,27 +103,93 @@ pub(super) fn format_input_value(val: &Value) -> String {
     }
 }
 
-/// Menginterpolasi placeholder template `{{key}}`, `{{upper(key)}}`, `{{lower(key)}}`,
-/// `{{title(key)}}`, `{{trim(key)}}` dari peta `inputs`.
+/// Mencari indeks penutup `}` yang seimbang untuk ekspresi `${...}` (melewati string literal & `{}` bersarang).
+fn find_balanced_brace_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 1usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' | b'`' => quote = Some(b),
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Menginterpolasi placeholder template murni JS `${key}`, `${inputs.key}`, `${upper(key)}`,
+/// `${lower(key)}`, `${title(key)}`, `${trim(key)}` dari peta `inputs` (mendukung escape `\${`).
 pub fn interpolate_template(text: &str, inputs: &HashMap<String, Value>) -> String {
-    if !text.contains("{{") {
+    interpolate_template_with_runtime(text, inputs, None, None, None)
+}
+
+/// Menginterpolasi `${...}` dengan fast-path Rust di `template.rs`, lalu fallback read-only ke
+/// `ScriptRuntime::eval_text_expr` jika berisi ekspresi JS kompleks (mis. `${Math.round(inputs.harga * 0.8)}`).
+pub fn interpolate_template_with_runtime(
+    text: &str,
+    inputs: &HashMap<String, Value>,
+    scene: Option<&Scene>,
+    script_runtime: Option<&dyn ScriptRuntime>,
+    eval_ctx: Option<&ScriptEvalContext>,
+) -> String {
+    if !text.contains("${") {
         return text.to_string();
     }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(start) = rest.find("{{") {
+    while let Some(start) = rest.find("${") {
+        // Cek escape `\${`
+        if start > 0 && rest.as_bytes()[start - 1] == b'\\' {
+            out.push_str(&rest[..start - 1]);
+            out.push_str("${");
+            rest = &rest[start + 2..];
+            continue;
+        }
         out.push_str(&rest[..start]);
         let after = &rest[start + 2..];
-        if let Some(end) = after.find("}}") {
+        if let Some(end) = find_balanced_brace_end(after) {
             let expr = &after[..end];
+            // 1. Fast-path murni Rust (nol overhead JS VM)
             if let Some(val) = template::eval_template_expr(expr, inputs) {
                 out.push_str(&val);
+            } else if let (Some(rt), Some(sc), Some(ectx)) = (script_runtime, scene, eval_ctx) {
+                // 2. Fallback ekspresi JS read-only via ScriptRuntime
+                match rt.eval_text_expr(expr, sc, ectx) {
+                    Ok(Some(v)) => out.push_str(&format_input_value(&v)),
+                    _ => {
+                        out.push_str("${");
+                        out.push_str(expr);
+                        out.push('}');
+                    }
+                }
             } else {
-                out.push_str("{{");
+                out.push_str("${");
                 out.push_str(expr);
-                out.push_str("}}");
+                out.push('}');
             }
-            rest = &after[end + 2..];
+            rest = &after[end + 1..];
         } else {
             out.push_str(&rest[start..]);
             rest = "";
@@ -162,6 +228,8 @@ pub fn evaluate_scene(scene: &Scene, time: f64, ctx: &EvalContext<'_>) -> Render
                 fps: working.fps,
                 inputs: merged_inputs.clone(),
                 assets: ctx.assets.to_vec(),
+                current_node_id: None,
+                local_time: time,
             };
             run_scripts_recursive(&mut working, runtime, &sctx, &mut merged_inputs);
             owned_scene = working;
@@ -192,13 +260,28 @@ pub fn evaluate_scene(scene: &Scene, time: f64, ctx: &EvalContext<'_>) -> Render
     let mut mask_hidden: HashSet<Uuid> = HashSet::new();
     collect_hidden_mask_ids(&active_scene.root, &mut mask_hidden);
 
+    let text_script_ctx = ctx.script_runtime.map(|_| ScriptEvalContext {
+        time,
+        duration: active_scene.effective_duration().unwrap_or(10.0),
+        scene_width: active_scene.width,
+        scene_height: active_scene.height,
+        fps: active_scene.fps,
+        inputs: merged_inputs.clone(),
+        assets: ctx.assets.to_vec(),
+        current_node_id: None,
+        local_time: time,
+    });
+
     eval_node(
+        active_scene,
         &active_scene.root,
         &active_scene.root,
         &root_ctx,
         time,
         &merged_inputs,
         ctx.text_measurer,
+        ctx.script_runtime,
+        text_script_ctx.as_ref(),
         &mut items,
         &mut audio_items,
         None,

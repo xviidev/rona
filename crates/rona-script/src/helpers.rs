@@ -712,6 +712,77 @@ fn math_binary(
     Ok(JsValue::from(op(num_arg(args, 0, ctx)?, num_arg(args, 1, ctx)?)))
 }
 
+
+fn hash_u64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e3779b97f4a7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+    x ^ (x >> 31)
+}
+
+fn rand_01(seed: i64) -> f64 {
+    let h = hash_u64(seed as u64);
+    (h >> 11) as f64 / ((1u64 << 53) as f64)
+}
+
+fn fn_rand(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let seed = if let Some(a) = args.first() {
+        if let Some(s) = a.as_string() {
+            let mut h: u64 = 0xcbf29ce484222325;
+            for b in s.to_std_string_escaped().as_bytes() {
+                h ^= u64::from(*b);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            h as i64
+        } else {
+            a.to_number(ctx).unwrap_or(0.0).to_bits() as i64
+        }
+    } else {
+        0
+    };
+    Ok(JsValue::from(rand_01(seed)))
+}
+
+fn value_noise_1d(x: f64) -> f64 {
+    let i = x.floor() as i64;
+    let f = x - x.floor();
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = rand_01(i) * 2.0 - 1.0;
+    let b = rand_01(i.wrapping_add(1)) * 2.0 - 1.0;
+    a + (b - a) * u
+}
+
+fn value_noise_2d(x: f64, y: f64) -> f64 {
+    let ix = x.floor() as i64;
+    let iy = y.floor() as i64;
+    let fx = x - x.floor();
+    let fy = y - y.floor();
+    let ux = fx * fx * (3.0 - 2.0 * fx);
+    let uy = fy * fy * (3.0 - 2.0 * fy);
+    let h2 = |px: i64, py: i64| -> f64 {
+        let k = (px as u64).wrapping_mul(374761393).wrapping_add((py as u64).wrapping_mul(668265263));
+        rand_01(k as i64) * 2.0 - 1.0
+    };
+    let a = h2(ix, iy);
+    let b = h2(ix + 1, iy);
+    let c = h2(ix, iy + 1);
+    let d = h2(ix + 1, iy + 1);
+    let ab = a + (b - a) * ux;
+    let cd = c + (d - c) * ux;
+    ab + (cd - ab) * uy
+}
+
+fn fn_noise(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let x = num_arg(args, 0, ctx)?;
+    let out = if args.len() >= 2 && !args[1].is_undefined() {
+        let y = num_arg(args, 1, ctx)?;
+        value_noise_2d(x, y)
+    } else {
+        value_noise_1d(x)
+    };
+    Ok(JsValue::from(out))
+}
+
 pub(crate) fn register_helpers(ctx: &mut Context) -> JsResult<()> {
     ctx.register_global_property(
         js_string!("pi"),
@@ -792,6 +863,75 @@ pub(crate) fn register_helpers(ctx: &mut Context) -> JsResult<()> {
 
     for (name, func, len) in extra_fns {
         ctx.register_global_builtin_callable(js_string!(name), len, func)?;
+    }
+
+    // Helper deterministik untuk animasi & procedural generation
+    ctx.register_global_builtin_callable(
+        js_string!("rand"),
+        1,
+        NativeFunction::from_fn_ptr(fn_rand),
+    )?;
+    ctx.register_global_builtin_callable(
+        js_string!("noise"),
+        2,
+        NativeFunction::from_fn_ptr(fn_noise),
+    )?;
+
+    // Pasang properti easing cepat pada fungsi global `ease` (`ease.outCubic`, `ease.outBack`, dll.)
+    if let Ok(ease_val) = ctx.global_object().get(js_string!("ease"), ctx) {
+        if let Some(ease_obj) = ease_val.as_object() {
+            let attach = |obj: &boa_engine::JsObject,
+                          name: &str,
+                          f: fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
+                          ctx: &mut Context|
+             -> JsResult<()> {
+                let func = boa_engine::object::FunctionObjectBuilder::new(
+                    ctx.realm(),
+                    NativeFunction::from_fn_ptr(f),
+                )
+                .name(js_string!(name))
+                .length(1)
+                .build();
+                obj.set(js_string!(name), func, false, ctx)?;
+                Ok(())
+            };
+            attach(&ease_obj, "linear", |_, a, c| {
+                let t = num_arg(a, 0, c)?.clamp(0.0, 1.0);
+                Ok(JsValue::from(t))
+            }, ctx)?;
+            attach(&ease_obj, "inQuad", |_, a, c| {
+                let t = num_arg(a, 0, c)?.clamp(0.0, 1.0);
+                Ok(JsValue::from(t * t))
+            }, ctx)?;
+            attach(&ease_obj, "outQuad", |_, a, c| {
+                let t = num_arg(a, 0, c)?.clamp(0.0, 1.0);
+                Ok(JsValue::from(1.0 - (1.0 - t) * (1.0 - t)))
+            }, ctx)?;
+            attach(&ease_obj, "inOutQuad", |_, a, c| {
+                let t = num_arg(a, 0, c)?.clamp(0.0, 1.0);
+                let v = if t < 0.5 { 2.0 * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(2) / 2.0 };
+                Ok(JsValue::from(v))
+            }, ctx)?;
+            attach(&ease_obj, "inCubic", |_, a, c| {
+                let t = num_arg(a, 0, c)?.clamp(0.0, 1.0);
+                Ok(JsValue::from(t * t * t))
+            }, ctx)?;
+            attach(&ease_obj, "outCubic", |_, a, c| {
+                let t = num_arg(a, 0, c)?.clamp(0.0, 1.0);
+                Ok(JsValue::from(1.0 - (1.0 - t).powi(3)))
+            }, ctx)?;
+            attach(&ease_obj, "inOutCubic", |_, a, c| {
+                let t = num_arg(a, 0, c)?.clamp(0.0, 1.0);
+                let v = if t < 0.5 { 4.0 * t * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0 };
+                Ok(JsValue::from(v))
+            }, ctx)?;
+            attach(&ease_obj, "outBack", |_, a, c| {
+                let t = num_arg(a, 0, c)?.clamp(0.0, 1.0);
+                let c1 = 1.70158_f64;
+                let c3 = c1 + 1.0;
+                Ok(JsValue::from(1.0 + c3 * (t - 1.0).powi(3) + c1 * (t - 1.0).powi(2)))
+            }, ctx)?;
+        }
     }
 
     Ok(())

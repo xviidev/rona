@@ -11,6 +11,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { ColorPickerRow } from "@/components/ui/color-picker";
 import type { StudioState } from "@/lib/rona-types";
 
 interface SceneSettingsDialogProps {
@@ -112,18 +113,11 @@ export function SceneSettingsDialog({
             </label>
           </div>
 
-          <label className="flex items-center justify-between">
-            <span className="text-[11px] text-zinc-400">Background</span>
-            <div className="flex items-center gap-1.5">
-              <span className="mono text-[10px] text-zinc-400">{bgHex.toUpperCase()}</span>
-              <input
-                type="color"
-                value={bgHex}
-                onChange={(e) => setBgHex(e.target.value)}
-                className="h-6 w-10 cursor-pointer rounded border border-zinc-700 bg-zinc-900"
-              />
-            </div>
-          </label>
+          <ColorPickerRow
+            label="Background"
+            value={bgHex}
+            onChange={(hex) => setBgHex(hex)}
+          />
         </div>
 
         <DialogFooter>

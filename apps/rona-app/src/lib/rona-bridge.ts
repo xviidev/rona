@@ -1,6 +1,6 @@
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type { AppSettings, BrandKit, ExportProgress, GizmoConfig,
-  InteractionConfig, ImageExportOptions, StudioState, VideoExportOptions, ViewportBackendInfo, ViewportInput } from "./rona-types";
+  InteractionConfig, ImageExportOptions, ScriptCatalog, ScriptValidationResult, StudioState, VideoExportOptions, ViewportBackendInfo, ViewportInput } from "./rona-types";
 
 interface TauriGlobal {
   core?: {
@@ -32,6 +32,57 @@ function invoke<T = unknown>(cmd: string, args?: Record<string, unknown>): Promi
   }
   return t.core.invoke<T>(cmd, args);
 }
+
+
+const FALLBACK_SCRIPT_CATALOG: ScriptCatalog = {
+  engine: "boa-ecmascript-scene-dom-v1",
+  globals: [
+    { name: "scene", kind: "namespace", detail: "SceneRoot", doc: "Root DOM Tree aktif." },
+    { name: "node", kind: "variable", detail: "SceneNode", doc: "Node pemilik skrip." },
+    { name: "inputs", kind: "variable", detail: "Record<string, any>", doc: "Nilai input scene." },
+    { name: "t", kind: "variable", detail: "number", doc: "Waktu global (detik)." },
+    { name: "localTime", kind: "variable", detail: "number", doc: "Waktu lokal node (detik)." },
+    { name: "duration", kind: "variable", detail: "number", doc: "Durasi scene (detik)." },
+    { name: "progress", kind: "variable", detail: "number", doc: "Rasio t / duration (0..1)." },
+    { name: "fps", kind: "variable", detail: "number", doc: "Frame rate scene." },
+    { name: "ease", kind: "namespace", detail: "Easing", doc: "Fungsi easing bawaan." },
+  ],
+  scene_members: [
+    { name: "querySelector", kind: "method", detail: "(selector: string) => SceneNode | null", doc: "Cari node pertama berdasarkan selector.", insert_text: 'querySelector("#")' },
+    { name: "querySelectorAll", kind: "method", detail: "(selector: string) => SceneNode[]", doc: "Cari semua node cocok selector.", insert_text: 'querySelectorAll(".")' },
+    { name: "createNode", kind: "method", detail: "(type: string, opts?) => SceneNode", doc: "Buat node baru.", insert_text: 'createNode("text", { name: "" })' },
+    { name: "defineInputs", kind: "method", detail: "(schema) => Record<string, any>", doc: "Deklarasi input UI.", insert_text: "defineInputs({\n  \n})" },
+    { name: "inputs", kind: "namespace", detail: "InputBuilders", doc: "Helper input deklaratif." },
+  ],
+  node_members: [
+    { name: "x", kind: "property", detail: "number", doc: "Posisi X (px)." },
+    { name: "y", kind: "property", detail: "number", doc: "Posisi Y (px)." },
+    { name: "width", kind: "property", detail: "number", doc: "Lebar node (px)." },
+    { name: "height", kind: "property", detail: "number", doc: "Tinggi node (px)." },
+    { name: "opacity", kind: "property", detail: "number", doc: "Opasitas 0..1." },
+    { name: "text", kind: "property", detail: "string", doc: "Isi teks node." },
+    { name: "transform", kind: "property", detail: "TransformProxy", doc: "Properti transformasi." },
+    { name: "style", kind: "property", detail: "StyleProxy", doc: "Properti gaya visual." },
+    { name: "append", kind: "method", detail: "(child) => SceneNode", doc: "Tambahkan child node." },
+  ],
+  inputs_members: [
+    { name: "text", kind: "method", detail: "(key, defaultVal) => string", doc: "Input teks." },
+    { name: "number", kind: "method", detail: "(key, defaultVal, opts?) => number", doc: "Input angka." },
+    { name: "color", kind: "method", detail: "(key, defaultHex) => string", doc: "Input warna." },
+    { name: "boolean", kind: "method", detail: "(key, defaultVal) => boolean", doc: "Input boolean." },
+  ],
+  ease_members: [
+    { name: "linear", kind: "method", detail: "(t: number) => number", doc: "Linear easing." },
+    { name: "outCubic", kind: "method", detail: "(t: number) => number", doc: "Ease-out cubic." },
+    { name: "inOutCubic", kind: "method", detail: "(t: number) => number", doc: "Ease-in-out cubic." },
+  ],
+  sub_members: {},
+  node_types: ["group", "text", "rect", "ellipse", "polygon", "star", "image", "video", "audio", "effect"],
+  effects: [],
+  transitions: [],
+};
+
+let cachedScriptCatalogPromise: Promise<ScriptCatalog> | null = null;
 
 export const ronaBridge = {
   isAvailable(): boolean {
@@ -203,6 +254,23 @@ export const ronaBridge = {
   listSystemFonts: () => invoke<string[]>("list_system_fonts"),
   registerFontBytes: (bytes: number[]) =>
     invoke<void>("register_font_bytes", { bytes }),
+  getScriptCatalog(forceRefresh = false): Promise<ScriptCatalog> {
+    if (!this.isAvailable()) {
+      return Promise.resolve(FALLBACK_SCRIPT_CATALOG);
+    }
+    if (!cachedScriptCatalogPromise || forceRefresh) {
+      cachedScriptCatalogPromise = invoke<ScriptCatalog>("get_script_catalog").catch(
+        () => FALLBACK_SCRIPT_CATALOG
+      );
+    }
+    return cachedScriptCatalogPromise;
+  },
+  validateScript(source: string): Promise<ScriptValidationResult> {
+    if (!this.isAvailable()) {
+      return Promise.resolve({ ok: true });
+    }
+    return invoke<ScriptValidationResult>("validate_script", { source });
+  },
   pumpAudio: () => invoke<number>("pump_audio"),
   onExportProgress(handler: (progress: ExportProgress) => void): () => void {
     const listen = getTauri()?.event?.listen;

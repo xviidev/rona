@@ -654,26 +654,431 @@ fn snap_resize_snaps_edges_and_equal_dimensions() {
 }
 
 #[test]
-fn camera_scrollbars_and_scroll_to_norm_roundtrip() {
-    let mut cam = Camera2D::new(800, 600);
-    let content = Rect2D::from_size(1920.0, 1080.0);
+fn scale_tool_k_scales_bounds_text_stroke_corners_and_shadow() {
+    let mut scene = Scene::new("ScaleToolK", 1000, 1000, 30);
+    let mut card = make_box_node("Card", 100.0, 100.0, 200.0, 100.0);
+    card.style.strokes.push(rona_core::StrokeSpec {
+        width: 4.0,
+        ..Default::default()
+    });
+    card.style.corners = rona_core::CornerSpec::all(12.0);
+    card.style.shadows.push(rona_core::ShadowSpec {
+        offset: Vec2::new(2.0, 6.0),
+        blur: 10.0,
+        spread: 2.0,
+        ..Default::default()
+    });
+    let card_id = card.id;
+    scene.root.children.push(card);
 
-    // Fit scene -> seluruh scene masuk viewport -> scrollbar tidak perlu tampil
-    cam.fit_scene(1920, 1080, 32.0);
-    let sb_fit = cam.compute_scrollbars(content);
-    assert!(!sb_fit.x.visible);
-    assert!(!sb_fit.y.visible);
+    let mut session = ViewportSession::new(scene, 1000, 1000);
+    session.camera.pan = Vec2::ZERO;
+    session.camera.zoom = 1.0;
+    session.apply_input(ViewportInput::SelectNodes { ids: vec![card_id] });
 
-    // Zoom 100% -> 1920x1080 lebih besar dari 800x600 -> kedua scrollbar tampil
-    cam.set_zoom_centered(1.0);
-    let sb_100 = cam.compute_scrollbars(content);
-    assert!(sb_100.x.visible);
-    assert!(sb_100.y.visible);
-    assert!(sb_100.x.thumb_size > 0.08 && sb_100.x.thumb_size < 1.0);
+    let east = session
+        .overlay()
+        .handles
+        .iter()
+        .find(|h| h.kind == crate::GizmoHandleKind::East)
+        .expect("East handle")
+        .screen_pos;
 
-    // Scroll ke ujung kanan (norm_x = 1.0) -> thumb_start + thumb_size ~= 1.0
-    cam.scroll_to_norm(content, Some(1.0), Some(0.0));
-    let sb_end = cam.compute_scrollbars(content);
-    assert!(((sb_end.x.thumb_start + sb_end.x.thumb_size) - 1.0).abs() < 1e-2);
-    assert!(sb_end.y.thumb_start.abs() < 1e-2);
+    // Drag East handle by +100px (1.5x) in Scale Mode (K)
+    let mods = Modifiers {
+        scale_mode: true,
+        bypass_snap: true,
+        ..Default::default()
+    };
+    session.apply_input(ViewportInput::PointerDown {
+        pos: east,
+        pan: false,
+        modifiers: mods,
+    });
+    session.apply_input(ViewportInput::PointerMove {
+        pos: Vec2::new(east.x + 100.0, east.y),
+        modifiers: mods,
+    });
+    session.apply_input(ViewportInput::PointerUp {
+        pos: Vec2::new(east.x + 100.0, east.y),
+        modifiers: mods,
+    });
+
+    let updated = session.scene.root.children.iter().find(|n| n.id == card_id).unwrap();
+    let w = updated.frame.width.value.resolve_or(1000.0, 0.0);
+    let h = updated.frame.height.value.resolve_or(1000.0, 0.0);
+    assert!((w - 300.0).abs() < 1.5, "expected width ~300, got {w}");
+    assert!((h - 150.0).abs() < 1.5, "expected height ~150 (proportional in K mode), got {h}");
+    assert!(
+        (updated.style.strokes[0].width - 6.0).abs() < 0.25,
+        "expected stroke width ~6.0, got {}",
+        updated.style.strokes[0].width
+    );
+    assert!(
+        (updated.style.corners.radius[0] - 18.0).abs() < 0.5,
+        "expected corner radius ~18.0, got {}",
+        updated.style.corners.radius[0]
+    );
+    assert!(
+        (updated.style.shadows[0].blur - 15.0).abs() < 0.5,
+        "expected shadow blur ~15.0, got {}",
+        updated.style.shadows[0].blur
+    );
+}
+
+#[test]
+fn text_corner_resize_is_monotonic_and_never_flickers() {
+    let mut scene = Scene::new("TextCornerStable", 1000, 1000, 30);
+    let mut txt = Node::new("Title", rona_core::Content::Text(rona_core::TextDoc::plain("EVETRY STUDIO")));
+    if let rona_core::Content::Text(ref mut doc) = txt.content {
+        doc.font_size = 48.0;
+    }
+    txt.frame = Frame::at(100.0, 100.0);
+    let txt_id = txt.id;
+    scene.root = scene.root.with_child(txt);
+
+    let mut session = ViewportSession::new(scene, 1000, 1000);
+    session.camera.zoom = 1.0;
+    session.camera.pan = Vec2::ZERO;
+    session.apply_input(ViewportInput::SelectNodes { ids: vec![txt_id] });
+
+    let se = session
+        .overlay()
+        .handles
+        .iter()
+        .find(|h| h.kind == crate::GizmoHandleKind::SouthEast)
+        .expect("SE handle")
+        .screen_pos;
+
+    let mods = Modifiers { bypass_snap: true, ..Default::default() };
+    session.apply_input(ViewportInput::PointerDown { pos: se, pan: false, modifiers: mods });
+
+    // Tarik keluar non-uniform (X naik cepat, Y naik lambat) dalam 6 langkah;
+    // sebelum perbaikan ini memicu osilasi font_size naik-turun tiap frame.
+    let mut prev_fs = 48.0_f32;
+    for step in 1..=6 {
+        let pos = Vec2::new(se.x + step as f32 * 25.0, se.y + step as f32 * 3.0);
+        session.apply_input(ViewportInput::PointerMove { pos, modifiers: mods });
+        let node = session.scene.root.children.iter().find(|n| n.id == txt_id).unwrap();
+        let fs = match &node.content {
+            rona_core::Content::Text(doc) => doc.font_size,
+            _ => panic!("expected text"),
+        };
+        assert!(
+            fs >= prev_fs - 1e-4,
+            "font_size berkedip/menyusut di step {step}: prev={prev_fs}, now={fs}"
+        );
+        prev_fs = fs;
+    }
+    assert!(prev_fs > 55.0, "expected font_size to grow significantly, got {prev_fs}");
+}
+
+#[test]
+fn rotation_with_offcenter_anchor_snaps_to_special_degrees_and_guides_through_pivot() {
+    let mut scene = Scene::new("OffcenterRotate", 1000, 1000, 30);
+    let mut rect = Node::new("Box", Content::Shape(ShapeGeometry::Rect))
+        .with_frame(Frame::rect(300.0, 300.0, 200.0, 100.0));
+    // Anchor di sudut kiri-atas (0, 0), rotasi awal 12° (bukan 0°)
+    rect.transform.anchor = Vec2::new(0.0, 0.0);
+    rect.transform.rotation = 12.0;
+    let rect_id = rect.id;
+    scene.root = scene.root.with_child(rect);
+
+    let mut session = ViewportSession::new(scene, 1000, 1000);
+    session.camera.zoom = 1.0;
+    session.camera.pan = Vec2::ZERO;
+    session.apply_input(ViewportInput::SelectNodes { ids: vec![rect_id] });
+
+    let ov0 = session.overlay();
+    let rot_handle = ov0
+        .handles
+        .iter()
+        .find(|h| h.kind == crate::GizmoHandleKind::Rotate)
+        .expect("Rotate handle")
+        .screen_pos;
+    let pivot_pos = ov0
+        .handles
+        .iter()
+        .find(|h| h.kind == crate::GizmoHandleKind::Pivot)
+        .expect("Pivot handle")
+        .screen_pos;
+
+    let mods = Modifiers::default();
+    session.apply_input(ViewportInput::PointerDown { pos: rot_handle, pan: false, modifiers: mods });
+
+    // Putar handle searah jarum jam sebesar +77° sekitar pivot (12° + 77° = 89° -> harus snap ke 90.0°!)
+    let dx0 = rot_handle.x - pivot_pos.x;
+    let dy0 = rot_handle.y - pivot_pos.y;
+    let (sin_d, cos_d) = 77.0_f32.to_radians().sin_cos();
+    let target_pos = Vec2::new(
+        pivot_pos.x + dx0 * cos_d - dy0 * sin_d,
+        pivot_pos.y + dx0 * sin_d + dy0 * cos_d,
+    );
+    session.apply_input(ViewportInput::PointerMove { pos: target_pos, modifiers: mods });
+
+    let node = session.scene.root.children.iter().find(|n| n.id == rect_id).unwrap();
+    assert!(
+        (node.transform.rotation - 90.0).abs() < 0.01,
+        "Expected absolute snap to 90.0°, got {}",
+        node.transform.rotation
+    );
+
+    let ov1 = session.overlay();
+    let guide = ov1
+        .guides
+        .iter()
+        .find(|g| g.kind == crate::GuideKind::AngleSnap)
+        .expect("Expected AngleSnap guide line when snapped to 90°");
+    // Pada sudut 90°, garis petunjuk vertikal harus melewati X = pivot_pos.x!
+    assert!(
+        (guide.from.x - pivot_pos.x).abs() < 1.5 && (guide.to.x - pivot_pos.x).abs() < 1.5,
+        "AngleSnap guide harus melewati pivot ({}, {}), got from=({}, {}) to=({}, {})",
+        pivot_pos.x,
+        pivot_pos.y,
+        guide.from.x,
+        guide.from.y,
+        guide.to.x,
+        guide.to.y
+    );
+}
+
+#[test]
+fn pivot_drag_requires_modifier_key_by_default() {
+    let mut scene = Scene::new("PivotGuard", 1000, 1000, 30);
+    let rect = Node::new("Box", Content::Shape(ShapeGeometry::Rect))
+        .with_frame(Frame::rect(200.0, 200.0, 200.0, 100.0));
+    let rect_id = rect.id;
+    scene.root = scene.root.with_child(rect);
+
+    let mut session = ViewportSession::new(scene, 1000, 1000);
+    session.camera.zoom = 1.0;
+    session.camera.pan = Vec2::ZERO;
+    session.apply_input(ViewportInput::SelectNodes { ids: vec![rect_id] });
+
+    let pivot = session
+        .overlay()
+        .handles
+        .iter()
+        .find(|h| h.kind == crate::GizmoHandleKind::Pivot)
+        .expect("Pivot handle")
+        .screen_pos;
+
+    // 1. Klik & seret tepat di titik pivot TANPA edit_pivot -> harus menggeser objek (Move), bukan anchor!
+    let plain = Modifiers { bypass_snap: true, ..Default::default() };
+    session.apply_input(ViewportInput::PointerDown { pos: pivot, pan: false, modifiers: plain });
+    session.apply_input(ViewportInput::PointerMove { pos: Vec2::new(pivot.x + 40.0, pivot.y), modifiers: plain });
+    session.apply_input(ViewportInput::PointerUp { pos: Vec2::new(pivot.x + 40.0, pivot.y), modifiers: plain });
+
+    let n1 = session.scene.root.children.iter().find(|n| n.id == rect_id).unwrap();
+    assert!((n1.transform.anchor.x - 0.5).abs() < 1e-4, "Anchor tidak boleh bergeser tanpa tombol modifier!");
+
+    // 2. Klik & seret titik pivot DENGAN edit_pivot: true -> anchor harus bergeser!
+    let pivot2 = session
+        .overlay()
+        .handles
+        .iter()
+        .find(|h| h.kind == crate::GizmoHandleKind::Pivot)
+        .expect("Pivot handle")
+        .screen_pos;
+    let with_pivot_key = Modifiers { edit_pivot: true, ..Default::default() };
+    session.apply_input(ViewportInput::PointerDown { pos: pivot2, pan: false, modifiers: with_pivot_key });
+    session.apply_input(ViewportInput::PointerMove { pos: Vec2::new(pivot2.x + 50.0, pivot2.y), modifiers: with_pivot_key });
+    session.apply_input(ViewportInput::PointerUp { pos: Vec2::new(pivot2.x + 50.0, pivot2.y), modifiers: with_pivot_key });
+
+    let n2 = session.scene.root.children.iter().find(|n| n.id == rect_id).unwrap();
+    assert!(
+        (n2.transform.anchor.x - 0.75).abs() < 0.05,
+        "Anchor seharusnya bergeser ke ~0.75 saat edit_pivot ditahan, got {}",
+        n2.transform.anchor.x
+    );
+}
+
+#[test]
+fn rotated_node_resize_pins_opposite_corner_with_offcenter_anchor() {
+    let mut scene = Scene::new("RotatedResizePin", 1000, 1000, 30);
+    let mut rect = Node::new("Box", Content::Shape(ShapeGeometry::Rect))
+        .with_frame(Frame::rect(300.0, 300.0, 200.0, 100.0));
+    rect.transform.rotation = 45.0;
+    rect.transform.anchor = Vec2::new(0.2, 0.8);
+    let rect_id = rect.id;
+    scene.root = scene.root.with_child(rect);
+
+    let mut session = ViewportSession::new(scene, 1000, 1000);
+    session.camera.zoom = 1.0;
+    session.camera.pan = Vec2::ZERO;
+    session.apply_input(ViewportInput::SelectNodes { ids: vec![rect_id] });
+
+    let ov0 = session.overlay();
+    let nw_before = ov0.selection_box.as_ref().unwrap().corners[0];
+    let se_before = ov0.selection_box.as_ref().unwrap().corners[2];
+
+    let mods = Modifiers { bypass_snap: true, ..Default::default() };
+    session.apply_input(ViewportInput::PointerDown { pos: se_before, pan: false, modifiers: mods });
+    session.apply_input(ViewportInput::PointerMove {
+        pos: Vec2::new(se_before.x + 60.0, se_before.y + 40.0),
+        modifiers: mods,
+    });
+    session.apply_input(ViewportInput::PointerUp {
+        pos: Vec2::new(se_before.x + 60.0, se_before.y + 40.0),
+        modifiers: mods,
+    });
+
+    let ov1 = session.overlay();
+    let nw_after = ov1.selection_box.as_ref().unwrap().corners[0];
+    let drift = ((nw_after.x - nw_before.x).powi(2) + (nw_after.y - nw_before.y).powi(2)).sqrt();
+    assert!(
+        drift < 0.5,
+        "Sudut berlawanan (NW) bergeser saat resize objek terotasi + anchor off-center! drift={drift:.3}px"
+    );
+}
+
+#[test]
+fn pivot_drag_on_rotated_node_keeps_visual_position_fixed() {
+    let mut scene = Scene::new("RotatedPivotDrag", 1000, 1000, 30);
+    let mut rect = Node::new("Box", Content::Shape(ShapeGeometry::Rect))
+        .with_frame(Frame::rect(300.0, 300.0, 200.0, 100.0));
+    rect.transform.rotation = 90.0;
+    let rect_id = rect.id;
+    scene.root = scene.root.with_child(rect);
+
+    let mut session = ViewportSession::new(scene, 1000, 1000);
+    session.camera.zoom = 1.0;
+    session.camera.pan = Vec2::ZERO;
+    session.apply_input(ViewportInput::SelectNodes { ids: vec![rect_id] });
+
+    let ov0 = session.overlay();
+    let corners_before = ov0.selection_box.as_ref().unwrap().corners;
+    let pivot0 = ov0
+        .handles
+        .iter()
+        .find(|h| h.kind == crate::GizmoHandleKind::Pivot)
+        .unwrap()
+        .screen_pos;
+
+    let mods = Modifiers { edit_pivot: true, ..Default::default() };
+    session.apply_input(ViewportInput::PointerDown { pos: pivot0, pan: false, modifiers: mods });
+    session.apply_input(ViewportInput::PointerMove {
+        pos: Vec2::new(pivot0.x + 25.0, pivot0.y + 40.0),
+        modifiers: mods,
+    });
+    session.apply_input(ViewportInput::PointerUp {
+        pos: Vec2::new(pivot0.x + 25.0, pivot0.y + 40.0),
+        modifiers: mods,
+    });
+
+    let ov1 = session.overlay();
+    let corners_after = ov1.selection_box.as_ref().unwrap().corners;
+    for i in 0..4 {
+        let d = ((corners_after[i].x - corners_before[i].x).powi(2)
+            + (corners_after[i].y - corners_before[i].y).powi(2))
+        .sqrt();
+        assert!(
+            d < 0.5,
+            "Sudut #{i} meloncat {d:.3}px saat anchor digeser pada objek terotasi 90°!"
+        );
+    }
+}
+
+#[test]
+fn smart_guides_skip_center_to_edge_noise_and_support_3obj_trailing_and_vertical_spacing() {
+    let snap = SnapEngine::new(SnapConfig::default());
+
+    // 1. Center↔Edge tidak boleh menarik magnet (objek B min_x = 300, objek A center = 302 -> tidak boleh snap!)
+    let a = Rect2D::new(252.0, 100.0, 352.0, 180.0); // center_x = 302
+    let b = Rect2D::new(300.0, 300.0, 400.0, 380.0); // min_x = 300, center_x = 350
+    let res_noise = snap.snap_move(a, (1000, 1000), &[b], 1.0, false);
+    assert!(
+        res_noise.guides.is_empty(),
+        "Center↔Edge seharusnya tidak memicu magnet, got {:?}",
+        res_noise.guides
+    );
+
+    // 2. Equal Spacing 3 objek pola ujung kanan: A(100..180), B(210..290) [gap=30], M(322..402) -> snap ke 320!
+    let ra = Rect2D::new(100.0, 200.0, 180.0, 260.0);
+    let rb = Rect2D::new(210.0, 200.0, 290.0, 260.0);
+    let rm = Rect2D::new(322.0, 200.0, 402.0, 260.0);
+    let res_trail = snap.snap_move(rm, (1000, 1000), &[ra, rb], 1.0, false);
+    assert!((res_trail.adjustment.x - (-2.0)).abs() < 1e-3, "expected dx=-2, got {}", res_trail.adjustment.x);
+    let eq_count = res_trail.guides.iter().filter(|g| g.kind == GuideKind::EqualSpacing).count();
+    assert_eq!(eq_count, 2, "Harus menampilkan 2 garis celah equal spacing untuk 3 objek");
+
+    // 3. Equal Spacing Vertikal 3 objek pola ujung bawah: A(y:100..160), B(y:184..244) [gap=24], M(y:270..330) -> snap ke 268!
+    let va = Rect2D::new(200.0, 100.0, 300.0, 160.0);
+    let vb = Rect2D::new(200.0, 184.0, 300.0, 244.0);
+    let vm = Rect2D::new(200.0, 270.0, 300.0, 330.0);
+    let res_v = snap.snap_move(vm, (1000, 1000), &[va, vb], 1.0, false);
+    assert!((res_v.adjustment.y - (-2.0)).abs() < 1e-3, "expected dy=-2, got {}", res_v.adjustment.y);
+    let eq_v_count = res_v.guides.iter().filter(|g| g.kind == GuideKind::EqualSpacing).count();
+    assert_eq!(eq_v_count, 2, "Harus menampilkan 2 garis celah equal spacing vertikal");
+}
+
+#[test]
+fn shrink_past_minimum_clamps_cleanly_without_popping_back_to_original_size() {
+    let mut scene = Scene::new("ShrinkClampTest", 1920, 1080, 30);
+    let mut td = rona_core::TextDoc::plain("Judul Besar");
+    td.font_size = 96.0;
+    let txt = Node::new(
+        "Judul",
+        Content::Text(td),
+    )
+    .with_frame(Frame::rect(400.0, 300.0, 600.0, 140.0));
+    let tid = txt.id;
+    scene.root = scene.root.with_child(txt);
+
+    let mut session = ViewportSession::new(scene, 1280, 720);
+    session.camera.zoom = 1.0;
+    session.camera.pan = Vec2::ZERO;
+    session.apply_input(ViewportInput::SelectNodes { ids: vec![tid] });
+
+    let ov0 = session.overlay();
+    let se = ov0
+        .handles
+        .iter()
+        .find(|h| h.kind == crate::GizmoHandleKind::SouthEast)
+        .expect("SE handle")
+        .screen_pos;
+    let nw = ov0
+        .handles
+        .iter()
+        .find(|h| h.kind == crate::GizmoHandleKind::NorthWest)
+        .expect("NW handle")
+        .screen_pos;
+
+    let mods = Modifiers { bypass_snap: true, ..Default::default() };
+    session.apply_input(ViewportInput::PointerDown { pos: se, pan: false, modifiers: mods });
+
+    // Tarik sudut SE jauh melewati sudut NW (mengecilkan melewati batas 5% dan negatif)
+    let far_past_nw = Vec2::new(nw.x - 180.0, nw.y - 120.0);
+    session.apply_input(ViewportInput::PointerMove { pos: far_past_nw, modifiers: mods });
+
+    let after_min = session.scene.root.children.iter().find(|n| n.id == tid).unwrap();
+    let fs_min = match &after_min.content {
+        Content::Text(td) => td.font_size,
+        _ => panic!("expected text"),
+    };
+    let w_min = match after_min.frame.width.value {
+        Length::Px(w) => w,
+        _ => panic!("expected px width"),
+    };
+    assert!(
+        fs_min <= 12.0,
+        "font_size harus tertahan di batas minimal (~4.8pt), bukan membesar kembali: {fs_min}"
+    );
+    assert!(
+        w_min <= 60.0,
+        "lebar frame harus tertahan di batas minimal, bukan meloncat ke 600px: {w_min}"
+    );
+
+    // Geser ke bawah melewati sisi bawah sementara X masih jauh di kiri NW (sebelumnya memicu flip .abs())
+    let cross_axis = Vec2::new(nw.x - 120.0, se.y + 80.0);
+    session.apply_input(ViewportInput::PointerMove { pos: cross_axis, modifiers: mods });
+    let after_cross = session.scene.root.children.iter().find(|n| n.id == tid).unwrap();
+    let fs_cross = match &after_cross.content {
+        Content::Text(td) => td.font_size,
+        _ => panic!("expected text"),
+    };
+    assert!(
+        fs_cross <= 12.0,
+        "melewati sisi berlawanan di satu sumbu tidak boleh tiba-tiba membesarkan teks: {fs_cross}"
+    );
 }
