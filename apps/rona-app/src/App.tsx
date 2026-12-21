@@ -96,7 +96,7 @@ export default function App() {
   const [state, setState] = useState<StudioState | null>(null);
   const [status, setStatus] = useState("Ready");
   const [nativeGpu, setNativeGpu] = useState(false);
-  const [mode, setMode] = useState<"launcher" | "forma" | "reel">("forma");
+  const [mode, setMode] = useState<"launcher" | "forma" | "reel">("launcher");
   const [sceneOpen, setSceneOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [aiOpen, setAiOpen] = useState(false);
@@ -693,26 +693,9 @@ export default function App() {
             <HugeiconsIcon icon={Home01Icon} size={14} strokeWidth={1.8} />
           </Button>
 
-          <div className="flex rounded-md border border-[#1f1f25] bg-zinc-900 p-0.5 text-[11px]">
-            <button
-              type="button"
-              onClick={() => void switchEditorMode("forma")}
-              className={`cursor-pointer rounded px-2.5 py-0.5 font-medium transition-colors ${
-                mode === "forma" ? "bg-zinc-800 text-zinc-100" : "text-zinc-400 hover:text-zinc-200"
-              }`}
-            >
-              Forma
-            </button>
-            <button
-              type="button"
-              onClick={() => void switchEditorMode("reel")}
-              className={`cursor-pointer rounded px-2.5 py-0.5 font-medium transition-colors ${
-                mode === "reel" ? "bg-zinc-800 text-zinc-100" : "text-zinc-400 hover:text-zinc-200"
-              }`}
-            >
-              Reel
-            </button>
-          </div>
+          <span className="px-1 text-[13px] font-medium tracking-[-0.01em] text-[#fafafa]">
+            {mode === "launcher" ? "Beranda" : mode === "forma" ? "Forma" : "Reel"}
+          </span>
 
           {mode !== "launcher" && (
             <>
@@ -1030,6 +1013,11 @@ export default function App() {
                   }
                   onToggleKeyframe={(id) =>
                     void runAction("Keyframe toggled", () => ronaBridge.toggleKeyframeAtPlayhead(id))
+                  }
+                  onTogglePropKeyframe={(id, prop, value) =>
+                    void runAction("Keyframe properti diubah", () =>
+                      ronaBridge.togglePropKeyframe(id, prop, value)
+                    )
                   }
                   onSeek={(time) => {
                     void handleInput({ type: "seek", time });

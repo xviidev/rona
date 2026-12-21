@@ -44,7 +44,7 @@ const buttonVariants = cva(
 );
 
 export interface ButtonProps
-  extends Omit<AriaButtonProps, "className" | "children">,
+  extends Omit<AriaButtonProps, "className" | "children" | "onClick">,
     VariantProps<typeof buttonVariants> {
   className?: string;
   children?: ReactNode;

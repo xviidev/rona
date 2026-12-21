@@ -778,9 +778,14 @@ impl StudioController {
             let d = geo.to_svg_path(shape_wh.0, shape_wh.1, cr);
             if d.trim().is_empty() { None } else { Some(d) }
         });
+        let abs_start = find_node_abs_start(&self.session.scene.root, id, 0.0).unwrap_or(0.0);
+        let scene_dur = self.session.scene.effective_duration().unwrap_or(6.0);
+        let local_t = (self.session.clock.time - abs_start).max(0.0);
         self.record_undo();
         let node = find_node_mut(&mut self.session.scene.root, id)
             .ok_or_else(|| format!("Node '{node_id}' tidak ditemukan"))?;
+        let node_dur = node.timing.duration.unwrap_or(scene_dur).max(0.05);
+        let clamped_t = local_t.clamp(0.0, node_dur);
 
         if let Some(name) = obj.get("name").and_then(Value::as_str) {
             node.name = name.to_string();
@@ -792,37 +797,69 @@ impl StudioController {
             node.locked = locked;
         }
         if let Some(x) = obj.get("x").and_then(Value::as_f64) {
-            node.frame.x = Length::Px(x as f32);
+            let v = x as f32;
+            node.frame.x = Length::Px(v);
+            upsert_if_keyframed(node, anim_prop::FRAME_X, clamped_t, node_dur, v);
         }
         if let Some(y) = obj.get("y").and_then(Value::as_f64) {
-            node.frame.y = Length::Px(y as f32);
+            let v = y as f32;
+            node.frame.y = Length::Px(v);
+            upsert_if_keyframed(node, anim_prop::FRAME_Y, clamped_t, node_dur, v);
         }
         if let Some(w) = obj.get("w").and_then(Value::as_f64) {
-            node.frame.width = SizeSpec::px((w as f32).max(1.0));
+            let v = (w as f32).max(1.0);
+            node.frame.width = SizeSpec::px(v);
+            upsert_if_keyframed(node, anim_prop::FRAME_WIDTH, clamped_t, node_dur, v);
         }
         if let Some(h) = obj.get("h").and_then(Value::as_f64) {
-            node.frame.height = SizeSpec::px((h as f32).max(1.0));
+            let v = (h as f32).max(1.0);
+            node.frame.height = SizeSpec::px(v);
+            upsert_if_keyframed(node, anim_prop::FRAME_HEIGHT, clamped_t, node_dur, v);
         }
         if let Some(rot) = obj.get("rotation").and_then(Value::as_f64) {
-            node.transform.rotation = rot as f32;
+            let v = rot as f32;
+            node.transform.rotation = v;
+            upsert_if_keyframed(node, anim_prop::TRANSFORM_ROTATION, clamped_t, node_dur, v);
         }
         if let Some(sx) = obj.get("scale_x").and_then(Value::as_f64) {
-            node.transform.scale.x = (sx as f32).clamp(-10.0, 10.0);
+            let v = (sx as f32).clamp(-10.0, 10.0);
+            node.transform.scale.x = v;
+            upsert_if_keyframed(node, anim_prop::TRANSFORM_SCALE_X, clamped_t, node_dur, v);
         }
         if let Some(sy) = obj.get("scale_y").and_then(Value::as_f64) {
-            node.transform.scale.y = (sy as f32).clamp(-10.0, 10.0);
+            let v = (sy as f32).clamp(-10.0, 10.0);
+            node.transform.scale.y = v;
+            upsert_if_keyframed(node, anim_prop::TRANSFORM_SCALE_Y, clamped_t, node_dur, v);
+        }
+        if let Some(skx) = obj.get("skew_x").and_then(Value::as_f64) {
+            let v = (skx as f32).clamp(-60.0, 60.0);
+            node.transform.skew.x = v;
+            upsert_if_keyframed(node, anim_prop::TRANSFORM_SKEW_X, clamped_t, node_dur, v);
+        }
+        if let Some(sky) = obj.get("skew_y").and_then(Value::as_f64) {
+            let v = (sky as f32).clamp(-60.0, 60.0);
+            node.transform.skew.y = v;
+            upsert_if_keyframed(node, anim_prop::TRANSFORM_SKEW_Y, clamped_t, node_dur, v);
         }
         if let Some(ax) = obj.get("anchor_x").and_then(Value::as_f64) {
-            node.transform.anchor.x = (ax as f32).clamp(0.0, 1.0);
+            let v = (ax as f32).clamp(0.0, 1.0);
+            node.transform.anchor.x = v;
+            upsert_if_keyframed(node, anim_prop::TRANSFORM_ANCHOR_X, clamped_t, node_dur, v);
         }
         if let Some(ay) = obj.get("anchor_y").and_then(Value::as_f64) {
-            node.transform.anchor.y = (ay as f32).clamp(0.0, 1.0);
+            let v = (ay as f32).clamp(0.0, 1.0);
+            node.transform.anchor.y = v;
+            upsert_if_keyframed(node, anim_prop::TRANSFORM_ANCHOR_Y, clamped_t, node_dur, v);
         }
         if let Some(op) = obj.get("opacity").and_then(Value::as_f64) {
-            node.style.opacity = (op as f32).clamp(0.0, 1.0);
+            let v = (op as f32).clamp(0.0, 1.0);
+            node.style.opacity = v;
+            upsert_if_keyframed(node, anim_prop::STYLE_OPACITY, clamped_t, node_dur, v);
         }
         if let Some(radius) = obj.get("corner_radius").and_then(Value::as_f64) {
-            node.style.corners = CornerSpec::all((radius as f32).max(0.0));
+            let v = (radius as f32).max(0.0);
+            node.style.corners = CornerSpec::all(v);
+            upsert_if_keyframed(node, anim_prop::STYLE_CORNER_RADIUS, clamped_t, node_dur, v);
         }
         if let Some(hex) = obj.get("fill_hex").and_then(Value::as_str) {
             if !hex.trim().is_empty() {
@@ -1624,6 +1661,35 @@ impl StudioController {
         Ok(self.snapshot())
     }
 
+    /// Menambah atau menghapus keyframe HANYA untuk satu properti spesifik (persis `TogglePropKeyframe` egui).
+    pub fn toggle_prop_keyframe(
+        &mut self,
+        node_id: &str,
+        prop: &str,
+        value: Option<f32>,
+    ) -> Result<Value, String> {
+        let id = Uuid::parse_str(node_id).map_err(|e| format!("UUID tidak valid: {e}"))?;
+        let abs_start = find_node_abs_start(&self.session.scene.root, id, 0.0)
+            .ok_or_else(|| format!("Node '{node_id}' tidak ditemukan"))?;
+        let scene_dur = self.session.scene.effective_duration().unwrap_or(6.0);
+        let local_t = (self.session.clock.time - abs_start).max(0.0);
+
+        self.record_undo();
+        if let Some(node) = find_node_mut(&mut self.session.scene.root, id) {
+            let node_dur = node.timing.duration.unwrap_or(scene_dur).max(0.05);
+            let clamped_t = local_t.clamp(0.0, node_dur);
+            let resolved_val = value.unwrap_or_else(|| read_node_prop_value(node, prop));
+            toggle_single_prop_kf(node, prop, clamped_t, node_dur, resolved_val);
+            // Persis egui (`reel_executor.rs`): ScaleX dan ScaleY berpasangan saat toggle Skala
+            if prop == anim_prop::TRANSFORM_SCALE_X {
+                let sy = node.transform.scale.y;
+                toggle_single_prop_kf(node, anim_prop::TRANSFORM_SCALE_Y, clamped_t, node_dur, sy);
+            }
+        }
+        self.session.mark_dirty();
+        Ok(self.snapshot())
+    }
+
     /// Menggeser seluruh keyframe yang berada dekat `from_time` ke `to_time` (waktu lokal klip).
     pub fn move_keyframe(&mut self, node_id: &str, from_time: f64, to_time: f64) -> Result<Value, String> {
         let id = Uuid::parse_str(node_id).map_err(|e| format!("UUID tidak valid: {e}"))?;
@@ -2307,6 +2373,8 @@ fn serialize_layer_summary(node: &Node, parent_dur: f64, eval_sizes: &std::colle
         "rotation": node.transform.rotation,
         "scale_x": node.transform.scale.x,
         "scale_y": node.transform.scale.y,
+        "skew_x": node.transform.skew.x,
+        "skew_y": node.transform.skew.y,
         "anchor_x": node.transform.anchor.x,
         "anchor_y": node.transform.anchor.y,
         "opacity": node.style.opacity,
@@ -2431,6 +2499,7 @@ fn serialize_layer_summary(node: &Node, parent_dur: f64, eval_sizes: &std::colle
             "keep_mask_visible": m.keep_mask_visible,
         })),
         "keyframes": collect_keyframe_summaries(node, parent_dur),
+        "prop_keyframes": collect_prop_keyframe_times(node, parent_dur),
         "children": node
             .children
             .iter()
@@ -2511,6 +2580,99 @@ fn easing_cubic_points(e: &EasingKind) -> Option<[f32; 4]> {
         EasingKind::Linear => Some([0.0, 0.0, 1.0, 1.0]),
         _ => None,
     }
+}
+
+fn read_node_prop_value(node: &Node, prop: &str) -> f32 {
+    match prop {
+        anim_prop::FRAME_X => match node.frame.x { Length::Px(v) => v, _ => 0.0 },
+        anim_prop::FRAME_Y => match node.frame.y { Length::Px(v) => v, _ => 0.0 },
+        anim_prop::FRAME_WIDTH => match node.frame.width.value { Length::Px(v) => v, _ => 0.0 },
+        anim_prop::FRAME_HEIGHT => match node.frame.height.value { Length::Px(v) => v, _ => 0.0 },
+        anim_prop::TRANSFORM_SCALE_X => node.transform.scale.x,
+        anim_prop::TRANSFORM_SCALE_Y => node.transform.scale.y,
+        anim_prop::TRANSFORM_ROTATION => node.transform.rotation,
+        anim_prop::TRANSFORM_SKEW_X => node.transform.skew.x,
+        anim_prop::TRANSFORM_SKEW_Y => node.transform.skew.y,
+        anim_prop::TRANSFORM_ANCHOR_X => node.transform.anchor.x,
+        anim_prop::TRANSFORM_ANCHOR_Y => node.transform.anchor.y,
+        anim_prop::STYLE_OPACITY => node.style.opacity,
+        anim_prop::STYLE_CORNER_RADIUS => node.style.corners.radius[0],
+        anim_prop::STYLE_STROKE_WIDTH => node.style.strokes.first().map(|s| s.width).unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+fn toggle_single_prop_kf(node: &mut Node, prop: &str, clamped_t: f64, node_dur: f64, val: f32) {
+    let has_near = node
+        .anim
+        .tracks
+        .get(prop)
+        .map(|tr| {
+            tr.keyframes
+                .iter()
+                .any(|kf| (kf.resolved_time(node_dur) - clamped_t).abs() <= 0.05)
+        })
+        .unwrap_or(false);
+    if has_near {
+        if let Some(tr) = node.anim.tracks.get_mut(prop) {
+            tr.keyframes
+                .retain(|kf| (kf.resolved_time(node_dur) - clamped_t).abs() > 0.05);
+        }
+        node.anim.tracks.retain(|_, tr| !tr.keyframes.is_empty());
+    } else {
+        let tr = node.anim.tracks.entry(prop.to_string()).or_default();
+        tr.keyframes.push(
+            TrackKeyframe::new(clamped_t, val)
+                .with_easing(rona_base::presets::easing::ease_in_out()),
+        );
+        tr.keyframes.sort_by(|a, b| {
+            a.resolved_time(node_dur)
+                .total_cmp(&b.resolved_time(node_dur))
+        });
+    }
+}
+
+fn upsert_if_keyframed(node: &mut Node, prop: &str, clamped_t: f64, node_dur: f64, val: f32) {
+    let Some(tr) = node.anim.tracks.get_mut(prop) else {
+        return;
+    };
+    if tr.keyframes.is_empty() {
+        return;
+    }
+    if let Some(existing) = tr
+        .keyframes
+        .iter_mut()
+        .find(|kf| (kf.resolved_time(node_dur) - clamped_t).abs() <= 0.05)
+    {
+        existing.value = rona_core::anim::AnimValue::Float(val);
+    } else {
+        tr.keyframes.push(
+            TrackKeyframe::new(clamped_t, val)
+                .with_easing(rona_base::presets::easing::ease_in_out()),
+        );
+        tr.keyframes.sort_by(|a, b| {
+            a.resolved_time(node_dur)
+                .total_cmp(&b.resolved_time(node_dur))
+        });
+    }
+}
+
+fn collect_prop_keyframe_times(node: &Node, parent_dur: f64) -> Value {
+    let dur = node.timing.duration.unwrap_or(parent_dur).max(0.05);
+    let mut map = serde_json::Map::new();
+    for (path, tr) in &node.anim.tracks {
+        if tr.keyframes.is_empty() {
+            continue;
+        }
+        let mut times: Vec<f64> = tr
+            .keyframes
+            .iter()
+            .map(|kf| kf.resolved_time(dur).max(0.0))
+            .collect();
+        times.sort_by(|a, b| a.total_cmp(b));
+        map.insert(path.clone(), json!(times));
+    }
+    Value::Object(map)
 }
 
 fn collect_keyframe_summaries(node: &Node, parent_dur: f64) -> Vec<Value> {

@@ -435,6 +435,18 @@ fn toggle_keyframe_at_playhead(node_id: String, state: State<'_, AppState>) -> R
 }
 
 #[tauri::command]
+fn toggle_prop_keyframe(
+    node_id: String,
+    prop: String,
+    value: Option<f32>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
+    ctrl.toggle_prop_keyframe(&node_id, &prop, value)
+}
+
+#[tauri::command]
 fn move_keyframe(
     node_id: String,
     from_time: f64,
@@ -792,6 +804,7 @@ pub fn run() {
             ungroup_selected,
             set_node_timing,
             toggle_keyframe_at_playhead,
+            toggle_prop_keyframe,
             move_keyframe,
             set_keyframe_easing,
             reorder_video_clip,

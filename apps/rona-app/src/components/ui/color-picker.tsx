@@ -312,7 +312,7 @@ export function ColorSwatchPicker({
                     title={sw}
                     onClick={() => onChange(sw)}
                     style={{ backgroundColor: sw }}
-                    className="h-5 w-5 cursor-pointer rounded-[4px] border border-white/15 transition-transform hover:scale-110"
+                    className="h-5 w-5 cursor-pointer rounded-[4px] border border-white/15 transition-colors hover:scale-110"
                   />
                 ))}
               </div>

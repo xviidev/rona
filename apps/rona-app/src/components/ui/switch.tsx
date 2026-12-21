@@ -33,8 +33,8 @@ export function RonaSwitch({
         className
       )}
     >
-      <span className="relative inline-flex h-[17px] w-[36px] items-center rounded-[4px] border border-[#2a2a32] bg-[#18181d] p-[2px] transition-colors duration-150 group-data-[hovered]:border-[#3f3f49] group-data-[focus-visible]:ring-1 group-data-[focus-visible]:ring-white/40 group-data-[selected]:border-[#f4f4f5] group-data-[selected]:bg-[#f4f4f5]">
-        <span className="block h-[11px] w-[14px] rounded-[2.5px] bg-[#8a8a93] transition-all duration-150 ease-out group-data-[selected]:translate-x-[16px] group-data-[selected]:bg-[#09090b]" />
+      <span className="relative inline-flex h-[18px] w-[34px] items-center rounded-[4px] border border-[#2a2a32] bg-[#18181d] p-[2px] transition-colors duration-150 group-data-[hovered]:border-[#3f3f49] group-data-[focus-visible]:ring-1 group-data-[focus-visible]:ring-white/40 group-data-[selected]:border-[#f4f4f5] group-data-[selected]:bg-[#f4f4f5]">
+        <span className="block h-[12px] w-[12px] rounded-[3px] bg-[#8a8a93] transition-transform duration-150 ease-out group-data-[selected]:translate-x-[16px] group-data-[selected]:bg-[#09090b]" />
       </span>
     </AriaSwitch>
   );

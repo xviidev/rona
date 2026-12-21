@@ -1,12 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import {
+  EraserIcon,
   TextAlignCenterIcon,
-  TextAlignJustifyCenterIcon,
   TextAlignLeftIcon,
   TextAlignRightIcon,
   TextBoldIcon,
   TextItalicIcon,
+  TextStrikethroughIcon,
+  TextUnderlineIcon,
 } from "@hugeicons/core-free-icons";
 import { FontPicker } from "@/components/FontPicker";
 import { ColorPickerRow, ColorSwatchPicker } from "@/components/ui/color-picker";
@@ -19,7 +21,6 @@ import type { LayerSummary, TextSpanSummary } from "@/lib/rona-types";
 import {
   applyStyleToRange,
   applyTextDiffToSpans,
-  hasRichSpanFormatting,
   inspectRangeStyle,
   normalizeSpans,
   spansToPlainText,
@@ -27,13 +28,13 @@ import {
 } from "@/lib/text-spans";
 
 const FONT_WEIGHTS: { value: string; label: string }[] = [
-  { value: "300", label: "Light" },
-  { value: "400", label: "Regular" },
-  { value: "500", label: "Medium" },
-  { value: "600", label: "SemiBold" },
-  { value: "700", label: "Bold" },
-  { value: "800", label: "ExtraBold" },
-  { value: "900", label: "Black" },
+  { value: "300", label: "Light (300)" },
+  { value: "400", label: "Regular (400)" },
+  { value: "500", label: "Medium (500)" },
+  { value: "600", label: "SemiBold (600)" },
+  { value: "700", label: "Bold (700)" },
+  { value: "800", label: "ExtraBold (800)" },
+  { value: "900", label: "Black (900)" },
 ];
 
 const TEXT_TRANSFORMS: { value: string; label: string }[] = [
@@ -49,13 +50,99 @@ interface TextEditorSectionProps {
   onPatch: (nodeId: string, patch: Record<string, unknown>) => void;
 }
 
-export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const [selection, setSelection] = useState<{ start: number; end: number }>({ start: 0, end: 0 });
+/** Hitung offset karakter (start, end) dari DOM Selection di dalam elemen contentEditable. */
+function readEditorSelection(root: HTMLElement): { start: number; end: number } | null {
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return null;
+  const range = sel.getRangeAt(0);
+  if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) {
+    return null;
+  }
+  const measure = (targetNode: Node, targetOffset: number): number => {
+    const r = document.createRange();
+    r.setStart(root, 0);
+    r.setEnd(targetNode, targetOffset);
+    return r.toString().length;
+  };
+  const a = measure(range.startContainer, range.startOffset);
+  const b = measure(range.endContainer, range.endOffset);
+  return a <= b ? { start: a, end: b } : { start: b, end: a };
+}
 
-  // Reset seleksi saat berpindah layer teks lain
+/** Pulihkan DOM Selection berdasarkan offset karakter (start, end) di dalam elemen contentEditable. */
+function restoreEditorSelection(root: HTMLElement, start: number, end: number): void {
+  const sel = window.getSelection();
+  if (!sel) return;
+  const locate = (target: number): { node: Node; offset: number } => {
+    let remaining = Math.max(0, target);
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let lastText: Text | null = null;
+    while (walker.nextNode()) {
+      const textNode = walker.currentNode as Text;
+      lastText = textNode;
+      const len = textNode.data.length;
+      if (remaining <= len) {
+        return { node: textNode, offset: remaining };
+      }
+      remaining -= len;
+    }
+    if (lastText) {
+      return { node: lastText, offset: lastText.data.length };
+    }
+    return { node: root, offset: root.childNodes.length };
+  };
+  const sPos = locate(start);
+  const ePos = locate(end);
+  const range = document.createRange();
+  range.setStart(sPos.node, sPos.offset);
+  range.setEnd(ePos.node, ePos.offset);
+  sel.removeAllRanges();
+  sel.addRange(range);
+}
+
+/** Render DOM anak untuk rich-text spans langsung di dalam satu kotak WYSIWYG (0 preview terpisah). */
+function syncSpansToDom(
+  root: HTMLElement,
+  spans: TextSpanSummary[],
+  baseWeight: number,
+  baseItalic: boolean,
+  baseFillHex: string
+): void {
+  root.innerHTML = "";
+  const plain = spansToPlainText(spans);
+  if (plain.length === 0) {
+    root.appendChild(document.createTextNode(""));
+    return;
+  }
+  for (const sp of spans) {
+    if (!sp.text) continue;
+    const el = document.createElement("span");
+    el.textContent = sp.text;
+    const w = sp.font_weight ?? baseWeight;
+    const it = sp.italic ?? baseItalic;
+    const col = sp.fill_hex ?? baseFillHex;
+    el.style.fontWeight = String(w);
+    el.style.fontStyle = it ? "italic" : "normal";
+    el.style.color = col;
+    const decs: string[] = [];
+    if (sp.underline) decs.push("underline");
+    if (sp.strikethrough) decs.push("line-through");
+    if (decs.length > 0) {
+      el.style.textDecoration = decs.join(" ");
+    }
+    root.appendChild(el);
+  }
+}
+
+export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
+  const editorRef = useRef<HTMLDivElement>(null);
+  const pendingSelRef = useRef<{ start: number; end: number } | null>(null);
+  const [selection, setSelection] = useState<{ start: number; end: number }>({ start: 0, end: 0 });
+  const [colorPopoverOpen, setColorPopoverOpen] = useState(false);
+
   useEffect(() => {
     setSelection({ start: 0, end: 0 });
+    pendingSelRef.current = null;
   }, [layer.id]);
 
   const baseWeight = layer.font_weight ?? 700;
@@ -67,11 +154,8 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
     [layer.text_spans, layer.text]
   );
   const textValue = useMemo(() => spansToPlainText(spans), [spans]);
-  const charCount = textValue.length;
-  const lineCount = textValue.length === 0 ? 1 : textValue.split("\n").length;
 
   const hasSelection = selection.end > selection.start && selection.end <= textValue.length;
-  const selectedLen = hasSelection ? selection.end - selection.start : 0;
 
   const rangeStyle = useMemo(
     () =>
@@ -82,8 +166,6 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
       }),
     [spans, selection.start, selection.end, baseWeight, baseItalic, baseFillHex]
   );
-
-  const showRichPreview = useMemo(() => hasRichSpanFormatting(spans), [spans]);
 
   const currentTransform = layer.text_transform ?? "none";
   const currentAlign = layer.text_align ?? "left";
@@ -99,40 +181,59 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
           ? "capitalize"
           : "none";
 
-  const syncSelectionFromDom = useCallback(() => {
-    const el = textareaRef.current;
+  // Sinkronkan isi rich-text spans langsung ke satu-satunya kotak editor WYSIWYG + jaga caret/seleksi
+  useLayoutEffect(() => {
+    const el = editorRef.current;
     if (!el) return;
-    const start = el.selectionStart ?? 0;
-    const end = el.selectionEnd ?? start;
-    setSelection((prev) => (prev.start === start && prev.end === end ? prev : { start, end }));
-  }, []);
+    const isFocused = document.activeElement === el;
+    const saved = pendingSelRef.current ?? (isFocused ? readEditorSelection(el) : null);
+    syncSpansToDom(el, spans, baseWeight, baseItalic, baseFillHex);
+    if (saved) {
+      pendingSelRef.current = null;
+      const clampedStart = Math.min(saved.start, textValue.length);
+      const clampedEnd = Math.min(saved.end, textValue.length);
+      if (isFocused) {
+        restoreEditorSelection(el, clampedStart, clampedEnd);
+      }
+    }
+  }, [spans, baseWeight, baseItalic, baseFillHex, textValue.length]);
 
-  const restoreSelection = useCallback((start: number, end: number) => {
-    requestAnimationFrame(() => {
-      const el = textareaRef.current;
-      if (!el) return;
-      el.focus();
-      el.setSelectionRange(start, end);
-      setSelection({ start, end });
-    });
+  const syncSelectionFromDom = useCallback(() => {
+    const el = editorRef.current;
+    if (!el) return;
+    const sel = readEditorSelection(el);
+    if (!sel) return;
+    setSelection((prev) =>
+      prev.start === sel.start && prev.end === sel.end ? prev : sel
+    );
   }, []);
 
   const commitSpans = useCallback(
-    (nextSpans: TextSpanSummary[]) => {
+    (nextSpans: TextSpanSummary[], preserveSel?: { start: number; end: number }) => {
+      if (preserveSel) {
+        pendingSelRef.current = preserveSel;
+        setSelection(preserveSel);
+      }
       onPatch(layer.id, { text_spans: nextSpans });
     },
     [layer.id, onPatch]
   );
 
-  /** Menerapkan format ke rentang yang diseleksi, atau ke seluruh teks jika tidak ada seleksi. */
   const applyFormat = useCallback(
     (patch: SpanStylePatch, docFallback?: Record<string, unknown>) => {
-      if (hasSelection) {
-        const next = applyStyleToRange(spans, selection.start, selection.end, patch);
-        commitSpans(next);
-        restoreSelection(selection.start, selection.end);
+      const el = editorRef.current;
+      const liveSel = (el ? readEditorSelection(el) : null) ?? selection;
+      const activeHasSel = liveSel.end > liveSel.start && liveSel.end <= textValue.length;
+      if (activeHasSel) {
+        const next = applyStyleToRange(spans, liveSel.start, liveSel.end, patch);
+        commitSpans(next, liveSel);
+        requestAnimationFrame(() => {
+          if (editorRef.current) {
+            editorRef.current.focus();
+            restoreEditorSelection(editorRef.current, liveSel.start, liveSel.end);
+          }
+        });
       } else if (docFallback) {
-        // Jika seluruh teks diformat (tanpa seleksi), bersihkan override span yang sama agar konsisten
         const clearPatch: SpanStylePatch = {};
         if ("font_weight" in patch) clearPatch.font_weight = null;
         if ("italic" in patch) clearPatch.italic = false;
@@ -149,7 +250,7 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
         commitSpans(next);
       }
     },
-    [hasSelection, spans, selection, commitSpans, restoreSelection, onPatch, layer.id, textValue.length]
+    [selection, spans, commitSpans, onPatch, layer.id, textValue.length]
   );
 
   const toggleBold = useCallback(() => {
@@ -170,6 +271,29 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
     applyFormat({ strikethrough: !rangeStyle.isStrikethrough });
   }, [rangeStyle.isStrikethrough, applyFormat]);
 
+  const resetFormatting = useCallback(() => {
+    if (hasSelection) {
+      const next = applyStyleToRange(spans, selection.start, selection.end, {
+        font_weight: null,
+        italic: false,
+        underline: false,
+        strikethrough: false,
+        fill_hex: null,
+      });
+      commitSpans(next, selection);
+    } else {
+      const plain: TextSpanSummary[] = [
+        { text: textValue, italic: false, underline: false, strikethrough: false },
+      ];
+      onPatch(layer.id, {
+        text_spans: plain,
+        font_weight: 400,
+        italic: false,
+        text_transform: "none",
+      });
+    }
+  }, [hasSelection, spans, selection, commitSpans, textValue, onPatch, layer.id]);
+
   const handleRangeColor = useCallback(
     (hex: string) => {
       if (hasSelection) {
@@ -181,290 +305,197 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
     [hasSelection, applyFormat]
   );
 
-  const cycleTransform = () => {
-    const order = ["none", "uppercase", "lowercase", "title_case"] as const;
-    const idx = order.indexOf(currentTransform as (typeof order)[number]);
-    const next = order[(idx + 1) % order.length];
-    onPatch(layer.id, { text_transform: next });
+  const handleEditorInput = () => {
+    const el = editorRef.current;
+    if (!el) return;
+    const curSel = readEditorSelection(el);
+    const nextText = (el.textContent ?? "").replace(/\r\n/g, "\n");
+    const nextSpans = applyTextDiffToSpans(spans, nextText);
+    commitSpans(nextSpans, curSel ?? undefined);
   };
 
-  const resetFormatting = () => {
-    if (hasSelection) {
-      const next = applyStyleToRange(spans, selection.start, selection.end, {
-        font_weight: null,
-        italic: false,
-        underline: false,
-        strikethrough: false,
-        fill_hex: null,
-      });
-      commitSpans(next);
-      restoreSelection(selection.start, selection.end);
-    } else {
-      const plain: TextSpanSummary[] = [
-        { text: textValue, italic: false, underline: false, strikethrough: false },
-      ];
-      onPatch(layer.id, {
-        text_spans: plain,
-        font_weight: 400,
-        italic: false,
-        text_transform: "none",
-        letter_spacing: 0,
-        line_height: 1.2,
-      });
+  const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+      const k = e.key.toLowerCase();
+      if (k === "b") {
+        e.preventDefault();
+        toggleBold();
+        return;
+      }
+      if (k === "i") {
+        e.preventDefault();
+        toggleItalic();
+        return;
+      }
+      if (k === "u") {
+        e.preventDefault();
+        toggleUnderline();
+        return;
+      }
+    }
+    if (e.key === "Enter") {
+      e.preventDefault();
+      const el = editorRef.current;
+      if (!el) return;
+      const sel = readEditorSelection(el) ?? { start: textValue.length, end: textValue.length };
+      const nextText = textValue.slice(0, sel.start) + "\n" + textValue.slice(sel.end);
+      const nextSpans = applyTextDiffToSpans(spans, nextText);
+      const nextCaret = sel.start + 1;
+      commitSpans(nextSpans, { start: nextCaret, end: nextCaret });
     }
   };
 
-  const insertExpression = (snippet = "${inputs.judul}") => {
-    const el = textareaRef.current;
-    const start = el?.selectionStart ?? textValue.length;
-    const end = el?.selectionEnd ?? textValue.length;
-    const nextText = textValue.slice(0, start) + snippet + textValue.slice(end);
+  const handleEditorPaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const el = editorRef.current;
+    if (!el) return;
+    const paste = e.clipboardData.getData("text/plain").replace(/\r\n/g, "\n");
+    const sel = readEditorSelection(el) ?? { start: textValue.length, end: textValue.length };
+    const nextText = textValue.slice(0, sel.start) + paste + textValue.slice(sel.end);
     const nextSpans = applyTextDiffToSpans(spans, nextText);
-    commitSpans(nextSpans);
-    restoreSelection(start + snippet.length, start + snippet.length);
+    const nextCaret = sel.start + paste.length;
+    commitSpans(nextSpans, { start: nextCaret, end: nextCaret });
   };
-
-  const handleTextChange = (nextText: string) => {
-    const nextSpans = applyTextDiffToSpans(spans, nextText);
-    commitSpans(nextSpans);
-  };
-
-  // Hitung offset karakter tiap span agar klik pada preview langsung menyeleksi span tersebut
-  const spanOffsets = useMemo(() => {
-    let acc = 0;
-    return spans.map((sp) => {
-      const start = acc;
-      acc += sp.text.length;
-      return { sp, start, end: acc };
-    });
-  }, [spans]);
 
   const toolBtnCls = (active: boolean) =>
-    `inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-[4px] border text-[11px] font-semibold transition-colors ${
+    `inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-[4px] border transition-colors ${
       active
         ? "border-white/25 bg-[#f4f4f5] text-[#09090b]"
-        : "border-transparent text-[#9ca3af] hover:bg-[#22222a] hover:text-[#fafafa]"
+        : "border-transparent text-[#8a8a93] hover:bg-[#22222a] hover:text-[#fafafa]"
     }`;
 
   return (
-    <div>
-      {/* 1. Editor Teks + Rich Selection Toolbar */}
-      <PanelSection
-        title="Editor Teks"
-        defaultOpen
-        headerRight={
-          hasSelection ? (
-            <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-medium text-[#e4e4e7]">
-              {selectedLen} dipilih
-            </span>
-          ) : (
-            <span className="mono text-[10px] text-[#52525b]">
-              {charCount} kar · {lineCount} brs
-            </span>
-          )
-        }
-      >
-        <div className="overflow-hidden rounded-[6px] border border-[#23232a] bg-[#141418] focus-within:border-white/40">
-          {/* Toolbar terstruktur 1 baris rapi (nol wrap berantakan) */}
-          <div className="flex items-center justify-between gap-1 border-b border-[#202026] bg-[#18181c] px-1.5 py-1">
-            <div className="flex items-center gap-0.5">
-              <button
-                type="button"
-                title={hasSelection ? "Tebal pada teks terpilih (Ctrl+B)" : "Tebal / Bold (Ctrl+B)"}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={toggleBold}
-                className={toolBtnCls(rangeStyle.isBold)}
-              >
-                <HugeiconsIcon icon={TextBoldIcon} size={12} strokeWidth={2.2} />
-              </button>
-              <button
-                type="button"
-                title={hasSelection ? "Miring pada teks terpilih (Ctrl+I)" : "Miring / Italic (Ctrl+I)"}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={toggleItalic}
-                className={toolBtnCls(rangeStyle.isItalic)}
-              >
-                <HugeiconsIcon icon={TextItalicIcon} size={12} strokeWidth={2.0} />
-              </button>
-              <button
-                type="button"
-                title={hasSelection ? "Garis bawah pada teks terpilih (Ctrl+U)" : "Garis Bawah / Underline (Ctrl+U)"}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={toggleUnderline}
-                className={toolBtnCls(rangeStyle.isUnderline)}
-              >
-                <span className="underline decoration-[1.5px] underline-offset-2">U</span>
-              </button>
-              <button
-                type="button"
-                title={hasSelection ? "Coret pada teks terpilih (Ctrl+Shift+X)" : "Coret / Strikethrough (Ctrl+Shift+X)"}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={toggleStrikethrough}
-                className={toolBtnCls(rangeStyle.isStrikethrough)}
-              >
-                <span className="line-through decoration-[1.5px]">S</span>
-              </button>
+    <div className="space-y-3">
+      {/* 1. Isi Teks — satu kotak WYSIWYG terpadu persis egui (toolbar di atas + area edit langsung) */}
+      <div className="space-y-1.5">
+        <span className="block text-[11.5px] text-[#7e7e88]">Isi Teks</span>
+        <div className="overflow-hidden rounded-[6px] border border-[#23232a] bg-[#141418] focus-within:border-white/35">
+          {/* Toolbar format langsung di bagian atas kotak */}
+          <div className="flex items-center gap-0.5 border-b border-[#23232a] bg-[#1a1a20] px-1.5 py-1">
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={toggleBold}
+              title="Tebal (Ctrl+B)"
+              className={toolBtnCls(rangeStyle.isBold)}
+            >
+              <HugeiconsIcon icon={TextBoldIcon} size={13} strokeWidth={2} />
+            </button>
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={toggleItalic}
+              title="Miring (Ctrl+I)"
+              className={toolBtnCls(rangeStyle.isItalic)}
+            >
+              <HugeiconsIcon icon={TextItalicIcon} size={13} strokeWidth={1.9} />
+            </button>
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={toggleUnderline}
+              title="Garis bawah (Ctrl+U)"
+              className={toolBtnCls(rangeStyle.isUnderline)}
+            >
+              <HugeiconsIcon icon={TextUnderlineIcon} size={13} strokeWidth={1.9} />
+            </button>
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={toggleStrikethrough}
+              title="Coret"
+              className={toolBtnCls(rangeStyle.isStrikethrough)}
+            >
+              <HugeiconsIcon icon={TextStrikethroughIcon} size={13} strokeWidth={1.9} />
+            </button>
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={resetFormatting}
+              title={hasSelection ? "Bersihkan format teks terpilih" : "Bersihkan semua format"}
+              className={toolBtnCls(false)}
+            >
+              <HugeiconsIcon icon={EraserIcon} size={13} strokeWidth={1.8} />
+            </button>
 
-              <div className="mx-0.5 h-3.5 w-[1px] bg-[#26262f]" />
+            <div className="mx-1 h-3.5 w-px bg-[#26262e]" />
 
-              {/* Warna untuk teks terpilih (atau seluruh teks jika tidak ada seleksi) */}
-              <div
-                title={hasSelection ? "Warna teks terpilih" : "Warna seluruh teks"}
-                onMouseDown={(e) => e.preventDefault()}
-                className="flex items-center"
-              >
-                <ColorSwatchPicker
-                  value={rangeStyle.fillHex}
-                  onChange={handleRangeColor}
-                  compact
-                />
-              </div>
-            </div>
-
-            <div className="flex items-center gap-0.5">
-              <button
-                type="button"
-                title={`Transformasi huruf (${currentTransform})`}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={cycleTransform}
-                className={`inline-flex h-6 cursor-pointer items-center justify-center rounded-[4px] border px-1.5 text-[10px] font-medium transition-colors ${
-                  currentTransform !== "none"
-                    ? "border-white/25 bg-[#f4f4f5] text-[#09090b]"
-                    : "border-transparent text-[#8a8a93] hover:bg-[#22222a] hover:text-[#fafafa]"
-                }`}
-              >
-                {currentTransform === "uppercase"
-                  ? "AA"
-                  : currentTransform === "lowercase"
-                    ? "aa"
-                    : currentTransform === "title_case" || currentTransform === "capitalize"
-                      ? "Ti"
-                      : "Aa"}
-              </button>
-              <button
-                type="button"
-                title="Sisipkan variabel dinamis ${inputs.judul}"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => insertExpression("${inputs.judul}")}
-                className="mono inline-flex h-6 cursor-pointer items-center justify-center rounded-[4px] px-1.5 text-[10px] font-medium text-[#a1a1aa] transition-colors hover:bg-white/10 hover:text-[#fafafa]"
-              >
-                {"${}"}
-              </button>
-              <button
-                type="button"
-                title={hasSelection ? "Hapus format pada teks terpilih" : "Reset seluruh format teks"}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={resetFormatting}
-                className="cursor-pointer rounded-[4px] px-1.5 py-0.5 text-[10px] text-[#8a8a93] transition-colors hover:bg-[#22222a] hover:text-[#fafafa]"
-              >
-                Reset
-              </button>
-            </div>
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => setColorPopoverOpen((v) => !v)}
+              title={hasSelection ? "Warna teks terpilih" : "Warna teks"}
+              className={`inline-flex h-6 cursor-pointer items-center gap-1 rounded-[4px] border px-1.5 transition-colors ${
+                colorPopoverOpen
+                  ? "border-white/30 bg-[#26262e]"
+                  : "border-transparent hover:bg-[#22222a]"
+              }`}
+            >
+              <span
+                className="h-3 w-3 rounded-[2.5px] border border-white/30"
+                style={{ backgroundColor: rangeStyle.fillHex }}
+              />
+            </button>
           </div>
 
-          {/* Permukaan editor teks utama */}
-          <textarea
-            ref={textareaRef}
-            rows={3}
-            value={textValue}
-            placeholder="Ketik teks di sini... Blok sebagian teks untuk memformat kata tertentu."
-            onChange={(e) => handleTextChange(e.target.value)}
-            onSelect={syncSelectionFromDom}
-            onKeyUp={syncSelectionFromDom}
-            onMouseUp={syncSelectionFromDom}
-            onKeyDown={(e) => {
-              const mod = e.ctrlKey || e.metaKey;
-              if (!mod) return;
-              const k = e.key.toLowerCase();
-              if (k === "b") {
-                e.preventDefault();
-                toggleBold();
-              } else if (k === "i") {
-                e.preventDefault();
-                toggleItalic();
-              } else if (k === "u") {
-                e.preventDefault();
-                toggleUnderline();
-              } else if (k === "x" && e.shiftKey) {
-                e.preventDefault();
-                toggleStrikethrough();
-              }
-            }}
-            style={{
-              fontFamily: layer.font_family ? `"${layer.font_family}", Inter, sans-serif` : undefined,
-              textTransform: cssTextTransform,
-              textAlign: currentAlign,
-              lineHeight: 1.45,
-            }}
-            className="block w-full resize-y bg-transparent px-2.5 py-2 text-[12.5px] text-[#fafafa] selection:bg-white/25 placeholder:text-[#52525b] focus:outline-none"
-          />
-
-          {/* Pratinjau format multi-span langsung di bawah editor (klik span untuk menyeleksinya) */}
-          {showRichPreview && textValue.length > 0 && (
-            <div className="border-t border-[#202026] bg-[#131317] px-2.5 py-1.5">
-              <div className="mb-1 flex items-center justify-between text-[9.5px] text-[#6b7280]">
-                <span>Pratinjau Format</span>
-                <span>Klik potongan untuk pilih</span>
-              </div>
-              <div
-                style={{
-                  fontFamily: layer.font_family ? `"${layer.font_family}", Inter, sans-serif` : undefined,
-                  textTransform: cssTextTransform,
-                  textAlign: currentAlign,
-                  lineHeight: 1.4,
+          {colorPopoverOpen && (
+            <div className="border-b border-[#23232a] bg-[#16161b] px-2 py-1.5">
+              <ColorSwatchPicker
+                value={rangeStyle.fillHex}
+                onChange={(hex) => {
+                  handleRangeColor(hex);
+                  setColorPopoverOpen(false);
                 }}
-                className="max-h-20 overflow-y-auto whitespace-pre-wrap break-words text-[12px]"
-              >
-                {spanOffsets.map(({ sp, start, end }, idx) => {
-                  const deco = [
-                    sp.underline ? "underline" : "",
-                    sp.strikethrough ? "line-through" : "",
-                  ]
-                    .filter(Boolean)
-                    .join(" ");
-                  const isSelectedSpan = hasSelection && selection.start === start && selection.end === end;
-                  return (
-                    <span
-                      key={idx}
-                      onMouseDown={(e) => e.preventDefault()}
-                      onClick={() => restoreSelection(start, end)}
-                      style={{
-                        fontWeight: sp.font_weight ?? baseWeight,
-                        fontStyle: sp.italic || baseItalic ? "italic" : "normal",
-                        textDecoration: deco || "none",
-                        color: sp.fill_hex ?? baseFillHex,
-                      }}
-                      className={`cursor-pointer rounded-[2px] transition-colors hover:bg-white/10 ${
-                        isSelectedSpan ? "bg-white/20" : ""
-                      }`}
-                    >
-                      {sp.text}
-                    </span>
-                  );
-                })}
-              </div>
+              />
             </div>
           )}
-        </div>
-      </PanelSection>
 
-      {/* 2. Tipografi — tata letak ringkas 2 kolom gaya Figma/Illustrator */}
-      <PanelSection title="Tipografi" defaultOpen>
-        <div className="space-y-1">
-          <span className="block text-[11px] text-[#8a8a93]">Font Family</span>
-          <FontPicker
-            value={layer.font_family ?? "Inter"}
-            weight={baseWeight}
-            italic={baseItalic}
-            onChange={(fam) => onPatch(layer.id, { font_family: fam })}
+          {/* Satu-satunya permukaan editor WYSIWYG (langsung ketik & blok teks berformat di sini) */}
+          <div
+            ref={editorRef}
+            contentEditable
+            suppressContentEditableWarning
+            role="textbox"
+            aria-multiline="true"
+            aria-label="Isi Teks"
+            spellCheck={false}
+            onInput={handleEditorInput}
+            onKeyDown={handleEditorKeyDown}
+            onPaste={handleEditorPaste}
+            onMouseUp={syncSelectionFromDom}
+            onKeyUp={syncSelectionFromDom}
+            onSelect={syncSelectionFromDom}
+            style={{
+              fontFamily: layer.font_family ? `"${layer.font_family}", sans-serif` : undefined,
+              textTransform: cssTextTransform,
+              textAlign:
+                currentAlign === "center"
+                  ? "center"
+                  : currentAlign === "right"
+                    ? "right"
+                    : "left",
+            }}
+            className="min-h-[76px] max-h-[160px] w-full overflow-y-auto px-2.5 py-2 text-[12.5px] leading-relaxed whitespace-pre-wrap break-words outline-none select-text"
           />
         </div>
+      </div>
+
+      {/* 2. Section Tipografi (persis urutan & tata letak egui `forma/inspector/text.rs`) */}
+      <PanelSection title="Tipografi" defaultOpen>
+        <LabeledRow label="Font">
+          <div className="w-[152px]">
+            <FontPicker
+              value={layer.font_family ?? "Outfit"}
+              onChange={(font_family) => onPatch(layer.id, { font_family })}
+            />
+          </div>
+        </LabeledRow>
 
         <StackedSliderRow
           label="Ukuran Font"
           value={Math.round(layer.font_size ?? 48)}
-          min={6}
-          max={300}
+          min={8}
+          max={240}
           step={1}
           suffix=" px"
           onChange={(v) => onPatch(layer.id, { font_size: v })}
@@ -484,32 +515,70 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
           onChange={(v) => onPatch(layer.id, { text_transform: v })}
         />
 
-        <div className="pt-0.5">
-          <div className="grid grid-cols-4 gap-1 rounded-[5px] border border-[#23232a] bg-[#141418] p-[2px]">
-            {(
-              [
-                ["left", TextAlignLeftIcon, "Kiri"],
-                ["center", TextAlignCenterIcon, "Tengah"],
-                ["right", TextAlignRightIcon, "Kanan"],
-                ["justify", TextAlignJustifyCenterIcon, "Rata"],
-              ] as const
-            ).map(([al, icon, lbl]) => (
-              <button
-                key={al}
-                type="button"
-                title={`Rata ${lbl}`}
-                onClick={() => onPatch(layer.id, { text_align: al })}
-                className={`inline-flex h-[24px] cursor-pointer items-center justify-center gap-1 rounded-[3.5px] text-[10.5px] transition-colors ${
-                  currentAlign === al
-                    ? "border border-white/15 bg-[#26262e] font-medium text-[#f4f4f5]"
-                    : "border border-transparent text-[#8a8a93] hover:text-[#e4e4e7]"
-                }`}
-              >
-                <HugeiconsIcon icon={icon} size={11} strokeWidth={1.7} />
-                <span>{lbl}</span>
-              </button>
-            ))}
-          </div>
+        {/* Bar Miring | Garis | Coret persis egui */}
+        <div className="grid grid-cols-3 gap-1 rounded-[5px] border border-[#23232a] bg-[#141418] p-[2px]">
+          <button
+            type="button"
+            onClick={toggleItalic}
+            className={`inline-flex h-[24px] cursor-pointer items-center justify-center gap-1 rounded-[3.5px] text-[10.5px] transition-colors ${
+              rangeStyle.isItalic
+                ? "border border-white/15 bg-[#26262e] font-medium text-[#f4f4f5]"
+                : "border border-transparent text-[#8a8a93] hover:text-[#e4e4e7]"
+            }`}
+          >
+            <HugeiconsIcon icon={TextItalicIcon} size={11} strokeWidth={1.8} />
+            <span>Miring</span>
+          </button>
+          <button
+            type="button"
+            onClick={toggleUnderline}
+            className={`inline-flex h-[24px] cursor-pointer items-center justify-center gap-1 rounded-[3.5px] text-[10.5px] transition-colors ${
+              rangeStyle.isUnderline
+                ? "border border-white/15 bg-[#26262e] font-medium text-[#f4f4f5]"
+                : "border border-transparent text-[#8a8a93] hover:text-[#e4e4e7]"
+            }`}
+          >
+            <HugeiconsIcon icon={TextUnderlineIcon} size={11} strokeWidth={1.8} />
+            <span>Garis</span>
+          </button>
+          <button
+            type="button"
+            onClick={toggleStrikethrough}
+            className={`inline-flex h-[24px] cursor-pointer items-center justify-center gap-1 rounded-[3.5px] text-[10.5px] transition-colors ${
+              rangeStyle.isStrikethrough
+                ? "border border-white/15 bg-[#26262e] font-medium text-[#f4f4f5]"
+                : "border border-transparent text-[#8a8a93] hover:text-[#e4e4e7]"
+            }`}
+          >
+            <HugeiconsIcon icon={TextStrikethroughIcon} size={11} strokeWidth={1.8} />
+            <span>Coret</span>
+          </button>
+        </div>
+
+        {/* Bar Kiri | Tengah | Kanan persis egui */}
+        <div className="grid grid-cols-3 gap-1 rounded-[5px] border border-[#23232a] bg-[#141418] p-[2px]">
+          {(
+            [
+              ["left", TextAlignLeftIcon, "Kiri"],
+              ["center", TextAlignCenterIcon, "Tengah"],
+              ["right", TextAlignRightIcon, "Kanan"],
+            ] as const
+          ).map(([al, icon, lbl]) => (
+            <button
+              key={al}
+              type="button"
+              title={`Rata ${lbl}`}
+              onClick={() => onPatch(layer.id, { text_align: al })}
+              className={`inline-flex h-[24px] cursor-pointer items-center justify-center gap-1 rounded-[3.5px] text-[10.5px] transition-colors ${
+                currentAlign === al
+                  ? "border border-white/15 bg-[#26262e] font-medium text-[#f4f4f5]"
+                  : "border border-transparent text-[#8a8a93] hover:text-[#e4e4e7]"
+              }`}
+            >
+              <HugeiconsIcon icon={icon} size={11} strokeWidth={1.7} />
+              <span>{lbl}</span>
+            </button>
+          ))}
         </div>
 
         <CompactNumberRow
@@ -532,12 +601,11 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
           step={0.05}
           speed={0.05}
           decimals={2}
-          unit="×"
+          unit="x"
           onChange={(v) => onPatch(layer.id, { line_height: v })}
         />
 
         <SegmentedGroup
-          label="Vertikal"
           value={currentVAlign}
           onChange={(v) => onPatch(layer.id, { vertical_align: v })}
           options={[

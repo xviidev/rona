@@ -22,6 +22,7 @@ import { RonaCheckbox } from "@/components/ui/checkbox";
 import { ColorPickerRow, ColorSwatchPicker } from "@/components/ui/color-picker";
 import {
   CompactNumberRow,
+  DragNumberInput,
   Input,
   LabeledRow,
   SegmentedGroup,
@@ -59,6 +60,7 @@ interface InspectorPanelProps {
   onSetTiming: (nodeId: string, start: number, duration: number | null) => void;
   onSeek?: (time: number) => void;
   onToggleKeyframe?: (nodeId: string) => void;
+  onTogglePropKeyframe?: (nodeId: string, prop: string, value?: number) => void;
   onSetKeyframeEasing?: (nodeId: string, time: number, easing: string) => void;
 }
 
@@ -142,49 +144,69 @@ const DOM_SCRIPT_SNIPPETS = [
   },
 ];
 
+function panelTitleForSelection(mode: StudioMode, layer: LayerSummary | undefined): string {
+  if (!layer) return mode === "forma" ? "Halaman" : "Dokumen";
+  if (layer.child_count > 0 || layer.kind === "group") return "Grup";
+  if (layer.effect_id) return "Efek";
+  if (layer.kind === "text" || layer.text != null) return "Teks";
+  if (layer.kind === "image") return mode === "forma" ? "Gambar" : "Foto";
+  if (layer.kind === "video") return "Video";
+  if (layer.kind === "audio") return "Audio";
+  if (layer.kind === "shape") return "Bentuk";
+  return "Objek";
+}
+
 function buildVisibleTabs(mode: StudioMode, layer: LayerSummary): { id: InspectorTabId; label: string }[] {
   const isText = layer.kind === "text" || layer.text != null;
   const isAudio = layer.kind === "audio";
   const isVideo = layer.kind === "video";
   const isEffect = Boolean(layer.effect_id);
 
-  if (isAudio) {
-    const tabs: { id: InspectorTabId; label: string }[] = [
-      { id: "suara", label: "Suara" },
+  if (mode === "forma") {
+    if (isText) {
+      return [
+        { id: "teks", label: "Teks" },
+        { id: "desain", label: "Dasar" },
+        { id: "properti", label: "Properti" },
+      ];
+    }
+    return [
       { id: "desain", label: "Dasar" },
+      { id: "efek", label: "Efek" },
+      { id: "properti", label: "Properti" },
     ];
-    if (mode === "reel") tabs.push({ id: "animasi", label: "Animasi" });
-    tabs.push({ id: "properti", label: "Properti" });
-    return tabs;
+  }
+
+  if (isAudio) {
+    return [
+      { id: "suara", label: "Suara" },
+      { id: "properti", label: "Properti" },
+    ];
   }
 
   if (isEffect) {
-    const tabs: { id: InspectorTabId; label: string }[] = [
+    return [
       { id: "efek", label: "Efek" },
-      { id: "desain", label: "Desain" },
+      { id: "properti", label: "Properti" },
     ];
-    if (mode === "reel") tabs.push({ id: "animasi", label: "Animasi" });
-    tabs.push({ id: "properti", label: "Properti" });
-    return tabs;
   }
 
   if (isText) {
-    const tabs: { id: InspectorTabId; label: string }[] = [
+    return [
       { id: "teks", label: "Teks" },
-      { id: "desain", label: "Desain" },
+      { id: "desain", label: "Dasar" },
       { id: "bentuk", label: "Bentuk" },
+      { id: "animasi", label: "Animasi" },
+      { id: "properti", label: "Properti" },
     ];
-    if (mode === "reel") tabs.push({ id: "animasi", label: "Animasi" });
-    tabs.push({ id: "properti", label: "Properti" });
-    return tabs;
   }
 
   const tabs: { id: InspectorTabId; label: string }[] = [
-    { id: "desain", label: "Desain" },
+    { id: "desain", label: "Dasar" },
     { id: "efek", label: "Efek" },
   ];
-  if (mode === "reel" && isVideo) tabs.push({ id: "suara", label: "Suara" });
-  if (mode === "reel") tabs.push({ id: "animasi", label: "Animasi" });
+  if (isVideo) tabs.push({ id: "suara", label: "Suara" });
+  tabs.push({ id: "animasi", label: "Animasi" });
   tabs.push({ id: "properti", label: "Properti" });
   return tabs;
 }
@@ -313,6 +335,7 @@ export function InspectorPanel({
   onSetTiming,
   onSeek,
   onToggleKeyframe,
+  onTogglePropKeyframe,
   onSetKeyframeEasing,
 }: InspectorPanelProps) {
   const selectedIds = state?.selected ?? [];
@@ -630,7 +653,7 @@ export function InspectorPanel({
   return (
     <Panel
       side="right"
-      title={layer ? layer.name : "Inspector"}
+      title={panelTitleForSelection(mode, layer)}
       width={300}
       headerRight={
         <div className="flex items-center gap-1">
@@ -910,24 +933,35 @@ export function InspectorPanel({
                   </LabeledRow>
                 </PanelSection>
 
-                {/* 2. Transformasi + Keyframe stepper < ◇ > (persis egui) */}
+                {/* 2. Transformasi + Per-Property Keyframe stepper < ◇ > (100% persis egui) */}
                 {layer.kind !== "audio" && (() => {
-                  const kfs = [...(layer.keyframes ?? [])].sort((a, b) => a.time - b.time);
-                  const localT = Math.max(0, (state?.clock.time ?? 0) - layerAbsStart);
-                  const hasKfAtPlayhead = kfs.some((k) => Math.abs(k.time - localT) <= 0.05);
-                  const prevKf = [...kfs].reverse().find((k) => k.time < localT - 0.05);
-                  const nextKf = kfs.find((k) => k.time > localT + 0.05);
-                  const showKf = mode === "reel" && Boolean(onToggleKeyframe);
-                  const kfProps = {
-                    showKeyframe: showKf,
-                    hasKfAtPlayhead,
-                    hasPrevKf: Boolean(prevKf && onSeek),
-                    hasNextKf: Boolean(nextKf && onSeek),
-                    onPrevKf: () => prevKf && onSeek?.(Math.max(0, layerAbsStart + prevKf.time)),
-                    onToggleKf: () => onToggleKeyframe?.(layer.id),
-                    onNextKf: () => nextKf && onSeek?.(Math.max(0, layerAbsStart + nextKf.time)),
+                  const localT = Math.max(0, (state?.clock.time ?? 0) - absStart);
+                  const propMap = layer.prop_keyframes ?? {};
+                  const showKf = mode === "reel" && Boolean(onTogglePropKeyframe);
+                  const propKfProps = (propPath: string, currentVal: number) => {
+                    const times = propMap[propPath] ?? [];
+                    const hasKfAtPlayhead = times.some((t) => Math.abs(t - localT) <= 0.05);
+                    let prevT: number | undefined;
+                    let nextT: number | undefined;
+                    for (const t of times) {
+                      if (t < localT - 0.05) prevT = t;
+                      else if (t > localT + 0.05 && nextT === undefined) nextT = t;
+                    }
+                    return {
+                      showKeyframe: showKf,
+                      hasKfAtPlayhead,
+                      hasPrevKf: prevT !== undefined && Boolean(onSeek),
+                      hasNextKf: nextT !== undefined && Boolean(onSeek),
+                      onPrevKf: () => prevT !== undefined && onSeek?.(Math.max(0, absStart + prevT)),
+                      onToggleKf: () => onTogglePropKeyframe?.(layer.id, propPath, currentVal),
+                      onNextKf: () => nextT !== undefined && onSeek?.(Math.max(0, absStart + nextT)),
+                    };
                   };
                   const uniformScalePct = Math.round(((Math.abs(scaleX) + Math.abs(scaleY)) * 0.5) * 100);
+                  const skewX = layer.skew_x ?? 0;
+                  const skewY = layer.skew_y ?? 0;
+                  const sceneW = state?.scene.width ?? 1080;
+                  const sceneH = state?.scene.height ?? 1080;
 
                   return (
                     <PanelSection
@@ -940,6 +974,8 @@ export function InspectorPanel({
                               rotation: 0,
                               scale_x: 1,
                               scale_y: 1,
+                              skew_x: 0,
+                              skew_y: 0,
                               anchor_x: 0.5,
                               anchor_y: 0.5,
                             })
@@ -949,6 +985,57 @@ export function InspectorPanel({
                         </SubtleButton>
                       }
                     >
+                      {mode === "forma" && (
+                        <div className="space-y-1.5 pb-1">
+                          <div className="grid grid-cols-3 gap-1 rounded-[5px] border border-[#23232a] bg-[#141418] p-[2px]">
+                            <button
+                              type="button"
+                              onClick={() => patchNode(layer.id, { x: 0 })}
+                              className="h-[24px] cursor-pointer rounded-[3.5px] text-[10.5px] text-[#8a8a93] transition-colors hover:bg-[#22222a] hover:text-[#fafafa]"
+                            >
+                              Kiri
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => patchNode(layer.id, { x: Math.round((sceneW - layer.w) * 0.5) })}
+                              className="h-[24px] cursor-pointer rounded-[3.5px] text-[10.5px] text-[#8a8a93] transition-colors hover:bg-[#22222a] hover:text-[#fafafa]"
+                            >
+                              Tengah H
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => patchNode(layer.id, { x: Math.round(sceneW - layer.w) })}
+                              className="h-[24px] cursor-pointer rounded-[3.5px] text-[10.5px] text-[#8a8a93] transition-colors hover:bg-[#22222a] hover:text-[#fafafa]"
+                            >
+                              Kanan
+                            </button>
+                          </div>
+                          <div className="grid grid-cols-3 gap-1 rounded-[5px] border border-[#23232a] bg-[#141418] p-[2px]">
+                            <button
+                              type="button"
+                              onClick={() => patchNode(layer.id, { y: 0 })}
+                              className="h-[24px] cursor-pointer rounded-[3.5px] text-[10.5px] text-[#8a8a93] transition-colors hover:bg-[#22222a] hover:text-[#fafafa]"
+                            >
+                              Atas
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => patchNode(layer.id, { y: Math.round((sceneH - layer.h) * 0.5) })}
+                              className="h-[24px] cursor-pointer rounded-[3.5px] text-[10.5px] text-[#8a8a93] transition-colors hover:bg-[#22222a] hover:text-[#fafafa]"
+                            >
+                              Tengah V
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => patchNode(layer.id, { y: Math.round(sceneH - layer.h) })}
+                              className="h-[24px] cursor-pointer rounded-[3.5px] text-[10.5px] text-[#8a8a93] transition-colors hover:bg-[#22222a] hover:text-[#fafafa]"
+                            >
+                              Bawah
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
                       <KeyframeNumberRow
                         label="Skala"
                         value={uniformScalePct}
@@ -963,7 +1050,7 @@ export function InspectorPanel({
                             scale_y: scaleY < 0 ? -s : s,
                           });
                         }}
-                        {...kfProps}
+                        {...propKfProps("transform.scale.x", scaleX)}
                       />
                       <KeyframeNumberRow
                         label="Posisi X"
@@ -971,7 +1058,7 @@ export function InspectorPanel({
                         step={1}
                         unit="px"
                         onChange={(v) => patchNode(layer.id, { x: v })}
-                        {...kfProps}
+                        {...propKfProps("frame.x", layer.x)}
                       />
                       <KeyframeNumberRow
                         label="Posisi Y"
@@ -979,26 +1066,28 @@ export function InspectorPanel({
                         step={1}
                         unit="px"
                         onChange={(v) => patchNode(layer.id, { y: v })}
-                        {...kfProps}
+                        {...propKfProps("frame.y", layer.y)}
                       />
-                      <KeyframeNumberRow
-                        label="Lebar"
-                        value={Math.round(layer.w)}
-                        min={1}
-                        step={1}
-                        unit="px"
-                        onChange={(v) => patchNode(layer.id, { w: v })}
-                        {...kfProps}
-                      />
-                      <KeyframeNumberRow
-                        label="Tinggi"
-                        value={Math.round(layer.h)}
-                        min={1}
-                        step={1}
-                        unit="px"
-                        onChange={(v) => patchNode(layer.id, { h: v })}
-                        {...kfProps}
-                      />
+                      {mode === "forma" && (
+                        <>
+                          <KeyframeNumberRow
+                            label="Lebar"
+                            value={Math.round(layer.w)}
+                            min={1}
+                            step={1}
+                            unit="px"
+                            onChange={(v) => patchNode(layer.id, { w: v })}
+                          />
+                          <KeyframeNumberRow
+                            label="Tinggi"
+                            value={Math.round(layer.h)}
+                            min={1}
+                            step={1}
+                            unit="px"
+                            onChange={(v) => patchNode(layer.id, { h: v })}
+                          />
+                        </>
+                      )}
                       <KeyframeNumberRow
                         label="Rotasi"
                         value={Number(layer.rotation.toFixed(1))}
@@ -1006,16 +1095,29 @@ export function InspectorPanel({
                         decimals={1}
                         unit="°"
                         onChange={(v) => patchNode(layer.id, { rotation: v })}
-                        {...kfProps}
+                        {...propKfProps("transform.rotation", layer.rotation)}
                       />
                       <KeyframeNumberRow
-                        label="Sudut"
-                        value={Math.round(layer.corner_radius)}
-                        min={0}
-                        step={1}
-                        unit="px"
-                        onChange={(v) => patchNode(layer.id, { corner_radius: v })}
-                        {...kfProps}
+                        label="Skew X"
+                        value={Number(skewX.toFixed(1))}
+                        min={-60}
+                        max={60}
+                        step={0.5}
+                        decimals={1}
+                        unit="°"
+                        onChange={(v) => patchNode(layer.id, { skew_x: v })}
+                        {...propKfProps("transform.skew.x", skewX)}
+                      />
+                      <KeyframeNumberRow
+                        label="Skew Y"
+                        value={Number(skewY.toFixed(1))}
+                        min={-60}
+                        max={60}
+                        step={0.5}
+                        decimals={1}
+                        unit="°"
+                        onChange={(v) => patchNode(layer.id, { skew_y: v })}
+                        {...propKfProps("transform.skew.y", skewY)}
                       />
                       <KeyframeNumberRow
                         label="Anchor X"
@@ -1025,7 +1127,7 @@ export function InspectorPanel({
                         step={1}
                         unit="%"
                         onChange={(pct) => patchNode(layer.id, { anchor_x: pct / 100 })}
-                        {...kfProps}
+                        {...propKfProps("transform.anchor.x", layer.anchor_x)}
                       />
                       <KeyframeNumberRow
                         label="Anchor Y"
@@ -1035,7 +1137,7 @@ export function InspectorPanel({
                         step={1}
                         unit="%"
                         onChange={(pct) => patchNode(layer.id, { anchor_y: pct / 100 })}
-                        {...kfProps}
+                        {...propKfProps("transform.anchor.y", layer.anchor_y)}
                       />
                       <div className="flex items-center justify-end gap-1 pt-1">
                         <SubtleButton onClick={() => patchNode(layer.id, { scale_x: -scaleX })}>

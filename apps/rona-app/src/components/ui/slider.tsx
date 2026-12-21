@@ -63,7 +63,7 @@ export function RonaSlider({
                 style={{ width: `${pct}%` }}
                 className="pointer-events-none absolute left-0 h-[2.5px] rounded-full bg-[#e4e4e7]"
               />
-              <SliderThumb className="top-1/2 h-[14px] w-[8px] rounded-[4px] border-[1.5px] border-[#e4e4e7] bg-[#141418] shadow-sm transition-all duration-100 outline-none data-[hovered]:border-white data-[hovered]:bg-[#1e1e24] data-[dragging]:scale-y-110 data-[dragging]:border-white data-[focus-visible]:ring-1 data-[focus-visible]:ring-white/40" />
+              <SliderThumb className="top-1/2 h-[14px] w-[8px] rounded-[4px] border-[1.5px] border-[#e4e4e7] bg-[#141418] shadow-sm transition-colors duration-75 outline-none data-[hovered]:border-white data-[hovered]:bg-[#1e1e24] data-[dragging]:border-white data-[focus-visible]:ring-1 data-[focus-visible]:ring-white/40" />
             </>
           );
         }}

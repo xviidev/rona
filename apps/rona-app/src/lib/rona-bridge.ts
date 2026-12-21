@@ -213,6 +213,8 @@ export const ronaBridge = {
   ) => invoke<StudioState>("set_node_timing", { nodeId, start, duration, inPoint, preview }),
   toggleKeyframeAtPlayhead: (nodeId: string) =>
     invoke<StudioState>("toggle_keyframe_at_playhead", { nodeId }),
+  togglePropKeyframe: (nodeId: string, prop: string, value?: number) =>
+    invoke<StudioState>("toggle_prop_keyframe", { nodeId, prop, value: value ?? null }),
   moveKeyframe: (nodeId: string, fromTime: number, toTime: number) =>
     invoke<StudioState>("move_keyframe", { nodeId, fromTime, toTime }),
   setKeyframeEasing: (nodeId: string, time: number, easing: string) =>

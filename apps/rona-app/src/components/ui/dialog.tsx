@@ -51,14 +51,17 @@ export function DialogClose({
   className,
   children,
   title,
+  disabled,
 }: {
   className?: string;
   children: ReactNode;
   title?: string;
+  disabled?: boolean;
 }) {
   const { onOpenChange } = useContext(DialogCtx);
   return (
     <AriaButton
+      isDisabled={disabled}
       onPress={() => onOpenChange?.(false)}
       aria-label={title ?? "Tutup"}
       className={cn("cursor-pointer outline-none", className)}

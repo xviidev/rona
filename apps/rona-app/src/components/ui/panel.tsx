@@ -551,17 +551,22 @@ export function PanelSearchInput({
 export function PanelEmptyState({
   title,
   subtitle,
+  children,
   className,
 }: {
-  title: string;
+  title?: string;
   subtitle?: string;
+  children?: ReactNode;
   className?: string;
 }) {
   return (
     <SectionCard className={className}>
-      <div className="text-[12px] font-semibold text-[#fafafa]">{title}</div>
+      {title && <div className="text-[12px] font-semibold text-[#fafafa]">{title}</div>}
       {subtitle && (
         <div className="text-[11px] leading-relaxed text-[#8a8a93]">{subtitle}</div>
+      )}
+      {children && (
+        <div className="text-[11px] leading-relaxed text-[#8a8a93]">{children}</div>
       )}
     </SectionCard>
   );

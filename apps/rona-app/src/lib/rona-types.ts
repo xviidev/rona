@@ -100,6 +100,8 @@ export interface LayerSummary {
   rotation: number;
   scale_x?: number;
   scale_y?: number;
+  skew_x?: number;
+  skew_y?: number;
   anchor_x: number;
   anchor_y: number;
   opacity: number;
@@ -159,6 +161,7 @@ export interface LayerSummary {
   effect_params?: Record<string, unknown> | null;
   mask?: MaskSummary | null;
   keyframes?: KeyframeSummary[];
+  prop_keyframes?: Record<string, number[]>;
   children?: LayerSummary[];
 }
 
