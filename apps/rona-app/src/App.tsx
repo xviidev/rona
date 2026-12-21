@@ -371,7 +371,8 @@ export default function App() {
     return () => window.removeEventListener("paste", onPaste);
   }, [runAction]);
 
-  // Playback tick + live audio pump loop (single-flight agar tick tidak menumpuk atau menimpa pause/seek)
+  // Playback tick loop (single-flight agar tick tidak menumpuk atau menimpa pause/seek;
+  // audio real-time dipompa mandiri oleh thread background rona-audio-feeder di backend Rust)
   useEffect(() => {
     if (!state?.clock.is_playing || !ronaBridge.isAvailable()) return;
     let cancelled = false;
@@ -391,13 +392,9 @@ export default function App() {
       raf = requestAnimationFrame(step);
     };
     raf = requestAnimationFrame(step);
-    const audioTimer = setInterval(() => {
-      if (!cancelled) void ronaBridge.pumpAudio().catch(() => {});
-    }, 40);
     return () => {
       cancelled = true;
       cancelAnimationFrame(raf);
-      clearInterval(audioTimer);
     };
   }, [state?.clock.is_playing, handleInput]);
 

@@ -340,6 +340,12 @@ impl GizmoController {
     }
 
     /// Membatalkan drag aktif tanpa commit, membersihkan garis magnet & HUD.
+    pub fn is_panning(&self) -> bool {
+        self.active_drag
+            .as_ref()
+            .is_some_and(|d| d.mode == DragMode::Pan)
+    }
+
     pub fn cancel_drag(&mut self) -> bool {
         self.active_guides_world.clear();
         self.active_hud = None;

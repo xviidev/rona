@@ -188,12 +188,14 @@ export function ViewportStage({ state, nativeGpu = false, statusText, keymap, on
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const curPlaying = Boolean(stateRef.current?.clock.is_playing);
     const curOverlay = stateRef.current?.overlay ?? null;
-    if (!curOverlay) {
+    if (!curOverlay || curPlaying) {
       ctx.clearRect(0, 0, vw, vh);
+      if (hudRef.current) hudRef.current.style.display = "none";
       return;
     }
-    drawOverlayCanvas(ctx, curOverlay, vw, vh);
+    drawOverlayCanvas(ctx, curOverlay, vw, vh, false);
     const hudEl = hudRef.current;
     if (hudEl) {
       const hud = curOverlay.hud;
@@ -502,19 +504,23 @@ export function ViewportStage({ state, nativeGpu = false, statusText, keymap, on
     return { x: ev.clientX - rect.left, y: ev.clientY - rect.top };
   };
 
+  const isPlaying = Boolean(state?.clock.is_playing);
   const overlay = state?.overlay;
-  const activeCursor = overlay?.cursor ?? "default";
+  const activeCursor = isPlaying ? "default" : (overlay?.cursor ?? "default");
 
   return (
     <section
       ref={containerRef}
-      style={{ cursor: spacePanning ? "grabbing" : (spaceHeld || toolMode === "hand") ? "grab" : (CURSOR_MAP[activeCursor] ?? "default") }}
+      style={{ cursor: spacePanning ? "grabbing" : isPlaying ? "default" : (spaceHeld || toolMode === "hand") ? "grab" : (CURSOR_MAP[activeCursor] ?? "default") }}
       className={`relative h-full w-full overflow-hidden ${nativeGpu ? "bg-transparent" : "bg-[radial-gradient(#27272a_1px,transparent_1px)] [background-size:16px_16px] bg-zinc-950"}`}
       onPointerDown={(ev) => {
+        const playingNow = Boolean(stateRef.current?.clock.is_playing);
+        const isSpacePan = (spaceHeldRef.current || toolModeRef.current === "hand") && ev.button === 0;
+        const isPanAction = KEYMAP.panPointer(ev) || isSpacePan;
+        if (playingNow && !isPanAction) return;
         isDraggingRef.current = true;
         activePointerIdRef.current = ev.pointerId;
         ev.currentTarget.setPointerCapture(ev.pointerId);
-        const isSpacePan = (spaceHeldRef.current || toolModeRef.current === "hand") && ev.button === 0;
         if (isSpacePan) {
           setSpacePanning(true);
           (window as unknown as { __ronaSpacePanned?: boolean }).__ronaSpacePanned = true;
@@ -538,6 +544,7 @@ export function ViewportStage({ state, nativeGpu = false, statusText, keymap, on
         });
       }}
       onPointerMove={(ev) => {
+        if (stateRef.current?.clock.is_playing && !isDraggingRef.current) return;
         enqueueInput({
           type: "pointer_move",
           pos: getLocalPos(ev),
@@ -566,6 +573,7 @@ export function ViewportStage({ state, nativeGpu = false, statusText, keymap, on
         enqueueInput({ type: "cancel_drag" });
       }}
       onPointerUp={(ev) => {
+        if (stateRef.current?.clock.is_playing && !isDraggingRef.current) return;
         isDraggingRef.current = false;
         activePointerIdRef.current = null;
         setSpacePanning(false);
@@ -612,7 +620,8 @@ export function ViewportStage({ state, nativeGpu = false, statusText, keymap, on
         className="mono pointer-events-none absolute left-0 top-0 rounded-md border border-white/25 bg-zinc-900/90 px-2 py-0.5 text-[11px] font-medium text-zinc-100 shadow-md backdrop-blur-sm data-[snapped=1]:border-zinc-200 data-[snapped=1]:bg-zinc-100 data-[snapped=1]:text-zinc-950"
       />
 
-      {/* Viewport Bottom Status Pill (klik Zoom untuk 100%, tombol Fit untuk Scroll-to-Fit) */}
+      {/* Viewport Bottom Status Pill (disembunyikan penuh saat mode Play agar preview bersih) */}
+      {!isPlaying && (
       <div
         onPointerDown={(ev) => ev.stopPropagation()}
         className="mono absolute bottom-4 left-1/2 z-20 flex -translate-x-1/2 items-center gap-2 rounded-full border border-[#202026] bg-[#141417]/90 px-3 py-1 text-[11px] text-[#8a8a93] backdrop-blur"
@@ -667,6 +676,7 @@ export function ViewportStage({ state, nativeGpu = false, statusText, keymap, on
         <span className="text-[#52525b]">•</span>
         <span className="text-[#d4d4d8]">{statusText}</span>
       </div>
+      )}
     </section>
   );
 }

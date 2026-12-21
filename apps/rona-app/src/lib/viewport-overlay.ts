@@ -78,8 +78,10 @@ export function drawOverlayCanvas(
   overlay: OverlayFrame,
   vw: number,
   vh: number,
+  isPlaying = false,
 ): void {
   ctx.clearRect(0, 0, vw, vh);
+  if (isPlaying) return;
 
   // 1. Scene outline
   const sr = overlay.scene_rect;

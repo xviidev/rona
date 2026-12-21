@@ -1323,3 +1323,50 @@ fn figma_pointer_locked_flip_on_rotated_offcenter_rect_and_point_type() {
         target_flip_left.x, r2.min_x
     );
 }
+
+#[test]
+fn play_mode_hides_all_overlay_controls_and_blocks_canvas_selection_until_paused() {
+    let mut scene = Scene::new("PlayModeTest", 1280, 720, 30);
+    let mut rect = Node::new("Box", Content::Shape(ShapeGeometry::Rect));
+    rect.frame = Frame::rect(200.0, 150.0, 300.0, 200.0);
+    let rid = rect.id;
+    scene.root.children.push(rect);
+
+    let mut sess = ViewportSession::new(scene, 1280, 720);
+    sess.camera.zoom = 1.0;
+    sess.camera.pan = Vec2::ZERO;
+    sess.apply_input(ViewportInput::SelectNodes { ids: vec![rid] });
+
+    // Sebelum play: selection box & handles tampil penuh
+    let ov_paused = sess.overlay();
+    assert!(ov_paused.selection_box.is_some());
+    assert!(!ov_paused.handles.is_empty());
+
+    // Masuk mode Play: seluruh kontrol overlay hilang
+    sess.apply_input(ViewportInput::SetPlaying { playing: true });
+    let ov_play = sess.overlay();
+    assert!(ov_play.selection_box.is_none());
+    assert!(ov_play.hover_box.is_none());
+    assert!(ov_play.handles.is_empty());
+    assert!(ov_play.guides.is_empty());
+    assert!(ov_play.member_boxes.is_empty());
+    assert!(ov_play.marquee_rect.is_none());
+    assert!(ov_play.hud.is_none());
+    assert_eq!(ov_play.cursor, crate::CursorHint::Default);
+
+    // Klik di luar maupun di atas objek saat Play tidak mengubah seleksi atau menggeser objek
+    let mods = Modifiers::default();
+    let evs = sess.apply_input(ViewportInput::PointerDown {
+        pos: Vec2::new(10.0, 10.0),
+        pan: false,
+        modifiers: mods,
+    });
+    assert!(evs.iter().all(|e| !matches!(e, ViewportEvent::SelectionChanged { .. })));
+    assert_eq!(sess.gizmo.selected, vec![rid]);
+
+    // Pause: kontrol seleksi & handles langsung kembali tampil
+    sess.apply_input(ViewportInput::SetPlaying { playing: false });
+    let ov_resumed = sess.overlay();
+    assert!(ov_resumed.selection_box.is_some());
+    assert!(!ov_resumed.handles.is_empty());
+}

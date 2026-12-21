@@ -48,8 +48,7 @@ pub struct StudioController {
     redo_stack: Vec<(Scene, Vec<Uuid>)>,
     pre_drag_scene: Option<(Scene, Vec<Uuid>)>,
     bg_hex: String,
-    #[cfg(feature = "audio-output")]
-    audio_out: Option<rona_audio::RealtimeAudioOutput>,
+    audio_engine: crate::audio_engine::AudioPreviewEngine,
     next_item_counter: usize,
 }
 
@@ -95,8 +94,7 @@ impl StudioController {
             redo_stack: Vec::new(),
             pre_drag_scene: None,
             bg_hex: bg_hex.to_string(),
-            #[cfg(feature = "audio-output")]
-            audio_out: rona_audio::RealtimeAudioOutput::open().ok(),
+            audio_engine: crate::audio_engine::AudioPreviewEngine::new(),
             next_item_counter: 1,
         }
     }
@@ -116,6 +114,7 @@ impl StudioController {
             session.attach_renderer(r);
         }
 
+        self.stop_playback();
         self.session = session;
         self.media.clear();
         self.current_path = None;
@@ -273,6 +272,7 @@ impl StudioController {
             session.scene.width,
             session.scene.height,
         );
+        self.stop_playback();
         self.session = session;
         self.sync_timeline_duration();
         self.current_path = Some(target);
@@ -283,9 +283,30 @@ impl StudioController {
         Ok(self.snapshot())
     }
 
+    pub fn stop_playback(&mut self) {
+        self.session.clock.is_playing = false;
+        self.media.set_playing(false);
+        self.audio_engine.stop();
+    }
+
+    pub fn sync_audio(&mut self, explicit_seek: bool) {
+        let is_playing = self.session.clock.is_playing;
+        let time = self.session.clock.time;
+        let clips = if is_playing {
+            self.build_audio_clips()
+        } else {
+            Vec::new()
+        };
+        self.audio_engine.sync(is_playing, time, explicit_seek, clips);
+    }
+
     pub fn handle_input(&mut self, input: ViewportInput) -> Value {
         let is_pointer_down = matches!(input, ViewportInput::PointerDown { .. });
         let is_pointer_up = matches!(input, ViewportInput::PointerUp { .. });
+        let is_explicit_seek = matches!(
+            input,
+            ViewportInput::Seek { .. } | ViewportInput::SyncAudioClock { .. }
+        );
         if is_pointer_down {
             self.pre_drag_scene = Some((self.session.scene.clone(), self.session.gizmo.selected.clone()));
         }
@@ -302,16 +323,8 @@ impl StudioController {
             self.pre_drag_scene = None;
         }
 
-        #[cfg(feature = "audio-output")]
-        if let Some(ref mut ao) = self.audio_out {
-            ao.clock().set_playing(self.session.clock.is_playing);
-            for ev in &events {
-                if let ViewportEvent::TimeChanged { time } = ev {
-                    ao.clock().seek(*time);
-                    ao.request_flush();
-                }
-            }
-        }
+        self.media.set_playing(self.session.clock.is_playing);
+        self.sync_audio(is_explicit_seek);
         json!({
             "events": events,
             "state": self.snapshot(),
@@ -1197,6 +1210,9 @@ impl StudioController {
                 }
             }
         }
+        if self.session.clock.is_playing {
+            self.sync_audio(false);
+        }
         Ok(self.snapshot())
     }
 
@@ -1208,6 +1224,9 @@ impl StudioController {
             self.sync_timeline_duration();
             self.session.gizmo.clear_selection();
             self.session.mark_dirty();
+            if self.session.clock.is_playing {
+                self.sync_audio(false);
+            }
         }
         self.snapshot()
     }
@@ -1220,18 +1239,8 @@ impl StudioController {
         clips
     }
 
-    /// Memompa buffer audio real-time ke `cpal` (aktif bila dibangun dengan `--features audio-output`).
+    /// No-op kompatibilitas: pemompaan buffer audio real-time kini berjalan otomatis di thread `rona-audio-feeder`.
     pub fn pump_audio(&mut self) -> usize {
-        #[cfg(feature = "audio-output")]
-        {
-            if !self.session.clock.is_playing {
-                return 0;
-            }
-            let clips = self.build_audio_clips();
-            if let Some(ref mut ao) = self.audio_out {
-                return ao.pump_from_clips(&clips, self.session.clock.time);
-            }
-        }
         0
     }
 
@@ -2489,16 +2498,30 @@ fn clone_node_with_new_ids(node: &Node) -> Node {
 }
 
 fn collect_audio_clips(node: &Node, media: &StudioMediaStore, out: &mut Vec<AudioTrackClip>) {
-    if node.visible {
-        if let Content::Audio {
+    if !node.visible || node.audio.muted {
+        return;
+    }
+    let media_info = match &node.content {
+        Content::Audio {
             asset_id: Some(aid),
             in_point,
             speed,
             loop_media,
             ..
-        } = &node.content
-        {
-            if let Some(buf) = media.audio_buffers.get(aid) {
+        }
+        | Content::Video {
+            asset_id: Some(aid),
+            in_point,
+            speed,
+            loop_media,
+            ..
+        } => Some((*aid, *in_point, *speed, *loop_media)),
+        _ => None,
+    };
+    if let Some((aid, in_point, speed, loop_media)) = media_info {
+        let vol = node.audio.volume.clamp(0.0, 2.0);
+        if vol > 0.0001 {
+            if let Some(buf) = media.audio_buffers.get(&aid) {
                 let dur = node
                     .timing
                     .duration
@@ -2509,24 +2532,24 @@ fn collect_audio_clips(node: &Node, media: &StudioMediaStore, out: &mut Vec<Audi
                     buffer: Arc::clone(buf),
                     start_sec: node.timing.start,
                     duration_sec: dur,
-                    in_point_sec: *in_point,
-                    speed: (*speed as f64).max(0.1),
+                    in_point_sec: in_point,
+                    speed: (speed as f64).max(0.01),
                     reversed: false,
-                    volume: node.style.opacity.clamp(0.0, 2.0),
-                    pan: 0.0,
+                    volume: vol,
+                    pan: node.audio.pan.clamp(-1.0, 1.0),
                     muted: false,
-                    loop_media: *loop_media,
-                    fade_in_sec: 0.0,
-                    fade_out_sec: 0.0,
+                    loop_media,
+                    fade_in_sec: node.audio.fade.in_sec.max(0.0),
+                    fade_out_sec: node.audio.fade.out_sec.max(0.0),
                     fade_curve: CrossfadeCurve::EqualPower,
                     effects: Vec::new(),
-                    volume_keyframes: Vec::new(),
+                    volume_keyframes: AudioTrackClip::volume_keyframes_from_node(node),
                 });
             }
         }
-        for child in &node.children {
-            collect_audio_clips(child, media, out);
-        }
+    }
+    for child in &node.children {
+        collect_audio_clips(child, media, out);
     }
 }
 

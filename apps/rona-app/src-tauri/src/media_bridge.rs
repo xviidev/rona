@@ -120,6 +120,28 @@ fn cli_decode_frame_rgba(path: &Path, time_secs: f64, width: u32, height: u32) -
 }
 
 #[cfg(not(feature = "ffmpeg"))]
+fn cli_decode_audio_48k_stereo(path: &Path) -> Option<AudioSampleBuffer> {
+    let out = spawn_hidden_cmd("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-vn", "-ac", "2", "-ar", "48000", "-f", "f32le", "pipe:1"])
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.len() < 8 {
+        return None;
+    }
+    let samples: Vec<f32> = out
+        .stdout
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    if samples.len() < 2 {
+        return None;
+    }
+    Some(AudioSampleBuffer::from_stereo_f32(48_000, samples))
+}
+
+#[cfg(not(feature = "ffmpeg"))]
 fn cli_decode_frame_nv12(
     path: &Path,
     time_secs: f64,
@@ -290,7 +312,14 @@ impl StudioMediaStore {
                     .ok()
                     .and_then(|rgba| rona_media::ThumbnailGenerator::encode_rgba_png(&rgba, tw, th).ok())
                     .map(|png| format!("data:image/png;base64,{}", encode_base64(&png)));
-                    (Some(w), Some(h), Some(dur), Vec::new(), thumb)
+                    let mut peaks = Vec::new();
+                    if let Ok(buf) = decode_file_to_48k_stereo(path) {
+                        if !buf.samples.is_empty() {
+                            peaks = compute_waveform_peaks(&buf.samples, buf.sample_rate, buf.channels, 32);
+                            self.audio_buffers.insert(id, Arc::new(buf));
+                        }
+                    }
+                    (Some(w), Some(h), Some(dur), peaks, thumb)
                 }
                 #[cfg(not(feature = "ffmpeg"))]
                 {
@@ -305,7 +334,16 @@ impl StudioMediaStore {
                         .or_else(|| cli_decode_frame_rgba(path, 0.0, tw, th))
                         .and_then(|rgba| rona_media::ThumbnailGenerator::encode_rgba_png(&rgba, tw, th).ok())
                         .map(|png| format!("data:image/png;base64,{}", encode_base64(&png)));
-                    (Some(w), Some(h), Some(dur), Vec::new(), thumb)
+                    let mut peaks = Vec::new();
+                    let audio_buf = decode_file_to_48k_stereo(path)
+                        .ok()
+                        .filter(|b| !b.samples.is_empty())
+                        .or_else(|| cli_decode_audio_48k_stereo(path));
+                    if let Some(buf) = audio_buf {
+                        peaks = compute_waveform_peaks(&buf.samples, buf.sample_rate, buf.channels, 32);
+                        self.audio_buffers.insert(id, Arc::new(buf));
+                    }
+                    (Some(w), Some(h), Some(dur), peaks, thumb)
                 }
             }
             AssetKind::Font => (None, None, None, Vec::new(), None),

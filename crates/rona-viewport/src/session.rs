@@ -293,8 +293,37 @@ impl ViewportSession {
     }
 
     /// Menghasilkan data `OverlayFrame` dalam koordinat layar logis (px) untuk gizmo & garis magnet.
+    /// Saat playback aktif (`clock.is_playing`), seluruh kontrol seleksi, gizmo, hover, dan garis bantu
+    /// disembunyikan agar preview video bersih penuh hingga pengguna menekan Pause.
     pub fn overlay(&mut self) -> OverlayFrame {
         let _ = self.evaluate();
+        if self.clock.is_playing {
+            let sw = self.scene.width.max(1) as f32;
+            let sh = self.scene.height.max(1) as f32;
+            let p0 = self.camera.world_to_screen(Vec2::new(0.0, 0.0));
+            let p1 = self.camera.world_to_screen(Vec2::new(sw, sh));
+            return OverlayFrame {
+                scene_rect: Rect2D::new(
+                    p0.x.min(p1.x),
+                    p0.y.min(p1.y),
+                    p0.x.max(p1.x),
+                    p0.y.max(p1.y),
+                ),
+                hover_box: None,
+                selection_box: None,
+                member_boxes: Vec::new(),
+                handles: Vec::new(),
+                guides: Vec::new(),
+                path_guides: Vec::new(),
+                hud: None,
+                marquee_rect: None,
+                cursor: if self.gizmo.is_panning() {
+                    CursorHint::Grabbing
+                } else {
+                    CursorHint::Default
+                },
+            };
+        }
         let plan = self.cached_plan.as_ref().expect("cached_plan populated");
         self.gizmo
             .build_overlay(plan, &self.camera, self.last_pointer_screen)
@@ -442,74 +471,86 @@ impl ViewportSession {
                 ..
             } => {
                 self.last_pointer_screen = Some(pos);
-                let _ = self.evaluate();
-                let plan = self.cached_plan.as_ref().expect("cached_plan populated");
-                let sel_changed =
-                    self.gizmo
-                        .pointer_down(pos, pan, modifiers, plan, &self.camera);
-                self.capture_drag_origins();
-                if sel_changed {
-                    events.push(ViewportEvent::SelectionChanged {
-                        ids: self.gizmo.selected.clone(),
-                    });
+                if self.clock.is_playing && !pan {
+                    self.sync_cursor_event(&mut events);
+                } else {
+                    let _ = self.evaluate();
+                    let plan = self.cached_plan.as_ref().expect("cached_plan populated");
+                    let sel_changed =
+                        self.gizmo
+                            .pointer_down(pos, pan, modifiers, plan, &self.camera);
+                    self.capture_drag_origins();
+                    if sel_changed {
+                        events.push(ViewportEvent::SelectionChanged {
+                            ids: self.gizmo.selected.clone(),
+                        });
+                    }
+                    self.sync_cursor_event(&mut events);
                 }
-                self.sync_cursor_event(&mut events);
             }
             ViewportInput::PointerMove { pos, modifiers } => {
                 self.last_pointer_screen = Some(pos);
-                let _ = self.evaluate();
-                let plan = self.cached_plan.as_ref().expect("cached_plan populated");
-                let (pan_delta, deltas, hover_changed) =
-                    self.gizmo
-                        .pointer_move(pos, modifiers, plan, &self.camera, &self.snap);
-                if let Some(dp) = pan_delta {
-                    self.camera.pan_by(dp);
-                    events.push(ViewportEvent::CameraChanged {
-                        pan: self.camera.pan,
-                        zoom: self.camera.zoom,
-                    });
+                if self.clock.is_playing && !self.gizmo.is_panning() {
+                    self.sync_cursor_event(&mut events);
+                } else {
+                    let _ = self.evaluate();
+                    let plan = self.cached_plan.as_ref().expect("cached_plan populated");
+                    let (pan_delta, deltas, hover_changed) =
+                        self.gizmo
+                            .pointer_move(pos, modifiers, plan, &self.camera, &self.snap);
+                    if let Some(dp) = pan_delta {
+                        self.camera.pan_by(dp);
+                        events.push(ViewportEvent::CameraChanged {
+                            pan: self.camera.pan,
+                            zoom: self.camera.zoom,
+                        });
+                    }
+                    let total_deltas = self.gizmo.active_total_deltas().to_vec();
+                    if !total_deltas.is_empty() && !self.drag_origin_nodes.is_empty() {
+                        let scene_w = self.scene.width.max(1) as f32;
+                        let scene_h = self.scene.height.max(1) as f32;
+                        let scene_dur = self.scene.effective_duration().unwrap_or(6.0);
+                        apply_total_deltas_from_snapshots(
+                            &mut self.scene.root,
+                            &total_deltas,
+                            &self.drag_origin_nodes,
+                            scene_w,
+                            scene_h,
+                            self.clock.time,
+                            scene_dur,
+                            self.auto_keyframe,
+                            self.gizmo.interaction.text_resize_behavior,
+                        );
+                        self.mark_dirty();
+                        events.push(ViewportEvent::NodesTransformed { deltas });
+                    }
+                    if hover_changed {
+                        events.push(ViewportEvent::HoverChanged {
+                            node_id: self.gizmo.hovered,
+                        });
+                    }
+                    self.sync_cursor_event(&mut events);
                 }
-                let total_deltas = self.gizmo.active_total_deltas().to_vec();
-                if !total_deltas.is_empty() && !self.drag_origin_nodes.is_empty() {
-                    let scene_w = self.scene.width.max(1) as f32;
-                    let scene_h = self.scene.height.max(1) as f32;
-                    let scene_dur = self.scene.effective_duration().unwrap_or(6.0);
-                    apply_total_deltas_from_snapshots(
-                        &mut self.scene.root,
-                        &total_deltas,
-                        &self.drag_origin_nodes,
-                        scene_w,
-                        scene_h,
-                        self.clock.time,
-                        scene_dur,
-                        self.auto_keyframe,
-                        self.gizmo.interaction.text_resize_behavior,
-                    );
-                    self.mark_dirty();
-                    events.push(ViewportEvent::NodesTransformed { deltas });
-                }
-                if hover_changed {
-                    events.push(ViewportEvent::HoverChanged {
-                        node_id: self.gizmo.hovered,
-                    });
-                }
-                self.sync_cursor_event(&mut events);
             }
             ViewportInput::PointerUp { pos, .. } => {
                 self.last_pointer_screen = Some(pos);
-                let _ = self.evaluate();
-                let plan = self.cached_plan.as_ref().expect("cached_plan populated");
-                let (committed, sel_changed) = self.gizmo.pointer_up(plan, &self.camera);
-                self.drag_origin_nodes.clear();
-                if sel_changed {
-                    events.push(ViewportEvent::SelectionChanged {
-                        ids: self.gizmo.selected.clone(),
-                    });
+                if self.clock.is_playing && !self.gizmo.is_panning() {
+                    self.sync_cursor_event(&mut events);
+                } else {
+                    let _ = self.evaluate();
+                    let plan = self.cached_plan.as_ref().expect("cached_plan populated");
+                    let (committed, sel_changed) = self.gizmo.pointer_up(plan, &self.camera);
+                    self.drag_origin_nodes.clear();
+                    if sel_changed {
+                        events.push(ViewportEvent::SelectionChanged {
+                            ids: self.gizmo.selected.clone(),
+                        });
+                    }
+                    if !committed.is_empty() {
+                        events.push(ViewportEvent::TransformCommitted { deltas: committed });
+                    }
+                    self.sync_cursor_event(&mut events);
                 }
-                if !committed.is_empty() {
-                    events.push(ViewportEvent::TransformCommitted { deltas: committed });
-                }
-                self.sync_cursor_event(&mut events);
             }
             ViewportInput::CancelDrag => {
                 if self.gizmo.cancel_drag() {
@@ -608,9 +649,13 @@ impl ViewportSession {
             ViewportInput::SetPlaying { playing } => {
                 if playing {
                     self.clock.play();
+                    self.gizmo.cancel_drag();
+                    self.drag_origin_nodes.clear();
+                    self.gizmo.hovered = None;
                 } else {
                     self.clock.pause();
                 }
+                self.sync_cursor_event(&mut events);
             }
             ViewportInput::Tick { dt_secs } => {
                 if self.clock.tick(dt_secs) {

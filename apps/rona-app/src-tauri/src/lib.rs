@@ -1,6 +1,7 @@
 #![recursion_limit = "256"]
 //! Backend Tauri v2 untuk Rona Studio (Schema v1) berbasis `rona-viewport`.
 
+mod audio_engine;
 mod media_bridge;
 mod studio;
 mod studio_extra;
@@ -53,8 +54,7 @@ impl MultiEditorState {
     pub fn switch(&mut self, mode: &str) -> &mut StudioController {
         // Hentikan playback di editor yang ditinggalkan agar audio/decoder tidak bocor lintas editor
         let prev = self.active_mut();
-        prev.session.clock.is_playing = false;
-        prev.media.set_playing(false);
+        prev.stop_playback();
         self.active = match mode {
             "reel" => EditorKind::Reel,
             _ => EditorKind::Forma,
