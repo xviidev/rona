@@ -601,12 +601,43 @@ impl StudioController {
             .get("text_path_from_shape_id")
             .and_then(Value::as_str)
             .and_then(|raw| Uuid::parse_str(raw.trim()).ok());
-        let (eval_wh, shape_wh): ((f32, f32), (f32, f32)) = {
+        let touches_text_metrics = obj.contains_key("text")
+            || obj.contains_key("text_spans")
+            || obj.contains_key("font_size")
+            || obj.contains_key("font_family")
+            || obj.contains_key("font_weight")
+            || obj.contains_key("italic")
+            || obj.contains_key("line_height")
+            || obj.contains_key("letter_spacing")
+            || obj.contains_key("text_transform");
+        let explicit_xy = obj.contains_key("x") || obj.contains_key("y");
+        let auto_text_uv: Option<(f32, f32)> = if touches_text_metrics && !explicit_xy {
+            find_node_ref(&self.session.scene.root, id).and_then(|n| {
+                if let Content::Text(ref doc) = n.content {
+                    if n.frame.width.is_auto() || n.frame.height.is_auto() {
+                        let u = match doc.align {
+                            TextAlign::Left | TextAlign::Justify => 0.0_f32,
+                            TextAlign::Center => 0.5_f32,
+                            TextAlign::Right => 1.0_f32,
+                        };
+                        let v = match doc.vertical_align {
+                            VerticalAlign::Top => 0.0_f32,
+                            VerticalAlign::Middle => 0.5_f32,
+                            VerticalAlign::Bottom => 1.0_f32,
+                        };
+                        return Some((u, v));
+                    }
+                }
+                None
+            })
+        } else {
+            None
+        };
+
+        let (eval_wh, shape_wh, old_text_anchor): ((f32, f32), (f32, f32), Option<(f32, f32, f32, f32)>) = {
             let plan = self.session.evaluate();
-            let wh = plan
-                .items
-                .iter()
-                .find(|it| it.node_id == id)
+            let cur_item = plan.items.iter().find(|it| it.node_id == id);
+            let wh = cur_item
                 .map(|it| (it.local_bounds.width().max(24.0), it.local_bounds.height().max(24.0)))
                 .unwrap_or((320.0, 80.0));
             let swh = shape_uid_opt
@@ -619,7 +650,16 @@ impl StudioController {
                     })
                 })
                 .unwrap_or((240.0, 240.0));
-            (wh, swh)
+            let anchor_pin = auto_text_uv.and_then(|(u, v)| {
+                let it = cur_item?;
+                let lx = it.local_bounds.min_x + it.local_bounds.width() * u;
+                let ly = it.local_bounds.min_y + it.local_bounds.height() * v;
+                let m = it.world_matrix;
+                let wx = m[0] * lx + m[2] * ly + m[4];
+                let wy = m[1] * lx + m[3] * ly + m[5];
+                Some((u, v, wx, wy))
+            });
+            (wh, swh, anchor_pin)
         };
         let shape_path_from_scene: Option<String> = shape_uid_opt.and_then(|shape_uid| {
             let src_node = find_node_ref(&self.session.scene.root, shape_uid)?;
@@ -808,9 +848,53 @@ impl StudioController {
         }
 
         if let Content::Text(ref mut doc) = node.content {
-            if let Some(text) = obj.get("text").and_then(Value::as_str) {
+            if let Some(arr) = obj.get("text_spans").and_then(Value::as_array) {
+                let mut parsed_spans: Vec<TextSpan> = Vec::with_capacity(arr.len().max(1));
+                for item in arr {
+                    let Some(sp_obj) = item.as_object() else { continue };
+                    let txt = sp_obj
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let mut sp = TextSpan::plain(txt);
+                    if let Some(w) = sp_obj.get("font_weight").and_then(Value::as_u64) {
+                        sp.font_weight = Some((w as u16).clamp(100, 900));
+                    }
+                    if let Some(it) = sp_obj.get("italic").and_then(Value::as_bool) {
+                        sp.italic = it;
+                    }
+                    if let Some(ul) = sp_obj.get("underline").and_then(Value::as_bool) {
+                        sp.underline = ul;
+                    }
+                    if let Some(strike) = sp_obj.get("strikethrough").and_then(Value::as_bool) {
+                        sp.strikethrough = strike;
+                    }
+                    if let Some(hex) = sp_obj.get("fill_hex").and_then(Value::as_str) {
+                        let trimmed = hex.trim();
+                        if !trimmed.is_empty() {
+                            sp.fill = Some(Bindable::Static(Paint::solid(trimmed)));
+                        }
+                    }
+                    if let Some(fs) = sp_obj.get("font_size").and_then(Value::as_f64) {
+                        sp.font_size = Some((fs as f32).clamp(6.0, 400.0));
+                    }
+                    if let Some(fam) = sp_obj.get("font_family").and_then(Value::as_str) {
+                        let trimmed = fam.trim();
+                        if !trimmed.is_empty() {
+                            sp.font_family = Some(trimmed.to_string());
+                        }
+                    }
+                    parsed_spans.push(sp);
+                }
+                if parsed_spans.is_empty() {
+                    parsed_spans.push(TextSpan::plain(""));
+                }
+                doc.spans = parsed_spans;
+            } else if let Some(text) = obj.get("text").and_then(Value::as_str) {
                 if let Some(first) = doc.spans.first_mut() {
                     first.text = Bindable::Static(text.to_string());
+                    doc.spans.truncate(1);
                 } else {
                     doc.spans.push(TextSpan::plain(text));
                 }
@@ -1084,6 +1168,35 @@ impl StudioController {
         }
 
         self.session.mark_dirty();
+        if let Some((u, v, old_wx, old_wy)) = old_text_anchor {
+            let new_pt = self
+                .session
+                .evaluate()
+                .items
+                .iter()
+                .find(|it| it.node_id == id)
+                .map(|it| {
+                    let lx = it.local_bounds.min_x + it.local_bounds.width() * u;
+                    let ly = it.local_bounds.min_y + it.local_bounds.height() * v;
+                    let m = it.world_matrix;
+                    (m[0] * lx + m[2] * ly + m[4], m[1] * lx + m[3] * ly + m[5])
+                });
+            if let Some((new_wx, new_wy)) = new_pt {
+                let dx = old_wx - new_wx;
+                let dy = old_wy - new_wy;
+                if dx.abs() > 1e-3 || dy.abs() > 1e-3 {
+                    if let Some(n) = find_node_mut(&mut self.session.scene.root, id) {
+                        if let Length::Px(ref mut x) = n.frame.x {
+                            *x += dx;
+                        }
+                        if let Length::Px(ref mut y) = n.frame.y {
+                            *y += dy;
+                        }
+                    }
+                    self.session.mark_dirty();
+                }
+            }
+        }
         Ok(self.snapshot())
     }
 
@@ -1916,7 +2029,7 @@ fn build_forma_scene() -> Scene {
     scene.root.children.push(card);
 
     let mut title = Node::new("Judul", Content::Text(TextDoc::plain("Rona Forma")))
-        .with_frame(Frame::rect(180.0, 440.0, 720.0, 120.0))
+        .with_frame(Frame::at(350.0, 490.0))
         .with_timing(0.0, Some(1.0));
     title.style.fills = vec![Bindable::Static(Paint::solid("#FAFAFA"))];
     if let Content::Text(ref mut doc) = title.content {
@@ -2127,6 +2240,30 @@ fn serialize_layer_summary(node: &Node, parent_dur: f64, eval_sizes: &std::colle
         "video_reversed": match &node.content { Content::Video { reversed, .. } => Some(*reversed), _ => None },
         "video_loop": match &node.content { Content::Video { loop_media, .. } => Some(*loop_media), _ => None },
         "text": text,
+        "text_spans": match &node.content {
+            Content::Text(d) => Some(
+                d.spans
+                    .iter()
+                    .map(|sp| {
+                        let sp_fill = sp.fill.as_ref().and_then(|b| match b.fallback() {
+                            Paint::Solid(c) => Some(c.0.clone()),
+                            _ => None,
+                        });
+                        json!({
+                            "text": sp.text.fallback(),
+                            "font_weight": sp.font_weight,
+                            "italic": sp.italic,
+                            "underline": sp.underline,
+                            "strikethrough": sp.strikethrough,
+                            "fill_hex": sp_fill,
+                            "font_size": sp.font_size,
+                            "font_family": sp.font_family,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        },
         "font_size": font_size,
         "start": node.timing.start,
         "duration": node.timing.duration,

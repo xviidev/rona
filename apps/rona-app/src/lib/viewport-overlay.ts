@@ -1,0 +1,315 @@
+import type { OverlayBox, OverlayFrame } from "@/lib/rona-types";
+
+export interface GuideStyle {
+  stroke: string;
+  dash?: number[];
+  halo?: boolean;
+}
+
+export const GUIDE_STYLE: Record<string, GuideStyle> = {
+  scene_center: { stroke: "rgba(250,250,250,0.92)", halo: true },
+  object_center: { stroke: "rgba(250,250,250,0.92)", halo: true },
+  angle_snap: { stroke: "rgba(250,250,250,0.92)", halo: true },
+  scene_edge: { stroke: "rgba(228,228,231,0.82)", dash: [4, 3], halo: true },
+  object_edge: { stroke: "rgba(228,228,231,0.82)", dash: [4, 3], halo: true },
+  equal_spacing: { stroke: "rgba(250,250,250,0.92)", dash: [2, 2], halo: true },
+  equal_size: { stroke: "rgba(250,250,250,0.92)", dash: [3, 2], halo: true },
+  safe_area: { stroke: "rgba(161,161,170,0.55)", dash: [6, 4], halo: false },
+  grid: { stroke: "rgba(113,113,122,0.32)", halo: false },
+};
+
+export const CURSOR_MAP: Record<string, string> = {
+  default: "default",
+  pointer: "pointer",
+  grab: "grab",
+  grabbing: "grabbing",
+  move: "move",
+  rotate: "grab",
+  resize_nw_se: "nwse-resize",
+  resize_ne_sw: "nesw-resize",
+  resize_ns: "ns-resize",
+  resize_ew: "ew-resize",
+};
+
+function snapHalfPx(v: number): number {
+  return Math.floor(v) + 0.5;
+}
+
+function traceBoxPath(ctx: CanvasRenderingContext2D, box: OverlayBox): void {
+  const c = box.corners;
+  if (c.length < 4) return;
+  ctx.beginPath();
+  ctx.moveTo(c[0].x, c[0].y);
+  for (let i = 1; i < c.length; i++) {
+    ctx.lineTo(c[i].x, c[i].y);
+  }
+  ctx.closePath();
+}
+
+function traceRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+): void {
+  const rr = Math.min(r, w * 0.5, h * 0.5);
+  ctx.beginPath();
+  ctx.moveTo(x + rr, y);
+  ctx.lineTo(x + w - rr, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
+  ctx.lineTo(x + w, y + h - rr);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+  ctx.lineTo(x + rr, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
+  ctx.lineTo(x, y + rr);
+  ctx.quadraticCurveTo(x, y, x + rr, y);
+  ctx.closePath();
+}
+
+/**
+ * Menggambar seluruh overlay viewport (outline scene, hover, multi-select, Smart Guides
+ * bergaya Illustrator dengan T-caps, marquee, kurva Text on Path, OBB seleksi, dan handle gizmo)
+ * ke Canvas 2D HiDPI tanpa menyentuh DOM/React tree.
+ */
+export function drawOverlayCanvas(
+  ctx: CanvasRenderingContext2D,
+  overlay: OverlayFrame,
+  vw: number,
+  vh: number,
+): void {
+  ctx.clearRect(0, 0, vw, vh);
+
+  // 1. Scene outline
+  const sr = overlay.scene_rect;
+  ctx.save();
+  ctx.strokeStyle = "rgba(255,255,255,0.18)";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(
+    snapHalfPx(sr.min_x),
+    snapHalfPx(sr.min_y),
+    Math.max(1, Math.round(sr.max_x - sr.min_x)),
+    Math.max(1, Math.round(sr.max_y - sr.min_y)),
+  );
+  ctx.restore();
+
+  // 2. Hover box
+  if (overlay.hover_box) {
+    ctx.save();
+    ctx.strokeStyle = "rgba(255,255,255,0.55)";
+    ctx.lineWidth = 1;
+    traceBoxPath(ctx, overlay.hover_box);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // 3. Member boxes (multi-select)
+  if (overlay.member_boxes.length > 0) {
+    ctx.save();
+    ctx.strokeStyle = "rgba(255,255,255,0.45)";
+    ctx.lineWidth = 1;
+    for (const mb of overlay.member_boxes) {
+      traceBoxPath(ctx, mb);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // 4. Smart guides & angle snap guides (T-caps & crisp hairlines)
+  for (const g of overlay.guides) {
+    const style = GUIDE_STYLE[g.kind] ?? { stroke: "rgba(228,228,231,0.82)", halo: true };
+    const isVert = Math.abs(g.from.x - g.to.x) < 0.25;
+    const isHoriz = Math.abs(g.from.y - g.to.y) < 0.25;
+    const x1 = isVert ? snapHalfPx(g.from.x) : g.from.x;
+    const y1 = isHoriz ? snapHalfPx(g.from.y) : g.from.y;
+    const x2 = isVert ? snapHalfPx(g.to.x) : g.to.x;
+    const y2 = isHoriz ? snapHalfPx(g.to.y) : g.to.y;
+
+    ctx.save();
+    if (style.halo) {
+      ctx.strokeStyle = "rgba(9,9,11,0.45)";
+      ctx.lineWidth = 2.25;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+    }
+    ctx.strokeStyle = style.stroke;
+    ctx.lineWidth = 1;
+    if (style.dash) ctx.setLineDash(style.dash);
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    if (g.kind === "equal_spacing" || g.kind === "equal_size") {
+      const dx = x2 - x1;
+      const dy = y2 - y1;
+      const len = Math.hypot(dx, dy);
+      if (len > 1) {
+        const nx = (-dy / len) * 4.5;
+        const ny = (dx / len) * 4.5;
+        ctx.strokeStyle = "rgba(9,9,11,0.5)";
+        ctx.lineWidth = 2.25;
+        ctx.beginPath();
+        ctx.moveTo(x1 - nx, y1 - ny);
+        ctx.lineTo(x1 + nx, y1 + ny);
+        ctx.moveTo(x2 - nx, y2 - ny);
+        ctx.lineTo(x2 + nx, y2 + ny);
+        ctx.stroke();
+
+        ctx.strokeStyle = style.stroke;
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.moveTo(x1 - nx, y1 - ny);
+        ctx.lineTo(x1 + nx, y1 + ny);
+        ctx.moveTo(x2 - nx, y2 - ny);
+        ctx.lineTo(x2 + nx, y2 + ny);
+        ctx.stroke();
+      }
+    } else if (g.kind === "object_edge" || g.kind === "object_center") {
+      ctx.fillStyle = style.stroke;
+      ctx.beginPath();
+      ctx.arc(x1, y1, 2, 0, Math.PI * 2);
+      ctx.arc(x2, y2, 2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    if (g.label) {
+      const mx = (x1 + x2) * 0.5;
+      const my = (y1 + y2) * 0.5;
+      ctx.font = "500 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+      const tw = ctx.measureText(g.label).width;
+      const bw = Math.max(36, Math.ceil(tw) + 12);
+      const bh = 18;
+      traceRoundedRect(ctx, mx - bw * 0.5, my - bh * 0.5, bw, bh, 4);
+      ctx.fillStyle = "rgba(9,9,11,0.88)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(63,63,70,0.85)";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.fillStyle = "#fafafa";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(g.label, mx, my + 0.5);
+    }
+    ctx.restore();
+  }
+
+  // 5. Marquee selection rect
+  if (overlay.marquee_rect) {
+    const mr = overlay.marquee_rect;
+    const mw = Math.max(0, mr.max_x - mr.min_x);
+    const mh = Math.max(0, mr.max_y - mr.min_y);
+    ctx.save();
+    ctx.fillStyle = "rgba(255,255,255,0.08)";
+    ctx.fillRect(mr.min_x, mr.min_y, mw, mh);
+    ctx.strokeStyle = "rgba(250,250,250,0.75)";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(snapHalfPx(mr.min_x), snapHalfPx(mr.min_y), Math.round(mw), Math.round(mh));
+    ctx.restore();
+  }
+
+  // 6. Text on Path curve guides
+  for (const pg of overlay.path_guides ?? []) {
+    if (!pg.points || pg.points.length < 2) continue;
+    ctx.save();
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.beginPath();
+    ctx.moveTo(pg.points[0].x, pg.points[0].y);
+    for (let i = 1; i < pg.points.length; i++) {
+      ctx.lineTo(pg.points[i].x, pg.points[i].y);
+    }
+    if (pg.closed) ctx.closePath();
+    ctx.strokeStyle = "rgba(9,9,11,0.55)";
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+    ctx.strokeStyle = "rgba(250,250,250,0.88)";
+    ctx.lineWidth = 1.25;
+    ctx.setLineDash([4, 3]);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // 7. Selection OBB double hairline
+  if (overlay.selection_box) {
+    ctx.save();
+    traceBoxPath(ctx, overlay.selection_box);
+    ctx.strokeStyle = "rgba(0,0,0,0.55)";
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = 1.25;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // 8. Gizmo handles
+  for (const h of overlay.handles) {
+    const { x, y } = h.screen_pos;
+    ctx.save();
+    ctx.shadowColor = "rgba(0,0,0,0.45)";
+    ctx.shadowBlur = 3;
+    ctx.shadowOffsetX = 0;
+    ctx.shadowOffsetY = 1;
+
+    if (h.kind === "pivot") {
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(x, y, 5, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath();
+      ctx.arc(x, y, 1.8, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (h.kind === "rotate") {
+      ctx.translate(x, y);
+      ctx.fillStyle = "#18181b";
+      ctx.strokeStyle = "rgba(255,255,255,0.65)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(0, 0, 12, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.shadowColor = "transparent";
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 1.4;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.beginPath();
+      ctx.arc(0, 0, 4.8, -Math.PI * 0.85, Math.PI * 0.68, false);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(-4.5, -5.0);
+      ctx.lineTo(-4.5, -1.5);
+      ctx.lineTo(-1.0, -1.5);
+      ctx.stroke();
+    } else if (h.kind === "n" || h.kind === "s" || h.kind === "e" || h.kind === "w") {
+      const vertical = h.kind === "e" || h.kind === "w";
+      const rw = vertical ? 5 : 18;
+      const rh = vertical ? 18 : 5;
+      ctx.translate(x, y);
+      ctx.rotate((h.rotation_deg * Math.PI) / 180);
+      traceRoundedRect(ctx, -rw * 0.5, -rh * 0.5, rw, rh, 2.5);
+      ctx.fillStyle = "#ffffff";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(24,24,27,0.4)";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = "#ffffff";
+      ctx.strokeStyle = "rgba(24,24,27,0.4)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(x, y, 5.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+}

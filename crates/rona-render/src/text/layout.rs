@@ -304,7 +304,11 @@ fn layout_text_doc_lines_scaled<'a>(
                 }
 
                 let mut buf = String::new();
+                let mut stop_lines = false;
                 for word in part.split_inclusive(' ') {
+                    if stop_lines {
+                        break;
+                    }
                     let candidate = if buf.is_empty() {
                         word.to_string()
                     } else {
@@ -332,7 +336,6 @@ fn layout_text_doc_lines_scaled<'a>(
                             buf.clear();
                         }
                         if max_lines.is_some_and(|ml| lines.len() >= ml) {
-                            // Baris terakhir mencapai batas max_height: tambahkan "..." lalu hentikan
                             let line = lines.last_mut().unwrap();
                             let (m_el, runs_el) = shape_seg("...", s_fam, s_size, s_wt, span.italic);
                             line.width += m_el.width as f64;
@@ -356,6 +359,75 @@ fn layout_text_doc_lines_scaled<'a>(
                         buf.push_str(word.trim_start());
                     } else {
                         buf = candidate;
+                    }
+
+                    // Break-word fallback (standar Figma/Illustrator Area Type):
+                    // jika 1 kata tunggal masih melebihi `limit_w`, pecah per karakter agar teks
+                    // tidak pernah keluar menembus batas kanan/kiri bounding box gizmo.
+                    loop {
+                        if buf.is_empty() {
+                            break;
+                        }
+                        let cur_w = lines.last().unwrap().width;
+                        let (m_cur, _) = shape_seg(&buf, s_fam, s_size, s_wt, span.italic);
+                        if cur_w + (m_cur.width as f64) <= limit_w {
+                            break;
+                        }
+                        // Cari prefix karakter terpanjang yang masih muat dalam `limit_w` (minimal 1 char)
+                        let mut fit_len = 0usize;
+                        let mut char_iter = buf.char_indices().peekable();
+                        while let Some((idx, ch)) = char_iter.next() {
+                            let next_end = idx + ch.len_utf8();
+                            let (mp, _) = shape_seg(&buf[..next_end], s_fam, s_size, s_wt, span.italic);
+                            if cur_w + (mp.width as f64) <= limit_w {
+                                fit_len = next_end;
+                            } else {
+                                if fit_len == 0 {
+                                    fit_len = next_end;
+                                }
+                                break;
+                            }
+                        }
+                        if fit_len == 0 || fit_len >= buf.len() {
+                            break;
+                        }
+                        let head = buf[..fit_len].to_string();
+                        let tail = buf[fit_len..].to_string();
+                        let (m_head, runs_head) = shape_seg(&head, s_fam, s_size, s_wt, span.italic);
+                        let line = lines.last_mut().unwrap();
+                        line.width += m_head.width as f64;
+                        line.height = line.height.max((s_size * lh_mul) as f64);
+                        line.max_font_size = line.max_font_size.max(s_size);
+                        line.segments.push(TextDocSegment {
+                            span,
+                            font_size: s_size,
+                            width: m_head.width as f64,
+                            height: m_head.height.max(s_size) as f64,
+                            runs: runs_head,
+                        });
+                        if max_lines.is_some_and(|ml| lines.len() >= ml) {
+                            let line = lines.last_mut().unwrap();
+                            let (m_el, runs_el) = shape_seg("...", s_fam, s_size, s_wt, span.italic);
+                            line.width += m_el.width as f64;
+                            line.segments.push(TextDocSegment {
+                                span,
+                                font_size: s_size,
+                                width: m_el.width as f64,
+                                height: m_el.height.max(s_size) as f64,
+                                runs: runs_el,
+                            });
+                            remaining_chars = 0;
+                            buf.clear();
+                            stop_lines = true;
+                            break;
+                        }
+                        lines.push(TextDocLine {
+                            segments: Vec::new(),
+                            width: 0.0,
+                            height: (s_size * lh_mul) as f64,
+                            max_font_size: s_size,
+                        });
+                        buf = tail;
                     }
                 }
                 if !buf.is_empty() {
@@ -482,7 +554,7 @@ pub fn measure_text_doc_bounds(
             .map(|sp| ResolvedTextSpan {
                 text: match &sp.text {
                     rona_core::Bindable::Static(v)
-                    | rona_core::Bindable::Input { fallback: v, .. } => v.clone(),
+                    | rona_core::Bindable::Input { fallback: v, .. } => doc.text_transform.apply(v),
                 },
                 font_family: sp
                     .font_family

@@ -115,6 +115,7 @@ export interface LayerSummary {
   shadow_offset_y?: number;
   shadow_hex?: string | null;
   text?: string | null;
+  text_spans?: TextSpanSummary[] | null;
   font_size?: number | null;
   font_family?: string | null;
   font_weight?: number | null;
@@ -156,6 +157,17 @@ export interface LayerSummary {
   mask?: MaskSummary | null;
   keyframes?: KeyframeSummary[];
   children?: LayerSummary[];
+}
+
+export interface TextSpanSummary {
+  text: string;
+  font_weight?: number | null;
+  italic?: boolean;
+  underline?: boolean;
+  strikethrough?: boolean;
+  fill_hex?: string | null;
+  font_size?: number | null;
+  font_family?: string | null;
 }
 
 export interface KeyframeSummary {

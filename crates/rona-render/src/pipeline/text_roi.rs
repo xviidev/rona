@@ -71,7 +71,10 @@ pub(crate) fn try_composite_text_roi<'f>(
             return Ok(true);
         }
     }
-    let (bw, bh) = cached_text_doc_bounds(doc, fonts);
+    let (lbw, lbh) = crate::vector::shapes::unwarped_item_size(item);
+    let (tbw, tbh) = cached_text_doc_bounds(doc, fonts);
+    let bw = lbw.max(tbw);
+    let bh = lbh.max(tbh);
     if bw <= 0.5 || bh <= 0.5 {
         return Ok(false);
     }

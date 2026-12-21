@@ -1,6 +1,5 @@
 use super::cache::VectorCache;
 use crate::text::fonts::FontRegistry;
-use crate::text::layout::cached_text_doc_bounds;
 use rona_core::{
     LineCap, LineJoin, Paint, RenderItem, ResolvedContent, ResolvedShapeGeometry, ResolvedStroke, ResolvedWarpMesh,
     Package,
@@ -28,7 +27,7 @@ pub(crate) fn item_local_bounds_size(
     item: &RenderItem,
     _doc_w: u32,
     _elements: &[Package],
-    fonts: &mut FontRegistry,
+    _fonts: &mut FontRegistry,
     cache: &mut VectorCache,
 ) -> (f64, f64) {
     let (lbw, lbh) = unwarped_item_size(item);
@@ -48,13 +47,11 @@ pub(crate) fn item_local_bounds_size(
                 (bb.width(), bb.height())
             })
             .unwrap_or((lbw, lbh)),
-        ResolvedContent::Text(doc) => {
-            if doc.path.is_some() || item.style.warp.is_some() {
-                (lbw, lbh)
-            } else {
-                cached_text_doc_bounds(doc, fonts)
-            }
-        }
+        // `rona-core` sudah menentukan `item.local_bounds` sebagai kotak acuan 1:1
+        // baik untuk Point Type (hasil ukur glyph) maupun Area Type (`frame.width`/`frame.height`).
+        // Menggeser origin ke `(lbw * 0.5, lbh * 0.5)` memastikan teks selalu selaras presisi
+        // di dalam bounding box gizmo tanpa pernah melayang ke atas/kiri atau terpotong ROI.
+        ResolvedContent::Text(_) => (lbw, lbh),
         _ => (lbw, lbh),
     }
 }

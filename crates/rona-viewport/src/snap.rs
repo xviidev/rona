@@ -677,7 +677,7 @@ fn detect_horizontal_equal_spacing(
     };
 
     // 1. Pola Tengah: A — [M] — B
-    let left_neighbor = row.iter().copied().filter(|r| r.max_x <= moving.min_x + thresh).last();
+    let left_neighbor = row.iter().copied().filter(|r| r.max_x <= moving.min_x + thresh).max_by(|a, b| a.max_x.total_cmp(&b.max_x));
     let right_neighbor = row.iter().copied().find(|r| r.min_x >= moving.max_x - thresh);
     if let (Some(l), Some(r)) = (left_neighbor, right_neighbor) {
         let gap_l = moving.min_x - l.max_x;
@@ -758,7 +758,7 @@ fn detect_vertical_equal_spacing(
     };
 
     // 1. Pola Tengah: Top — [M] — Bottom
-    let top_neighbor = col.iter().copied().filter(|r| r.max_y <= moving.min_y + thresh).last();
+    let top_neighbor = col.iter().copied().filter(|r| r.max_y <= moving.min_y + thresh).max_by(|a, b| a.max_y.total_cmp(&b.max_y));
     let bot_neighbor = col.iter().copied().find(|r| r.min_y >= moving.max_y - thresh);
     if let (Some(t), Some(b)) = (top_neighbor, bot_neighbor) {
         let gap_t = moving.min_y - t.max_y;

@@ -558,9 +558,7 @@ impl ViewportSession {
                 let world_pos = self.camera.screen_to_world(pos);
                 let _ = self.evaluate();
                 let plan = self.cached_plan.as_ref().expect("cached_plan populated");
-                let hit_id = plan
-                    .hit_test(world_pos.x, world_pos.y)
-                    .filter(|i| !i.locked)
+                let hit_id = crate::gizmo::hit_test_spatial(plan, world_pos.x, world_pos.y)
                     .map(|i| i.node_id);
 
                 let next_scope = match hit_id {
@@ -876,7 +874,66 @@ fn apply_single_from_snapshot(
             let orig_h = snap.eval_h.max(1.0);
             let mut handled_text_resize = false;
 
-            if (local_dw.abs() > 1e-6 || local_dh.abs() > 1e-6 || d.target_scale.is_some())
+            if let Some(target_sc) = d.target_scale_xy {
+                // Illustrator Point Type: ubah `transform.scale` secara langsung (bebas stretch & flip),
+                // tanpa mengubah `frame.width`/`frame.height` dari Auto dan tanpa reflow glyph.
+                let min_sc = 0.005_f32;
+                let sx_val = if target_sc.x.abs() < min_sc {
+                    if target_sc.x < 0.0 { -min_sc } else { min_sc }
+                } else {
+                    target_sc.x.clamp(-50.0, 50.0)
+                };
+                let sy_val = if target_sc.y.abs() < min_sc {
+                    if target_sc.y < 0.0 { -min_sc } else { min_sc }
+                } else {
+                    target_sc.y.clamp(-50.0, 50.0)
+                };
+                child.transform.scale = Vec2::new(sx_val, sy_val);
+                maybe_upsert_keyframe(
+                    &mut child.anim,
+                    anim_prop::TRANSFORM_SCALE_X,
+                    local_t,
+                    node_dur,
+                    sx_val,
+                    auto_keyframe,
+                );
+                maybe_upsert_keyframe(
+                    &mut child.anim,
+                    anim_prop::TRANSFORM_SCALE_Y,
+                    local_t,
+                    node_dur,
+                    sy_val,
+                    auto_keyframe,
+                );
+                handled_text_resize = true;
+            } else if d.flip_x || d.flip_y {
+                // Flip bersih ala Figma saat handle melewati sisi berlawanan
+                if d.flip_x {
+                    child.transform.scale.x = -snap.transform.scale.x;
+                    maybe_upsert_keyframe(
+                        &mut child.anim,
+                        anim_prop::TRANSFORM_SCALE_X,
+                        local_t,
+                        node_dur,
+                        child.transform.scale.x,
+                        auto_keyframe,
+                    );
+                }
+                if d.flip_y {
+                    child.transform.scale.y = -snap.transform.scale.y;
+                    maybe_upsert_keyframe(
+                        &mut child.anim,
+                        anim_prop::TRANSFORM_SCALE_Y,
+                        local_t,
+                        node_dur,
+                        child.transform.scale.y,
+                        auto_keyframe,
+                    );
+                }
+            }
+
+            if !handled_text_resize
+                && (local_dw.abs() > 1e-6 || local_dh.abs() > 1e-6 || d.target_scale.is_some())
                 && matches!(child.content, Content::Text(_))
             {
                 let has_path = matches!(&child.content, Content::Text(doc) if doc.path.is_some());
@@ -892,8 +949,8 @@ fn apply_single_from_snapshot(
                         let rh = (orig_h + local_dh) / orig_h;
                         if (rw - 1.0).abs() >= (rh - 1.0).abs() { rw } else { rh }
                     });
-                    if scale.is_finite() && scale >= 0.01 {
-                    let scale = scale.clamp(0.05, 50.0);
+                    if scale.is_finite() && scale >= 0.005 {
+                        let scale = scale.clamp(0.01, 50.0);
                         if let (Content::Text(ref mut doc), Some(torig)) = (&mut child.content, &snap.text_origin) {
                             doc.font_size = (torig.font_size * scale).clamp(4.0, 800.0);
                             for (sp, ofs) in doc.spans.iter_mut().zip(torig.span_font_sizes.iter()) {
@@ -915,36 +972,28 @@ fn apply_single_from_snapshot(
                         }
                         if has_path || !w_auto {
                             let base_w = snap.frame.width.value.resolve_or(ctx.width, orig_w).max(1.0);
-                            let nw = if d.is_group_resize || has_path {
-                                (base_w + local_dw).max(24.0)
-                            } else {
-                                (base_w * scale).max(24.0)
-                            };
+                            let nw = (base_w + local_dw).max(1.0);
                             child.frame.width = SizeSpec::px(nw);
                             maybe_upsert_keyframe(&mut child.anim, anim_prop::FRAME_WIDTH, local_t, node_dur, nw, auto_keyframe);
                         }
                         if has_path || !h_auto {
                             let base_h = snap.frame.height.value.resolve_or(ctx.height, orig_h).max(1.0);
-                            let nh = if d.is_group_resize || has_path {
-                                (base_h + local_dh).max(24.0)
-                            } else {
-                                (base_h * scale).max(24.0)
-                            };
+                            let nh = (base_h + local_dh).max(1.0);
                             child.frame.height = SizeSpec::px(nh);
                             maybe_upsert_keyframe(&mut child.anim, anim_prop::FRAME_HEIGHT, local_t, node_dur, nh, auto_keyframe);
                         }
                     }
                     handled_text_resize = true;
                 } else if !d.is_corner_resize && local_dw.abs() > 1e-6 && w_auto {
-                    let nw = (orig_w + local_dw).max(24.0);
+                    let nw = (orig_w + local_dw).max(1.0);
                     child.frame.width = SizeSpec::px(nw);
                     maybe_upsert_keyframe(&mut child.anim, anim_prop::FRAME_WIDTH, local_t, node_dur, nw, auto_keyframe);
                     handled_text_resize = true;
                 } else if !d.is_corner_resize && local_dh.abs() > 1e-6 && h_auto {
                     if w_auto {
-                        child.frame.width = SizeSpec::px(orig_w.max(24.0));
+                        child.frame.width = SizeSpec::px(orig_w.max(1.0));
                     }
-                    let nh = (orig_h + local_dh).max(16.0);
+                    let nh = (orig_h + local_dh).max(1.0);
                     child.frame.height = SizeSpec::px(nh);
                     maybe_upsert_keyframe(&mut child.anim, anim_prop::FRAME_HEIGHT, local_t, node_dur, nh, auto_keyframe);
                     handled_text_resize = true;

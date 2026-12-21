@@ -226,14 +226,19 @@ export default function App() {
     [exporting, state?.scene.name]
   );
 
-  const handleInput = useCallback(async (input: ViewportInput) => {
-    if (!ronaBridge.isAvailable()) return;
+  const handleInput = useCallback(async (input: ViewportInput): Promise<StudioState | null> => {
+    if (!ronaBridge.isAvailable()) return null;
     const seq = ++stateSeqRef.current;
     try {
       const res = await ronaBridge.sendInput(input);
-      applyState(seq, res.state);
+      // Hot-path pointer_move digambar langsung ke Canvas overlay di ViewportStage tanpa memicu re-render penuh React
+      if (input.type !== "pointer_move") {
+        applyState(seq, res.state);
+      }
+      return res.state;
     } catch (err) {
       setStatus(String(err));
+      return null;
     }
   }, [applyState]);
 
@@ -954,7 +959,7 @@ export default function App() {
                   if (state)
                     void handleInput({ type: "set_playing", playing: !state.clock.is_playing });
                 }}
-                onSeek={(time) => handleInput({ type: "seek", time })}
+                onSeek={(time) => { void handleInput({ type: "seek", time }); }}
                 onSelectNode={(id, additive) => {
                   const current = state?.selected ?? [];
                   const ids = additive

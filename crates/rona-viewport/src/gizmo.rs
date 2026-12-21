@@ -92,9 +92,19 @@ pub struct NodeDelta {
     /// `true` jika delta berasal dari Scale Tool (`K` ala Figma): menskalakan font, stroke, corner radius, dan shadow secara proporsional.
     #[serde(default)]
     pub is_scale_tool: bool,
-    /// Skala absolut terhadap ukuran awal drag (dipakai pada corner resize teks Hybrid agar 100% bebas kedip/osilasi).
+    /// Skala absolut terhadap ukuran awal drag (dipakai pada Scale Tool / corner resize Area Type).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_scale: Option<f32>,
+    /// `true` jika handle ditarik melewati sisi berlawanan secara horizontal (flip sumbu X ala Figma/Illustrator).
+    #[serde(default)]
+    pub flip_x: bool,
+    /// `true` jika handle ditarik melewati sisi berlawanan secara vertikal (flip sumbu Y ala Figma/Illustrator).
+    #[serde(default)]
+    pub flip_y: bool,
+    /// Target `transform.scale` absolut `(sx, sy)` untuk Point Type (gaya Adobe Illustrator):
+    /// mengubah skala langsung (bebas/proporsional/negatif-flip) tanpa reflow/wrapping kotak.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_scale_xy: Option<Vec2>,
 }
 
 impl NodeDelta {
@@ -112,6 +122,9 @@ impl NodeDelta {
             is_group_resize: false,
             is_scale_tool: false,
             target_scale: None,
+            flip_x: false,
+            flip_y: false,
+            target_scale_xy: None,
         }
     }
 }
@@ -264,11 +277,14 @@ struct DragNodeOrigin {
     scale: Vec2,
     warp_factors: (f32, f32),
     is_text: bool,
+    /// `true` untuk Point Type (`Auto` width & height tanpa text-on-path): ditransformasi langsung lewat `transform.scale` (gaya Illustrator).
+    is_point_text: bool,
 }
 
 #[derive(Debug, Clone)]
 struct ActiveDrag {
     mode: DragMode,
+    move_activated: bool,
     start_screen: Vec2,
     last_screen: Vec2,
     start_world: Vec2,
@@ -352,25 +368,14 @@ impl GizmoController {
         self.build_handles_from_corners(corners, pivot)
     }
 
-    fn show_vertical_edge_handles(&self, plan: &RenderPlan) -> bool {
-        if self.selected.len() != 1 {
-            return true;
-        }
-        if let Some(it) = find_item(plan, self.selected[0]) {
-            if let ResolvedContent::Text(ref doc) = it.content {
-                // Pola standar 6-handle untuk teks Auto Width / Auto Height:
-                // sembunyikan handle North/South agar tidak tak sengaja mengunci ke Fixed Box.
-                if doc.path.is_none() && doc.max_height.is_none() {
-                    return false;
-                }
-            }
-        }
+    fn show_vertical_edge_handles(&self, _plan: &RenderPlan) -> bool {
+        // Semua objek spasial termasuk Point Type menampilkan 8 handle penuh (gaya Adobe Illustrator / Figma).
         true
     }
 
     /// Membangun daftar 10 handle gizmo yang mengikuti 4 sudut terotasi (OBB) dan titik `pivot_screen`.
     pub fn build_handles_from_corners(&self, corners: [Vec2; 4], pivot_screen: Vec2) -> Vec<GizmoHandle> {
-        self.build_handles_from_corners_ext(corners, pivot_screen, true)
+        self.build_handles_from_corners_ext(corners, pivot_screen, true, 0.0)
     }
 
     fn build_handles_from_corners_ext(
@@ -378,12 +383,16 @@ impl GizmoController {
         corners: [Vec2; 4],
         pivot_screen: Vec2,
         include_vertical_edges: bool,
+        rotation_deg: f32,
     ) -> Vec<GizmoHandle> {
         let [tl, tr, br, bl] = corners;
         let north = midpoint(tl, tr);
         let east = midpoint(tr, br);
         let south = midpoint(br, bl);
         let west = midpoint(bl, tl);
+
+        let w_px = (tr.x - tl.x).hypot(tr.y - tl.y);
+        let h_px = (bl.x - tl.x).hypot(bl.y - tl.y);
 
         let down_x = south.x - north.x;
         let down_y = south.y - north.y;
@@ -413,18 +422,43 @@ impl GizmoController {
                 (GizmoHandleKind::SouthEast, br),
                 (GizmoHandleKind::SouthWest, bl),
             ] {
-                out.push(GizmoHandle { kind, screen_pos: pos, cursor: kind.cursor_hint() });
+                out.push(GizmoHandle {
+                    kind,
+                    screen_pos: pos,
+                    cursor: rotated_resize_cursor(kind, rotation_deg),
+                });
             }
         }
+        // Sembunyikan edge handle saat sisi kotak di layar terlalu sempit (< 40px) agar tidak menumpuk di atas body
         if self.interaction.can_resize() && self.config.show_edge_handles {
-            if include_vertical_edges {
-                out.push(GizmoHandle { kind: GizmoHandleKind::North, screen_pos: north, cursor: GizmoHandleKind::North.cursor_hint() });
+            if include_vertical_edges && w_px >= 40.0 {
+                out.push(GizmoHandle {
+                    kind: GizmoHandleKind::North,
+                    screen_pos: north,
+                    cursor: rotated_resize_cursor(GizmoHandleKind::North, rotation_deg),
+                });
             }
-            out.push(GizmoHandle { kind: GizmoHandleKind::East, screen_pos: east, cursor: GizmoHandleKind::East.cursor_hint() });
-            if include_vertical_edges {
-                out.push(GizmoHandle { kind: GizmoHandleKind::South, screen_pos: south, cursor: GizmoHandleKind::South.cursor_hint() });
+            if h_px >= 40.0 {
+                out.push(GizmoHandle {
+                    kind: GizmoHandleKind::East,
+                    screen_pos: east,
+                    cursor: rotated_resize_cursor(GizmoHandleKind::East, rotation_deg),
+                });
             }
-            out.push(GizmoHandle { kind: GizmoHandleKind::West, screen_pos: west, cursor: GizmoHandleKind::West.cursor_hint() });
+            if include_vertical_edges && w_px >= 40.0 {
+                out.push(GizmoHandle {
+                    kind: GizmoHandleKind::South,
+                    screen_pos: south,
+                    cursor: rotated_resize_cursor(GizmoHandleKind::South, rotation_deg),
+                });
+            }
+            if h_px >= 40.0 {
+                out.push(GizmoHandle {
+                    kind: GizmoHandleKind::West,
+                    screen_pos: west,
+                    cursor: rotated_resize_cursor(GizmoHandleKind::West, rotation_deg),
+                });
+            }
         }
         if self.interaction.can_rotate() && self.config.show_rotate_handle {
             out.push(GizmoHandle {
@@ -433,7 +467,10 @@ impl GizmoController {
                 cursor: GizmoHandleKind::Rotate.cursor_hint(),
             });
         }
-        if self.interaction.can_pivot() && self.config.show_pivot_handle {
+        if self.interaction.can_pivot()
+            && self.config.show_pivot_handle
+            && ((w_px >= 24.0 && h_px >= 24.0) || self.last_modifiers.edit_pivot)
+        {
             out.push(GizmoHandle {
                 kind: GizmoHandleKind::Pivot,
                 screen_pos: pivot_screen,
@@ -514,10 +551,11 @@ impl GizmoController {
         plan: &RenderPlan,
         camera: &Camera2D,
     ) -> Option<GizmoHandleKind> {
-        let (_, corners, pivot, _) = self.selection_geometry(plan, camera)?;
+        let (_, corners, pivot, rot) = self.selection_geometry(plan, camera)?;
         let hit_r = self.config.handle_hit_radius_px.clamp(4.0, 48.0);
         let r2 = hit_r * hit_r;
-        for h in self.build_handles_from_corners_ext(corners, pivot, self.show_vertical_edge_handles(plan)) {
+        let mut best: Option<(f32, GizmoHandleKind)> = None;
+        for h in self.build_handles_from_corners_ext(corners, pivot, self.show_vertical_edge_handles(plan), rot) {
             // Pivot hanya dapat digeser saat 1 objek terpilih & tombol modifier `edit_pivot` ditahan (jika diwajibkan).
             if h.kind == GizmoHandleKind::Pivot {
                 if self.selected.len() != 1 {
@@ -529,11 +567,12 @@ impl GizmoController {
             }
             let dx = screen_pos.x - h.screen_pos.x;
             let dy = screen_pos.y - h.screen_pos.y;
-            if dx * dx + dy * dy <= r2 {
-                return Some(h.kind);
+            let d2 = dx * dx + dy * dy;
+            if d2 <= r2 && best.is_none_or(|(bd2, _)| d2 < bd2) {
+                best = Some((d2, h.kind));
             }
         }
-        None
+        best.map(|(_, k)| k)
     }
 
     /// Memulai interaksi saat tombol mouse/pointer ditekan.
@@ -556,6 +595,7 @@ impl GizmoController {
             }
             self.active_drag = Some(ActiveDrag {
                 mode: DragMode::Pan,
+                move_activated: true,
                 start_screen: screen_pos,
                 last_screen: screen_pos,
                 start_world: world_pos,
@@ -604,6 +644,7 @@ impl GizmoController {
                     };
                     self.active_drag = Some(ActiveDrag {
                         mode,
+                        move_activated: true,
                         start_screen: screen_pos,
                         last_screen: screen_pos,
                         start_world: world_pos,
@@ -623,7 +664,7 @@ impl GizmoController {
         // 2. Hit-test body node (abaikan node locked)
         let mut selection_changed = false;
         let additive = modifiers.additive_select && self.interaction.can_multiselect();
-        if let Some(hit) = plan.hit_test(world_pos.x, world_pos.y).filter(|i| !i.locked) {
+        if let Some(hit) = hit_test_spatial(plan, world_pos.x, world_pos.y) {
             let hit_id = hit.node_id;
             if additive {
                 if let Some(idx) = self.selected.iter().position(|&id| id == hit_id) {
@@ -642,6 +683,7 @@ impl GizmoController {
                     let node_origins = capture_node_origins(&self.selected, plan);
                     self.active_drag = Some(ActiveDrag {
                         mode: DragMode::Move,
+                        move_activated: false,
                         start_screen: screen_pos,
                         last_screen: screen_pos,
                         start_world: world_pos,
@@ -666,6 +708,7 @@ impl GizmoController {
         if self.interaction.can_marquee() {
             self.active_drag = Some(ActiveDrag {
                 mode: DragMode::Marquee,
+                move_activated: true,
                 start_screen: screen_pos,
                 last_screen: screen_pos,
                 start_world: world_pos,
@@ -709,6 +752,14 @@ impl GizmoController {
                     return (None, Vec::new(), false);
                 }
                 DragMode::Move => {
+                    if !drag.move_activated {
+                        let dist_px = (screen_pos.x - drag.start_screen.x)
+                            .hypot(screen_pos.y - drag.start_screen.y);
+                        if dist_px < 3.0 {
+                            return (None, Vec::new(), false);
+                        }
+                        drag.move_activated = true;
+                    }
                     let mut raw_dx = world_pos.x - drag.start_world.x;
                     let mut raw_dy = world_pos.y - drag.start_world.y;
                     if modifiers.constrain {
@@ -756,11 +807,13 @@ impl GizmoController {
                             is_group_resize: false,
                             is_scale_tool: false,
                             target_scale: None,
+                            flip_x: false,
+                            flip_y: false,
+                            target_scale_xy: None,
                         })
                         .collect();
-                    let step_deltas = diff_node_deltas(&total_deltas, &drag.accumulated_deltas);
-                    drag.accumulated_deltas = total_deltas;
-                    return (None, step_deltas, false);
+                    drag.accumulated_deltas = total_deltas.clone();
+                    return (None, total_deltas, false);
                 }
                 DragMode::Resize(handle) => {
                     let scale_tool = modifiers.scale_mode;
@@ -772,26 +825,30 @@ impl GizmoController {
                             | GizmoHandleKind::SouthWest
                     );
                     let is_single = drag.node_origins.len() == 1;
-                    let is_hybrid_text_corner = is_corner
+                    let is_point_text = is_single && drag.node_origins[0].is_point_text;
+                    // Area Type (Fixed Box) tetap menskalakan font pada corner drag dalam mode Hybrid,
+                    // sedangkan Point Type (gaya Illustrator) bebas stretch pada semua 8 handle dan proporsional dengan Shift.
+                    let is_area_text_hybrid_corner = is_corner
                         && is_single
+                        && !is_point_text
                         && self.interaction.text_resize_behavior == TextResizeBehavior::Hybrid
                         && drag.node_origins[0].is_text;
                     let keep_aspect = scale_tool
-                        || is_hybrid_text_corner
+                        || is_area_text_hybrid_corner
                         || (self.config.lock_aspect_ratio ^ modifiers.constrain);
 
                     let total_world_dx = world_pos.x - drag.start_world.x;
                     let total_world_dy = world_pos.y - drag.start_world.y;
                     let mut snapped_resize = false;
 
-                    let (total_deltas, display_w, display_h) = if is_single {
+                    let (total_deltas, display_w, display_h, is_flipped) = if is_single {
                         let orig = &drag.node_origins[0];
                         let (du, dv) = orig.warp_factors;
                         let sw0 = orig.local_bounds.width().max(1.0);
                         let sh0 = orig.local_bounds.height().max(1.0);
                         let aspect = sw0 / sh0;
 
-                        // Proyeksikan delta pointer dunia ke ruang lokal awal node (menangani rotasi & scale sekaligus).
+                        // Proyeksikan delta pointer dunia ke ruang lokal awal node (menangani rotasi & scale +/- sekaligus).
                         let (loc_dx, loc_dy) = inv_linear_transform(
                             &orig.world_matrix,
                             total_world_dx,
@@ -814,7 +871,9 @@ impl GizmoController {
                             tdh *= 2.0;
                         }
 
-                        let (mut new_w, mut new_h) = compute_clamped_resize_dims(
+                        // Pure Pointer-Locked Bounding Box Controller (Figma / Illustrator):
+                        // Handle selalu menempel 1:1 ke pointer dan ter-flip bersih saat melewati sisi berlawanan.
+                        let mut pbox = compute_pointer_locked_box(
                             sw0,
                             sh0,
                             tdw,
@@ -823,59 +882,34 @@ impl GizmoController {
                             is_corner,
                             keep_aspect,
                             scale_tool,
-                            is_hybrid_text_corner || scale_tool,
+                            modifiers.from_center,
                         );
 
-                        // Magnet resize untuk objek sejajar sumbu (rotasi ~ 0° dan scale positif standar)
-                        let can_axis_snap = orig.rotation_deg.abs() < 1e-3
+                        // Magnet resize untuk objek sejajar sumbu (0°, 90°, 180°, 270°, |scale| == 1, belum ter-flip)
+                        let rot_mod90 = orig.rotation_deg.rem_euclid(90.0);
+                        let is_right_angle = rot_mod90 < 1e-3 || (90.0 - rot_mod90) < 1e-3;
+                        let can_axis_snap = is_right_angle
+                            && !pbox.flip_x
+                            && !pbox.flip_y
                             && (orig.scale.x - 1.0).abs() < 1e-3
                             && (orig.scale.y - 1.0).abs() < 1e-3;
                         if can_axis_snap {
-                            let sr0 = drag.start_selection_rect;
-                            let cand_min_x = if modifiers.from_center {
-                                (sr0.min_x + sr0.max_x) * 0.5 - new_w * 0.5
-                            } else if matches!(
-                                handle,
-                                GizmoHandleKind::West | GizmoHandleKind::NorthWest | GizmoHandleKind::SouthWest
-                            ) {
-                                sr0.max_x - new_w
-                            } else if matches!(handle, GizmoHandleKind::North | GizmoHandleKind::South) && scale_tool {
-                                (sr0.min_x + sr0.max_x) * 0.5 - new_w * 0.5
+                            let quarter_turns = (orig.rotation_deg.rem_euclid(360.0) / 90.0).round() as i32 & 3;
+                            let screen_handle = rotate_handle_quarter_turns(handle, quarter_turns);
+                            let swap_axes = quarter_turns % 2 == 1;
+                            let (world_w, world_h) = if swap_axes {
+                                (pbox.new_h, pbox.new_w)
                             } else {
-                                sr0.min_x
+                                (pbox.new_w, pbox.new_h)
                             };
-                            let cand_min_y = if modifiers.from_center {
-                                (sr0.min_y + sr0.max_y) * 0.5 - new_h * 0.5
-                            } else if matches!(
-                                handle,
-                                GizmoHandleKind::North | GizmoHandleKind::NorthWest | GizmoHandleKind::NorthEast
-                            ) {
-                                sr0.max_y - new_h
-                            } else if matches!(handle, GizmoHandleKind::East | GizmoHandleKind::West) && scale_tool {
-                                (sr0.min_y + sr0.max_y) * 0.5 - new_h * 0.5
-                            } else {
-                                sr0.min_y
-                            };
-                            let cand_rect = Rect2D::new(cand_min_x, cand_min_y, cand_min_x + new_w, cand_min_y + new_h);
-                            let axes = ResizeSnapAxes {
-                                left: matches!(
-                                    handle,
-                                    GizmoHandleKind::West | GizmoHandleKind::NorthWest | GizmoHandleKind::SouthWest
-                                ),
-                                right: matches!(
-                                    handle,
-                                    GizmoHandleKind::East | GizmoHandleKind::NorthEast | GizmoHandleKind::SouthEast
-                                ),
-                                top: matches!(
-                                    handle,
-                                    GizmoHandleKind::North | GizmoHandleKind::NorthWest | GizmoHandleKind::NorthEast
-                                ),
-                                bottom: matches!(
-                                    handle,
-                                    GizmoHandleKind::South | GizmoHandleKind::SouthWest | GizmoHandleKind::SouthEast
-                                ),
-                                from_center: modifiers.from_center,
-                            };
+                            let (cand_rect, axes) = build_resize_snap_request(
+                                drag.start_selection_rect,
+                                world_w,
+                                world_h,
+                                screen_handle,
+                                modifiers.from_center,
+                                scale_tool,
+                            );
                             let others = visible_snap_others(plan, &self.selected, camera);
                             let snap_res = snap.snap_resize(
                                 cand_rect,
@@ -886,9 +920,10 @@ impl GizmoController {
                                 modifiers.bypass_snap,
                             );
                             let mut final_rect = snap_res.rect;
+                            let world_aspect = if swap_axes { 1.0 / aspect } else { aspect };
                             if keep_aspect && is_corner && (snap_res.snapped_x ^ snap_res.snapped_y) {
                                 if snap_res.snapped_x {
-                                    let target_h = (final_rect.width() / aspect).max(4.0);
+                                    let target_h = (final_rect.width() / world_aspect).max(1.0);
                                     if modifiers.from_center {
                                         let cy = (final_rect.min_y + final_rect.max_y) * 0.5;
                                         final_rect.min_y = cy - target_h * 0.5;
@@ -899,7 +934,7 @@ impl GizmoController {
                                         final_rect.max_y = final_rect.min_y + target_h;
                                     }
                                 } else {
-                                    let target_w = (final_rect.height() * aspect).max(4.0);
+                                    let target_w = (final_rect.height() * world_aspect).max(1.0);
                                     if modifiers.from_center {
                                         let cx = (final_rect.min_x + final_rect.max_x) * 0.5;
                                         final_rect.min_x = cx - target_w * 0.5;
@@ -913,50 +948,130 @@ impl GizmoController {
                             }
                             self.active_guides_world = snap_res.guides;
                             snapped_resize = !self.active_guides_world.is_empty();
-                            new_w = final_rect.width().max(4.0);
-                            new_h = final_rect.height().max(4.0);
+                            if snapped_resize {
+                                let fw = final_rect.width().max(1.0);
+                                let fh = final_rect.height().max(1.0);
+                                let (snapped_w, snapped_h) = if swap_axes { (fh, fw) } else { (fw, fh) };
+                                pbox = rebuild_box_interval(
+                                    sw0,
+                                    sh0,
+                                    snapped_w,
+                                    snapped_h,
+                                    false,
+                                    false,
+                                    handle,
+                                    modifiers.from_center,
+                                );
+                            }
                         } else {
                             self.active_guides_world.clear();
                         }
 
-                        let dw_local = new_w - sw0;
-                        let dh_local = new_h - sh0;
-                        let dw_base = dw_local / du;
-                        let dh_base = dh_local / dv;
-
-                        // Titik jangkar berlawanan (u_pin) yang harus tetap diam di ruang dunia selama resize
-                        let (pin_x, pin_y) = pinned_uv_for_handle(handle, modifiers.from_center, scale_tool);
-                        let (dx_frame, dy_frame) = pinned_corner_frame_delta(
-                            orig.rotation_deg,
-                            orig.scale,
-                            orig.anchor,
-                            (pin_x, pin_y),
-                            dw_base,
-                            dh_base,
+                        let d_center_local = Vec2::new(
+                            (pbox.x_min + pbox.x_max) * 0.5 - sw0 * 0.5,
+                            (pbox.y_min + pbox.y_max) * 0.5 - sh0 * 0.5,
                         );
-                        let computed_target_scale = if is_hybrid_text_corner || scale_tool {
-                            Some((new_w / sw0).clamp(0.05, 50.0))
-                        } else {
-                            None
-                        };
+                        let frame_w0 = sw0 / du;
+                        let frame_h0 = sh0 / dv;
 
-                        let d = NodeDelta {
-                            node_id: orig.node_id,
-                            dx: dx_frame,
-                            dy: dy_frame,
-                            dw: dw_base,
-                            dh: dh_base,
-                            drotation_deg: 0.0,
-                            danchor_x: 0.0,
-                            danchor_y: 0.0,
-                            is_corner_resize: is_corner,
-                            is_group_resize: false,
-                            is_scale_tool: scale_tool,
-                            target_scale: computed_target_scale,
-                        };
-                        (vec![d], new_w, new_h)
+                        if is_point_text {
+                            // Illustrator Point Type: ubah `transform.scale` langsung, frame tetap Auto,
+                            // 0 reflow, 0 wrapping, 100% menempel pointer termasuk saat stretch atau flip!
+                            let signed_sx = (if pbox.flip_x { -pbox.new_w } else { pbox.new_w }) / sw0;
+                            let signed_sy = (if pbox.flip_y { -pbox.new_h } else { pbox.new_h }) / sh0;
+                            let scale_new = Vec2::new(orig.scale.x * signed_sx, orig.scale.y * signed_sy);
+                            let (dx_frame, dy_frame) = box_interval_frame_delta(
+                                orig.rotation_deg,
+                                orig.scale,
+                                scale_new,
+                                orig.anchor,
+                                frame_w0,
+                                frame_h0,
+                                frame_w0,
+                                frame_h0,
+                                d_center_local,
+                            );
+                            let d = NodeDelta {
+                                node_id: orig.node_id,
+                                dx: dx_frame,
+                                dy: dy_frame,
+                                dw: 0.0,
+                                dh: 0.0,
+                                drotation_deg: 0.0,
+                                danchor_x: 0.0,
+                                danchor_y: 0.0,
+                                is_corner_resize: is_corner,
+                                is_group_resize: false,
+                                is_scale_tool: scale_tool,
+                                target_scale: if scale_tool {
+                                    Some((pbox.new_w / sw0).clamp(0.01, 50.0))
+                                } else {
+                                    None
+                                },
+                                flip_x: pbox.flip_x,
+                                flip_y: pbox.flip_y,
+                                target_scale_xy: Some(scale_new),
+                            };
+                            (
+                                vec![d],
+                                pbox.new_w * orig.scale.x.abs(),
+                                pbox.new_h * orig.scale.y.abs(),
+                                pbox.flip_x || pbox.flip_y,
+                            )
+                        } else {
+                            // Shape / Image / Video / Area Type: resize `frame.width`/`frame.height` + flip bersih.
+                            // Area Type tetap menjaga teks tegak (box yang ter-flip posisinya, bukan mirror glyph).
+                            let mirror_scale = !orig.is_text;
+                            let scale_new = Vec2::new(
+                                if mirror_scale && pbox.flip_x { -orig.scale.x } else { orig.scale.x },
+                                if mirror_scale && pbox.flip_y { -orig.scale.y } else { orig.scale.y },
+                            );
+                            let frame_w_new = pbox.new_w / du;
+                            let frame_h_new = pbox.new_h / dv;
+                            let dw_base = frame_w_new - frame_w0;
+                            let dh_base = frame_h_new - frame_h0;
+                            let (dx_frame, dy_frame) = box_interval_frame_delta(
+                                orig.rotation_deg,
+                                orig.scale,
+                                scale_new,
+                                orig.anchor,
+                                frame_w0,
+                                frame_h0,
+                                frame_w_new,
+                                frame_h_new,
+                                d_center_local,
+                            );
+                            let computed_target_scale = if is_area_text_hybrid_corner || scale_tool {
+                                Some((pbox.new_w / sw0).clamp(0.01, 50.0))
+                            } else {
+                                None
+                            };
+                            let d = NodeDelta {
+                                node_id: orig.node_id,
+                                dx: dx_frame,
+                                dy: dy_frame,
+                                dw: dw_base,
+                                dh: dh_base,
+                                drotation_deg: 0.0,
+                                danchor_x: 0.0,
+                                danchor_y: 0.0,
+                                is_corner_resize: is_corner,
+                                is_group_resize: false,
+                                is_scale_tool: scale_tool,
+                                target_scale: computed_target_scale,
+                                flip_x: mirror_scale && pbox.flip_x,
+                                flip_y: mirror_scale && pbox.flip_y,
+                                target_scale_xy: None,
+                            };
+                            (
+                                vec![d],
+                                pbox.new_w * orig.scale.x.abs(),
+                                pbox.new_h * orig.scale.y.abs(),
+                                pbox.flip_x || pbox.flip_y,
+                            )
+                        }
                     } else {
-                        // Multi-select resize: 100% absolut dari drag.start_selection_rect & drag.node_origins
+                        // Multi-select pointer-locked resize + flip across opposite edge
                         let sr0 = drag.start_selection_rect;
                         let sw0 = sr0.width().max(1.0);
                         let sh0 = sr0.height().max(1.0);
@@ -976,7 +1091,7 @@ impl GizmoController {
                             tdw *= 2.0;
                             tdh *= 2.0;
                         }
-                        let (raw_w, raw_h) = compute_clamped_resize_dims(
+                        let pbox = compute_pointer_locked_box(
                             sw0,
                             sh0,
                             tdw,
@@ -985,62 +1100,41 @@ impl GizmoController {
                             is_corner,
                             keep_aspect,
                             scale_tool,
-                            true,
+                            modifiers.from_center,
                         );
-                        let cand_min_x = if modifiers.from_center {
-                            (sr0.min_x + sr0.max_x) * 0.5 - raw_w * 0.5
-                        } else if matches!(
-                            handle,
-                            GizmoHandleKind::West | GizmoHandleKind::NorthWest | GizmoHandleKind::SouthWest
-                        ) {
-                            sr0.max_x - raw_w
-                        } else {
-                            sr0.min_x
-                        };
-                        let cand_min_y = if modifiers.from_center {
-                            (sr0.min_y + sr0.max_y) * 0.5 - raw_h * 0.5
-                        } else if matches!(
-                            handle,
-                            GizmoHandleKind::North | GizmoHandleKind::NorthWest | GizmoHandleKind::NorthEast
-                        ) {
-                            sr0.max_y - raw_h
-                        } else {
-                            sr0.min_y
-                        };
-                        let cand_rect = Rect2D::new(cand_min_x, cand_min_y, cand_min_x + raw_w, cand_min_y + raw_h);
-                        let axes = ResizeSnapAxes {
-                            left: matches!(
-                                handle,
-                                GizmoHandleKind::West | GizmoHandleKind::NorthWest | GizmoHandleKind::SouthWest
-                            ),
-                            right: matches!(
-                                handle,
-                                GizmoHandleKind::East | GizmoHandleKind::NorthEast | GizmoHandleKind::SouthEast
-                            ),
-                            top: matches!(
-                                handle,
-                                GizmoHandleKind::North | GizmoHandleKind::NorthWest | GizmoHandleKind::NorthEast
-                            ),
-                            bottom: matches!(
-                                handle,
-                                GizmoHandleKind::South | GizmoHandleKind::SouthWest | GizmoHandleKind::SouthEast
-                            ),
-                            from_center: modifiers.from_center,
-                        };
-                        let others = visible_snap_others(plan, &self.selected, camera);
-                        let snap_res = snap.snap_resize(
-                            cand_rect,
-                            axes,
-                            (plan.width, plan.height),
-                            &others,
-                            camera.zoom,
-                            modifiers.bypass_snap,
+                        let raw_rect = Rect2D::new(
+                            sr0.min_x + pbox.x_min,
+                            sr0.min_y + pbox.y_min,
+                            sr0.min_x + pbox.x_max,
+                            sr0.min_y + pbox.y_max,
                         );
-                        self.active_guides_world = snap_res.guides;
-                        snapped_resize = !self.active_guides_world.is_empty();
-                        let final_rect = snap_res.rect;
-                        let new_w = final_rect.width().max(4.0);
-                        let new_h = final_rect.height().max(4.0);
+                        let final_rect = if !pbox.flip_x && !pbox.flip_y {
+                            let (cand_rect, axes) = build_resize_snap_request(
+                                sr0,
+                                pbox.new_w,
+                                pbox.new_h,
+                                handle,
+                                modifiers.from_center,
+                                scale_tool,
+                            );
+                            let others = visible_snap_others(plan, &self.selected, camera);
+                            let snap_res = snap.snap_resize(
+                                cand_rect,
+                                axes,
+                                (plan.width, plan.height),
+                                &others,
+                                camera.zoom,
+                                modifiers.bypass_snap,
+                            );
+                            self.active_guides_world = snap_res.guides;
+                            snapped_resize = !self.active_guides_world.is_empty();
+                            snap_res.rect
+                        } else {
+                            self.active_guides_world.clear();
+                            raw_rect
+                        };
+                        let new_w = final_rect.width().max(1.0);
+                        let new_h = final_rect.height().max(1.0);
                         let sx = new_w / sw0;
                         let sy = new_h / sh0;
                         let dominant_scale = if (sx - 1.0).abs() >= (sy - 1.0).abs() { sx } else { sy };
@@ -1053,44 +1147,112 @@ impl GizmoController {
                                 let iw = orig.local_bounds.width().max(1.0);
                                 let ih = orig.local_bounds.height().max(1.0);
                                 let (du, dv) = orig.warp_factors;
-                                let node_dw = iw * (sx - 1.0);
-                                let node_dh = ih * (sy - 1.0);
                                 let cx = (ib.min_x + ib.max_x) * 0.5;
                                 let cy = (ib.min_y + ib.max_y) * 0.5;
-                                let target_cx = final_rect.min_x + (cx - sr0.min_x) * sx;
-                                let target_cy = final_rect.min_y + (cy - sr0.min_y) * sy;
-                                let node_dx = (target_cx - cx) - (node_dw / du) * 0.5;
-                                let node_dy = (target_cy - cy) - (node_dh / dv) * 0.5;
-                                NodeDelta {
-                                    node_id: orig.node_id,
-                                    dx: node_dx,
-                                    dy: node_dy,
-                                    dw: node_dw / du,
-                                    dh: node_dh / dv,
-                                    drotation_deg: 0.0,
-                                    danchor_x: 0.0,
-                                    danchor_y: 0.0,
-                                    is_corner_resize: is_corner,
-                                    is_group_resize: true,
-                                    is_scale_tool: scale_tool,
-                                    target_scale: Some(dominant_scale.clamp(0.05, 50.0)),
+                                let rel_x = (cx - sr0.min_x) / sw0;
+                                let rel_y = (cy - sr0.min_y) / sh0;
+                                let target_cx = if pbox.flip_x {
+                                    final_rect.max_x - rel_x * new_w
+                                } else {
+                                    final_rect.min_x + rel_x * new_w
+                                };
+                                let target_cy = if pbox.flip_y {
+                                    final_rect.max_y - rel_y * new_h
+                                } else {
+                                    final_rect.min_y + rel_y * new_h
+                                };
+                                let frame_w0 = iw / du;
+                                let frame_h0 = ih / dv;
+
+                                if orig.is_point_text {
+                                    let scale_new = Vec2::new(
+                                        orig.scale.x * if pbox.flip_x { -sx } else { sx },
+                                        orig.scale.y * if pbox.flip_y { -sy } else { sy },
+                                    );
+                                    let (comp_x, comp_y) = box_interval_frame_delta(
+                                        orig.rotation_deg,
+                                        orig.scale,
+                                        scale_new,
+                                        orig.anchor,
+                                        frame_w0,
+                                        frame_h0,
+                                        frame_w0,
+                                        frame_h0,
+                                        Vec2::ZERO,
+                                    );
+                                    NodeDelta {
+                                        node_id: orig.node_id,
+                                        dx: (target_cx - cx) + comp_x,
+                                        dy: (target_cy - cy) + comp_y,
+                                        dw: 0.0,
+                                        dh: 0.0,
+                                        drotation_deg: 0.0,
+                                        danchor_x: 0.0,
+                                        danchor_y: 0.0,
+                                        is_corner_resize: is_corner,
+                                        is_group_resize: true,
+                                        is_scale_tool: scale_tool,
+                                        target_scale: Some(dominant_scale.clamp(0.01, 50.0)),
+                                        flip_x: pbox.flip_x,
+                                        flip_y: pbox.flip_y,
+                                        target_scale_xy: Some(scale_new),
+                                    }
+                                } else {
+                                    let mirror_scale = !orig.is_text;
+                                    let scale_new = Vec2::new(
+                                        if mirror_scale && pbox.flip_x { -orig.scale.x } else { orig.scale.x },
+                                        if mirror_scale && pbox.flip_y { -orig.scale.y } else { orig.scale.y },
+                                    );
+                                    let frame_w_new = (iw * sx) / du;
+                                    let frame_h_new = (ih * sy) / dv;
+                                    let dw_base = frame_w_new - frame_w0;
+                                    let dh_base = frame_h_new - frame_h0;
+                                    let (comp_x, comp_y) = box_interval_frame_delta(
+                                        orig.rotation_deg,
+                                        orig.scale,
+                                        scale_new,
+                                        orig.anchor,
+                                        frame_w0,
+                                        frame_h0,
+                                        frame_w_new,
+                                        frame_h_new,
+                                        Vec2::ZERO,
+                                    );
+                                    NodeDelta {
+                                        node_id: orig.node_id,
+                                        dx: (target_cx - cx) + comp_x,
+                                        dy: (target_cy - cy) + comp_y,
+                                        dw: dw_base,
+                                        dh: dh_base,
+                                        drotation_deg: 0.0,
+                                        danchor_x: 0.0,
+                                        danchor_y: 0.0,
+                                        is_corner_resize: is_corner,
+                                        is_group_resize: true,
+                                        is_scale_tool: scale_tool,
+                                        target_scale: Some(dominant_scale.clamp(0.01, 50.0)),
+                                        flip_x: mirror_scale && pbox.flip_x,
+                                        flip_y: mirror_scale && pbox.flip_y,
+                                        target_scale_xy: None,
+                                    }
                                 }
                             })
                             .collect();
-                        (deltas, new_w, new_h)
+                        (deltas, new_w, new_h, pbox.flip_x || pbox.flip_y)
                     };
 
                     let cur_w = display_w.round() as i32;
                     let cur_h = display_h.round() as i32;
-                    let label = if keep_aspect && is_corner {
+                    let label = if is_flipped {
+                        format!("W: {cur_w} × H: {cur_h}  [Flip]")
+                    } else if keep_aspect && is_corner {
                         format!("W: {cur_w} × H: {cur_h}  [Lock]")
                     } else {
                         format!("W: {cur_w} × H: {cur_h}")
                     };
-                    self.active_hud = Some((label, snapped_resize || (keep_aspect && is_corner)));
-                    let step_deltas = diff_node_deltas(&total_deltas, &drag.accumulated_deltas);
-                    drag.accumulated_deltas = total_deltas;
-                    return (None, step_deltas, false);
+                    self.active_hud = Some((label, snapped_resize || (keep_aspect && is_corner) || is_flipped));
+                    drag.accumulated_deltas = total_deltas.clone();
+                    return (None, total_deltas, false);
                 }
                 DragMode::Rotate => {
                     let cx = drag.start_pivot_world.x;
@@ -1199,12 +1361,14 @@ impl GizmoController {
                                 is_group_resize: false,
                                 is_scale_tool: false,
                                 target_scale: None,
+                                flip_x: false,
+                                flip_y: false,
+                                target_scale_xy: None,
                             }
                         })
                         .collect();
-                    let step_deltas = diff_node_deltas(&total_deltas, &drag.accumulated_deltas);
-                    drag.accumulated_deltas = total_deltas;
-                    return (None, step_deltas, false);
+                    drag.accumulated_deltas = total_deltas.clone();
+                    return (None, total_deltas, false);
                 }
                 DragMode::Pivot => {
                     if drag.node_origins.len() == 1 {
@@ -1244,12 +1408,14 @@ impl GizmoController {
                             is_group_resize: false,
                             is_scale_tool: false,
                             target_scale: None,
+                            flip_x: false,
+                            flip_y: false,
+                            target_scale_xy: None,
                         };
                         self.active_hud = Some((format!("Pivot: {next_ax:.2}, {next_ay:.2}"), false));
                         let total_deltas = vec![total_d];
-                        let step_deltas = diff_node_deltas(&total_deltas, &drag.accumulated_deltas);
-                        drag.accumulated_deltas = total_deltas;
-                        return (None, step_deltas, false);
+                        drag.accumulated_deltas = total_deltas.clone();
+                        return (None, total_deltas, false);
                     }
                     return (None, Vec::new(), false);
                 }
@@ -1259,9 +1425,7 @@ impl GizmoController {
 
         // Tidak sedang drag → perbarui hover (kosongkan bila read_only / seleksi nonaktif)
         let next_hover = if self.interaction.can_select() {
-            plan.hit_test(world_pos.x, world_pos.y)
-                .filter(|i| !i.locked && is_spatial_item(i))
-                .map(|i| i.node_id)
+            hit_test_spatial(plan, world_pos.x, world_pos.y).map(|i| i.node_id)
         } else {
             None
         };
@@ -1351,7 +1515,7 @@ impl GizmoController {
                 } else {
                     None
                 };
-                (sbox, self.build_handles_from_corners_ext(corners, pivot, self.show_vertical_edge_handles(plan)))
+                (sbox, self.build_handles_from_corners_ext(corners, pivot, self.show_vertical_edge_handles(plan), rot))
             } else {
                 (None, Vec::new())
             }
@@ -1386,14 +1550,15 @@ impl GizmoController {
             }
         });
 
+        let sel_rot = selection_box.as_ref().map_or(0.0, |sb| sb.rotation_deg);
         let cursor = match self.drag_mode() {
             DragMode::Pan => CursorHint::Grabbing,
             DragMode::Move => CursorHint::Move,
             DragMode::Rotate => CursorHint::Rotate,
-            DragMode::Resize(h) => h.cursor_hint(),
+            DragMode::Resize(h) => rotated_resize_cursor(h, sel_rot),
             _ => pointer_screen
                 .and_then(|p| self.hit_test_handle(p, plan, camera))
-                .map(|h| h.cursor_hint())
+                .map(|h| rotated_resize_cursor(h, sel_rot))
                 .unwrap_or_else(|| {
                     if self.hovered.is_some() {
                         CursorHint::Move
@@ -1404,20 +1569,26 @@ impl GizmoController {
         };
 
         let hud = if self.config.show_hud {
+            let (vw, vh) = (camera.viewport_size.0 as f32, camera.viewport_size.1 as f32);
             self.active_hud.as_ref().zip(selection_box.as_ref()).map(|((text, snapped), sb)| {
-            let sr = sb.screen_rect;
-            let cx = (sr.min_x + sr.max_x) * 0.5;
-            let (anchor, placement) = match self.config.rotate_placement {
-                RotatePlacement::Top => (Vec2::new(cx, sr.max_y + 18.0), GizmoHudPlacement::Below),
-                RotatePlacement::Bottom => (Vec2::new(cx, sr.min_y - 18.0), GizmoHudPlacement::Above),
-            };
-            GizmoHud {
-                anchor,
-                placement,
-                text: text.clone(),
-                snapped: *snapped,
-            }
-        })
+                let sr = sb.screen_rect;
+                let cx = (sr.min_x + sr.max_x) * 0.5;
+                let (raw_anchor, placement) = match self.config.rotate_placement {
+                    RotatePlacement::Top => (Vec2::new(cx, sr.max_y + 18.0), GizmoHudPlacement::Below),
+                    RotatePlacement::Bottom => (Vec2::new(cx, sr.min_y - 18.0), GizmoHudPlacement::Above),
+                };
+                // Clamp HUD ke dalam area viewport agar tidak pernah terpotong toolbar atas/tepi layar
+                let anchor = Vec2::new(
+                    raw_anchor.x.clamp(48.0, (vw - 48.0).max(48.0)),
+                    raw_anchor.y.clamp(22.0, (vh - 22.0).max(22.0)),
+                );
+                GizmoHud {
+                    anchor,
+                    placement,
+                    text: text.clone(),
+                    snapped: *snapped,
+                }
+            })
         } else {
             None
         };
@@ -1566,32 +1737,12 @@ fn capture_node_origins(selected: &[Uuid], plan: &RenderPlan) -> Vec<DragNodeOri
                 scale: it.scale,
                 warp_factors: warp_scale_factors(it),
                 is_text: matches!(it.content, ResolvedContent::Text(_)),
+                is_point_text: matches!(
+                    &it.content,
+                    ResolvedContent::Text(td)
+                        if td.path.is_none() && td.max_width.is_none() && td.max_height.is_none()
+                ),
             })
-        })
-        .collect()
-}
-
-fn diff_node_deltas(next: &[NodeDelta], prev: &[NodeDelta]) -> Vec<NodeDelta> {
-    next.iter()
-        .map(|n| {
-            if let Some(p) = prev.iter().find(|x| x.node_id == n.node_id) {
-                NodeDelta {
-                    node_id: n.node_id,
-                    dx: n.dx - p.dx,
-                    dy: n.dy - p.dy,
-                    dw: n.dw - p.dw,
-                    dh: n.dh - p.dh,
-                    drotation_deg: n.drotation_deg - p.drotation_deg,
-                    danchor_x: n.danchor_x - p.danchor_x,
-                    danchor_y: n.danchor_y - p.danchor_y,
-                    is_corner_resize: n.is_corner_resize,
-                    is_group_resize: n.is_group_resize,
-                    is_scale_tool: n.is_scale_tool,
-                    target_scale: n.target_scale,
-                }
-            } else {
-                n.clone()
-            }
         })
         .collect()
 }
@@ -1605,44 +1756,175 @@ fn inv_linear_transform(m: &[f32; 6], wx: f32, wy: f32) -> (f32, f32) {
     }
 }
 
-fn pinned_uv_for_handle(handle: GizmoHandleKind, from_center: bool, scale_tool: bool) -> (f32, f32) {
-    if from_center {
-        return (0.5, 0.5);
-    }
-    match handle {
-        GizmoHandleKind::SouthEast => (0.0, 0.0),
-        GizmoHandleKind::NorthWest => (1.0, 1.0),
-        GizmoHandleKind::NorthEast => (0.0, 1.0),
-        GizmoHandleKind::SouthWest => (1.0, 0.0),
-        GizmoHandleKind::East => (0.0, if scale_tool { 0.5 } else { 0.0 }),
-        GizmoHandleKind::West => (1.0, if scale_tool { 0.5 } else { 0.0 }),
-        GizmoHandleKind::South => (if scale_tool { 0.5 } else { 0.0 }, 0.0),
-        GizmoHandleKind::North => (if scale_tool { 0.5 } else { 0.0 }, 1.0),
-        _ => (0.5, 0.5),
+/// Hasil perhitungan kotak target pointer-locked dalam koordinat lokal awal `[0..w0, 0..h0]`.
+#[derive(Debug, Clone, Copy)]
+struct PointerLockedBox {
+    x_min: f32,
+    x_max: f32,
+    y_min: f32,
+    y_max: f32,
+    new_w: f32,
+    new_h: f32,
+    flip_x: bool,
+    flip_y: bool,
+}
+
+fn rebuild_box_interval(
+    w0: f32,
+    h0: f32,
+    new_w: f32,
+    new_h: f32,
+    flip_x: bool,
+    flip_y: bool,
+    handle: GizmoHandleKind,
+    from_center: bool,
+) -> PointerLockedBox {
+    let (x_min, x_max) = if from_center {
+        (w0 * 0.5 - new_w * 0.5, w0 * 0.5 + new_w * 0.5)
+    } else if matches!(
+        handle,
+        GizmoHandleKind::East | GizmoHandleKind::NorthEast | GizmoHandleKind::SouthEast
+    ) {
+        if flip_x {
+            (-new_w, 0.0)
+        } else {
+            (0.0, new_w)
+        }
+    } else if matches!(
+        handle,
+        GizmoHandleKind::West | GizmoHandleKind::NorthWest | GizmoHandleKind::SouthWest
+    ) {
+        if flip_x {
+            (w0, w0 + new_w)
+        } else {
+            (w0 - new_w, w0)
+        }
+    } else {
+        (w0 * 0.5 - new_w * 0.5, w0 * 0.5 + new_w * 0.5)
+    };
+
+    let (y_min, y_max) = if from_center {
+        (h0 * 0.5 - new_h * 0.5, h0 * 0.5 + new_h * 0.5)
+    } else if matches!(
+        handle,
+        GizmoHandleKind::South | GizmoHandleKind::SouthEast | GizmoHandleKind::SouthWest
+    ) {
+        if flip_y {
+            (-new_h, 0.0)
+        } else {
+            (0.0, new_h)
+        }
+    } else if matches!(
+        handle,
+        GizmoHandleKind::North | GizmoHandleKind::NorthEast | GizmoHandleKind::NorthWest
+    ) {
+        if flip_y {
+            (h0, h0 + new_h)
+        } else {
+            (h0 - new_h, h0)
+        }
+    } else {
+        (h0 * 0.5 - new_h * 0.5, h0 * 0.5 + new_h * 0.5)
+    };
+
+    PointerLockedBox {
+        x_min,
+        x_max,
+        y_min,
+        y_max,
+        new_w,
+        new_h,
+        flip_x,
+        flip_y,
     }
 }
 
-/// Menghitung `(dx, dy)` pada `frame.x/y` agar titik jangkar berlawanan `u_pin` tetap diam
-/// secara presisi di ruang dunia pada rotasi, skala, dan anchor berapa pun.
-fn pinned_corner_frame_delta(
+/// Menghitung kotak target pointer-locked (standar Figma & Adobe Illustrator):
+/// handle selalu menempel 1:1 ke pointer dan ter-flip bersih saat ditarik melewati sisi berlawanan.
+#[allow(clippy::too_many_arguments)]
+fn compute_pointer_locked_box(
+    w0: f32,
+    h0: f32,
+    tdw: f32,
+    tdh: f32,
+    handle: GizmoHandleKind,
+    is_corner: bool,
+    keep_aspect: bool,
+    scale_tool: bool,
+    from_center: bool,
+) -> PointerLockedBox {
+    const MIN_DIM: f32 = 1.0;
+    let raw_sw = w0 + tdw;
+    let raw_sh = h0 + tdh;
+
+    let (signed_w, signed_h) = if (keep_aspect && is_corner) || scale_tool {
+        let min_s = (MIN_DIM / w0.min(h0).max(1.0)).max(1e-4);
+        if is_corner {
+            let sx_sign = if raw_sw < 0.0 { -1.0 } else { 1.0 };
+            let sy_sign = if raw_sh < 0.0 { -1.0 } else { 1.0 };
+            let diag_sq = (w0 * w0 + h0 * h0).max(1.0);
+            let s = ((raw_sw.abs() * w0 + raw_sh.abs() * h0) / diag_sq).max(min_s);
+            (sx_sign * w0 * s, sy_sign * h0 * s)
+        } else if matches!(handle, GizmoHandleKind::East | GizmoHandleKind::West) {
+            let sx_sign = if raw_sw < 0.0 { -1.0 } else { 1.0 };
+            let s = (raw_sw.abs() / w0.max(1.0)).max(min_s);
+            (sx_sign * w0 * s, h0 * s)
+        } else if matches!(handle, GizmoHandleKind::North | GizmoHandleKind::South) {
+            let sy_sign = if raw_sh < 0.0 { -1.0 } else { 1.0 };
+            let s = (raw_sh.abs() / h0.max(1.0)).max(min_s);
+            (w0 * s, sy_sign * h0 * s)
+        } else {
+            (w0, h0)
+        }
+    } else {
+        (raw_sw, raw_sh)
+    };
+
+    let flip_x = signed_w < 0.0;
+    let flip_y = signed_h < 0.0;
+    let new_w = signed_w.abs().max(MIN_DIM);
+    let new_h = signed_h.abs().max(MIN_DIM);
+
+    rebuild_box_interval(w0, h0, new_w, new_h, flip_x, flip_y, handle, from_center)
+}
+
+/// Menghitung `(dx, dy)` pada `frame.x/y` secara tertutup agar pusat visual kotak baru
+/// mendarat tepat di `M0 * (center_0 + d_center_local)` pada rotasi, skala (+/-), dan anchor berapa pun.
+#[allow(clippy::too_many_arguments)]
+fn box_interval_frame_delta(
     rotation_deg: f32,
-    scale: Vec2,
+    scale0: Vec2,
+    scale_new: Vec2,
     anchor: Vec2,
-    pin_uv: (f32, f32),
-    dw: f32,
-    dh: f32,
+    frame_w0: f32,
+    frame_h0: f32,
+    frame_w_new: f32,
+    frame_h_new: f32,
+    d_center_local: Vec2,
 ) -> (f32, f32) {
     let (sin_r, cos_r) = rotation_deg.to_radians().sin_cos();
-    let m00 = cos_r * scale.x;
-    let m01 = -sin_r * scale.y;
-    let m10 = sin_r * scale.x;
-    let m11 = cos_r * scale.y;
+    let apply_lin = |sc: Vec2, vx: f32, vy: f32| -> (f32, f32) {
+        let m00 = cos_r * sc.x;
+        let m01 = -sin_r * sc.y;
+        let m10 = sin_r * sc.x;
+        let m11 = cos_r * sc.y;
+        (m00 * vx + m01 * vy, m10 * vx + m11 * vy)
+    };
 
-    let ux = (pin_uv.0 - anchor.x) * dw;
-    let uy = (pin_uv.1 - anchor.y) * dh;
+    let (dcw_x, dcw_y) = apply_lin(scale0, d_center_local.x, d_center_local.y);
+    let (old_off_x, old_off_y) = apply_lin(
+        scale0,
+        frame_w0 * (0.5 - anchor.x),
+        frame_h0 * (0.5 - anchor.y),
+    );
+    let (new_off_x, new_off_y) = apply_lin(
+        scale_new,
+        frame_w_new * (0.5 - anchor.x),
+        frame_h_new * (0.5 - anchor.y),
+    );
 
-    let dx = -anchor.x * dw - (m00 * ux + m01 * uy);
-    let dy = -anchor.y * dh - (m10 * ux + m11 * uy);
+    let dx = dcw_x - anchor.x * (frame_w_new - frame_w0) - new_off_x + old_off_x;
+    let dy = dcw_y - anchor.y * (frame_h_new - frame_h0) - new_off_y + old_off_y;
     (dx, dy)
 }
 
@@ -1667,53 +1949,107 @@ fn pivot_shift_frame_compensation(
 
 /// Menyaring kandidat target magnet hanya ke objek spasial lain yang berada di dalam area viewport aktif
 /// (dengan margin 80px layar) agar tidak menarik ke objek tersembunyi di luar layar.
-/// Menghitung dimensi target `(new_w, new_h)` yang aman dari flip/ledakan saat handle diperkecil
-/// melewati sisi berlawanan, dan berhenti mulus di batas ukuran minimal (`4px` / skala minimal `0.05`).
-#[allow(clippy::too_many_arguments)]
-fn compute_clamped_resize_dims(
-    sw0: f32,
-    sh0: f32,
-    tdw: f32,
-    tdh: f32,
-    handle: GizmoHandleKind,
-    is_corner: bool,
-    keep_aspect: bool,
-    scale_tool: bool,
-    enforce_min_scale_floor: bool,
-) -> (f32, f32) {
-    let min_size = 4.0_f32;
-    if (keep_aspect && is_corner) || scale_tool {
-        let min_s = if enforce_min_scale_floor {
-            (min_size / sw0.min(sh0)).max(0.05)
-        } else {
-            (min_size / sw0.min(sh0)).max(1e-3)
-        };
-        let sx = (sw0 + tdw) / sw0;
-        let sy = (sh0 + tdh) / sh0;
-        let chosen_s = if is_corner {
-            if sx <= min_s && sy <= min_s {
-                // Pointer sudah melewati batas minimal di kedua sumbu → tahan di batas minimal
-                min_s
-            } else if sx <= 0.0 || sy <= 0.0 {
-                // Salah satu sumbu melewati sisi berlawanan saat memperkecil → jangan flip ke pembesaran
-                sx.min(sy).max(min_s)
-            } else if (sx - 1.0).abs() >= (sy - 1.0).abs() {
-                sx
-            } else {
-                sy
-            }
-        } else if matches!(handle, GizmoHandleKind::East | GizmoHandleKind::West) {
-            sx
-        } else if matches!(handle, GizmoHandleKind::North | GizmoHandleKind::South) {
-            sy
-        } else {
-            1.0
-        };
-        let s = chosen_s.clamp(min_s, 50.0);
-        (sw0 * s, sh0 * s)
-    } else {
-        ((sw0 + tdw).max(min_size), (sh0 + tdh).max(min_size))
+/// Memindai `RenderPlan` dari atas ke bawah untuk menemukan node spasial teratas yang tidak terkunci.
+/// Node `Effect`, `Audio`, `Transition`, `Empty`, dan layer terkunci 100% tembus klik & hover di viewport.
+pub(crate) fn hit_test_spatial(plan: &RenderPlan, px: f32, py: f32) -> Option<&RenderItem> {
+    plan.items
+        .iter()
+        .rev()
+        .find(|item| !item.locked && is_spatial_item(item) && item.hit_test_point(px, py))
+}
+
+/// Memutar ikon kursor resize mengikuti rotasi objek per sektor 45° (gaya Figma/Illustrator).
+fn rotated_resize_cursor(kind: GizmoHandleKind, rotation_deg: f32) -> CursorHint {
+    let base_deg = match kind {
+        GizmoHandleKind::East | GizmoHandleKind::West => 0.0,
+        GizmoHandleKind::SouthEast | GizmoHandleKind::NorthWest => 45.0,
+        GizmoHandleKind::North | GizmoHandleKind::South => 90.0,
+        GizmoHandleKind::NorthEast | GizmoHandleKind::SouthWest => 135.0,
+        other => return other.cursor_hint(),
+    };
+    let ang = (base_deg + rotation_deg).rem_euclid(180.0);
+    let sector = ((ang + 22.5) / 45.0).floor() as i32 & 3;
+    match sector {
+        0 => CursorHint::ResizeEw,
+        1 => CursorHint::ResizeNwSe,
+        2 => CursorHint::ResizeNs,
+        _ => CursorHint::ResizeNeSw,
     }
+}
+
+/// Memutar identifikasi handle lokal ke orientasi layar untuk rotasi kelipatan 90° (0..=3).
+fn rotate_handle_quarter_turns(handle: GizmoHandleKind, quarter_turns: i32) -> GizmoHandleKind {
+    let mut h = handle;
+    for _ in 0..(quarter_turns & 3) {
+        h = match h {
+            GizmoHandleKind::North => GizmoHandleKind::East,
+            GizmoHandleKind::East => GizmoHandleKind::South,
+            GizmoHandleKind::South => GizmoHandleKind::West,
+            GizmoHandleKind::West => GizmoHandleKind::North,
+            GizmoHandleKind::NorthWest => GizmoHandleKind::NorthEast,
+            GizmoHandleKind::NorthEast => GizmoHandleKind::SouthEast,
+            GizmoHandleKind::SouthEast => GizmoHandleKind::SouthWest,
+            GizmoHandleKind::SouthWest => GizmoHandleKind::NorthWest,
+            other => other,
+        };
+    }
+    h
+}
+
+/// Helper terpadu untuk membangun `cand_rect` dan `ResizeSnapAxes` bagi single-select & multi-select resize.
+fn build_resize_snap_request(
+    sr0: Rect2D,
+    new_w: f32,
+    new_h: f32,
+    handle: GizmoHandleKind,
+    from_center: bool,
+    scale_tool: bool,
+) -> (Rect2D, ResizeSnapAxes) {
+    let cand_min_x = if from_center {
+        (sr0.min_x + sr0.max_x) * 0.5 - new_w * 0.5
+    } else if matches!(
+        handle,
+        GizmoHandleKind::West | GizmoHandleKind::NorthWest | GizmoHandleKind::SouthWest
+    ) {
+        sr0.max_x - new_w
+    } else if matches!(handle, GizmoHandleKind::North | GizmoHandleKind::South) && scale_tool {
+        (sr0.min_x + sr0.max_x) * 0.5 - new_w * 0.5
+    } else {
+        sr0.min_x
+    };
+    let cand_min_y = if from_center {
+        (sr0.min_y + sr0.max_y) * 0.5 - new_h * 0.5
+    } else if matches!(
+        handle,
+        GizmoHandleKind::North | GizmoHandleKind::NorthWest | GizmoHandleKind::NorthEast
+    ) {
+        sr0.max_y - new_h
+    } else if matches!(handle, GizmoHandleKind::East | GizmoHandleKind::West) && scale_tool {
+        (sr0.min_y + sr0.max_y) * 0.5 - new_h * 0.5
+    } else {
+        sr0.min_y
+    };
+    let cand_rect = Rect2D::new(cand_min_x, cand_min_y, cand_min_x + new_w, cand_min_y + new_h);
+    let axes = ResizeSnapAxes {
+        left: matches!(
+            handle,
+            GizmoHandleKind::West | GizmoHandleKind::NorthWest | GizmoHandleKind::SouthWest
+        ),
+        right: matches!(
+            handle,
+            GizmoHandleKind::East | GizmoHandleKind::NorthEast | GizmoHandleKind::SouthEast
+        ),
+        top: matches!(
+            handle,
+            GizmoHandleKind::North | GizmoHandleKind::NorthWest | GizmoHandleKind::NorthEast
+        ),
+        bottom: matches!(
+            handle,
+            GizmoHandleKind::South | GizmoHandleKind::SouthWest | GizmoHandleKind::SouthEast
+        ),
+        from_center,
+    };
+    (cand_rect, axes)
 }
 
 fn visible_snap_others(plan: &RenderPlan, selected: &[Uuid], camera: &Camera2D) -> Vec<Rect2D> {

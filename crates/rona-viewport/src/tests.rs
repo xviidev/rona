@@ -557,10 +557,11 @@ fn text_uses_6_handles_in_auto_mode_and_scales_font_on_fixed_box_corner_drag() {
     sess.camera.zoom = 1.0;
     sess.camera.pan = Vec2::ZERO;
 
-    // Auto text hides North & South handles (6 resize handles: 4 corners + East/West)
+    // Point Type (Auto width & height) menampilkan 8 handle penuh gaya Adobe Illustrator
     sess.apply_input(ViewportInput::SelectNodes { ids: vec![id_auto] });
     let ov_auto = sess.overlay();
-    assert!(!ov_auto.handles.iter().any(|h| matches!(h.kind, crate::GizmoHandleKind::North | crate::GizmoHandleKind::South)));
+    assert!(ov_auto.handles.iter().any(|h| h.kind == crate::GizmoHandleKind::North));
+    assert!(ov_auto.handles.iter().any(|h| h.kind == crate::GizmoHandleKind::South));
     assert!(ov_auto.handles.iter().any(|h| h.kind == crate::GizmoHandleKind::East));
     assert!(ov_auto.handles.iter().any(|h| h.kind == crate::GizmoHandleKind::West));
 
@@ -753,24 +754,22 @@ fn text_corner_resize_is_monotonic_and_never_flickers() {
     let mods = Modifiers { bypass_snap: true, ..Default::default() };
     session.apply_input(ViewportInput::PointerDown { pos: se, pan: false, modifiers: mods });
 
-    // Tarik keluar non-uniform (X naik cepat, Y naik lambat) dalam 6 langkah;
-    // sebelum perbaikan ini memicu osilasi font_size naik-turun tiap frame.
-    let mut prev_fs = 48.0_f32;
+    // Point Type (gaya Illustrator): tarik keluar non-uniform dalam 6 langkah →
+    // `transform.scale.x` dan `scale.y` naik monoton tanpa kedip/osilasi dan tanpa mengubah frame Auto.
+    let mut prev_sx = 1.0_f32;
+    let mut prev_sy = 1.0_f32;
     for step in 1..=6 {
         let pos = Vec2::new(se.x + step as f32 * 25.0, se.y + step as f32 * 3.0);
         session.apply_input(ViewportInput::PointerMove { pos, modifiers: mods });
         let node = session.scene.root.children.iter().find(|n| n.id == txt_id).unwrap();
-        let fs = match &node.content {
-            rona_core::Content::Text(doc) => doc.font_size,
-            _ => panic!("expected text"),
-        };
-        assert!(
-            fs >= prev_fs - 1e-4,
-            "font_size berkedip/menyusut di step {step}: prev={prev_fs}, now={fs}"
-        );
-        prev_fs = fs;
+        let sx = node.transform.scale.x;
+        let sy = node.transform.scale.y;
+        assert!(sx >= prev_sx - 1e-4, "scale.x berkedip di step {step}: prev={prev_sx}, now={sx}");
+        assert!(sy >= prev_sy - 1e-4, "scale.y berkedip di step {step}: prev={prev_sy}, now={sy}");
+        prev_sx = sx;
+        prev_sy = sy;
     }
-    assert!(prev_fs > 55.0, "expected font_size to grow significantly, got {prev_fs}");
+    assert!(prev_sx > 1.3, "expected scale.x to grow significantly, got {prev_sx}");
 }
 
 #[test]
@@ -1047,38 +1046,280 @@ fn shrink_past_minimum_clamps_cleanly_without_popping_back_to_original_size() {
     let mods = Modifiers { bypass_snap: true, ..Default::default() };
     session.apply_input(ViewportInput::PointerDown { pos: se, pan: false, modifiers: mods });
 
-    // Tarik sudut SE jauh melewati sudut NW (mengecilkan melewati batas 5% dan negatif)
-    let far_past_nw = Vec2::new(nw.x - 180.0, nw.y - 120.0);
-    session.apply_input(ViewportInput::PointerMove { pos: far_past_nw, modifiers: mods });
-
-    let after_min = session.scene.root.children.iter().find(|n| n.id == tid).unwrap();
-    let fs_min = match &after_min.content {
-        Content::Text(td) => td.font_size,
-        _ => panic!("expected text"),
-    };
-    let w_min = match after_min.frame.width.value {
+    // Tarik sudut SE tepat ke dekat NW (~12px) → harus tetap kecil, tidak meloncat kembali ke 600px
+    let near_nw = Vec2::new(nw.x + 12.0, nw.y + 4.0);
+    session.apply_input(ViewportInput::PointerMove { pos: near_nw, modifiers: mods });
+    let after_tiny = session.scene.root.children.iter().find(|n| n.id == tid).unwrap();
+    let w_tiny = match after_tiny.frame.width.value {
         Length::Px(w) => w,
         _ => panic!("expected px width"),
     };
     assert!(
-        fs_min <= 12.0,
-        "font_size harus tertahan di batas minimal (~4.8pt), bukan membesar kembali: {fs_min}"
-    );
-    assert!(
-        w_min <= 60.0,
-        "lebar frame harus tertahan di batas minimal, bukan meloncat ke 600px: {w_min}"
+        w_tiny < 40.0,
+        "lebar frame saat sangat kecil harus tetap kecil, bukan membesar kembali: {w_tiny}"
     );
 
-    // Geser ke bawah melewati sisi bawah sementara X masih jauh di kiri NW (sebelumnya memicu flip .abs())
+    // Tarik sudut SE melewati sudut NW (negatif) → kotak Area Type ter-flip bersih menyeberangi NW,
+    // sudut SE lama tetap menempel ke sisi NW yang dipin dan tidak memantul ke kanan!
+    let far_past_nw = Vec2::new(nw.x - 180.0, nw.y - 42.0);
+    session.apply_input(ViewportInput::PointerMove { pos: far_past_nw, modifiers: mods });
+    let ov_flipped = session.overlay();
+    let flipped_rect = ov_flipped.selection_box.expect("selection box").screen_rect;
+    assert!(
+        (flipped_rect.max_x - nw.x).abs() < 2.0,
+        "tepi kanan kotak flip harus tepat menempel di NW.x ({}), got {}",
+        nw.x,
+        flipped_rect.max_x
+    );
+    assert!(
+        flipped_rect.min_x < nw.x - 50.0,
+        "kotak harus menyeberang ke kiri NW setelah flip, min_x={} vs nw.x={}",
+        flipped_rect.min_x,
+        nw.x
+    );
+
+    // Geser ke bawah sementara X masih di kiri NW → kotak tetap ter-flip di kiri NW (tepi kanan == NW.x)
     let cross_axis = Vec2::new(nw.x - 120.0, se.y + 80.0);
     session.apply_input(ViewportInput::PointerMove { pos: cross_axis, modifiers: mods });
-    let after_cross = session.scene.root.children.iter().find(|n| n.id == tid).unwrap();
-    let fs_cross = match &after_cross.content {
-        Content::Text(td) => td.font_size,
-        _ => panic!("expected text"),
+    let ov_cross = session.overlay();
+    let cross_rect = ov_cross.selection_box.expect("selection box").screen_rect;
+    assert!(
+        (cross_rect.max_x - nw.x).abs() < 2.0 && cross_rect.min_x < nw.x - 40.0,
+        "flip X harus tetap menempel di kiri NW ({}), got [{}, {}]",
+        nw.x,
+        cross_rect.min_x,
+        cross_rect.max_x
+    );
+}
+
+#[test]
+fn effect_and_locked_nodes_are_click_through_in_viewport() {
+    let mut scene = Scene::new("EffectClickThrough", 1920, 1080, 30);
+    let shape = Node::new("Kotak", Content::Shape(ShapeGeometry::Rect))
+        .with_frame(Frame::rect(200.0, 200.0, 300.0, 200.0));
+    let shape_id = shape.id;
+
+    let mut locked_top = Node::new("Terkunci", Content::Shape(ShapeGeometry::Rect))
+        .with_frame(Frame::rect(150.0, 150.0, 400.0, 300.0));
+    locked_top.locked = true;
+
+    let fx = Node::new(
+        "BlurFull",
+        Content::Effect(rona_core::EffectSpec::new("base:gaussian_blur")),
+    )
+    .with_frame(Frame::rect(0.0, 0.0, 1920.0, 1080.0));
+
+    scene.root = scene.root.with_child(shape).with_child(locked_top).with_child(fx);
+
+    let mut session = ViewportSession::new(scene, 1280, 720);
+    session.camera.zoom = 1.0;
+    session.camera.pan = Vec2::ZERO;
+
+    let target_pt = session.camera.world_to_screen(Vec2::new(350.0, 300.0));
+    // Hover harus langsung menembus Effect & layer terkunci menuju Kotak di bawahnya
+    session.apply_input(ViewportInput::PointerMove { pos: target_pt, modifiers: Modifiers::default() });
+    assert_eq!(session.gizmo.hovered, Some(shape_id), "hover harus tembus Effect & locked");
+
+    // Klik harus memilih Kotak, bukan Effect atau layer terkunci
+    session.apply_input(ViewportInput::PointerDown { pos: target_pt, pan: false, modifiers: Modifiers::default() });
+    assert_eq!(session.gizmo.selected, vec![shape_id], "klik harus memilih Kotak di bawah Effect");
+
+    // Klik di area kosong (masih dalam area Effect 1920x1080) harus membersihkan seleksi, bukan memilih Effect
+    let empty_pt = session.camera.world_to_screen(Vec2::new(50.0, 50.0));
+    session.apply_input(ViewportInput::PointerUp { pos: target_pt, modifiers: Modifiers::default() });
+    session.apply_input(ViewportInput::PointerDown { pos: empty_pt, pan: false, modifiers: Modifiers::default() });
+    assert!(session.gizmo.selected.is_empty(), "klik di atas Effect kosong tidak boleh menyeleksi Effect");
+}
+
+#[test]
+fn text_corner_resize_diagonal_projection_tracks_mouse_tightly() {
+    let mut scene = Scene::new("TextDiagTrack", 1920, 1080, 30);
+    let mut td = rona_core::TextDoc::plain("Teks Lebar Sekali");
+    td.font_size = 48.0;
+    let txt = Node::new("TeksLebar", Content::Text(td))
+        .with_frame(Frame::rect(200.0, 200.0, 320.0, 64.0));
+    let tid = txt.id;
+    scene.root = scene.root.with_child(txt);
+
+    let mut session = ViewportSession::new(scene, 1280, 720);
+    session.camera.zoom = 1.0;
+    session.camera.pan = Vec2::ZERO;
+    session.apply_input(ViewportInput::SelectNodes { ids: vec![tid] });
+
+    let ov0 = session.overlay();
+    let se = ov0
+        .handles
+        .iter()
+        .find(|h| h.kind == crate::GizmoHandleKind::SouthEast)
+        .unwrap()
+        .screen_pos;
+    let mods = Modifiers { bypass_snap: true, ..Default::default() };
+    session.apply_input(ViewportInput::PointerDown { pos: se, pan: false, modifiers: mods });
+    // Geser (+40, +40): dengan proyeksi diagonal, lebar harus tumbuh ~+46px (sekitar 366px), BUKAN meloncat +200px (520px)!
+    session.apply_input(ViewportInput::PointerMove {
+        pos: Vec2::new(se.x + 40.0, se.y + 40.0),
+        modifiers: mods,
+    });
+    let after = session.scene.root.children.iter().find(|n| n.id == tid).unwrap();
+    let w = match after.frame.width.value {
+        Length::Px(v) => v,
+        _ => panic!("expected px"),
     };
     assert!(
-        fs_cross <= 12.0,
-        "melewati sisi berlawanan di satu sumbu tidak boleh tiba-tiba membesarkan teks: {fs_cross}"
+        w > 345.0 && w < 390.0,
+        "lebar teks harus menempel dekat posisi mouse (~366px), bukan meloncat jauh: got {w:.1}"
+    );
+}
+
+#[test]
+fn rotated_cursor_small_box_edge_hiding_and_move_deadzone() {
+    let mut scene = Scene::new("CursorAndDeadzone", 1000, 1000, 30);
+    let mut big = Node::new("Rot90", Content::Shape(ShapeGeometry::Rect))
+        .with_frame(Frame::rect(200.0, 200.0, 160.0, 100.0));
+    big.transform.rotation = 90.0;
+    let big_id = big.id;
+
+    let tiny = Node::new("Tiny", Content::Shape(ShapeGeometry::Rect))
+        .with_frame(Frame::rect(500.0, 500.0, 20.0, 20.0));
+    let tiny_id = tiny.id;
+    scene.root = scene.root.with_child(big).with_child(tiny);
+
+    let mut session = ViewportSession::new(scene, 1000, 1000);
+    session.camera.zoom = 1.0;
+    session.camera.pan = Vec2::ZERO;
+
+    // 1. Objek terotasi 90° → handle North harus pakai kursor ResizeEW (horizontal)
+    session.apply_input(ViewportInput::SelectNodes { ids: vec![big_id] });
+    let ov_rot = session.overlay();
+    let north = ov_rot
+        .handles
+        .iter()
+        .find(|h| h.kind == crate::GizmoHandleKind::North)
+        .expect("North handle");
+    assert_eq!(north.cursor, crate::CursorHint::ResizeEw, "handle North pada rotasi 90° harus ResizeEW");
+
+    // 2. Objek kecil 20x20 → edge handles N/S/E/W disembunyikan agar tidak menumpuk
+    session.apply_input(ViewportInput::SelectNodes { ids: vec![tiny_id] });
+    let ov_tiny = session.overlay();
+    let has_edges = ov_tiny.handles.iter().any(|h| {
+        matches!(
+            h.kind,
+            crate::GizmoHandleKind::North
+                | crate::GizmoHandleKind::South
+                | crate::GizmoHandleKind::East
+                | crate::GizmoHandleKind::West
+        )
+    });
+    assert!(!has_edges, "kotak 20x20 tidak boleh menampilkan edge handles yang menumpuk");
+
+    // 3. Move deadzone 3px: goyangan 1.5px saat klik tidak boleh memindahkan objek
+    let center = session.camera.world_to_screen(Vec2::new(280.0, 250.0));
+    session.apply_input(ViewportInput::SelectNodes { ids: vec![big_id] });
+    let x0 = match session.scene.root.children[0].frame.x { Length::Px(v) => v, _ => 0.0 };
+    session.apply_input(ViewportInput::PointerDown { pos: center, pan: false, modifiers: Modifiers::default() });
+    session.apply_input(ViewportInput::PointerMove { pos: Vec2::new(center.x + 1.5, center.y + 1.0), modifiers: Modifiers::default() });
+    let x_jitter = match session.scene.root.children[0].frame.x { Length::Px(v) => v, _ => 0.0 };
+    assert!((x_jitter - x0).abs() < 1e-4, "goyangan <3px tidak boleh menggeser objek");
+    session.apply_input(ViewportInput::PointerMove { pos: Vec2::new(center.x + 15.0, center.y), modifiers: Modifiers { bypass_snap: true, ..Default::default() } });
+    let x_moved = match session.scene.root.children[0].frame.x { Length::Px(v) => v, _ => 0.0 };
+    assert!((x_moved - (x0 + 15.0)).abs() < 0.5, "drag >3px harus menggeser objek secara mulus");
+}
+
+#[test]
+fn figma_pointer_locked_flip_on_rotated_offcenter_rect_and_point_type() {
+    // 1. Kotak terotasi 35° dengan anchor off-center (0.2, 0.8):
+    //    Tarik sudut SE melewati sudut NW → flip X & Y, NW tetap diam, sudut SE menempel 1:1 ke pointer!
+    let mut scene = Scene::new("PointerLockedFlip", 1280, 720, 30);
+    let mut r = Node::new("RotRect", Content::Shape(ShapeGeometry::Rect))
+        .with_frame(Frame::rect(400.0, 260.0, 200.0, 120.0));
+    r.transform.rotation = 35.0;
+    r.transform.anchor = Vec2::new(0.2, 0.8);
+    let rid = r.id;
+
+    let mut pt_doc = rona_core::TextDoc::plain("Lorem Ipsum");
+    pt_doc.font_size = 60.0;
+    let pt = Node::new("PointText", Content::Text(pt_doc))
+        .with_frame(Frame::at(200.0, 200.0));
+    let ptid = pt.id;
+
+    scene.root = scene.root.with_child(r).with_child(pt);
+
+    let mut sess = ViewportSession::new(scene, 1280, 720);
+    sess.camera.zoom = 1.0;
+    sess.camera.pan = Vec2::ZERO;
+    let mods = Modifiers { bypass_snap: true, ..Default::default() };
+
+    sess.apply_input(ViewportInput::SelectNodes { ids: vec![rid] });
+    let ov0 = sess.overlay();
+    let [nw0, _ne0, se0, _sw0] = ov0.selection_box.as_ref().unwrap().corners;
+
+    // Tarik SE melewati NW ke seberang berlawanan: pointer = nw0 - (se0 - nw0) * 0.5
+    let target_ptr = Vec2::new(
+        nw0.x - (se0.x - nw0.x) * 0.5,
+        nw0.y - (se0.y - nw0.y) * 0.5,
+    );
+    sess.apply_input(ViewportInput::PointerDown { pos: se0, pan: false, modifiers: mods });
+    sess.apply_input(ViewportInput::PointerMove { pos: target_ptr, modifiers: mods });
+
+    let node_after = sess.scene.root.children.iter().find(|n| n.id == rid).unwrap();
+    assert!(node_after.transform.scale.x < 0.0, "scale.x harus negatif setelah flip X");
+    assert!(node_after.transform.scale.y < 0.0, "scale.y harus negatif setelah flip Y");
+
+    let ov1 = sess.overlay();
+    let [nw1, _ne1, se1, _sw1] = ov1.selection_box.as_ref().unwrap().corners;
+    assert!(
+        (nw1.x - nw0.x).abs() < 1.0 && (nw1.y - nw0.y).abs() < 1.0,
+        "sudut NW yang dipin harus diam di ({}, {}), got ({}, {})",
+        nw0.x, nw0.y, nw1.x, nw1.y
+    );
+    assert!(
+        (se1.x - target_ptr.x).abs() < 1.0 && (se1.y - target_ptr.y).abs() < 1.0,
+        "sudut SE yang ditarik harus menempel 1:1 di pointer ({}, {}), got ({}, {})",
+        target_ptr.x, target_ptr.y, se1.x, se1.y
+    );
+    sess.apply_input(ViewportInput::PointerUp { pos: target_ptr, modifiers: mods });
+
+    // 2. Point Type (gaya Illustrator): stretch vertikal via handle South & flip horizontal via East
+    sess.apply_input(ViewportInput::SelectNodes { ids: vec![ptid] });
+    let ov_pt0 = sess.overlay();
+    let r0 = ov_pt0.selection_box.as_ref().unwrap().screen_rect;
+    let south0 = ov_pt0.handles.iter().find(|h| h.kind == crate::GizmoHandleKind::South).unwrap().screen_pos;
+    let target_south = Vec2::new(south0.x, south0.y + r0.height());
+    sess.apply_input(ViewportInput::PointerDown { pos: south0, pan: false, modifiers: mods });
+    sess.apply_input(ViewportInput::PointerMove { pos: target_south, modifiers: mods });
+    sess.apply_input(ViewportInput::PointerUp { pos: target_south, modifiers: mods });
+
+    let pt_after = sess.scene.root.children.iter().find(|n| n.id == ptid).unwrap();
+    assert!(pt_after.frame.width.is_auto(), "Point Type width harus tetap Auto");
+    assert!(pt_after.frame.height.is_auto(), "Point Type height harus tetap Auto");
+    assert!((pt_after.transform.scale.x - 1.0).abs() < 0.05, "scale.x harus tetap ~1.0, got {}", pt_after.transform.scale.x);
+    assert!((pt_after.transform.scale.y - 2.0).abs() < 0.1, "scale.y harus ~2.0, got {}", pt_after.transform.scale.y);
+
+    // Flip Point Type ke kiri lewat handle East melewati tepi West
+    let ov_pt1 = sess.overlay();
+    let r1 = ov_pt1.selection_box.as_ref().unwrap().screen_rect;
+    let east1 = ov_pt1.handles.iter().find(|h| h.kind == crate::GizmoHandleKind::East).unwrap().screen_pos;
+    let target_flip_left = Vec2::new(r1.min_x - r1.width() * 0.5, east1.y);
+    sess.apply_input(ViewportInput::PointerDown { pos: east1, pan: false, modifiers: mods });
+    sess.apply_input(ViewportInput::PointerMove { pos: target_flip_left, modifiers: mods });
+    sess.apply_input(ViewportInput::PointerUp { pos: target_flip_left, modifiers: mods });
+
+    let pt_flipped = sess.scene.root.children.iter().find(|n| n.id == ptid).unwrap();
+    assert!(
+        pt_flipped.transform.scale.x < -0.4 && pt_flipped.transform.scale.x > -0.6,
+        "Point Type scale.x harus ~ -0.5 setelah flip horizontal, got {}",
+        pt_flipped.transform.scale.x
+    );
+    let ov_pt2 = sess.overlay();
+    let r2 = ov_pt2.selection_box.as_ref().unwrap().screen_rect;
+    assert!(
+        (r2.max_x - r1.min_x).abs() < 1.5,
+        "tepi West yang dipin harus tetap di {}, got max_x={}",
+        r1.min_x, r2.max_x
+    );
+    assert!(
+        (r2.min_x - target_flip_left.x).abs() < 1.5,
+        "handle East yang ditarik harus menempel di pointer {}, got min_x={}",
+        target_flip_left.x, r2.min_x
     );
 }
