@@ -1,11 +1,11 @@
-import { Switch as BaseSwitch } from "@base-ui/react/switch";
+import { Switch as AriaSwitch } from "react-aria-components";
 import { LabeledRow } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 
 /**
- * Widget toggle switch Rona berbasis `@base-ui/react/switch` — port 1:1 dari `toggle_switch()` di `input.rs`:
- * - Track `34×18px`, radius `4px` (`RADIUS_SM`), off `#2a2a34` (hover `#22222a`), on `#4f46e5`
- * - Knob `12×12px`, radius `3px`, transisi geser halus 140ms
+ * Widget toggle switch Rona berbasis `react-aria-components` — monokrom memanjang ala egui:
+ * - Track memanjang `36×17px`, radius `4px`, hairline border `#2a2a32`, on `#f4f4f5`
+ * - Knob persegi memanjang `14×11px`, radius `2.5px`, transisi geser halus 140ms
  */
 export interface RonaSwitchProps {
   checked: boolean;
@@ -23,22 +23,24 @@ export function RonaSwitch({
   className,
 }: RonaSwitchProps) {
   return (
-    <BaseSwitch.Root
-      checked={checked}
-      onCheckedChange={onCheckedChange}
-      disabled={disabled}
+    <AriaSwitch
+      isSelected={checked}
+      onChange={onCheckedChange}
+      isDisabled={disabled}
       aria-label={ariaLabel}
       className={cn(
-        "relative inline-flex h-[18px] w-[34px] shrink-0 cursor-pointer items-center rounded-[4px] border border-[#202026] bg-[#2a2a34] p-[2px] transition-colors duration-150 hover:bg-[#22222a] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#4f46e5] disabled:cursor-not-allowed disabled:opacity-40 data-[checked]:border-[#4f46e5] data-[checked]:bg-[#4f46e5]",
+        "group inline-flex shrink-0 cursor-pointer items-center outline-none select-none data-[disabled]:cursor-not-allowed data-[disabled]:opacity-35",
         className
       )}
     >
-      <BaseSwitch.Thumb className="block h-3 w-3 rounded-[3px] bg-[#d4d4d8] transition-transform duration-150 ease-out data-[checked]:translate-x-[16px] data-[checked]:bg-white" />
-    </BaseSwitch.Root>
+      <span className="relative inline-flex h-[17px] w-[36px] items-center rounded-[4px] border border-[#2a2a32] bg-[#18181d] p-[2px] transition-colors duration-150 group-data-[hovered]:border-[#3f3f49] group-data-[focus-visible]:ring-1 group-data-[focus-visible]:ring-white/40 group-data-[selected]:border-[#f4f4f5] group-data-[selected]:bg-[#f4f4f5]">
+        <span className="block h-[11px] w-[14px] rounded-[2.5px] bg-[#8a8a93] transition-all duration-150 ease-out group-data-[selected]:translate-x-[16px] group-data-[selected]:bg-[#09090b]" />
+      </span>
+    </AriaSwitch>
   );
 }
 
-/** Baris toggle switch berlabel standar `26px` (`switch_row` di `input.rs`). */
+/** Baris toggle switch berlabel standar `26px`. */
 export function SwitchRow({
   label,
   checked,

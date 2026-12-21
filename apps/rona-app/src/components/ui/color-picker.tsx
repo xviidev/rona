@@ -1,6 +1,13 @@
 import { useEffect, useRef, useState } from "react";
-import { Popover as BasePopover } from "@base-ui/react/popover";
-import { Slider as BaseSlider } from "@base-ui/react/slider";
+import {
+  Button as AriaButton,
+  Dialog as AriaDialog,
+  DialogTrigger,
+  Popover as AriaPopover,
+  Slider as AriaSlider,
+  SliderThumb,
+  SliderTrack,
+} from "react-aria-components";
 import { cn } from "@/lib/utils";
 
 const PRESET_SWATCHES = [
@@ -82,7 +89,7 @@ function hsvToRgb(h: number, s: number, v: number): [number, number, number] {
 }
 
 /**
- * Pemilih warna Rona berbasis `@base-ui/react/popover` — port 1:1 dari `color_picker_field` di `color_picker.rs`:
+ * Pemilih warna Rona berbasis `react-aria-components` — port 1:1 dari `color_picker_field` di `color_picker.rs`:
  * - Baris utama: label `11.5px #8a8a93` kiri + pill `[swatch | hex input]` kanan (`#16161a`, border `#202026`, radius `6px`)
  * - Popover: SV Square 2D, Hue Bar (+ EyeDropper jika tersedia di browser/WebView), Alpha Bar opsional, dan 8 preset warna
  */
@@ -140,13 +147,13 @@ export function ColorSwatchPicker({
     typeof window !== "undefined" && "EyeDropper" in window;
 
   return (
-    <BasePopover.Root open={open} onOpenChange={setOpen}>
+    <DialogTrigger isOpen={open} onOpenChange={setOpen}>
       {compact ? (
-        <BasePopover.Trigger
-          title="Pilih warna"
+        <AriaButton
+          aria-label="Pilih warna"
           className={cn(
-            "h-5 w-5 shrink-0 cursor-pointer rounded-[4px] border transition-colors",
-            open ? "border-[#4f46e5]" : "border-[#383845] hover:border-[#fafafa]/50",
+            "h-5 w-5 shrink-0 cursor-pointer rounded-[4px] border transition-colors outline-none",
+            open ? "border-white/60" : "border-[#32323b] data-[hovered]:border-white/40",
             className
           )}
           style={{ backgroundColor: swatchCss }}
@@ -154,14 +161,14 @@ export function ColorSwatchPicker({
       ) : (
         <div
           className={cn(
-            "inline-flex h-6 items-center gap-1.5 rounded-[6px] border bg-[#16161a] px-[5px] py-[3px] transition-colors",
-            open ? "border-[#4f46e5]" : "border-[#202026] hover:border-[#383845]",
+            "inline-flex h-6 items-center gap-1.5 rounded-[5px] border bg-[#141418] px-[5px] py-[3px] transition-colors",
+            open ? "border-white/40" : "border-[#23232a] hover:border-[#32323b]",
             className
           )}
         >
-          <BasePopover.Trigger
-            title="Pilih warna"
-            className="h-3.5 w-3.5 shrink-0 cursor-pointer rounded-[3px] border border-white/15"
+          <AriaButton
+            aria-label="Pilih warna"
+            className="h-3.5 w-3.5 shrink-0 cursor-pointer rounded-[3px] border border-white/15 outline-none"
             style={{ backgroundColor: swatchCss }}
           />
           <input
@@ -181,9 +188,12 @@ export function ColorSwatchPicker({
         </div>
       )}
 
-        <BasePopover.Portal>
-          <BasePopover.Positioner sideOffset={6} align="end" className="z-50">
-            <BasePopover.Popup className="w-[228px] space-y-2.5 rounded-[7px] border border-[#202026] bg-[#1c1c22] p-2.5 shadow-2xl outline-none">
+      <AriaPopover
+        offset={6}
+        placement="bottom end"
+        className="z-50 w-[228px] rounded-[8px] border border-[#26262e] bg-[#16161b] p-2.5 shadow-[0_16px_40px_rgba(0,0,0,0.72)] outline-none"
+      >
+        <AriaDialog aria-label="Pemilih warna" className="space-y-2.5 outline-none">
               {/* SV Square 2D */}
               <div
                 ref={svRef}
@@ -234,53 +244,59 @@ export function ColorSwatchPicker({
                     💧
                   </button>
                 )}
-                <BaseSlider.Root
+                <AriaSlider
+                  aria-label="Hue"
                   value={Math.round(hsv[0] * 360)}
-                  min={0}
-                  max={360}
+                  minValue={0}
+                  maxValue={360}
                   step={1}
-                  onValueChange={(next) => {
+                  onChange={(next) => {
                     const deg = Array.isArray(next) ? next[0] : next;
                     if (typeof deg === "number") emitHsv(deg / 360, hsv[1], hsv[2]);
                   }}
                   className="w-full touch-none select-none"
                 >
-                  <BaseSlider.Control className="flex h-4 w-full cursor-pointer items-center">
-                    <BaseSlider.Track
-                      style={{
-                        background:
-                          "linear-gradient(to right, #ff0000, #ffff00, #00ff00, #00ffff, #0000ff, #ff00ff, #ff0000)",
-                      }}
-                      className="relative h-2.5 w-full rounded-full border border-[#202026]"
-                    >
-                      <BaseSlider.Thumb className="h-3.5 w-3.5 rounded-full border-2 border-white bg-[#18181c] shadow focus-visible:outline-none" />
-                    </BaseSlider.Track>
-                  </BaseSlider.Control>
-                </BaseSlider.Root>
+                  <SliderTrack
+                    style={{
+                      background:
+                        "linear-gradient(to right, #ff0000, #ffff00, #00ff00, #00ffff, #0000ff, #ff00ff, #ff0000)",
+                    }}
+                    className="relative flex h-2.5 w-full cursor-pointer items-center rounded-full border border-[#23232a]"
+                  >
+                    <SliderThumb className="top-1/2 h-[14px] w-[8px] rounded-[4px] border-[1.5px] border-white bg-[#141418] shadow outline-none" />
+                  </SliderTrack>
+                </AriaSlider>
               </div>
 
               {/* Alpha Bar (opsional) */}
               {allowAlpha && (
                 <div className="flex items-center gap-2">
                   <span className="w-8 text-[10.5px] text-[#8a8a93]">Alpha</span>
-                  <BaseSlider.Root
+                  <AriaSlider
+                    aria-label="Alpha"
                     value={a}
-                    min={0}
-                    max={255}
+                    minValue={0}
+                    maxValue={255}
                     step={1}
-                    onValueChange={(next) => {
+                    onChange={(next) => {
                       const val = Array.isArray(next) ? next[0] : next;
                       if (typeof val === "number") emitHsv(hsv[0], hsv[1], hsv[2], val);
                     }}
                     className="w-full touch-none select-none"
                   >
-                    <BaseSlider.Control className="flex h-4 w-full cursor-pointer items-center">
-                      <BaseSlider.Track className="relative h-2 w-full rounded-full bg-[#2a2a34]">
-                        <BaseSlider.Indicator className="rounded-full bg-[#4f46e5]" />
-                        <BaseSlider.Thumb className="h-3 w-3 rounded-full border border-[#383845] bg-[#fafafa] shadow focus-visible:outline-none" />
-                      </BaseSlider.Track>
-                    </BaseSlider.Control>
-                  </BaseSlider.Root>
+                    <SliderTrack className="relative flex h-4 w-full cursor-pointer items-center">
+                      {({ state }) => (
+                        <>
+                          <div className="h-[3px] w-full rounded-full bg-[#26262e]" />
+                          <div
+                            style={{ width: `${state.getThumbPercent(0) * 100}%` }}
+                            className="pointer-events-none absolute left-0 h-[3px] rounded-full bg-[#e4e4e7]"
+                          />
+                          <SliderThumb className="top-1/2 h-[14px] w-[8px] rounded-[4px] border-[1.5px] border-[#e4e4e7] bg-[#141418] shadow outline-none" />
+                        </>
+                      )}
+                    </SliderTrack>
+                  </AriaSlider>
                   <span className="mono w-8 text-right text-[10.5px] text-[#8a8a93]">
                     {Math.round((a / 255) * 100)}%
                   </span>
@@ -300,10 +316,9 @@ export function ColorSwatchPicker({
                   />
                 ))}
               </div>
-            </BasePopover.Popup>
-          </BasePopover.Positioner>
-        </BasePopover.Portal>
-    </BasePopover.Root>
+        </AriaDialog>
+      </AriaPopover>
+    </DialogTrigger>
   );
 }
 

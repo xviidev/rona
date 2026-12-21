@@ -151,7 +151,10 @@ export interface LayerSummary {
   script?: string | null;
   audio_volume?: number;
   audio_muted?: boolean;
+  asset_id?: string | null;
   asset_name?: string | null;
+  in_point?: number | null;
+  media_speed?: number | null;
   media_fit?: "contain" | "cover" | "fill" | "none" | null;
   effect_params?: Record<string, unknown> | null;
   mask?: MaskSummary | null;
@@ -304,6 +307,16 @@ export interface MaskSummary {
   kind: "alpha" | "luminance" | "inverted_alpha" | "inverted_luminance";
   feather: number;
   keep_mask_visible: boolean;
+}
+
+export interface MediaImportProgress {
+  job_id: string;
+  name: string;
+  kind: string;
+  stage: string;
+  percent: number;
+  done: boolean;
+  error?: string | null;
 }
 
 export interface ExportProgress {

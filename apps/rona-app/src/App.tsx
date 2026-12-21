@@ -23,7 +23,7 @@ import { AssistantPanel } from "@/components/AssistantPanel";
 import { ExportPanel } from "@/components/ExportPanel";
 import { InspectorPanel } from "@/components/InspectorPanel";
 import { LauncherView } from "@/components/LauncherView";
-import { LayersAndMedia } from "@/components/LayersAndMedia";
+import { LeftSidebar } from "@/features/sidebar/LeftSidebar";
 import { SceneSettingsDialog } from "@/components/SceneSettingsDialog";
 import { SettingsDialog } from "@/components/SettingsDialog";
 import { TimelineDock } from "@/components/TimelineDock";
@@ -35,6 +35,7 @@ import {
   type AppSettings,
   type ExportProgress,
   type ImageExportOptions,
+  type MediaImportProgress,
   type VideoExportOptions,
   type StudioState,
   type ViewportInput,
@@ -102,6 +103,7 @@ export default function App() {
   const [exportPanelOpen, setExportPanelOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
+  const [pendingImports, setPendingImports] = useState<MediaImportProgress[]>([]);
   const [exportMessage, setExportMessage] = useState("");
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [activeCompoundId, setActiveCompoundId] = useState<string | null>(null);
@@ -325,9 +327,38 @@ export default function App() {
         });
       }
     }).catch(() => {});
-    const unsubDrop = ronaBridge.onDropFiles(async (paths) => {
-      for (const p of paths) {
-        await runAction(`Imported: ${p.split(/[\\/]/).pop()}`, () => ronaBridge.importMedia(p));
+    const unsubDrop = ronaBridge.onDropFiles((paths) => {
+      for (const fp of paths) {
+        void ronaBridge
+          .importMedia(fp, true, false)
+          .then((next) => {
+            const seq = ++stateSeqRef.current;
+            applyState(seq, next);
+            setStatus(`Diimpor: ${fp.split(/[\\/]/).pop()}`);
+          })
+          .catch((err) => setStatus(`Gagal impor: ${err}`));
+      }
+    });
+    const unsubMediaProgress = ronaBridge.onMediaImportProgress((ev) => {
+      setPendingImports((prev) => {
+        const idx = prev.findIndex((item) => item.job_id === ev.job_id);
+        if (ev.done && !ev.error) {
+          return prev.filter((item) => item.job_id !== ev.job_id);
+        }
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = ev;
+          return next;
+        }
+        return [ev, ...prev];
+      });
+      if (ev.done && ev.error) {
+        window.setTimeout(() => {
+          setPendingImports((prev) => prev.filter((item) => item.job_id !== ev.job_id));
+        }, 4500);
+      }
+      if (!ev.done) {
+        setStatus(`${ev.stage} ${ev.name} (${ev.percent}%)`);
       }
     });
     const unsubProgress = ronaBridge.onExportProgress((p) => {
@@ -338,20 +369,67 @@ export default function App() {
     });
     return () => {
       unsubDrop();
+      unsubMediaProgress();
       unsubProgress();
     };
   }, [runAction]);
 
-  const handleImportMedia = useCallback(async () => {
-    try {
-      const paths = await ronaBridge.pickOpenMedia();
-      for (const p of paths) {
-        await runAction(`Imported: ${p.split(/[\\/]/).pop()}`, () => ronaBridge.importMedia(p));
+  const handleImportMedia = useCallback(
+    async (options?: { addToTimeline?: boolean; asOverlay?: boolean }) => {
+      try {
+        const paths = await ronaBridge.pickOpenMedia();
+        const addToTimeline = options?.addToTimeline ?? true;
+        const asOverlay = options?.asOverlay ?? false;
+        for (const fp of paths) {
+          void ronaBridge
+            .importMedia(fp, addToTimeline, asOverlay)
+            .then((next) => {
+              const seq = ++stateSeqRef.current;
+              applyState(seq, next);
+              setStatus(`Diimpor: ${fp.split(/[\\/]/).pop()}`);
+            })
+            .catch((err) => setStatus(`Gagal impor: ${err}`));
+        }
+      } catch (err) {
+        setStatus(`Import error: ${err}`);
       }
-    } catch (err) {
-      setStatus(`Import error: ${err}`);
-    }
-  }, [runAction]);
+    },
+    [applyState]
+  );
+
+  const handlePasteMedia = useCallback(
+    async (options?: { asOverlay?: boolean }) => {
+      if (!ronaBridge.isAvailable()) return;
+      try {
+        if (!navigator.clipboard?.read) {
+          setStatus("Tekan Ctrl+V untuk menempel gambar dari clipboard");
+          return;
+        }
+        const clipItems = await navigator.clipboard.read();
+        for (const item of clipItems) {
+          const imgType = item.types.find((t) => t.startsWith("image/"));
+          if (!imgType) continue;
+          const blob = await item.getType(imgType);
+          const buf = new Uint8Array(await blob.arrayBuffer());
+          const ext = imgType.split("/")[1] || "png";
+          const next = await ronaBridge.importMediaBytes(
+            `clipboard.${ext}`,
+            Array.from(buf),
+            true,
+            options?.asOverlay ?? false
+          );
+          const seq = ++stateSeqRef.current;
+          applyState(seq, next);
+          setStatus("Gambar dari clipboard ditempel");
+          return;
+        }
+        setStatus("Clipboard tidak berisi gambar");
+      } catch {
+        setStatus("Tekan Ctrl+V untuk menempel gambar dari clipboard");
+      }
+    },
+    [applyState]
+  );
 
   // Clipboard image paste (Ctrl+V)
   useEffect(() => {
@@ -363,9 +441,19 @@ export default function App() {
       const file = img.getAsFile();
       if (!file) return;
       const buf = new Uint8Array(await file.arrayBuffer());
-      await runAction("Pasted image", () =>
-        ronaBridge.importMediaBytes(file.name || "clipboard.png", Array.from(buf))
-      );
+      try {
+        const next = await ronaBridge.importMediaBytes(
+          file.name || "clipboard.png",
+          Array.from(buf),
+          true,
+          false
+        );
+        const seq = ++stateSeqRef.current;
+        applyState(seq, next);
+        setStatus("Gambar dari clipboard ditempel");
+      } catch (err) {
+        setStatus(`Gagal tempel gambar: ${err}`);
+      }
     };
     window.addEventListener("paste", onPaste);
     return () => window.removeEventListener("paste", onPaste);
@@ -592,9 +680,9 @@ export default function App() {
   };
 
   return (
-    <div className={`flex h-screen w-screen flex-col overflow-hidden text-zinc-100 ${nativeGpu && mode !== "launcher" ? "bg-transparent" : "bg-zinc-950"}`}>
+    <div className={`flex h-screen w-screen flex-col overflow-hidden text-zinc-100 ${nativeGpu && mode !== "launcher" ? "bg-transparent" : "bg-[#0e0e11]"}`}>
       {/* Minimal Topbar ala egui + shadcn/ui */}
-      <header className="no-scrollbar flex h-11 shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-zinc-800/90 bg-zinc-950 px-3">
+      <header className="no-scrollbar flex h-11 shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-[#1f1f25]/90 bg-[#0e0e11] px-3">
         <div className="flex shrink-0 items-center gap-1.5">
           <Button
             size="icon"
@@ -605,7 +693,7 @@ export default function App() {
             <HugeiconsIcon icon={Home01Icon} size={14} strokeWidth={1.8} />
           </Button>
 
-          <div className="flex rounded-md border border-zinc-800 bg-zinc-900 p-0.5 text-[11px]">
+          <div className="flex rounded-md border border-[#1f1f25] bg-zinc-900 p-0.5 text-[11px]">
             <button
               type="button"
               onClick={() => void switchEditorMode("forma")}
@@ -689,8 +777,8 @@ export default function App() {
               onClick={() => setExportPanelOpen((v) => !v)}
               className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors ${
                 exportPanelOpen
-                  ? "bg-indigo-400 text-white ring-1 ring-indigo-300/60"
-                  : "bg-indigo-500 text-white hover:bg-indigo-400"
+                  ? "bg-white text-[#09090b] ring-1 ring-white/40"
+                  : "bg-[#f4f4f5] text-[#09090b] hover:bg-white"
               }`}
             >
               <HugeiconsIcon icon={Download01Icon} size={13} strokeWidth={2} />
@@ -750,9 +838,9 @@ export default function App() {
         />
       ) : (
         /* Unified 3-Column Full-Height Shell (persis layout Reel & Forma egui) */
-        <main className={`flex min-h-0 flex-1 overflow-hidden ${nativeGpu ? "bg-transparent" : "bg-zinc-950"}`}>
+        <main className={`flex min-h-0 flex-1 overflow-hidden ${nativeGpu ? "bg-transparent" : "bg-[#0e0e11]"}`}>
           {/* Kolom Kiri (Full Height) */}
-          <LayersAndMedia
+          <LeftSidebar
             mode={mode}
             state={state}
             onSelect={(ids) => void handleInput({ type: "select_nodes", ids })}
@@ -768,7 +856,18 @@ export default function App() {
             onAddNode={(kind, name) =>
               void runAction(`Added ${kind}`, () => ronaBridge.addNode(kind, name ?? null))
             }
-            onImportMedia={() => void handleImportMedia()}
+            pendingImports={pendingImports}
+            onImportMedia={(opts) => void handleImportMedia(opts)}
+            onPasteMedia={(opts) => void handlePasteMedia(opts)}
+            onAddMediaToTimeline={(assetId, asOverlay) =>
+              void runAction(
+                asOverlay ? "Ditambahkan sebagai overlay" : "Ditambahkan ke timeline",
+                () => ronaBridge.addMediaToTimeline(assetId, asOverlay)
+              )
+            }
+            onRemoveMediaAsset={(assetId) =>
+              void runAction("Media dihapus", () => ronaBridge.removeMediaAsset(assetId))
+            }
             onApplyTemplate={(tid) => {
               setActiveCompoundId(null);
               void runAction("Template applied", () => ronaBridge.applyTemplate(tid));
@@ -807,7 +906,7 @@ export default function App() {
           />
 
           {/* Area Kanan: [Viewport + Panel Kanan (berhenti di atas Dock)] + Bottom Dock penuh di bawah */}
-          <div className={`flex min-w-0 flex-1 flex-col overflow-hidden ${nativeGpu ? "bg-transparent" : "bg-zinc-950"}`}>
+          <div className={`flex min-w-0 flex-1 flex-col overflow-hidden ${nativeGpu ? "bg-transparent" : "bg-[#0e0e11]"}`}>
             <div className="flex min-h-0 flex-1 overflow-hidden">
               <div className="relative flex min-w-0 flex-1 overflow-hidden">
               <ViewportStage
@@ -821,7 +920,7 @@ export default function App() {
 
               {/* Floating Transport & Zoom Pill di bawah tengah Viewport (Mode Reel) */}
               {mode === "reel" && (
-                <div className="pointer-events-auto absolute bottom-3 left-1/2 z-30 flex -translate-x-1/2 items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-950/90 px-3 py-1.5 shadow-xl backdrop-blur-md">
+                <div className="pointer-events-auto absolute bottom-3 left-1/2 z-30 flex -translate-x-1/2 items-center gap-2 rounded-xl border border-[#1f1f25] bg-[#0e0e11]/90 px-3 py-1.5 shadow-xl backdrop-blur-md">
                   <div className="mono flex items-center gap-1 text-[11px] tabular-nums">
                     <span className="font-medium text-zinc-100">{fmtTimecode(curTime)}</span>
                     <span className="text-zinc-600">/</span>
@@ -848,7 +947,7 @@ export default function App() {
                           void handleInput({ type: "set_playing", playing: !isPlaying });
                       }}
                       title="Play / Pause (Space)"
-                      className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full bg-indigo-500 text-white shadow-sm transition-colors hover:bg-indigo-400"
+                      className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full bg-[#f4f4f5] text-[#09090b] shadow-sm transition-colors hover:bg-white"
                     >
                       <HugeiconsIcon
                         icon={isPlaying ? PauseIcon : PlayIcon}
@@ -886,7 +985,7 @@ export default function App() {
                       type="button"
                       onClick={fitCanvas}
                       title="Pas-kan kanvas ke layar (0)"
-                      className="mono min-w-[44px] cursor-pointer rounded-md border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-center text-[11px] text-zinc-200 transition-colors hover:border-zinc-700 hover:text-white"
+                      className="mono min-w-[44px] cursor-pointer rounded-md border border-[#1f1f25] bg-zinc-900 px-1.5 py-0.5 text-center text-[11px] text-zinc-200 transition-colors hover:border-zinc-700 hover:text-white"
                     >
                       {canvasZoomPct}%
                     </button>
@@ -932,6 +1031,9 @@ export default function App() {
                   onToggleKeyframe={(id) =>
                     void runAction("Keyframe toggled", () => ronaBridge.toggleKeyframeAtPlayhead(id))
                   }
+                  onSeek={(time) => {
+                    void handleInput({ type: "seek", time });
+                  }}
                   onSetKeyframeEasing={(id, time, easing) =>
                     void runAction(`Easing: ${easing}`, () =>
                       ronaBridge.setKeyframeEasing(id, time, easing)
@@ -997,9 +1099,9 @@ export default function App() {
                 onToggleLock={(id, locked) =>
                   void runAction("Lock updated", () => ronaBridge.updateNode(id, { locked }))
                 }
-                onSetTiming={(id, start, duration, preview) =>
+                onSetTiming={(id, start, duration, preview, inPoint) =>
                   runAction(preview ? "Updating clip" : "Clip updated", () =>
-                    ronaBridge.setNodeTiming(id, start, duration, Boolean(preview))
+                    ronaBridge.setNodeTiming(id, start, duration, Boolean(preview), inPoint ?? null)
                   )
                 }
                 onToggleKeyframe={(id) =>
@@ -1025,8 +1127,8 @@ export default function App() {
               />
             ) : (
               /* Forma Pages Dock (persis referensi Forma egui) */
-              <section className="flex shrink-0 flex-col border-t border-zinc-800 bg-zinc-950 select-none">
-                <div className="flex h-9 items-center justify-between border-b border-zinc-800/80 px-3">
+              <section className="flex shrink-0 flex-col border-t border-[#1f1f25] bg-[#0e0e11] select-none">
+                <div className="flex h-9 items-center justify-between border-b border-[#1f1f25]/80 px-3">
                   <div className="flex items-center gap-1">
                     <Button
                       size="icon"
@@ -1111,9 +1213,9 @@ export default function App() {
                     type="button"
                     onClick={() => setSceneOpen(true)}
                     title="Klik untuk pengaturan halaman / ukuran kanvas"
-                    className="relative flex h-[78px] w-[78px] shrink-0 cursor-pointer flex-col items-center justify-end rounded-lg border-2 border-indigo-500 bg-zinc-900 p-1.5 transition-colors hover:bg-zinc-800/80"
+                    className="relative flex h-[78px] w-[78px] shrink-0 cursor-pointer flex-col items-center justify-end rounded-lg border border-white/70 bg-[#17171b] p-1.5 transition-colors hover:bg-zinc-800/80"
                   >
-                    <span className="absolute left-1.5 top-1.5 inline-flex h-4 min-w-4 items-center justify-center rounded bg-indigo-500 px-1 text-[9.5px] font-semibold text-white">
+                    <span className="absolute left-1.5 top-1.5 inline-flex h-4 min-w-4 items-center justify-center rounded bg-[#f4f4f5] px-1 text-[9.5px] font-semibold text-[#09090b]">
                       1
                     </span>
                     <span className="w-full truncate text-center text-[10px] text-zinc-300">
@@ -1125,7 +1227,7 @@ export default function App() {
                     type="button"
                     onClick={() => setSceneOpen(true)}
                     title="Pengaturan ukuran kanvas / halaman"
-                    className="flex h-[78px] w-[78px] shrink-0 cursor-pointer flex-col items-center justify-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 text-zinc-400 transition-colors hover:border-zinc-700 hover:bg-zinc-900 hover:text-zinc-200"
+                    className="flex h-[78px] w-[78px] shrink-0 cursor-pointer flex-col items-center justify-center gap-1 rounded-lg border border-[#1f1f25] bg-[#0e0e11] text-zinc-400 transition-colors hover:border-zinc-700 hover:bg-zinc-900 hover:text-zinc-200"
                   >
                     <span className="text-base leading-none">+</span>
                     <span className="text-[10px]">Tambah</span>

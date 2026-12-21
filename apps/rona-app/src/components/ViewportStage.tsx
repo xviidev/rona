@@ -280,7 +280,15 @@ export function ViewportStage({ state, nativeGpu = false, statusText, keymap, on
       pendingOverlayRef.current = liveState.overlay;
       await requestRender(computeTargetScale(liveState), false);
       drawOverlay();
+    } else if (nativeGpuRef.current) {
+      // Pan/kamera berubah pada native GPU surface: present ulang tekstur cached di posisi scene_rect terbaru
+      // sebelum menggambar overlay agar kanvas & gizmo 100% menempel.
+      await requestRender(computeTargetScale(liveState), false);
+      drawOverlay();
     } else {
+      // Pan/kamera berubah pada 2D canvas: gambar ulang bitmap cached di scene_rect terbaru
+      // di tick yang sama persis dengan overlay gizmo (0 frame lag / desync).
+      drawStage();
       drawOverlay();
     }
     // Saat drag aktif, sinkronkan angka Inspector secara throttled (~8Hz) agar React tree tetap ringan
@@ -309,8 +317,9 @@ export function ViewportStage({ state, nativeGpu = false, statusText, keymap, on
           drawOverlay();
         });
       } else {
-        drawOverlay();
-        void requestRender(computeTargetScale(state), false);
+        void requestRender(computeTargetScale(state), false).then(() => {
+          drawOverlay();
+        });
       }
     } else if (state.needs_render || !lastFrameRef.current) {
       pendingOverlayRef.current = state.overlay;
@@ -358,6 +367,7 @@ export function ViewportStage({ state, nativeGpu = false, statusText, keymap, on
       const w = Math.max(1, Math.round(el.clientWidth));
       const h = Math.max(1, Math.round(el.clientHeight));
       const dpr = window.devicePixelRatio || 1;
+      if (!nativeGpuRef.current) drawStage();
       drawOverlay();
       enqueueRef.current({ type: "resize", width: w, height: h, scale_factor: dpr });
       if (nativeGpuRef.current && ronaBridge.isAvailable()) {
@@ -596,10 +606,16 @@ export function ViewportStage({ state, nativeGpu = false, statusText, keymap, on
             scale_mode: toolModeRef.current === "scale",
           },
         });
-        // Setelah drag selesai, render ulang di resolusi tajam penuh
+        // Setelah drag selesai, render ulang di resolusi tajam penuh hanya bila skala berubah atau scene kotor
         const latest = stateRef.current;
         if (latest && !latest.clock.is_playing) {
-          void requestRender(computeTargetScale(latest), true);
+          const targetScale = computeTargetScale(latest);
+          if (latest.needs_render || targetScale !== renderedScaleRef.current) {
+            void requestRender(targetScale, true);
+          } else if (!nativeGpuRef.current) {
+            drawStage();
+            drawOverlay();
+          }
         }
       }}
     >
@@ -660,7 +676,7 @@ export function ViewportStage({ state, nativeGpu = false, statusText, keymap, on
               className={`cursor-pointer rounded-full px-1.5 py-0.5 text-[10px] font-semibold transition-colors ${
                 toolMode === id
                   ? id === "scale"
-                    ? "bg-[#4f46e5] text-white"
+                    ? "bg-[#f4f4f5] text-[#09090b]"
                     : "bg-[#25252e] text-[#fafafa]"
                   : "text-[#8a8a93] hover:text-[#fafafa]"
               }`}

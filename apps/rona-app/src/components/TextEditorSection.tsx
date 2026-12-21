@@ -242,7 +242,7 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
   const toolBtnCls = (active: boolean) =>
     `inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-[4px] border text-[11px] font-semibold transition-colors ${
       active
-        ? "border-[#4f46e5] bg-[#4f46e5]/25 text-[#fafafa]"
+        ? "border-white/25 bg-[#f4f4f5] text-[#09090b]"
         : "border-transparent text-[#9ca3af] hover:bg-[#22222a] hover:text-[#fafafa]"
     }`;
 
@@ -254,7 +254,7 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
         defaultOpen
         headerRight={
           hasSelection ? (
-            <span className="rounded bg-[#4f46e5]/20 px-1.5 py-0.5 text-[10px] font-medium text-[#a5b4fc]">
+            <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-medium text-[#e4e4e7]">
               {selectedLen} dipilih
             </span>
           ) : (
@@ -264,7 +264,7 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
           )
         }
       >
-        <div className="overflow-hidden rounded-[6px] border border-[#202026] bg-[#16161a] focus-within:border-[#4f46e5]">
+        <div className="overflow-hidden rounded-[6px] border border-[#23232a] bg-[#141418] focus-within:border-white/40">
           {/* Toolbar terstruktur 1 baris rapi (nol wrap berantakan) */}
           <div className="flex items-center justify-between gap-1 border-b border-[#202026] bg-[#18181c] px-1.5 py-1">
             <div className="flex items-center gap-0.5">
@@ -329,7 +329,7 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
                 onClick={cycleTransform}
                 className={`inline-flex h-6 cursor-pointer items-center justify-center rounded-[4px] border px-1.5 text-[10px] font-medium transition-colors ${
                   currentTransform !== "none"
-                    ? "border-[#4f46e5] bg-[#4f46e5]/25 text-[#fafafa]"
+                    ? "border-white/25 bg-[#f4f4f5] text-[#09090b]"
                     : "border-transparent text-[#8a8a93] hover:bg-[#22222a] hover:text-[#fafafa]"
                 }`}
               >
@@ -346,7 +346,7 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
                 title="Sisipkan variabel dinamis ${inputs.judul}"
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => insertExpression("${inputs.judul}")}
-                className="mono inline-flex h-6 cursor-pointer items-center justify-center rounded-[4px] px-1.5 text-[10px] font-medium text-[#a5b4fc] transition-colors hover:bg-[#4f46e5]/20 hover:text-[#fafafa]"
+                className="mono inline-flex h-6 cursor-pointer items-center justify-center rounded-[4px] px-1.5 text-[10px] font-medium text-[#a1a1aa] transition-colors hover:bg-white/10 hover:text-[#fafafa]"
               >
                 {"${}"}
               </button>
@@ -396,7 +396,7 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
               textAlign: currentAlign,
               lineHeight: 1.45,
             }}
-            className="block w-full resize-y bg-transparent px-2.5 py-2 text-[12.5px] text-[#fafafa] selection:bg-[#4f46e5]/40 placeholder:text-[#52525b] focus:outline-none"
+            className="block w-full resize-y bg-transparent px-2.5 py-2 text-[12.5px] text-[#fafafa] selection:bg-white/25 placeholder:text-[#52525b] focus:outline-none"
           />
 
           {/* Pratinjau format multi-span langsung di bawah editor (klik span untuk menyeleksinya) */}
@@ -435,7 +435,7 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
                         color: sp.fill_hex ?? baseFillHex,
                       }}
                       className={`cursor-pointer rounded-[2px] transition-colors hover:bg-white/10 ${
-                        isSelectedSpan ? "bg-[#4f46e5]/30" : ""
+                        isSelectedSpan ? "bg-white/20" : ""
                       }`}
                     >
                       {sp.text}
@@ -460,74 +460,81 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
           />
         </div>
 
-        <div className="grid grid-cols-2 gap-1.5">
-          <CompactNumberRow
-            label="Ukuran"
-            value={Math.round(layer.font_size ?? 48)}
-            min={6}
-            max={400}
-            step={1}
-            unit="px"
-            onChange={(v) => onPatch(layer.id, { font_size: v })}
-          />
-          <SelectRow
-            label="Tebal"
-            value={String(baseWeight)}
-            options={FONT_WEIGHTS}
-            onChange={(v) => onPatch(layer.id, { font_weight: Number(v) })}
-          />
-        </div>
+        <StackedSliderRow
+          label="Ukuran Font"
+          value={Math.round(layer.font_size ?? 48)}
+          min={6}
+          max={300}
+          step={1}
+          suffix=" px"
+          onChange={(v) => onPatch(layer.id, { font_size: v })}
+        />
 
-        <div className="grid grid-cols-2 gap-1.5">
-          <CompactNumberRow
-            label="Baris"
-            value={Number((layer.line_height ?? 1.2).toFixed(2))}
-            min={0.6}
-            max={4}
-            step={0.05}
-            speed={0.05}
-            decimals={2}
-            onChange={(v) => onPatch(layer.id, { line_height: v })}
-          />
-          <CompactNumberRow
-            label="Spasi"
-            value={Number((layer.letter_spacing ?? 0).toFixed(1))}
-            min={-20}
-            max={60}
-            step={0.5}
-            speed={0.5}
-            decimals={1}
-            unit="px"
-            onChange={(v) => onPatch(layer.id, { letter_spacing: v })}
-          />
-        </div>
+        <SelectRow
+          label="Ketebalan"
+          value={String(baseWeight)}
+          options={FONT_WEIGHTS}
+          onChange={(v) => onPatch(layer.id, { font_weight: Number(v) })}
+        />
 
-        <LabeledRow label="Perataan">
-          <div className="flex items-center gap-0.5 rounded-[4px] border border-[#202026] bg-[#16161a] p-0.5">
+        <SelectRow
+          label="Kapitalisasi"
+          value={currentTransform}
+          options={TEXT_TRANSFORMS}
+          onChange={(v) => onPatch(layer.id, { text_transform: v })}
+        />
+
+        <div className="pt-0.5">
+          <div className="grid grid-cols-4 gap-1 rounded-[5px] border border-[#23232a] bg-[#141418] p-[2px]">
             {(
               [
-                ["left", TextAlignLeftIcon, "Rata Kiri"],
-                ["center", TextAlignCenterIcon, "Rata Tengah"],
-                ["right", TextAlignRightIcon, "Rata Kanan"],
-                ["justify", TextAlignJustifyCenterIcon, "Rata Kiri-Kanan"],
+                ["left", TextAlignLeftIcon, "Kiri"],
+                ["center", TextAlignCenterIcon, "Tengah"],
+                ["right", TextAlignRightIcon, "Kanan"],
+                ["justify", TextAlignJustifyCenterIcon, "Rata"],
               ] as const
-            ).map(([al, icon, title]) => (
+            ).map(([al, icon, lbl]) => (
               <button
                 key={al}
                 type="button"
-                title={title}
+                title={`Rata ${lbl}`}
                 onClick={() => onPatch(layer.id, { text_align: al })}
-                className={`flex h-5 flex-1 cursor-pointer items-center justify-center rounded-[3px] transition-colors ${
+                className={`inline-flex h-[24px] cursor-pointer items-center justify-center gap-1 rounded-[3.5px] text-[10.5px] transition-colors ${
                   currentAlign === al
-                    ? "bg-[#2a2a34] text-[#fafafa]"
-                    : "text-[#8a8a93] hover:bg-[#22222a] hover:text-[#fafafa]"
+                    ? "border border-white/15 bg-[#26262e] font-medium text-[#f4f4f5]"
+                    : "border border-transparent text-[#8a8a93] hover:text-[#e4e4e7]"
                 }`}
               >
-                <HugeiconsIcon icon={icon} size={11} strokeWidth={1.9} />
+                <HugeiconsIcon icon={icon} size={11} strokeWidth={1.7} />
+                <span>{lbl}</span>
               </button>
             ))}
           </div>
-        </LabeledRow>
+        </div>
+
+        <CompactNumberRow
+          label="Jarak Huruf"
+          value={Number((layer.letter_spacing ?? 0).toFixed(1))}
+          min={-20}
+          max={60}
+          step={0.5}
+          speed={0.5}
+          decimals={1}
+          unit="px"
+          onChange={(v) => onPatch(layer.id, { letter_spacing: v })}
+        />
+
+        <CompactNumberRow
+          label="Tinggi Baris"
+          value={Number((layer.line_height ?? 1.2).toFixed(2))}
+          min={0.6}
+          max={4}
+          step={0.05}
+          speed={0.05}
+          decimals={2}
+          unit="×"
+          onChange={(v) => onPatch(layer.id, { line_height: v })}
+        />
 
         <SegmentedGroup
           label="Vertikal"
@@ -538,13 +545,6 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
             { value: "middle", label: "Tengah" },
             { value: "bottom", label: "Bawah" },
           ]}
-        />
-
-        <SelectRow
-          label="Transformasi"
-          value={currentTransform}
-          options={TEXT_TRANSFORMS}
-          onChange={(v) => onPatch(layer.id, { text_transform: v })}
         />
 
         <SegmentedGroup
@@ -610,26 +610,24 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
               suffix=" px"
               onChange={(v) => onPatch(layer.id, { shadow_blur: v })}
             />
-            <div className="grid grid-cols-2 gap-1.5">
-              <CompactNumberRow
-                label="Offset X"
-                value={Math.round(layer.shadow_offset_x ?? 0)}
-                min={-200}
-                max={200}
-                step={1}
-                unit="px"
-                onChange={(v) => onPatch(layer.id, { shadow_offset_x: v })}
-              />
-              <CompactNumberRow
-                label="Offset Y"
-                value={Math.round(layer.shadow_offset_y ?? 0)}
-                min={-200}
-                max={200}
-                step={1}
-                unit="px"
-                onChange={(v) => onPatch(layer.id, { shadow_offset_y: v })}
-              />
-            </div>
+            <CompactNumberRow
+              label="Offset X"
+              value={Math.round(layer.shadow_offset_x ?? 0)}
+              min={-200}
+              max={200}
+              step={1}
+              unit="px"
+              onChange={(v) => onPatch(layer.id, { shadow_offset_x: v })}
+            />
+            <CompactNumberRow
+              label="Offset Y"
+              value={Math.round(layer.shadow_offset_y ?? 0)}
+              min={-200}
+              max={200}
+              step={1}
+              unit="px"
+              onChange={(v) => onPatch(layer.id, { shadow_offset_y: v })}
+            />
           </div>
         )}
       </PanelSection>

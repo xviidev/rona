@@ -46,8 +46,8 @@ export function Panel({
     <aside
       style={{ width: resolvedWidth }}
       className={cn(
-        "flex h-full shrink-0 flex-col bg-[#141417] text-[#fafafa] select-none",
-        side === "left" ? "border-r border-[#202026]" : "border-l border-[#202026]",
+        "flex h-full shrink-0 flex-col bg-[#121215] text-[#fafafa] select-none",
+        side === "left" ? "border-r border-[#1f1f25]" : "border-l border-[#1f1f25]",
         className
       )}
     >
@@ -63,7 +63,7 @@ export function Panel({
               type="button"
               onClick={onClose}
               title={closeTitle}
-              className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-[4px] text-[#8a8a93] transition-colors duration-100 hover:bg-[#22222a] hover:text-white"
+              className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-[4px] text-[#8a8a93] transition-colors duration-100 hover:bg-[#1e1e24] hover:text-white"
             >
               <HugeiconsIcon icon={Cancel01Icon} size={14} strokeWidth={1.8} />
             </button>
@@ -103,7 +103,7 @@ export function PanelHeader({
   return (
     <div
       className={cn(
-        "shrink-0 border-b border-[#202026] bg-[#141417] px-[14px] py-[10px]",
+        "shrink-0 border-b border-[#1f1f25] bg-[#121215] px-[14px] py-[10px]",
         className
       )}
     >
@@ -123,7 +123,7 @@ export function PanelHeaderTabs({
   className?: string;
 }) {
   return (
-    <div className={cn("shrink-0 bg-[#141417]", className)}>
+    <div className={cn("shrink-0 bg-[#121215]", className)}>
       <div className="px-[14px] pt-[10px] pb-[6px]">{header}</div>
       {tabs}
     </div>
@@ -141,7 +141,7 @@ export function PanelFooter({
   return (
     <div
       className={cn(
-        "shrink-0 border-t border-[#202026] bg-[#141417] px-[14px] py-[10px]",
+        "shrink-0 border-t border-[#1f1f25] bg-[#121215] px-[14px] py-[10px]",
         className
       )}
     >
@@ -187,7 +187,7 @@ const PanelTabsContext = createContext<PanelTabsContextValue | null>(null);
  * Kontainer tab panel 1 baris persis `panel_tabs()` di egui:
  * - Scroll horizontal memakai mouse wheel biasa (tanpa perlu Shift) & klik-drag (threshold 3.5px)
  * - Indikator fade halus `‹` / `›` saat tab meluber ke kiri/kanan
- * - Garis indikator aktif 2px `#4f46e5` yang berjalan halus (`sliding underline`, 160ms)
+ * - Garis indikator aktif 2px `#f4f4f5` yang berjalan halus (`sliding underline`, 160ms)
  */
 export function PanelTabs({
   children,
@@ -310,7 +310,7 @@ export function PanelTabs({
     <PanelTabsContext.Provider value={ctxValue}>
       <div
         className={cn(
-          "relative shrink-0 border-b border-[#202026] bg-[#141417] px-[14px]",
+          "relative shrink-0 border-b border-[#1f1f25] bg-[#121215] px-[14px]",
           className
         )}
       >
@@ -330,7 +330,7 @@ export function PanelTabs({
         >
           {children}
 
-          {/* Sliding active underline 2px (#4f46e5) */}
+          {/* Sliding active underline 2px (#f4f4f5) */}
           {indicator && (
             <span
               aria-hidden
@@ -338,7 +338,7 @@ export function PanelTabs({
                 transform: `translateX(${indicator.left}px)`,
                 width: `${indicator.width}px`,
               }}
-              className="pointer-events-none absolute bottom-0 left-0 h-[2px] bg-[#4f46e5] transition-[transform,width] duration-150 ease-out"
+              className="pointer-events-none absolute bottom-0 left-0 h-[1.5px] bg-[#f4f4f5] transition-[transform,width] duration-150 ease-out"
             />
           )}
         </div>
@@ -347,7 +347,7 @@ export function PanelTabs({
         {overflow.left && (
           <div
             aria-hidden
-            className="pointer-events-none absolute inset-y-0 left-[14px] flex w-4 items-center bg-gradient-to-r from-[#141417] via-[#141417]/85 to-transparent text-[12px] text-[#8a8a93]"
+            className="pointer-events-none absolute inset-y-0 left-[14px] flex w-4 items-center bg-gradient-to-r from-[#121215] via-[#121215]/85 to-transparent text-[12px] text-[#8a8a93]"
           >
             ‹
           </div>
@@ -357,7 +357,7 @@ export function PanelTabs({
         {overflow.right && (
           <div
             aria-hidden
-            className="pointer-events-none absolute inset-y-0 right-[14px] flex w-4 items-center justify-end bg-gradient-to-l from-[#141417] via-[#141417]/85 to-transparent text-[12px] text-[#8a8a93]"
+            className="pointer-events-none absolute inset-y-0 right-[14px] flex w-4 items-center justify-end bg-gradient-to-l from-[#121215] via-[#121215]/85 to-transparent text-[12px] text-[#8a8a93]"
           >
             ›
           </div>
@@ -370,40 +370,50 @@ export function PanelTabs({
 /** Item tab panel (`panel_tab`: tinggi 30px, teks 12px, ikon opsional 13px, transisi warna halus). */
 export function PanelTab({
   label,
+  children,
   icon,
   active,
+  disabled = false,
   onClick,
 }: {
-  label: string;
+  label?: string;
+  children?: ReactNode;
   icon?: ReactNode;
   active: boolean;
+  disabled?: boolean;
   onClick: () => void;
 }) {
   const ctx = useContext(PanelTabsContext);
   const btnRef = useRef<HTMLButtonElement>(null);
+  const content = label ?? children;
 
   useLayoutEffect(() => {
     if (active && ctx) {
       ctx.registerActiveEl(btnRef.current);
     }
-  }, [active, ctx, label]);
+  }, [active, ctx, label, children]);
 
   return (
     <button
       ref={btnRef}
       type="button"
+      disabled={disabled}
       onClick={() => {
-        if (ctx?.wasDraggedRef.current) return;
+        if (disabled || ctx?.wasDraggedRef.current) return;
         btnRef.current?.scrollIntoView({ inline: "nearest", block: "nearest", behavior: "smooth" });
         onClick();
       }}
       className={cn(
-        "relative inline-flex h-[30px] shrink-0 cursor-pointer items-center gap-[5px] px-1 text-[12px] font-normal whitespace-nowrap transition-colors duration-150",
-        active ? "text-[#fafafa]" : "text-[#8a8a93] hover:text-[#d4d4d8]"
+        "relative inline-flex h-[30px] shrink-0 items-center gap-[5px] px-1 text-[12px] font-normal whitespace-nowrap transition-colors duration-150",
+        disabled
+          ? "cursor-not-allowed text-[#52525b] opacity-45"
+          : active
+            ? "cursor-pointer text-[#fafafa]"
+            : "cursor-pointer text-[#8a8a93] hover:text-[#d4d4d8]"
       )}
     >
       {icon && <span className="inline-flex h-[13px] w-[13px] shrink-0 items-center justify-center">{icon}</span>}
-      <span>{label}</span>
+      <span>{content}</span>
     </button>
   );
 }
@@ -442,7 +452,7 @@ export function PanelSection({
   };
 
   return (
-    <section className={cn("border-b border-[#202026] pt-1 pb-2", className)}>
+    <section className={cn("border-b border-[#1f1f25] pt-1 pb-2", className)}>
       <div className="flex h-6 items-center justify-between gap-2">
         <button
           type="button"
@@ -483,7 +493,7 @@ export function SectionCard({
   return (
     <div
       className={cn(
-        "space-y-2 rounded-[7px] border border-[#202026] bg-[#18181c] p-[11px]",
+        "space-y-2 rounded-[7px] border border-[#1f1f25] bg-[#17171b] p-[11px]",
         className
       )}
     >
@@ -507,7 +517,7 @@ export function PanelSearchInput({
   return (
     <label
       className={cn(
-        "flex items-center gap-2 rounded-[7px] border border-[#202026] bg-[#16161a] px-[10px] py-[6px] transition-colors focus-within:border-[#383845]",
+        "flex items-center gap-2 rounded-[7px] border border-[#1f1f25] bg-[#141418] px-[10px] py-[6px] transition-colors focus-within:border-[#383845]",
         className
       )}
     >

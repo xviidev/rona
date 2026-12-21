@@ -1,16 +1,16 @@
 import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
-import { Input as BaseInput } from "@base-ui/react/input";
+import { Input as AriaInput } from "react-aria-components";
 import { cn } from "@/lib/utils";
 
 /**
- * Input teks dasar Rona berbasis `@base-ui/react/input` yang menyamai tema `theme.rs`:
- * `INPUT (#16161a)` + `BORDER (#202026)` + `RADIUS_SM (4px)` + fokus `#4f46e5`.
+ * Input teks dasar Rona berbasis `react-aria-components` yang menyamai tema `theme.rs`:
+ * `INPUT (#16161a)` + `BORDER (#202026)` + `RADIUS_SM (4px)` + fokus `#f4f4f5`.
  */
-export function Input({ className, ...props }: ComponentProps<typeof BaseInput>) {
+export function Input({ className, ...props }: ComponentProps<typeof AriaInput>) {
   return (
-    <BaseInput
+    <AriaInput
       className={cn(
-        "h-6 w-full rounded-[4px] border border-[#202026] bg-[#16161a] px-2 text-[11.5px] text-[#fafafa] placeholder:text-[#52525b] transition-colors hover:border-[#383845] focus:border-[#4f46e5] focus:outline-none disabled:cursor-not-allowed disabled:opacity-45",
+        "h-6 w-full rounded-[4px] border border-[#23232a] bg-[#141418] px-2 text-[11.5px] text-[#fafafa] placeholder:text-[#52525b] transition-colors hover:border-[#32323b] focus:border-[#f4f4f5] focus:outline-none disabled:cursor-not-allowed disabled:opacity-45",
         className
       )}
       {...props}
@@ -337,9 +337,9 @@ export function CompactNumberRow({
   return (
     <LabeledRow label={label} className={className}>
       {/* Pil angka + badge satuan (`24px`, `INPUT` + `BORDER` + `RADIUS_SM`) */}
-      <div className="inline-flex h-6 items-stretch overflow-hidden rounded-[4px] border border-[#202026] bg-[#16161a]">
+      <div className="inline-flex h-6 items-stretch overflow-hidden rounded-[4px] border border-[#23232a] bg-[#141418]">
         {hasUnit && unitPlacement === "start" && (
-          <span className="inline-flex w-[22px] shrink-0 items-center justify-center border-r border-[#202026] bg-[#18181c] text-[10.5px] text-[#8a8a93]">
+          <span className="inline-flex w-[22px] shrink-0 items-center justify-center border-r border-[#23232a] bg-[#18181c] text-[10.5px] text-[#8a8a93]">
             {unit}
           </span>
         )}
@@ -358,7 +358,7 @@ export function CompactNumberRow({
           />
         </div>
         {hasUnit && unitPlacement === "end" && (
-          <span className="inline-flex w-[22px] shrink-0 items-center justify-center border-l border-[#202026] bg-[#18181c] text-[10.5px] text-[#8a8a93]">
+          <span className="inline-flex w-[22px] shrink-0 items-center justify-center border-l border-[#23232a] bg-[#18181c] text-[10.5px] text-[#8a8a93]">
             {unit}
           </span>
         )}
@@ -417,7 +417,7 @@ export function SegmentedGroup<T extends string | number>({
       <div
         role="radiogroup"
         style={{ gridTemplateColumns: `repeat(${options.length}, minmax(0, 1fr))` }}
-        className="grid h-7 w-full gap-[2px] rounded-[4px] border border-[#202026] bg-[#16161a] p-[3px]"
+        className="grid h-7 w-full gap-[2px] rounded-[4px] border border-[#23232a] bg-[#141418] p-[3px]"
       >
         {options.map((opt) => {
           const active = opt.value === value;

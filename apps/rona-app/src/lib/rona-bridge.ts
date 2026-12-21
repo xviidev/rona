@@ -1,5 +1,6 @@
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
-import type { AppSettings, BrandKit, ExportProgress, GizmoConfig,
+import type { AppSettings, BrandKit, ExportProgress,
+  MediaImportProgress, GizmoConfig,
   InteractionConfig, ImageExportOptions, ScriptCatalog, ScriptValidationResult, StudioState, VideoExportOptions, ViewportBackendInfo, ViewportInput } from "./rona-types";
 
 interface TauriGlobal {
@@ -203,8 +204,13 @@ export const ronaBridge = {
   ungroupSelected: () => invoke<StudioState>("ungroup_selected"),
   reorderNode: (nodeId: string, targetIndex: number) =>
     invoke<StudioState>("reorder_node", { nodeId, targetIndex }),
-  setNodeTiming: (nodeId: string, start: number, duration: number | null, preview = false) =>
-    invoke<StudioState>("set_node_timing", { nodeId, start, duration, preview }),
+  setNodeTiming: (
+    nodeId: string,
+    start: number,
+    duration: number | null,
+    preview = false,
+    inPoint: number | null = null
+  ) => invoke<StudioState>("set_node_timing", { nodeId, start, duration, inPoint, preview }),
   toggleKeyframeAtPlayhead: (nodeId: string) =>
     invoke<StudioState>("toggle_keyframe_at_playhead", { nodeId }),
   moveKeyframe: (nodeId: string, fromTime: number, toTime: number) =>
@@ -223,9 +229,14 @@ export const ronaBridge = {
     invoke<StudioState>("set_gizmo_config", { config }),
   setInteractionConfig: (config: InteractionConfig) =>
     invoke<StudioState>("set_interaction_config", { config }),
-  importMedia: (path: string) => invoke<StudioState>("import_media", { path }),
-  importMediaBytes: (name: string, bytes: number[]) =>
-    invoke<StudioState>("import_media_bytes", { name, bytes }),
+  importMedia: (path: string, addToTimeline = true, asOverlay = false) =>
+    invoke<StudioState>("import_media", { path, addToTimeline, asOverlay }),
+  importMediaBytes: (name: string, bytes: number[], addToTimeline = true, asOverlay = false) =>
+    invoke<StudioState>("import_media_bytes", { name, bytes, addToTimeline, asOverlay }),
+  addMediaToTimeline: (assetId: string, asOverlay = false) =>
+    invoke<StudioState>("add_media_to_timeline", { assetId, asOverlay }),
+  removeMediaAsset: (assetId: string) =>
+    invoke<StudioState>("remove_media_asset", { assetId }),
   exportPng: (path: string) => invoke<string>("export_png", { path }),
   exportWav: (path: string) => invoke<string>("export_wav", { path }),
   exportMp4: (path: string) => invoke<string>("export_mp4", { path }),
@@ -272,6 +283,19 @@ export const ronaBridge = {
     return invoke<ScriptValidationResult>("validate_script", { source });
   },
   pumpAudio: () => invoke<number>("pump_audio"),
+  onMediaImportProgress(handler: (progress: MediaImportProgress) => void): () => void {
+    const listen = getTauri()?.event?.listen;
+    if (!listen) return () => {};
+    let unlisten: (() => void) | undefined;
+    void listen<MediaImportProgress>("media-import-progress", (ev) => {
+      if (ev?.payload) handler(ev.payload);
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  },
   onExportProgress(handler: (progress: ExportProgress) => void): () => void {
     const listen = getTauri()?.event?.listen;
     if (!listen) return () => {};

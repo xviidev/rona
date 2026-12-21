@@ -18,7 +18,7 @@ use rona_core::{
 };
 use rona_audio::{AudioTrackClip, CrossfadeCurve};
 
-use crate::media_bridge::StudioMediaStore;
+use crate::media_bridge::{ImportedMedia, PreparedMedia, StudioMediaStore};
 use crate::studio_extra::{self, BrandKit};
 
 use rona_script::BoaScriptRuntime;
@@ -421,16 +421,39 @@ impl StudioController {
             .map_err(|e| e.to_string())
     }
 
-    /// Mengimpor gambar, video, atau audio dari path lokal dan langsung memasukkannya ke `Scene`.
-    pub fn import_media(&mut self, path_str: &str) -> Result<Value, String> {
-        let trimmed = path_str.trim().trim_matches('"');
-        if trimmed.is_empty() {
-            return Err("Path berkas tidak boleh kosong".to_string());
+    /// Merapatkan klip pada track Video Utama secara magnetic (tanpa celah & tanpa tumpang tindih).
+    pub fn compact_primary_video_track(&mut self) {
+        let scene_dur = self.session.scene.effective_duration().unwrap_or(6.0);
+        let mut videos: Vec<(usize, f64)> = self
+            .session
+            .scene
+            .root
+            .children
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| matches!(c.content, Content::Video { .. }))
+            .map(|(idx, c)| (idx, c.timing.start.max(0.0)))
+            .collect();
+        if videos.is_empty() {
+            return;
         }
-        let info = self.media.import_file(Path::new(trimmed))?;
+        videos.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let mut cursor = 0.0_f64;
+        for (idx, _) in videos {
+            if let Some(node) = self.session.scene.root.children.get_mut(idx) {
+                let d = node.timing.duration.unwrap_or(scene_dur).max(0.1);
+                node.timing.start = cursor;
+                node.timing.duration = Some(d);
+                cursor += d;
+            }
+        }
+    }
+
+    fn build_node_from_media(&self, info: &ImportedMedia, _as_overlay: bool) -> Result<Node, String> {
         let scene_w = self.session.scene.width as f32;
         let scene_h = self.session.scene.height as f32;
         let scene_dur = self.session.scene.effective_duration().unwrap_or(6.0);
+        let playhead = self.session.clock.time.max(0.0);
 
         let node = match info.kind {
             AssetKind::Image => {
@@ -451,7 +474,7 @@ impl StudioController {
                     },
                 )
                 .with_frame(Frame::rect(x, y, w, h))
-                .with_timing(0.0, Some(scene_dur))
+                .with_timing(playhead, Some(5.0_f64.min(scene_dur.max(5.0))))
             }
             AssetKind::Video => {
                 let raw_w = info.width.unwrap_or(1280).max(1) as f32;
@@ -462,6 +485,15 @@ impl StudioController {
                 let dur = info.duration_secs.unwrap_or(scene_dur).max(0.5);
                 let x = ((scene_w - w) * 0.5).max(0.0);
                 let y = ((scene_h - h) * 0.5).max(0.0);
+                let video_tail = self
+                    .session
+                    .scene
+                    .root
+                    .children
+                    .iter()
+                    .filter(|c| matches!(c.content, Content::Video { .. }))
+                    .map(|c| c.timing.start.max(0.0) + c.timing.duration.unwrap_or(scene_dur).max(0.1))
+                    .fold(0.0_f64, f64::max);
                 Node::new(
                     &info.name,
                     Content::Video {
@@ -476,7 +508,7 @@ impl StudioController {
                     },
                 )
                 .with_frame(Frame::rect(x, y, w, h))
-                .with_timing(0.0, Some(dur))
+                .with_timing(video_tail, Some(dur))
             }
             AssetKind::Audio => {
                 let dur = info.duration_secs.unwrap_or(scene_dur).max(0.5);
@@ -490,20 +522,83 @@ impl StudioController {
                         loop_media: false,
                     },
                 )
-                .with_timing(0.0, Some(dur))
+                .with_timing(playhead, Some(dur))
             }
             AssetKind::Font => {
                 return Err("Impor font belum diaktifkan di layar ini".to_string());
             }
         };
+        Ok(node)
+    }
 
+    /// Menyimpan media hasil decode background dan (opsional) langsung menambahkannya ke timeline.
+    pub fn commit_prepared_media(
+        &mut self,
+        prepared: PreparedMedia,
+        add_to_timeline: bool,
+        as_overlay: bool,
+    ) -> Result<Value, String> {
+        let info = self.media.commit_prepared_media(prepared);
+        if add_to_timeline {
+            let node = self.build_node_from_media(&info, as_overlay)?;
+            let is_video = matches!(node.content, Content::Video { .. });
+            let new_id = node.id;
+            self.record_undo();
+            self.session.scene.root.children.push(node);
+            if is_video {
+                self.compact_primary_video_track();
+            }
+            self.sync_timeline_duration();
+            self.session.gizmo.set_selection(vec![new_id]);
+            self.session.mark_dirty();
+            if self.session.clock.is_playing {
+                self.sync_audio(false);
+            }
+        }
+        Ok(self.snapshot())
+    }
+
+    /// Menambahkan aset media yang sudah ada di pustaka proyek ke timeline.
+    pub fn add_media_to_timeline(&mut self, asset_id_str: &str, as_overlay: bool) -> Result<Value, String> {
+        let id = Uuid::parse_str(asset_id_str).map_err(|e| format!("UUID aset tidak valid: {e}"))?;
+        let info = self
+            .media
+            .assets
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| "Aset media tidak ditemukan".to_string())?;
+        let node = self.build_node_from_media(&info, as_overlay)?;
+        let is_video = matches!(node.content, Content::Video { .. });
         let new_id = node.id;
         self.record_undo();
         self.session.scene.root.children.push(node);
+        if is_video {
+            self.compact_primary_video_track();
+        }
         self.sync_timeline_duration();
         self.session.gizmo.set_selection(vec![new_id]);
         self.session.mark_dirty();
+        if self.session.clock.is_playing {
+            self.sync_audio(false);
+        }
         Ok(self.snapshot())
+    }
+
+    /// Menghapus aset media dari pustaka proyek.
+    pub fn remove_media_asset(&mut self, asset_id_str: &str) -> Result<Value, String> {
+        let id = Uuid::parse_str(asset_id_str).map_err(|e| format!("UUID aset tidak valid: {e}"))?;
+        self.media.remove_media(id);
+        Ok(self.snapshot())
+    }
+
+    /// Mengimpor gambar, video, atau audio dari path lokal dan langsung memasukkannya ke `Scene`.
+    pub fn import_media(&mut self, path_str: &str) -> Result<Value, String> {
+        let trimmed = path_str.trim().trim_matches('"');
+        if trimmed.is_empty() {
+            return Err("Path berkas tidak boleh kosong".to_string());
+        }
+        let prepared = StudioMediaStore::prepare_import_file(Path::new(trimmed), |_, _| {})?;
+        self.commit_prepared_media(prepared, true, false)
     }
 
     /// Membuat salinan ringan state scene & media agar export bisa berjalan di luar mutex.
@@ -1221,6 +1316,7 @@ impl StudioController {
         if !selected.is_empty() {
             self.record_undo();
             remove_nodes(&mut self.session.scene.root, &selected);
+            self.compact_primary_video_track();
             self.sync_timeline_duration();
             self.session.gizmo.clear_selection();
             self.session.mark_dirty();
@@ -1431,6 +1527,7 @@ impl StudioController {
         node_id: &str,
         start: f64,
         duration: Option<f64>,
+        in_point: Option<f64>,
         preview: bool,
     ) -> Result<Value, String> {
         let id = Uuid::parse_str(node_id).map_err(|e| format!("UUID tidak valid: {e}"))?;
@@ -1449,13 +1546,30 @@ impl StudioController {
         } else {
             self.record_undo();
         }
+        let mut is_primary_video = false;
         if let Some(node) = find_node_mut(&mut self.session.scene.root, id) {
             node.timing.start = start.max(0.0);
             node.timing.duration = duration.map(|d| d.max(0.05));
+            if let Some(ip) = in_point {
+                match &mut node.content {
+                    Content::Video { in_point: ref mut cur, .. }
+                    | Content::Audio { in_point: ref mut cur, .. } => {
+                        *cur = ip.max(0.0);
+                    }
+                    _ => {}
+                }
+            }
+            is_primary_video = matches!(node.content, Content::Video { .. });
+        }
+        if is_primary_video {
+            self.compact_primary_video_track();
         }
         expand_parent_groups_for_node(&mut self.session.scene.root, id, true);
         self.sync_timeline_duration();
         self.session.mark_dirty();
+        if self.session.clock.is_playing {
+            self.sync_audio(false);
+        }
         Ok(self.snapshot())
     }
 
@@ -2245,6 +2359,20 @@ fn serialize_layer_summary(node: &Node, parent_dur: f64, eval_sizes: &std::colle
         "audio_pan": node.audio.pan,
         "audio_fade_in": node.audio.fade.in_sec,
         "audio_fade_out": node.audio.fade.out_sec,
+        "asset_id": match &node.content {
+            Content::Image { asset_id, .. }
+            | Content::Video { asset_id, .. }
+            | Content::Audio { asset_id, .. } => *asset_id,
+            _ => None,
+        },
+        "in_point": match &node.content {
+            Content::Video { in_point, .. } | Content::Audio { in_point, .. } => Some(*in_point),
+            _ => None,
+        },
+        "media_speed": match &node.content {
+            Content::Video { speed, .. } | Content::Audio { speed, .. } => Some(*speed),
+            _ => None,
+        },
         "video_speed": match &node.content { Content::Video { speed, .. } => Some(*speed), _ => None },
         "video_reversed": match &node.content { Content::Video { reversed, .. } => Some(*reversed), _ => None },
         "video_loop": match &node.content { Content::Video { loop_media, .. } => Some(*loop_media), _ => None },

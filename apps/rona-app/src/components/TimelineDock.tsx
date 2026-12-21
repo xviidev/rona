@@ -22,6 +22,8 @@ import {
   VolumeHighIcon,
   VolumeMute02Icon,
 } from "@hugeicons/core-free-icons";
+import { VideoFilmstrip } from "@/features/timeline/VideoFilmstrip";
+import { WaveformCanvas } from "@/features/timeline/WaveformCanvas";
 import {
   findLayerWithAbsStart,
   type KeyframeSummary,
@@ -50,6 +52,8 @@ interface DragPreview {
   targetLane: number;
   start: number; // relatif terhadap parent (root = 0, atau group.start)
   duration: number;
+  inPoint?: number | null;
+  hitLimit?: "left" | "right" | null;
   snapLineTime: number | null;
 }
 
@@ -111,7 +115,8 @@ interface TimelineDockProps {
     nodeId: string,
     start: number,
     duration: number | null,
-    preview?: boolean
+    preview?: boolean,
+    inPoint?: number | null
   ) => void | Promise<void>;
   onToggleKeyframe: (nodeId: string) => void;
   onMoveKeyframe: (nodeId: string, fromTime: number, toTime: number) => void | Promise<void>;
@@ -287,27 +292,27 @@ function snapEdge(val: number, points: number[], thresholdSec: number): [number,
   return [best, hit];
 }
 
-// 3 Track Utama monokrom elegan ala shadcn/ui zinc dark
+// 3 Track Utama proporsional persis egui (Video Utama 48px, Audio 34px, Overlay 32px)
 function trackMeta(key: TrackGroupKey) {
   switch (key) {
     case "video":
       return {
         label: "Video Utama",
-        laneH: 30,
+        laneH: 48,
         icon: Video01Icon,
         iconClass: "text-zinc-400",
       };
     case "audio":
       return {
         label: "Audio / Musik",
-        laneH: 26,
+        laneH: 34,
         icon: MusicNote01Icon,
         iconClass: "text-zinc-400",
       };
     default:
       return {
         label: "Overlay",
-        laneH: 26,
+        laneH: 32,
         icon: TextIcon,
         iconClass: "text-zinc-400",
       };
@@ -317,7 +322,7 @@ function trackMeta(key: TrackGroupKey) {
 // Palet klip monokrom modern & elegan ala shadcn/ui (tanpa warna-warni mencolok)
 function clipTone(kind: string, selected = false) {
   if (selected) {
-    return "bg-zinc-800/95 border-indigo-400 text-zinc-50 shadow-[0_0_0_1px_rgba(129,140,248,0.45)]";
+    return "bg-[#1d1d23] border-white/75 text-white shadow-[0_0_0_1px_rgba(255,255,255,0.2)]";
   }
   switch (kind) {
     case "video":
@@ -415,7 +420,13 @@ export function TimelineDock({
     audio: null,
   });
   const timingInFlightRef = useRef(false);
-  const timingPendingRef = useRef<{ id: string; start: number; duration: number; preview: boolean } | null>(null);
+  const timingPendingRef = useRef<{
+    id: string;
+    start: number;
+    duration: number;
+    inPoint: number | null;
+    preview: boolean;
+  } | null>(null);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -443,11 +454,32 @@ export function TimelineDock({
     }
   }, [playing]);
 
+  const mediaById = useMemo(() => {
+    const m = new Map<string, StudioMedia>();
+    for (const item of state?.media ?? []) m.set(item.id, item);
+    return m;
+  }, [state?.media]);
+
   const mediaByName = useMemo(() => {
     const m = new Map<string, StudioMedia>();
     for (const item of state?.media ?? []) m.set(item.name, item);
     return m;
   }, [state?.media]);
+
+  const resolveMedia = useCallback(
+    (layer: StudioLayer): StudioMedia | undefined => {
+      if (layer.asset_id) {
+        const hit = mediaById.get(layer.asset_id);
+        if (hit) return hit;
+      }
+      if (layer.asset_name) {
+        const hit = mediaByName.get(layer.asset_name);
+        if (hit) return hit;
+      }
+      return mediaByName.get(layer.name);
+    },
+    [mediaById, mediaByName]
+  );
 
   const selectedInfo = useMemo(
     () => (selectedIds.length === 1 ? findLayerWithAbsStart(layers, selectedIds[0]) ?? null : null),
@@ -578,6 +610,7 @@ export function TimelineDock({
     };
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
   };
 
   // Fit seluruh durasi scene agar pas di lebar viewport timeline
@@ -714,25 +747,22 @@ export function TimelineDock({
     const rect = scroller.getBoundingClientRect();
     const sorted = [...videoClips].sort((a, b) => (a.start || 0) - (b.start || 0));
     const orderedIds = sorted.map((c) => c.id);
-    const cardSize = Math.max(34, laneH - 6);
+    const cardSize = Math.max(38, laneH - 6);
     const gap = 6;
     const stepPx = cardSize + gap;
     const anchorX = scroller.scrollLeft + 10;
     const origIdx = Math.max(0, orderedIds.indexOf(layer.id));
 
     let latestTarget = origIdx;
+    let engaged = false;
+    const startClientX = e.clientX;
     const calcX = (clientX: number) => clientX - rect.left + scroller.scrollLeft;
-    const initialPx = calcX(e.clientX);
-
-    setVideoReorder({
-      clipId: layer.id,
-      orderedIds,
-      anchorX,
-      pointerX: initialPx,
-      targetIdx: origIdx,
-    });
 
     const onMove = (me: PointerEvent) => {
+      if (!engaged) {
+        if (Math.abs(me.clientX - startClientX) < 5) return;
+        engaged = true;
+      }
       const px = calcX(me.clientX);
       const rawIdx = Math.round((px - (anchorX + cardSize * 0.5)) / stepPx);
       latestTarget = Math.max(0, Math.min(orderedIds.length - 1, rawIdx));
@@ -748,7 +778,8 @@ export function TimelineDock({
     const onUp = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
-      if (latestTarget !== origIdx) {
+      window.removeEventListener("pointercancel", onUp);
+      if (engaged && latestTarget !== origIdx) {
         void Promise.resolve(onReorderVideoClip(layer.id, latestTarget)).finally(() => {
           setVideoReorder((curReorder) => (curReorder && curReorder.clipId === layer.id ? null : curReorder));
         });
@@ -773,7 +804,8 @@ export function TimelineDock({
             next.id,
             Number(next.start.toFixed(3)),
             Number(next.duration.toFixed(3)),
-            next.preview
+            next.preview,
+            next.inPoint != null ? Number(next.inPoint.toFixed(3)) : null
           )
         );
       }
@@ -808,8 +840,17 @@ export function TimelineDock({
     const maxAllowedLane = otherMaxLane >= 0 ? otherMaxLane + 1 : 0;
     const verticalThresholdPx = Math.max(16, laneH * 0.65);
 
+    const media = resolveMedia(layer);
+    const sourceDur = media?.duration_secs ?? null;
+    const origInPoint = Math.max(0, layer.in_point ?? 0);
+    const speed = Math.max(0.1, layer.media_speed ?? layer.video_speed ?? 1);
+    const isMediaBounded =
+      (layer.kind === "video" || layer.kind === "audio") && sourceDur != null && sourceDur > 0;
+
     let latestStart = origStart;
     let latestDur = origDur;
+    let latestInPoint: number | null = isMediaBounded ? origInPoint : null;
+    let latestHitLimit: "left" | "right" | null = null;
     let latestTargetLane = origLane;
     let verticalUnlocked = false;
     let sentPreview = false;
@@ -822,6 +863,8 @@ export function TimelineDock({
       targetLane: origLane,
       start: origStart,
       duration: origDur,
+      inPoint: latestInPoint,
+      hitLimit: null,
       snapLineTime: null,
     });
 
@@ -870,19 +913,39 @@ export function TimelineDock({
           }
         }
       } else if (kind === "trim_l") {
+        latestHitLimit = null;
         const maxStart = origStart + origDur - 0.1;
-        let rawAbsStart = Math.max(parentOffset, Math.min(parentOffset + maxStart, parentOffset + origStart + dt));
+        const minRelStart = isMediaBounded ? Math.max(0, origStart - origInPoint / speed) : 0;
+        let rawAbsStart = Math.max(
+          parentOffset + minRelStart,
+          Math.min(parentOffset + maxStart, parentOffset + origStart + dt)
+        );
+        if (isMediaBounded && parentOffset + origStart + dt < parentOffset + minRelStart - 1e-4) {
+          latestHitLimit = "left";
+        }
         if (!bypassSnap) {
           const [snapped, hit] = snapEdge(rawAbsStart, snapPts, snapThresholdSec);
           if (hit !== null) {
-            rawAbsStart = Math.max(parentOffset, Math.min(parentOffset + maxStart, snapped));
+            rawAbsStart = Math.max(
+              parentOffset + minRelStart,
+              Math.min(parentOffset + maxStart, snapped)
+            );
             snapLine = hit;
           }
         }
-        const nextRelStart = Math.max(0, rawAbsStart - parentOffset);
-        latestDur = Math.max(0.1, origDur - (nextRelStart - origStart));
+        const nextRelStart = Math.max(minRelStart, rawAbsStart - parentOffset);
+        const delta = nextRelStart - origStart;
+        latestDur = Math.max(0.1, origDur - delta);
         latestStart = nextRelStart;
+        if (isMediaBounded) {
+          latestInPoint = Math.max(0, origInPoint + delta * speed);
+        }
       } else {
+        latestHitLimit = null;
+        const maxDurBySource =
+          isMediaBounded && sourceDur != null
+            ? Math.max(0.1, (sourceDur - origInPoint) / speed)
+            : Number.POSITIVE_INFINITY;
         let rawAbsEnd = Math.max(parentOffset + origStart + 0.1, parentOffset + origStart + origDur + dt);
         if (!bypassSnap) {
           const [snapped, hit] = snapEdge(rawAbsEnd, snapPts, snapThresholdSec);
@@ -891,8 +954,16 @@ export function TimelineDock({
             snapLine = hit;
           }
         }
+        let nextDur = Math.max(0.1, rawAbsEnd - (parentOffset + origStart));
+        if (nextDur > maxDurBySource + 1e-4) {
+          nextDur = maxDurBySource;
+          latestHitLimit = "right";
+        }
         latestStart = origStart;
-        latestDur = Math.max(0.1, rawAbsEnd - (parentOffset + origStart));
+        latestDur = nextDur;
+        if (isMediaBounded) {
+          latestInPoint = origInPoint;
+        }
       }
 
       setDrag({
@@ -903,16 +974,23 @@ export function TimelineDock({
         targetLane: latestTargetLane,
         start: latestStart,
         duration: latestDur,
+        inPoint: latestInPoint,
+        hitLimit: latestHitLimit,
         snapLineTime: snapLine,
       });
 
       // Live preview ke Rona saat timing berubah (coalesced single-flight, tanpa menumpuk Undo)
-      if (Math.abs(latestStart - origStart) > 0.005 || Math.abs(latestDur - origDur) > 0.005) {
+      if (
+        Math.abs(latestStart - origStart) > 0.005 ||
+        Math.abs(latestDur - origDur) > 0.005 ||
+        (latestInPoint != null && Math.abs(latestInPoint - origInPoint) > 0.005)
+      ) {
         sentPreview = true;
         timingPendingRef.current = {
           id: layer.id,
           start: latestStart,
           duration: latestDur,
+          inPoint: latestInPoint,
           preview: true,
         };
         void flushTimingQueue();
@@ -930,7 +1008,9 @@ export function TimelineDock({
       }
 
       const timingChanged =
-        Math.abs(latestStart - origStart) > 0.005 || Math.abs(latestDur - origDur) > 0.005;
+        Math.abs(latestStart - origStart) > 0.005 ||
+        Math.abs(latestDur - origDur) > 0.005 ||
+        (latestInPoint != null && Math.abs(latestInPoint - origInPoint) > 0.005);
 
       if (timingChanged || sentPreview) {
         setDrag({
@@ -941,12 +1021,15 @@ export function TimelineDock({
           targetLane: latestTargetLane,
           start: latestStart,
           duration: latestDur,
+          inPoint: latestInPoint,
+          hitLimit: null,
           snapLineTime: null,
         });
         timingPendingRef.current = {
           id: layer.id,
           start: latestStart,
           duration: latestDur,
+          inPoint: latestInPoint,
           preview: false,
         };
         void flushTimingQueue().finally(() => {
@@ -1054,9 +1137,9 @@ export function TimelineDock({
               d="M6 1L11 6L6 11L1 6Z"
               className={
                 isDraggingThis
-                  ? "fill-indigo-400 stroke-white"
+                  ? "fill-white stroke-zinc-950"
                   : isNearPlayhead
-                    ? "fill-indigo-400 stroke-white"
+                    ? "fill-white stroke-zinc-950"
                     : "fill-zinc-200 stroke-zinc-950 group-hover/kf:fill-white"
               }
               strokeWidth="1.2"
@@ -1105,26 +1188,31 @@ export function TimelineDock({
     );
   };
 
-  const renderWaveform = (layer: StudioLayer, widthPx: number) => {
-    const media = layer.asset_name ? mediaByName.get(layer.asset_name) : undefined;
+  const renderWaveform = (
+    layer: StudioLayer,
+    widthPx: number,
+    clipDur: number,
+    activeInPoint: number,
+    heightPx: number
+  ) => {
+    const media = resolveMedia(layer);
     const peaks = media?.waveform_peaks;
     if (!peaks || peaks.length === 0) return null;
-    const maxBars = Math.max(8, Math.min(peaks.length, Math.floor(widthPx / 3.5)));
-    const stride = peaks.length / maxBars;
+    const srcDur = media?.duration_secs ?? Math.max(clipDur, 0.1);
+    const spd = Math.max(0.1, layer.media_speed ?? layer.video_speed ?? 1);
     return (
-      <div className="pointer-events-none absolute inset-x-1.5 bottom-1 top-3.5 flex items-end gap-[1.5px] opacity-40">
-        {Array.from({ length: maxBars }, (_, i) => {
-          const peak = peaks[Math.min(peaks.length - 1, Math.floor(i * stride))] ?? 0;
-          const pct = Math.max(12, Math.round(peak * 100));
-          return (
-            <div
-              key={i}
-              style={{ height: `${pct}%` }}
-              className="min-w-[1.5px] flex-1 rounded-t-[1px] bg-zinc-400/70"
-            />
-          );
-        })}
-      </div>
+      <WaveformCanvas
+        peaks={peaks}
+        sourceDuration={srcDur}
+        inPoint={activeInPoint}
+        clipDuration={clipDur}
+        speed={spd}
+        reversed={Boolean(layer.video_reversed)}
+        volume={layer.audio_volume ?? 1}
+        muted={Boolean(layer.audio_muted)}
+        widthPx={widthPx}
+        heightPx={heightPx}
+      />
     );
   };
 
@@ -1147,7 +1235,7 @@ export function TimelineDock({
         {/* Kiri: Aksi Klip, Keyframe, Easing, Grup & Breadcrumb */}
         <div className="flex shrink-0 items-center gap-0.5">
           {activeCompoundLayer ? (
-            <div className="flex items-center gap-1.5 rounded-md border border-indigo-500/50 bg-indigo-500/10 px-2 py-0.5 text-xs">
+            <div className="flex items-center gap-1.5 rounded-md border border-white/25 bg-white/[0.06] px-2 py-0.5 text-xs">
               <button
                 type="button"
                 onClick={exitCompoundEdit}
@@ -1156,12 +1244,12 @@ export function TimelineDock({
                 Timeline
               </button>
               <span className="text-zinc-600">/</span>
-              <span className="flex items-center gap-1 font-medium text-indigo-200">
+              <span className="flex items-center gap-1 font-medium text-zinc-100">
                 <HugeiconsIcon
                   icon={Folder01Icon}
                   size={12}
                   strokeWidth={1.8}
-                  className="text-indigo-400"
+                  className="text-zinc-200"
                 />
                 <span className="max-w-[120px] truncate">{activeCompoundLayer.name}</span>
               </span>
@@ -1216,7 +1304,7 @@ export function TimelineDock({
                 }
                 className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors disabled:pointer-events-none disabled:opacity-35 ${
                   hasKeyframeAtPlayhead
-                    ? "cursor-pointer bg-indigo-500/20 text-indigo-300 hover:bg-indigo-500/30"
+                    ? "cursor-pointer bg-white/15 text-white hover:bg-white/20"
                     : "cursor-pointer text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
                 }`}
               >
@@ -1504,7 +1592,7 @@ export function TimelineDock({
               {/* Batas akhir durasi scene */}
               <div
                 style={{ left: dur * pxPerSec }}
-                className="pointer-events-none absolute inset-y-0 w-px bg-indigo-400/50"
+                className="pointer-events-none absolute inset-y-0 w-px bg-white/35"
               />
               {/* Sticky Playhead Cap (tidak pernah hilang saat scroll vertikal) */}
               <div
@@ -1581,27 +1669,40 @@ export function TimelineDock({
                       className="pointer-events-none absolute inset-y-0 right-0 bg-zinc-950/45"
                     />
 
-                    {/* Mode Susun Ulang CapCut pada Track Video Utama */}
+                    {/* Mode Susun Ulang CapCut pada Track Video Utama (persis egui) */}
                     {isVideoReorderTrack && videoReorder ? (
-                      <div className="absolute inset-0 z-20 flex items-center bg-zinc-950/90">
+                      <div className="absolute inset-0 z-20 flex items-center bg-zinc-950/92">
                         {(() => {
-                          const cardSize = Math.max(34, tr.laneH - 6);
+                          const cardSize = Math.max(38, tr.laneH - 6);
                           const gap = 6;
                           const stepPx = cardSize + gap;
                           const others = videoReorder.orderedIds.filter(
                             (id) => id !== videoReorder.clipId
                           );
                           const clipMap = new Map(tr.clips.map((c) => [c.id, c]));
-                          const dropX =
-                            videoReorder.anchorX + videoReorder.targetIdx * stepPx - gap * 0.5;
+                          const targetSlotX = videoReorder.anchorX + videoReorder.targetIdx * stepPx;
                           const draggedLayer = clipMap.get(videoReorder.clipId);
+                          const draggedThumb = draggedLayer
+                            ? resolveMedia(draggedLayer)?.thumbnail_data_url
+                            : null;
 
                           return (
                             <>
+                              {/* Slot target putus-putus */}
+                              <div
+                                style={{
+                                  left: targetSlotX,
+                                  width: cardSize,
+                                  height: cardSize,
+                                }}
+                                className="pointer-events-none absolute rounded-md border border-dashed border-white/45 bg-white/[0.06] transition-[left] duration-150 ease-out"
+                              />
                               {others.map((oid, idx) => {
                                 const slot = idx >= videoReorder.targetIdx ? idx + 1 : idx;
                                 const x = videoReorder.anchorX + slot * stepPx;
                                 const cl = clipMap.get(oid);
+                                const thumb = cl ? resolveMedia(cl)?.thumbnail_data_url : null;
+                                const cDur = cl?.duration ?? 0;
                                 return (
                                   <div
                                     key={oid}
@@ -1610,22 +1711,25 @@ export function TimelineDock({
                                       width: cardSize,
                                       height: cardSize,
                                     }}
-                                    className="absolute flex flex-col items-center justify-center rounded-md border border-zinc-700 bg-zinc-900 px-1 text-center text-[9px] text-zinc-200"
+                                    className="absolute overflow-hidden rounded-md border border-zinc-700 bg-zinc-900 transition-[left] duration-150 ease-out"
                                   >
-                                    <HugeiconsIcon
-                                      icon={Video01Icon}
-                                      size={12}
-                                      strokeWidth={1.75}
-                                      className="text-sky-400"
-                                    />
-                                    <span className="mt-0.5 w-full truncate">{cl?.name}</span>
+                                    {thumb ? (
+                                      <img
+                                        src={thumb}
+                                        alt={cl?.name ?? ""}
+                                        className="h-full w-full object-cover"
+                                      />
+                                    ) : (
+                                      <div className="flex h-full w-full items-center justify-center text-zinc-300">
+                                        <HugeiconsIcon icon={Video01Icon} size={14} strokeWidth={1.75} />
+                                      </div>
+                                    )}
+                                    <span className="mono absolute inset-x-0 bottom-0 bg-zinc-950/80 py-[1px] text-center text-[8.5px] leading-tight text-zinc-200">
+                                      {cDur.toFixed(1)}s
+                                    </span>
                                   </div>
                                 );
                               })}
-                              <div
-                                style={{ left: dropX, height: cardSize + 4 }}
-                                className="pointer-events-none absolute w-0.5 rounded-full bg-indigo-400"
-                              />
                               {draggedLayer && (
                                 <div
                                   style={{
@@ -1633,16 +1737,21 @@ export function TimelineDock({
                                     width: cardSize,
                                     height: cardSize,
                                   }}
-                                  className="pointer-events-none absolute z-30 flex flex-col items-center justify-center rounded-md border border-indigo-400 bg-zinc-800 px-1 text-center text-[9px] font-medium text-white shadow-lg"
+                                  className="pointer-events-none absolute z-30 scale-110 overflow-hidden rounded-md border border-white/75 bg-[#1c1c22] shadow-2xl ring-1 ring-white/40"
                                 >
-                                  <HugeiconsIcon
-                                    icon={Video01Icon}
-                                    size={12}
-                                    strokeWidth={1.8}
-                                    className="text-sky-300"
-                                  />
-                                  <span className="mt-0.5 w-full truncate">
-                                    {draggedLayer.name}
+                                  {draggedThumb ? (
+                                    <img
+                                      src={draggedThumb}
+                                      alt={draggedLayer.name}
+                                      className="h-full w-full object-cover"
+                                    />
+                                  ) : (
+                                    <div className="flex h-full w-full items-center justify-center text-zinc-100">
+                                      <HugeiconsIcon icon={Video01Icon} size={14} strokeWidth={1.8} />
+                                    </div>
+                                  )}
+                                  <span className="mono absolute inset-x-0 bottom-0 bg-black/85 py-[1px] text-center text-[8.5px] font-medium leading-tight text-white">
+                                    {(draggedLayer.duration ?? 0).toFixed(1)}s
                                   </span>
                                 </div>
                               )}
@@ -1715,9 +1824,9 @@ export function TimelineDock({
                               }
                               className={`group/clip absolute overflow-hidden rounded-md border-[1.5px] transition-colors ${
                                 isActiveCompound
-                                  ? "z-30 border-indigo-400 bg-zinc-950/95 shadow-[0_0_0_1px_rgba(129,140,248,0.5)]"
+                                  ? "z-30 border-white/70 bg-[#121216] shadow-[0_0_0_1px_rgba(255,255,255,0.2)]"
                                   : isSelected
-                                    ? "z-20 border-indigo-400 bg-zinc-900 shadow-[0_0_0_1px_rgba(129,140,248,0.45)]"
+                                    ? "z-20 border-white/70 bg-[#1a1a20] shadow-[0_0_0_1px_rgba(255,255,255,0.2)]"
                                     : "border-zinc-700 bg-zinc-900/90 hover:border-zinc-500"
                               } ${
                                 isDimmedByIsolation
@@ -1832,6 +1941,18 @@ export function TimelineDock({
                         }
 
                         // Klip tunggal standar
+                        const mediaAsset = resolveMedia(layer);
+                        const activeInPoint =
+                          isDragging && drag.inPoint != null
+                            ? drag.inPoint
+                            : Math.max(0, layer.in_point ?? 0);
+                        const clipSpeed = Math.max(0.1, layer.media_speed ?? layer.video_speed ?? 1);
+                        const isVideoClip = layer.kind === "video";
+                        const isAudioClip = layer.kind === "audio";
+                        const clipH = tr.laneH - 4;
+                        const hasVideoWaveform =
+                          isVideoClip && Boolean(mediaAsset?.waveform_peaks?.length);
+
                         return (
                           <div
                             key={layer.id}
@@ -1839,7 +1960,7 @@ export function TimelineDock({
                               left: leftPx,
                               top: topPx,
                               width: widthPx,
-                              height: tr.laneH - 4,
+                              height: clipH,
                             }}
                             onPointerDown={(e) => {
                               if (
@@ -1864,10 +1985,9 @@ export function TimelineDock({
                                 );
                               }
                             }}
-                            className={`group/clip absolute flex items-center overflow-hidden rounded-md border px-2 text-[10.5px] transition-colors ${clipTone(
-                              layer.kind,
-                              isSelected
-                            )} ${isSelected ? "z-20" : ""} ${
+                            className={`group/clip absolute flex overflow-hidden rounded-md border text-[10.5px] transition-colors ${
+                              isVideoClip ? "items-start px-1.5 pt-1" : "items-center px-2"
+                            } ${clipTone(layer.kind, isSelected)} ${isSelected ? "z-20" : ""} ${
                               isDimmedByIsolation
                                 ? "opacity-25"
                                 : !layer.visible
@@ -1881,12 +2001,51 @@ export function TimelineDock({
                                   : "cursor-grab"
                             }`}
                           >
-                            {/* Audio waveform */}
-                            {layer.kind === "audio" && renderWaveform(layer, widthPx)}
+                            {/* Video Utama: Filmstrip thumbnail object-cover murni */}
+                            {isVideoClip && mediaAsset?.thumbnail_data_url && (
+                              <VideoFilmstrip
+                                thumbnailUrl={mediaAsset.thumbnail_data_url}
+                                widthPx={widthPx}
+                                heightPx={clipH}
+                                mediaWidth={mediaAsset.width}
+                                mediaHeight={mediaAsset.height}
+                                inPoint={activeInPoint}
+                                speed={clipSpeed}
+                                pxPerSec={pxPerSec}
+                              />
+                            )}
+
+                            {/* Video Utama: Strip waveform audio 12px putih bersih di bawah klip */}
+                            {hasVideoWaveform && (
+                              <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-3 border-t border-black/50 bg-black/65">
+                                {renderWaveform(layer, widthPx, d, activeInPoint, 12)}
+                              </div>
+                            )}
+
+                            {/* Track Audio: Waveform simetris terpusat HiDPI Canvas (putih bersih) */}
+                            {isAudioClip && (
+                              <div className="pointer-events-none absolute inset-0 z-0 opacity-90">
+                                {renderWaveform(layer, widthPx, d, activeInPoint, clipH)}
+                              </div>
+                            )}
 
                             {/* Label klip bersih: Nama (3.0s) */}
-                            <div className="relative z-10 flex min-w-0 flex-1 items-center gap-1.5">
-                              <span className="truncate font-normal text-zinc-200">
+                            <div
+                              className={`relative z-10 flex min-w-0 flex-1 items-center gap-1.5 ${
+                                isVideoClip || isAudioClip
+                                  ? "max-w-full"
+                                  : ""
+                              }`}
+                            >
+                              <span
+                                className={`truncate font-normal ${
+                                  isVideoClip
+                                    ? "rounded bg-zinc-950/65 px-1.5 py-[1px] text-[10px] font-medium text-zinc-100 backdrop-blur-[2px]"
+                                    : isAudioClip
+                                      ? "rounded bg-zinc-950/60 px-1.5 py-[0.5px] text-[10px] text-zinc-100"
+                                      : "text-zinc-200"
+                                }`}
+                              >
                                 {layer.name} ({d.toFixed(1)}s)
                               </span>
                               {layer.locked && (
@@ -1904,6 +2063,14 @@ export function TimelineDock({
                               <span className="mono relative z-20 ml-1 shrink-0 rounded bg-zinc-950/90 px-1.5 py-0.5 text-[9.5px] text-zinc-200">
                                 {s.toFixed(2)}s • {d.toFixed(2)}s
                               </span>
+                            )}
+
+                            {/* Indikator batas amber saat trim menyentuh batas awal/akhir media */}
+                            {isDragging && drag.hitLimit === "left" && (
+                              <div className="pointer-events-none absolute inset-y-0 left-0 z-30 w-[3px] bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.85)]" />
+                            )}
+                            {isDragging && drag.hitLimit === "right" && (
+                              <div className="pointer-events-none absolute inset-y-0 right-0 z-30 w-[3px] bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.85)]" />
                             )}
 
                             {/* Keyframe diamonds */}
@@ -1924,6 +2091,54 @@ export function TimelineDock({
                         );
                       })
                     )}
+
+                    {/* Tombol Transisi [|] 20×20 di antara klip Video Utama yang bersebelahan (persis egui) */}
+                    {tr.key === "video" &&
+                      !isVideoReorderTrack &&
+                      videoClipsSorted.length >= 2 &&
+                      videoClipsSorted.slice(0, -1).map((clipA, i) => {
+                        const clipB = videoClipsSorted[i + 1];
+                        const aEnd = (clipA.start || 0) + (clipA.duration ?? 0);
+                        const bStart = clipB.start || 0;
+                        if (Math.abs(bStart - aEnd) > 0.12) return null;
+                        const seamX = bStart * pxPerSec;
+                        const seamSelected = selectedSet.has(clipB.id);
+                        return (
+                          <button
+                            key={`seam-${clipA.id}-${clipB.id}`}
+                            type="button"
+                            style={{
+                              left: seamX,
+                              top: 4 + (tr.laneH - 4) * 0.5,
+                            }}
+                            onPointerDown={(e) => e.stopPropagation()}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onSelectNode(clipB.id, false);
+                            }}
+                            title={`Transisi antar klip (${clipA.name} → ${clipB.name})`}
+                            className={`absolute z-30 flex h-5 w-5 -translate-x-1/2 -translate-y-1/2 cursor-pointer items-center justify-center rounded-[5px] border shadow-sm transition-transform hover:scale-110 ${
+                              seamSelected
+                                ? "border-white bg-white text-zinc-950"
+                                : "border-zinc-300 bg-white text-zinc-900 hover:border-white hover:bg-white"
+                            }`}
+                          >
+                            <svg
+                              viewBox="0 0 12 12"
+                              aria-hidden="true"
+                              className="h-3 w-3"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="1.5"
+                              strokeLinecap="round"
+                            >
+                              <path d="M6 2V10" />
+                              <path d="M3.2 4.2L1.6 6L3.2 7.8" />
+                              <path d="M8.8 4.2L10.4 6L8.8 7.8" />
+                            </svg>
+                          </button>
+                        );
+                      })}
                   </div>
                 );
               })}
@@ -1940,7 +2155,7 @@ export function TimelineDock({
             {/* Playhead Hairline — selalu sejajar dengan sticky playhead cap di ruler */}
             <div
               style={{ left: cur * pxPerSec }}
-              className="pointer-events-none absolute top-[24px] bottom-0 z-30 w-[1.5px] -translate-x-1/2 bg-indigo-400/95"
+              className="pointer-events-none absolute top-[24px] bottom-0 z-30 w-[1.5px] -translate-x-1/2 bg-white/95"
             />
           </div>
         </div>

@@ -1,11 +1,11 @@
-import { Slider as BaseSlider } from "@base-ui/react/slider";
+import { Slider as AriaSlider, SliderThumb, SliderTrack } from "react-aria-components";
 import { DragNumberInput } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 
 /**
- * Slider Rona berbasis `@base-ui/react/slider` yang menyamai tampilan egui `Slider`:
- * - Rail tinggi `3px` (`#2a2a34`) dengan trailing fill `#4f46e5`
- * - Thumb bulat halus `12px` (`#fafafa` + ring border `#383845`, membesar tipis saat hover/drag)
+ * Slider Rona berbasis `react-aria-components` — monokrom minimalis ala egui:
+ * - Rail ramping `2.5px` (`#26262e`) dengan fill putih `#e4e4e7`
+ * - Thumb memanjang vertikal (`8×14px`, radius `4px`, inti gelap `#141418` + garis tepi putih tipis)
  */
 export interface RonaSliderProps {
   value: number;
@@ -31,41 +31,49 @@ export function RonaSlider({
   const clamped = Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : min;
 
   return (
-    <BaseSlider.Root
+    <AriaSlider
       value={clamped}
-      min={min}
-      max={max}
+      minValue={min}
+      maxValue={max}
       step={step}
-      disabled={disabled}
-      onValueChange={(next) => {
+      isDisabled={disabled}
+      aria-label="Slider"
+      onChange={(next) => {
         const v = Array.isArray(next) ? next[0] : next;
         if (typeof v === "number" && Number.isFinite(v)) {
           onChange(v);
         }
       }}
-      onValueCommitted={(next) => {
+      onChangeEnd={(next) => {
         if (!onCommit) return;
         const v = Array.isArray(next) ? next[0] : next;
         if (typeof v === "number" && Number.isFinite(v)) {
           onCommit(v);
         }
       }}
-      className={cn("w-full touch-none select-none", disabled && "opacity-45", className)}
+      className={cn("w-full touch-none select-none", disabled && "opacity-40", className)}
     >
-      <BaseSlider.Control className="flex h-4 w-full cursor-pointer items-center">
-        <BaseSlider.Track className="relative h-[3px] w-full rounded-full bg-[#2a2a34]">
-          <BaseSlider.Indicator className="rounded-full bg-[#4f46e5]" />
-          <BaseSlider.Thumb className="h-3 w-3 rounded-full border border-[#383845] bg-[#fafafa] shadow-sm transition-transform duration-100 hover:scale-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4f46e5]/60 data-[dragging]:scale-115 data-[dragging]:border-[#4f46e5]" />
-        </BaseSlider.Track>
-      </BaseSlider.Control>
-    </BaseSlider.Root>
+      <SliderTrack className="relative flex h-4 w-full cursor-pointer items-center">
+        {({ state }) => {
+          const pct = Math.max(0, Math.min(100, state.getThumbPercent(0) * 100));
+          return (
+            <>
+              <div className="h-[2.5px] w-full rounded-full bg-[#26262e]" />
+              <div
+                style={{ width: `${pct}%` }}
+                className="pointer-events-none absolute left-0 h-[2.5px] rounded-full bg-[#e4e4e7]"
+              />
+              <SliderThumb className="top-1/2 h-[14px] w-[8px] rounded-[4px] border-[1.5px] border-[#e4e4e7] bg-[#141418] shadow-sm transition-all duration-100 outline-none data-[hovered]:border-white data-[hovered]:bg-[#1e1e24] data-[dragging]:scale-y-110 data-[dragging]:border-white data-[focus-visible]:ring-1 data-[focus-visible]:ring-white/40" />
+            </>
+          );
+        }}
+      </SliderTrack>
+    </AriaSlider>
   );
 }
 
 /**
- * Slider penuh selebar kontainer — port 1:1 dari `stacked_slider_row()` di `crates/rona-app/src/components/slider.rs`:
- * - Baris atas: label `11.5px` `#8a8a93` di kiri + nilai scrubbable (`DragNumberInput`) di kanan
- * - Baris bawah: slider penuh selebar kontainer
+ * Slider penuh selebar kontainer dengan label & angka scrubbable.
  */
 export interface StackedSliderRowProps {
   label: string;
@@ -99,7 +107,7 @@ export function StackedSliderRow({
   return (
     <div className={cn("space-y-[3px]", className)}>
       <div className="flex items-center justify-between gap-2">
-        <span className="truncate text-[11.5px] text-[#8a8a93]">{label}</span>
+        <span className="truncate text-[11.5px] text-[#7e7e88]">{label}</span>
         <DragNumberInput
           value={value}
           min={min}
@@ -111,7 +119,7 @@ export function StackedSliderRow({
           disabled={disabled}
           onChange={onChange}
           onCommit={onCommit}
-          className="h-[20px] min-w-[44px] rounded-[4px] border border-[#202026] bg-[#16161a] px-1.5 text-right text-[11px]"
+          className="h-[22px] min-w-[52px] rounded-[4px] border border-[#23232a] bg-[#141418] px-2 text-right text-[11px]"
         />
       </div>
       <RonaSlider

@@ -315,7 +315,7 @@ export function ExportPanel({
             </div>
             <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
               <div
-                className="h-full bg-indigo-500 transition-all duration-150"
+                className="h-full bg-[#f4f4f5] transition-all duration-150"
                 style={{ width: `${Math.max(3, progress?.percent ?? 3)}%` }}
               />
             </div>

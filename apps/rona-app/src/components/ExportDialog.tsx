@@ -122,7 +122,7 @@ export function ExportDialog({
                 </div>
                 <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
                   <div
-                    className="h-full rounded-full bg-indigo-500 transition-[width] duration-150"
+                    className="h-full rounded-full bg-[#f4f4f5] transition-[width] duration-150"
                     style={{ width: `${Math.max(3, progress?.percent ?? 5)}%` }}
                   />
                 </div>

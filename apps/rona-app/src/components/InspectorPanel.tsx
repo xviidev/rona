@@ -57,6 +57,7 @@ interface InspectorPanelProps {
   onUpdateNode: (nodeId: string, patch: Record<string, unknown>) => void | Promise<void>;
   onAddNode?: (kind: string, name?: string | null) => void;
   onSetTiming: (nodeId: string, start: number, duration: number | null) => void;
+  onSeek?: (time: number) => void;
   onToggleKeyframe?: (nodeId: string) => void;
   onSetKeyframeEasing?: (nodeId: string, time: number, easing: string) => void;
 }
@@ -196,6 +197,113 @@ function defaultTabFor(mode: StudioMode, layer: LayerSummary, curveMode: boolean
   return "desain";
 }
 
+function KeyframeNumberRow({
+  label,
+  value,
+  min,
+  max,
+  step = 1,
+  speed,
+  decimals = 0,
+  unit = "",
+  onChange,
+  showKeyframe = false,
+  hasKfAtPlayhead = false,
+  hasPrevKf = false,
+  hasNextKf = false,
+  onPrevKf,
+  onToggleKf,
+  onNextKf,
+}: {
+  label: string;
+  value: number;
+  min?: number;
+  max?: number;
+  step?: number;
+  speed?: number;
+  decimals?: number;
+  unit?: string;
+  onChange: (v: number) => void;
+  showKeyframe?: boolean;
+  hasKfAtPlayhead?: boolean;
+  hasPrevKf?: boolean;
+  hasNextKf?: boolean;
+  onPrevKf?: () => void;
+  onToggleKf?: () => void;
+  onNextKf?: () => void;
+}) {
+  return (
+    <div className="flex h-[28px] w-full items-center justify-between gap-2">
+      <span className="min-w-0 flex-1 truncate text-[11.5px] text-[#7e7e88]">{label}</span>
+      <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex h-[24px] w-[88px] items-center overflow-hidden rounded-[4px] border border-[#23232a] bg-[#141418] transition-colors focus-within:border-white/40 hover:border-[#32323b]">
+          <div className="min-w-0 flex-1">
+            <DragNumberInput
+              value={value}
+              min={min}
+              max={max}
+              step={step}
+              speed={speed ?? step}
+              decimals={decimals}
+              onChange={onChange}
+              className="h-[22px] w-full rounded-none border-0 bg-transparent px-1.5 text-center text-[11.5px]"
+            />
+          </div>
+          {unit && (
+            <span className="flex h-full w-[24px] shrink-0 items-center justify-center border-l border-[#23232a] text-[10px] text-[#71717a]">
+              {unit}
+            </span>
+          )}
+        </div>
+        {showKeyframe && (
+          <div className="flex items-center gap-0.5">
+            <button
+              type="button"
+              disabled={!hasPrevKf}
+              onClick={onPrevKf}
+              title="Keyframe sebelumnya"
+              className="inline-flex h-5 w-3.5 cursor-pointer items-center justify-center rounded text-[#71717a] transition-colors hover:text-[#f4f4f5] disabled:cursor-default disabled:opacity-25"
+            >
+              <svg viewBox="0 0 8 10" className="h-2.5 w-2" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M5.5 2L2.5 5L5.5 8" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              onClick={onToggleKf}
+              title={hasKfAtPlayhead ? "Hapus keyframe di playhead" : "Tambah keyframe di playhead"}
+              className="inline-flex h-5 w-4 cursor-pointer items-center justify-center rounded transition-colors hover:bg-[#1e1e24]"
+            >
+              <svg viewBox="0 0 12 12" className="h-3 w-3" aria-hidden="true">
+                <path
+                  d="M6 1.5L10.5 6L6 10.5L1.5 6Z"
+                  className={
+                    hasKfAtPlayhead
+                      ? "fill-[#f4f4f5] stroke-[#f4f4f5]"
+                      : "fill-transparent stroke-[#71717a] hover:stroke-[#e4e4e7]"
+                  }
+                  strokeWidth="1.2"
+                />
+              </svg>
+            </button>
+            <button
+              type="button"
+              disabled={!hasNextKf}
+              onClick={onNextKf}
+              title="Keyframe berikutnya"
+              className="inline-flex h-5 w-3.5 cursor-pointer items-center justify-center rounded text-[#71717a] transition-colors hover:text-[#f4f4f5] disabled:cursor-default disabled:opacity-25"
+            >
+              <svg viewBox="0 0 8 10" className="h-2.5 w-2" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M2.5 2L5.5 5L2.5 8" />
+              </svg>
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function InspectorPanel({
   mode,
   state,
@@ -203,6 +311,7 @@ export function InspectorPanel({
   onUpdateNode,
   onAddNode,
   onSetTiming,
+  onSeek,
   onToggleKeyframe,
   onSetKeyframeEasing,
 }: InspectorPanelProps) {
@@ -801,94 +910,144 @@ export function InspectorPanel({
                   </LabeledRow>
                 </PanelSection>
 
-                {/* 2. Transform (non-audio) */}
-                {layer.kind !== "audio" && (
-                  <PanelSection
-                    title="Transform"
-                    defaultOpen
-                    headerRight={
-                      <div className="flex items-center gap-1">
+                {/* 2. Transformasi + Keyframe stepper < ◇ > (persis egui) */}
+                {layer.kind !== "audio" && (() => {
+                  const kfs = [...(layer.keyframes ?? [])].sort((a, b) => a.time - b.time);
+                  const localT = Math.max(0, (state?.clock.time ?? 0) - layerAbsStart);
+                  const hasKfAtPlayhead = kfs.some((k) => Math.abs(k.time - localT) <= 0.05);
+                  const prevKf = [...kfs].reverse().find((k) => k.time < localT - 0.05);
+                  const nextKf = kfs.find((k) => k.time > localT + 0.05);
+                  const showKf = mode === "reel" && Boolean(onToggleKeyframe);
+                  const kfProps = {
+                    showKeyframe: showKf,
+                    hasKfAtPlayhead,
+                    hasPrevKf: Boolean(prevKf && onSeek),
+                    hasNextKf: Boolean(nextKf && onSeek),
+                    onPrevKf: () => prevKf && onSeek?.(Math.max(0, layerAbsStart + prevKf.time)),
+                    onToggleKf: () => onToggleKeyframe?.(layer.id),
+                    onNextKf: () => nextKf && onSeek?.(Math.max(0, layerAbsStart + nextKf.time)),
+                  };
+                  const uniformScalePct = Math.round(((Math.abs(scaleX) + Math.abs(scaleY)) * 0.5) * 100);
+
+                  return (
+                    <PanelSection
+                      title="Transformasi"
+                      defaultOpen
+                      headerRight={
                         <SubtleButton
-                          onClick={() => patchNode(layer.id, { scale_x: -scaleX })}
-                          className="h-5 px-1.5 text-[10px]"
+                          onClick={() =>
+                            patchNode(layer.id, {
+                              rotation: 0,
+                              scale_x: 1,
+                              scale_y: 1,
+                              anchor_x: 0.5,
+                              anchor_y: 0.5,
+                            })
+                          }
                         >
+                          Reset
+                        </SubtleButton>
+                      }
+                    >
+                      <KeyframeNumberRow
+                        label="Skala"
+                        value={uniformScalePct}
+                        min={1}
+                        max={1000}
+                        step={1}
+                        unit="%"
+                        onChange={(pct) => {
+                          const s = Math.max(0.01, pct / 100);
+                          patchNode(layer.id, {
+                            scale_x: scaleX < 0 ? -s : s,
+                            scale_y: scaleY < 0 ? -s : s,
+                          });
+                        }}
+                        {...kfProps}
+                      />
+                      <KeyframeNumberRow
+                        label="Posisi X"
+                        value={Math.round(layer.x)}
+                        step={1}
+                        unit="px"
+                        onChange={(v) => patchNode(layer.id, { x: v })}
+                        {...kfProps}
+                      />
+                      <KeyframeNumberRow
+                        label="Posisi Y"
+                        value={Math.round(layer.y)}
+                        step={1}
+                        unit="px"
+                        onChange={(v) => patchNode(layer.id, { y: v })}
+                        {...kfProps}
+                      />
+                      <KeyframeNumberRow
+                        label="Lebar"
+                        value={Math.round(layer.w)}
+                        min={1}
+                        step={1}
+                        unit="px"
+                        onChange={(v) => patchNode(layer.id, { w: v })}
+                        {...kfProps}
+                      />
+                      <KeyframeNumberRow
+                        label="Tinggi"
+                        value={Math.round(layer.h)}
+                        min={1}
+                        step={1}
+                        unit="px"
+                        onChange={(v) => patchNode(layer.id, { h: v })}
+                        {...kfProps}
+                      />
+                      <KeyframeNumberRow
+                        label="Rotasi"
+                        value={Number(layer.rotation.toFixed(1))}
+                        step={0.5}
+                        decimals={1}
+                        unit="°"
+                        onChange={(v) => patchNode(layer.id, { rotation: v })}
+                        {...kfProps}
+                      />
+                      <KeyframeNumberRow
+                        label="Sudut"
+                        value={Math.round(layer.corner_radius)}
+                        min={0}
+                        step={1}
+                        unit="px"
+                        onChange={(v) => patchNode(layer.id, { corner_radius: v })}
+                        {...kfProps}
+                      />
+                      <KeyframeNumberRow
+                        label="Anchor X"
+                        value={Math.round(layer.anchor_x * 100)}
+                        min={0}
+                        max={100}
+                        step={1}
+                        unit="%"
+                        onChange={(pct) => patchNode(layer.id, { anchor_x: pct / 100 })}
+                        {...kfProps}
+                      />
+                      <KeyframeNumberRow
+                        label="Anchor Y"
+                        value={Math.round(layer.anchor_y * 100)}
+                        min={0}
+                        max={100}
+                        step={1}
+                        unit="%"
+                        onChange={(pct) => patchNode(layer.id, { anchor_y: pct / 100 })}
+                        {...kfProps}
+                      />
+                      <div className="flex items-center justify-end gap-1 pt-1">
+                        <SubtleButton onClick={() => patchNode(layer.id, { scale_x: -scaleX })}>
                           Flip H
                         </SubtleButton>
-                        <SubtleButton
-                          onClick={() => patchNode(layer.id, { scale_y: -scaleY })}
-                          className="h-5 px-1.5 text-[10px]"
-                        >
+                        <SubtleButton onClick={() => patchNode(layer.id, { scale_y: -scaleY })}>
                           Flip V
                         </SubtleButton>
                       </div>
-                    }
-                  >
-                    <CompactNumberRow
-                      label="Posisi X"
-                      value={Math.round(layer.x)}
-                      step={1}
-                      unit="px"
-                      onChange={(v) => patchNode(layer.id, { x: v })}
-                    />
-                    <CompactNumberRow
-                      label="Posisi Y"
-                      value={Math.round(layer.y)}
-                      step={1}
-                      unit="px"
-                      onChange={(v) => patchNode(layer.id, { y: v })}
-                    />
-                    <CompactNumberRow
-                      label="Lebar (W)"
-                      value={Math.round(layer.w)}
-                      min={1}
-                      step={1}
-                      unit="px"
-                      onChange={(v) => patchNode(layer.id, { w: v })}
-                    />
-                    <CompactNumberRow
-                      label="Tinggi (H)"
-                      value={Math.round(layer.h)}
-                      min={1}
-                      step={1}
-                      unit="px"
-                      onChange={(v) => patchNode(layer.id, { h: v })}
-                    />
-                    <CompactNumberRow
-                      label="Rotasi"
-                      value={Number(layer.rotation.toFixed(1))}
-                      step={0.5}
-                      decimals={1}
-                      unit="°"
-                      onChange={(v) => patchNode(layer.id, { rotation: v })}
-                    />
-                    <CompactNumberRow
-                      label="Sudut (Radius)"
-                      value={Math.round(layer.corner_radius)}
-                      min={0}
-                      step={1}
-                      unit="px"
-                      onChange={(v) => patchNode(layer.id, { corner_radius: v })}
-                    />
-                    <CompactNumberRow
-                      label="Skala X"
-                      value={Number(scaleX.toFixed(2))}
-                      step={0.05}
-                      speed={0.05}
-                      decimals={2}
-                      unit="×"
-                      onChange={(v) => patchNode(layer.id, { scale_x: v })}
-                    />
-                    <CompactNumberRow
-                      label="Skala Y"
-                      value={Number(scaleY.toFixed(2))}
-                      step={0.05}
-                      speed={0.05}
-                      decimals={2}
-                      unit="×"
-                      onChange={(v) => patchNode(layer.id, { scale_y: v })}
-                    />
-                  </PanelSection>
-                )}
+                    </PanelSection>
+                  );
+                })()}
 
                 {/* 3. Pivot / Anchor (collapsed by default) */}
                 {layer.kind !== "audio" && (
@@ -908,7 +1067,7 @@ export function InspectorPanel({
                               type="button"
                               onClick={() => patchNode(layer.id, { anchor_x: ax, anchor_y: ay })}
                               className={`h-3.5 w-3.5 cursor-pointer rounded-[2px] transition-colors ${
-                                active ? "bg-[#4f46e5]" : "bg-[#2a2a34] hover:bg-[#383845]"
+                                active ? "bg-[#f4f4f5]" : "bg-[#26262e] hover:bg-[#32323b]"
                               }`}
                             />
                           );
@@ -1141,7 +1300,7 @@ export function InspectorPanel({
                                 icon={SparklesIcon}
                                 size={12}
                                 strokeWidth={1.8}
-                                className="text-[#818cf8]"
+                                className="text-[#d4d4d8]"
                               />
                               <span>Tambah {fx.label}</span>
                             </SubtleButton>
@@ -1196,7 +1355,7 @@ export function InspectorPanel({
                       icon={layer.audio_muted ? VolumeMute02Icon : VolumeHighIcon}
                       size={13}
                       strokeWidth={1.8}
-                      className={layer.audio_muted ? "text-rose-400" : "text-[#818cf8]"}
+                      className={layer.audio_muted ? "text-rose-400" : "text-[#d4d4d8]"}
                     />
                   }
                 >
@@ -1231,7 +1390,7 @@ export function InspectorPanel({
                           <button
                             type="button"
                             onClick={() => patchNode(layer.id, { audio_pan: 0 })}
-                            className="cursor-pointer text-[10px] text-[#818cf8] hover:text-indigo-300"
+                            className="cursor-pointer text-[10px] text-[#a1a1aa] hover:text-[#f4f4f5]"
                           >
                             0
                           </button>
@@ -1307,7 +1466,7 @@ export function InspectorPanel({
                       <div className="space-y-2">
                         <div className="flex items-center justify-between text-[11px] text-[#8a8a93]">
                           <span className="flex items-center gap-1">
-                            <HugeiconsIcon icon={EaseInOutIcon} size={12} strokeWidth={1.8} className="text-[#818cf8]" />
+                            <HugeiconsIcon icon={EaseInOutIcon} size={12} strokeWidth={1.8} className="text-[#d4d4d8]" />
                             Kurva Easing
                           </span>
                           <span className="mono text-[#fbbf24]">@{activeKf.time.toFixed(2)}s</span>
@@ -1322,7 +1481,7 @@ export function InspectorPanel({
                                 onClick={() => onSetKeyframeEasing(layer.id, activeKf.time, preset.id)}
                                 className={`flex cursor-pointer flex-col items-center gap-0.5 rounded-[5px] border p-1.5 text-[9.5px] transition-colors ${
                                   isCur
-                                    ? "border-[#4f46e5] bg-[#4f46e5]/20 text-[#fafafa]"
+                                    ? "border-white/30 bg-[#25252d] text-[#fafafa]"
                                     : "border-[#202026] bg-[#16161a] text-[#8a8a93] hover:border-[#383845] hover:text-[#fafafa]"
                                 }`}
                               >
@@ -1406,7 +1565,7 @@ export function InspectorPanel({
                   title="Scene Script (DOM Tree)"
                   defaultOpen
                   headerRight={
-                    <HugeiconsIcon icon={CodeIcon} size={12} strokeWidth={1.8} className="text-[#818cf8]" />
+                    <HugeiconsIcon icon={CodeIcon} size={12} strokeWidth={1.8} className="text-[#d4d4d8]" />
                   }
                 >
                   <div className="flex flex-wrap gap-1">

@@ -28,6 +28,12 @@ pub struct ImportedMedia {
     pub thumbnail_data_url: Option<String>,
 }
 
+/// Hasil decode media di background thread (di luar mutex `AppState`) yang siap di-commit cepat.
+pub struct PreparedMedia {
+    pub info: ImportedMedia,
+    pub audio_buffer: Option<Arc<AudioSampleBuffer>>,
+}
+
 fn encode_base64(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -253,8 +259,12 @@ impl StudioMediaStore {
         }
     }
 
-    /// Mengimpor file gambar, video, atau audio dari path lokal disk.
-    pub fn import_file(&mut self, path: &Path) -> Result<ImportedMedia, String> {
+    /// Mendekode metadata, thumbnail, PCM 48kHz stereo, & waveform 40 puncak/detik (setara egui)
+    /// secara murni tanpa memegang mutex `AppState` agar UI tetap 60fps saat impor berjalan.
+    pub fn prepare_import_file<F>(path: &Path, mut on_progress: F) -> Result<PreparedMedia, String>
+    where
+        F: FnMut(&str, u8),
+    {
         if !path.exists() {
             return Err(format!("Berkas tidak ditemukan: {}", path.display()));
         }
@@ -266,27 +276,35 @@ impl StudioMediaStore {
             .unwrap_or("Media")
             .to_string();
         let id = Uuid::new_v4();
+        let mut audio_buffer: Option<Arc<AudioSampleBuffer>> = None;
+
+        on_progress("Membaca metadata...", 12);
 
         let (width, height, duration_secs, waveform_peaks, thumbnail_data_url) = match kind {
             AssetKind::Image => {
+                on_progress("Membuat thumbnail...", 45);
                 let (w, h) = rona_media::ThumbnailGenerator::probe_image_dimensions(path)
                     .unwrap_or((640, 360));
                 let thumb = rona_media::ThumbnailGenerator::encode_image_thumbnail_png(path, 160)
                     .ok()
                     .map(|png| format!("data:image/png;base64,{}", encode_base64(&png)));
+                on_progress("Menyiapkan aset...", 92);
                 (Some(w), Some(h), None, Vec::new(), thumb)
             }
             AssetKind::Audio => {
+                on_progress("Mendekode audio 48kHz...", 35);
                 let buf = decode_file_to_48k_stereo(path)
                     .map_err(|e| format!("Gagal decode audio '{}': {e}", path.display()))?;
                 let dur = buf.duration_secs();
+                on_progress("Menghitung waveform...", 80);
                 let peaks = compute_waveform_peaks(
                     &buf.samples,
                     buf.sample_rate,
                     buf.channels,
-                    32,
+                    40,
                 );
-                self.audio_buffers.insert(id, Arc::new(buf));
+                audio_buffer = Some(Arc::new(buf));
+                on_progress("Menyiapkan aset...", 95);
                 (None, None, Some(dur), peaks, None)
             }
             AssetKind::Video => {
@@ -296,6 +314,7 @@ impl StudioMediaStore {
                         Ok(meta) => (meta.width, meta.height, meta.duration_seconds),
                         Err(_) => (1280, 720, 6.0),
                     };
+                    on_progress("Membuat thumbnail video...", 35);
                     let aspect = (w.max(1) as f32) / (h.max(1) as f32);
                     let (tw, th) = if aspect >= 1.0 {
                         (160u32, ((160.0 / aspect).round() as u32).clamp(32, 160))
@@ -312,18 +331,21 @@ impl StudioMediaStore {
                     .ok()
                     .and_then(|rgba| rona_media::ThumbnailGenerator::encode_rgba_png(&rgba, tw, th).ok())
                     .map(|png| format!("data:image/png;base64,{}", encode_base64(&png)));
+                    on_progress("Mengekstrak audio & waveform...", 70);
                     let mut peaks = Vec::new();
                     if let Ok(buf) = decode_file_to_48k_stereo(path) {
                         if !buf.samples.is_empty() {
-                            peaks = compute_waveform_peaks(&buf.samples, buf.sample_rate, buf.channels, 32);
-                            self.audio_buffers.insert(id, Arc::new(buf));
+                            peaks = compute_waveform_peaks(&buf.samples, buf.sample_rate, buf.channels, 40);
+                            audio_buffer = Some(Arc::new(buf));
                         }
                     }
+                    on_progress("Menyiapkan aset...", 95);
                     (Some(w), Some(h), Some(dur), peaks, thumb)
                 }
                 #[cfg(not(feature = "ffmpeg"))]
                 {
                     let (w, h, dur) = cli_probe_video(path).unwrap_or((1280, 720, 6.0));
+                    on_progress("Membuat thumbnail video...", 35);
                     let aspect = (w.max(1) as f32) / (h.max(1) as f32);
                     let (tw, th) = if aspect >= 1.0 {
                         (160u32, ((160.0 / aspect).round() as u32).clamp(32, 160))
@@ -334,35 +356,61 @@ impl StudioMediaStore {
                         .or_else(|| cli_decode_frame_rgba(path, 0.0, tw, th))
                         .and_then(|rgba| rona_media::ThumbnailGenerator::encode_rgba_png(&rgba, tw, th).ok())
                         .map(|png| format!("data:image/png;base64,{}", encode_base64(&png)));
+                    on_progress("Mengekstrak audio & waveform...", 70);
                     let mut peaks = Vec::new();
                     let audio_buf = decode_file_to_48k_stereo(path)
                         .ok()
                         .filter(|b| !b.samples.is_empty())
                         .or_else(|| cli_decode_audio_48k_stereo(path));
                     if let Some(buf) = audio_buf {
-                        peaks = compute_waveform_peaks(&buf.samples, buf.sample_rate, buf.channels, 32);
-                        self.audio_buffers.insert(id, Arc::new(buf));
+                        peaks = compute_waveform_peaks(&buf.samples, buf.sample_rate, buf.channels, 40);
+                        audio_buffer = Some(Arc::new(buf));
                     }
+                    on_progress("Menyiapkan aset...", 95);
                     (Some(w), Some(h), Some(dur), peaks, thumb)
                 }
             }
             AssetKind::Font => (None, None, None, Vec::new(), None),
         };
 
-        self.asset_paths.insert(id, path.to_path_buf());
-        let info = ImportedMedia {
-            id,
-            name,
-            kind,
-            path: path.to_path_buf(),
-            width,
-            height,
-            duration_secs,
-            waveform_peaks,
-            thumbnail_data_url,
-        };
-        self.assets.insert(id, info.clone());
-        Ok(info)
+        Ok(PreparedMedia {
+            info: ImportedMedia {
+                id,
+                name,
+                kind,
+                path: path.to_path_buf(),
+                width,
+                height,
+                duration_secs,
+                waveform_peaks,
+                thumbnail_data_url,
+            },
+            audio_buffer,
+        })
+    }
+
+    /// Menyimpan `PreparedMedia` ke store (operasi memori cepat < 1ms).
+    pub fn commit_prepared_media(&mut self, prepared: PreparedMedia) -> ImportedMedia {
+        let id = prepared.info.id;
+        if let Some(buf) = prepared.audio_buffer {
+            self.audio_buffers.insert(id, buf);
+        }
+        self.asset_paths.insert(id, prepared.info.path.clone());
+        self.assets.insert(id, prepared.info.clone());
+        prepared.info
+    }
+
+    /// Menghapus aset media dari pustaka proyek.
+    pub fn remove_media(&mut self, id: Uuid) -> bool {
+        self.audio_buffers.remove(&id);
+        self.asset_paths.remove(&id);
+        self.assets.remove(&id).is_some()
+    }
+
+    /// Mengimpor file gambar, video, atau audio dari path lokal disk (sinkron).
+    pub fn import_file(&mut self, path: &Path) -> Result<ImportedMedia, String> {
+        let prepared = Self::prepare_import_file(path, |_, _| {})?;
+        Ok(self.commit_prepared_media(prepared))
     }
 
     pub fn clone_provider(&self) -> Self {

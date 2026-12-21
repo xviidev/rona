@@ -1,9 +1,8 @@
-import { Checkbox as BaseCheckbox } from "@base-ui/react/checkbox";
+import { Checkbox as AriaCheckbox } from "react-aria-components";
 import { cn } from "@/lib/utils";
 
 /**
- * Checkbox Rona berbasis `@base-ui/react/checkbox` (tanpa `<input type="checkbox">` native):
- * - Kotak `15×15px`, radius `4px`, off `#16161a` + border `#202026`, on `#4f46e5` + centang putih.
+ * Checkbox Rona berbasis `react-aria-components` dengan estetika monokrom minimalis.
  */
 export interface RonaCheckboxProps {
   checked: boolean;
@@ -20,42 +19,30 @@ export function RonaCheckbox({
   disabled = false,
   className,
 }: RonaCheckboxProps) {
-  const box = (
-    <BaseCheckbox.Root
-      checked={checked}
-      onCheckedChange={onCheckedChange}
-      disabled={disabled}
-      className={cn(
-        "inline-flex h-[15px] w-[15px] shrink-0 cursor-pointer items-center justify-center rounded-[4px] border border-[#202026] bg-[#16161a] text-white transition-colors hover:border-[#383845] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#4f46e5] disabled:cursor-not-allowed disabled:opacity-45 data-[checked]:border-[#4f46e5] data-[checked]:bg-[#4f46e5]",
-        !label && className
-      )}
-    >
-      <BaseCheckbox.Indicator className="flex items-center justify-center">
-        <svg width="10" height="10" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-          <path
-            d="M2.5 6.2L5 8.7L9.5 3.5"
-            stroke="currentColor"
-            strokeWidth="1.8"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        </svg>
-      </BaseCheckbox.Indicator>
-    </BaseCheckbox.Root>
-  );
-
-  if (!label) return box;
-
   return (
-    <label
+    <AriaCheckbox
+      isSelected={checked}
+      onChange={onCheckedChange}
+      isDisabled={disabled}
       className={cn(
-        "inline-flex cursor-pointer items-center gap-2 text-[11.5px] text-[#fafafa] select-none",
-        disabled && "cursor-not-allowed opacity-45",
+        "group inline-flex cursor-pointer items-center gap-2 text-[11.5px] text-[#e4e4e7] outline-none select-none data-[disabled]:cursor-not-allowed data-[disabled]:opacity-40",
         className
       )}
     >
-      {box}
-      <span>{label}</span>
-    </label>
+      <span className="inline-flex h-[14px] w-[14px] shrink-0 items-center justify-center rounded-[3.5px] border border-[#2e2e36] bg-[#141418] text-[#09090b] transition-colors group-data-[hovered]:border-[#52525b] group-data-[focus-visible]:ring-1 group-data-[focus-visible]:ring-white/40 group-data-[selected]:border-[#f4f4f5] group-data-[selected]:bg-[#f4f4f5]">
+        {checked && (
+          <svg width="9" height="9" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+            <path
+              d="M2.5 6.2L5 8.7L9.5 3.5"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+        )}
+      </span>
+      {label && <span>{label}</span>}
+    </AriaCheckbox>
   );
 }

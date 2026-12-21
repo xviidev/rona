@@ -243,10 +243,106 @@ fn set_snap_enabled(enabled: bool, state: State<'_, AppState>) -> Result<Value, 
 }
 
 #[tauri::command]
-fn import_media(path: String, state: State<'_, AppState>) -> Result<Value, String> {
+async fn import_media(
+    path: String,
+    add_to_timeline: Option<bool>,
+    as_overlay: Option<bool>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    let trimmed = path.trim().trim_matches('"').to_string();
+    if trimmed.is_empty() {
+        return Err("Path berkas tidak boleh kosong".to_string());
+    }
+    let job_id = uuid::Uuid::new_v4().to_string();
+    let name = std::path::Path::new(&trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Media")
+        .to_string();
+    let kind_label = match media_bridge::StudioMediaStore::classify_path(std::path::Path::new(&trimmed)) {
+        Some(rona_core::AssetKind::Audio) => "Audio",
+        Some(rona_core::AssetKind::Video) => "Video",
+        Some(rona_core::AssetKind::Image) => "Image",
+        _ => "Media",
+    }
+    .to_string();
+    let emit_prog = |stage: &str, percent: u8, done: bool, error: Option<String>| {
+        let _ = app.emit(
+            "media-import-progress",
+            serde_json::json!({
+                "job_id": job_id,
+                "name": name,
+                "kind": kind_label,
+                "stage": stage,
+                "percent": percent,
+                "done": done,
+                "error": error,
+            }),
+        );
+    };
+    emit_prog("Memulai impor...", 5, false, None);
+    let app_bg = app.clone();
+    let job_bg = job_id.clone();
+    let name_bg = name.clone();
+    let kind_bg = kind_label.clone();
+    let path_bg = trimmed.clone();
+    let prepared = tauri::async_runtime::spawn_blocking(move || {
+        media_bridge::StudioMediaStore::prepare_import_file(std::path::Path::new(&path_bg), |stage, pct| {
+            let _ = app_bg.emit(
+                "media-import-progress",
+                serde_json::json!({
+                    "job_id": job_bg,
+                    "name": name_bg,
+                    "kind": kind_bg,
+                    "stage": stage,
+                    "percent": pct,
+                    "done": false,
+                    "error": Value::Null,
+                }),
+            );
+        })
+    })
+    .await
+    .map_err(|e| format!("Impor media dibatalkan: {e}"))?;
+
+    let prepared = match prepared {
+        Ok(p) => p,
+        Err(err) => {
+            emit_prog("Gagal mengimpor", 100, true, Some(err.clone()));
+            return Err(err);
+        }
+    };
+
+    let res = {
+        let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+        let ctrl = editors.active_mut();
+        ctrl.commit_prepared_media(
+            prepared,
+            add_to_timeline.unwrap_or(true),
+            as_overlay.unwrap_or(false),
+        )
+    };
+    emit_prog("Selesai", 100, true, res.as_ref().err().cloned());
+    res
+}
+
+#[tauri::command]
+fn add_media_to_timeline(
+    asset_id: String,
+    as_overlay: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
     let mut editors = state.0.lock().map_err(|e| e.to_string())?;
     let ctrl = editors.active_mut();
-    ctrl.import_media(&path)
+    ctrl.add_media_to_timeline(&asset_id, as_overlay.unwrap_or(false))
+}
+
+#[tauri::command]
+fn remove_media_asset(asset_id: String, state: State<'_, AppState>) -> Result<Value, String> {
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
+    ctrl.remove_media_asset(&asset_id)
 }
 
 #[tauri::command]
@@ -322,12 +418,13 @@ fn set_node_timing(
     node_id: String,
     start: f64,
     duration: Option<f64>,
+    in_point: Option<f64>,
     preview: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<Value, String> {
     let mut editors = state.0.lock().map_err(|e| e.to_string())?;
     let ctrl = editors.active_mut();
-    ctrl.set_node_timing(&node_id, start, duration, preview.unwrap_or(false))
+    ctrl.set_node_timing(&node_id, start, duration, in_point, preview.unwrap_or(false))
 }
 
 #[tauri::command]
@@ -428,10 +525,31 @@ fn split_node_at_playhead(node_id: String, state: State<'_, AppState>) -> Result
 }
 
 #[tauri::command]
-fn import_media_bytes(name: String, bytes: Vec<u8>, state: State<'_, AppState>) -> Result<Value, String> {
+async fn import_media_bytes(
+    name: String,
+    bytes: Vec<u8>,
+    add_to_timeline: Option<bool>,
+    as_overlay: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    if bytes.is_empty() {
+        return Err("Data gambar kosong".to_string());
+    }
+    let prepared = tauri::async_runtime::spawn_blocking(move || {
+        let safe_name = if name.trim().is_empty() { "clipboard.png" } else { name.trim() };
+        let tmp = std::env::temp_dir().join(format!("rona_clip_{}_{}", uuid::Uuid::new_v4(), safe_name));
+        std::fs::write(&tmp, &bytes).map_err(|e| format!("Gagal menulis file sementara: {e}"))?;
+        media_bridge::StudioMediaStore::prepare_import_file(&tmp, |_, _| {})
+    })
+    .await
+    .map_err(|e| format!("Impor clipboard gagal: {e}"))??;
     let mut editors = state.0.lock().map_err(|e| e.to_string())?;
     let ctrl = editors.active_mut();
-    ctrl.import_media_bytes(&name, &bytes)
+    ctrl.commit_prepared_media(
+        prepared,
+        add_to_timeline.unwrap_or(true),
+        as_overlay.unwrap_or(false),
+    )
 }
 
 #[tauri::command]
@@ -661,6 +779,8 @@ pub fn run() {
             delete_selected,
             set_snap_enabled,
             import_media,
+            add_media_to_timeline,
+            remove_media_asset,
             export_png,
             undo,
             redo,

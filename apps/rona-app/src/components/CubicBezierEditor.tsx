@@ -220,7 +220,7 @@ export function CubicBezierEditor({ points, onCommit }: CubicBezierEditorProps) 
               step={0.05}
               value={item.val}
               onChange={(e) => commitIdx(item.idx, Number(e.target.value))}
-              className="mono h-6 w-full rounded border border-zinc-800 bg-zinc-900 px-1 text-center text-[10px] text-zinc-100 focus:border-indigo-500 focus:outline-none"
+              className="mono h-6 w-full rounded border border-zinc-800 bg-zinc-900 px-1 text-center text-[10px] text-zinc-100 focus:border-white/40 focus:outline-none"
             />
           </label>
         ))}
