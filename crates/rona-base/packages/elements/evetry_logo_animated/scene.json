@@ -1,0 +1,644 @@
+{
+  "name": "Logo Evetry (Animasi)",
+  "width": 200,
+  "height": 42,
+  "fps": 30,
+  "root": {
+    "id": "00000000-0000-4000-8000-00000000e301",
+    "name": "Root",
+    "visible": true,
+    "timing": {
+      "start": 0.0,
+      "duration": 3.35
+    },
+    "frame": {
+      "width": {
+        "value": {
+          "px": 200.0
+        }
+      },
+      "height": {
+        "value": {
+          "px": 42.0
+        }
+      }
+    },
+    "style": {
+      "opacity": 1.0,
+      "blend_mode": "normal",
+      "clip_content": false
+    },
+    "content": {
+      "type": "empty"
+    },
+    "children": [
+      {
+        "id": "00000000-0000-4000-8000-00000000e302",
+        "name": "Logo Evetry (Animasi) Icon",
+        "visible": true,
+        "timing": {
+          "start": 0.0,
+          "duration": 3.35
+        },
+        "frame": {
+          "x": {
+            "px": 0.0
+          },
+          "y": {
+            "px": 0.0
+          },
+          "width": {
+            "value": {
+              "px": 42.0
+            }
+          },
+          "height": {
+            "value": {
+              "px": 42.0
+            }
+          }
+        },
+        "style": {
+          "opacity": 1.0,
+          "blend_mode": "normal",
+          "fills": [
+            {
+              "kind": "solid",
+              "value": "#FFFFFF"
+            }
+          ]
+        },
+        "anim": {
+          "tracks": {
+            "frame.x": {
+              "keyframes": [
+                {
+                  "time": 0.0,
+                  "value": 79.0
+                },
+                {
+                  "time": 0.55,
+                  "value": 79.0
+                },
+                {
+                  "time": 0.581,
+                  "value": 75.605
+                },
+                {
+                  "time": 0.6119,
+                  "value": 66.656
+                },
+                {
+                  "time": 0.6429,
+                  "value": 54.004
+                },
+                {
+                  "time": 0.6738,
+                  "value": 39.5
+                },
+                {
+                  "time": 0.7048,
+                  "value": 24.996
+                },
+                {
+                  "time": 0.7357,
+                  "value": 12.344
+                },
+                {
+                  "time": 0.7667,
+                  "value": 3.395
+                },
+                {
+                  "time": 0.7976,
+                  "value": 0.0
+                },
+                {
+                  "time": 3.1595,
+                  "value": 0.0
+                },
+                {
+                  "time": 3.1833,
+                  "value": 3.395
+                },
+                {
+                  "time": 3.2071,
+                  "value": 12.344
+                },
+                {
+                  "time": 3.231,
+                  "value": 24.996
+                },
+                {
+                  "time": 3.2548,
+                  "value": 39.5
+                },
+                {
+                  "time": 3.2786,
+                  "value": 54.004
+                },
+                {
+                  "time": 3.3024,
+                  "value": 66.656
+                },
+                {
+                  "time": 3.3262,
+                  "value": 75.605
+                },
+                {
+                  "time": 3.35,
+                  "value": 79.0
+                }
+              ],
+              "looping": {
+                "mode": "repeat",
+                "duration": 3.35
+              }
+            },
+            "frame.y": {
+              "keyframes": [
+                {
+                  "time": 0.0,
+                  "value": 0.0
+                },
+                {
+                  "time": 0.55,
+                  "value": 0.0
+                },
+                {
+                  "time": 0.581,
+                  "value": 0.331
+                },
+                {
+                  "time": 0.6119,
+                  "value": 1.061
+                },
+                {
+                  "time": 0.6429,
+                  "value": 1.741
+                },
+                {
+                  "time": 0.6738,
+                  "value": 2.012
+                },
+                {
+                  "time": 0.7048,
+                  "value": 1.741
+                },
+                {
+                  "time": 0.7357,
+                  "value": 1.061
+                },
+                {
+                  "time": 0.7667,
+                  "value": 0.331
+                },
+                {
+                  "time": 0.7976,
+                  "value": 0.0
+                },
+                {
+                  "time": 3.1595,
+                  "value": 0.0
+                },
+                {
+                  "time": 3.1833,
+                  "value": 0.331
+                },
+                {
+                  "time": 3.2071,
+                  "value": 1.061
+                },
+                {
+                  "time": 3.231,
+                  "value": 1.741
+                },
+                {
+                  "time": 3.2548,
+                  "value": 2.012
+                },
+                {
+                  "time": 3.2786,
+                  "value": 1.741
+                },
+                {
+                  "time": 3.3024,
+                  "value": 1.061
+                },
+                {
+                  "time": 3.3262,
+                  "value": 0.331
+                },
+                {
+                  "time": 3.35,
+                  "value": 0.0
+                }
+              ],
+              "looping": {
+                "mode": "repeat",
+                "duration": 3.35
+              }
+            },
+            "transform.scale.x": {
+              "keyframes": [
+                {
+                  "time": 0.0,
+                  "value": 1.0
+                },
+                {
+                  "time": 0.55,
+                  "value": 1.0
+                },
+                {
+                  "time": 0.581,
+                  "value": 0.9918
+                },
+                {
+                  "time": 0.6119,
+                  "value": 0.9736
+                },
+                {
+                  "time": 0.6429,
+                  "value": 0.9567
+                },
+                {
+                  "time": 0.6738,
+                  "value": 0.95
+                },
+                {
+                  "time": 0.7048,
+                  "value": 0.9567
+                },
+                {
+                  "time": 0.7357,
+                  "value": 0.9736
+                },
+                {
+                  "time": 0.7667,
+                  "value": 0.9918
+                },
+                {
+                  "time": 0.7976,
+                  "value": 1.0
+                },
+                {
+                  "time": 3.1595,
+                  "value": 1.0
+                },
+                {
+                  "time": 3.1833,
+                  "value": 0.9918
+                },
+                {
+                  "time": 3.2071,
+                  "value": 0.9736
+                },
+                {
+                  "time": 3.231,
+                  "value": 0.9567
+                },
+                {
+                  "time": 3.2548,
+                  "value": 0.95
+                },
+                {
+                  "time": 3.2786,
+                  "value": 0.9567
+                },
+                {
+                  "time": 3.3024,
+                  "value": 0.9736
+                },
+                {
+                  "time": 3.3262,
+                  "value": 0.9918
+                },
+                {
+                  "time": 3.35,
+                  "value": 1.0
+                }
+              ],
+              "looping": {
+                "mode": "repeat",
+                "duration": 3.35
+              }
+            },
+            "transform.scale.y": {
+              "keyframes": [
+                {
+                  "time": 0.0,
+                  "value": 1.0
+                },
+                {
+                  "time": 0.55,
+                  "value": 1.0
+                },
+                {
+                  "time": 0.581,
+                  "value": 0.9918
+                },
+                {
+                  "time": 0.6119,
+                  "value": 0.9736
+                },
+                {
+                  "time": 0.6429,
+                  "value": 0.9567
+                },
+                {
+                  "time": 0.6738,
+                  "value": 0.95
+                },
+                {
+                  "time": 0.7048,
+                  "value": 0.9567
+                },
+                {
+                  "time": 0.7357,
+                  "value": 0.9736
+                },
+                {
+                  "time": 0.7667,
+                  "value": 0.9918
+                },
+                {
+                  "time": 0.7976,
+                  "value": 1.0
+                },
+                {
+                  "time": 3.1595,
+                  "value": 1.0
+                },
+                {
+                  "time": 3.1833,
+                  "value": 0.9918
+                },
+                {
+                  "time": 3.2071,
+                  "value": 0.9736
+                },
+                {
+                  "time": 3.231,
+                  "value": 0.9567
+                },
+                {
+                  "time": 3.2548,
+                  "value": 0.95
+                },
+                {
+                  "time": 3.2786,
+                  "value": 0.9567
+                },
+                {
+                  "time": 3.3024,
+                  "value": 0.9736
+                },
+                {
+                  "time": 3.3262,
+                  "value": 0.9918
+                },
+                {
+                  "time": 3.35,
+                  "value": 1.0
+                }
+              ],
+              "looping": {
+                "mode": "repeat",
+                "duration": 3.35
+              }
+            },
+            "transform.rotation": {
+              "keyframes": [
+                {
+                  "time": 0.0,
+                  "value": 0.0
+                },
+                {
+                  "time": 0.55,
+                  "value": -0.0
+                },
+                {
+                  "time": 0.581,
+                  "value": -1.151
+                },
+                {
+                  "time": 0.6119,
+                  "value": -3.691
+                },
+                {
+                  "time": 0.6429,
+                  "value": -6.056
+                },
+                {
+                  "time": 0.6738,
+                  "value": -7.0
+                },
+                {
+                  "time": 0.7048,
+                  "value": -6.056
+                },
+                {
+                  "time": 0.7357,
+                  "value": -3.691
+                },
+                {
+                  "time": 0.7667,
+                  "value": -1.151
+                },
+                {
+                  "time": 0.7976,
+                  "value": -0.0
+                },
+                {
+                  "time": 3.1595,
+                  "value": 0.0
+                },
+                {
+                  "time": 3.1833,
+                  "value": 1.151
+                },
+                {
+                  "time": 3.2071,
+                  "value": 3.691
+                },
+                {
+                  "time": 3.231,
+                  "value": 6.056
+                },
+                {
+                  "time": 3.2548,
+                  "value": 7.0
+                },
+                {
+                  "time": 3.2786,
+                  "value": 6.056
+                },
+                {
+                  "time": 3.3024,
+                  "value": 3.691
+                },
+                {
+                  "time": 3.3262,
+                  "value": 1.151
+                },
+                {
+                  "time": 3.35,
+                  "value": 0.0
+                }
+              ],
+              "looping": {
+                "mode": "repeat",
+                "duration": 3.35
+              }
+            }
+          }
+        },
+        "content": {
+          "type": "shape",
+          "shape": "path",
+          "d": "M -21 -21 h 42 v 17.8 L 9.4 8.4 H 21 V 21 H -21 l 12.6 -12.6 .1 -.1 h -.1 C -15.5 7.3 -21 1 -21 -6.3 Z m 12.7 29.3 2 .1 a 14.7 14.7 0 0 0 14.6 -16.7 v -.1 h -15 q -1.6 .2 -1.7 1.7 v 13 z",
+          "trim_start": 0.0,
+          "trim_end": 1.0,
+          "trim_offset": 0.0,
+          "fill_rule": "non_zero"
+        },
+        "children": []
+      },
+      {
+        "id": "00000000-0000-4000-8000-00000000e303",
+        "name": "Logo Evetry (Animasi) Wordmark Clip",
+        "visible": true,
+        "timing": {
+          "start": 0.0,
+          "duration": 3.35
+        },
+        "frame": {
+          "x": {
+            "px": 56.0
+          },
+          "y": {
+            "px": 0.0
+          },
+          "width": {
+            "value": {
+              "px": 144.0
+            }
+          },
+          "height": {
+            "value": {
+              "px": 42.0
+            }
+          }
+        },
+        "style": {
+          "opacity": 1.0,
+          "blend_mode": "normal",
+          "clip_content": true
+        },
+        "anim": {
+          "tracks": {
+            "frame.width": {
+              "keyframes": [
+                {
+                  "time": 0.0,
+                  "value": 0.0
+                },
+                {
+                  "time": 0.7976,
+                  "value": 0.0,
+                  "easing": {
+                    "cubic_bezier": [
+                      0.3333333333333333,
+                      0.0,
+                      0.6666666666666666,
+                      1.0
+                    ]
+                  }
+                },
+                {
+                  "time": 0.9881,
+                  "value": 144.0
+                },
+                {
+                  "time": 2.9881,
+                  "value": 144.0,
+                  "easing": {
+                    "cubic_bezier": [
+                      0.3333333333333333,
+                      0.0,
+                      0.6666666666666666,
+                      1.0
+                    ]
+                  }
+                },
+                {
+                  "time": 3.1595,
+                  "value": 0.0
+                },
+                {
+                  "time": 3.35,
+                  "value": 0.0
+                }
+              ],
+              "looping": {
+                "mode": "repeat",
+                "duration": 3.35
+              }
+            }
+          }
+        },
+        "content": {
+          "type": "empty"
+        },
+        "children": [
+          {
+            "id": "00000000-0000-4000-8000-00000000e304",
+            "name": "Logo Evetry (Animasi) Wordmark",
+            "visible": true,
+            "timing": {
+              "start": 0.0,
+              "duration": 3.35
+            },
+            "frame": {
+              "x": {
+                "px": 0.0
+              },
+              "y": {
+                "px": 9.0
+              },
+              "width": {
+                "value": {
+                  "px": 144.0
+                }
+              },
+              "height": {
+                "value": {
+                  "px": 24.0
+                }
+              }
+            },
+            "style": {
+              "opacity": 1.0,
+              "blend_mode": "normal",
+              "fills": [
+                {
+                  "kind": "solid",
+                  "value": "#FFFFFF"
+                }
+              ]
+            },
+            "content": {
+              "type": "shape",
+              "shape": "path",
+              "d": "M -72 12 V -12 h 16.5 v 4.5 H -66.9 v 4.9 h 10.3 v 4.5 H -66.9 v 5.6 h 11.4 V 12 z M -49.7 -11.1 l .6 -.9 h 4.4 l 5.5 19.5 h .6 L -33.1 -12 h 4.3 l .7 .9 L -34.9 12 h -8 z M -21.2 12 V -12 h 16.4 v 4.5 h -11.4 v 4.9 h 10.4 v 4.5 h -10.4 v 5.6 h 11.4 V 12 z m 22.5 -19.5 V -12 h 19.6 v 4.5 h -7.3 V 12 h -5 V -7.5 z M 28 12 V -12 h 11.8 q 5.8 0 5.8 5.8 v 4 q 0 4.4 -3.2 5.4 l 3.9 7.8 -.6 1 h -4.3 l -4.3 -8.4 h -4 V 12 Z m 5 -12.9 h 6.5 q 1 0 1 -1 v -4.5 q 0 -1 -1 -1 h -6.4 Z m 18.8 -10.2 .6 -.9 h 4.3 l 5.2 10.2 L 67.1 -12 h 4.3 l .6 .9 -7.6 14.6 V 12 h -5 v -8.5 z",
+              "trim_start": 0.0,
+              "trim_end": 1.0,
+              "trim_offset": 0.0,
+              "fill_rule": "non_zero"
+            },
+            "children": []
+          }
+        ]
+      }
+    ]
+  }
+}

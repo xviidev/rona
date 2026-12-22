@@ -574,6 +574,9 @@ pub(crate) fn draw_item_into_scene<'f>(
                 let bw = bbox.width().max(1.0);
                 let bh = bbox.height().max(1.0);
                 let bounds = Rect::new(bbox.x0, bbox.y0, bbox.x0 + bw, bbox.y0 + bh);
+                // Pusatkan path SVG standar ([0..w, 0..h] maupun sudah terpusat) ke (0, 0)
+                // agar selalu sejajar 1:1 dengan kotak gizmo tanpa perlu geser koordinat manual.
+                let path_tr = tr * Affine::translate((-bbox.center().x, -bbox.center().y));
                 let vello_rule = match fill_rule {
                     FillRule::EvenOdd => Fill::EvenOdd,
                     FillRule::NonZero => Fill::NonZero,
@@ -585,13 +588,13 @@ pub(crate) fn draw_item_into_scene<'f>(
                         bbox.x0 + bw * cr,
                         bbox.y0 + bh * cb,
                     );
-                    scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, tr, &clip_rect);
+                    scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, path_tr, &clip_rect);
                 }
-                draw_drop_shadows_for_shape(scene, path.as_ref(), tr, &item.style.shadows, 0.0);
+                draw_drop_shadows_for_shape(scene, path.as_ref(), path_tr, &item.style.shadows, 0.0);
 
                 for b in &item.style.fills {
                     let p = b;
-                    draw_paint_fill(scene, p, vello_rule, tr, path.as_ref(), bounds, 1.0);
+                    draw_paint_fill(scene, p, vello_rule, path_tr, path.as_ref(), bounds, 1.0);
                 }
                 if let Some(st) = item.style.strokes.first() {
                     let is_trimmed = *trim_start > 0.001 || *trim_end < 0.999;
@@ -614,7 +617,7 @@ pub(crate) fn draw_item_into_scene<'f>(
                                 scene,
                                 &st.paint,
                                 &vstroke,
-                                tr,
+                                path_tr,
                                 path.as_ref(),
                                 bounds,
                                 1.0,

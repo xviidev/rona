@@ -1040,7 +1040,12 @@ impl StudioCore {
                         .with_timing(0.0, dur);
                     n.transform.scale = rona_core::Vec2::new(fit, fit);
                     if let Some(el_scene) = desc.scene.as_ref() {
-                        n.children = el_scene.root.children.clone();
+                        n.children = el_scene
+                            .root
+                            .children
+                            .iter()
+                            .map(clone_node_with_new_ids)
+                            .collect();
                     }
                     n
                 }

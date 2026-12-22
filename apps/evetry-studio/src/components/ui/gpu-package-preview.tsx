@@ -82,7 +82,7 @@ export function GpuPackagePreview({
       }
     };
 
-    if (kind === "shape" || (kind === "element" && !hovered)) {
+    if (kind === "shape") {
       void drawStep(0);
       return () => {
         cancelled = true;

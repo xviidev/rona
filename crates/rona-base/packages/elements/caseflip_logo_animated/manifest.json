@@ -1,0 +1,10 @@
+{
+  "id": "base:element/caseflip_logo_animated",
+  "label": "Logo Caseflip (Animasi)",
+  "category": "Brand",
+  "description": "Logo resmi Caseflip dengan animasi reveal & wipe halus.",
+  "width": 76,
+  "height": 24,
+  "duration": 3.35,
+  "scene_file": "scene.json"
+}
