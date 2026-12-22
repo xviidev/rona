@@ -1,0 +1,9 @@
+{
+  "id": "base:element/caseflip_logo",
+  "label": "Logo Caseflip",
+  "category": "Brand",
+  "description": "Logo vektor resmi Caseflip (diport dari rona-files v0).",
+  "width": 76,
+  "height": 24,
+  "scene_file": "scene.json"
+}

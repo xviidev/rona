@@ -1,0 +1,12 @@
+{
+  "id": "base:shape/ellipse",
+  "label": "Lingkaran",
+  "category": "Dasar",
+  "meta": "Dasar · 160×160",
+  "width": 160.0,
+  "height": 160.0,
+  "geometry": {
+    "shape": "ellipse"
+  },
+  "preview_svg": "<circle cx=\"16\" cy=\"14\" r=\"9\" fill=\"currentColor\" />"
+}

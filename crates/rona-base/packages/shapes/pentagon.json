@@ -1,0 +1,14 @@
+{
+  "id": "base:shape/pentagon",
+  "label": "Segilima",
+  "category": "Poligon",
+  "meta": "Poligon · 5 sisi",
+  "width": 180.0,
+  "height": 180.0,
+  "geometry": {
+    "shape": "polygon",
+    "sides": 5,
+    "corner_rounding": 0.03
+  },
+  "preview_svg": "<polygon points=\"16,4 26,11.5 22,23.5 10,23.5 6,11.5\" fill=\"currentColor\" />"
+}

@@ -1,0 +1,13 @@
+{
+  "id": "base:shape/rect",
+  "label": "Persegi Panjang",
+  "category": "Dasar",
+  "meta": "Dasar · 260×160",
+  "width": 260.0,
+  "height": 160.0,
+  "corners": 18.0,
+  "geometry": {
+    "shape": "rect"
+  },
+  "preview_svg": "<rect x=\"4\" y=\"6\" width=\"24\" height=\"16\" rx=\"3.5\" fill=\"currentColor\" />"
+}

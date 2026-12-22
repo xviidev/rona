@@ -1,0 +1,13 @@
+{
+  "id": "base:shape/rounded_rect",
+  "label": "Kapsul",
+  "category": "Dasar",
+  "meta": "Dasar · Pill",
+  "width": 260.0,
+  "height": 84.0,
+  "corners": 42.0,
+  "geometry": {
+    "shape": "rect"
+  },
+  "preview_svg": "<rect x=\"3\" y=\"9\" width=\"26\" height=\"10\" rx=\"5\" fill=\"currentColor\" />"
+}

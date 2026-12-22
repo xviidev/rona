@@ -12,10 +12,10 @@
 use rona_base::{default_catalog, EffectCatalog, EffectDomain};
 use rona_core::anim::{prop as anim_prop, EasingKind, TrackKeyframe};
 use rona_core::{
-    Bindable, BlendMode, Color, Content, CornerSpec, FillRule, Frame, InputDef, InputKind, Length,
+    Bindable, BlendMode, Color, Content, CornerSpec, Frame, InputDef, InputKind, Length,
     MaskCombineMode, MaskKind, MaskSpec, MediaFit, Node, Paint, ParamValue, Scene, ShaderSource,
     ShapeGeometry, SizeSpec, StrokeSpec, TextAlign, TransitionSpec, TextDoc, TextSpan, TextTransform,
-    Vec2, VerticalAlign,
+    VerticalAlign,
 };
 use rona_viewport::{
     GizmoConfig, InteractionConfig, ViewportConfig, ViewportEvent, ViewportInput, ViewportSession,
@@ -385,6 +385,45 @@ impl StudioCore {
             })
             .collect();
 
+        let shapes: Vec<Value> = self
+            .catalog
+            .list_shapes()
+            .into_iter()
+            .map(|s| {
+                json!({
+                    "id": s.id,
+                    "label": s.label,
+                    "category": s.category,
+                    "meta": s.meta,
+                    "width": s.width,
+                    "height": s.height,
+                    "fill_hex": s.fill_hex,
+                    "corners": s.corners,
+                    "stroke_width": s.stroke_width,
+                    "stroke_hex": s.stroke_hex,
+                    "geometry": s.geometry,
+                    "preview_svg": s.preview_svg,
+                })
+            })
+            .collect();
+
+        let elements: Vec<Value> = self
+            .catalog
+            .list_elements()
+            .into_iter()
+            .map(|e| {
+                json!({
+                    "id": e.id,
+                    "label": e.label,
+                    "category": e.category,
+                    "description": e.description,
+                    "width": e.width,
+                    "height": e.height,
+                    "duration": e.duration,
+                })
+            })
+            .collect();
+
         let media_count = meta.media.len();
 
         let all_tpls: Vec<Value> = self
@@ -456,6 +495,8 @@ impl StudioCore {
             "audio_effects": audio_effects,
             "transitions": transitions,
             "animations": animations,
+            "shapes": shapes,
+            "elements": elements,
         })
     }
 
@@ -962,296 +1003,45 @@ impl StudioCore {
             match kind {
                 "group" => Node::new(name.unwrap_or(&format!("Group {idx}")), Content::Empty)
                     .with_frame(Frame::rect(0.0, 0.0, sw, sh)),
-                "rect" => {
+                other if self.catalog.get_shape(other).is_some() => {
+                    let desc = self.catalog.get_shape(other).unwrap();
+                    let label = name.unwrap_or(&desc.label);
                     let mut n = Node::new(
-                        name.unwrap_or(&format!("Card {idx}")),
-                        Content::Shape(ShapeGeometry::Rect),
+                        format!("{label} {idx}").trim().to_string(),
+                        Content::Shape(desc.geometry.clone()),
                     )
-                    .with_frame(Frame::rect(base_x, base_y, 260.0, 160.0))
+                    .with_frame(Frame::rect(base_x, base_y, desc.width, desc.height))
                     .with_timing(0.0, scene_dur);
-                    n.style.fills = vec![Bindable::Static(Paint::solid("#E4E4E7"))];
-                    n.style.corners = CornerSpec::all(18.0);
+                    if !desc.fill_hex.is_empty() {
+                        n.style.fills = vec![Bindable::Static(Paint::solid(desc.fill_hex.as_str()))];
+                    }
+                    if desc.corners > 0.0 {
+                        n.style.corners = CornerSpec::all(desc.corners);
+                    }
+                    if desc.stroke_width > 0.0 && !desc.stroke_hex.is_empty() {
+                        n.style.strokes = vec![StrokeSpec {
+                            paint: Bindable::Static(Paint::solid(desc.stroke_hex.as_str())),
+                            width: desc.stroke_width,
+                            ..StrokeSpec::default()
+                        }];
+                    }
                     n
                 }
-                "square" => {
-                    let mut n = Node::new(
-                        name.unwrap_or(&format!("Square {idx}")),
-                        Content::Shape(ShapeGeometry::Rect),
-                    )
-                    .with_frame(Frame::rect(base_x, base_y, 180.0, 180.0))
-                    .with_timing(0.0, scene_dur);
-                    n.style.fills = vec![Bindable::Static(Paint::solid("#E4E4E7"))];
-                    n.style.corners = CornerSpec::all(8.0);
-                    n
-                }
-                "rounded_rect" | "pill" => {
-                    let mut n = Node::new(
-                        name.unwrap_or(&format!("Pill {idx}")),
-                        Content::Shape(ShapeGeometry::Rect),
-                    )
-                    .with_frame(Frame::rect(base_x, base_y, 260.0, 84.0))
-                    .with_timing(0.0, scene_dur);
-                    n.style.fills = vec![Bindable::Static(Paint::solid("#E4E4E7"))];
-                    n.style.corners = CornerSpec::all(42.0);
-                    n
-                }
-                "ellipse" => {
-                    let mut n = Node::new(
-                        name.unwrap_or(&format!("Circle {idx}")),
-                        Content::Shape(ShapeGeometry::Ellipse),
-                    )
-                    .with_frame(Frame::rect(base_x, base_y, 160.0, 160.0))
-                    .with_timing(0.0, scene_dur);
-                    n.style.fills = vec![Bindable::Static(Paint::solid("#E4E4E7"))];
-                    n
-                }
-                "oval" => {
-                    let mut n = Node::new(
-                        name.unwrap_or(&format!("Oval {idx}")),
-                        Content::Shape(ShapeGeometry::Ellipse),
-                    )
-                    .with_frame(Frame::rect(base_x, base_y, 240.0, 140.0))
-                    .with_timing(0.0, scene_dur);
-                    n.style.fills = vec![Bindable::Static(Paint::solid("#E4E4E7"))];
-                    n
-                }
-                "triangle" => {
-                    let mut n = Node::new(
-                        name.unwrap_or(&format!("Triangle {idx}")),
-                        Content::Shape(ShapeGeometry::Polygon {
-                            sides: 3,
-                            inner_radius: None,
-                            corner_rounding: 0.04,
-                        }),
-                    )
-                    .with_frame(Frame::rect(base_x, base_y, 180.0, 180.0))
-                    .with_timing(0.0, scene_dur);
-                    n.style.fills = vec![Bindable::Static(Paint::solid("#E4E4E7"))];
-                    n
-                }
-                "diamond" => {
-                    let mut n = Node::new(
-                        name.unwrap_or(&format!("Diamond {idx}")),
-                        Content::Shape(ShapeGeometry::Path {
-                            d: Bindable::Static("M 90 4 L 176 90 L 90 176 L 4 90 Z".to_string()),
-                            trim_start: 0.0,
-                            trim_end: 1.0,
-                            trim_offset: 0.0,
-                            fill_rule: FillRule::NonZero,
-                        }),
-                    )
-                    .with_frame(Frame::rect(base_x, base_y, 180.0, 180.0))
-                    .with_timing(0.0, scene_dur);
-                    n.style.fills = vec![Bindable::Static(Paint::solid("#E4E4E7"))];
-                    n
-                }
-                "pentagon" => {
-                    let mut n = Node::new(
-                        name.unwrap_or(&format!("Pentagon {idx}")),
-                        Content::Shape(ShapeGeometry::Polygon {
-                            sides: 5,
-                            inner_radius: None,
-                            corner_rounding: 0.03,
-                        }),
-                    )
-                    .with_frame(Frame::rect(base_x, base_y, 180.0, 180.0))
-                    .with_timing(0.0, scene_dur);
-                    n.style.fills = vec![Bindable::Static(Paint::solid("#E4E4E7"))];
-                    n
-                }
-                "hexagon" => {
-                    let mut n = Node::new(
-                        name.unwrap_or(&format!("Hexagon {idx}")),
-                        Content::Shape(ShapeGeometry::Polygon {
-                            sides: 6,
-                            inner_radius: None,
-                            corner_rounding: 0.03,
-                        }),
-                    )
-                    .with_frame(Frame::rect(base_x, base_y, 180.0, 180.0))
-                    .with_timing(0.0, scene_dur);
-                    n.style.fills = vec![Bindable::Static(Paint::solid("#E4E4E7"))];
-                    n
-                }
-                "octagon" => {
-                    let mut n = Node::new(
-                        name.unwrap_or(&format!("Octagon {idx}")),
-                        Content::Shape(ShapeGeometry::Polygon {
-                            sides: 8,
-                            inner_radius: None,
-                            corner_rounding: 0.02,
-                        }),
-                    )
-                    .with_frame(Frame::rect(base_x, base_y, 180.0, 180.0))
-                    .with_timing(0.0, scene_dur);
-                    n.style.fills = vec![Bindable::Static(Paint::solid("#E4E4E7"))];
-                    n
-                }
-                "star" => {
-                    let mut n = Node::new(
-                        name.unwrap_or(&format!("Star {idx}")),
-                        Content::Shape(ShapeGeometry::Polygon {
-                            sides: 5,
-                            inner_radius: Some(0.46),
-                            corner_rounding: 0.03,
-                        }),
-                    )
-                    .with_frame(Frame::rect(base_x, base_y, 180.0, 180.0))
-                    .with_timing(0.0, scene_dur);
-                    n.style.fills = vec![Bindable::Static(Paint::solid("#E4E4E7"))];
-                    n
-                }
-                "star_4" => {
-                    let mut n = Node::new(
-                        name.unwrap_or(&format!("Sparkle {idx}")),
-                        Content::Shape(ShapeGeometry::Polygon {
-                            sides: 4,
-                            inner_radius: Some(0.32),
-                            corner_rounding: 0.04,
-                        }),
-                    )
-                    .with_frame(Frame::rect(base_x, base_y, 180.0, 180.0))
-                    .with_timing(0.0, scene_dur);
-                    n.style.fills = vec![Bindable::Static(Paint::solid("#E4E4E7"))];
-                    n
-                }
-                "star_8" => {
-                    let mut n = Node::new(
-                        name.unwrap_or(&format!("Burst {idx}")),
-                        Content::Shape(ShapeGeometry::Polygon {
-                            sides: 8,
-                            inner_radius: Some(0.68),
-                            corner_rounding: 0.02,
-                        }),
-                    )
-                    .with_frame(Frame::rect(base_x, base_y, 180.0, 180.0))
-                    .with_timing(0.0, scene_dur);
-                    n.style.fills = vec![Bindable::Static(Paint::solid("#E4E4E7"))];
-                    n
-                }
-                "line" => {
-                    let mut n = Node::new(
-                        name.unwrap_or(&format!("Line {idx}")),
-                        Content::Shape(ShapeGeometry::Line {
-                            from: Vec2::new(0.0, 12.0),
-                            to: Vec2::new(260.0, 12.0),
-                        }),
-                    )
-                    .with_frame(Frame::rect(base_x, base_y, 260.0, 24.0))
-                    .with_timing(0.0, scene_dur);
-                    n.style.strokes = vec![StrokeSpec {
-                        paint: Bindable::Static(Paint::solid("#F4F4F5")),
-                        width: 4.0,
-                        ..StrokeSpec::default()
-                    }];
-                    n
-                }
-                "arrow" => {
-                    let mut n = Node::new(
-                        name.unwrap_or(&format!("Arrow {idx}")),
-                        Content::Shape(ShapeGeometry::Path {
-                            d: Bindable::Static(
-                                "M 8 72 L 128 72 L 128 32 L 212 90 L 128 148 L 128 108 L 8 108 Z".to_string(),
-                            ),
-                            trim_start: 0.0,
-                            trim_end: 1.0,
-                            trim_offset: 0.0,
-                            fill_rule: FillRule::NonZero,
-                        }),
-                    )
-                    .with_frame(Frame::rect(base_x, base_y, 220.0, 180.0))
-                    .with_timing(0.0, scene_dur);
-                    n.style.fills = vec![Bindable::Static(Paint::solid("#E4E4E7"))];
-                    n
-                }
-                "heart" => {
-                    let mut n = Node::new(
-                        name.unwrap_or(&format!("Heart {idx}")),
-                        Content::Shape(ShapeGeometry::Path {
-                            d: Bindable::Static(
-                                "M 90 162 C 90 162 16 112 16 58 C 16 32 37 14 60 14 C 74 14 85 22 90 34 C 95 22 106 14 120 14 C 143 14 164 32 164 58 C 164 112 90 162 90 162 Z".to_string(),
-                            ),
-                            trim_start: 0.0,
-                            trim_end: 1.0,
-                            trim_offset: 0.0,
-                            fill_rule: FillRule::NonZero,
-                        }),
-                    )
-                    .with_frame(Frame::rect(base_x, base_y, 180.0, 180.0))
-                    .with_timing(0.0, scene_dur);
-                    n.style.fills = vec![Bindable::Static(Paint::solid("#E4E4E7"))];
-                    n
-                }
-                "bubble" => {
-                    let mut n = Node::new(
-                        name.unwrap_or(&format!("Callout {idx}")),
-                        Content::Shape(ShapeGeometry::Path {
-                            d: Bindable::Static(
-                                "M 24 16 L 196 16 Q 212 16 212 32 L 212 112 Q 212 128 196 128 L 76 128 L 40 160 L 46 128 L 24 128 Q 8 128 8 112 L 8 32 Q 8 16 24 16 Z".to_string(),
-                            ),
-                            trim_start: 0.0,
-                            trim_end: 1.0,
-                            trim_offset: 0.0,
-                            fill_rule: FillRule::NonZero,
-                        }),
-                    )
-                    .with_frame(Frame::rect(base_x, base_y, 220.0, 176.0))
-                    .with_timing(0.0, scene_dur);
-                    n.style.fills = vec![Bindable::Static(Paint::solid("#E4E4E7"))];
-                    n
-                }
-                "shield" => {
-                    let mut n = Node::new(
-                        name.unwrap_or(&format!("Shield {idx}")),
-                        Content::Shape(ShapeGeometry::Path {
-                            d: Bindable::Static(
-                                "M 90 12 L 158 38 L 158 88 C 158 130 126 156 90 172 C 54 156 22 130 22 88 L 22 38 Z".to_string(),
-                            ),
-                            trim_start: 0.0,
-                            trim_end: 1.0,
-                            trim_offset: 0.0,
-                            fill_rule: FillRule::NonZero,
-                        }),
-                    )
-                    .with_frame(Frame::rect(base_x, base_y, 180.0, 180.0))
-                    .with_timing(0.0, scene_dur);
-                    n.style.fills = vec![Bindable::Static(Paint::solid("#E4E4E7"))];
-                    n
-                }
-                "plus" => {
-                    let mut n = Node::new(
-                        name.unwrap_or(&format!("Plus {idx}")),
-                        Content::Shape(ShapeGeometry::Path {
-                            d: Bindable::Static(
-                                "M 70 16 L 110 16 L 110 70 L 164 70 L 164 110 L 110 110 L 110 164 L 70 164 L 70 110 L 16 110 L 16 70 L 70 70 Z".to_string(),
-                            ),
-                            trim_start: 0.0,
-                            trim_end: 1.0,
-                            trim_offset: 0.0,
-                            fill_rule: FillRule::NonZero,
-                        }),
-                    )
-                    .with_frame(Frame::rect(base_x, base_y, 180.0, 180.0))
-                    .with_timing(0.0, scene_dur);
-                    n.style.fills = vec![Bindable::Static(Paint::solid("#E4E4E7"))];
-                    n
-                }
-                "bookmark" => {
-                    let mut n = Node::new(
-                        name.unwrap_or(&format!("Bookmark {idx}")),
-                        Content::Shape(ShapeGeometry::Path {
-                            d: Bindable::Static(
-                                "M 34 14 L 146 14 Q 158 14 158 26 L 158 168 L 90 128 L 22 168 L 22 26 Q 22 14 34 14 Z".to_string(),
-                            ),
-                            trim_start: 0.0,
-                            trim_end: 1.0,
-                            trim_offset: 0.0,
-                            fill_rule: FillRule::NonZero,
-                        }),
-                    )
-                    .with_frame(Frame::rect(base_x, base_y, 180.0, 180.0))
-                    .with_timing(0.0, scene_dur);
-                    n.style.fills = vec![Bindable::Static(Paint::solid("#E4E4E7"))];
+                other if self.catalog.get_element(other).is_some() => {
+                    let desc = self.catalog.get_element(other).unwrap();
+                    let label = name.unwrap_or(&desc.label);
+                    let dw = desc.width.max(1) as f32;
+                    let dh = desc.height.max(1) as f32;
+                    let target_w = (sw * 0.24).clamp(120.0, 420.0);
+                    let fit = target_w / dw;
+                    let dur = desc.duration.or(scene_dur);
+                    let mut n = Node::new(format!("{label} {idx}").trim().to_string(), Content::Empty)
+                        .with_frame(Frame::rect(base_x, base_y, dw, dh))
+                        .with_timing(0.0, dur);
+                    n.transform.scale = rona_core::Vec2::new(fit, fit);
+                    if let Some(el_scene) = desc.scene.as_ref() {
+                        n.children = el_scene.root.children.clone();
+                    }
                     n
                 }
                 "text" => {

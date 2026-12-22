@@ -438,6 +438,33 @@ export interface StudioState {
   audio_effects?: EffectDescriptor[];
   transitions?: EffectDescriptor[];
   animations?: AnimationPresetDescriptor[];
+  shapes?: ShapeDescriptor[];
+  elements?: ElementDescriptor[];
+}
+
+export interface ElementDescriptor {
+  id: string;
+  label: string;
+  category?: string;
+  description?: string;
+  width?: number;
+  height?: number;
+  duration?: number | null;
+}
+
+export interface ShapeDescriptor {
+  id: string;
+  label: string;
+  category?: string;
+  meta?: string;
+  width?: number;
+  height?: number;
+  fill_hex?: string;
+  corners?: number;
+  stroke_width?: number;
+  stroke_hex?: string;
+  geometry: Record<string, unknown>;
+  preview_svg?: string | null;
 }
 
 export type VideoExportFormat = "mp4" | "mov" | "webm" | "gif";

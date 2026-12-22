@@ -1,0 +1,15 @@
+{
+  "id": "base:shape/star_4",
+  "label": "Sparkle 4",
+  "category": "Poligon",
+  "meta": "Poligon · 4 sudut",
+  "width": 180.0,
+  "height": 180.0,
+  "geometry": {
+    "shape": "polygon",
+    "sides": 4,
+    "inner_radius": 28.8,
+    "corner_rounding": 0.04
+  },
+  "preview_svg": "<polygon points=\"16,3.5 19.2,10.8 26.5,14 19.2,17.2 16,24.5 12.8,17.2 5.5,14 12.8,10.8\" fill=\"currentColor\" />"
+}

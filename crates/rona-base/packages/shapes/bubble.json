@@ -1,0 +1,13 @@
+{
+  "id": "base:shape/bubble",
+  "label": "Balon Bicara",
+  "category": "Simbol",
+  "meta": "Simbol · Callout",
+  "width": 204.0,
+  "height": 144.0,
+  "geometry": {
+    "shape": "path",
+    "d": "M -86 -72 L 86 -72 Q 102 -72 102 -56 L 102 24 Q 102 40 86 40 L -34 40 L -70 72 L -64 40 L -86 40 Q -102 40 -102 24 L -102 -56 Q -102 -72 -86 -72 Z"
+  },
+  "preview_svg": "<path d=\"M7.5 5h17A2.5 2.5 0 0 1 27 7.5v9a2.5 2.5 0 0 1-2.5 2.5H13l-4.5 4.2.7-4.2H7.5A2.5 2.5 0 0 1 5 16.5v-9A2.5 2.5 0 0 1 7.5 5z\" fill=\"currentColor\" />"
+}

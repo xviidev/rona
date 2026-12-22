@@ -1,0 +1,13 @@
+{
+  "id": "base:shape/heart",
+  "label": "Hati",
+  "category": "Simbol",
+  "meta": "Simbol · Vektor",
+  "width": 148.0,
+  "height": 148.0,
+  "geometry": {
+    "shape": "path",
+    "d": "M 0 74 C 0 74 -74 24 -74 -30 C -74 -56 -53 -74 -30 -74 C -16 -74 -5 -66 0 -54 C 5 -66 16 -74 30 -74 C 53 -74 74 -56 74 -30 C 74 24 0 74 0 74 Z"
+  },
+  "preview_svg": "<path d=\"M16 23.5S6.5 17.6 6.5 11.2c0-3 2.3-5.2 5-5.2 1.7 0 3.2.9 4.5 2.4C17.3 6.9 18.8 6 20.5 6c2.7 0 5 2.2 5 5.2 0 6.4-9.5 12.3-9.5 12.3z\" fill=\"currentColor\" />"
+}

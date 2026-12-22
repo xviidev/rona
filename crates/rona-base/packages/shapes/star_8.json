@@ -1,0 +1,15 @@
+{
+  "id": "base:shape/star_8",
+  "label": "Starburst",
+  "category": "Poligon",
+  "meta": "Poligon · 8 sudut",
+  "width": 180.0,
+  "height": 180.0,
+  "geometry": {
+    "shape": "polygon",
+    "sides": 8,
+    "inner_radius": 61.2,
+    "corner_rounding": 0.02
+  },
+  "preview_svg": "<polygon points=\"16,3.5 18.8,6.9 23.4,6.2 23.1,10.7 26.5,14 23.1,17.3 23.4,21.8 18.8,21.1 16,24.5 13.2,21.1 8.6,21.8 8.9,17.3 5.5,14 8.9,10.7 8.6,6.2 13.2,6.9\" fill=\"currentColor\" />"
+}

@@ -1,0 +1,13 @@
+{
+  "id": "base:shape/bookmark",
+  "label": "Bookmark",
+  "category": "Simbol",
+  "meta": "Simbol · Pita",
+  "width": 136.0,
+  "height": 154.0,
+  "geometry": {
+    "shape": "path",
+    "d": "M -56 -77 L 56 -77 Q 68 -77 68 -65 L 68 77 L 0 37 L -68 77 L -68 -65 Q -68 -77 -56 -77 Z"
+  },
+  "preview_svg": "<path d=\"M9.5 4.5h13a1.5 1.5 0 0 1 1.5 1.5v17.5l-8-4.7-8 4.7V6a1.5 1.5 0 0 1 1.5-1.5z\" fill=\"currentColor\" />"
+}

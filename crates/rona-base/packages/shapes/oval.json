@@ -1,0 +1,12 @@
+{
+  "id": "base:shape/oval",
+  "label": "Oval",
+  "category": "Dasar",
+  "meta": "Dasar · 240×140",
+  "width": 240.0,
+  "height": 140.0,
+  "geometry": {
+    "shape": "ellipse"
+  },
+  "preview_svg": "<ellipse cx=\"16\" cy=\"14\" rx=\"12\" ry=\"7.5\" fill=\"currentColor\" />"
+}

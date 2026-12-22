@@ -14,7 +14,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::{Animation, Color, EffectSpec, ParamValue, Scene, ShaderSource, TransitionSpec, Vec2};
+use crate::{Animation, Color, EffectSpec, ParamValue, Scene, ShaderSource, ShapeGeometry, TransitionSpec, Vec2};
 
 /// Domain target eksekusi efek.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -488,7 +488,82 @@ pub struct TemplateDescriptor {
 fn default_tpl_category() -> String { "General".into() }
 fn default_tpl_bg() -> String { "#0E131F".into() }
 
-/// Katalog terpusat yang dapat menampung efek, transisi, animasi, dan template
+fn default_shape_width() -> f32 {
+    180.0
+}
+
+fn default_shape_height() -> f32 {
+    180.0
+}
+
+fn default_shape_fill() -> String {
+    "#E4E4E7".to_string()
+}
+
+fn default_shape_stroke() -> String {
+    "#F4F4F5".to_string()
+}
+
+/// Kontrak paket shape vektor (data-driven) — dapat berasal dari paket bawaan (`base:*`),
+/// bundle frontend, maupun sumber online / paket eksternal user (`vendor:*`/`user:*`).
+/// Seluruh koordinat `geometry` (`Path`/`Line`) berpusat di `(0, 0)` agar sejajar 1:1 dengan gizmo.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShapeDescriptor {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub meta: String,
+    #[serde(default = "default_shape_width")]
+    pub width: f32,
+    #[serde(default = "default_shape_height")]
+    pub height: f32,
+    #[serde(default = "default_shape_fill")]
+    pub fill_hex: String,
+    #[serde(default)]
+    pub corners: f32,
+    #[serde(default)]
+    pub stroke_width: f32,
+    #[serde(default = "default_shape_stroke")]
+    pub stroke_hex: String,
+    pub geometry: ShapeGeometry,
+    /// Markup SVG opsional (viewBox `0 0 32 28`) untuk pratinjau kartu di UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_svg: Option<String>,
+}
+
+fn default_element_width() -> u32 {
+    240
+}
+
+fn default_element_height() -> u32 {
+    240
+}
+
+/// Kontrak paket element (mini-scene / logo / badge / lower-third multi-layer, opsional animasi).
+/// Seragam untuk paket bawaan (`base:*`), frontend, maupun sumber online / user (`vendor:*`/`user:*`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ElementDescriptor {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_element_width")]
+    pub width: u32,
+    #[serde(default = "default_element_height")]
+    pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene: Option<Scene>,
+}
+
+/// Katalog terpusat yang dapat menampung efek, transisi, animasi, shape, dan template
 /// baik bawaan (`base:*`), frontend (offline/online), maupun ekstensi user (`vendor:*`).
 #[derive(Debug, Clone, Default)]
 pub struct EffectCatalog {
@@ -496,6 +571,8 @@ pub struct EffectCatalog {
     transitions: HashMap<String, TransitionDescriptor>,
     animations: HashMap<String, AnimationPresetDescriptor>,
     templates: HashMap<String, TemplateDescriptor>,
+    shapes: HashMap<String, ShapeDescriptor>,
+    elements: HashMap<String, ElementDescriptor>,
 }
 
 impl EffectCatalog {
@@ -571,6 +648,48 @@ impl EffectCatalog {
         out
     }
 
+    pub fn register_shape(&mut self, desc: ShapeDescriptor) {
+        self.shapes.insert(desc.id.clone(), desc);
+    }
+
+    pub fn get_shape(&self, id: &str) -> Option<&ShapeDescriptor> {
+        if let Some(found) = self.shapes.get(id) {
+            return Some(found);
+        }
+        let slug = id.strip_prefix("shape:").unwrap_or(id);
+        self.shapes.get(slug).or_else(|| {
+            let prefixed = format!("base:shape/{slug}");
+            self.shapes.get(&prefixed)
+        })
+    }
+
+    pub fn list_shapes(&self) -> Vec<&ShapeDescriptor> {
+        let mut out: Vec<&ShapeDescriptor> = self.shapes.values().collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    pub fn register_element(&mut self, desc: ElementDescriptor) {
+        self.elements.insert(desc.id.clone(), desc);
+    }
+
+    pub fn get_element(&self, id: &str) -> Option<&ElementDescriptor> {
+        if let Some(found) = self.elements.get(id) {
+            return Some(found);
+        }
+        let slug = id.strip_prefix("element:").unwrap_or(id);
+        self.elements.get(slug).or_else(|| {
+            let prefixed = format!("base:element/{slug}");
+            self.elements.get(&prefixed)
+        })
+    }
+
+    pub fn list_elements(&self) -> Vec<&ElementDescriptor> {
+        let mut out: Vec<&ElementDescriptor> = self.elements.values().collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
     pub fn merge(&mut self, other: EffectCatalog) {
         for (_, d) in other.effects {
             self.register_effect(d);
@@ -584,6 +703,12 @@ impl EffectCatalog {
         for (_, d) in other.templates {
             self.register_template(d);
         }
+        for (_, d) in other.shapes {
+            self.register_shape(d);
+        }
+        for (_, d) in other.elements {
+            self.register_element(d);
+        }
     }
 }
 
@@ -594,6 +719,8 @@ pub struct PackageLoadReport {
     pub transitions_loaded: usize,
     pub animations_loaded: usize,
     pub templates_loaded: usize,
+    pub shapes_loaded: usize,
+    pub elements_loaded: usize,
     pub errors: Vec<String>,
 }
 
@@ -690,6 +817,34 @@ pub fn load_packages_from_files(
                 Ok(desc) => {
                     catalog.register_animation(desc);
                     report.animations_loaded += 1;
+                }
+                Err(e) => report.errors.push(format!("{path}: {e}")),
+            }
+        } else if path.starts_with("shapes/") || path.contains("/shapes/") {
+            match serde_json::from_str::<ShapeDescriptor>(content) {
+                Ok(desc) => {
+                    catalog.register_shape(desc);
+                    report.shapes_loaded += 1;
+                }
+                Err(e) => report.errors.push(format!("{path}: {e}")),
+            }
+        } else if (path.starts_with("elements/") || path.contains("/elements/"))
+            && !path.ends_with("/scene.json")
+            && path != "scene.json"
+        {
+            match serde_json::from_str::<ElementDescriptor>(content) {
+                Ok(mut desc) => {
+                    if desc.scene.is_none() {
+                        let scene_rel = desc.scene_file.as_deref().unwrap_or("scene.json");
+                        if let Some(scene_raw) = lookup_relative_shader(&by_path, parent_dir, scene_rel) {
+                            match serde_json::from_str::<Scene>(scene_raw) {
+                                Ok(sc) => desc.scene = Some(sc),
+                                Err(e) => report.errors.push(format!("{path} ({scene_rel}): {e}")),
+                            }
+                        }
+                    }
+                    catalog.register_element(desc);
+                    report.elements_loaded += 1;
                 }
                 Err(e) => report.errors.push(format!("{path}: {e}")),
             }

@@ -1,0 +1,14 @@
+{
+  "id": "base:shape/triangle",
+  "label": "Segitiga",
+  "category": "Poligon",
+  "meta": "Poligon · 3 sisi",
+  "width": 180.0,
+  "height": 180.0,
+  "geometry": {
+    "shape": "polygon",
+    "sides": 3,
+    "corner_rounding": 0.04
+  },
+  "preview_svg": "<polygon points=\"16,4 26,23 6,23\" fill=\"currentColor\" />"
+}

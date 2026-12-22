@@ -1,17 +1,17 @@
 import { useEffect, useRef } from "react";
 import { ronaBridge } from "../../lib/rona-bridge";
 
-const PREVIEW_W = 120;
-const PREVIEW_H = 76;
+const DEFAULT_PREVIEW_W = 120;
+const DEFAULT_PREVIEW_H = 76;
 const HOVER_STEPS = 18;
 const HOVER_CYCLE_MS = 1350;
 
-// Cache global ImageData per (kind, id, quantizedStep) agar hover ulang 0 beban GPU
+// Cache global ImageData per (kind, id, size, quantizedStep) agar hover/scroll ulang 0 beban GPU
 const frameCache = new Map<string, ImageData>();
 const MAX_CACHE_ENTRIES = 600;
 
-function cacheKey(kind: string, id: string, step: number): string {
-  return `${kind}|${id}|${step}`;
+function cacheKey(kind: string, id: string, w: number, h: number, step: number): string {
+  return `${kind}|${id}|${w}x${h}|${step}`;
 }
 
 function putCached(key: string, img: ImageData) {
@@ -23,17 +23,26 @@ function putCached(key: string, img: ImageData) {
 }
 
 export interface GpuPackagePreviewProps {
-  kind: "transition" | "effect" | "animation";
+  kind: "transition" | "effect" | "animation" | "shape" | "element";
   id: string;
   hovered: boolean;
+  width?: number;
+  height?: number;
 }
 
 /**
- * Real GPU Preview untuk paket transisi, efek visual, dan animasi (`base:*` maupun eksternal user).
- * - Diam: render 1 frame di titik tengah (`t = 0.45`) lalu di-cache.
- * - Hover: memutar `t = 0.0 -> 1.0` langsung memakai shader/animasi asli di `rona-render`.
+ * Real GPU Preview terpadu untuk seluruh jenis paket (`transition`, `effect`, `animation`, `shape`)
+ * — baik bawaan (`base:*`), frontend, maupun eksternal/online (`user:*`/`vendor:*`).
+ * - `shape`: render statis 1 frame di GPU (`t = 0.0`) lalu di-cache.
+ * - `transition` / `effect` / `animation`: diam di titik tengah (`t = 0.45`), hover memutar `0 -> 1`.
  */
-export function GpuPackagePreview({ kind, id, hovered }: GpuPackagePreviewProps) {
+export function GpuPackagePreview({
+  kind,
+  id,
+  hovered,
+  width = DEFAULT_PREVIEW_W,
+  height = DEFAULT_PREVIEW_H,
+}: GpuPackagePreviewProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
@@ -47,7 +56,7 @@ export function GpuPackagePreview({ kind, id, hovered }: GpuPackagePreviewProps)
     let raf = 0;
 
     const drawStep = async (step: number) => {
-      const key = cacheKey(kind, id, step);
+      const key = cacheKey(kind, id, width, height, step);
       const hit = frameCache.get(key);
       if (hit) {
         ctx.putImageData(hit, 0, 0);
@@ -61,17 +70,24 @@ export function GpuPackagePreview({ kind, id, hovered }: GpuPackagePreviewProps)
           kind,
           id,
           progress,
-          PREVIEW_W,
-          PREVIEW_H
+          width,
+          height
         );
-        if (cancelled || !rgba || rgba.byteLength !== PREVIEW_W * PREVIEW_H * 4) return;
-        const img = new ImageData(new Uint8ClampedArray(rgba), PREVIEW_W, PREVIEW_H);
+        if (cancelled || !rgba || rgba.byteLength !== width * height * 4) return;
+        const img = new ImageData(new Uint8ClampedArray(rgba), width, height);
         putCached(key, img);
         ctx.putImageData(img, 0, 0);
       } finally {
         inFlight = false;
       }
     };
+
+    if (kind === "shape" || (kind === "element" && !hovered)) {
+      void drawStep(0);
+      return () => {
+        cancelled = true;
+      };
+    }
 
     const idleStep = Math.round(HOVER_STEPS * 0.45);
     if (!hovered) {
@@ -100,14 +116,14 @@ export function GpuPackagePreview({ kind, id, hovered }: GpuPackagePreviewProps)
       cancelled = true;
       cancelAnimationFrame(raf);
     };
-  }, [kind, id, hovered]);
+  }, [kind, id, hovered, width, height]);
 
   return (
     <canvas
       ref={canvasRef}
-      width={PREVIEW_W}
-      height={PREVIEW_H}
-      className="h-full w-full bg-[#0e0e12] object-cover"
+      width={width}
+      height={height}
+      className="h-full w-full bg-[#0e0e11] object-cover"
     />
   );
 }

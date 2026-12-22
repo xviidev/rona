@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 use rona_base::EffectCatalog;
 use rona_core::{
     evaluate_scene_simple, Bindable, Color, Content, CornerSpec, EffectSpec, Frame, MediaFit,
-    Node, Paint, Scene, ShapeGeometry, TransitionSpec, Vec2,
+    Node, Paint, Scene, ShapeGeometry, StrokeSpec, TransitionSpec, Vec2,
 };
 use rona_render::{AssetStore, RenderContext, SceneTransitionProvider};
 
@@ -135,6 +135,75 @@ pub fn render_package_preview_rgba(
             scene.root.children.push(bg);
             scene.root.children.push(card);
             eval_time = (t * dur).min(dur - 0.001).max(0.0);
+        }
+        "shape" => {
+            let mut bg = Node::new("Bg", Content::Shape(ShapeGeometry::Rect))
+                .with_frame(Frame::rect(0.0, 0.0, wf, hf))
+                .with_timing(0.0, Some(1.0));
+            bg.style.fills = vec![Paint::solid(Color::hex("#0E0E11")).into()];
+            scene.root.children.push(bg);
+
+            if let Some(desc) = catalog.get_shape(id) {
+                let dw = desc.width.max(1.0);
+                let dh = desc.height.max(1.0);
+                let pad_scale = 0.62_f32;
+                let fit = ((wf * pad_scale) / dw).min((hf * pad_scale) / dh);
+                let sx = (wf - dw) * 0.5;
+                let sy = (hf - dh) * 0.5;
+
+                let mut shape_node = Node::new("Shape", Content::Shape(desc.geometry.clone()))
+                    .with_frame(Frame::rect(sx, sy, dw, dh))
+                    .with_timing(0.0, Some(1.0));
+                shape_node.transform.scale = Vec2::new(fit, fit);
+
+                if !desc.fill_hex.is_empty() {
+                    shape_node.style.fills =
+                        vec![Bindable::Static(Paint::solid(Color::hex(desc.fill_hex.as_str())))];
+                }
+                if desc.corners > 0.0 {
+                    shape_node.style.corners = CornerSpec::all(desc.corners);
+                }
+                if desc.stroke_width > 0.0 && !desc.stroke_hex.is_empty() {
+                    shape_node.style.strokes = vec![StrokeSpec {
+                        paint: Bindable::Static(Paint::solid(Color::hex(desc.stroke_hex.as_str()))),
+                        width: (desc.stroke_width / fit.max(0.1)).max(desc.stroke_width),
+                        ..StrokeSpec::default()
+                    }];
+                }
+                scene.root.children.push(shape_node);
+            }
+            eval_time = 0.0;
+        }
+        "element" => {
+            let mut bg = Node::new("Bg", Content::Shape(ShapeGeometry::Rect))
+                .with_frame(Frame::rect(0.0, 0.0, wf, hf))
+                .with_timing(0.0, Some(2.0));
+            bg.style.fills = vec![Paint::solid(Color::hex("#0E0E11")).into()];
+            scene.root.children.push(bg);
+
+            let mut target_eval = 0.0_f64;
+            if let Some(desc) = catalog.get_element(id) {
+                if let Some(el_scene) = desc.scene.as_ref() {
+                    let dw = desc.width.max(1) as f32;
+                    let dh = desc.height.max(1) as f32;
+                    let pad_scale = 0.78_f32;
+                    let fit = ((wf * pad_scale) / dw).min((hf * pad_scale) / dh);
+                    let sx = (wf - dw) * 0.5;
+                    let sy = (hf - dh) * 0.5;
+
+                    let mut wrapper = Node::new("Element", Content::Empty)
+                        .with_frame(Frame::rect(sx, sy, dw, dh))
+                        .with_timing(0.0, Some(2.0));
+                    wrapper.transform.scale = Vec2::new(fit, fit);
+                    wrapper.children = el_scene.root.children.clone();
+                    scene.root.children.push(wrapper);
+
+                    if let Some(dur) = desc.duration.filter(|d| *d > 0.05) {
+                        target_eval = (t * dur).min(dur - 0.001).max(0.0);
+                    }
+                }
+            }
+            eval_time = target_eval;
         }
         _ => {
             eval_time = 0.0;

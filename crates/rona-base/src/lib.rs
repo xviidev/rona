@@ -5,7 +5,7 @@ pub mod packages;
 pub mod presets;
 
 pub use rona_core::{
-    AnimationPhase, AnimationPresetDescriptor, AudioDspNodeSpec, EffectCatalog, EffectDescriptor,
+    AnimationPhase, AnimationPresetDescriptor, ElementDescriptor, ShapeDescriptor, AudioDspNodeSpec, EffectCatalog, EffectDescriptor,
     EffectDomain, ParamSchema, PassInput, PassSampler, PassTargetFormat, ShaderPassSpec,
     TemplateDescriptor, TransitionDescriptor,
 };

@@ -1,0 +1,9 @@
+{
+  "id": "base:element/evetry_logo",
+  "label": "Logo Evetry",
+  "category": "Brand",
+  "description": "Wordmark vektor resmi Evetry (diport dari rona-files v0).",
+  "width": 112,
+  "height": 24,
+  "scene_file": "scene.json"
+}
