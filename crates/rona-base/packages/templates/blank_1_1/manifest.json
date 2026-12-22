@@ -1,0 +1,11 @@
+{
+  "id": "base:blank_1_1",
+  "label": "Blank Square 1:1",
+  "category": "Blank",
+  "description": "1080x1080 \u2014 Social Post & Feed",
+  "bg_hex": "#0E131F",
+  "width": 1080,
+  "height": 1080,
+  "duration": 6.0,
+  "scene_file": "scene.json"
+}

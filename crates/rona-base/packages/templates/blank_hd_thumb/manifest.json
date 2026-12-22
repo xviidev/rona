@@ -1,0 +1,11 @@
+{
+  "id": "base:blank_hd_thumb",
+  "label": "Blank HD 1280x720",
+  "category": "Blank",
+  "description": "1280x720 \u2014 Thumbnail & Banner",
+  "bg_hex": "#0E131F",
+  "width": 1280,
+  "height": 720,
+  "duration": 5.0,
+  "scene_file": "scene.json"
+}

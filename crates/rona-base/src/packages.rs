@@ -5,8 +5,8 @@ pub use rona_core::{load_packages_from_dir, load_packages_from_files, PackageLoa
 
 use rona_core::EffectCatalog;
 
-/// Memuat seluruh paket bawaan (`base:*`) — visual effects, audio DSP, transitions, & animations —
-/// dari folder `crates/rona-base/packages/` menggunakan parser JSON+WGSL milik `rona-core`.
+/// Memuat seluruh paket bawaan (`base:*`) — visual effects, audio DSP, transitions, animations,
+/// serta blank canvas templates — dari folder `crates/rona-base/packages/`.
 pub fn load_builtin_packages(catalog: &mut EffectCatalog) {
     let builtin_files: &[(&str, &str)] = &[
         ("animations/blur_in.json", include_str!("../packages/animations/blur_in.json")),
@@ -65,6 +65,16 @@ pub fn load_builtin_packages(catalog: &mut EffectCatalog) {
         ("effects/visual/sharpen/shader.wgsl", include_str!("../packages/effects/visual/sharpen/shader.wgsl")),
         ("effects/visual/vignette/manifest.json", include_str!("../packages/effects/visual/vignette/manifest.json")),
         ("effects/visual/vignette/shader.wgsl", include_str!("../packages/effects/visual/vignette/shader.wgsl")),
+        ("templates/blank_16_9/manifest.json", include_str!("../packages/templates/blank_16_9/manifest.json")),
+        ("templates/blank_16_9/scene.json", include_str!("../packages/templates/blank_16_9/scene.json")),
+        ("templates/blank_1_1/manifest.json", include_str!("../packages/templates/blank_1_1/manifest.json")),
+        ("templates/blank_1_1/scene.json", include_str!("../packages/templates/blank_1_1/scene.json")),
+        ("templates/blank_4_5/manifest.json", include_str!("../packages/templates/blank_4_5/manifest.json")),
+        ("templates/blank_4_5/scene.json", include_str!("../packages/templates/blank_4_5/scene.json")),
+        ("templates/blank_9_16/manifest.json", include_str!("../packages/templates/blank_9_16/manifest.json")),
+        ("templates/blank_9_16/scene.json", include_str!("../packages/templates/blank_9_16/scene.json")),
+        ("templates/blank_hd_thumb/manifest.json", include_str!("../packages/templates/blank_hd_thumb/manifest.json")),
+        ("templates/blank_hd_thumb/scene.json", include_str!("../packages/templates/blank_hd_thumb/scene.json")),
         ("transitions/crossfade/manifest.json", include_str!("../packages/transitions/crossfade/manifest.json")),
         ("transitions/crossfade/shader.wgsl", include_str!("../packages/transitions/crossfade/shader.wgsl")),
         ("transitions/dip_black/manifest.json", include_str!("../packages/transitions/dip_black/manifest.json")),
@@ -89,5 +99,9 @@ pub fn load_builtin_packages(catalog: &mut EffectCatalog) {
         .map(|(p, c)| ((*p).to_string(), (*c).to_string()))
         .collect();
     let report = load_packages_from_files(&owned, catalog);
-    debug_assert!(report.errors.is_empty(), "Builtin package load errors: {:?}", report.errors);
+    debug_assert!(
+        report.errors.is_empty(),
+        "Error memuat rona-base/packages: {:?}",
+        report.errors
+    );
 }

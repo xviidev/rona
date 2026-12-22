@@ -1,0 +1,11 @@
+{
+  "id": "base:blank_9_16",
+  "label": "Blank Vertical 9:16",
+  "category": "Blank",
+  "description": "1080x1920 \u2014 Reels, TikTok, Shorts",
+  "bg_hex": "#0E131F",
+  "width": 1080,
+  "height": 1920,
+  "duration": 8.0,
+  "scene_file": "scene.json"
+}

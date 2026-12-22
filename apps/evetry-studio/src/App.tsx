@@ -1,3 +1,4 @@
+import { collectOfflineBuiltinPackages } from "./packages/loader";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import {
@@ -534,7 +535,13 @@ export default function App() {
       setStatus("Preview Mode (Tauri IPC belum terhubung)");
       return;
     }
-    void runAction("Ready", () => ronaBridge.getState());
+    void runAction("Ready", async () => {
+      const offlinePackages = collectOfflineBuiltinPackages();
+      if (offlinePackages.length > 0) {
+        return ronaBridge.registerPackageFiles(offlinePackages);
+      }
+      return ronaBridge.getState();
+    });
     void ronaBridge.getSettings().then((s) => {
       if (s?.keymap) {
         setSettings({

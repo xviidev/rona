@@ -151,14 +151,17 @@ impl StudioCore {
     }
 
     pub fn apply_template(&mut self, template_id: &str) -> Result<(), String> {
-        if let Some(tpl) = self.catalog.get_template(template_id).cloned() {
-            if let Some(scene) = tpl.scene {
-                self.replace_scene(scene, &tpl.bg_hex, true);
-                return Ok(());
-            }
-        }
-        let (scene, bg) = build_template_scene(template_id)?;
-        self.replace_scene(scene, &bg, true);
+        let found = self
+            .catalog
+            .get_template(template_id)
+            .or_else(|| self.catalog.get_template(&format!("base:{template_id}")))
+            .or_else(|| self.catalog.get_template(&format!("evetry:{template_id}")))
+            .cloned();
+        let tpl = found.ok_or_else(|| format!("Template '{template_id}' tidak ditemukan"))?;
+        let scene = tpl
+            .scene
+            .ok_or_else(|| format!("Template '{template_id}' tidak memiliki definisi scene"))?;
+        self.replace_scene(scene, &tpl.bg_hex, true);
         Ok(())
     }
 
@@ -386,24 +389,30 @@ impl StudioCore {
 
         let media_count = meta.media.len();
 
-        let mut all_tpls: Vec<Value> = list_templates()
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        for pkg_tpl in self.catalog.list_templates() {
-            let w = pkg_tpl.width.or_else(|| pkg_tpl.scene.as_ref().map(|sc| sc.width)).unwrap_or(1080);
-            let h = pkg_tpl.height.or_else(|| pkg_tpl.scene.as_ref().map(|sc| sc.height)).unwrap_or(1920);
-            all_tpls.push(json!({
-                "id": pkg_tpl.id,
-                "name": pkg_tpl.label,
-                "category": pkg_tpl.category,
-                "description": pkg_tpl.description,
-                "mode": pkg_tpl.mode,
-                "width": w,
-                "height": h,
-                "thumbnail": pkg_tpl.thumbnail,
-            }));
-        }
+        let all_tpls: Vec<Value> = self
+            .catalog
+            .list_templates()
+            .into_iter()
+            .map(|pkg_tpl| {
+                let w = pkg_tpl.width.or_else(|| pkg_tpl.scene.as_ref().map(|sc| sc.width)).unwrap_or(1920);
+                let h = pkg_tpl.height.or_else(|| pkg_tpl.scene.as_ref().map(|sc| sc.height)).unwrap_or(1080);
+                let dur = pkg_tpl
+                    .duration
+                    .or_else(|| pkg_tpl.scene.as_ref().and_then(|sc| sc.root.timing.duration))
+                    .unwrap_or(6.0);
+                json!({
+                    "id": pkg_tpl.id,
+                    "name": pkg_tpl.label,
+                    "category": pkg_tpl.category,
+                    "description": pkg_tpl.description,
+                    "mode": pkg_tpl.mode,
+                    "width": w,
+                    "height": h,
+                    "duration": dur,
+                    "thumbnail": pkg_tpl.thumbnail,
+                })
+            })
+            .collect();
         json!({
             "scene": {
                 "name": self.session.scene.root.name,
@@ -613,7 +622,7 @@ impl StudioCore {
                         .map(|_| self.snapshot_with_meta(meta)),
                 )
             }
-            "register_package_files" => {
+            "register_package_files" | "load_packages" => {
                 let files: Vec<(String, String)> = args
                     .get("files")
                     .and_then(Value::as_array)
@@ -803,23 +812,6 @@ impl StudioCore {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 Some(self.apply_template(tid).map(|()| self.snapshot_with_meta(meta)))
-            }
-            "load_packages" => {
-                let files: Vec<(String, String)> = args
-                    .get("files")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|item| {
-                                let p = item.get("path").and_then(Value::as_str)?;
-                                let c = item.get("content").and_then(Value::as_str)?;
-                                Some((p.to_string(), c.to_string()))
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let _report = self.register_package_files(files);
-                Some(Ok(self.snapshot_with_meta(meta)))
             }
             "reset_demo_scene" => {
                 self.reset_demo();

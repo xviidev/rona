@@ -1,0 +1,205 @@
+{
+  "width": 1280,
+  "height": 720,
+  "fps": 30,
+  "root": {
+    "id": "be40638f-9efa-4574-84cd-5d3f3a006923",
+    "name": "Lower Third",
+    "visible": true,
+    "timing": {
+      "duration": 5.0
+    },
+    "frame": {
+      "width": {
+        "value": {
+          "px": 1280.0
+        }
+      },
+      "height": {
+        "value": {
+          "px": 720.0
+        }
+      }
+    },
+    "style": {
+      "opacity": 1.0,
+      "blend_mode": "normal",
+      "clip_content": true
+    },
+    "content": {
+      "type": "empty"
+    },
+    "children": [
+      {
+        "id": "0071e74c-d234-4d06-9e0f-1446ec10b800",
+        "name": "Lower Third Bar",
+        "visible": true,
+        "timing": {
+          "start": 0.2,
+          "duration": 4.6
+        },
+        "frame": {
+          "x": {
+            "px": 72.0
+          },
+          "y": {
+            "px": 540.0
+          },
+          "width": {
+            "value": {
+              "px": 560.0
+            }
+          },
+          "height": {
+            "value": {
+              "px": 108.0
+            }
+          }
+        },
+        "style": {
+          "opacity": 1.0,
+          "blend_mode": "normal",
+          "fills": [
+            {
+              "kind": "solid",
+              "value": "#2563EB"
+            }
+          ],
+          "corners": {
+            "radius": [
+              18.0,
+              18.0,
+              18.0,
+              18.0
+            ]
+          }
+        },
+        "anim": {
+          "tracks": {
+            "frame.x": {
+              "keyframes": [
+                {
+                  "time": 0.0,
+                  "value": -108.0,
+                  "easing": {
+                    "cubic_bezier": [
+                      0.33,
+                      1.0,
+                      0.68,
+                      1.0
+                    ]
+                  }
+                },
+                {
+                  "time": 0.45,
+                  "value": 72.0,
+                  "easing": "linear"
+                }
+              ]
+            },
+            "frame.y": {
+              "keyframes": [
+                {
+                  "time": 0.0,
+                  "value": 540.0,
+                  "easing": {
+                    "cubic_bezier": [
+                      0.33,
+                      1.0,
+                      0.68,
+                      1.0
+                    ]
+                  }
+                },
+                {
+                  "time": 0.45,
+                  "value": 540.0,
+                  "easing": "linear"
+                }
+              ]
+            },
+            "style.opacity": {
+              "keyframes": [
+                {
+                  "time": 0.0,
+                  "value": 0.0,
+                  "easing": {
+                    "cubic_bezier": [
+                      0.0,
+                      0.0,
+                      0.58,
+                      1.0
+                    ]
+                  }
+                },
+                {
+                  "time": 0.225,
+                  "value": 1.0,
+                  "easing": "linear"
+                }
+              ]
+            }
+          }
+        },
+        "content": {
+          "type": "shape",
+          "shape": "rect"
+        }
+      },
+      {
+        "id": "e7c716ff-e447-477c-a60d-a4d912778d22",
+        "name": "Speaker Name",
+        "visible": true,
+        "timing": {
+          "start": 0.3,
+          "duration": 4.5
+        },
+        "frame": {
+          "x": {
+            "px": 104.0
+          },
+          "y": {
+            "px": 548.0
+          },
+          "width": {
+            "value": {
+              "px": 500.0
+            }
+          },
+          "height": {
+            "value": {
+              "px": 92.0
+            }
+          }
+        },
+        "style": {
+          "opacity": 1.0,
+          "blend_mode": "normal",
+          "fills": [
+            {
+              "kind": "solid",
+              "value": "#FFFFFF"
+            }
+          ]
+        },
+        "content": {
+          "type": "text",
+          "spans": [
+            {
+              "text": "Nama Pembicara"
+            }
+          ],
+          "font_family": "sans-serif",
+          "font_size": 38.0,
+          "font_weight": 700,
+          "align": "left",
+          "vertical_align": "middle",
+          "line_height": 1.2,
+          "letter_spacing": 0.0,
+          "overflow": "wrap",
+          "text_transform": "none"
+        }
+      }
+    ]
+  }
+}

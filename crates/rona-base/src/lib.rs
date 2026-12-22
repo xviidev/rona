@@ -70,6 +70,18 @@ mod tests {
     }
 
     #[test]
+    fn default_catalog_loads_only_blank_canvas_templates() {
+        let cat = default_catalog();
+        let tpls = cat.list_templates();
+        assert_eq!(tpls.len(), 5, "expected 5 blank canvas templates in rona-base");
+        for tpl in tpls {
+            assert!(tpl.id.starts_with("base:blank_"), "unexpected template id: {}", tpl.id);
+            let scene = tpl.scene.as_ref().expect("blank template must have scene");
+            assert!(scene.root.children.is_empty(), "base template {} must be blank", tpl.id);
+        }
+    }
+
+    #[test]
     fn base_presets_generate_standard_core_tracks() {
         let mut scene = Scene::new("PresetTest", 1080, 1920, 30);
         let mut node = Node::new("Card", Content::Shape(ShapeGeometry::Rect))

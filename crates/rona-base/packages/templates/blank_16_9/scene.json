@@ -1,0 +1,36 @@
+{
+  "width": 1920,
+  "height": 1080,
+  "fps": 30,
+  "root": {
+    "id": "00000000-0000-4000-8000-000000001001",
+    "name": "Root",
+    "visible": true,
+    "timing": {
+      "duration": 6.0,
+      "start": 0.0
+    },
+    "frame": {
+      "width": {
+        "value": {
+          "px": 1280.0
+        }
+      },
+      "height": {
+        "value": {
+          "px": 720.0
+        }
+      }
+    },
+    "style": {
+      "opacity": 1.0,
+      "blend_mode": "normal",
+      "clip_content": true
+    },
+    "content": {
+      "type": "empty"
+    },
+    "children": []
+  },
+  "name": "Blank Landscape 16:9"
+}

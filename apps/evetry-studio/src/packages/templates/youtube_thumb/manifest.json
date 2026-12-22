@@ -1,0 +1,11 @@
+{
+  "bg_hex": "#090D16",
+  "category": "Social",
+  "duration": 6.0,
+  "height": 720,
+  "id": "evetry:youtube_thumb",
+  "label": "YouTube Thumbnail",
+  "mode": "forma",
+  "scene_file": "scene.json",
+  "width": 1280
+}

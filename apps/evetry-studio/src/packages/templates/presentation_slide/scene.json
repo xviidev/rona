@@ -1,0 +1,136 @@
+{
+  "width": 1920,
+  "height": 1080,
+  "fps": 30,
+  "root": {
+    "id": "3504bdf0-fb14-4523-bc10-bed9fd05dbd6",
+    "name": "Pitch Deck Slide",
+    "visible": true,
+    "timing": {
+      "duration": 6.0
+    },
+    "frame": {
+      "width": {
+        "value": {
+          "px": 1920.0
+        }
+      },
+      "height": {
+        "value": {
+          "px": 1080.0
+        }
+      }
+    },
+    "style": {
+      "opacity": 1.0,
+      "blend_mode": "normal",
+      "clip_content": true
+    },
+    "content": {
+      "type": "empty"
+    },
+    "children": [
+      {
+        "id": "cbc4bb5c-5084-4ce7-94a4-08c00e762b33",
+        "name": "Slide Title",
+        "visible": true,
+        "timing": {
+          "duration": 6.0
+        },
+        "frame": {
+          "x": {
+            "px": 140.0
+          },
+          "y": {
+            "px": 320.0
+          },
+          "width": {
+            "value": {
+              "px": 1400.0
+            }
+          },
+          "height": {
+            "value": {
+              "px": 200.0
+            }
+          }
+        },
+        "style": {
+          "opacity": 1.0,
+          "blend_mode": "normal",
+          "fills": [
+            {
+              "kind": "solid",
+              "value": "#F8FAFC"
+            }
+          ]
+        },
+        "content": {
+          "type": "text",
+          "spans": [
+            {
+              "text": "Rona Studio Presentation"
+            }
+          ],
+          "font_family": "sans-serif",
+          "font_size": 84.0,
+          "font_weight": 800,
+          "align": "left",
+          "vertical_align": "middle",
+          "line_height": 1.2,
+          "letter_spacing": 0.0,
+          "overflow": "wrap",
+          "text_transform": "none"
+        }
+      },
+      {
+        "id": "eb17d586-cf8d-4f0a-b573-f7da8e041ffe",
+        "name": "Accent Bar",
+        "visible": true,
+        "timing": {
+          "duration": 6.0
+        },
+        "frame": {
+          "x": {
+            "px": 140.0
+          },
+          "y": {
+            "px": 540.0
+          },
+          "width": {
+            "value": {
+              "px": 320.0
+            }
+          },
+          "height": {
+            "value": {
+              "px": 12.0
+            }
+          }
+        },
+        "style": {
+          "opacity": 1.0,
+          "blend_mode": "normal",
+          "fills": [
+            {
+              "kind": "solid",
+              "value": "#3B82F6"
+            }
+          ],
+          "corners": {
+            "radius": [
+              6.0,
+              6.0,
+              6.0,
+              6.0
+            ]
+          }
+        },
+        "content": {
+          "type": "shape",
+          "shape": "rect"
+        }
+      }
+    ]
+  }
+}

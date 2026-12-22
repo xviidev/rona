@@ -1,0 +1,11 @@
+{
+  "bg_hex": "#111827",
+  "category": "Social",
+  "duration": 6.0,
+  "height": 1080,
+  "id": "evetry:ig_square_promo",
+  "label": "Instagram Square Promo",
+  "mode": "forma",
+  "scene_file": "scene.json",
+  "width": 1080
+}

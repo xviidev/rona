@@ -266,11 +266,7 @@ function createInitialState(mode: "forma" | "reel"): StudioState {
       cursor: "default",
     },
     recent_projects: [],
-    templates: [
-      { id: "web_social_post", name: "Social Square", category: "Design", width: 1080, height: 1080, duration: 5 },
-      { id: "web_reel_vertical", name: "Vertical Reel 9:16", category: "Video", width: 1080, height: 1920, duration: 8 },
-      { id: "web_yt_thumb", name: "YouTube Thumbnail", category: "Design", width: 1280, height: 720, duration: 5 },
-    ],
+    templates: [],
     brand_kit: { brand_name: "Evetry", colors: ["#FAFAFA", "#141418", "#3B82F6", "#10B981"], font_family: "Inter" },
   };
   fitCameraToScene(st, 48);

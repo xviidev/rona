@@ -1,0 +1,244 @@
+{
+  "width": 1280,
+  "height": 720,
+  "fps": 30,
+  "root": {
+    "id": "954b1f87-e438-457f-be93-050e9e3b7a45",
+    "name": "YouTube Thumbnail",
+    "visible": true,
+    "timing": {
+      "duration": 6.0
+    },
+    "frame": {
+      "width": {
+        "value": {
+          "px": 1280.0
+        }
+      },
+      "height": {
+        "value": {
+          "px": 720.0
+        }
+      }
+    },
+    "style": {
+      "opacity": 1.0,
+      "blend_mode": "normal",
+      "clip_content": true
+    },
+    "content": {
+      "type": "empty"
+    },
+    "children": [
+      {
+        "id": "32386ce4-bdb7-4bc3-829b-6eb96af71c8c",
+        "name": "Accent Panel",
+        "visible": true,
+        "timing": {
+          "duration": 6.0
+        },
+        "frame": {
+          "x": {
+            "px": 64.0
+          },
+          "y": {
+            "px": 64.0
+          },
+          "width": {
+            "value": {
+              "px": 560.0
+            }
+          },
+          "height": {
+            "value": {
+              "px": 592.0
+            }
+          }
+        },
+        "style": {
+          "opacity": 1.0,
+          "blend_mode": "normal",
+          "fills": [
+            {
+              "kind": "solid",
+              "value": "#2563EB"
+            }
+          ],
+          "corners": {
+            "radius": [
+              32.0,
+              32.0,
+              32.0,
+              32.0
+            ]
+          }
+        },
+        "anim": {
+          "tracks": {
+            "style.opacity": {
+              "keyframes": [
+                {
+                  "time": 0.0,
+                  "value": 0.0,
+                  "easing": {
+                    "cubic_bezier": [
+                      0.0,
+                      0.0,
+                      0.58,
+                      1.0
+                    ]
+                  }
+                },
+                {
+                  "time": 0.36,
+                  "value": 1.0,
+                  "easing": "linear"
+                }
+              ]
+            },
+            "transform.scale.x": {
+              "keyframes": [
+                {
+                  "time": 0.0,
+                  "value": 0.6,
+                  "easing": {
+                    "cubic_bezier": [
+                      0.34,
+                      1.56,
+                      0.64,
+                      1.0
+                    ]
+                  }
+                },
+                {
+                  "time": 0.6,
+                  "value": 1.0,
+                  "easing": "linear"
+                }
+              ]
+            },
+            "transform.scale.y": {
+              "keyframes": [
+                {
+                  "time": 0.0,
+                  "value": 0.6,
+                  "easing": {
+                    "cubic_bezier": [
+                      0.34,
+                      1.56,
+                      0.64,
+                      1.0
+                    ]
+                  }
+                },
+                {
+                  "time": 0.6,
+                  "value": 1.0,
+                  "easing": "linear"
+                }
+              ]
+            }
+          }
+        },
+        "content": {
+          "type": "shape",
+          "shape": "rect"
+        }
+      },
+      {
+        "id": "a043a6df-54c6-4473-8a51-c07669cf83f0",
+        "name": "Main Title",
+        "visible": true,
+        "timing": {
+          "start": 0.15,
+          "duration": 5.85
+        },
+        "frame": {
+          "x": {
+            "px": 112.0
+          },
+          "y": {
+            "px": 180.0
+          },
+          "width": {
+            "value": {
+              "px": 480.0
+            }
+          },
+          "height": {
+            "value": {
+              "px": 260.0
+            }
+          }
+        },
+        "style": {
+          "opacity": 1.0,
+          "blend_mode": "normal",
+          "fills": [
+            {
+              "kind": "solid",
+              "value": "#FFFFFF"
+            }
+          ]
+        },
+        "content": {
+          "type": "text",
+          "spans": [
+            {
+              "text": "JUDUL BESAR\nMENARIK"
+            }
+          ],
+          "font_family": "sans-serif",
+          "font_size": 76.0,
+          "font_weight": 800,
+          "align": "left",
+          "vertical_align": "middle",
+          "line_height": 1.2,
+          "letter_spacing": 0.0,
+          "overflow": "wrap",
+          "text_transform": "none"
+        }
+      },
+      {
+        "id": "34823b7c-2e31-4ed9-ac98-0a4ecb967454",
+        "name": "Highlight Orb",
+        "visible": true,
+        "timing": {
+          "duration": 6.0
+        },
+        "frame": {
+          "x": {
+            "px": 720.0
+          },
+          "y": {
+            "px": 160.0
+          },
+          "width": {
+            "value": {
+              "px": 400.0
+            }
+          },
+          "height": {
+            "value": {
+              "px": 400.0
+            }
+          }
+        },
+        "style": {
+          "opacity": 1.0,
+          "blend_mode": "normal",
+          "fills": [
+            {
+              "kind": "solid",
+              "value": "#F43F5E"
+            }
+          ]
+        },
+        "content": {
+          "type": "shape",
+          "shape": "ellipse"
+        }
+      }
+    ]
+  }
+}

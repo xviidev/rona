@@ -1,0 +1,11 @@
+{
+  "id": "base:blank_16_9",
+  "label": "Blank Landscape 16:9",
+  "category": "Blank",
+  "description": "1920x1080 \u2014 Video, YouTube, Presentasi",
+  "bg_hex": "#0E131F",
+  "width": 1920,
+  "height": 1080,
+  "duration": 6.0,
+  "scene_file": "scene.json"
+}

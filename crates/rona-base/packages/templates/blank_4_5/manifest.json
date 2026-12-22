@@ -1,0 +1,11 @@
+{
+  "id": "base:blank_4_5",
+  "label": "Blank Portrait 4:5",
+  "category": "Blank",
+  "description": "1080x1350 \u2014 Social Portrait",
+  "bg_hex": "#0E131F",
+  "width": 1080,
+  "height": 1350,
+  "duration": 6.0,
+  "scene_file": "scene.json"
+}

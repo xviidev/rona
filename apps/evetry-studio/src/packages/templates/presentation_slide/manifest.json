@@ -1,0 +1,11 @@
+{
+  "bg_hex": "#09090B",
+  "category": "Deck",
+  "duration": 6.0,
+  "height": 1080,
+  "id": "evetry:presentation_slide",
+  "label": "Pitch Deck Slide",
+  "mode": "forma",
+  "scene_file": "scene.json",
+  "width": 1920
+}

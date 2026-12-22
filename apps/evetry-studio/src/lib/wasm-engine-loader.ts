@@ -32,6 +32,7 @@ import type {
 } from "./rona-types";
 import { exportWebImage, probeWebMediaWithMediabunny } from "./web-media-backend";
 import { getPreferredWebEditorMode, registerWasmStudioEngine, type WasmStudioEngineAdapter } from "./web-studio-runtime";
+import { collectOfflineBuiltinPackages } from "../packages/loader";
 
 /** Raw wasm-bindgen handle exported by `crates/rona-wasm`. */
 interface RawRonaWasmModule {
@@ -1007,6 +1008,10 @@ export async function mountWebGpuRonaEngine(
     };
 
     registerWasmStudioEngine(adapter);
+    const offlinePackages = collectOfflineBuiltinPackages();
+    if (offlinePackages.length > 0) {
+      await adapter.invoke("register_package_files", { files: offlinePackages }).catch(() => {});
+    }
     return backendInfo;
   } catch (err) {
     console.warn("[Evetry Studio] WebGPU rona-wasm init failed:", err);

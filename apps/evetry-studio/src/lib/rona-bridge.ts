@@ -1,3 +1,4 @@
+import { fetchOnlinePackages } from "../packages/loader";
 import type {
   AppSettings,
   BrandKit,
@@ -298,6 +299,10 @@ export const ronaBridge = {
     isDesktopTauri()
       ? invoke<StudioState>("register_package_files", { files })
       : webStudioRuntime.invokeStudioCommand<StudioState>("register_package_files", { files }),
+  loadOnlinePackages: async (indexUrl: string, signal?: AbortSignal) => {
+    const files = await fetchOnlinePackages(indexUrl, signal);
+    return files.length > 0 ? ronaBridge.registerPackageFiles(files) : ronaBridge.getState();
+  },
   compactChildren: (parentId: string | null = null) =>
     isDesktopTauri()
       ? invoke<StudioState>("compact_children", { parentId })

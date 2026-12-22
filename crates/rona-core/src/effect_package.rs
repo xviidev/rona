@@ -474,6 +474,8 @@ pub struct TemplateDescriptor {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumbnail: Option<String>,
     /// File scene relatif opsional (default: `scene.json` di folder yang sama).
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1,0 +1,277 @@
+{
+  "width": 1080,
+  "height": 1920,
+  "fps": 30,
+  "root": {
+    "id": "97ddacf8-720b-4e1c-aa5c-6a91f701bcda",
+    "name": "Reels Vertical Intro",
+    "visible": true,
+    "timing": {
+      "duration": 8.0
+    },
+    "frame": {
+      "width": {
+        "value": {
+          "px": 1080.0
+        }
+      },
+      "height": {
+        "value": {
+          "px": 1920.0
+        }
+      }
+    },
+    "style": {
+      "opacity": 1.0,
+      "blend_mode": "normal",
+      "clip_content": true
+    },
+    "content": {
+      "type": "empty"
+    },
+    "children": [
+      {
+        "id": "70368280-1945-48f9-b66c-10474bc7af63",
+        "name": "Hero Frame",
+        "visible": true,
+        "timing": {
+          "duration": 8.0
+        },
+        "frame": {
+          "x": {
+            "px": 80.0
+          },
+          "y": {
+            "px": 240.0
+          },
+          "width": {
+            "value": {
+              "px": 920.0
+            }
+          },
+          "height": {
+            "value": {
+              "px": 1440.0
+            }
+          }
+        },
+        "style": {
+          "opacity": 1.0,
+          "blend_mode": "normal",
+          "fills": [
+            {
+              "kind": "solid",
+              "value": "#1E293B"
+            }
+          ],
+          "corners": {
+            "radius": [
+              48.0,
+              48.0,
+              48.0,
+              48.0
+            ]
+          }
+        },
+        "content": {
+          "type": "shape",
+          "shape": "rect"
+        }
+      },
+      {
+        "id": "fd659750-a5c8-4ba3-a9a0-f592ea55fc0a",
+        "name": "Hook Badge",
+        "visible": true,
+        "timing": {
+          "duration": 8.0
+        },
+        "frame": {
+          "x": {
+            "px": 340.0
+          },
+          "y": {
+            "px": 360.0
+          },
+          "width": {
+            "value": {
+              "px": 400.0
+            }
+          },
+          "height": {
+            "value": {
+              "px": 88.0
+            }
+          }
+        },
+        "style": {
+          "opacity": 1.0,
+          "blend_mode": "normal",
+          "fills": [
+            {
+              "kind": "solid",
+              "value": "#F59E0B"
+            }
+          ],
+          "corners": {
+            "radius": [
+              44.0,
+              44.0,
+              44.0,
+              44.0
+            ]
+          }
+        },
+        "anim": {
+          "tracks": {
+            "style.opacity": {
+              "keyframes": [
+                {
+                  "time": 0.0,
+                  "value": 0.0,
+                  "easing": {
+                    "cubic_bezier": [
+                      0.0,
+                      0.0,
+                      0.58,
+                      1.0
+                    ]
+                  }
+                },
+                {
+                  "time": 0.3,
+                  "value": 1.0,
+                  "easing": "linear"
+                }
+              ]
+            },
+            "transform.scale.x": {
+              "keyframes": [
+                {
+                  "time": 0.0,
+                  "value": 0.6,
+                  "easing": {
+                    "cubic_bezier": [
+                      0.34,
+                      1.56,
+                      0.64,
+                      1.0
+                    ]
+                  }
+                },
+                {
+                  "time": 0.5,
+                  "value": 1.0,
+                  "easing": "linear"
+                }
+              ]
+            },
+            "transform.scale.y": {
+              "keyframes": [
+                {
+                  "time": 0.0,
+                  "value": 0.6,
+                  "easing": {
+                    "cubic_bezier": [
+                      0.34,
+                      1.56,
+                      0.64,
+                      1.0
+                    ]
+                  }
+                },
+                {
+                  "time": 0.5,
+                  "value": 1.0,
+                  "easing": "linear"
+                }
+              ]
+            }
+          }
+        },
+        "content": {
+          "type": "shape",
+          "shape": "rect"
+        }
+      },
+      {
+        "id": "5a4a348d-3607-4237-9469-6957af7ad9d3",
+        "name": "Hook Title",
+        "visible": true,
+        "timing": {
+          "start": 0.2,
+          "duration": 7.8
+        },
+        "frame": {
+          "x": {
+            "px": 120.0
+          },
+          "y": {
+            "px": 760.0
+          },
+          "width": {
+            "value": {
+              "px": 840.0
+            }
+          },
+          "height": {
+            "value": {
+              "px": 320.0
+            }
+          }
+        },
+        "style": {
+          "opacity": 1.0,
+          "blend_mode": "normal",
+          "fills": [
+            {
+              "kind": "solid",
+              "value": "#F8FAFC"
+            }
+          ]
+        },
+        "anim": {
+          "tracks": {
+            "style.opacity": {
+              "keyframes": [
+                {
+                  "time": 0.0,
+                  "value": 0.0,
+                  "easing": {
+                    "cubic_bezier": [
+                      0.33,
+                      1.0,
+                      0.68,
+                      1.0
+                    ]
+                  }
+                },
+                {
+                  "time": 0.5,
+                  "value": 1.0,
+                  "easing": "linear"
+                }
+              ]
+            }
+          }
+        },
+        "content": {
+          "type": "text",
+          "spans": [
+            {
+              "text": "HOOK UTAMA\n3 DETIK"
+            }
+          ],
+          "font_family": "sans-serif",
+          "font_size": 88.0,
+          "font_weight": 800,
+          "align": "center",
+          "vertical_align": "middle",
+          "line_height": 1.2,
+          "letter_spacing": 0.0,
+          "overflow": "wrap",
+          "text_transform": "none"
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,136 @@
+{
+  "width": 1080,
+  "height": 1080,
+  "fps": 30,
+  "root": {
+    "id": "8a93de98-d3b4-4ab2-ae2a-d5357209df55",
+    "name": "Instagram Square Promo",
+    "visible": true,
+    "timing": {
+      "duration": 6.0
+    },
+    "frame": {
+      "width": {
+        "value": {
+          "px": 1080.0
+        }
+      },
+      "height": {
+        "value": {
+          "px": 1080.0
+        }
+      }
+    },
+    "style": {
+      "opacity": 1.0,
+      "blend_mode": "normal",
+      "clip_content": true
+    },
+    "content": {
+      "type": "empty"
+    },
+    "children": [
+      {
+        "id": "0addc372-734c-4563-b382-c9e2d0589198",
+        "name": "Promo Card",
+        "visible": true,
+        "timing": {
+          "duration": 6.0
+        },
+        "frame": {
+          "x": {
+            "px": 90.0
+          },
+          "y": {
+            "px": 90.0
+          },
+          "width": {
+            "value": {
+              "px": 900.0
+            }
+          },
+          "height": {
+            "value": {
+              "px": 900.0
+            }
+          }
+        },
+        "style": {
+          "opacity": 1.0,
+          "blend_mode": "normal",
+          "fills": [
+            {
+              "kind": "solid",
+              "value": "#1D4ED8"
+            }
+          ],
+          "corners": {
+            "radius": [
+              42.0,
+              42.0,
+              42.0,
+              42.0
+            ]
+          }
+        },
+        "content": {
+          "type": "shape",
+          "shape": "rect"
+        }
+      },
+      {
+        "id": "a89eb8f2-7228-4a04-bf90-283f8918c110",
+        "name": "Promo Headline",
+        "visible": true,
+        "timing": {
+          "duration": 6.0
+        },
+        "frame": {
+          "x": {
+            "px": 140.0
+          },
+          "y": {
+            "px": 360.0
+          },
+          "width": {
+            "value": {
+              "px": 800.0
+            }
+          },
+          "height": {
+            "value": {
+              "px": 320.0
+            }
+          }
+        },
+        "style": {
+          "opacity": 1.0,
+          "blend_mode": "normal",
+          "fills": [
+            {
+              "kind": "solid",
+              "value": "#FFFFFF"
+            }
+          ]
+        },
+        "content": {
+          "type": "text",
+          "spans": [
+            {
+              "text": "PROMO\nSPESIAL"
+            }
+          ],
+          "font_family": "sans-serif",
+          "font_size": 96.0,
+          "font_weight": 800,
+          "align": "center",
+          "vertical_align": "middle",
+          "line_height": 1.2,
+          "letter_spacing": 0.0,
+          "overflow": "wrap",
+          "text_transform": "none"
+        }
+      }
+    ]
+  }
+}

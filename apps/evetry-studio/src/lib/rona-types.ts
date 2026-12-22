@@ -264,9 +264,12 @@ export interface TemplateEntry {
   id: string;
   name: string;
   category: string;
+  description?: string;
+  mode?: string;
   width: number;
   height: number;
   duration: number;
+  thumbnail?: string | null;
 }
 
 export type KeyChoice = "shift" | "alt" | "ctrl" | "meta";
