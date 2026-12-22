@@ -359,9 +359,21 @@ fn render_items_to_svg_inner(
                 } else {
                     String::new()
                 };
+                let path_center_attr = vello::kurbo::BezPath::from_svg(d)
+                    .ok()
+                    .map(|p| {
+                        let c = p.bounding_box().center();
+                        if c.x.abs() > 1e-3 || c.y.abs() > 1e-3 {
+                            format!(" transform=\"translate({:.3} {:.3})\"", -c.x, -c.y)
+                        } else {
+                            String::new()
+                        }
+                    })
+                    .unwrap_or_default();
                 body_svg.push_str(&format!(
-                    "<g transform=\"{}\" opacity=\"{:.3}\"{}{}><path d=\"{}\" {} fill-rule=\"{}\" {}{}/></g>",
-                    transform, op, filter_attr, blend_attr, xml_escape(d), fill_attr, rule, st_attr, trim_attr
+                    "<g transform=\"{}\" opacity=\"{:.3}\"{}{}>\
+<path{} d=\"{}\" {} fill-rule=\"{}\" {}{}/></g>",
+                    transform, op, filter_attr, blend_attr, path_center_attr, xml_escape(d), fill_attr, rule, st_attr, trim_attr
                 ));
             }
             ResolvedContent::Text(doc) => {

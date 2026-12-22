@@ -7,7 +7,7 @@
   "height": 116.0,
   "geometry": {
     "shape": "path",
-    "d": "M -102 -18 L 18 -18 L 18 -58 L 102 0 L 18 58 L 18 18 L -102 18 Z"
+    "d": "M 0 40 L 120 40 L 120 0 L 204 58 L 120 116 L 120 76 L 0 76 Z"
   },
   "preview_svg": "<path d=\"M4 11.5h12.5V7l11 7-11 7v-4.5H4z\" fill=\"currentColor\" />"
 }

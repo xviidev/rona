@@ -506,7 +506,7 @@ fn default_shape_stroke() -> String {
 
 /// Kontrak paket shape vektor (data-driven) — dapat berasal dari paket bawaan (`base:*`),
 /// bundle frontend, maupun sumber online / paket eksternal user (`vendor:*`/`user:*`).
-/// Seluruh koordinat `geometry` (`Path`/`Line`) berpusat di `(0, 0)` agar sejajar 1:1 dengan gizmo.
+/// Koordinat `geometry` (`Path`) memakai standar SVG `[0..width, 0..height]` (pojok kiri-atas); renderer otomatis memusatkannya 1:1 dengan gizmo.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShapeDescriptor {
     pub id: String,
