@@ -29,7 +29,6 @@ pub fn load_builtin_packages(catalog: &mut EffectCatalog) {
         ("shapes/rounded_rect.json", include_str!("../packages/shapes/rounded_rect.json")),
         ("shapes/ellipse.json", include_str!("../packages/shapes/ellipse.json")),
         ("shapes/oval.json", include_str!("../packages/shapes/oval.json")),
-        ("shapes/line.json", include_str!("../packages/shapes/line.json")),
         ("shapes/triangle.json", include_str!("../packages/shapes/triangle.json")),
         ("elements/caseflip_logo/manifest.json", include_str!("../packages/elements/caseflip_logo/manifest.json")),
         ("elements/caseflip_logo/scene.json", include_str!("../packages/elements/caseflip_logo/scene.json")),
