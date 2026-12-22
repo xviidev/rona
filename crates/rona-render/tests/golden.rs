@@ -100,6 +100,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         shader: None,
         wgsl: Some(custom_wgsl.to_string()),
         passes: Vec::new(),
+        dsp_chain: None,
     });
     assert!(reg.get_effect("vendor:studio/flat_blue").is_some());
 }
@@ -236,6 +237,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         shader: None,
         wgsl: Some(zero_copy_wgsl.to_string()),
         passes: Vec::new(),
+        dsp_chain: None,
     });
 
     // Pure red background (#FF0000FF) -> after Swap RB should become pure blue (#0000FFFF)

@@ -1,16 +1,44 @@
 //! Utilitas render real GPU preview untuk paket transisi, efek visual, dan preset animasi.
 //!
 //! Mengeksekusi shader WGSL / `Animation` asli milik paket (baik `base:*` maupun paket eksternal
-//! user `user:*`/`vendor:*`) pada mini-scene ringan (mis. 120x76 px) tanpa perlu thumbnail statis.
+//! user `user:*`/`vendor:*`) pada mini-scene fotografi ringan (mis. 120x76 px) dengan aset
+//! sampel ter-embed (`preview_a.jpg` dan `preview_b.jpg`).
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use rona_base::EffectCatalog;
 use rona_core::{
-    evaluate_scene_simple, Color, Content, EffectSpec, Frame, Node, Paint, Scene, ShapeGeometry,
-    TransitionSpec,
+    evaluate_scene_simple, Bindable, Color, Content, CornerSpec, EffectSpec, Frame, MediaFit,
+    Node, Paint, Scene, ShapeGeometry, TransitionSpec, Vec2,
 };
 use rona_render::{AssetStore, RenderContext, SceneTransitionProvider};
 
-/// Membangun mini-scene sintetis dan mengevaluasinya pada `progress` (`0.0..=1.0`),
+const PREVIEW_SCENE_A_KEY: &str = "preview/scene_a.jpg";
+const PREVIEW_SCENE_B_KEY: &str = "preview/scene_b.jpg";
+const PREVIEW_SCENE_A_BYTES: &[u8] = include_bytes!("../assets/preview_a.jpg");
+const PREVIEW_SCENE_B_BYTES: &[u8] = include_bytes!("../assets/preview_b.jpg");
+
+fn preview_bundled_assets() -> &'static HashMap<String, Vec<u8>> {
+    static ASSETS: OnceLock<HashMap<String, Vec<u8>>> = OnceLock::new();
+    ASSETS.get_or_init(|| {
+        let mut map = HashMap::with_capacity(2);
+        map.insert(PREVIEW_SCENE_A_KEY.to_string(), PREVIEW_SCENE_A_BYTES.to_vec());
+        map.insert(PREVIEW_SCENE_B_KEY.to_string(), PREVIEW_SCENE_B_BYTES.to_vec());
+        map
+    })
+}
+
+fn preview_image_content(src: &str) -> Content {
+    Content::Image {
+        asset_id: None,
+        src: Bindable::Static(src.to_string()),
+        fit: MediaFit::Cover,
+        focal: Vec2::new(0.5, 0.5),
+    }
+}
+
+/// Membangun mini-scene fotografi dan mengevaluasinya pada `progress` (`0.0..=1.0`),
 /// lalu merendernya di GPU menggunakan `RenderContext` asli.
 pub fn render_package_preview_rgba(
     renderer: &mut RenderContext,
@@ -35,26 +63,14 @@ pub fn render_package_preview_rgba(
 
     match kind {
         "transition" => {
-            // Clip A (gelap slate + lingkaran aksen hangat) -> Clip B (biru/slate terang + aksen)
-            let mut clip_a = Node::new("ClipA", Content::Shape(ShapeGeometry::Rect))
+            // Clip A (pegunungan golden-hour hangat) -> Clip B (kota pesisir blue-hour dingin)
+            let clip_a = Node::new("ClipA", preview_image_content(PREVIEW_SCENE_A_KEY))
                 .with_frame(Frame::rect(0.0, 0.0, wf, hf))
                 .with_timing(0.0, Some(1.0));
-            clip_a.style.fills = vec![Paint::solid(Color::hex("#1D2234")).into()];
-            let mut badge_a = Node::new("BadgeA", Content::Shape(ShapeGeometry::Ellipse))
-                .with_frame(Frame::rect(wf * 0.18, hf * 0.24, hf * 0.42, hf * 0.42))
-                .with_timing(0.0, Some(1.0));
-            badge_a.style.fills = vec![Paint::solid(Color::hex("#F59E0B")).into()];
-            clip_a.children.push(badge_a);
 
-            let mut clip_b = Node::new("ClipB", Content::Shape(ShapeGeometry::Rect))
+            let clip_b = Node::new("ClipB", preview_image_content(PREVIEW_SCENE_B_KEY))
                 .with_frame(Frame::rect(0.0, 0.0, wf, hf))
                 .with_timing(1.0, Some(1.0));
-            clip_b.style.fills = vec![Paint::solid(Color::hex("#334155")).into()];
-            let mut badge_b = Node::new("BadgeB", Content::Shape(ShapeGeometry::Rect))
-                .with_frame(Frame::rect(wf * 0.48, hf * 0.26, wf * 0.34, hf * 0.48))
-                .with_timing(0.0, Some(1.0));
-            badge_b.style.fills = vec![Paint::solid(Color::hex("#38BDF8")).into()];
-            clip_b.children.push(badge_b);
 
             let aid = clip_a.id;
             let bid = clip_b.id;
@@ -76,21 +92,10 @@ pub fn render_package_preview_rgba(
             eval_time = 0.5 + t * 0.998;
         }
         "effect" => {
-            // Kartu referensi dengan bentuk warna-warni + efek sebagai child
-            let mut bg = Node::new("Bg", Content::Shape(ShapeGeometry::Rect))
+            // Foto referensi full-frame dengan efek asli diterapkan di atasnya
+            let photo = Node::new("Photo", preview_image_content(PREVIEW_SCENE_A_KEY))
                 .with_frame(Frame::rect(0.0, 0.0, wf, hf))
                 .with_timing(0.0, Some(2.0));
-            bg.style.fills = vec![Paint::solid(Color::hex("#161B2E")).into()];
-
-            let mut sun = Node::new("Sun", Content::Shape(ShapeGeometry::Ellipse))
-                .with_frame(Frame::rect(wf * 0.24, hf * 0.22, hf * 0.34, hf * 0.34))
-                .with_timing(0.0, Some(2.0));
-            sun.style.fills = vec![Paint::solid(Color::hex("#FBBF24")).into()];
-
-            let mut hill = Node::new("Hill", Content::Shape(ShapeGeometry::Rect))
-                .with_frame(Frame::rect(wf * 0.14, hf * 0.52, wf * 0.72, hf * 0.34))
-                .with_timing(0.0, Some(2.0));
-            hill.style.fills = vec![Paint::solid(Color::hex("#38BDF8")).into()];
 
             let spec = catalog
                 .get_effect(id)
@@ -100,40 +105,25 @@ pub fn render_package_preview_rgba(
                 .with_frame(Frame::rect(0.0, 0.0, wf, hf))
                 .with_timing(0.0, Some(2.0));
 
-            scene.root.children.push(bg);
-            scene.root.children.push(sun);
-            scene.root.children.push(hill);
+            scene.root.children.push(photo);
             scene.root.children.push(fx_node);
             eval_time = t * 1.0;
         }
         "animation" => {
-            // Latar gelap + kartu lanskap mini di tengah kanvas yang dianimasikan oleh preset asli
+            // Latar studio gelap monokrom + kartu foto rounded yang dianimasikan oleh preset asli
             let mut bg = Node::new("Bg", Content::Shape(ShapeGeometry::Rect))
                 .with_frame(Frame::rect(0.0, 0.0, wf, hf))
                 .with_timing(0.0, Some(2.0));
-            bg.style.fills = vec![Paint::solid(Color::hex("#111218")).into()];
+            bg.style.fills = vec![Paint::solid(Color::hex("#0C0C0F")).into()];
 
-            let card_w = wf * 0.56;
-            let card_h = hf * 0.58;
+            let card_w = wf * 0.66;
+            let card_h = hf * 0.66;
             let card_x = (wf - card_w) * 0.5;
             let card_y = (hf - card_h) * 0.5;
-            let mut card = Node::new("Card", Content::Shape(ShapeGeometry::Rect))
+            let mut card = Node::new("Card", preview_image_content(PREVIEW_SCENE_A_KEY))
                 .with_frame(Frame::rect(card_x, card_y, card_w, card_h))
                 .with_timing(0.0, Some(1.0));
-            card.style.fills = vec![Paint::solid(Color::hex("#252942")).into()];
-
-            let mut sun = Node::new("Sun", Content::Shape(ShapeGeometry::Ellipse))
-                .with_frame(Frame::rect(card_w * 0.18, card_h * 0.18, card_h * 0.28, card_h * 0.28))
-                .with_timing(0.0, Some(1.0));
-            sun.style.fills = vec![Paint::solid(Color::hex("#F59E0B")).into()];
-
-            let mut wave = Node::new("Wave", Content::Shape(ShapeGeometry::Rect))
-                .with_frame(Frame::rect(card_w * 0.12, card_h * 0.58, card_w * 0.76, card_h * 0.28))
-                .with_timing(0.0, Some(1.0));
-            wave.style.fills = vec![Paint::solid(Color::hex("#38BDF8")).into()];
-
-            card.children.push(sun);
-            card.children.push(wave);
+            card.style.corners = CornerSpec::all(8.0);
 
             let mut dur = 1.0_f64;
             if let Some(desc) = catalog.get_animation(id) {
@@ -153,9 +143,9 @@ pub fn render_package_preview_rgba(
 
     let plan = evaluate_scene_simple(&scene, eval_time);
     let mut tr_provider = SceneTransitionProvider::new(&scene, None);
-    let empty_assets = AssetStore::empty();
+    let assets = AssetStore::empty().with_bundled_assets(preview_bundled_assets());
     renderer.resize(w, h, w, h);
     renderer
-        .render_to_rgba(&plan, Some(&mut tr_provider), &empty_assets)
+        .render_to_rgba(&plan, Some(&mut tr_provider), &assets)
         .map_err(|e| format!("Preview render error: {e}"))
 }

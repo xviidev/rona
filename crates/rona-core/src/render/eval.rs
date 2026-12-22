@@ -5,11 +5,12 @@ use std::collections::{HashMap, HashSet};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::anim::{eval_speed_at, integrate_speed_curve, prop};
+use crate::anim::{eval_speed_at, integrate_speed_curve, prop, EvalAnimation};
 use crate::content::{Content, ShapeGeometry};
 use crate::primitives::Vec2;
 use crate::scene::{Node, Scene};
 use crate::script_runtime::{ScriptEvalContext, ScriptRuntime};
+use crate::style::{BlendMode, MaskCombineMode, MaskKind, Paint};
 
 use super::geometry::Rect2D;
 use super::layout::{compute_hybrid_layout, compute_world_bounds, default_content_size};
@@ -18,7 +19,10 @@ use super::resolve::{
     eval_audio_fade, resolve_effect, resolve_shape, resolve_style, resolve_text_doc,
     resolve_transition, sanitize_f32, sanitize_non_neg,
 };
-use super::types::{AudioMixItem, RenderItem, ResolvedContent, ResolvedEffect, ResolvedMask};
+use super::types::{
+    AudioMixItem, RenderItem, ResolvedContent, ResolvedEffect, ResolvedMask, ResolvedShapeGeometry,
+    ResolvedStyle,
+};
 use super::{eval_node_timing, interpolate_template, TextMeasurer};
 
 #[derive(Debug, Clone)]
@@ -33,6 +37,7 @@ pub(super) struct ParentCtx {
     pub(super) audio_volume: f32,
     pub(super) audio_pan: f32,
     pub(super) audio_effects: Vec<ResolvedEffect>,
+    pub(super) clip_masks: Vec<ResolvedMask>,
 }
 
 
@@ -356,6 +361,17 @@ pub(super) fn eval_node(
         }
     }
 
+    // Terapkan clip_content yang diwariskan dari ancestor (berurutan dengan Intersect bila sudah ada mask).
+    for ancestor_clip in &parent.clip_masks {
+        let mut clip_mask = ancestor_clip.clone();
+        clip_mask.mode = if resolved_masks.is_empty() {
+            MaskCombineMode::Add
+        } else {
+            MaskCombineMode::Intersect
+        };
+        resolved_masks.push(clip_mask);
+    }
+
     // 7. Selesaikan Content & AudioMixItem.
     let resolved_content = match &node.content {
         Content::Empty => Some(ResolvedContent::Empty),
@@ -483,6 +499,63 @@ pub(super) fn eval_node(
         ))),
     };
 
+    // Siapkan clip mask untuk children bila `clip_content` aktif pada node non-root.
+    // `scene.root` dikecualikan karena framebuffer kanvas sudah memotong ke ukuran scene.
+    let self_clip_mask = if !node.children.is_empty()
+        && node.id != tree_root.id
+        && resolved_style.clip_content
+        && width > 0.0
+        && height > 0.0
+    {
+        let clip_shape = match &resolved_content {
+            Some(ResolvedContent::Shape(geom)) => ResolvedContent::Shape(geom.clone()),
+            _ => ResolvedContent::Shape(ResolvedShapeGeometry::Rect),
+        };
+        let clip_item = RenderItem {
+            node_id: node.id,
+            parent_id: parent.parent_id,
+            role: None,
+            name: format!("{} (Clip)", node.name),
+            locked: false,
+            local_time: local_t,
+            duration: eff_dur,
+            z_index,
+            world_matrix,
+            local_bounds,
+            world_bounds,
+            world_pos: Vec2::new(wx, wy),
+            scale: Vec2::new(sx, sy),
+            rotation: rot,
+            skew: Vec2::new(skx, sky),
+            anchor,
+            opacity: 1.0,
+            style: ResolvedStyle {
+                opacity: 1.0,
+                blend_mode: BlendMode::Normal,
+                fills: vec![Paint::solid("#FFFFFF")],
+                strokes: Vec::new(),
+                shadows: Vec::new(),
+                corners: resolved_style.corners,
+                clip_content: false,
+                crop: None,
+                warp: resolved_style.warp.clone(),
+            },
+            masks: Vec::new(),
+            effects: Vec::new(),
+            anim: EvalAnimation::default(),
+            content: clip_shape,
+        };
+        Some(ResolvedMask {
+            kind: MaskKind::Alpha,
+            mode: MaskCombineMode::Add,
+            feather: 0.0,
+            keep_mask_visible: true,
+            item: Box::new(clip_item),
+        })
+    } else {
+        None
+    };
+
     if let Some(content) = resolved_content {
         items.push(RenderItem {
             node_id: node.id,
@@ -515,6 +588,16 @@ pub(super) fn eval_node(
         return;
     }
 
+    let mut child_clip_masks = parent.clip_masks.clone();
+    if let Some(mut cm) = self_clip_mask {
+        cm.mode = if child_clip_masks.is_empty() {
+            MaskCombineMode::Add
+        } else {
+            MaskCombineMode::Intersect
+        };
+        child_clip_masks.push(cm);
+    }
+
     let child_parent = ParentCtx {
         parent_id: Some(node.id),
         matrix: world_mat,
@@ -526,6 +609,7 @@ pub(super) fn eval_node(
         audio_volume: effective_volume,
         audio_pan: effective_pan,
         audio_effects: effective_audio_effects,
+        clip_masks: child_clip_masks,
     };
 
     let flow_rects = node

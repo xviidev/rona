@@ -1,13 +1,10 @@
 //! `rona-base` — Pustaka efek visual/audio, transisi, dan preset animasi bawaan (`base:*`)
 //! yang 100% dibangun di atas kontrak terbuka `rona-core` (simetris dengan ekstensi `vendor:*`).
 
-pub mod descriptor;
-pub mod effects;
-pub mod presets;
 pub mod packages;
-pub mod transitions;
+pub mod presets;
 
-pub use descriptor::{
+pub use rona_core::{
     AnimationPhase, AnimationPresetDescriptor, AudioDspNodeSpec, EffectCatalog, EffectDescriptor,
     EffectDomain, ParamSchema, PassInput, PassSampler, PassTargetFormat, ShaderPassSpec,
     TemplateDescriptor, TransitionDescriptor,

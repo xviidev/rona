@@ -1,6 +1,8 @@
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AnimatePresence, motion } from "motion/react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import {
+  ArrowRight01Icon,
   CircleIcon,
   Folder01Icon,
   Image01Icon,
@@ -11,6 +13,7 @@ import {
   SquareIcon,
   SquareUnlock01Icon,
   TextIcon,
+  UngroupItemsIcon,
   Video01Icon,
   ViewIcon,
   ViewOffIcon,
@@ -21,12 +24,24 @@ import {
   REEL_TRACK_AUDIO,
   REEL_TRACK_OVERLAY,
   REEL_TRACK_VIDEO,
+  REEL_Z_AUDIO,
+  REEL_Z_OVERLAY_BASE,
+  REEL_Z_VIDEO,
+  type ReelTrackRole,
+  canAssignTrackRole,
   canDropNode,
   indexLayerTree,
   isReelTrackRole,
+  partitionReelLayers,
+  resolveDefaultTrackRole,
 } from "@/lib/reel-tracks";
 
-export { REEL_TRACK_AUDIO, REEL_TRACK_OVERLAY, REEL_TRACK_VIDEO, isReelTrackRole };
+export {
+  REEL_TRACK_AUDIO,
+  REEL_TRACK_OVERLAY,
+  REEL_TRACK_VIDEO,
+  isReelTrackRole,
+};
 
 function layerKindIcon(kind: string) {
   const k = kind.toLowerCase();
@@ -42,15 +57,49 @@ function layerKindIcon(kind: string) {
 
 type DropPosition = "before" | "inside" | "after";
 
-interface DropHint {
-  targetId: string;
-  position: DropPosition;
-  valid: boolean;
+type ActiveDropTarget =
+  | {
+      kind: "row";
+      targetId: string;
+      targetName: string;
+      parentId: string | null;
+      trackRole: ReelTrackRole;
+      position: DropPosition;
+      valid: boolean;
+      magnetY?: number;
+      lineTop?: number;
+      lineLeft?: number;
+      lineRight?: number;
+    }
+  | {
+      kind: "section";
+      role: ReelTrackRole;
+      valid: boolean;
+    }
+  | {
+      kind: "root";
+      valid: boolean;
+    };
+
+interface PointerDragState {
+  id: string;
+  name: string;
+  kind: string;
+  layer: LayerSummary;
+  originParentId: string | null;
+  originRole: ReelTrackRole;
+  originLeft: number;
+  width: number;
+  height: number;
+  offsetX: number;
+  offsetY: number;
+  x: number;
+  y: number;
+  target: ActiveDropTarget | null;
 }
 
-
-
 export interface LayersPanelProps {
+  mode?: "forma" | "reel";
   layers: LayerSummary[];
   selectedIds: string[];
   onSelect: (ids: string[]) => void;
@@ -59,12 +108,16 @@ export interface LayersPanelProps {
   onMoveNode: (
     id: string,
     targetParentId: string | null,
-    targetIndex: number | null
+    targetIndex: number | null,
+    targetZ?: number,
+    zUpdates?: Array<{ id: string; z: number }>,
+    targetRole?: ReelTrackRole,
   ) => void;
+  onChangeTrackRole?: (id: string, targetRole: ReelTrackRole) => void;
 }
 
 const LANE_META: Record<
-  string,
+  ReelTrackRole,
   { label: string; zBadge: string; hint: string; icon: typeof Layers01Icon }
 > = {
   [REEL_TRACK_OVERLAY]: {
@@ -87,36 +140,156 @@ const LANE_META: Record<
   },
 };
 
+function sortBottomToTop(siblings: LayerSummary[]): LayerSummary[] {
+  return siblings
+    .map((item, idx) => ({ item, idx }))
+    .sort((a, b) => {
+      const za = a.item.z ?? 0;
+      const zb = b.item.z ?? 0;
+      if (za !== zb) return za - zb;
+      return a.idx - b.idx;
+    })
+    .map((e) => e.item);
+}
+
+/**
+ * Card preview real di dalam aliran DOM saat pointer diam >=350ms di target valid.
+ * Mengambil ruang nyata dan menggeser baris lain dengan spring halus.
+ */
+function DockedSlotCard({
+  layer,
+  height,
+  depth = 0,
+  gapTop = false,
+}: {
+  layer: LayerSummary;
+  height: number;
+  depth?: number;
+  gapTop?: boolean;
+}) {
+  const hasKids = (layer.children?.length ?? 0) > 0;
+  const totalHeight = gapTop ? height + 2 : height;
+  return (
+    <motion.div
+      data-drop-slot="true"
+      initial={{ opacity: 0, height: 0 }}
+      animate={{ opacity: 1, height: totalHeight }}
+      exit={{ opacity: 0, height: 0 }}
+      transition={{ type: "spring", stiffness: 520, damping: 36, mass: 0.55 }}
+      className={`relative overflow-hidden ${gapTop ? "pt-0.5" : ""}`}
+    >
+      <div
+        style={
+          depth > 0 ? { paddingLeft: 8 + Math.min(depth, 4) * 14 } : undefined
+        }
+        className="relative flex h-full items-center gap-1.5 rounded-[5px] border border-white/40 bg-[#22222a] px-1.5 text-xs text-zinc-100 shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]"
+      >
+        {depth > 0 && (
+          <span
+            aria-hidden="true"
+            style={{ left: Math.min(depth, 4) * 14 - 2 }}
+            className={`pointer-events-none absolute top-0 bottom-0 w-px ${
+              gapTop ? "bg-white/20" : "bg-white/[0.08]"
+            }`}
+          />
+        )}
+        {hasKids ? (
+          <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center text-zinc-500">
+            <HugeiconsIcon icon={ArrowRight01Icon} size={10} strokeWidth={2} />
+          </span>
+        ) : (
+          <span className="w-3 shrink-0" />
+        )}
+        <HugeiconsIcon
+          icon={layerKindIcon(layer.kind)}
+          size={12}
+          strokeWidth={1.65}
+          className="shrink-0 text-zinc-200"
+        />
+        <span className="min-w-0 flex-1 truncate text-[11.5px] font-medium leading-none">
+          {layer.name}
+        </span>
+        {hasKids && (
+          <span className="shrink-0 rounded bg-white/[0.06] px-1 py-px text-[9px] tabular-nums text-zinc-400">
+            {layer.children!.length}
+          </span>
+        )}
+      </div>
+    </motion.div>
+  );
+}
+
 export function LayersPanel({
+  mode = "forma",
   layers,
   selectedIds,
   onSelect,
   onToggleVisible,
   onToggleLock,
   onMoveNode,
+  onChangeTrackRole,
 }: LayersPanelProps) {
-  const [draggingId, setDraggingId] = useState<string | null>(null);
-  const [dropHint, setDropHint] = useState<DropHint | null>(null);
-  const [laneHoverId, setLaneHoverId] = useState<{ id: string; valid: boolean } | null>(null);
+  const [collapsedIds, setCollapsedIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [dragState, setDragState] = useState<PointerDragState | null>(null);
+  const [settledTargetKey, setSettledTargetKey] = useState<string | null>(null);
+  const settleTimerRef = useRef<number | null>(null);
+  const suppressClickRef = useRef(false);
+
+  const activeRowTargetKey =
+    dragState?.target?.kind === "row" && dragState.target.valid
+      ? `${dragState.target.targetId}:${dragState.target.position}:${dragState.target.parentId ?? ""}`
+      : null;
+
+  useEffect(() => {
+    if (settleTimerRef.current !== null) {
+      window.clearTimeout(settleTimerRef.current);
+      settleTimerRef.current = null;
+    }
+    setSettledTargetKey(null);
+    if (!activeRowTargetKey) return;
+    settleTimerRef.current = window.setTimeout(() => {
+      setSettledTargetKey(activeRowTargetKey);
+      settleTimerRef.current = null;
+    }, 350);
+    return () => {
+      if (settleTimerRef.current !== null) {
+        window.clearTimeout(settleTimerRef.current);
+        settleTimerRef.current = null;
+      }
+    };
+  }, [activeRowTargetKey]);
+  const panelRootRef = useRef<HTMLDivElement | null>(null);
 
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
-  const indexMap = useMemo(() => {
-    return indexLayerTree(layers);
-  }, [layers]);
+  const indexMap = useMemo(() => indexLayerTree(layers), [layers]);
 
-  const reelTracks = useMemo(() => {
-    const overlay = layers.find((l) => l.role === REEL_TRACK_OVERLAY) ?? null;
-    const video = layers.find((l) => l.role === REEL_TRACK_VIDEO) ?? null;
-    const audio = layers.find((l) => l.role === REEL_TRACK_AUDIO) ?? null;
-    if (overlay && video && audio) {
-      return [overlay, video, audio];
-    }
-    return null;
-  }, [layers]);
+  const isReel = mode === "reel";
+  const reelSections = useMemo(() => {
+    if (!isReel) return null;
+    const partitioned = partitionReelLayers(layers);
+    return [
+      { role: REEL_TRACK_OVERLAY as ReelTrackRole, items: partitioned.overlay },
+      { role: REEL_TRACK_VIDEO as ReelTrackRole, items: partitioned.video },
+      { role: REEL_TRACK_AUDIO as ReelTrackRole, items: partitioned.audio },
+    ];
+  }, [isReel, layers]);
 
-  const isReel = reelTracks !== null;
+  const toggleCollapse = useCallback((id: string) => {
+    setCollapsedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
 
   const handleRowSelect = (ev: React.MouseEvent, layer: LayerSummary) => {
+    if (suppressClickRef.current) {
+      suppressClickRef.current = false;
+      return;
+    }
     const active = selectedSet.has(layer.id);
     if (ev.shiftKey) {
       const next = active
@@ -128,162 +301,678 @@ export function LayersPanel({
     }
   };
 
-  const clearDrag = () => {
-    setDraggingId(null);
-    setDropHint(null);
-    setLaneHoverId(null);
-  };
+  const computeDropIndexForVisualSibling = useCallback(
+    (
+      parentChildren: LayerSummary[],
+      targetSiblingId: string,
+      visualPosition: "before" | "after",
+      dragId: string,
+    ): number => {
+      const withoutDragged = parentChildren.filter((c) => c.id !== dragId);
+      const idx = withoutDragged.findIndex((c) => c.id === targetSiblingId);
+      if (idx < 0) return withoutDragged.length;
+      return visualPosition === "before" ? idx + 1 : idx;
+    },
+    [],
+  );
 
-  const computeDropIndexForVisualSibling = (
-    parentChildren: LayerSummary[],
-    targetSiblingId: string,
-    visualPosition: "before" | "after",
-    dragId: string
-  ): number => {
-    // Visual panel menampilkan urutan Z-order terbalik (index terbesar di atas).
-    // "before" (garis di atas baris) = Z lebih tinggi = index + 1;
-    // "after" (garis di bawah baris) = Z lebih rendah = index.
-    const withoutDragged = parentChildren.filter((c) => c.id !== dragId);
-    const idx = withoutDragged.findIndex((c) => c.id === targetSiblingId);
-    if (idx < 0) return withoutDragged.length;
-    return visualPosition === "before" ? idx + 1 : idx;
-  };
+  const commitDrop = useCallback(
+    (drag: PointerDragState) => {
+      const target = drag.target;
+      if (!target || !target.valid) return;
+
+      if (target.kind === "root") {
+        if (drag.originParentId !== null) {
+          onMoveNode(drag.id, null, null);
+        }
+        return;
+      }
+
+      if (target.kind === "section") {
+        if (onChangeTrackRole) {
+          onChangeTrackRole(drag.id, target.role);
+        } else {
+          onMoveNode(drag.id, null, null);
+        }
+        return;
+      }
+
+      if (target.position === "inside") {
+        setCollapsedIds((prev) => {
+          if (!prev.has(target.targetId)) return prev;
+          const next = new Set(prev);
+          next.delete(target.targetId);
+          return next;
+        });
+        onMoveNode(drag.id, target.targetId, null);
+        return;
+      }
+
+      const parentEntry = target.parentId
+        ? indexMap.get(target.parentId)
+        : null;
+      const baseSiblings =
+        target.parentId === null
+          ? isReel
+            ? (reelSections?.find((s) => s.role === target.trackRole)?.items ??
+              layers)
+            : layers
+          : (parentEntry?.layer.children ?? []);
+
+      const bottomToTop = sortBottomToTop(baseSiblings);
+      const withoutDragged = bottomToTop.filter((c) => c.id !== drag.id);
+      const targetPos = withoutDragged.findIndex(
+        (c) => c.id === target.targetId,
+      );
+      const insertAt =
+        targetPos < 0
+          ? withoutDragged.length
+          : target.position === "before"
+            ? targetPos + 1
+            : targetPos;
+
+      const rawParentChildren =
+        target.parentId === null ? layers : (parentEntry?.layer.children ?? []);
+      const treeTargetIdx = computeDropIndexForVisualSibling(
+        rawParentChildren,
+        target.targetId,
+        target.position,
+        drag.id,
+      );
+
+      let zUpdates: Array<{ id: string; z: number }> | undefined;
+      if (
+        isReel &&
+        target.parentId === null &&
+        target.trackRole === REEL_TRACK_OVERLAY
+      ) {
+        const draggedLayer = indexMap.get(drag.id)?.layer;
+        if (draggedLayer) {
+          const nextOrdered = [...withoutDragged];
+          nextOrdered.splice(insertAt, 0, draggedLayer);
+          zUpdates = nextOrdered.map((node, idx) => ({
+            id: node.id,
+            z: REEL_Z_OVERLAY_BASE + idx,
+          }));
+        }
+      }
+
+      const targetRole =
+        isReel && target.parentId === null ? target.trackRole : undefined;
+      const targetZ =
+        isReel && target.parentId === null
+          ? target.trackRole === REEL_TRACK_VIDEO
+            ? REEL_Z_VIDEO
+            : target.trackRole === REEL_TRACK_AUDIO
+              ? REEL_Z_AUDIO
+              : undefined
+          : undefined;
+
+      onMoveNode(
+        drag.id,
+        target.parentId,
+        treeTargetIdx,
+        targetZ,
+        zUpdates,
+        targetRole,
+      );
+    },
+    [
+      computeDropIndexForVisualSibling,
+      indexMap,
+      isReel,
+      layers,
+      onChangeTrackRole,
+      onMoveNode,
+      reelSections,
+    ],
+  );
+
+  const hitTestPointer = useCallback(
+    (
+      clientX: number,
+      clientY: number,
+      startX: number,
+      dragId: string,
+      originParentId: string | null,
+      prevTarget: ActiveDropTarget | null,
+    ): ActiveDropTarget | null => {
+      const draggedEntry = indexMap.get(dragId);
+      if (!draggedEntry) return null;
+
+      const rootEl = panelRootRef.current;
+      if (!rootEl) return null;
+
+      // 0. Jika pointer berada di atas DropSlotCard yang sedang terbuka, pertahankan prevTarget (zero flicker!)
+      const slotEls = rootEl.querySelectorAll<HTMLElement>(
+        "[data-drop-slot='true']",
+      );
+      for (const slotEl of slotEls) {
+        const rect = slotEl.getBoundingClientRect();
+        if (
+          clientX >= rect.left &&
+          clientX <= rect.right &&
+          clientY >= rect.top &&
+          clientY <= rect.bottom
+        ) {
+          return prevTarget;
+        }
+      }
+
+      // 1. Cek baris layer
+      const rowEls = rootEl.querySelectorAll<HTMLElement>(
+        "[data-layer-row-id]",
+      );
+      for (const el of rowEls) {
+        const rect = el.getBoundingClientRect();
+        if (
+          clientX >= rect.left &&
+          clientX <= rect.right &&
+          clientY >= rect.top &&
+          clientY <= rect.bottom
+        ) {
+          const targetId = el.dataset.layerRowId!;
+          if (targetId === dragId) return null;
+          const targetEntry = indexMap.get(targetId);
+          if (!targetEntry) return null;
+
+          const relY = (clientY - rect.top) / Math.max(1, rect.height);
+          const parentId = el.dataset.parentId ? el.dataset.parentId : null;
+          const trackRole =
+            (el.dataset.trackRole as ReelTrackRole) || REEL_TRACK_OVERLAY;
+
+          // Perlakuan khusus: saat men-drag effect di atas klip Video Utama / Audio,
+          // seluruh tinggi baris langsung snap ke `inside` (child efek) agar tidak perlu membidik tengah.
+          const isEffectOverHostClip =
+            isReel &&
+            draggedEntry.layer.kind.toLowerCase() === "effect" &&
+            parentId === null &&
+            !canAssignTrackRole(draggedEntry.layer, trackRole) &&
+            canDropNode(draggedEntry.layer, targetId, isReel, indexMap);
+
+          const pos: DropPosition = isEffectOverHostClip
+            ? "inside"
+            : relY < 0.34
+              ? "before"
+              : relY > 0.66
+                ? "after"
+                : "inside";
+
+          // Gesture outdent ala Figma/Notion: saat menggeser child dan menarik mouse ke kiri (>18px),
+          // otomatis naik satu level keluar dari parent (menjadi sibling setelah/sebelum parent).
+          const isOutdentGesture =
+            parentId !== null &&
+            originParentId === parentId &&
+            startX - clientX > 18;
+          if (isOutdentGesture) {
+            const parentEntry = indexMap.get(parentId);
+            if (parentEntry) {
+              const grandParentId = parentEntry.parentId;
+              const grandRole = parentEntry.trackRole;
+              const canOutdent =
+                grandParentId === null && isReel
+                  ? canAssignTrackRole(draggedEntry.layer, grandRole) &&
+                    canDropNode(draggedEntry.layer, null, isReel, indexMap)
+                  : canDropNode(
+                      draggedEntry.layer,
+                      grandParentId,
+                      isReel,
+                      indexMap,
+                    );
+              if (canOutdent) {
+                const outPos: DropPosition = relY < 0.5 ? "before" : "after";
+                return {
+                  kind: "row",
+                  targetId: parentEntry.layer.id,
+                  targetName: parentEntry.layer.name,
+                  parentId: grandParentId,
+                  trackRole: grandRole,
+                  position: outPos,
+                  valid: true,
+                  magnetY:
+                    outPos === "before"
+                      ? rect.top - rect.height * 0.5
+                      : rect.bottom - rect.height * 0.5,
+                  lineTop: outPos === "before" ? rect.top - 2 : rect.bottom + 2,
+                  lineLeft: rect.left + 4,
+                  lineRight: window.innerWidth - rect.right + 4,
+                };
+              }
+            }
+          }
+
+          let valid = false;
+          if (pos === "inside") {
+            valid = canDropNode(draggedEntry.layer, targetId, isReel, indexMap);
+          } else if (parentId === null && isReel) {
+            valid =
+              canAssignTrackRole(draggedEntry.layer, trackRole) &&
+              canDropNode(draggedEntry.layer, null, isReel, indexMap);
+          } else {
+            valid = canDropNode(draggedEntry.layer, parentId, isReel, indexMap);
+          }
+
+          const magnetY =
+            pos === "inside"
+              ? rect.top
+              : pos === "before"
+                ? rect.top - rect.height * 0.5
+                : rect.bottom - rect.height * 0.5;
+          const depthForLine = Number(el.dataset.depth || "0");
+          const indentPx =
+            pos === "inside"
+              ? Math.min(depthForLine + 1, 4) * 14 + 8
+              : depthForLine > 0
+                ? Math.min(depthForLine, 4) * 14 + 8
+                : 4;
+          return {
+            kind: "row",
+            targetId,
+            targetName: targetEntry.layer.name,
+            parentId,
+            trackRole,
+            position: pos,
+            valid,
+            magnetY: valid ? magnetY : undefined,
+            lineTop: pos === "before" ? rect.top - 2 : rect.bottom + 2,
+            lineLeft: rect.left + indentPx,
+            lineRight: window.innerWidth - rect.right + 4,
+          };
+        }
+      }
+
+      // 2. Cek sekat track Reel (area atas/bawah sekat otomatis snap ke baris awal/akhir)
+      if (isReel) {
+        const secEls = rootEl.querySelectorAll<HTMLElement>(
+          "[data-track-section]",
+        );
+        for (const el of secEls) {
+          const rect = el.getBoundingClientRect();
+          if (
+            clientX >= rect.left &&
+            clientX <= rect.right &&
+            clientY >= rect.top &&
+            clientY <= rect.bottom
+          ) {
+            const role = el.dataset.trackSection as ReelTrackRole;
+            const valid = canAssignTrackRole(draggedEntry.layer, role);
+            if (valid) {
+              const rootRows = Array.from(
+                el.querySelectorAll<HTMLElement>(
+                  "[data-layer-row-id][data-parent-id='']",
+                ),
+              ).filter((r) => r.dataset.layerRowId !== dragId);
+              if (rootRows.length > 0) {
+                const firstEl = rootRows[0];
+                const lastEl = rootRows[rootRows.length - 1];
+                const firstRect = firstEl.getBoundingClientRect();
+                const lastRect = lastEl.getBoundingClientRect();
+                if (clientY < firstRect.top) {
+                  const tId = firstEl.dataset.layerRowId!;
+                  const tEntry = indexMap.get(tId);
+                  if (tEntry) {
+                    return {
+                      kind: "row",
+                      targetId: tId,
+                      targetName: tEntry.layer.name,
+                      parentId: null,
+                      trackRole: role,
+                      position: "before",
+                      valid: true,
+                    };
+                  }
+                } else if (clientY > lastRect.bottom) {
+                  const tId = lastEl.dataset.layerRowId!;
+                  const tEntry = indexMap.get(tId);
+                  if (tEntry) {
+                    return {
+                      kind: "row",
+                      targetId: tId,
+                      targetName: tEntry.layer.name,
+                      parentId: null,
+                      trackRole: role,
+                      position: "after",
+                      valid: true,
+                    };
+                  }
+                }
+              }
+            }
+            return { kind: "section", role, valid };
+          }
+        }
+      } else {
+        const rect = rootEl.getBoundingClientRect();
+        if (
+          clientX >= rect.left &&
+          clientX <= rect.right &&
+          clientY >= rect.top &&
+          clientY <= rect.bottom
+        ) {
+          const rootRows = Array.from(
+            rootEl.querySelectorAll<HTMLElement>(
+              "[data-layer-row-id][data-parent-id='']",
+            ),
+          ).filter((r) => r.dataset.layerRowId !== dragId);
+          if (rootRows.length > 0) {
+            const firstEl = rootRows[0];
+            const lastEl = rootRows[rootRows.length - 1];
+            if (clientY < firstEl.getBoundingClientRect().top) {
+              const tId = firstEl.dataset.layerRowId!;
+              const tEntry = indexMap.get(tId);
+              if (tEntry) {
+                return {
+                  kind: "row",
+                  targetId: tId,
+                  targetName: tEntry.layer.name,
+                  parentId: null,
+                  trackRole: REEL_TRACK_OVERLAY,
+                  position: "before",
+                  valid: true,
+                };
+              }
+            } else if (clientY > lastEl.getBoundingClientRect().bottom) {
+              const tId = lastEl.dataset.layerRowId!;
+              const tEntry = indexMap.get(tId);
+              if (tEntry) {
+                return {
+                  kind: "row",
+                  targetId: tId,
+                  targetName: tEntry.layer.name,
+                  parentId: null,
+                  trackRole: REEL_TRACK_OVERLAY,
+                  position: "after",
+                  valid: true,
+                };
+              }
+            }
+          }
+          if (originParentId !== null) {
+            return { kind: "root", valid: true };
+          }
+        }
+      }
+
+      return null;
+    },
+    [indexMap, isReel],
+  );
+
+  const startPointerDrag = useCallback(
+    (
+      ev: React.PointerEvent,
+      layer: LayerSummary,
+      originParentId: string | null,
+      originRole: ReelTrackRole,
+    ) => {
+      if (ev.button !== 0) return;
+      const targetEl = ev.target as HTMLElement | null;
+      if (targetEl?.closest("button")) return;
+
+      const startX = ev.clientX;
+      const startY = ev.clientY;
+      const rowRect = (ev.currentTarget as HTMLElement).getBoundingClientRect();
+      const originLeft = rowRect.left;
+      const cardWidth = Math.max(140, rowRect.width);
+      const cardHeight = Math.max(26, rowRect.height);
+      const offsetX = startX - rowRect.left;
+      const offsetY = startY - rowRect.top;
+      let engaged = false;
+      let latestDrag: PointerDragState | null = null;
+
+      const cleanup = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onCancel);
+        window.removeEventListener("keydown", onKeyDown);
+        document.body.style.userSelect = "";
+      };
+
+      const onKeyDown = (ke: KeyboardEvent) => {
+        if (ke.key === "Escape") {
+          cleanup();
+          setDragState(null);
+        }
+      };
+
+      const onMove = (me: PointerEvent) => {
+        if (!engaged) {
+          if (Math.hypot(me.clientX - startX, me.clientY - startY) < 4) return;
+          engaged = true;
+          suppressClickRef.current = true;
+          document.body.style.userSelect = "none";
+        }
+        const hit = hitTestPointer(
+          me.clientX,
+          me.clientY,
+          startX,
+          layer.id,
+          originParentId,
+          latestDrag?.target ?? null,
+        );
+        latestDrag = {
+          id: layer.id,
+          name: layer.name,
+          kind: layer.kind,
+          layer,
+          originParentId,
+          originRole,
+          originLeft,
+          width: cardWidth,
+          height: cardHeight,
+          offsetX,
+          offsetY,
+          x: me.clientX,
+          y: me.clientY,
+          target: hit,
+        };
+        setDragState(latestDrag);
+      };
+
+      const onUp = () => {
+        cleanup();
+        if (engaged && latestDrag) {
+          commitDrop(latestDrag);
+          window.setTimeout(() => {
+            suppressClickRef.current = false;
+          }, 0);
+        }
+        setDragState(null);
+      };
+
+      const onCancel = () => {
+        cleanup();
+        setDragState(null);
+      };
+
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onCancel);
+      window.addEventListener("keydown", onKeyDown);
+    },
+    [commitDrop, hitTestPointer],
+  );
+
+  useEffect(() => {
+    return () => {
+      document.body.style.userSelect = "";
+    };
+  }, []);
 
   const renderLayerTree = (
     siblings: LayerSummary[],
     parentId: string | null,
-    depth: number
+    depth: number,
+    trackRole: ReelTrackRole,
   ) => {
-    // Tampilkan dari Z tertinggi (index terbesar) di atas ke Z terendah di bawah
-    const visualList = [...siblings].reverse();
+    const visualList = sortBottomToTop(siblings).reverse();
     return visualList.map((layer) => {
       const active = selectedSet.has(layer.id);
-      const isDragging = draggingId === layer.id;
-      const hint = dropHint?.targetId === layer.id ? dropHint : null;
+      const isDragging = dragState?.id === layer.id;
+      const rowHint =
+        dragState?.target?.kind === "row" &&
+        dragState.target.targetId === layer.id
+          ? dragState.target
+          : null;
       const kindIcon = layerKindIcon(layer.kind);
+      const hasChildren = Boolean(layer.children && layer.children.length > 0);
+      const isCollapsed = collapsedIds.has(layer.id);
+
+      const isRowDockedHere = Boolean(
+        dragState &&
+        rowHint &&
+        rowHint.valid &&
+        settledTargetKey &&
+        activeRowTargetKey === settledTargetKey,
+      );
 
       return (
-        <div key={layer.id} className="space-y-0.5">
-          <div
-            draggable
-            onDragStart={(ev) => {
-              ev.stopPropagation();
-              ev.dataTransfer.effectAllowed = "move";
-              ev.dataTransfer.setData("text/plain", layer.id);
-              setDraggingId(layer.id);
-            }}
-            onDragEnd={clearDrag}
-            onDragOver={(ev) => {
-              if (!draggingId || draggingId === layer.id) return;
-              ev.preventDefault();
-              ev.stopPropagation();
-              const draggedEntry = indexMap.get(draggingId);
-              if (!draggedEntry) return;
-
-              const rect = ev.currentTarget.getBoundingClientRect();
-              const relY = (ev.clientY - rect.top) / Math.max(1, rect.height);
-              const pos: DropPosition =
-                relY < 0.25 ? "before" : relY > 0.75 ? "after" : "inside";
-
-              const targetParent = pos === "inside" ? layer.id : parentId;
-              const valid = canDropNode(draggedEntry.layer, targetParent, isReel, indexMap);
-              ev.dataTransfer.dropEffect = valid ? "move" : "none";
-              setLaneHoverId(null);
-              setDropHint({ targetId: layer.id, position: pos, valid });
-            }}
-            onDragLeave={(ev) => {
-              if (ev.currentTarget.contains(ev.relatedTarget as Node | null)) return;
-              if (dropHint?.targetId === layer.id) {
-                setDropHint(null);
-              }
-            }}
-            onDrop={(ev) => {
-              ev.preventDefault();
-              ev.stopPropagation();
-              const dragId = draggingId || ev.dataTransfer.getData("text/plain");
-              if (!dragId || dragId === layer.id || !dropHint || !dropHint.valid) {
-                clearDrag();
-                return;
-              }
-              if (dropHint.position === "inside") {
-                onMoveNode(dragId, layer.id, null);
-              } else {
-                const targetIdx = computeDropIndexForVisualSibling(
-                  siblings,
-                  layer.id,
-                  dropHint.position,
-                  dragId
-                );
-                onMoveNode(dragId, parentId, targetIdx);
-              }
-              clearDrag();
-            }}
-            onClick={(ev) => handleRowSelect(ev, layer)}
-            style={depth > 0 ? { marginLeft: Math.min(depth, 4) * 14 } : undefined}
-            className={`group relative flex cursor-grab items-center gap-2 rounded-[5px] border px-2 py-1.5 text-xs transition-colors active:cursor-grabbing ${
-              isDragging ? "opacity-40" : ""
-            } ${
-              hint?.position === "inside"
-                ? hint.valid
-                  ? "border-white/70 bg-white/12 text-[#fafafa]"
-                  : "border-red-500/70 bg-red-500/10 text-[#a1a1aa]"
-                : active
-                  ? "border-white/25 bg-[#23232a] text-[#f4f4f5]"
-                  : "border-transparent text-[#a1a1aa] hover:bg-[#1a1a20] hover:text-[#e4e4e7]"
-            }`}
-          >
-            {hint?.position === "before" && (
-              <div
-                className={`pointer-events-none absolute -top-[2px] right-1 left-1 h-[2px] rounded-full ${
-                  hint.valid ? "bg-white" : "bg-red-500"
-                }`}
+        <div key={layer.id} className="relative">
+          <AnimatePresence>
+            {isRowDockedHere && rowHint?.position === "before" && (
+              <DockedSlotCard
+                layer={dragState!.layer}
+                height={dragState!.height}
+                depth={depth}
               />
             )}
-            {hint?.position === "after" && (
-              <div
-                className={`pointer-events-none absolute right-1 -bottom-[2px] left-1 h-[2px] rounded-full ${
-                  hint.valid ? "bg-white" : "bg-red-500"
-                }`}
+          </AnimatePresence>
+
+          <div
+            data-layer-row-id={layer.id}
+            data-parent-id={parentId ?? ""}
+            data-track-role={trackRole}
+            data-depth={depth}
+            onPointerDown={(ev) =>
+              startPointerDrag(ev, layer, parentId, trackRole)
+            }
+            onClick={(ev) => handleRowSelect(ev, layer)}
+            style={
+              depth > 0
+                ? { paddingLeft: 8 + Math.min(depth, 4) * 14 }
+                : undefined
+            }
+            className={`group relative flex h-7 cursor-grab select-none items-center gap-1.5 rounded-[5px] border px-1.5 text-xs transition-colors active:cursor-grabbing ${
+              isDragging
+                ? "border-dashed border-white/35 bg-white/[0.02] opacity-50"
+                : rowHint?.position === "inside"
+                  ? rowHint.valid
+                    ? "border-white/55 bg-white/[0.08] text-white"
+                    : "border-red-500/65 bg-red-500/10 text-zinc-400"
+                  : active
+                    ? "border-white/15 bg-[#22222a] text-zinc-100"
+                    : "border-transparent text-zinc-300 hover:bg-white/[0.045] hover:text-zinc-100"
+            }`}
+          >
+            {/* Garis konektor hierarki untuk child */}
+            {depth > 0 && (
+              <span
+                aria-hidden="true"
+                style={{ left: Math.min(depth, 4) * 14 - 2 }}
+                className="pointer-events-none absolute top-0 bottom-0 w-px bg-white/[0.08]"
               />
+            )}
+
+            {/* Chevron expand/collapse */}
+            {hasChildren ? (
+              <button
+                type="button"
+                title={isCollapsed ? "Buka child" : "Tutup child"}
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  toggleCollapse(layer.id);
+                }}
+                className="inline-flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded text-zinc-500 transition-colors hover:bg-white/10 hover:text-zinc-200"
+              >
+                <motion.span
+                  animate={{ rotate: isCollapsed ? 0 : 90 }}
+                  transition={{ duration: 0.14 }}
+                  className="inline-flex"
+                >
+                  <HugeiconsIcon
+                    icon={ArrowRight01Icon}
+                    size={10}
+                    strokeWidth={2}
+                  />
+                </motion.span>
+              </button>
+            ) : (
+              <span className="w-3 shrink-0" />
             )}
 
             <HugeiconsIcon
               icon={kindIcon}
-              size={13}
-              strokeWidth={1.6}
-              className={`shrink-0 ${active ? "text-[#f4f4f5]" : "text-[#71717a]"}`}
+              size={12}
+              strokeWidth={1.65}
+              className={`shrink-0 ${active ? "text-zinc-100" : "text-zinc-500"}`}
             />
-            <div className="min-w-0 flex-1">
-              <div className="truncate text-[11.5px] font-medium">{layer.name}</div>
-              <div className="text-[10px] text-[#71717a]">
-                {layer.kind}
-                {layer.children && layer.children.length > 0
-                  ? ` · ${layer.children.length}`
-                  : ""}
-              </div>
-            </div>
+
+            <span className="min-w-0 flex-1 truncate text-[11.5px] font-medium leading-none">
+              {layer.name}
+            </span>
+
+            {hasChildren && (
+              <span className="shrink-0 rounded bg-white/[0.06] px-1 py-px text-[9px] tabular-nums text-zinc-400">
+                {layer.children!.length}
+              </span>
+            )}
+
             <div
-              className="flex items-center gap-0.5 opacity-60 transition-opacity group-hover:opacity-100"
+              className={`flex items-center gap-0.5 transition-opacity ${
+                active || !layer.visible || layer.locked
+                  ? "opacity-80"
+                  : "opacity-0 group-hover:opacity-100"
+              }`}
               onClick={(ev) => ev.stopPropagation()}
             >
+              {depth > 0 && (
+                <button
+                  type="button"
+                  title={
+                    isReel && !canAssignTrackRole(layer, trackRole)
+                      ? "Keluarkan dari parent ke Overlay"
+                      : "Keluarkan dari parent ke root"
+                  }
+                  onClick={() => {
+                    if (isReel && onChangeTrackRole) {
+                      const unparentRole: ReelTrackRole = canAssignTrackRole(
+                        layer,
+                        trackRole,
+                      )
+                        ? trackRole
+                        : resolveDefaultTrackRole(layer.kind, true);
+                      onChangeTrackRole(layer.id, unparentRole);
+                    } else {
+                      onMoveNode(layer.id, null, null);
+                    }
+                  }}
+                  className="cursor-pointer rounded p-0.5 text-zinc-400 hover:bg-white/10 hover:text-white"
+                >
+                  <HugeiconsIcon
+                    icon={UngroupItemsIcon}
+                    size={11}
+                    strokeWidth={1.7}
+                  />
+                </button>
+              )}
               <button
                 type="button"
                 title="Toggle visibilitas"
                 onClick={() => onToggleVisible(layer.id, !layer.visible)}
-                className="cursor-pointer rounded p-0.5 text-[#8a8a93] hover:bg-[#2a2a33] hover:text-[#f4f4f5]"
+                className="cursor-pointer rounded p-0.5 text-zinc-400 hover:bg-white/10 hover:text-white"
               >
                 <HugeiconsIcon
                   icon={layer.visible ? ViewIcon : ViewOffIcon}
                   size={11}
                   strokeWidth={1.7}
-                  className={layer.visible ? "" : "text-[#52525b]"}
+                  className={layer.visible ? "" : "text-zinc-600"}
                 />
               </button>
               <button
                 type="button"
                 title="Toggle kunci"
                 onClick={() => onToggleLock(layer.id, !layer.locked)}
-                className="cursor-pointer rounded p-0.5 text-[#8a8a93] hover:bg-[#2a2a33] hover:text-[#f4f4f5]"
+                className="cursor-pointer rounded p-0.5 text-zinc-400 hover:bg-white/10 hover:text-white"
               >
                 <HugeiconsIcon
                   icon={layer.locked ? LockIcon : SquareUnlock01Icon}
@@ -295,118 +984,230 @@ export function LayersPanel({
             </div>
           </div>
 
-          {layer.children && layer.children.length > 0 && (
-            <div className="space-y-0.5">
-              {renderLayerTree(layer.children, layer.id, depth + 1)}
-            </div>
-          )}
+          <AnimatePresence>
+            {isRowDockedHere && rowHint?.position === "inside" && (
+              <DockedSlotCard
+                layer={dragState!.layer}
+                height={dragState!.height}
+                depth={depth + 1}
+                gapTop
+              />
+            )}
+          </AnimatePresence>
+
+          <AnimatePresence initial={false}>
+            {hasChildren && !isCollapsed && (
+              <motion.div
+                initial={{ opacity: 0, height: 0 }}
+                animate={{ opacity: 1, height: "auto" }}
+                exit={{ opacity: 0, height: 0 }}
+                transition={{ duration: 0.14, ease: "easeOut" }}
+                className="space-y-0.5 overflow-hidden pt-0.5"
+              >
+                {renderLayerTree(
+                  layer.children!,
+                  layer.id,
+                  depth + 1,
+                  trackRole,
+                )}
+              </motion.div>
+            )}
+          </AnimatePresence>
+
+          <AnimatePresence>
+            {isRowDockedHere && rowHint?.position === "after" && (
+              <DockedSlotCard
+                layer={dragState!.layer}
+                height={dragState!.height}
+                depth={depth}
+              />
+            )}
+          </AnimatePresence>
         </div>
       );
     });
   };
 
-  // Mode Reel: 3 track section terkunci (Overlay Z2, Video Utama Z1, Audio Z0), bukan folder group biasa
-  if (reelTracks) {
-    return (
-      <PanelContent innerClassName="space-y-3">
-        {reelTracks.map((track) => {
-          const role = track.role ?? REEL_TRACK_OVERLAY;
-          const meta = LANE_META[role] ?? LANE_META[REEL_TRACK_OVERLAY];
-          const items = (track.children ?? []).filter((c) => c.kind !== "transition");
-          const isLaneHover = laneHoverId?.id === track.id;
-          const laneHoverValid = laneHoverId?.valid ?? false;
-
+  const floatingGhost = (
+    <AnimatePresence>
+      {dragState &&
+        (() => {
+          const dl = dragState.layer;
+          const hasKids = (dl.children?.length ?? 0) > 0;
+          const isInvalid = Boolean(
+            dragState.target && !dragState.target.valid,
+          );
+          const isDockedValid = Boolean(
+            dragState.target?.kind === "row" &&
+            dragState.target.valid &&
+            settledTargetKey &&
+            activeRowTargetKey === settledTargetKey,
+          );
+          const rawTop = dragState.y - dragState.offsetY;
+          const magnetTarget =
+            dragState.target?.kind === "row"
+              ? dragState.target.magnetY
+              : undefined;
+          // Tarikan magnet halus (25%) agar terasa "klik" di setiap baris tanpa mengunci mouse
+          const topPos =
+            magnetTarget !== undefined
+              ? rawTop + (magnetTarget - rawTop) * 0.25
+              : rawTop;
           return (
-            <section
-              key={track.id}
-              onDragOver={(ev) => {
-                if (!draggingId) return;
-                const draggedEntry = indexMap.get(draggingId);
-                if (!draggedEntry) return;
-                ev.preventDefault();
-                const valid = canDropNode(draggedEntry.layer, track.id, true, indexMap);
-                ev.dataTransfer.dropEffect = valid ? "move" : "none";
-                setDropHint(null);
-                setLaneHoverId({ id: track.id, valid });
+            <motion.div
+              initial={{ opacity: 0.92, top: topPos }}
+              animate={{ opacity: isDockedValid ? 0 : 1, top: topPos }}
+              exit={{ opacity: 0 }}
+              transition={{
+                opacity: { duration: 0.08 },
+                top: {
+                  type: "spring",
+                  stiffness: 760,
+                  damping: 44,
+                  mass: 0.35,
+                },
               }}
-              onDragLeave={(ev) => {
-                if (ev.currentTarget.contains(ev.relatedTarget as Node | null)) return;
-                if (laneHoverId?.id === track.id) setLaneHoverId(null);
+              style={{
+                left: dragState.originLeft,
+                width: dragState.width,
+                height: dragState.height,
               }}
-              onDrop={(ev) => {
-                ev.preventDefault();
-                const dragId = draggingId || ev.dataTransfer.getData("text/plain");
-                if (!dragId) {
-                  clearDrag();
-                  return;
-                }
-                const draggedEntry = indexMap.get(dragId);
-                if (
-                  draggedEntry &&
-                  canDropNode(draggedEntry.layer, track.id, true, indexMap)
-                ) {
-                  onMoveNode(dragId, track.id, null);
-                }
-                clearDrag();
-              }}
-              className={`rounded-[6px] border p-1.5 transition-colors ${
-                isLaneHover
-                  ? laneHoverValid
-                    ? "border-white/50 bg-white/[0.05]"
-                    : "border-red-500/60 bg-red-500/[0.05]"
-                  : "border-[#1f1f25] bg-[#111115]/60"
+              className={`pointer-events-none fixed z-[9999] flex items-center gap-1.5 rounded-[5px] border px-1.5 text-xs backdrop-blur-md ${
+                isInvalid
+                  ? "border-red-500/65 bg-[#1b1416]/95 text-red-200 shadow-[0_10px_28px_rgba(0,0,0,0.72)]"
+                  : "border-white/30 bg-[#22222a]/95 text-zinc-100 shadow-[0_10px_28px_rgba(0,0,0,0.72),inset_0_1px_0_rgba(255,255,255,0.1)]"
               }`}
             >
-              <div className="mb-1.5 flex items-center justify-between px-1">
-                <div className="flex items-center gap-1.5">
+              {hasKids ? (
+                <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center text-zinc-500">
                   <HugeiconsIcon
-                    icon={meta.icon}
-                    size={12}
-                    strokeWidth={1.7}
-                    className="text-[#8a8a93]"
+                    icon={ArrowRight01Icon}
+                    size={10}
+                    strokeWidth={2}
                   />
-                  <span className="text-[10.5px] font-semibold tracking-wide text-[#d4d4d8]">
-                    {meta.label}
-                  </span>
-                  <span className="rounded bg-[#1e1e24] px-1 py-px text-[9px] font-medium text-[#71717a]">
-                    {meta.zBadge}
-                  </span>
-                </div>
-                <span className="text-[10px] text-[#52525b]">{items.length}</span>
-              </div>
-
-              {items.length === 0 ? (
-                <div className="rounded-[4px] border border-dashed border-[#23232a] px-2 py-2 text-center text-[10.5px] text-[#52525b]">
-                  {meta.hint}
-                </div>
+                </span>
               ) : (
-                <div className="space-y-0.5">{renderLayerTree(items, track.id, 0)}</div>
+                <span className="w-3 shrink-0" />
               )}
-            </section>
+              <HugeiconsIcon
+                icon={layerKindIcon(dl.kind)}
+                size={12}
+                strokeWidth={1.65}
+                className={
+                  isInvalid ? "shrink-0 text-red-300" : "shrink-0 text-zinc-200"
+                }
+              />
+              <span className="min-w-0 flex-1 truncate text-[11.5px] font-medium leading-none">
+                {dl.name}
+              </span>
+              {hasKids && (
+                <span className="shrink-0 rounded bg-white/[0.06] px-1 py-px text-[9px] tabular-nums text-zinc-400">
+                  {dl.children!.length}
+                </span>
+              )}
+            </motion.div>
           );
-        })}
+        })()}
+      {dragState?.target?.kind === "row" &&
+        dragState.target.lineTop !== undefined &&
+        !(
+          dragState.target.valid &&
+          settledTargetKey &&
+          activeRowTargetKey === settledTargetKey
+        ) && (
+          <motion.div
+            key="topmost-drop-line"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.06 }}
+            style={{
+              top: dragState.target.lineTop,
+              left: dragState.target.lineLeft ?? dragState.originLeft + 4,
+              right: dragState.target.lineRight ?? 12,
+            }}
+            className={`pointer-events-none fixed z-[10000] h-px rounded-full ${
+              dragState.target.valid
+                ? "bg-white shadow-[0_0_6px_rgba(255,255,255,0.65)]"
+                : "bg-red-500 shadow-[0_0_6px_rgba(239,68,68,0.65)]"
+            }`}
+          />
+        )}
+    </AnimatePresence>
+  );
+
+  // Mode Reel: 3 sekat visual berbasis `node.role` (Overlay Z2, Video Utama Z1, Audio Z0)
+  if (reelSections) {
+    return (
+      <PanelContent innerClassName="space-y-3">
+        <div ref={panelRootRef} className="space-y-3">
+          {reelSections.map(({ role, items }) => {
+            const meta = LANE_META[role] ?? LANE_META[REEL_TRACK_OVERLAY];
+            const isSectionHover =
+              dragState?.target?.kind === "section" &&
+              dragState.target.role === role;
+            const sectionValid = isSectionHover && dragState.target.valid;
+
+            return (
+              <section
+                key={role}
+                data-track-section={role}
+                className={`rounded-[7px] border p-1.5 transition-colors ${
+                  isSectionHover
+                    ? sectionValid
+                      ? "border-white/50 bg-white/[0.05]"
+                      : "border-red-500/60 bg-red-500/[0.06]"
+                    : "border-[#1f1f25] bg-[#111115]/60"
+                }`}
+              >
+                <div className="mb-1.5 flex items-center justify-between px-1">
+                  <div className="flex items-center gap-1.5">
+                    <HugeiconsIcon
+                      icon={meta.icon}
+                      size={12}
+                      strokeWidth={1.7}
+                      className="text-[#8a8a93]"
+                    />
+                    <span className="text-[10.5px] font-semibold tracking-wide text-[#d4d4d8]">
+                      {meta.label}
+                    </span>
+                    <span className="rounded bg-[#1e1e24] px-1 py-px text-[9px] font-medium text-[#71717a]">
+                      {meta.zBadge}
+                    </span>
+                  </div>
+                  <span className="text-[10px] tabular-nums text-[#52525b]">
+                    {items.length}
+                  </span>
+                </div>
+
+                {items.length === 0 ? (
+                  <div className="rounded-[5px] border border-dashed border-[#23232a] px-2 py-1.5 text-center text-[10.5px] text-[#52525b]">
+                    {meta.hint}
+                  </div>
+                ) : (
+                  <div className="space-y-0.5">
+                    {renderLayerTree(items, null, 0, role)}
+                  </div>
+                )}
+              </section>
+            );
+          })}
+        </div>
+        {floatingGhost}
       </PanelContent>
     );
   }
 
-  // Mode Forma: tree bebas dengan drag-and-drop reorder & reparent penuh
+  // Mode Forma: tree bebas dengan drag-and-drop card-slot reorder & reparent penuh
   return (
     <PanelContent innerClassName="space-y-1">
       <div
-        className="min-h-[120px] space-y-1"
-        onDragOver={(ev) => {
-          if (!draggingId) return;
-          ev.preventDefault();
-          ev.dataTransfer.dropEffect = "move";
-        }}
-        onDrop={(ev) => {
-          ev.preventDefault();
-          const dragId = draggingId || ev.dataTransfer.getData("text/plain");
-          if (dragId) {
-            onMoveNode(dragId, null, null);
-          }
-          clearDrag();
-        }}
+        ref={panelRootRef}
+        className={`min-h-[140px] space-y-0.5 rounded-[7px] border p-1 transition-colors ${
+          dragState?.target?.kind === "root"
+            ? "border-white/45 bg-white/[0.04]"
+            : "border-transparent"
+        }`}
       >
         {layers.length === 0 ? (
           <PanelEmptyState>
@@ -421,9 +1222,10 @@ export function LayersPanel({
             </div>
           </PanelEmptyState>
         ) : (
-          renderLayerTree(layers, null, 0)
+          renderLayerTree(layers, null, 0, REEL_TRACK_OVERLAY)
         )}
       </div>
+      {floatingGhost}
     </PanelContent>
   );
 }

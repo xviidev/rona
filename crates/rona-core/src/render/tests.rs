@@ -364,3 +364,56 @@ fn ops_reparent_and_cycle_guard() {
     let parents = build_parent_index(&scene);
     assert_eq!(parents.get(&id_child), Some(&Some(id_g1)));
 }
+
+#[test]
+fn clip_content_propagates_parent_mask_to_children_and_nested_grandchildren() {
+    use crate::primitives::CornerSpec;
+    use crate::style::{MaskCombineMode, MaskKind};
+
+    let mut scene = Scene::new("ClipTest", 1280, 720, 30);
+    // Pastikan root punya clip_content=true namun tidak menyuntikkan mask ke anak root.
+    assert!(scene.root.style.clip_content);
+
+    let mut parent = Node::new("Status Pill", Content::Shape(ShapeGeometry::Rect))
+        .with_frame(Frame::rect(100.0, 120.0, 300.0, 100.0));
+    parent.style.clip_content = true;
+    parent.style.corners = CornerSpec { radius: [24.0; 4], smoothing: 0.0 };
+    let parent_id = parent.id;
+
+    let mut mid = Node::new("Inner Card", Content::Shape(ShapeGeometry::Ellipse))
+        .with_frame(Frame::rect(20.0, 10.0, 160.0, 80.0));
+    mid.style.clip_content = true;
+    let mid_id = mid.id;
+
+    let leaf = Node::new("Accent Orb", Content::Shape(ShapeGeometry::Ellipse))
+        .with_frame(Frame::rect(-40.0, -20.0, 200.0, 200.0));
+    let leaf_id = leaf.id;
+
+    mid.children.push(leaf);
+    parent.children.push(mid);
+    scene.root.children.push(parent);
+
+    let plan = evaluate_scene(&scene, 0.0, &EvalContext::default());
+    let parent_item = plan.items.iter().find(|it| it.node_id == parent_id).unwrap();
+    let mid_item = plan.items.iter().find(|it| it.node_id == mid_id).unwrap();
+    let leaf_item = plan.items.iter().find(|it| it.node_id == leaf_id).unwrap();
+
+    // Parent langsung di bawah root tidak boleh dapat mask tambahan dari scene.root
+    assert!(parent_item.masks.is_empty());
+
+    // Child langsung mendapat 1 Alpha/Add mask dengan bentuk & sudut radius milik parent
+    assert_eq!(mid_item.masks.len(), 1);
+    assert_eq!(mid_item.masks[0].kind, MaskKind::Alpha);
+    assert_eq!(mid_item.masks[0].mode, MaskCombineMode::Add);
+    assert_eq!(mid_item.masks[0].item.style.corners, CornerSpec { radius: [24.0; 4], smoothing: 0.0 });
+    assert_eq!(mid_item.masks[0].item.world_matrix, parent_item.world_matrix);
+
+    // Grandchild mendapat 2 mask: parent (Add) + mid (Intersect)
+    assert_eq!(leaf_item.masks.len(), 2);
+    assert_eq!(leaf_item.masks[0].mode, MaskCombineMode::Add);
+    assert_eq!(leaf_item.masks[1].mode, MaskCombineMode::Intersect);
+    assert_eq!(
+        leaf_item.masks[1].item.content,
+        ResolvedContent::Shape(ResolvedShapeGeometry::Ellipse)
+    );
+}

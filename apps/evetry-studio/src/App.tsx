@@ -1,5 +1,6 @@
 import { collectOfflineBuiltinPackages } from "./packages/loader";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { AnimatePresence, motion } from "motion/react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import {
   ArrowLeft01Icon,
@@ -35,13 +36,18 @@ import {
   REEL_TRACK_AUDIO,
   REEL_TRACK_OVERLAY,
   REEL_TRACK_VIDEO,
+  REEL_Z_AUDIO,
+  REEL_Z_VIDEO,
+  type ReelTrackRole,
+  canAssignTrackRole,
   canDropNode,
+  computeRootInsertIndexForRole,
   computeVideoTrackTail,
-  getReelTracks,
+  nextTopZForTrackRole,
   indexLayerTree,
-  isAnyReelTrackSelected,
-  isReelTrackRole,
-  resolveTargetParentForKind,
+  isLegacyTrackGroup,
+  partitionReelLayers,
+  resolveDefaultTrackRole,
 } from "@/lib/reel-tracks";
 import { ronaBridge } from "@/lib/rona-bridge";
 import {
@@ -149,76 +155,20 @@ export default function App() {
     }
   }, [applyState]);
 
-  // Orkestrasi 3 track Reel sepenuhnya di frontend (JS/TS); rona-studio tetap 100% general.
-  const ensuringReelTracksRef = useRef(false);
-  useEffect(() => {
-    if (mode !== "reel" || !state || !ronaBridge.isAvailable()) return;
-    if (ensuringReelTracksRef.current) return;
-
-    const layers = state.layers ?? [];
-    const existingTracks = getReelTracks(layers);
-    const strayRoots = layers.filter((l) => !isReelTrackRole(l.role));
-    if (existingTracks && strayRoots.length === 0) return;
-
-    ensuringReelTracksRef.current = true;
-    void (async () => {
-      try {
-        let current = state;
-        const specs: Array<{ role: string; label: string }> = [
-          { role: REEL_TRACK_AUDIO, label: "Audio" },
-          { role: REEL_TRACK_VIDEO, label: "Video Utama" },
-          { role: REEL_TRACK_OVERLAY, label: "Overlay" },
-        ];
-        for (const spec of specs) {
-          if (!current.layers.some((l) => l.role === spec.role)) {
-            current = await ronaBridge.addNode("group", spec.label, null, spec.role, false);
-          }
-        }
-        const tracks = getReelTracks(current.layers);
-        if (tracks) {
-          // Pastikan urutan Z root: Audio (0), Video Utama (1), Overlay (2)
-          const orderedIds = [tracks.audio.id, tracks.video.id, tracks.overlay.id];
-          for (let i = 0; i < orderedIds.length; i++) {
-            const idx = current.layers.findIndex((l) => l.id === orderedIds[i]);
-            if (idx >= 0 && idx !== i) {
-              current = await ronaBridge.moveNode(orderedIds[i], null, i);
-            }
-          }
-          // Pindahkan node root liar ke track yang sesuai
-          let touchedVideo = false;
-          const strays = current.layers.filter((l) => !isReelTrackRole(l.role));
-          for (const node of strays) {
-            const targetParentId = resolveTargetParentForKind("reel", current.layers, node.kind, false);
-            if (targetParentId) {
-              current = await ronaBridge.moveNode(node.id, targetParentId, null);
-              if (targetParentId === tracks.video.id) touchedVideo = true;
-            }
-          }
-          if (touchedVideo) {
-            current = await ronaBridge.compactChildren(tracks.video.id);
-          }
-        }
-        const seq = ++stateSeqRef.current;
-        applyState(seq, current);
-      } catch (err) {
-        setStatus(String(err));
-      } finally {
-        ensuringReelTracksRef.current = false;
-      }
-    })();
-  }, [mode, state, applyState]);
-
+  // Sistem track Reel berbasis `node.role` + `node.frame.z` (tanpa 3 Group pembungkus palsu).
   const handleAddNode = useCallback(
     async (kind: string, name?: string | null, label?: string) => {
-      const parentId =
-        mode === "reel"
-          ? resolveTargetParentForKind("reel", state?.layers ?? [], kind, false)
-          : null;
-      await runAction(label ?? `Added ${kind}`, () =>
-        ronaBridge.addNode(kind, name ?? null, parentId, null, true)
-      );
+      const role = mode === "reel" ? resolveDefaultTrackRole(kind, false) : null;
+      await runAction(label ?? `Added ${kind}`, async () => {
+        let next = await ronaBridge.addNode(kind, name ?? null, null, role, true);
+        if (mode === "reel" && role && next.selected?.[0]) {
+          const addedId = next.selected[0];
+          next = await ronaBridge.updateNode(addedId, { z: nextTopZForTrackRole(next.layers, role, addedId) });
+        }
+        return next;
+      });
     },
-    [mode, state?.layers, runAction]
+    [mode, runAction]
   );
 
   const handleAddMediaToTimeline = useCallback(
@@ -226,22 +176,27 @@ export default function App() {
       const asset = state?.media?.find((m) => m.id === assetId);
       const kind = asset?.kind ?? "image";
       const layers = state?.layers ?? [];
-      const parentId =
-        mode === "reel" ? resolveTargetParentForKind("reel", layers, kind, asOverlay) : null;
-      const tracks = mode === "reel" ? getReelTracks(layers) : null;
-      const isMainVideo = Boolean(tracks && parentId === tracks.video.id);
+      const role = mode === "reel" ? resolveDefaultTrackRole(kind, asOverlay) : null;
+      const isMainVideo = mode === "reel" && role === REEL_TRACK_VIDEO;
+      const videoClips = isMainVideo ? partitionReelLayers(layers).video : [];
       const startTime = isMainVideo
-        ? computeVideoTrackTail(tracks!.video, asset?.duration ?? 5.0)
+        ? computeVideoTrackTail(videoClips, asset?.duration ?? 5.0)
         : null;
       await runAction(
         asOverlay ? "Ditambahkan sebagai overlay" : "Ditambahkan ke timeline",
         async () => {
-          let next = await ronaBridge.addMediaToTimeline(assetId, asOverlay, parentId, startTime);
+          let next = await ronaBridge.addMediaToTimeline(assetId, asOverlay, null, startTime);
+          if (mode === "reel" && role && next.selected?.[0]) {
+            const addedId = next.selected[0];
+            next = await ronaBridge.updateNode(addedId, {
+              role,
+              z: nextTopZForTrackRole(next.layers, role, addedId),
+            });
+            const insertIdx = computeRootInsertIndexForRole(next.layers, role, addedId);
+            next = await ronaBridge.moveNode(addedId, null, insertIdx);
+          }
           if (isMainVideo) {
-            const nextVideoTrack = getReelTracks(next.layers)?.video;
-            if (nextVideoTrack) {
-              next = await ronaBridge.compactChildren(nextVideoTrack.id);
-            }
+            next = await ronaBridge.compactChildren(null);
           }
           return next;
         }
@@ -250,8 +205,42 @@ export default function App() {
     [mode, state?.layers, state?.media, runAction]
   );
 
+  const handleChangeTrackRole = useCallback(
+    async (id: string, targetRole: ReelTrackRole) => {
+      const layers = state?.layers ?? [];
+      const indexMap = indexLayerTree(layers);
+      const entry = indexMap.get(id);
+      if (!entry || !canAssignTrackRole(entry.layer, targetRole)) {
+        setStatus("Layer tidak dapat dipindahkan ke sekat track tersebut");
+        return;
+      }
+      const touchesVideo =
+        entry.trackRole === REEL_TRACK_VIDEO || targetRole === REEL_TRACK_VIDEO;
+      await runAction("Track & Z-order diperbarui", async () => {
+        let next = await ronaBridge.updateNode(id, {
+          role: targetRole,
+          z: nextTopZForTrackRole(layers, targetRole, id),
+        });
+        const insertIdx = computeRootInsertIndexForRole(next.layers, targetRole, id);
+        next = await ronaBridge.moveNode(id, null, insertIdx);
+        if (touchesVideo) {
+          next = await ronaBridge.compactChildren(null);
+        }
+        return next;
+      });
+    },
+    [state?.layers, runAction]
+  );
+
   const handleMoveNode = useCallback(
-    async (id: string, targetParentId: string | null, targetIndex?: number | null) => {
+    async (
+      id: string,
+      targetParentId: string | null,
+      targetIndex?: number | null,
+      targetZ?: number,
+      zUpdates?: Array<{ id: string; z: number }>,
+      targetRole?: ReelTrackRole
+    ) => {
       const layers = state?.layers ?? [];
       const indexMap = indexLayerTree(layers);
       const entry = indexMap.get(id);
@@ -261,17 +250,43 @@ export default function App() {
           return;
         }
       }
-      const targetEntry = targetParentId ? indexMap.get(targetParentId) : null;
       const touchesVideoTrack =
         mode === "reel" &&
-        (entry?.trackRole === REEL_TRACK_VIDEO || targetEntry?.trackRole === REEL_TRACK_VIDEO);
+        (entry?.trackRole === REEL_TRACK_VIDEO || targetRole === REEL_TRACK_VIDEO);
       await runAction("Layer dipindahkan", async () => {
         let next = await ronaBridge.moveNode(id, targetParentId, targetIndex ?? null);
-        if (touchesVideoTrack) {
-          const nextVideoTrack = getReelTracks(next.layers)?.video;
-          if (nextVideoTrack) {
-            next = await ronaBridge.compactChildren(nextVideoTrack.id);
+        if (mode === "reel" && targetParentId === null && targetRole && entry?.layer.role !== targetRole) {
+          next = await ronaBridge.updateNode(id, { role: targetRole });
+        }
+        if (targetParentId !== null) {
+          // Reset frame.z ke 0 saat masuk menjadi child agar Z relatif terhadap parent bersih
+          if (entry && entry.layer.z !== 0) {
+            next = await ronaBridge.updateNode(id, { z: 0 });
           }
+        } else if (zUpdates && zUpdates.length > 0) {
+          for (const u of zUpdates) {
+            const cur = indexMap.get(u.id)?.layer;
+            if (!cur || cur.z !== u.z) {
+              next = await ronaBridge.updateNode(u.id, { z: u.z });
+            }
+          }
+        } else {
+          const resolvedZ =
+            typeof targetZ === "number" && Number.isFinite(targetZ)
+              ? targetZ
+              : mode === "reel" && targetRole === REEL_TRACK_VIDEO
+                ? REEL_Z_VIDEO
+                : mode === "reel" && targetRole === REEL_TRACK_AUDIO
+                  ? REEL_Z_AUDIO
+                  : mode === "reel" && targetRole === REEL_TRACK_OVERLAY
+                    ? nextTopZForTrackRole(layers, REEL_TRACK_OVERLAY, id)
+                    : undefined;
+          if (typeof resolvedZ === "number" && entry?.layer.z !== resolvedZ) {
+            next = await ronaBridge.updateNode(id, { z: resolvedZ });
+          }
+        }
+        if (touchesVideoTrack) {
+          next = await ronaBridge.compactChildren(null);
         }
         return next;
       });
@@ -283,10 +298,6 @@ export default function App() {
     const layers = state?.layers ?? [];
     const selected = state?.selected ?? [];
     if (selected.length === 0) return;
-    if (mode === "reel" && isAnyReelTrackSelected(layers, selected)) {
-      setStatus("Grup track utama Reel tidak dapat dihapus");
-      return;
-    }
     const indexMap = indexLayerTree(layers);
     const touchesVideo =
       mode === "reel" &&
@@ -294,10 +305,7 @@ export default function App() {
     await runAction("Deleted", async () => {
       let next = await ronaBridge.deleteSelected();
       if (touchesVideo) {
-        const nextVideoTrack = getReelTracks(next.layers)?.video;
-        if (nextVideoTrack) {
-          next = await ronaBridge.compactChildren(nextVideoTrack.id);
-        }
+        next = await ronaBridge.compactChildren(null);
       }
       return next;
     });
@@ -308,18 +316,11 @@ export default function App() {
       const layers = state?.layers ?? [];
       const indexMap = indexLayerTree(layers);
       const entry = indexMap.get(nodeId);
-      if (mode === "reel" && isReelTrackRole(entry?.layer.role)) {
-        setStatus("Grup track utama Reel tidak dapat dihapus");
-        return;
-      }
       const touchesVideo = mode === "reel" && entry?.trackRole === REEL_TRACK_VIDEO;
       await runAction("Removed node", async () => {
         let next = await ronaBridge.removeNodeById(nodeId);
         if (touchesVideo) {
-          const nextVideoTrack = getReelTracks(next.layers)?.video;
-          if (nextVideoTrack) {
-            next = await ronaBridge.compactChildren(nextVideoTrack.id);
-          }
+          next = await ronaBridge.compactChildren(null);
         }
         return next;
       });
@@ -328,26 +329,16 @@ export default function App() {
   );
 
   const handleDuplicateSelected = useCallback(async () => {
-    const layers = state?.layers ?? [];
     const selected = state?.selected ?? [];
     if (selected.length === 0) return;
-    if (mode === "reel" && isAnyReelTrackSelected(layers, selected)) {
-      setStatus("Grup track utama Reel tidak dapat diduplikasi");
-      return;
-    }
     await runAction("Duplicated", () => ronaBridge.duplicateSelected());
-  }, [mode, state?.layers, state?.selected, runAction]);
+  }, [state?.selected, runAction]);
 
   const handleSplitSelected = useCallback(async () => {
-    const layers = state?.layers ?? [];
     const selected = state?.selected ?? [];
     if (selected.length !== 1) return;
-    if (mode === "reel" && isAnyReelTrackSelected(layers, selected)) {
-      setStatus("Grup track utama Reel tidak dapat di-split");
-      return;
-    }
     await runAction("Split clip", () => ronaBridge.splitNodeAtPlayhead(selected[0]));
-  }, [mode, state?.layers, state?.selected, runAction]);
+  }, [state?.selected, runAction]);
 
   useEffect(() => {
     let active = true;
@@ -648,19 +639,26 @@ export default function App() {
           const ext = imgType.split("/")[1] || "png";
           const asOverlay = options?.asOverlay ?? false;
           const layers = state?.layers ?? [];
-          const parentId =
-            mode === "reel" ? resolveTargetParentForKind("reel", layers, "image", asOverlay) : null;
-          const tracks = mode === "reel" ? getReelTracks(layers) : null;
-          const startTime =
-            tracks && parentId === tracks.video.id ? computeVideoTrackTail(tracks.video, 5.0) : null;
-          const next = await ronaBridge.importMediaBytes(
+          const role = mode === "reel" ? resolveDefaultTrackRole("image", asOverlay) : null;
+          const isMainVideo = mode === "reel" && role === REEL_TRACK_VIDEO;
+          const startTime = isMainVideo
+            ? computeVideoTrackTail(partitionReelLayers(layers).video, 5.0)
+            : null;
+          let next = await ronaBridge.importMediaBytes(
             `clipboard.${ext}`,
             Array.from(buf),
             true,
             asOverlay,
-            parentId,
+            null,
             startTime
           );
+          if (mode === "reel" && role && next.selected?.[0]) {
+            const addedId = next.selected[0];
+            next = await ronaBridge.updateNode(addedId, {
+              role,
+              z: nextTopZForTrackRole(next.layers, role, addedId),
+            });
+          }
           const seq = ++stateSeqRef.current;
           applyState(seq, next);
           setStatus("Gambar dari clipboard ditempel");
@@ -687,19 +685,26 @@ export default function App() {
       const buf = new Uint8Array(await file.arrayBuffer());
       try {
         const layers = state?.layers ?? [];
-        const parentId =
-          mode === "reel" ? resolveTargetParentForKind("reel", layers, "image", false) : null;
-        const tracks = mode === "reel" ? getReelTracks(layers) : null;
-        const startTime =
-          tracks && parentId === tracks.video.id ? computeVideoTrackTail(tracks.video, 5.0) : null;
-        const next = await ronaBridge.importMediaBytes(
+        const role = mode === "reel" ? resolveDefaultTrackRole("image", false) : null;
+        const isMainVideo = mode === "reel" && role === REEL_TRACK_VIDEO;
+        const startTime = isMainVideo
+          ? computeVideoTrackTail(partitionReelLayers(layers).video, 5.0)
+          : null;
+        let next = await ronaBridge.importMediaBytes(
           file.name || "clipboard.png",
           Array.from(buf),
           true,
           false,
-          parentId,
+          null,
           startTime
         );
+        if (mode === "reel" && role && next.selected?.[0]) {
+          const addedId = next.selected[0];
+          next = await ronaBridge.updateNode(addedId, {
+            role,
+            z: nextTopZForTrackRole(next.layers, role, addedId),
+          });
+        }
         const seq = ++stateSeqRef.current;
         applyState(seq, next);
         setStatus("Gambar dari clipboard ditempel");
@@ -782,9 +787,6 @@ export default function App() {
         void handleDuplicateSelected();
       } else if (mod && ev.key.toLowerCase() === "g") {
         ev.preventDefault();
-        if (mode === "reel" && isAnyReelTrackSelected(state?.layers ?? [], state?.selected ?? [])) {
-          return;
-        }
         if (ev.shiftKey) setActiveCompoundId(null);
         void runAction(ev.shiftKey ? "Ungrouped" : "Grouped", () =>
           ev.shiftKey ? ronaBridge.ungroupSelected() : ronaBridge.groupSelected()
@@ -808,10 +810,9 @@ export default function App() {
       } else if (mod && ev.key.toLowerCase() === "a") {
         ev.preventDefault();
         const layers = state?.layers ?? [];
-        const allIds =
-          mode === "reel"
-            ? layers.flatMap((l) => (isReelTrackRole(l.role) ? (l.children ?? []).map((c) => c.id) : [l.id]))
-            : layers.map((l) => l.id);
+        const allIds = layers.flatMap((l) =>
+          isLegacyTrackGroup(l) ? (l.children ?? []).map((c) => c.id) : [l.id]
+        );
         if (allIds.length > 0) void handleInput({ type: "select_nodes", ids: allIds });
       } else if (!mod && (ev.key.toLowerCase() === "k") && mode === "reel") {
         ev.preventDefault();
@@ -852,7 +853,6 @@ export default function App() {
       } else if (!mod && (ev.key === "[" || ev.key === "]")) {
         const sel = state?.selected ?? [];
         if (sel.length === 1 && state) {
-          if (mode === "reel" && isAnyReelTrackSelected(state.layers, sel)) return;
           const idx = state.layers.findIndex((l) => l.id === sel[0]);
           if (idx >= 0) {
             const target = ev.key === "]" ? Math.min(state.layers.length - 1, idx + 1) : Math.max(0, idx - 1);
@@ -1086,9 +1086,10 @@ export default function App() {
             onToggleLock={(id, locked) =>
               void runAction("Lock updated", () => ronaBridge.updateNode(id, { locked }))
             }
-            onMoveNode={(id, targetParentId, targetIndex) =>
-              void handleMoveNode(id, targetParentId, targetIndex)
+            onMoveNode={(id, targetParentId, targetIndex, targetZ, zUpdates, targetRole) =>
+              void handleMoveNode(id, targetParentId, targetIndex, targetZ, zUpdates, targetRole)
             }
+            onChangeTrackRole={(id, targetRole) => void handleChangeTrackRole(id, targetRole)}
             onAddNode={(kind, name) => void handleAddNode(kind, name)}
             pendingImports={pendingImports}
             onImportMedia={(opts) => void handleImportMedia(opts)}
@@ -1150,88 +1151,128 @@ export default function App() {
                 onInput={handleInput}
               />
 
-              {/* Floating Transport & Zoom Pill di bawah tengah Viewport (Mode Reel) */}
-              {mode === "reel" && (
-                <div className="pointer-events-auto absolute bottom-3 left-1/2 z-30 flex -translate-x-1/2 items-center gap-2 rounded-xl border border-[#1f1f25] bg-[#0e0e11]/90 px-3 py-1.5 shadow-xl backdrop-blur-md">
-                  <div className="mono flex items-center gap-1 text-[11px] tabular-nums">
-                    <span className="font-medium text-zinc-100">{fmtTimecode(curTime)}</span>
-                    <span className="text-zinc-600">/</span>
-                    <span className="text-zinc-500">{fmtTimecode(totalDur)}</span>
-                  </div>
-
-                  <div className="h-4 w-px bg-zinc-800" />
-
-                  <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void handleInput({ type: "seek", time: Math.max(0, curTime - frameStep) })
-                      }
-                      title="Mundur 1 frame"
-                      className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
-                    >
-                      <HugeiconsIcon icon={ArrowLeft01Icon} size={13} strokeWidth={1.8} />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (state)
-                          void handleInput({ type: "set_playing", playing: !isPlaying });
-                      }}
-                      title="Play / Pause (Space)"
-                      className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full bg-[#f4f4f5] text-[#09090b] shadow-sm transition-colors hover:bg-white"
-                    >
-                      <HugeiconsIcon
-                        icon={isPlaying ? PauseIcon : PlayIcon}
-                        size={13}
-                        strokeWidth={2.2}
+              {/* Floating Enterprise Transport & Zoom Control Dock (Mode Reel) */}
+              <AnimatePresence>
+                {mode === "reel" && (
+                  <motion.div
+                    initial={{ opacity: 0, y: 10, scale: 0.96 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{ opacity: 0, y: 8, scale: 0.96 }}
+                    transition={{ type: "spring", stiffness: 420, damping: 32 }}
+                    className="pointer-events-auto absolute bottom-3.5 left-1/2 z-30 flex -translate-x-1/2 items-center gap-2.5 rounded-2xl border border-white/[0.09] bg-[#0c0d11]/90 px-3 py-1.5 shadow-[0_14px_36px_rgba(0,0,0,0.6),0_1px_0_rgba(255,255,255,0.06)_inset] backdrop-blur-xl"
+                  >
+                    <div className="flex items-center gap-2 pl-0.5">
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full transition-colors ${
+                          isPlaying
+                            ? "animate-pulse bg-white shadow-[0_0_8px_rgba(255,255,255,0.75)]"
+                            : "bg-zinc-600"
+                        }`}
                       />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void handleInput({
-                          type: "seek",
-                          time: Math.min(totalDur, curTime + frameStep),
-                        })
-                      }
-                      title="Maju 1 frame"
-                      className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
-                    >
-                      <HugeiconsIcon icon={ArrowRight01Icon} size={13} strokeWidth={1.8} />
-                    </button>
-                  </div>
+                      <div className="mono flex items-center gap-1 text-[11px] tracking-tight tabular-nums">
+                        <span className="font-semibold text-zinc-100">{fmtTimecode(curTime)}</span>
+                        <span className="text-zinc-600">/</span>
+                        <span className="text-zinc-500">{fmtTimecode(totalDur)}</span>
+                      </div>
+                    </div>
 
-                  <div className="h-4 w-px bg-zinc-800" />
+                    <div className="h-4 w-px bg-white/[0.08]" />
 
-                  <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() => zoomCanvasBy(0.85)}
-                      title="Perkecil kanvas"
-                      className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-xs text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
-                    >
-                      −
-                    </button>
-                    <button
-                      type="button"
-                      onClick={fitCanvas}
-                      title="Pas-kan kanvas ke layar (0)"
-                      className="mono min-w-[44px] cursor-pointer rounded-md border border-[#1f1f25] bg-zinc-900 px-1.5 py-0.5 text-center text-[11px] text-zinc-200 transition-colors hover:border-zinc-700 hover:text-white"
-                    >
-                      {canvasZoomPct}%
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => zoomCanvasBy(1.18)}
-                      title="Perbesar kanvas"
-                      className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-xs text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
-                    >
-                      +
-                    </button>
-                  </div>
-                </div>
-              )}
+                    <div className="flex items-center gap-1">
+                      <motion.button
+                        type="button"
+                        whileHover={{ scale: 1.06 }}
+                        whileTap={{ scale: 0.9 }}
+                        transition={{ type: "spring", stiffness: 520, damping: 30 }}
+                        onClick={() =>
+                          void handleInput({ type: "seek", time: Math.max(0, curTime - frameStep) })
+                        }
+                        title="Mundur 1 frame"
+                        className="inline-flex h-6.5 w-6.5 cursor-pointer items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-zinc-100"
+                      >
+                        <HugeiconsIcon icon={ArrowLeft01Icon} size={13} strokeWidth={1.9} />
+                      </motion.button>
+                      <motion.button
+                        type="button"
+                        whileHover={{ scale: 1.06 }}
+                        whileTap={{ scale: 0.91 }}
+                        transition={{ type: "spring", stiffness: 520, damping: 28 }}
+                        onClick={() => {
+                          if (state)
+                            void handleInput({ type: "set_playing", playing: !isPlaying });
+                        }}
+                        title="Play / Pause (Space)"
+                        className="inline-flex h-7.5 w-7.5 cursor-pointer items-center justify-center rounded-full bg-zinc-100 text-zinc-950 shadow-[0_2px_10px_rgba(255,255,255,0.18)] transition-colors hover:bg-white"
+                      >
+                        <AnimatePresence mode="wait" initial={false}>
+                          <motion.span
+                            key={isPlaying ? "pause" : "play"}
+                            initial={{ opacity: 0, scale: 0.7 }}
+                            animate={{ opacity: 1, scale: 1 }}
+                            exit={{ opacity: 0, scale: 0.7 }}
+                            transition={{ duration: 0.1 }}
+                            className="inline-flex"
+                          >
+                            <HugeiconsIcon
+                              icon={isPlaying ? PauseIcon : PlayIcon}
+                              size={13}
+                              strokeWidth={2.2}
+                            />
+                          </motion.span>
+                        </AnimatePresence>
+                      </motion.button>
+                      <motion.button
+                        type="button"
+                        whileHover={{ scale: 1.06 }}
+                        whileTap={{ scale: 0.9 }}
+                        transition={{ type: "spring", stiffness: 520, damping: 30 }}
+                        onClick={() =>
+                          void handleInput({
+                            type: "seek",
+                            time: Math.min(totalDur, curTime + frameStep),
+                          })
+                        }
+                        title="Maju 1 frame"
+                        className="inline-flex h-6.5 w-6.5 cursor-pointer items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-zinc-100"
+                      >
+                        <HugeiconsIcon icon={ArrowRight01Icon} size={13} strokeWidth={1.9} />
+                      </motion.button>
+                    </div>
+
+                    <div className="h-4 w-px bg-white/[0.08]" />
+
+                    <div className="flex items-center gap-0.5 rounded-lg border border-white/[0.06] bg-white/[0.03] p-0.5">
+                      <motion.button
+                        type="button"
+                        whileTap={{ scale: 0.88 }}
+                        onClick={() => zoomCanvasBy(0.85)}
+                        title="Perkecil kanvas"
+                        className="inline-flex h-5.5 w-5.5 cursor-pointer items-center justify-center rounded-md text-xs text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-zinc-100"
+                      >
+                        −
+                      </motion.button>
+                      <motion.button
+                        type="button"
+                        whileTap={{ scale: 0.94 }}
+                        onClick={fitCanvas}
+                        title="Pas-kan kanvas ke layar (0)"
+                        className="mono min-w-[42px] cursor-pointer rounded-md px-1.5 py-0.5 text-center text-[10.5px] font-medium text-zinc-200 transition-colors hover:bg-white/[0.08] hover:text-white"
+                      >
+                        {canvasZoomPct}%
+                      </motion.button>
+                      <motion.button
+                        type="button"
+                        whileTap={{ scale: 0.88 }}
+                        onClick={() => zoomCanvasBy(1.18)}
+                        title="Perbesar kanvas"
+                        className="inline-flex h-5.5 w-5.5 cursor-pointer items-center justify-center rounded-md text-xs text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-zinc-100"
+                      >
+                        +
+                      </motion.button>
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
               </div>
 
               {/* Panel Kanan kontekstual (berhenti di atas Bottom Dock persis egui) */}
@@ -1350,11 +1391,9 @@ export default function App() {
                 onDuplicateSelected={() => void handleDuplicateSelected()}
                 onDeleteSelected={() => void handleDeleteSelected()}
                 onGroupSelected={() => {
-                  if (mode === "reel" && isAnyReelTrackSelected(state?.layers ?? [], state?.selected ?? [])) return;
                   void runAction("Grouped", () => ronaBridge.groupSelected());
                 }}
                 onUngroupSelected={() => {
-                  if (mode === "reel" && isAnyReelTrackSelected(state?.layers ?? [], state?.selected ?? [])) return;
                   void runAction("Ungrouped", () => ronaBridge.ungroupSelected());
                 }}
                 onAddAdjustment={() => {
@@ -1369,6 +1408,16 @@ export default function App() {
                 onToggleLock={(id, locked) =>
                   void runAction("Lock updated", () => ronaBridge.updateNode(id, { locked }))
                 }
+                onSetNodesZ={(updates) => {
+                  if (updates.length === 0) return;
+                  void runAction("Z-order updated", async () => {
+                    let next = state!;
+                    for (const { id, z } of updates) {
+                      next = await ronaBridge.updateNode(id, { z });
+                    }
+                    return next;
+                  });
+                }}
                 onSetTiming={(id, start, duration, preview, inPoint) =>
                   runAction(preview ? "Updating clip" : "Clip updated", () =>
                     ronaBridge.setNodeTiming(id, start, duration, Boolean(preview), inPoint ?? null)

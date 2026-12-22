@@ -1,3 +1,4 @@
+import { REEL_Z_OVERLAY_BASE, laneFromNodeZ, partitionReelLayers } from "../lib/reel-tracks";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { motion, AnimatePresence } from "motion/react";
 import { HugeiconsIcon } from "@hugeicons/react";
@@ -35,7 +36,7 @@ import {
 const MIN_ZOOM = 24; // px per second
 const MAX_ZOOM = 420;
 const DEFAULT_ZOOM = 96;
-const TRACK_HEADER_W = 148;
+const TRACK_HEADER_W = 152;
 const RULER_H = 24;
 const SNAP_PX = 8;
 const MIN_DOCK_H = 132;
@@ -111,6 +112,7 @@ interface TimelineDockProps {
   onAddAdjustment: () => void;
   onToggleVisible: (id: string, visible: boolean) => void;
   onToggleLock: (id: string, locked: boolean) => void;
+  onSetNodesZ?: (updates: Array<{ id: string; z: number }>) => void | Promise<void>;
   onSetTiming: (
     nodeId: string,
     start: number,
@@ -233,12 +235,21 @@ function assignStackableLanes(
   const ordered = clips.map((clip, idx) => ({
     idx,
     clip,
-    prev: clipLanesState.get(clip.id),
+    z: clip.z ?? 0,
+    prev:
+      clipLanesState.get(clip.id) ??
+      (trackKey === "overlay" ? laneFromNodeZ(clip.z) : undefined),
   }));
   ordered.sort((a, b) => {
     const aNotPrio = prioId === a.clip.id ? 0 : 1;
     const bNotPrio = prioId === b.clip.id ? 0 : 1;
     if (aNotPrio !== bNotPrio) return aNotPrio - bNotPrio;
+    if (trackKey === "overlay") {
+      // Samakan 100% dengan LayersPanel & rona-core: node dengan frame.z lebih kecil
+      // selalu menempati lane lebih bawah daripada node dengan frame.z lebih besar
+      // (termasuk saat node lama masih z=0 dan node baru z>=2000).
+      if (a.z !== b.z) return a.z - b.z;
+    }
     const aPrev = a.prev ?? Number.MAX_SAFE_INTEGER;
     const bPrev = b.prev ?? Number.MAX_SAFE_INTEGER;
     if (aPrev !== bPrev) return aPrev - bPrev;
@@ -298,7 +309,7 @@ function snapEdge(val: number, points: number[], thresholdSec: number): [number,
   return [best, hit];
 }
 
-// 3 Track Utama proporsional persis egui (Video Utama 48px, Audio 34px, Overlay 32px)
+// 3 Track Utama proporsional enterprise (Video Utama 48px, Audio 28px, Overlay 24px)
 function trackMeta(key: TrackGroupKey) {
   switch (key) {
     case "video":
@@ -310,35 +321,35 @@ function trackMeta(key: TrackGroupKey) {
       };
     case "audio":
       return {
-        label: "Audio / Musik",
-        laneH: 34,
+        label: "Audio",
+        laneH: 28,
         icon: MusicNote01Icon,
         iconClass: "text-zinc-400",
       };
     default:
       return {
         label: "Overlay",
-        laneH: 32,
+        laneH: 24,
         icon: TextIcon,
         iconClass: "text-zinc-400",
       };
   }
 }
 
-// Palet klip monokrom modern & elegan ala shadcn/ui (tanpa warna-warni mencolok)
+// Palet klip monokrom enterprise dengan depth & top highlight halus
 function clipTone(kind: string, selected = false) {
   if (selected) {
-    return "bg-[#1d1d23] border-white/75 text-white shadow-[0_0_0_1px_rgba(255,255,255,0.2)]";
+    return "bg-gradient-to-b from-[#23232a] to-[#18181e] border-white/80 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.14),0_0_0_1px_rgba(255,255,255,0.22),0_4px_12px_rgba(0,0,0,0.45)]";
   }
   switch (kind) {
     case "video":
-      return "bg-zinc-900 hover:bg-zinc-800/90 border-zinc-700/80 hover:border-zinc-600 text-zinc-200";
+      return "bg-zinc-900/95 hover:bg-zinc-800/95 border-zinc-700/80 hover:border-zinc-500/90 text-zinc-100 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]";
     case "audio":
-      return "bg-zinc-900/90 hover:bg-zinc-800/80 border-zinc-800 hover:border-zinc-600 text-zinc-300";
+      return "bg-[#121216] hover:bg-zinc-900 border-zinc-800/90 hover:border-zinc-600/80 text-zinc-300 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]";
     case "effect":
-      return "bg-zinc-900/95 hover:bg-zinc-800/90 border-zinc-700/75 hover:border-zinc-500 text-zinc-200";
+      return "bg-gradient-to-b from-[#1a1a20] to-[#131317] hover:from-[#202028] hover:to-[#18181e] border-zinc-700/85 hover:border-zinc-500 text-zinc-100 shadow-[inset_0_1px_0_rgba(255,255,255,0.07)]";
     default:
-      return "bg-zinc-900 hover:bg-zinc-800/90 border-zinc-700/75 hover:border-zinc-600 text-zinc-200";
+      return "bg-gradient-to-b from-[#18181d] to-[#121216] hover:from-[#1f1f26] hover:to-[#17171c] border-zinc-700/75 hover:border-zinc-500/85 text-zinc-200 shadow-[inset_0_1px_0_rgba(255,255,255,0.05)]";
   }
 }
 
@@ -358,21 +369,23 @@ function ToolButton({
   children: React.ReactNode;
 }) {
   return (
-    <button
+    <motion.button
       type="button"
+      whileTap={disabled ? undefined : { scale: 0.92 }}
+      transition={{ type: "spring", stiffness: 550, damping: 32 }}
       onClick={onClick}
       disabled={disabled}
       title={title}
-      className={`inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors disabled:pointer-events-none disabled:opacity-35 ${
+      className={`inline-flex h-6.5 items-center justify-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors disabled:pointer-events-none disabled:opacity-30 ${
         active
-          ? "bg-zinc-100 text-zinc-950 shadow-xs"
+          ? "bg-zinc-100 text-zinc-950 shadow-[0_1px_4px_rgba(255,255,255,0.16)]"
           : danger
-            ? "cursor-pointer text-zinc-400 hover:bg-red-500/10 hover:text-red-400"
-            : "cursor-pointer text-zinc-400 hover:bg-zinc-800/90 hover:text-zinc-100"
+            ? "cursor-pointer text-zinc-400 hover:bg-red-500/12 hover:text-red-400"
+            : "cursor-pointer text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-100"
       }`}
     >
       {children}
-    </button>
+    </motion.button>
   );
 }
 
@@ -393,6 +406,7 @@ export function TimelineDock({
   onAddAdjustment,
   onToggleVisible,
   onToggleLock,
+  onSetNodesZ,
   onSetTiming,
   onToggleKeyframe,
   onMoveKeyframe,
@@ -420,6 +434,7 @@ export function TimelineDock({
   const scrollRef = useRef<HTMLDivElement>(null);
   const headerListRef = useRef<HTMLDivElement>(null);
   const clipLanesStateRef = useRef<Map<string, number>>(new Map());
+  const lastSeenOverlayZRef = useRef<Map<string, number>>(new Map());
   const priorityClipRef = useRef<{ trackKey: TrackGroupKey; id: string } | null>(null);
   const laneElRefs = useRef<Record<TrackGroupKey, HTMLDivElement | null>>({
     overlay: null,
@@ -452,7 +467,78 @@ export function TimelineDock({
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const layers = state?.layers ?? [];
   const zoomPct = Math.round((pxPerSec / DEFAULT_ZOOM) * 100);
-  const contentW = Math.max(viewportW, Math.ceil((dur + 4) * pxPerSec));
+  const timelineMaxTime = useMemo(() => {
+    let maxEnd = dur;
+    const walk = (nodes: StudioLayer[], offset: number) => {
+      for (const n of nodes) {
+        const s = offset + Math.max(0, n.start || 0);
+        const e = s + Math.max(0.2, n.duration ?? Math.max(0.2, dur - s));
+        if (e > maxEnd) maxEnd = e;
+        if (n.children?.length) walk(n.children, s);
+      }
+    };
+    walk(layers, 0);
+    if (drag) {
+      const dragEnd = drag.start + drag.duration;
+      if (dragEnd > maxEnd) maxEnd = dragEnd;
+    }
+    if (cur > maxEnd) maxEnd = cur;
+    return maxEnd;
+  }, [layers, dur, drag, cur]);
+
+  const contentW = Math.max(viewportW, Math.ceil((timelineMaxTime + 6) * pxPerSec));
+
+  // State untuk custom monochrome motion scrollbar (overlay tanpa menggeser tinggi baris)
+  const [scrollMetrics, setScrollMetrics] = useState({
+    left: 0,
+    top: 0,
+    scrollW: 0,
+    scrollH: 0,
+    clientW: 0,
+    clientH: 0,
+  });
+  const [scrollActive, setScrollActive] = useState(false);
+  const [scrollHover, setScrollHover] = useState<"h" | "v" | null>(null);
+  const scrollHideTimerRef = useRef<number | null>(null);
+
+  const refreshScrollMetrics = useCallback(() => {
+    const sc = scrollRef.current;
+    if (!sc) return;
+    setScrollMetrics({
+      left: sc.scrollLeft,
+      top: sc.scrollTop,
+      scrollW: sc.scrollWidth,
+      scrollH: sc.scrollHeight,
+      clientW: sc.clientWidth,
+      clientH: sc.clientHeight,
+    });
+  }, []);
+
+  const bumpScrollActive = useCallback(() => {
+    setScrollActive(true);
+    if (scrollHideTimerRef.current) window.clearTimeout(scrollHideTimerRef.current);
+    scrollHideTimerRef.current = window.setTimeout(() => {
+      setScrollActive(false);
+    }, 900);
+  }, []);
+
+  useEffect(() => {
+    refreshScrollMetrics();
+  }, [contentW, dockHeight, layers.length, pxPerSec, viewportW, refreshScrollMetrics]);
+
+  // Auto-scroll mengikuti playhead saat playback atau tick berjalan keluar viewport
+  useEffect(() => {
+    const sc = scrollRef.current;
+    if (!sc || !playing || scrubbingRef.current) return;
+    const playheadX = cur * pxPerSec;
+    const viewL = sc.scrollLeft;
+    const viewR = viewL + sc.clientWidth;
+    if (playheadX > viewR - 48 || playheadX < viewL + 12) {
+      const targetLeft = Math.max(0, playheadX - sc.clientWidth * 0.18);
+      sc.scrollLeft = targetLeft;
+      refreshScrollMetrics();
+    }
+  }, [cur, playing, pxPerSec, refreshScrollMetrics]);
 
   // Pastikan scrubTime tidak pernah mengunci playhead saat playback aktif
   useEffect(() => {
@@ -596,23 +682,33 @@ export function TimelineDock({
       video: [],
       audio: [],
     };
-    const overlayGroup = layers.find((l) => l.role === "reel_track_overlay");
-    const videoGroup = layers.find((l) => l.role === "reel_track_video");
-    const audioGroup = layers.find((l) => l.role === "reel_track_audio");
-    if (overlayGroup && videoGroup && audioGroup) {
-      buckets.overlay = (overlayGroup.children ?? []).filter((c) => c.kind !== "transition");
-      buckets.video = (videoGroup.children ?? []).filter((c) => c.kind !== "transition");
-      buckets.audio = (audioGroup.children ?? []).filter((c) => c.kind !== "transition");
-    } else {
-      for (const l of layers) {
-        if (l.kind === "transition") continue;
-        buckets[trackKeyForKind(l.kind)].push(l);
-      }
-    }
-    // Bersihkan entri lane untuk klip yang sudah dihapus
-    const liveIds = new Set(layers.map((l) => l.id));
+    const partitioned = partitionReelLayers(layers);
+    buckets.overlay = partitioned.overlay;
+    buckets.video = partitioned.video;
+    buckets.audio = partitioned.audio;
+    // Bersihkan entri lane untuk klip yang benar-benar sudah dihapus (bukan hanya root layers)
+    const liveIds = new Set<string>([
+      ...buckets.overlay.map((c) => c.id),
+      ...buckets.video.map((c) => c.id),
+      ...buckets.audio.map((c) => c.id),
+    ]);
     for (const id of Array.from(clipLanesStateRef.current.keys())) {
       if (!liveIds.has(id)) clipLanesStateRef.current.delete(id);
+    }
+    for (const id of Array.from(lastSeenOverlayZRef.current.keys())) {
+      if (!liveIds.has(id)) lastSeenOverlayZRef.current.delete(id);
+    }
+    // Sinkronisasi dua arah: saat node.frame.z berubah dari luar (LayersPanel / Undo / Redo),
+    // perbarui lane overlay agar posisi bar Timeline selalu cocok dengan urutan Z di Rona.
+    for (const clip of buckets.overlay) {
+      const prevZ = lastSeenOverlayZRef.current.get(clip.id);
+      if (prevZ !== clip.z) {
+        lastSeenOverlayZRef.current.set(clip.id, clip.z);
+        const zLane = laneFromNodeZ(clip.z);
+        if (zLane !== undefined) {
+          clipLanesStateRef.current.set(clip.id, zLane);
+        }
+      }
     }
 
     return order.map((key) => {
@@ -744,6 +840,50 @@ export function TimelineDock({
     if (headerListRef.current && scrollRef.current) {
       headerListRef.current.scrollTop = scrollRef.current.scrollTop;
     }
+    refreshScrollMetrics();
+    bumpScrollActive();
+  };
+
+  const startScrollbarDrag = (axis: "h" | "v", e: React.PointerEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const sc = scrollRef.current;
+    if (!sc) return;
+    const startPos = axis === "h" ? e.clientX : e.clientY;
+    const startScroll = axis === "h" ? sc.scrollLeft : sc.scrollTop;
+    const maxScroll =
+      axis === "h"
+        ? Math.max(1, sc.scrollWidth - sc.clientWidth)
+        : Math.max(1, sc.scrollHeight - sc.clientHeight);
+    const trackLen = axis === "h" ? Math.max(40, sc.clientWidth - 20) : Math.max(40, sc.clientHeight - RULER_H - 16);
+    const thumbLen =
+      axis === "h"
+        ? Math.max(32, (sc.clientWidth / Math.max(1, sc.scrollWidth)) * trackLen)
+        : Math.max(28, (sc.clientHeight / Math.max(1, sc.scrollHeight)) * trackLen);
+    const travel = Math.max(1, trackLen - thumbLen);
+    setScrollHover(axis);
+
+    const onMove = (me: PointerEvent) => {
+      const delta = (axis === "h" ? me.clientX : me.clientY) - startPos;
+      const next = Math.max(0, Math.min(maxScroll, startScroll + (delta / travel) * maxScroll));
+      if (axis === "h") {
+        sc.scrollLeft = next;
+      } else {
+        sc.scrollTop = next;
+        if (headerListRef.current) headerListRef.current.scrollTop = next;
+      }
+      refreshScrollMetrics();
+    };
+    const onUp = () => {
+      setScrollHover(null);
+      bumpScrollActive();
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
   };
 
   // Coalesced single-flight seek agar scrub cepat di ruler mulus tanpa pernah mengunci scrubTime
@@ -770,9 +910,9 @@ export function TimelineDock({
       if (!scroller) return null;
       const rect = scroller.getBoundingClientRect();
       const x = clientX - rect.left + scroller.scrollLeft;
-      return Math.max(0, Math.min(dur, x / pxPerSec));
+      return Math.max(0, Math.min(Math.max(dur, timelineMaxTime), x / pxPerSec));
     },
-    [dur, pxPerSec]
+    [dur, timelineMaxTime, pxPerSec]
   );
 
   const startRulerScrub = (e: React.PointerEvent) => {
@@ -780,6 +920,18 @@ export function TimelineDock({
     scrubbingRef.current = true;
     setScrubbing(true);
     const pushTime = (clientX: number) => {
+      const sc = scrollRef.current;
+      if (sc) {
+        const rect = sc.getBoundingClientRect();
+        const edge = 32;
+        if (clientX > rect.right - edge) {
+          sc.scrollLeft += Math.min(28, (clientX - (rect.right - edge)) * 0.45);
+          refreshScrollMetrics();
+        } else if (clientX < rect.left + edge && sc.scrollLeft > 0) {
+          sc.scrollLeft = Math.max(0, sc.scrollLeft - Math.min(28, (rect.left + edge - clientX) * 0.45));
+          refreshScrollMetrics();
+        }
+      }
       const t = calcTimeFromClientX(clientX);
       if (t === null) return;
       setScrubTime(t);
@@ -815,7 +967,8 @@ export function TimelineDock({
     if (layer.locked) return;
     e.stopPropagation();
     e.preventDefault();
-    onSelectNode(layer.id, false);
+    onSelectNode(layer.id, e.shiftKey);
+    if (e.shiftKey) return;
 
     const scroller = scrollRef.current;
     if (!scroller) return;
@@ -906,9 +1059,11 @@ export function TimelineDock({
     e.stopPropagation();
     e.preventDefault();
     onSelectNode(layer.id, e.shiftKey);
+    if (e.shiftKey && kind === "move") return;
 
     const startX = e.clientX;
     const startY = e.clientY;
+    const startScrollLeft = scrollRef.current?.scrollLeft ?? 0;
     const snapPts = collectSnapPoints(layer.id);
     const snapThresholdSec = SNAP_PX / pxPerSec;
     const canDragVertical = kind === "move" && parentOffset === 0 && trackKey !== "video";
@@ -929,22 +1084,51 @@ export function TimelineDock({
     let latestTargetLane = origLane;
     let verticalUnlocked = false;
     let sentPreview = false;
+    let dragEngaged = kind !== "move";
 
-    setDrag({
-      id: layer.id,
-      kind,
-      trackKey,
-      origLane,
-      targetLane: origLane,
-      start: origStart,
-      duration: origDur,
-      inPoint: latestInPoint,
-      hitLimit: null,
-      snapLineTime: null,
-    });
+    if (dragEngaged) {
+      setDrag({
+        id: layer.id,
+        kind,
+        trackKey,
+        origLane,
+        targetLane: origLane,
+        start: origStart,
+        duration: origDur,
+        inPoint: latestInPoint,
+        hitLimit: null,
+        snapLineTime: null,
+      });
+    }
 
     const onMove = (me: PointerEvent) => {
-      const dt = (me.clientX - startX) / pxPerSec;
+      if (!dragEngaged) {
+        if (Math.hypot(me.clientX - startX, me.clientY - startY) < 4) return;
+        dragEngaged = true;
+      }
+      const scroller = scrollRef.current;
+      if (scroller) {
+        const sRect = scroller.getBoundingClientRect();
+        const edge = 36;
+        if (me.clientX > sRect.right - edge) {
+          scroller.scrollLeft += Math.min(26, (me.clientX - (sRect.right - edge)) * 0.45);
+          refreshScrollMetrics();
+        } else if (me.clientX < sRect.left + edge && scroller.scrollLeft > 0) {
+          scroller.scrollLeft = Math.max(0, scroller.scrollLeft - Math.min(26, (sRect.left + edge - me.clientX) * 0.45));
+          refreshScrollMetrics();
+        }
+        if (me.clientY > sRect.bottom - 28) {
+          scroller.scrollTop += 10;
+          if (headerListRef.current) headerListRef.current.scrollTop = scroller.scrollTop;
+          refreshScrollMetrics();
+        } else if (me.clientY < sRect.top + RULER_H + 24 && scroller.scrollTop > 0) {
+          scroller.scrollTop = Math.max(0, scroller.scrollTop - 10);
+          if (headerListRef.current) headerListRef.current.scrollTop = scroller.scrollTop;
+          refreshScrollMetrics();
+        }
+      }
+      const scrollDeltaX = (scrollRef.current?.scrollLeft ?? startScrollLeft) - startScrollLeft;
+      const dt = (me.clientX - startX + scrollDeltaX) / pxPerSec;
       let snapLine: number | null = null;
       const bypassSnap = me.altKey || me.ctrlKey;
 
@@ -975,12 +1159,22 @@ export function TimelineDock({
             const laneEl = laneElRefs.current[trackKey];
             if (laneEl) {
               const relY = me.clientY - laneEl.getBoundingClientRect().top - 4;
-              const rawLane = Math.floor(relY / laneH);
-              const candidate = Math.min(maxAllowedLane, Math.max(0, rawLane));
-              // Hysteresis kecil di batas antar-baris agar tidak bergetar/lompat saat pointer di garis tepi
-              const borderY = (latestTargetLane + (candidate > latestTargetLane ? 1 : 0)) * laneH;
-              if (candidate !== latestTargetLane && Math.abs(relY - borderY) >= 4) {
-                latestTargetLane = candidate;
+              if (trackKey === "overlay") {
+                const curTopLane = Math.max(otherMaxLane, latestTargetLane, 0);
+                const candidate =
+                  relY < 0
+                    ? Math.min(maxAllowedLane, curTopLane + 1)
+                    : Math.min(maxAllowedLane, Math.max(0, curTopLane - Math.floor(relY / laneH)));
+                if (candidate !== latestTargetLane) {
+                  latestTargetLane = candidate;
+                }
+              } else {
+                const rawLane = Math.floor(relY / laneH);
+                const candidate = Math.min(maxAllowedLane, Math.max(0, rawLane));
+                const borderY = (latestTargetLane + (candidate > latestTargetLane ? 1 : 0)) * laneH;
+                if (candidate !== latestTargetLane && Math.abs(relY - borderY) >= 4) {
+                  latestTargetLane = candidate;
+                }
               }
             }
           } else {
@@ -1077,9 +1271,38 @@ export function TimelineDock({
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);
 
-      if (canDragVertical) {
+      if (dragEngaged && canDragVertical && (verticalUnlocked || latestTargetLane !== origLane)) {
         clipLanesStateRef.current.set(layer.id, latestTargetLane);
         priorityClipRef.current = { trackKey, id: layer.id };
+        if (trackKey === "overlay" && onSetNodesZ) {
+          const overlayTrack = tracks.find((t) => t.key === "overlay");
+          if (overlayTrack) {
+            const resolved = assignStackableLanes(
+              "overlay",
+              overlayTrack.clips,
+              dur,
+              clipLanesStateRef.current,
+              null,
+              { trackKey: "overlay", id: layer.id },
+              true
+            );
+            const updates: Array<{ id: string; z: number }> = [];
+            for (const c of overlayTrack.clips) {
+              const lane = resolved.clipLanes.get(c.id) ?? 0;
+              const nextZ = REEL_Z_OVERLAY_BASE + Math.max(0, lane);
+              if (c.z !== nextZ) {
+                updates.push({ id: c.id, z: nextZ });
+              }
+            }
+            if (updates.length > 0) {
+              void onSetNodesZ(updates);
+            }
+          } else {
+            void onSetNodesZ([
+              { id: layer.id, z: REEL_Z_OVERLAY_BASE + Math.max(0, latestTargetLane) },
+            ]);
+          }
+        }
       }
 
       const timingChanged =
@@ -1306,7 +1529,7 @@ export function TimelineDock({
       </div>
 
       {/* Header Toolbar — Minimal 2-Cluster ala egui + shadcn/ui (Transport ada di Floating Pill Viewport) */}
-      <div className="no-scrollbar flex h-9 shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-zinc-800/80 bg-zinc-950 px-2.5">
+      <div className="no-scrollbar flex h-9 shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-white/[0.07] bg-[#0b0c10]/95 px-2.5 backdrop-blur-md">
         {/* Kiri: Aksi Klip, Keyframe, Easing, Grup & Breadcrumb */}
         <div className="flex shrink-0 items-center gap-0.5">
           {activeCompoundLayer ? (
@@ -1430,7 +1653,7 @@ export function TimelineDock({
                   onClick={() => enterCompoundEdit(selectedLayer)}
                   title="Masuk mode edit isi grup (Double-click)"
                 >
-                  <span className="text-[11px] text-indigo-300">Edit Group</span>
+                  <span className="text-[11px] font-medium text-zinc-100">Edit Group</span>
                 </ToolButton>
               )}
             </>
@@ -1562,7 +1785,7 @@ export function TimelineDock({
                 <div
                   key={tr.key}
                   style={{ height: tr.laneH * tr.laneCount + 8 }}
-                  className="flex items-center justify-between border-b border-zinc-800/70 bg-zinc-950 px-2.5"
+                  className="box-border flex items-start justify-between border-b border-zinc-800/70 bg-zinc-950 px-2.5 pt-2"
                 >
                   <div className="flex min-w-0 items-center gap-2">
                     <HugeiconsIcon
@@ -1637,11 +1860,15 @@ export function TimelineDock({
           </div>
         </div>
 
-        {/* Area Scrollable Ruler + Track Lanes */}
+        {/* Area Scrollable Ruler + Track Lanes + Custom Motion Scrollbar */}
+        <div
+          className="relative flex min-w-0 flex-1 overflow-hidden bg-zinc-950"
+          onPointerEnter={() => bumpScrollActive()}
+        >
         <div
           ref={scrollRef}
           onScroll={syncHeaderScroll}
-          className="relative flex-1 overflow-auto bg-zinc-950"
+          className="no-scrollbar relative flex-1 overflow-auto bg-zinc-950"
         >
           <div style={{ width: contentW }} className="relative min-h-full">
             {/* Time Ruler (sticky di atas, full-width, scroll = zoom, playhead cap sticky di sini) */}
@@ -1687,11 +1914,11 @@ export function TimelineDock({
                 <svg
                   viewBox="0 0 12 14"
                   aria-hidden="true"
-                  className="block h-[13px] w-[11px] drop-shadow-[0_1px_4px_rgba(99,102,241,0.75)]"
+                  className="block h-[13px] w-[11px] drop-shadow-[0_1px_4px_rgba(255,255,255,0.4)]"
                 >
                   <path
                     d="M1 2.5C1 1.67 1.67 1 2.5 1H9.5C10.33 1 11 1.67 11 2.5V8L6 13.5L1 8V2.5Z"
-                    className="fill-indigo-400 stroke-indigo-200"
+                    className="fill-white stroke-zinc-300"
                     strokeWidth="0.9"
                   />
                 </svg>
@@ -1720,22 +1947,60 @@ export function TimelineDock({
                       laneElRefs.current[tr.key] = el;
                     }}
                     style={{ height: rowH }}
-                    className="relative border-b border-zinc-800/70 bg-zinc-950"
+                    className="box-border relative border-b border-zinc-800/70 bg-zinc-950"
                   >
-                    {/* Highlight lane target hanya saat klip benar-benar diseret pindah baris */}
+                    {/* Bayangan bar putus-putus saat klip digeser (posisi asal & slot tujuan) */}
                     {drag &&
                       drag.kind === "move" &&
                       drag.trackKey === tr.key &&
-                      drag.targetLane !== drag.origLane &&
-                      tr.key !== "video" && (
-                        <div
-                          style={{
-                            top: 4 + drag.targetLane * tr.laneH,
-                            height: tr.laneH - 4,
-                          }}
-                          className="pointer-events-none absolute inset-x-0 z-10 border-y border-zinc-500/50 bg-zinc-800/35"
-                        />
-                      )}
+                      tr.key !== "video" && (() => {
+                        const laneChanged = drag.targetLane !== drag.origLane;
+                        const targetVisualRow =
+                          tr.key === "overlay"
+                            ? Math.max(0, tr.laneCount - 1 - drag.targetLane)
+                            : drag.targetLane;
+                        const origVisualRow =
+                          tr.key === "overlay"
+                            ? Math.max(0, tr.laneCount - 1 - drag.origLane)
+                            : drag.origLane;
+                        const targetTop = 4 + targetVisualRow * tr.laneH;
+                        const origTop = 4 + origVisualRow * tr.laneH;
+                        const slotLeft = drag.start * pxPerSec;
+                        const slotW = Math.max(24, drag.duration * pxPerSec);
+                        const draggedOrigin = tr.clips.find((c) => c.id === drag.id);
+                        const origStartVal = Math.max(0, draggedOrigin?.start ?? drag.start);
+                        const origDurVal = draggedOrigin?.duration ?? drag.duration;
+                        const origLeft = origStartVal * pxPerSec;
+                        const origW = Math.max(24, origDurVal * pxPerSec);
+                        return (
+                          <>
+                            {/* Bayangan posisi asal dengan garis putus-putus */}
+                            <div
+                              style={{
+                                left: origLeft,
+                                top: origTop,
+                                width: origW,
+                                height: tr.laneH - 4,
+                              }}
+                              className="pointer-events-none absolute z-10 rounded-md border border-dashed border-zinc-600/70 bg-white/[0.02]"
+                            />
+                            {/* Slot tujuan putus-putus saat pindah lane vertikal */}
+                            {laneChanged && (
+                              <motion.div
+                                initial={{ opacity: 0, scale: 0.985 }}
+                                animate={{ opacity: 1, scale: 1, top: targetTop }}
+                                transition={{ type: "spring", stiffness: 540, damping: 34 }}
+                                style={{
+                                  left: slotLeft,
+                                  width: slotW,
+                                  height: tr.laneH - 4,
+                                }}
+                                className="pointer-events-none absolute z-15 rounded-md border border-dashed border-white/45 bg-white/[0.04]"
+                              />
+                            )}
+                          </>
+                        );
+                      })()}
                     {/* Garis grid vertikal halus per major tick */}
                     {rulerTicks
                       .filter((tk) => tk.major && tk.t > 0)
@@ -1857,7 +2122,8 @@ export function TimelineDock({
                         for (const [cid, clane] of tr.clipLanes.entries()) {
                           if (cid !== layer.id && clane > otherMaxLane) otherMaxLane = clane;
                         }
-                        const topPx = 4 + laneIdx * tr.laneH;
+                        const visualRow = tr.key === "overlay" ? Math.max(0, tr.laneCount - 1 - laneIdx) : laneIdx;
+                        const topPx = 4 + visualRow * tr.laneH;
                         const isSelected = selectedSet.has(layer.id);
                         const isCompound = isCompoundLayer(layer);
                         const isActiveCompound = activeCompoundId === layer.id;
@@ -1873,11 +2139,19 @@ export function TimelineDock({
                         if (isCompound && layer.children && layer.children.length > 0) {
                           const groupChildren = layer.children;
                           return (
-                            <div
+                            <motion.div
                               key={layer.id}
+                              initial={false}
+                              animate={{
+                                top: topPx,
+                                scale: isDragging ? 1.012 : 1,
+                              }}
+                              transition={{
+                                top: { type: "spring", stiffness: 520, damping: 36 },
+                                scale: { type: "spring", stiffness: 500, damping: 32 },
+                              }}
                               style={{
                                 left: leftPx,
-                                top: topPx,
                                 width: widthPx,
                                 height: tr.laneH - 4,
                               }}
@@ -2014,13 +2288,8 @@ export function TimelineDock({
                                   tr.laneH
                                 )}
 
-                              {/* Live timing badge saat grup digeser/di-trim */}
-                              {isDragging && !isActiveCompound && (
-                                <span className="mono pointer-events-none absolute right-2 top-1/2 z-30 -translate-y-1/2 rounded bg-zinc-950/90 px-1.5 py-0.5 text-[9.5px] text-zinc-200">
-                                  {s.toFixed(2)}s • {d.toFixed(2)}s
-                                </span>
-                              )}
-                            </div>
+
+                            </motion.div>
                           );
                         }
 
@@ -2032,17 +2301,28 @@ export function TimelineDock({
                             : Math.max(0, layer.in_point ?? 0);
                         const clipSpeed = Math.max(0.1, layer.media_speed ?? layer.video_speed ?? 1);
                         const isVideoClip = layer.kind === "video";
+                        const isImageClip = layer.kind === "image";
+                        const hasThumbFilmstrip =
+                          (isVideoClip || isImageClip) && Boolean(mediaAsset?.thumbnail_data_url);
                         const isAudioClip = layer.kind === "audio";
                         const clipH = tr.laneH - 4;
                         const hasVideoWaveform =
                           isVideoClip && Boolean(mediaAsset?.waveform_peaks?.length);
 
                         return (
-                          <div
+                          <motion.div
                             key={layer.id}
+                            initial={false}
+                            animate={{
+                              top: topPx,
+                              scale: isDragging ? 1.022 : 1,
+                            }}
+                            transition={{
+                              top: { type: "spring", stiffness: 520, damping: 36 },
+                              scale: { type: "spring", stiffness: 500, damping: 32 },
+                            }}
                             style={{
                               left: leftPx,
-                              top: topPx,
                               width: widthPx,
                               height: clipH,
                             }}
@@ -2070,8 +2350,16 @@ export function TimelineDock({
                               }
                             }}
                             className={`group/clip absolute flex overflow-hidden rounded-md border text-[10.5px] transition-colors ${
-                              isVideoClip ? "items-start px-1.5 pt-1" : "items-center px-2"
-                            } ${clipTone(layer.kind, isSelected)} ${isSelected ? "z-20" : ""} ${
+                              hasThumbFilmstrip && tr.key === "video"
+                                ? "items-start px-1.5 pt-1"
+                                : "items-center pl-2.5 pr-2"
+                            } ${clipTone(layer.kind, isSelected)} ${
+                              isDragging
+                                ? "z-40 shadow-[0_18px_38px_rgba(0,0,0,0.85),0_4px_12px_rgba(0,0,0,0.55),0_0_0_1px_rgba(255,255,255,0.45)] ring-1 ring-white/25"
+                                : isSelected
+                                  ? "z-20"
+                                  : ""
+                            } ${
                               isDimmedByIsolation
                                 ? "opacity-25"
                                 : !layer.visible
@@ -2085,16 +2373,31 @@ export function TimelineDock({
                                   : "cursor-grab"
                             }`}
                           >
-                            {/* Video Utama: Filmstrip thumbnail object-cover murni */}
-                            {isVideoClip && mediaAsset?.thumbnail_data_url && (
+                            {/* Aksen vertikal monokrom di sisi kiri untuk klip non-filmstrip */}
+                            {!hasThumbFilmstrip && (
+                              <span
+                                aria-hidden="true"
+                                className={`pointer-events-none absolute inset-y-1 left-[3px] w-[2.5px] rounded-full transition-colors ${
+                                  isSelected
+                                    ? "bg-white/90"
+                                    : layer.kind === "effect"
+                                      ? "bg-zinc-300/75"
+                                      : isAudioClip
+                                        ? "bg-zinc-500/70"
+                                        : "bg-zinc-600/80 group-hover/clip:bg-zinc-400/80"
+                                }`}
+                              />
+                            )}
+                            {/* Video & Gambar: Filmstrip thumbnail object-cover murni */}
+                            {hasThumbFilmstrip && mediaAsset?.thumbnail_data_url && (
                               <VideoFilmstrip
                                 thumbnailUrl={mediaAsset.thumbnail_data_url}
                                 widthPx={widthPx}
                                 heightPx={clipH}
                                 mediaWidth={mediaAsset.width}
                                 mediaHeight={mediaAsset.height}
-                                inPoint={activeInPoint}
-                                speed={clipSpeed}
+                                inPoint={isVideoClip ? activeInPoint : 0}
+                                speed={isVideoClip ? clipSpeed : 1}
                                 pxPerSec={pxPerSec}
                               />
                             )}
@@ -2113,7 +2416,7 @@ export function TimelineDock({
                               </div>
                             )}
 
-                            {/* Label klip bersih: Nama (3.0s) */}
+                            {/* Label klip enterprise: nama + duration pill terpisah */}
                             <div
                               className={`relative z-10 flex min-w-0 flex-1 items-center gap-1.5 ${
                                 isVideoClip || isAudioClip
@@ -2122,16 +2425,29 @@ export function TimelineDock({
                               }`}
                             >
                               <span
-                                className={`truncate font-normal ${
-                                  isVideoClip
-                                    ? "rounded bg-zinc-950/65 px-1.5 py-[1px] text-[10px] font-medium text-zinc-100 backdrop-blur-[2px]"
+                                className={`truncate ${
+                                  hasThumbFilmstrip
+                                    ? "rounded bg-zinc-950/70 px-1.5 py-[1px] text-[10px] font-medium text-zinc-100 backdrop-blur-[2px]"
                                     : isAudioClip
-                                      ? "rounded bg-zinc-950/60 px-1.5 py-[0.5px] text-[10px] text-zinc-100"
-                                      : "text-zinc-200"
+                                      ? "rounded bg-zinc-950/70 px-1.5 py-[0.5px] text-[10px] font-medium text-zinc-100 backdrop-blur-[1px]"
+                                      : isSelected
+                                        ? "text-[10px] font-medium text-white"
+                                        : "text-[10px] font-medium text-zinc-200"
                                 }`}
                               >
-                                {layer.name} ({d.toFixed(1)}s)
+                                {layer.name}
                               </span>
+                              {widthPx >= 92 && (
+                                <span
+                                  className={`mono shrink-0 rounded px-1 py-[0.5px] text-[8.5px] leading-tight ${
+                                    hasThumbFilmstrip || isAudioClip
+                                      ? "bg-zinc-950/70 text-zinc-300"
+                                      : "border border-white/[0.06] bg-black/35 text-zinc-400"
+                                  }`}
+                                >
+                                  {d.toFixed(1)}s
+                                </span>
+                              )}
                               {layer.locked && (
                                 <HugeiconsIcon
                                   icon={LockIcon}
@@ -2142,12 +2458,7 @@ export function TimelineDock({
                               )}
                             </div>
 
-                            {/* Live timing badge saat drag/trim */}
-                            {isDragging && (
-                              <span className="mono relative z-20 ml-1 shrink-0 rounded bg-zinc-950/90 px-1.5 py-0.5 text-[9.5px] text-zinc-200">
-                                {s.toFixed(2)}s • {d.toFixed(2)}s
-                              </span>
-                            )}
+
 
                             {/* Indikator batas amber saat trim menyentuh batas awal/akhir media */}
                             {isDragging && drag.hitLimit === "left" && (
@@ -2171,7 +2482,7 @@ export function TimelineDock({
                               laneIdx,
                               tr.laneH
                             )}
-                          </div>
+                          </motion.div>
                         );
                       })
                     )}
@@ -2268,6 +2579,82 @@ export function TimelineDock({
               className="pointer-events-none absolute top-[24px] bottom-0 z-30 w-[1.5px] -translate-x-1/2 bg-white/95"
             />
           </div>
+        </div>
+
+        {/* Custom Motion Enterprise Horizontal Scrollbar (overlay, zero layout shift) */}
+        {scrollMetrics.scrollW > scrollMetrics.clientW + 2 && (() => {
+          const trackW = Math.max(40, scrollMetrics.clientW - 20);
+          const ratio = scrollMetrics.clientW / Math.max(1, scrollMetrics.scrollW);
+          const thumbW = Math.max(32, ratio * trackW);
+          const maxScroll = Math.max(1, scrollMetrics.scrollW - scrollMetrics.clientW);
+          const thumbX = (scrollMetrics.left / maxScroll) * Math.max(0, trackW - thumbW);
+          const visible = scrollActive || scrollHover === "h";
+          return (
+            <motion.div
+              onPointerEnter={() => setScrollHover("h")}
+              onPointerLeave={() => setScrollHover((prev) => (prev === "h" ? null : prev))}
+              onPointerDown={(e) => {
+                if (e.target === e.currentTarget && scrollRef.current) {
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const clickFrac = Math.max(0, Math.min(1, (e.clientX - rect.left - thumbW * 0.5) / Math.max(1, trackW - thumbW)));
+                  scrollRef.current.scrollLeft = clickFrac * maxScroll;
+                  refreshScrollMetrics();
+                }
+              }}
+              animate={{
+                opacity: visible ? 1 : 0.35,
+                height: scrollHover === "h" ? 8 : 5,
+              }}
+              transition={{ type: "spring", stiffness: 480, damping: 34 }}
+              className="absolute right-3 bottom-1 left-2 z-50 cursor-pointer rounded-full bg-white/[0.06]"
+            >
+              <motion.div
+                onPointerDown={(e) => startScrollbarDrag("h", e)}
+                animate={{ x: thumbX, width: thumbW }}
+                transition={{ type: "spring", stiffness: 700, damping: 46, mass: 0.3 }}
+                className={`h-full rounded-full transition-colors ${
+                  scrollHover === "h"
+                    ? "bg-zinc-300/85 shadow-[0_0_8px_rgba(255,255,255,0.2)]"
+                    : "bg-zinc-500/70"
+                }`}
+              />
+            </motion.div>
+          );
+        })()}
+
+        {/* Custom Motion Enterprise Vertical Scrollbar (overlay, zero layout shift) */}
+        {scrollMetrics.scrollH > scrollMetrics.clientH + 2 && (() => {
+          const trackH = Math.max(40, scrollMetrics.clientH - RULER_H - 16);
+          const ratio = scrollMetrics.clientH / Math.max(1, scrollMetrics.scrollH);
+          const thumbH = Math.max(28, ratio * trackH);
+          const maxScroll = Math.max(1, scrollMetrics.scrollH - scrollMetrics.clientH);
+          const thumbY = (scrollMetrics.top / maxScroll) * Math.max(0, trackH - thumbH);
+          const visible = scrollActive || scrollHover === "v";
+          return (
+            <motion.div
+              onPointerEnter={() => setScrollHover("v")}
+              onPointerLeave={() => setScrollHover((prev) => (prev === "v" ? null : prev))}
+              style={{ top: RULER_H + 6 }}
+              animate={{
+                opacity: visible ? 1 : 0.35,
+                width: scrollHover === "v" ? 8 : 5,
+              }}
+              transition={{ type: "spring", stiffness: 480, damping: 34 }}
+              className="absolute right-1 bottom-3 z-50 cursor-pointer rounded-full bg-white/[0.06]"
+            >
+              <motion.div
+                onPointerDown={(e) => startScrollbarDrag("v", e)}
+                animate={{ y: thumbY, height: thumbH }}
+                transition={{ type: "spring", stiffness: 700, damping: 46, mass: 0.3 }}
+                className={`w-full rounded-full transition-colors ${
+                  scrollHover === "v"
+                    ? "bg-zinc-300/85 shadow-[0_0_8px_rgba(255,255,255,0.2)]"
+                    : "bg-zinc-500/70"
+                }`}
+              />
+            </motion.div>
+          );
+        })()}
         </div>
       </div>
     </section>

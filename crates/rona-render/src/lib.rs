@@ -128,6 +128,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             shader: None,
             wgsl: Some(vendor_wgsl.to_string()),
             passes: Vec::new(),
+            dsp_chain: None,
         });
 
         let resolved = rona_core::ResolvedEffect {
@@ -181,7 +182,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         bg.style.fills.push(Bindable::Static(Paint::solid("#804020")));
 
         // Apply base:blur effect node
-        let blur_fx = Node::new("Blur", Content::Effect(rona_base::effects::blur::spec(4.0)));
+        let blur_fx = Node::new("Blur", Content::Effect(EffectSpec::new("base:blur").with_param("radius", ParamValue::Float(4.0))));
         // Apply vendor:* custom WGSL effect node
         let vendor_wgsl = r#"
 @group(0) @binding(0) var<storage, read_write> pixels: array<u32>;

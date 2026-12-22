@@ -171,12 +171,6 @@ export function drawOverlayCanvas(
         ctx.lineTo(x2 + nx, y2 + ny);
         ctx.stroke();
       }
-    } else if (g.kind === "object_edge" || g.kind === "object_center") {
-      ctx.fillStyle = style.stroke;
-      ctx.beginPath();
-      ctx.arc(x1, y1, 2, 0, Math.PI * 2);
-      ctx.arc(x2, y2, 2, 0, Math.PI * 2);
-      ctx.fill();
     }
 
     if (g.label) {

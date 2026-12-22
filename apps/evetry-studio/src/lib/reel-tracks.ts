@@ -9,16 +9,16 @@ export type ReelTrackRole =
   | typeof REEL_TRACK_VIDEO
   | typeof REEL_TRACK_OVERLAY;
 
-export interface ReelTracks {
-  audio: LayerSummary;
-  video: LayerSummary;
-  overlay: LayerSummary;
+export interface ReelTrackBuckets {
+  overlay: LayerSummary[];
+  video: LayerSummary[];
+  audio: LayerSummary[];
 }
 
 export interface IndexedLayer {
   layer: LayerSummary;
   parentId: string | null;
-  trackRole: string | null;
+  trackRole: ReelTrackRole;
 }
 
 export function isReelTrackRole(role?: string | null): role is ReelTrackRole {
@@ -29,24 +29,81 @@ export function isReelTrackRole(role?: string | null): role is ReelTrackRole {
   );
 }
 
-export function getReelTracks(layers: LayerSummary[]): ReelTracks | null {
-  const audio = layers.find((l) => l.role === REEL_TRACK_AUDIO) ?? null;
-  const video = layers.find((l) => l.role === REEL_TRACK_VIDEO) ?? null;
-  const overlay = layers.find((l) => l.role === REEL_TRACK_OVERLAY) ?? null;
-  if (audio && video && overlay) {
-    return { audio, video, overlay };
+/**
+ * Deteksi apakah sebuah node adalah grup pembungkus track legacy
+ * (dari proyek lama sebelum migrasi ke sistem `role` langsung di node).
+ */
+export function isLegacyTrackGroup(layer: LayerSummary): boolean {
+  return layer.kind.toLowerCase() === "group" && isReelTrackRole(layer.role);
+}
+
+/**
+ * Menentukan role track default untuk node baru berdasarkan `kind` dan flag `preferOverlay`.
+ */
+export function resolveDefaultTrackRole(
+  kind: string,
+  preferOverlay = false
+): ReelTrackRole {
+  const k = kind.toLowerCase();
+  if (k === "audio") return REEL_TRACK_AUDIO;
+  if (k === "transition") return REEL_TRACK_VIDEO;
+  if (k === "video" || k === "image") {
+    return preferOverlay ? REEL_TRACK_OVERLAY : REEL_TRACK_VIDEO;
   }
-  return null;
+  return REEL_TRACK_OVERLAY;
+}
+
+/**
+ * Menentukan role track aktif sebuah node (prioritas `node.role`, fallback dari `node.kind`).
+ */
+export function resolveNodeTrackRole(layer: LayerSummary): ReelTrackRole {
+  if (isReelTrackRole(layer.role)) {
+    return layer.role;
+  }
+  return resolveDefaultTrackRole(layer.kind, false);
+}
+
+/**
+ * Mempartisi daftar layer root menjadi 3 sekat visual Reel (Overlay Z2, Video Utama Z1, Audio Z0)
+ * berdasarkan `role` / `kind` tanpa memerlukan 3 Group pembungkus palsu.
+ * Tetap kompatibel jika membuka proyek lama yang masih memiliki grup pembungkus `reel_track_*`.
+ */
+export function partitionReelLayers(layers: LayerSummary[]): ReelTrackBuckets {
+  const buckets: ReelTrackBuckets = {
+    overlay: [],
+    video: [],
+    audio: [],
+  };
+
+  for (const layer of layers) {
+    if (isLegacyTrackGroup(layer)) {
+      const legacyRole = layer.role as ReelTrackRole;
+      for (const ch of layer.children ?? []) {
+        if (ch.kind === "transition") continue;
+        if (legacyRole === REEL_TRACK_AUDIO) buckets.audio.push(ch);
+        else if (legacyRole === REEL_TRACK_VIDEO) buckets.video.push(ch);
+        else buckets.overlay.push(ch);
+      }
+      continue;
+    }
+    if (layer.kind === "transition") continue;
+    const role = resolveNodeTrackRole(layer);
+    if (role === REEL_TRACK_AUDIO) buckets.audio.push(layer);
+    else if (role === REEL_TRACK_VIDEO) buckets.video.push(layer);
+    else buckets.overlay.push(layer);
+  }
+
+  return buckets;
 }
 
 export function indexLayerTree(
   nodes: LayerSummary[],
   parentId: string | null = null,
-  trackRole: string | null = null,
+  inheritedRole: ReelTrackRole | null = null,
   out: Map<string, IndexedLayer> = new Map()
 ): Map<string, IndexedLayer> {
   for (const n of nodes) {
-    const nextRole = isReelTrackRole(n.role) ? (n.role ?? null) : trackRole;
+    const nextRole = inheritedRole ?? resolveNodeTrackRole(n);
     out.set(n.id, { layer: n, parentId, trackRole: nextRole });
     if (n.children?.length) {
       indexLayerTree(n.children, n.id, nextRole, out);
@@ -63,75 +120,70 @@ export function isDescendant(root: LayerSummary, candidateId: string): boolean {
   return false;
 }
 
+/**
+ * Validasi apakah sebuah node boleh diberi `targetRole` pada sekat Reel.
+ */
+export function canAssignTrackRole(
+  dragged: LayerSummary,
+  targetRole: ReelTrackRole
+): boolean {
+  if (isLegacyTrackGroup(dragged)) return false;
+  const k = dragged.kind.toLowerCase();
+  if (targetRole === REEL_TRACK_AUDIO) {
+    return k === "audio";
+  }
+  if (targetRole === REEL_TRACK_VIDEO) {
+    return k === "video" || k === "image" || k === "transition";
+  }
+  // Overlay bebas menampung semua elemen visual (teks, shape, group, efek, gambar/video PiP)
+  return k !== "audio" && k !== "transition";
+}
+
 export function canDropNode(
   dragged: LayerSummary,
   targetParentId: string | null,
   isReel: boolean,
   indexMap: Map<string, IndexedLayer>
 ): boolean {
-  if (isReelTrackRole(dragged.role)) return false;
+  if (isLegacyTrackGroup(dragged)) return false;
   if (targetParentId === dragged.id) return false;
   if (targetParentId && isDescendant(dragged, targetParentId)) return false;
+
+  if (!targetParentId) {
+    return true;
+  }
+
+  const targetEntry = indexMap.get(targetParentId);
+  if (!targetEntry) return false;
+
+  const k = dragged.kind.toLowerCase();
+  const parentKind = targetEntry.layer.kind.toLowerCase();
+  // Node leaf seperti effect atau transition tidak menerima child
+  if (parentKind === "effect" || parentKind === "transition") {
+    return false;
+  }
 
   if (!isReel) {
     return true;
   }
 
-  if (!targetParentId) return false;
-  const targetEntry = indexMap.get(targetParentId);
-  if (!targetEntry) return false;
-
-  const trackRole = targetEntry.trackRole;
-  const targetIsTrackRoot = isReelTrackRole(targetEntry.layer.role);
-  const k = dragged.kind.toLowerCase();
-
-  if (trackRole === REEL_TRACK_AUDIO) {
-    return targetIsTrackRoot && k === "audio";
+  if (targetEntry.trackRole === REEL_TRACK_AUDIO) {
+    return parentKind === "audio" && k === "effect";
   }
-  if (trackRole === REEL_TRACK_VIDEO) {
-    if (targetIsTrackRoot) {
-      return k === "video" || k === "image" || k === "transition";
-    }
-    const parentKind = targetEntry.layer.kind.toLowerCase();
+  if (targetEntry.trackRole === REEL_TRACK_VIDEO) {
     return (parentKind === "video" || parentKind === "image") && k === "effect";
   }
-  if (trackRole === REEL_TRACK_OVERLAY) {
-    return true;
-  }
-  return false;
+  // Di Overlay, semua node visual/container (group, shape, rect, ellipse, image, video, text)
+  // boleh menerima child non-audio/non-transition (efek, shape, teks, gambar, dll.)
+  return parentKind !== "audio" && k !== "audio" && k !== "transition";
 }
 
-/**
- * Menentukan `parentId` tujuan untuk node baru di mode Reel atau Forma.
- * - Forma: `null` (langsung di root scene)
- * - Reel:
- *   - `audio` -> track Audio (Z0)
- *   - `video` / `image` -> Video Utama (Z1), atau Overlay (Z2) bila `preferOverlay` aktif
- *   - `transition` -> Video Utama (Z1)
- *   - `text`, `rect`, `ellipse`, `group`, `effect:*`, dll. -> Overlay (Z2)
- */
-export function resolveTargetParentForKind(
-  mode: "forma" | "reel",
-  layers: LayerSummary[],
-  kind: string,
-  preferOverlay = false
-): string | null {
-  if (mode !== "reel") return null;
-  const tracks = getReelTracks(layers);
-  if (!tracks) return null;
-  const k = kind.toLowerCase();
-  if (k === "audio") return tracks.audio.id;
-  if (k === "transition") return tracks.video.id;
-  if (k === "video" || k === "image") {
-    return preferOverlay ? tracks.overlay.id : tracks.video.id;
-  }
-  return tracks.overlay.id;
-}
-
-export function computeVideoTrackTail(videoTrack: LayerSummary | null, fallbackDur = 5.0): number {
-  if (!videoTrack?.children?.length) return 0;
+export function computeVideoTrackTail(
+  videoClips: LayerSummary[],
+  fallbackDur = 5.0
+): number {
   let end = 0;
-  for (const ch of videoTrack.children) {
+  for (const ch of videoClips) {
     const k = ch.kind.toLowerCase();
     if (k === "video" || k === "image") {
       const s = Math.max(0, ch.start ?? 0);
@@ -142,11 +194,63 @@ export function computeVideoTrackTail(videoTrack: LayerSummary | null, fallbackD
   return end;
 }
 
-export function isAnyReelTrackSelected(
+/**
+ * Mengembalikan indeks root target agar urutan Z tetap konsisten:
+ * Audio (bawah) < Video Utama (tengah) < Overlay (atas).
+ */
+export function computeRootInsertIndexForRole(
   layers: LayerSummary[],
-  selectedIds: string[]
-): boolean {
-  if (selectedIds.length === 0) return false;
-  const set = new Set(selectedIds);
-  return layers.some((l) => set.has(l.id) && isReelTrackRole(l.role));
+  targetRole: ReelTrackRole,
+  excludeId?: string
+): number {
+  const rank = (role: ReelTrackRole) =>
+    role === REEL_TRACK_AUDIO ? 0 : role === REEL_TRACK_VIDEO ? 1 : 2;
+  const targetRank = rank(targetRole);
+  const filtered = excludeId ? layers.filter((l) => l.id !== excludeId) : layers;
+  let insertAt = filtered.length;
+  for (let i = 0; i < filtered.length; i++) {
+    if (rank(resolveNodeTrackRole(filtered[i])) > targetRank) {
+      insertAt = i;
+      break;
+    }
+  }
+  return insertAt;
+}
+
+export const REEL_Z_AUDIO = 0;
+export const REEL_Z_VIDEO = 1000;
+export const REEL_Z_OVERLAY_BASE = 2000;
+
+export function defaultZForTrackRole(role: ReelTrackRole, lane = 0): number {
+  if (role === REEL_TRACK_AUDIO) return REEL_Z_AUDIO;
+  if (role === REEL_TRACK_VIDEO) return REEL_Z_VIDEO;
+  return REEL_Z_OVERLAY_BASE + Math.max(0, Math.floor(lane));
+}
+
+export function laneFromNodeZ(z?: number): number | undefined {
+  if (typeof z !== "number" || !Number.isFinite(z)) return undefined;
+  if (z >= REEL_Z_OVERLAY_BASE) return Math.max(0, Math.floor(z - REEL_Z_OVERLAY_BASE));
+  return undefined;
+}
+
+/**
+ * Menghitung nilai `frame.z` untuk node baru (atau yang dipindah) ke sebuah track Reel.
+ * Untuk Overlay, selalu ditempatkan di PALING ATAS di atas semua overlay yang sudah ada
+ * agar urutan Kanvas, Layers Panel, dan TimelineDock selalu 100% konsisten.
+ */
+export function nextTopZForTrackRole(
+  layers: LayerSummary[],
+  role: ReelTrackRole,
+  excludeId?: string
+): number {
+  if (role === REEL_TRACK_AUDIO) return REEL_Z_AUDIO;
+  if (role === REEL_TRACK_VIDEO) return REEL_Z_VIDEO;
+  const overlays = partitionReelLayers(layers).overlay.filter((l) => l.id !== excludeId);
+  let maxZ = REEL_Z_OVERLAY_BASE - 1;
+  for (const l of overlays) {
+    if (typeof l.z === "number" && Number.isFinite(l.z) && l.z > maxZ) {
+      maxZ = Math.floor(l.z);
+    }
+  }
+  return Math.max(REEL_Z_OVERLAY_BASE + overlays.length, maxZ + 1);
 }

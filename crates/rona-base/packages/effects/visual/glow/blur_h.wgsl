@@ -14,16 +14,30 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let taps = min(i32(ceil(radius)), 16);
     let step_px = max(radius / f32(taps), 1.0);
     let dims = vec2<f32>(textureDimensions(src_tex));
+    let active_dims = vec2<f32>(f32(w), f32(h));
+    let min_uv = vec2<f32>(0.5) / dims;
+    let max_uv = max(active_dims - vec2<f32>(0.5), vec2<f32>(0.5)) / dims;
     let uv = (vec2<f32>(gid.xy) + 0.5) / dims;
-    var acc = textureSampleLevel(src_tex, lin_sampler, uv, 0.0);
+    var acc = textureSampleLevel(src_tex, lin_sampler, clamp(uv, min_uv, max_uv), 0.0);
     var wsum = 1.0;
-    for (var i = 1; i <= taps; i = i + 1) {
-        let d = f32(i) * step_px;
-        let wt = exp(-(d * d) * inv2s2);
-        let du = vec2<f32>(d / dims.x, 0.0);
-        acc = acc + (textureSampleLevel(src_tex, lin_sampler, clamp(uv + du, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0)
-                   + textureSampleLevel(src_tex, lin_sampler, clamp(uv - du, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0)) * wt;
-        wsum = wsum + 2.0 * wt;
+    for (var i = 1; i <= taps; i = i + 2) {
+        let d1 = f32(i) * step_px;
+        let w1 = exp(-(d1 * d1) * inv2s2);
+        if (i + 1 <= taps) {
+            let d2 = f32(i + 1) * step_px;
+            let w2 = exp(-(d2 * d2) * inv2s2);
+            let w12 = w1 + w2;
+            let d12 = (d1 * w1 + d2 * w2) / max(w12, 1e-6);
+            let du = vec2<f32>(d12 / dims.x, 0.0);
+            acc = acc + (textureSampleLevel(src_tex, lin_sampler, clamp(uv + du, min_uv, max_uv), 0.0)
+                       + textureSampleLevel(src_tex, lin_sampler, clamp(uv - du, min_uv, max_uv), 0.0)) * w12;
+            wsum = wsum + 2.0 * w12;
+        } else {
+            let du = vec2<f32>(d1 / dims.x, 0.0);
+            acc = acc + (textureSampleLevel(src_tex, lin_sampler, clamp(uv + du, min_uv, max_uv), 0.0)
+                       + textureSampleLevel(src_tex, lin_sampler, clamp(uv - du, min_uv, max_uv), 0.0)) * w1;
+            wsum = wsum + 2.0 * w1;
+        }
     }
     textureStore(dst_hdr, vec2<i32>(i32(gid.x), i32(gid.y)), acc / wsum);
 }

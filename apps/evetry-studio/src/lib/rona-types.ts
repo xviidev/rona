@@ -95,6 +95,7 @@ export interface LayerSummary {
   locked: boolean;
   x: number;
   y: number;
+  z?: number;
   w: number;
   h: number;
   rotation: number;

@@ -253,6 +253,7 @@ pub fn evaluate_scene(scene: &Scene, time: f64, ctx: &EvalContext<'_>) -> Render
         audio_volume: 1.0,
         audio_pan: 0.0,
         audio_effects: Vec::new(),
+        clip_masks: Vec::new(),
     };
 
     let mut items = Vec::new();

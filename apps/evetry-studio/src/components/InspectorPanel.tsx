@@ -611,15 +611,43 @@ export function InspectorPanel({
               });
             }
           }}
-          options={[
-            { value: "__none__", label: "Tanpa Mask" },
-            ...(state?.layers ?? [])
-              .filter((cand) => cand.id !== targetLayer.id && cand.kind !== "audio")
-              .map((cand) => ({
-                value: cand.id,
-                label: `${cand.name} (${cand.kind})`,
-              })),
-          ]}
+          options={(() => {
+            const out: Array<{ value: string; label: string }> = [
+              { value: "__none__", label: "Tanpa Mask" },
+            ];
+            const walk = (nodes: LayerSummary[], prefix: string) => {
+              for (const cand of nodes) {
+                const isLegacyTrack =
+                  cand.kind.toLowerCase() === "group" &&
+                  (cand.role === "reel_track_audio" ||
+                    cand.role === "reel_track_video" ||
+                    cand.role === "reel_track_overlay");
+                if (
+                  !isLegacyTrack &&
+                  cand.id !== targetLayer.id &&
+                  cand.kind.toLowerCase() !== "audio" &&
+                  cand.kind.toLowerCase() !== "transition"
+                ) {
+                  out.push({
+                    value: cand.id,
+                    label: prefix
+                      ? `${prefix} / ${cand.name} (${cand.kind})`
+                      : `${cand.name} (${cand.kind})`,
+                  });
+                }
+                if (cand.children?.length) {
+                  const nextPrefix = isLegacyTrack
+                    ? prefix
+                    : prefix
+                      ? `${prefix} / ${cand.name}`
+                      : cand.name;
+                  walk(cand.children, nextPrefix);
+                }
+              }
+            };
+            walk(state?.layers ?? [], "");
+            return out;
+          })()}
         />
       </div>
 

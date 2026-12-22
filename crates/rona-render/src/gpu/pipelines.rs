@@ -887,7 +887,7 @@ pub(crate) fn compile_custom_multipass_pipeline(
         uniform_entry(2, false),
     ];
     for i in 0..input_count {
-        entries.push(tex_2d_entry(3 + i as u32, false));
+        entries.push(tex_2d_entry(3 + i as u32, has_sampler));
     }
     if has_sampler {
         entries.push(sampler_entry(3 + input_count as u32));

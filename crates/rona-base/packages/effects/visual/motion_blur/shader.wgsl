@@ -15,14 +15,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let rad = radians(extra[0].y);
-    let dims = vec2<f32>(f32(w), f32(h));
-    let dir = vec2<f32>(cos(rad), sin(rad)) / dims;
-    let uv = (vec2<f32>(gid.xy) + 0.5) / dims;
-    let samples = 12;
+    let tex_dims = vec2<f32>(textureDimensions(src_tex));
+    let active_dims = vec2<f32>(f32(w), f32(h));
+    let min_uv = vec2<f32>(0.5) / tex_dims;
+    let max_uv = max(active_dims - vec2<f32>(0.5), vec2<f32>(0.5)) / tex_dims;
+    let dir = vec2<f32>(cos(rad), sin(rad)) / tex_dims;
+    let uv = (vec2<f32>(gid.xy) + 0.5) / tex_dims;
+    let samples = clamp(i32(ceil(dist)), 1, 12);
     var acc = vec4<f32>(0.0);
     for (var i = -samples; i <= samples; i = i + 1) {
         let t = f32(i) / f32(samples) * dist;
-        let s = textureSampleLevel(src_tex, lin_sampler, clamp(uv + dir * t, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+        let s = textureSampleLevel(src_tex, lin_sampler, clamp(uv + dir * t, min_uv, max_uv), 0.0);
         acc = acc + vec4<f32>(s.rgb * s.a, s.a);
     }
     let pm = acc / f32(samples * 2 + 1);

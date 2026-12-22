@@ -12,9 +12,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let coord = vec2<i32>(i32(gid.x), i32(gid.y));
     let orig = textureLoad(orig_tex, coord, 0);
     let blur_dims = vec2<f32>(textureDimensions(blur_tex));
-    // blur_tex was written into top-left half-res region (w/2, h/2) of full-size HDR surface
+    let half_dims = max(round(vec2<f32>(f32(w), f32(h)) * 0.5), vec2<f32>(1.0));
+    let min_uv = vec2<f32>(0.5) / blur_dims;
+    let max_uv = max(half_dims - vec2<f32>(0.5), vec2<f32>(0.5)) / blur_dims;
     let uv = ((vec2<f32>(gid.xy) + 0.5) * 0.5) / blur_dims;
-    let b = textureSampleLevel(blur_tex, lin_sampler, clamp(uv, vec2<f32>(0.0), vec2<f32>(0.5)), 0.0);
+    let b = textureSampleLevel(blur_tex, lin_sampler, clamp(uv, min_uv, max_uv), 0.0);
     let glow_col = extra[0].rgb;
     let intensity = max(extra[1].y, 0.0);
     let add_rgb = b.rgb * glow_col * intensity;

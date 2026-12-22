@@ -180,12 +180,8 @@ pub(crate) struct GpuSurfacePool {
     pub(crate) bg_nv12_from_pixel: wgpu::BindGroup,
     pub(crate) bg_nv12_to_accum_a: wgpu::BindGroup,
     pub(crate) bg_nv12_to_accum_b: wgpu::BindGroup,
-    #[allow(dead_code)]
-    pub(crate) bg_nv12_to_aux: wgpu::BindGroup,
     pub(crate) bg_nv12_to_scratch_a: wgpu::BindGroup,
     pub(crate) bg_nv12_to_scratch_b: wgpu::BindGroup,
-    #[allow(dead_code)]
-    pub(crate) bg_video_quad_aux_to_pixel: wgpu::BindGroup,
     pub(crate) bg_video_quad_yuv_to_pixel: wgpu::BindGroup,
     pub(crate) bg_yuv_a_to_scratch_a: wgpu::BindGroup,
     pub(crate) bg_yuv_b_to_scratch_b: Option<wgpu::BindGroup>,
@@ -370,7 +366,6 @@ impl GpuSurfacePool {
         };
         let bg_nv12_to_accum_a = make_n2r_bg(&accum_a.view, "rona_n2r_accum_a_bg");
         let bg_nv12_to_accum_b = make_n2r_bg(&accum_b.view, "rona_n2r_accum_b_bg");
-        let bg_nv12_to_aux = make_n2r_bg(&aux_tex.view, "rona_n2r_aux_bg");
         let bg_nv12_to_scratch_a = make_n2r_bg(&scratch_a.view, "rona_n2r_scratch_a_bg");
         let bg_nv12_to_scratch_b = make_n2r_bg(&scratch_b.view, "rona_n2r_scratch_b_bg");
         let make_vq_yuv_bg = |dst: &wgpu::TextureView,
@@ -423,32 +418,6 @@ impl GpuSurfacePool {
             SLOT_TEX_COPY,
             "rona_yuv_a_to_scratch_a_bg",
         );
-        let bg_video_quad_aux_to_pixel = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rona_video_quad_aux_to_pixel_bg"),
-            layout: &pipelines.video_quad.0,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&pixel_tex.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&aux_tex.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&pipelines.linear_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &extra_buf,
-                        offset: aux_off,
-                        size: std::num::NonZeroU64::new(80),
-                    }),
-                },
-            ],
-        });
 
         let fallback_asset_tex = TexSurface::new(device, "rona_fallback_asset_tex", 1, 1, rgba8);
 
@@ -519,10 +488,8 @@ impl GpuSurfacePool {
             bg_nv12_from_pixel,
             bg_nv12_to_accum_a,
             bg_nv12_to_accum_b,
-            bg_nv12_to_aux,
             bg_nv12_to_scratch_a,
             bg_nv12_to_scratch_b,
-            bg_video_quad_aux_to_pixel,
             bg_video_quad_yuv_to_pixel,
             bg_yuv_a_to_scratch_a,
             bg_yuv_b_to_scratch_b: None,

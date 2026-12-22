@@ -1,3 +1,4 @@
+import type { ReelTrackRole } from "@/lib/reel-tracks";
 import { useEffect, useState } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import {
@@ -41,7 +42,8 @@ export interface LeftSidebarProps {
   onSelect: (ids: string[]) => void;
   onToggleVisible: (id: string, visible: boolean) => void;
   onToggleLock: (id: string, locked: boolean) => void;
-  onMoveNode: (id: string, targetParentId: string | null, targetIndex: number | null) => void;
+  onMoveNode: (id: string, targetParentId: string | null, targetIndex: number | null, targetZ?: number, zUpdates?: Array<{ id: string; z: number }>, targetRole?: ReelTrackRole) => void;
+  onChangeTrackRole?: (id: string, targetRole: ReelTrackRole) => void;
   onAddNode: (kind: string, name?: string | null) => void;
   onImportMedia?: (options?: { addToTimeline?: boolean; asOverlay?: boolean }) => void;
   onPasteMedia?: (options?: { asOverlay?: boolean }) => void;
@@ -104,6 +106,7 @@ export function LeftSidebar({
   onToggleVisible,
   onToggleLock,
   onMoveNode,
+  onChangeTrackRole,
   onAddNode,
   onImportMedia,
   onPasteMedia,
@@ -179,12 +182,14 @@ export function LeftSidebar({
         >
           {activeSection === "layers" && (
             <LayersPanel
+              mode={mode}
               layers={state?.layers ?? []}
               selectedIds={state?.selected ?? []}
               onSelect={onSelect}
               onToggleVisible={onToggleVisible}
               onToggleLock={onToggleLock}
               onMoveNode={onMoveNode}
+              onChangeTrackRole={onChangeTrackRole}
             />
           )}
 

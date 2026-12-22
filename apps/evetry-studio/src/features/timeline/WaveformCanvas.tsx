@@ -51,15 +51,27 @@ export function WaveformCanvas({
 
     const srcDur = Math.max(0.05, sourceDuration);
     const spd = Math.max(0.1, speed);
-    const effVol = muted ? 0.28 : Math.max(0, Math.min(2, volume));
+    const effVol = muted ? 0.24 : Math.max(0, Math.min(2, volume));
+    const isCompact = cssH <= 14;
     const cy = cssH * 0.5;
-    const maxBarH = Math.max(2, cssH - 3);
-    const barStep = 2;
-    const barW = 1.2;
+    const maxBarH = isCompact ? Math.max(2, cssH - 2) : Math.max(4, cssH * 0.72);
+    const barStep = isCompact ? 2.5 : 3;
+    const barW = isCompact ? 1.2 : 1.5;
     const nPeaks = peaks.length;
 
-    ctx.fillStyle = muted ? "rgba(255, 255, 255, 0.22)" : "rgba(255, 255, 255, 0.78)";
+    // Garis baseline tipis di tengah agar waveform terlihat terstruktur
+    if (!isCompact) {
+      ctx.fillStyle = "rgba(255, 255, 255, 0.08)";
+      ctx.fillRect(0, Math.round(cy) - 0.5, cssW, 1);
+    }
 
+    ctx.fillStyle = muted
+      ? "rgba(255, 255, 255, 0.14)"
+      : isCompact
+        ? "rgba(244, 244, 245, 0.55)"
+        : "rgba(228, 228, 231, 0.36)";
+
+    const r = barW * 0.5;
     for (let x = 0; x < cssW; x += barStep) {
       const t0 = (x / cssW) * clipDuration;
       const t1 = ((x + barStep) / cssW) * clipDuration;
@@ -76,9 +88,16 @@ export function WaveformCanvas({
         const v = peaks[i] ?? 0;
         if (v > pk) pk = v;
       }
-      const amp = Math.min(1, Math.max(0.08, Math.sqrt(pk * effVol)));
-      const barH = Math.max(1.5, amp * maxBarH);
-      ctx.fillRect(x, cy - barH * 0.5, barW, barH);
+      const amp = Math.min(1, Math.max(0.06, Math.pow(pk * effVol, 0.72)));
+      const barH = Math.max(2, amp * maxBarH);
+      const topY = cy - barH * 0.5;
+      if (typeof ctx.roundRect === "function") {
+        ctx.beginPath();
+        ctx.roundRect(x, topY, barW, barH, r);
+        ctx.fill();
+      } else {
+        ctx.fillRect(x, topY, barW, barH);
+      }
     }
   }, [peaks, sourceDuration, inPoint, clipDuration, speed, reversed, volume, muted, widthPx, heightPx]);
 
