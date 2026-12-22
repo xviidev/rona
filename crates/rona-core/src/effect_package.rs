@@ -1,0 +1,843 @@
+//! Kontrak standar & loader terpadu untuk paket efek visual/audio, transisi, dan animasi.
+//!
+//! Format paket 100% identik antara pustaka bawaan (`rona-base`, prefix `base:*`)
+//! dan folder eksternal pengguna / pihak ketiga (`user:*`, `vendor:*`) tanpa perlakuan spesial:
+//! ```text
+//! <root>/
+//!   effects/<slug>/manifest.json (+ shader.wgsl / multi-file .wgsl opsional)
+//!   transitions/<slug>/manifest.json (+ shader.wgsl / multi-file .wgsl opsional)
+//!   animations/<slug>.json (atau animations/<slug>/manifest.json)
+//! ```
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::{Animation, Color, EffectSpec, ParamValue, Scene, ShaderSource, TransitionSpec, Vec2};
+
+/// Domain target eksekusi efek.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectDomain {
+    Visual,
+    Audio,
+}
+
+/// Format tekstur target untuk satu pass shader compute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum PassTargetFormat {
+    #[default]
+    #[serde(rename = "rgba8unorm", alias = "rgba8_unorm")]
+    Rgba8Unorm,
+    #[serde(rename = "rgba16float", alias = "rgba16_float")]
+    Rgba16Float,
+}
+
+/// Jenis sampler opsional yang di-bind ke pass shader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PassSampler {
+    #[default]
+    None,
+    Linear,
+    Nearest,
+}
+
+/// Sumber tekstur input generik untuk satu pass shader compute.
+///
+/// Serialisasi string JSON yang ringkas:
+/// - `"source"` → output pass sebelumnya (atau frame masuk untuk pass pertama)
+/// - `"original"` → frame asli sebelum pass pertama (untuk Glow/Bloom/Unsharp Mask)
+/// - `"tex_a"` / `"tex_b"` → dua klip input pada transisi
+/// - `"asset:<param_key>"` → tekstur aset eksternal (mis. 3D LUT, displacement map, overlay)
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum PassInput {
+    Source,
+    Original,
+    TexA,
+    TexB,
+    Asset(String),
+}
+
+impl Serialize for PassInput {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Source => serializer.serialize_str("source"),
+            Self::Original => serializer.serialize_str("original"),
+            Self::TexA => serializer.serialize_str("tex_a"),
+            Self::TexB => serializer.serialize_str("tex_b"),
+            Self::Asset(key) => serializer.serialize_str(&format!("asset:{key}")),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PassInput {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        match s.trim() {
+            "source" => Ok(Self::Source),
+            "original" => Ok(Self::Original),
+            "tex_a" => Ok(Self::TexA),
+            "tex_b" => Ok(Self::TexB),
+            other => {
+                if let Some(key) = other.strip_prefix("asset:") {
+                    Ok(Self::Asset(key.trim().to_string()))
+                } else {
+                    Err(serde::de::Error::custom(format!(
+                        "Unknown pass input '{other}' (expected source, original, tex_a, tex_b, or asset:<key>)"
+                    )))
+                }
+            }
+        }
+    }
+}
+
+/// Spesifikasi satu pass GPU compute deklaratif dalam `manifest.json`.
+///
+/// Urutan resolusi shader per pass:
+/// `pass.shader` -> `manifest.shader` -> `shader.wgsl` di folder paket.
+///
+/// Kontrak binding WGSL deterministik untuk pass multi-pass:
+/// - `@binding(0)` `dst_tex`: `texture_storage_2d<rgba8unorm | rgba16float, write>`
+/// - `@binding(1)` `sys`: `var<uniform> vec4<f32>` (`width, height, time_or_progress, pass_index`)
+/// - `@binding(2)` `extra`: `var<uniform> array<vec4<f32>, 4>` (16 float parameter auto-packed)
+/// - `@binding(3..)` sesuai urutan `inputs` (`texture_2d<f32>`)
+/// - `@binding(3 + inputs.len())` opsional `sampler` bila `sampler != None`
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShaderPassSpec {
+    /// Nama/path relatif file `.wgsl` opsional untuk pass ini (jika beda dari default paket).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shader: Option<String>,
+    /// Sumber WGSL teresolusi (diisi otomatis oleh package loader dari file atau inline).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wgsl: Option<String>,
+    /// Nama fungsi `@compute` entry point (default: `"main"`).
+    #[serde(default = "default_pass_entry")]
+    pub entry: String,
+    /// Format tekstur output pass ini (default: `rgba8unorm`, bisa `rgba16float` untuk HDR blur/glow).
+    #[serde(default)]
+    pub format: PassTargetFormat,
+    /// Faktor skala resolusi dispatch relatif terhadap ukuran frame (default: `1.0`, mis. `0.5` / `0.25`).
+    #[serde(default = "default_pass_scale")]
+    pub scale: f32,
+    /// Daftar input tekstur untuk pass ini. Jika kosong: `[Source]` untuk efek, `[TexA, TexB]` untuk transisi.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<PassInput>,
+    /// Sampler opsional yang di-bind setelah seluruh input tekstur.
+    #[serde(default)]
+    pub sampler: PassSampler,
+}
+
+fn default_pass_entry() -> String {
+    "main".to_string()
+}
+
+fn default_pass_scale() -> f32 {
+    1.0
+}
+
+impl Default for ShaderPassSpec {
+    fn default() -> Self {
+        Self {
+            shader: None,
+            wgsl: None,
+            entry: default_pass_entry(),
+            format: PassTargetFormat::Rgba8Unorm,
+            scale: 1.0,
+            inputs: Vec::new(),
+            sampler: PassSampler::None,
+        }
+    }
+}
+
+fn deserialize_param_value_flexible<'de, D>(deserializer: D) -> Result<ParamValue, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    // 1. Standard adjacently-tagged format: {"type": "float", "value": 0.5}
+    if let Ok(pv) = serde_json::from_value::<ParamValue>(val.clone()) {
+        return Ok(pv);
+    }
+    // 2. Externally-tagged shorthand: {"Float": 0.5}, {"Color": "#FFFFFF"}, {"Bool": true}, {"String": ""}
+    if let Some(obj) = val.as_object() {
+        if obj.len() == 1 {
+            if let Some(v) = obj.get("Float").and_then(|x| x.as_f64()) {
+                return Ok(ParamValue::Float(v as f32));
+            }
+            if let Some(v) = obj.get("Int").and_then(|x| x.as_i64()) {
+                return Ok(ParamValue::Int(v));
+            }
+            if let Some(v) = obj.get("Bool").and_then(|x| x.as_bool()) {
+                return Ok(ParamValue::Bool(v));
+            }
+            if let Some(v) = obj.get("String").and_then(|x| x.as_str()) {
+                return Ok(ParamValue::String(v.to_string()));
+            }
+            if let Some(v) = obj.get("Color").and_then(|x| x.as_str()) {
+                return Ok(ParamValue::Color(Color::hex(v)));
+            }
+        }
+    }
+    // 3. Natural human-friendly JSON literals: 0.5, true, "#00FF00", "text", [x, y], [r, g, b, a]
+    match val {
+        serde_json::Value::Bool(b) => Ok(ParamValue::Bool(b)),
+        serde_json::Value::Number(n) => Ok(ParamValue::Float(n.as_f64().unwrap_or(0.0) as f32)),
+        serde_json::Value::String(s) => {
+            if s.starts_with('#') && (s.len() == 7 || s.len() == 9 || s.len() == 4) {
+                Ok(ParamValue::Color(Color::hex(s)))
+            } else {
+                Ok(ParamValue::String(s))
+            }
+        }
+        serde_json::Value::Array(arr) if arr.len() == 2 => {
+            let x = arr[0].as_f64().unwrap_or(0.0) as f32;
+            let y = arr[1].as_f64().unwrap_or(0.0) as f32;
+            Ok(ParamValue::Vec2(Vec2::new(x, y)))
+        }
+        serde_json::Value::Array(arr) if arr.len() == 4 => {
+            Ok(ParamValue::Vec4([
+                arr[0].as_f64().unwrap_or(0.0) as f32,
+                arr[1].as_f64().unwrap_or(0.0) as f32,
+                arr[2].as_f64().unwrap_or(0.0) as f32,
+                arr[3].as_f64().unwrap_or(1.0) as f32,
+            ]))
+        }
+        other => Err(serde::de::Error::custom(format!(
+            "Unsupported ParamValue literal in manifest: {other}"
+        ))),
+    }
+}
+
+/// Skema satu parameter efek/transisi untuk validasi & auto-UI Inspector.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParamSchema {
+    pub key: String,
+    pub label: String,
+    #[serde(deserialize_with = "deserialize_param_value_flexible")]
+    pub default: ParamValue,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+}
+
+impl ParamSchema {
+    pub fn float(
+        key: impl Into<String>,
+        label: impl Into<String>,
+        default: f32,
+        min: f32,
+        max: f32,
+        step: f32,
+    ) -> Self {
+        Self {
+            key: key.into(),
+            label: label.into(),
+            default: ParamValue::Float(default),
+            min: Some(min),
+            max: Some(max),
+            step: Some(step),
+            unit: None,
+        }
+    }
+
+    pub fn color(key: impl Into<String>, label: impl Into<String>, hex: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            label: label.into(),
+            default: ParamValue::Color(Color::hex(hex)),
+            min: None,
+            max: None,
+            step: None,
+            unit: None,
+        }
+    }
+
+    pub fn bool(key: impl Into<String>, label: impl Into<String>, default: bool) -> Self {
+        Self {
+            key: key.into(),
+            label: label.into(),
+            default: ParamValue::Bool(default),
+            min: None,
+            max: None,
+            step: None,
+            unit: None,
+        }
+    }
+
+    pub fn string(
+        key: impl Into<String>,
+        label: impl Into<String>,
+        default: impl Into<String>,
+    ) -> Self {
+        Self {
+            key: key.into(),
+            label: label.into(),
+            default: ParamValue::String(default.into()),
+            min: None,
+            max: None,
+            step: None,
+            unit: None,
+        }
+    }
+
+    pub fn with_unit(mut self, unit: impl Into<String>) -> Self {
+        self.unit = Some(unit.into());
+        self
+    }
+}
+
+/// Tahap preset animasi (`in` = masuk, `loop` = berulang, `out` = keluar).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnimationPhase {
+    In,
+    Loop,
+    Out,
+}
+
+/// Satu node DSP audio deklaratif yang bisa didefinisikan di `manifest.json`
+/// baik untuk paket bawaan (`base:audio/*`) maupun paket eksternal user (`user:*`/`vendor:*`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AudioDspNodeSpec {
+    Gain {
+        #[serde(default = "default_gain_param")]
+        gain_db_param: String,
+    },
+    LowShelf {
+        #[serde(default = "default_low_freq")]
+        freq_hz: f32,
+        #[serde(default = "default_low_param")]
+        gain_db_param: String,
+    },
+    PeakingEq {
+        #[serde(default = "default_mid_freq")]
+        freq_hz: f32,
+        #[serde(default = "default_q")]
+        q: f32,
+        #[serde(default = "default_mid_param")]
+        gain_db_param: String,
+    },
+    HighShelf {
+        #[serde(default = "default_high_freq")]
+        freq_hz: f32,
+        #[serde(default = "default_high_param")]
+        gain_db_param: String,
+    },
+    LowPass {
+        #[serde(default = "default_lp_param")]
+        cutoff_hz_param: String,
+        #[serde(default = "default_q")]
+        q: f32,
+    },
+    HighPass {
+        #[serde(default = "default_hp_param")]
+        cutoff_hz_param: String,
+        #[serde(default = "default_q")]
+        q: f32,
+    },
+    Compressor {
+        #[serde(default = "default_comp_thresh")]
+        threshold_db_param: String,
+        #[serde(default = "default_comp_ratio")]
+        ratio_param: String,
+        #[serde(default = "default_comp_makeup")]
+        makeup_db_param: String,
+    },
+}
+
+fn default_gain_param() -> String { "gain_db".into() }
+fn default_low_freq() -> f32 { 250.0 }
+fn default_low_param() -> String { "low_db".into() }
+fn default_mid_freq() -> f32 { 1000.0 }
+fn default_q() -> f32 { 0.707 }
+fn default_mid_param() -> String { "mid_db".into() }
+fn default_high_freq() -> f32 { 4000.0 }
+fn default_high_param() -> String { "high_db".into() }
+fn default_lp_param() -> String { "cutoff_hz".into() }
+fn default_hp_param() -> String { "cutoff_hz".into() }
+fn default_comp_thresh() -> String { "threshold_db".into() }
+fn default_comp_ratio() -> String { "ratio".into() }
+fn default_comp_makeup() -> String { "makeup_db".into() }
+
+/// Deskriptor paket preset animasi deklaratif (berbasis `rona_core::Animation` standar).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnimationPresetDescriptor {
+    pub id: String,
+    pub label: String,
+    #[serde(default = "default_anim_category")]
+    pub category: String,
+    pub phase: AnimationPhase,
+    #[serde(default = "default_anim_duration")]
+    pub default_duration: f64,
+    #[serde(default)]
+    pub params: Vec<ParamSchema>,
+    pub animation: Animation,
+}
+
+fn default_anim_category() -> String { "Basic".into() }
+fn default_anim_duration() -> f64 { 0.5 }
+
+/// Deskriptor lengkap sebuah efek (`base:*` maupun `vendor:*`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EffectDescriptor {
+    pub id: String,
+    pub label: String,
+    pub category: String,
+    pub domain: EffectDomain,
+    pub params: Vec<ParamSchema>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<String>,
+    /// Opsional nama file shader utama (mis. `"vignette.wgsl"`). Jika kosong, loader otomatis memakai `shader.wgsl`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shader: Option<String>,
+    /// Sumber WGSL teresolusi (1-pass atau default untuk `passes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wgsl: Option<String>,
+    /// Daftar pass GPU deklaratif untuk efek multi-pass / HDR / downsample / multi-input.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passes: Vec<ShaderPassSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dsp_chain: Option<Vec<AudioDspNodeSpec>>,
+}
+
+impl EffectDescriptor {
+    /// Membangun `EffectSpec` dengan seluruh nilai default dari deskriptor ini.
+    pub fn default_spec(&self) -> EffectSpec {
+        let mut spec = EffectSpec::new(&self.id);
+        for p in &self.params {
+            spec = spec.with_param(&p.key, p.default.clone());
+        }
+        if let Some(ref code) = self.wgsl {
+            spec = spec.with_shader(ShaderSource::wgsl(code.clone()));
+        }
+        spec.requires = self.requires.clone();
+        spec
+    }
+}
+
+/// Deskriptor lengkap sebuah transisi (`base:*` maupun `vendor:*`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TransitionDescriptor {
+    pub id: String,
+    pub label: String,
+    pub category: String,
+    pub params: Vec<ParamSchema>,
+    /// Opsional nama file shader utama (mis. `"wipe.wgsl"`). Jika kosong, loader otomatis memakai `shader.wgsl`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shader: Option<String>,
+    /// Sumber WGSL teresolusi (1-pass atau default untuk `passes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wgsl: Option<String>,
+    /// Daftar pass GPU deklaratif untuk transisi multi-pass / HDR.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passes: Vec<ShaderPassSpec>,
+}
+
+impl TransitionDescriptor {
+    pub fn default_spec(&self) -> TransitionSpec {
+        let mut spec = TransitionSpec::new(&self.id);
+        for p in &self.params {
+            spec = spec.with_param(&p.key, p.default.clone());
+        }
+        if let Some(ref code) = self.wgsl {
+            spec.shader = Some(ShaderSource::wgsl(code.clone()));
+        }
+        spec
+    }
+}
+
+/// Deskriptor paket template scene deklaratif (`templates/<slug>/manifest.json` + `scene.json` opsional).
+/// Dapat dimuat dari `rona-base/packages/`, bundle offline aplikasi frontend, API online, maupun folder user.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TemplateDescriptor {
+    pub id: String,
+    pub label: String,
+    #[serde(default = "default_tpl_category")]
+    pub category: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// Tag opsional dari aplikasi (mis. `"forma"` / `"reel"` / bebas; tidak dihardcode oleh core).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mode: String,
+    #[serde(default = "default_tpl_bg")]
+    pub bg_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<String>,
+    /// File scene relatif opsional (default: `scene.json` di folder yang sama).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_file: Option<String>,
+    /// Scene teresolusi (bisa inline di `manifest.json` atau dimuat dari `scene.json`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene: Option<Scene>,
+}
+
+fn default_tpl_category() -> String { "General".into() }
+fn default_tpl_bg() -> String { "#0E131F".into() }
+
+/// Katalog terpusat yang dapat menampung efek, transisi, animasi, dan template
+/// baik bawaan (`base:*`), frontend (offline/online), maupun ekstensi user (`vendor:*`).
+#[derive(Debug, Clone, Default)]
+pub struct EffectCatalog {
+    effects: HashMap<String, EffectDescriptor>,
+    transitions: HashMap<String, TransitionDescriptor>,
+    animations: HashMap<String, AnimationPresetDescriptor>,
+    templates: HashMap<String, TemplateDescriptor>,
+}
+
+impl EffectCatalog {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register_effect(&mut self, desc: EffectDescriptor) {
+        self.effects.insert(desc.id.clone(), desc);
+    }
+
+    pub fn register_transition(&mut self, desc: TransitionDescriptor) {
+        self.transitions.insert(desc.id.clone(), desc);
+    }
+
+    pub fn get_effect(&self, id: &str) -> Option<&EffectDescriptor> {
+        self.effects.get(id)
+    }
+
+    pub fn get_transition(&self, id: &str) -> Option<&TransitionDescriptor> {
+        self.transitions.get(id)
+    }
+
+    pub fn list_effects(&self) -> Vec<&EffectDescriptor> {
+        let mut out: Vec<&EffectDescriptor> = self.effects.values().collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    pub fn list_transitions(&self) -> Vec<&TransitionDescriptor> {
+        let mut out: Vec<&TransitionDescriptor> = self.transitions.values().collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    pub fn register_animation(&mut self, desc: AnimationPresetDescriptor) {
+        self.animations.insert(desc.id.clone(), desc);
+    }
+
+    pub fn get_animation(&self, id: &str) -> Option<&AnimationPresetDescriptor> {
+        self.animations.get(id)
+    }
+
+    pub fn list_animations(&self) -> Vec<&AnimationPresetDescriptor> {
+        let mut out: Vec<&AnimationPresetDescriptor> = self.animations.values().collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    pub fn list_animations_by_phase(&self, phase: AnimationPhase) -> Vec<&AnimationPresetDescriptor> {
+        let mut out: Vec<&AnimationPresetDescriptor> = self
+            .animations
+            .values()
+            .filter(|a| a.phase == phase)
+            .collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    /// Menggabungkan paket katalog lain (mis. paket eksternal user) ke katalog ini.
+    /// Paket dengan ID sama akan menimpa bawaan (`base:*`) secara bersih.
+    pub fn register_template(&mut self, desc: TemplateDescriptor) {
+        self.templates.insert(desc.id.clone(), desc);
+    }
+
+    pub fn get_template(&self, id: &str) -> Option<&TemplateDescriptor> {
+        self.templates.get(id)
+    }
+
+    pub fn list_templates(&self) -> Vec<&TemplateDescriptor> {
+        let mut out: Vec<&TemplateDescriptor> = self.templates.values().collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    pub fn merge(&mut self, other: EffectCatalog) {
+        for (_, d) in other.effects {
+            self.register_effect(d);
+        }
+        for (_, d) in other.transitions {
+            self.register_transition(d);
+        }
+        for (_, d) in other.animations {
+            self.register_animation(d);
+        }
+        for (_, d) in other.templates {
+            self.register_template(d);
+        }
+    }
+}
+
+/// Ringkasan hasil pemuatan paket dari memori atau direktori.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PackageLoadReport {
+    pub effects_loaded: usize,
+    pub transitions_loaded: usize,
+    pub animations_loaded: usize,
+    pub templates_loaded: usize,
+    pub errors: Vec<String>,
+}
+
+fn lookup_relative_shader<'a>(
+    by_path: &HashMap<String, &'a str>,
+    parent_dir: &str,
+    rel_file: &str,
+) -> Option<&'a str> {
+    let clean = rel_file.replace('\\', "/");
+    let clean = clean.trim_start_matches("./").trim_start_matches('/');
+    let full = if parent_dir.is_empty() {
+        clean.to_string()
+    } else {
+        format!("{parent_dir}/{clean}")
+    };
+    by_path.get(&full).copied().or_else(|| by_path.get(clean).copied())
+}
+
+fn resolve_shader_and_passes(
+    by_path: &HashMap<String, &str>,
+    parent_dir: &str,
+    stem_path: &str,
+    manifest_shader: Option<&str>,
+    wgsl_slot: &mut Option<String>,
+    passes: &mut [ShaderPassSpec],
+) {
+    let default_wgsl = manifest_shader
+        .and_then(|rel| lookup_relative_shader(by_path, parent_dir, rel))
+        .or_else(|| lookup_relative_shader(by_path, parent_dir, "shader.wgsl"))
+        .or_else(|| by_path.get(&format!("{stem_path}.wgsl")).copied());
+
+    if wgsl_slot.is_none() {
+        *wgsl_slot = default_wgsl.map(ToString::to_string);
+    }
+
+    let fallback_code = wgsl_slot.as_deref().or(default_wgsl);
+    for pass in passes.iter_mut() {
+        if pass.wgsl.is_none() {
+            let resolved = pass
+                .shader
+                .as_deref()
+                .and_then(|rel| lookup_relative_shader(by_path, parent_dir, rel))
+                .or(fallback_code);
+            pass.wgsl = resolved.map(ToString::to_string);
+        }
+    }
+}
+
+/// Memuat paket efek, transisi, dan animasi dari kumpulan file `(relative_path, content)`.
+/// Dipakai identik oleh paket bawaan (`rona-base`), Desktop folder loader, dan Web/WASM upload.
+pub fn load_packages_from_files(
+    files: &[(String, String)],
+    catalog: &mut EffectCatalog,
+) -> PackageLoadReport {
+    let mut report = PackageLoadReport::default();
+    let mut by_path: HashMap<String, &str> = HashMap::new();
+    for (raw_path, content) in files {
+        let norm = raw_path.replace('\\', "/").trim_start_matches('/').to_string();
+        by_path.insert(norm, content.as_str());
+    }
+
+    let mut paths: Vec<&String> = by_path.keys().collect();
+    paths.sort();
+
+    for path in paths {
+        if !path.ends_with(".json") {
+            continue;
+        }
+        let Some(&content) = by_path.get(path) else {
+            continue;
+        };
+        let parent_dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        let stem_path = path.strip_suffix(".json").unwrap_or(path);
+
+        if path.starts_with("transitions/") || path.contains("/transitions/") {
+            match serde_json::from_str::<TransitionDescriptor>(content) {
+                Ok(mut desc) => {
+                    let shader_ref = desc.shader.clone();
+                    resolve_shader_and_passes(
+                        &by_path,
+                        parent_dir,
+                        stem_path,
+                        shader_ref.as_deref(),
+                        &mut desc.wgsl,
+                        &mut desc.passes,
+                    );
+                    catalog.register_transition(desc);
+                    report.transitions_loaded += 1;
+                }
+                Err(e) => report.errors.push(format!("{path}: {e}")),
+            }
+        } else if path.starts_with("animations/") || path.contains("/animations/") {
+            match serde_json::from_str::<AnimationPresetDescriptor>(content) {
+                Ok(desc) => {
+                    catalog.register_animation(desc);
+                    report.animations_loaded += 1;
+                }
+                Err(e) => report.errors.push(format!("{path}: {e}")),
+            }
+        } else if (path.starts_with("templates/") || path.contains("/templates/"))
+            && !path.ends_with("/scene.json")
+            && path != "scene.json"
+        {
+            match serde_json::from_str::<TemplateDescriptor>(content) {
+                Ok(mut desc) => {
+                    if desc.scene.is_none() {
+                        let scene_rel = desc.scene_file.as_deref().unwrap_or("scene.json");
+                        if let Some(scene_raw) = lookup_relative_shader(&by_path, parent_dir, scene_rel) {
+                            match serde_json::from_str::<Scene>(scene_raw) {
+                                Ok(sc) => desc.scene = Some(sc),
+                                Err(e) => report.errors.push(format!("{path} ({scene_rel}): {e}")),
+                            }
+                        }
+                    }
+                    catalog.register_template(desc);
+                    report.templates_loaded += 1;
+                }
+                Err(e) => report.errors.push(format!("{path}: {e}")),
+            }
+        } else if path.starts_with("effects/") || path.contains("/effects/") {
+            match serde_json::from_str::<EffectDescriptor>(content) {
+                Ok(mut desc) => {
+                    let shader_ref = desc.shader.clone();
+                    resolve_shader_and_passes(
+                        &by_path,
+                        parent_dir,
+                        stem_path,
+                        shader_ref.as_deref(),
+                        &mut desc.wgsl,
+                        &mut desc.passes,
+                    );
+                    catalog.register_effect(desc);
+                    report.effects_loaded += 1;
+                }
+                Err(e) => report.errors.push(format!("{path}: {e}")),
+            }
+        }
+    }
+
+    report
+}
+
+/// Memuat seluruh paket eksternal user dari direktori lokal (Desktop/Tauri).
+/// Direktori tidak harus ada — jika belum ada, mengembalikan laporan kosong tanpa error.
+pub fn load_packages_from_dir(dir: &Path, catalog: &mut EffectCatalog) -> PackageLoadReport {
+    if !dir.exists() || !dir.is_dir() {
+        return PackageLoadReport::default();
+    }
+    let mut files = Vec::new();
+    collect_dir_files(dir, dir, &mut files);
+    load_packages_from_files(&files, catalog)
+}
+
+fn collect_dir_files(root: &Path, current: &Path, out: &mut Vec<(String, String)>) {
+    let Ok(entries) = std::fs::read_dir(current) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_dir_files(root, &path, out);
+        } else if path.is_file() {
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if ext.eq_ignore_ascii_case("json") || ext.eq_ignore_ascii_case("wgsl") {
+                if let (Ok(rel), Ok(text)) =
+                    (path.strip_prefix(root), std::fs::read_to_string(&path))
+                {
+                    out.push((rel.to_string_lossy().replace('\\', "/"), text));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_single_pass_by_default_shader_convention() {
+        let files = vec![
+            (
+                "effects/crt/manifest.json".to_string(),
+                r#"{
+                    "id": "vendor:crt",
+                    "label": "Retro CRT",
+                    "category": "Stylize",
+                    "domain": "visual",
+                    "params": []
+                }"#
+                .to_string(),
+            ),
+            (
+                "effects/crt/shader.wgsl".to_string(),
+                "@compute @workgroup_size(8, 8, 1) fn main() {}".to_string(),
+            ),
+        ];
+        let mut cat = EffectCatalog::new();
+        let report = load_packages_from_files(&files, &mut cat);
+        assert_eq!(report.effects_loaded, 1);
+        assert!(report.errors.is_empty());
+        let desc = cat.get_effect("vendor:crt").unwrap();
+        assert!(desc.wgsl.as_deref().unwrap().contains("fn main"));
+    }
+
+    #[test]
+    fn loads_multipass_single_and_multi_file_shaders() {
+        let files = vec![
+            (
+                "effects/bloom/manifest.json".to_string(),
+                r#"{
+                    "id": "vendor:bloom",
+                    "label": "Bloom",
+                    "category": "Blur & Glow",
+                    "domain": "visual",
+                    "params": [],
+                    "passes": [
+                        { "entry": "extract", "format": "rgba16_float", "scale": 0.5, "inputs": ["source"] },
+                        { "shader": "blur.wgsl", "entry": "blur_h", "format": "rgba16_float", "scale": 0.5, "inputs": ["source"], "sampler": "linear" },
+                        { "entry": "composite", "format": "rgba8_unorm", "scale": 1.0, "inputs": ["source", "original"], "sampler": "linear" }
+                    ]
+                }"#
+                .to_string(),
+            ),
+            (
+                "effects/bloom/shader.wgsl".to_string(),
+                "// default bloom file".to_string(),
+            ),
+            (
+                "effects/bloom/blur.wgsl".to_string(),
+                "// dedicated blur file".to_string(),
+            ),
+        ];
+        let mut cat = EffectCatalog::new();
+        let report = load_packages_from_files(&files, &mut cat);
+        assert_eq!(report.effects_loaded, 1);
+        assert!(report.errors.is_empty());
+        let desc = cat.get_effect("vendor:bloom").unwrap();
+        assert_eq!(desc.passes.len(), 3);
+        assert_eq!(desc.passes[0].format, PassTargetFormat::Rgba16Float);
+        assert_eq!(desc.passes[0].wgsl.as_deref(), Some("// default bloom file"));
+        assert_eq!(desc.passes[1].wgsl.as_deref(), Some("// dedicated blur file"));
+        assert_eq!(desc.passes[1].sampler, PassSampler::Linear);
+        assert_eq!(
+            desc.passes[2].inputs,
+            vec![PassInput::Source, PassInput::Original]
+        );
+    }
+}

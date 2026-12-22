@@ -20,7 +20,8 @@ use rona_media::{
     VideoQualityPreset,
 };
 use rona_render::{
-    AssetStore, ExportFormat, FrameProvider, RenderConfig, RenderContext, TransitionSource,
+    AssetStore, ExportFormat, FrameProvider, RenderConfig, RenderContext, SceneTransitionProvider,
+    TransitionSource,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -28,7 +29,7 @@ use uuid::Uuid;
 
 /// Pembungkus zero-cost agar `&mut dyn FrameProvider` dapat di-reborrow tiap iterasi loop
 /// tanpa terkena invariance lifetime (`E0499`) pada `Option<&mut dyn FrameProvider>`.
-struct ReborrowProvider<'a, 'b>(&'a mut (dyn FrameProvider + 'b));
+struct ReborrowProvider<'a, 'b>(&'a Scene, &'a mut (dyn FrameProvider + 'b));
 
 impl FrameProvider for ReborrowProvider<'_, '_> {
     fn sample_video_frame(
@@ -38,7 +39,7 @@ impl FrameProvider for ReborrowProvider<'_, '_> {
         width: u32,
         height: u32,
     ) -> Option<Arc<Vec<u8>>> {
-        self.0.sample_video_frame(asset_id, media_time, width, height)
+        self.1.sample_video_frame(asset_id, media_time, width, height)
     }
 
     fn sample_video_frame_fit(
@@ -49,7 +50,7 @@ impl FrameProvider for ReborrowProvider<'_, '_> {
         height: u32,
         fit: MediaFit,
     ) -> Option<Arc<Vec<u8>>> {
-        self.0
+        self.1
             .sample_video_frame_fit(asset_id, media_time, width, height, fit)
     }
 
@@ -58,7 +59,7 @@ impl FrameProvider for ReborrowProvider<'_, '_> {
         asset_id: Uuid,
         media_time: f64,
     ) -> Option<(u32, u32, Arc<Vec<u8>>)> {
-        self.0.sample_video_frame_native(asset_id, media_time)
+        self.1.sample_video_frame_native(asset_id, media_time)
     }
 
     fn sample_video_frame_nv12_fit(
@@ -69,7 +70,7 @@ impl FrameProvider for ReborrowProvider<'_, '_> {
         height: u32,
         fit: MediaFit,
     ) -> Option<(Arc<Vec<u8>>, bool, bool)> {
-        self.0
+        self.1
             .sample_video_frame_nv12_fit(asset_id, media_time, width, height, fit)
     }
 
@@ -78,7 +79,7 @@ impl FrameProvider for ReborrowProvider<'_, '_> {
         asset_id: Uuid,
         media_time: f64,
     ) -> Option<(u32, u32, Arc<Vec<u8>>, bool, bool)> {
-        self.0.sample_video_frame_nv12_native(asset_id, media_time)
+        self.1.sample_video_frame_nv12_native(asset_id, media_time)
     }
 
     fn sample_video_texture_fit(
@@ -89,7 +90,7 @@ impl FrameProvider for ReborrowProvider<'_, '_> {
         height: u32,
         fit: MediaFit,
     ) -> Option<(rona_render::wgpu::TextureView, u32, u32)> {
-        self.0
+        self.1
             .sample_video_texture_fit(asset_id, media_time, width, height, fit)
     }
 
@@ -101,8 +102,9 @@ impl FrameProvider for ReborrowProvider<'_, '_> {
         width: u32,
         height: u32,
     ) -> Option<(TransitionSource, TransitionSource)> {
-        self.0
+        self.1
             .sample_transition_sources(target_a, target_b, timeline_time, width, height)
+            .or_else(|| SceneTransitionProvider::sample_from_scene(self.0, target_a, target_b, timeline_time))
     }
 }
 
@@ -314,8 +316,9 @@ pub fn export_image(
         .with_background_opt(options.background_hex);
     let mut ctx = RenderContext::new_headless(cfg).map_err(|e| ExportError::Render(e.to_string()))?;
     let plan = eval_scene_at(scene, time_secs, script_runtime);
+    let mut tr_provider = SceneTransitionProvider::new(scene, video_provider);
     let rgba = ctx
-        .render_to_rgba(&plan, video_provider, assets)
+        .render_to_rgba(&plan, Some(&mut tr_provider), assets)
         .map_err(|e| ExportError::Render(e.to_string()))?;
 
     match options.format {
@@ -417,7 +420,7 @@ where
     for idx in 0..total_frames {
         let t = (idx as f64) / (fps_target as f64);
         let plan = eval_scene_at(scene, t, script_runtime);
-        let mut reb = video_provider.as_deref_mut().map(ReborrowProvider);
+        let mut reb = video_provider.as_deref_mut().map(|vp| ReborrowProvider(scene, vp));
         let fp = reb.as_mut().map(|r| r as &mut dyn FrameProvider);
         let rgba = ctx
             .render_to_rgba(&plan, fp, assets)
@@ -541,7 +544,7 @@ where
         for idx in 0..total_frames {
             let t = (idx as f64) / (fps_target as f64);
             let plan = eval_scene_at(scene, t, script_runtime);
-            let mut reb = video_provider.as_deref_mut().map(ReborrowProvider);
+            let mut reb = video_provider.as_deref_mut().map(|vp| ReborrowProvider(scene, vp));
             let fp = reb.as_mut().map(|r| r as &mut dyn FrameProvider);
             let next_ticket = render_ctx
                 .submit_export_frame(&plan, fp, assets, export_fmt)

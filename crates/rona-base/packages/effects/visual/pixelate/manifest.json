@@ -1,0 +1,27 @@
+{
+  "id": "base:pixelate",
+  "label": "Pixelate",
+  "category": "Stylize",
+  "domain": "visual",
+  "params": [
+    {
+      "key": "size",
+      "label": "Block Size",
+      "default": {
+        "Float": 8.0
+      },
+      "min": 1.0,
+      "max": 64.0,
+      "step": 1.0,
+      "unit": "px"
+    }
+  ],
+  "passes": [
+    {
+      "entry": "main",
+      "inputs": [
+        "source"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "id": "base:chromatic_aberration",
+  "label": "Chromatic Aberration",
+  "category": "Stylize",
+  "domain": "visual",
+  "params": [
+    {
+      "key": "offset",
+      "label": "Offset",
+      "default": {
+        "Float": 2.0
+      },
+      "min": 0.0,
+      "max": 24.0,
+      "step": 0.25,
+      "unit": "px"
+    },
+    {
+      "key": "angle_deg",
+      "label": "Angle",
+      "default": {
+        "Float": 0.0
+      },
+      "min": 0.0,
+      "max": 360.0,
+      "step": 1.0,
+      "unit": "deg"
+    }
+  ],
+  "passes": [
+    {
+      "entry": "main",
+      "inputs": [
+        "source"
+      ]
+    }
+  ]
+}

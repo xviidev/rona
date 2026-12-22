@@ -1,0 +1,15 @@
+{
+  "id": "base:crossfade",
+  "label": "Crossfade",
+  "category": "Dissolve",
+  "params": [],
+  "passes": [
+    {
+      "entry": "main",
+      "inputs": [
+        "tex_a",
+        "tex_b"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,53 @@
+{
+  "id": "base:chroma_key",
+  "label": "Chroma Key",
+  "category": "Keying",
+  "domain": "visual",
+  "params": [
+    {
+      "key": "color",
+      "label": "Key Color",
+      "default": {
+        "Color": "#00FF00"
+      }
+    },
+    {
+      "key": "similarity",
+      "label": "Similarity",
+      "default": {
+        "Float": 0.35
+      },
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01
+    },
+    {
+      "key": "smoothness",
+      "label": "Smoothness",
+      "default": {
+        "Float": 0.1
+      },
+      "min": 0.0,
+      "max": 0.5,
+      "step": 0.01
+    },
+    {
+      "key": "spill",
+      "label": "Spill Reduction",
+      "default": {
+        "Float": 0.15
+      },
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01
+    }
+  ],
+  "passes": [
+    {
+      "entry": "main",
+      "inputs": [
+        "source"
+      ]
+    }
+  ]
+}

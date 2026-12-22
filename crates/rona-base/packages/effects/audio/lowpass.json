@@ -1,0 +1,24 @@
+{
+  "id": "base:audio/lowpass",
+  "label": "Low-Pass Filter",
+  "category": "Audio",
+  "domain": "audio",
+  "params": [
+    {
+      "key": "cutoff_hz",
+      "label": "Cutoff",
+      "default": 3200.0,
+      "min": 120.0,
+      "max": 18000.0,
+      "step": 50.0,
+      "unit": "Hz"
+    }
+  ],
+  "dsp_chain": [
+    {
+      "kind": "low_pass",
+      "cutoff_hz_param": "cutoff_hz",
+      "q": 0.707
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "id": "base:dip_black",
+  "label": "Dip Hitam",
+  "category": "Dissolve",
+  "params": [],
+  "passes": [
+    {
+      "entry": "main",
+      "inputs": [
+        "tex_a",
+        "tex_b"
+      ]
+    }
+  ]
+}

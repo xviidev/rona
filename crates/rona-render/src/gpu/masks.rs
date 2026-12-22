@@ -463,9 +463,7 @@ impl GpuEngine {
                         vello::peniko::Color::TRANSPARENT,
                     )?;
                     if has_feather {
-                        let blur = [GpuEffectOp::Blur {
-                            radius: mask.feather,
-                        }];
+                        let blur = [GpuEffectOp::blur_op(mask.feather)];
                         self.encode_filters_in_place(&mut enc, pool, mw, mh, &blur);
                     }
                     let is_lum =

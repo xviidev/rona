@@ -1,0 +1,40 @@
+[workspace]
+
+[package]
+name = "rona-wasm"
+version = "0.1.0"
+edition = "2021"
+authors = ["Evetry"]
+license = "MIT OR Apache-2.0"
+description = "Zero-CPU WebGPU + rona-viewport WebAssembly runtime for Evetry Studio Web"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rona-core = { path = "../rona-core" }
+rona-base = { path = "../rona-base" }
+rona-render = { path = "../rona-render" }
+rona-viewport = { path = "../rona-viewport" }
+rona-studio = { path = "../rona-studio" }
+
+wgpu = { version = "30.0", features = ["webgpu"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+uuid = { version = "1.10", features = ["v4", "serde", "js"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "HtmlCanvasElement",
+    "ImageBitmap",
+    "VideoFrame",
+    "Window",
+    "console",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true

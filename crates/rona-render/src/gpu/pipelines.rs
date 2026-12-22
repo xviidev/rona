@@ -6,12 +6,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 pub(crate) const COMPOSITE_WGSL: &str = include_str!("shaders/composite.wgsl");
-pub(crate) const FILTERS_WGSL: &str = include_str!("shaders/filters.wgsl");
-pub(crate) const CHROMA_KEY_WGSL: &str = include_str!("shaders/chroma_key.wgsl");
-pub(crate) const LUT3D_WGSL: &str = include_str!("shaders/lut3d.wgsl");
-pub(crate) const BLUR_WGSL: &str = include_str!("shaders/blur.wgsl");
 pub(crate) const MASK_WGSL: &str = include_str!("shaders/mask.wgsl");
-pub(crate) const TRANSITION_WGSL: &str = include_str!("shaders/transition.wgsl");
 pub(crate) const YUV_CONVERT_WGSL: &str = include_str!("shaders/yuv_convert.wgsl");
 pub(crate) const HW_BLEND_WGSL: &str = include_str!("shaders/hw_blend.wgsl");
 pub(crate) const VIDEO_QUAD_WGSL: &str = include_str!("shaders/video_quad.wgsl");
@@ -98,21 +93,17 @@ pub(crate) struct BuiltinPipelines {
     pub(crate) tex_sample_to_accum: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     pub(crate) tex_to_buf: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     pub(crate) buf_to_straight_tex: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
-    pub(crate) filters: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
-    pub(crate) chroma_key: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
-    pub(crate) lut3d: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
-    pub(crate) blur: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     pub(crate) mask: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     pub(crate) sdf_mask: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     pub(crate) video_quad: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     pub(crate) video_quad_yuv: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
-    pub(crate) transition: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     pub(crate) rgba_to_nv12: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     pub(crate) nv12_to_rgba: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     pub(crate) nv12_overlay_nv12: (wgpu::BindGroupLayout, wgpu::ComputePipeline),
     pub(crate) hw_blend: (wgpu::BindGroupLayout, wgpu::RenderPipeline),
     pub(crate) glyph_atlas: (wgpu::BindGroupLayout, wgpu::RenderPipeline),
     pub(crate) linear_sampler: wgpu::Sampler,
+    pub(crate) nearest_sampler: wgpu::Sampler,
 }
 
 impl BuiltinPipelines {
@@ -142,15 +133,10 @@ impl BuiltinPipelines {
             tex_sample_to_accum: build_tex_sample_to_accum(device, &composite_mod),
             tex_to_buf: build_tex_to_buf(device, &composite_mod),
             buf_to_straight_tex: build_buf_to_straight_tex(device, &composite_mod),
-            filters: build_4bind_filter(device, "rona_filters", FILTERS_WGSL),
-            chroma_key: build_4bind_filter(device, "rona_chroma_key", CHROMA_KEY_WGSL),
-            lut3d: build_4bind_filter(device, "rona_lut3d", LUT3D_WGSL),
-            blur: build_blur(device),
             mask: build_mask(device, &mask_mod),
             sdf_mask: build_sdf_mask(device, &mask_mod),
             video_quad: build_video_quad(device, &vq_mod),
             video_quad_yuv: build_video_quad_yuv(device, &vq_mod),
-            transition: build_transition(device),
             rgba_to_nv12: build_rgba_to_nv12(device, &yuv_mod),
             nv12_to_rgba: build_nv12_to_rgba(device, &yuv_mod),
             nv12_overlay_nv12: build_nv12_overlay_pipe(device, &yuv_mod),
@@ -163,6 +149,16 @@ impl BuiltinPipelines {
                 address_mode_w: wgpu::AddressMode::ClampToEdge,
                 mag_filter: wgpu::FilterMode::Linear,
                 min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+                ..Default::default()
+            }),
+            nearest_sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("rona_nearest_sampler"),
+                address_mode_u: wgpu::AddressMode::ClampToEdge,
+                address_mode_v: wgpu::AddressMode::ClampToEdge,
+                address_mode_w: wgpu::AddressMode::ClampToEdge,
+                mag_filter: wgpu::FilterMode::Nearest,
+                min_filter: wgpu::FilterMode::Nearest,
                 mipmap_filter: wgpu::MipmapFilterMode::Nearest,
                 ..Default::default()
             }),
@@ -383,50 +379,7 @@ fn build_buf_to_straight_tex(
     )
 }
 
-fn build_4bind_filter(
-    device: &wgpu::Device,
-    label: &str,
-    wgsl: &str,
-) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(label),
-        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-    });
-    finish_compute_pipe(
-        device,
-        label,
-        &module,
-        "main",
-        &[
-            storage_tex_entry(0, wgpu::TextureFormat::Rgba8Unorm),
-            uniform_entry(1, true),
-            uniform_entry(2, true),
-            tex_2d_entry(3, false),
-        ],
-    )
-}
 
-fn build_blur(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("rona_blur_wgsl"),
-        source: wgpu::ShaderSource::Wgsl(BLUR_WGSL.into()),
-    });
-    finish_compute_pipe(
-        device,
-        "rona_blur",
-        &module,
-        "main",
-        &[
-            tex_2d_entry(0, false),
-            uniform_entry(1, true),
-            uniform_entry(2, true),
-            tex_2d_entry(3, true),
-            storage_tex_entry(4, wgpu::TextureFormat::Rgba16Float),
-            storage_tex_entry(5, wgpu::TextureFormat::Rgba8Unorm),
-            sampler_entry(6),
-        ],
-    )
-}
 
 fn build_mask(
     device: &wgpu::Device,
@@ -502,25 +455,6 @@ fn build_video_quad_yuv(
     )
 }
 
-fn build_transition(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("rona_transition_wgsl"),
-        source: wgpu::ShaderSource::Wgsl(TRANSITION_WGSL.into()),
-    });
-    finish_compute_pipe(
-        device,
-        "rona_transition",
-        &module,
-        "main",
-        &[
-            storage_tex_entry(0, wgpu::TextureFormat::Rgba8Unorm),
-            uniform_entry(1, false),
-            uniform_entry(2, false),
-            tex_2d_entry(3, false),
-            tex_2d_entry(4, false),
-        ],
-    )
-}
 
 fn build_rgba_to_nv12(
     device: &wgpu::Device,
@@ -739,6 +673,31 @@ fn storage_binding_is_read_only(wgsl_source: &str, binding: u32) -> bool {
     false
 }
 
+fn try_compile_compute_pipe(
+    device: &wgpu::Device,
+    shader_label: &str,
+    pipe_label: &str,
+    wgsl_source: &str,
+    entry_point: &str,
+    entries: &[wgpu::BindGroupLayoutEntry],
+) -> Result<(wgpu::BindGroupLayout, wgpu::ComputePipeline), String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(shader_label),
+        source: wgpu::ShaderSource::Wgsl(wgsl_source.into()),
+    });
+    let pair = finish_compute_pipe(device, pipe_label, &module, entry_point, entries);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(err) = block_on_sync(scope.pop()) {
+        return Err(format!("Custom WGSL pipeline validation failed ({pipe_label}): {err}"));
+    }
+
+    Ok(pair)
+}
+
 pub(crate) fn compile_custom_pipeline(
     device: &wgpu::Device,
     cache: &mut PipelineLruCache,
@@ -746,7 +705,7 @@ pub(crate) fn compile_custom_pipeline(
     has_extra_binding: bool,
     has_aux_binding: bool,
     has_src_a_binding: bool,
-) -> Arc<(wgpu::BindGroupLayout, wgpu::ComputePipeline)> {
+) -> Result<Arc<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>, String> {
     let aux_read_only = has_aux_binding && storage_binding_is_read_only(wgsl_source, 3);
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     wgsl_source.hash(&mut hasher);
@@ -760,13 +719,8 @@ pub(crate) fn compile_custom_pipeline(
         binding_flags,
     };
     if let Some(entry) = cache.get(key) {
-        return entry;
+        return Ok(entry);
     }
-
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("rona_custom_wgsl"),
-        source: wgpu::ShaderSource::Wgsl(wgsl_source.into()),
-    });
 
     let mut entries = vec![storage_entry(0, false), uniform_entry(1, false)];
     if has_extra_binding {
@@ -778,34 +732,38 @@ pub(crate) fn compile_custom_pipeline(
     if has_src_a_binding {
         entries.push(storage_entry(4, true));
     }
-    let pair = Arc::new(finish_compute_pipe(
+    let pair = Arc::new(try_compile_compute_pipe(
         device,
+        "rona_custom_wgsl",
         "rona_custom_wgsl_pipe",
-        &module,
+        wgsl_source,
         "main",
         &entries,
-    ));
+    )?);
     cache.insert(key, Arc::clone(&pair));
-    pair
+    Ok(pair)
 }
 
-/// Validates WGSL compute shader structure (and optionally compiles on `device` inside a validation error scope).
-/// Returns `true` when a custom WGSL shader declares the zero-copy texture contract:
-/// `@binding(0) texture_2d<f32>` + `@binding(1) texture_storage_2d<rgba8unorm, write>`
-/// + `@binding(2) var<uniform> params: vec4<f32>` (optional `@binding(3) extra`).
+/// Returns `true` when a custom WGSL shader declares the zero-copy 2D texture contract
+/// (`texture_2d<f32>` + `texture_storage_2d`).
 pub(crate) fn is_texture_wgsl(wgsl_source: &str) -> bool {
     wgsl_source.contains("texture_2d<f32>") && wgsl_source.contains("texture_storage_2d")
 }
 
+/// Compiles a zero-copy 2D texture effect WGSL shader:
+/// `@binding(0) src_tex: texture_2d<f32>`,
+/// `@binding(1) dst_tex: texture_storage_2d<rgba8unorm, write>`,
+/// `@binding(2) var<uniform> params: vec4<f32>` (or `array<vec4<f32>, 4>`),
+/// optional `@binding(3) var<uniform> extra: array<vec4<f32>, 4>`.
 pub(crate) fn compile_custom_texture_pipeline(
     device: &wgpu::Device,
     cache: &mut PipelineLruCache,
     wgsl_source: &str,
     has_extra_binding: bool,
-) -> Arc<(wgpu::BindGroupLayout, wgpu::ComputePipeline)> {
+) -> Result<Arc<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>, String> {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     wgsl_source.hash(&mut hasher);
-    // Bit 4 distinguishes zero-copy texture pipelines from legacy storage-buffer pipelines.
+    // Bit 4 distinguishes zero-copy effect texture pipelines from legacy storage-buffer pipelines.
     let binding_flags = (1u8 << 4) | u8::from(has_extra_binding);
     let key = PipelineKey {
         source_hash: hasher.finish(),
@@ -813,13 +771,8 @@ pub(crate) fn compile_custom_texture_pipeline(
         binding_flags,
     };
     if let Some(entry) = cache.get(key) {
-        return entry;
+        return Ok(entry);
     }
-
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("rona_custom_tex_wgsl"),
-        source: wgpu::ShaderSource::Wgsl(wgsl_source.into()),
-    });
 
     let mut entries = vec![
         tex_2d_entry(0, false),
@@ -829,15 +782,127 @@ pub(crate) fn compile_custom_texture_pipeline(
     if has_extra_binding {
         entries.push(uniform_entry(3, false));
     }
-    let pair = Arc::new(finish_compute_pipe(
+    let pair = Arc::new(try_compile_compute_pipe(
         device,
+        "rona_custom_tex_wgsl",
         "rona_custom_tex_wgsl_pipe",
-        &module,
+        wgsl_source,
         "main",
         &entries,
-    ));
+    )?);
     cache.insert(key, Arc::clone(&pair));
-    pair
+    Ok(pair)
+}
+
+/// Compiles a zero-copy 2D texture transition WGSL shader (`rona-base` and external user packages):
+/// `@binding(0) tex_a: texture_2d<f32>`,
+/// `@binding(1) tex_b: texture_2d<f32>`,
+/// `@binding(2) dst_tex: texture_storage_2d<rgba8unorm, write>`,
+/// `@binding(3) var<uniform> params: vec4<f32>` (`progress, direction_rad, softness, 0`),
+/// optional `@binding(4) var<uniform> extra: array<vec4<f32>, 4>`.
+pub(crate) fn compile_custom_transition_texture_pipeline(
+    device: &wgpu::Device,
+    cache: &mut PipelineLruCache,
+    wgsl_source: &str,
+    has_extra_binding: bool,
+) -> Result<Arc<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>, String> {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    wgsl_source.hash(&mut hasher);
+    // Bit 5 distinguishes zero-copy 2D texture transition pipelines.
+    let binding_flags = (1u8 << 5) | u8::from(has_extra_binding);
+    let key = PipelineKey {
+        source_hash: hasher.finish(),
+        source_len: wgsl_source.len(),
+        binding_flags,
+    };
+    if let Some(entry) = cache.get(key) {
+        return Ok(entry);
+    }
+
+    let mut entries = vec![
+        tex_2d_entry(0, false),
+        tex_2d_entry(1, false),
+        storage_tex_entry(2, wgpu::TextureFormat::Rgba8Unorm),
+        uniform_entry(3, false),
+    ];
+    if has_extra_binding {
+        entries.push(uniform_entry(4, false));
+    }
+    let pair = Arc::new(try_compile_compute_pipe(
+        device,
+        "rona_custom_tr_tex_wgsl",
+        "rona_custom_tr_tex_wgsl_pipe",
+        wgsl_source,
+        "main",
+        &entries,
+    )?);
+    cache.insert(key, Arc::clone(&pair));
+    Ok(pair)
+}
+
+/// Compiles one pass of a declarative multi-pass WGSL render graph (`ShaderPassSpec`).
+///
+/// Deterministic bindings:
+/// - `@binding(0)`: `dst_tex` (`texture_storage_2d<rgba8unorm | rgba16float, write>`)
+/// - `@binding(1)`: `sys` (`var<uniform> vec4<f32>`)
+/// - `@binding(2)`: `extra` (`var<uniform> array<vec4<f32>, 4>`)
+/// - `@binding(3..3+input_count)`: `texture_2d<f32>` inputs in `pass.inputs` order
+/// - `@binding(3+input_count)`: optional `sampler` when `has_sampler == true`
+pub(crate) fn compile_custom_multipass_pipeline(
+    device: &wgpu::Device,
+    cache: &mut PipelineLruCache,
+    wgsl_source: &str,
+    entry_point: &str,
+    target_format: rona_core::PassTargetFormat,
+    input_count: usize,
+    has_sampler: bool,
+) -> Result<Arc<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>, String> {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    wgsl_source.hash(&mut hasher);
+    entry_point.hash(&mut hasher);
+    target_format.hash(&mut hasher);
+    input_count.hash(&mut hasher);
+    has_sampler.hash(&mut hasher);
+    // Bit 6 distinguishes declarative multi-pass pipelines.
+    let binding_flags = (1u8 << 6)
+        | (u8::from(matches!(target_format, rona_core::PassTargetFormat::Rgba16Float)))
+        | (u8::from(has_sampler) << 1)
+        | (((input_count.min(7)) as u8) << 2);
+    let key = PipelineKey {
+        source_hash: hasher.finish(),
+        source_len: wgsl_source.len(),
+        binding_flags,
+    };
+    if let Some(entry) = cache.get(key) {
+        return Ok(entry);
+    }
+
+    let wgpu_fmt = match target_format {
+        rona_core::PassTargetFormat::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
+        rona_core::PassTargetFormat::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
+    };
+    let mut entries = vec![
+        storage_tex_entry(0, wgpu_fmt),
+        uniform_entry(1, false),
+        uniform_entry(2, false),
+    ];
+    for i in 0..input_count {
+        entries.push(tex_2d_entry(3 + i as u32, false));
+    }
+    if has_sampler {
+        entries.push(sampler_entry(3 + input_count as u32));
+    }
+
+    let pair = Arc::new(try_compile_compute_pipe(
+        device,
+        "rona_custom_multipass_wgsl",
+        "rona_custom_multipass_pipe",
+        wgsl_source,
+        entry_point,
+        &entries,
+    )?);
+    cache.insert(key, Arc::clone(&pair));
+    Ok(pair)
 }
 
 pub(crate) fn validate_wgsl_source(source: &str, device: Option<&wgpu::Device>) -> Result<(), String> {

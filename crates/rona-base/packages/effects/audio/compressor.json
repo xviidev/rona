@@ -1,0 +1,42 @@
+{
+  "id": "base:audio/compressor",
+  "label": "Compressor",
+  "category": "Audio",
+  "domain": "audio",
+  "params": [
+    {
+      "key": "threshold_db",
+      "label": "Threshold",
+      "default": -14.0,
+      "min": -48.0,
+      "max": 0.0,
+      "step": 1.0,
+      "unit": "dB"
+    },
+    {
+      "key": "ratio",
+      "label": "Ratio",
+      "default": 4.0,
+      "min": 1.0,
+      "max": 20.0,
+      "step": 0.5
+    },
+    {
+      "key": "makeup_db",
+      "label": "Makeup",
+      "default": 2.0,
+      "min": 0.0,
+      "max": 24.0,
+      "step": 0.5,
+      "unit": "dB"
+    }
+  ],
+  "dsp_chain": [
+    {
+      "kind": "compressor",
+      "threshold_db_param": "threshold_db",
+      "ratio_param": "ratio",
+      "makeup_db_param": "makeup_db"
+    }
+  ]
+}

@@ -10,9 +10,10 @@ pub(crate) mod pool_lazy;
 pub(crate) mod readback;
 pub(crate) mod transitions;
 
+#[cfg(not(target_arch = "wasm32"))]
+use pipelines::block_on_sync;
 use pipelines::{
-    block_on_sync, compile_custom_pipeline, validate_wgsl_source, BuiltinPipelines,
-    PipelineLruCache,
+    compile_custom_pipeline, validate_wgsl_source, BuiltinPipelines, PipelineLruCache,
 };
 use pool::{GpuSurfacePool, VelloTargetPool, SLOT_COMPOSITE, SLOT_TEX_COPY, UNIFORM_STRIDE};
 use rona_core::BlendMode;
@@ -49,7 +50,6 @@ pub(crate) struct GpuEngine {
     pub(crate) pool: Mutex<Option<GpuSurfacePool>>,
     pub(crate) vello_targets: Mutex<VelloTargetPool>,
     pub(crate) op_lock: Mutex<()>,
-    pub(crate) noise_seed: AtomicU64,
     pub(crate) readback_count: AtomicU64,
     pub(crate) overlay_cache_hits: AtomicU64,
     pub(crate) overlay_cache_misses: AtomicU64,
@@ -160,7 +160,6 @@ impl GpuEngine {
             pool: Mutex::new(None),
             vello_targets: Mutex::new(VelloTargetPool::new()),
             op_lock: Mutex::new(()),
-            noise_seed: AtomicU64::new(1),
             readback_count: AtomicU64::new(0),
             overlay_cache_hits: AtomicU64::new(0),
             overlay_cache_misses: AtomicU64::new(0),
@@ -267,7 +266,7 @@ impl GpuEngine {
         has_extra_binding: bool,
         has_aux_binding: bool,
         has_src_a_binding: bool,
-    ) -> Arc<(wgpu::BindGroupLayout, wgpu::ComputePipeline)> {
+    ) -> Result<Arc<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>, String> {
         let mut guard = self
             .custom_pipelines
             .lock()
@@ -286,13 +285,56 @@ impl GpuEngine {
         &self,
         wgsl_source: &str,
         has_extra_binding: bool,
-    ) -> Arc<(wgpu::BindGroupLayout, wgpu::ComputePipeline)> {
-        let mut cache = self.custom_pipelines.lock().unwrap();
+    ) -> Result<Arc<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>, String> {
+        let mut cache = self
+            .custom_pipelines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         pipelines::compile_custom_texture_pipeline(
             &self.device,
             &mut cache,
             wgsl_source,
             has_extra_binding,
+        )
+    }
+
+    pub(crate) fn get_or_compile_transition_texture_pipeline(
+        &self,
+        wgsl_source: &str,
+        has_extra_binding: bool,
+    ) -> Result<Arc<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>, String> {
+        let mut cache = self
+            .custom_pipelines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        pipelines::compile_custom_transition_texture_pipeline(
+            &self.device,
+            &mut cache,
+            wgsl_source,
+            has_extra_binding,
+        )
+    }
+
+    pub(crate) fn get_or_compile_multipass_pipeline(
+        &self,
+        wgsl_source: &str,
+        entry_point: &str,
+        target_format: rona_core::PassTargetFormat,
+        input_count: usize,
+        has_sampler: bool,
+    ) -> Result<Arc<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>, String> {
+        let mut cache = self
+            .custom_pipelines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        pipelines::compile_custom_multipass_pipeline(
+            &self.device,
+            &mut cache,
+            wgsl_source,
+            entry_point,
+            target_format,
+            input_count,
+            has_sampler,
         )
     }
 

@@ -1,0 +1,51 @@
+{
+  "id": "base:anim/slide_in",
+  "label": "Slide In",
+  "category": "Entrance",
+  "phase": "in",
+  "default_duration": 0.5,
+  "animation": {
+    "tracks": {
+      "transform.anchor.x": {
+        "keyframes": [
+          {
+            "time": 0.0,
+            "value": 0.9,
+            "easing": {
+              "cubic_bezier": [
+                0.215,
+                0.61,
+                0.355,
+                1.0
+              ]
+            }
+          },
+          {
+            "time": 0.5,
+            "value": 0.5
+          }
+        ]
+      },
+      "style.opacity": {
+        "keyframes": [
+          {
+            "time": 0.0,
+            "value": 0.0,
+            "easing": {
+              "cubic_bezier": [
+                0.215,
+                0.61,
+                0.355,
+                1.0
+              ]
+            }
+          },
+          {
+            "time": 0.3,
+            "value": 1.0
+          }
+        ]
+      }
+    }
+  }
+}

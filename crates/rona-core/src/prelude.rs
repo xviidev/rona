@@ -40,3 +40,9 @@ pub use crate::style::{
 };
 pub use crate::validate::{ValidationCode, ValidationIssue, ValidationSeverity};
 pub use crate::{AssetKind, RonaError, SharedAsset};
+
+pub use crate::effect_package::{
+    load_packages_from_dir, load_packages_from_files, AnimationPhase, AnimationPresetDescriptor,
+    AudioDspNodeSpec, EffectCatalog, EffectDescriptor, EffectDomain, PackageLoadReport,
+    ParamSchema, PassInput, PassSampler, PassTargetFormat, ShaderPassSpec, TemplateDescriptor, TransitionDescriptor,
+};

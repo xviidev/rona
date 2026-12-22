@@ -1,0 +1,35 @@
+{
+  "id": "base:lut_3d",
+  "label": "3D LUT",
+  "category": "Color",
+  "domain": "visual",
+  "params": [
+    {
+      "key": "asset_path",
+      "label": "LUT File",
+      "default": {
+        "String": ""
+      }
+    },
+    {
+      "key": "intensity",
+      "label": "Intensity",
+      "default": {
+        "Float": 1.0
+      },
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.02
+    }
+  ],
+  "passes": [
+    {
+      "entry": "main",
+      "inputs": [
+        "source",
+        "asset:asset_path"
+      ],
+      "sampler": "linear"
+    }
+  ]
+}

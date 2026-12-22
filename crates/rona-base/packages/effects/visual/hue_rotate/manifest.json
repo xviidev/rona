@@ -1,0 +1,27 @@
+{
+  "id": "base:hue_rotate",
+  "label": "Hue Rotate",
+  "category": "Color",
+  "domain": "visual",
+  "params": [
+    {
+      "key": "deg",
+      "label": "Hue",
+      "default": {
+        "Float": 0.0
+      },
+      "min": -180.0,
+      "max": 180.0,
+      "step": 1.0,
+      "unit": "deg"
+    }
+  ],
+  "passes": [
+    {
+      "entry": "main",
+      "inputs": [
+        "source"
+      ]
+    }
+  ]
+}

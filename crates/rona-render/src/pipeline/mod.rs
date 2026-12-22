@@ -164,12 +164,13 @@ pub(crate) fn execute_render_plan<'f>(
     // Determine if trailing overlay items (subtitles, text, shadows, shapes) can be cached in VRAM
     let last_dynamic_idx = plan.items.iter().rposition(|it| {
         it.opacity > 0.004
-            && matches!(
-                it.content,
-                ResolvedContent::Video { .. }
-                    | ResolvedContent::Transition(_)
-                    | ResolvedContent::Effect(_)
-            )
+            && (!it.effects.is_empty()
+                || matches!(
+                    it.content,
+                    ResolvedContent::Video { .. }
+                        | ResolvedContent::Transition(_)
+                        | ResolvedContent::Effect(_)
+                ))
     });
     let overlay_cache_start: Option<usize> = {
         let start = if let Some(tr_i) = opaque_tr_idx {
@@ -192,12 +193,14 @@ pub(crate) fn execute_render_plan<'f>(
                 if it.style.blend_mode != BlendMode::Normal {
                     return false;
                 }
-                if matches!(
-                    it.content,
-                    ResolvedContent::Video { .. }
-                        | ResolvedContent::Transition(_)
-                        | ResolvedContent::Effect(_)
-                ) {
+                if !it.effects.is_empty()
+                    || matches!(
+                        it.content,
+                        ResolvedContent::Video { .. }
+                            | ResolvedContent::Transition(_)
+                            | ResolvedContent::Effect(_)
+                    )
+                {
                     return false;
                 }
             }
@@ -377,6 +380,12 @@ pub(crate) fn execute_render_plan<'f>(
                 }
             }
             _ => {
+                let mut item_ops = Vec::new();
+                for ef in &item.effects {
+                    item_ops.extend(registry.resolve_effect_ops(ef, assets, |p| {
+                        engine.read_wgsl_file_cached(p)
+                    }));
+                }
                 let mut ga = GpuAccumState {
                     active: &mut gpu_accum_active,
                     base_color_rgba: &mut base_color_rgba,
@@ -397,12 +406,45 @@ pub(crate) fn execute_render_plan<'f>(
                         engine,
                         fonts,
                         cache,
-                        &[],
+                        &item_ops,
                         op,
                         &mut scene,
                         &mut ga,
                     )?
                 {
+                    continue;
+                }
+                if !item_ops.is_empty() {
+                    ga.flush_scene(engine, &mut scene, w, h)?;
+                    let mut iso_item = item.clone();
+                    iso_item.style.blend_mode = BlendMode::Normal;
+                    let mut item_scene = vello::Scene::new();
+                    draw_item_into_scene(
+                        &mut item_scene,
+                        &iso_item,
+                        dw,
+                        dh,
+                        w,
+                        h,
+                        sx_scale,
+                        sy_scale,
+                        None,
+                        assets,
+                        &mut frames,
+                        engine,
+                        fonts,
+                        cache,
+                        1.0,
+                        None,
+                    );
+                    engine.gpu_accum_composite_vello_scene(
+                        &item_scene,
+                        w,
+                        h,
+                        &item_ops,
+                        item.style.blend_mode,
+                        op,
+                    )?;
                     continue;
                 }
                 if *ga.active
@@ -595,6 +637,7 @@ pub(crate) fn try_fused_nv12_export<'f>(
         }
         has_visible = true;
         if it.style.blend_mode != BlendMode::Normal
+            || !it.effects.is_empty()
             || matches!(
                 it.content,
                 ResolvedContent::Video { .. }

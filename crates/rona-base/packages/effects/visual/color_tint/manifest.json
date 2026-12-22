@@ -1,0 +1,33 @@
+{
+  "id": "base:color_tint",
+  "label": "Color Tint",
+  "category": "Color",
+  "domain": "visual",
+  "params": [
+    {
+      "key": "color",
+      "label": "Tint Color",
+      "default": {
+        "Color": "#FFFFFF"
+      }
+    },
+    {
+      "key": "amount",
+      "label": "Amount",
+      "default": {
+        "Float": 0.5
+      },
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.02
+    }
+  ],
+  "passes": [
+    {
+      "entry": "main",
+      "inputs": [
+        "source"
+      ]
+    }
+  ]
+}

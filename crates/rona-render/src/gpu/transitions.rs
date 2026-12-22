@@ -1,6 +1,6 @@
 use super::copy_tex;
 use super::color::VideoQuadParams;
-use super::pool::{upload_nv12_to_yuv_planes, SLOT_AUX_PARAMS, SLOT_CUSTOM_TR, SLOT_TEX_COPY, SLOT_TRANSITION, UNIFORM_STRIDE};
+use super::pool::{upload_nv12_to_yuv_planes, SLOT_AUX_PARAMS, SLOT_TEX_COPY, SLOT_TRANSITION, UNIFORM_STRIDE};
 use super::GpuEngine;
 use crate::registry::{GpuEffectOp, GpuTransitionOp};
 use rona_core::BlendMode;
@@ -266,9 +266,368 @@ impl GpuEngine {
         )
     }
 
+    /// Encodes any generic `GpuTransitionOp` (`MultiPassWgsl` or legacy `CustomWgsl`)
+    /// from `pool.scratch_a` (clip A) and `pool.scratch_b` (clip B) into `pool.pixel_tex`.
+    fn encode_transition_into_pixel_tex(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        pool: &mut super::pool::GpuSurfacePool,
+        w: u32,
+        h: u32,
+        op: &GpuTransitionOp,
+        progress: f32,
+    ) {
+        let tr_off = SLOT_TRANSITION * UNIFORM_STRIDE;
+        let clamped_progress = progress.clamp(0.0, 1.0);
+
+        match op {
+            GpuTransitionOp::MultiPassWgsl {
+                passes,
+                direction_deg,
+                extra: custom_extra,
+                asset_textures,
+            } => {
+                if passes
+                    .iter()
+                    .any(|sp| sp.format == rona_core::PassTargetFormat::Rgba16Float)
+                {
+                    pool.ensure_f32_textures(&self.device);
+                }
+                for tex in asset_textures.values() {
+                    pool.ensure_asset_texture(
+                        &self.device,
+                        &self.queue,
+                        tex.cache_key,
+                        tex.width,
+                        tex.height,
+                        &tex.rgba,
+                    );
+                }
+                let mut extra = *custom_extra;
+                if extra[0] == 0.0 {
+                    extra[0] = *direction_deg;
+                }
+                self.queue
+                    .write_buffer(&pool.extra_buf, tr_off, bytemuck::cast_slice(&extra));
+
+                let mut cur_is_hdr = false;
+                let mut hdr_in_a = true;
+                let mut src_in_pixel = true;
+                let mut executed_any = false;
+
+                for (pass_idx, sp) in passes.iter().enumerate() {
+                    let Some(wgsl) = sp.wgsl.as_deref() else {
+                        continue;
+                    };
+                    let default_first = [rona_core::PassInput::TexA, rona_core::PassInput::TexB];
+                    let default_next = [rona_core::PassInput::Source];
+                    let inputs = if !sp.inputs.is_empty() {
+                        sp.inputs.as_slice()
+                    } else if pass_idx == 0 {
+                        &default_first[..]
+                    } else {
+                        &default_next[..]
+                    };
+                    let has_sampler = sp.sampler != rona_core::PassSampler::None;
+                    let Ok(pipe) = self.get_or_compile_multipass_pipeline(
+                        wgsl,
+                        &sp.entry,
+                        sp.format,
+                        inputs.len(),
+                        has_sampler,
+                    ) else {
+                        break;
+                    };
+                    let scale = sp.scale.clamp(0.0625, 2.0);
+                    let pw = ((w as f32) * scale).round().max(1.0) as u32;
+                    let ph = ((h as f32) * scale).round().max(1.0) as u32;
+                    let p_params: [f32; 4] = [pw as f32, ph as f32, clamped_progress, pass_idx as f32];
+                    self.queue
+                        .write_buffer(&pool.param_buf, tr_off, bytemuck::cast_slice(&p_params));
+
+                    let src_view: &wgpu::TextureView = if cur_is_hdr {
+                        if hdr_in_a {
+                            &pool.f32_tex_a.as_ref().unwrap().view
+                        } else {
+                            &pool.f32_tex_b.as_ref().unwrap().view
+                        }
+                    } else if src_in_pixel {
+                        &pool.pixel_tex.view
+                    } else {
+                        &pool.aux_tex.view
+                    };
+
+                    let (dst_view, next_is_hdr, next_hdr_in_a, next_src_in_pixel): (
+                        &wgpu::TextureView,
+                        bool,
+                        bool,
+                        bool,
+                    ) = match sp.format {
+                        rona_core::PassTargetFormat::Rgba16Float => {
+                            let write_a = !cur_is_hdr || !hdr_in_a;
+                            let v = if write_a {
+                                &pool.f32_tex_a.as_ref().unwrap().view
+                            } else {
+                                &pool.f32_tex_b.as_ref().unwrap().view
+                            };
+                            (v, true, write_a, src_in_pixel)
+                        }
+                        rona_core::PassTargetFormat::Rgba8Unorm => {
+                            let write_pixel = !executed_any || cur_is_hdr || !src_in_pixel;
+                            let v = if write_pixel {
+                                &pool.pixel_tex.view
+                            } else {
+                                &pool.aux_tex.view
+                            };
+                            (v, false, hdr_in_a, write_pixel)
+                        }
+                    };
+
+                    let mut entries =
+                        Vec::with_capacity(3 + inputs.len() + usize::from(has_sampler));
+                    entries.push(wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(dst_view),
+                    });
+                    entries.push(wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &pool.param_buf,
+                            offset: tr_off,
+                            size: std::num::NonZeroU64::new(16),
+                        }),
+                    });
+                    entries.push(wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &pool.extra_buf,
+                            offset: tr_off,
+                            size: std::num::NonZeroU64::new(64),
+                        }),
+                    });
+                    for (inp_i, inp) in inputs.iter().enumerate() {
+                        let view = match inp {
+                            rona_core::PassInput::Source => src_view,
+                            rona_core::PassInput::Original | rona_core::PassInput::TexA => {
+                                &pool.scratch_a.view
+                            }
+                            rona_core::PassInput::TexB => &pool.scratch_b.view,
+                            rona_core::PassInput::Asset(key) => asset_textures
+                                .get(key)
+                                .and_then(|t| pool.get_asset_texture_view(t.cache_key))
+                                .unwrap_or(&pool.fallback_asset_tex.view),
+                        };
+                        entries.push(wgpu::BindGroupEntry {
+                            binding: 3 + inp_i as u32,
+                            resource: wgpu::BindingResource::TextureView(view),
+                        });
+                    }
+                    if has_sampler {
+                        let samp = match sp.sampler {
+                            rona_core::PassSampler::Nearest => &self.pipelines.nearest_sampler,
+                            _ => &self.pipelines.linear_sampler,
+                        };
+                        entries.push(wgpu::BindGroupEntry {
+                            binding: 3 + inputs.len() as u32,
+                            resource: wgpu::BindingResource::Sampler(samp),
+                        });
+                    }
+                    let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("rona_tr_multipass_bg"),
+                        layout: &pipe.0,
+                        entries: &entries,
+                    });
+                    {
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("rona_tr_multipass_pass"),
+                            timestamp_writes: None,
+                        });
+                        pass.set_pipeline(&pipe.1);
+                        pass.set_bind_group(0, &bg, &[]);
+                        pass.dispatch_workgroups((pw + 7) / 8, (ph + 7) / 8, 1);
+                    }
+                    cur_is_hdr = next_is_hdr;
+                    hdr_in_a = next_hdr_in_a;
+                    src_in_pixel = next_src_in_pixel;
+                    executed_any = true;
+                }
+
+                if executed_any && !cur_is_hdr && !src_in_pixel {
+                    copy_tex(encoder, &pool.aux_tex.tex, &pool.pixel_tex.tex, w, h);
+                } else if !executed_any {
+                    let src_fallback = if clamped_progress < 0.5 {
+                        &pool.scratch_a.tex
+                    } else {
+                        &pool.scratch_b.tex
+                    };
+                    copy_tex(encoder, src_fallback, &pool.pixel_tex.tex, w, h);
+                }
+            }
+            GpuTransitionOp::CustomWgsl {
+                wgsl,
+                direction_deg,
+                extra: custom_extra,
+            } => {
+                let mut extra = *custom_extra;
+                if extra[0] == 0.0 {
+                    extra[0] = *direction_deg;
+                }
+                self.queue
+                    .write_buffer(&pool.extra_buf, tr_off, bytemuck::cast_slice(&extra));
+
+                if super::pipelines::is_texture_wgsl(wgsl) {
+                    let has_extra = wgsl.contains("@binding(4)");
+                    if let Ok(custom_tex) =
+                        self.get_or_compile_transition_texture_pipeline(wgsl, has_extra)
+                    {
+                        let params: [f32; 4] = [
+                            clamped_progress,
+                            extra[0].to_radians(),
+                            extra[1],
+                            extra[2],
+                        ];
+                        self.queue
+                            .write_buffer(&pool.param_buf, tr_off, bytemuck::cast_slice(&params));
+                        let bg_entries_5 = [
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(&pool.scratch_a.view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(&pool.scratch_b.view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::TextureView(&pool.pixel_tex.view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &pool.param_buf,
+                                    offset: tr_off,
+                                    size: std::num::NonZeroU64::new(16),
+                                }),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &pool.extra_buf,
+                                    offset: tr_off,
+                                    size: std::num::NonZeroU64::new(64),
+                                }),
+                            },
+                        ];
+                        let entries_slice = if has_extra {
+                            &bg_entries_5[..]
+                        } else {
+                            &bg_entries_5[..4]
+                        };
+                        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("rona_accum_tr_custom_tex_bg"),
+                            layout: &custom_tex.0,
+                            entries: entries_slice,
+                        });
+                        {
+                            let mut pass =
+                                encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: Some("rona_accum_tr_custom_tex_pass"),
+                                    timestamp_writes: None,
+                                });
+                            pass.set_pipeline(&custom_tex.1);
+                            pass.set_bind_group(0, &bg, &[]);
+                            pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+                        }
+                        return;
+                    }
+                } else if wgsl.contains("@binding(3)") {
+                    let has_src_a = wgsl.contains("@binding(4)");
+                    if let Ok(custom) = self.get_or_compile_pipeline(wgsl, true, true, has_src_a) {
+                        pool.ensure_custom_bridge_buffers(&self.device);
+                        let params: [f32; 4] = [w as f32, h as f32, 0.0, clamped_progress];
+                        self.queue
+                            .write_buffer(&pool.param_buf, tr_off, bytemuck::cast_slice(&params));
+                        let buf_a = pool.custom_buf_a.as_ref().unwrap();
+                        let buf_b = pool.custom_buf_b.as_ref().unwrap();
+                        let buf_out = pool.custom_buf_out.as_ref().unwrap();
+                        self.encode_tex_to_buf(encoder, pool, &pool.scratch_a.view, buf_a, w, h);
+                        self.encode_tex_to_buf(encoder, pool, &pool.scratch_b.view, buf_b, w, h);
+                        let out_binding_buf = if has_src_a { buf_out } else { buf_a };
+                        let bg_entries_5 = [
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: out_binding_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &pool.param_buf,
+                                    offset: tr_off,
+                                    size: std::num::NonZeroU64::new(16),
+                                }),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &pool.extra_buf,
+                                    offset: tr_off,
+                                    size: std::num::NonZeroU64::new(64),
+                                }),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: buf_b.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: buf_a.as_entire_binding(),
+                            },
+                        ];
+                        let entries_slice = if has_src_a {
+                            &bg_entries_5[..]
+                        } else {
+                            &bg_entries_5[..4]
+                        };
+                        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("rona_accum_tr_custom_bg"),
+                            layout: &custom.0,
+                            entries: entries_slice,
+                        });
+                        {
+                            let mut pass =
+                                encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: Some("rona_accum_tr_custom_pass"),
+                                    timestamp_writes: None,
+                                });
+                            pass.set_pipeline(&custom.1);
+                            pass.set_bind_group(0, &bg, &[]);
+                            pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+                        }
+                        self.encode_buf_to_straight_tex(
+                            encoder,
+                            pool,
+                            out_binding_buf,
+                            &pool.pixel_tex.view,
+                            w,
+                            h,
+                        );
+                        return;
+                    }
+                }
+
+                // Graceful fallback if custom shader failed validation
+                let src_fallback = if clamped_progress < 0.5 {
+                    &pool.scratch_a.tex
+                } else {
+                    &pool.scratch_b.tex
+                };
+                copy_tex(encoder, src_fallback, &pool.pixel_tex.tex, w, h);
+            }
+        }
+    }
+
     /// Executes transition compute shader directly from `scratch_a` (clip A) and `scratch_b` (clip B)
     /// in VRAM, applies `post_filters`, and composites into `accum` (zero CPU readback).
-    /// Legacy `CustomWgsl` transitions run seamlessly via the `texture <-> buffer` compatibility bridge.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn gpu_accum_composite_transition_from_vram(
         &self,
@@ -283,33 +642,6 @@ impl GpuEngine {
         let w = width.max(1);
         let h = height.max(1);
 
-        let (kind_id_val, direction_deg, custom_wgsl, custom_extra) = match op {
-            GpuTransitionOp::Native { kind_id, direction_deg } => (*kind_id as f32, *direction_deg, None, [0.0_f32; 16]),
-            GpuTransitionOp::CustomWgsl { wgsl, direction_deg, extra } => (0.0, *direction_deg, Some(wgsl.as_str()), *extra),
-        };
-        let custom_direct = custom_wgsl.is_some_and(|s| s.contains("@binding(3)"));
-        let custom_pipe_opt = if custom_direct {
-            let wgsl = custom_wgsl.unwrap();
-            let has_src_a = wgsl.contains("@binding(4)");
-            Some((
-                has_src_a,
-                self.get_or_compile_pipeline(wgsl, true, true, has_src_a),
-            ))
-        } else {
-            None
-        };
-        let custom_1buf = if !custom_direct {
-            custom_wgsl.filter(|s| !s.trim().is_empty()).map(|custom_src| {
-                let has_extra = custom_src.contains("@binding(2)");
-                (
-                    has_extra,
-                    self.get_or_compile_pipeline(custom_src, has_extra, false, false),
-                )
-            })
-        } else {
-            None
-        };
-
         let _op = self.lock_op();
         self.ensure_pool(w, h)?;
         let mut guard = self
@@ -318,150 +650,13 @@ impl GpuEngine {
             .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
         let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
 
-        if custom_pipe_opt.is_some() || custom_1buf.is_some() {
-            pool.ensure_custom_bridge_buffers(&self.device);
-        }
-
-        let tr_off = SLOT_TRANSITION * UNIFORM_STRIDE;
-        let params: [f32; 4] = [w as f32, h as f32, kind_id_val, progress.clamp(0.0, 1.0)];
-        let mut extra = custom_extra;
-        if extra[0] == 0.0 {
-            extra[0] = direction_deg;
-        }
-        self.queue
-            .write_buffer(&pool.param_buf, tr_off, bytemuck::cast_slice(&params));
-        self.queue
-            .write_buffer(&pool.extra_buf, tr_off, bytemuck::cast_slice(&extra));
-
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("rona_accum_tr_enc"),
             });
 
-        if let Some((has_src_a, custom)) = custom_pipe_opt {
-            // Custom WGSL transition via texture <-> buffer bridge
-            let buf_a = pool.custom_buf_a.as_ref().unwrap();
-            let buf_b = pool.custom_buf_b.as_ref().unwrap();
-            let buf_out = pool.custom_buf_out.as_ref().unwrap();
-            self.encode_tex_to_buf(&mut encoder, pool, &pool.scratch_a.view, buf_a, w, h);
-            self.encode_tex_to_buf(&mut encoder, pool, &pool.scratch_b.view, buf_b, w, h);
-            let out_binding_buf = if has_src_a { buf_out } else { buf_a };
-            let bg_entries_5 = [
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: out_binding_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &pool.param_buf,
-                        offset: tr_off,
-                        size: std::num::NonZeroU64::new(16),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &pool.extra_buf,
-                        offset: tr_off,
-                        size: std::num::NonZeroU64::new(64),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: buf_b.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: buf_a.as_entire_binding(),
-                },
-            ];
-            let entries_slice = if has_src_a {
-                &bg_entries_5[..]
-            } else {
-                &bg_entries_5[..4]
-            };
-            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("rona_accum_tr_custom_bg"),
-                layout: &custom.0,
-                entries: entries_slice,
-            });
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("rona_accum_tr_custom_pass"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&custom.1);
-                pass.set_bind_group(0, &bg, &[]);
-                pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
-            }
-            self.encode_buf_to_straight_tex(
-                &mut encoder,
-                pool,
-                out_binding_buf,
-                &pool.pixel_tex.view,
-                w,
-                h,
-            );
-        } else {
-            // Native 2D wgpu::Texture transition shader
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("rona_accum_tr_pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipelines.transition.1);
-            pass.set_bind_group(0, &pool.bg_transition, &[]);
-            pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
-        }
-
-        if let Some((has_extra, custom_pipe)) = custom_1buf {
-            let buf_a = pool.custom_buf_a.as_ref().unwrap();
-            self.encode_tex_to_buf(&mut encoder, pool, &pool.pixel_tex.view, buf_a, w, h);
-            let c_off = SLOT_CUSTOM_TR * UNIFORM_STRIDE;
-            let c_params: [f32; 4] = [w as f32, h as f32, 0.0, progress.clamp(0.0, 1.0)];
-            self.queue
-                .write_buffer(&pool.param_buf, c_off, bytemuck::cast_slice(&c_params));
-            let mut bg_entries = vec![
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: buf_a.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &pool.param_buf,
-                        offset: c_off,
-                        size: std::num::NonZeroU64::new(16),
-                    }),
-                },
-            ];
-            if has_extra {
-                bg_entries.push(wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &pool.extra_buf,
-                        offset: tr_off,
-                        size: std::num::NonZeroU64::new(64),
-                    }),
-                });
-            }
-            let c_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("rona_accum_tr_custom_1buf_bg"),
-                layout: &custom_pipe.0,
-                entries: &bg_entries,
-            });
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("rona_accum_tr_custom_1buf_pass"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&custom_pipe.1);
-                pass.set_bind_group(0, &c_bg, &[]);
-                pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
-            }
-            self.encode_buf_to_straight_tex(&mut encoder, pool, buf_a, &pool.pixel_tex.view, w, h);
-        }
+        self.encode_transition_into_pixel_tex(&mut encoder, pool, w, h, op, progress);
 
         if !post_filters.is_empty() {
             self.encode_filters_in_place(&mut encoder, pool, w, h, post_filters);
@@ -479,9 +674,8 @@ impl GpuEngine {
         Ok(())
     }
 
-    /// Executes a built-in NV12 + NV12 transition in ONE single `CommandEncoder` / `queue.submit()`
-    /// using 2-plane YUV textures (`R8Unorm` + `Rg8Unorm`) for both clip A and clip B
-    /// (cuts transition submits from 3 -> 1 and eliminates `nv12_in_buf` staging copies).
+    /// Executes an NV12 + NV12 transition in ONE single `CommandEncoder` / `queue.submit()`
+    /// for ANY `GpuTransitionOp` (`base:*` or external `vendor:*`) using 2-plane YUV textures.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn gpu_accum_composite_transition_nv12_batched(
         &self,
@@ -493,9 +687,8 @@ impl GpuEngine {
         tv_b: bool,
         width: u32,
         height: u32,
-        kind_id: u32,
+        op: &GpuTransitionOp,
         progress: f32,
-        direction_deg: f32,
         post_filters: &[GpuEffectOp],
         blend_mode: BlendMode,
         opacity: f32,
@@ -536,15 +729,6 @@ impl GpuEngine {
             bytemuck::cast_slice(&words_b),
         );
 
-        let tr_off = SLOT_TRANSITION * UNIFORM_STRIDE;
-        let params: [f32; 4] = [w as f32, h as f32, kind_id as f32, progress.clamp(0.0, 1.0)];
-        let mut extra = [0.0_f32; 16];
-        extra[0] = direction_deg;
-        self.queue
-            .write_buffer(&pool.param_buf, tr_off, bytemuck::cast_slice(&params));
-        self.queue
-            .write_buffer(&pool.extra_buf, tr_off, bytemuck::cast_slice(&extra));
-
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -569,15 +753,7 @@ impl GpuEngine {
             pass.set_bind_group(0, bg_b, &[]);
             pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
         }
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("rona_tr_batched_pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipelines.transition.1);
-            pass.set_bind_group(0, &pool.bg_transition, &[]);
-            pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
-        }
+        self.encode_transition_into_pixel_tex(&mut encoder, pool, w, h, op, progress);
         if !post_filters.is_empty() {
             self.encode_filters_in_place(&mut encoder, pool, w, h, post_filters);
         }

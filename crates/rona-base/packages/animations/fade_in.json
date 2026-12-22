@@ -1,0 +1,31 @@
+{
+  "id": "base:anim/fade_in",
+  "label": "Fade In",
+  "category": "Entrance",
+  "phase": "in",
+  "default_duration": 0.5,
+  "animation": {
+    "tracks": {
+      "style.opacity": {
+        "keyframes": [
+          {
+            "time": 0.0,
+            "value": 0.0,
+            "easing": {
+              "cubic_bezier": [
+                0.215,
+                0.61,
+                0.355,
+                1.0
+              ]
+            }
+          },
+          {
+            "time": 0.5,
+            "value": 1.0
+          }
+        ]
+      }
+    }
+  }
+}

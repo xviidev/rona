@@ -178,6 +178,8 @@ pub struct RenderItem {
     pub opacity: f32,
     pub style: ResolvedStyle,
     pub masks: Vec<ResolvedMask>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<ResolvedEffect>,
     pub anim: EvalAnimation,
     pub content: ResolvedContent,
 }

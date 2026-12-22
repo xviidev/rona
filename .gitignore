@@ -10,3 +10,5 @@ rona_export_reel.mp4
 /dist
 /apps/rona-app/src-tauri/target/
 /apps/rona-app/node_modules/
+**/node_modules/
+**/target/

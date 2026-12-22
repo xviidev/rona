@@ -134,7 +134,7 @@ pub(crate) fn draw_blurred_glyph_shadow(
                         &sh_scene,
                         out_w,
                         out_h,
-                        &[GpuEffectOp::Blur { radius: blur_r }],
+                        &[GpuEffectOp::blur_op(blur_r)],
                         BlendMode::Normal,
                         1.0,
                     )

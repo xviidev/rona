@@ -48,6 +48,7 @@ pub(crate) fn plain_fullframe_video_params(
     if (require_opaque_normal
         && (item.opacity < 0.996 || item.style.blend_mode != BlendMode::Normal))
         || !item.masks.is_empty()
+        || !item.effects.is_empty()
         || !item.style.strokes.is_empty()
         || !item.style.shadows.is_empty()
         || item.style.corners.radius.iter().any(|&r| r > 0.01)
@@ -170,7 +171,8 @@ pub(crate) fn plan_requires_gpu_graph(plan: &RenderPlan) -> bool {
             && (matches!(
                 it.content,
                 ResolvedContent::Effect(_) | ResolvedContent::Transition(_)
-            ) || item_needs_gpu_mask(it))
+            ) || !it.effects.is_empty()
+                || item_needs_gpu_mask(it))
     })
 }
 

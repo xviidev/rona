@@ -4,17 +4,19 @@
 pub mod descriptor;
 pub mod effects;
 pub mod presets;
+pub mod packages;
 pub mod transitions;
 
 pub use descriptor::{
-    EffectCatalog, EffectDescriptor, EffectDomain, ParamSchema, TransitionDescriptor,
+    AnimationPhase, AnimationPresetDescriptor, AudioDspNodeSpec, EffectCatalog, EffectDescriptor,
+    EffectDomain, ParamSchema, PassInput, PassSampler, PassTargetFormat, ShaderPassSpec,
+    TemplateDescriptor, TransitionDescriptor,
 };
 
 /// Membangun `EffectCatalog` berisi seluruh efek & transisi bawaan `base:*`.
 pub fn default_catalog() -> EffectCatalog {
     let mut catalog = EffectCatalog::new();
-    effects::register_all(&mut catalog);
-    transitions::register_all(&mut catalog);
+    packages::load_builtin_packages(&mut catalog);
     catalog
 }
 
@@ -26,7 +28,7 @@ mod tests {
     #[test]
     fn default_catalog_registers_base_effects_and_transitions_with_wgsl() {
         let cat = default_catalog();
-        assert!(cat.get_effect("base:blur").and_then(|e| e.wgsl.as_ref()).is_some());
+        assert!(cat.get_effect("base:blur").is_some_and(|e| !e.passes.is_empty() && e.passes[0].wgsl.is_some()));
         assert!(cat.get_effect("base:color_adjust").and_then(|e| e.wgsl.as_ref()).is_some());
         assert!(cat.get_effect("base:chroma_key").and_then(|e| e.wgsl.as_ref()).is_some());
         assert!(cat.get_effect("base:vignette").and_then(|e| e.wgsl.as_ref()).is_some());
@@ -54,7 +56,10 @@ mod tests {
             domain: EffectDomain::Visual,
             params: vec![ParamSchema::float("scanlines", "Scanlines", 0.4, 0.0, 1.0, 0.01)],
             requires: vec!["prev_frame".into()],
+            shader: None,
             wgsl: Some("// custom crt wgsl".into()),
+            passes: Vec::new(),
+            dsp_chain: None,
         });
 
         let desc = cat.get_effect("vendor:crt").unwrap();

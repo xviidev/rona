@@ -29,41 +29,34 @@ pub(crate) fn execute_gpu_transition<'f>(
     fonts: &mut FontRegistry,
     cache: &mut VectorCache,
 ) -> Result<(), String> {
-    if let GpuTransitionOp::Native {
-        kind_id,
-        direction_deg,
-    } = op
+    if let (
+        TransitionSource::RawNv12 {
+            data: data_a,
+            bt709: bt709_a,
+            tv_range: tv_a,
+        },
+        TransitionSource::RawNv12 {
+            data: data_b,
+            bt709: bt709_b,
+            tv_range: tv_b,
+        },
+    ) = (&in_a, &in_b)
     {
-        if let (
-            TransitionSource::RawNv12 {
-                data: data_a,
-                bt709: bt709_a,
-                tv_range: tv_a,
-            },
-            TransitionSource::RawNv12 {
-                data: data_b,
-                bt709: bt709_b,
-                tv_range: tv_b,
-            },
-        ) = (&in_a, &in_b)
-        {
-            return engine.gpu_accum_composite_transition_nv12_batched(
-                data_a,
-                *bt709_a,
-                *tv_a,
-                data_b,
-                *bt709_b,
-                *tv_b,
-                w,
-                h,
-                *kind_id,
-                progress,
-                *direction_deg,
-                post_filters,
-                blend_mode,
-                opacity,
-            );
-        }
+        return engine.gpu_accum_composite_transition_nv12_batched(
+            data_a,
+            *bt709_a,
+            *tv_a,
+            data_b,
+            *bt709_b,
+            *tv_b,
+            w,
+            h,
+            op,
+            progress,
+            post_filters,
+            blend_mode,
+            opacity,
+        );
     }
     let needs_plan = matches!(in_a, TransitionSource::Plan(_))
         || matches!(in_b, TransitionSource::Plan(_));

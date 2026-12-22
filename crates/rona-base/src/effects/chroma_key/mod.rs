@@ -18,7 +18,10 @@ pub fn descriptor() -> EffectDescriptor {
             ParamSchema::float("spill", "Spill Suppression", 0.2, 0.0, 1.0, 0.01),
         ],
         requires: Vec::new(),
+        shader: None,
         wgsl: Some(WGSL.into()),
+        passes: Vec::new(),
+        dsp_chain: None,
     }
 }
 

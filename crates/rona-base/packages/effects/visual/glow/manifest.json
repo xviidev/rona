@@ -1,0 +1,79 @@
+{
+  "id": "base:glow",
+  "label": "Glow",
+  "category": "Stylize",
+  "domain": "visual",
+  "params": [
+    {
+      "key": "color",
+      "label": "Glow Color",
+      "default": {
+        "Color": "#FFFFFF"
+      }
+    },
+    {
+      "key": "radius",
+      "label": "Radius",
+      "default": {
+        "Float": 12.0
+      },
+      "min": 0.0,
+      "max": 64.0,
+      "step": 0.5,
+      "unit": "px"
+    },
+    {
+      "key": "intensity",
+      "label": "Intensity",
+      "default": {
+        "Float": 0.6
+      },
+      "min": 0.0,
+      "max": 2.0,
+      "step": 0.02
+    }
+  ],
+  "passes": [
+    {
+      "shader": "extract.wgsl",
+      "entry": "main",
+      "format": "rgba16float",
+      "scale": 0.5,
+      "inputs": [
+        "source"
+      ],
+      "sampler": "linear"
+    },
+    {
+      "shader": "blur_h.wgsl",
+      "entry": "main",
+      "format": "rgba16float",
+      "scale": 0.5,
+      "inputs": [
+        "source"
+      ],
+      "sampler": "linear"
+    },
+    {
+      "shader": "blur_v.wgsl",
+      "entry": "main",
+      "format": "rgba16float",
+      "scale": 0.5,
+      "inputs": [
+        "source"
+      ],
+      "sampler": "linear"
+    },
+    {
+      "shader": "composite.wgsl",
+      "entry": "main",
+      "format": "rgba8unorm",
+      "scale": 1.0,
+      "inputs": [
+        "source",
+        "original"
+      ],
+      "sampler": "linear"
+    }
+  ]
+}

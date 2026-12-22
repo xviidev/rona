@@ -222,7 +222,10 @@ mod tests {
                 domain: EffectDomain::Audio,
                 params: vec![ParamSchema::float("factor", "Factor", 0.25, 0.0, 2.0, 0.05)],
                 requires: vec![],
+                shader: None,
                 wgsl: None,
+                passes: Vec::new(),
+                dsp_chain: None,
             },
             Arc::new(|_sr, params| {
                 let factor = match params.get("factor") {

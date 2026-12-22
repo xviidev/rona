@@ -249,7 +249,9 @@ fn script_catalog_includes_base_and_third_party_effects() {
         domain: rona_base::EffectDomain::Visual,
         params: vec![rona_base::ParamSchema::float("scanlines", "Scanlines", 0.5, 0.0, 1.0, 0.05)],
         requires: Vec::new(),
+        shader: None,
         wgsl: None,
+        passes: Vec::new(),
     });
 
     let catalog = crate::build_script_catalog(&effects);

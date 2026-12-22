@@ -296,15 +296,23 @@ pub(super) fn eval_node(
     let effective_volume = sanitize_non_neg(parent.audio_volume * anim_vol * fade_gain);
     let effective_pan = sanitize_f32((parent.audio_pan + anim_pan).clamp(-1.0, 1.0));
 
+    let is_visual_layer = matches!(
+        node.content,
+        Content::Shape(_) | Content::Text(_) | Content::Image { .. } | Content::Video { .. }
+    );
     let mut effective_audio_effects = parent.audio_effects.clone();
+    let mut attached_visual_effects = Vec::new();
     for child in &node.children {
         if child.visible {
             if let Content::Effect(ref spec) = child.content {
-                if spec.is_audio()
-                    && eval_node_timing(&child.timing, Some(eff_dur), local_t).is_some()
-                {
+                if eval_node_timing(&child.timing, Some(eff_dur), local_t).is_some() {
                     let child_anim = child.anim.evaluate(local_t - child.timing.start, eff_dur);
-                    effective_audio_effects.push(resolve_effect(spec, &child_anim, inputs));
+                    let resolved = resolve_effect(spec, &child_anim, inputs);
+                    if spec.is_audio() {
+                        effective_audio_effects.push(resolved);
+                    } else if is_visual_layer {
+                        attached_visual_effects.push(resolved);
+                    }
                 }
             }
         }
@@ -496,6 +504,7 @@ pub(super) fn eval_node(
             opacity: effective_opacity,
             style: resolved_style,
             masks: resolved_masks,
+            effects: attached_visual_effects,
             anim,
             content,
         });
@@ -525,6 +534,13 @@ pub(super) fn eval_node(
         .map(|layout| compute_hybrid_layout(layout, &node.children, Vec2::new(width, height)));
 
     for (idx, child) in node.children.iter().enumerate() {
+        if is_visual_layer {
+            if let Content::Effect(ref spec) = child.content {
+                if !spec.is_audio() {
+                    continue;
+                }
+            }
+        }
         let override_rect = flow_rects
             .as_ref()
             .and_then(|map| map.get(&idx).copied());

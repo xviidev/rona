@@ -1,0 +1,26 @@
+{
+  "id": "base:brightness",
+  "label": "Brightness",
+  "category": "Color",
+  "domain": "visual",
+  "params": [
+    {
+      "key": "delta",
+      "label": "Brightness",
+      "default": {
+        "Float": 0.0
+      },
+      "min": -1.0,
+      "max": 1.0,
+      "step": 0.02
+    }
+  ],
+  "passes": [
+    {
+      "entry": "main",
+      "inputs": [
+        "source"
+      ]
+    }
+  ]
+}

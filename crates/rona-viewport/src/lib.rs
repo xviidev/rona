@@ -10,6 +10,7 @@ pub mod clock;
 pub mod config;
 pub mod gizmo;
 pub mod input;
+pub mod preview;
 pub mod session;
 pub mod snap;
 

@@ -7,7 +7,6 @@ pub(crate) const SLOT_MASK_INIT: u64 = 56;
 pub(crate) const SLOT_MASK_COMBINE: u64 = 57;
 pub(crate) const SLOT_MASK_APPLY: u64 = 58;
 pub(crate) const SLOT_TRANSITION: u64 = 59;
-pub(crate) const SLOT_CUSTOM_TR: u64 = 60;
 pub(crate) const SLOT_COMPOSITE: u64 = 61;
 pub(crate) const SLOT_TEX_COPY: u64 = 62;
 pub(crate) const SLOT_AUX_PARAMS: u64 = 63;
@@ -156,6 +155,8 @@ pub(crate) struct GpuSurfacePool {
     pub(crate) mask_target_tex: Option<TexSurface>,
     pub(crate) f32_tex_a: Option<TexSurface>,
     pub(crate) f32_tex_b: Option<TexSurface>,
+    pub(crate) fallback_asset_tex: TexSurface,
+    pub(crate) asset_tex_cache: std::collections::HashMap<u64, TexSurface>,
     pub(crate) overlay_cache_tex: Option<TexSurface>,
     pub(crate) overlay_cache_key: Option<(u64, u32, u32)>,
     pub(crate) static_overlay_tex: Option<TexSurface>,
@@ -188,17 +189,6 @@ pub(crate) struct GpuSurfacePool {
     pub(crate) bg_video_quad_yuv_to_pixel: wgpu::BindGroup,
     pub(crate) bg_yuv_a_to_scratch_a: wgpu::BindGroup,
     pub(crate) bg_yuv_b_to_scratch_b: Option<wgpu::BindGroup>,
-    pub(crate) bg_flt_p2a: wgpu::BindGroup,
-    pub(crate) bg_flt_a2p: wgpu::BindGroup,
-    pub(crate) bg_ck_p2a: wgpu::BindGroup,
-    pub(crate) bg_ck_a2p: wgpu::BindGroup,
-    pub(crate) bg_lut_p2a: wgpu::BindGroup,
-    pub(crate) bg_lut_a2p: wgpu::BindGroup,
-    pub(crate) bg_transition: wgpu::BindGroup,
-    pub(crate) bg_gauss_p_ab: Option<wgpu::BindGroup>,
-    pub(crate) bg_gauss_p_ba: Option<wgpu::BindGroup>,
-    pub(crate) bg_gauss_a_ab: Option<wgpu::BindGroup>,
-    pub(crate) bg_gauss_a_ba: Option<wgpu::BindGroup>,
     pub(crate) bg_comp_ov_a_to_b: Option<wgpu::BindGroup>,
     pub(crate) bg_comp_ov_b_to_a: Option<wgpu::BindGroup>,
     pub(crate) bg_nv12_overlay: Option<wgpu::BindGroup>,
@@ -460,89 +450,7 @@ impl GpuSurfacePool {
             ],
         });
 
-        let make_4bind_bg = |layout: &wgpu::BindGroupLayout,
-                             src: &wgpu::TextureView,
-                             dst: &wgpu::TextureView,
-                             label: &'static str| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(dst),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &param_buf,
-                            offset: 0,
-                            size: std::num::NonZeroU64::new(16),
-                        }),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &extra_buf,
-                            offset: 0,
-                            size: std::num::NonZeroU64::new(64),
-                        }),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(src),
-                    },
-                ],
-            })
-        };
-        let bg_flt_p2a =
-            make_4bind_bg(&pipelines.filters.0, &pixel_tex.view, &aux_tex.view, "rona_flt_p2a_bg");
-        let bg_flt_a2p =
-            make_4bind_bg(&pipelines.filters.0, &aux_tex.view, &pixel_tex.view, "rona_flt_a2p_bg");
-        let bg_ck_p2a =
-            make_4bind_bg(&pipelines.chroma_key.0, &pixel_tex.view, &aux_tex.view, "rona_ck_p2a_bg");
-        let bg_ck_a2p =
-            make_4bind_bg(&pipelines.chroma_key.0, &aux_tex.view, &pixel_tex.view, "rona_ck_a2p_bg");
-        let bg_lut_p2a =
-            make_4bind_bg(&pipelines.lut3d.0, &pixel_tex.view, &aux_tex.view, "rona_lut_p2a_bg");
-        let bg_lut_a2p =
-            make_4bind_bg(&pipelines.lut3d.0, &aux_tex.view, &pixel_tex.view, "rona_lut_a2p_bg");
-
-        let tr_off = SLOT_TRANSITION * UNIFORM_STRIDE;
-        let bg_transition = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rona_cached_transition_bg"),
-            layout: &pipelines.transition.0,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&pixel_tex.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &param_buf,
-                        offset: tr_off,
-                        size: std::num::NonZeroU64::new(16),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &extra_buf,
-                        offset: tr_off,
-                        size: std::num::NonZeroU64::new(64),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&scratch_b.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&scratch_a.view),
-                },
-            ],
-        });
+        let fallback_asset_tex = TexSurface::new(device, "rona_fallback_asset_tex", 1, 1, rgba8);
 
         let bg_hw_blend_pixel = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("rona_hw_blend_pixel_bg"),
@@ -585,6 +493,8 @@ impl GpuSurfacePool {
             mask_target_tex: None,
             f32_tex_a: None,
             f32_tex_b: None,
+            fallback_asset_tex,
+            asset_tex_cache: std::collections::HashMap::new(),
             overlay_cache_tex: None,
             overlay_cache_key: None,
             static_overlay_tex: None,
@@ -616,17 +526,6 @@ impl GpuSurfacePool {
             bg_video_quad_yuv_to_pixel,
             bg_yuv_a_to_scratch_a,
             bg_yuv_b_to_scratch_b: None,
-            bg_flt_p2a,
-            bg_flt_a2p,
-            bg_ck_p2a,
-            bg_ck_a2p,
-            bg_lut_p2a,
-            bg_lut_a2p,
-            bg_transition,
-            bg_gauss_p_ab: None,
-            bg_gauss_p_ba: None,
-            bg_gauss_a_ab: None,
-            bg_gauss_a_ba: None,
             bg_comp_ov_a_to_b: None,
             bg_comp_ov_b_to_a: None,
             bg_nv12_overlay: None,

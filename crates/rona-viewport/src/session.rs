@@ -716,8 +716,10 @@ impl ViewportSession {
     ) -> Result<(), ViewportError> {
         let _ = self.evaluate();
         let plan = self.cached_plan.clone().expect("cached_plan populated");
-        let renderer = self.ensure_headless_renderer()?;
-        renderer.render_to_texture(&plan, video_provider, assets, target_view)?;
+        let _ = self.ensure_headless_renderer()?;
+        let mut tr_provider = rona_render::SceneTransitionProvider::new(&self.scene, video_provider);
+        let renderer = self.renderer.as_mut().expect("renderer initialized");
+        renderer.render_to_texture(&plan, Some(&mut tr_provider), assets, target_view)?;
         self.dirty_render = false;
         Ok(())
     }
@@ -736,9 +738,11 @@ impl ViewportSession {
         let plan = self.cached_plan.clone().expect("cached_plan populated");
         let doc_w = self.scene.width.max(1);
         let doc_h = self.scene.height.max(1);
-        let renderer = self.ensure_headless_renderer()?;
+        let _ = self.ensure_headless_renderer()?;
+        let mut tr_provider = rona_render::SceneTransitionProvider::new(&self.scene, video_provider);
+        let renderer = self.renderer.as_mut().expect("renderer initialized");
         renderer.resize(doc_w, doc_h, out_w.max(1), out_h.max(1));
-        renderer.render_to_texture(&plan, video_provider, assets, target_view)?;
+        renderer.render_to_texture(&plan, Some(&mut tr_provider), assets, target_view)?;
         self.dirty_render = false;
         Ok(())
     }
@@ -791,11 +795,42 @@ impl ViewportSession {
         let out_w = ((doc_w as f32 * cap_scale).round() as u32).max(1);
         let out_h = ((doc_h as f32 * cap_scale).round() as u32).max(1);
 
-        let renderer = self.ensure_headless_renderer()?;
+        let _ = self.ensure_headless_renderer()?;
+        let mut tr_provider = rona_render::SceneTransitionProvider::new(&self.scene, video_provider);
+        let renderer = self.renderer.as_mut().expect("renderer initialized");
         renderer.resize(doc_w, doc_h, out_w, out_h);
-        let rgba = renderer.render_to_rgba(&plan, video_provider, assets)?;
+        let rgba = renderer.render_to_rgba(&plan, Some(&mut tr_provider), assets)?;
         self.dirty_render = false;
         Ok((out_w, out_h, rgba))
+    }
+
+    /// Menyinkronkan `EffectCatalog` terbaru (termasuk paket eksternal user) ke `EffectRegistry` GPU.
+    pub fn sync_catalog(&mut self, catalog: &rona_base::EffectCatalog) {
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.registry_mut().register_catalog(catalog);
+        }
+    }
+
+    /// Merender real GPU preview (RGBA8) untuk paket transisi, efek visual, atau preset animasi.
+    pub fn render_package_preview(
+        &mut self,
+        catalog: &rona_base::EffectCatalog,
+        kind: &str,
+        id: &str,
+        progress: f32,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, ViewportError> {
+        let _ = self.ensure_headless_renderer()?;
+        let doc_w = self.scene.width.max(1);
+        let doc_h = self.scene.height.max(1);
+        let renderer = self.renderer.as_mut().expect("renderer initialized");
+        let res = crate::preview::render_package_preview_rgba(
+            renderer, catalog, kind, id, progress, width, height,
+        );
+        // Kembalikan ukuran target renderer ke ukuran dokumen aktif
+        renderer.resize(doc_w, doc_h, doc_w, doc_h);
+        res.map_err(|msg| ViewportError::Render(rona_render::RenderError::Gpu(msg)))
     }
 }
 

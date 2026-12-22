@@ -1,0 +1,27 @@
+{
+  "id": "base:anim/spin",
+  "label": "Spin",
+  "category": "Loop",
+  "phase": "loop",
+  "default_duration": 2.0,
+  "animation": {
+    "tracks": {
+      "transform.rotation": {
+        "keyframes": [
+          {
+            "time": 0.0,
+            "value": 0.0,
+            "easing": "linear"
+          },
+          {
+            "time": 2.0,
+            "value": 360.0
+          }
+        ],
+        "looping": {
+          "mode": "repeat"
+        }
+      }
+    }
+  }
+}

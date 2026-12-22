@@ -1,0 +1,146 @@
+{
+  "id": "base:color_adjust",
+  "label": "Color Adjust",
+  "category": "Color",
+  "domain": "visual",
+  "params": [
+    {
+      "key": "exposure",
+      "label": "Exposure",
+      "default": {
+        "Float": 0.0
+      },
+      "min": -3.0,
+      "max": 3.0,
+      "step": 0.05
+    },
+    {
+      "key": "brightness",
+      "label": "Brightness",
+      "default": {
+        "Float": 0.0
+      },
+      "min": -1.0,
+      "max": 1.0,
+      "step": 0.02
+    },
+    {
+      "key": "contrast",
+      "label": "Contrast",
+      "default": {
+        "Float": 0.0
+      },
+      "min": -1.0,
+      "max": 1.0,
+      "step": 0.02
+    },
+    {
+      "key": "saturation",
+      "label": "Saturation",
+      "default": {
+        "Float": 0.0
+      },
+      "min": -1.0,
+      "max": 2.0,
+      "step": 0.02
+    },
+    {
+      "key": "vibrance",
+      "label": "Vibrance",
+      "default": {
+        "Float": 0.0
+      },
+      "min": -1.0,
+      "max": 1.0,
+      "step": 0.02
+    },
+    {
+      "key": "temperature",
+      "label": "Temperature",
+      "default": {
+        "Float": 0.0
+      },
+      "min": -1.0,
+      "max": 1.0,
+      "step": 0.02
+    },
+    {
+      "key": "tint",
+      "label": "Tint",
+      "default": {
+        "Float": 0.0
+      },
+      "min": -1.0,
+      "max": 1.0,
+      "step": 0.02
+    },
+    {
+      "key": "fade",
+      "label": "Fade",
+      "default": {
+        "Float": 0.0
+      },
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.02
+    },
+    {
+      "key": "highlights",
+      "label": "Highlights",
+      "default": {
+        "Float": 0.0
+      },
+      "min": -1.0,
+      "max": 1.0,
+      "step": 0.02
+    },
+    {
+      "key": "shadows",
+      "label": "Shadows",
+      "default": {
+        "Float": 0.0
+      },
+      "min": -1.0,
+      "max": 1.0,
+      "step": 0.02
+    },
+    {
+      "key": "whites",
+      "label": "Whites",
+      "default": {
+        "Float": 0.0
+      },
+      "min": -1.0,
+      "max": 1.0,
+      "step": 0.02
+    },
+    {
+      "key": "blacks",
+      "label": "Blacks",
+      "default": {
+        "Float": 0.0
+      },
+      "min": -1.0,
+      "max": 1.0,
+      "step": 0.02
+    },
+    {
+      "key": "clarity",
+      "label": "Clarity",
+      "default": {
+        "Float": 0.0
+      },
+      "min": -1.0,
+      "max": 1.0,
+      "step": 0.02
+    }
+  ],
+  "passes": [
+    {
+      "entry": "main",
+      "inputs": [
+        "source"
+      ]
+    }
+  ]
+}

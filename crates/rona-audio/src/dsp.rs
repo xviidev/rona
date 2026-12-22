@@ -216,6 +216,36 @@ impl StereoBiquad {
         }
     }
 
+    pub fn low_pass(sample_rate: f32, freq: f32, q: f32) -> Self {
+        let f = freq.clamp(20.0, (sample_rate * 0.45).max(40.0));
+        let w0 = 2.0 * std::f32::consts::PI * f / sample_rate.max(1.0);
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / (2.0 * q.max(0.1));
+        let b0 = (1.0 - cos_w0) * 0.5;
+        let b1 = 1.0 - cos_w0;
+        let b2 = (1.0 - cos_w0) * 0.5;
+        let a0 = 1.0 + alpha;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha;
+        Self::normalized(b0, b1, b2, a0, a1, a2)
+    }
+
+    pub fn high_pass(sample_rate: f32, freq: f32, q: f32) -> Self {
+        let f = freq.clamp(20.0, (sample_rate * 0.45).max(40.0));
+        let w0 = 2.0 * std::f32::consts::PI * f / sample_rate.max(1.0);
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / (2.0 * q.max(0.1));
+        let b0 = (1.0 + cos_w0) * 0.5;
+        let b1 = -(1.0 + cos_w0);
+        let b2 = (1.0 + cos_w0) * 0.5;
+        let a0 = 1.0 + alpha;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha;
+        Self::normalized(b0, b1, b2, a0, a1, a2)
+    }
+
     pub fn reset(&mut self) {
         self.z1_l = 0.0;
         self.z2_l = 0.0;

@@ -506,7 +506,7 @@ pub(crate) fn draw_text_doc_into_scene(
                             ry0,
                             rw,
                             rh,
-                            &[GpuEffectOp::Blur { radius: max_blur_r }],
+                            &[GpuEffectOp::blur_op(max_blur_r)],
                             item_op,
                         )
                         .is_ok()
@@ -516,7 +516,7 @@ pub(crate) fn draw_text_doc_into_scene(
                             &sh_scene,
                             out_w,
                             out_h,
-                            &[GpuEffectOp::Blur { radius: max_blur_r }],
+                            &[GpuEffectOp::blur_op(max_blur_r)],
                             rona_core::BlendMode::Normal,
                             item_op,
                         )

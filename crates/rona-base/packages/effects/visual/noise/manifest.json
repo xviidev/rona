@@ -1,0 +1,33 @@
+{
+  "id": "base:noise",
+  "label": "Film Grain / Noise",
+  "category": "Stylize",
+  "domain": "visual",
+  "params": [
+    {
+      "key": "amount",
+      "label": "Amount",
+      "default": {
+        "Float": 0.1
+      },
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01
+    },
+    {
+      "key": "monochrome",
+      "label": "Monochrome",
+      "default": {
+        "Bool": true
+      }
+    }
+  ],
+  "passes": [
+    {
+      "entry": "main",
+      "inputs": [
+        "source"
+      ]
+    }
+  ]
+}

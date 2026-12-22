@@ -1,0 +1,15 @@
+{
+  "id": "base:zoom_out",
+  "label": "Zoom Out",
+  "category": "Zoom",
+  "params": [],
+  "passes": [
+    {
+      "entry": "main",
+      "inputs": [
+        "tex_a",
+        "tex_b"
+      ]
+    }
+  ]
+}

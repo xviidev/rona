@@ -1,0 +1,15 @@
+{
+  "id": "base:zoom_in",
+  "label": "Zoom In",
+  "category": "Zoom",
+  "params": [],
+  "passes": [
+    {
+      "entry": "main",
+      "inputs": [
+        "tex_a",
+        "tex_b"
+      ]
+    }
+  ]
+}

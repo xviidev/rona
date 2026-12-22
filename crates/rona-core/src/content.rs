@@ -37,6 +37,7 @@ pub mod base_id {
     pub const TRANSITION_PUSH: &str = "base:push";
     pub const TRANSITION_ZOOM_IN: &str = "base:zoom_in";
     pub const TRANSITION_ZOOM_OUT: &str = "base:zoom_out";
+    pub const TRANSITION_GLITCH: &str = "base:glitch";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

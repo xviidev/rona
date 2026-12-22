@@ -13,7 +13,10 @@ pub fn descriptor() -> EffectDescriptor {
         domain: EffectDomain::Visual,
         params: vec![ParamSchema::float("radius", "Radius", 12.0, 0.0, 128.0, 0.5).with_unit("px")],
         requires: Vec::new(),
+        shader: None,
         wgsl: Some(WGSL.into()),
+        passes: Vec::new(),
+        dsp_chain: None,
     }
 }
 

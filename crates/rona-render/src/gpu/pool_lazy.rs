@@ -8,12 +8,7 @@ use super::pool::{
 use std::collections::HashMap;
 
 impl GpuSurfacePool {
-    pub(crate) fn ensure_f32_textures(
-        &mut self,
-        device: &wgpu::Device,
-        pipelines: &super::pipelines::BuiltinPipelines,
-    ) {
-        let blur_bgl = &pipelines.blur.0;
+    pub(crate) fn ensure_f32_textures(&mut self, device: &wgpu::Device) {
         let f16 = wgpu::TextureFormat::Rgba16Float;
         if self.f32_tex_a.is_none() {
             self.f32_tex_a = Some(TexSurface::new(device, "rona_f16_a_tex", self.width, self.height, f16));
@@ -21,86 +16,57 @@ impl GpuSurfacePool {
         if self.f32_tex_b.is_none() {
             self.f32_tex_b = Some(TexSurface::new(device, "rona_f16_b_tex", self.width, self.height, f16));
         }
-        if self.bg_gauss_p_ab.is_none() {
-            let a = self.f32_tex_a.as_ref().unwrap();
-            let b = self.f32_tex_b.as_ref().unwrap();
-            let make_bg = |src_rgba: &wgpu::TextureView,
-                           dst_rgba: &wgpu::TextureView,
-                           src_f32: &wgpu::TextureView,
-                           dst_f32: &wgpu::TextureView,
-                           label: &'static str| {
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some(label),
-                    layout: blur_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(src_rgba),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &self.param_buf,
-                                offset: 0,
-                                size: std::num::NonZeroU64::new(16),
-                            }),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &self.extra_buf,
-                                offset: 0,
-                                size: std::num::NonZeroU64::new(64),
-                            }),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::TextureView(src_f32),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: wgpu::BindingResource::TextureView(dst_f32),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 5,
-                            resource: wgpu::BindingResource::TextureView(dst_rgba),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 6,
-                            resource: wgpu::BindingResource::Sampler(&pipelines.linear_sampler),
-                        },
-                    ],
-                })
-            };
-            self.bg_gauss_p_ab = Some(make_bg(
-                &self.pixel_tex.view,
-                &self.aux_tex.view,
-                &a.view,
-                &b.view,
-                "rona_gauss_p_ab_bg",
-            ));
-            self.bg_gauss_p_ba = Some(make_bg(
-                &self.pixel_tex.view,
-                &self.aux_tex.view,
-                &b.view,
-                &a.view,
-                "rona_gauss_p_ba_bg",
-            ));
-            self.bg_gauss_a_ab = Some(make_bg(
-                &self.aux_tex.view,
-                &self.pixel_tex.view,
-                &a.view,
-                &b.view,
-                "rona_gauss_a_ab_bg",
-            ));
-            self.bg_gauss_a_ba = Some(make_bg(
-                &self.aux_tex.view,
-                &self.pixel_tex.view,
-                &b.view,
-                &a.view,
-                "rona_gauss_a_ba_bg",
-            ));
+    }
+
+    /// Uploads and caches an external RGBA8 asset texture (LUT strip, grain, displacement map) in VRAM.
+    pub(crate) fn ensure_asset_texture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cache_key: u64,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) {
+        if self.asset_tex_cache.contains_key(&cache_key) {
+            return;
         }
+        if self.asset_tex_cache.len() >= 16 {
+            self.asset_tex_cache.clear();
+        }
+        let w = width.max(1);
+        let h = height.max(1);
+        let surf = TexSurface::new(
+            device,
+            "rona_pkg_asset_tex",
+            w,
+            h,
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &surf.tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.asset_tex_cache.insert(cache_key, surf);
+    }
+
+    pub(crate) fn get_asset_texture_view(&self, cache_key: u64) -> Option<&wgpu::TextureView> {
+        self.asset_tex_cache.get(&cache_key).map(|s| &s.view)
     }
 
     pub(crate) fn ensure_overlay_cache(

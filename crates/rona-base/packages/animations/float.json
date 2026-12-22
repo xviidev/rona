@@ -1,0 +1,46 @@
+{
+  "id": "base:anim/float",
+  "label": "Float",
+  "category": "Loop",
+  "phase": "loop",
+  "default_duration": 1.6,
+  "animation": {
+    "tracks": {
+      "transform.anchor.y": {
+        "keyframes": [
+          {
+            "time": 0.0,
+            "value": 0.5,
+            "easing": {
+              "cubic_bezier": [
+                0.42,
+                0.0,
+                0.58,
+                1.0
+              ]
+            }
+          },
+          {
+            "time": 0.8,
+            "value": 0.42,
+            "easing": {
+              "cubic_bezier": [
+                0.42,
+                0.0,
+                0.58,
+                1.0
+              ]
+            }
+          },
+          {
+            "time": 1.6,
+            "value": 0.5
+          }
+        ],
+        "looping": {
+          "mode": "repeat"
+        }
+      }
+    }
+  }
+}

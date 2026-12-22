@@ -6,6 +6,7 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
+rona-base.workspace = true
 rona-core.workspace = true
 rona-render.workspace = true
 serde.workspace = true

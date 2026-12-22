@@ -127,7 +127,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 color = u.scene_bg.rgb;
                 if (has_tex) {
                     let uv = clamp((p - vec2<f32>(sx0, sy0)) / vec2<f32>(sw, sh), vec2<f32>(0.0), vec2<f32>(1.0));
-                    let tex = textureSample(canvas_tex, canvas_sampler, uv);
+                    let tex = textureSampleLevel(canvas_tex, canvas_sampler, uv, 0.0);
                     // Vello / render_to_texture outputs premultiplied RGBA8
                     color = clamp(tex.rgb + color * (1.0 - tex.a), vec3<f32>(0.0), vec3<f32>(1.0));
                 }
@@ -164,6 +164,8 @@ pub struct SurfacePresenter {
     uniform_buf: wgpu::Buffer,
     canvas_slot: CanvasTexSlot,
     has_rendered_frame: bool,
+    #[cfg(target_arch = "wasm32")]
+    export_surface: Option<(wgpu::Surface<'static>, wgpu::SurfaceConfiguration)>,
 }
 
 impl SurfacePresenter {
@@ -185,7 +187,13 @@ impl SurfacePresenter {
     where
         W: Into<wgpu::SurfaceTarget<'static>>,
     {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        #[allow(unused_mut)]
+        let mut instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        #[cfg(target_arch = "wasm32")]
+        {
+            instance_desc.backends = wgpu::Backends::BROWSER_WEBGPU;
+        }
+        let instance = wgpu::Instance::new(instance_desc);
         let surface = instance
             .create_surface(target)
             .map_err(|e| RenderError::GpuUnavailable(format!("create_surface failed: {e}")))?;
@@ -212,7 +220,7 @@ impl SurfacePresenter {
             backend_name
         );
 
-        let (device, queue) = adapter
+        let (device, queue) = match adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("rona_surface_wgpu"),
                 required_features: wgpu::Features::empty(),
@@ -222,7 +230,20 @@ impl SurfacePresenter {
                 experimental_features: Default::default(),
             })
             .await
-            .map_err(|e| RenderError::GpuUnavailable(format!("request_device failed: {e}")))?;
+        {
+            Ok(pair) => pair,
+            Err(_) => adapter
+                .request_device(&wgpu::DeviceDescriptor {
+                    label: Some("rona_surface_wgpu_default_limits"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: wgpu::Limits::default(),
+                    memory_hints: Default::default(),
+                    trace: Default::default(),
+                    experimental_features: Default::default(),
+                })
+                .await
+                .map_err(|e| RenderError::GpuUnavailable(format!("request_device failed: {e}")))?,
+        };
 
         let caps = surface.get_capabilities(&adapter);
         // Prefer non-sRGB BGRA8/RGBA8 so sRGB values from Vello match CSS colors 1:1
@@ -383,6 +404,8 @@ impl SurfacePresenter {
             uniform_buf,
             canvas_slot,
             has_rendered_frame: false,
+            #[cfg(target_arch = "wasm32")]
+            export_surface: None,
         })
     }
 
@@ -502,8 +525,98 @@ impl SurfacePresenter {
         self.has_rendered_frame = false;
     }
 
+    /// Attaches a dedicated secondary offscreen `wgpu::Surface` (e.g. an unmounted `<canvas>`)
+    /// sharing this presenter's `Device` & `Queue`, so zero-CPU exports never disturb the viewport.
+    #[cfg(target_arch = "wasm32")]
+    pub fn set_export_target<W>(
+        &mut self,
+        target: W,
+        width: u32,
+        height: u32,
+    ) -> Result<(), RenderError>
+    where
+        W: Into<wgpu::SurfaceTarget<'static>>,
+    {
+        let surface = self._instance.create_surface(target).map_err(|e| {
+            RenderError::GpuUnavailable(format!("create export surface failed: {e}"))
+        })?;
+        let mut cfg = self.config.clone();
+        cfg.width = width.max(1);
+        cfg.height = height.max(1);
+        surface.configure(&self.device, &cfg);
+        self.export_surface = Some((surface, cfg));
+        Ok(())
+    }
+
+    /// Detaches any secondary offscreen export surface.
+    #[cfg(target_arch = "wasm32")]
+    pub fn clear_export_target(&mut self) {
+        self.export_surface = None;
+    }
+
+    /// Blits the current GPU canvas texture onto the attached offscreen export surface.
+    /// Returns `Ok(true)` if an export surface was attached and presented, or `Ok(false)` otherwise.
+    #[cfg(target_arch = "wasm32")]
+    pub fn present_export(
+        &mut self,
+        width: u32,
+        height: u32,
+        params: PresentParams,
+    ) -> Result<bool, RenderError> {
+        let Some((surface, cfg)) = self.export_surface.as_mut() else {
+            return Ok(false);
+        };
+        let w = width.max(1);
+        let h = height.max(1);
+        if cfg.width != w || cfg.height != h {
+            cfg.width = w;
+            cfg.height = h;
+            surface.configure(&self.device, cfg);
+        }
+        Self::blit_onto_surface(
+            surface,
+            cfg,
+            &self.device,
+            &self.queue,
+            &self.blit_pipeline,
+            &self.canvas_slot,
+            &self.uniform_buf,
+            self.is_srgb_surface,
+            self.has_rendered_frame,
+            params,
+        )?;
+        Ok(true)
+    }
+
     /// Blits the current GPU canvas texture onto the swapchain surface and presents it.
     pub fn present(&mut self, params: PresentParams) -> Result<(), RenderError> {
+        Self::blit_onto_surface(
+            &self.surface,
+            &self.config,
+            &self.device,
+            &self.queue,
+            &self.blit_pipeline,
+            &self.canvas_slot,
+            &self.uniform_buf,
+            self.is_srgb_surface,
+            self.has_rendered_frame,
+            params,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn blit_onto_surface(
+        surface: &wgpu::Surface<'static>,
+        config: &wgpu::SurfaceConfiguration,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        blit_pipeline: &wgpu::RenderPipeline,
+        canvas_slot: &CanvasTexSlot,
+        uniform_buf: &wgpu::Buffer,
+        is_srgb_surface: bool,
+        has_rendered_frame: bool,
+        params: PresentParams,
+    ) -> Result<(), RenderError> {
         let uniform = BlitUniforms {
             viewport_rect: params.viewport_rect,
             scene_rect: params.scene_rect,
@@ -511,20 +624,19 @@ impl SurfacePresenter {
             stage_bg: params.stage_bg_rgba,
             flags: [
                 params.dpr.max(1.0),
-                if self.is_srgb_surface { 1.0 } else { 0.0 },
+                if is_srgb_surface { 1.0 } else { 0.0 },
                 if params.show_canvas { 1.0 } else { 0.0 },
-                if self.has_rendered_frame { 1.0 } else { 0.0 },
+                if has_rendered_frame { 1.0 } else { 0.0 },
             ],
         };
-        self.queue
-            .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniform));
+        queue.write_buffer(uniform_buf, 0, bytemuck::bytes_of(&uniform));
 
-        let output = match self.surface.get_current_texture() {
+        let output = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(tex) => tex,
             wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.device, &self.config);
-                match self.surface.get_current_texture() {
+                surface.configure(device, config);
+                match surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(tex)
                     | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
                     other => {
@@ -547,11 +659,9 @@ impl SurfacePresenter {
         let view = output
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("rona_surface_blit_encoder"),
-            });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("rona_surface_blit_encoder"),
+        });
 
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -575,13 +685,13 @@ impl SurfacePresenter {
                 timestamp_writes: None,
                 multiview_mask: None,
             });
-            rpass.set_pipeline(&self.blit_pipeline);
-            rpass.set_bind_group(0, &self.canvas_slot.bind_group, &[]);
+            rpass.set_pipeline(blit_pipeline);
+            rpass.set_bind_group(0, &canvas_slot.bind_group, &[]);
             rpass.draw(0..3, 0..1);
         }
 
-        self.queue.submit(std::iter::once(encoder.finish()));
-        self.queue.present(output);
+        queue.submit(std::iter::once(encoder.finish()));
+        queue.present(output);
         Ok(())
     }
 }

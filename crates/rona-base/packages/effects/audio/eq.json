@@ -1,0 +1,66 @@
+{
+  "id": "base:audio/eq",
+  "label": "3-Band Equalizer",
+  "category": "Audio",
+  "domain": "audio",
+  "params": [
+    {
+      "key": "gain_db",
+      "label": "Gain",
+      "default": 0.0,
+      "min": -24.0,
+      "max": 24.0,
+      "step": 0.5,
+      "unit": "dB"
+    },
+    {
+      "key": "low_db",
+      "label": "Low",
+      "default": 0.0,
+      "min": -18.0,
+      "max": 18.0,
+      "step": 0.5,
+      "unit": "dB"
+    },
+    {
+      "key": "mid_db",
+      "label": "Mid",
+      "default": 0.0,
+      "min": -18.0,
+      "max": 18.0,
+      "step": 0.5,
+      "unit": "dB"
+    },
+    {
+      "key": "high_db",
+      "label": "High",
+      "default": 0.0,
+      "min": -18.0,
+      "max": 18.0,
+      "step": 0.5,
+      "unit": "dB"
+    }
+  ],
+  "dsp_chain": [
+    {
+      "kind": "low_shelf",
+      "freq_hz": 250.0,
+      "gain_db_param": "low_db"
+    },
+    {
+      "kind": "peaking_eq",
+      "freq_hz": 1000.0,
+      "q": 0.707,
+      "gain_db_param": "mid_db"
+    },
+    {
+      "kind": "high_shelf",
+      "freq_hz": 4000.0,
+      "gain_db_param": "high_db"
+    },
+    {
+      "kind": "gain",
+      "gain_db_param": "gain_db"
+    }
+  ]
+}

@@ -97,7 +97,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         domain: EffectDomain::Visual,
         params: vec![ParamSchema::float("mix", "Mix", 1.0, 0.0, 1.0, 0.05)],
         requires: vec![],
+        shader: None,
         wgsl: Some(custom_wgsl.to_string()),
+        passes: Vec::new(),
     });
     assert!(reg.get_effect("vendor:studio/flat_blue").is_some());
 }
@@ -231,7 +233,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         domain: EffectDomain::Visual,
         params: vec![ParamSchema::float("mix", "Mix", 1.0, 0.0, 1.0, 0.05)],
         requires: vec![],
+        shader: None,
         wgsl: Some(zero_copy_wgsl.to_string()),
+        passes: Vec::new(),
     });
 
     // Pure red background (#FF0000FF) -> after Swap RB should become pure blue (#0000FFFF)

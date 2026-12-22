@@ -1,0 +1,24 @@
+{
+  "id": "base:audio/highpass",
+  "label": "High-Pass Filter",
+  "category": "Audio",
+  "domain": "audio",
+  "params": [
+    {
+      "key": "cutoff_hz",
+      "label": "Cutoff",
+      "default": 120.0,
+      "min": 20.0,
+      "max": 4000.0,
+      "step": 10.0,
+      "unit": "Hz"
+    }
+  ],
+  "dsp_chain": [
+    {
+      "kind": "high_pass",
+      "cutoff_hz_param": "cutoff_hz",
+      "q": 0.707
+    }
+  ]
+}

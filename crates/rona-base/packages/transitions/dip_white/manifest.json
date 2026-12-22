@@ -1,0 +1,15 @@
+{
+  "id": "base:dip_white",
+  "label": "Dip Putih",
+  "category": "Dissolve",
+  "params": [],
+  "passes": [
+    {
+      "entry": "main",
+      "inputs": [
+        "tex_a",
+        "tex_b"
+      ]
+    }
+  ]
+}

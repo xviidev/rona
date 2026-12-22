@@ -186,14 +186,32 @@ fn effect_contract_handles_visual_base_vendor_and_audio_effects() {
     video.children = vec![blur, eq];
     scene.root.children.push(video);
 
+    // Global adjustment layer di root tetap menjadi item ResolvedContent::Effect tersendiri
+    let global_fx = Node::new(
+        "GlobalVignette",
+        Content::Effect(EffectSpec::new("base:vignette").with_param("strength", ParamValue::Float(0.5))),
+    );
+    scene.root.children.push(global_fx);
+
     let plan = evaluate_scene_simple(&scene, 1.0);
-    let fx_item = plan.items.iter().find(|i| i.name == "BlurFX").unwrap();
-    match &fx_item.content {
+    // Per-layer visual effect menempel pada video item, tidak bocor sebagai efek global
+    let video_item = plan.items.iter().find(|i| i.name == "Clip").unwrap();
+    assert_eq!(video_item.effects.len(), 1);
+    assert_eq!(video_item.effects[0].id, "vendor:custom_blur");
+    assert_eq!(
+        video_item.effects[0].params.get("radius").and_then(ParamValue::as_f32),
+        Some(14.0)
+    );
+    assert!(plan.items.iter().all(|i| i.name != "BlurFX"));
+
+    // Global adjustment layer tetap hadir di plan.items sebagai ResolvedContent::Effect
+    let global_item = plan.items.iter().find(|i| i.name == "GlobalVignette").unwrap();
+    match &global_item.content {
         ResolvedContent::Effect(eff) => {
-            assert_eq!(eff.id, "vendor:custom_blur");
-            assert_eq!(eff.params.get("radius").and_then(ParamValue::as_f32), Some(14.0));
+            assert_eq!(eff.id, "base:vignette");
+            assert_eq!(eff.params.get("strength").and_then(ParamValue::as_f32), Some(0.5));
         }
-        other => panic!("Expected Effect, got {other:?}"),
+        other => panic!("Expected global Effect, got {other:?}"),
     }
 
     assert_eq!(plan.audio_items.len(), 1);

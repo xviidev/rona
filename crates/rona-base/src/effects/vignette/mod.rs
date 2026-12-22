@@ -16,7 +16,10 @@ pub fn descriptor() -> EffectDescriptor {
             ParamSchema::float("radius", "Radius", 0.65, 0.1, 1.4, 0.01),
         ],
         requires: Vec::new(),
+        shader: None,
         wgsl: Some(WGSL.into()),
+        passes: Vec::new(),
+        dsp_chain: None,
     }
 }
 

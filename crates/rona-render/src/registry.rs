@@ -1,86 +1,94 @@
-//! Unified effect & transition registry for `rona-render` (`base:*` and `vendor:*`).
+//! Unified effect & transition registry for `rona-render` (`base:*`, `user:*`, and `vendor:*`).
 //!
-//! `rona-render` does not hardcode closed effect enums in `rona-core`. Instead, `EffectRegistry`
-//! loads descriptors and WGSL shaders from `rona-base` (and any external `vendor:*` plugins via
-//! the exact same API) and lowers `ResolvedEffect` / `ResolvedTransition` into GPU execution ops.
+//! Zero special cases for `base:*`: built-in packages from `rona-base` and external user/3rd-party
+//! packages share the exact same `rona-core` descriptor contract (`ShaderPassSpec` + `.wgsl`)
+//! and execute through the exact same generic GPU pipeline.
 
 use crate::provider::AssetStore;
-use rona_base::{EffectCatalog, EffectDescriptor, EffectDomain, TransitionDescriptor};
-use rona_core::{Color, ParamValue, ResolvedEffect, ResolvedTransition, ShaderSource};
+use rona_core::{
+    EffectCatalog, EffectDescriptor, EffectDomain, ParamValue, PassInput, ResolvedEffect,
+    ResolvedTransition, ShaderPassSpec, ShaderSource, TransitionDescriptor,
+};
 use std::collections::HashMap;
+use std::sync::Arc;
 
-/// Internal GPU effect pass lowered from `ResolvedEffect` + `EffectRegistry`.
-/// Keeps `rona-core` free of closed filter enums while retaining accelerated GPU fast paths
-/// for standard `base:*` effects and generic WGSL compute execution for any `base:*` / `vendor:*`.
+/// Decoded RGBA8 image asset bound to a `PassInput::Asset(key)` slot on the GPU.
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedAssetTexture {
+    pub(crate) cache_key: u64,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) rgba: Arc<[u8]>,
+}
+
+/// Generic GPU effect pass lowered from `ResolvedEffect` + `EffectRegistry`.
 #[derive(Debug, Clone)]
 pub(crate) enum GpuEffectOp {
-    Brightness { delta: f32 },
-    Contrast { factor: f32 },
-    Saturation { factor: f32 },
-    ColorTint { color: Color, amount: f32 },
-    Vignette { intensity: f32, radius: f32 },
-    Pixelate { size: f32 },
-    HueRotate { deg: f32 },
-    Blur { radius: f32 },
-    MotionBlur { angle_deg: f32, distance: f32 },
-    Sharpen { amount: f32 },
-    ChromaticAberration { offset: f32, angle_deg: f32 },
-    Noise { amount: f32, monochrome: bool },
-    Glow { color: Color, radius: f32, intensity: f32 },
-    ColorAdjust {
-        exposure: f32,
-        contrast: f32,
-        saturation: f32,
-        temperature: f32,
-        tint: f32,
-        highlights: f32,
-        shadows: f32,
-        fade: f32,
-    },
-    ChromaKey {
-        color: Color,
-        similarity: f32,
-        smoothness: f32,
-        spill: f32,
-    },
-    Lut3D {
-        asset_rel_path: String,
-        intensity: f32,
-    },
-    /// Generic WGSL compute shader pass for any `base:*` or `vendor:*` effect.
+    /// Generic single-pass WGSL compute shader (legacy 1-pass or inline node shader).
     CustomShader {
         wgsl: String,
         mix: f32,
         extra: [f32; 16],
     },
+    /// Generic 1..N pass declarative WGSL render graph (`ShaderPassSpec`) with HDR / scale / asset inputs.
+    MultiPassShader {
+        passes: Vec<ShaderPassSpec>,
+        mix: f32,
+        extra: [f32; 16],
+        asset_textures: HashMap<String, ResolvedAssetTexture>,
+    },
 }
 
-/// Internal GPU transition pass lowered from `ResolvedTransition` + `EffectRegistry`.
+
+impl GpuEffectOp {
+    /// Builds a generic multi-pass GPU blur op directly from the `base:blur` package in `rona-base`.
+    /// Used internally by text drop-shadows, vector shadows, and mask feathering without hardcoding WGSL.
+    pub(crate) fn blur_op(radius: f32) -> Self {
+        static BLUR_PASSES: std::sync::OnceLock<Vec<ShaderPassSpec>> = std::sync::OnceLock::new();
+        let passes = BLUR_PASSES
+            .get_or_init(|| {
+                rona_base::default_catalog()
+                    .get_effect("base:blur")
+                    .map(|d| d.passes.clone())
+                    .unwrap_or_default()
+            })
+            .clone();
+        let mut extra = [0.0f32; 16];
+        extra[0] = radius;
+        Self::MultiPassShader {
+            passes,
+            mix: 1.0,
+            extra,
+            asset_textures: HashMap::new(),
+        }
+    }
+}
+
+/// Generic GPU transition pass lowered from `ResolvedTransition` + `EffectRegistry`.
 #[derive(Debug, Clone)]
 pub(crate) enum GpuTransitionOp {
-    /// Accelerated built-in `transition.wgsl` op (`kind_id`: 0..=8).
-    Native {
-        kind_id: u32,
-        direction_deg: f32,
-    },
-    /// Generic WGSL transition shader (`base:*` override or `vendor:*` plugin).
+    /// Generic single-pass WGSL transition shader (legacy 1-pass or inline transition shader).
     CustomWgsl {
         wgsl: String,
         direction_deg: f32,
         extra: [f32; 16],
+    },
+    /// Generic 1..N pass declarative WGSL transition graph (`ShaderPassSpec`).
+    MultiPassWgsl {
+        passes: Vec<ShaderPassSpec>,
+        direction_deg: f32,
+        extra: [f32; 16],
+        asset_textures: HashMap<String, ResolvedAssetTexture>,
     },
 }
 
 /// Registry of visual effects and transitions for a `RenderContext` session.
 ///
 /// Built-in `base:*` definitions from `rona-base` and third-party `vendor:*` plugins
-/// use the exact same registration API (`register_effect`, `register_transition`, `register_catalog`).
+/// use the exact same registration API and execution path with zero special treatment.
 #[derive(Debug, Clone)]
 pub struct EffectRegistry {
     catalog: EffectCatalog,
-    /// Tracks IDs explicitly registered or overridden by the caller so custom WGSL overrides
-    /// take precedence over accelerated built-in fast paths.
-    custom_overrides: std::collections::HashSet<String>,
 }
 
 impl Default for EffectRegistry {
@@ -94,38 +102,36 @@ impl EffectRegistry {
     pub fn empty() -> Self {
         Self {
             catalog: EffectCatalog::new(),
-            custom_overrides: std::collections::HashSet::new(),
         }
     }
 
-    /// Creates a registry pre-populated with all standard `base:*` effects and transitions from `rona-base`.
+    /// Creates a registry pre-populated with all standard `base:*` packages from `rona-base`.
     pub fn with_base() -> Self {
         Self {
             catalog: rona_base::default_catalog(),
-            custom_overrides: std::collections::HashSet::new(),
         }
     }
 
     /// Registers a single `base:*` or `vendor:*` visual/audio effect descriptor.
-    /// If an existing `base:*` ID is re-registered with custom WGSL, the custom shader takes precedence.
     pub fn register_effect(&mut self, desc: EffectDescriptor) {
-        self.custom_overrides.insert(desc.id.clone());
         self.catalog.register_effect(desc);
     }
 
     /// Registers a single `base:*` or `vendor:*` transition descriptor.
     pub fn register_transition(&mut self, desc: TransitionDescriptor) {
-        self.custom_overrides.insert(desc.id.clone());
         self.catalog.register_transition(desc);
     }
 
-    /// Registers every effect and transition from a catalog (e.g. a third-party `vendor:*` plugin pack).
+    /// Registers every effect, transition, and animation from a catalog.
     pub fn register_catalog(&mut self, catalog: &EffectCatalog) {
         for desc in catalog.list_effects() {
             self.register_effect(desc.clone());
         }
         for desc in catalog.list_transitions() {
             self.register_transition(desc.clone());
+        }
+        for desc in catalog.list_animations() {
+            self.catalog.register_animation(desc.clone());
         }
     }
 
@@ -142,67 +148,64 @@ impl EffectRegistry {
         self.catalog.get_transition(id)
     }
 
-    /// Resolves a `ResolvedEffect` into one or more GPU execution ops.
-    /// Audio-domain effects (`base:audio/*` or `EffectDomain::Audio`) return empty ops for the visual renderer.
+    /// Resolves a `ResolvedEffect` into generic GPU execution ops.
+    /// Audio-domain effects (`EffectDomain::Audio`) return empty ops for the visual renderer.
     pub(crate) fn resolve_effect_ops(
         &self,
         effect: &ResolvedEffect,
         assets: &AssetStore<'_>,
         file_loader: impl Fn(&str) -> Option<String>,
     ) -> Vec<GpuEffectOp> {
-        // Ignore audio-domain effects in the visual GPU pipeline.
         if effect.id.starts_with("base:audio/") || effect.id.starts_with("vendor:audio/") {
             return Vec::new();
         }
-        if let Some(desc) = self.catalog.get_effect(&effect.id) {
-            if desc.domain == EffectDomain::Audio {
-                return Vec::new();
-            }
+        let desc = self.catalog.get_effect(&effect.id);
+        if desc.is_some_and(|d| d.domain == EffectDomain::Audio) {
+            return Vec::new();
         }
 
-        // 1. Explicit per-node inline or asset WGSL shader always wins (unless it's a pure base:*
-        //    carrying its own default WGSL from `default_spec()` and not overridden).
-        let is_overridden = self.custom_overrides.contains(&effect.id);
-        let inline_or_asset_wgsl = effect.shader.as_ref().and_then(|src| {
-            resolve_shader_source(src, assets, &file_loader)
-        });
+        let mix = param_f32(&effect.params, "mix", 1.0).clamp(0.0, 1.0);
+        if mix <= 0.004 {
+            return Vec::new();
+        }
 
-        // 2. If not overridden and no custom non-default shader was attached, use accelerated
-        //    multi-pass / native GPU fast paths for standard `base:*` visual effects.
-        if !is_overridden {
-            let descriptor_wgsl = self
-                .catalog
-                .get_effect(&effect.id)
-                .and_then(|d| d.wgsl.as_deref());
-            let has_custom_override_shader = match (&inline_or_asset_wgsl, descriptor_wgsl) {
-                (Some(src), Some(default_src)) => src.trim() != default_src.trim(),
-                (Some(_), None) => true,
-                (None, _) => false,
-            };
-            if !has_custom_override_shader {
-                if let Some(ops) = lower_accelerated_base_effect(effect) {
-                    return ops;
+        let inline_or_asset_wgsl = effect
+            .shader
+            .as_ref()
+            .and_then(|src| resolve_shader_source(src, assets, &file_loader));
+
+        // 1. Prefer declarative `passes` from catalog unless the node attached a distinct inline shader.
+        if let Some(d) = desc {
+            if !d.passes.is_empty() {
+                let has_distinct_inline = match (&inline_or_asset_wgsl, d.wgsl.as_deref()) {
+                    (Some(src), Some(default_src)) => src.trim() != default_src.trim(),
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
+                if !has_distinct_inline {
+                    let extra = pack_params(Some(d), &effect.params);
+                    let asset_textures =
+                        resolve_pass_asset_textures(&d.passes, &effect.params, assets);
+                    return vec![GpuEffectOp::MultiPassShader {
+                        passes: d.passes.clone(),
+                        mix,
+                        extra,
+                        asset_textures,
+                    }];
                 }
             }
         }
 
-        // 3. Generic WGSL compute shader path (identical for `base:*` and `vendor:*`).
-        let wgsl = inline_or_asset_wgsl.or_else(|| {
-            self.catalog
-                .get_effect(&effect.id)
-                .and_then(|d| d.wgsl.clone())
-        });
-        if let Some(wgsl) = wgsl {
-            let mix = param_f32(&effect.params, "mix", 1.0).clamp(0.0, 1.0);
-            if mix > 0.004 {
-                let extra = pack_params(self.catalog.get_effect(&effect.id), &effect.params);
-                return vec![GpuEffectOp::CustomShader { wgsl, mix, extra }];
-            }
+        // 2. Fallback to single-pass WGSL (inline node shader or single-pass package `wgsl`).
+        if let Some(wgsl) = inline_or_asset_wgsl.or_else(|| desc.and_then(|d| d.wgsl.clone())) {
+            let extra = pack_params(desc, &effect.params);
+            return vec![GpuEffectOp::CustomShader { wgsl, mix, extra }];
         }
+
         Vec::new()
     }
 
-    /// Resolves a `ResolvedTransition` into a `GpuTransitionOp`.
+    /// Resolves a `ResolvedTransition` into a generic `GpuTransitionOp`.
     pub(crate) fn resolve_transition(
         &self,
         tr: &ResolvedTransition,
@@ -210,38 +213,38 @@ impl EffectRegistry {
         file_loader: impl Fn(&str) -> Option<String>,
     ) -> GpuTransitionOp {
         let direction_deg = param_f32(&tr.params, "direction_deg", 0.0);
-        let is_overridden = self.custom_overrides.contains(&tr.id);
+        let desc = self.catalog.get_transition(&tr.id);
         let inline_or_asset_wgsl = tr
             .shader
             .as_ref()
             .and_then(|src| resolve_shader_source(src, assets, &file_loader));
 
-        if !is_overridden {
-            let descriptor_wgsl = self
-                .catalog
-                .get_transition(&tr.id)
-                .and_then(|d| d.wgsl.as_deref());
-            let has_custom_override_shader = match (&inline_or_asset_wgsl, descriptor_wgsl) {
-                (Some(src), Some(default_src)) => src.trim() != default_src.trim(),
-                (Some(_), None) => true,
-                (None, _) => false,
-            };
-            if !has_custom_override_shader {
-                if let Some(kind_id) = native_transition_kind_id(&tr.id) {
-                    return GpuTransitionOp::Native {
-                        kind_id,
+        if let Some(d) = desc {
+            if !d.passes.is_empty() {
+                let has_distinct_inline = match (&inline_or_asset_wgsl, d.wgsl.as_deref()) {
+                    (Some(src), Some(default_src)) => src.trim() != default_src.trim(),
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
+                if !has_distinct_inline {
+                    let mut extra = pack_transition_params(Some(d), &tr.params);
+                    if extra[0] == 0.0 && direction_deg != 0.0 {
+                        extra[0] = direction_deg;
+                    }
+                    let asset_textures =
+                        resolve_pass_asset_textures(&d.passes, &tr.params, assets);
+                    return GpuTransitionOp::MultiPassWgsl {
+                        passes: d.passes.clone(),
                         direction_deg,
+                        extra,
+                        asset_textures,
                     };
                 }
             }
         }
 
-        if let Some(wgsl) = inline_or_asset_wgsl.or_else(|| {
-            self.catalog
-                .get_transition(&tr.id)
-                .and_then(|d| d.wgsl.clone())
-        }) {
-            let mut extra = pack_transition_params(self.catalog.get_transition(&tr.id), &tr.params);
+        if let Some(wgsl) = inline_or_asset_wgsl.or_else(|| desc.and_then(|d| d.wgsl.clone())) {
+            let mut extra = pack_transition_params(desc, &tr.params);
             if extra[0] == 0.0 && direction_deg != 0.0 {
                 extra[0] = direction_deg;
             }
@@ -252,13 +255,38 @@ impl EffectRegistry {
             };
         }
 
-        // Graceful fallback: crossfade (kind_id = 0)
-        GpuTransitionOp::Native {
-            kind_id: 0,
+        // Graceful fallback: crossfade package from catalog if available, otherwise minimal inline crossfade.
+        if let Some(cf) = self.catalog.get_transition("base:crossfade") {
+            if !cf.passes.is_empty() {
+                return GpuTransitionOp::MultiPassWgsl {
+                    passes: cf.passes.clone(),
+                    direction_deg,
+                    extra: [0.0; 16],
+                    asset_textures: HashMap::new(),
+                };
+            }
+        }
+        GpuTransitionOp::CustomWgsl {
+            wgsl: FALLBACK_CROSSFADE_WGSL.to_string(),
             direction_deg,
+            extra: [0.0; 16],
         }
     }
 }
+
+const FALLBACK_CROSSFADE_WGSL: &str = r#"
+@group(0) @binding(0) var tex_a: texture_2d<f32>;
+@group(0) @binding(1) var tex_b: texture_2d<f32>;
+@group(0) @binding(2) var dst_tex: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(3) var<uniform> params: vec4<f32>;
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let dims = textureDimensions(tex_a);
+    if (gid.x >= dims.x || gid.y >= dims.y) { return; }
+    let c = vec2<i32>(i32(gid.x), i32(gid.y));
+    textureStore(dst_tex, c, mix(textureLoad(tex_a, c, 0), textureLoad(tex_b, c, 0), clamp(params.x, 0.0, 1.0)));
+}
+"#;
 
 fn resolve_shader_source(
     src: &ShaderSource,
@@ -266,7 +294,7 @@ fn resolve_shader_source(
     file_loader: &impl Fn(&str) -> Option<String>,
 ) -> Option<String> {
     match src {
-        ShaderSource::Wgsl { code: wgsl } if !wgsl.trim().is_empty() => Some(wgsl.clone()),
+        ShaderSource::Wgsl { code } if !code.trim().is_empty() => Some(code.clone()),
         ShaderSource::File { path } if !path.trim().is_empty() => assets
             .bundled_asset(path)
             .and_then(|b| std::str::from_utf8(b).ok())
@@ -276,122 +304,75 @@ fn resolve_shader_source(
     }
 }
 
-fn native_transition_kind_id(id: &str) -> Option<u32> {
-    match id {
-        "base:crossfade" | "base:dissolve" | "base:blur" => Some(0),
-        "base:dip_to_black" => Some(1),
-        "base:dip_to_white" => Some(2),
-        "base:wipe" => Some(3),
-        "base:slide" => Some(4),
-        "base:push" => Some(5),
-        "base:zoom_in" => Some(6),
-        "base:zoom_out" => Some(7),
-        "base:glitch" => Some(8),
-        _ => None,
-    }
-}
+fn resolve_pass_asset_textures(
+    passes: &[ShaderPassSpec],
+    params: &HashMap<String, ParamValue>,
+    assets: &AssetStore<'_>,
+) -> HashMap<String, ResolvedAssetTexture> {
+    use std::hash::{Hash, Hasher};
 
-fn lower_accelerated_base_effect(effect: &ResolvedEffect) -> Option<Vec<GpuEffectOp>> {
-    let p = &effect.params;
-    match effect.id.as_str() {
-        "base:blur" => {
-            let radius = param_f32(p, "radius", 8.0);
-            Some(vec![GpuEffectOp::Blur { radius }])
+    let mut out = HashMap::new();
+    for pass in passes {
+        for inp in &pass.inputs {
+            let PassInput::Asset(param_key) = inp else {
+                continue;
+            };
+            if out.contains_key(param_key) {
+                continue;
+            }
+            let Some(ParamValue::String(rel_path)) = params.get(param_key) else {
+                continue;
+            };
+            let trimmed = rel_path.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let bytes_owned: Option<Vec<u8>> = assets
+                .bundled_asset(trimmed)
+                .map(|b| b.to_vec())
+                .or_else(|| {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        std::fs::read(trimmed).ok()
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        None
+                    }
+                });
+            let Some(bytes) = bytes_owned else {
+                continue;
+            };
+            if let Ok(img) = image::load_from_memory(&bytes) {
+                let rgba = img.to_rgba8();
+                let (w, h) = rgba.dimensions();
+                if w > 0 && h > 0 {
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    trimmed.hash(&mut hasher);
+                    w.hash(&mut hasher);
+                    h.hash(&mut hasher);
+                    bytes.len().hash(&mut hasher);
+                    out.insert(
+                        param_key.clone(),
+                        ResolvedAssetTexture {
+                            cache_key: hasher.finish(),
+                            width: w,
+                            height: h,
+                            rgba: Arc::from(rgba.into_raw()),
+                        },
+                    );
+                }
+            }
         }
-        "base:color_adjust" => Some(vec![GpuEffectOp::ColorAdjust {
-            exposure: param_f32(p, "exposure", 0.0),
-            contrast: param_f32(p, "contrast", 1.0),
-            saturation: param_f32(p, "saturation", 1.0),
-            temperature: param_f32(p, "temperature", 0.0),
-            tint: param_f32(p, "tint", 0.0),
-            highlights: param_f32(p, "highlights", 0.0),
-            shadows: param_f32(p, "shadows", 0.0),
-            fade: param_f32(p, "fade", 0.0),
-        }]),
-        "base:chroma_key" => Some(vec![GpuEffectOp::ChromaKey {
-            color: param_color(p, "color", "#00FF00"),
-            similarity: param_f32(p, "similarity", 0.35),
-            smoothness: param_f32(p, "smoothness", 0.1),
-            spill: param_f32(p, "spill", 0.25),
-        }]),
-        "base:vignette" => Some(vec![GpuEffectOp::Vignette {
-            intensity: param_f32(p, "intensity", 0.35),
-            radius: param_f32(p, "radius", 0.7),
-        }]),
-        "base:lut3d" => Some(vec![GpuEffectOp::Lut3D {
-            asset_rel_path: param_str(p, "asset", ""),
-            intensity: param_f32(p, "intensity", 1.0),
-        }]),
-        "base:brightness" => Some(vec![GpuEffectOp::Brightness {
-            delta: param_f32(p, "delta", 0.0),
-        }]),
-        "base:contrast" => Some(vec![GpuEffectOp::Contrast {
-            factor: param_f32(p, "factor", 1.0),
-        }]),
-        "base:saturation" => Some(vec![GpuEffectOp::Saturation {
-            factor: param_f32(p, "factor", 1.0),
-        }]),
-        "base:color_tint" => Some(vec![GpuEffectOp::ColorTint {
-            color: param_color(p, "color", "#FFFFFF"),
-            amount: param_f32(p, "amount", 0.5),
-        }]),
-        "base:pixelate" => Some(vec![GpuEffectOp::Pixelate {
-            size: param_f32(p, "size", 8.0),
-        }]),
-        "base:hue_rotate" => Some(vec![GpuEffectOp::HueRotate {
-            deg: param_f32(p, "deg", 0.0),
-        }]),
-        "base:motion_blur" => Some(vec![GpuEffectOp::MotionBlur {
-            angle_deg: param_f32(p, "angle_deg", 0.0),
-            distance: param_f32(p, "distance", 8.0),
-        }]),
-        "base:sharpen" => Some(vec![GpuEffectOp::Sharpen {
-            amount: param_f32(p, "amount", 0.5),
-        }]),
-        "base:chromatic_aberration" => Some(vec![GpuEffectOp::ChromaticAberration {
-            offset: param_f32(p, "offset", 2.0),
-            angle_deg: param_f32(p, "angle_deg", 0.0),
-        }]),
-        "base:noise" => Some(vec![GpuEffectOp::Noise {
-            amount: param_f32(p, "amount", 0.1),
-            monochrome: param_bool(p, "monochrome", true),
-        }]),
-        "base:glow" => Some(vec![GpuEffectOp::Glow {
-            color: param_color(p, "color", "#FFFFFF"),
-            radius: param_f32(p, "radius", 12.0),
-            intensity: param_f32(p, "intensity", 0.6),
-        }]),
-        _ => None,
     }
+    out
 }
 
-pub(crate) fn param_f32(params: &HashMap<String, ParamValue>, key: &str, default: f32) -> f32 {
+fn param_f32(params: &HashMap<String, ParamValue>, key: &str, default: f32) -> f32 {
     match params.get(key) {
         Some(ParamValue::Float(v)) => *v,
         Some(ParamValue::Int(v)) => *v as f32,
         _ => default,
-    }
-}
-
-fn param_bool(params: &HashMap<String, ParamValue>, key: &str, default: bool) -> bool {
-    match params.get(key) {
-        Some(ParamValue::Bool(v)) => *v,
-        _ => default,
-    }
-}
-
-fn param_str(params: &HashMap<String, ParamValue>, key: &str, default: &str) -> String {
-    match params.get(key) {
-        Some(ParamValue::String(s)) => s.clone(),
-        _ => default.to_string(),
-    }
-}
-
-fn param_color(params: &HashMap<String, ParamValue>, key: &str, default_hex: &str) -> Color {
-    match params.get(key) {
-        Some(ParamValue::Color(c)) => c.clone(),
-        Some(ParamValue::String(s)) => Color::hex(s),
-        _ => Color::hex(default_hex),
     }
 }
 

@@ -1,0 +1,55 @@
+{
+  "id": "base:anim/slide_out",
+  "label": "Slide Out",
+  "category": "Exit",
+  "phase": "out",
+  "default_duration": 0.5,
+  "animation": {
+    "tracks": {
+      "transform.anchor.x": {
+        "keyframes": [
+          {
+            "time": 0.5,
+            "from_end": true,
+            "value": 0.5,
+            "easing": {
+              "cubic_bezier": [
+                0.55,
+                0.055,
+                0.675,
+                0.19
+              ]
+            }
+          },
+          {
+            "time": 0.0,
+            "from_end": true,
+            "value": 0.1
+          }
+        ]
+      },
+      "style.opacity": {
+        "keyframes": [
+          {
+            "time": 0.4,
+            "from_end": true,
+            "value": 1.0,
+            "easing": {
+              "cubic_bezier": [
+                0.55,
+                0.055,
+                0.675,
+                0.19
+              ]
+            }
+          },
+          {
+            "time": 0.0,
+            "from_end": true,
+            "value": 0.0
+          }
+        ]
+      }
+    }
+  }
+}

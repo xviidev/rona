@@ -17,7 +17,10 @@ pub fn descriptor() -> EffectDescriptor {
             ParamSchema::float("high_db", "High", 0.0, -18.0, 18.0, 0.5).with_unit("dB"),
         ],
         requires: Vec::new(),
+        shader: None,
         wgsl: None,
+        passes: Vec::new(),
+        dsp_chain: None,
     }
 }
 

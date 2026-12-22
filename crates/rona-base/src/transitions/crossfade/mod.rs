@@ -11,7 +11,9 @@ pub fn descriptor() -> TransitionDescriptor {
         label: "Crossfade".into(),
         category: "Dissolve".into(),
         params: Vec::new(),
+        shader: None,
         wgsl: Some(WGSL.into()),
+        passes: Vec::new(),
     }
 }
 

@@ -1,0 +1,15 @@
+[package]
+name = "rona-studio"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Shared cross-platform Studio session core (scene editing, node patching, keyframes, serialization, templates) for Desktop (Tauri) and Web (WASM)"
+
+[dependencies]
+rona-core = { path = "../rona-core" }
+rona-base = { path = "../rona-base" }
+rona-viewport = { path = "../rona-viewport" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }

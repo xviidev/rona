@@ -1,0 +1,50 @@
+{
+  "id": "base:blur",
+  "label": "Gaussian Blur",
+  "category": "Blur",
+  "domain": "visual",
+  "params": [
+    {
+      "key": "radius",
+      "label": "Radius",
+      "default": {
+        "Float": 8.0
+      },
+      "min": 0.0,
+      "max": 100.0,
+      "step": 0.5,
+      "unit": "px"
+    }
+  ],
+  "passes": [
+    {
+      "shader": "shader.wgsl",
+      "entry": "to_hdr",
+      "format": "rgba16float",
+      "scale": 1.0,
+      "inputs": [
+        "source"
+      ]
+    },
+    {
+      "shader": "blur_h.wgsl",
+      "entry": "main",
+      "format": "rgba16float",
+      "scale": 1.0,
+      "inputs": [
+        "source"
+      ],
+      "sampler": "linear"
+    },
+    {
+      "shader": "blur_v.wgsl",
+      "entry": "main",
+      "format": "rgba8unorm",
+      "scale": 1.0,
+      "inputs": [
+        "source"
+      ],
+      "sampler": "linear"
+    }
+  ]
+}

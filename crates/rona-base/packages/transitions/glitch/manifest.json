@@ -1,0 +1,15 @@
+{
+  "id": "base:glitch",
+  "label": "Glitch",
+  "category": "Stylize",
+  "params": [],
+  "passes": [
+    {
+      "entry": "main",
+      "inputs": [
+        "tex_a",
+        "tex_b"
+      ]
+    }
+  ]
+}

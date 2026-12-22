@@ -80,12 +80,12 @@ impl MediaBackend for WebCodecsBackend {
     fn info(&self) -> BackendInfo {
         BackendInfo {
             id: "wasm-webcodecs",
-            display_name: "Browser WebCodecs",
+            display_name: "Browser WebCodecs (Mediabunny Zero-CPU)",
             capabilities: BackendCapabilities {
                 hardware_decode: true,
                 hardware_encode: true,
-                seekable_stream: false,
-                audio_decode: false,
+                seekable_stream: true,
+                audio_decode: true,
                 proxy_transcode: false,
             },
         }
@@ -190,4 +190,14 @@ impl VideoEncodeSink for InMemoryEncodeSink {
     fn finish(self: Box<Self>) -> Result<(), MediaError> {
         Ok(())
     }
+}
+
+/// Deskriptor handoff zero-CPU untuk frame video yang telah di-decode Mediabunny/WebCodecs
+/// dan di-blit langsung ke `wgpu::Texture` (`GpuExternalFrameStore`) di VRAM.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WebGpuFrameTicket {
+    pub asset_id: uuid::Uuid,
+    pub pts_secs: f64,
+    pub width: u32,
+    pub height: u32,
 }

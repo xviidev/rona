@@ -1,0 +1,27 @@
+{
+  "id": "base:slide",
+  "label": "Slide",
+  "category": "Motion",
+  "params": [
+    {
+      "key": "direction_deg",
+      "label": "Direction",
+      "default": {
+        "Float": 0.0
+      },
+      "min": 0.0,
+      "max": 360.0,
+      "step": 15.0,
+      "unit": "deg"
+    }
+  ],
+  "passes": [
+    {
+      "entry": "main",
+      "inputs": [
+        "tex_a",
+        "tex_b"
+      ]
+    }
+  ]
+}

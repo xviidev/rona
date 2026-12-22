@@ -1,0 +1,71 @@
+{
+  "id": "base:anim/blur_in",
+  "label": "Blur In",
+  "category": "Entrance",
+  "phase": "in",
+  "default_duration": 0.55,
+  "animation": {
+    "tracks": {
+      "transform.scale.x": {
+        "keyframes": [
+          {
+            "time": 0.0,
+            "value": 1.18,
+            "easing": {
+              "cubic_bezier": [
+                0.215,
+                0.61,
+                0.355,
+                1.0
+              ]
+            }
+          },
+          {
+            "time": 0.55,
+            "value": 1.0
+          }
+        ]
+      },
+      "transform.scale.y": {
+        "keyframes": [
+          {
+            "time": 0.0,
+            "value": 1.18,
+            "easing": {
+              "cubic_bezier": [
+                0.215,
+                0.61,
+                0.355,
+                1.0
+              ]
+            }
+          },
+          {
+            "time": 0.55,
+            "value": 1.0
+          }
+        ]
+      },
+      "style.opacity": {
+        "keyframes": [
+          {
+            "time": 0.0,
+            "value": 0.0,
+            "easing": {
+              "cubic_bezier": [
+                0.215,
+                0.61,
+                0.355,
+                1.0
+              ]
+            }
+          },
+          {
+            "time": 0.55,
+            "value": 1.0
+          }
+        ]
+      }
+    }
+  }
+}

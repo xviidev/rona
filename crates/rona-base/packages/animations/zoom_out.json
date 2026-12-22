@@ -1,0 +1,77 @@
+{
+  "id": "base:anim/zoom_out",
+  "label": "Zoom Out",
+  "category": "Exit",
+  "phase": "out",
+  "default_duration": 0.5,
+  "animation": {
+    "tracks": {
+      "transform.scale.x": {
+        "keyframes": [
+          {
+            "time": 0.5,
+            "from_end": true,
+            "value": 1.0,
+            "easing": {
+              "cubic_bezier": [
+                0.55,
+                0.055,
+                0.675,
+                0.19
+              ]
+            }
+          },
+          {
+            "time": 0.0,
+            "from_end": true,
+            "value": 0.25
+          }
+        ]
+      },
+      "transform.scale.y": {
+        "keyframes": [
+          {
+            "time": 0.5,
+            "from_end": true,
+            "value": 1.0,
+            "easing": {
+              "cubic_bezier": [
+                0.55,
+                0.055,
+                0.675,
+                0.19
+              ]
+            }
+          },
+          {
+            "time": 0.0,
+            "from_end": true,
+            "value": 0.25
+          }
+        ]
+      },
+      "style.opacity": {
+        "keyframes": [
+          {
+            "time": 0.45,
+            "from_end": true,
+            "value": 1.0,
+            "easing": {
+              "cubic_bezier": [
+                0.55,
+                0.055,
+                0.675,
+                0.19
+              ]
+            }
+          },
+          {
+            "time": 0.0,
+            "from_end": true,
+            "value": 0.0
+          }
+        ]
+      }
+    }
+  }
+}

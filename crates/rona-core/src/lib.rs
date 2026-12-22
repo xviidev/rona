@@ -5,6 +5,7 @@
 
 pub mod anim;
 pub mod content;
+pub mod effect_package;
 pub mod ops;
 pub mod package;
 pub mod prelude;

@@ -1,4 +1,5 @@
 pub mod context;
+pub mod gpu_frame_store;
 pub mod provider;
 pub mod registry;
 #[cfg(feature = "svg")]
@@ -13,7 +14,8 @@ mod vector;
 
 pub use context::{RenderConfig, RenderContext, RenderError};
 pub use pipeline::compositing::blurred_bg_dims;
-pub use provider::{AssetStore, FrameProvider, TransitionSource};
+pub use gpu_frame_store::GpuExternalFrameStore;
+pub use provider::{AssetStore, FrameProvider, SceneTransitionProvider, TransitionSource};
 pub use registry::EffectRegistry;
 #[cfg(feature = "svg")]
 pub use svg::{
@@ -29,6 +31,7 @@ pub use wgpu;
 
 pub mod prelude {
     pub use crate::context::{RenderConfig, RenderContext, RenderError};
+    pub use crate::gpu_frame_store::GpuExternalFrameStore;
     pub use crate::provider::{AssetStore, FrameProvider, TransitionSource};
     pub use crate::registry::EffectRegistry;
     pub use crate::surface::{PresentParams, SurfacePresenter};
@@ -122,7 +125,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             domain: EffectDomain::Visual,
             params: vec![ParamSchema::float("mix", "Mix", 1.0, 0.0, 1.0, 0.05)],
             requires: vec![],
+            shader: None,
             wgsl: Some(vendor_wgsl.to_string()),
+            passes: Vec::new(),
         });
 
         let resolved = rona_core::ResolvedEffect {

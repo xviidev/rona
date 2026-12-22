@@ -14,7 +14,9 @@ pub fn descriptor() -> TransitionDescriptor {
             ParamSchema::float("direction_deg", "Direction", 0.0, 0.0, 360.0, 1.0).with_unit("deg"),
             ParamSchema::float("softness", "Softness", 0.05, 0.0, 0.5, 0.01),
         ],
+        shader: None,
         wgsl: Some(WGSL.into()),
+        passes: Vec::new(),
     }
 }
 

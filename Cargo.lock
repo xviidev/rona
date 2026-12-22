@@ -2341,9 +2341,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "rona-studio"
+version = "0.1.0"
+dependencies = [
+ "rona-base",
+ "rona-core",
+ "rona-viewport",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "rona-viewport"
 version = "0.1.0"
 dependencies = [
+ "rona-base",
  "rona-core",
  "rona-render",
  "serde",
