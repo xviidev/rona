@@ -314,6 +314,8 @@ pub enum ResolvedShapeGeometry {
         trim_end: f32,
         trim_offset: f32,
         fill_rule: FillRule,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        network: Option<crate::vector_network::VectorNetwork>,
     },
 }
 

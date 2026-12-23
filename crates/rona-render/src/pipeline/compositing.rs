@@ -12,7 +12,7 @@ use crate::vector::cache::{
 use crate::vector::effects::{draw_drop_shadows_for_shape, draw_inner_shadows_for_shape};
 use crate::vector::shapes::{
     unwarped_item_size,
-    build_item_affine, build_polygon_path, build_rounded_rect_path,
+    build_item_affine, build_polygon_path, build_rounded_bezpath, build_rounded_rect_path, build_vector_network_path,
     build_rounded_rect_path_from_rect, cropped_local_rect, draw_paint_fill, draw_paint_stroke,
     draw_stroke, draw_stroke_with_width, effective_crop_bounds,
     map_stroke_spec, warp_bezpath,
@@ -24,7 +24,7 @@ use rona_core::{
 use std::path::PathBuf;
 use std::sync::Arc;
 use uuid::Uuid;
-use vello::kurbo::{self, Affine, Point, Rect, Shape};
+use vello::kurbo::{self, Affine, BezPath, Point, Rect, Shape};
 use vello::peniko::{Color, Fill, Mix};
 
 /// State for the GPU-resident accumulator (`accum_buf` in `GpuSurfacePool`).
@@ -563,9 +563,54 @@ pub(crate) fn draw_item_into_scene<'f>(
             trim_end,
             trim_offset,
             fill_rule,
+            network,
         }) => {
-            if let Some(path) = cache.parse_svg_path(d) {
-                let bbox = path.bounding_box();
+            let vb_scale = if let Some([_, _, vw, vh]) = view_box {
+                if *vw > 1e-3 && *vh > 1e-3 {
+                    let (lbw, lbh) = unwarped_item_size(item);
+                    ((lbw / (*vw as f64)) + (lbh / (*vh as f64))) * 0.5
+                } else {
+                    1.0
+                }
+            } else {
+                1.0
+            };
+            let corner_r = item
+                .style
+                .corners
+                .radius
+                .iter()
+                .copied()
+                .fold(0.0_f32, f32::max) as f64
+                / vb_scale.max(1e-3);
+            let smoothing = item.style.corners.smoothing as f64;
+
+            let owned_path: Option<BezPath> = if let Some(vn) = network.as_ref().filter(|n| !n.is_empty()) {
+                Some(build_vector_network_path(vn, corner_r, smoothing))
+            } else {
+                None
+            };
+            let cached_path = if owned_path.is_none() {
+                cache.parse_svg_path(d)
+            } else {
+                None
+            };
+            let rounded_path_owned;
+            let effective_path_opt: Option<&BezPath> = if let Some(ref p) = owned_path {
+                Some(p)
+            } else if let Some(ref p) = cached_path {
+                if corner_r > 0.05 {
+                    rounded_path_owned = build_rounded_bezpath(p.as_ref(), corner_r, smoothing);
+                    Some(&rounded_path_owned)
+                } else {
+                    Some(p.as_ref())
+                }
+            } else {
+                None
+            };
+
+            if let Some(effective_path) = effective_path_opt {
+                let bbox = effective_path.bounding_box();
                 let bw = bbox.width().max(1.0);
                 let bh = bbox.height().max(1.0);
                 let bounds = Rect::new(bbox.x0, bbox.y0, bbox.x0 + bw, bbox.y0 + bh);
@@ -600,20 +645,20 @@ pub(crate) fn draw_item_into_scene<'f>(
                     );
                     scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, path_tr, &clip_rect);
                 }
-                draw_drop_shadows_for_shape(scene, path.as_ref(), path_tr, &item.style.shadows, 0.0);
+                draw_drop_shadows_for_shape(scene, effective_path, path_tr, &item.style.shadows, 0.0);
 
                 for b in &item.style.fills {
                     let p = b;
-                    draw_paint_fill(scene, p, vello_rule, path_tr, path.as_ref(), bounds, 1.0);
+                    draw_paint_fill(scene, p, vello_rule, path_tr, effective_path, bounds, 1.0);
                 }
-                if let Some(st) = item.style.strokes.first() {
-                    let is_trimmed = *trim_start > 0.001 || *trim_end < 0.999;
+                let is_trimmed = *trim_start > 0.001 || *trim_end < 0.999;
+                for st in &item.style.strokes {
                     if is_trimmed {
                         let s = trim_start.clamp(0.0, 1.0) as f64;
                         let e = trim_end.clamp(s as f32, 1.0) as f64;
                         let span = e - s;
                         if span > 1e-4 {
-                            let total_len = path.perimeter(0.1).max(1e-3);
+                            let total_len = effective_path.perimeter(0.1).max(1e-3);
                             let dash_len = span * total_len;
                             let gap_len = total_len;
                             let period = dash_len + gap_len;
@@ -628,17 +673,14 @@ pub(crate) fn draw_item_into_scene<'f>(
                                 &st.paint,
                                 &vstroke,
                                 path_tr,
-                                path.as_ref(),
+                                effective_path,
                                 bounds,
                                 1.0,
                             );
                         }
                     } else {
-                        draw_stroke(scene, st, tr, path.as_ref(), bounds, 1.0);
+                        draw_stroke(scene, st, path_tr, effective_path, bounds, 1.0);
                     }
-                }
-                for st in &item.style.strokes {
-                    draw_stroke(scene, st, tr, path.as_ref(), bounds, 1.0);
                 }
                 if is_cropped {
                     scene.pop_layer();

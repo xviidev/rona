@@ -1,9 +1,9 @@
 import type { LayerSummary } from "@/lib/rona-types";
 
 /**
- * 10 Panel Domain Tetap di Right Rail Inspector.
- * Urutan selalu konsisten (fixed layout); panel yang tidak relevan untuk node terpilih
- * tetap tampil pada posisinya dalam status non-aktif (disabled).
+ * 10 Fixed Domain Panels in the Inspector Right Rail.
+ * Ordering is always consistent; panels irrelevant to the active selection are filtered out
+ * by the rail with synchronous auto-focus fallback.
  */
 export type InspectorRailPanelId =
   | "transform"
@@ -48,43 +48,43 @@ export const INSPECTOR_PANELS: InspectorPanelDef[] = [
     shortLabel: "Trans",
     title: "Transform",
     tabs: [
-      { id: "geometry", label: "Geometri" },
-      { id: "layout", label: "Tata Letak" },
-      { id: "timing", label: "Waktu & Klip" },
+      { id: "geometry", label: "Geometry" },
+      { id: "layout", label: "Layout" },
+      { id: "timing", label: "Timing" },
     ],
   },
   {
     id: "text",
-    label: "Teks",
-    shortLabel: "Teks",
-    title: "Teks",
+    label: "Text",
+    shortLabel: "Text",
+    title: "Text",
     tabs: [
-      { id: "typography", label: "Tipografi" },
-      { id: "background", label: "Latar Belakang" },
+      { id: "typography", label: "Typography" },
+      { id: "background", label: "Background" },
       { id: "karaoke", label: "Karaoke" },
     ],
   },
   {
     id: "shape",
-    label: "Bentuk",
-    shortLabel: "Bentuk",
-    title: "Bentuk",
+    label: "Shape",
+    shortLabel: "Shape",
+    title: "Shape",
     tabs: [
-      { id: "geometry", label: "Bentuk" },
-      { id: "corners", label: "Sudut" },
+      { id: "geometry", label: "Geometry" },
+      { id: "corners", label: "Corners" },
       { id: "path", label: "Path" },
     ],
   },
   {
     id: "color",
-    label: "Warna & Gaya",
-    shortLabel: "Warna",
-    title: "Warna & Gaya",
+    label: "Color",
+    shortLabel: "Color",
+    title: "Color",
     tabs: [
-      { id: "fill", label: "Isi" },
-      { id: "stroke_shadow", label: "Garis & Bayangan" },
-      { id: "blend", label: "Campuran" },
-      { id: "adjust", label: "Koreksi" },
+      { id: "fill", label: "Fill" },
+      { id: "stroke_shadow", label: "Stroke" },
+      { id: "blend", label: "Blend" },
+      { id: "adjust", label: "Adjust" },
     ],
   },
   {
@@ -94,19 +94,19 @@ export const INSPECTOR_PANELS: InspectorPanelDef[] = [
     title: "Mask & Warp",
     tabs: [
       { id: "crop", label: "Crop" },
-      { id: "mask", label: "Masking" },
+      { id: "mask", label: "Mask" },
       { id: "warp", label: "Warp" },
     ],
   },
   {
     id: "effects",
-    label: "Efek & Transisi",
-    shortLabel: "Efek",
-    title: "Efek & Transisi",
+    label: "Effects",
+    shortLabel: "FX",
+    title: "Effects",
     tabs: [
-      { id: "stack", label: "Tumpukan" },
-      { id: "params", label: "Parameter" },
-      { id: "transition", label: "Transisi" },
+      { id: "stack", label: "Stack" },
+      { id: "params", label: "Params" },
+      { id: "transition", label: "Transition" },
     ],
   },
   {
@@ -116,40 +116,40 @@ export const INSPECTOR_PANELS: InspectorPanelDef[] = [
     title: "Audio",
     tabs: [
       { id: "mixer", label: "Mixer" },
-      { id: "fade", label: "Amplop" },
-      { id: "fx", label: "Efek Audio" },
+      { id: "fade", label: "Envelope" },
+      { id: "fx", label: "Audio FX" },
     ],
   },
   {
     id: "animation",
-    label: "Animasi",
-    shortLabel: "Animasi",
-    title: "Animasi",
+    label: "Animation",
+    shortLabel: "Anim",
+    title: "Animation",
     tabs: [
-      { id: "presets", label: "Preset Gerak" },
-      { id: "keyframes", label: "Keyframe" },
+      { id: "presets", label: "Presets" },
+      { id: "keyframes", label: "Keyframes" },
     ],
   },
   {
     id: "curve",
-    label: "Kurva",
-    shortLabel: "Kurva",
-    title: "Kurva",
+    label: "Curve",
+    shortLabel: "Curve",
+    title: "Curve",
     tabs: [
       { id: "easing", label: "Easing" },
-      { id: "speed", label: "Kecepatan" },
-      { id: "loop", label: "Pengulangan" },
+      { id: "speed", label: "Speed" },
+      { id: "loop", label: "Loop" },
     ],
   },
   {
     id: "properties",
-    label: "Properti",
+    label: "Properties",
     shortLabel: "Info",
-    title: "Properti",
+    title: "Properties",
     tabs: [
-      { id: "general", label: "Umum" },
-      { id: "inputs", label: "Input" },
-      { id: "script", label: "Skrip" },
+      { id: "general", label: "General" },
+      { id: "inputs", label: "Inputs" },
+      { id: "script", label: "Script" },
       { id: "meta", label: "Metadata" },
     ],
   },
@@ -177,7 +177,14 @@ function classifyLayer(layer: LayerSummary | undefined) {
   }
   const kind = (layer.kind || "").toLowerCase();
   const isText = kind === "text" || layer.text != null;
-  const isShape = kind === "shape" || kind === "rect" || kind === "ellipse" || kind === "polygon" || kind === "star" || kind === "line" || kind === "path";
+  const isShape =
+    kind === "shape" ||
+    kind === "rect" ||
+    kind === "ellipse" ||
+    kind === "polygon" ||
+    kind === "star" ||
+    kind === "line" ||
+    kind === "path";
   const isVideo = kind === "video";
   const isImage = kind === "image";
   const isAudio = kind === "audio";
@@ -202,7 +209,7 @@ function classifyLayer(layer: LayerSummary | undefined) {
 }
 
 /**
- * Menentukan apakah sebuah Panel di Right Rail aktif untuk node saat ini.
+ * Determines whether a Right Rail panel is active for the current selection.
  */
 export function getPanelAvailability(
   panelId: InspectorRailPanelId,
@@ -219,7 +226,7 @@ export function getPanelAvailability(
     if (panelId === "transform" || panelId === "color" || panelId === "properties") {
       return { enabled: true };
     }
-    return { enabled: false, reason: "Pilih layer terlebih dahulu untuk membuka panel ini." };
+    return { enabled: false, reason: "Select a layer to access this panel." };
   }
 
   switch (panelId) {
@@ -228,27 +235,27 @@ export function getPanelAvailability(
     case "text":
       return c.isText
         ? { enabled: true }
-        : { enabled: false, reason: "Panel Teks hanya aktif untuk node Teks." };
+        : { enabled: false, reason: "Text panel is only active for Text layers." };
     case "shape":
       return c.isShape || c.isText
         ? { enabled: true }
-        : { enabled: false, reason: "Panel Bentuk aktif untuk node Bentuk atau Teks di Path." };
+        : { enabled: false, reason: "Shape panel is active for Shape or Text on Path layers." };
     case "color":
       return c.isVisual
         ? { enabled: true }
-        : { enabled: false, reason: "Node non-visual tidak memiliki pengaturan warna." };
+        : { enabled: false, reason: "Non-visual layers do not have color settings." };
     case "mask_warp":
       return c.isVisual
         ? { enabled: true }
-        : { enabled: false, reason: "Mask & Warp hanya berlaku untuk node visual." };
+        : { enabled: false, reason: "Mask & Warp only applies to visual layers." };
     case "effects":
       return c.isVisual || c.isEffect || c.isTransition
         ? { enabled: true }
-        : { enabled: false, reason: "Gunakan panel Audio untuk efek audio murni." };
+        : { enabled: false, reason: "Use the Audio panel for audio-only effects." };
     case "audio":
       return c.isAudio || c.isVideo || c.isComposition
         ? { enabled: true }
-        : { enabled: false, reason: "Panel Audio hanya aktif untuk Video, Audio, atau Komposisi." };
+        : { enabled: false, reason: "Audio panel is only active for Video, Audio, or Composition." };
     case "animation":
       return { enabled: true };
     case "curve":
@@ -261,8 +268,7 @@ export function getPanelAvailability(
 }
 
 /**
- * Menentukan apakah sebuah Tab di dalam Panel aktif untuk node saat ini.
- * Layout tab tetap 1 baris penuh; tab yang tidak berlaku tetap terlihat dalam state disabled.
+ * Determines whether a tab inside a panel is active for the current selection.
  */
 export function getTabAvailability(
   panelId: InspectorRailPanelId,
@@ -279,17 +285,17 @@ export function getTabAvailability(
     if (panelId === "transform") {
       return tabId === "geometry"
         ? { enabled: true }
-        : { enabled: false, reason: "Pengaturan kanvas tersedia di tab Geometri." };
+        : { enabled: false, reason: "Canvas settings are available in the Geometry tab." };
     }
     if (panelId === "color") {
       return tabId === "fill"
         ? { enabled: true }
-        : { enabled: false, reason: "Latar kanvas diatur di tab Isi." };
+        : { enabled: false, reason: "Canvas background is configured in the Fill tab." };
     }
     if (panelId === "properties") {
       return tabId === "general" || tabId === "inputs"
         ? { enabled: true }
-        : { enabled: false, reason: "Pilih node untuk mengedit skrip atau metadata node." };
+        : { enabled: false, reason: "Select a layer to edit scripts or metadata." };
     }
     return { enabled: false };
   }
@@ -299,16 +305,16 @@ export function getTabAvailability(
       if (tabId === "geometry") {
         return c.isVisual
           ? { enabled: true }
-          : { enabled: false, reason: "Node non-visual tidak memiliki posisi atau ukuran kanvas." };
+          : { enabled: false, reason: "Non-visual layers have no canvas geometry." };
       }
       if (tabId === "layout") {
         return c.isGroup || c.isComposition || (layer?.child_count ?? 0) > 0
           ? { enabled: true }
-          : { enabled: false, reason: "Tata Letak (Auto-Layout) aktif untuk Group / Kontainer." };
+          : { enabled: false, reason: "Auto Layout is active for Group / Container layers." };
       }
       if (tabId === "timing") {
         if (ctx.mode === "forma" && !c.isImage && !c.isVideo && !c.isAudio && !c.isComposition) {
-          return { enabled: false, reason: "Waktu & Klip aktif untuk media atau mode Reel." };
+          return { enabled: false, reason: "Timing is active for media or Reel mode." };
         }
         return { enabled: true };
       }
@@ -317,23 +323,27 @@ export function getTabAvailability(
     case "text":
       return c.isText
         ? { enabled: true }
-        : { enabled: false, reason: "Hanya aktif untuk node Teks." };
+        : { enabled: false, reason: "Only active for Text layers." };
 
     case "shape":
       if (tabId === "geometry") {
-        return c.isShape
+        const k = (layer?.kind || "").toLowerCase();
+        const hasGeomParams = k === "polygon" || k === "star" || k === "line";
+        return hasGeomParams
           ? { enabled: true }
-          : { enabled: false, reason: "Geometri bentuk hanya aktif untuk node Bentuk." };
+          : { enabled: false, reason: "Geometry params apply to Polygon, Star, or Line." };
       }
       if (tabId === "corners") {
-        return c.isShape
+        const k = (layer?.kind || "").toLowerCase();
+        const hasCorners = c.isShape && k !== "ellipse" && k !== "line";
+        return hasCorners
           ? { enabled: true }
-          : { enabled: false, reason: "Pengaturan sudut hanya aktif untuk node Bentuk." };
+          : { enabled: false, reason: "Corner radius does not apply to Ellipse or Line." };
       }
       if (tabId === "path") {
         return c.isText || c.isShape
           ? { enabled: true }
-          : { enabled: false, reason: "Path aktif untuk Teks di Path atau node Bentuk." };
+          : { enabled: false, reason: "Path is active for Text on Path or Shape layers." };
       }
       return { enabled: true };
 
@@ -341,22 +351,22 @@ export function getTabAvailability(
       if (tabId === "fill") {
         return c.isText || c.isShape || c.isGroup
           ? { enabled: true }
-          : { enabled: false, reason: "Media Video/Gambar tidak menggunakan Fill solid." };
+          : { enabled: false, reason: "Video/Image layers do not use solid fills." };
       }
       if (tabId === "stroke_shadow") {
         return c.isVisual
           ? { enabled: true }
-          : { enabled: false, reason: "Hanya aktif untuk node visual." };
+          : { enabled: false, reason: "Only active for visual layers." };
       }
       if (tabId === "blend") {
         return c.isVisual
           ? { enabled: true }
-          : { enabled: false, reason: "Hanya aktif untuk node visual." };
+          : { enabled: false, reason: "Only active for visual layers." };
       }
       if (tabId === "adjust") {
         return c.isVideo || c.isImage || c.isComposition
           ? { enabled: true }
-          : { enabled: false, reason: "Koreksi Warna aktif untuk Video, Gambar, atau Komposisi." };
+          : { enabled: false, reason: "Color Adjust is active for Video, Image, or Composition." };
       }
       return { enabled: true };
 
@@ -364,45 +374,45 @@ export function getTabAvailability(
       if (tabId === "crop") {
         return c.isVideo || c.isImage || c.isComposition || c.isShape
           ? { enabled: true }
-          : { enabled: false, reason: "Crop aktif untuk Video, Gambar, Bentuk, atau Komposisi." };
+          : { enabled: false, reason: "Crop is active for Video, Image, Shape, or Composition." };
       }
       return c.isVisual
         ? { enabled: true }
-        : { enabled: false, reason: "Hanya aktif untuk node visual." };
+        : { enabled: false, reason: "Only active for visual layers." };
 
     case "effects":
       if (ctx.hasTransitionBoundary) {
         return tabId === "transition"
           ? { enabled: true }
-          : { enabled: false, reason: "Sedang mengedit batas transisi klip." };
+          : { enabled: false, reason: "Editing clip transition boundary." };
       }
       if (tabId === "stack") {
         return c.isVisual
           ? { enabled: true }
-          : { enabled: false, reason: "Tumpukan Efek aktif untuk node visual." };
+          : { enabled: false, reason: "Effect stack is active for visual layers." };
       }
       if (tabId === "params") {
         return c.isEffect || (layer?.attached_effects?.length ?? 0) > 0
           ? { enabled: true }
-          : { enabled: false, reason: "Tambahkan efek terlebih dahulu untuk mengatur parameternya." };
+          : { enabled: false, reason: "Add an effect first to adjust its parameters." };
       }
       if (tabId === "transition") {
         return c.isTransition || ctx.mode === "reel"
           ? { enabled: true }
-          : { enabled: false, reason: "Transisi tersedia di mode Reel atau pada node Transisi." };
+          : { enabled: false, reason: "Transitions are available in Reel mode or on Transition nodes." };
       }
       return { enabled: true };
 
     case "audio":
       return c.isAudio || c.isVideo || c.isComposition
         ? { enabled: true }
-        : { enabled: false, reason: "Hanya aktif untuk Video, Audio, atau Komposisi." };
+        : { enabled: false, reason: "Only active for Video, Audio, or Composition." };
 
     case "animation":
       if (tabId === "presets") {
         return c.isVisual
           ? { enabled: true }
-          : { enabled: false, reason: "Preset gerak visual hanya aktif untuk node visual." };
+          : { enabled: false, reason: "Motion presets only apply to visual layers." };
       }
       return { enabled: true };
 
@@ -413,12 +423,12 @@ export function getTabAvailability(
       if (tabId === "speed") {
         return c.isVideo || c.isAudio || c.isComposition
           ? { enabled: true }
-          : { enabled: false, reason: "Kurva Kecepatan hanya aktif untuk Video, Audio, atau Komposisi." };
+          : { enabled: false, reason: "Speed curve is active for Video, Audio, or Composition." };
       }
       if (tabId === "loop") {
         return (layer?.keyframes?.length ?? 0) > 0
           ? { enabled: true }
-          : { enabled: false, reason: "Tambahkan minimal 1 keyframe untuk mengatur pengulangan kurva." };
+          : { enabled: false, reason: "Add at least 1 keyframe to configure curve loop." };
       }
       return { enabled: true };
 
@@ -426,7 +436,7 @@ export function getTabAvailability(
       if (tabId === "inputs") {
         return c.isComposition
           ? { enabled: true }
-          : { enabled: false, reason: "Input Komposisi hanya aktif untuk node Komposisi (Pre-Comp)." };
+          : { enabled: false, reason: "Composition inputs are only active for Pre-Comp layers." };
       }
       return { enabled: true };
 
@@ -446,8 +456,7 @@ export function firstEnabledTab(
 }
 
 /**
- * Smart Auto-Focus: menentukan panel & tab yang otomatis aktif saat memilih node baru
- * atau masuk ke mode khusus (Curve Mode / Transition Boundary).
+ * Smart Auto-Focus: resolves the panel & tab when switching selection or entering Curve/Transition mode.
  */
 export function getAutoFocusTarget(
   layer: LayerSummary | undefined,
@@ -473,12 +482,12 @@ export function getAutoFocusTarget(
     return { panel: keepPanel, tab: keepTab };
   }
 
-  // Auto-focus domain primer saat ganti ke node spesialis
   if (nodeChanged) {
     if (c.isText) {
-      const nextTab = prevPanel === "text" && getTabAvailability("text", prevTab, layer, ctx).enabled
-        ? prevTab
-        : "typography";
+      const nextTab =
+        prevPanel === "text" && getTabAvailability("text", prevTab, layer, ctx).enabled
+          ? prevTab
+          : "typography";
       return { panel: "text", tab: nextTab };
     }
     if (c.isAudio) {
@@ -492,7 +501,6 @@ export function getAutoFocusTarget(
     }
   }
 
-  // Pertahankan panel aktif bila masih valid untuk node baru; jika tidak, fallback ke Transform
   const nextPanel: InspectorRailPanelId = getPanelAvailability(prevPanel, layer, ctx).enabled
     ? prevPanel
     : c.isShape

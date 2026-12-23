@@ -438,3 +438,352 @@ pub(crate) fn warp_bezpath(path: &BezPath, bounds: Rect, warp: &ResolvedWarpMesh
     });
     out
 }
+
+/// Menerapkan *vertex filleting* non-destruktif pada sudut tajam (`LineTo` -> `LineTo`
+/// atau penutup `ClosePath` -> `LineTo`) di setiap subpath `BezPath`.
+///
+/// Segmen kurva halus (`QuadTo` / `CurveTo`) dibiarkan utuh, dan jarak potong setiap sudut
+/// di-clamp ke `min(radius, 0.49 * len_in, 0.49 * len_out)` agar sudut berdekatan tidak
+/// pernah tumpang tindih. Parameter `smoothing` (`0.0..=1.0`) memperhalus transisi bahu
+/// sudut ala continuous corners (squircle).
+pub(crate) fn build_rounded_bezpath(path: &BezPath, radius: f64, smoothing: f64) -> BezPath {
+    use vello::kurbo::{PathEl, Point};
+
+    if radius <= 0.05 {
+        return path.clone();
+    }
+    let s = smoothing.clamp(0.0, 1.0);
+    // Faktor kontrol kubik Bezier: 0.55228475 = busur lingkaran standar 90°, meningkat menuju
+    // kurva continuous corner (squircle) saat smoothing > 0.
+    let kappa = 0.55228475 + 0.25 * s;
+
+    #[derive(Clone, Copy)]
+    enum Seg {
+        Line { from: Point, to: Point },
+        Quad { from: Point, c: Point, to: Point },
+        Cubic { from: Point, c1: Point, c2: Point, to: Point },
+    }
+
+    impl Seg {
+        fn start(&self) -> Point {
+            match *self {
+                Seg::Line { from, .. } | Seg::Quad { from, .. } | Seg::Cubic { from, .. } => from,
+            }
+        }
+        fn end(&self) -> Point {
+            match *self {
+                Seg::Line { to, .. } | Seg::Quad { to, .. } | Seg::Cubic { to, .. } => to,
+            }
+        }
+    }
+
+    let mut out = BezPath::new();
+    let mut segs: Vec<Seg> = Vec::new();
+    let mut cur = Point::ZERO;
+    let mut sub_start = Point::ZERO;
+    let mut has_sub = false;
+
+    let flush_subpath = |out: &mut BezPath, segs: &mut Vec<Seg>, closed: bool| {
+        if segs.is_empty() {
+            return;
+        }
+        let n = segs.len();
+        // Untuk tiap vertex transisi antara seg[i] (masuk) -> seg[next_i] (keluar),
+        // hitung fillet (p_start, vertex, p_end) bila keduanya garis lurus.
+        let mut fillets: Vec<Option<(Point, Point, Point)>> = vec![None; n];
+        for i in 0..n {
+            let next_i = if i + 1 < n {
+                i + 1
+            } else if closed {
+                0
+            } else {
+                continue;
+            };
+            if let (
+                Seg::Line { from: a, to: p },
+                Seg::Line { from: _, to: b },
+            ) = (segs[i], segs[next_i])
+            {
+                let v_in = a - p;
+                let v_out = b - p;
+                let len_in = v_in.hypot();
+                let len_out = v_out.hypot();
+                if len_in > 1e-4 && len_out > 1e-4 {
+                    let u_in = v_in / len_in;
+                    let u_out = v_out / len_out;
+                    let cross = (u_in.x * u_out.y - u_in.y * u_out.x).abs();
+                    if cross > 1e-4 {
+                        let d = radius.min(len_in * 0.49).min(len_out * 0.49);
+                        if d > 0.05 {
+                            let p_start = p + u_in * d;
+                            let p_end = p + u_out * d;
+                            fillets[i] = Some((p_start, p, p_end));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Titik awal subpath: jika tertutup dan vertex penutup (n-1 -> 0) di-fillet,
+        // mulai dari p_end fillet terakhir agar loop menutup mulus.
+        let first_pt = if closed {
+            fillets[n - 1].map(|(_, _, p_end)| p_end).unwrap_or_else(|| segs[0].start())
+        } else {
+            segs[0].start()
+        };
+        out.move_to(first_pt);
+
+        for i in 0..n {
+            let trimmed_end = fillets[i].map(|(p_start, _, _)| p_start).unwrap_or_else(|| segs[i].end());
+            match segs[i] {
+                Seg::Line { .. } => {
+                    out.line_to(trimmed_end);
+                }
+                Seg::Quad { c, .. } => {
+                    out.quad_to(c, trimmed_end);
+                }
+                Seg::Cubic { c1, c2, .. } => {
+                    out.curve_to(c1, c2, trimmed_end);
+                }
+            }
+            if let Some((p_start, corner, p_end)) = fillets[i] {
+                let c1 = p_start.lerp(corner, kappa);
+                let c2 = p_end.lerp(corner, kappa);
+                out.curve_to(c1, c2, p_end);
+            }
+        }
+        if closed {
+            out.close_path();
+        }
+        segs.clear();
+    };
+
+    for el in path.elements() {
+        match *el {
+            PathEl::MoveTo(p) => {
+                if has_sub {
+                    flush_subpath(&mut out, &mut segs, false);
+                }
+                cur = p;
+                sub_start = p;
+                has_sub = true;
+            }
+            PathEl::LineTo(p) => {
+                if cur.distance(p) > 1e-5 {
+                    segs.push(Seg::Line { from: cur, to: p });
+                    cur = p;
+                }
+            }
+            PathEl::QuadTo(c, p) => {
+                segs.push(Seg::Quad { from: cur, c, to: p });
+                cur = p;
+            }
+            PathEl::CurveTo(c1, c2, p) => {
+                segs.push(Seg::Cubic { from: cur, c1, c2, to: p });
+                cur = p;
+            }
+            PathEl::ClosePath => {
+                if cur.distance(sub_start) > 1e-4 {
+                    segs.push(Seg::Line { from: cur, to: sub_start });
+                }
+                flush_subpath(&mut out, &mut segs, true);
+                cur = sub_start;
+                has_sub = false;
+            }
+        }
+    }
+    if has_sub {
+        flush_subpath(&mut out, &mut segs, false);
+    }
+    out
+}
+
+
+/// Membangun `BezPath` langsung dari `rona_core::VectorNetwork` dengan dukungan
+/// **per-vertex corner radius** (`vertex.corner_radius`, fallback ke `fallback_radius`)
+/// serta continuous corner smoothing (`smoothing`).
+pub(crate) fn build_vector_network_path(
+    net: &rona_core::VectorNetwork,
+    fallback_radius: f64,
+    smoothing: f64,
+) -> BezPath {
+    use vello::kurbo::Point;
+
+    let mut out = BezPath::new();
+    let s = smoothing.clamp(0.0, 1.0);
+    let kappa = 0.55228475 + 0.25 * s;
+
+    for contour in net.extract_contours() {
+        let n = contour.edges.len();
+        if n == 0 {
+            continue;
+        }
+        let closed = contour.closed;
+
+        // Hitung fillet per-vertex transisi antara edge[i] -> edge[next_i]
+        let mut fillets: Vec<Option<(Point, Point, Point)>> = vec![None; n];
+        for i in 0..n {
+            let next_i = if i + 1 < n {
+                i + 1
+            } else if closed {
+                0
+            } else {
+                continue;
+            };
+            let e_in = contour.edges[i];
+            let e_out = contour.edges[next_i];
+            if !e_in.is_straight() || !e_out.is_straight() {
+                continue;
+            }
+            let corner_v = net.vertices[e_in.end];
+            let rad = if corner_v.corner_radius > 0.05 {
+                corner_v.corner_radius as f64
+            } else {
+                fallback_radius
+            };
+            if rad <= 0.05 {
+                continue;
+            }
+            let va = net.vertices[e_in.start];
+            let vb = net.vertices[e_out.end];
+            let a = Point::new(va.x as f64, va.y as f64);
+            let p = Point::new(corner_v.x as f64, corner_v.y as f64);
+            let b = Point::new(vb.x as f64, vb.y as f64);
+            let v_in = a - p;
+            let v_out = b - p;
+            let len_in = v_in.hypot();
+            let len_out = v_out.hypot();
+            if len_in > 1e-4 && len_out > 1e-4 {
+                let u_in = v_in / len_in;
+                let u_out = v_out / len_out;
+                let cross = (u_in.x * u_out.y - u_in.y * u_out.x).abs();
+                if cross > 1e-4 {
+                    let d = rad.min(len_in * 0.49).min(len_out * 0.49);
+                    if d > 0.05 {
+                        fillets[i] = Some((p + u_in * d, p, p + u_out * d));
+                    }
+                }
+            }
+        }
+
+        let first_v = net.vertices[contour.edges[0].start];
+        let first_pt = if closed {
+            fillets[n - 1]
+                .map(|(_, _, p_end)| p_end)
+                .unwrap_or_else(|| Point::new(first_v.x as f64, first_v.y as f64))
+        } else {
+            Point::new(first_v.x as f64, first_v.y as f64)
+        };
+        out.move_to(first_pt);
+
+        for i in 0..n {
+            let edge = contour.edges[i];
+            let vs = net.vertices[edge.start];
+            let ve = net.vertices[edge.end];
+            let end_pt = fillets[i]
+                .map(|(p_start, _, _)| p_start)
+                .unwrap_or_else(|| Point::new(ve.x as f64, ve.y as f64));
+            if edge.is_straight() {
+                out.line_to(end_pt);
+            } else {
+                let c1 = Point::new(
+                    (vs.x + edge.tangent_start.x) as f64,
+                    (vs.y + edge.tangent_start.y) as f64,
+                );
+                let c2 = Point::new(
+                    (ve.x + edge.tangent_end.x) as f64,
+                    (ve.y + edge.tangent_end.y) as f64,
+                );
+                out.curve_to(c1, c2, end_pt);
+            }
+            if let Some((p_start, corner, p_end)) = fillets[i] {
+                let c1 = p_start.lerp(corner, kappa);
+                let c2 = p_end.lerp(corner, kappa);
+                out.curve_to(c1, c2, p_end);
+            }
+        }
+        if closed {
+            out.close_path();
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod path_fillet_tests {
+    use super::build_rounded_bezpath;
+    use vello::kurbo::{BezPath, PathEl, Shape};
+
+    #[test]
+    fn closed_square_fillets_all_four_corners() {
+        let mut p = BezPath::new();
+        p.move_to((0.0, 0.0));
+        p.line_to((100.0, 0.0));
+        p.line_to((100.0, 100.0));
+        p.line_to((0.0, 100.0));
+        p.close_path();
+
+        let rounded = build_rounded_bezpath(&p, 20.0, 0.0);
+        let curve_count = rounded
+            .elements()
+            .iter()
+            .filter(|e| matches!(e, PathEl::CurveTo(..)))
+            .count();
+        assert_eq!(curve_count, 4, "all 4 corners of closed square must be filleted");
+        let bb = rounded.bounding_box();
+        assert!((bb.x0 - 0.0).abs() < 0.5 && (bb.x1 - 100.0).abs() < 0.5);
+        assert!((bb.y0 - 0.0).abs() < 0.5 && (bb.y1 - 100.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn open_polyline_fillets_only_interior_vertex() {
+        let mut p = BezPath::new();
+        p.move_to((0.0, 0.0));
+        p.line_to((100.0, 0.0));
+        p.line_to((100.0, 100.0));
+
+        let rounded = build_rounded_bezpath(&p, 16.0, 0.5);
+        let curve_count = rounded
+            .elements()
+            .iter()
+            .filter(|e| matches!(e, PathEl::CurveTo(..)))
+            .count();
+        assert_eq!(curve_count, 1, "open 2-segment polyline has exactly 1 interior corner");
+    }
+
+
+    #[test]
+    fn vector_network_per_vertex_radius_fillets_only_rounded_vertices() {
+        use super::build_vector_network_path;
+        let mut net = rona_core::VectorNetwork::from_shape_geometry(
+            &rona_core::ShapeGeometry::Rect,
+            100.0,
+            100.0,
+            0.0,
+        );
+        // Hanya sudut ke-0 dan ke-2 yang diberi radius; sudut ke-1 & ke-3 tetap tajam (0)
+        net.set_vertex_radius(0, 20.0);
+        net.set_vertex_radius(2, 12.0);
+        let path = build_vector_network_path(&net, 0.0, 0.0);
+        let curve_count = path
+            .elements()
+            .iter()
+            .filter(|e| matches!(e, PathEl::CurveTo(..)))
+            .count();
+        assert_eq!(curve_count, 2, "only the 2 vertices with corner_radius > 0 should be filleted");
+    }
+
+    #[test]
+    fn oversized_radius_clamps_without_self_intersection() {
+        let mut p = BezPath::new();
+        p.move_to((0.0, 0.0));
+        p.line_to((20.0, 0.0));
+        p.line_to((20.0, 20.0));
+        p.line_to((0.0, 20.0));
+        p.close_path();
+
+        let rounded = build_rounded_bezpath(&p, 500.0, 0.0);
+        let bb = rounded.bounding_box();
+        assert!(bb.x0 >= -0.1 && bb.x1 <= 20.1 && bb.y0 >= -0.1 && bb.y1 <= 20.1);
+    }
+}

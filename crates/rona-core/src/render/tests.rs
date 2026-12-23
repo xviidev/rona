@@ -431,6 +431,7 @@ fn view_box_and_composition_precomp_evaluate_cleanly() {
             trim_end: 1.0,
             trim_offset: 0.0,
             fill_rule: FillRule::NonZero,
+            network: None,
         }),
     )
     .with_frame(Frame::rect(0.0, 0.0, 42.0, 42.0))

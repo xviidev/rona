@@ -15,7 +15,7 @@ import {
   LinkIcon,
   LinkOffIcon,
 } from "@hugeicons/core-free-icons";
-import { IconButton, PillToggle } from "@/components/ui/button";
+import { Button, IconButton, PillToggle } from "@/components/ui/button";
 import { DragNumberInput } from "@/components/ui/input";
 import {
   InspectorRow,
@@ -30,15 +30,15 @@ import { SwitchRow } from "@/components/ui/switch";
 import type { LayerSummary, StudioState } from "@/lib/rona-types";
 
 const ANCHOR_GRID: Array<[number, number, string]> = [
-  [0, 0, "Kiri Atas"],
-  [0.5, 0, "Tengah Atas"],
-  [1, 0, "Kanan Atas"],
-  [0, 0.5, "Kiri Tengah"],
-  [0.5, 0.5, "Pusat"],
-  [1, 0.5, "Kanan Tengah"],
-  [0, 1, "Kiri Bawah"],
-  [0.5, 1, "Tengah Bawah"],
-  [1, 1, "Kanan Bawah"],
+  [0, 0, "Top Left"],
+  [0.5, 0, "Top Center"],
+  [1, 0, "Top Right"],
+  [0, 0.5, "Middle Left"],
+  [0.5, 0.5, "Center"],
+  [1, 0.5, "Middle Right"],
+  [0, 1, "Bottom Left"],
+  [0.5, 1, "Bottom Center"],
+  [1, 1, "Bottom Right"],
 ];
 
 const CANVAS_RATIO_PRESETS = [
@@ -89,9 +89,17 @@ function TransformNumberRow({
   onNextKf?: () => void;
 }) {
   return (
-    <div className={hideLabel ? "flex min-h-[28px] items-center justify-end gap-1" : "flex min-h-[28px] w-full items-center justify-between gap-2"}>
+    <div
+      className={
+        hideLabel
+          ? "flex min-h-[28px] items-center justify-end gap-1"
+          : "flex min-h-[28px] w-full items-center justify-between gap-2"
+      }
+    >
       {!hideLabel && (
-        <span className="min-w-0 flex-1 truncate text-[12px] font-normal text-[#a1a1aa]">{label}</span>
+        <span className="min-w-0 flex-1 truncate text-[12px] font-normal text-[#a1a1aa]">
+          {label}
+        </span>
       )}
       <div className="flex shrink-0 items-center gap-1">
         <div className="flex h-[26px] w-[96px] items-center overflow-hidden rounded-[6px] border border-[#26262e] bg-[#141418] transition-colors focus-within:border-[#3f3f4a] hover:border-[#32323b]">
@@ -119,7 +127,7 @@ function TransformNumberRow({
               size="sm"
               disabled={!hasPrevKf}
               onClick={onPrevKf}
-              title="Keyframe sebelumnya"
+              title="Previous keyframe"
               className="h-5 w-4 rounded-[4px]"
             >
               <HugeiconsIcon icon={ArrowLeft01Icon} size={11} strokeWidth={1.8} />
@@ -127,7 +135,7 @@ function TransformNumberRow({
             <IconButton
               size="sm"
               onClick={onToggleKf}
-              title={hasKfAtPlayhead ? "Hapus keyframe" : "Tambah keyframe"}
+              title={hasKfAtPlayhead ? "Remove keyframe" : "Add keyframe"}
               className="h-5 w-5 rounded-[4px]"
             >
               <HugeiconsIcon
@@ -145,7 +153,7 @@ function TransformNumberRow({
               size="sm"
               disabled={!hasNextKf}
               onClick={onNextKf}
-              title="Keyframe berikutnya"
+              title="Next keyframe"
               className="h-5 w-4 rounded-[4px]"
             >
               <HugeiconsIcon icon={ArrowRight01Icon} size={11} strokeWidth={1.8} />
@@ -183,6 +191,7 @@ export function TransformPane({
   onTogglePropKeyframe,
 }: TransformPaneProps) {
   const [lockAspect, setLockAspect] = useState(false);
+  const [lockScale, setLockScale] = useState(true);
 
   // ==================== CANVAS MODE ====================
   if (!layer) {
@@ -197,7 +206,7 @@ export function TransformPane({
 
     return (
       <div className="space-y-3">
-        <PanelGroup title="Kanvas">
+        <PanelGroup title="Canvas">
           <div className="grid grid-cols-4 gap-1">
             {CANVAS_RATIO_PRESETS.map((preset) => {
               const isActive = sceneW === preset.w && sceneH === preset.h;
@@ -213,7 +222,7 @@ export function TransformPane({
               );
             })}
           </div>
-          <InspectorRow label="Lebar">
+          <InspectorRow label="Width">
             <UnitNumberInput
               value={sceneW}
               unit="px"
@@ -223,7 +232,7 @@ export function TransformPane({
               onChange={(w) => onUpdateScene({ width: Math.round(w) })}
             />
           </InspectorRow>
-          <InspectorRow label="Tinggi">
+          <InspectorRow label="Height">
             <UnitNumberInput
               value={sceneH}
               unit="px"
@@ -256,7 +265,7 @@ export function TransformPane({
             ))}
           </div>
           {mode === "reel" && (
-            <InspectorRow label="Durasi">
+            <InspectorRow label="Duration">
               <UnitNumberInput
                 value={sceneDur}
                 unit="s"
@@ -273,10 +282,10 @@ export function TransformPane({
         {mode === "reel" && (
           <PanelGroup title="Proxy">
             <SelectRow
-              label="Resolusi"
+              label="Resolution"
               value={state.scene.proxy_quality ?? "off"}
               options={[
-                { value: "off", label: "Off (Asli)" },
+                { value: "off", label: "Off (Original)" },
                 { value: "half", label: "Half (1/2)" },
                 { value: "quarter", label: "Quarter (1/4)" },
               ]}
@@ -328,9 +337,33 @@ export function TransformPane({
     };
   };
 
-  // ==================== TAB 1: GEOMETRI ====================
+  // ==================== TAB 1: GEOMETRY ====================
   if (activeTab === "geometry") {
-    const uniformScalePct = Math.round(((Math.abs(scaleX) + Math.abs(scaleY)) * 0.5) * 100);
+    const handleScaleXChange = (pct: number) => {
+      const nextX = pct / 100;
+      if (lockScale) {
+        const mag = Math.abs(nextX);
+        onPatchNode(layer.id, {
+          scale_x: nextX,
+          scale_y: scaleY < 0 ? -mag : mag,
+        });
+      } else {
+        onPatchNode(layer.id, { scale_x: nextX });
+      }
+    };
+
+    const handleScaleYChange = (pct: number) => {
+      const nextY = pct / 100;
+      if (lockScale) {
+        const mag = Math.abs(nextY);
+        onPatchNode(layer.id, {
+          scale_x: scaleX < 0 ? -mag : mag,
+          scale_y: nextY,
+        });
+      } else {
+        onPatchNode(layer.id, { scale_y: nextY });
+      }
+    };
     const ratio = layer.h > 0 ? layer.w / layer.h : 1;
 
     const handleWidthChange = (nextW: number) => {
@@ -369,12 +402,12 @@ export function TransformPane({
 
     return (
       <div className="space-y-1">
-        {/* Perataan (6 tombol ikon saja) */}
-        <PanelGroup title="Perataan">
+        {/* Alignment (6 icon-only buttons) */}
+        <PanelGroup title="Alignment">
           <div className="grid grid-cols-6 gap-1 rounded-[6px] border border-[#23232b] bg-[#141418] p-1">
             <IconButton
               size="sm"
-              title="Rata kiri"
+              title="Align left"
               onClick={() => onPatchNode(layer.id, { x: 0 })}
               className="h-6 w-full rounded-[4px]"
             >
@@ -382,7 +415,7 @@ export function TransformPane({
             </IconButton>
             <IconButton
               size="sm"
-              title="Tengah horizontal"
+              title="Align horizontal center"
               onClick={() => onPatchNode(layer.id, { x: Math.round((sceneW - layer.w) * 0.5) })}
               className="h-6 w-full rounded-[4px]"
             >
@@ -390,7 +423,7 @@ export function TransformPane({
             </IconButton>
             <IconButton
               size="sm"
-              title="Rata kanan"
+              title="Align right"
               onClick={() => onPatchNode(layer.id, { x: Math.round(sceneW - layer.w) })}
               className="h-6 w-full rounded-[4px]"
             >
@@ -398,7 +431,7 @@ export function TransformPane({
             </IconButton>
             <IconButton
               size="sm"
-              title="Rata atas"
+              title="Align top"
               onClick={() => onPatchNode(layer.id, { y: 0 })}
               className="h-6 w-full rounded-[4px]"
             >
@@ -406,7 +439,7 @@ export function TransformPane({
             </IconButton>
             <IconButton
               size="sm"
-              title="Tengah vertikal"
+              title="Align vertical center"
               onClick={() => onPatchNode(layer.id, { y: Math.round((sceneH - layer.h) * 0.5) })}
               className="h-6 w-full rounded-[4px]"
             >
@@ -414,7 +447,7 @@ export function TransformPane({
             </IconButton>
             <IconButton
               size="sm"
-              title="Rata bawah"
+              title="Align bottom"
               onClick={() => onPatchNode(layer.id, { y: Math.round(sceneH - layer.h) })}
               className="h-6 w-full rounded-[4px]"
             >
@@ -423,8 +456,8 @@ export function TransformPane({
           </div>
         </PanelGroup>
 
-        {/* Posisi & Ukuran */}
-        <PanelSection title="Posisi & Ukuran" defaultOpen>
+        {/* Position & Size */}
+        <PanelSection title="Position & Size" defaultOpen>
           <TransformNumberRow
             label="X"
             value={Math.round(layer.x)}
@@ -447,18 +480,18 @@ export function TransformPane({
                 <span className="text-[12px] font-normal leading-none text-[#a1a1aa]">W</span>
                 <span className="text-[12px] font-normal leading-none text-[#a1a1aa]">H</span>
               </div>
-              <div className="flex flex-col items-end justify-center">
+              <div className="flex flex-col items-center justify-center">
                 <div
                   className={
                     lockAspect
-                      ? "h-2.5 w-2 rounded-tl-[3px] border-t border-l border-[#52525b]"
-                      : "h-2.5 w-2 rounded-tl-[3px] border-t border-l border-[#26262e]"
+                      ? "ml-2.5 h-2.5 w-2.5 rounded-tl-[3px] border-t border-l border-[#52525b]"
+                      : "ml-2.5 h-2.5 w-2.5 rounded-tl-[3px] border-t border-l border-[#26262e]"
                   }
                 />
                 <IconButton
                   size="sm"
                   active={lockAspect}
-                  title={lockAspect ? "Lepas kunci rasio W:H" : "Kunci rasio W:H"}
+                  title={lockAspect ? "Unlock W:H aspect ratio" : "Lock W:H aspect ratio"}
                   onClick={() => setLockAspect((v) => !v)}
                   className="h-5 w-5 rounded-[4px]"
                 >
@@ -471,8 +504,8 @@ export function TransformPane({
                 <div
                   className={
                     lockAspect
-                      ? "h-2.5 w-2 rounded-bl-[3px] border-b border-l border-[#52525b]"
-                      : "h-2.5 w-2 rounded-bl-[3px] border-b border-l border-[#26262e]"
+                      ? "ml-2.5 h-2.5 w-2.5 rounded-bl-[3px] border-b border-l border-[#52525b]"
+                      : "ml-2.5 h-2.5 w-2.5 rounded-bl-[3px] border-b border-l border-[#26262e]"
                   }
                 />
               </div>
@@ -504,7 +537,7 @@ export function TransformPane({
           </div>
         </PanelSection>
 
-        {/* Transformasi */}
+        {/* Transform */}
         <PanelSection
           title="Transform"
           defaultOpen
@@ -523,44 +556,69 @@ export function TransformPane({
             />
           }
         >
+          <div className="flex items-stretch justify-between gap-1.5">
+            <div className="flex min-w-0 flex-1 items-center justify-between gap-1">
+              <div className="flex flex-col justify-between self-stretch py-1.5">
+                <span className="text-[12px] font-normal leading-none text-[#a1a1aa]">Scale X</span>
+                <span className="text-[12px] font-normal leading-none text-[#a1a1aa]">Scale Y</span>
+              </div>
+              <div className="flex flex-col items-center justify-center">
+                <div
+                  className={
+                    lockScale
+                      ? "ml-2.5 h-2.5 w-2.5 rounded-tl-[3px] border-t border-l border-[#52525b]"
+                      : "ml-2.5 h-2.5 w-2.5 rounded-tl-[3px] border-t border-l border-[#26262e]"
+                  }
+                />
+                <IconButton
+                  size="sm"
+                  active={lockScale}
+                  title={lockScale ? "Unlock Scale X:Y" : "Lock Scale X:Y"}
+                  onClick={() => setLockScale((v) => !v)}
+                  className="h-5 w-5 rounded-[4px]"
+                >
+                  <HugeiconsIcon
+                    icon={lockScale ? LinkIcon : LinkOffIcon}
+                    size={11}
+                    strokeWidth={1.8}
+                  />
+                </IconButton>
+                <div
+                  className={
+                    lockScale
+                      ? "ml-2.5 h-2.5 w-2.5 rounded-bl-[3px] border-b border-l border-[#52525b]"
+                      : "ml-2.5 h-2.5 w-2.5 rounded-bl-[3px] border-b border-l border-[#26262e]"
+                  }
+                />
+              </div>
+            </div>
+            <div className="flex shrink-0 flex-col gap-2">
+              <TransformNumberRow
+                label="Scale X"
+                hideLabel
+                value={Math.round(scaleX * 100)}
+                min={-1000}
+                max={1000}
+                step={1}
+                unit="%"
+                onChange={handleScaleXChange}
+                {...propKfProps("transform.scale.x", scaleX)}
+              />
+              <TransformNumberRow
+                label="Scale Y"
+                hideLabel
+                value={Math.round(scaleY * 100)}
+                min={-1000}
+                max={1000}
+                step={1}
+                unit="%"
+                onChange={handleScaleYChange}
+                {...propKfProps("transform.scale.y", scaleY)}
+              />
+            </div>
+          </div>
           <TransformNumberRow
-            label="Skala"
-            value={uniformScalePct}
-            min={1}
-            max={1000}
-            step={1}
-            unit="%"
-            onChange={(pct) => {
-              const s = Math.max(0.01, pct / 100);
-              onPatchNode(layer.id, {
-                scale_x: scaleX < 0 ? -s : s,
-                scale_y: scaleY < 0 ? -s : s,
-              });
-            }}
-            {...propKfProps("transform.scale.x", scaleX)}
-          />
-          <TransformNumberRow
-            label="Skala X"
-            value={Math.round(scaleX * 100)}
-            min={-1000}
-            max={1000}
-            step={1}
-            unit="%"
-            onChange={(pct) => onPatchNode(layer.id, { scale_x: pct / 100 })}
-            {...propKfProps("transform.scale.x", scaleX)}
-          />
-          <TransformNumberRow
-            label="Skala Y"
-            value={Math.round(scaleY * 100)}
-            min={-1000}
-            max={1000}
-            step={1}
-            unit="%"
-            onChange={(pct) => onPatchNode(layer.id, { scale_y: pct / 100 })}
-            {...propKfProps("transform.scale.y", scaleY)}
-          />
-          <TransformNumberRow
-            label="Rotasi"
+            label="Rotation"
             value={Number(layer.rotation.toFixed(1))}
             step={0.5}
             decimals={1}
@@ -590,31 +648,40 @@ export function TransformPane({
             onChange={(v) => onPatchNode(layer.id, { skew_y: v })}
             {...propKfProps("transform.skew.y", skewY)}
           />
-          <InspectorRow label="Flip">
-            <div className="flex items-center gap-1">
-              <IconButton
+          <div className="space-y-1.5 pt-0.5">
+            <span className="block text-[12px] font-normal text-[#a1a1aa]">Flip</span>
+            <div className="grid w-full grid-cols-2 gap-1 rounded-[8px] border border-[#23232b] bg-[#141418] p-[3px]">
+              <Button
+                variant="ghost"
                 size="sm"
-                active={scaleX < 0}
-                title="Flip Horizontal"
                 onClick={() => onPatchNode(layer.id, { scale_x: -scaleX })}
-                className="h-7 w-8 rounded-[5px] border border-[#26262e]"
+                className={
+                  scaleX < 0
+                    ? "h-[26px] w-full justify-center gap-1.5 rounded-[5px] border border-[#3a3a46] bg-[#25252e] px-2 text-[11px] font-medium text-[#fafafa]"
+                    : "h-[26px] w-full justify-center gap-1.5 rounded-[5px] border border-transparent bg-transparent px-2 text-[11px] font-medium text-[#8a8a93] data-[hovered]:bg-transparent data-[hovered]:text-[#e4e4e7]"
+                }
               >
                 <HugeiconsIcon icon={FlipHorizontal01Icon} size={13} strokeWidth={1.8} />
-              </IconButton>
-              <IconButton
+                <span>Horizontal</span>
+              </Button>
+              <Button
+                variant="ghost"
                 size="sm"
-                active={scaleY < 0}
-                title="Flip Vertikal"
                 onClick={() => onPatchNode(layer.id, { scale_y: -scaleY })}
-                className="h-7 w-8 rounded-[5px] border border-[#26262e]"
+                className={
+                  scaleY < 0
+                    ? "h-[26px] w-full justify-center gap-1.5 rounded-[5px] border border-[#3a3a46] bg-[#25252e] px-2 text-[11px] font-medium text-[#fafafa]"
+                    : "h-[26px] w-full justify-center gap-1.5 rounded-[5px] border border-transparent bg-transparent px-2 text-[11px] font-medium text-[#8a8a93] data-[hovered]:bg-transparent data-[hovered]:text-[#e4e4e7]"
+                }
               >
                 <HugeiconsIcon icon={FlipVertical01Icon} size={13} strokeWidth={1.8} />
-              </IconButton>
+                <span>Vertical</span>
+              </Button>
             </div>
-          </InspectorRow>
+          </div>
         </PanelSection>
 
-        {/* Anchor (grid 9-titik kompak) */}
+        {/* Anchor (compact 9-point grid) */}
         <PanelSection
           title="Anchor"
           defaultOpen
@@ -670,7 +737,7 @@ export function TransformPane({
     );
   }
 
-  // ==================== TAB 2: TATA LETAK ====================
+  // ==================== TAB 2: LAYOUT ====================
   if (activeTab === "layout") {
     const layoutMode = layer.layout?.mode ?? "none";
 
@@ -680,7 +747,7 @@ export function TransformPane({
           <SegmentedControl
             value={layoutMode}
             options={[
-              { value: "none", label: "Bebas" },
+              { value: "none", label: "Free" },
               { value: "flex", label: "Flex" },
               { value: "grid", label: "Grid" },
             ]}
@@ -692,16 +759,16 @@ export function TransformPane({
                 <SegmentedControl
                   value={layer.layout.direction}
                   options={[
-                    { value: "row", label: "Baris" },
-                    { value: "column", label: "Kolom" },
+                    { value: "row", label: "Row" },
+                    { value: "column", label: "Column" },
                   ]}
                   onChange={(v) => onPatchNode(layer.id, { layout_direction: v })}
                 />
               ) : (
-                <InspectorRow label="Kolom">
+                <InspectorRow label="Columns">
                   <UnitNumberInput
                     value={layer.layout.grid_columns ?? 2}
-                    unit="kol"
+                    unit="col"
                     min={1}
                     max={12}
                     step={1}
@@ -730,7 +797,7 @@ export function TransformPane({
                 />
               </InspectorRow>
               <SelectRow
-                label="Perataan"
+                label="Align"
                 value={layer.layout.align}
                 options={[
                   { value: "start", label: "Start" },
@@ -741,7 +808,7 @@ export function TransformPane({
                 onChange={(v) => onPatchNode(layer.id, { layout_align: v })}
               />
               <SelectRow
-                label="Distribusi"
+                label="Justify"
                 value={layer.layout.justify}
                 options={[
                   { value: "start", label: "Start" },
@@ -768,7 +835,7 @@ export function TransformPane({
     );
   }
 
-  // ==================== TAB 3: WAKTU & KLIP ====================
+  // ==================== TAB 3: TIMING ====================
   if (activeTab === "timing") {
     const currentSpeed =
       layer.media_speed ?? layer.video_speed ?? layer.composition_speed ?? 1;
@@ -784,10 +851,10 @@ export function TransformPane({
     return (
       <div className="space-y-3">
         {(mode === "reel" || hasPlayback) && (
-          <PanelGroup title="Waktu">
+          <PanelGroup title="Timing">
             {mode === "reel" && (
               <>
-                <InspectorRow label="Mulai">
+                <InspectorRow label="Start">
                   <UnitNumberInput
                     value={layer.start || 0}
                     unit="s"
@@ -798,7 +865,7 @@ export function TransformPane({
                     onChange={(v) => onSetTiming(layer.id, v, layer.duration ?? null)}
                   />
                 </InspectorRow>
-                <InspectorRow label="Durasi">
+                <InspectorRow label="Duration">
                   <UnitNumberInput
                     value={layer.duration ?? state?.scene.duration ?? 6}
                     unit="s"
@@ -830,7 +897,7 @@ export function TransformPane({
         {hasPlayback && (
           <PanelGroup title="Playback">
             <SliderWithBadge
-              label="Kecepatan"
+              label="Speed"
               value={currentSpeed}
               min={0.25}
               max={4}
@@ -875,7 +942,7 @@ export function TransformPane({
                   }
                 />
                 {freezeEnabled && (
-                  <InspectorRow label="Waktu">
+                  <InspectorRow label="Time">
                     <UnitNumberInput
                       value={layer.freeze_frame ?? 0}
                       unit="s"

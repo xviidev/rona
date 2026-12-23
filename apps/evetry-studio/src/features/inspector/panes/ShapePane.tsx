@@ -1,12 +1,10 @@
 import { useState } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import {
-  CircleIcon,
-  CodeIcon,
-  SparklesIcon,
-  SquareIcon,
+  BendToolIcon,
+  RadiusIcon,
 } from "@hugeicons/core-free-icons";
-import { Button, PillToggle } from "@/components/ui/button";
+import { Button, IconButton, PillToggle } from "@/components/ui/button";
 import { Input, SegmentedGroup } from "@/components/ui/input";
 import {
   InspectorRow,
@@ -21,24 +19,12 @@ import { StackedSliderRow } from "@/components/ui/slider";
 import { SwitchRow } from "@/components/ui/switch";
 import type { LayerSummary, StudioState } from "@/lib/rona-types";
 
-const SHAPE_KINDS: Array<{
-  id: "rect" | "ellipse" | "polygon" | "star" | "line" | "path";
-  label: string;
-}> = [
-  { id: "rect", label: "Persegi" },
-  { id: "ellipse", label: "Elips" },
-  { id: "polygon", label: "Poligon" },
-  { id: "star", label: "Bintang" },
-  { id: "line", label: "Garis" },
-  { id: "path", label: "Path" },
-];
-
 const PATH_PRESETS = [
-  { id: "none", label: "Normal" },
-  { id: "circle", label: "Lingkaran" },
-  { id: "arc_up", label: "Busur Atas" },
-  { id: "arc_down", label: "Busur Bawah" },
-  { id: "wave", label: "Gelombang" },
+  { id: "none", label: "None" },
+  { id: "circle", label: "Circle" },
+  { id: "arc_up", label: "Arc Up" },
+  { id: "arc_down", label: "Arc Down" },
+  { id: "wave", label: "Wave" },
   { id: "spiral", label: "Spiral" },
 ];
 
@@ -50,13 +36,12 @@ export interface ShapePaneProps {
 }
 
 export function ShapePane({ activeTab, layer, state, onPatchNode }: ShapePaneProps) {
-  const [cornerMode, setCornerMode] = useState<"uniform" | "per_corner">(() => {
+  const [perCorner, setPerCorner] = useState<boolean>(() => {
     const r = layer.corner_radii;
     if (r && r.length === 4) {
-      const allSame = r.every((v) => Math.abs(v - r[0]) < 0.01);
-      return allSame ? "uniform" : "per_corner";
+      return !r.every((v) => Math.abs(v - r[0]) < 0.01);
     }
-    return "uniform";
+    return false;
   });
   const [pathRadius, setPathRadius] = useState(180);
   const [pathAmp, setPathAmp] = useState(44);
@@ -69,17 +54,8 @@ export function ShapePane({ activeTab, layer, state, onPatchNode }: ShapePanePro
   const isLine = kind === "line";
   const isPath = kind === "path";
 
-  // ==================== TAB 1: GEOMETRI BENTUK ====================
+  // ==================== TAB 1: GEOMETRY (POLYGON / STAR / LINE) ====================
   if (activeTab === "geometry") {
-    const activeShapeKind =
-      kind === "ellipse" ||
-      kind === "polygon" ||
-      kind === "star" ||
-      kind === "line" ||
-      kind === "path"
-        ? kind
-        : "rect";
-
     const sides = layer.shape_sides ?? (isStar ? 5 : 6);
     const innerRatio = layer.shape_inner_radius ?? 0.45;
     const cornerRounding = layer.shape_corner_rounding ?? 0;
@@ -88,49 +64,9 @@ export function ShapePane({ activeTab, layer, state, onPatchNode }: ShapePanePro
 
     return (
       <div className="space-y-3">
-        <PanelGroup title="Bentuk">
-          <div className="grid grid-cols-3 gap-1">
-            {SHAPE_KINDS.map((sk) => (
-              <PillToggle
-                key={sk.id}
-                active={activeShapeKind === sk.id}
-                onClick={() => onPatchNode(layer.id, { shape_kind: sk.id })}
-                className="h-7 justify-center gap-1 text-[11px]"
-              >
-                {sk.id === "rect" && <HugeiconsIcon icon={SquareIcon} size={11} strokeWidth={1.8} />}
-                {sk.id === "ellipse" && <HugeiconsIcon icon={CircleIcon} size={11} strokeWidth={1.8} />}
-                {sk.id === "star" && <HugeiconsIcon icon={SparklesIcon} size={11} strokeWidth={1.8} />}
-                {sk.id === "path" && <HugeiconsIcon icon={CodeIcon} size={11} strokeWidth={1.8} />}
-                <span>{sk.label}</span>
-              </PillToggle>
-            ))}
-          </div>
-        </PanelGroup>
-
-        <PanelGroup title="Ukuran">
-          <InspectorRow label="W">
-            <UnitNumberInput
-              value={Math.round(layer.w)}
-              unit="px"
-              min={1}
-              max={8192}
-              onChange={(v) => onPatchNode(layer.id, { w: v })}
-            />
-          </InspectorRow>
-          <InspectorRow label="H">
-            <UnitNumberInput
-              value={Math.round(layer.h)}
-              unit="px"
-              min={1}
-              max={8192}
-              onChange={(v) => onPatchNode(layer.id, { h: v })}
-            />
-          </InspectorRow>
-        </PanelGroup>
-
         {(isPolygon || isStar) && (
           <PanelGroup
-            title={isStar ? "Bintang" : "Poligon"}
+            title={isStar ? "Star" : "Polygon"}
             headerRight={
               <SectionResetButton
                 onClick={() =>
@@ -144,7 +80,7 @@ export function ShapePane({ activeTab, layer, state, onPatchNode }: ShapePanePro
             }
           >
             <SliderWithBadge
-              label="Sisi"
+              label="Sides"
               value={sides}
               min={3}
               max={32}
@@ -154,7 +90,7 @@ export function ShapePane({ activeTab, layer, state, onPatchNode }: ShapePanePro
             />
             {isStar && (
               <SliderWithBadge
-                label="Rasio Dalam"
+                label="Inner Ratio"
                 value={Math.round(innerRatio * 100)}
                 min={5}
                 max={95}
@@ -164,7 +100,7 @@ export function ShapePane({ activeTab, layer, state, onPatchNode }: ShapePanePro
               />
             )}
             <SliderWithBadge
-              label="Lengkung"
+              label="Rounding"
               value={Math.round(cornerRounding * 100)}
               min={0}
               max={100}
@@ -177,7 +113,7 @@ export function ShapePane({ activeTab, layer, state, onPatchNode }: ShapePanePro
 
         {isLine && (
           <PanelGroup
-            title="Garis"
+            title="Line"
             headerRight={
               <SectionResetButton
                 onClick={() =>
@@ -191,7 +127,7 @@ export function ShapePane({ activeTab, layer, state, onPatchNode }: ShapePanePro
               />
             }
           >
-            <InspectorRow label="Mulai X">
+            <InspectorRow label="Start X">
               <UnitNumberInput
                 value={Math.round(lineFrom.x)}
                 unit="px"
@@ -199,7 +135,7 @@ export function ShapePane({ activeTab, layer, state, onPatchNode }: ShapePanePro
                 onChange={(v) => onPatchNode(layer.id, { line_from_x: v })}
               />
             </InspectorRow>
-            <InspectorRow label="Mulai Y">
+            <InspectorRow label="Start Y">
               <UnitNumberInput
                 value={Math.round(lineFrom.y)}
                 unit="px"
@@ -207,7 +143,7 @@ export function ShapePane({ activeTab, layer, state, onPatchNode }: ShapePanePro
                 onChange={(v) => onPatchNode(layer.id, { line_from_y: v })}
               />
             </InspectorRow>
-            <InspectorRow label="Akhir X">
+            <InspectorRow label="End X">
               <UnitNumberInput
                 value={Math.round(lineTo.x)}
                 unit="px"
@@ -215,7 +151,7 @@ export function ShapePane({ activeTab, layer, state, onPatchNode }: ShapePanePro
                 onChange={(v) => onPatchNode(layer.id, { line_to_x: v })}
               />
             </InspectorRow>
-            <InspectorRow label="Akhir Y">
+            <InspectorRow label="End Y">
               <UnitNumberInput
                 value={Math.round(lineTo.y)}
                 unit="px"
@@ -229,7 +165,7 @@ export function ShapePane({ activeTab, layer, state, onPatchNode }: ShapePanePro
     );
   }
 
-  // ==================== TAB 2: SUDUT (CORNER SPEC) ====================
+  // ==================== TAB 2: CORNERS ====================
   if (activeTab === "corners") {
     const radii: [number, number, number, number] =
       layer.corner_radii && layer.corner_radii.length === 4
@@ -246,30 +182,34 @@ export function ShapePane({ activeTab, layer, state, onPatchNode }: ShapePanePro
 
     return (
       <PanelGroup
-        title="Sudut"
+        title="Corners"
         headerRight={
-          <SectionResetButton
-            disabled={isZero}
-            onClick={() =>
-              onPatchNode(layer.id, {
-                corner_radius: 0,
-                corner_radii: [0, 0, 0, 0],
-                corner_smoothing: 0,
-              })
-            }
-          />
+          <div className="flex items-center gap-1">
+            {!isPath && (
+              <IconButton
+                size="sm"
+                active={perCorner}
+                title={perCorner ? "Uniform radius" : "Per-corner radius"}
+                onClick={() => setPerCorner((v) => !v)}
+                className="h-[22px] w-[22px] rounded-[4px]"
+              >
+                <HugeiconsIcon icon={RadiusIcon} size={12} strokeWidth={1.8} />
+              </IconButton>
+            )}
+            <SectionResetButton
+              disabled={isZero}
+              onClick={() =>
+                onPatchNode(layer.id, {
+                  corner_radius: 0,
+                  corner_radii: [0, 0, 0, 0],
+                  corner_smoothing: 0,
+                })
+              }
+            />
+          </div>
         }
       >
-        <SegmentedControl
-          value={cornerMode}
-          options={[
-            { value: "uniform", label: "Seragam" },
-            { value: "per_corner", label: "Per Sudut" },
-          ]}
-          onChange={setCornerMode}
-        />
-
-        {cornerMode === "uniform" ? (
+        {!perCorner || isPath ? (
           <SliderWithBadge
             label="Radius"
             value={Math.round(radii[0])}
@@ -280,43 +220,51 @@ export function ShapePane({ activeTab, layer, state, onPatchNode }: ShapePanePro
             onChange={(v) => onPatchNode(layer.id, { corner_radius: v })}
           />
         ) : (
-          <div className="space-y-2 pt-0.5">
-            <InspectorRow label="Kiri Atas">
+          <div className="grid grid-cols-2 gap-1.5">
+            <div className="space-y-1">
+              <span className="text-[10.5px] text-[#71717a]">TL</span>
               <UnitNumberInput
                 value={Math.round(radii[0])}
                 unit="px"
                 min={0}
                 max={400}
+                className="w-full"
                 onChange={(v) => onPatchNode(layer.id, { corner_tl: v })}
               />
-            </InspectorRow>
-            <InspectorRow label="Kanan Atas">
+            </div>
+            <div className="space-y-1">
+              <span className="text-[10.5px] text-[#71717a]">TR</span>
               <UnitNumberInput
                 value={Math.round(radii[1])}
                 unit="px"
                 min={0}
                 max={400}
+                className="w-full"
                 onChange={(v) => onPatchNode(layer.id, { corner_tr: v })}
               />
-            </InspectorRow>
-            <InspectorRow label="Kanan Bawah">
-              <UnitNumberInput
-                value={Math.round(radii[2])}
-                unit="px"
-                min={0}
-                max={400}
-                onChange={(v) => onPatchNode(layer.id, { corner_br: v })}
-              />
-            </InspectorRow>
-            <InspectorRow label="Kiri Bawah">
+            </div>
+            <div className="space-y-1">
+              <span className="text-[10.5px] text-[#71717a]">BL</span>
               <UnitNumberInput
                 value={Math.round(radii[3])}
                 unit="px"
                 min={0}
                 max={400}
+                className="w-full"
                 onChange={(v) => onPatchNode(layer.id, { corner_bl: v })}
               />
-            </InspectorRow>
+            </div>
+            <div className="space-y-1">
+              <span className="text-[10.5px] text-[#71717a]">BR</span>
+              <UnitNumberInput
+                value={Math.round(radii[2])}
+                unit="px"
+                min={0}
+                max={400}
+                className="w-full"
+                onChange={(v) => onPatchNode(layer.id, { corner_br: v })}
+              />
+            </div>
           </div>
         )}
 
@@ -334,9 +282,9 @@ export function ShapePane({ activeTab, layer, state, onPatchNode }: ShapePanePro
     );
   }
 
-  // ==================== TAB 3: PATH (VEKTOR SHAPE & TEKS DI PATH) ====================
+  // ==================== TAB 3: PATH ====================
   if (activeTab === "path") {
-    // Mode A: Teks di Path (untuk node Teks)
+    // Mode A: Text on Path
     if (isText) {
       const shapeLayers = (state?.layers ?? []).filter(
         (cand) =>
@@ -346,7 +294,7 @@ export function ShapePane({ activeTab, layer, state, onPatchNode }: ShapePanePro
 
       return (
         <PanelGroup
-          title="Teks di Path"
+          title="Text on Path"
           headerRight={
             layer.text_path_d ? (
               <SectionResetButton
@@ -385,13 +333,11 @@ export function ShapePane({ activeTab, layer, state, onPatchNode }: ShapePanePro
           </div>
 
           <div className="space-y-1 pt-0.5">
-            <span className="text-[11px] text-[#8a8a93]">Ambil Kurva dari Shape</span>
+            <span className="text-[11px] text-[#8a8a93]">From Shape</span>
             <RonaSelect
               value=""
               disabled={shapeLayers.length === 0}
-              placeholder={
-                shapeLayers.length > 0 ? "Pilih shape di kanvas..." : "Belum ada shape di scene"
-              }
+              placeholder={shapeLayers.length > 0 ? "Select shape..." : "No shapes"}
               onChange={(sid) => {
                 if (!sid) return;
                 setActivePathPreset("custom");
@@ -407,7 +353,7 @@ export function ShapePane({ activeTab, layer, state, onPatchNode }: ShapePanePro
           {layer.text_path_d && (
             <div className="space-y-2.5 pt-1">
               <StackedSliderRow
-                label="Radius / Ukuran Kurva"
+                label="Radius"
                 value={pathRadius}
                 min={50}
                 max={460}
@@ -427,7 +373,7 @@ export function ShapePane({ activeTab, layer, state, onPatchNode }: ShapePanePro
 
               {activePathPreset === "wave" && (
                 <StackedSliderRow
-                  label="Amplitudo Gelombang"
+                  label="Amplitude"
                   value={pathAmp}
                   min={-140}
                   max={140}
@@ -445,7 +391,7 @@ export function ShapePane({ activeTab, layer, state, onPatchNode }: ShapePanePro
               )}
 
               <StackedSliderRow
-                label="Offset di Kurva"
+                label="Offset"
                 value={Math.round((layer.text_path_offset ?? 0) * 100)}
                 min={-50}
                 max={100}
@@ -455,7 +401,7 @@ export function ShapePane({ activeTab, layer, state, onPatchNode }: ShapePanePro
               />
 
               <StackedSliderRow
-                label="Jarak Baseline"
+                label="Baseline"
                 value={Math.round(layer.text_path_baseline ?? 0)}
                 min={-100}
                 max={100}
@@ -465,29 +411,29 @@ export function ShapePane({ activeTab, layer, state, onPatchNode }: ShapePanePro
               />
 
               <SelectRow
-                label="Posisi di Kurva"
+                label="Position"
                 value={layer.text_path_align ?? "baseline"}
                 onChange={(v) => onPatchNode(layer.id, { text_path_align: v })}
                 options={[
                   { value: "baseline", label: "Baseline" },
-                  { value: "center", label: "Tengah (Center)" },
-                  { value: "ascender", label: "Dalam (Ascender)" },
-                  { value: "descender", label: "Luar (Descender)" },
+                  { value: "center", label: "Center" },
+                  { value: "ascender", label: "Inside" },
+                  { value: "descender", label: "Outside" },
                 ]}
               />
 
               <SelectRow
-                label="Sisi Kurva"
+                label="Side"
                 value={layer.text_path_side ?? "outside"}
                 onChange={(v) => onPatchNode(layer.id, { text_path_side: v })}
                 options={[
-                  { value: "outside", label: "Luar (Outside)" },
-                  { value: "inside", label: "Dalam (Inside)" },
+                  { value: "outside", label: "Outside" },
+                  { value: "inside", label: "Inside" },
                 ]}
               />
 
               <SegmentedGroup
-                label="Efek Orientasi Huruf"
+                label="Effect"
                 value={layer.text_path_effect ?? "rainbow"}
                 onChange={(v) => onPatchNode(layer.id, { text_path_effect: v })}
                 options={[
@@ -498,19 +444,19 @@ export function ShapePane({ activeTab, layer, state, onPatchNode }: ShapePanePro
               />
 
               <SwitchRow
-                label="Rentangkan ke Kurva (Fit)"
+                label="Fit"
                 checked={Boolean(layer.text_path_fit)}
                 onCheckedChange={(v) => onPatchNode(layer.id, { text_path_fit: v })}
               />
 
               <SwitchRow
-                label="Balik Arah Kurva (Flip)"
+                label="Flip"
                 checked={Boolean(layer.text_path_flip)}
                 onCheckedChange={(v) => onPatchNode(layer.id, { text_path_flip: v })}
               />
 
               <div className="space-y-1">
-                <span className="text-[11px] text-[#8a8a93]">Custom SVG Path (d)</span>
+                <span className="text-[11px] text-[#8a8a93]">SVG Path</span>
                 <Input
                   value={layer.text_path_d}
                   onChange={(e) => {
@@ -526,22 +472,18 @@ export function ShapePane({ activeTab, layer, state, onPatchNode }: ShapePanePro
       );
     }
 
-    // Mode B: Vektor & Path untuk node Bentuk
+    // Mode B: Vector & Path for Shape
     if (!isPath) {
       return (
-        <PanelGroup title="Vektor & Path">
-          <p className="text-[11.5px] leading-relaxed text-[#8a8a93]">
-            Konversi bentuk <span className="font-mono text-[#e4e4e7]">{kind}</span> menjadi kurva
-            SVG Path untuk mengedit data path, Fill Rule, dan Trim Path.
-          </p>
+        <PanelGroup title="Path">
           <Button
             variant="secondary"
             size="sm"
             onClick={() => onPatchNode(layer.id, { shape_kind: "path" })}
             className="h-[30px] w-full justify-center gap-1.5"
           >
-            <HugeiconsIcon icon={CodeIcon} size={12} strokeWidth={1.8} />
-            <span>Konversi ke SVG Path</span>
+            <HugeiconsIcon icon={BendToolIcon} size={13} strokeWidth={1.8} />
+            <span>Convert to Path</span>
           </Button>
         </PanelGroup>
       );
@@ -557,7 +499,7 @@ export function ShapePane({ activeTab, layer, state, onPatchNode }: ShapePanePro
       <div className="space-y-3">
         <PanelGroup title="Path">
           <div className="space-y-1">
-            <span className="text-[11px] text-[#8a8a93]">Data Path (SVG d)</span>
+            <span className="text-[11px] text-[#8a8a93]">SVG d</span>
             <Input
               value={layer.path_d ?? ""}
               onChange={(e) => onPatchNode(layer.id, { path_d: e.target.value })}

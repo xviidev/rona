@@ -1,12 +1,12 @@
 import {
   AlignSelectionIcon,
-  ColorPickerIcon,
   EaseInOutIcon,
   KeyframeAddIcon,
   Scissor01Icon,
   Settings01Icon,
+  Shapes01Icon,
   SparklesIcon,
-  SquareIcon,
+  SwatchBookIcon,
   TextIcon,
   VolumeHighIcon,
 } from "@hugeicons/core-free-icons";
@@ -22,8 +22,8 @@ import {
 const PANEL_ICON: Record<InspectorRailPanelId, typeof AlignSelectionIcon> = {
   transform: AlignSelectionIcon,
   text: TextIcon,
-  shape: SquareIcon,
-  color: ColorPickerIcon,
+  shape: Shapes01Icon,
+  color: SwatchBookIcon,
   mask_warp: Scissor01Icon,
   effects: SparklesIcon,
   audio: VolumeHighIcon,
@@ -40,8 +40,8 @@ export interface InspectorRailProps {
 }
 
 /**
- * Right Rail vertikal seragam dengan Left Rail (memakai komponen RailNav & RailButton).
- * Hanya menampilkan panel domain yang relevan/aktif untuk node terpilih.
+ * Right Rail vertically aligned with Left Rail (uses shared RailNav & RailButton).
+ * Only displays domain panels relevant to the active selection.
  */
 export function InspectorRail({
   activePanel,
@@ -63,7 +63,7 @@ export function InspectorRail({
             side="right"
             icon={PANEL_ICON[panel.id]}
             label={panel.shortLabel}
-            title={`${panel.label}${isActive ? " (klik untuk tutup)" : ""}`}
+            title={`${panel.label}${isActive ? " (click to close)" : ""}`}
             active={isActive}
             onClick={() => onSelectPanel(panel.id)}
           />

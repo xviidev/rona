@@ -125,6 +125,7 @@ pub(super) fn resolve_shape(
             trim_end,
             trim_offset,
             fill_rule,
+            network,
         } => ResolvedShapeGeometry::Path {
             d: d.resolve(inputs),
             view_box: *view_box,
@@ -134,6 +135,7 @@ pub(super) fn resolve_shape(
                 .clamp(0.0, 1.0),
             trim_offset: sanitize_f32(*trim_offset),
             fill_rule: *fill_rule,
+            network: network.clone(),
         },
     }
 }

@@ -86,6 +86,33 @@ export interface OverlayFrame {
   cursor: string;
 }
 
+export type HandleMirroring = "none" | "angle" | "angle_and_length";
+
+export interface VectorVertex {
+  x: number;
+  y: number;
+  corner_radius: number;
+  mirroring: HandleMirroring;
+}
+
+export interface VectorSegment {
+  start: number;
+  end: number;
+  tangent_start: Vec2;
+  tangent_end: Vec2;
+}
+
+export interface VectorRegion {
+  loops: number[][];
+  fill_rule?: "non_zero" | "even_odd";
+}
+
+export interface VectorNetwork {
+  vertices: VectorVertex[];
+  segments: VectorSegment[];
+  regions?: VectorRegion[];
+}
+
 export interface LayerSummary {
   id: string;
   name: string;
@@ -121,6 +148,7 @@ export interface LayerSummary {
   path_trim_end?: number | null;
   path_trim_offset?: number | null;
   path_fill_rule?: "non_zero" | "even_odd" | null;
+  vector_network?: VectorNetwork | null;
   fill_kind?: "solid" | "linear" | "radial" | "conic";
   fill_hex?: string | null;
   fill_hex_2?: string | null;

@@ -2051,7 +2051,13 @@ impl StudioCore {
                         if !matches!(geom, ShapeGeometry::Path { .. }) {
                             let w = eval_wh.0.max(2.0);
                             let h = eval_wh.1.max(2.0);
-                            let d = geom.to_svg_path(w, h, node.style.corners.radius[0]);
+                            let net = rona_core::VectorNetwork::from_shape_geometry(
+                                geom,
+                                w,
+                                h,
+                                node.style.corners.radius[0],
+                            );
+                            let d = net.to_svg_path();
                             *geom = ShapeGeometry::Path {
                                 d: Bindable::static_val(d),
                                 view_box: Some([0.0, 0.0, w, h]),
@@ -2059,6 +2065,7 @@ impl StudioCore {
                                 trim_end: 1.0,
                                 trim_offset: 0.0,
                                 fill_rule: rona_core::FillRule::NonZero,
+                                network: Some(net),
                             };
                         }
                     }
@@ -2109,11 +2116,21 @@ impl StudioCore {
                 ref mut trim_end,
                 ref mut trim_offset,
                 ref mut fill_rule,
+                ref mut network,
                 ..
             } = geom
             {
                 if let Some(pd) = obj.get("path_d").and_then(Value::as_str) {
                     *d = Bindable::static_val(pd.to_string());
+                    if network.is_some() {
+                        *network = Some(rona_core::VectorNetwork::from_svg_path(pd));
+                    }
+                }
+                if let Some(vn_val) = obj.get("vector_network") {
+                    if let Ok(vn) = serde_json::from_value::<rona_core::VectorNetwork>(vn_val.clone()) {
+                        *d = Bindable::static_val(vn.to_svg_path());
+                        *network = Some(vn);
+                    }
                 }
                 if let Some(ts_v) = obj.get("path_trim_start").and_then(Value::as_f64) {
                     *trim_start = (ts_v as f32).clamp(0.0, 1.0);
@@ -3715,9 +3732,13 @@ pub fn serialize_layer_summary(node: &Node, parent_dur: f64, eval_sizes: &std::c
                     trim_end,
                     trim_offset,
                     fill_rule,
+                    network,
                     ..
                 } => {
                     map.insert("path_d".to_string(), json!(d.fallback()));
+                    if let Some(ref vn) = network {
+                        map.insert("vector_network".to_string(), json!(vn));
+                    }
                     map.insert("path_trim_start".to_string(), json!(trim_start));
                     map.insert("path_trim_end".to_string(), json!(trim_end));
                     map.insert("path_trim_offset".to_string(), json!(trim_offset));

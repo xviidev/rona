@@ -39,6 +39,7 @@ pub use crate::style::{
     StrokeSpec, Style, WarpMesh, eval_warp_surface,
 };
 pub use crate::validate::{ValidationCode, ValidationIssue, ValidationSeverity};
+pub use crate::vector_network::{ContourEdge, HandleMirroring, VectorContour, VectorNetwork, VectorRegion, VectorSegment, VectorVertex};
 pub use crate::{AssetKind, RonaError, SharedAsset};
 
 pub use crate::catalog::{

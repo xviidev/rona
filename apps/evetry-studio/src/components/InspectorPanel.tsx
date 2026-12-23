@@ -26,6 +26,7 @@ import { InspectorRail } from "@/features/inspector/InspectorRail";
 import { TextInspectorPane } from "@/features/inspector/TextInspectorPane";
 import { TransformPane } from "@/features/inspector/panes/TransformPane";
 import { ShapePane } from "@/features/inspector/panes/ShapePane";
+import { ColorStylePane } from "@/features/inspector/panes/ColorStylePane";
 import {
   firstEnabledTab,
   getAutoFocusTarget,
@@ -36,7 +37,6 @@ import {
   type InspectorRailPanelId,
 } from "@/features/inspector/inspector-schema";
 import {
-  ColorPill,
   InspectorRow,
   SectionResetButton,
   SegmentedControl,
@@ -101,25 +101,6 @@ const ANIM_PRESETS = [
   { id: "slide_right", label: "Slide Right" },
 ];
 
-const BLEND_MODES: { value: string; label: string }[] = [
-  { value: "normal", label: "Normal" },
-  { value: "multiply", label: "Multiply" },
-  { value: "screen", label: "Screen" },
-  { value: "overlay", label: "Overlay" },
-  { value: "darken", label: "Darken" },
-  { value: "lighten", label: "Lighten" },
-  { value: "color_dodge", label: "Color Dodge" },
-  { value: "color_burn", label: "Color Burn" },
-  { value: "hard_light", label: "Hard Light" },
-  { value: "soft_light", label: "Soft Light" },
-  { value: "difference", label: "Difference" },
-  { value: "exclusion", label: "Exclusion" },
-  { value: "hue", label: "Hue" },
-  { value: "saturation", label: "Saturation" },
-  { value: "color", label: "Color" },
-  { value: "luminosity", label: "Luminosity" },
-  { value: "plus_lighter", label: "Plus Lighter" },
-];
 
 const WARP_PRESETS = [
   { id: "none", label: "Normal" },
@@ -601,13 +582,13 @@ export function InspectorPanel({
           {layer && (
             <>
               <IconButton
-                title={layer.visible ? "Sembunyikan layer" : "Tampilkan layer"}
+                title={layer.visible ? "Hide layer" : "Show layer"}
                 onClick={() => patchNode(layer.id, { visible: !layer.visible })}
               >
                 <HugeiconsIcon icon={layer.visible ? ViewIcon : ViewOffIcon} size={13} strokeWidth={1.8} />
               </IconButton>
               <IconButton
-                title={layer.locked ? "Buka kunci layer" : "Kunci layer"}
+                title={layer.locked ? "Unlock layer" : "Lock layer"}
                 onClick={() => patchNode(layer.id, { locked: !layer.locked })}
               >
                 <HugeiconsIcon icon={layer.locked ? LockIcon : SquareUnlock01Icon} size={13} strokeWidth={1.8} />
@@ -615,7 +596,7 @@ export function InspectorPanel({
             </>
           )}
           <span className="truncate rounded-[4px] border border-[#202026] bg-[#18181c] px-1.5 py-0.5 text-[10px] font-normal text-[#8a8a93]">
-            {layer?.kind ?? (selectedIds.length > 1 ? `${selectedIds.length} terpilih` : "—")}
+            {layer?.kind ?? (selectedIds.length > 1 ? `${selectedIds.length} selected` : "—")}
           </span>
         </div>
       }
@@ -637,8 +618,8 @@ export function InspectorPanel({
           <PanelContent>
             {selectedIds.length > 1 && (
               <PanelEmptyState
-                title={`${selectedIds.length} layer terpilih`}
-                subtitle="Geser, resize, atau skala (K) bersama lewat gizmo, atau tekan Ctrl+G untuk Group."
+                title={`${selectedIds.length} layers selected`}
+                subtitle="Move, resize, or scale (K) together with the gizmo, or press Ctrl+G to Group."
               />
             )}
             {selectedIds.length === 0 && resolvedPanel === "transform" && (
@@ -652,17 +633,16 @@ export function InspectorPanel({
                 onSetTiming={onSetTiming}
               />
             )}
-            {selectedIds.length === 0 && resolvedPanel === "color" && resolvedTab === "fill" && state && onUpdateScene && (
-              <PanelGroup title="Latar Belakang Kanvas">
-                <div className="space-y-3 py-1">
-                  <InspectorRow label="Warna Kanvas">
-                    <ColorPill
-                      value={state.scene.bg_hex || "#0C0C0F"}
-                      onChange={(hex) => onUpdateScene({ bg_hex: hex })}
-                    />
-                  </InspectorRow>
-                </div>
-              </PanelGroup>
+            {selectedIds.length === 0 && resolvedPanel === "color" && (
+              <ColorStylePane
+                activeTab={resolvedTab}
+                state={state}
+                onPatchNode={patchNode}
+                onUpdateNodeDirect={onUpdateNode}
+                onUpdateScene={onUpdateScene}
+                onAttachLayerEffect={onAttachLayerEffect}
+                onRemoveNodeById={onRemoveNodeById}
+              />
             )}
           {selectedIds.length === 0 && resolvedPanel === "properties" && state && onUpdateScene && (
             <div className="space-y-2">
@@ -799,232 +779,18 @@ export function InspectorPanel({
             {resolvedPanel === "mask_warp" && resolvedTab === "mask" && renderMaskSection(layer)}
             {resolvedPanel === "mask_warp" && resolvedTab === "warp" && renderWarpSection(layer)}
 
-            {/* ==================== PANEL: WARNA & GAYA ==================== */}
-            {resolvedPanel === "color" && resolvedTab === "fill" && (
-              <PanelGroup
-                title="Warna & Isi"
-                headerRight={
-                  layer.fill_hex ? (
-                    <SectionResetButton
-                      onClick={() => patchNode(layer.id, { fill_kind: "solid", fill_hex: "#FFFFFF" })}
-                    />
-                  ) : undefined
-                }
-              >
-                <div className="space-y-3 py-1">
-                  <SelectRow
-                    label="Tipe Isi"
-                    value={layer.fill_kind ?? "solid"}
-                    options={[
-                      { value: "solid", label: "Solid" },
-                      { value: "linear", label: "Linear Gradient" },
-                      { value: "radial", label: "Radial Gradient" },
-                      { value: "conic", label: "Conic Gradient" },
-                    ]}
-                    onChange={(v) => patchNode(layer.id, { fill_kind: v })}
-                  />
-                  <InspectorRow label={layer.kind === "text" ? "Warna Teks" : (layer.fill_kind ?? "solid") === "solid" ? "Warna Isi" : "Warna 1"}>
-                    <ColorPill
-                      value={layer.fill_hex ?? "#FFFFFF"}
-                      onChange={(hex) => patchNode(layer.id, { fill_hex: hex })}
-                    />
-                  </InspectorRow>
-                  {(layer.fill_kind ?? "solid") !== "solid" && (
-                    <>
-                      <InspectorRow label="Warna 2">
-                        <ColorPill
-                          value={layer.fill_hex_2 ?? "#6366F1"}
-                          onChange={(hex) => patchNode(layer.id, { fill_hex_2: hex })}
-                        />
-                      </InspectorRow>
-                      {(layer.fill_kind === "linear" || layer.fill_kind === "conic") && (
-                        <SliderWithBadge
-                          label="Sudut Gradient"
-                          value={Math.round(layer.fill_angle ?? 45)}
-                          min={0}
-                          max={360}
-                          step={1}
-                          unit="°"
-                          onChange={(v) => patchNode(layer.id, { fill_angle: v })}
-                        />
-                      )}
-                    </>
-                  )}
-                  {(state?.palettes?.length ?? 0) > 0 && (
-                    <div className="space-y-1.5 border-t border-[#1f1f25] pt-2.5">
-                      <span className="text-[11px] text-[#8a8a93]">Palet Cepat</span>
-                      <div className="flex flex-wrap gap-1.5">
-                        {(state?.palettes ?? []).flatMap((pal) =>
-                          pal.colors.slice(0, 6).map((hex, i) => (
-                            <button
-                              key={`${pal.id}-${i}`}
-                              type="button"
-                              title={`${pal.name} · ${hex}`}
-                              onClick={() => patchNode(layer.id, { fill_hex: hex })}
-                              className="h-5 w-5 cursor-pointer rounded-[4px] border border-white/15 transition-transform hover:scale-110"
-                              style={{ backgroundColor: hex }}
-                            />
-                          ))
-                        )}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              </PanelGroup>
-            )}
-
-            {resolvedPanel === "color" && resolvedTab === "stroke_shadow" && (
-              <div>
-                <PanelSection
-                  title="Garis Tepi (Stroke)"
-                  defaultOpen
-                  headerRight={
-                    <SectionResetButton
-                      disabled={(layer.stroke_width ?? 0) === 0}
-                      onClick={() => patchNode(layer.id, { stroke_width: 0 })}
-                    />
-                  }
-                >
-                  <div className="space-y-3 py-1">
-                    <InspectorRow label="Ketebalan">
-                      <UnitNumberInput
-                        value={Math.round(layer.stroke_width ?? 0)}
-                        unit="px"
-                        min={0}
-                        max={80}
-                        onChange={(v) => patchNode(layer.id, { stroke_width: v })}
-                      />
-                    </InspectorRow>
-                    <InspectorRow label="Warna Garis">
-                      <ColorPill
-                        value={layer.stroke_hex ?? "#FFFFFF"}
-                        disabled={(layer.stroke_width ?? 0) <= 0}
-                        onChange={(hex) => patchNode(layer.id, { stroke_hex: hex })}
-                      />
-                    </InspectorRow>
-                    <SegmentedControl
-                      value={(layer.stroke_align ?? (layer.kind === "text" ? "outside" : "center")) as "outside" | "center" | "inside"}
-                      disabled={(layer.stroke_width ?? 0) <= 0}
-                      options={[
-                        { value: "outside", label: "Luar" },
-                        { value: "center", label: "Tengah" },
-                        { value: "inside", label: "Dalam" },
-                      ]}
-                      onChange={(align) => patchNode(layer.id, { stroke_align: align })}
-                    />
-                  </div>
-                </PanelSection>
-
-                <PanelSection
-                  title="Bayangan (Shadow)"
-                  defaultOpen
-                  headerRight={
-                    <SectionResetButton
-                      disabled={!layer.shadow_enabled}
-                      onClick={() =>
-                        patchNode(layer.id, {
-                          shadow_enabled: false,
-                          shadow_blur: 12,
-                          shadow_offset_x: 0,
-                          shadow_offset_y: 4,
-                          shadow_hex: "#00000080",
-                        })
-                      }
-                    />
-                  }
-                >
-                  <div className="space-y-3 py-1">
-                    <InspectorRow label="Aktifkan Bayangan">
-                      <RonaSwitch
-                        checked={Boolean(layer.shadow_enabled)}
-                        onCheckedChange={(v) => patchNode(layer.id, { shadow_enabled: v })}
-                      />
-                    </InspectorRow>
-                    <InspectorRow label="Warna Bayangan">
-                      <ColorPill
-                        value={layer.shadow_hex ?? "#000000"}
-                        disabled={!layer.shadow_enabled}
-                        onChange={(hex) => patchNode(layer.id, { shadow_hex: hex })}
-                      />
-                    </InspectorRow>
-                    <SliderWithBadge
-                      label="Blur"
-                      value={Math.round(layer.shadow_blur ?? 16)}
-                      min={0}
-                      max={80}
-                      step={1}
-                      unit="px"
-                      disabled={!layer.shadow_enabled}
-                      onChange={(v) => patchNode(layer.id, { shadow_blur: v })}
-                    />
-                    <InspectorRow label="Offset X">
-                      <UnitNumberInput
-                        value={Math.round(layer.shadow_offset_x ?? 0)}
-                        unit="px"
-                        min={-200}
-                        max={200}
-                        disabled={!layer.shadow_enabled}
-                        onChange={(v) => patchNode(layer.id, { shadow_offset_x: v })}
-                      />
-                    </InspectorRow>
-                    <InspectorRow label="Offset Y">
-                      <UnitNumberInput
-                        value={Math.round(layer.shadow_offset_y ?? 4)}
-                        unit="px"
-                        min={-200}
-                        max={200}
-                        disabled={!layer.shadow_enabled}
-                        onChange={(v) => patchNode(layer.id, { shadow_offset_y: v })}
-                      />
-                    </InspectorRow>
-                  </div>
-                </PanelSection>
-              </div>
-            )}
-
-            {resolvedPanel === "color" && resolvedTab === "blend" && (
-              <PanelGroup
-                title="Campuran & Opasitas"
-                headerRight={
-                  <SectionResetButton
-                    disabled={layer.opacity === 1 && (layer.blend_mode ?? "normal") === "normal"}
-                    onClick={() => patchNode(layer.id, { opacity: 1, blend_mode: "normal" })}
-                  />
-                }
-              >
-                <div className="space-y-3 py-1">
-                  <SliderWithBadge
-                    label="Opasitas"
-                    value={Math.round(layer.opacity * 100)}
-                    min={0}
-                    max={100}
-                    step={1}
-                    unit="%"
-                    onChange={(pct) => patchNode(layer.id, { opacity: pct / 100 })}
-                  />
-                  <SelectRow
-                    label="Blend Mode"
-                    value={layer.blend_mode ?? "normal"}
-                    options={BLEND_MODES}
-                    onChange={(v) => patchNode(layer.id, { blend_mode: v })}
-                  />
-                  <InspectorRow label="Clip Content">
-                    <RonaSwitch
-                      checked={Boolean(layer.clip_content)}
-                      onCheckedChange={(v) => patchNode(layer.id, { clip_content: v })}
-                    />
-                  </InspectorRow>
-                </div>
-              </PanelGroup>
-            )}
-
-            {resolvedPanel === "color" && resolvedTab === "adjust" && (
-              <PanelGroup title="Koreksi Warna">
-                <PanelEmptyState
-                  title="Koreksi Warna & LUT"
-                  subtitle="Tambahkan efek koreksi warna (Exposure, Contrast, Saturation, LUT) dari panel Efek → Tumpukan untuk mengatur grading secara non-destruktif."
-                />
-              </PanelGroup>
+            {/* ==================== PANEL: COLOR ==================== */}
+            {resolvedPanel === "color" && (
+              <ColorStylePane
+                activeTab={resolvedTab}
+                layer={layer}
+                state={state}
+                onPatchNode={patchNode}
+                onUpdateNodeDirect={onUpdateNode}
+                onUpdateScene={onUpdateScene}
+                onAttachLayerEffect={onAttachLayerEffect}
+                onRemoveNodeById={onRemoveNodeById}
+              />
             )}
 
             {/* ==================== PANEL: KURVA ==================== */}

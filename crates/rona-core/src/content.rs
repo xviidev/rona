@@ -600,6 +600,9 @@ pub enum ShapeGeometry {
         trim_offset: f32,
         #[serde(default)]
         fill_rule: FillRule,
+        /// Graf vektor non-destruktif ala Figma (vertex dengan radius individual + segmen Bezier).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        network: Option<crate::vector_network::VectorNetwork>,
     },
 }
 

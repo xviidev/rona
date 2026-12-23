@@ -336,6 +336,7 @@ fn render_items_to_svg_inner(
                 trim_end,
                 trim_offset,
                 fill_rule,
+                ..
             }) => {
                 let is_trimmed = *trim_start > 0.001 || *trim_end < 0.999;
                 let st_attr = format_stroke_spec_ex(

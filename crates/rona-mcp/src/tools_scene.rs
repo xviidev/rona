@@ -203,6 +203,7 @@ impl RonaMcpSession {
                 trim_end: 1.0,
                 trim_offset: 0.0,
                 fill_rule: FillRule::NonZero,
+                network: None,
             }),
             "text" => {
                 let text = args

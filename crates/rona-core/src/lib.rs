@@ -15,6 +15,7 @@ pub mod scene;
 pub mod script_runtime;
 pub mod style;
 pub mod validate;
+pub mod vector_network;
 
 pub use crate::prelude::*;
 pub use serde_json;
