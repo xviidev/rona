@@ -13,6 +13,7 @@ pub mod input;
 pub mod preview;
 pub mod session;
 pub mod snap;
+pub mod vector_edit;
 
 #[cfg(test)]
 mod tests;
@@ -27,3 +28,7 @@ pub use gizmo::{
 pub use input::{Modifiers, PreviewQuality, ViewportEvent, ViewportInput};
 pub use session::{ViewportError, ViewportSession};
 pub use snap::{GuideKind, GuideLine, ResizeSnapAxes, ResizeSnapResult, SnapConfig, SnapEngine, SnapResult};
+pub use vector_edit::{
+    OverlayPenPreview, OverlayVectorEdit, OverlayVectorHandle, OverlayVectorSegment,
+    OverlayVectorVertex, VectorEditState, VectorEditTool,
+};

@@ -1370,3 +1370,120 @@ fn play_mode_hides_all_overlay_controls_and_blocks_canvas_selection_until_paused
     assert!(ov_resumed.selection_box.is_some());
     assert!(!ov_resumed.handles.is_empty());
 }
+
+#[test]
+fn vector_edit_mode_end_to_end() {
+    let mut scene = Scene::new("VectorEditTest", 1280, 720, 30);
+    let mut rect = Node::new("Card", Content::Shape(ShapeGeometry::Rect));
+    rect.frame = Frame::rect(200.0, 150.0, 300.0, 200.0);
+    let rid = rect.id;
+    scene.root.children.push(rect);
+
+    let mut sess = ViewportSession::new(scene, 1280, 720);
+    sess.camera.zoom = 1.0;
+    sess.camera.pan = Vec2::ZERO;
+
+    // 1. Enter Vector Edit Mode -> auto-converts Rect to Path with 4-vertex VectorNetwork
+    let evs = sess.apply_input(ViewportInput::EnterVectorEdit {
+        node_id: rid,
+        tool: None,
+    });
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        ViewportEvent::VectorEditChanged {
+            node_id: Some(id),
+            tool: Some(crate::VectorEditTool::Move)
+        } if *id == rid
+    )));
+
+    let ov = sess.overlay();
+    assert!(ov.selection_box.is_none(), "OBB gizmo hidden in vector edit mode");
+    assert!(ov.handles.is_empty(), "Transform handles hidden in vector edit mode");
+    let ve_ov = ov.vector_edit.expect("vector_edit overlay present");
+    assert_eq!(ve_ov.node_id, rid);
+    assert_eq!(ve_ov.vertices.len(), 4);
+    assert_eq!(ve_ov.segments.len(), 4);
+
+    // 2. Move tool: drag vertex 0 by (+20, +15)
+    let v0_screen = ve_ov.vertices[0].screen_pos;
+    let mods = Modifiers::default();
+    sess.apply_input(ViewportInput::PointerDown {
+        pos: v0_screen,
+        pan: false,
+        modifiers: mods,
+    });
+    sess.apply_input(ViewportInput::PointerMove {
+        pos: Vec2::new(v0_screen.x + 20.0, v0_screen.y + 15.0),
+        modifiers: mods,
+    });
+    let up_evs = sess.apply_input(ViewportInput::PointerUp {
+        pos: Vec2::new(v0_screen.x + 20.0, v0_screen.y + 15.0),
+        modifiers: mods,
+    });
+    assert!(up_evs.iter().any(|e| matches!(
+        e,
+        ViewportEvent::VectorNetworkCommitted { node_id } if *node_id == rid
+    )));
+
+    let ov_after_move = sess.overlay();
+    let v0_moved = ov_after_move.vector_edit.as_ref().unwrap().vertices[0].screen_pos;
+    assert!((v0_moved.x - (v0_screen.x + 20.0)).abs() < 0.5);
+    assert!((v0_moved.y - (v0_screen.y + 15.0)).abs() < 0.5);
+
+    // 3. SetSelectedVertexRadius -> updates vertex 0 corner_radius
+    let rad_evs = sess.apply_input(ViewportInput::SetSelectedVertexRadius { radius: 18.0 });
+    assert!(rad_evs.iter().any(|e| matches!(
+        e,
+        ViewportEvent::VectorNetworkCommitted { node_id } if *node_id == rid
+    )));
+    let ov_rad = sess.overlay();
+    assert!((ov_rad.vector_edit.as_ref().unwrap().vertices[0].corner_radius - 18.0).abs() < 0.01);
+
+    // 4. Cut tool: split top segment (midpoint between v0 and v1) -> 5 vertices, 5 segments
+    sess.apply_input(ViewportInput::SetVectorTool {
+        tool: crate::VectorEditTool::Cut,
+    });
+    let seg0 = &ov_rad.vector_edit.as_ref().unwrap().segments[0];
+    let mid = Vec2::new((seg0.p0.x + seg0.p3.x) * 0.5, (seg0.p0.y + seg0.p3.y) * 0.5);
+    let cut_evs = sess.apply_input(ViewportInput::PointerDown {
+        pos: mid,
+        pan: false,
+        modifiers: mods,
+    });
+    assert!(cut_evs.iter().any(|e| matches!(
+        e,
+        ViewportEvent::VectorNetworkCommitted { node_id } if *node_id == rid
+    )));
+    let ov_cut = sess.overlay();
+    assert_eq!(ov_cut.vector_edit.as_ref().unwrap().vertices.len(), 5);
+    assert_eq!(ov_cut.vector_edit.as_ref().unwrap().segments.len(), 5);
+
+    // 5. Pen tool: click empty space -> adds 6th vertex
+    sess.apply_input(ViewportInput::SetVectorTool {
+        tool: crate::VectorEditTool::Pen,
+    });
+    sess.apply_input(ViewportInput::PointerDown {
+        pos: Vec2::new(600.0, 260.0),
+        pan: false,
+        modifiers: mods,
+    });
+    sess.apply_input(ViewportInput::PointerUp {
+        pos: Vec2::new(600.0, 260.0),
+        modifiers: mods,
+    });
+    let ov_pen = sess.overlay();
+    assert_eq!(ov_pen.vector_edit.as_ref().unwrap().vertices.len(), 6);
+
+    // 6. Exit Vector Edit Mode -> overlay.vector_edit is None & normal OBB returns
+    let exit_evs = sess.apply_input(ViewportInput::ExitVectorEdit);
+    assert!(exit_evs.iter().any(|e| matches!(
+        e,
+        ViewportEvent::VectorEditChanged {
+            node_id: None,
+            tool: None
+        }
+    )));
+    let ov_exit = sess.overlay();
+    assert!(ov_exit.vector_edit.is_none());
+    assert!(ov_exit.selection_box.is_some());
+}

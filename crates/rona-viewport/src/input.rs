@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::gizmo::{CursorHint, NodeDelta};
+use crate::vector_edit::VectorEditTool;
 
 /// Semantic interaction intents mapped by the host UI from user-configurable shortcuts.
 ///
@@ -133,6 +134,24 @@ pub enum ViewportInput {
     SetPreviewQuality {
         quality: PreviewQuality,
     },
+    /// Masuk ke Vector Edit Mode (ala Figma) pada node shape tertentu.
+    EnterVectorEdit {
+        node_id: Uuid,
+        #[serde(default)]
+        tool: Option<VectorEditTool>,
+    },
+    /// Keluar dari Vector Edit Mode kembali ke mode seleksi/transform biasa.
+    ExitVectorEdit,
+    /// Mengganti tool aktif di dalam Vector Edit Mode (`move`, `pen`, `bend`, `cut`, `erase`).
+    SetVectorTool {
+        tool: VectorEditTool,
+    },
+    /// Mengatur `corner_radius` pada semua vertex yang sedang terpilih di Vector Edit Mode.
+    SetSelectedVertexRadius {
+        radius: f32,
+    },
+    /// Menghapus seluruh vertex yang sedang terpilih di Vector Edit Mode.
+    DeleteSelectedVertices,
 }
 
 /// Umpan balik terstruktur dari `ViewportSession` ke host UI.
@@ -148,4 +167,11 @@ pub enum ViewportEvent {
     TimeChanged { time: f64 },
     DragCancelled,
     EditScopeChanged { group_id: Option<Uuid> },
+    VectorEditChanged {
+        node_id: Option<Uuid>,
+        tool: Option<VectorEditTool>,
+    },
+    VectorNetworkCommitted {
+        node_id: Uuid,
+    },
 }

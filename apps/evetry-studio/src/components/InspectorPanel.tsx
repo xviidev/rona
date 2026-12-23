@@ -88,6 +88,8 @@ interface InspectorPanelProps {
   onRemoveNodeById?: (nodeId: string) => void;
   onApplyAnimationPreset?: (nodeId: string, presetId: string | null, phase?: "in" | "loop" | "out" | "all") => void;
   onExitCurveMode?: () => void;
+  onEnterVectorEdit?: (nodeId: string) => void;
+  onSetSelectedVertexRadius?: (radius: number) => void;
 }
 
 const ANIM_PRESETS = [
@@ -148,6 +150,8 @@ export function InspectorPanel({
   onRemoveNodeById,
   onApplyAnimationPreset,
   onExitCurveMode,
+  onEnterVectorEdit,
+  onSetSelectedVertexRadius,
 }: InspectorPanelProps) {
   const selectedIds = state?.selected ?? [];
   const selectedInfo =
@@ -764,6 +768,8 @@ export function InspectorPanel({
                 layer={layer}
                 state={state}
                 onPatchNode={patchNode}
+                onEnterVectorEdit={onEnterVectorEdit}
+                onSetSelectedVertexRadius={onSetSelectedVertexRadius}
               />
             )}
 

@@ -38,7 +38,12 @@ export type ViewportInput =
   | { type: "double_click"; pos: Vec2 }
   | { type: "set_edit_scope"; group_id: string | null }
   | { type: "set_auto_keyframe"; enabled: boolean }
-  | { type: "set_preview_quality"; quality: "quarter" | "half" | "full" };
+  | { type: "set_preview_quality"; quality: "quarter" | "half" | "full" }
+  | { type: "enter_vector_edit"; node_id: string; tool?: VectorEditTool | null }
+  | { type: "exit_vector_edit" }
+  | { type: "set_vector_tool"; tool: VectorEditTool }
+  | { type: "set_selected_vertex_radius"; radius: number }
+  | { type: "delete_selected_vertices" };
 
 export interface OverlayBox {
   node_id?: string | null;
@@ -73,6 +78,48 @@ export interface OverlayPathGuide {
   closed: boolean;
 }
 
+export type VectorEditTool = "move" | "pen" | "bend" | "cut" | "erase";
+
+export interface OverlayVectorVertex {
+  index: number;
+  screen_pos: Vec2;
+  selected: boolean;
+  hovered: boolean;
+  corner_radius: number;
+}
+
+export interface OverlayVectorSegment {
+  index: number;
+  p0: Vec2;
+  c1: Vec2;
+  c2: Vec2;
+  p3: Vec2;
+  hovered: boolean;
+}
+
+export interface OverlayVectorHandle {
+  seg_index: number;
+  is_start: boolean;
+  anchor_pos: Vec2;
+  handle_pos: Vec2;
+  hovered: boolean;
+}
+
+export interface OverlayPenPreview {
+  from: Vec2;
+  to: Vec2;
+}
+
+export interface OverlayVectorEdit {
+  node_id: string;
+  tool: VectorEditTool;
+  vertices: OverlayVectorVertex[];
+  segments: OverlayVectorSegment[];
+  handles: OverlayVectorHandle[];
+  pen_preview?: OverlayPenPreview | null;
+  selected_vertices: number[];
+}
+
 export interface OverlayFrame {
   scene_rect: Rect2D;
   hover_box?: OverlayBox | null;
@@ -82,6 +129,7 @@ export interface OverlayFrame {
   guides: GuideLine[];
   path_guides?: OverlayPathGuide[];
   marquee_rect?: Rect2D | null;
+  vector_edit?: OverlayVectorEdit | null;
   hud?: GizmoHud | null;
   cursor: string;
 }

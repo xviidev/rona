@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use rona_core::anim::{prop as anim_prop, Animation, EasingKind, TrackKeyframe};
 use rona_core::{
-    evaluate_scene, Content, EvalContext, Frame, Length, Node, Rect2D, RenderPlan, Scene,
-    ScriptRuntime, SizeSpec, TextMeasurer, Transform, Vec2,
+    evaluate_scene, Bindable, Content, EvalContext, Frame, Length, Node, Rect2D, RenderPlan,
+    Scene, ScriptRuntime, ShapeGeometry, SizeSpec, TextMeasurer, Transform, Vec2,
 };
 use rona_render::{AssetStore, FrameProvider, RenderConfig, RenderContext, RenderError};
 use serde_json::Value;
@@ -20,6 +20,7 @@ use crate::config::{CameraConfig, InteractionConfig, TextResizeBehavior, Viewpor
 use crate::gizmo::{CursorHint, GizmoConfig, GizmoController, NodeDelta, OverlayFrame};
 use crate::input::{PreviewQuality, ViewportEvent, ViewportInput};
 use crate::snap::{SnapConfig, SnapEngine};
+use crate::vector_edit::{VectorEditState, VectorEditTool, VectorTransform};
 
 #[derive(Debug, Error)]
 pub enum ViewportError {
@@ -66,6 +67,8 @@ pub struct ViewportSession {
     pub gizmo: GizmoController,
     /// Grup/compound clip yang sedang diisolasi untuk diedit isinya (`None` = level root).
     pub edit_scope: Option<Uuid>,
+    /// State aktif Vector Edit Mode ala Figma (`None` = mode normal).
+    pub vector_edit: Option<VectorEditState>,
     /// Jika `true`, transformasi di viewport otomatis membuat/memperbarui keyframe pada `clock.time`.
     pub auto_keyframe: bool,
     /// Tingkat kualitas preview (`Quarter`, `Half`, `Full`).
@@ -83,6 +86,7 @@ pub struct ViewportSession {
     drag_origin_nodes: Vec<NodeDragSnapshot>,
     dirty_eval: bool,
     dirty_render: bool,
+    vector_edit_dirty: bool,
     background_hex: Option<String>,
     registered_fonts: Vec<Vec<u8>>,
 }
@@ -102,6 +106,7 @@ impl ViewportSession {
             snap: SnapEngine::default(),
             gizmo: GizmoController::new(),
             edit_scope: None,
+            vector_edit: None,
             auto_keyframe: false,
             preview_quality: PreviewQuality::Full,
             wireframe: false,
@@ -114,6 +119,7 @@ impl ViewportSession {
             drag_origin_nodes: Vec::new(),
             dirty_eval: true,
             dirty_render: true,
+            vector_edit_dirty: false,
             background_hex: None,
             registered_fonts: Vec::new(),
         }
@@ -317,6 +323,7 @@ impl ViewportSession {
                 path_guides: Vec::new(),
                 hud: None,
                 marquee_rect: None,
+                vector_edit: None,
                 cursor: if self.gizmo.is_panning() {
                     CursorHint::Grabbing
                 } else {
@@ -325,8 +332,80 @@ impl ViewportSession {
             };
         }
         let plan = self.cached_plan.as_ref().expect("cached_plan populated");
-        self.gizmo
-            .build_overlay(plan, &self.camera, self.last_pointer_screen)
+        let mut ov = self
+            .gizmo
+            .build_overlay(plan, &self.camera, self.last_pointer_screen);
+        if let Some(ref ve) = self.vector_edit {
+            if let Some((xf, net)) = self.vector_edit_context_ref(ve.node_id) {
+                ov.selection_box = None;
+                ov.hover_box = None;
+                ov.member_boxes.clear();
+                ov.handles.clear();
+                ov.vector_edit = Some(ve.build_overlay(
+                    net,
+                    &xf,
+                    &self.camera,
+                    self.last_pointer_screen,
+                ));
+                if !self.gizmo.is_panning() {
+                    ov.cursor = ve.cursor();
+                }
+            }
+        }
+        ov
+    }
+
+    fn vector_edit_context_ref(&self, node_id: Uuid) -> Option<(VectorTransform, &rona_core::VectorNetwork)> {
+        let plan = self.cached_plan.as_ref()?;
+        let item = plan.items.iter().find(|i| i.node_id == node_id)?;
+        let node = find_node_ref(&self.scene.root, node_id)?;
+        if let Content::Shape(ShapeGeometry::Path {
+            view_box,
+            network: Some(ref net),
+            ..
+        }) = node.content
+        {
+            Some((VectorTransform::from_item(item, view_box), net))
+        } else {
+            None
+        }
+    }
+
+    fn enter_vector_edit(&mut self, node_id: Uuid, tool: VectorEditTool, events: &mut Vec<ViewportEvent>) -> bool {
+        let _ = self.evaluate();
+        let (eval_w, eval_h) = self
+            .cached_plan
+            .as_ref()
+            .and_then(|p| p.items.iter().find(|i| i.node_id == node_id))
+            .map(|it| (it.local_bounds.width(), it.local_bounds.height()))
+            .unwrap_or((160.0, 160.0));
+        let ok = find_node_mut(&mut self.scene.root, node_id)
+            .is_some_and(|n| VectorEditState::ensure_node_network(n, eval_w, eval_h));
+        if !ok {
+            return false;
+        }
+        self.gizmo.cancel_drag();
+        self.drag_origin_nodes.clear();
+        self.gizmo.set_selection(vec![node_id]);
+        self.vector_edit = Some(VectorEditState::new(node_id, tool));
+        self.vector_edit_dirty = false;
+        self.mark_dirty();
+        events.push(ViewportEvent::SelectionChanged { ids: vec![node_id] });
+        events.push(ViewportEvent::VectorEditChanged {
+            node_id: Some(node_id),
+            tool: Some(tool),
+        });
+        true
+    }
+
+    fn exit_vector_edit(&mut self, events: &mut Vec<ViewportEvent>) {
+        if self.vector_edit.take().is_some() {
+            self.vector_edit_dirty = false;
+            events.push(ViewportEvent::VectorEditChanged {
+                node_id: None,
+                tool: None,
+            });
+        }
     }
 
     fn sync_cursor_event(&mut self, events: &mut Vec<ViewportEvent>) {
@@ -473,6 +552,45 @@ impl ViewportSession {
                 self.last_pointer_screen = Some(pos);
                 if self.clock.is_playing && !pan {
                     self.sync_cursor_event(&mut events);
+                } else if !pan && self.vector_edit.is_some() {
+                    let _ = self.evaluate();
+                    let node_id = self.vector_edit.as_ref().unwrap().node_id;
+                    let xf_opt = self.cached_plan.as_ref().and_then(|p| {
+                        let item = p.items.iter().find(|i| i.node_id == node_id)?;
+                        let node = find_node_ref(&self.scene.root, node_id)?;
+                        if let Content::Shape(ShapeGeometry::Path { view_box, .. }) = node.content {
+                            Some(VectorTransform::from_item(item, view_box))
+                        } else {
+                            None
+                        }
+                    });
+                    let mut mutated = false;
+                    let mut is_dragging = false;
+                    if let (Some(xf), Some(ref mut ve)) = (xf_opt, self.vector_edit.as_mut()) {
+                        if let Some(node) = find_node_mut(&mut self.scene.root, node_id) {
+                            if let Content::Shape(ShapeGeometry::Path {
+                                ref mut d,
+                                network: Some(ref mut net),
+                                ..
+                            }) = node.content
+                            {
+                                mutated = ve.pointer_down(pos, modifiers, net, &xf, &self.camera);
+                                is_dragging = ve.is_dragging();
+                                if mutated {
+                                    *d = Bindable::static_val(net.to_svg_path());
+                                }
+                            }
+                        }
+                    }
+                    if mutated {
+                        self.mark_dirty();
+                        if is_dragging {
+                            self.vector_edit_dirty = true;
+                        } else {
+                            events.push(ViewportEvent::VectorNetworkCommitted { node_id });
+                        }
+                    }
+                    self.sync_cursor_event(&mut events);
                 } else {
                     let _ = self.evaluate();
                     let plan = self.cached_plan.as_ref().expect("cached_plan populated");
@@ -491,6 +609,39 @@ impl ViewportSession {
             ViewportInput::PointerMove { pos, modifiers } => {
                 self.last_pointer_screen = Some(pos);
                 if self.clock.is_playing && !self.gizmo.is_panning() {
+                    self.sync_cursor_event(&mut events);
+                } else if !self.gizmo.is_panning() && self.vector_edit.is_some() {
+                    let _ = self.evaluate();
+                    let node_id = self.vector_edit.as_ref().unwrap().node_id;
+                    let xf_opt = self.cached_plan.as_ref().and_then(|p| {
+                        let item = p.items.iter().find(|i| i.node_id == node_id)?;
+                        let node = find_node_ref(&self.scene.root, node_id)?;
+                        if let Content::Shape(ShapeGeometry::Path { view_box, .. }) = node.content {
+                            Some(VectorTransform::from_item(item, view_box))
+                        } else {
+                            None
+                        }
+                    });
+                    let mut mutated = false;
+                    if let (Some(xf), Some(ref mut ve)) = (xf_opt, self.vector_edit.as_mut()) {
+                        if let Some(node) = find_node_mut(&mut self.scene.root, node_id) {
+                            if let Content::Shape(ShapeGeometry::Path {
+                                ref mut d,
+                                network: Some(ref mut net),
+                                ..
+                            }) = node.content
+                            {
+                                mutated = ve.pointer_move(pos, net, &xf, &self.camera);
+                                if mutated {
+                                    *d = Bindable::static_val(net.to_svg_path());
+                                }
+                            }
+                        }
+                    }
+                    if mutated {
+                        self.vector_edit_dirty = true;
+                        self.mark_dirty();
+                    }
                     self.sync_cursor_event(&mut events);
                 } else {
                     let _ = self.evaluate();
@@ -536,6 +687,16 @@ impl ViewportSession {
                 self.last_pointer_screen = Some(pos);
                 if self.clock.is_playing && !self.gizmo.is_panning() {
                     self.sync_cursor_event(&mut events);
+                } else if !self.gizmo.is_panning() && self.vector_edit.is_some() {
+                    let node_id = self.vector_edit.as_ref().unwrap().node_id;
+                    if let Some(ref mut ve) = self.vector_edit {
+                        ve.pointer_up();
+                    }
+                    if self.vector_edit_dirty {
+                        self.vector_edit_dirty = false;
+                        events.push(ViewportEvent::VectorNetworkCommitted { node_id });
+                    }
+                    self.sync_cursor_event(&mut events);
                 } else {
                     let _ = self.evaluate();
                     let plan = self.cached_plan.as_ref().expect("cached_plan populated");
@@ -553,6 +714,15 @@ impl ViewportSession {
                 }
             }
             ViewportInput::CancelDrag => {
+                if let Some(ref mut ve) = self.vector_edit {
+                    if ve.is_dragging() {
+                        ve.cancel_drag();
+                        self.vector_edit_dirty = false;
+                        events.push(ViewportEvent::DragCancelled);
+                        self.sync_cursor_event(&mut events);
+                        return events;
+                    }
+                }
                 if self.gizmo.cancel_drag() {
                     let origins = std::mem::take(&mut self.drag_origin_nodes);
                     let mut restored = false;
@@ -601,6 +771,23 @@ impl ViewportSession {
                 let plan = self.cached_plan.as_ref().expect("cached_plan populated");
                 let hit_id = crate::gizmo::hit_test_spatial(plan, world_pos.x, world_pos.y)
                     .map(|i| i.node_id);
+
+                if self.vector_edit.is_some() {
+                    if hit_id.is_none() || self.vector_edit.as_ref().is_some_and(|ve| hit_id != Some(ve.node_id)) {
+                        self.exit_vector_edit(&mut events);
+                        self.sync_cursor_event(&mut events);
+                    }
+                    return events;
+                }
+                if let Some(id) = hit_id {
+                    if find_node_ref(&self.scene.root, id)
+                        .is_some_and(|n| matches!(n.content, Content::Shape(_)))
+                    {
+                        self.enter_vector_edit(id, VectorEditTool::Move, &mut events);
+                        self.sync_cursor_event(&mut events);
+                        return events;
+                    }
+                }
 
                 let next_scope = match hit_id {
                     Some(id) => {
@@ -674,12 +861,16 @@ impl ViewportSession {
                 }
             }
             ViewportInput::ClearSelection => {
+                self.exit_vector_edit(&mut events);
                 if !self.gizmo.selected.is_empty() {
                     self.gizmo.clear_selection();
                     events.push(ViewportEvent::SelectionChanged { ids: Vec::new() });
                 }
             }
             ViewportInput::SelectNodes { mut ids } => {
+                if self.vector_edit.as_ref().is_some_and(|ve| !ids.contains(&ve.node_id)) {
+                    self.exit_vector_edit(&mut events);
+                }
                 if !self.gizmo.interaction.can_select() {
                     ids.clear();
                 } else if !self.gizmo.interaction.can_multiselect() && ids.len() > 1 {
@@ -687,6 +878,91 @@ impl ViewportSession {
                 }
                 self.gizmo.set_selection(ids.clone());
                 events.push(ViewportEvent::SelectionChanged { ids });
+            }
+            ViewportInput::EnterVectorEdit { node_id, tool } => {
+                self.enter_vector_edit(node_id, tool.unwrap_or(VectorEditTool::Move), &mut events);
+                self.sync_cursor_event(&mut events);
+            }
+            ViewportInput::ExitVectorEdit => {
+                self.exit_vector_edit(&mut events);
+                self.sync_cursor_event(&mut events);
+            }
+            ViewportInput::SetVectorTool { tool } => {
+                if let Some(ref mut ve) = self.vector_edit {
+                    if ve.tool != tool {
+                        ve.tool = tool;
+                        ve.cancel_drag();
+                        let nid = ve.node_id;
+                        events.push(ViewportEvent::VectorEditChanged {
+                            node_id: Some(nid),
+                            tool: Some(tool),
+                        });
+                    }
+                }
+                self.sync_cursor_event(&mut events);
+            }
+            ViewportInput::SetSelectedVertexRadius { radius } => {
+                if let Some(ref ve) = self.vector_edit {
+                    let nid = ve.node_id;
+                    let selected = ve.selected_vertices.clone();
+                    let r = radius.max(0.0);
+                    let mut changed = false;
+                    if let Some(node) = find_node_mut(&mut self.scene.root, nid) {
+                        if let Content::Shape(ShapeGeometry::Path {
+                            ref mut d,
+                            network: Some(ref mut net),
+                            ..
+                        }) = node.content
+                        {
+                            for vi in selected {
+                                net.set_vertex_radius(vi, r);
+                                changed = true;
+                            }
+                            if changed {
+                                *d = Bindable::static_val(net.to_svg_path());
+                            }
+                        }
+                    }
+                    if changed {
+                        self.mark_dirty();
+                        events.push(ViewportEvent::VectorNetworkCommitted { node_id: nid });
+                    }
+                }
+            }
+            ViewportInput::DeleteSelectedVertices => {
+                if let Some(ref mut ve) = self.vector_edit {
+                    let nid = ve.node_id;
+                    let mut indices = ve.selected_vertices.clone();
+                    indices.sort_unstable();
+                    indices.dedup();
+                    let mut changed = false;
+                    if !indices.is_empty() {
+                        if let Some(node) = find_node_mut(&mut self.scene.root, nid) {
+                            if let Content::Shape(ShapeGeometry::Path {
+                                ref mut d,
+                                network: Some(ref mut net),
+                                ..
+                            }) = node.content
+                            {
+                                // Hapus dari indeks terbesar ke terkecil agar indeks tidak bergeser
+                                for vi in indices.into_iter().rev() {
+                                    net.remove_vertex(vi);
+                                    changed = true;
+                                }
+                                if changed {
+                                    *d = Bindable::static_val(net.to_svg_path());
+                                }
+                            }
+                        }
+                        ve.selected_vertices.clear();
+                        ve.active_pen_vertex = None;
+                    }
+                    if changed {
+                        self.mark_dirty();
+                        events.push(ViewportEvent::VectorNetworkCommitted { node_id: nid });
+                    }
+                }
+                self.sync_cursor_event(&mut events);
             }
         }
         events

@@ -1,0 +1,754 @@
+//! State machine & hit-test **Vector Edit Mode** ala Figma untuk `rona-viewport`.
+//!
+//! Mendukung:
+//! - **Move**: pilih & geser vertex (multi-select via Shift), tarik handle Bezier (dengan `HandleMirroring`).
+//! - **Pen**: klik tambah titik baru, klik titik pertama untuk menutup loop, klik-drag tarik kurva kubik.
+//! - **Bend**: klik-drag langsung pada segmen untuk melengkungkan kurva lewat kursor.
+//! - **Cut**: klik pada segmen untuk membelah kurva kubik presisi (*de Casteljau*).
+//! - **Erase**: klik pada vertex atau segmen untuk menghapusnya rapi.
+
+use rona_core::{
+    Content, HandleMirroring, Node, RenderItem, ShapeGeometry, Vec2, VectorNetwork,
+};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::camera::Camera2D;
+use crate::gizmo::CursorHint;
+use crate::input::Modifiers;
+
+/// Tool aktif saat berada di dalam Vector Edit Mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VectorEditTool {
+    #[default]
+    Move,
+    Pen,
+    Bend,
+    Cut,
+    Erase,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverlayVectorVertex {
+    pub index: usize,
+    pub screen_pos: Vec2,
+    pub selected: bool,
+    pub hovered: bool,
+    pub corner_radius: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverlayVectorSegment {
+    pub index: usize,
+    pub p0: Vec2,
+    pub c1: Vec2,
+    pub c2: Vec2,
+    pub p3: Vec2,
+    pub hovered: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverlayVectorHandle {
+    pub seg_index: usize,
+    pub is_start: bool,
+    pub anchor_pos: Vec2,
+    pub handle_pos: Vec2,
+    pub hovered: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverlayPenPreview {
+    pub from: Vec2,
+    pub to: Vec2,
+}
+
+/// Snapshot overlay layar penuh untuk Vector Edit Mode di dalam `OverlayFrame`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverlayVectorEdit {
+    pub node_id: Uuid,
+    pub tool: VectorEditTool,
+    pub vertices: Vec<OverlayVectorVertex>,
+    pub segments: Vec<OverlayVectorSegment>,
+    pub handles: Vec<OverlayVectorHandle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pen_preview: Option<OverlayPenPreview>,
+    pub selected_vertices: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum VectorHit {
+    Vertex(usize),
+    Handle { seg: usize, is_start: bool },
+    Segment { seg: usize, t: f32 },
+}
+
+#[derive(Debug, Clone)]
+enum VectorDrag {
+    MoveVertices {
+        start_local: Vec2,
+        origins: Vec<(usize, Vec2)>,
+    },
+    MoveHandle {
+        seg: usize,
+        is_start: bool,
+    },
+    BendSegment {
+        seg: usize,
+        t: f32,
+    },
+    PenPullHandle {
+        v_idx: usize,
+        incoming_seg: Option<usize>,
+    },
+}
+
+/// Transformasi 2D antara ruang koordinat lokal `VectorNetwork` dan ruang dunia `Scene`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VectorTransform {
+    /// Matriks affine 2×3: `world = [a, b, c, d, tx, ty] * local`
+    m: [f32; 6],
+    /// Invers matriks affine: `local = inv * world`
+    inv: [f32; 6],
+}
+
+impl VectorTransform {
+    pub(crate) fn from_item(item: &RenderItem, view_box: Option<[f32; 4]>) -> Self {
+        let lbw = item.local_bounds.width().max(1.0);
+        let lbh = item.local_bounds.height().max(1.0);
+        // `rona-render` memetakan koordinat lokal `view_box` `[vx..vx+vw, vy..vy+vh]`
+        // ke `[0..lbw, 0..lbh]` sebelum `item.world_matrix`.
+        let (sx, sy, ox, oy) = if let Some([vx, vy, vw, vh]) = view_box {
+            if vw > 1e-3 && vh > 1e-3 {
+                (lbw / vw, lbh / vh, -vx, -vy)
+            } else {
+                (1.0, 1.0, 0.0, 0.0)
+            }
+        } else {
+            (1.0, 1.0, 0.0, 0.0)
+        };
+
+        // local -> box_space: x' = (x + ox) * sx, y' = (y + oy) * sy
+        // box_space -> world: w = wm * [x', y', 1]
+        let wm = item.world_matrix;
+        let a = wm[0] * sx;
+        let b = wm[1] * sx;
+        let c = wm[2] * sy;
+        let d = wm[3] * sy;
+        let tx = wm[0] * (ox * sx) + wm[2] * (oy * sy) + wm[4];
+        let ty = wm[1] * (ox * sx) + wm[3] * (oy * sy) + wm[5];
+        let m = [a, b, c, d, tx, ty];
+
+        let det = a * d - b * c;
+        let inv = if det.abs() > 1e-7 {
+            let id = 1.0 / det;
+            [
+                d * id,
+                -b * id,
+                -c * id,
+                a * id,
+                (c * ty - d * tx) * id,
+                (b * tx - a * ty) * id,
+            ]
+        } else {
+            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+        };
+
+        Self { m, inv }
+    }
+
+    pub(crate) fn local_to_world(&self, p: Vec2) -> Vec2 {
+        Vec2::new(
+            self.m[0] * p.x + self.m[2] * p.y + self.m[4],
+            self.m[1] * p.x + self.m[3] * p.y + self.m[5],
+        )
+    }
+
+    pub(crate) fn world_to_local(&self, p: Vec2) -> Vec2 {
+        Vec2::new(
+            self.inv[0] * p.x + self.inv[2] * p.y + self.inv[4],
+            self.inv[1] * p.x + self.inv[3] * p.y + self.inv[5],
+        )
+    }
+
+    pub(crate) fn local_to_screen(&self, p: Vec2, camera: &Camera2D) -> Vec2 {
+        camera.world_to_screen(self.local_to_world(p))
+    }
+
+    pub(crate) fn screen_to_local(&self, screen: Vec2, camera: &Camera2D) -> Vec2 {
+        self.world_to_local(camera.screen_to_world(screen))
+    }
+}
+
+/// State aktif Vector Edit Mode pada `ViewportSession`.
+#[derive(Debug, Clone)]
+pub struct VectorEditState {
+    pub node_id: Uuid,
+    pub tool: VectorEditTool,
+    pub selected_vertices: Vec<usize>,
+    pub active_pen_vertex: Option<usize>,
+    hover: Option<VectorHit>,
+    drag: Option<VectorDrag>,
+}
+
+impl VectorEditState {
+    pub fn new(node_id: Uuid, tool: VectorEditTool) -> Self {
+        Self {
+            node_id,
+            tool,
+            selected_vertices: Vec::new(),
+            active_pen_vertex: None,
+            hover: None,
+            drag: None,
+        }
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    pub fn cancel_drag(&mut self) {
+        self.drag = None;
+    }
+
+    pub fn cursor(&self) -> CursorHint {
+        match self.tool {
+            VectorEditTool::Move => match self.hover {
+                Some(VectorHit::Vertex(_)) | Some(VectorHit::Handle { .. }) => CursorHint::Move,
+                _ => CursorHint::Default,
+            },
+            VectorEditTool::Pen | VectorEditTool::Cut => CursorHint::Crosshair,
+            VectorEditTool::Bend => match self.hover {
+                Some(VectorHit::Segment { .. }) | Some(VectorHit::Vertex(_)) => CursorHint::Move,
+                _ => CursorHint::Crosshair,
+            },
+            VectorEditTool::Erase => CursorHint::Crosshair,
+        }
+    }
+
+    /// Memastikan node target adalah `ShapeGeometry::Path` dengan `network: Some(...)`.
+    pub fn ensure_node_network(node: &mut Node, eval_w: f32, eval_h: f32) -> bool {
+        let Content::Shape(ref mut geom) = node.content else {
+            return false;
+        };
+        let w = eval_w.max(2.0);
+        let h = eval_h.max(2.0);
+        match geom {
+            ShapeGeometry::Path {
+                d,
+                view_box,
+                network,
+                ..
+            } => {
+                if network.is_none() {
+                    let net = VectorNetwork::from_svg_path(&d.fallback());
+                    if view_box.is_none() {
+                        *view_box = net.bounding_box();
+                    }
+                    *network = Some(net);
+                }
+                true
+            }
+            ref other => {
+                let net =
+                    VectorNetwork::from_shape_geometry(other, w, h, node.style.corners.radius[0]);
+                let d_str = net.to_svg_path();
+                *geom = ShapeGeometry::Path {
+                    d: rona_core::Bindable::static_val(d_str),
+                    view_box: Some([0.0, 0.0, w, h]),
+                    trim_start: 0.0,
+                    trim_end: 1.0,
+                    trim_offset: 0.0,
+                    fill_rule: rona_core::FillRule::NonZero,
+                    network: Some(net),
+                };
+                true
+            }
+        }
+    }
+
+    pub(crate) fn hit_test(
+        &self,
+        screen: Vec2,
+        net: &VectorNetwork,
+        xf: &VectorTransform,
+        camera: &Camera2D,
+    ) -> Option<VectorHit> {
+        const VERTEX_R: f32 = 9.0;
+        const HANDLE_R: f32 = 8.0;
+        const SEG_R: f32 = 7.0;
+
+        // 1. Handle tangent pada vertex yang sedang terpilih (prioritas tertinggi di Move mode)
+        if self.tool == VectorEditTool::Move {
+            for (seg_idx, seg) in net.segments.iter().enumerate() {
+                if self.selected_vertices.contains(&seg.start)
+                    && (seg.tangent_start.x.hypot(seg.tangent_start.y) > 1e-3)
+                {
+                    if let Some(vs) = net.vertices.get(seg.start) {
+                        let hp = xf.local_to_screen(
+                            Vec2::new(vs.x + seg.tangent_start.x, vs.y + seg.tangent_start.y),
+                            camera,
+                        );
+                        if (hp.x - screen.x).hypot(hp.y - screen.y) <= HANDLE_R {
+                            return Some(VectorHit::Handle {
+                                seg: seg_idx,
+                                is_start: true,
+                            });
+                        }
+                    }
+                }
+                if self.selected_vertices.contains(&seg.end)
+                    && (seg.tangent_end.x.hypot(seg.tangent_end.y) > 1e-3)
+                {
+                    if let Some(ve) = net.vertices.get(seg.end) {
+                        let hp = xf.local_to_screen(
+                            Vec2::new(ve.x + seg.tangent_end.x, ve.y + seg.tangent_end.y),
+                            camera,
+                        );
+                        if (hp.x - screen.x).hypot(hp.y - screen.y) <= HANDLE_R {
+                            return Some(VectorHit::Handle {
+                                seg: seg_idx,
+                                is_start: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Anchor vertices
+        let mut best_v: Option<(usize, f32)> = None;
+        for (i, v) in net.vertices.iter().enumerate() {
+            let sp = xf.local_to_screen(v.pos(), camera);
+            let dist = (sp.x - screen.x).hypot(sp.y - screen.y);
+            if dist <= VERTEX_R && best_v.map_or(true, |(_, d)| dist < d) {
+                best_v = Some((i, dist));
+            }
+        }
+        if let Some((idx, _)) = best_v {
+            return Some(VectorHit::Vertex(idx));
+        }
+
+        // 3. Segments (sampling 20 langkah per kubik untuk hit-test presisi)
+        let mut best_seg: Option<(usize, f32, f32)> = None;
+        for (seg_idx, seg) in net.segments.iter().enumerate() {
+            let (Some(vs), Some(ve)) = (net.vertices.get(seg.start), net.vertices.get(seg.end)) else {
+                continue;
+            };
+            let p0 = xf.local_to_screen(vs.pos(), camera);
+            let c1 = xf.local_to_screen(
+                Vec2::new(vs.x + seg.tangent_start.x, vs.y + seg.tangent_start.y),
+                camera,
+            );
+            let c2 = xf.local_to_screen(
+                Vec2::new(ve.x + seg.tangent_end.x, ve.y + seg.tangent_end.y),
+                camera,
+            );
+            let p3 = xf.local_to_screen(ve.pos(), camera);
+
+            const STEPS: usize = 20;
+            for step in 0..=STEPS {
+                let t = step as f32 / STEPS as f32;
+                let pt = eval_cubic(p0, c1, c2, p3, t);
+                let dist = (pt.x - screen.x).hypot(pt.y - screen.y);
+                if dist <= SEG_R && best_seg.map_or(true, |(_, _, d)| dist < d) {
+                    best_seg = Some((seg_idx, t, dist));
+                }
+            }
+        }
+        best_seg.map(|(seg, t, _)| VectorHit::Segment { seg, t })
+    }
+
+    /// Menangani `PointerDown` di Vector Edit Mode. Mengembalikan `true` jika `net` berubah.
+    pub(crate) fn pointer_down(
+        &mut self,
+        screen: Vec2,
+        modifiers: Modifiers,
+        net: &mut VectorNetwork,
+        xf: &VectorTransform,
+        camera: &Camera2D,
+    ) -> bool {
+        let hit = self.hit_test(screen, net, xf, camera);
+        self.hover = hit;
+        let local = xf.screen_to_local(screen, camera);
+
+        match self.tool {
+            VectorEditTool::Move => {
+                match hit {
+                    Some(VectorHit::Handle { seg, is_start }) => {
+                        self.drag = Some(VectorDrag::MoveHandle { seg, is_start });
+                        false
+                    }
+                    Some(VectorHit::Vertex(v_idx)) => {
+                        if modifiers.additive_select {
+                            if let Some(pos) = self.selected_vertices.iter().position(|&v| v == v_idx)
+                            {
+                                self.selected_vertices.remove(pos);
+                            } else {
+                                self.selected_vertices.push(v_idx);
+                            }
+                        } else if !self.selected_vertices.contains(&v_idx) {
+                            self.selected_vertices = vec![v_idx];
+                        }
+                        let origins = self
+                            .selected_vertices
+                            .iter()
+                            .filter_map(|&idx| net.vertices.get(idx).map(|v| (idx, v.pos())))
+                            .collect();
+                        self.drag = Some(VectorDrag::MoveVertices {
+                            start_local: local,
+                            origins,
+                        });
+                        false
+                    }
+                    Some(VectorHit::Segment { seg, .. }) => {
+                        if let Some(s) = net.segments.get(seg).copied() {
+                            self.selected_vertices = vec![s.start, s.end];
+                            let origins = self
+                                .selected_vertices
+                                .iter()
+                                .filter_map(|&idx| net.vertices.get(idx).map(|v| (idx, v.pos())))
+                                .collect();
+                            self.drag = Some(VectorDrag::MoveVertices {
+                                start_local: local,
+                                origins,
+                            });
+                        }
+                        false
+                    }
+                    None => {
+                        if !modifiers.additive_select {
+                            self.selected_vertices.clear();
+                        }
+                        false
+                    }
+                }
+            }
+            VectorEditTool::Pen => {
+                match hit {
+                    Some(VectorHit::Vertex(v_idx)) => {
+                        if let Some(prev) = self.active_pen_vertex {
+                            if prev != v_idx {
+                                let seg_idx = net.add_segment(prev, v_idx, Vec2::ZERO, Vec2::ZERO);
+                                self.selected_vertices = vec![v_idx];
+                                // Menutup loop: hentikan rantai pen aktif
+                                self.active_pen_vertex = None;
+                                self.drag = Some(VectorDrag::PenPullHandle {
+                                    v_idx,
+                                    incoming_seg: Some(seg_idx),
+                                });
+                                return true;
+                            }
+                        }
+                        self.active_pen_vertex = Some(v_idx);
+                        self.selected_vertices = vec![v_idx];
+                        false
+                    }
+                    Some(VectorHit::Segment { seg, t }) => {
+                        // Klik di atas segmen dengan Pen tool = sisipkan titik baru (de Casteljau)
+                        if let Some(new_v) = net.split_segment(seg, t) {
+                            self.selected_vertices = vec![new_v];
+                            self.active_pen_vertex = Some(new_v);
+                            return true;
+                        }
+                        false
+                    }
+                    _ => {
+                        let new_v = net.add_vertex(local.x, local.y, 0.0);
+                        let incoming_seg = if let Some(prev) = self.active_pen_vertex {
+                            if prev < net.vertices.len() && prev != new_v {
+                                Some(net.add_segment(prev, new_v, Vec2::ZERO, Vec2::ZERO))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        self.active_pen_vertex = Some(new_v);
+                        self.selected_vertices = vec![new_v];
+                        self.drag = Some(VectorDrag::PenPullHandle {
+                            v_idx: new_v,
+                            incoming_seg,
+                        });
+                        true
+                    }
+                }
+            }
+            VectorEditTool::Bend => match hit {
+                Some(VectorHit::Segment { seg, t }) => {
+                    self.drag = Some(VectorDrag::BendSegment { seg, t });
+                    false
+                }
+                Some(VectorHit::Vertex(v_idx)) => {
+                    // Klik vertex di Bend mode = toggle sudut tajam <-> halus simetris
+                    let has_tangents = net.segments.iter().any(|s| {
+                        (s.start == v_idx && s.tangent_start.x.hypot(s.tangent_start.y) > 1e-3)
+                            || (s.end == v_idx && s.tangent_end.x.hypot(s.tangent_end.y) > 1e-3)
+                    });
+                    if has_tangents {
+                        net.set_vertex_mirroring(v_idx, HandleMirroring::None);
+                        for s in &mut net.segments {
+                            if s.start == v_idx {
+                                s.tangent_start = Vec2::ZERO;
+                            }
+                            if s.end == v_idx {
+                                s.tangent_end = Vec2::ZERO;
+                            }
+                        }
+                    } else {
+                        // Buat handle halus otomatis sejajar vektor antar tetangga
+                        let neighbors: Vec<(usize, bool, Vec2)> = net
+                            .segments
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(si, s)| {
+                                if s.start == v_idx {
+                                    net.vertices.get(s.end).map(|v| (si, true, v.pos()))
+                                } else if s.end == v_idx {
+                                    net.vertices.get(s.start).map(|v| (si, false, v.pos()))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        if neighbors.len() >= 2 {
+                            let p_prev = neighbors[0].2;
+                            let p_next = neighbors[1].2;
+                            let dx = p_next.x - p_prev.x;
+                            let dy = p_next.y - p_prev.y;
+                            let len = dx.hypot(dy).max(1.0);
+                            let h_len = (len * 0.2).clamp(8.0, 60.0);
+                            let ux = dx / len;
+                            let uy = dy / len;
+                            net.set_vertex_mirroring(v_idx, HandleMirroring::AngleAndLength);
+                            let (si0, is_s0, _) = neighbors[0];
+                            let (si1, is_s1, _) = neighbors[1];
+                            if is_s0 {
+                                net.segments[si0].tangent_start = Vec2::new(-ux * h_len, -uy * h_len);
+                            } else {
+                                net.segments[si0].tangent_end = Vec2::new(-ux * h_len, -uy * h_len);
+                            }
+                            if is_s1 {
+                                net.segments[si1].tangent_start = Vec2::new(ux * h_len, uy * h_len);
+                            } else {
+                                net.segments[si1].tangent_end = Vec2::new(ux * h_len, uy * h_len);
+                            }
+                        }
+                    }
+                    self.selected_vertices = vec![v_idx];
+                    true
+                }
+                _ => false,
+            },
+            VectorEditTool::Cut => {
+                if let Some(VectorHit::Segment { seg, t }) = hit {
+                    if let Some(new_v) = net.split_segment(seg, t) {
+                        self.selected_vertices = vec![new_v];
+                        return true;
+                    }
+                }
+                false
+            }
+            VectorEditTool::Erase => match hit {
+                Some(VectorHit::Vertex(v_idx)) => {
+                    net.remove_vertex(v_idx);
+                    self.selected_vertices.clear();
+                    if self.active_pen_vertex == Some(v_idx) {
+                        self.active_pen_vertex = None;
+                    }
+                    true
+                }
+                Some(VectorHit::Segment { seg, .. }) => {
+                    net.remove_segment(seg);
+                    true
+                }
+                _ => false,
+            },
+        }
+    }
+
+    /// Menangani `PointerMove` di Vector Edit Mode. Mengembalikan `true` jika `net` berubah.
+    pub(crate) fn pointer_move(
+        &mut self,
+        screen: Vec2,
+        net: &mut VectorNetwork,
+        xf: &VectorTransform,
+        camera: &Camera2D,
+    ) -> bool {
+        let local = xf.screen_to_local(screen, camera);
+        match self.drag.clone() {
+            Some(VectorDrag::MoveVertices {
+                start_local,
+                origins,
+            }) => {
+                let dx = local.x - start_local.x;
+                let dy = local.y - start_local.y;
+                for (idx, orig) in origins {
+                    net.move_vertex(idx, orig.x + dx, orig.y + dy);
+                }
+                true
+            }
+            Some(VectorDrag::MoveHandle { seg, is_start }) => {
+                let anchor = net.segments.get(seg).and_then(|s| {
+                    let vi = if is_start { s.start } else { s.end };
+                    net.vertices.get(vi).map(|v| v.pos())
+                });
+                if let Some(a) = anchor {
+                    net.set_segment_tangent(
+                        seg,
+                        is_start,
+                        Vec2::new(local.x - a.x, local.y - a.y),
+                    );
+                    return true;
+                }
+                false
+            }
+            Some(VectorDrag::BendSegment { seg, t }) => {
+                net.bend_segment(seg, t, local);
+                true
+            }
+            Some(VectorDrag::PenPullHandle {
+                v_idx,
+                incoming_seg,
+            }) => {
+                if let Some(v) = net.vertices.get(v_idx).copied() {
+                    let pull = Vec2::new(local.x - v.x, local.y - v.y);
+                    if pull.x.hypot(pull.y) > 2.0 {
+                        net.set_vertex_mirroring(v_idx, HandleMirroring::AngleAndLength);
+                        if let Some(si) = incoming_seg {
+                            if let Some(s) = net.segments.get_mut(si) {
+                                // Handle masuk berlawanan arah dengan tarikan keluar
+                                s.tangent_end = Vec2::new(-pull.x, -pull.y);
+                            }
+                        }
+                        return true;
+                    }
+                }
+                false
+            }
+            None => {
+                self.hover = self.hit_test(screen, net, xf, camera);
+                false
+            }
+        }
+    }
+
+    pub(crate) fn pointer_up(&mut self) {
+        self.drag = None;
+    }
+
+    /// Membangun `OverlayVectorEdit` dalam koordinat layar untuk digambar frontend.
+    pub(crate) fn build_overlay(
+        &self,
+        net: &VectorNetwork,
+        xf: &VectorTransform,
+        camera: &Camera2D,
+        pointer_screen: Option<Vec2>,
+    ) -> OverlayVectorEdit {
+        let vertices = net
+            .vertices
+            .iter()
+            .enumerate()
+            .map(|(i, v)| OverlayVectorVertex {
+                index: i,
+                screen_pos: xf.local_to_screen(v.pos(), camera),
+                selected: self.selected_vertices.contains(&i),
+                hovered: self.hover == Some(VectorHit::Vertex(i)),
+                corner_radius: v.corner_radius,
+            })
+            .collect();
+
+        let mut segments = Vec::with_capacity(net.segments.len());
+        let mut handles = Vec::new();
+        for (i, seg) in net.segments.iter().enumerate() {
+            let (Some(vs), Some(ve)) = (net.vertices.get(seg.start), net.vertices.get(seg.end)) else {
+                continue;
+            };
+            let p0 = xf.local_to_screen(vs.pos(), camera);
+            let c1 = xf.local_to_screen(
+                Vec2::new(vs.x + seg.tangent_start.x, vs.y + seg.tangent_start.y),
+                camera,
+            );
+            let c2 = xf.local_to_screen(
+                Vec2::new(ve.x + seg.tangent_end.x, ve.y + seg.tangent_end.y),
+                camera,
+            );
+            let p3 = xf.local_to_screen(ve.pos(), camera);
+            let hovered = matches!(self.hover, Some(VectorHit::Segment { seg: hs, .. }) if hs == i);
+            segments.push(OverlayVectorSegment {
+                index: i,
+                p0,
+                c1,
+                c2,
+                p3,
+                hovered,
+            });
+
+            if self.selected_vertices.contains(&seg.start)
+                && seg.tangent_start.x.hypot(seg.tangent_start.y) > 1e-3
+            {
+                handles.push(OverlayVectorHandle {
+                    seg_index: i,
+                    is_start: true,
+                    anchor_pos: p0,
+                    handle_pos: c1,
+                    hovered: self.hover
+                        == Some(VectorHit::Handle {
+                            seg: i,
+                            is_start: true,
+                        }),
+                });
+            }
+            if self.selected_vertices.contains(&seg.end)
+                && seg.tangent_end.x.hypot(seg.tangent_end.y) > 1e-3
+            {
+                handles.push(OverlayVectorHandle {
+                    seg_index: i,
+                    is_start: false,
+                    anchor_pos: p3,
+                    handle_pos: c2,
+                    hovered: self.hover
+                        == Some(VectorHit::Handle {
+                            seg: i,
+                            is_start: false,
+                        }),
+                });
+            }
+        }
+
+        let pen_preview = if self.tool == VectorEditTool::Pen {
+            if let (Some(av), Some(ptr)) = (self.active_pen_vertex, pointer_screen) {
+                net.vertices.get(av).map(|v| OverlayPenPreview {
+                    from: xf.local_to_screen(v.pos(), camera),
+                    to: ptr,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        OverlayVectorEdit {
+            node_id: self.node_id,
+            tool: self.tool,
+            vertices,
+            segments,
+            handles,
+            pen_preview,
+            selected_vertices: self.selected_vertices.clone(),
+        }
+    }
+}
+
+fn eval_cubic(p0: Vec2, c1: Vec2, c2: Vec2, p3: Vec2, t: f32) -> Vec2 {
+    let u = 1.0 - t;
+    let uu = u * u;
+    let tt = t * t;
+    let uuu = uu * u;
+    let ttt = tt * t;
+    Vec2::new(
+        uuu * p0.x + 3.0 * uu * t * c1.x + 3.0 * u * tt * c2.x + ttt * p3.x,
+        uuu * p0.y + 3.0 * uu * t * c1.y + 3.0 * u * tt * c2.y + ttt * p3.y,
+    )
+}

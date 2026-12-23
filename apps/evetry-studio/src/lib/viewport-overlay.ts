@@ -29,6 +29,7 @@ export const CURSOR_MAP: Record<string, string> = {
   resize_ne_sw: "nesw-resize",
   resize_ns: "ns-resize",
   resize_ew: "ew-resize",
+  crosshair: "crosshair",
 };
 
 function snapHalfPx(v: number): number {
@@ -307,5 +308,83 @@ export function drawOverlayCanvas(
       ctx.stroke();
     }
     ctx.restore();
+  }
+
+  // 8. Vector Edit Mode overlay (segments, Bezier tangent handles, anchor vertices, Pen preview)
+  const ve = overlay.vector_edit;
+  if (ve) {
+    // 8a. Segments
+    for (const seg of ve.segments) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(seg.p0.x, seg.p0.y);
+      ctx.bezierCurveTo(seg.c1.x, seg.c1.y, seg.c2.x, seg.c2.y, seg.p3.x, seg.p3.y);
+      // Dark halo for contrast on bright shapes
+      ctx.strokeStyle = "rgba(9,9,11,0.75)";
+      ctx.lineWidth = seg.hovered ? 4.5 : 3;
+      ctx.stroke();
+      ctx.strokeStyle = seg.hovered ? "#ffffff" : "rgba(244,244,245,0.9)";
+      ctx.lineWidth = seg.hovered ? 2.2 : 1.35;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 8b. Pen rubber-band preview
+    if (ve.pen_preview) {
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = "rgba(250,250,250,0.85)";
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      ctx.moveTo(ve.pen_preview.from.x, ve.pen_preview.from.y);
+      ctx.lineTo(ve.pen_preview.to.x, ve.pen_preview.to.y);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 8c. Bezier tangent handle stems & diamond grips
+    for (const h of ve.handles) {
+      ctx.save();
+      ctx.strokeStyle = "rgba(212,212,216,0.75)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(h.anchor_pos.x, h.anchor_pos.y);
+      ctx.lineTo(h.handle_pos.x, h.handle_pos.y);
+      ctx.stroke();
+
+      const r = h.hovered ? 4.5 : 3.6;
+      ctx.translate(h.handle_pos.x, h.handle_pos.y);
+      ctx.rotate(Math.PI / 4);
+      ctx.fillStyle = h.hovered ? "#ffffff" : "#18181b";
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 1.35;
+      ctx.fillRect(-r, -r, r * 2, r * 2);
+      ctx.strokeRect(-r, -r, r * 2, r * 2);
+      ctx.restore();
+    }
+
+    // 8d. Anchor vertices
+    for (const v of ve.vertices) {
+      ctx.save();
+      const radius = v.hovered ? 5.5 : v.selected ? 5 : 4.2;
+      ctx.shadowColor = "rgba(0,0,0,0.5)";
+      ctx.shadowBlur = 3;
+      ctx.beginPath();
+      ctx.arc(v.screen_pos.x, v.screen_pos.y, radius, 0, Math.PI * 2);
+      if (v.selected) {
+        ctx.fillStyle = "#18181b";
+        ctx.fill();
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = "#ffffff";
+        ctx.fill();
+        ctx.strokeStyle = "#18181b";
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
   }
 }

@@ -280,13 +280,18 @@ impl StudioCore {
     /// Menangani input viewport (pointer, zoom, pan, seek, tick) termasuk pencatatan undo drag.
     /// Mengembalikan `(events, is_explicit_seek)`.
     pub fn handle_input(&mut self, input: ViewportInput) -> (Vec<ViewportEvent>, bool) {
-        let is_pointer_down = matches!(input, ViewportInput::PointerDown { .. });
+        let captures_before = matches!(
+            input,
+            ViewportInput::PointerDown { .. }
+                | ViewportInput::DeleteSelectedVertices
+                | ViewportInput::SetSelectedVertexRadius { .. }
+        );
         let is_pointer_up = matches!(input, ViewportInput::PointerUp { .. });
         let is_explicit_seek = matches!(
             input,
             ViewportInput::Seek { .. } | ViewportInput::SyncAudioClock { .. }
         );
-        if is_pointer_down {
+        if captures_before {
             self.pre_drag_scene = Some((
                 self.session.scene.clone(),
                 self.session.gizmo.selected.clone(),
@@ -294,9 +299,13 @@ impl StudioCore {
         }
 
         let events = self.session.apply_input(input);
-        let committed = events
-            .iter()
-            .any(|e| matches!(e, ViewportEvent::TransformCommitted { .. }));
+        let committed = events.iter().any(|e| {
+            matches!(
+                e,
+                ViewportEvent::TransformCommitted { .. }
+                    | ViewportEvent::VectorNetworkCommitted { .. }
+            )
+        });
         if committed {
             if let Some(before) = self.pre_drag_scene.take() {
                 self.push_undo_state(before);

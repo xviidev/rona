@@ -37,6 +37,7 @@ pub enum CursorHint {
     ResizeNwSe,
     ResizeNeSw,
     Rotate,
+    Crosshair,
 }
 
 impl GizmoHandleKind {
@@ -251,6 +252,8 @@ pub struct OverlayFrame {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hud: Option<GizmoHud>,
     pub marquee_rect: Option<Rect2D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector_edit: Option<crate::vector_edit::OverlayVectorEdit>,
     pub cursor: CursorHint,
 }
 
@@ -1653,6 +1656,7 @@ impl GizmoController {
             path_guides,
             hud,
             marquee_rect,
+            vector_edit: None,
             cursor,
         }
     }

@@ -1371,6 +1371,12 @@ export default function App() {
                     )
                   }
                   onExitCurveMode={() => setCurveMode(false)}
+                  onEnterVectorEdit={(nodeId) =>
+                    void handleInput({ type: "enter_vector_edit", node_id: nodeId })
+                  }
+                  onSetSelectedVertexRadius={(radius) =>
+                    void handleInput({ type: "set_selected_vertex_radius", radius })
+                  }
                   onSetTiming={(id, start, duration) =>
                     void runAction("Timing updated", () =>
                       ronaBridge.setNodeTiming(id, start, duration)

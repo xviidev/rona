@@ -2,7 +2,17 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { isEditableEvent } from "@/lib/editable-target";
 import { ronaBridge } from "@/lib/rona-bridge";
 import { mountWebGpuRonaEngine } from "@/lib/wasm-engine-loader";
-import type { KeymapConfig, Modifiers, OverlayFrame, StudioState, ViewportInput } from "@/lib/rona-types";
+import { HugeiconsIcon } from "@hugeicons/react";
+import {
+  BendToolIcon,
+  Cancel01Icon,
+  Cursor01Icon,
+  EraserIcon,
+  PenTool01Icon,
+  Scissor01Icon,
+} from "@hugeicons/core-free-icons";
+import { Button, IconButton } from "@/components/ui/button";
+import type { KeymapConfig, Modifiers, OverlayFrame, StudioState, VectorEditTool, ViewportInput } from "@/lib/rona-types";
 import { CURSOR_MAP, drawOverlayCanvas } from "@/lib/viewport-overlay";
 
 // Host-side keybinding map: user/settings dapat mengubah ini tanpa menyentuh Rust.
@@ -468,6 +478,47 @@ export function ViewportStage({ state, nativeGpu = false, editorMode = "forma", 
           selectTool("hand");
           return;
         }
+        const veActive = Boolean(stateRef.current?.overlay?.vector_edit);
+        if (veActive) {
+          const k = ev.key.toLowerCase();
+          if (k === "v") {
+            enqueueRef.current({ type: "set_vector_tool", tool: "move" });
+            return;
+          }
+          if (k === "p") {
+            enqueueRef.current({ type: "set_vector_tool", tool: "pen" });
+            return;
+          }
+          if (k === "b") {
+            enqueueRef.current({ type: "set_vector_tool", tool: "bend" });
+            return;
+          }
+          if (k === "c") {
+            enqueueRef.current({ type: "set_vector_tool", tool: "cut" });
+            return;
+          }
+          if (k === "e") {
+            enqueueRef.current({ type: "set_vector_tool", tool: "erase" });
+            return;
+          }
+          if (ev.key === "Delete" || ev.key === "Backspace") {
+            ev.preventDefault();
+            ev.stopPropagation();
+            enqueueRef.current({ type: "delete_selected_vertices" });
+            return;
+          }
+          if (ev.key === "Escape" || ev.key === "Enter") {
+            if (isDraggingRef.current) {
+              isDraggingRef.current = false;
+              activePointerIdRef.current = null;
+              enqueueRef.current({ type: "cancel_drag" });
+              return;
+            }
+            ev.preventDefault();
+            enqueueRef.current({ type: "exit_vector_edit" });
+            return;
+          }
+        }
         if (ev.key === "k" || ev.key === "K") {
           selectTool("scale");
           return;
@@ -661,8 +712,50 @@ export function ViewportStage({ state, nativeGpu = false, editorMode = "forma", 
         className="mono pointer-events-none absolute left-0 top-0 rounded-md border border-white/25 bg-zinc-900/90 px-2 py-0.5 text-[11px] font-medium text-zinc-100 shadow-md backdrop-blur-sm data-[snapped=1]:border-zinc-200 data-[snapped=1]:bg-zinc-100 data-[snapped=1]:text-zinc-950"
       />
 
+      {/* Floating Vector Edit Toolbar (Figma-style monochrome pill) */}
+      {!isPlaying && overlay?.vector_edit && (
+        <div
+          onPointerDown={(ev) => ev.stopPropagation()}
+          className="absolute bottom-4 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1 rounded-xl border border-[#2a2a33] bg-[#141417]/95 p-1 shadow-xl backdrop-blur"
+        >
+          {(
+            [
+              ["move", "Move", "V", Cursor01Icon],
+              ["pen", "Pen", "P", PenTool01Icon],
+              ["bend", "Bend", "B", BendToolIcon],
+              ["cut", "Cut", "C", Scissor01Icon],
+              ["erase", "Erase", "E", EraserIcon],
+            ] as const satisfies readonly (readonly [VectorEditTool, string, string, typeof Cursor01Icon])[]
+          ).map(([toolId, label, shortcut, icon]) => {
+            const active = overlay.vector_edit?.tool === toolId;
+            return (
+              <Button
+                key={toolId}
+                variant={active ? "primary" : "ghost"}
+                size="sm"
+                title={`${label} (${shortcut})`}
+                onClick={() => enqueueInput({ type: "set_vector_tool", tool: toolId })}
+                className="h-7 gap-1.5 px-2.5 text-[11px]"
+              >
+                <HugeiconsIcon icon={icon} size={13} strokeWidth={1.8} />
+                <span>{label}</span>
+              </Button>
+            );
+          })}
+          <div className="mx-0.5 h-4 w-px bg-[#2a2a33]" />
+          <IconButton
+            size="sm"
+            title="Done (Esc)"
+            onClick={() => enqueueInput({ type: "exit_vector_edit" })}
+            className="h-7 w-7 text-[#a1a1aa] hover:text-[#fafafa]"
+          >
+            <HugeiconsIcon icon={Cancel01Icon} size={13} strokeWidth={1.9} />
+          </IconButton>
+        </div>
+      )}
+
       {/* Viewport Status & Tool Pill: di mode Reel diletakkan di atas agar tidak bertumpuk dengan tombol Play bawah */}
-      {!isPlaying && (
+      {!isPlaying && !overlay?.vector_edit && (
       <div
         onPointerDown={(ev) => ev.stopPropagation()}
         className={`mono absolute left-1/2 z-20 flex max-w-[calc(100%-24px)] -translate-x-1/2 items-center gap-2 rounded-full border border-[#202026] bg-[#141417]/90 px-3 py-1 text-[11px] text-[#8a8a93] backdrop-blur ${editorMode === "reel" ? "top-3" : "bottom-4"}`}

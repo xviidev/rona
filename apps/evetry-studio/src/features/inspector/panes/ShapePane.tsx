@@ -33,9 +33,11 @@ export interface ShapePaneProps {
   layer: LayerSummary;
   state: StudioState | null;
   onPatchNode: (nodeId: string, patch: Record<string, unknown>) => void;
+  onEnterVectorEdit?: (nodeId: string) => void;
+  onSetSelectedVertexRadius?: (radius: number) => void;
 }
 
-export function ShapePane({ activeTab, layer, state, onPatchNode }: ShapePaneProps) {
+export function ShapePane({ activeTab, layer, state, onPatchNode, onEnterVectorEdit, onSetSelectedVertexRadius }: ShapePaneProps) {
   const [perCorner, setPerCorner] = useState<boolean>(() => {
     const r = layer.corner_radii;
     if (r && r.length === 4) {
@@ -476,15 +478,28 @@ export function ShapePane({ activeTab, layer, state, onPatchNode }: ShapePanePro
     if (!isPath) {
       return (
         <PanelGroup title="Path">
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={() => onPatchNode(layer.id, { shape_kind: "path" })}
-            className="h-[30px] w-full justify-center gap-1.5"
-          >
-            <HugeiconsIcon icon={BendToolIcon} size={13} strokeWidth={1.8} />
-            <span>Convert to Path</span>
-          </Button>
+          <div className="space-y-1.5">
+            {onEnterVectorEdit && (
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => onEnterVectorEdit(layer.id)}
+                className="h-[30px] w-full justify-center gap-1.5"
+              >
+                <HugeiconsIcon icon={BendToolIcon} size={13} strokeWidth={1.8} />
+                <span>Edit Path</span>
+              </Button>
+            )}
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => onPatchNode(layer.id, { shape_kind: "path" })}
+              className="h-[30px] w-full justify-center gap-1.5"
+            >
+              <HugeiconsIcon icon={BendToolIcon} size={13} strokeWidth={1.8} />
+              <span>Convert to Path</span>
+            </Button>
+          </div>
         </PanelGroup>
       );
     }
@@ -498,6 +513,36 @@ export function ShapePane({ activeTab, layer, state, onPatchNode }: ShapePanePro
     return (
       <div className="space-y-3">
         <PanelGroup title="Path">
+          {onEnterVectorEdit && (
+            <Button
+              variant={state?.overlay?.vector_edit?.node_id === layer.id ? "primary" : "secondary"}
+              size="sm"
+              onClick={() => onEnterVectorEdit(layer.id)}
+              className="h-[30px] w-full justify-center gap-1.5"
+            >
+              <HugeiconsIcon icon={BendToolIcon} size={13} strokeWidth={1.8} />
+              <span>
+                {state?.overlay?.vector_edit?.node_id === layer.id ? "Editing Path" : "Edit Path"}
+              </span>
+            </Button>
+          )}
+          {state?.overlay?.vector_edit?.node_id === layer.id &&
+            state.overlay.vector_edit.selected_vertices.length > 0 &&
+            onSetSelectedVertexRadius && (
+              <SliderWithBadge
+                label="Vertex Radius"
+                value={Math.round(
+                  state.overlay.vector_edit.vertices.find(
+                    (v) => v.index === state.overlay.vector_edit?.selected_vertices[0]
+                  )?.corner_radius ?? 0
+                )}
+                min={0}
+                max={200}
+                step={1}
+                unit="px"
+                onChange={(r) => onSetSelectedVertexRadius(r)}
+              />
+            )}
           <div className="space-y-1">
             <span className="text-[11px] text-[#8a8a93]">SVG d</span>
             <Input
