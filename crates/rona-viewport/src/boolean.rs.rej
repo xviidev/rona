@@ -1,0 +1,86 @@
+diff a/crates/rona-viewport/src/boolean.rs b/crates/rona-viewport/src/boolean.rs	(rejected hunks)
+@@ -54,6 +54,23 @@ pub fn bezpath_to_vector_network(path: &vello::kurbo::BezPath) -> VectorNetwork
+         let dy = a.y - b.y;
+         dx * dx + dy * dy
+     };
++    let close_if_coincident = |net: &mut VectorNetwork,
++                               cur: &mut Option<(usize, Vec2)>,
++                               subpath_start: Option<(usize, Vec2)>| {
++        if let (Some((from_idx, p0v)), Some((start_idx, start_pt))) = (*cur, subpath_start) {
++            if from_idx != start_idx && dist_sq(p0v, start_pt) <= EPS_SQ {
++                if let Some(last_seg) = net.segments.last_mut() {
++                    if last_seg.end == from_idx {
++                        last_seg.end = start_idx;
++                        if from_idx + 1 == net.vertices.len() {
++                            net.vertices.pop();
++                        }
++                    }
++                }
++                *cur = Some((start_idx, start_pt));
++            }
++        }
++    };
+ 
+     let mut net = VectorNetwork::new();
+     let mut subpath_start: Option<(usize, Vec2)> = None;
+@@ -62,6 +79,7 @@ pub fn bezpath_to_vector_network(path: &vello::kurbo::BezPath) -> VectorNetwork
+     for el in path.elements() {
+         match *el {
+             PathEl::MoveTo(p) => {
++                close_if_coincident(&mut net, &mut cur, subpath_start);
+                 let pt = Vec2::new(p.x as f32, p.y as f32);
+                 let idx = net.add_vertex(pt.x, pt.y, 0.0);
+                 subpath_start = Some((idx, pt));
+@@ -141,20 +159,16 @@ pub fn bezpath_to_vector_network(path: &vello::kurbo::BezPath) -> VectorNetwork
+                     if from_idx != start_idx {
+                         if dist_sq(p0v, start_pt) > EPS_SQ {
+                             net.add_segment(from_idx, start_idx, Vec2::ZERO, Vec2::ZERO);
+-                        } else if let Some(last_seg) = net.segments.last_mut() {
+-                            if last_seg.end == from_idx {
+-                                last_seg.end = start_idx;
+-                                if from_idx + 1 == net.vertices.len() {
+-                                    net.vertices.pop();
+-                                }
+-                            }
++                            cur = Some((start_idx, start_pt));
++                        } else {
++                            close_if_coincident(&mut net, &mut cur, subpath_start);
+                         }
+                     }
+-                    cur = Some((start_idx, start_pt));
+                 }
+             }
+         }
+     }
++    close_if_coincident(&mut net, &mut cur, subpath_start);
+     net
+ }
+ 
+@@ -1493,7 +1507,26 @@ mod tests {
+         assert_eq!(u.len(), 1, "Unite of warped rect + ellipse must produce 1 result");
+         let bb = u[0].tight_bounding_box().unwrap();
+         assert!(bb[1] < 95.0, "Warped top edge must remain deformed after Unite (min_y={})", bb[1]);
+-        let s = run_boolean(&[wn, en], BooleanOp::Subtract);
++        let s = run_boolean(&[wn.clone(), en.clone()], BooleanOp::Subtract);
+         assert_eq!(s.len(), 1, "Subtract on warped rect must produce 1 result");
++        let d = run_boolean(&[wn, en], BooleanOp::Divide);
++        assert!(d.len() >= 3, "Divide of overlapping warped rect + ellipse must produce >= 3 pieces (got {})", d.len());
++
++        // 3. Normal Ellipse without explicit ClosePath must close to 4 verts & divide rect into 3 pieces
++        let mut scene3 = Scene::new("EllipseCloseTest", 1080, 1080, 30);
++        let mut nr = Node::new("Rect", Content::Shape(ShapeGeometry::Rect));
++        nr.frame = Frame::rect(100.0, 100.0, 200.0, 150.0);
++        let nrid = nr.id;
++        let mut ne = Node::new("Ellipse", Content::Shape(ShapeGeometry::Ellipse));
++        ne.frame = Frame::rect(200.0, 120.0, 180.0, 180.0);
++        let neid = ne.id;
++        scene3.root.children.push(nr);
++        scene3.root.children.push(ne);
++        let plan3 = evaluate_scene(&scene3, 0.0, &rona_core::EvalContext::default());
++        let nrn = render_item_to_world_network(plan3.items.iter().find(|i| i.node_id == nrid).unwrap()).unwrap();
++        let nen = render_item_to_world_network(plan3.items.iter().find(|i| i.node_id == neid).unwrap()).unwrap();
++        assert_eq!(nen.vertices.len(), 4, "Ellipse must close coincident start/end vertices into 4 verts");
++        assert!(vector_network_to_curve_shape(&nen).is_some(), "Closed ellipse must convert to curve shape");
++        assert_eq!(run_boolean(&[nrn, nen], BooleanOp::Divide).len(), 3, "Divide of overlapping rect + ellipse must produce 3 pieces");
+     }
+ }

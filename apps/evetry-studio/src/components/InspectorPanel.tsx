@@ -43,7 +43,6 @@ import {
   SliderWithBadge,
   UnitNumberInput,
 } from "@/components/ui/inspector-controls";
-import { EASING_PRESETS } from "@/components/TimelineDock";
 import { Button, IconButton, PillToggle, SubtleButton } from "@/components/ui/button";
 import { Tooltip } from "@/components/ui/tooltip";
 import { RonaCheckbox } from "@/components/ui/checkbox";
@@ -97,18 +96,6 @@ interface InspectorPanelProps {
   onBooleanOp?: (op: BooleanOp) => void;
   onStartShapeBuilder?: () => void;
 }
-
-const ANIM_PRESETS = [
-  { id: "none", label: "None" },
-  { id: "pop_in", label: "Pop In" },
-  { id: "fade_in", label: "Fade In" },
-  { id: "fade_out", label: "Fade Out" },
-  { id: "slide_up", label: "Slide Up" },
-  { id: "slide_down", label: "Slide Down" },
-  { id: "slide_left", label: "Slide Left" },
-  { id: "slide_right", label: "Slide Right" },
-];
-
 
 const DOM_SCRIPT_SNIPPETS = [
   {
@@ -166,11 +153,9 @@ export function InspectorPanel({
   const [drawerOpen, setDrawerOpen] = useState<boolean>(true);
   const lastLayerIdRef = useRef<string | undefined>(undefined);
   const [transitionCurveOpen, setTransitionCurveOpen] = useState<boolean>(false);
-  const [animPhase, setAnimPhase] = useState<"in" | "loop" | "out">("in");
   const [newInputKey, setNewInputKey] = useState("");
   const [newInputLabel, setNewInputLabel] = useState("");
   const [newInputKind, setNewInputKind] = useState("text");
-  const [hoveredAnimId, setHoveredAnimId] = useState<string | null>(null);
 
   useEffect(() => {
     setDraft({});
@@ -263,13 +248,6 @@ export function InspectorPanel({
   const curTime = state?.clock.time ?? 0;
   const absStart = selectedInfo?.absStart ?? 0;
   const localT = Math.max(0, curTime - absStart);
-  const kfs = layer?.keyframes ?? [];
-  const hasKfHere = kfs.some((kf) => Math.abs(kf.time - localT) <= 0.05);
-  const activeKf =
-    kfs.find((kf) => Math.abs(kf.time - localT) <= 0.05) ??
-    [...kfs].reverse().find((kf) => kf.time <= localT + 0.05) ??
-    kfs[0] ??
-    null;
 
   // Fallback: cari transisi aktif di playhead (persis egui Rule 3 di active_curve_target)
   const playheadTransitionLayer = (() => {
