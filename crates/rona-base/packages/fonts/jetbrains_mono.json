@@ -1,0 +1,16 @@
+{
+  "id": "base:font/jetbrains_mono",
+  "family": "JetBrains Mono",
+  "label": "JetBrains Mono",
+  "category": "Mono",
+  "description": "Monospace presisi untuk timecode, label teknis, dan kode.",
+  "weights": [
+    400,
+    500,
+    600,
+    700
+  ],
+  "italic": false,
+  "files": [],
+  "fallback": "ui-monospace, monospace"
+}

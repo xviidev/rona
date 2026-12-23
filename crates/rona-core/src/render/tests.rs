@@ -417,3 +417,141 @@ fn clip_content_propagates_parent_mask_to_children_and_nested_grandchildren() {
         ResolvedContent::Shape(ResolvedShapeGeometry::Ellipse)
     );
 }
+
+#[test]
+fn view_box_and_composition_precomp_evaluate_cleanly() {
+    let mut sub = Scene::new("Logo Precomp", 200, 42, 30);
+    sub.root.timing.duration = Some(2.0);
+    let icon = Node::new(
+        "Icon",
+        Content::Shape(ShapeGeometry::Path {
+            d: Bindable::Static("M 0 0 L 42 0 L 42 42 L 0 42 Z".to_string()),
+            view_box: Some([0.0, 0.0, 42.0, 42.0]),
+            trim_start: 0.0,
+            trim_end: 1.0,
+            trim_offset: 0.0,
+            fill_rule: FillRule::NonZero,
+        }),
+    )
+    .with_frame(Frame::rect(0.0, 0.0, 42.0, 42.0))
+    .with_timing(0.0, Some(2.0));
+    sub.root.children.push(icon);
+
+    let mut main = Scene::new("Main", 1920, 1080, 30);
+    main.root.timing.duration = Some(10.0);
+    let comp = Node::new(
+        "Logo Evetry",
+        Content::Composition {
+            element_id: Some("base:element/evetry_logo".into()),
+            scene: Some(Box::new(sub)),
+            in_point: 0.0,
+            speed: 1.0,
+            loop_media: true,
+            inputs: HashMap::new(),
+        },
+    )
+    .with_frame(Frame::rect(100.0, 100.0, 400.0, 84.0))
+    .with_timing(0.0, Some(10.0));
+    let comp_id = comp.id;
+    main.root.children.push(comp);
+
+    // Evaluasi pada t = 2.5s (melewati durasi 2.0s → loop ke 0.5s)
+    let plan = evaluate_scene(&main, 2.5, &EvalContext::default());
+    let visual: Vec<_> = plan
+        .items
+        .iter()
+        .filter(|it| !matches!(it.content, ResolvedContent::Empty))
+        .collect();
+    // Hanya 1 item visual Pre-Comp di main scene (anak internal tidak bocor ke tree utama)
+    assert_eq!(visual.len(), 1);
+    assert_eq!(visual[0].node_id, comp_id);
+    match &visual[0].content {
+        ResolvedContent::Composition {
+            element_id,
+            source_width,
+            source_height,
+            plan: sub_plan,
+        } => {
+            assert_eq!(element_id.as_deref(), Some("base:element/evetry_logo"));
+            assert_eq!((*source_width, *source_height), (200, 42));
+            let sub_visual: Vec<_> = sub_plan
+                .items
+                .iter()
+                .filter(|it| !matches!(it.content, ResolvedContent::Empty))
+                .collect();
+            assert_eq!(sub_visual.len(), 1);
+            assert!((sub_visual[0].local_time - 0.5).abs() < 1e-4);
+            match &sub_visual[0].content {
+                ResolvedContent::Shape(ResolvedShapeGeometry::Path { view_box, .. }) => {
+                    assert_eq!(*view_box, Some([0.0, 0.0, 42.0, 42.0]));
+                }
+                other => panic!("expected Path, got {other:?}"),
+            }
+        }
+        other => panic!("expected Composition, got {other:?}"),
+    }
+}
+
+#[test]
+fn clip_content_with_zero_width_hides_children_completely() {
+    let mut scene = Scene::new("ClipZero", 200, 42, 30);
+    scene.root.timing.duration = Some(4.0);
+    let mut clip = Node::new("Wordmark Clip", Content::Empty)
+        .with_frame(Frame::rect(56.0, 0.0, 0.0, 42.0))
+        .with_timing(0.0, Some(4.0));
+    clip.style.clip_content = true;
+    let wm = Node::new("Wordmark", Content::Shape(ShapeGeometry::Rect))
+        .with_frame(Frame::rect(0.0, 9.0, 144.0, 24.0))
+        .with_timing(0.0, Some(4.0));
+    let wm_id = wm.id;
+    clip.children.push(wm);
+    scene.root.children.push(clip);
+
+    let plan = evaluate_scene(&scene, 0.0, &EvalContext::default());
+    assert!(
+        plan.items.iter().all(|it| it.node_id != wm_id),
+        "Wordmark inside 0-width clip_content container must not be emitted"
+    );
+}
+
+#[test]
+fn composition_propagates_internal_audio_to_main_plan() {
+    let mut sub = Scene::new("Audio Precomp", 200, 42, 30);
+    sub.root.timing.duration = Some(2.0);
+    let sfx = Node::new(
+        "Whoosh",
+        Content::Audio {
+            asset_id: None,
+            src: Bindable::Static("whoosh.wav".to_string()),
+            in_point: 0.0,
+            speed: 1.0,
+            loop_media: false,
+        },
+    )
+    .with_timing(0.0, Some(2.0));
+    sub.root.children.push(sfx);
+
+    let mut main = Scene::new("Main", 1920, 1080, 30);
+    main.root.timing.duration = Some(5.0);
+    let mut comp = Node::new(
+        "Intro Precomp",
+        Content::Composition {
+            element_id: None,
+            scene: Some(Box::new(sub)),
+            in_point: 0.0,
+            speed: 1.5,
+            loop_media: true,
+            inputs: HashMap::new(),
+        },
+    )
+    .with_frame(Frame::rect(0.0, 0.0, 400.0, 84.0))
+    .with_timing(0.0, Some(5.0));
+    comp.audio.volume = 0.5;
+    main.root.children.push(comp);
+
+    let plan = evaluate_scene(&main, 1.0, &EvalContext::default());
+    assert_eq!(plan.audio_items.len(), 1);
+    assert_eq!(plan.audio_items[0].src, "whoosh.wav");
+    assert!((plan.audio_items[0].volume - 0.5).abs() < 1e-4);
+    assert!((plan.audio_items[0].speed - 1.5).abs() < 1e-4);
+}

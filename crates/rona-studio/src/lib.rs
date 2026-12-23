@@ -60,6 +60,7 @@ pub struct StudioCore {
     pub pre_drag_scene: Option<(Scene, Vec<Uuid>)>,
     pub bg_hex: String,
     pub next_item_counter: usize,
+    pub proxy_quality: String,
 }
 
 impl StudioCore {
@@ -87,6 +88,7 @@ impl StudioCore {
             pre_drag_scene: None,
             bg_hex: bg_hex.to_string(),
             next_item_counter: 1,
+            proxy_quality: "off".to_string(),
         }
     }
 
@@ -424,6 +426,41 @@ impl StudioCore {
             })
             .collect();
 
+        let text_presets: Vec<Value> = self
+            .catalog
+            .list_text_presets()
+            .into_iter()
+            .filter_map(|t| serde_json::to_value(t).ok())
+            .collect();
+
+        let subtitle_presets: Vec<Value> = self
+            .catalog
+            .list_subtitle_presets()
+            .into_iter()
+            .filter_map(|s| serde_json::to_value(s).ok())
+            .collect();
+
+        let palettes: Vec<Value> = self
+            .catalog
+            .list_palettes()
+            .into_iter()
+            .filter_map(|pal| serde_json::to_value(pal).ok())
+            .collect();
+
+        let fonts: Vec<Value> = self
+            .catalog
+            .list_fonts()
+            .into_iter()
+            .filter_map(|f| serde_json::to_value(f).ok())
+            .collect();
+
+        let brands: Vec<Value> = self
+            .catalog
+            .list_brands()
+            .into_iter()
+            .filter_map(|b| serde_json::to_value(b).ok())
+            .collect();
+
         let media_count = meta.media.len();
 
         let all_tpls: Vec<Value> = self
@@ -460,6 +497,7 @@ impl StudioCore {
                 "bg_hex": self.bg_hex,
                 "root_script": self.session.scene.root.script,
                 "inputs": self.session.scene.inputs,
+                "proxy_quality": self.proxy_quality,
             },
             "clock": {
                 "time": self.session.clock.time,
@@ -497,6 +535,11 @@ impl StudioCore {
             "animations": animations,
             "shapes": shapes,
             "elements": elements,
+            "text_presets": text_presets,
+            "subtitle_presets": subtitle_presets,
+            "palettes": palettes,
+            "fonts": fonts,
+            "brands": brands,
         })
     }
 
@@ -1033,19 +1076,81 @@ impl StudioCore {
                     let dw = desc.width.max(1) as f32;
                     let dh = desc.height.max(1) as f32;
                     let target_w = (sw * 0.24).clamp(120.0, 420.0);
-                    let fit = target_w / dw;
+                    let target_h = (target_w * (dh / dw)).max(1.0);
                     let dur = desc.duration.or(scene_dur);
-                    let mut n = Node::new(format!("{label} {idx}").trim().to_string(), Content::Empty)
-                        .with_frame(Frame::rect(base_x, base_y, dw, dh))
-                        .with_timing(0.0, dur);
-                    n.transform.scale = rona_core::Vec2::new(fit, fit);
-                    if let Some(el_scene) = desc.scene.as_ref() {
-                        n.children = el_scene
-                            .root
-                            .children
-                            .iter()
-                            .map(clone_node_with_new_ids)
-                            .collect();
+                    Node::new(
+                        format!("{label} {idx}").trim().to_string(),
+                        Content::Composition {
+                            element_id: Some(desc.id.clone()),
+                            scene: desc.scene.clone().map(Box::new),
+                            in_point: 0.0,
+                            speed: 1.0,
+                            loop_media: desc.duration.is_some(),
+                            inputs: std::collections::HashMap::new(),
+                        },
+                    )
+                    .with_frame(Frame::rect(base_x, base_y, target_w, target_h))
+                    .with_timing(0.0, dur)
+                }
+                other if self.catalog.get_text_preset(other).is_some() => {
+                    let desc = self.catalog.get_text_preset(other).unwrap().clone();
+                    let sample = if desc.sample_text.trim().is_empty() {
+                        format!("Teks {idx}")
+                    } else {
+                        desc.sample_text.clone()
+                    };
+                    let mut doc = TextDoc::plain(sample);
+                    doc.font_family = desc.font_family.clone();
+                    doc.font_size = desc.font_size;
+                    doc.font_weight = desc.font_weight;
+                    doc.italic = desc.italic;
+                    doc.letter_spacing = desc.letter_spacing;
+                    doc.line_height = desc.line_height;
+                    doc.align = TextAlign::Center;
+                    doc.vertical_align = VerticalAlign::Middle;
+                    if desc.uppercase {
+                        doc.text_transform = TextTransform::Uppercase;
+                    }
+                    if let Some(bg_hex) = desc.bg_hex.as_deref().filter(|s| !s.trim().is_empty()) {
+                        doc.background = Some(rona_core::TextBackground {
+                            paint: Bindable::Static(Paint::solid(bg_hex)),
+                            padding: rona_core::Vec2::new(desc.bg_padding_x, desc.bg_padding_y),
+                            corner_radius: desc.bg_radius,
+                            mode: rona_core::TextBackgroundMode::default(),
+                        });
+                    }
+                    let label = name.unwrap_or(&desc.label);
+                    let mut n = Node::new(label, Content::Text(doc))
+                        .with_frame(Frame::at(base_x, base_y))
+                        .with_timing(0.0, scene_dur);
+                    if !desc.fill_hex.is_empty() {
+                        n.style.fills = vec![Bindable::Static(Paint::solid(desc.fill_hex.as_str()))];
+                    }
+                    if let Some(stroke_hex) = desc.stroke_hex.as_deref().filter(|s| !s.trim().is_empty()) {
+                        if desc.stroke_width > 0.0 {
+                            n.style.strokes = vec![StrokeSpec {
+                                paint: Bindable::Static(Paint::solid(stroke_hex)),
+                                width: desc.stroke_width,
+                                ..StrokeSpec::default()
+                            }];
+                        }
+                    }
+                    if let Some(shadow_hex) = desc.shadow_hex.as_deref().filter(|s| !s.trim().is_empty()) {
+                        n.style.shadows = vec![rona_core::ShadowSpec {
+                            inset: false,
+                            color: Bindable::Static(Color::hex(shadow_hex)),
+                            offset: rona_core::Vec2::new(desc.shadow_offset_x, desc.shadow_offset_y),
+                            blur: desc.shadow_blur,
+                            spread: 0.0,
+                        }];
+                    }
+                    if let Some(anim_in) = desc.anim_in.as_deref().filter(|s| !s.trim().is_empty()) {
+                        if let Some(anim_desc) = self.catalog.get_animation(anim_in) {
+                            for (prop_path, track) in &anim_desc.animation.tracks {
+                                n.anim.tracks.insert(prop_path.clone(), track.clone());
+                            }
+                            n.extras.insert("anim_in".to_string(), json!(anim_desc.id));
+                        }
                     }
                     n
                 }
@@ -1258,12 +1363,147 @@ impl StudioCore {
         }
         if let Some(radius) = obj.get("corner_radius").and_then(Value::as_f64) {
             let v = (radius as f32).max(0.0);
-            node.style.corners = CornerSpec::all(v);
+            node.style.corners.radius = [v; 4];
             upsert_if_keyframed(node, anim_prop::STYLE_CORNER_RADIUS, clamped_t, node_dur, v);
         }
-        if let Some(hex) = obj.get("fill_hex").and_then(Value::as_str) {
-            if !hex.trim().is_empty() {
-                node.style.fills = vec![Bindable::Static(Paint::solid(hex.trim()))];
+        if let Some(sm) = obj.get("corner_smoothing").and_then(Value::as_f64) {
+            node.style.corners.smoothing = (sm as f32).clamp(0.0, 1.0);
+        }
+        let has_fill_patch = obj.contains_key("fill_hex")
+            || obj.contains_key("fill_kind")
+            || obj.contains_key("fill_hex_2")
+            || obj.contains_key("fill_angle");
+        if has_fill_patch {
+            let cur_paint = node.style.fills.first().map(|f| f.fallback());
+            let cur_kind = match cur_paint {
+                Some(Paint::LinearGradient { .. }) => "linear",
+                Some(Paint::RadialGradient { .. }) => "radial",
+                Some(Paint::ConicGradient { .. }) => "conic",
+                _ => "solid",
+            };
+            let cur_c1 = cur_paint
+                .map(|p| p.primary_color().to_string())
+                .unwrap_or_else(|| "#FFFFFF".to_string());
+            let cur_c2 = match cur_paint {
+                Some(Paint::LinearGradient { stops, .. })
+                | Some(Paint::RadialGradient { stops, .. })
+                | Some(Paint::ConicGradient { stops, .. }) => stops
+                    .last()
+                    .map(|s| s.color.0.clone())
+                    .unwrap_or_else(|| "#6366F1".to_string()),
+                _ => "#6366F1".to_string(),
+            };
+            let cur_angle = match cur_paint {
+                Some(Paint::LinearGradient { start, end, .. }) => {
+                    (end.y - start.y).atan2(end.x - start.x).to_degrees()
+                }
+                Some(Paint::ConicGradient { start_angle_deg, .. }) => *start_angle_deg,
+                _ => 45.0,
+            };
+            let kind = obj.get("fill_kind").and_then(Value::as_str).unwrap_or(cur_kind);
+            let c1 = obj
+                .get("fill_hex")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or(cur_c1);
+            let c2 = obj
+                .get("fill_hex_2")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or(cur_c2);
+            let angle = obj
+                .get("fill_angle")
+                .and_then(Value::as_f64)
+                .map(|v| v as f32)
+                .unwrap_or(cur_angle);
+            let stops = vec![
+                rona_core::GradientStop { offset: 0.0, color: rona_core::Color::hex(c1.as_str()) },
+                rona_core::GradientStop { offset: 1.0, color: rona_core::Color::hex(c2.as_str()) },
+            ];
+            let paint = match kind {
+                "linear" => {
+                    let rad = angle.to_radians();
+                    let dx = rad.cos() * 0.5;
+                    let dy = rad.sin() * 0.5;
+                    Paint::LinearGradient {
+                        start: rona_core::Vec2::new(0.5 - dx, 0.5 - dy),
+                        end: rona_core::Vec2::new(0.5 + dx, 0.5 + dy),
+                        stops,
+                    }
+                }
+                "radial" => Paint::RadialGradient {
+                    center: rona_core::Vec2::new(0.5, 0.5),
+                    radius: 0.7,
+                    focal: None,
+                    stops,
+                },
+                "conic" => Paint::ConicGradient {
+                    center: rona_core::Vec2::new(0.5, 0.5),
+                    start_angle_deg: angle,
+                    stops,
+                },
+                _ => Paint::solid(c1.as_str()),
+            };
+            node.style.fills = vec![Bindable::Static(paint)];
+        }
+        // Auto Layout (Flex / Grid)
+        let has_layout_patch = obj.contains_key("layout_mode")
+            || obj.contains_key("layout_direction")
+            || obj.contains_key("layout_gap")
+            || obj.contains_key("layout_padding")
+            || obj.contains_key("layout_align")
+            || obj.contains_key("layout_justify")
+            || obj.contains_key("layout_grid_columns");
+        if has_layout_patch {
+            if let Some("none") = obj.get("layout_mode").and_then(Value::as_str) {
+                node.layout = None;
+            } else {
+                let mut lay = node.layout.clone().unwrap_or_default();
+                if let Some(m) = obj.get("layout_mode").and_then(Value::as_str) {
+                    lay.mode = match m {
+                        "grid" => rona_core::LayoutMode::Grid,
+                        _ => rona_core::LayoutMode::Flex,
+                    };
+                }
+                if let Some(d) = obj.get("layout_direction").and_then(Value::as_str) {
+                    lay.direction = match d {
+                        "column" => rona_core::LayoutDirection::Column,
+                        _ => rona_core::LayoutDirection::Row,
+                    };
+                }
+                if let Some(g) = obj.get("layout_gap").and_then(Value::as_f64) {
+                    lay.gap = rona_core::Vec2::splat((g as f32).max(0.0));
+                }
+                if let Some(pad) = obj.get("layout_padding").and_then(Value::as_f64) {
+                    let pv = (pad as f32).max(0.0);
+                    lay.padding = rona_core::Edges::all(pv);
+                }
+                if let Some(a) = obj.get("layout_align").and_then(Value::as_str) {
+                    lay.align = match a {
+                        "center" => rona_core::LayoutAlign::Center,
+                        "end" => rona_core::LayoutAlign::End,
+                        "stretch" => rona_core::LayoutAlign::Stretch,
+                        _ => rona_core::LayoutAlign::Start,
+                    };
+                }
+                if let Some(j) = obj.get("layout_justify").and_then(Value::as_str) {
+                    lay.justify = match j {
+                        "center" => rona_core::LayoutJustify::Center,
+                        "end" => rona_core::LayoutJustify::End,
+                        "space_between" => rona_core::LayoutJustify::SpaceBetween,
+                        "space_around" => rona_core::LayoutJustify::SpaceAround,
+                        "space_evenly" => rona_core::LayoutJustify::SpaceEvenly,
+                        _ => rona_core::LayoutJustify::Start,
+                    };
+                }
+                if let Some(cols) = obj.get("layout_grid_columns").and_then(Value::as_u64) {
+                    lay.columns = Some((cols as u32).clamp(1, 12));
+                }
+                node.layout = Some(lay);
             }
         }
         if let Some(bm) = obj.get("blend_mode").and_then(Value::as_str) {
@@ -1720,6 +1960,29 @@ impl StudioCore {
             }
             if let Some(lp) = obj.get("video_loop").and_then(Value::as_bool) {
                 *loop_media = lp;
+            }
+        }
+        if let Content::Composition {
+            ref mut in_point,
+            ref mut speed,
+            ref mut loop_media,
+            ref mut inputs,
+            ..
+        } = node.content
+        {
+            if let Some(ip) = obj.get("composition_in_point").and_then(Value::as_f64) {
+                *in_point = ip.max(0.0);
+            }
+            if let Some(sp) = obj.get("composition_speed").and_then(Value::as_f64) {
+                *speed = sp.clamp(0.1, 8.0);
+            }
+            if let Some(lp) = obj.get("composition_loop").and_then(Value::as_bool) {
+                *loop_media = lp;
+            }
+            if let Some(inp_map) = obj.get("composition_inputs").and_then(Value::as_object) {
+                for (k, v) in inp_map {
+                    inputs.insert(k.clone(), v.clone());
+                }
             }
         }
         if let Some(preset) = obj.get("anim_preset").and_then(Value::as_str) {
@@ -2223,7 +2486,8 @@ impl StudioCore {
             if let Some(ip) = in_point {
                 match &mut node.content {
                     Content::Video { in_point: ref mut cur, .. }
-                    | Content::Audio { in_point: ref mut cur, .. } => {
+                    | Content::Audio { in_point: ref mut cur, .. }
+                    | Content::Composition { in_point: ref mut cur, .. } => {
                         *cur = ip.max(0.0);
                     }
                     _ => {}
@@ -2518,6 +2782,13 @@ impl StudioCore {
         if let Some(rm_key) = obj.get("remove_input_key").and_then(Value::as_str) {
             self.session.scene.inputs.retain(|i| i.key != rm_key);
         }
+        if let Some(pq) = obj.get("proxy_quality").and_then(Value::as_str) {
+            let norm = match pq {
+                "half" | "quarter" | "off" => pq,
+                _ => "off",
+            };
+            self.proxy_quality = norm.to_string();
+        }
         self.session
             .camera
             .fit_scene(self.session.scene.width, self.session.scene.height, 32.0);
@@ -2558,6 +2829,9 @@ impl StudioCore {
             }
             Content::Audio { ref mut in_point, speed, .. } => {
                 *in_point += left_dur * (speed as f64).max(0.1);
+            }
+            Content::Composition { ref mut in_point, speed, .. } => {
+                *in_point += left_dur * speed.max(0.1);
             }
             _ => {}
         }
@@ -2784,15 +3058,32 @@ pub fn serialize_layer_summary(node: &Node, parent_dur: f64, eval_sizes: &std::c
         _ => eh,
     };
 
-    let fill_hex = node
+    let (fill_kind, fill_hex, fill_hex_2, fill_angle) = node
         .style
         .fills
         .first()
-        .and_then(|f| match f.fallback() {
-            Paint::Solid(c) => Some(c.0.clone()),
-            _ => None,
+        .map(|f| match f.fallback() {
+            Paint::Solid(c) => ("solid", c.0.clone(), "#6366F1".to_string(), 45.0_f32),
+            Paint::LinearGradient { start, end, stops } => (
+                "linear",
+                stops.first().map(|s| s.color.0.clone()).unwrap_or_else(|| "#FFFFFF".to_string()),
+                stops.last().map(|s| s.color.0.clone()).unwrap_or_else(|| "#6366F1".to_string()),
+                (end.y - start.y).atan2(end.x - start.x).to_degrees(),
+            ),
+            Paint::RadialGradient { stops, .. } => (
+                "radial",
+                stops.first().map(|s| s.color.0.clone()).unwrap_or_else(|| "#FFFFFF".to_string()),
+                stops.last().map(|s| s.color.0.clone()).unwrap_or_else(|| "#6366F1".to_string()),
+                0.0_f32,
+            ),
+            Paint::ConicGradient { start_angle_deg, stops, .. } => (
+                "conic",
+                stops.first().map(|s| s.color.0.clone()).unwrap_or_else(|| "#FFFFFF".to_string()),
+                stops.last().map(|s| s.color.0.clone()).unwrap_or_else(|| "#6366F1".to_string()),
+                *start_angle_deg,
+            ),
         })
-        .unwrap_or_else(|| "#FFFFFF".to_string());
+        .unwrap_or_else(|| ("solid", "#FFFFFF".to_string(), "#6366F1".to_string(), 45.0));
 
     let (kind, text, font_size, effect_id, effect_params) = match &node.content {
         Content::Shape(ShapeGeometry::Ellipse) => ("ellipse", None, None, None, Value::Null),
@@ -2827,6 +3118,7 @@ pub fn serialize_layer_summary(node: &Node, parent_dur: f64, eval_sizes: &std::c
         Content::Video { .. } => ("video", None, None, None, Value::Null),
         Content::Audio { .. } => ("audio", None, None, None, Value::Null),
         Content::Transition(_) => ("transition", None, None, None, Value::Null),
+        Content::Composition { .. } => ("composition", None, None, None, Value::Null),
     };
 
     let mut val = json!({
@@ -2852,7 +3144,38 @@ pub fn serialize_layer_summary(node: &Node, parent_dur: f64, eval_sizes: &std::c
         "blend_mode": blend_mode_to_str(node.style.blend_mode),
         "clip_content": node.style.clip_content,
         "corner_radius": node.style.corners.radius[0],
+        "corner_smoothing": node.style.corners.smoothing,
+        "fill_kind": fill_kind,
         "fill_hex": fill_hex,
+        "fill_hex_2": fill_hex_2,
+        "fill_angle": fill_angle,
+        "layout": node.layout.as_ref().map(|l| json!({
+            "mode": match l.mode {
+                rona_core::LayoutMode::Flex => "flex",
+                rona_core::LayoutMode::Grid => "grid",
+            },
+            "direction": match l.direction {
+                rona_core::LayoutDirection::Row => "row",
+                rona_core::LayoutDirection::Column => "column",
+            },
+            "gap": l.gap.x,
+            "padding": l.padding.top,
+            "align": match l.align {
+                rona_core::LayoutAlign::Start => "start",
+                rona_core::LayoutAlign::Center => "center",
+                rona_core::LayoutAlign::End => "end",
+                rona_core::LayoutAlign::Stretch => "stretch",
+            },
+            "justify": match l.justify {
+                rona_core::LayoutJustify::Start => "start",
+                rona_core::LayoutJustify::Center => "center",
+                rona_core::LayoutJustify::End => "end",
+                rona_core::LayoutJustify::SpaceBetween => "space_between",
+                rona_core::LayoutJustify::SpaceAround => "space_around",
+                rona_core::LayoutJustify::SpaceEvenly => "space_evenly",
+            },
+            "grid_columns": l.columns.unwrap_or(2),
+        })),
         "stroke_width": node.style.strokes.first().map(|s| s.width).unwrap_or(0.0),
         "stroke_hex": node.style.strokes.first().and_then(|s| match s.paint.fallback() {
             Paint::Solid(c) => Some(c.0.clone()),
@@ -2905,16 +3228,29 @@ pub fn serialize_layer_summary(node: &Node, parent_dur: f64, eval_sizes: &std::c
             _ => None,
         },
         "in_point": match &node.content {
-            Content::Video { in_point, .. } | Content::Audio { in_point, .. } => Some(*in_point),
+            Content::Video { in_point, .. }
+            | Content::Audio { in_point, .. }
+            | Content::Composition { in_point, .. } => Some(*in_point),
             _ => None,
         },
         "media_speed": match &node.content {
-            Content::Video { speed, .. } | Content::Audio { speed, .. } => Some(*speed),
+            Content::Video { speed, .. }
+            | Content::Audio { speed, .. }
+            | Content::Composition { speed, .. } => Some(*speed),
             _ => None,
         },
         "video_speed": match &node.content { Content::Video { speed, .. } => Some(*speed), _ => None },
         "video_reversed": match &node.content { Content::Video { reversed, .. } => Some(*reversed), _ => None },
         "video_loop": match &node.content { Content::Video { loop_media, .. } => Some(*loop_media), _ => None },
+        "composition_element_id": match &node.content { Content::Composition { element_id, .. } => element_id.clone(), _ => None },
+        "composition_in_point": match &node.content { Content::Composition { in_point, .. } => Some(*in_point), _ => None },
+        "composition_speed": match &node.content { Content::Composition { speed, .. } => Some(*speed), _ => None },
+        "composition_loop": match &node.content { Content::Composition { loop_media, .. } => Some(*loop_media), _ => None },
+        "composition_inputs": match &node.content { Content::Composition { inputs, .. } => Some(inputs.clone()), _ => None },
+        "composition_input_defs": match &node.content {
+            Content::Composition { scene: Some(sub), .. } => Some(sub.inputs.clone()),
+            _ => None,
+        },
         "text": text,
         "text_spans": match &node.content {
             Content::Text(d) => Some(

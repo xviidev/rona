@@ -1,0 +1,20 @@
+{
+  "id": "base:text/lower_third",
+  "label": "Lower Third",
+  "category": "Label",
+  "description": "Nama pembicara atau keterangan bagian bawah frame.",
+  "sample_text": "Nama Pembicara — Host",
+  "font_family": "Inter",
+  "font_size": 32,
+  "font_weight": 600,
+  "italic": false,
+  "letter_spacing": 0.2,
+  "line_height": 1.2,
+  "uppercase": false,
+  "fill_hex": "#FFFFFF",
+  "bg_hex": "#09090BD9",
+  "bg_padding_x": 22,
+  "bg_padding_y": 10,
+  "bg_radius": 10,
+  "anim_in": "base:anim/slide_in"
+}

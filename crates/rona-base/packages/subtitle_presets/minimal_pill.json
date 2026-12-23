@@ -1,0 +1,17 @@
+{
+  "id": "base:subtitle/minimal_pill",
+  "label": "Minimal Pill",
+  "category": "Editorial",
+  "description": "Latar pil gelap semi-transparan yang selalu terbaca di video terang.",
+  "font_family": "Inter",
+  "font_size": 44,
+  "font_weight": 700,
+  "uppercase": false,
+  "text_hex": "#E4E4E7",
+  "active_hex": "#FFFFFF",
+  "bg_hex": "#09090BCC",
+  "bg_radius": 14,
+  "y_ratio": 0.82,
+  "max_words_per_line": 5,
+  "active_scale": 1.04
+}

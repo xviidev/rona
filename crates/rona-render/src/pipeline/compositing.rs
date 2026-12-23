@@ -347,13 +347,7 @@ pub(crate) fn draw_item_into_scene<'f>(
                 fonts,
                 cache,
             );
-        // Standard pivot-sandwich: T(+cw/2, +ch/2) * R * Skew * S * Anchor * T(-cw/2, -ch/2)
-        // for SVG Path sub-items whose coordinates live in [0..cw, 0..ch] component viewBox space.
-        if matches!(item.content, ResolvedContent::Shape(ResolvedShapeGeometry::Path { .. })) {
-            base * Affine::translate((-(doc_w as f64) * 0.5, -(doc_h as f64) * 0.5))
-        } else {
-            base
-        }
+        base
     } else {
         build_item_affine(
             item,
@@ -469,7 +463,7 @@ pub(crate) fn draw_item_into_scene<'f>(
         ResolvedContent::Shape(ResolvedShapeGeometry::Rect) => {
             let (bw, bh) = unwarped_item_size(item);
             let effective_cr = item.style.corners.radius;
-            let shape = build_rounded_rect_path(bw, bh, effective_cr);
+            let shape = build_rounded_rect_path(bw, bh, effective_cr, item.style.corners.smoothing);
             let bounds = Rect::new(-bw * 0.5, -bh * 0.5, bw * 0.5, bh * 0.5);
             let avg_r = (effective_cr[0] + effective_cr[1] + effective_cr[2] + effective_cr[3])
                 as f64
@@ -564,6 +558,7 @@ pub(crate) fn draw_item_into_scene<'f>(
         }
         ResolvedContent::Shape(ResolvedShapeGeometry::Path {
             d,
+            view_box,
             trim_start,
             trim_end,
             trim_offset,
@@ -574,9 +569,24 @@ pub(crate) fn draw_item_into_scene<'f>(
                 let bw = bbox.width().max(1.0);
                 let bh = bbox.height().max(1.0);
                 let bounds = Rect::new(bbox.x0, bbox.y0, bbox.x0 + bw, bbox.y0 + bh);
-                // Pusatkan path SVG standar ([0..w, 0..h] maupun sudah terpusat) ke (0, 0)
-                // agar selalu sejajar 1:1 dengan kotak gizmo tanpa perlu geser koordinat manual.
-                let path_tr = tr * Affine::translate((-bbox.center().x, -bbox.center().y));
+                // Jika `view_box` diisi, skalakan 1:1 mengikuti `Node.frame` tanpa trade-off;
+                // jika kosong, fallback pusatkan via `bbox.center()`.
+                let path_tr = if let Some([vx, vy, vw, vh]) = view_box {
+                    if *vw > 1e-3 && *vh > 1e-3 {
+                        let (lbw, lbh) = unwarped_item_size(item);
+                        let sx = lbw / (*vw as f64);
+                        let sy = lbh / (*vh as f64);
+                        tr * Affine::scale_non_uniform(sx, sy)
+                            * Affine::translate((
+                                -((*vx as f64) + (*vw as f64) * 0.5),
+                                -((*vy as f64) + (*vh as f64) * 0.5),
+                            ))
+                    } else {
+                        tr * Affine::translate((-bbox.center().x, -bbox.center().y))
+                    }
+                } else {
+                    tr * Affine::translate((-bbox.center().x, -bbox.center().y))
+                };
                 let vello_rule = match fill_rule {
                     FillRule::EvenOdd => Fill::EvenOdd,
                     FillRule::NonZero => Fill::NonZero,
@@ -716,9 +726,10 @@ pub(crate) fn draw_item_into_scene<'f>(
                     build_rounded_rect_path_from_rect(
                         cropped_local_rect(lbw, lbh, item),
                         effective_cr,
+                        item.style.corners.smoothing,
                     )
                 } else {
-                    build_rounded_rect_path(lbw, lbh, effective_cr)
+                    build_rounded_rect_path(lbw, lbh, effective_cr, item.style.corners.smoothing)
                 };
                 let img_bounds = Rect::new(-lbw * 0.5, -lbh * 0.5, lbw * 0.5, lbh * 0.5);
                 let avg_r = (effective_cr[0] + effective_cr[1] + effective_cr[2] + effective_cr[3])
@@ -854,9 +865,10 @@ pub(crate) fn draw_item_into_scene<'f>(
                         build_rounded_rect_path_from_rect(
                             cropped_local_rect(lbw, lbh, item),
                             item.style.corners.radius,
+                            item.style.corners.smoothing,
                         )
                     } else {
-                        build_rounded_rect_path(lbw, lbh, item.style.corners.radius)
+                        build_rounded_rect_path(lbw, lbh, item.style.corners.radius, item.style.corners.smoothing)
                     };
                     let vid_bounds = Rect::new(-lbw * 0.5, -lbh * 0.5, lbw * 0.5, lbh * 0.5);
                     let avg_r = (item.style.corners.radius[0]
@@ -940,6 +952,50 @@ pub(crate) fn draw_item_into_scene<'f>(
        
         | ResolvedContent::Effect(_)
         | ResolvedContent::Transition(_) => {}
+        ResolvedContent::Composition {
+            source_width,
+            source_height,
+            plan,
+            ..
+        } => {
+            let (lbw, lbh) = unwarped_item_size(item);
+            let sw = (*source_width).max(1) as f64;
+            let sh = (*source_height).max(1) as f64;
+            let comp_tr = tr
+                * Affine::scale_non_uniform(lbw / sw, lbh / sh)
+                * Affine::translate((-sw * 0.5, -sh * 0.5));
+            let clip_rect = Rect::new(0.0, 0.0, sw, sh);
+            scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, comp_tr, &clip_rect);
+            for sub in &plan.items {
+                if matches!(
+                    sub.content,
+                    ResolvedContent::Empty
+                        | ResolvedContent::Effect(_)
+                        | ResolvedContent::Transition(_)
+                ) {
+                    continue;
+                }
+                draw_item_into_scene(
+                    scene,
+                    sub,
+                    *source_width,
+                    *source_height,
+                    out_w,
+                    out_h,
+                    sx_scale,
+                    sy_scale,
+                    Some(comp_tr),
+                    assets,
+                    frames,
+                    engine,
+                    fonts,
+                    cache,
+                    sub.opacity,
+                    None,
+                );
+            }
+            scene.pop_layer();
+        }
     }
 
     if needs_layer {

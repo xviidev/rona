@@ -120,12 +120,14 @@ pub(super) fn resolve_shape(
         },
         ShapeGeometry::Path {
             d,
+            view_box,
             trim_start,
             trim_end,
             trim_offset,
             fill_rule,
         } => ResolvedShapeGeometry::Path {
             d: d.resolve(inputs),
+            view_box: *view_box,
             trim_start: sanitize_f32(anim.get_f32(prop::PATH_TRIM_START).unwrap_or(*trim_start))
                 .clamp(0.0, 1.0),
             trim_end: sanitize_f32(anim.get_f32(prop::PATH_TRIM_END).unwrap_or(*trim_end))

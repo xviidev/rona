@@ -1,0 +1,22 @@
+{
+  "id": "base:text/outline_pop",
+  "label": "Outline Pop",
+  "category": "Sosial",
+  "description": "Gaya hook video pendek dengan outline tebal dan warna cerah.",
+  "sample_text": "WAJIB TONTON!",
+  "font_family": "Montserrat",
+  "font_size": 68,
+  "font_weight": 900,
+  "italic": false,
+  "letter_spacing": -0.5,
+  "line_height": 1.1,
+  "uppercase": true,
+  "fill_hex": "#FACC15",
+  "stroke_hex": "#09090B",
+  "stroke_width": 6,
+  "shadow_hex": "#000000B0",
+  "shadow_blur": 10,
+  "shadow_offset_x": 0,
+  "shadow_offset_y": 5,
+  "anim_in": "base:anim/pop_in"
+}

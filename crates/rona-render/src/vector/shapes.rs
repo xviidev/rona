@@ -40,13 +40,19 @@ pub(crate) fn item_local_bounds_size(
         ResolvedContent::Shape(ResolvedShapeGeometry::Line { from, to }) => {
             ((to.x - from.x).abs() as f64, (to.y - from.y).abs() as f64)
         }
-        ResolvedContent::Shape(ResolvedShapeGeometry::Path { d, .. }) => cache
-            .parse_svg_path(d)
-            .map(|p| {
-                let bb = p.bounding_box();
-                (bb.width(), bb.height())
-            })
-            .unwrap_or((lbw, lbh)),
+        ResolvedContent::Shape(ResolvedShapeGeometry::Path { d, view_box, .. }) => {
+            if view_box.is_some() {
+                (lbw, lbh)
+            } else {
+                cache
+                    .parse_svg_path(d)
+                    .map(|p| {
+                        let bb = p.bounding_box();
+                        (bb.width(), bb.height())
+                    })
+                    .unwrap_or((lbw, lbh))
+            }
+        }
         // `rona-core` sudah menentukan `item.local_bounds` sebagai kotak acuan 1:1
         // baik untuk Point Type (hasil ukur glyph) maupun Area Type (`frame.width`/`frame.height`).
         // Menggeser origin ke `(lbw * 0.5, lbh * 0.5)` memastikan teks selalu selaras presisi
@@ -111,40 +117,53 @@ pub(crate) fn cropped_local_rect(bw: f64, bh: f64, item: &RenderItem) -> Rect {
     )
 }
 
-pub(crate) fn build_rounded_rect_path(w: f64, h: f64, r: [f32; 4]) -> BezPath {
-    build_rounded_rect_path_from_rect(Rect::new(-w * 0.5, -h * 0.5, w * 0.5, h * 0.5), r)
+pub(crate) fn build_rounded_rect_path(w: f64, h: f64, r: [f32; 4], smoothing: f32) -> BezPath {
+    build_rounded_rect_path_from_rect(Rect::new(-w * 0.5, -h * 0.5, w * 0.5, h * 0.5), r, smoothing)
 }
 
-pub(crate) fn build_rounded_rect_path_from_rect(rect: Rect, r: [f32; 4]) -> BezPath {
-    let max_r = (rect.width().min(rect.height()) * 0.5).max(0.0);
+pub(crate) fn build_rounded_rect_path_from_rect(rect: Rect, r: [f32; 4], smoothing: f32) -> BezPath {
+    let hw = (rect.width() * 0.5).max(0.0);
+    let hh = (rect.height() * 0.5).max(0.0);
+    let max_r = hw.min(hh);
     let tl = (r[0] as f64).clamp(0.0, max_r);
     let tr = (r[1] as f64).clamp(0.0, max_r);
     let br = (r[2] as f64).clamp(0.0, max_r);
     let bl = (r[3] as f64).clamp(0.0, max_r);
-    if (tl - tr).abs() < 0.05 && (tl - br).abs() < 0.05 && (tl - bl).abs() < 0.05 {
+    let s = (smoothing as f64).clamp(0.0, 1.0);
+    if s < 0.005 && (tl - tr).abs() < 0.05 && (tl - br).abs() < 0.05 && (tl - bl).abs() < 0.05 {
         return RoundedRect::from_rect(rect, tl).to_path(0.1);
     }
     let x0 = rect.x0;
     let y0 = rect.y0;
     let x1 = rect.x1;
     let y1 = rect.y1;
+    // Panjang bahu sudut untuk continuous corner smoothing (squircle ala Figma/iOS).
+    let ext = |rad: f64| -> (f64, f64) {
+        let p = (rad * (1.0 + 0.5 * s)).min(hw).min(hh);
+        let k = rad * (1.0 - 0.55228475) * (1.0 - 0.65 * s);
+        (p, k)
+    };
+    let (ptl, ktl) = ext(tl);
+    let (ptr, ktr) = ext(tr);
+    let (pbr, kbr) = ext(br);
+    let (pbl, kbl) = ext(bl);
     let mut p = BezPath::new();
-    p.move_to((x0 + tl, y0));
-    p.line_to((x1 - tr, y0));
+    p.move_to((x0 + ptl, y0));
+    p.line_to((x1 - ptr, y0));
     if tr > 0.01 {
-        p.quad_to((x1, y0), (x1, y0 + tr));
+        p.curve_to((x1 - ktr, y0), (x1, y0 + ktr), (x1, y0 + ptr));
     }
-    p.line_to((x1, y1 - br));
+    p.line_to((x1, y1 - pbr));
     if br > 0.01 {
-        p.quad_to((x1, y1), (x1 - br, y1));
+        p.curve_to((x1, y1 - kbr), (x1 - kbr, y1), (x1 - pbr, y1));
     }
-    p.line_to((x0 + bl, y1));
+    p.line_to((x0 + pbl, y1));
     if bl > 0.01 {
-        p.quad_to((x0, y1), (x0, y1 - bl));
+        p.curve_to((x0 + kbl, y1), (x0, y1 - kbl), (x0, y1 - pbl));
     }
-    p.line_to((x0, y0 + tl));
+    p.line_to((x0, y0 + ptl));
     if tl > 0.01 {
-        p.quad_to((x0, y0), (x0 + tl, y0));
+        p.curve_to((x0, y0 + ktl), (x0 + ktl, y0), (x0 + ptl, y0));
     }
     p.close_path();
     p

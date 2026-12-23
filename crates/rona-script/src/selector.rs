@@ -54,6 +54,7 @@ pub(crate) fn node_type_tag(node: &Node) -> &'static str {
         Content::Audio { .. } => "audio",
         Content::Effect(_) => "effect",
         Content::Transition(_) => "transition",
+        Content::Composition { .. } => "composition",
     }
 }
 

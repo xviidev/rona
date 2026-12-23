@@ -1,0 +1,19 @@
+{
+  "id": "base:text/caption_minimal",
+  "label": "Caption Minimal",
+  "category": "Isi",
+  "description": "Teks paragraf ringan untuk catatan atau kredit.",
+  "sample_text": "Tambahkan keterangan singkat di sini.",
+  "font_family": "Inter",
+  "font_size": 30,
+  "font_weight": 400,
+  "italic": false,
+  "letter_spacing": 0.0,
+  "line_height": 1.35,
+  "uppercase": false,
+  "fill_hex": "#E4E4E7",
+  "shadow_hex": "#00000070",
+  "shadow_blur": 6,
+  "shadow_offset_x": 0,
+  "shadow_offset_y": 2
+}

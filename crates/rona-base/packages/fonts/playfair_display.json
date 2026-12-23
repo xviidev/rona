@@ -1,0 +1,16 @@
+{
+  "id": "base:font/playfair_display",
+  "family": "Playfair Display",
+  "label": "Playfair Display",
+  "category": "Serif",
+  "description": "Serif editorial kontras tinggi untuk majalah, fashion, dan judul elegan.",
+  "weights": [
+    400,
+    600,
+    700,
+    800
+  ],
+  "italic": true,
+  "files": [],
+  "fallback": "Georgia, serif"
+}

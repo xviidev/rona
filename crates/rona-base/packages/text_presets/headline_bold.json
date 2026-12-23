@@ -1,0 +1,20 @@
+{
+  "id": "base:text/headline_bold",
+  "label": "Judul Tebal",
+  "category": "Judul",
+  "description": "Judul utama tegas dengan bayangan lembut.",
+  "sample_text": "JUDUL UTAMA",
+  "font_family": "Inter",
+  "font_size": 76,
+  "font_weight": 900,
+  "italic": false,
+  "letter_spacing": -1.5,
+  "line_height": 1.08,
+  "uppercase": true,
+  "fill_hex": "#FFFFFF",
+  "shadow_hex": "#00000099",
+  "shadow_blur": 14,
+  "shadow_offset_x": 0,
+  "shadow_offset_y": 4,
+  "anim_in": "base:anim/pop_in"
+}

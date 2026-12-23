@@ -214,6 +214,10 @@ pub(super) fn default_content_size(content: &Content, parent_size: Vec2) -> Vec2
         Content::Shape(ShapeGeometry::Line { from, to }) => {
             Vec2::new((to.x - from.x).abs(), (to.y - from.y).abs())
         }
+        Content::Composition { scene, .. } => scene
+            .as_ref()
+            .map(|sc| Vec2::new(sc.width.max(1) as f32, sc.height.max(1) as f32))
+            .unwrap_or_else(|| Vec2::new(200.0, 200.0)),
         Content::Shape(_) | Content::Image { .. } | Content::Video { .. } => Vec2::new(200.0, 200.0),
         Content::Text(doc) => {
             let plain = doc.plain_text();

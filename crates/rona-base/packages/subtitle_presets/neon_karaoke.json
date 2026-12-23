@@ -1,0 +1,20 @@
+{
+  "id": "base:subtitle/neon_karaoke",
+  "label": "Neon Karaoke",
+  "category": "Reel",
+  "description": "Highlight kata aktif berwarna hijau neon dengan kontras tajam.",
+  "font_family": "Montserrat",
+  "font_size": 56,
+  "font_weight": 800,
+  "uppercase": true,
+  "text_hex": "#FFFFFF",
+  "active_hex": "#4ADE80",
+  "stroke_hex": "#09090B",
+  "stroke_width": 5,
+  "shadow_hex": "#000000C0",
+  "shadow_blur": 14,
+  "y_ratio": 0.8,
+  "max_words_per_line": 4,
+  "active_scale": 1.08,
+  "anim_in": "base:anim/pop_in"
+}

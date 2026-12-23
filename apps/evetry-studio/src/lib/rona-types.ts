@@ -109,7 +109,20 @@ export interface LayerSummary {
   blend_mode?: string;
   clip_content?: boolean;
   corner_radius: number;
+  corner_smoothing?: number;
+  fill_kind?: "solid" | "linear" | "radial" | "conic";
   fill_hex?: string | null;
+  fill_hex_2?: string | null;
+  fill_angle?: number;
+  layout?: {
+    mode: "flex" | "grid";
+    direction: "row" | "column";
+    gap: number;
+    padding: number;
+    align: "start" | "center" | "end" | "stretch";
+    justify: "start" | "center" | "end" | "space_between" | "space_around" | "space_evenly";
+    grid_columns: number;
+  } | null;
   stroke_width?: number;
   stroke_hex?: string | null;
   shadow_enabled?: boolean;
@@ -147,6 +160,12 @@ export interface LayerSummary {
   video_speed?: number | null;
   video_reversed?: boolean | null;
   video_loop?: boolean | null;
+  composition_element_id?: string | null;
+  composition_in_point?: number | null;
+  composition_speed?: number | null;
+  composition_loop?: boolean | null;
+  composition_inputs?: Record<string, unknown> | null;
+  composition_input_defs?: SceneInputDef[] | null;
   start: number;
   duration?: number | null;
   child_count: number;
@@ -403,6 +422,7 @@ export interface StudioState {
     bg_hex?: string;
     root_script?: string | null;
     inputs?: SceneInputDef[];
+    proxy_quality?: "off" | "half" | "quarter";
   };
   clock: {
     time: number;
@@ -440,6 +460,102 @@ export interface StudioState {
   animations?: AnimationPresetDescriptor[];
   shapes?: ShapeDescriptor[];
   elements?: ElementDescriptor[];
+  text_presets?: TextPresetDescriptor[];
+  subtitle_presets?: SubtitlePresetDescriptor[];
+  palettes?: PaletteDescriptor[];
+  fonts?: FontPackageDescriptor[];
+  brands?: BrandDescriptor[];
+}
+
+export interface TextPresetDescriptor {
+  id: string;
+  label: string;
+  category?: string;
+  description?: string;
+  sample_text: string;
+  font_family: string;
+  font_size: number;
+  font_weight: number;
+  italic?: boolean;
+  letter_spacing?: number;
+  line_height?: number;
+  uppercase?: boolean;
+  fill_hex: string;
+  stroke_hex?: string | null;
+  stroke_width?: number;
+  shadow_hex?: string | null;
+  shadow_blur?: number;
+  shadow_offset_x?: number;
+  shadow_offset_y?: number;
+  bg_hex?: string | null;
+  bg_padding_x?: number;
+  bg_padding_y?: number;
+  bg_radius?: number;
+  anim_in?: string | null;
+}
+
+export interface SubtitlePresetDescriptor {
+  id: string;
+  label: string;
+  category?: string;
+  description?: string;
+  font_family: string;
+  font_size: number;
+  font_weight: number;
+  uppercase?: boolean;
+  text_hex: string;
+  active_hex: string;
+  stroke_hex?: string | null;
+  stroke_width?: number;
+  shadow_hex?: string | null;
+  shadow_blur?: number;
+  bg_hex?: string | null;
+  bg_radius?: number;
+  y_ratio?: number;
+  max_words_per_line?: number;
+  active_scale?: number;
+  anim_in?: string | null;
+}
+
+export interface PaletteDescriptor {
+  id: string;
+  label: string;
+  category?: string;
+  description?: string;
+  colors: string[];
+}
+
+export interface FontPackageFile {
+  weight?: number;
+  italic?: boolean;
+  src: string;
+  format?: string | null;
+}
+
+export interface FontPackageDescriptor {
+  id: string;
+  family: string;
+  label: string;
+  category?: string;
+  description?: string;
+  weights: number[];
+  italic?: boolean;
+  files: FontPackageFile[];
+  fallback?: string | null;
+}
+
+export interface BrandDescriptor {
+  id: string;
+  name: string;
+  tagline?: string;
+  description?: string;
+  namespace?: string;
+  palette_ids: string[];
+  font_ids: string[];
+  logo_ids: string[];
+  text_preset_ids: string[];
+  subtitle_preset_ids: string[];
+  template_ids: string[];
 }
 
 export interface ElementDescriptor {

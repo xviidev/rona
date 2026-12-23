@@ -1714,6 +1714,7 @@ pub fn is_spatial_item(item: &RenderItem) -> bool {
             | ResolvedContent::Text(_)
             | ResolvedContent::Image { .. }
             | ResolvedContent::Video { .. }
+            | ResolvedContent::Composition { .. }
     )
 }
 

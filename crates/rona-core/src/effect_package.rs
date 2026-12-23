@@ -563,6 +563,235 @@ pub struct ElementDescriptor {
     pub scene: Option<Scene>,
 }
 
+
+fn default_text_sample() -> String {
+    "Teks Baru".to_string()
+}
+
+fn default_font_family() -> String {
+    "Inter".to_string()
+}
+
+fn default_font_size() -> f32 {
+    56.0
+}
+
+fn default_font_weight() -> u16 {
+    700
+}
+
+fn default_font_weight_regular() -> u16 {
+    400
+}
+
+fn default_line_height() -> f32 {
+    1.18
+}
+
+fn default_text_fill() -> String {
+    "#FFFFFF".to_string()
+}
+
+fn default_bg_pad_x() -> f32 {
+    20.0
+}
+
+fn default_bg_pad_y() -> f32 {
+    10.0
+}
+
+fn default_bg_radius_preset() -> f32 {
+    12.0
+}
+
+fn default_subtitle_font_size() -> f32 {
+    54.0
+}
+
+fn default_subtitle_font_weight() -> u16 {
+    800
+}
+
+fn default_subtitle_active_hex() -> String {
+    "#FACC15".to_string()
+}
+
+fn default_subtitle_y_ratio() -> f32 {
+    0.80
+}
+
+fn default_subtitle_max_words() -> usize {
+    3
+}
+
+fn default_subtitle_active_scale() -> f32 {
+    1.08
+}
+
+/// Kontrak paket preset teks (gaya tipografi siap pakai untuk panel Teks).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TextPresetDescriptor {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_text_sample")]
+    pub sample_text: String,
+    #[serde(default = "default_font_family")]
+    pub font_family: String,
+    #[serde(default = "default_font_size")]
+    pub font_size: f32,
+    #[serde(default = "default_font_weight")]
+    pub font_weight: u16,
+    #[serde(default)]
+    pub italic: bool,
+    #[serde(default)]
+    pub letter_spacing: f32,
+    #[serde(default = "default_line_height")]
+    pub line_height: f32,
+    #[serde(default)]
+    pub uppercase: bool,
+    #[serde(default = "default_text_fill")]
+    pub fill_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke_hex: Option<String>,
+    #[serde(default)]
+    pub stroke_width: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_hex: Option<String>,
+    #[serde(default)]
+    pub shadow_blur: f32,
+    #[serde(default)]
+    pub shadow_offset_x: f32,
+    #[serde(default)]
+    pub shadow_offset_y: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_hex: Option<String>,
+    #[serde(default = "default_bg_pad_x")]
+    pub bg_padding_x: f32,
+    #[serde(default = "default_bg_pad_y")]
+    pub bg_padding_y: f32,
+    #[serde(default = "default_bg_radius_preset")]
+    pub bg_radius: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anim_in: Option<String>,
+}
+
+/// Kontrak paket preset subtitle / karaoke untuk Reel.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubtitlePresetDescriptor {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_font_family")]
+    pub font_family: String,
+    #[serde(default = "default_subtitle_font_size")]
+    pub font_size: f32,
+    #[serde(default = "default_subtitle_font_weight")]
+    pub font_weight: u16,
+    #[serde(default)]
+    pub uppercase: bool,
+    #[serde(default = "default_text_fill")]
+    pub text_hex: String,
+    #[serde(default = "default_subtitle_active_hex")]
+    pub active_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke_hex: Option<String>,
+    #[serde(default)]
+    pub stroke_width: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_hex: Option<String>,
+    #[serde(default)]
+    pub shadow_blur: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_hex: Option<String>,
+    #[serde(default)]
+    pub bg_radius: f32,
+    #[serde(default = "default_subtitle_y_ratio")]
+    pub y_ratio: f32,
+    #[serde(default = "default_subtitle_max_words")]
+    pub max_words_per_line: usize,
+    #[serde(default = "default_subtitle_active_scale")]
+    pub active_scale: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anim_in: Option<String>,
+}
+
+/// Kontrak paket palet warna / swatch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaletteDescriptor {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub colors: Vec<String>,
+}
+
+/// Berkas font individual dalam paket font (path relatif di dalam package atau URL jarak jauh).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FontPackageFile {
+    #[serde(default = "default_font_weight_regular")]
+    pub weight: u16,
+    #[serde(default)]
+    pub italic: bool,
+    pub src: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+}
+
+/// Kontrak paket keluarga font (dapat memuat font sistem maupun berkas `.woff2`/`.ttf` lokal/online).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FontPackageDescriptor {
+    pub id: String,
+    pub family: String,
+    pub label: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub weights: Vec<u16>,
+    #[serde(default)]
+    pub italic: bool,
+    #[serde(default)]
+    pub files: Vec<FontPackageFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
+}
+
+/// Kontrak paket Brand Kit (mengelompokkan palet, font, logo/element, preset teks/subtitle, & template).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrandDescriptor {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub tagline: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub namespace: String,
+    #[serde(default)]
+    pub palette_ids: Vec<String>,
+    #[serde(default)]
+    pub font_ids: Vec<String>,
+    #[serde(default)]
+    pub logo_ids: Vec<String>,
+    #[serde(default)]
+    pub text_preset_ids: Vec<String>,
+    #[serde(default)]
+    pub subtitle_preset_ids: Vec<String>,
+    #[serde(default)]
+    pub template_ids: Vec<String>,
+}
+
 /// Katalog terpusat yang dapat menampung efek, transisi, animasi, shape, dan template
 /// baik bawaan (`base:*`), frontend (offline/online), maupun ekstensi user (`vendor:*`).
 #[derive(Debug, Clone, Default)]
@@ -573,6 +802,11 @@ pub struct EffectCatalog {
     templates: HashMap<String, TemplateDescriptor>,
     shapes: HashMap<String, ShapeDescriptor>,
     elements: HashMap<String, ElementDescriptor>,
+    text_presets: HashMap<String, TextPresetDescriptor>,
+    subtitle_presets: HashMap<String, SubtitlePresetDescriptor>,
+    palettes: HashMap<String, PaletteDescriptor>,
+    fonts: HashMap<String, FontPackageDescriptor>,
+    brands: HashMap<String, BrandDescriptor>,
 }
 
 impl EffectCatalog {
@@ -690,6 +924,90 @@ impl EffectCatalog {
         out
     }
 
+    pub fn register_text_preset(&mut self, desc: TextPresetDescriptor) {
+        self.text_presets.insert(desc.id.clone(), desc);
+    }
+
+    pub fn get_text_preset(&self, id: &str) -> Option<&TextPresetDescriptor> {
+        if let Some(found) = self.text_presets.get(id) {
+            return Some(found);
+        }
+        let slug = id.strip_prefix("text_preset:").unwrap_or(id);
+        self.text_presets.get(slug).or_else(|| {
+            let prefixed = format!("base:text/{slug}");
+            self.text_presets.get(&prefixed)
+        })
+    }
+
+    pub fn list_text_presets(&self) -> Vec<&TextPresetDescriptor> {
+        let mut out: Vec<&TextPresetDescriptor> = self.text_presets.values().collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    pub fn register_subtitle_preset(&mut self, desc: SubtitlePresetDescriptor) {
+        self.subtitle_presets.insert(desc.id.clone(), desc);
+    }
+
+    pub fn get_subtitle_preset(&self, id: &str) -> Option<&SubtitlePresetDescriptor> {
+        if let Some(found) = self.subtitle_presets.get(id) {
+            return Some(found);
+        }
+        let slug = id.strip_prefix("subtitle_preset:").unwrap_or(id);
+        self.subtitle_presets.get(slug).or_else(|| {
+            let prefixed = format!("base:subtitle/{slug}");
+            self.subtitle_presets.get(&prefixed)
+        })
+    }
+
+    pub fn list_subtitle_presets(&self) -> Vec<&SubtitlePresetDescriptor> {
+        let mut out: Vec<&SubtitlePresetDescriptor> = self.subtitle_presets.values().collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    pub fn register_palette(&mut self, desc: PaletteDescriptor) {
+        self.palettes.insert(desc.id.clone(), desc);
+    }
+
+    pub fn get_palette(&self, id: &str) -> Option<&PaletteDescriptor> {
+        self.palettes.get(id)
+    }
+
+    pub fn list_palettes(&self) -> Vec<&PaletteDescriptor> {
+        let mut out: Vec<&PaletteDescriptor> = self.palettes.values().collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    pub fn register_font(&mut self, desc: FontPackageDescriptor) {
+        self.fonts.insert(desc.id.clone(), desc);
+    }
+
+    pub fn get_font(&self, id: &str) -> Option<&FontPackageDescriptor> {
+        self.fonts.get(id)
+    }
+
+    pub fn list_fonts(&self) -> Vec<&FontPackageDescriptor> {
+        let mut out: Vec<&FontPackageDescriptor> = self.fonts.values().collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    pub fn register_brand(&mut self, desc: BrandDescriptor) {
+        self.brands.insert(desc.id.clone(), desc);
+    }
+
+    pub fn get_brand(&self, id: &str) -> Option<&BrandDescriptor> {
+        self.brands.get(id)
+    }
+
+    pub fn list_brands(&self) -> Vec<&BrandDescriptor> {
+        let mut out: Vec<&BrandDescriptor> = self.brands.values().collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
     pub fn merge(&mut self, other: EffectCatalog) {
         for (_, d) in other.effects {
             self.register_effect(d);
@@ -709,6 +1027,21 @@ impl EffectCatalog {
         for (_, d) in other.elements {
             self.register_element(d);
         }
+        for (_, d) in other.text_presets {
+            self.register_text_preset(d);
+        }
+        for (_, d) in other.subtitle_presets {
+            self.register_subtitle_preset(d);
+        }
+        for (_, d) in other.palettes {
+            self.register_palette(d);
+        }
+        for (_, d) in other.fonts {
+            self.register_font(d);
+        }
+        for (_, d) in other.brands {
+            self.register_brand(d);
+        }
     }
 }
 
@@ -721,6 +1054,11 @@ pub struct PackageLoadReport {
     pub templates_loaded: usize,
     pub shapes_loaded: usize,
     pub elements_loaded: usize,
+    pub text_presets_loaded: usize,
+    pub subtitle_presets_loaded: usize,
+    pub palettes_loaded: usize,
+    pub fonts_loaded: usize,
+    pub brands_loaded: usize,
     pub errors: Vec<String>,
 }
 
@@ -885,6 +1223,50 @@ pub fn load_packages_from_files(
                 }
                 Err(e) => report.errors.push(format!("{path}: {e}")),
             }
+        } else if path.starts_with("text_presets/") || path.contains("/text_presets/") {
+            match serde_json::from_str::<TextPresetDescriptor>(content) {
+                Ok(desc) => {
+                    catalog.register_text_preset(desc);
+                    report.text_presets_loaded += 1;
+                }
+                Err(e) => report.errors.push(format!("{path}: {e}")),
+            }
+        } else if path.starts_with("subtitle_presets/") || path.contains("/subtitle_presets/") {
+            match serde_json::from_str::<SubtitlePresetDescriptor>(content) {
+                Ok(desc) => {
+                    catalog.register_subtitle_preset(desc);
+                    report.subtitle_presets_loaded += 1;
+                }
+                Err(e) => report.errors.push(format!("{path}: {e}")),
+            }
+        } else if path.starts_with("palettes/") || path.contains("/palettes/") {
+            match serde_json::from_str::<PaletteDescriptor>(content) {
+                Ok(desc) => {
+                    catalog.register_palette(desc);
+                    report.palettes_loaded += 1;
+                }
+                Err(e) => report.errors.push(format!("{path}: {e}")),
+            }
+        } else if path.starts_with("fonts/") || path.contains("/fonts/") {
+            match serde_json::from_str::<FontPackageDescriptor>(content) {
+                Ok(desc) => {
+                    catalog.register_font(desc);
+                    report.fonts_loaded += 1;
+                }
+                Err(e) => report.errors.push(format!("{path}: {e}")),
+            }
+        } else if path.starts_with("brands/")
+            || path.contains("/brands/")
+            || path == "brand.json"
+            || path.ends_with("/brand.json")
+        {
+            match serde_json::from_str::<BrandDescriptor>(content) {
+                Ok(desc) => {
+                    catalog.register_brand(desc);
+                    report.brands_loaded += 1;
+                }
+                Err(e) => report.errors.push(format!("{path}: {e}")),
+            }
         }
     }
 
@@ -926,6 +1308,49 @@ fn collect_dir_files(root: &Path, current: &Path, out: &mut Vec<(String, String)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loads_text_subtitle_palette_font_and_brand_packages() {
+        let files = vec![
+            (
+                "package.json".to_string(),
+                r#"{ "id": "acme.kit", "name": "Acme Kit", "version": "1.0.0", "namespace": "acme" }"#.to_string(),
+            ),
+            (
+                "text_presets/hero.json".to_string(),
+                r##"{ "id": "acme:text/hero", "label": "Hero", "font_family": "Montserrat", "font_size": 72, "font_weight": 900, "fill_hex": "#FFFFFF" }"##.to_string(),
+            ),
+            (
+                "subtitle_presets/pop.json".to_string(),
+                r##"{ "id": "acme:subtitle/pop", "label": "Pop", "text_hex": "#FFFFFF", "active_hex": "#FACC15", "max_words_per_line": 3 }"##.to_string(),
+            ),
+            (
+                "palettes/main.json".to_string(),
+                r##"{ "id": "acme:palette/main", "label": "Acme Main", "colors": ["#09090B", "#FFFFFF", "#FACC15"] }"##.to_string(),
+            ),
+            (
+                "fonts/montserrat.json".to_string(),
+                r#"{ "id": "acme:font/montserrat", "family": "Montserrat", "label": "Montserrat", "category": "Sans", "weights": [400, 700, 900], "files": [{ "weight": 700, "src": "fonts/montserrat-700.woff2", "format": "woff2" }] }"#.to_string(),
+            ),
+            (
+                "brands/acme.json".to_string(),
+                r#"{ "id": "acme:brand", "name": "Acme", "namespace": "acme", "palette_ids": ["acme:palette/main"], "font_ids": ["acme:font/montserrat"], "text_preset_ids": ["acme:text/hero"], "subtitle_preset_ids": ["acme:subtitle/pop"] }"#.to_string(),
+            ),
+        ];
+        let mut cat = EffectCatalog::new();
+        let report = load_packages_from_files(&files, &mut cat);
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        assert_eq!(report.text_presets_loaded, 1);
+        assert_eq!(report.subtitle_presets_loaded, 1);
+        assert_eq!(report.palettes_loaded, 1);
+        assert_eq!(report.fonts_loaded, 1);
+        assert_eq!(report.brands_loaded, 1);
+        assert_eq!(cat.get_text_preset("acme:text/hero").unwrap().font_size, 72.0);
+        assert_eq!(cat.get_subtitle_preset("acme:subtitle/pop").unwrap().max_words_per_line, 3);
+        assert_eq!(cat.get_palette("acme:palette/main").unwrap().colors.len(), 3);
+        assert_eq!(cat.get_font("acme:font/montserrat").unwrap().files.len(), 1);
+        assert_eq!(cat.get_brand("acme:brand").unwrap().name, "Acme");
+    }
 
     #[test]
     fn loads_single_pass_by_default_shader_convention() {

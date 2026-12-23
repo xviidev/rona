@@ -588,6 +588,10 @@ pub enum ShapeGeometry {
     /// Path SVG bebas dengan dukungan trim-path.
     Path {
         d: Bindable<String>,
+        /// Opsional `[min_x, min_y, width, height]` ala atribut `viewBox` SVG.
+        /// Jika diisi, renderer menskalakan kurva 1:1 mengikuti `Node.frame` tanpa trade-off.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view_box: Option<[f32; 4]>,
         #[serde(default)]
         trim_start: f32,
         #[serde(default = "default_one")]
@@ -753,6 +757,22 @@ pub enum Content {
 
     /// Transisi dua-target berbasis kontrak terbuka (durasi mengikuti `Node.timing.duration`).
     Transition(TransitionSpec),
+
+    /// Pre-Comp / nested scene terisolasi (ala After Effects) untuk elemen beranimasi maupun komponen multi-layer.
+    Composition {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        element_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scene: Option<Box<crate::Scene>>,
+        #[serde(default)]
+        in_point: f64,
+        #[serde(default = "default_speed")]
+        speed: f64,
+        #[serde(default, skip_serializing_if = "is_false")]
+        loop_media: bool,
+        #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+        inputs: HashMap<String, serde_json::Value>,
+    },
 }
 
 impl Content {

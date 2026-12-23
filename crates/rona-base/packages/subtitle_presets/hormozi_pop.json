@@ -1,0 +1,20 @@
+{
+  "id": "base:subtitle/hormozi_pop",
+  "label": "Hormozi Pop",
+  "category": "Reel",
+  "description": "Subtitle tebal 3 kata per baris dengan highlight kuning aktif.",
+  "font_family": "Montserrat",
+  "font_size": 60,
+  "font_weight": 900,
+  "uppercase": true,
+  "text_hex": "#FFFFFF",
+  "active_hex": "#FACC15",
+  "stroke_hex": "#09090B",
+  "stroke_width": 6,
+  "shadow_hex": "#000000B3",
+  "shadow_blur": 12,
+  "y_ratio": 0.78,
+  "max_words_per_line": 3,
+  "active_scale": 1.12,
+  "anim_in": "base:anim/pop_in"
+}

@@ -29,6 +29,7 @@ fn collect_node_summary(node: &Node, depth: usize, out: &mut Vec<Value>) {
         Content::Audio { .. } => "audio",
         Content::Effect(_) => "effect",
         Content::Transition(_) => "transition",
+        Content::Composition { .. } => "composition",
     };
     out.push(json!({
         "id": node.id.to_string(),
@@ -197,6 +198,7 @@ impl RonaMcpSession {
                         .unwrap_or_default()
                         .to_string(),
                 ),
+                view_box: None,
                 trim_start: 0.0,
                 trim_end: 1.0,
                 trim_offset: 0.0,

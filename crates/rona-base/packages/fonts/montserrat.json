@@ -1,0 +1,17 @@
+{
+  "id": "base:font/montserrat",
+  "family": "Montserrat",
+  "label": "Montserrat",
+  "category": "Display",
+  "description": "Sans-serif geometris tebal untuk judul, hook, dan subtitle karaoke.",
+  "weights": [
+    400,
+    600,
+    700,
+    800,
+    900
+  ],
+  "italic": true,
+  "files": [],
+  "fallback": "Inter, sans-serif"
+}

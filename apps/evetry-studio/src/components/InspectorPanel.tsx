@@ -66,6 +66,7 @@ interface InspectorPanelProps {
   onApplyBoundaryTransition?: (transitionId: string) => void;
   onCloseTransitionBoundary?: () => void;
   onUpdateNode: (nodeId: string, patch: Record<string, unknown>) => void | Promise<void>;
+  onUpdateScene?: (patch: Record<string, unknown>) => void | Promise<void>;
   onAddNode?: (kind: string, name?: string | null) => void;
   onSetTiming: (nodeId: string, start: number, duration: number | null) => void;
   onSeek?: (time: number) => void;
@@ -160,6 +161,7 @@ function panelTitleForSelection(mode: StudioMode, layer: LayerSummary | undefine
   if (layer.kind === "video") return "Video";
   if (layer.kind === "audio") return "Audio";
   if (layer.kind === "shape") return "Bentuk";
+  if (layer.kind === "composition") return "Komposisi";
   return "Objek";
 }
 
@@ -341,6 +343,7 @@ export function InspectorPanel({
   onApplyBoundaryTransition,
   onCloseTransitionBoundary,
   onUpdateNode,
+  onUpdateScene,
   onAddNode,
   onSetTiming,
   onSeek,
@@ -371,6 +374,9 @@ export function InspectorPanel({
   const [activePathPreset, setActivePathPreset] = useState<string>("none");
   const [transitionCurveOpen, setTransitionCurveOpen] = useState<boolean>(false);
   const [animPhase, setAnimPhase] = useState<"in" | "loop" | "out">("in");
+  const [newInputKey, setNewInputKey] = useState("");
+  const [newInputLabel, setNewInputLabel] = useState("");
+  const [newInputKind, setNewInputKind] = useState("text");
   const [hoveredAnimId, setHoveredAnimId] = useState<string | null>(null);
 
   useEffect(() => {
@@ -851,6 +857,103 @@ export function InspectorPanel({
                 : "Klik objek di kanvas, daftar layer, atau timeline untuk mengedit properti."
             }
           />
+          {selectedIds.length === 0 && state && onUpdateScene && (
+            <div className="mt-2 space-y-2 border-t border-[#202026] pt-2">
+              {mode === "reel" && (
+                <PanelSection title="Playback Proxy" defaultOpen>
+                  <SelectRow
+                    label="Resolusi Proxy"
+                    value={state.scene.proxy_quality ?? "off"}
+                    options={[
+                      { value: "off", label: "Off (Asli)" },
+                      { value: "half", label: "Half (1/2)" },
+                      { value: "quarter", label: "Quarter (1/4)" },
+                    ]}
+                    onChange={(v) => onUpdateScene({ proxy_quality: v })}
+                  />
+                </PanelSection>
+              )}
+              <PanelSection title="Input Template" defaultOpen={Boolean(state.scene.inputs?.length)}>
+                {(state.scene.inputs ?? []).length === 0 ? (
+                  <p className="text-[11px] text-[#71717a]">
+                    Belum ada input dinamis. Tambahkan input untuk binding teks `${"{key}"}` atau warna.
+                  </p>
+                ) : (
+                  <div className="space-y-1.5">
+                    {(state.scene.inputs ?? []).map((inp) => {
+                      const kType = typeof inp.kind === "string" ? inp.kind : inp.kind?.type ?? "text";
+                      return (
+                        <div
+                          key={inp.key}
+                          className="flex items-center justify-between gap-2 rounded-[4px] border border-[#22222a] bg-[#141418] px-2 py-1"
+                        >
+                          <div className="min-w-0">
+                            <div className="truncate text-[11px] font-medium text-[#e4e4e7]">
+                              {inp.label || inp.key}
+                            </div>
+                            <div className="truncate text-[10px] text-[#71717a]">
+                              {inp.key} · {kType}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => onUpdateScene({ remove_input_key: inp.key })}
+                            className="cursor-pointer rounded px-1.5 py-0.5 text-[10px] text-[#8a8a93] hover:bg-[#23232a] hover:text-rose-400"
+                          >
+                            Hapus
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+                <div className="mt-2 space-y-1.5 border-t border-[#202026] pt-2">
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <Input
+                      value={newInputKey}
+                      onChange={(e) => setNewInputKey(e.target.value)}
+                      placeholder="key (mis. color)"
+                    />
+                    <Input
+                      value={newInputLabel}
+                      onChange={(e) => setNewInputLabel(e.target.value)}
+                      placeholder="Label"
+                    />
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <RonaSelect
+                      value={newInputKind}
+                      options={[
+                        { value: "text", label: "Teks" },
+                        { value: "color", label: "Warna" },
+                        { value: "number", label: "Angka" },
+                        { value: "boolean", label: "Boolean" },
+                      ]}
+                      onChange={setNewInputKind}
+                    />
+                    <Button
+                      size="sm"
+                      onClick={() => {
+                        const k = newInputKey.trim().replace(/\s+/g, "_");
+                        if (!k) return;
+                        onUpdateScene({
+                          upsert_input: {
+                            key: k,
+                            label: newInputLabel.trim() || k,
+                            kind: newInputKind,
+                          },
+                        });
+                        setNewInputKey("");
+                        setNewInputLabel("");
+                      }}
+                    >
+                      Tambah
+                    </Button>
+                  </div>
+                </div>
+              </PanelSection>
+            </div>
+          )}
         </PanelContent>
       ) : (
         <div className="flex min-h-0 flex-1 flex-col">
@@ -1337,6 +1440,181 @@ export function InspectorPanel({
                   </PanelSection>
                 )}
 
+                {/* 3b. Kontrol Komposisi (Pre-Comp) */}
+                {layer.kind === "composition" && (
+                  <PanelSection title="Komposisi (Pre-Comp)" defaultOpen>
+                    {(layer.composition_input_defs ?? []).map((def) => {
+                      const kType = typeof def.kind === "string" ? def.kind : def.kind?.type ?? "text";
+                      const curVal =
+                        layer.composition_inputs && def.key in layer.composition_inputs
+                          ? layer.composition_inputs[def.key]
+                          : def.default_value;
+                      if (kType === "color") {
+                        return (
+                          <ColorPickerRow
+                            key={def.key}
+                            label={def.label || def.key}
+                            value={typeof curVal === "string" ? curVal : "#FFFFFF"}
+                            onChange={(hex) =>
+                              patchNode(layer.id, {
+                                composition_inputs: { [def.key]: hex },
+                              })
+                            }
+                          />
+                        );
+                      }
+                      if (kType === "boolean") {
+                        return (
+                          <SwitchRow
+                            key={def.key}
+                            label={def.label || def.key}
+                            checked={Boolean(curVal)}
+                            onCheckedChange={(v) =>
+                              patchNode(layer.id, {
+                                composition_inputs: { [def.key]: v },
+                              })
+                            }
+                          />
+                        );
+                      }
+                      if (kType === "number") {
+                        return (
+                          <CompactNumberRow
+                            key={def.key}
+                            label={def.label || def.key}
+                            value={typeof curVal === "number" ? curVal : 0}
+                            step={0.1}
+                            onChange={(v) =>
+                              patchNode(layer.id, {
+                                composition_inputs: { [def.key]: v },
+                              })
+                            }
+                          />
+                        );
+                      }
+                      return (
+                        <LabeledRow key={def.key} label={def.label || def.key}>
+                          <Input
+                            value={typeof curVal === "string" ? curVal : String(curVal ?? "")}
+                            onChange={(e) =>
+                              patchNode(layer.id, {
+                                composition_inputs: { [def.key]: e.target.value },
+                              })
+                            }
+                          />
+                        </LabeledRow>
+                      );
+                    })}
+
+                    <StackedSliderRow
+                      label="Kecepatan"
+                      value={Number((layer.composition_speed ?? 1).toFixed(2))}
+                      min={0.25}
+                      max={4}
+                      step={0.05}
+                      suffix="x"
+                      onChange={(v) => patchNode(layer.id, { composition_speed: v })}
+                    />
+
+                    <CompactNumberRow
+                      label="Titik Masuk"
+                      value={Number((layer.composition_in_point ?? 0).toFixed(2))}
+                      min={0}
+                      step={0.1}
+                      unit="dtk"
+                      onChange={(v) => patchNode(layer.id, { composition_in_point: v })}
+                    />
+
+                    <SwitchRow
+                      label="Loop Animasi"
+                      checked={Boolean(layer.composition_loop)}
+                      onCheckedChange={(v) => patchNode(layer.id, { composition_loop: v })}
+                    />
+                  </PanelSection>
+                )}
+
+                {/* 3c. Auto Layout (Flex / Grid) */}
+                {(layer.kind === "group" || layer.child_count > 0) && (
+                  <PanelSection title="Auto Layout" defaultOpen={Boolean(layer.layout)}>
+                    <SelectRow
+                      label="Mode"
+                      value={layer.layout?.mode ?? "none"}
+                      options={[
+                        { value: "none", label: "Bebas (None)" },
+                        { value: "flex", label: "Flex" },
+                        { value: "grid", label: "Grid" },
+                      ]}
+                      onChange={(v) => patchNode(layer.id, { layout_mode: v })}
+                    />
+                    {layer.layout && (
+                      <>
+                        {layer.layout.mode === "flex" ? (
+                          <SelectRow
+                            label="Arah"
+                            value={layer.layout.direction}
+                            options={[
+                              { value: "row", label: "Horizontal (Row)" },
+                              { value: "column", label: "Vertikal (Column)" },
+                            ]}
+                            onChange={(v) => patchNode(layer.id, { layout_direction: v })}
+                          />
+                        ) : (
+                          <CompactNumberRow
+                            label="Kolom Grid"
+                            value={layer.layout.grid_columns ?? 2}
+                            min={1}
+                            max={12}
+                            step={1}
+                            onChange={(v) => patchNode(layer.id, { layout_grid_columns: Math.round(v) })}
+                          />
+                        )}
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <CompactNumberRow
+                            label="Jarak"
+                            value={Math.round(layer.layout.gap)}
+                            min={0}
+                            step={1}
+                            unit="px"
+                            onChange={(v) => patchNode(layer.id, { layout_gap: v })}
+                          />
+                          <CompactNumberRow
+                            label="Padding"
+                            value={Math.round(layer.layout.padding)}
+                            min={0}
+                            step={1}
+                            unit="px"
+                            onChange={(v) => patchNode(layer.id, { layout_padding: v })}
+                          />
+                        </div>
+                        <SelectRow
+                          label="Perataan"
+                          value={layer.layout.align}
+                          options={[
+                            { value: "start", label: "Start" },
+                            { value: "center", label: "Center" },
+                            { value: "end", label: "End" },
+                            { value: "stretch", label: "Stretch" },
+                          ]}
+                          onChange={(v) => patchNode(layer.id, { layout_align: v })}
+                        />
+                        <SelectRow
+                          label="Distribusi"
+                          value={layer.layout.justify}
+                          options={[
+                            { value: "start", label: "Start" },
+                            { value: "center", label: "Center" },
+                            { value: "end", label: "End" },
+                            { value: "space_between", label: "Space Between" },
+                            { value: "space_around", label: "Space Around" },
+                            { value: "space_evenly", label: "Space Evenly" },
+                          ]}
+                          onChange={(v) => patchNode(layer.id, { layout_justify: v })}
+                        />
+                      </>
+                    )}
+                  </PanelSection>
+                )}
+
                 {/* 4. Komposisi & Gaya (non-audio) */}
                 {layer.kind !== "audio" && (
                   <PanelSection title="Komposisi & Gaya" defaultOpen>
@@ -1363,12 +1641,70 @@ export function InspectorPanel({
                       onCheckedChange={(v) => patchNode(layer.id, { clip_content: v })}
                     />
 
-                    {layer.fill_hex && (
-                      <ColorPickerRow
-                        label="Warna Isi (Fill)"
-                        value={layer.fill_hex}
-                        onChange={(hex) => patchNode(layer.id, { fill_hex: hex })}
-                      />
+                    {layer.kind !== "text" && layer.kind !== "effect" && layer.kind !== "composition" && (
+                      <>
+                        <StackedSliderRow
+                          label="Radius Sudut"
+                          value={Math.round(layer.corner_radius ?? 0)}
+                          min={0}
+                          max={200}
+                          step={1}
+                          suffix="px"
+                          onChange={(v) => patchNode(layer.id, { corner_radius: v })}
+                        />
+                        {(layer.corner_radius ?? 0) > 0 && (
+                          <StackedSliderRow
+                            label="Halus Sudut (Squircle)"
+                            value={Math.round((layer.corner_smoothing ?? 0) * 100)}
+                            min={0}
+                            max={100}
+                            step={1}
+                            suffix="%"
+                            onChange={(pct) => patchNode(layer.id, { corner_smoothing: pct / 100 })}
+                          />
+                        )}
+                      </>
+                    )}
+
+                    {layer.fill_hex && layer.kind !== "composition" && (
+                      <>
+                        <SelectRow
+                          label="Tipe Isi"
+                          value={layer.fill_kind ?? "solid"}
+                          options={[
+                            { value: "solid", label: "Solid" },
+                            { value: "linear", label: "Linear Gradient" },
+                            { value: "radial", label: "Radial Gradient" },
+                            { value: "conic", label: "Conic Gradient" },
+                          ]}
+                          onChange={(v) => patchNode(layer.id, { fill_kind: v })}
+                        />
+                        <ColorPickerRow
+                          label={(layer.fill_kind ?? "solid") === "solid" ? "Warna Isi (Fill)" : "Warna 1"}
+                          value={layer.fill_hex}
+                          onChange={(hex) => patchNode(layer.id, { fill_hex: hex })}
+                        />
+                        {(layer.fill_kind ?? "solid") !== "solid" && (
+                          <>
+                            <ColorPickerRow
+                              label="Warna 2"
+                              value={layer.fill_hex_2 ?? "#6366F1"}
+                              onChange={(hex) => patchNode(layer.id, { fill_hex_2: hex })}
+                            />
+                            {(layer.fill_kind === "linear" || layer.fill_kind === "conic") && (
+                              <StackedSliderRow
+                                label="Sudut Gradient"
+                                value={Math.round(layer.fill_angle ?? 45)}
+                                min={0}
+                                max={360}
+                                step={1}
+                                suffix="°"
+                                onChange={(v) => patchNode(layer.id, { fill_angle: v })}
+                              />
+                            )}
+                          </>
+                        )}
+                      </>
                     )}
                   </PanelSection>
                 )}

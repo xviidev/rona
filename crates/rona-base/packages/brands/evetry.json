@@ -1,0 +1,28 @@
+{
+  "id": "base:brand/evetry",
+  "name": "Evetry",
+  "tagline": "Studio Kreatif Modern",
+  "description": "Brand kit bawaan Evetry dengan palet monokrom, tipografi Inter, dan logo vektor statis/animasi.",
+  "namespace": "evetry",
+  "palette_ids": [
+    "base:palette/evetry_mono"
+  ],
+  "font_ids": [
+    "base:font/inter",
+    "base:font/jetbrains_mono"
+  ],
+  "logo_ids": [
+    "base:element/evetry_logo",
+    "base:element/evetry_logo_animated"
+  ],
+  "text_preset_ids": [
+    "base:text/headline_bold",
+    "base:text/subheading_clean",
+    "base:text/lower_third"
+  ],
+  "subtitle_preset_ids": [
+    "base:subtitle/minimal_pill",
+    "base:subtitle/classic_film"
+  ],
+  "template_ids": []
+}

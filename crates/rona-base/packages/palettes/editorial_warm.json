@@ -1,0 +1,14 @@
+{
+  "id": "base:palette/editorial_warm",
+  "label": "Editorial Hangat",
+  "category": "Editorial",
+  "description": "Nuansa kertas hangat, krem, dan tinta gelap untuk desain editorial.",
+  "colors": [
+    "#1C1917",
+    "#44403C",
+    "#A8A29E",
+    "#D6D3D1",
+    "#F5F5F4",
+    "#D97706"
+  ]
+}

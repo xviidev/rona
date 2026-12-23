@@ -1,0 +1,20 @@
+{
+  "id": "base:text/pill_badge",
+  "label": "Badge Pill",
+  "category": "Label",
+  "description": "Teks dengan latar pil kontras tinggi untuk CTA atau tag.",
+  "sample_text": "TERBARU",
+  "font_family": "Montserrat",
+  "font_size": 36,
+  "font_weight": 800,
+  "italic": false,
+  "letter_spacing": 1.2,
+  "line_height": 1.15,
+  "uppercase": true,
+  "fill_hex": "#09090B",
+  "bg_hex": "#FFFFFFEE",
+  "bg_padding_x": 26,
+  "bg_padding_y": 12,
+  "bg_radius": 999,
+  "anim_in": "base:anim/pop_in"
+}

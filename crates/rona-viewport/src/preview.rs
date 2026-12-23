@@ -188,14 +188,24 @@ pub fn render_package_preview_rgba(
                     let dh = desc.height.max(1) as f32;
                     let pad_scale = 0.78_f32;
                     let fit = ((wf * pad_scale) / dw).min((hf * pad_scale) / dh);
-                    let sx = (wf - dw) * 0.5;
-                    let sy = (hf - dh) * 0.5;
+                    let tw = dw * fit;
+                    let th = dh * fit;
+                    let sx = (wf - tw) * 0.5;
+                    let sy = (hf - th) * 0.5;
 
-                    let mut wrapper = Node::new("Element", Content::Empty)
-                        .with_frame(Frame::rect(sx, sy, dw, dh))
-                        .with_timing(0.0, Some(2.0));
-                    wrapper.transform.scale = Vec2::new(fit, fit);
-                    wrapper.children = el_scene.root.children.clone();
+                    let wrapper = Node::new(
+                        "Element",
+                        Content::Composition {
+                            element_id: Some(desc.id.clone()),
+                            scene: Some(Box::new(el_scene.clone())),
+                            in_point: 0.0,
+                            speed: 1.0,
+                            loop_media: desc.duration.is_some(),
+                            inputs: std::collections::HashMap::new(),
+                        },
+                    )
+                    .with_frame(Frame::rect(sx, sy, tw, th))
+                    .with_timing(0.0, Some(2.0));
                     scene.root.children.push(wrapper);
 
                     if let Some(dur) = desc.duration.filter(|d| *d > 0.05) {

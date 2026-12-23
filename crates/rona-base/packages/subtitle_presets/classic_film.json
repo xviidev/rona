@@ -1,0 +1,19 @@
+{
+  "id": "base:subtitle/classic_film",
+  "label": "Klasik Film",
+  "category": "Sinema",
+  "description": "Subtitle sinematik bersih di bagian bawah layar.",
+  "font_family": "Inter",
+  "font_size": 42,
+  "font_weight": 600,
+  "uppercase": false,
+  "text_hex": "#F8FAFC",
+  "active_hex": "#FFFFFF",
+  "stroke_hex": "#000000CC",
+  "stroke_width": 2.5,
+  "shadow_hex": "#000000AA",
+  "shadow_blur": 8,
+  "y_ratio": 0.86,
+  "max_words_per_line": 7,
+  "active_scale": 1.0
+}

@@ -1,0 +1,14 @@
+{
+  "id": "base:palette/social_vibrant",
+  "label": "Sosial Cerah",
+  "category": "Sosial",
+  "description": "Warna mencolok untuk thumbnail, hook, dan subtitle video pendek.",
+  "colors": [
+    "#FACC15",
+    "#4ADE80",
+    "#38BDF8",
+    "#F43F5E",
+    "#A855F7",
+    "#FFFFFF"
+  ]
+}

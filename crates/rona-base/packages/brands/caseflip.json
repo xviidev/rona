@@ -1,0 +1,29 @@
+{
+  "id": "base:brand/caseflip",
+  "name": "Caseflip",
+  "tagline": "Casing HP Estetik",
+  "description": "Brand kit bawaan Caseflip untuk konten Reel/TikTok produk dengan logo animasi & preset karaoke.",
+  "namespace": "caseflip",
+  "palette_ids": [
+    "base:palette/caseflip_studio",
+    "base:palette/social_vibrant"
+  ],
+  "font_ids": [
+    "base:font/montserrat",
+    "base:font/inter"
+  ],
+  "logo_ids": [
+    "base:element/caseflip_logo",
+    "base:element/caseflip_logo_animated"
+  ],
+  "text_preset_ids": [
+    "base:text/outline_pop",
+    "base:text/pill_badge",
+    "base:text/headline_bold"
+  ],
+  "subtitle_preset_ids": [
+    "base:subtitle/hormozi_pop",
+    "base:subtitle/neon_karaoke"
+  ],
+  "template_ids": []
+}

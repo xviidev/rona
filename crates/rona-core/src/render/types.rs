@@ -308,6 +308,8 @@ pub enum ResolvedShapeGeometry {
     },
     Path {
         d: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view_box: Option<[f32; 4]>,
         trim_start: f32,
         trim_end: f32,
         trim_offset: f32,
@@ -340,4 +342,10 @@ pub enum ResolvedContent {
     },
     Effect(ResolvedEffect),
     Transition(ResolvedTransition),
+    Composition {
+        element_id: Option<String>,
+        source_width: u32,
+        source_height: u32,
+        plan: Box<RenderPlan>,
+    },
 }

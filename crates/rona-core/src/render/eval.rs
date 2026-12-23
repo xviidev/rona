@@ -303,7 +303,11 @@ pub(super) fn eval_node(
 
     let is_visual_layer = matches!(
         node.content,
-        Content::Shape(_) | Content::Text(_) | Content::Image { .. } | Content::Video { .. }
+        Content::Shape(_)
+            | Content::Text(_)
+            | Content::Image { .. }
+            | Content::Video { .. }
+            | Content::Composition { .. }
     );
     let mut effective_audio_effects = parent.audio_effects.clone();
     let mut attached_visual_effects = Vec::new();
@@ -497,7 +501,55 @@ pub(super) fn eval_node(
             &anim,
             inputs,
         ))),
+        Content::Composition {
+            element_id,
+            scene: sub_scene_opt,
+            in_point,
+            speed,
+            loop_media,
+            inputs: comp_inputs,
+        } => sub_scene_opt.as_ref().map(|sub_scene| {
+            let eff_speed = if speed.is_finite() { *speed } else { 1.0 };
+            let mut comp_t = (*in_point + local_t * eff_speed).max(0.0);
+            if *loop_media {
+                if let Some(sub_dur) = sub_scene.effective_duration().filter(|d| *d > 1e-4) {
+                    comp_t = comp_t.rem_euclid(sub_dur);
+                }
+            }
+            let mut merged = inputs.clone();
+            for (k, v) in comp_inputs {
+                merged.insert(k.clone(), v.clone());
+            }
+            let sub_ctx = super::EvalContext {
+                inputs: merged,
+                ..Default::default()
+            };
+            let sub_plan = super::evaluate_scene(sub_scene, comp_t, &sub_ctx);
+            // Gabungkan audio dari dalam Pre-Comp ke mix audio scene utama.
+            for mut a in sub_plan.audio_items.clone() {
+                a.volume *= effective_volume;
+                a.pan = (a.pan + effective_pan).clamp(-1.0, 1.0);
+                a.muted = a.muted || muted;
+                a.speed *= eff_speed;
+                if !effective_audio_effects.is_empty() {
+                    a.effects.extend(effective_audio_effects.iter().cloned());
+                }
+                audio_items.push(a);
+            }
+            ResolvedContent::Composition {
+                element_id: element_id.clone(),
+                source_width: sub_scene.width.max(1),
+                source_height: sub_scene.height.max(1),
+                plan: Box::new(sub_plan),
+            }
+        }),
     };
+
+    // Jika `clip_content` aktif pada node non-root dan ukuran kotak <= 0,
+    // seluruh anak terpotong penuh (tidak boleh bocor tanpa mask).
+    let clip_collapsed = node.id != tree_root.id
+        && resolved_style.clip_content
+        && (width <= 0.0 || height <= 0.0);
 
     // Siapkan clip mask untuk children bila `clip_content` aktif pada node non-root.
     // `scene.root` dikecualikan karena framebuffer kanvas sudah memotong ke ukuran scene.
@@ -584,7 +636,7 @@ pub(super) fn eval_node(
     }
 
     // 8. Evaluasi children (dengan layout hybrid: None / Flex / Grid + Flow / Absolute).
-    if node.children.is_empty() {
+    if node.children.is_empty() || clip_collapsed {
         return;
     }
 

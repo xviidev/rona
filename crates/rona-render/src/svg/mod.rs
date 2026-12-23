@@ -150,14 +150,18 @@ fn svg_item_bounds_size(
         ResolvedContent::Shape(ResolvedShapeGeometry::Line { from, to }) => {
             ((to.x - from.x).abs(), (to.y - from.y).abs())
         }
-        ResolvedContent::Shape(ResolvedShapeGeometry::Path { d, .. }) => {
-            vello::kurbo::BezPath::from_svg(d)
-                .ok()
-                .map(|p| {
-                    let bb = p.bounding_box();
-                    (bb.width() as f32, bb.height() as f32)
-                })
-                .unwrap_or((lbw, lbh))
+        ResolvedContent::Shape(ResolvedShapeGeometry::Path { d, view_box, .. }) => {
+            if view_box.is_some() {
+                (lbw, lbh)
+            } else {
+                vello::kurbo::BezPath::from_svg(d)
+                    .ok()
+                    .map(|p| {
+                        let bb = p.bounding_box();
+                        (bb.width() as f32, bb.height() as f32)
+                    })
+                    .unwrap_or((lbw, lbh))
+            }
         }
         ResolvedContent::Text(doc) => {
             let (w, h) = crate::text::layout::cached_text_doc_bounds(doc, fonts);
@@ -238,7 +242,9 @@ fn render_items_to_svg_inner(
                 let fill_attr = format_fill_attr(primary_fill, &mut defs, &mut grad_idx);
                 let eff_cr = item.style.corners.radius;
                 let [r_tl, r_tr, r_br, r_bl] = eff_cr;
-                let shape_el = if (r_tl - r_tr).abs() < 0.05
+                let smoothing = item.style.corners.smoothing;
+                let shape_el = if smoothing < 0.005
+                    && (r_tl - r_tr).abs() < 0.05
                     && (r_tl - r_br).abs() < 0.05
                     && (r_tl - r_bl).abs() < 0.05
                 {
@@ -247,7 +253,7 @@ fn render_items_to_svg_inner(
                         -width * 0.5, -height * 0.5, width, height, r_tl.max(0.0), fill_attr, st_attr
                     )
                 } else {
-                    let d = rounded_rect_path(*width, *height, eff_cr);
+                    let d = rounded_rect_path(*width, *height, eff_cr, smoothing);
                     format!("<path d=\"{}\" {} {}/>", d, fill_attr, st_attr)
                 };
                 body_svg.push_str(&format!(
@@ -325,6 +331,7 @@ fn render_items_to_svg_inner(
             }
             ResolvedContent::Shape(ResolvedShapeGeometry::Path {
                 d,
+                view_box,
                 trim_start,
                 trim_end,
                 trim_offset,
@@ -359,17 +366,33 @@ fn render_items_to_svg_inner(
                 } else {
                     String::new()
                 };
-                let path_center_attr = vello::kurbo::BezPath::from_svg(d)
-                    .ok()
-                    .map(|p| {
-                        let c = p.bounding_box().center();
-                        if c.x.abs() > 1e-3 || c.y.abs() > 1e-3 {
-                            format!(" transform=\"translate({:.3} {:.3})\"", -c.x, -c.y)
-                        } else {
-                            String::new()
-                        }
-                    })
-                    .unwrap_or_default();
+                let path_center_attr = if let Some([vx, vy, vw, vh]) = view_box {
+                    if *vw > 1e-3 && *vh > 1e-3 {
+                        let sx = item.local_bounds.width() / *vw;
+                        let sy = item.local_bounds.height() / *vh;
+                        format!(
+                            " transform=\"scale({:.4} {:.4}) translate({:.3} {:.3})\"",
+                            sx,
+                            sy,
+                            -(*vx + *vw * 0.5),
+                            -(*vy + *vh * 0.5)
+                        )
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    vello::kurbo::BezPath::from_svg(d)
+                        .ok()
+                        .map(|p| {
+                            let c = p.bounding_box().center();
+                            if c.x.abs() > 1e-3 || c.y.abs() > 1e-3 {
+                                format!(" transform=\"translate({:.3} {:.3})\"", -c.x, -c.y)
+                            } else {
+                                String::new()
+                            }
+                        })
+                        .unwrap_or_default()
+                };
                 body_svg.push_str(&format!(
                     "<g transform=\"{}\" opacity=\"{:.3}\"{}{}>\
 <path{} d=\"{}\" {} fill-rule=\"{}\" {}{}/></g>",
@@ -681,6 +704,39 @@ fn render_items_to_svg_inner(
                 let _ = block_w;
                 body_svg.push_str("</g>");
             }
+            ResolvedContent::Composition {
+                source_width,
+                source_height,
+                plan,
+                ..
+            } => {
+                let sw = (*source_width).max(1) as f32;
+                let sh = (*source_height).max(1) as f32;
+                let sx = item.local_bounds.width() / sw;
+                let sy = item.local_bounds.height() / sh;
+                let inner = render_items_to_svg_inner(
+                    *source_width,
+                    *source_height,
+                    None,
+                    &plan.items,
+                    elements,
+                    fonts,
+                    defs,
+                    grad_idx,
+                );
+                body_svg.push_str(&format!(
+                    "<g transform=\"{} scale({:.4} {:.4}) translate({:.3} {:.3})\" opacity=\"{:.3}\"{}{}>{}</g>",
+                    transform,
+                    sx,
+                    sy,
+                    -sw * 0.5,
+                    -sh * 0.5,
+                    op,
+                    filter_attr,
+                    blend_attr,
+                    inner
+                ));
+            }
             _ => {}
         }
     }
@@ -728,27 +784,32 @@ fn rounded_polygon_path(pts: &[[f32; 2]], rounding: f32) -> String {
     d
 }
 
-fn rounded_rect_path(w: f32, h: f32, radii: [f32; 4]) -> String {
+fn rounded_rect_path(w: f32, h: f32, radii: [f32; 4], smoothing: f32) -> String {
     let hw = w * 0.5;
     let hh = h * 0.5;
     let max_r = hw.min(hh).max(0.0);
-    let [tl, tr, br, bl] = [
-        radii[0].clamp(0.0, max_r),
-        radii[1].clamp(0.0, max_r),
-        radii[2].clamp(0.0, max_r),
-        radii[3].clamp(0.0, max_r),
-    ];
+    let s = smoothing.clamp(0.0, 1.0);
+    let ext = |rad: f32| -> (f32, f32) {
+        let r = rad.clamp(0.0, max_r);
+        let p = (r * (1.0 + 0.5 * s)).min(hw).min(hh);
+        let k = r * (1.0 - 0.55228475) * (1.0 - 0.65 * s);
+        (p, k)
+    };
+    let (ptl, ktl) = ext(radii[0]);
+    let (ptr, ktr) = ext(radii[1]);
+    let (pbr, kbr) = ext(radii[2]);
+    let (pbl, kbl) = ext(radii[3]);
     format!(
-        "M {:.2},{:.2} L {:.2},{:.2} Q {:.2},{:.2} {:.2},{:.2} L {:.2},{:.2} Q {:.2},{:.2} {:.2},{:.2} L {:.2},{:.2} Q {:.2},{:.2} {:.2},{:.2} L {:.2},{:.2} Q {:.2},{:.2} {:.2},{:.2} Z",
-        -hw + tl, -hh,
-        hw - tr, -hh,
-        hw, -hh, hw, -hh + tr,
-        hw, hh - br,
-        hw, hh, hw - br, hh,
-        -hw + bl, hh,
-        -hw, hh, -hw, hh - bl,
-        -hw, -hh + tl,
-        -hw, -hh, -hw + tl, -hh
+        "M {:.2},{:.2} L {:.2},{:.2} C {:.2},{:.2} {:.2},{:.2} {:.2},{:.2} L {:.2},{:.2} C {:.2},{:.2} {:.2},{:.2} {:.2},{:.2} L {:.2},{:.2} C {:.2},{:.2} {:.2},{:.2} {:.2},{:.2} L {:.2},{:.2} C {:.2},{:.2} {:.2},{:.2} {:.2},{:.2} Z",
+        -hw + ptl, -hh,
+        hw - ptr, -hh,
+        hw - ktr, -hh, hw, -hh + ktr, hw, -hh + ptr,
+        hw, hh - pbr,
+        hw, hh - kbr, hw - kbr, hh, hw - pbr, hh,
+        -hw + pbl, hh,
+        -hw + kbl, hh, -hw, hh - kbl, -hw, hh - pbl,
+        -hw, -hh + ptl,
+        -hw, -hh + ktl, -hw + ktl, -hh, -hw + ptl, -hh
     )
 }
 

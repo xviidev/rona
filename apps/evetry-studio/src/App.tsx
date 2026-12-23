@@ -1,4 +1,5 @@
 import { collectOfflineBuiltinPackages } from "./packages/loader";
+import { hydrateInstalledPackages } from "./lib/package-registry";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { HugeiconsIcon } from "@hugeicons/react";
@@ -528,10 +529,12 @@ export default function App() {
     }
     void runAction("Ready", async () => {
       const offlinePackages = collectOfflineBuiltinPackages();
+      let latest: StudioState | null = null;
       if (offlinePackages.length > 0) {
-        return ronaBridge.registerPackageFiles(offlinePackages);
+        latest = await ronaBridge.registerPackageFiles(offlinePackages);
       }
-      return ronaBridge.getState();
+      const hydrated = await hydrateInstalledPackages();
+      return hydrated ?? latest ?? ronaBridge.getState();
     });
     void ronaBridge.getSettings().then((s) => {
       if (s?.keymap) {
@@ -1306,6 +1309,9 @@ export default function App() {
                   }}
                   onCloseTransitionBoundary={() => setTransitionBoundary(null)}
                   onUpdateNode={handleUpdateNode}
+                  onUpdateScene={(patch) =>
+                    void runAction("Scene updated", () => ronaBridge.updateSceneSettings(patch))
+                  }
                   onAddNode={(kind, name) => void handleAddNode(kind, name)}
                   onAttachLayerEffect={(parentId, effectId, name) =>
                     void runAction(`Attached ${effectId}`, () =>

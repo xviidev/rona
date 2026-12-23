@@ -1,0 +1,14 @@
+{
+  "id": "base:palette/evetry_mono",
+  "label": "Evetry Monokrom",
+  "category": "Brand",
+  "description": "Palet netral monokrom khas Evetry Studio.",
+  "colors": [
+    "#09090B",
+    "#18181B",
+    "#3F3F46",
+    "#71717A",
+    "#E4E4E7",
+    "#FFFFFF"
+  ]
+}
