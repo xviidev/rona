@@ -802,7 +802,39 @@ impl ViewportSession {
                     .map(|i| i.node_id);
 
                 if self.vector_edit.is_some() {
-                    if hit_id.is_none() || self.vector_edit.as_ref().is_some_and(|ve| hit_id != Some(ve.node_id)) {
+                    let node_id = self.vector_edit.as_ref().unwrap().node_id;
+                    let xf_opt = self.cached_plan.as_ref().and_then(|p| {
+                        let item = p.items.iter().find(|i| i.node_id == node_id)?;
+                        let node = find_node_ref(&self.scene.root, node_id)?;
+                        if let Content::Shape(ShapeGeometry::Path { view_box, .. }) = node.content {
+                            Some(VectorTransform::from_item(item, view_box))
+                        } else {
+                            None
+                        }
+                    });
+                    let mut toggled = false;
+                    if let (Some(xf), Some(ref mut ve)) = (xf_opt, self.vector_edit.as_mut()) {
+                        if let Some(node) = find_node_mut(&mut self.scene.root, node_id) {
+                            if let Content::Shape(ShapeGeometry::Path {
+                                ref mut d,
+                                network: Some(ref mut net),
+                                ..
+                            }) = node.content
+                            {
+                                toggled = ve.double_click(pos, net, &xf, &self.camera);
+                                if toggled {
+                                    *d = Bindable::static_val(net.to_svg_path());
+                                }
+                            }
+                        }
+                    }
+                    if toggled {
+                        self.mark_dirty();
+                        events.push(ViewportEvent::VectorNetworkCommitted { node_id });
+                        self.sync_cursor_event(&mut events);
+                        return events;
+                    }
+                    if hit_id.is_none() || hit_id != Some(node_id) {
                         self.exit_vector_edit(&mut events);
                         self.sync_cursor_event(&mut events);
                     }

@@ -123,6 +123,9 @@ enum VectorDrag {
         seg: usize,
         is_start: bool,
     },
+    PullVertexHandles {
+        v_idx: usize,
+    },
     BendSegment {
         seg: usize,
         t: f32,
@@ -324,12 +327,10 @@ impl VectorEditState {
         const HANDLE_R: f32 = 8.0;
         const SEG_R: f32 = 7.0;
 
-        // 1. Handle tangent pada vertex yang sedang terpilih (prioritas tertinggi di Move mode)
-        if self.tool == VectorEditTool::Move {
+        // 1. Semua handle tangent Bezier yang terlihat (prioritas tertinggi di Move & Bend mode)
+        if matches!(self.tool, VectorEditTool::Move | VectorEditTool::Bend) {
             for (seg_idx, seg) in net.segments.iter().enumerate() {
-                if self.selected_vertices.contains(&seg.start)
-                    && (seg.tangent_start.x.hypot(seg.tangent_start.y) > 1e-3)
-                {
+                if seg.tangent_start.x.hypot(seg.tangent_start.y) > 1e-3 {
                     if let Some(vs) = net.vertices.get(seg.start) {
                         let hp = xf.local_to_screen(
                             Vec2::new(vs.x + seg.tangent_start.x, vs.y + seg.tangent_start.y),
@@ -343,9 +344,7 @@ impl VectorEditState {
                         }
                     }
                 }
-                if self.selected_vertices.contains(&seg.end)
-                    && (seg.tangent_end.x.hypot(seg.tangent_end.y) > 1e-3)
-                {
+                if seg.tangent_end.x.hypot(seg.tangent_end.y) > 1e-3 {
                     if let Some(ve) = net.vertices.get(seg.end) {
                         let hp = xf.local_to_screen(
                             Vec2::new(ve.x + seg.tangent_end.x, ve.y + seg.tangent_end.y),
@@ -422,10 +421,26 @@ impl VectorEditState {
             VectorEditTool::Move => {
                 match hit {
                     Some(VectorHit::Handle { seg, is_start }) => {
+                        if let Some(s) = net.segments.get(seg).copied() {
+                            let vi = if is_start { s.start } else { s.end };
+                            if !self.selected_vertices.contains(&vi) {
+                                self.selected_vertices = vec![vi];
+                            }
+                            if modifiers.from_center {
+                                // Alt+Drag pada handle = pecah mirroring jadi independen (sudut cusp)
+                                net.set_vertex_mirroring(vi, HandleMirroring::None);
+                            }
+                        }
                         self.drag = Some(VectorDrag::MoveHandle { seg, is_start });
                         false
                     }
                     Some(VectorHit::Vertex(v_idx)) => {
+                        if modifiers.from_center {
+                            // Alt+Drag pada vertex di Move mode = tarik keluar handle Bezier simetris
+                            self.selected_vertices = vec![v_idx];
+                            self.drag = Some(VectorDrag::PullVertexHandles { v_idx });
+                            return false;
+                        }
                         if modifiers.additive_select {
                             if let Some(pos) = self.selected_vertices.iter().position(|&v| v == v_idx)
                             {
@@ -712,17 +727,61 @@ impl VectorEditState {
                 true
             }
             Some(VectorDrag::MoveHandle { seg, is_start }) => {
-                let anchor = net.segments.get(seg).and_then(|s| {
+                let info = net.segments.get(seg).and_then(|s| {
                     let vi = if is_start { s.start } else { s.end };
-                    net.vertices.get(vi).map(|v| v.pos())
+                    net.vertices.get(vi).map(|v| (vi, v.pos()))
                 });
-                if let Some(a) = anchor {
+                if let Some((vi, a)) = info {
+                    if modifiers.from_center {
+                        net.set_vertex_mirroring(vi, HandleMirroring::None);
+                    }
                     let mut vec = Vec2::new(local.x - a.x, local.y - a.y);
                     if modifiers.constrain {
                         vec = snap_angle_45(vec);
                     }
                     net.set_segment_tangent(seg, is_start, vec);
                     return true;
+                }
+                false
+            }
+            Some(VectorDrag::PullVertexHandles { v_idx }) => {
+                if let Some(v) = net.vertices.get(v_idx).copied() {
+                    let mut pull = Vec2::new(local.x - v.x, local.y - v.y);
+                    if modifiers.constrain {
+                        pull = snap_angle_45(pull);
+                    }
+                    let incident: Vec<(usize, bool)> = net
+                        .segments
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(si, s)| {
+                            if s.start == v_idx {
+                                Some((si, true))
+                            } else if s.end == v_idx {
+                                Some((si, false))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    if !incident.is_empty() {
+                        net.set_vertex_mirroring(v_idx, HandleMirroring::AngleAndLength);
+                        let (si0, is_s0) = incident[0];
+                        if is_s0 {
+                            net.segments[si0].tangent_start = pull;
+                        } else {
+                            net.segments[si0].tangent_end = pull;
+                        }
+                        if incident.len() >= 2 {
+                            let (si1, is_s1) = incident[1];
+                            if is_s1 {
+                                net.segments[si1].tangent_start = Vec2::new(-pull.x, -pull.y);
+                            } else {
+                                net.segments[si1].tangent_end = Vec2::new(-pull.x, -pull.y);
+                            }
+                        }
+                        return true;
+                    }
                 }
                 false
             }
@@ -766,6 +825,74 @@ impl VectorEditState {
                 false
             }
         }
+    }
+
+    /// Double-click pada vertex di Move mode = toggle sudut tajam <-> kurva halus dengan handle Bezier.
+    pub(crate) fn double_click(
+        &mut self,
+        screen: Vec2,
+        net: &mut VectorNetwork,
+        xf: &VectorTransform,
+        camera: &Camera2D,
+    ) -> bool {
+        if let Some(VectorHit::Vertex(v_idx)) = self.hit_test(screen, net, xf, camera) {
+            let has_tangents = net.segments.iter().any(|s| {
+                (s.start == v_idx && s.tangent_start.x.hypot(s.tangent_start.y) > 1e-3)
+                    || (s.end == v_idx && s.tangent_end.x.hypot(s.tangent_end.y) > 1e-3)
+            });
+            if has_tangents {
+                net.set_vertex_mirroring(v_idx, HandleMirroring::None);
+                for s in &mut net.segments {
+                    if s.start == v_idx {
+                        s.tangent_start = Vec2::ZERO;
+                    }
+                    if s.end == v_idx {
+                        s.tangent_end = Vec2::ZERO;
+                    }
+                }
+            } else {
+                let neighbors: Vec<(usize, bool, Vec2)> = net
+                    .segments
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(si, s)| {
+                        if s.start == v_idx {
+                            net.vertices.get(s.end).map(|v| (si, true, v.pos()))
+                        } else if s.end == v_idx {
+                            net.vertices.get(s.start).map(|v| (si, false, v.pos()))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if neighbors.len() >= 2 {
+                    let p_prev = neighbors[0].2;
+                    let p_next = neighbors[1].2;
+                    let dx = p_next.x - p_prev.x;
+                    let dy = p_next.y - p_prev.y;
+                    let len = dx.hypot(dy).max(1.0);
+                    let h_len = (len * 0.22).clamp(12.0, 72.0);
+                    let ux = dx / len;
+                    let uy = dy / len;
+                    net.set_vertex_mirroring(v_idx, HandleMirroring::AngleAndLength);
+                    let (si0, is_s0, _) = neighbors[0];
+                    let (si1, is_s1, _) = neighbors[1];
+                    if is_s0 {
+                        net.segments[si0].tangent_start = Vec2::new(-ux * h_len, -uy * h_len);
+                    } else {
+                        net.segments[si0].tangent_end = Vec2::new(-ux * h_len, -uy * h_len);
+                    }
+                    if is_s1 {
+                        net.segments[si1].tangent_start = Vec2::new(ux * h_len, uy * h_len);
+                    } else {
+                        net.segments[si1].tangent_end = Vec2::new(ux * h_len, uy * h_len);
+                    }
+                }
+            }
+            self.selected_vertices = vec![v_idx];
+            return true;
+        }
+        false
     }
 
     pub(crate) fn pointer_up(
@@ -854,7 +981,8 @@ impl VectorEditState {
                 hovered,
             });
 
-            if self.selected_vertices.contains(&seg.start)
+            let show_handles = matches!(self.tool, VectorEditTool::Move | VectorEditTool::Bend);
+            if (show_handles || self.selected_vertices.contains(&seg.start))
                 && seg.tangent_start.x.hypot(seg.tangent_start.y) > 1e-3
             {
                 handles.push(OverlayVectorHandle {
@@ -869,7 +997,7 @@ impl VectorEditState {
                         }),
                 });
             }
-            if self.selected_vertices.contains(&seg.end)
+            if (show_handles || self.selected_vertices.contains(&seg.end))
                 && seg.tangent_end.x.hypot(seg.tangent_end.y) > 1e-3
             {
                 handles.push(OverlayVectorHandle {

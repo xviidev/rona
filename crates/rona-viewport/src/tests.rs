@@ -1688,3 +1688,70 @@ fn vector_edit_paint_shape_builder_and_variable_width() {
     assert_eq!(handles.len(), 1);
     assert!(handles[0].width > 30.0);
 }
+
+#[test]
+fn vector_edit_move_mode_shows_all_bezier_handles_and_supports_double_click_and_alt_pull() {
+    let mut scene = Scene::new("HandleMoveTest", 1280, 720, 30);
+    let mut rect = Node::new("Box", Content::Shape(ShapeGeometry::Rect));
+    rect.frame = Frame::rect(200.0, 150.0, 300.0, 200.0);
+    let rid = rect.id;
+    scene.root.children.push(rect);
+
+    let mut sess = ViewportSession::new(scene, 1280, 720);
+    sess.camera.zoom = 1.0;
+    sess.camera.pan = Vec2::ZERO;
+    sess.apply_input(ViewportInput::EnterVectorEdit {
+        node_id: rid,
+        tool: Some(crate::VectorEditTool::Move),
+    });
+
+    let ov0 = sess.overlay();
+    let v0 = ov0.vector_edit.as_ref().unwrap().vertices[0].screen_pos;
+    assert!(ov0.vector_edit.as_ref().unwrap().handles.is_empty());
+
+    // 1. Double-click vertex 0 in Move mode -> pops out 2 mirrored Bezier handles immediately
+    let dc_evs = sess.apply_input(ViewportInput::DoubleClick { pos: v0 });
+    assert!(dc_evs.iter().any(|e| matches!(e, ViewportEvent::VectorNetworkCommitted { .. })));
+    let ov1 = sess.overlay();
+    let h1 = &ov1.vector_edit.as_ref().unwrap().handles;
+    assert_eq!(h1.len(), 2, "double-click vertex must create 2 Bezier handles");
+
+    // 2. Deselect vertex (click empty space) -> handles STILL stay visible & draggable in Move mode
+    let mods = Modifiers::default();
+    sess.apply_input(ViewportInput::PointerDown {
+        pos: Vec2::new(20.0, 20.0),
+        pan: false,
+        modifiers: mods,
+    });
+    sess.apply_input(ViewportInput::PointerUp {
+        pos: Vec2::new(20.0, 20.0),
+        modifiers: mods,
+    });
+    let ov2 = sess.overlay();
+    assert_eq!(ov2.vector_edit.as_ref().unwrap().handles.len(), 2);
+
+    // 3. Drag a handle directly in Move mode with Alt (from_center) -> breaks mirroring & moves handle
+    let target_h = ov2.vector_edit.as_ref().unwrap().handles[0].handle_pos;
+    let alt_mods = Modifiers {
+        from_center: true,
+        ..Default::default()
+    };
+    sess.apply_input(ViewportInput::PointerDown {
+        pos: target_h,
+        pan: false,
+        modifiers: alt_mods,
+    });
+    sess.apply_input(ViewportInput::PointerMove {
+        pos: Vec2::new(target_h.x + 25.0, target_h.y - 15.0),
+        modifiers: alt_mods,
+    });
+    sess.apply_input(ViewportInput::PointerUp {
+        pos: Vec2::new(target_h.x + 25.0, target_h.y - 15.0),
+        modifiers: alt_mods,
+    });
+    let ov3 = sess.overlay();
+    assert_eq!(
+        ov3.vector_edit.as_ref().unwrap().vertices[0].mirroring,
+        rona_core::HandleMirroring::None
+    );
+}
