@@ -1,0 +1,615 @@
+//! Renderer GPU Vello untuk `OverlayFrame` (`rona-viewport`).
+//!
+//! Menggambar seluruh gizmo, bounding box, handles, smart guides, vector edit bezier handles,
+//! dan Multi-Layer Shape Builder langsung ke `vello::Scene` pada pass swapchain yang sama
+//! dengan kanvas scene (**0-frame desync** saat zoom/pan/drag cepat di Desktop maupun WebGPU).
+//!
+//! Seluruh warna, ketebalan garis, ukuran handle, dan bentuk handle dapat dikustomisasi secara
+//! runtime lewat [`GizmoStyle`] (JSON-serializable) tanpa perlu recompile Rust.
+
+use serde::{Deserialize, Serialize};
+use vello::kurbo::{Affine, Arc, BezPath, Cap, Circle, Join, Line, Point, Rect, RoundedRect, Stroke, Vec2 as KVec2};
+use vello::peniko::{Color, Fill};
+use vello::Scene;
+
+use crate::gizmo::{GizmoHandleKind, OverlayBox, OverlayFrame};
+use crate::snap::GuideKind;
+
+/// Bentuk handle sudut gizmo yang dapat dikustomisasi lewat [`GizmoStyle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandleShape {
+    #[default]
+    Circle,
+    Square,
+    RoundedSquare,
+}
+
+/// Token desain gizmo yang dapat diubah runtime dari UI / Settings / tema host.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GizmoStyle {
+    pub scene_outline_rgba: [u8; 4],
+    pub hover_box_rgba: [u8; 4],
+    pub member_box_rgba: [u8; 4],
+    pub selection_box_rgba: [u8; 4],
+    pub selection_halo_rgba: [u8; 4],
+    pub selection_stroke_width: f32,
+    pub handle_fill_rgba: [u8; 4],
+    pub handle_stroke_rgba: [u8; 4],
+    pub handle_shadow_rgba: [u8; 4],
+    pub rotate_fill_rgba: [u8; 4],
+    pub rotate_stroke_rgba: [u8; 4],
+    pub rotate_icon_rgba: [u8; 4],
+    pub corner_handle_radius: f32,
+    pub corner_handle_shape: HandleShape,
+    pub edge_handle_length: f32,
+    pub edge_handle_thickness: f32,
+    pub guide_primary_rgba: [u8; 4],
+    pub guide_secondary_rgba: [u8; 4],
+    pub guide_halo_rgba: [u8; 4],
+    pub marquee_fill_rgba: [u8; 4],
+    pub marquee_stroke_rgba: [u8; 4],
+    pub erase_accent_rgba: [u8; 4],
+}
+
+impl Default for GizmoStyle {
+    fn default() -> Self {
+        Self {
+            scene_outline_rgba: [255, 255, 255, 46],
+            hover_box_rgba: [255, 255, 255, 140],
+            member_box_rgba: [255, 255, 255, 115],
+            selection_box_rgba: [255, 255, 255, 255],
+            selection_halo_rgba: [0, 0, 0, 140],
+            selection_stroke_width: 1.25,
+            handle_fill_rgba: [255, 255, 255, 255],
+            handle_stroke_rgba: [24, 24, 27, 102],
+            handle_shadow_rgba: [0, 0, 0, 96],
+            rotate_fill_rgba: [24, 24, 27, 255],
+            rotate_stroke_rgba: [255, 255, 255, 166],
+            rotate_icon_rgba: [255, 255, 255, 255],
+            corner_handle_radius: 5.5,
+            corner_handle_shape: HandleShape::Circle,
+            edge_handle_length: 18.0,
+            edge_handle_thickness: 5.0,
+            guide_primary_rgba: [250, 250, 250, 235],
+            guide_secondary_rgba: [228, 228, 231, 210],
+            guide_halo_rgba: [9, 9, 11, 115],
+            marquee_fill_rgba: [255, 255, 255, 20],
+            marquee_stroke_rgba: [250, 250, 250, 192],
+            erase_accent_rgba: [248, 113, 113, 242],
+        }
+    }
+}
+
+#[inline]
+fn rgba(c: [u8; 4]) -> Color {
+    Color::from_rgba8(c[0], c[1], c[2], c[3])
+}
+
+#[inline]
+fn snap_half(v: f32) -> f64 {
+    (v.floor() + 0.5) as f64
+}
+
+fn box_path(b: &OverlayBox) -> BezPath {
+    let mut path = BezPath::new();
+    path.move_to(Point::new(b.corners[0].x as f64, b.corners[0].y as f64));
+    for c in &b.corners[1..] {
+        path.line_to(Point::new(c.x as f64, c.y as f64));
+    }
+    path.close_path();
+    path
+}
+
+fn poly_path(pts: &[rona_core::Vec2], closed: bool) -> BezPath {
+    let mut path = BezPath::new();
+    if pts.is_empty() {
+        return path;
+    }
+    path.move_to(Point::new(pts[0].x as f64, pts[0].y as f64));
+    for p in &pts[1..] {
+        path.line_to(Point::new(p.x as f64, p.y as f64));
+    }
+    if closed {
+        path.close_path();
+    }
+    path
+}
+
+/// Membangun `vello::Scene` lengkap dari `OverlayFrame` dalam koordinat fisik (`dpr`-scaled)
+/// sehingga dapat dirender langsung ke tekstur overlay GPU tanpa readback CPU.
+pub fn build_overlay_vello_scene(overlay: &OverlayFrame, dpr: f32, style: &GizmoStyle) -> Scene {
+    let mut scene = Scene::new();
+    let xf = Affine::scale(dpr.max(1.0) as f64);
+
+    // 1. Scene outline
+    let sr = overlay.scene_rect;
+    let sw = (sr.max_x - sr.min_x).round().max(1.0) as f64;
+    let sh = (sr.max_y - sr.min_y).round().max(1.0) as f64;
+    let scene_rect = Rect::from_origin_size((snap_half(sr.min_x), snap_half(sr.min_y)), (sw, sh));
+    scene.stroke(
+        &Stroke::new(1.0),
+        xf,
+        rgba(style.scene_outline_rgba),
+        None,
+        &scene_rect,
+    );
+
+    // 2. Hover box
+    if let Some(hb) = &overlay.hover_box {
+        let p = box_path(hb);
+        scene.stroke(&Stroke::new(1.0), xf, rgba(style.hover_box_rgba), None, &p);
+    }
+
+    // 3. Member boxes (multi-select)
+    if !overlay.member_boxes.is_empty() {
+        let st = Stroke::new(1.0);
+        let col = rgba(style.member_box_rgba);
+        for mb in &overlay.member_boxes {
+            let p = box_path(mb);
+            scene.stroke(&st, xf, col, None, &p);
+        }
+    }
+
+    // 4. Smart guides & angle snap guides (T-caps & crisp hairlines)
+    for g in &overlay.guides {
+        let (col, dash, halo): (Color, Option<&[f64]>, bool) = match g.kind {
+            GuideKind::SceneCenter | GuideKind::ObjectCenter | GuideKind::AngleSnap => {
+                (rgba(style.guide_primary_rgba), None, true)
+            }
+            GuideKind::SceneEdge | GuideKind::ObjectEdge => {
+                (rgba(style.guide_secondary_rgba), Some(&[4.0, 3.0]), true)
+            }
+            GuideKind::EqualSpacing => (rgba(style.guide_primary_rgba), Some(&[2.0, 2.0]), true),
+            GuideKind::EqualSize => (rgba(style.guide_primary_rgba), Some(&[3.0, 2.0]), true),
+            GuideKind::SafeArea => (
+                Color::from_rgba8(161, 161, 170, 140),
+                Some(&[6.0, 4.0]),
+                false,
+            ),
+            GuideKind::Grid => (Color::from_rgba8(113, 113, 122, 82), None, false),
+        };
+
+        let is_vert = (g.from.x - g.to.x).abs() < 0.25;
+        let is_horiz = (g.from.y - g.to.y).abs() < 0.25;
+        let x1 = if is_vert { snap_half(g.from.x) } else { g.from.x as f64 };
+        let y1 = if is_horiz { snap_half(g.from.y) } else { g.from.y as f64 };
+        let x2 = if is_vert { snap_half(g.to.x) } else { g.to.x as f64 };
+        let y2 = if is_horiz { snap_half(g.to.y) } else { g.to.y as f64 };
+        let line = Line::new((x1, y1), (x2, y2));
+
+        if halo {
+            scene.stroke(&Stroke::new(2.25), xf, rgba(style.guide_halo_rgba), None, &line);
+        }
+        let mut st = Stroke::new(1.0);
+        if let Some(d) = dash {
+            st = st.with_dashes(0.0, d);
+        }
+        scene.stroke(&st, xf, col, None, &line);
+
+        if matches!(g.kind, GuideKind::EqualSpacing | GuideKind::EqualSize) {
+            let dx = x2 - x1;
+            let dy = y2 - y1;
+            let len = dx.hypot(dy);
+            if len > 1.0 {
+                let nx = (-dy / len) * 4.5;
+                let ny = (dx / len) * 4.5;
+                let cap1 = Line::new((x1 - nx, y1 - ny), (x1 + nx, y1 + ny));
+                let cap2 = Line::new((x2 - nx, y2 - ny), (x2 + nx, y2 + ny));
+                let halo_col = Color::from_rgba8(9, 9, 11, 128);
+                scene.stroke(&Stroke::new(2.25), xf, halo_col, None, &cap1);
+                scene.stroke(&Stroke::new(2.25), xf, halo_col, None, &cap2);
+                scene.stroke(&Stroke::new(1.1), xf, col, None, &cap1);
+                scene.stroke(&Stroke::new(1.1), xf, col, None, &cap2);
+            }
+        }
+    }
+
+    // 5. Marquee selection rect
+    if let Some(mr) = overlay.marquee_rect {
+        let mw = (mr.max_x - mr.min_x).max(0.0) as f64;
+        let mh = (mr.max_y - mr.min_y).max(0.0) as f64;
+        let fill_rect = Rect::from_origin_size((mr.min_x as f64, mr.min_y as f64), (mw, mh));
+        scene.fill(Fill::NonZero, xf, rgba(style.marquee_fill_rgba), None, &fill_rect);
+        let stroke_rect = Rect::from_origin_size(
+            (snap_half(mr.min_x), snap_half(mr.min_y)),
+            (mw.round(), mh.round()),
+        );
+        scene.stroke(
+            &Stroke::new(1.0),
+            xf,
+            rgba(style.marquee_stroke_rgba),
+            None,
+            &stroke_rect,
+        );
+    }
+
+    // 6. Text on Path curve guides
+    for pg in &overlay.path_guides {
+        if pg.points.len() < 2 {
+            continue;
+        }
+        let p = poly_path(&pg.points, pg.closed);
+        let halo_st = Stroke::new(2.5).with_caps(Cap::Round).with_join(Join::Round);
+        scene.stroke(&halo_st, xf, Color::from_rgba8(9, 9, 11, 140), None, &p);
+        let main_st = Stroke::new(1.25)
+            .with_caps(Cap::Round)
+            .with_join(Join::Round)
+            .with_dashes(0.0, [4.0, 3.0]);
+        scene.stroke(&main_st, xf, Color::from_rgba8(250, 250, 250, 224), None, &p);
+    }
+
+    // 7. Selection OBB double hairline
+    let sel_rot_rad = overlay
+        .selection_box
+        .as_ref()
+        .map(|b| (b.rotation_deg as f64).to_radians())
+        .unwrap_or(0.0);
+
+    if let Some(sb) = &overlay.selection_box {
+        let p = box_path(sb);
+        let halo_w = (style.selection_stroke_width * 2.0) as f64;
+        scene.stroke(
+            &Stroke::new(halo_w),
+            xf,
+            rgba(style.selection_halo_rgba),
+            None,
+            &p,
+        );
+        scene.stroke(
+            &Stroke::new(style.selection_stroke_width as f64),
+            xf,
+            rgba(style.selection_box_rgba),
+            None,
+            &p,
+        );
+    }
+
+    // 8. Gizmo handles
+    for h in &overlay.handles {
+        let hx = h.screen_pos.x as f64;
+        let hy = h.screen_pos.y as f64;
+        let sh_xf = xf * Affine::translate((hx, hy + 1.0));
+        let local_xf = xf * Affine::translate((hx, hy));
+
+        match h.kind {
+            GizmoHandleKind::Pivot => {
+                let outer = Circle::new((0.0, 0.0), 5.0);
+                let inner = Circle::new((0.0, 0.0), 1.8);
+                scene.stroke(&Stroke::new(2.5), sh_xf, rgba(style.handle_shadow_rgba), None, &outer);
+                scene.stroke(&Stroke::new(1.5), local_xf, rgba(style.handle_fill_rgba), None, &outer);
+                scene.fill(Fill::NonZero, local_xf, rgba(style.handle_fill_rgba), None, &inner);
+            }
+            GizmoHandleKind::Rotate => {
+                let disc = Circle::new((0.0, 0.0), 12.0);
+                scene.fill(Fill::NonZero, sh_xf, rgba(style.handle_shadow_rgba), None, &disc);
+                scene.fill(Fill::NonZero, local_xf, rgba(style.rotate_fill_rgba), None, &disc);
+                scene.stroke(&Stroke::new(1.0), local_xf, rgba(style.rotate_stroke_rgba), None, &disc);
+
+                let icon_st = Stroke::new(1.4).with_caps(Cap::Round).with_join(Join::Round);
+                let icon_col = rgba(style.rotate_icon_rgba);
+                let arc = Arc {
+                    center: Point::ZERO,
+                    radii: KVec2::new(4.8, 4.8),
+                    start_angle: -std::f64::consts::PI * 0.85,
+                    sweep_angle: std::f64::consts::PI * 1.53,
+                    x_rotation: 0.0,
+                };
+                scene.stroke(&icon_st, local_xf, icon_col, None, &arc);
+                let mut arrow = BezPath::new();
+                arrow.move_to((-4.5, -5.0));
+                arrow.line_to((-4.5, -1.5));
+                arrow.line_to((-1.0, -1.5));
+                scene.stroke(&icon_st, local_xf, icon_col, None, &arrow);
+            }
+            GizmoHandleKind::North
+            | GizmoHandleKind::South
+            | GizmoHandleKind::East
+            | GizmoHandleKind::West => {
+                let vertical = matches!(h.kind, GizmoHandleKind::East | GizmoHandleKind::West);
+                let rw = if vertical {
+                    style.edge_handle_thickness as f64
+                } else {
+                    style.edge_handle_length as f64
+                };
+                let rh = if vertical {
+                    style.edge_handle_length as f64
+                } else {
+                    style.edge_handle_thickness as f64
+                };
+                let rr = RoundedRect::new(-rw * 0.5, -rh * 0.5, rw * 0.5, rh * 0.5, 2.5);
+                let rot_xf = local_xf * Affine::rotate(sel_rot_rad);
+                let sh_rot_xf = sh_xf * Affine::rotate(sel_rot_rad);
+                scene.fill(Fill::NonZero, sh_rot_xf, rgba(style.handle_shadow_rgba), None, &rr);
+                scene.fill(Fill::NonZero, rot_xf, rgba(style.handle_fill_rgba), None, &rr);
+                scene.stroke(&Stroke::new(1.0), rot_xf, rgba(style.handle_stroke_rgba), None, &rr);
+            }
+            _ => {
+                let r = style.corner_handle_radius as f64;
+                match style.corner_handle_shape {
+                    HandleShape::Circle => {
+                        let c = Circle::new((0.0, 0.0), r);
+                        scene.fill(Fill::NonZero, sh_xf, rgba(style.handle_shadow_rgba), None, &c);
+                        scene.fill(Fill::NonZero, local_xf, rgba(style.handle_fill_rgba), None, &c);
+                        scene.stroke(&Stroke::new(1.0), local_xf, rgba(style.handle_stroke_rgba), None, &c);
+                    }
+                    HandleShape::Square => {
+                        let sq = Rect::new(-r, -r, r, r);
+                        let rot_xf = local_xf * Affine::rotate(sel_rot_rad);
+                        let sh_rot_xf = sh_xf * Affine::rotate(sel_rot_rad);
+                        scene.fill(Fill::NonZero, sh_rot_xf, rgba(style.handle_shadow_rgba), None, &sq);
+                        scene.fill(Fill::NonZero, rot_xf, rgba(style.handle_fill_rgba), None, &sq);
+                        scene.stroke(&Stroke::new(1.0), rot_xf, rgba(style.handle_stroke_rgba), None, &sq);
+                    }
+                    HandleShape::RoundedSquare => {
+                        let sq = RoundedRect::new(-r, -r, r, r, 2.0);
+                        let rot_xf = local_xf * Affine::rotate(sel_rot_rad);
+                        let sh_rot_xf = sh_xf * Affine::rotate(sel_rot_rad);
+                        scene.fill(Fill::NonZero, sh_rot_xf, rgba(style.handle_shadow_rgba), None, &sq);
+                        scene.fill(Fill::NonZero, rot_xf, rgba(style.handle_fill_rgba), None, &sq);
+                        scene.stroke(&Stroke::new(1.0), rot_xf, rgba(style.handle_stroke_rgba), None, &sq);
+                    }
+                }
+            }
+        }
+    }
+
+    // 9. Vector Edit Mode overlay
+    if let Some(ve) = &overlay.vector_edit {
+        // 9a0. Planar Regions
+        for reg in &ve.regions {
+            if reg.polygon.len() < 3 {
+                continue;
+            }
+            let p = poly_path(&reg.polygon, true);
+            if reg.hovered {
+                let fill_a = if reg.filled { 46 } else { 26 };
+                scene.fill(Fill::NonZero, xf, Color::from_rgba8(255, 255, 255, fill_a), None, &p);
+                scene.stroke(&Stroke::new(1.5), xf, Color::from_rgba8(255, 255, 255, 230), None, &p);
+            } else if !reg.filled {
+                let st = Stroke::new(1.0).with_dashes(0.0, [3.0, 3.0]);
+                scene.stroke(&st, xf, Color::from_rgba8(161, 161, 170, 115), None, &p);
+            }
+        }
+
+        // 9a. Segments
+        for seg in &ve.segments {
+            let mut p = BezPath::new();
+            p.move_to((seg.p0.x as f64, seg.p0.y as f64));
+            p.curve_to(
+                (seg.c1.x as f64, seg.c1.y as f64),
+                (seg.c2.x as f64, seg.c2.y as f64),
+                (seg.p3.x as f64, seg.p3.y as f64),
+            );
+            scene.stroke(
+                &Stroke::new(if seg.hovered { 4.5 } else { 3.0 }),
+                xf,
+                Color::from_rgba8(9, 9, 11, 192),
+                None,
+                &p,
+            );
+            scene.stroke(
+                &Stroke::new(if seg.hovered { 2.2 } else { 1.35 }),
+                xf,
+                if seg.hovered {
+                    Color::from_rgba8(255, 255, 255, 255)
+                } else {
+                    Color::from_rgba8(244, 244, 245, 230)
+                },
+                None,
+                &p,
+            );
+        }
+
+        // 9a2. Lasso freehand selection polygon
+        if ve.lasso_polygon.len() >= 2 {
+            let p = poly_path(&ve.lasso_polygon, true);
+            scene.fill(Fill::NonZero, xf, Color::from_rgba8(255, 255, 255, 20), None, &p);
+            let st = Stroke::new(1.25).with_dashes(0.0, [4.0, 3.0]);
+            scene.stroke(&st, xf, Color::from_rgba8(250, 250, 250, 230), None, &p);
+        }
+
+        // 9a3. Shape Builder merge drag trail (in vector edit)
+        if ve.shape_builder_trail.len() >= 2 {
+            let p = poly_path(&ve.shape_builder_trail, false);
+            scene.stroke(&Stroke::new(4.0), xf, Color::from_rgba8(9, 9, 11, 178), None, &p);
+            let st = Stroke::new(1.8).with_dashes(0.0, [5.0, 3.0]);
+            scene.stroke(&st, xf, Color::from_rgba8(255, 255, 255, 255), None, &p);
+        }
+
+        // 9a4. Variable Width profile handles
+        for wh in &ve.width_handles {
+            let line = Line::new(
+                (wh.left_pos.x as f64, wh.left_pos.y as f64),
+                (wh.right_pos.x as f64, wh.right_pos.y as f64),
+            );
+            scene.stroke(&Stroke::new(1.4), xf, Color::from_rgba8(250, 250, 250, 230), None, &line);
+            for pt in [wh.left_pos, wh.right_pos] {
+                let c = Circle::new((pt.x as f64, pt.y as f64), 4.0);
+                scene.fill(Fill::NonZero, xf, Color::from_rgba8(255, 255, 255, 255), None, &c);
+                scene.stroke(&Stroke::new(1.3), xf, Color::from_rgba8(24, 24, 27, 255), None, &c);
+            }
+            let cc = Circle::new((wh.center_pos.x as f64, wh.center_pos.y as f64), 3.0);
+            scene.fill(Fill::NonZero, xf, Color::from_rgba8(24, 24, 27, 255), None, &cc);
+            scene.stroke(&Stroke::new(1.3), xf, Color::from_rgba8(255, 255, 255, 255), None, &cc);
+        }
+
+        // 9b. Pen rubber-band preview
+        if let Some(pp) = &ve.pen_preview {
+            let mut p = BezPath::new();
+            p.move_to((pp.p0.x as f64, pp.p0.y as f64));
+            p.curve_to(
+                (pp.c1.x as f64, pp.c1.y as f64),
+                (pp.c2.x as f64, pp.c2.y as f64),
+                (pp.p3.x as f64, pp.p3.y as f64),
+            );
+            let st = Stroke::new(1.25).with_dashes(0.0, [4.0, 4.0]);
+            scene.stroke(&st, xf, Color::from_rgba8(250, 250, 250, 217), None, &p);
+        }
+
+        // 9c. Bezier tangent handle stems & diamond grips
+        for h in &ve.handles {
+            let stem = Line::new(
+                (h.anchor_pos.x as f64, h.anchor_pos.y as f64),
+                (h.handle_pos.x as f64, h.handle_pos.y as f64),
+            );
+            scene.stroke(&Stroke::new(1.0), xf, Color::from_rgba8(212, 212, 216, 192), None, &stem);
+
+            let r = if h.hovered { 4.5 } else { 3.6 };
+            let sq = Rect::new(-r, -r, r, r);
+            let d_xf = xf
+                * Affine::translate((h.handle_pos.x as f64, h.handle_pos.y as f64))
+                * Affine::rotate(std::f64::consts::FRAC_PI_4);
+            let fill = if h.hovered {
+                Color::from_rgba8(255, 255, 255, 255)
+            } else {
+                Color::from_rgba8(24, 24, 27, 255)
+            };
+            scene.fill(Fill::NonZero, d_xf, fill, None, &sq);
+            scene.stroke(&Stroke::new(1.35), d_xf, Color::from_rgba8(255, 255, 255, 255), None, &sq);
+        }
+
+        // 9d. Anchor vertices
+        for v in &ve.vertices {
+            let radius = if v.hovered {
+                5.5
+            } else if v.selected {
+                5.0
+            } else {
+                4.2
+            };
+            let cx = v.screen_pos.x as f64;
+            let cy = v.screen_pos.y as f64;
+            let sh = Circle::new((cx, cy + 1.0), radius);
+            scene.fill(Fill::NonZero, xf, rgba(style.handle_shadow_rgba), None, &sh);
+            let c = Circle::new((cx, cy), radius);
+            if v.selected {
+                scene.fill(Fill::NonZero, xf, Color::from_rgba8(24, 24, 27, 255), None, &c);
+                scene.stroke(&Stroke::new(2.0), xf, Color::from_rgba8(255, 255, 255, 255), None, &c);
+            } else {
+                scene.fill(Fill::NonZero, xf, Color::from_rgba8(255, 255, 255, 255), None, &c);
+                scene.stroke(&Stroke::new(1.4), xf, Color::from_rgba8(24, 24, 27, 255), None, &c);
+            }
+        }
+    }
+
+    // 10. Multi-Layer Interactive Shape Builder overlay
+    if let Some(sb) = &overlay.shape_builder {
+        for reg in &sb.regions {
+            if reg.polygon.len() < 3 {
+                continue;
+            }
+            let p = poly_path(&reg.polygon, true);
+            let fill_col = if reg.in_drag {
+                if sb.is_erase_mode {
+                    Color::from_rgba8(239, 68, 68, 82)
+                } else {
+                    Color::from_rgba8(255, 255, 255, 87)
+                }
+            } else if reg.hovered {
+                if sb.is_erase_mode {
+                    Color::from_rgba8(239, 68, 68, 61)
+                } else {
+                    Color::from_rgba8(255, 255, 255, 56)
+                }
+            } else {
+                Color::from_rgba8(255, 255, 255, 15)
+            };
+            scene.fill(Fill::NonZero, xf, fill_col, None, &p);
+
+            let stroke_col = if reg.in_drag || reg.hovered {
+                if sb.is_erase_mode {
+                    rgba(style.erase_accent_rgba)
+                } else {
+                    Color::from_rgba8(255, 255, 255, 242)
+                }
+            } else {
+                Color::from_rgba8(212, 212, 216, 115)
+            };
+            let st = Stroke::new(if reg.in_drag || reg.hovered { 1.5 } else { 1.0 })
+                .with_dashes(0.0, [4.0, 3.0]);
+            scene.stroke(&st, xf, stroke_col, None, &p);
+        }
+
+        if sb.drag_trail.len() >= 2 {
+            let p = poly_path(&sb.drag_trail, false);
+            scene.stroke(&Stroke::new(4.0), xf, Color::from_rgba8(9, 9, 11, 192), None, &p);
+            let st = Stroke::new(1.8).with_dashes(0.0, [5.0, 3.0]);
+            let col = if sb.is_erase_mode {
+                rgba(style.erase_accent_rgba)
+            } else {
+                Color::from_rgba8(255, 255, 255, 255)
+            };
+            scene.stroke(&st, xf, col, None, &p);
+        }
+    }
+
+    scene
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rona_core::{Rect2D, Vec2};
+    use crate::gizmo::{CursorHint, GizmoHandle};
+    use crate::snap::GuideLine;
+
+    #[test]
+    fn gizmo_style_roundtrips_json_and_builds_vello_scene() {
+        let mut style = GizmoStyle::default();
+        style.corner_handle_shape = HandleShape::RoundedSquare;
+        style.selection_box_rgba = [59, 130, 246, 255];
+        let json = serde_json::to_string(&style).unwrap();
+        let parsed: GizmoStyle = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, style);
+
+        let overlay = OverlayFrame {
+            scene_rect: Rect2D::new(40.0, 20.0, 840.0, 470.0),
+            selection_box: Some(OverlayBox {
+                node_id: None,
+                screen_rect: Rect2D::new(100.0, 100.0, 300.0, 220.0),
+                corners: [
+                    Vec2::new(100.0, 100.0),
+                    Vec2::new(300.0, 100.0),
+                    Vec2::new(300.0, 220.0),
+                    Vec2::new(100.0, 220.0),
+                ],
+                rotation_deg: 15.0,
+            }),
+            handles: vec![
+                GizmoHandle {
+                    kind: GizmoHandleKind::NorthWest,
+                    screen_pos: Vec2::new(100.0, 100.0),
+                    cursor: CursorHint::ResizeNwSe,
+                },
+                GizmoHandle {
+                    kind: GizmoHandleKind::North,
+                    screen_pos: Vec2::new(200.0, 100.0),
+                    cursor: CursorHint::ResizeNs,
+                },
+                GizmoHandle {
+                    kind: GizmoHandleKind::Rotate,
+                    screen_pos: Vec2::new(200.0, 70.0),
+                    cursor: CursorHint::Rotate,
+                },
+                GizmoHandle {
+                    kind: GizmoHandleKind::Pivot,
+                    screen_pos: Vec2::new(200.0, 160.0),
+                    cursor: CursorHint::Move,
+                },
+            ],
+            guides: vec![GuideLine {
+                from: Vec2::new(200.0, 20.0),
+                to: Vec2::new(200.0, 470.0),
+                kind: GuideKind::SceneCenter,
+                label: None,
+            }],
+            marquee_rect: Some(Rect2D::new(50.0, 50.0, 150.0, 150.0)),
+            ..Default::default()
+        };
+
+        let scene = build_overlay_vello_scene(&overlay, 2.0, &parsed);
+        assert!(!scene.encoding().is_empty(), "Vello overlay scene must contain encoded draw ops");
+    }
+}

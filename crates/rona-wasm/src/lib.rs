@@ -321,6 +321,17 @@ impl RonaWasmEngine {
                 })?;
         }
 
+        let show_overlay = show_canvas && !slot.core.session.clock.is_playing;
+        if show_overlay {
+            let ov_w = (vw * dpr).round().max(1.0) as u32;
+            let ov_h = (vh * dpr).round().max(1.0) as u32;
+            let ov_view = self.presenter.ensure_overlay_texture(ov_w, ov_h);
+            slot.core
+                .session
+                .render_overlay_to_texture(ov_w, ov_h, dpr.max(1.0), ov_view)
+                .map_err(|e| JsValue::from_str(&format!("render_overlay_to_texture failed: {e}")))?;
+        }
+
         let sr = overlay.scene_rect;
         let params = PresentParams {
             viewport_rect: [vx * dpr, vy * dpr, vw * dpr, vh * dpr],
@@ -334,6 +345,7 @@ impl RonaWasmEngine {
             stage_bg_rgba: [9.0 / 255.0, 9.0 / 255.0, 11.0 / 255.0, 1.0],
             dpr: dpr.max(1.0),
             show_canvas,
+            show_overlay,
         };
         self.presenter
             .present(params)
@@ -419,6 +431,7 @@ impl RonaWasmEngine {
             stage_bg_rgba: bg_rgba,
             dpr: 1.0,
             show_canvas: true,
+            show_overlay: false,
         };
         let used_export = self
             .presenter

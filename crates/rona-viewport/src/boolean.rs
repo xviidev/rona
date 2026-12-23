@@ -1,5 +1,5 @@
-//! Mesin boolean **Boolean** multi-layer 100% pure Rust (nol dependensi eksternal)
-//! berbasis *Planar Subdivision* + *de Casteljau Bézier Splitting*.
+//! Mesin **Boolean** multi-layer untuk `rona-viewport` berbasis [`i_curve`] (kernel topologi
+//! integer-grid `i_overlay` + rekonstruksi kurva Bézier eksak).
 //!
 //! Mendukung:
 //! - `Unite`: gabungkan semua shape menjadi satu siluet utuh.
@@ -10,13 +10,17 @@
 //!
 //! Semua kurva Bézier kubik asli tetap dipertahankan mulus (tidak di-flatten menjadi poligon).
 
+use i_curve::{
+    CurveBuilder, CurveResourceOverlayExt, FillRule as ICurveFillRule, FloatCurveSegment,
+    FloatCurveShape, OverlayRule,
+};
 use serde::{Deserialize, Serialize};
 
 use rona_core::content::FillRule;
 use rona_core::primitives::Vec2;
-use rona_core::vector_network::{HandleMirroring, VectorNetwork, VectorSegment, VectorVertex};
+use rona_core::vector_network::{VectorNetwork, VectorSegment, VectorVertex};
 
-/// Operasi boolean Boolean bergaya Adobe Illustrator.
+/// Operasi boolean bergaya Adobe Illustrator / Figma.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BooleanOp {
@@ -37,7 +41,7 @@ pub enum BooleanOp {
 ///
 /// Mengembalikan `Vec<VectorNetwork>`:
 /// - Untuk `Unite`, `Subtract`, `Intersect`, `Exclude`: 0 atau 1 `VectorNetwork` gabungan.
-/// - Untuk `Divide`: 1 `VectorNetwork` per potongan face planar yang tertutup.
+/// - Untuk `Divide`: 1 `VectorNetwork` per potongan face tertutup (termasuk bentuk berlubang).
 pub fn run_boolean(operands: &[VectorNetwork], op: BooleanOp) -> Vec<VectorNetwork> {
     if operands.is_empty() {
         return Vec::new();
@@ -46,70 +50,273 @@ pub fn run_boolean(operands: &[VectorNetwork], op: BooleanOp) -> Vec<VectorNetwo
         return vec![operands[0].clone()];
     }
 
-    // 1. Siapkan poligon sampling per operand untuk uji winding NonZero yang eksak & cepat
-    let operand_loops: Vec<Vec<Vec<Vec2>>> = operands
+    let shapes: Vec<FloatCurveShape<[f32; 2]>> = operands
         .iter()
-        .map(extract_closed_loops_sampled)
+        .filter_map(vector_network_to_curve_shape)
         .collect();
 
-    // 2. Bangun planar arrangement gabungan (kurva Bézier dipotong eksak di semua perpotongan)
-    let arrangement = build_multi_shape_arrangement(operands);
-    if arrangement.segments.is_empty() {
+    if shapes.is_empty() {
         return Vec::new();
+    }
+    if shapes.len() == 1 {
+        let mut net = curve_shapes_to_vector_network(&shapes);
+        simplify_collinear_vertices(&mut net);
+        return if net.segments.is_empty() {
+            Vec::new()
+        } else {
+            vec![net]
+        };
     }
 
     if op == BooleanOp::Divide {
-        return extract_divided_networks(&arrangement, &operand_loops);
+        return run_divide_icurve(&shapes);
     }
 
-    // 3. Boundary Edge Classification (otomatis mendukung holes, nested islands, & kurva kubik)
-    let mut kept_segments: Vec<(usize, usize, Vec2, Vec2)> = Vec::new();
-    for (si, seg) in arrangement.segments.iter().enumerate() {
-        let Some((mid, tan)) = arrangement.eval_segment_point_and_tangent(si, 0.5) else {
-            continue;
-        };
-        let tlen = tan.x.hypot(tan.y);
-        if tlen < 1e-5 {
-            continue;
-        }
-        let (Some(vs), Some(ve)) = (
-            arrangement.vertices.get(seg.start),
-            arrangement.vertices.get(seg.end),
-        ) else {
-            continue;
-        };
-        let chord = (ve.x - vs.x).hypot(ve.y - vs.y);
-        let probe = (chord * 0.12).clamp(0.05, 0.35);
-        // Normal kiri dalam koordinat layar Y-down: (-ty, tx) / |t|
-        let nx = -tan.y / tlen;
-        let ny = tan.x / tlen;
-        let p_left = Vec2::new(mid.x + nx * probe, mid.y + ny * probe);
-        let p_right = Vec2::new(mid.x - nx * probe, mid.y - ny * probe);
+    let rule = match op {
+        BooleanOp::Unite => OverlayRule::Union,
+        BooleanOp::Subtract => OverlayRule::Difference,
+        BooleanOp::Intersect => OverlayRule::Intersect,
+        BooleanOp::Exclude => OverlayRule::Xor,
+        BooleanOp::Divide => unreachable!(),
+    };
 
-        let in_left = eval_boolean_rule(op, &operand_loops, p_left);
-        let in_right = eval_boolean_rule(op, &operand_loops, p_right);
-
-        if in_left != in_right {
-            if in_left {
-                kept_segments.push((seg.start, seg.end, seg.tangent_start, seg.tangent_end));
-            } else {
-                // Balik arah segmen agar interior selalu di sisi kiri (outer CCW, hole CW)
-                kept_segments.push((seg.end, seg.start, seg.tangent_end, seg.tangent_start));
-            }
+    let mut acc: Vec<FloatCurveShape<[f32; 2]>> = vec![shapes[0].clone()];
+    for next in &shapes[1..] {
+        if acc.is_empty() && matches!(op, BooleanOp::Subtract | BooleanOp::Intersect) {
+            break;
         }
+        acc = acc.overlay(next, rule, ICurveFillRule::NonZero);
     }
 
-    if kept_segments.is_empty() {
+    if acc.is_empty() {
         return Vec::new();
     }
 
-    let mut result = build_compact_network(&arrangement.vertices, &kept_segments);
+    let mut result = curve_shapes_to_vector_network(&acc);
     simplify_collinear_vertices(&mut result);
     if result.segments.is_empty() {
         Vec::new()
     } else {
         vec![result]
     }
+}
+
+/// Memecah semua shape menjadi potongan-potongan non-overlapping yang eksak via `i_curve`
+/// (mempertahankan kurva Bézier mulus sekaligus lubang/hole pada potongan luar).
+fn run_divide_icurve(shapes: &[FloatCurveShape<[f32; 2]>]) -> Vec<VectorNetwork> {
+    let mut pieces: Vec<FloatCurveShape<[f32; 2]>> = vec![shapes[0].clone()];
+    let mut union_so_far: Vec<FloatCurveShape<[f32; 2]>> = vec![shapes[0].clone()];
+
+    for next in &shapes[1..] {
+        let mut next_pieces: Vec<FloatCurveShape<[f32; 2]>> = Vec::new();
+        for piece in &pieces {
+            let only_piece = piece.overlay(next, OverlayRule::Difference, ICurveFillRule::NonZero);
+            let both = piece.overlay(next, OverlayRule::Intersect, ICurveFillRule::NonZero);
+            next_pieces.extend(only_piece);
+            next_pieces.extend(both);
+        }
+        let only_next = next.overlay(
+            &union_so_far,
+            OverlayRule::Difference,
+            ICurveFillRule::NonZero,
+        );
+        next_pieces.extend(only_next);
+        union_so_far = union_so_far.overlay(next, OverlayRule::Union, ICurveFillRule::NonZero);
+        pieces = next_pieces;
+    }
+
+    pieces
+        .into_iter()
+        .filter_map(|shape| {
+            let mut net = curve_shapes_to_vector_network(&[shape]);
+            simplify_collinear_vertices(&mut net);
+            if net.segments.is_empty() {
+                None
+            } else {
+                Some(net)
+            }
+        })
+        .collect()
+}
+
+/// Mengonversi seluruh kontur tertutup pada `VectorNetwork` ke `FloatCurveShape<[f32; 2]>`.
+fn vector_network_to_curve_shape(net: &VectorNetwork) -> Option<FloatCurveShape<[f32; 2]>> {
+    if net.segments.is_empty() || net.vertices.is_empty() {
+        return None;
+    }
+
+    let mut used = vec![false; net.segments.len()];
+    let mut adj: Vec<Vec<(usize, bool)>> = vec![Vec::new(); net.vertices.len()];
+    for (si, s) in net.segments.iter().enumerate() {
+        if s.start < adj.len() {
+            adj[s.start].push((si, true));
+        }
+        if s.end < adj.len() {
+            adj[s.end].push((si, false));
+        }
+    }
+
+    let mut builder = CurveBuilder::<[f32; 2]>::new();
+    let mut contour_count = 0usize;
+
+    for start_si in 0..net.segments.len() {
+        if used[start_si] {
+            continue;
+        }
+
+        let start_v = net.segments[start_si].start;
+        let mut cur_si = start_si;
+        let mut cur_fwd = true;
+        let mut edges: Vec<(Vec2, Vec2, Vec2, Vec2, bool)> = Vec::new();
+        let mut closed = false;
+        let mut guard = 0usize;
+
+        while !used[cur_si] && guard <= net.segments.len() + 2 {
+            guard += 1;
+            used[cur_si] = true;
+            let s = net.segments[cur_si];
+            let Some((p0, c1, c2, p3)) = seg_cubic(net, s) else {
+                break;
+            };
+            let straight = is_straight_seg(s);
+            if cur_fwd {
+                edges.push((p0, c1, c2, p3, straight));
+            } else {
+                edges.push((p3, c2, c1, p0, straight));
+            }
+            let next_v = if cur_fwd { s.end } else { s.start };
+            if next_v == start_v {
+                closed = true;
+                break;
+            }
+            let next_edge = adj
+                .get(next_v)
+                .and_then(|list| list.iter().copied().find(|&(si, _)| !used[si]));
+            match next_edge {
+                Some((nsi, nfwd)) => {
+                    cur_si = nsi;
+                    cur_fwd = nfwd;
+                }
+                None => break,
+            }
+        }
+
+        if !closed || edges.is_empty() {
+            continue;
+        }
+
+        // Validasi semua koordinat finite sebelum diserahkan ke CurveBuilder
+        let all_finite = edges.iter().all(|(p0, c1, c2, p3, _)| {
+            p0.x.is_finite()
+                && p0.y.is_finite()
+                && c1.x.is_finite()
+                && c1.y.is_finite()
+                && c2.x.is_finite()
+                && c2.y.is_finite()
+                && p3.x.is_finite()
+                && p3.y.is_finite()
+        });
+        if !all_finite {
+            continue;
+        }
+
+        let first_pt = edges[0].0;
+        if builder.move_to([first_pt.x, first_pt.y]).is_err() {
+            continue;
+        }
+        let mut contour_ok = true;
+        for &(p0, c1, c2, p3, straight) in &edges {
+            // Lewati segmen nol-panjang pada garis lurus
+            if straight && (p3.x - p0.x).hypot(p3.y - p0.y) < 1e-6 {
+                continue;
+            }
+            let res = if straight {
+                builder.line_to([p3.x, p3.y])
+            } else {
+                builder.cubic_to([c1.x, c1.y], [c2.x, c2.y], [p3.x, p3.y])
+            };
+            if res.is_err() {
+                contour_ok = false;
+                break;
+            }
+        }
+        if contour_ok && builder.close_contour().is_ok() {
+            contour_count += 1;
+        }
+    }
+
+    if contour_count == 0 {
+        return None;
+    }
+
+    builder.build().ok()
+}
+
+/// Mengonversi hasil `Vec<FloatCurveShape<[f32; 2]>>` dari `i_curve` kembali ke `VectorNetwork`
+/// dengan mempertahankan seluruh kurva Bézier kubik eksak (termasuk degree-elevation jika Quad).
+fn curve_shapes_to_vector_network(shapes: &[FloatCurveShape<[f32; 2]>]) -> VectorNetwork {
+    let mut net = VectorNetwork::new();
+
+    for shape in shapes {
+        for contour in shape.contours() {
+            let segs = contour.segments();
+            if segs.is_empty() {
+                continue;
+            }
+            let start = contour.start();
+            let start_idx = net.add_vertex(start[0], start[1], 0.0);
+            let mut prev_idx = start_idx;
+            let mut prev_pt = start;
+            let n = segs.len();
+
+            for (i, seg) in segs.iter().enumerate() {
+                let to = seg.end_point();
+                let is_closing =
+                    i + 1 == n && (to[0] - start[0]).hypot(to[1] - start[1]) <= 1e-3;
+                let next_idx = if is_closing {
+                    start_idx
+                } else {
+                    net.add_vertex(to[0], to[1], 0.0)
+                };
+
+                match seg {
+                    FloatCurveSegment::Line { .. } => {
+                        if prev_idx != next_idx {
+                            net.add_segment(prev_idx, next_idx, Vec2::ZERO, Vec2::ZERO);
+                        }
+                    }
+                    FloatCurveSegment::Cubic { ctrl0, ctrl1, to } => {
+                        let ts = Vec2::new(ctrl0[0] - prev_pt[0], ctrl0[1] - prev_pt[1]);
+                        let te = Vec2::new(ctrl1[0] - to[0], ctrl1[1] - to[1]);
+                        net.add_segment(prev_idx, next_idx, ts, te);
+                    }
+                    FloatCurveSegment::Quad { ctrl, to } => {
+                        // Degree-elevate Quadratic Bézier (p0, q, p2) -> Cubic Bézier eksak
+                        let ts = Vec2::new(
+                            (2.0 / 3.0) * (ctrl[0] - prev_pt[0]),
+                            (2.0 / 3.0) * (ctrl[1] - prev_pt[1]),
+                        );
+                        let te = Vec2::new(
+                            (2.0 / 3.0) * (ctrl[0] - to[0]),
+                            (2.0 / 3.0) * (ctrl[1] - to[1]),
+                        );
+                        net.add_segment(prev_idx, next_idx, ts, te);
+                    }
+                    FloatCurveSegment::Arc { .. } => {
+                        // Input kita hanya Line/Cubic sehingga Arc tidak diproduksi; fallback aman
+                        if prev_idx != next_idx {
+                            net.add_segment(prev_idx, next_idx, Vec2::ZERO, Vec2::ZERO);
+                        }
+                    }
+                }
+
+                prev_idx = next_idx;
+                prev_pt = to;
+            }
+        }
+    }
+
+    net
 }
 
 /// Menggabungkan beberapa `VectorNetwork` (dalam ruang koordinat yang sama) menjadi satu
@@ -554,246 +761,6 @@ fn weld_and_deduplicate(net: &mut VectorNetwork, eps: f32) {
     net.segments = new_segs;
 }
 
-/// Mengekstrak seluruh kontur tertutup dari satu `VectorNetwork` dalam bentuk poligon tersampling
-/// untuk uji winding NonZero.
-fn extract_closed_loops_sampled(net: &VectorNetwork) -> Vec<Vec<Vec2>> {
-    if net.segments.is_empty() {
-        return Vec::new();
-    }
-    // Bangun adjacency tak berarah dari segmen untuk merangkai kontur tertutup
-    let mut used = vec![false; net.segments.len()];
-    let mut adj: Vec<Vec<(usize, bool)>> = vec![Vec::new(); net.vertices.len()];
-    for (si, s) in net.segments.iter().enumerate() {
-        if s.start < adj.len() {
-            adj[s.start].push((si, true));
-        }
-        if s.end < adj.len() {
-            adj[s.end].push((si, false));
-        }
-    }
-
-    let mut loops = Vec::new();
-    for start_si in 0..net.segments.len() {
-        if used[start_si] {
-            continue;
-        }
-        let mut poly: Vec<Vec2> = Vec::new();
-        let mut cur_si = start_si;
-        let mut cur_fwd = true;
-        let start_v = net.segments[start_si].start;
-        let mut guard = 0;
-
-        while !used[cur_si] && guard <= net.segments.len() + 2 {
-            guard += 1;
-            used[cur_si] = true;
-            let s = net.segments[cur_si];
-            let Some((p0, c1, c2, p3)) = seg_cubic(net, s) else {
-                break;
-            };
-            let steps = if is_straight_seg(s) { 1 } else { 20 };
-            for k in 0..steps {
-                let t = k as f32 / steps as f32;
-                let pt = if cur_fwd {
-                    eval_cubic(p0, c1, c2, p3, t)
-                } else {
-                    eval_cubic(p3, c2, c1, p0, t)
-                };
-                poly.push(pt);
-            }
-            let next_v = if cur_fwd { s.end } else { s.start };
-            if next_v == start_v {
-                break;
-            }
-            // Cari segmen berikutnya yang belum dipakai dari `next_v`
-            let next_edge = adj
-                .get(next_v)
-                .and_then(|list| list.iter().copied().find(|&(si, _)| !used[si]));
-            match next_edge {
-                Some((nsi, nfwd)) => {
-                    cur_si = nsi;
-                    cur_fwd = nfwd;
-                }
-                None => break,
-            }
-        }
-
-        if poly.len() >= 3 {
-            loops.push(poly);
-        }
-    }
-    loops
-}
-
-/// Uji apakah titik `pt` berada di dalam operand (menggunakan Even-Odd / NonZero crossing across loops).
-fn point_in_operand(pt: Vec2, loops: &[Vec<Vec2>]) -> bool {
-    let mut inside = false;
-    for poly in loops {
-        if point_in_poly_even_odd(pt, poly) {
-            inside = !inside;
-        }
-    }
-    inside
-}
-
-fn point_in_poly_even_odd(pt: Vec2, poly: &[Vec2]) -> bool {
-    let n = poly.len();
-    if n < 3 {
-        return false;
-    }
-    let mut inside = false;
-    let mut j = n - 1;
-    for i in 0..n {
-        let pi = poly[i];
-        let pj = poly[j];
-        let intersect = ((pi.y > pt.y) != (pj.y > pt.y))
-            && (pt.x < (pj.x - pi.x) * (pt.y - pi.y) / (pj.y - pi.y + 1e-12) + pi.x);
-        if intersect {
-            inside = !inside;
-        }
-        j = i;
-    }
-    inside
-}
-
-fn eval_boolean_rule(op: BooleanOp, operand_loops: &[Vec<Vec<Vec2>>], pt: Vec2) -> bool {
-    match op {
-        BooleanOp::Unite => operand_loops.iter().any(|ls| point_in_operand(pt, ls)),
-        BooleanOp::Subtract => {
-            point_in_operand(pt, &operand_loops[0])
-                && !operand_loops[1..].iter().any(|ls| point_in_operand(pt, ls))
-        }
-        BooleanOp::Intersect => operand_loops.iter().all(|ls| point_in_operand(pt, ls)),
-        BooleanOp::Exclude => {
-            let count = operand_loops
-                .iter()
-                .filter(|ls| point_in_operand(pt, ls))
-                .count();
-            count % 2 == 1
-        }
-        BooleanOp::Divide => operand_loops.iter().any(|ls| point_in_operand(pt, ls)),
-    }
-}
-
-/// Membangun `VectorNetwork` baru yang hanya berisi vertex terpakai dari daftar segmen terpilih.
-fn build_compact_network(
-    src_vertices: &[VectorVertex],
-    segs: &[(usize, usize, Vec2, Vec2)],
-) -> VectorNetwork {
-    let mut out = VectorNetwork::new();
-    let mut v_map: Vec<Option<usize>> = vec![None; src_vertices.len()];
-
-    for &(s, e, ts, te) in segs {
-        let ns = match v_map.get(s).copied().flatten() {
-            Some(idx) => idx,
-            None => {
-                let v = src_vertices[s];
-                let idx = out.vertices.len();
-                out.vertices.push(VectorVertex {
-                    x: v.x,
-                    y: v.y,
-                    corner_radius: v.corner_radius,
-                    mirroring: HandleMirroring::None,
-                });
-                v_map[s] = Some(idx);
-                idx
-            }
-        };
-        let ne = match v_map.get(e).copied().flatten() {
-            Some(idx) => idx,
-            None => {
-                let v = src_vertices[e];
-                let idx = out.vertices.len();
-                out.vertices.push(VectorVertex {
-                    x: v.x,
-                    y: v.y,
-                    corner_radius: v.corner_radius,
-                    mirroring: HandleMirroring::None,
-                });
-                v_map[e] = Some(idx);
-                idx
-            }
-        };
-        out.add_segment(ns, ne, ts, te);
-    }
-    out
-}
-
-/// Untuk `BooleanOp::Divide`: ekstrak tiap face planar minimal sebagai `VectorNetwork` mandiri.
-fn extract_divided_networks(
-    arrangement: &VectorNetwork,
-    operand_loops: &[Vec<Vec<Vec2>>],
-) -> Vec<VectorNetwork> {
-    let faces = arrangement.extract_planar_regions();
-    let mut results = Vec::new();
-    for face in faces {
-        if face.polygon.len() < 3 || face.segment_indices.is_empty() {
-            continue;
-        }
-        let Some(probe) = interior_point_of_polygon(&face.polygon) else {
-            continue;
-        };
-        if !operand_loops.iter().any(|ls| point_in_operand(probe, ls)) {
-            continue;
-        }
-        let segs: Vec<(usize, usize, Vec2, Vec2)> = face
-            .segment_indices
-            .iter()
-            .filter_map(|&si| {
-                let s = arrangement.segments.get(si)?;
-                Some((s.start, s.end, s.tangent_start, s.tangent_end))
-            })
-            .collect();
-        let net = build_compact_network(&arrangement.vertices, &segs);
-        if !net.segments.is_empty() {
-            results.push(net);
-        }
-    }
-    results
-}
-
-/// Menemukan satu titik yang dijamin berada di dalam poligon (bahkan untuk bentuk cekung/L-shape).
-fn interior_point_of_polygon(poly: &[Vec2]) -> Option<Vec2> {
-    if poly.len() < 3 {
-        return None;
-    }
-    // 1. Coba centroid dulu (cepat untuk poligon konveks)
-    let mut cx = 0.0_f32;
-    let mut cy = 0.0_f32;
-    for p in poly {
-        cx += p.x;
-        cy += p.y;
-    }
-    let centroid = Vec2::new(cx / poly.len() as f32, cy / poly.len() as f32);
-    if point_in_poly_even_odd(centroid, poly) {
-        return Some(centroid);
-    }
-    // 2. Fallback untuk poligon cekung: probe sedikit ke dalam dari midpoint tiap sisi
-    for i in 0..poly.len() {
-        let a = poly[i];
-        let b = poly[(i + 1) % poly.len()];
-        let dx = b.x - a.x;
-        let dy = b.y - a.y;
-        let len = dx.hypot(dy);
-        if len < 1e-3 {
-            continue;
-        }
-        let mid = Vec2::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
-        let nx = -dy / len;
-        let ny = dx / len;
-        for step in [0.5_f32, 1.5, 4.0] {
-            let p1 = Vec2::new(mid.x + nx * step, mid.y + ny * step);
-            if point_in_poly_even_odd(p1, poly) {
-                return Some(p1);
-            }
-            let p2 = Vec2::new(mid.x - nx * step, mid.y - ny * step);
-            if point_in_poly_even_odd(p2, poly) {
-                return Some(p2);
-            }
-        }
-    }
-    None
-}
-
 /// Menentukan `FillRule` terbaik untuk hasil Boolean (`Exclude` & `Subtract` memakai `EvenOdd`
 /// agar lubang selalu tembus secara visual).
 pub fn recommended_fill_rule(op: BooleanOp) -> FillRule {
@@ -897,6 +864,99 @@ mod tests {
         net
     }
 
+    fn extract_closed_loops_sampled(net: &VectorNetwork) -> Vec<Vec<Vec2>> {
+        if net.segments.is_empty() {
+            return Vec::new();
+        }
+        let mut used = vec![false; net.segments.len()];
+        let mut adj: Vec<Vec<(usize, bool)>> = vec![Vec::new(); net.vertices.len()];
+        for (si, s) in net.segments.iter().enumerate() {
+            if s.start < adj.len() {
+                adj[s.start].push((si, true));
+            }
+            if s.end < adj.len() {
+                adj[s.end].push((si, false));
+            }
+        }
+        let mut loops = Vec::new();
+        for start_si in 0..net.segments.len() {
+            if used[start_si] {
+                continue;
+            }
+            let mut poly: Vec<Vec2> = Vec::new();
+            let mut cur_si = start_si;
+            let mut cur_fwd = true;
+            let start_v = net.segments[start_si].start;
+            let mut guard = 0;
+            while !used[cur_si] && guard <= net.segments.len() + 2 {
+                guard += 1;
+                used[cur_si] = true;
+                let s = net.segments[cur_si];
+                let Some((p0, c1, c2, p3)) = seg_cubic(net, s) else {
+                    break;
+                };
+                let steps = if is_straight_seg(s) { 1 } else { 20 };
+                for k in 0..steps {
+                    let t = k as f32 / steps as f32;
+                    let pt = if cur_fwd {
+                        eval_cubic(p0, c1, c2, p3, t)
+                    } else {
+                        eval_cubic(p3, c2, c1, p0, t)
+                    };
+                    poly.push(pt);
+                }
+                let next_v = if cur_fwd { s.end } else { s.start };
+                if next_v == start_v {
+                    break;
+                }
+                let next_edge = adj
+                    .get(next_v)
+                    .and_then(|list| list.iter().copied().find(|&(si, _)| !used[si]));
+                match next_edge {
+                    Some((nsi, nfwd)) => {
+                        cur_si = nsi;
+                        cur_fwd = nfwd;
+                    }
+                    None => break,
+                }
+            }
+            if poly.len() >= 3 {
+                loops.push(poly);
+            }
+        }
+        loops
+    }
+
+    fn point_in_poly_even_odd(pt: Vec2, poly: &[Vec2]) -> bool {
+        let n = poly.len();
+        if n < 3 {
+            return false;
+        }
+        let mut inside = false;
+        let mut j = n - 1;
+        for i in 0..n {
+            let pi = poly[i];
+            let pj = poly[j];
+            let intersect = ((pi.y > pt.y) != (pj.y > pt.y))
+                && (pt.x < (pj.x - pi.x) * (pt.y - pi.y) / (pj.y - pi.y + 1e-12) + pi.x);
+            if intersect {
+                inside = !inside;
+            }
+            j = i;
+        }
+        inside
+    }
+
+    fn point_in_operand(pt: Vec2, loops: &[Vec<Vec2>]) -> bool {
+        let mut inside = false;
+        for poly in loops {
+            if point_in_poly_even_odd(pt, poly) {
+                inside = !inside;
+            }
+        }
+        inside
+    }
+
     #[test]
     fn boolean_unite_two_overlapping_rects() {
         let a = rect_net(0.0, 0.0, 100.0, 100.0);
@@ -954,6 +1014,55 @@ mod tests {
         let a = rect_net(0.0, 0.0, 100.0, 100.0);
         let b = rect_net(50.0, 0.0, 100.0, 100.0);
         let pieces = run_boolean(&[a, b], BooleanOp::Divide);
-        assert_eq!(pieces.len(), 3, "Two overlapping rects must divide into 3 pieces (left, middle, right)");
+        assert_eq!(
+            pieces.len(),
+            3,
+            "Two overlapping rects must divide into 3 pieces (left, middle, right)"
+        );
+    }
+
+    #[test]
+    fn boolean_coincident_edges_and_tangent_circles_are_robust() {
+        // Dua persegi berdampingan dengan sisi tepat berimpit (coincident edge x=100)
+        let left = rect_net(0.0, 0.0, 100.0, 100.0);
+        let right = rect_net(100.0, 0.0, 100.0, 100.0);
+        let united = run_boolean(&[left, right], BooleanOp::Unite);
+        assert_eq!(united.len(), 1);
+        let bb = united[0].tight_bounding_box().unwrap();
+        assert!((bb[0] - 0.0).abs() < 0.5 && (bb[2] - 200.0).abs() < 0.5);
+        assert_eq!(united[0].segments.len(), 4, "Merged adjacent rects should simplify to 4 edges");
+
+        // Dua lingkaran saling bersinggungan tepat di x=100 (tangent circles)
+        let c1 = ellipse_net(0.0, 0.0, 100.0, 100.0);
+        let c2 = ellipse_net(100.0, 0.0, 100.0, 100.0);
+        let inter = run_boolean(&[c1.clone(), c2.clone()], BooleanOp::Intersect);
+        assert!(inter.is_empty(), "Externally tangent circles have zero-area intersection");
+        let uni = run_boolean(&[c1, c2], BooleanOp::Unite);
+        assert_eq!(uni.len(), 1);
+        let has_curve = uni[0].segments.iter().any(|s| !is_straight_seg(*s));
+        assert!(has_curve);
+    }
+
+    #[test]
+    fn boolean_three_operand_chain_and_curved_divide() {
+        // 3 shape: rect dasar dikurangi 2 lingkaran sekaligus
+        let base = rect_net(0.0, 0.0, 200.0, 100.0);
+        let hole1 = ellipse_net(20.0, 20.0, 60.0, 60.0);
+        let hole2 = ellipse_net(120.0, 20.0, 60.0, 60.0);
+        let sub = run_boolean(&[base.clone(), hole1.clone(), hole2], BooleanOp::Subtract);
+        assert_eq!(sub.len(), 1);
+        let loops = extract_closed_loops_sampled(&sub[0]);
+        assert_eq!(loops.len(), 3, "Base rect with 2 circular holes must have 3 contours");
+        assert!(!point_in_operand(Vec2::new(50.0, 50.0), &loops));
+        assert!(!point_in_operand(Vec2::new(150.0, 50.0), &loops));
+        assert!(point_in_operand(Vec2::new(100.0, 50.0), &loops));
+
+        // Divide antara rect dan lingkaran di dalamnya -> 2 potongan (frame berlubang + cakram)
+        let div = run_boolean(&[base, hole1], BooleanOp::Divide);
+        assert_eq!(div.len(), 2, "Rect + interior circle must divide into frame + disc");
+        assert!(
+            div.iter().all(|p| p.segments.iter().any(|s| !is_straight_seg(*s))),
+            "Both divided pieces must preserve smooth Bézier curves"
+        );
     }
 }

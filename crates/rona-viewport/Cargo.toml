@@ -13,4 +13,6 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
+vello.workspace = true
 wgpu.workspace = true
+i_curve = "0.2"

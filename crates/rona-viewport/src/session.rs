@@ -65,6 +65,8 @@ pub struct ViewportSession {
     pub clock: PlaybackClock,
     pub snap: SnapEngine,
     pub gizmo: GizmoController,
+    /// Token gaya visual gizmo untuk renderer GPU Vello (dapat dikustomisasi runtime dari UI).
+    pub gizmo_style: crate::overlay_render::GizmoStyle,
     /// Grup/compound clip yang sedang diisolasi untuk diedit isinya (`None` = level root).
     pub edit_scope: Option<Uuid>,
     /// State aktif Vector Edit Mode ala Figma (`None` = mode normal).
@@ -109,6 +111,7 @@ impl ViewportSession {
             clock,
             snap: SnapEngine::default(),
             gizmo: GizmoController::new(),
+            gizmo_style: crate::overlay_render::GizmoStyle::default(),
             edit_scope: None,
             vector_edit: None,
             auto_keyframe: false,
@@ -1605,6 +1608,33 @@ impl ViewportSession {
         let renderer = self.renderer.as_mut().expect("renderer initialized");
         renderer.render_to_texture(&plan, Some(&mut tr_provider), assets, target_view)?;
         self.dirty_render = false;
+        Ok(())
+    }
+
+    /// Merender `OverlayFrame` (gizmo, bounding box, guides, vector edit, shape builder) langsung
+    /// ke tekstur GPU overlay menggunakan Vello pada pass yang sama dengan scene (0-frame desync).
+    pub fn render_overlay_to_texture(
+        &mut self,
+        width: u32,
+        height: u32,
+        dpr: f32,
+        target_view: &wgpu::TextureView,
+    ) -> Result<(), ViewportError> {
+        let overlay = self.overlay();
+        let vello_scene = crate::overlay_render::build_overlay_vello_scene(
+            &overlay,
+            dpr.max(1.0),
+            &self.gizmo_style,
+        );
+        let _ = self.ensure_headless_renderer()?;
+        let renderer = self.renderer.as_mut().expect("renderer initialized");
+        renderer.render_vello_scene_to_texture(
+            &vello_scene,
+            target_view,
+            width.max(1),
+            height.max(1),
+            [0.0, 0.0, 0.0, 0.0],
+        )?;
         Ok(())
     }
 

@@ -80,9 +80,38 @@ export function drawOverlayCanvas(
   vw: number,
   vh: number,
   isPlaying = false,
+  labelsOnly = false,
 ): void {
   ctx.clearRect(0, 0, vw, vh);
   if (isPlaying) return;
+
+  // Hybrid GPU mode: seluruh vektor gizmo, handles, guides, bezier, & Shape Builder sudah
+  // dirender atomik di Rust Vello pada swapchain yang sama (0-frame desync).
+  // Canvas 2D hanya menggambar badge teks kecil pada Smart Guides (mis. "24 px").
+  if (labelsOnly) {
+    for (const g of overlay.guides) {
+      if (!g.label) continue;
+      const mx = (g.from.x + g.to.x) * 0.5;
+      const my = (g.from.y + g.to.y) * 0.5;
+      ctx.save();
+      ctx.font = "500 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+      const tw = ctx.measureText(g.label).width;
+      const bw = Math.max(36, Math.ceil(tw) + 12);
+      const bh = 18;
+      traceRoundedRect(ctx, mx - bw * 0.5, my - bh * 0.5, bw, bh, 4);
+      ctx.fillStyle = "rgba(9,9,11,0.88)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(63,63,70,0.85)";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.fillStyle = "#fafafa";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(g.label, mx, my + 0.5);
+      ctx.restore();
+    }
+    return;
+  }
 
   // 1. Scene outline
   const sr = overlay.scene_rect;

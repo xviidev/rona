@@ -46,6 +46,7 @@ import {
 } from "@/components/ui/inspector-controls";
 import { EASING_PRESETS } from "@/components/TimelineDock";
 import { Button, IconButton, PillToggle, SubtleButton } from "@/components/ui/button";
+import { Tooltip } from "@/components/ui/tooltip";
 import { RonaCheckbox } from "@/components/ui/checkbox";
 import { ColorPickerRow } from "@/components/ui/color-picker";
 import {

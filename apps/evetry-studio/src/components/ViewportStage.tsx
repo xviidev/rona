@@ -221,7 +221,7 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
       if (hudRef.current) hudRef.current.style.display = "none";
       return;
     }
-    drawOverlayCanvas(ctx, curOverlay, vw, vh, false);
+    drawOverlayCanvas(ctx, curOverlay, vw, vh, false, nativeGpuRef.current);
     const hudEl = hudRef.current;
     if (hudEl) {
       const hud = curOverlay.hud;

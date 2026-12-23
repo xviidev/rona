@@ -581,6 +581,17 @@ impl StudioController {
                 .map_err(|e| e.to_string())?;
         }
 
+        let show_overlay = !self.core.session.clock.is_playing;
+        if show_overlay {
+            let ov_w = viewport_rect[2].round().max(1.0) as u32;
+            let ov_h = viewport_rect[3].round().max(1.0) as u32;
+            let ov_view = presenter.ensure_overlay_texture(ov_w, ov_h);
+            self.core
+                .session
+                .render_overlay_to_texture(ov_w, ov_h, dpr_safe, ov_view)
+                .map_err(|e| e.to_string())?;
+        }
+
         let scene_bg = parse_hex_rgba_srgb(&self.core.bg_hex);
         presenter
             .present(rona_render::PresentParams {
@@ -590,6 +601,7 @@ impl StudioController {
                 stage_bg_rgba: stage_bg,
                 dpr: dpr_safe,
                 show_canvas: true,
+                show_overlay,
             })
             .map_err(|e| e.to_string())
     }

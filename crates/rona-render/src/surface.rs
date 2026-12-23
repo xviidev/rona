@@ -25,6 +25,9 @@ pub struct PresentParams {
     pub dpr: f32,
     /// When `false` (e.g. Launcher view active), clears the entire surface to `stage_bg_rgba`.
     pub show_canvas: bool,
+    /// When `true`, composites the GPU-rendered Vello gizmo overlay texture over `viewport_rect`
+    /// in the exact same swapchain pass as the scene (0-frame desync).
+    pub show_overlay: bool,
 }
 
 impl Default for PresentParams {
@@ -36,6 +39,7 @@ impl Default for PresentParams {
             stage_bg_rgba: [9.0 / 255.0, 9.0 / 255.0, 11.0 / 255.0, 1.0],
             dpr: 1.0,
             show_canvas: false,
+            show_overlay: false,
         }
     }
 }
@@ -49,6 +53,8 @@ struct BlitUniforms {
     stage_bg: [f32; 4],
     /// `[dpr, is_srgb_surface (0/1), show_canvas (0/1), has_texture (0/1)]`
     flags: [f32; 4],
+    /// `[has_overlay (0/1), 0.0, 0.0, 0.0]`
+    overlay_flags: [f32; 4],
 }
 
 const SURFACE_BLIT_WGSL: &str = r#"
@@ -58,11 +64,13 @@ struct BlitUniforms {
     scene_bg: vec4<f32>,
     stage_bg: vec4<f32>,
     flags: vec4<f32>,
+    overlay_flags: vec4<f32>,
 };
 
 @group(0) @binding(0) var canvas_tex: texture_2d<f32>;
 @group(0) @binding(1) var canvas_sampler: sampler;
 @group(0) @binding(2) var<uniform> u: BlitUniforms;
+@group(0) @binding(3) var overlay_tex: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -132,6 +140,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     color = clamp(tex.rgb + color * (1.0 - tex.a), vec3<f32>(0.0), vec3<f32>(1.0));
                 }
             }
+
+            if (u.overlay_flags.x > 0.5) {
+                let vw = max(vx1 - vx0, 1.0);
+                let vh = max(vy1 - vy0, 1.0);
+                let ov_uv = clamp((p - vec2<f32>(vx0, vy0)) / vec2<f32>(vw, vh), vec2<f32>(0.0), vec2<f32>(1.0));
+                let ov = textureSampleLevel(overlay_tex, canvas_sampler, ov_uv, 0.0);
+                // Vello outputs premultiplied RGBA8
+                color = clamp(ov.rgb + color * (1.0 - ov.a), vec3<f32>(0.0), vec3<f32>(1.0));
+            }
         }
     }
 
@@ -139,12 +156,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-struct CanvasTexSlot {
+struct TexSlot {
     width: u32,
     height: u32,
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
-    bind_group: wgpu::BindGroup,
 }
 
 /// Zero-readback native `wgpu::Surface` presenter that shares its `wgpu::Device` & `wgpu::Queue`
@@ -162,8 +178,11 @@ pub struct SurfacePresenter {
     blit_bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     uniform_buf: wgpu::Buffer,
-    canvas_slot: CanvasTexSlot,
+    canvas_slot: TexSlot,
+    overlay_slot: TexSlot,
+    blit_bind_group: wgpu::BindGroup,
     has_rendered_frame: bool,
+    has_overlay_frame: bool,
     #[cfg(target_arch = "wasm32")]
     export_surface: Option<(wgpu::Surface<'static>, wgpu::SurfaceConfiguration)>,
 }
@@ -323,6 +342,16 @@ impl SurfacePresenter {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -377,6 +406,7 @@ impl SurfacePresenter {
             scene_bg: [0.0, 0.0, 0.0, 1.0],
             stage_bg: [9.0 / 255.0, 9.0 / 255.0, 11.0 / 255.0, 1.0],
             flags: [1.0, if is_srgb_surface { 1.0 } else { 0.0 }, 0.0, 0.0],
+            overlay_flags: [0.0, 0.0, 0.0, 0.0],
         };
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("rona_surface_blit_uniforms"),
@@ -386,8 +416,16 @@ impl SurfacePresenter {
         });
         queue.write_buffer(&uniform_buf, 0, bytemuck::bytes_of(&init_uniform));
 
-        let canvas_slot =
-            Self::alloc_canvas_slot(&device, &blit_bgl, &sampler, &uniform_buf, 2, 2);
+        let canvas_slot = Self::alloc_tex_slot(&device, "rona_surface_canvas_tex", 2, 2);
+        let overlay_slot = Self::alloc_tex_slot(&device, "rona_surface_overlay_tex", 2, 2);
+        let blit_bind_group = Self::create_blit_bind_group(
+            &device,
+            &blit_bgl,
+            &canvas_slot.view,
+            &overlay_slot.view,
+            &sampler,
+            &uniform_buf,
+        );
 
         Ok(Self {
             _instance: instance,
@@ -403,24 +441,20 @@ impl SurfacePresenter {
             sampler,
             uniform_buf,
             canvas_slot,
+            overlay_slot,
+            blit_bind_group,
             has_rendered_frame: false,
+            has_overlay_frame: false,
             #[cfg(target_arch = "wasm32")]
             export_surface: None,
         })
     }
 
-    fn alloc_canvas_slot(
-        device: &wgpu::Device,
-        bgl: &wgpu::BindGroupLayout,
-        sampler: &wgpu::Sampler,
-        uniform_buf: &wgpu::Buffer,
-        width: u32,
-        height: u32,
-    ) -> CanvasTexSlot {
+    fn alloc_tex_slot(device: &wgpu::Device, label: &str, width: u32, height: u32) -> TexSlot {
         let w = width.max(1);
         let h = height.max(1);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("rona_surface_canvas_tex"),
+            label: Some(label),
             size: wgpu::Extent3d {
                 width: w,
                 height: h,
@@ -437,13 +471,29 @@ impl SurfacePresenter {
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        TexSlot {
+            width: w,
+            height: h,
+            _texture: texture,
+            view,
+        }
+    }
+
+    fn create_blit_bind_group(
+        device: &wgpu::Device,
+        bgl: &wgpu::BindGroupLayout,
+        canvas_view: &wgpu::TextureView,
+        overlay_view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+        uniform_buf: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("rona_surface_blit_bg"),
             layout: bgl,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
+                    resource: wgpu::BindingResource::TextureView(canvas_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -453,15 +503,12 @@ impl SurfacePresenter {
                     binding: 2,
                     resource: uniform_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(overlay_view),
+                },
             ],
-        });
-        CanvasTexSlot {
-            width: w,
-            height: h,
-            _texture: texture,
-            view,
-            bind_group,
-        }
+        })
     }
 
     pub fn device(&self) -> &wgpu::Device {
@@ -508,21 +555,47 @@ impl SurfacePresenter {
         let w = width.max(1);
         let h = height.max(1);
         if self.canvas_slot.width != w || self.canvas_slot.height != h {
-            self.canvas_slot = Self::alloc_canvas_slot(
+            self.canvas_slot = Self::alloc_tex_slot(&self.device, "rona_surface_canvas_tex", w, h);
+            self.blit_bind_group = Self::create_blit_bind_group(
                 &self.device,
                 &self.blit_bgl,
+                &self.canvas_slot.view,
+                &self.overlay_slot.view,
                 &self.sampler,
                 &self.uniform_buf,
-                w,
-                h,
             );
         }
         self.has_rendered_frame = true;
         &self.canvas_slot.view
     }
 
+    /// Ensures the persistent GPU overlay texture matches `(width, height)` in physical pixels
+    /// for atomic Vello gizmo rendering.
+    pub fn ensure_overlay_texture(&mut self, width: u32, height: u32) -> &wgpu::TextureView {
+        let w = width.max(1);
+        let h = height.max(1);
+        if self.overlay_slot.width != w || self.overlay_slot.height != h {
+            self.overlay_slot =
+                Self::alloc_tex_slot(&self.device, "rona_surface_overlay_tex", w, h);
+            self.blit_bind_group = Self::create_blit_bind_group(
+                &self.device,
+                &self.blit_bgl,
+                &self.canvas_slot.view,
+                &self.overlay_slot.view,
+                &self.sampler,
+                &self.uniform_buf,
+            );
+        }
+        self.has_overlay_frame = true;
+        &self.overlay_slot.view
+    }
+
     pub fn invalidate_canvas(&mut self) {
         self.has_rendered_frame = false;
+    }
+
+    pub fn invalidate_overlay(&mut self) {
+        self.has_overlay_frame = false;
     }
 
     /// Attaches a dedicated secondary offscreen `wgpu::Surface` (e.g. an unmounted `<canvas>`)
@@ -579,10 +652,11 @@ impl SurfacePresenter {
             &self.device,
             &self.queue,
             &self.blit_pipeline,
-            &self.canvas_slot,
+            &self.blit_bind_group,
             &self.uniform_buf,
             self.is_srgb_surface,
             self.has_rendered_frame,
+            self.has_overlay_frame,
             params,
         )?;
         Ok(true)
@@ -596,10 +670,11 @@ impl SurfacePresenter {
             &self.device,
             &self.queue,
             &self.blit_pipeline,
-            &self.canvas_slot,
+            &self.blit_bind_group,
             &self.uniform_buf,
             self.is_srgb_surface,
             self.has_rendered_frame,
+            self.has_overlay_frame,
             params,
         )
     }
@@ -611,10 +686,11 @@ impl SurfacePresenter {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         blit_pipeline: &wgpu::RenderPipeline,
-        canvas_slot: &CanvasTexSlot,
+        blit_bind_group: &wgpu::BindGroup,
         uniform_buf: &wgpu::Buffer,
         is_srgb_surface: bool,
         has_rendered_frame: bool,
+        has_overlay_frame: bool,
         params: PresentParams,
     ) -> Result<(), RenderError> {
         let uniform = BlitUniforms {
@@ -627,6 +703,16 @@ impl SurfacePresenter {
                 if is_srgb_surface { 1.0 } else { 0.0 },
                 if params.show_canvas { 1.0 } else { 0.0 },
                 if has_rendered_frame { 1.0 } else { 0.0 },
+            ],
+            overlay_flags: [
+                if params.show_overlay && has_overlay_frame {
+                    1.0
+                } else {
+                    0.0
+                },
+                0.0,
+                0.0,
+                0.0,
             ],
         };
         queue.write_buffer(uniform_buf, 0, bytemuck::bytes_of(&uniform));
@@ -686,7 +772,7 @@ impl SurfacePresenter {
                 multiview_mask: None,
             });
             rpass.set_pipeline(blit_pipeline);
-            rpass.set_bind_group(0, &canvas_slot.bind_group, &[]);
+            rpass.set_bind_group(0, blit_bind_group, &[]);
             rpass.draw(0..3, 0..1);
         }
 

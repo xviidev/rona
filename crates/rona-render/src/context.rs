@@ -279,6 +279,27 @@ impl RenderContext {
         }
     }
 
+    /// Renders an arbitrary `vello::Scene` directly into a GPU `wgpu::TextureView`
+    /// (zero CPU readback), used for atomic 0-frame-desync viewport gizmo overlays.
+    pub fn render_vello_scene_to_texture(
+        &mut self,
+        scene: &vello::Scene,
+        target_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        base_color: [f64; 4],
+    ) -> Result<(), RenderError> {
+        self.engine
+            .render_vello_scene_into_texture_view(
+                scene,
+                target_view,
+                width.max(1),
+                height.max(1),
+                base_color,
+            )
+            .map_err(RenderError::Gpu)
+    }
+
     /// Allocates a new `Rgba8Unorm` `wgpu::Texture` sized to `config.out_width x config.out_height`
     /// and renders `plan` directly into it (zero CPU readback).
     pub fn render_to_new_texture(
