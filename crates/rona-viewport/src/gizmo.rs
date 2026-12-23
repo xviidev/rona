@@ -2376,238 +2376,70 @@ fn build_item_world_contours(
         camera.world_to_screen(Vec2::new(wx, wy))
     };
 
-    // 1. Geometri lokal dasar (dalam ruang `base`)
-    let mut local_contours: Vec<(Vec<Vec2>, bool)> = match &item.content {
-        ResolvedContent::Shape(ResolvedShapeGeometry::Ellipse) => {
-            let rx = bw * 0.5;
-            let ry = bh * 0.5;
-            if rx <= 0.5 || ry <= 0.5 {
-                Vec::new()
-            } else {
-                let cx = base.min_x + rx;
-                let cy = base.min_y + ry;
-                let p0 = local_to_screen(cx, cy);
-                let px = local_to_screen(cx + rx, cy);
-                let py = local_to_screen(cx, cy + ry);
-                let screen_r = ((px.x - p0.x).hypot(px.y - p0.y)).max((py.x - p0.x).hypot(py.y - p0.y));
-                let steps = (screen_r * 0.75).round().clamp(96.0, 256.0) as usize;
-                let mut pts = Vec::with_capacity(steps);
-                for i in 0..steps {
-                    let a = (i as f32) * std::f32::consts::TAU / (steps as f32);
-                    pts.push(Vec2::new(cx + a.cos() * rx, cy + a.sin() * ry));
-                }
-                vec![(pts, true)]
-            }
-        }
-        ResolvedContent::Shape(ResolvedShapeGeometry::Rect) => {
-            let r = item.style.corners.radius;
-            if r.iter().all(|v| *v <= 0.25) {
-                if needs_rect_outline {
-                    vec![(
-                        vec![
-                            Vec2::new(base.min_x, base.min_y),
-                            Vec2::new(base.max_x, base.min_y),
-                            Vec2::new(base.max_x, base.max_y),
-                            Vec2::new(base.min_x, base.max_y),
-                        ],
-                        true,
-                    )]
-                } else {
-                    Vec::new()
-                }
-            } else {
-                let max_r = 0.5 * bw.min(bh);
-                let tl = r[0].clamp(0.0, max_r);
-                let tr = r[1].clamp(0.0, max_r);
-                let br = r[2].clamp(0.0, max_r);
-                let bl = r[3].clamp(0.0, max_r);
-                let max_corner = tl.max(tr).max(br).max(bl);
-                let c0 = local_to_screen(base.min_x, base.min_y);
-                let c1 = local_to_screen(base.min_x + max_corner, base.min_y);
-                let screen_cr = (c1.x - c0.x).hypot(c1.y - c0.y);
-                let segs = (screen_cr * 0.5).round().clamp(12.0, 32.0) as usize;
-                let mut pts = Vec::with_capacity(4 * (segs + 1));
-                let corners = [
-                    (base.min_x + bw - tr, base.min_y + tr, tr, -std::f32::consts::FRAC_PI_2, 0.0),
-                    (base.min_x + bw - br, base.min_y + bh - br, br, 0.0, std::f32::consts::FRAC_PI_2),
-                    (base.min_x + bl, base.min_y + bh - bl, bl, std::f32::consts::FRAC_PI_2, std::f32::consts::PI),
-                    (base.min_x + tl, base.min_y + tl, tl, std::f32::consts::PI, 1.5 * std::f32::consts::PI),
-                ];
-                for (cx, cy, rad, a0, a1) in corners {
-                    if rad <= 0.25 {
-                        pts.push(Vec2::new(cx, cy));
-                    } else {
-                        for s in 0..=segs {
-                            let t = s as f32 / segs as f32;
-                            let a = a0 + (a1 - a0) * t;
-                            pts.push(Vec2::new(cx + a.cos() * rad, cy + a.sin() * rad));
-                        }
-                    }
-                }
-                vec![(pts, true)]
-            }
-        }
-        ResolvedContent::Shape(ResolvedShapeGeometry::Polygon {
-            sides,
-            inner_radius,
-            ..
-        }) => {
-            let n = (*sides).max(3) as usize;
-            let rx = bw * 0.5;
-            let ry = bh * 0.5;
-            let cx = base.min_x + rx;
-            let cy = base.min_y + ry;
-            let pts: Vec<Vec2> = if let Some(ir) = inner_radius {
-                let ir = ir.clamp(0.05, 0.99);
-                let total = n * 2;
-                (0..total)
-                    .map(|i| {
-                        let a = -std::f32::consts::FRAC_PI_2
-                            + (i as f32) * std::f32::consts::TAU / (total as f32);
-                        let mul = if i % 2 == 0 { 1.0 } else { ir };
-                        Vec2::new(cx + a.cos() * rx * mul, cy + a.sin() * ry * mul)
-                    })
-                    .collect()
-            } else {
-                (0..n)
-                    .map(|i| {
-                        let a = -std::f32::consts::FRAC_PI_2
-                            + (i as f32) * std::f32::consts::TAU / (n as f32);
-                        Vec2::new(cx + a.cos() * rx, cy + a.sin() * ry)
-                    })
-                    .collect()
-            };
-            vec![(pts, true)]
-        }
-        ResolvedContent::Shape(ResolvedShapeGeometry::Line { from, to }) => {
-            vec![(vec![*from, *to], false)]
-        }
-        ResolvedContent::Shape(ResolvedShapeGeometry::Path {
-            d,
-            view_box,
-            network,
-            ..
-        }) => {
-            let owned_net;
-            let net = if let Some(vn) = network.as_ref().filter(|n| !n.is_empty()) {
-                vn
-            } else {
-                owned_net = rona_core::VectorNetwork::from_svg_path(d);
-                if owned_net.is_empty() {
-                    return Vec::new();
-                }
-                &owned_net
-            };
-            let vb = view_box.or_else(|| net.bounding_box());
-            let (sx, sy, ox, oy) = if let Some([vx, vy, vw, vh]) = vb {
-                if vw > 1e-3 && vh > 1e-3 {
-                    (bw / vw, bh / vh, -vx, -vy)
-                } else {
-                    (1.0, 1.0, 0.0, 0.0)
-                }
-            } else {
-                (1.0, 1.0, 0.0, 0.0)
-            };
-            let net_to_local = |nx: f32, ny: f32| -> Vec2 {
-                Vec2::new(base.min_x + (nx + ox) * sx, base.min_y + (ny + oy) * sy)
-            };
+    // 1. Geometri lokal dasar (Single Source of Truth dari `rona-render::build_item_local_bezpath`)
+    // sudah mencakup corner_radius, fillet per-vertex VectorNetwork, smoothing, polygon rounding, dan warp.
+    let is_plain_unwarped_rect = matches!(
+        &item.content,
+        ResolvedContent::Shape(ResolvedShapeGeometry::Rect)
+    ) && item.style.corners.radius.iter().all(|v| *v <= 0.25)
+        && !needs_rect_outline;
 
-            let mut adj: Vec<Vec<(usize, bool)>> = vec![Vec::new(); net.vertices.len()];
-            for (si, seg) in net.segments.iter().enumerate() {
-                if seg.start < adj.len() && seg.end < adj.len() {
-                    adj[seg.start].push((si, true));
-                    adj[seg.end].push((si, false));
+    let mut local_contours: Vec<(Vec<Vec2>, bool)> = if is_plain_unwarped_rect {
+        Vec::new()
+    } else if let Some(bez) = rona_render::build_item_local_bezpath(item) {
+        let p0 = local_to_screen(base.min_x, base.min_y);
+        let p1 = local_to_screen(base.min_x + bw, base.min_y);
+        let screen_scale = ((p1.x - p0.x).hypot(p1.y - p0.y) / bw.max(1.0)).max(0.1);
+        let tol = (0.35 / screen_scale as f64).clamp(0.05, 0.5);
+        let mut out: Vec<(Vec<Vec2>, bool)> = Vec::new();
+        let mut cur: Vec<Vec2> = Vec::new();
+        let flush_contour = |out: &mut Vec<(Vec<Vec2>, bool)>, cur: &mut Vec<Vec2>, explicit_close: bool| {
+            if cur.len() >= 2 {
+                let loops_back = cur.len() >= 3
+                    && cur
+                        .first()
+                        .zip(cur.last())
+                        .is_some_and(|(a, b)| (a.x - b.x).hypot(a.y - b.y) < 1e-1);
+                let is_closed = explicit_close || loops_back;
+                if loops_back {
+                    cur.pop();
+                }
+                if cur.len() >= 2 {
+                    out.push((std::mem::take(cur), is_closed));
                 }
             }
-            let mut used = vec![false; net.segments.len()];
-            let mut out = Vec::new();
-            for start_si in 0..net.segments.len() {
-                if used[start_si] {
-                    continue;
-                }
-                let start_v = net.segments[start_si].start;
-                let mut cur_si = start_si;
-                let mut cur_fwd = true;
-                let mut pts: Vec<Vec2> = Vec::new();
-                let mut closed = false;
-                let mut guard = 0usize;
-
-                while !used[cur_si] && guard <= net.segments.len() + 2 {
-                    guard += 1;
-                    used[cur_si] = true;
-                    let seg = net.segments[cur_si];
-                    let (Some(vs), Some(ve)) = (net.vertices.get(seg.start), net.vertices.get(seg.end)) else {
-                        break;
-                    };
-                    let p0 = [vs.x, vs.y];
-                    let c1 = [vs.x + seg.tangent_start.x, vs.y + seg.tangent_start.y];
-                    let c2 = [ve.x + seg.tangent_end.x, ve.y + seg.tangent_end.y];
-                    let p3 = [ve.x, ve.y];
-                    let straight = seg.tangent_start.x.hypot(seg.tangent_start.y) < 1e-3
-                        && seg.tangent_end.x.hypot(seg.tangent_end.y) < 1e-3;
-                    let steps = if straight { 1 } else { 16 };
-                    for k in 0..steps {
-                        let t = k as f32 / steps as f32;
-                        let (a, b, c, d) = if cur_fwd { (p0, c1, c2, p3) } else { (p3, c2, c1, p0) };
-                        let u = 1.0 - t;
-                        let x = u * u * u * a[0] + 3.0 * u * u * t * b[0] + 3.0 * u * t * t * c[0] + t * t * t * d[0];
-                        let y = u * u * u * a[1] + 3.0 * u * u * t * b[1] + 3.0 * u * t * t * c[1] + t * t * t * d[1];
-                        pts.push(net_to_local(x, y));
-                    }
-                    let next_v = if cur_fwd { seg.end } else { seg.start };
-                    if next_v == start_v {
-                        closed = true;
-                        break;
-                    }
-                    let next_edge = adj
-                        .get(next_v)
-                        .and_then(|list| list.iter().copied().find(|&(si, _)| !used[si]));
-                    match next_edge {
-                        Some((nsi, nfwd)) => {
-                            cur_si = nsi;
-                            cur_fwd = nfwd;
-                        }
-                        None => {
-                            let last = if cur_fwd { p3 } else { p0 };
-                            pts.push(net_to_local(last[0], last[1]));
-                            break;
-                        }
-                    }
-                }
-                if pts.len() >= 2 {
-                    out.push((pts, closed));
+            cur.clear();
+        };
+        vello::kurbo::flatten(bez.elements().iter().copied(), tol, |el| match el {
+            vello::kurbo::PathEl::MoveTo(pt) => {
+                flush_contour(&mut out, &mut cur, false);
+                cur.push(Vec2::new(pt.x as f32, pt.y as f32));
+            }
+            vello::kurbo::PathEl::LineTo(pt) => {
+                let v = Vec2::new(pt.x as f32, pt.y as f32);
+                if cur.last().is_none_or(|p| (p.x - v.x).hypot(p.y - v.y) > 1e-3) {
+                    cur.push(v);
                 }
             }
-            out
-        }
-        _ => {
-            // Image / Video / Text / Composition: buat kontur kotak dasar jika butuh warp/mask/force_rect
-            if needs_rect_outline {
-                vec![(
-                    vec![
-                        Vec2::new(base.min_x, base.min_y),
-                        Vec2::new(base.max_x, base.min_y),
-                        Vec2::new(base.max_x, base.max_y),
-                        Vec2::new(base.min_x, base.max_y),
-                    ],
-                    true,
-                )]
-            } else {
-                Vec::new()
+            vello::kurbo::PathEl::ClosePath => {
+                flush_contour(&mut out, &mut cur, true);
             }
-        }
-    };
-
-    if local_contours.is_empty() {
-        return Vec::new();
-    }
-
-    // 2. Terapkan Warp pada ruang lokal dasar (subdivisi dulu agar garis lurus melengkung halus)
-    if let Some(warp) = active_warp {
-        let max_seg = (bw.max(bh) / 20.0).max(4.0);
-        for (pts, closed) in &mut local_contours {
-            let dense = subdivide_polyline(pts, *closed, max_seg);
-            *pts = dense
+            _ => {}
+        });
+        flush_contour(&mut out, &mut cur, false);
+        out
+    } else if needs_rect_outline {
+        // Image / Video / Text / Composition: buat kontur kotak dasar (+ warp bila aktif)
+        let mut pts = vec![
+            Vec2::new(base.min_x, base.min_y),
+            Vec2::new(base.max_x, base.min_y),
+            Vec2::new(base.max_x, base.max_y),
+            Vec2::new(base.min_x, base.max_y),
+        ];
+        if let Some(warp) = active_warp {
+            let max_seg = (bw.max(bh) / 20.0).max(4.0);
+            let dense = subdivide_polyline(&pts, true, max_seg);
+            pts = dense
                 .into_iter()
                 .map(|p| {
                     let u = (p.x - base.min_x) / bw;
@@ -2617,6 +2449,13 @@ fn build_item_world_contours(
                 })
                 .collect();
         }
+        vec![(pts, true)]
+    } else {
+        Vec::new()
+    };
+
+    if local_contours.is_empty() {
+        return Vec::new();
     }
 
     // 3. Terapkan Crop pada ruang lokal dasar (Boolean Intersect terhadap kotak crop)

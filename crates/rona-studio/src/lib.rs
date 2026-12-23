@@ -1319,6 +1319,8 @@ impl StudioCore {
             if d.trim().is_empty() { None } else { Some(d) }
         });
         let abs_start = find_node_abs_start(&self.session.scene.root, id, 0.0).unwrap_or(0.0);
+        let scene_w = self.session.scene.width.max(1) as f32;
+        let scene_h = self.session.scene.height.max(1) as f32;
         let scene_dur = self.session.scene.effective_duration().unwrap_or(6.0);
         let local_t = (self.session.clock.time - abs_start).max(0.0);
         self.record_undo();
@@ -1406,9 +1408,12 @@ impl StudioCore {
             node.style.opacity = v;
             upsert_if_keyframed(node, anim_prop::STYLE_OPACITY, clamped_t, node_dur, v);
         }
+        let mut uniform_corner_patch: Option<f32> = None;
+        let mut per_corner_patched = false;
         if let Some(radius) = obj.get("corner_radius").and_then(Value::as_f64) {
             let v = (radius as f32).max(0.0);
             node.style.corners.radius = [v; 4];
+            uniform_corner_patch = Some(v);
             upsert_if_keyframed(node, anim_prop::STYLE_CORNER_RADIUS, clamped_t, node_dur, v);
         }
         if let Some(sm) = obj.get("corner_smoothing").and_then(Value::as_f64) {
@@ -1419,6 +1424,7 @@ impl StudioCore {
                 for (idx, item) in arr.iter().enumerate() {
                     if let Some(v) = item.as_f64() {
                         node.style.corners.radius[idx] = (v as f32).max(0.0);
+                        per_corner_patched = true;
                     }
                 }
             }
@@ -1426,6 +1432,52 @@ impl StudioCore {
         for (idx, key) in ["corner_tl", "corner_tr", "corner_br", "corner_bl"].iter().enumerate() {
             if let Some(v) = obj.get(*key).and_then(Value::as_f64) {
                 node.style.corners.radius[idx] = (v as f32).max(0.0);
+                per_corner_patched = true;
+            }
+        }
+        // Sinkronkan perubahan corner radius dari Inspector ke VectorNetwork pada node Path
+        // (termasuk Rect yang telah dikonversi via Direct Selection + Warp).
+        if uniform_corner_patch.is_some() || per_corner_patched {
+            let fw = node.frame.width.value.resolve_or(scene_w, 100.0).max(1.0);
+            let fh = node.frame.height.value.resolve_or(scene_h, 100.0).max(1.0);
+            let radii = node.style.corners.radius;
+            if let Content::Shape(ShapeGeometry::Path {
+                ref mut d,
+                view_box,
+                network: Some(ref mut net),
+                ..
+            }) = node.content
+            {
+                let vb_scale = if let Some([_, _, vw, vh]) = view_box {
+                    if vw > 1e-3 && vh > 1e-3 {
+                        ((fw / vw) + (fh / vh)) * 0.5
+                    } else {
+                        1.0
+                    }
+                } else {
+                    1.0
+                }
+                .max(1e-3);
+                if let Some(u) = uniform_corner_patch {
+                    let r_vb = (u / vb_scale).max(0.0);
+                    for v in &mut net.vertices {
+                        v.corner_radius = r_vb;
+                    }
+                }
+                if per_corner_patched {
+                    if net.vertices.len() == 4 {
+                        for (idx, v) in net.vertices.iter_mut().enumerate() {
+                            v.corner_radius = (radii[idx] / vb_scale).max(0.0);
+                        }
+                    } else {
+                        let max_r = radii.iter().copied().fold(0.0_f32, f32::max);
+                        let r_vb = (max_r / vb_scale).max(0.0);
+                        for v in &mut net.vertices {
+                            v.corner_radius = r_vb;
+                        }
+                    }
+                }
+                *d = Bindable::static_val(net.to_svg_path());
             }
         }
         let has_fill_patch = obj.contains_key("fill_hex")

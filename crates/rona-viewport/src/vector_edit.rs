@@ -390,8 +390,13 @@ impl VectorEditState {
                 true
             }
             ref other => {
-                let net =
+                let mut net =
                     VectorNetwork::from_shape_geometry(other, w, h, node.style.corners.radius[0]);
+                if matches!(other, ShapeGeometry::Rect) && net.vertices.len() == 4 {
+                    for (i, &r) in node.style.corners.radius.iter().enumerate() {
+                        net.vertices[i].corner_radius = r.max(0.0);
+                    }
+                }
                 let d_str = net.to_svg_path();
                 *geom = ShapeGeometry::Path {
                     d: rona_core::Bindable::static_val(d_str),

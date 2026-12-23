@@ -776,6 +776,186 @@ pub(crate) fn build_variable_width_stroke_outline(
     out
 }
 
+/// **Single Source of Truth** untuk geometri vektor efektif `RenderItem` (`Rect`, `Ellipse`,
+/// `Polygon`, `Line`, `Path`) dalam ruang lokal `RenderItem` (sebelum `item.world_matrix`),
+/// sudah mencakup `corner_radius` (termasuk fillet per-vertex `VectorNetwork`), `corner_smoothing`,
+/// `polygon.corner_rounding`, dan `Style.warp` yang 100% identik dengan pipeline GPU `rona-render`.
+pub fn build_item_local_bezpath(item: &RenderItem) -> Option<BezPath> {
+    let lb = item.local_bounds;
+    let active_warp = item.style.warp.as_ref().filter(|w| w.is_valid());
+    let (bx0, by0, bw, bh) = if let Some(warp) = active_warp {
+        let (min_u, min_v, max_u, max_v) = warp.deformed_bounds();
+        let du = (max_u - min_u).max(0.05) as f64;
+        let dv = (max_v - min_v).max(0.05) as f64;
+        let bw = (lb.width() as f64 / du).max(1.0);
+        let bh = (lb.height() as f64 / dv).max(1.0);
+        (
+            lb.min_x as f64 - (min_u as f64) * bw,
+            lb.min_y as f64 - (min_v as f64) * bh,
+            bw,
+            bh,
+        )
+    } else {
+        (
+            lb.min_x as f64,
+            lb.min_y as f64,
+            (lb.width() as f64).max(1.0),
+            (lb.height() as f64).max(1.0),
+        )
+    };
+    let to_local = Affine::translate((bx0 + bw * 0.5, by0 + bh * 0.5));
+
+    match &item.content {
+        ResolvedContent::Shape(ResolvedShapeGeometry::Rect) => {
+            let mut path = build_rounded_rect_path(
+                bw,
+                bh,
+                item.style.corners.radius,
+                item.style.corners.smoothing,
+            );
+            if let Some(w) = active_warp {
+                path = warp_bezpath(&path, Rect::new(-bw * 0.5, -bh * 0.5, bw * 0.5, bh * 0.5), w);
+            }
+            path.apply_affine(to_local);
+            Some(path)
+        }
+        ResolvedContent::Shape(ResolvedShapeGeometry::Ellipse) => {
+            let mut path =
+                vello::kurbo::Ellipse::new((0.0, 0.0), (bw * 0.5, bh * 0.5), 0.0).to_path(0.1);
+            if let Some(w) = active_warp {
+                path = warp_bezpath(&path, Rect::new(-bw * 0.5, -bh * 0.5, bw * 0.5, bh * 0.5), w);
+            }
+            path.apply_affine(to_local);
+            Some(path)
+        }
+        ResolvedContent::Shape(ResolvedShapeGeometry::Polygon {
+            sides,
+            inner_radius,
+            corner_rounding,
+        }) => {
+            let count = (*sides).max(3);
+            let outer_r = (bw.min(bh) * 0.5).max(1.0);
+            let raw_pts: Vec<[f64; 2]> = if let Some(ir) = inner_radius {
+                let inner_r = outer_r * (*ir as f64).clamp(0.05, 0.99);
+                let total = count * 2;
+                (0..total)
+                    .map(|i| {
+                        let r = if i % 2 == 0 { outer_r } else { inner_r };
+                        let a = -std::f64::consts::FRAC_PI_2
+                            + (i as f64 / total as f64) * std::f64::consts::TAU;
+                        [r * a.cos(), r * a.sin()]
+                    })
+                    .collect()
+            } else {
+                (0..count)
+                    .map(|i| {
+                        let a = -std::f64::consts::FRAC_PI_2
+                            + (i as f64 / count as f64) * std::f64::consts::TAU;
+                        [outer_r * a.cos(), outer_r * a.sin()]
+                    })
+                    .collect()
+            };
+            let mut path = build_polygon_path(&raw_pts, *corner_rounding as f64);
+            if let Some(w) = active_warp {
+                path = warp_bezpath(&path, Rect::new(-outer_r, -outer_r, outer_r, outer_r), w);
+            }
+            path.apply_affine(to_local);
+            Some(path)
+        }
+        ResolvedContent::Shape(ResolvedShapeGeometry::Line { from, to }) => {
+            let mut path = vello::kurbo::Line::new(
+                (from.x as f64, from.y as f64),
+                (to.x as f64, to.y as f64),
+            )
+            .to_path(0.1);
+            if let Some(w) = active_warp {
+                let bb = path.bounding_box();
+                let bounds = Rect::new(bb.x0, bb.y0, bb.x0 + bb.width().max(1.0), bb.y0 + bb.height().max(1.0));
+                path = warp_bezpath(&path, bounds, w);
+            }
+            path.apply_affine(to_local);
+            Some(path)
+        }
+        ResolvedContent::Shape(ResolvedShapeGeometry::Path {
+            d,
+            view_box,
+            network,
+            ..
+        }) => {
+            let vb_scale = if let Some([_, _, vw, vh]) = view_box {
+                if *vw > 1e-3 && *vh > 1e-3 {
+                    ((bw / (*vw as f64)) + (bh / (*vh as f64))) * 0.5
+                } else {
+                    1.0
+                }
+            } else {
+                1.0
+            };
+            let corner_r = item
+                .style
+                .corners
+                .radius
+                .iter()
+                .copied()
+                .fold(0.0_f32, f32::max) as f64
+                / vb_scale.max(1e-3);
+            let smoothing = item.style.corners.smoothing as f64;
+
+            let mut path = if let Some(vn) = network.as_ref().filter(|n| !n.is_empty()) {
+                build_vector_network_path(vn, corner_r, smoothing)
+            } else {
+                let parsed = BezPath::from_svg(d).ok()?;
+                if corner_r > 0.05 {
+                    build_rounded_bezpath(&parsed, corner_r, smoothing)
+                } else {
+                    parsed
+                }
+            };
+            if path.elements().is_empty() {
+                return None;
+            }
+            let bbox = path.bounding_box();
+            let bounds = Rect::new(
+                bbox.x0,
+                bbox.y0,
+                bbox.x0 + bbox.width().max(1.0),
+                bbox.y0 + bbox.height().max(1.0),
+            );
+            let warp_bounds = if let Some([vx, vy, vw, vh]) = view_box {
+                if *vw > 1e-3 && *vh > 1e-3 {
+                    Rect::new(*vx as f64, *vy as f64, (*vx + *vw) as f64, (*vy + *vh) as f64)
+                } else {
+                    bounds
+                }
+            } else {
+                bounds
+            };
+            if let Some(w) = active_warp {
+                path = warp_bezpath(&path, warp_bounds, w);
+            }
+            let path_tr = if let Some([vx, vy, vw, vh]) = view_box {
+                if *vw > 1e-3 && *vh > 1e-3 {
+                    let sx = bw / (*vw as f64);
+                    let sy = bh / (*vh as f64);
+                    to_local
+                        * Affine::scale_non_uniform(sx, sy)
+                        * Affine::translate((
+                            -((*vx as f64) + (*vw as f64) * 0.5),
+                            -((*vy as f64) + (*vh as f64) * 0.5),
+                        ))
+                } else {
+                    to_local * Affine::translate((-bbox.center().x, -bbox.center().y))
+                }
+            } else {
+                to_local * Affine::translate((-bbox.center().x, -bbox.center().y))
+            };
+            path.apply_affine(path_tr);
+            Some(path)
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod path_fillet_tests {
     use super::build_rounded_bezpath;

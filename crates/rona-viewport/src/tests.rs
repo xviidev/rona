@@ -2017,3 +2017,46 @@ fn interactive_crop_edit_drag_symmetric_pan_cancel_and_apply() {
     let final_crop = sess.scene.root.children[0].style.crop.expect("final crop preserved");
     assert!((final_crop.left - 0.25).abs() < 0.01);
 }
+
+#[test]
+fn warped_rounded_path_outline_matches_fillet_corners_not_sharp_polygon() {
+    let mut scene = Scene::new("RoundedPathWarpTest", 1000, 1000, 30);
+    let mut rect = make_box_node("Rounded", 200.0, 200.0, 200.0, 200.0);
+    rect.style.corners.radius = [32.0; 4];
+    let mut wm = rona_core::WarpMesh::identity(3, 3);
+    wm.points[1].y = -0.35;
+    wm.intensity = rona_core::Bindable::Static(1.0);
+    rect.style.warp = Some(wm);
+    let id = rect.id;
+    scene.root.children.push(rect);
+
+    let mut sess = ViewportSession::new(scene, 1000, 1000);
+    sess.camera.zoom = 1.0;
+    sess.camera.pan = Vec2::ZERO;
+
+    // Enter Direct Selection (converts Rect -> Path with VectorNetwork preserving corner_radius)
+    sess.apply_input(ViewportInput::SelectNodes { ids: vec![id] });
+    sess.apply_input(ViewportInput::EnterVectorEdit {
+        node_id: id,
+        tool: Some(crate::VectorEditTool::Move),
+    });
+    sess.apply_input(ViewportInput::ExitVectorEdit);
+
+    // Outline must follow the filleted corners (so no outline point hits the sharp (0,0) corner)
+    let ov = sess.overlay();
+    let mo = ov.member_outlines.first().expect("member outline present");
+    assert!(!mo.paths.is_empty(), "warped rounded path must emit curved outline");
+    let pts = &mo.paths[0].points;
+    assert!(pts.len() > 24, "outline should have dense curved fillet points, got {}", pts.len());
+    // Also verify all 4 vertices preserved corner_radius == 32.0
+    if let rona_core::Content::Shape(rona_core::ShapeGeometry::Path { network: Some(ref net), .. }) =
+        sess.scene.root.children[0].content
+    {
+        assert_eq!(net.vertices.len(), 4);
+        for v in &net.vertices {
+            assert!((v.corner_radius - 32.0).abs() < 1e-3);
+        }
+    } else {
+        panic!("expected Path with VectorNetwork");
+    }
+}

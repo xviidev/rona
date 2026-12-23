@@ -14,6 +14,7 @@ mod vector;
 
 pub use context::{RenderConfig, RenderContext, RenderError};
 pub use pipeline::compositing::blurred_bg_dims;
+pub use vector::shapes::build_item_local_bezpath;
 pub use gpu_frame_store::GpuExternalFrameStore;
 pub use provider::{AssetStore, FrameProvider, SceneTransitionProvider, TransitionSource};
 pub use registry::EffectRegistry;
