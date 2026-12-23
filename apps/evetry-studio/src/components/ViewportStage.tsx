@@ -473,14 +473,22 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
       if (isEditableEvent(ev)) return;
       if (!ev.ctrlKey && !ev.metaKey && !ev.altKey) {
         if (ev.key === "h" || ev.key === "H") {
+          if (stateRef.current?.overlay?.vector_edit || stateRef.current?.overlay?.pen_drawing_armed || stateRef.current?.overlay?.direct_selection_armed) {
+            enqueueRef.current({ type: "exit_vector_edit" });
+          }
           selectTool("hand");
           return;
         }
         const veActive = Boolean(stateRef.current?.overlay?.vector_edit);
         if (veActive) {
           const k = ev.key.toLowerCase();
-          if (k === "v" || k === "a") {
+          if (k === "a") {
             enqueueRef.current({ type: "set_vector_tool", tool: "move" });
+            return;
+          }
+          if (k === "v") {
+            enqueueRef.current({ type: "exit_vector_edit" });
+            selectTool("select");
             return;
           }
           if (k === "l") {
@@ -535,6 +543,9 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
           }
         }
         if (ev.key === "k" || ev.key === "K") {
+          if (stateRef.current?.overlay?.vector_edit || stateRef.current?.overlay?.pen_drawing_armed || stateRef.current?.overlay?.direct_selection_armed) {
+            enqueueRef.current({ type: "exit_vector_edit" });
+          }
           selectTool("scale");
           return;
         }

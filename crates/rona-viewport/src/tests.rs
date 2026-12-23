@@ -1716,7 +1716,7 @@ fn vector_edit_move_mode_shows_all_bezier_handles_and_supports_double_click_and_
     let h1 = &ov1.vector_edit.as_ref().unwrap().handles;
     assert_eq!(h1.len(), 2, "double-click vertex must create 2 Bezier handles");
 
-    // 2. Deselect vertex (click empty space) -> handles STILL stay visible & draggable in Move mode
+    // 2. Click empty space in Move mode -> blur / auto-exits Vector Edit cleanly
     let mods = Modifiers::default();
     sess.apply_input(ViewportInput::PointerDown {
         pos: Vec2::new(20.0, 20.0),
@@ -1726,6 +1726,13 @@ fn vector_edit_move_mode_shows_all_bezier_handles_and_supports_double_click_and_
     sess.apply_input(ViewportInput::PointerUp {
         pos: Vec2::new(20.0, 20.0),
         modifiers: mods,
+    });
+    assert!(sess.overlay().vector_edit.is_none(), "clicking empty canvas must blur/exit Vector Edit");
+
+    // 2b. Re-enter Vector Edit Move mode (no vertex selected) -> handles STILL stay visible & draggable
+    sess.apply_input(ViewportInput::EnterVectorEdit {
+        node_id: rid,
+        tool: Some(crate::VectorEditTool::Move),
     });
     let ov2 = sess.overlay();
     assert_eq!(ov2.vector_edit.as_ref().unwrap().handles.len(), 2);

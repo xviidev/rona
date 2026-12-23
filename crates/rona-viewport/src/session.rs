@@ -766,6 +766,7 @@ impl ViewportSession {
                 } else if !pan && self.vector_edit.is_some() {
                     let _ = self.evaluate();
                     let node_id = self.vector_edit.as_ref().unwrap().node_id;
+                    let active_tool = self.vector_edit.as_ref().unwrap().tool;
                     let xf_opt = self.cached_plan.as_ref().and_then(|p| {
                         let item = p.items.iter().find(|i| i.node_id == node_id)?;
                         let node = find_node_ref(&self.scene.root, node_id)?;
@@ -775,33 +776,102 @@ impl ViewportSession {
                             None
                         }
                     });
-                    let mut mutated = false;
-                    let mut is_dragging = false;
-                    if let (Some(xf), Some(ref mut ve)) = (xf_opt, self.vector_edit.as_mut()) {
-                        if let Some(node) = find_node_mut(&mut self.scene.root, node_id) {
-                            if let Content::Shape(ShapeGeometry::Path {
-                                ref mut d,
-                                network: Some(ref mut net),
-                                ..
-                            }) = node.content
-                            {
-                                mutated = ve.pointer_down(pos, modifiers, net, &xf, &self.camera);
-                                is_dragging = ve.is_dragging();
-                                if mutated {
-                                    *d = Bindable::static_val(net.to_svg_path());
+                    // Direct Selection (`Move`): klik di luar titik/handle/segmen node aktif =
+                    // pindah langsung ke node shape lain, pilih node non-shape, atau blur (keluar edit mode)
+                    let mut switch_or_exit = false;
+                    if active_tool == VectorEditTool::Move {
+                        let hit_current = match (xf_opt.as_ref(), self.vector_edit.as_ref()) {
+                            (Some(xf), Some(ve)) => find_node_ref(&self.scene.root, node_id)
+                                .and_then(|n| match n.content {
+                                    Content::Shape(ShapeGeometry::Path {
+                                        network: Some(ref net),
+                                        ..
+                                    }) => Some(ve.hit_test(pos, net, xf, &self.camera).is_some()),
+                                    _ => None,
+                                })
+                                .unwrap_or(false),
+                            _ => false,
+                        };
+                        if !hit_current {
+                            switch_or_exit = true;
+                        }
+                    }
+                    if switch_or_exit {
+                        let world_pt = self.camera.screen_to_world(pos);
+                        let other_hit = self.cached_plan.as_ref().and_then(|p| {
+                            p.items
+                                .iter()
+                                .rev()
+                                .find(|it| {
+                                    !it.locked
+                                        && it.node_id != node_id
+                                        && it.world_bounds.min_x <= world_pt.x
+                                        && world_pt.x <= it.world_bounds.max_x
+                                        && it.world_bounds.min_y <= world_pt.y
+                                        && world_pt.y <= it.world_bounds.max_y
+                                })
+                                .map(|it| it.node_id)
+                        });
+                        // Selesaikan & rapikan bounds node sebelumnya
+                        self.exit_vector_edit(&mut events);
+                        if let Some(new_id) = other_hit {
+                            let is_shape = find_node_ref(&self.scene.root, new_id)
+                                .is_some_and(|n| matches!(n.content, Content::Shape(_)));
+                            self.gizmo.set_selection(vec![new_id]);
+                            events.push(ViewportEvent::SelectionChanged { ids: vec![new_id] });
+                            if is_shape {
+                                let _ = self.evaluate();
+                                let (ew, eh) = self
+                                    .cached_plan
+                                    .as_ref()
+                                    .and_then(|p| p.items.iter().find(|i| i.node_id == new_id))
+                                    .map(|i| (i.local_bounds.width(), i.local_bounds.height()))
+                                    .unwrap_or((100.0, 100.0));
+                                if let Some(node) = find_node_mut(&mut self.scene.root, new_id) {
+                                    VectorEditState::ensure_node_network(node, ew, eh);
+                                }
+                                self.vector_edit =
+                                    Some(VectorEditState::new(new_id, VectorEditTool::Move));
+                                self.mark_dirty();
+                                events.push(ViewportEvent::VectorEditChanged {
+                                    node_id: Some(new_id),
+                                    tool: Some(VectorEditTool::Move),
+                                });
+                            }
+                        } else {
+                            self.gizmo.set_selection(Vec::new());
+                            events.push(ViewportEvent::SelectionChanged { ids: Vec::new() });
+                        }
+                        self.sync_cursor_event(&mut events);
+                    } else {
+                        let mut mutated = false;
+                        let mut is_dragging = false;
+                        if let (Some(xf), Some(ref mut ve)) = (xf_opt, self.vector_edit.as_mut()) {
+                            if let Some(node) = find_node_mut(&mut self.scene.root, node_id) {
+                                if let Content::Shape(ShapeGeometry::Path {
+                                    ref mut d,
+                                    network: Some(ref mut net),
+                                    ..
+                                }) = node.content
+                                {
+                                    mutated = ve.pointer_down(pos, modifiers, net, &xf, &self.camera);
+                                    is_dragging = ve.is_dragging();
+                                    if mutated {
+                                        *d = Bindable::static_val(net.to_svg_path());
+                                    }
                                 }
                             }
                         }
-                    }
-                    if mutated {
-                        self.mark_dirty();
-                        if is_dragging {
-                            self.vector_edit_dirty = true;
-                        } else {
-                            events.push(ViewportEvent::VectorNetworkCommitted { node_id });
+                        if mutated {
+                            self.mark_dirty();
+                            if is_dragging {
+                                self.vector_edit_dirty = true;
+                            } else {
+                                events.push(ViewportEvent::VectorNetworkCommitted { node_id });
+                            }
                         }
+                        self.sync_cursor_event(&mut events);
                     }
-                    self.sync_cursor_event(&mut events);
                 } else {
                     let _ = self.evaluate();
                     let plan = self.cached_plan.as_ref().expect("cached_plan populated");

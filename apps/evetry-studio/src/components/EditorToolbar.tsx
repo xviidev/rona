@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { HugeiconsIcon } from "@hugeicons/react";
 import {
   AddCircleIcon,
@@ -13,9 +14,7 @@ import {
   ImageUpscaleIcon,
   MinusSignCircleIcon,
   MousePointerIcon,
-  PaintBucketIcon,
   PenTool03Icon,
-  Shapes01Icon,
 } from "@hugeicons/core-free-icons";
 import { Button } from "@/components/ui/button";
 import { Tooltip } from "@/components/ui/tooltip";
@@ -48,8 +47,6 @@ const VECTOR_SUB_TOOLS: readonly (readonly [
   ["cut", "Add Node", "C", AddCircleIcon],
   ["erase", "Remove", "E", MinusSignCircleIcon],
   ["bend", "Bend", "B", BendToolIcon],
-  ["paint", "Paint", "G", PaintBucketIcon],
-  ["shape_builder", "Shape Builder", "M", Shapes01Icon],
   ["variable_width", "Variable Width", "Shift+W", DiameterIcon],
 ];
 
@@ -62,17 +59,46 @@ export function EditorToolbar({
   showZoomPct = true,
 }: EditorToolbarProps) {
   const [dropdownOpen, setDropdownOpen] = useState(false);
+  const [menuPos, setMenuPos] = useState<{ left: number; bottom: number } | null>(null);
+  const triggerRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+
+  const openDropdown = useCallback(() => {
+    const el = triggerRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    setMenuPos({
+      left: rect.left,
+      bottom: window.innerHeight - rect.top + 6,
+    });
+    setDropdownOpen((prev) => !prev);
+  }, []);
 
   useEffect(() => {
     if (!dropdownOpen) return;
     const onDown = (ev: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(ev.target as Node)) {
+      const target = ev.target as Node;
+      if (
+        menuRef.current &&
+        !menuRef.current.contains(target) &&
+        triggerRef.current &&
+        !triggerRef.current.contains(target)
+      ) {
         setDropdownOpen(false);
       }
     };
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setDropdownOpen(false);
+    };
+    const onClose = () => setDropdownOpen(false);
     window.addEventListener("mousedown", onDown);
-    return () => window.removeEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("resize", onClose);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("resize", onClose);
+    };
   }, [dropdownOpen]);
 
   const ve = state?.overlay?.vector_edit ?? null;
@@ -86,22 +112,34 @@ export function EditorToolbar({
 
   return (
     <div className="flex shrink-0 items-center gap-1">
-      {/* V / H / K Dropdown */}
-      <div ref={menuRef} className="relative inline-flex items-center">
+      {/* V / H / K Dropdown (portaled so overflow-x-auto never clips it) */}
+      <div ref={triggerRef} className="inline-flex items-center">
         <Tooltip label={`${activeCanvasTool.label} Tools`} shortcut={activeCanvasTool.shortcut}>
           <Button
             size="sm"
             variant={!directActive && !penActive && !ve ? "active" : "ghost"}
-            onClick={() => setDropdownOpen((v) => !v)}
+            onClick={openDropdown}
             className="h-7 gap-1 px-1.5"
           >
             <HugeiconsIcon icon={activeCanvasTool.icon} size={14} strokeWidth={1.8} />
             <HugeiconsIcon icon={ArrowDown01Icon} size={11} strokeWidth={1.9} className="text-zinc-400" />
           </Button>
         </Tooltip>
+      </div>
 
-        {dropdownOpen && (
-          <div className="absolute bottom-full left-0 z-50 mb-1.5 w-36 rounded-lg border border-[#2a2a33] bg-[#141418]/98 p-1 shadow-2xl backdrop-blur">
+      {dropdownOpen &&
+        menuPos &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={menuRef}
+            style={{
+              position: "fixed",
+              left: menuPos.left,
+              bottom: menuPos.bottom,
+            }}
+            className="z-[9999] w-36 rounded-lg border border-[#2a2a33] bg-[#141418]/98 p-1 shadow-2xl backdrop-blur"
+          >
             {CANVAS_TOOLS.map((t) => {
               const selected = toolMode === t.id && !directActive && !penActive && !ve;
               return (
@@ -128,9 +166,9 @@ export function EditorToolbar({
                 </Button>
               );
             })}
-          </div>
+          </div>,
+          document.body
         )}
-      </div>
 
       {/* Fit to Screen (separate button) */}
       <Tooltip label="Fit to Screen" shortcut="Shift+1">
