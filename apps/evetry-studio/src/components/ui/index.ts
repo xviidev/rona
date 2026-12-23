@@ -28,6 +28,7 @@ export {
   PanelContent,
   PanelEmptyState,
   PanelFooter,
+  PanelGroup,
   PanelHeader,
   PanelHeaderTabs,
   PanelSearchInput,
@@ -56,3 +57,5 @@ export {
   SliderWithBadge,
   UnitNumberInput,
 } from "./inspector-controls";
+export { RailButton, RailNav, type RailButtonProps, type RailNavProps } from "./rail";
+export { ScrollArea, type ScrollAreaProps } from "./scroll-area";

@@ -13,6 +13,7 @@ import {
   Video01Icon,
 } from "@hugeicons/core-free-icons";
 import { Panel } from "@/components/ui/panel";
+import { RailButton, RailNav } from "@/components/ui/rail";
 import type { AppSettings, BrandKit, MediaImportProgress, StudioState } from "@/lib/rona-types";
 import { AssetsPanel } from "./AssetsPanel";
 import { LayersPanel } from "./LayersPanel";
@@ -154,32 +155,22 @@ export function LeftSidebar({
   return (
     <div className="flex h-full shrink-0 select-none bg-[#0e0e11]">
       {/* Vertical Icon Rail — monokrom minimalis */}
-      <nav
-        aria-label="Navigasi Alat Kiri"
-        className="flex h-full w-14 shrink-0 flex-col items-center gap-1 border-r border-[#1f1f25] bg-[#0e0e11] px-1 py-2"
-      >
+      <RailNav side="left" ariaLabel="Navigasi Alat Kiri">
         {railItems.map((item) => {
           const isActive = drawerOpen && activeSection === item.id;
           return (
-            <button
+            <RailButton
               key={item.id}
-              type="button"
-              onClick={() => toggleSection(item.id)}
+              side="left"
+              icon={item.icon}
+              label={item.label}
               title={`${item.label}${isActive ? " (klik untuk tutup)" : ""}`}
-              className={`flex w-12 cursor-pointer flex-col items-center justify-center gap-1 rounded-[6px] py-2 transition-colors ${
-                isActive
-                  ? "bg-[#1e1e24] text-[#f4f4f5] ring-1 ring-white/10"
-                  : "text-[#71717a] hover:bg-[#16161b] hover:text-[#d4d4d8]"
-              }`}
-            >
-              <HugeiconsIcon icon={item.icon} size={16} strokeWidth={1.6} />
-              <span className="text-[9px] font-medium leading-none tracking-tight">
-                {item.label}
-              </span>
-            </button>
+              active={isActive}
+              onClick={() => toggleSection(item.id)}
+            />
           );
         })}
-      </nav>
+      </RailNav>
 
       {/* Collapsible Left Panel */}
       {drawerOpen && (

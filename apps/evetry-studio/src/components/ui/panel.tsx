@@ -11,6 +11,7 @@ import {
 } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { ArrowDown01Icon, Cancel01Icon } from "@hugeicons/core-free-icons";
+import { ScrollArea } from "@/components/ui/scroll-area";
 import { cn } from "@/lib/utils";
 
 /**
@@ -164,11 +165,42 @@ export function PanelContent({
   innerClassName?: string;
 }) {
   return (
-    <div className={cn("rona-scroll min-h-0 flex-1 overflow-y-auto overflow-x-hidden", className)}>
+    <ScrollArea className={className}>
       <div className={cn("space-y-[10px] px-[14px] py-[10px] text-[12px]", innerClassName)}>
         {children}
       </div>
-    </div>
+    </ScrollArea>
+  );
+}
+
+/**
+ * Grup konten datar tanpa lipatan (dipakai saat 1 panel/tab sudah mewakili 1 topik tunggal).
+ */
+export function PanelGroup({
+  title,
+  headerRight,
+  children,
+  className,
+}: {
+  title?: string;
+  headerRight?: ReactNode;
+  children: ReactNode;
+  className?: string;
+}) {
+  return (
+    <section className={cn("space-y-2.5 py-2", className)}>
+      {(title || headerRight) && (
+        <div className="flex h-6 items-center justify-between gap-2">
+          {title ? (
+            <span className="truncate text-[12px] font-medium text-[#e4e4e7]">{title}</span>
+          ) : (
+            <span />
+          )}
+          {headerRight && <div className="flex shrink-0 items-center gap-1">{headerRight}</div>}
+        </div>
+      )}
+      <div className="space-y-2.5">{children}</div>
+    </section>
   );
 }
 

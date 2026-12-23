@@ -11,6 +11,8 @@ import {
   TextUnderlineIcon,
 } from "@hugeicons/core-free-icons";
 import { FontPicker } from "@/components/FontPicker";
+import { PillToggle } from "@/components/ui/button";
+import { SegmentedControl } from "@/components/ui/inspector-controls";
 import { ColorPickerRow, ColorSwatchPicker } from "@/components/ui/color-picker";
 import { CompactNumberRow, LabeledRow, SegmentedGroup } from "@/components/ui/input";
 import { PanelSection } from "@/components/ui/panel";
@@ -690,48 +692,24 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
           onChange={(v) => onPatch(layer.id, { text_transform: v })}
         />
 
-        {/* Bar Miring | Garis | Coret persis egui */}
-        <div className="grid grid-cols-3 gap-1 rounded-[5px] border border-[#23232a] bg-[#141418] p-[2px]">
-          <button
-            type="button"
-            onClick={toggleItalic}
-            className={`inline-flex h-[24px] cursor-pointer items-center justify-center gap-1 rounded-[3.5px] text-[10.5px] transition-colors ${
-              rangeStyle.isItalic
-                ? "border border-white/15 bg-[#26262e] font-medium text-[#f4f4f5]"
-                : "border border-transparent text-[#8a8a93] hover:text-[#e4e4e7]"
-            }`}
-          >
+        {/* Bar Miring | Garis | Coret */}
+        <div className="grid grid-cols-3 gap-1">
+          <PillToggle active={rangeStyle.isItalic} onClick={toggleItalic} className="h-[26px] gap-1 text-[10.5px]">
             <HugeiconsIcon icon={TextItalicIcon} size={11} strokeWidth={1.8} />
             <span>Miring</span>
-          </button>
-          <button
-            type="button"
-            onClick={toggleUnderline}
-            className={`inline-flex h-[24px] cursor-pointer items-center justify-center gap-1 rounded-[3.5px] text-[10.5px] transition-colors ${
-              rangeStyle.isUnderline
-                ? "border border-white/15 bg-[#26262e] font-medium text-[#f4f4f5]"
-                : "border border-transparent text-[#8a8a93] hover:text-[#e4e4e7]"
-            }`}
-          >
+          </PillToggle>
+          <PillToggle active={rangeStyle.isUnderline} onClick={toggleUnderline} className="h-[26px] gap-1 text-[10.5px]">
             <HugeiconsIcon icon={TextUnderlineIcon} size={11} strokeWidth={1.8} />
             <span>Garis</span>
-          </button>
-          <button
-            type="button"
-            onClick={toggleStrikethrough}
-            className={`inline-flex h-[24px] cursor-pointer items-center justify-center gap-1 rounded-[3.5px] text-[10.5px] transition-colors ${
-              rangeStyle.isStrikethrough
-                ? "border border-white/15 bg-[#26262e] font-medium text-[#f4f4f5]"
-                : "border border-transparent text-[#8a8a93] hover:text-[#e4e4e7]"
-            }`}
-          >
+          </PillToggle>
+          <PillToggle active={rangeStyle.isStrikethrough} onClick={toggleStrikethrough} className="h-[26px] gap-1 text-[10.5px]">
             <HugeiconsIcon icon={TextStrikethroughIcon} size={11} strokeWidth={1.8} />
             <span>Coret</span>
-          </button>
+          </PillToggle>
         </div>
 
-        {/* Bar Kiri | Tengah | Kanan persis egui */}
-        <div className="grid grid-cols-3 gap-1 rounded-[5px] border border-[#23232a] bg-[#141418] p-[2px]">
+        {/* Bar Kiri | Tengah | Kanan */}
+        <div className="grid grid-cols-3 gap-1">
           {(
             [
               ["left", TextAlignLeftIcon, "Kiri"],
@@ -739,20 +717,16 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
               ["right", TextAlignRightIcon, "Kanan"],
             ] as const
           ).map(([al, icon, lbl]) => (
-            <button
+            <PillToggle
               key={al}
-              type="button"
+              active={currentAlign === al}
               title={`Rata ${lbl}`}
               onClick={() => onPatch(layer.id, { text_align: al })}
-              className={`inline-flex h-[24px] cursor-pointer items-center justify-center gap-1 rounded-[3.5px] text-[10.5px] transition-colors ${
-                currentAlign === al
-                  ? "border border-white/15 bg-[#26262e] font-medium text-[#f4f4f5]"
-                  : "border border-transparent text-[#8a8a93] hover:text-[#e4e4e7]"
-              }`}
+              className="h-[26px] gap-1 text-[10.5px]"
             >
               <HugeiconsIcon icon={icon} size={11} strokeWidth={1.7} />
               <span>{lbl}</span>
-            </button>
+            </PillToggle>
           ))}
         </div>
 
@@ -800,6 +774,19 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
             { value: "fixed", label: "Fixed", title: "Area Type: lebar & tinggi terkunci" },
           ]}
         />
+
+        <div className="space-y-1">
+          <span className="text-[11px] text-[#8a8a93]">Overflow Teks</span>
+          <SegmentedControl
+            value={layer.text_overflow ?? "wrap"}
+            options={[
+              { value: "wrap", label: "Wrap" },
+              { value: "ellipsis", label: "Elipsis" },
+              { value: "shrink_to_fit", label: "Kecilkan" },
+            ]}
+            onChange={(v) => onPatch(layer.id, { text_overflow: v })}
+          />
+        </div>
       </PanelSection>
 
       {/* 3. Warna & Gaya Teks */}

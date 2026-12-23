@@ -8,16 +8,19 @@ import {
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
 import { Button } from "@/components/ui/button";
-import { LabeledRow } from "@/components/ui/input";
+import { HttpEndpointEditor } from "@/components/HttpEndpointEditor";
+import { Input, LabeledRow } from "@/components/ui/input";
 import {
   Panel,
   PanelContent,
   PanelEmptyState,
   PanelFooter,
+  PanelSection,
   PanelTab,
   PanelTabs,
   PanelTitle,
 } from "@/components/ui/panel";
+import { defaultEndpointForSlot, type AiCapabilitySlot } from "@/lib/ai-endpoint-presets";
 import { RonaSelect } from "@/components/ui/select";
 import { StackedSliderRow } from "@/components/ui/slider";
 import { SwitchRow } from "@/components/ui/switch";
@@ -327,13 +330,14 @@ export function SettingsPanel({
     const removed = ai.providers[index];
     setAi((cur) => {
       const nextProviders = cur.providers.filter((_, i) => i !== index);
-      const clearIfMatch = (b: { provider_id: string; model: string }) =>
-        removed && b.provider_id === removed.id ? { provider_id: "", model: "" } : b;
+      const clearIfMatch = <T extends { provider_id: string; model: string }>(b: T): T =>
+        removed && b.provider_id === removed.id ? { ...b, provider_id: "", model: "" } : b;
       return {
         providers: nextProviders,
         chat: clearIfMatch(cur.chat),
         image: clearIfMatch(cur.image),
         transcriber: clearIfMatch(cur.transcriber),
+        speech: cur.speech ? clearIfMatch(cur.speech) : undefined,
       };
     });
     if (editingProvider?.editIndex === index) {
@@ -399,57 +403,68 @@ export function SettingsPanel({
 
   const renderTaskBinding = (
     title: string,
-    slot: "chat" | "image" | "transcriber",
-    modelPlaceholder: string
+    slot: AiCapabilitySlot,
+    modelPlaceholder: string,
+    defaultOpen = false,
+    onTestConnection?: () => void,
+    testingConnection?: boolean
   ) => {
-    const binding = ai[slot];
+    const binding = ai[slot] ?? { provider_id: "", model: "" };
     const selectedProv = ai.providers.find((p) => p.id === binding.provider_id);
     const modelList = selectedProv?.models ?? [];
+    const endpoint = binding.endpoint ?? defaultEndpointForSlot(slot);
+
+    const patchSlot = (patch: Partial<typeof binding>) => {
+      setAi((cur) => ({
+        ...cur,
+        [slot]: {
+          ...(cur[slot] ?? { provider_id: "", model: "" }),
+          ...patch,
+        },
+      }));
+    };
 
     return (
-      <div className="space-y-1.5 rounded-[6px] border border-[#222229] bg-[#151519] p-2.5">
-        <div className="text-[11px] font-medium text-[#e4e4e7]">{title}</div>
-        <LabeledRow label="Provider">
-          <RonaSelect
-            value={binding.provider_id}
-            options={providerOptions}
-            onChange={(pid) => {
-              const prov = ai.providers.find((p) => p.id === pid);
-              setAi((cur) => ({
-                ...cur,
-                [slot]: {
+      <PanelSection title={title} defaultOpen={defaultOpen}>
+        <div className="space-y-2 py-0.5">
+          <LabeledRow label="Provider">
+            <RonaSelect
+              value={binding.provider_id}
+              options={providerOptions}
+              onChange={(pid) => {
+                const prov = ai.providers.find((p) => p.id === pid);
+                patchSlot({
                   provider_id: pid,
                   model: prov?.models?.[0] ?? "",
-                },
-              }));
-            }}
+                });
+              }}
+            />
+          </LabeledRow>
+          <LabeledRow label="Model">
+            {modelList.length > 0 ? (
+              <RonaSelect
+                value={modelList.includes(binding.model) ? binding.model : modelList[0]}
+                options={modelList.map((m) => ({ value: m, label: m }))}
+                onChange={(m) => patchSlot({ model: m })}
+              />
+            ) : (
+              <Input
+                value={binding.model}
+                onChange={(e) => patchSlot({ model: e.target.value })}
+                placeholder={modelPlaceholder}
+              />
+            )}
+          </LabeledRow>
+
+          <HttpEndpointEditor
+            slot={slot}
+            spec={endpoint}
+            onChange={(nextSpec) => patchSlot({ endpoint: nextSpec })}
+            onTestConnection={onTestConnection}
+            testingConnection={testingConnection}
           />
-        </LabeledRow>
-        <LabeledRow label="Model">
-          {modelList.length > 0 ? (
-            <RonaSelect
-              value={modelList.includes(binding.model) ? binding.model : modelList[0]}
-              options={modelList.map((m) => ({ value: m, label: m }))}
-              onChange={(m) =>
-                setAi((cur) => ({ ...cur, [slot]: { ...cur[slot], model: m } }))
-              }
-            />
-          ) : (
-            <input
-              type="text"
-              value={binding.model}
-              onChange={(e) =>
-                setAi((cur) => ({
-                  ...cur,
-                  [slot]: { ...cur[slot], model: e.target.value },
-                }))
-              }
-              placeholder={modelPlaceholder}
-              className="h-[26px] w-full rounded-[4px] border border-[#27272f] bg-[#0e0e11] px-2 text-[11px] text-[#f4f4f5] placeholder-[#52525b] outline-none focus:border-[#52525b]"
-            />
-          )}
-        </LabeledRow>
-      </div>
+        </div>
+      </PanelSection>
     );
   };
 
@@ -457,7 +472,7 @@ export function SettingsPanel({
     <Panel
       side="right"
       title="Pengaturan"
-      width={300}
+      width={340}
       onClose={onClose}
       closeTitle="Tutup Pengaturan"
     >
@@ -499,21 +514,19 @@ export function SettingsPanel({
             </div>
           )}
 
-          {/* Pemetaan Tugas AI */}
-          <div className="space-y-2">
-            <PanelTitle>Tugas AI Aktif</PanelTitle>
-            {renderTaskBinding("Chat / Asisten", "chat", "gpt-4o-mini")}
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={testingChat || !ai.chat.provider_id || !ai.chat.model.trim()}
-              onClick={() => void handleTestChatConnection()}
-              className="w-full justify-center"
-            >
-              {testingChat ? "Menguji koneksi..." : "Uji Koneksi Chat"}
-            </Button>
-            {renderTaskBinding("Transcriber / Subtitle", "transcriber", "whisper-1")}
-            {renderTaskBinding("Image Generator", "image", "gpt-image-1")}
+          {/* Pemetaan Tugas AI & Konfigurasi HTTP Endpoint (100% parity rona-app) */}
+          <div className="space-y-1">
+            {renderTaskBinding(
+              "Asisten Chat",
+              "chat",
+              "gpt-4o-mini",
+              true,
+              () => void handleTestChatConnection(),
+              testingChat
+            )}
+            {renderTaskBinding("Transcriber / Subtitle AI", "transcriber", "whisper-1", true)}
+            {renderTaskBinding("Speech / Text-to-Speech", "speech", "gpt-4o-mini-tts", true)}
+            {renderTaskBinding("Generator Gambar", "image", "gpt-image-1", true)}
           </div>
 
           {/* Daftar Provider AI */}

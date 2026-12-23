@@ -109,7 +109,18 @@ export interface LayerSummary {
   blend_mode?: string;
   clip_content?: boolean;
   corner_radius: number;
+  corner_radii?: [number, number, number, number];
   corner_smoothing?: number;
+  shape_sides?: number | null;
+  shape_inner_radius?: number | null;
+  shape_corner_rounding?: number | null;
+  line_from?: Vec2 | null;
+  line_to?: Vec2 | null;
+  path_d?: string | null;
+  path_trim_start?: number | null;
+  path_trim_end?: number | null;
+  path_trim_offset?: number | null;
+  path_fill_rule?: "non_zero" | "even_odd" | null;
   fill_kind?: "solid" | "linear" | "radial" | "conic";
   fill_hex?: string | null;
   fill_hex_2?: string | null;
@@ -143,6 +154,7 @@ export interface LayerSummary {
   vertical_align?: "top" | "middle" | "bottom" | null;
   text_transform?: "none" | "uppercase" | "lowercase" | "capitalize" | "title_case" | null;
   text_sizing?: "auto_width" | "auto_height" | "fixed" | null;
+  text_overflow?: "wrap" | "ellipsis" | "shrink_to_fit" | null;
   text_bg_enabled?: boolean;
   text_bg_hex?: string | null;
   text_bg_mode?: "box" | "per_line" | null;
@@ -187,6 +199,10 @@ export interface LayerSummary {
   asset_name?: string | null;
   in_point?: number | null;
   media_speed?: number | null;
+  media_loop?: boolean | null;
+  freeze_frame?: number | null;
+  focal_x?: number | null;
+  focal_y?: number | null;
   media_fit?: "contain" | "cover" | "fill" | "none" | null;
   effect_params?: Record<string, unknown> | null;
   attached_effects?: AttachedEffectSummary[];
@@ -359,9 +375,58 @@ export interface AiProviderEntry {
   models: string[];
 }
 
+export interface HttpKeyValue {
+  enabled: boolean;
+  key: string;
+  value: string;
+}
+
+export type HttpBodyMode = "json" | "multipart" | "binary" | "none";
+
+export interface HttpPreUploadSpec {
+  enabled: boolean;
+  method: string;
+  endpoint_path: string;
+  query_params: HttpKeyValue[];
+  headers: HttpKeyValue[];
+  body_mode: HttpBodyMode;
+  multipart_fields: HttpKeyValue[];
+  raw_body: string;
+  body_json: string;
+  response_mapping: string;
+}
+
+export interface HttpPollingSpec {
+  enabled: boolean;
+  method: string;
+  endpoint_path: string;
+  query_params: HttpKeyValue[];
+  headers: HttpKeyValue[];
+  body_mode: HttpBodyMode;
+  multipart_fields: HttpKeyValue[];
+  raw_body: string;
+  body_json: string;
+  response_mapping: string;
+}
+
+export interface HttpEndpointSpec {
+  method: string;
+  endpoint_path: string;
+  query_params: HttpKeyValue[];
+  headers: HttpKeyValue[];
+  body_mode: HttpBodyMode;
+  multipart_fields: HttpKeyValue[];
+  raw_body: string;
+  body_json: string;
+  response_mapping: string;
+  pre_upload: HttpPreUploadSpec;
+  polling: HttpPollingSpec;
+}
+
 export interface AiTaskBinding {
   provider_id: string;
   model: string;
+  endpoint?: HttpEndpointSpec;
 }
 
 export interface AiSettingsConfig {
@@ -369,6 +434,7 @@ export interface AiSettingsConfig {
   chat: AiTaskBinding;
   image: AiTaskBinding;
   transcriber: AiTaskBinding;
+  speech?: AiTaskBinding;
 }
 
 export interface AiTranscriptWord {

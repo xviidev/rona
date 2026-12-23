@@ -46,7 +46,7 @@ export const INSPECTOR_PANELS: InspectorPanelDef[] = [
     id: "transform",
     label: "Transform",
     shortLabel: "Trans",
-    title: "Transform & Tata Letak",
+    title: "Transform",
     tabs: [
       { id: "geometry", label: "Geometri" },
       { id: "layout", label: "Tata Letak" },
@@ -68,7 +68,7 @@ export const INSPECTOR_PANELS: InspectorPanelDef[] = [
     id: "shape",
     label: "Bentuk",
     shortLabel: "Bentuk",
-    title: "Bentuk & Path",
+    title: "Bentuk",
     tabs: [
       { id: "geometry", label: "Bentuk" },
       { id: "corners", label: "Sudut" },
@@ -134,7 +134,7 @@ export const INSPECTOR_PANELS: InspectorPanelDef[] = [
     id: "curve",
     label: "Kurva",
     shortLabel: "Kurva",
-    title: "Kurva Waktu",
+    title: "Kurva",
     tabs: [
       { id: "easing", label: "Easing" },
       { id: "speed", label: "Kecepatan" },
@@ -177,7 +177,7 @@ function classifyLayer(layer: LayerSummary | undefined) {
   }
   const kind = (layer.kind || "").toLowerCase();
   const isText = kind === "text" || layer.text != null;
-  const isShape = kind === "shape" || kind === "rect" || kind === "ellipse" || kind === "polygon" || kind === "star" || kind === "line";
+  const isShape = kind === "shape" || kind === "rect" || kind === "ellipse" || kind === "polygon" || kind === "star" || kind === "line" || kind === "path";
   const isVideo = kind === "video";
   const isImage = kind === "image";
   const isAudio = kind === "audio";
@@ -302,9 +302,15 @@ export function getTabAvailability(
           : { enabled: false, reason: "Node non-visual tidak memiliki posisi atau ukuran kanvas." };
       }
       if (tabId === "layout") {
-        return c.isGroup || c.isComposition
+        return c.isGroup || c.isComposition || (layer?.child_count ?? 0) > 0
           ? { enabled: true }
           : { enabled: false, reason: "Tata Letak (Auto-Layout) aktif untuk Group / Kontainer." };
+      }
+      if (tabId === "timing") {
+        if (ctx.mode === "forma" && !c.isImage && !c.isVideo && !c.isAudio && !c.isComposition) {
+          return { enabled: false, reason: "Waktu & Klip aktif untuk media atau mode Reel." };
+        }
+        return { enabled: true };
       }
       return { enabled: true };
 

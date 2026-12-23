@@ -1370,6 +1370,20 @@ impl StudioCore {
         if let Some(sm) = obj.get("corner_smoothing").and_then(Value::as_f64) {
             node.style.corners.smoothing = (sm as f32).clamp(0.0, 1.0);
         }
+        if let Some(arr) = obj.get("corner_radii").and_then(Value::as_array) {
+            if arr.len() == 4 {
+                for (idx, item) in arr.iter().enumerate() {
+                    if let Some(v) = item.as_f64() {
+                        node.style.corners.radius[idx] = (v as f32).max(0.0);
+                    }
+                }
+            }
+        }
+        for (idx, key) in ["corner_tl", "corner_tr", "corner_br", "corner_bl"].iter().enumerate() {
+            if let Some(v) = obj.get(*key).and_then(Value::as_f64) {
+                node.style.corners.radius[idx] = (v as f32).max(0.0);
+            }
+        }
         let has_fill_patch = obj.contains_key("fill_hex")
             || obj.contains_key("fill_kind")
             || obj.contains_key("fill_hex_2")
@@ -1654,6 +1668,14 @@ impl StudioCore {
                     }
                     _ => {}
                 }
+            }
+        }
+        if let Content::Image { ref mut focal, .. } = node.content {
+            if let Some(fx) = obj.get("focal_x").and_then(Value::as_f64) {
+                focal.x = (fx as f32).clamp(0.0, 1.0);
+            }
+            if let Some(fy) = obj.get("focal_y").and_then(Value::as_f64) {
+                focal.y = (fy as f32).clamp(0.0, 1.0);
             }
         }
 
@@ -1969,6 +1991,147 @@ impl StudioCore {
                 _ => {}
             }
         }
+        if let Content::Text(ref mut doc) = node.content {
+            if let Some(ov) = obj.get("text_overflow").and_then(Value::as_str) {
+                doc.overflow = match ov {
+                    "ellipsis" => rona_core::TextOverflow::Ellipsis,
+                    "shrink_to_fit" => rona_core::TextOverflow::ShrinkToFit,
+                    _ => rona_core::TextOverflow::Wrap,
+                };
+            }
+        }
+        if let Content::Shape(ref mut geom) = node.content {
+            if let Some(sk) = obj.get("shape_kind").and_then(Value::as_str) {
+                match sk {
+                    "rect" => *geom = ShapeGeometry::Rect,
+                    "ellipse" => *geom = ShapeGeometry::Ellipse,
+                    "polygon" => {
+                        let cur_sides = match geom {
+                            ShapeGeometry::Polygon { sides, .. } => (*sides).max(3),
+                            _ => 6,
+                        };
+                        let cur_round = match geom {
+                            ShapeGeometry::Polygon { corner_rounding, .. } => *corner_rounding,
+                            _ => 0.0,
+                        };
+                        *geom = ShapeGeometry::Polygon {
+                            sides: cur_sides,
+                            inner_radius: None,
+                            corner_rounding: cur_round,
+                        };
+                    }
+                    "star" => {
+                        let cur_sides = match geom {
+                            ShapeGeometry::Polygon { sides, .. } => (*sides).max(3),
+                            _ => 5,
+                        };
+                        let cur_ir = match geom {
+                            ShapeGeometry::Polygon { inner_radius: Some(ir), .. } => *ir,
+                            _ => 0.45,
+                        };
+                        let cur_round = match geom {
+                            ShapeGeometry::Polygon { corner_rounding, .. } => *corner_rounding,
+                            _ => 0.0,
+                        };
+                        *geom = ShapeGeometry::Polygon {
+                            sides: cur_sides,
+                            inner_radius: Some(cur_ir),
+                            corner_rounding: cur_round,
+                        };
+                    }
+                    "line" => {
+                        if !matches!(geom, ShapeGeometry::Line { .. }) {
+                            *geom = ShapeGeometry::Line {
+                                from: rona_core::Vec2::new(0.0, eval_wh.1 * 0.5),
+                                to: rona_core::Vec2::new(eval_wh.0.max(20.0), eval_wh.1 * 0.5),
+                            };
+                        }
+                    }
+                    "path" => {
+                        if !matches!(geom, ShapeGeometry::Path { .. }) {
+                            let w = eval_wh.0.max(2.0);
+                            let h = eval_wh.1.max(2.0);
+                            let d = geom.to_svg_path(w, h, node.style.corners.radius[0]);
+                            *geom = ShapeGeometry::Path {
+                                d: Bindable::static_val(d),
+                                view_box: Some([0.0, 0.0, w, h]),
+                                trim_start: 0.0,
+                                trim_end: 1.0,
+                                trim_offset: 0.0,
+                                fill_rule: rona_core::FillRule::NonZero,
+                            };
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let ShapeGeometry::Polygon {
+                ref mut sides,
+                ref mut inner_radius,
+                ref mut corner_rounding,
+            } = geom
+            {
+                if let Some(s) = obj.get("shape_sides").and_then(Value::as_u64) {
+                    *sides = (s as u32).clamp(3, 64);
+                }
+                if let Some(ir_val) = obj.get("shape_inner_radius") {
+                    if let Some(ir) = ir_val.as_f64() {
+                        *inner_radius = Some((ir as f32).clamp(0.05, 0.95));
+                    } else if ir_val.is_null() {
+                        *inner_radius = None;
+                    }
+                }
+                if let Some(cr) = obj.get("shape_corner_rounding").and_then(Value::as_f64) {
+                    *corner_rounding = (cr as f32).clamp(0.0, 1.0);
+                }
+            }
+            if let ShapeGeometry::Line {
+                ref mut from,
+                ref mut to,
+            } = geom
+            {
+                if let Some(v) = obj.get("line_from_x").and_then(Value::as_f64) {
+                    from.x = v as f32;
+                }
+                if let Some(v) = obj.get("line_from_y").and_then(Value::as_f64) {
+                    from.y = v as f32;
+                }
+                if let Some(v) = obj.get("line_to_x").and_then(Value::as_f64) {
+                    to.x = v as f32;
+                }
+                if let Some(v) = obj.get("line_to_y").and_then(Value::as_f64) {
+                    to.y = v as f32;
+                }
+            }
+            if let ShapeGeometry::Path {
+                ref mut d,
+                ref mut trim_start,
+                ref mut trim_end,
+                ref mut trim_offset,
+                ref mut fill_rule,
+                ..
+            } = geom
+            {
+                if let Some(pd) = obj.get("path_d").and_then(Value::as_str) {
+                    *d = Bindable::static_val(pd.to_string());
+                }
+                if let Some(ts_v) = obj.get("path_trim_start").and_then(Value::as_f64) {
+                    *trim_start = (ts_v as f32).clamp(0.0, 1.0);
+                }
+                if let Some(te_v) = obj.get("path_trim_end").and_then(Value::as_f64) {
+                    *trim_end = (te_v as f32).clamp(0.0, 1.0);
+                }
+                if let Some(to_v) = obj.get("path_trim_offset").and_then(Value::as_f64) {
+                    *trim_offset = to_v as f32;
+                }
+                if let Some(fr) = obj.get("path_fill_rule").and_then(Value::as_str) {
+                    *fill_rule = match fr {
+                        "even_odd" => rona_core::FillRule::EvenOdd,
+                        _ => rona_core::FillRule::NonZero,
+                    };
+                }
+            }
+        }
 
         if let Content::Effect(ref mut fx) = node.content {
             if let Some(params) = obj.get("effect_params").and_then(Value::as_object) {
@@ -2044,19 +2207,72 @@ impl StudioCore {
             node.audio.fade.out_sec = fo.max(0.0);
         }
         if let Content::Video {
+            ref mut in_point,
             ref mut speed,
             ref mut reversed,
             ref mut loop_media,
+            ref mut freeze_frame,
             ..
         } = node.content
         {
-            if let Some(spv) = obj.get("video_speed").and_then(Value::as_f64) {
+            if let Some(ip) = obj
+                .get("in_point")
+                .or_else(|| obj.get("media_in_point"))
+                .and_then(Value::as_f64)
+            {
+                *in_point = ip.max(0.0);
+            }
+            if let Some(spv) = obj
+                .get("video_speed")
+                .or_else(|| obj.get("media_speed"))
+                .and_then(Value::as_f64)
+            {
                 *speed = spv.clamp(0.1, 8.0);
             }
             if let Some(rev) = obj.get("video_reversed").and_then(Value::as_bool) {
                 *reversed = rev;
             }
-            if let Some(lp) = obj.get("video_loop").and_then(Value::as_bool) {
+            if let Some(lp) = obj
+                .get("video_loop")
+                .or_else(|| obj.get("media_loop"))
+                .and_then(Value::as_bool)
+            {
+                *loop_media = lp;
+            }
+            if let Some(ff_val) = obj.get("freeze_frame") {
+                if let Some(t) = ff_val.as_f64() {
+                    *freeze_frame = Some(t.max(0.0));
+                } else if ff_val.is_null() || ff_val.as_bool() == Some(false) {
+                    *freeze_frame = None;
+                }
+            }
+        }
+        if let Content::Audio {
+            ref mut in_point,
+            ref mut speed,
+            ref mut loop_media,
+            ..
+        } = node.content
+        {
+            if let Some(ip) = obj
+                .get("in_point")
+                .or_else(|| obj.get("media_in_point"))
+                .and_then(Value::as_f64)
+            {
+                *in_point = ip.max(0.0);
+            }
+            if let Some(sp) = obj
+                .get("media_speed")
+                .or_else(|| obj.get("audio_speed"))
+                .and_then(Value::as_f64)
+            {
+                *speed = sp.clamp(0.1, 8.0);
+            }
+            if let Some(lp) = obj
+                .get("media_loop")
+                .or_else(|| obj.get("audio_loop"))
+                .and_then(Value::as_bool)
+            {
                 *loop_media = lp;
             }
         }
@@ -2068,13 +2284,26 @@ impl StudioCore {
             ..
         } = node.content
         {
-            if let Some(ip) = obj.get("composition_in_point").and_then(Value::as_f64) {
+            if let Some(ip) = obj
+                .get("composition_in_point")
+                .or_else(|| obj.get("in_point"))
+                .or_else(|| obj.get("media_in_point"))
+                .and_then(Value::as_f64)
+            {
                 *in_point = ip.max(0.0);
             }
-            if let Some(sp) = obj.get("composition_speed").and_then(Value::as_f64) {
+            if let Some(sp) = obj
+                .get("composition_speed")
+                .or_else(|| obj.get("media_speed"))
+                .and_then(Value::as_f64)
+            {
                 *speed = sp.clamp(0.1, 8.0);
             }
-            if let Some(lp) = obj.get("composition_loop").and_then(Value::as_bool) {
+            if let Some(lp) = obj
+                .get("composition_loop")
+                .or_else(|| obj.get("media_loop"))
+                .and_then(Value::as_bool)
+            {
                 *loop_media = lp;
             }
             if let Some(inp_map) = obj.get("composition_inputs").and_then(Value::as_object) {
@@ -3185,7 +3414,11 @@ pub fn serialize_layer_summary(node: &Node, parent_dur: f64, eval_sizes: &std::c
 
     let (kind, text, font_size, effect_id, effect_params) = match &node.content {
         Content::Shape(ShapeGeometry::Ellipse) => ("ellipse", None, None, None, Value::Null),
-        Content::Shape(_) => ("rect", None, None, None, Value::Null),
+        Content::Shape(ShapeGeometry::Polygon { inner_radius: Some(_), .. }) => ("star", None, None, None, Value::Null),
+        Content::Shape(ShapeGeometry::Polygon { inner_radius: None, .. }) => ("polygon", None, None, None, Value::Null),
+        Content::Shape(ShapeGeometry::Line { .. }) => ("line", None, None, None, Value::Null),
+        Content::Shape(ShapeGeometry::Path { .. }) => ("path", None, None, None, Value::Null),
+        Content::Shape(ShapeGeometry::Rect) => ("rect", None, None, None, Value::Null),
         Content::Text(doc) => (
             "text",
             Some(doc.plain_text()),
@@ -3342,6 +3575,15 @@ pub fn serialize_layer_summary(node: &Node, parent_dur: f64, eval_sizes: &std::c
             | Content::Composition { speed, .. } => Some(*speed),
             _ => None,
         },
+        "media_loop": match &node.content {
+            Content::Video { loop_media, .. }
+            | Content::Audio { loop_media, .. }
+            | Content::Composition { loop_media, .. } => Some(*loop_media),
+            _ => None,
+        },
+        "freeze_frame": match &node.content { Content::Video { freeze_frame, .. } => *freeze_frame, _ => None },
+        "focal_x": match &node.content { Content::Image { focal, .. } => Some(focal.x), _ => None },
+        "focal_y": match &node.content { Content::Image { focal, .. } => Some(focal.y), _ => None },
         "video_speed": match &node.content { Content::Video { speed, .. } => Some(*speed), _ => None },
         "video_reversed": match &node.content { Content::Video { reversed, .. } => Some(*reversed), _ => None },
         "video_loop": match &node.content { Content::Video { loop_media, .. } => Some(*loop_media), _ => None },
@@ -3443,6 +3685,53 @@ pub fn serialize_layer_summary(node: &Node, parent_dur: f64, eval_sizes: &std::c
             None
         };
         map.insert("text_sizing".to_string(), json!(text_sizing));
+        map.insert("corner_radii".to_string(), json!(node.style.corners.radius));
+        if let Content::Text(doc) = &node.content {
+            let ov = match doc.overflow {
+                rona_core::TextOverflow::Ellipsis => "ellipsis",
+                rona_core::TextOverflow::ShrinkToFit => "shrink_to_fit",
+                rona_core::TextOverflow::Wrap => "wrap",
+            };
+            map.insert("text_overflow".to_string(), json!(ov));
+        }
+        if let Content::Shape(geom) = &node.content {
+            match geom {
+                ShapeGeometry::Polygon {
+                    sides,
+                    inner_radius,
+                    corner_rounding,
+                } => {
+                    map.insert("shape_sides".to_string(), json!(sides));
+                    map.insert("shape_inner_radius".to_string(), json!(inner_radius));
+                    map.insert("shape_corner_rounding".to_string(), json!(corner_rounding));
+                }
+                ShapeGeometry::Line { from, to } => {
+                    map.insert("line_from".to_string(), json!({ "x": from.x, "y": from.y }));
+                    map.insert("line_to".to_string(), json!({ "x": to.x, "y": to.y }));
+                }
+                ShapeGeometry::Path {
+                    d,
+                    trim_start,
+                    trim_end,
+                    trim_offset,
+                    fill_rule,
+                    ..
+                } => {
+                    map.insert("path_d".to_string(), json!(d.fallback()));
+                    map.insert("path_trim_start".to_string(), json!(trim_start));
+                    map.insert("path_trim_end".to_string(), json!(trim_end));
+                    map.insert("path_trim_offset".to_string(), json!(trim_offset));
+                    map.insert(
+                        "path_fill_rule".to_string(),
+                        json!(match fill_rule {
+                            rona_core::FillRule::EvenOdd => "even_odd",
+                            rona_core::FillRule::NonZero => "non_zero",
+                        }),
+                    );
+                }
+                _ => {}
+            }
+        }
         if let Content::Text(ref doc) = node.content {
             if let Some(ref bg) = doc.background {
                 let bg_hex = match bg.paint.fallback() {

@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { HugeiconsIcon } from "@hugeicons/react";
+import { UndoIcon } from "@hugeicons/core-free-icons";
 import { RonaSlider } from "./slider";
 import { cn } from "@/lib/utils";
 
@@ -40,14 +42,16 @@ export function SectionResetButton({
       type="button"
       disabled={disabled}
       onClick={onClick}
+      title={label}
       className={cn(
-        "h-[22px] rounded-[5px] border border-[#26262e] bg-[#16161a] px-2 text-[10.5px] font-normal transition-colors",
+        "inline-flex h-[22px] items-center gap-1 rounded-[5px] border border-[#26262e] bg-[#16161a] px-2 text-[10.5px] font-normal transition-colors",
         disabled
           ? "cursor-not-allowed text-[#52525b] opacity-50"
           : "cursor-pointer text-[#a1a1aa] hover:border-[#383845] hover:bg-[#1f1f26] hover:text-[#fafafa]"
       )}
     >
-      {label}
+      <HugeiconsIcon icon={UndoIcon} size={11} strokeWidth={1.8} />
+      <span>{label}</span>
     </button>
   );
 }
