@@ -21,7 +21,7 @@ pub use registry::EffectRegistry;
 pub use svg::{
     render_items_to_svg, render_items_to_svg_with_fonts, render_plan_to_svg, scene_to_svg,
 };
-pub use surface::{PresentParams, SurfacePresenter};
+pub use surface::{GizmoHandleGpu, PresentParams, SurfacePresenter, MAX_SDF_GIZMO_HANDLES};
 pub use target::{AsyncExportTicket, ExportFormat, RenderOutput, RenderTarget};
 pub use text::{
     FontRegistry, GpuGlyph, GpuGlyphRun, TextLayoutMetrics, TextLineMetrics, TextStyleSpec,

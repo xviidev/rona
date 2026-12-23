@@ -8,7 +8,6 @@ import {
   KeyframeAddIcon,
   KeyframeRemoveIcon,
   LockIcon,
-  SparklesIcon,
   SquareUnlock01Icon,
   ViewIcon,
   ViewOffIcon,
@@ -18,7 +17,6 @@ import {
 import { CubicBezierEditor } from "@/components/CubicBezierEditor";
 import { CurvePanel } from "@/features/inspector/CurvePanel";
 import { EffectParamsEditor } from "@/features/inspector/EffectParamsEditor";
-import { TransitionPanel } from "@/features/inspector/TransitionPanel";
 import { GpuPackagePreview } from "@/components/ui/gpu-package-preview";
 import { PreviewGridCard } from "@/components/ui/preview-card";
 import { CodeScriptEditor } from "@/components/CodeScriptEditor";
@@ -26,6 +24,7 @@ import { InspectorRail } from "@/features/inspector/InspectorRail";
 import { TextInspectorPane } from "@/features/inspector/TextInspectorPane";
 import { TransformPane } from "@/features/inspector/panes/TransformPane";
 import { MaskWarpPane } from "@/features/inspector/panes/MaskWarpPane";
+import { EffectsPane } from "@/features/inspector/panes/EffectsPane";
 import { ShapePane } from "@/features/inspector/panes/ShapePane";
 import { ColorStylePane } from "@/features/inspector/panes/ColorStylePane";
 import {
@@ -168,7 +167,6 @@ export function InspectorPanel({
   const [newInputLabel, setNewInputLabel] = useState("");
   const [newInputKind, setNewInputKind] = useState("text");
   const [hoveredAnimId, setHoveredAnimId] = useState<string | null>(null);
-  const [hoveredEffectId, setHoveredEffectId] = useState<string | null>(null);
 
   useEffect(() => {
     setDraft({});
@@ -257,9 +255,6 @@ export function InspectorPanel({
     });
   };
 
-  const effectDesc = layer?.effect_id
-    ? state?.catalog.find((c) => c.id === layer.effect_id)
-    : undefined;
 
   const curTime = state?.clock.time ?? 0;
   const absStart = selectedInfo?.absStart ?? 0;
@@ -687,209 +682,25 @@ export function InspectorPanel({
               />
             )}
 
-            {/* ==================== TAB: EFEK (PER-LAYER + GLOBAL + MASK + WARP) ==================== */}
-            {resolvedPanel === "effects" && resolvedTab === "transition" && (
-              <div className="-mx-[12px]">
-                <TransitionPanel
-                  layer={trLayer}
-                  transitions={state?.transitions ?? []}
-                  onUpdate={(patch) => {
-                    if (trLayer) patchNode(trLayer.id, patch);
-                  }}
-                  onApplyPreset={(presetId) => onApplyBoundaryTransition?.(presetId)}
-                  onRemove={() => {
-                    if (trLayer) onRemoveNodeById?.(trLayer.id);
-                    onCloseTransitionBoundary?.();
-                  }}
-                  onOpenCurve={() => {
-                    setTransitionCurveOpen(true);
-                    setActivePanel("curve");
-                    setActiveTab("easing");
-                  }}
-                />
-              </div>
-            )}
-            {resolvedPanel === "effects" && resolvedTab === "params" && (
-              <div>
-                {effectDesc ? (
-                  <PanelSection title={effectDesc.label} defaultOpen>
-                    <EffectParamsEditor
-                      effectId={effectDesc.id}
-                      descriptor={effectDesc}
-                      params={(layer.effect_params ?? {}) as Record<string, unknown>}
-                      onChangeParam={(key, val) =>
-                        patchNode(layer.id, { effect_params: { [key]: val } })
-                      }
-                    />
-                  </PanelSection>
-                ) : (layer.attached_effects ?? []).length > 0 ? (
-                  <div className="space-y-1">
-                    {(layer.attached_effects ?? []).map((fx) => {
-                      const desc = (state?.catalog ?? []).find((e) => e.id === fx.effect_id);
-                      if (!desc) return null;
-                      return (
-                        <PanelSection key={fx.id} title={desc.label} defaultOpen>
-                          <EffectParamsEditor
-                            effectId={desc.id}
-                            descriptor={desc}
-                            params={(fx.params ?? {}) as Record<string, unknown>}
-                            onChangeParam={(key, val) =>
-                              patchNode(fx.id, { effect_params: { [key]: val } })
-                            }
-                          />
-                        </PanelSection>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <PanelSection title="Parameter Efek" defaultOpen>
-                    <PanelEmptyState
-                      title="Belum ada efek terpasang"
-                      subtitle="Tambahkan efek di tab Tumpukan terlebih dahulu untuk mengatur parameternya di sini."
-                    />
-                  </PanelSection>
-                )}
-              </div>
-            )}
-
-            {resolvedPanel === "effects" && resolvedTab === "stack" && (
-              <div>
-                {(
-                  <>
-                    <PanelSection
-                      title={`Efek Layer (${layer.attached_effects?.length ?? 0})`}
-                      defaultOpen
-                    >
-                      <div className="space-y-2.5">
-                        {(layer.attached_effects ?? []).length === 0 ? (
-                          <p className="text-[11px] leading-relaxed text-[#71717a]">
-                            Belum ada efek di layer ini. Efek di bawah hanya memengaruhi layer{" "}
-                            <span className="text-[#d4d4d8]">{layer.name}</span>.
-                          </p>
-                        ) : (
-                          <div className="space-y-2">
-                            {(layer.attached_effects ?? []).map((fx) => {
-                              const fxDesc = state?.catalog.find((c) => c.id === fx.effect_id);
-                              return (
-                                <div
-                                  key={fx.id}
-                                  className="rounded-[7px] border border-[#23232a] bg-[#141418] p-2.5 space-y-2"
-                                >
-                                  <div className="flex items-center justify-between gap-1.5 border-b border-[#1f1f25] pb-1.5">
-                                    <div className="flex min-w-0 items-center gap-1.5">
-                                      <HugeiconsIcon
-                                        icon={SparklesIcon}
-                                        size={12}
-                                        strokeWidth={1.8}
-                                        className={fx.visible ? "text-[#fafafa]" : "text-[#52525b]"}
-                                      />
-                                      <span
-                                        className={`truncate text-[11.5px] font-medium ${
-                                          fx.visible ? "text-[#fafafa]" : "text-[#71717a] line-through"
-                                        }`}
-                                      >
-                                        {fxDesc?.label ?? fx.name}
-                                      </span>
-                                    </div>
-                                    <div className="flex shrink-0 items-center gap-0.5">
-                                      <button
-                                        type="button"
-                                        title={fx.visible ? "Nonaktifkan efek" : "Aktifkan efek"}
-                                        onClick={() => patchNode(fx.id, { visible: !fx.visible })}
-                                        className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded text-[#8a8a93] hover:bg-[#22222a] hover:text-white"
-                                      >
-                                        <HugeiconsIcon
-                                          icon={fx.visible ? ViewIcon : ViewOffIcon}
-                                          size={12}
-                                          strokeWidth={1.8}
-                                        />
-                                      </button>
-                                      {onRemoveNodeById && (
-                                        <button
-                                          type="button"
-                                          title="Hapus efek dari layer"
-                                          onClick={() => onRemoveNodeById(fx.id)}
-                                          className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded text-[#8a8a93] hover:bg-rose-500/15 hover:text-rose-400"
-                                        >
-                                          <HugeiconsIcon
-                                            icon={Delete02Icon}
-                                            size={12}
-                                            strokeWidth={1.8}
-                                          />
-                                        </button>
-                                      )}
-                                    </div>
-                                  </div>
-                                  <EffectParamsEditor
-                                    effectId={fx.effect_id}
-                                    descriptor={fxDesc}
-                                    params={(fx.effect_params ?? {}) as Record<string, unknown>}
-                                    onChangeParam={(key, val) =>
-                                      patchNode(fx.id, { effect_params: { [key]: val } })
-                                    }
-                                  />
-                                </div>
-                              );
-                            })}
-                          </div>
-                        )}
-
-                        {onAttachLayerEffect && (state?.catalog?.length ?? 0) > 0 && (
-                          <div className="space-y-1.5 pt-1">
-                            <span className="block text-[10.5px] font-medium text-[#71717a]">
-                              Tambah ke Layer Ini
-                            </span>
-                            <div className="grid grid-cols-2 gap-2">
-                              {(state?.catalog ?? []).map((fx) => (
-                                <PreviewGridCard
-                                  key={fx.id}
-                                  label={fx.label}
-                                  onHoverChange={(h) => setHoveredEffectId(h ? fx.id : null)}
-                                  onPress={() => onAttachLayerEffect(layer.id, fx.id, fx.label)}
-                                  preview={
-                                    <GpuPackagePreview
-                                      kind="effect"
-                                      id={fx.id}
-                                      hovered={hoveredEffectId === fx.id}
-                                    />
-                                  }
-                                />
-                              ))}
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    </PanelSection>
-
-                    {onAddNode && (
-                      <PanelSection title="Adjustment Layer (Global)" defaultOpen>
-                        <div className="space-y-2">
-                          <p className="text-[11px] leading-relaxed text-[#71717a]">
-                            Tambahkan adjustment layer di root untuk memengaruhi seluruh layer di bawahnya.
-                          </p>
-                          <div className="grid grid-cols-2 gap-2">
-                            {(state?.catalog ?? []).map((fx) => (
-                              <PreviewGridCard
-                                key={`adj-${fx.id}`}
-                                label={fx.label}
-                                onHoverChange={(h) => setHoveredEffectId(h ? `adj-${fx.id}` : null)}
-                                onPress={() => onAddNode(`effect:${fx.id}`, fx.label)}
-                                preview={
-                                  <GpuPackagePreview
-                                    kind="effect"
-                                    id={fx.id}
-                                    hovered={hoveredEffectId === `adj-${fx.id}`}
-                                  />
-                                }
-                              />
-                            ))}
-                          </div>
-                        </div>
-                      </PanelSection>
-                    )}
-                  </>
-                )}
-              </div>
+            {/* ==================== PANEL 6: EFFECTS ==================== */}
+            {resolvedPanel === "effects" && (
+              <EffectsPane
+                activeTab={resolvedTab}
+                layer={layer}
+                trLayer={trLayer}
+                state={state}
+                onPatchNode={patchNode}
+                onAddNode={onAddNode}
+                onAttachLayerEffect={onAttachLayerEffect}
+                onRemoveNodeById={onRemoveNodeById}
+                onApplyBoundaryTransition={onApplyBoundaryTransition}
+                onCloseTransitionBoundary={onCloseTransitionBoundary}
+                onOpenTransitionCurve={() => {
+                  setTransitionCurveOpen(true);
+                  setActivePanel("curve");
+                  setActiveTab("easing");
+                }}
+              />
             )}
 
             {/* ==================== TAB: SUARA ==================== */}

@@ -139,11 +139,200 @@ fn run_divide_icurve(shapes: &[FloatCurveShape<[f32; 2]>]) -> Vec<VectorNetwork>
         .collect()
 }
 
+/// Memanggang (*bake*) `corner_radius > 0` pada setiap vertex sudut lurus menjadi busur
+/// kurva Bézier kubik mulus (`kappa = 4/3 * tan(theta/4)`), sehingga seluruh operasi Boolean
+/// (`Unite`, `Subtract`, `Intersect`, `Exclude`, `Divide`) maupun Shape Builder menghormati border radius.
+fn bake_corner_radii(net: &VectorNetwork) -> VectorNetwork {
+    if !net.vertices.iter().any(|v| v.corner_radius > 1e-3) {
+        return net.clone();
+    }
+
+    let mut used = vec![false; net.segments.len()];
+    let mut adj: Vec<Vec<(usize, bool)>> = vec![Vec::new(); net.vertices.len()];
+    for (si, s) in net.segments.iter().enumerate() {
+        if s.start < adj.len() {
+            adj[s.start].push((si, true));
+        }
+        if s.end < adj.len() {
+            adj[s.end].push((si, false));
+        }
+    }
+
+    let mut out = VectorNetwork::new();
+
+    for start_si in 0..net.segments.len() {
+        if used[start_si] {
+            continue;
+        }
+        let start_v = net.segments[start_si].start;
+        let mut cur_si = start_si;
+        let mut cur_fwd = true;
+        let mut loop_verts: Vec<usize> = Vec::new();
+        let mut loop_segs: Vec<(Vec2, Vec2, Vec2, Vec2, bool)> = Vec::new();
+        let mut closed = false;
+        let mut guard = 0usize;
+
+        while !used[cur_si] && guard <= net.segments.len() + 2 {
+            guard += 1;
+            used[cur_si] = true;
+            let s = net.segments[cur_si];
+            let Some((p0, c1, c2, p3)) = seg_cubic(net, s) else {
+                break;
+            };
+            let straight = is_straight_seg(s);
+            let v_from = if cur_fwd { s.start } else { s.end };
+            loop_verts.push(v_from);
+            if cur_fwd {
+                loop_segs.push((p0, c1, c2, p3, straight));
+            } else {
+                loop_segs.push((p3, c2, c1, p0, straight));
+            }
+            let next_v = if cur_fwd { s.end } else { s.start };
+            if next_v == start_v {
+                closed = true;
+                break;
+            }
+            let next_edge = adj
+                .get(next_v)
+                .and_then(|list| list.iter().copied().find(|&(si, _)| !used[si]));
+            match next_edge {
+                Some((nsi, nfwd)) => {
+                    cur_si = nsi;
+                    cur_fwd = nfwd;
+                }
+                None => break,
+            }
+        }
+
+        if !closed || loop_segs.len() < 3 {
+            // Salin apa adanya untuk path terbuka / sangat pendek
+            let mut v_map = vec![None; net.vertices.len()];
+            for (k, &(p0, c1, c2, p3, straight)) in loop_segs.iter().enumerate() {
+                let vi = loop_verts[k];
+                let a = *v_map[vi].get_or_insert_with(|| out.add_vertex(p0.x, p0.y, 0.0));
+                let b = out.add_vertex(p3.x, p3.y, 0.0);
+                if straight {
+                    out.add_segment(a, b, Vec2::ZERO, Vec2::ZERO);
+                } else {
+                    out.add_segment(a, b, Vec2::new(c1.x - p0.x, c1.y - p0.y), Vec2::new(c2.x - p3.x, c2.y - p3.y));
+                }
+            }
+            continue;
+        }
+
+        let n = loop_segs.len();
+        // Untuk setiap vertex sudut lurus dengan corner_radius > 0, hitung titik masuk & keluar busur
+        #[derive(Clone, Copy)]
+        struct CornerArc {
+            in_pt: Vec2,
+            out_pt: Vec2,
+            c1: Vec2,
+            c2: Vec2,
+        }
+        let mut corners: Vec<Option<CornerArc>> = vec![None; n];
+
+        for i in 0..n {
+            let vi = loop_verts[i];
+            let r_req = net.vertices[vi].corner_radius;
+            if r_req <= 1e-3 {
+                continue;
+            }
+            let prev_idx = (i + n - 1) % n;
+            let (p_prev, _, _, p_curr, prev_straight) = loop_segs[prev_idx];
+            let (p_curr2, _, _, p_next, next_straight) = loop_segs[i];
+            if !prev_straight || !next_straight {
+                continue;
+            }
+            let p = Vec2::new(0.5 * (p_curr.x + p_curr2.x), 0.5 * (p_curr.y + p_curr2.y));
+            let v_in = Vec2::new(p_prev.x - p.x, p_prev.y - p.y);
+            let v_out = Vec2::new(p_next.x - p.x, p_next.y - p.y);
+            let l_in = v_in.x.hypot(v_in.y);
+            let l_out = v_out.x.hypot(v_out.y);
+            if l_in < 1e-3 || l_out < 1e-3 {
+                continue;
+            }
+            let u_in = Vec2::new(v_in.x / l_in, v_in.y / l_in);
+            let u_out = Vec2::new(v_out.x / l_out, v_out.y / l_out);
+            let dot = (u_in.x * u_out.x + u_in.y * u_out.y).clamp(-0.9999, 0.9999);
+            let alpha = dot.acos(); // sudut dalam di sudut p
+            if alpha <= 0.05 || alpha >= std::f32::consts::PI - 0.05 {
+                continue;
+            }
+            let half_alpha = 0.5 * alpha;
+            let tan_half = half_alpha.tan();
+            if tan_half <= 1e-4 {
+                continue;
+            }
+            let max_d = 0.499 * l_in.min(l_out);
+            let d = (r_req / tan_half).min(max_d);
+            let r_eff = d * tan_half;
+            if r_eff <= 1e-3 {
+                continue;
+            }
+            // Sudut belok busur = PI - alpha
+            let sweep = std::f32::consts::PI - alpha;
+            let handle_len = (4.0 / 3.0) * (sweep * 0.25).tan() * r_eff;
+
+            let in_pt = Vec2::new(p.x + u_in.x * d, p.y + u_in.y * d);
+            let out_pt = Vec2::new(p.x + u_out.x * d, p.y + u_out.y * d);
+            let c1 = Vec2::new(in_pt.x - u_in.x * handle_len, in_pt.y - u_in.y * handle_len);
+            let c2 = Vec2::new(out_pt.x - u_out.x * handle_len, out_pt.y - u_out.y * handle_len);
+            corners[i] = Some(CornerArc { in_pt, out_pt, c1, c2 });
+        }
+
+        // Bangun kembali kontur tertutup dengan segmen lurus yang dipendekkan + busur Bézier kubik
+        let mut entry_v: Vec<usize> = vec![0; n];
+        let mut exit_v: Vec<usize> = vec![0; n];
+        for i in 0..n {
+            if let Some(ca) = &corners[i] {
+                entry_v[i] = out.add_vertex(ca.in_pt.x, ca.in_pt.y, 0.0);
+                exit_v[i] = out.add_vertex(ca.out_pt.x, ca.out_pt.y, 0.0);
+                out.add_segment(
+                    entry_v[i],
+                    exit_v[i],
+                    Vec2::new(ca.c1.x - ca.in_pt.x, ca.c1.y - ca.in_pt.y),
+                    Vec2::new(ca.c2.x - ca.out_pt.x, ca.c2.y - ca.out_pt.y),
+                );
+            } else {
+                let p = loop_segs[i].0;
+                let idx = out.add_vertex(p.x, p.y, 0.0);
+                entry_v[i] = idx;
+                exit_v[i] = idx;
+            }
+        }
+        for i in 0..n {
+            let next_i = (i + 1) % n;
+            let a = exit_v[i];
+            let b = entry_v[next_i];
+            let pa = out.vertices[a].pos();
+            let pb = out.vertices[b].pos();
+            if (pb.x - pa.x).hypot(pb.y - pa.y) < 1e-4 {
+                continue;
+            }
+            let (p0, c1, c2, p3, straight) = loop_segs[i];
+            if straight {
+                out.add_segment(a, b, Vec2::ZERO, Vec2::ZERO);
+            } else {
+                out.add_segment(
+                    a,
+                    b,
+                    Vec2::new(c1.x - p0.x, c1.y - p0.y),
+                    Vec2::new(c2.x - p3.x, c2.y - p3.y),
+                );
+            }
+        }
+    }
+
+    out
+}
+
 /// Mengonversi seluruh kontur tertutup pada `VectorNetwork` ke `FloatCurveShape<[f32; 2]>`.
 fn vector_network_to_curve_shape(net: &VectorNetwork) -> Option<FloatCurveShape<[f32; 2]>> {
     if net.segments.is_empty() || net.vertices.is_empty() {
         return None;
     }
+    let baked = bake_corner_radii(net);
+    let net = &baked;
 
     let mut used = vec![false; net.segments.len()];
     let mut adj: Vec<Vec<(usize, bool)>> = vec![Vec::new(); net.vertices.len()];
@@ -327,7 +516,9 @@ pub fn build_multi_shape_arrangement(operands: &[VectorNetwork]) -> VectorNetwor
     let mut combined = VectorNetwork::new();
 
     // Gabungkan semua vertex & segmen dari tiap operand (dengan snapping vertex berdekatan)
-    for op_net in operands {
+    for raw_op in operands {
+        let baked_op = bake_corner_radii(raw_op);
+        let op_net = &baked_op;
         let mut v_map: Vec<usize> = Vec::with_capacity(op_net.vertices.len());
         for v in &op_net.vertices {
             let idx = find_or_insert_vertex(&mut combined, v.pos(), v.corner_radius, SNAP_EPS);
@@ -1063,6 +1254,20 @@ mod tests {
         assert!(
             div.iter().all(|p| p.segments.iter().any(|s| !is_straight_seg(*s))),
             "Both divided pieces must preserve smooth Bézier curves"
+        );
+    }
+
+    #[test]
+    fn boolean_subtract_preserves_rounded_rect_border_radius() {
+        let mut outer = VectorNetwork::from_shape_geometry(&ShapeGeometry::Rect, 200.0, 200.0, 24.0);
+        outer.translate(0.0, 0.0);
+        let cut = rect_net(120.0, 60.0, 120.0, 80.0);
+        let out = run_boolean(&[outer, cut], BooleanOp::Subtract);
+        assert_eq!(out.len(), 1);
+        let curved_count = out[0].segments.iter().filter(|s| !is_straight_seg(**s)).count();
+        assert!(
+            curved_count >= 4,
+            "Subtract on rounded rect must preserve all 4 rounded corner Bézier arcs (got {curved_count})"
         );
     }
 }

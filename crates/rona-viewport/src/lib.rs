@@ -29,7 +29,7 @@ pub use gizmo::{
     OverlayFrame,
 };
 pub use input::{Modifiers, PreviewQuality, ViewportEvent, ViewportInput};
-pub use overlay_render::{build_overlay_vello_scene, GizmoStyle, HandleShape};
+pub use overlay_render::{build_overlay_vello_scene, build_overlay_vello_scene_ex, extract_sdf_gizmo_handles, GizmoStyle, HandleShape};
 pub use session::{ViewportError, ViewportSession};
 pub use snap::{GuideKind, GuideLine, ResizeSnapAxes, ResizeSnapResult, SnapConfig, SnapEngine, SnapResult};
 pub use vector_edit::{

@@ -56,8 +56,8 @@ pub struct GizmoStyle {
 impl Default for GizmoStyle {
     fn default() -> Self {
         Self {
-            scene_outline_rgba: [255, 255, 255, 46],
-            hover_box_rgba: [255, 255, 255, 140],
+            scene_outline_rgba: [255, 255, 255, 16],
+            hover_box_rgba: [255, 255, 255, 76],
             member_box_rgba: [255, 255, 255, 115],
             selection_box_rgba: [255, 255, 255, 255],
             selection_halo_rgba: [0, 0, 0, 140],
@@ -65,8 +65,8 @@ impl Default for GizmoStyle {
             handle_fill_rgba: [255, 255, 255, 255],
             handle_stroke_rgba: [24, 24, 27, 102],
             handle_shadow_rgba: [0, 0, 0, 96],
-            rotate_fill_rgba: [24, 24, 27, 255],
-            rotate_stroke_rgba: [255, 255, 255, 166],
+            rotate_fill_rgba: [0, 0, 0, 0],
+            rotate_stroke_rgba: [255, 255, 255, 210],
             rotate_icon_rgba: [255, 255, 255, 255],
             corner_handle_radius: 5.5,
             corner_handle_shape: HandleShape::Circle,
@@ -119,7 +119,117 @@ fn poly_path(pts: &[rona_core::Vec2], closed: bool) -> BezPath {
 
 /// Membangun `vello::Scene` lengkap dari `OverlayFrame` dalam koordinat fisik (`dpr`-scaled)
 /// sehingga dapat dirender langsung ke tekstur overlay GPU tanpa readback CPU.
+/// Mengekstrak handle gizmo standar ke array SDF GPU (`SurfacePresenter`) agar seluruh
+/// lingkaran, pil tepi, tombol rotasi, dan ring pivot tergambar silky-smooth tanpa artifact tile Vello.
+pub fn extract_sdf_gizmo_handles(
+    overlay: &OverlayFrame,
+    viewport_origin: [f32; 2],
+    dpr: f32,
+    style: &GizmoStyle,
+) -> (
+    [rona_render::GizmoHandleGpu; rona_render::MAX_SDF_GIZMO_HANDLES],
+    u32,
+) {
+    let mut out = [rona_render::GizmoHandleGpu::default(); rona_render::MAX_SDF_GIZMO_HANDLES];
+    let mut count = 0usize;
+    let d = dpr.max(1.0);
+    let sel_rot_rad = overlay
+        .selection_box
+        .as_ref()
+        .map(|b| b.rotation_deg.to_radians())
+        .unwrap_or(0.0);
+    let to_f = |c: [u8; 4]| -> [f32; 4] {
+        [
+            c[0] as f32 / 255.0,
+            c[1] as f32 / 255.0,
+            c[2] as f32 / 255.0,
+            c[3] as f32 / 255.0,
+        ]
+    };
+
+    for h in &overlay.handles {
+        if count >= rona_render::MAX_SDF_GIZMO_HANDLES {
+            break;
+        }
+        let cx = viewport_origin[0] + h.screen_pos.x * d;
+        let cy = viewport_origin[1] + h.screen_pos.y * d;
+        let item = match h.kind {
+            GizmoHandleKind::Pivot => rona_render::GizmoHandleGpu {
+                geom: [cx, cy, 0.0, 3.0],
+                size: [5.0 * d, 1.8 * d, 0.0, 1.5 * d],
+                fill: to_f(style.handle_fill_rgba),
+                stroke: [0.0; 4],
+            },
+            GizmoHandleKind::Rotate => rona_render::GizmoHandleGpu {
+                geom: [cx, cy, 0.0, 2.0],
+                size: [12.0 * d, 12.0 * d, 12.0 * d, 1.15 * d],
+                fill: to_f(style.rotate_fill_rgba),
+                stroke: to_f(style.rotate_stroke_rgba),
+            },
+            GizmoHandleKind::North
+            | GizmoHandleKind::South
+            | GizmoHandleKind::East
+            | GizmoHandleKind::West => {
+                let vertical = matches!(h.kind, GizmoHandleKind::East | GizmoHandleKind::West);
+                let hw = if vertical {
+                    style.edge_handle_thickness * 0.5 * d
+                } else {
+                    style.edge_handle_length * 0.5 * d
+                };
+                let hh = if vertical {
+                    style.edge_handle_length * 0.5 * d
+                } else {
+                    style.edge_handle_thickness * 0.5 * d
+                };
+                let rr = hw.min(hh);
+                rona_render::GizmoHandleGpu {
+                    geom: [cx, cy, sel_rot_rad, 1.0],
+                    size: [hw, hh, rr, 1.0 * d],
+                    fill: to_f(style.handle_fill_rgba),
+                    stroke: to_f(style.handle_stroke_rgba),
+                }
+            }
+            _ => {
+                let r = style.corner_handle_radius * d;
+                match style.corner_handle_shape {
+                    HandleShape::Circle => rona_render::GizmoHandleGpu {
+                        geom: [cx, cy, 0.0, 0.0],
+                        size: [r, r, r, 1.0 * d],
+                        fill: to_f(style.handle_fill_rgba),
+                        stroke: to_f(style.handle_stroke_rgba),
+                    },
+                    HandleShape::Square => rona_render::GizmoHandleGpu {
+                        geom: [cx, cy, sel_rot_rad, 4.0],
+                        size: [r, r, 0.0, 1.0 * d],
+                        fill: to_f(style.handle_fill_rgba),
+                        stroke: to_f(style.handle_stroke_rgba),
+                    },
+                    HandleShape::RoundedSquare => rona_render::GizmoHandleGpu {
+                        geom: [cx, cy, sel_rot_rad, 5.0],
+                        size: [r, r, 2.0 * d, 1.0 * d],
+                        fill: to_f(style.handle_fill_rgba),
+                        stroke: to_f(style.handle_stroke_rgba),
+                    },
+                }
+            }
+        };
+        out[count] = item;
+        count += 1;
+    }
+
+    (out, count as u32)
+}
+
 pub fn build_overlay_vello_scene(overlay: &OverlayFrame, dpr: f32, style: &GizmoStyle) -> Scene {
+    build_overlay_vello_scene_ex(overlay, dpr, style, true)
+}
+
+pub fn build_overlay_vello_scene_ex(
+    overlay: &OverlayFrame,
+    dpr: f32,
+    style: &GizmoStyle,
+    include_handles: bool,
+) -> Scene {
     let mut scene = Scene::new();
     let xf = Affine::scale(dpr.max(1.0) as f64);
 
@@ -128,18 +238,22 @@ pub fn build_overlay_vello_scene(overlay: &OverlayFrame, dpr: f32, style: &Gizmo
     let sw = (sr.max_x - sr.min_x).round().max(1.0) as f64;
     let sh = (sr.max_y - sr.min_y).round().max(1.0) as f64;
     let scene_rect = Rect::from_origin_size((snap_half(sr.min_x), snap_half(sr.min_y)), (sw, sh));
-    scene.stroke(
-        &Stroke::new(1.0),
-        xf,
-        rgba(style.scene_outline_rgba),
-        None,
-        &scene_rect,
-    );
+    if style.scene_outline_rgba[3] > 0 {
+        scene.stroke(
+            &Stroke::new(0.75),
+            xf,
+            rgba(style.scene_outline_rgba),
+            None,
+            &scene_rect,
+        );
+    }
 
     // 2. Hover box
     if let Some(hb) = &overlay.hover_box {
-        let p = box_path(hb);
-        scene.stroke(&Stroke::new(1.0), xf, rgba(style.hover_box_rgba), None, &p);
+        if style.hover_box_rgba[3] > 0 {
+            let p = box_path(hb);
+            scene.stroke(&Stroke::new(0.75), xf, rgba(style.hover_box_rgba), None, &p);
+        }
     }
 
     // 3. Member boxes (multi-select)
@@ -266,7 +380,8 @@ pub fn build_overlay_vello_scene(overlay: &OverlayFrame, dpr: f32, style: &Gizmo
         );
     }
 
-    // 8. Gizmo handles
+    // 8. Gizmo handles (skipped when rendered via analytical SDF shader in SurfacePresenter)
+    if include_handles {
     for h in &overlay.handles {
         let hx = h.screen_pos.x as f64;
         let hy = h.screen_pos.y as f64;
@@ -283,8 +398,12 @@ pub fn build_overlay_vello_scene(overlay: &OverlayFrame, dpr: f32, style: &Gizmo
             }
             GizmoHandleKind::Rotate => {
                 let disc = Circle::new((0.0, 0.0), 12.0);
-                scene.fill(Fill::NonZero, sh_xf, rgba(style.handle_shadow_rgba), None, &disc);
-                scene.fill(Fill::NonZero, local_xf, rgba(style.rotate_fill_rgba), None, &disc);
+                if style.rotate_fill_rgba[3] > 0 {
+                    scene.fill(Fill::NonZero, sh_xf, rgba(style.handle_shadow_rgba), None, &disc);
+                    scene.fill(Fill::NonZero, local_xf, rgba(style.rotate_fill_rgba), None, &disc);
+                } else {
+                    scene.stroke(&Stroke::new(2.0), sh_xf, rgba(style.handle_shadow_rgba), None, &disc);
+                }
                 scene.stroke(&Stroke::new(1.0), local_xf, rgba(style.rotate_stroke_rgba), None, &disc);
 
                 let icon_st = Stroke::new(1.4).with_caps(Cap::Round).with_join(Join::Round);
@@ -353,6 +472,8 @@ pub fn build_overlay_vello_scene(overlay: &OverlayFrame, dpr: f32, style: &Gizmo
                 }
             }
         }
+    }
+
     }
 
     // 9. Vector Edit Mode overlay

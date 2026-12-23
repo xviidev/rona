@@ -19,8 +19,8 @@ export interface TransitionPanelProps {
 }
 
 /**
- * Panel Transisi 100% dinamis dari katalog `state.transitions` (`base:*` & paket eksternal user)
- * dengan real GPU hover preview lewat `GpuPackagePreview`.
+ * Dynamic Transition picker populated from `state.transitions` (`base:*` & external packages)
+ * with live GPU hover previews via `GpuPackagePreview`.
  */
 export function TransitionPanel({
   layer,
@@ -37,7 +37,7 @@ export function TransitionPanel({
       id: string;
       label: string;
       hasDirection: boolean;
-    }> = [{ id: "none", label: "Tidak Ada", hasDirection: false }];
+    }> = [{ id: "none", label: "None", hasDirection: false }];
 
     for (const desc of transitions) {
       list.push({
@@ -50,7 +50,7 @@ export function TransitionPanel({
     if (!list.some((item) => item.id === "vendor:custom_transition")) {
       list.push({
         id: "vendor:custom_transition",
-        label: "WGSL Kustom",
+        label: "Custom WGSL",
         hasDirection: true,
       });
     }
@@ -105,12 +105,12 @@ export function TransitionPanel({
         {currentId === "vendor:custom_transition" ? (
           <div className="mt-3 space-y-1.5">
             <label className="block text-[11px] font-medium text-[#a1a1aa]">
-              Shader WGSL Kustom
+              Custom WGSL Shader
             </label>
             <textarea
               value={wgsl}
               onChange={(e) => onUpdate({ transition_wgsl: e.target.value })}
-              placeholder="// @compute fn main(...) — gunakan binding tex_a, tex_b, dst_tex, params"
+              placeholder="// @compute fn main(...) — bindings: tex_a, tex_b, dst_tex, params"
               rows={5}
               className="w-full rounded-[6px] border border-[#23232a] bg-[#0e0e12] p-2 font-mono text-[10.5px] text-[#e4e4e7] placeholder:text-[#52525b] outline-none focus:border-[#fafafa]/40"
             />
@@ -121,19 +121,19 @@ export function TransitionPanel({
       {layer && (
         <PanelFooter className="space-y-2.5">
           <StackedSliderRow
-            label="Durasi"
+            label="Duration"
             value={duration}
             min={0.15}
             max={4.0}
             step={0.05}
-            suffix=" dtk"
+            suffix=" s"
             decimals={2}
             onChange={(v) => onUpdate({ transition_duration: v })}
           />
 
           {currentItem?.hasDirection ? (
             <StackedSliderRow
-              label="Arah"
+              label="Direction"
               value={direction}
               min={0}
               max={360}
@@ -146,13 +146,13 @@ export function TransitionPanel({
 
           <div className="flex items-center justify-between gap-2 pt-0.5">
             <span className="text-[11px] text-[#a1a1aa]">
-              Kurva:{" "}
+              Curve:{" "}
               <span className="font-medium text-[#fafafa]">
                 {layer.transition_easing || "ease_in_out"}
               </span>
             </span>
             <SubtleButton onPress={onOpenCurve} className="h-6 px-2 text-[10.5px]">
-              Edit Kurva
+              Edit Curve
             </SubtleButton>
           </div>
         </PanelFooter>

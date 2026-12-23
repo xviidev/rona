@@ -8,6 +8,7 @@ import {
   LabeledRow,
   StackedSliderRow,
   SwitchRow,
+  Tooltip,
 } from "../../components/ui";
 
 declare global {
@@ -24,10 +25,10 @@ type ResolvedParamKind =
   | { type: "string"; defaultVal: string };
 
 const CHROMA_PRESETS = [
-  { hex: "#00FF00", label: "Hijau (Green Screen)" },
-  { hex: "#0000FF", label: "Biru (Blue Screen)" },
-  { hex: "#FFFFFF", label: "Putih" },
-  { hex: "#000000", label: "Hitam" },
+  { hex: "#00FF00", label: "Green Screen" },
+  { hex: "#0000FF", label: "Blue Screen" },
+  { hex: "#FFFFFF", label: "White" },
+  { hex: "#000000", label: "Black" },
 ];
 
 function resolveParamSchema(p: EffectParamSchema): ResolvedParamKind {
@@ -102,6 +103,22 @@ function resolveParamSchema(p: EffectParamSchema): ResolvedParamKind {
   };
 }
 
+/** Builds a map of schema default values for one-click effect reset. */
+export function buildEffectDefaultParams(
+  descriptor?: EffectDescriptor
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const schema of descriptor?.params ?? []) {
+    const resolved = resolveParamSchema(schema);
+    if (resolved.type === "color") {
+      out[schema.key] = resolved.defaultHex;
+    } else {
+      out[schema.key] = resolved.defaultVal;
+    }
+  }
+  return out;
+}
+
 export interface EffectParamsEditorProps {
   effectId: string;
   descriptor?: EffectDescriptor;
@@ -110,11 +127,11 @@ export interface EffectParamsEditorProps {
 }
 
 /**
- * Editor parameter efek bertipe penuh:
- * - Color -> ColorPickerRow + Eyedropper API + preset key chips (Chroma Key)
+ * Typed effect parameter editor:
+ * - Color -> ColorPickerRow + Eyedropper API + key color presets (Chroma Key)
  * - Bool -> SwitchRow
- * - Float / Int -> StackedSliderRow dengan rentang min/max/step/unit asli dari rona-base
- * - String -> Input teks
+ * - Float / Int -> StackedSliderRow using min/max/step/unit from PackageCatalog
+ * - String -> Text Input
  */
 export function EffectParamsEditor({
   effectId,
@@ -126,7 +143,7 @@ export function EffectParamsEditor({
   if (schemas.length === 0) {
     return (
       <p className="text-[11px] text-[#71717a]">
-        Efek ini tidak memiliki parameter yang dapat diubah.
+        This effect has no configurable parameters.
       </p>
     );
   }
@@ -154,46 +171,49 @@ export function EffectParamsEditor({
                   />
                 </div>
                 {supportsEyeDropper ? (
-                  <IconButton
-                    size="sm"
-                    title="Ambil warna dari layar (Eyedropper)"
-                    onPress={async () => {
-                      try {
-                        if (!window.EyeDropper) return;
-                        const dropper = new window.EyeDropper();
-                        const res = await dropper.open();
-                        if (res?.sRGBHex) {
-                          onChangeParam(schema.key, res.sRGBHex.toUpperCase());
+                  <Tooltip label="Pick color from screen">
+                    <IconButton
+                      size="sm"
+                      aria-label="Pick color from screen"
+                      onPress={async () => {
+                        try {
+                          if (!window.EyeDropper) return;
+                          const dropper = new window.EyeDropper();
+                          const res = await dropper.open();
+                          if (res?.sRGBHex) {
+                            onChangeParam(schema.key, res.sRGBHex.toUpperCase());
+                          }
+                        } catch {
+                          // Cancelled by user
                         }
-                      } catch {
-                        // Dibatalkan pengguna
-                      }
-                    }}
-                  >
-                    <HugeiconsIcon icon={ColorPickerIcon} size={13} strokeWidth={1.7} />
-                  </IconButton>
+                      }}
+                    >
+                      <HugeiconsIcon icon={ColorPickerIcon} size={13} strokeWidth={1.7} />
+                    </IconButton>
+                  </Tooltip>
                 ) : null}
               </div>
 
               {isChromaKey ? (
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[10.5px] text-[#71717a]">Preset Kunci</span>
+                  <span className="text-[10.5px] text-[#71717a]">Key Presets</span>
                   <div className="flex items-center gap-1.5">
                     {CHROMA_PRESETS.map((preset) => {
                       const active = hex.toUpperCase() === preset.hex;
                       return (
-                        <button
-                          key={preset.hex}
-                          type="button"
-                          title={preset.label}
-                          onClick={() => onChangeParam(schema.key, preset.hex)}
-                          className={`h-5 w-5 rounded-[4px] border cursor-pointer ${
-                            active
-                              ? "border-[#fafafa] ring-1 ring-[#fafafa]/40"
-                              : "border-[#32323c] hover:border-[#71717a]"
-                          }`}
-                          style={{ backgroundColor: preset.hex }}
-                        />
+                        <Tooltip key={preset.hex} label={preset.label}>
+                          <IconButton
+                            size="sm"
+                            aria-label={preset.label}
+                            onPress={() => onChangeParam(schema.key, preset.hex)}
+                            className={`h-5 w-5 rounded-[4px] border p-0 ${
+                              active
+                                ? "border-[#fafafa] ring-1 ring-[#fafafa]/40"
+                                : "border-[#32323c] hover:border-[#71717a]"
+                            }`}
+                            style={{ backgroundColor: preset.hex }}
+                          />
+                        </Tooltip>
                       );
                     })}
                   </div>

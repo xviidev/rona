@@ -322,15 +322,22 @@ impl RonaWasmEngine {
         }
 
         let show_overlay = show_canvas && !slot.core.session.clock.is_playing;
-        if show_overlay {
+        let (handles, handle_count) = if show_overlay {
             let ov_w = (vw * dpr).round().max(1.0) as u32;
             let ov_h = (vh * dpr).round().max(1.0) as u32;
+            let _ = self.presenter.ensure_overlay_texture(ov_w, ov_h);
+            self.presenter.clear_overlay_texture();
             let ov_view = self.presenter.ensure_overlay_texture(ov_w, ov_h);
             slot.core
                 .session
-                .render_overlay_to_texture(ov_w, ov_h, dpr.max(1.0), ov_view)
+                .render_overlay_to_texture_ex(ov_w, ov_h, dpr.max(1.0), ov_view, false)
                 .map_err(|e| JsValue::from_str(&format!("render_overlay_to_texture failed: {e}")))?;
-        }
+            slot.core
+                .session
+                .extract_sdf_handles([vx * dpr, vy * dpr], dpr.max(1.0))
+        } else {
+            ([rona_render::GizmoHandleGpu::default(); rona_render::MAX_SDF_GIZMO_HANDLES], 0)
+        };
 
         let sr = overlay.scene_rect;
         let params = PresentParams {
@@ -346,6 +353,8 @@ impl RonaWasmEngine {
             dpr: dpr.max(1.0),
             show_canvas,
             show_overlay,
+            handles,
+            handle_count,
         };
         self.presenter
             .present(params)
@@ -432,6 +441,8 @@ impl RonaWasmEngine {
             dpr: 1.0,
             show_canvas: true,
             show_overlay: false,
+            handles: [rona_render::GizmoHandleGpu::default(); rona_render::MAX_SDF_GIZMO_HANDLES],
+            handle_count: 0,
         };
         let used_export = self
             .presenter

@@ -9,6 +9,25 @@ use crate::context::{RenderConfig, RenderContext, RenderError};
 use bytemuck::{Pod, Zeroable};
 
 /// Parameters controlling where and how the rendered canvas is blitted onto the `wgpu::Surface`.
+/// GPU-ready analytical SDF handle descriptor rendered directly in the swapchain fragment pass
+/// for silky-smooth, zero-artifact anti-aliasing on circles, pills, rotate icon, and pivot ring.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
+pub struct GizmoHandleGpu {
+    /// `[center_x_px, center_y_px, rotation_rad, kind]`
+    /// kind: `0.0` = corner circle, `1.0` = edge pill, `2.0` = rotate disc+icon, `3.0` = pivot ring,
+    /// `4.0` = corner square, `5.0` = corner rounded square.
+    pub geom: [f32; 4],
+    /// `[half_w_or_r_px, half_h_px, corner_radius_px, stroke_width_px]`
+    pub size: [f32; 4],
+    /// Fill color (sRGB `0..=1` RGBA).
+    pub fill: [f32; 4],
+    /// Stroke color (sRGB `0..=1` RGBA).
+    pub stroke: [f32; 4],
+}
+
+pub const MAX_SDF_GIZMO_HANDLES: usize = 16;
+
 #[derive(Debug, Clone, Copy)]
 pub struct PresentParams {
     /// Physical pixel rectangle `[x, y, w, h]` of the viewport pane inside the window.
@@ -28,6 +47,10 @@ pub struct PresentParams {
     /// When `true`, composites the GPU-rendered Vello gizmo overlay texture over `viewport_rect`
     /// in the exact same swapchain pass as the scene (0-frame desync).
     pub show_overlay: bool,
+    /// Analytical SDF gizmo handles drawn directly in the swapchain pass (silky-smooth AA, zero tile glitch).
+    pub handles: [GizmoHandleGpu; MAX_SDF_GIZMO_HANDLES],
+    /// Active count in `handles` (`0..=MAX_SDF_GIZMO_HANDLES`).
+    pub handle_count: u32,
 }
 
 impl Default for PresentParams {
@@ -40,6 +63,8 @@ impl Default for PresentParams {
             dpr: 1.0,
             show_canvas: false,
             show_overlay: false,
+            handles: [GizmoHandleGpu::default(); MAX_SDF_GIZMO_HANDLES],
+            handle_count: 0,
         }
     }
 }
@@ -53,11 +78,19 @@ struct BlitUniforms {
     stage_bg: [f32; 4],
     /// `[dpr, is_srgb_surface (0/1), show_canvas (0/1), has_texture (0/1)]`
     flags: [f32; 4],
-    /// `[has_overlay (0/1), 0.0, 0.0, 0.0]`
+    /// `[has_overlay (0/1), handle_count, 0.0, 0.0]`
     overlay_flags: [f32; 4],
+    handles: [GizmoHandleGpu; MAX_SDF_GIZMO_HANDLES],
 }
 
 const SURFACE_BLIT_WGSL: &str = r#"
+struct GizmoHandleGpu {
+    geom: vec4<f32>,
+    size: vec4<f32>,
+    fill: vec4<f32>,
+    stroke: vec4<f32>,
+};
+
 struct BlitUniforms {
     viewport_rect: vec4<f32>,
     scene_rect: vec4<f32>,
@@ -65,7 +98,121 @@ struct BlitUniforms {
     stage_bg: vec4<f32>,
     flags: vec4<f32>,
     overlay_flags: vec4<f32>,
+    handles: array<GizmoHandleGpu, 16>,
 };
+
+fn sdf_rounded_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
+    let q = abs(p) - b + vec2<f32>(r);
+    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+fn sdf_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
+    let pa = p - a;
+    let ba = b - a;
+    let h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+    return length(pa - ba * h);
+}
+
+fn sdf_rotate_icon(p: vec2<f32>, dpr: f32) -> f32 {
+    let r = 4.8 * dpr;
+    let a0 = -2.6703538; // -0.85 * PI
+    let a1 = 2.1362830;  //  0.68 * PI
+    let ang = atan2(p.y, p.x);
+    var d_arc: f32;
+    if (ang >= a0 && ang <= a1) {
+        d_arc = abs(length(p) - r);
+    } else {
+        let p0 = vec2<f32>(cos(a0), sin(a0)) * r;
+        let p1 = vec2<f32>(cos(a1), sin(a1)) * r;
+        d_arc = min(length(p - p0), length(p - p1));
+    }
+    let d_a = sdf_segment(p, vec2<f32>(-4.5, -5.0) * dpr, vec2<f32>(-4.5, -1.5) * dpr);
+    let d_b = sdf_segment(p, vec2<f32>(-4.5, -1.5) * dpr, vec2<f32>(-1.0, -1.5) * dpr);
+    return min(d_arc, min(d_a, d_b)) - 0.72 * dpr;
+}
+
+fn composite_sdf_handles(base: vec3<f32>, p: vec2<f32>, dpr: f32) -> vec3<f32> {
+    var col = base;
+    let count = u32(clamp(u.overlay_flags.y, 0.0, 16.0));
+    for (var i: u32 = 0u; i < count; i = i + 1u) {
+        let h = u.handles[i];
+        let kind = h.geom.w;
+        let center = h.geom.xy;
+        let rot = h.geom.z;
+        let cs = cos(-rot);
+        let sn = sin(-rot);
+        let dp = p - center;
+        let lp = vec2<f32>(dp.x * cs - dp.y * sn, dp.x * sn + dp.y * cs);
+        let sw = max(h.size.w, 0.0);
+
+        var d: f32 = 1e6;
+        var d_sh: f32 = 1e6;
+        let sp = lp - vec2<f32>(0.0, 1.0 * dpr);
+        let dp_sh = dp - vec2<f32>(0.0, 1.0 * dpr);
+
+        if (kind < 0.5) {
+            // 0: corner circle
+            d = length(dp) - h.size.x;
+            d_sh = length(dp_sh) - h.size.x;
+        } else if (kind < 1.5) {
+            // 1: edge pill
+            d = sdf_rounded_box(lp, vec2<f32>(h.size.x, h.size.y), h.size.z);
+            d_sh = sdf_rounded_box(sp, vec2<f32>(h.size.x, h.size.y), h.size.z);
+        } else if (kind < 2.5) {
+            // 2: rotate disc + icon
+            d = length(dp) - h.size.x;
+            d_sh = length(dp_sh) - h.size.x;
+        } else if (kind < 3.5) {
+            // 3: pivot ring + center dot
+            let outer_r = h.size.x;
+            let inner_r = h.size.y;
+            let ring_d = abs(length(dp) - outer_r) - sw * 0.5;
+            let dot_d = length(dp) - inner_r;
+            let ring_sh = abs(length(dp_sh) - outer_r) - (sw * 0.5 + 0.5 * dpr);
+            let sh_a = (1.0 - smoothstep(-0.6, 2.2 * dpr, ring_sh)) * 0.42;
+            col = mix(col, vec3<f32>(0.0), sh_a);
+            let fg_a = (1.0 - smoothstep(-0.65, 0.65, min(ring_d, dot_d))) * h.fill.a;
+            col = mix(col, h.fill.rgb, fg_a);
+            continue;
+        } else {
+            // 4/5: square / rounded square
+            d = sdf_rounded_box(lp, vec2<f32>(h.size.x, h.size.y), h.size.z);
+            d_sh = sdf_rounded_box(sp, vec2<f32>(h.size.x, h.size.y), h.size.z);
+        }
+
+        // Soft analytical drop shadow (ring-only shadow when fill is transparent, e.g. Rotate handle)
+        if (h.fill.a > 0.01) {
+            let sh_a = (1.0 - smoothstep(-0.5, 2.8 * dpr, d_sh)) * 0.34;
+            col = mix(col, vec3<f32>(0.0), sh_a);
+        } else if (sw > 0.01) {
+            let ring_sh = abs(d_sh) - sw * 0.5;
+            let sh_a = (1.0 - smoothstep(-0.5, 2.0 * dpr, ring_sh)) * 0.38;
+            col = mix(col, vec3<f32>(0.0), sh_a);
+        }
+
+        // Fill (smooth sub-pixel AA)
+        let fill_a = (1.0 - smoothstep(-0.65, 0.65, d)) * h.fill.a;
+        col = mix(col, h.fill.rgb, fill_a);
+
+        // Stroke (smooth sub-pixel AA centered on edge)
+        if (sw > 0.01 && h.stroke.a > 0.001) {
+            let sd = abs(d) - sw * 0.5;
+            let stroke_a = (1.0 - smoothstep(-0.65, 0.65, sd)) * h.stroke.a;
+            col = mix(col, h.stroke.rgb, stroke_a);
+        }
+
+        // Rotate arrow icon inside rotate ring (subtle shadow halo for readability over bright fills)
+        if (kind >= 1.5 && kind < 2.5) {
+            let id_sh = sdf_rotate_icon(dp_sh, dpr);
+            let icon_sh_a = (1.0 - smoothstep(-0.5, 1.8 * dpr, id_sh)) * 0.42;
+            col = mix(col, vec3<f32>(0.0), icon_sh_a);
+            let id = sdf_rotate_icon(dp, dpr);
+            let icon_a = 1.0 - smoothstep(-0.6, 0.6, id);
+            col = mix(col, vec3<f32>(1.0), icon_a);
+        }
+    }
+    return col;
+}
 
 @group(0) @binding(0) var canvas_tex: texture_2d<f32>;
 @group(0) @binding(1) var canvas_sampler: sampler;
@@ -148,6 +295,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 let ov = textureSampleLevel(overlay_tex, canvas_sampler, ov_uv, 0.0);
                 // Vello outputs premultiplied RGBA8
                 color = clamp(ov.rgb + color * (1.0 - ov.a), vec3<f32>(0.0), vec3<f32>(1.0));
+            }
+
+            if (u.overlay_flags.y > 0.5) {
+                color = composite_sdf_handles(color, p, dpr);
             }
         }
     }
@@ -407,6 +558,7 @@ impl SurfacePresenter {
             stage_bg: [9.0 / 255.0, 9.0 / 255.0, 11.0 / 255.0, 1.0],
             flags: [1.0, if is_srgb_surface { 1.0 } else { 0.0 }, 0.0, 0.0],
             overlay_flags: [0.0, 0.0, 0.0, 0.0],
+            handles: [GizmoHandleGpu::default(); MAX_SDF_GIZMO_HANDLES],
         };
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("rona_surface_blit_uniforms"),
@@ -466,6 +618,7 @@ impl SurfacePresenter {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::STORAGE_BINDING
                 | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
@@ -590,6 +743,35 @@ impl SurfacePresenter {
         &self.overlay_slot.view
     }
 
+    /// Explicitly clears `overlay_tex` to transparent `[0,0,0,0]` before Vello writes into it,
+    /// eliminating any stale-tile or horizontal streak artifacts during fast drags/zooms.
+    pub fn clear_overlay_texture(&self) {
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rona_overlay_clear_encoder"),
+            });
+        {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("rona_overlay_clear_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.overlay_slot.view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+        }
+        self.queue.submit(Some(encoder.finish()));
+    }
+
     pub fn invalidate_canvas(&mut self) {
         self.has_rendered_frame = false;
     }
@@ -710,10 +892,11 @@ impl SurfacePresenter {
                 } else {
                     0.0
                 },
-                0.0,
+                params.handle_count.min(MAX_SDF_GIZMO_HANDLES as u32) as f32,
                 0.0,
                 0.0,
             ],
+            handles: params.handles,
         };
         queue.write_buffer(uniform_buf, 0, bytemuck::bytes_of(&uniform));
 

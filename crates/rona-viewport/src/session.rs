@@ -1620,11 +1620,25 @@ impl ViewportSession {
         dpr: f32,
         target_view: &wgpu::TextureView,
     ) -> Result<(), ViewportError> {
+        self.render_overlay_to_texture_ex(width, height, dpr, target_view, true)
+    }
+
+    /// Varian fleksibel yang dapat melewatkan gambar handle standar ketika handle sudah
+    /// dirender via shader SDF analitik di `SurfacePresenter`.
+    pub fn render_overlay_to_texture_ex(
+        &mut self,
+        width: u32,
+        height: u32,
+        dpr: f32,
+        target_view: &wgpu::TextureView,
+        include_handles: bool,
+    ) -> Result<(), ViewportError> {
         let overlay = self.overlay();
-        let vello_scene = crate::overlay_render::build_overlay_vello_scene(
+        let vello_scene = crate::overlay_render::build_overlay_vello_scene_ex(
             &overlay,
             dpr.max(1.0),
             &self.gizmo_style,
+            include_handles,
         );
         let _ = self.ensure_headless_renderer()?;
         let renderer = self.renderer.as_mut().expect("renderer initialized");
@@ -1636,6 +1650,24 @@ impl ViewportSession {
             [0.0, 0.0, 0.0, 0.0],
         )?;
         Ok(())
+    }
+
+    /// Mengekstrak handle gizmo standar dalam koordinat piksel fisik viewport untuk shader SDF GPU.
+    pub fn extract_sdf_handles(
+        &mut self,
+        viewport_origin: [f32; 2],
+        dpr: f32,
+    ) -> (
+        [rona_render::GizmoHandleGpu; rona_render::MAX_SDF_GIZMO_HANDLES],
+        u32,
+    ) {
+        let overlay = self.overlay();
+        crate::overlay_render::extract_sdf_gizmo_handles(
+            &overlay,
+            viewport_origin,
+            dpr,
+            &self.gizmo_style,
+        )
     }
 
     /// Merender frame aktif langsung ke `wgpu::TextureView` pada ukuran output tertentu `(out_w, out_h)`

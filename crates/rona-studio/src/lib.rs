@@ -2787,12 +2787,17 @@ impl StudioCore {
                     (net, vb)
                 }
                 other => {
-                    let net = rona_core::vector_network::VectorNetwork::from_shape_geometry(
+                    let mut net = rona_core::vector_network::VectorNetwork::from_shape_geometry(
                         other,
                         lbw,
                         lbh,
                         node.style.corners.radius[0],
                     );
+                    if matches!(other, ShapeGeometry::Rect) && net.vertices.len() == 4 {
+                        for i in 0..4 {
+                            net.vertices[i].corner_radius = node.style.corners.radius[i].max(0.0);
+                        }
+                    }
                     (net, Some([0.0, 0.0, lbw, lbh]))
                 }
             };

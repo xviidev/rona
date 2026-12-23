@@ -582,15 +582,22 @@ impl StudioController {
         }
 
         let show_overlay = !self.core.session.clock.is_playing;
-        if show_overlay {
+        let (handles, handle_count) = if show_overlay {
             let ov_w = viewport_rect[2].round().max(1.0) as u32;
             let ov_h = viewport_rect[3].round().max(1.0) as u32;
+            let _ = presenter.ensure_overlay_texture(ov_w, ov_h);
+            presenter.clear_overlay_texture();
             let ov_view = presenter.ensure_overlay_texture(ov_w, ov_h);
             self.core
                 .session
-                .render_overlay_to_texture(ov_w, ov_h, dpr_safe, ov_view)
+                .render_overlay_to_texture_ex(ov_w, ov_h, dpr_safe, ov_view, false)
                 .map_err(|e| e.to_string())?;
-        }
+            self.core
+                .session
+                .extract_sdf_handles([viewport_rect[0], viewport_rect[1]], dpr_safe)
+        } else {
+            ([rona_render::GizmoHandleGpu::default(); rona_render::MAX_SDF_GIZMO_HANDLES], 0)
+        };
 
         let scene_bg = parse_hex_rgba_srgb(&self.core.bg_hex);
         presenter
@@ -602,6 +609,8 @@ impl StudioController {
                 dpr: dpr_safe,
                 show_canvas: true,
                 show_overlay,
+                handles,
+                handle_count,
             })
             .map_err(|e| e.to_string())
     }
