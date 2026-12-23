@@ -482,4 +482,60 @@ export function drawOverlayCanvas(
       ctx.restore();
     }
   }
+
+  // 9. Multi-Layer Interactive Shape Builder overlay
+  if (overlay.shape_builder) {
+    const sb = overlay.shape_builder;
+    for (const reg of sb.regions) {
+      if (reg.polygon.length < 3) continue;
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(reg.polygon[0].x, reg.polygon[0].y);
+      for (let i = 1; i < reg.polygon.length; i++) {
+        ctx.lineTo(reg.polygon[i].x, reg.polygon[i].y);
+      }
+      ctx.closePath();
+
+      if (reg.in_drag) {
+        ctx.fillStyle = sb.is_erase_mode
+          ? "rgba(239,68,68,0.32)"
+          : "rgba(255,255,255,0.34)";
+      } else if (reg.hovered) {
+        ctx.fillStyle = sb.is_erase_mode
+          ? "rgba(239,68,68,0.24)"
+          : "rgba(255,255,255,0.22)";
+      } else {
+        ctx.fillStyle = "rgba(255,255,255,0.06)";
+      }
+      ctx.fill();
+
+      ctx.setLineDash([4, 3]);
+      ctx.strokeStyle =
+        reg.in_drag || reg.hovered
+          ? sb.is_erase_mode
+            ? "rgba(248,113,113,0.95)"
+            : "rgba(255,255,255,0.95)"
+          : "rgba(212,212,216,0.45)";
+      ctx.lineWidth = reg.in_drag || reg.hovered ? 1.5 : 1;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    if (sb.drag_trail && sb.drag_trail.length >= 2) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(sb.drag_trail[0].x, sb.drag_trail[0].y);
+      for (let i = 1; i < sb.drag_trail.length; i++) {
+        ctx.lineTo(sb.drag_trail[i].x, sb.drag_trail[i].y);
+      }
+      ctx.strokeStyle = "rgba(9,9,11,0.75)";
+      ctx.lineWidth = 4;
+      ctx.stroke();
+      ctx.setLineDash([5, 3]);
+      ctx.strokeStyle = sb.is_erase_mode ? "#f87171" : "#ffffff";
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
 }

@@ -90,6 +90,7 @@ pub struct ViewportSession {
     /// `true` saat Pen Tool aktif menunggu klik pertama di kanvas untuk membuat node Path baru.
     pub pen_drawing_armed: bool,
     pub direct_selection_armed: bool,
+    pub shape_builder: Option<crate::shape_builder::MultiShapeBuilderState>,
     background_hex: Option<String>,
     registered_fonts: Vec<Vec<u8>>,
 }
@@ -125,6 +126,7 @@ impl ViewportSession {
             vector_edit_dirty: false,
             pen_drawing_armed: false,
             direct_selection_armed: false,
+            shape_builder: None,
             background_hex: None,
             registered_fonts: Vec::new(),
         }
@@ -329,6 +331,7 @@ impl ViewportSession {
                 hud: None,
                 marquee_rect: None,
                 vector_edit: None,
+                shape_builder: None,
                 pen_drawing_armed: false,
                 direct_selection_armed: false,
                 cursor: if self.gizmo.is_panning() {
@@ -342,6 +345,17 @@ impl ViewportSession {
         let mut ov = self
             .gizmo
             .build_overlay(plan, &self.camera, self.last_pointer_screen);
+        if let Some(ref sb) = self.shape_builder {
+            ov.selection_box = None;
+            ov.hover_box = None;
+            ov.member_boxes.clear();
+            ov.handles.clear();
+            ov.shape_builder = Some(sb.build_overlay(&self.camera));
+            if !self.gizmo.is_panning() {
+                ov.cursor = CursorHint::Crosshair;
+            }
+            return ov;
+        }
         if self.pen_drawing_armed && self.vector_edit.is_none() {
             ov.pen_drawing_armed = true;
             ov.selection_box = None;
@@ -535,6 +549,7 @@ impl ViewportSession {
     fn exit_vector_edit(&mut self, events: &mut Vec<ViewportEvent>) {
         self.pen_drawing_armed = false;
         self.direct_selection_armed = false;
+        self.shape_builder = None;
         if let Some(ve) = self.vector_edit.take() {
             if self.recompute_path_frame_bounds(ve.node_id) {
                 self.mark_dirty();
@@ -690,6 +705,11 @@ impl ViewportSession {
             } => {
                 self.last_pointer_screen = Some(pos);
                 if self.clock.is_playing && !pan {
+                    self.sync_cursor_event(&mut events);
+                } else if !pan && self.shape_builder.is_some() {
+                    if let Some(ref mut sb) = self.shape_builder {
+                        sb.pointer_down(pos, modifiers, &self.camera);
+                    }
                     self.sync_cursor_event(&mut events);
                 } else if !pan && self.pen_drawing_armed && self.vector_edit.is_none() {
                     let world_pt = self.camera.screen_to_world(pos);
@@ -891,6 +911,11 @@ impl ViewportSession {
                 self.last_pointer_screen = Some(pos);
                 if self.clock.is_playing && !self.gizmo.is_panning() {
                     self.sync_cursor_event(&mut events);
+                } else if !self.gizmo.is_panning() && self.shape_builder.is_some() {
+                    if let Some(ref mut sb) = self.shape_builder {
+                        sb.pointer_move(pos, modifiers, &self.camera);
+                    }
+                    self.sync_cursor_event(&mut events);
                 } else if !self.gizmo.is_panning() && self.vector_edit.is_some() {
                     let _ = self.evaluate();
                     let node_id = self.vector_edit.as_ref().unwrap().node_id;
@@ -967,6 +992,11 @@ impl ViewportSession {
             ViewportInput::PointerUp { pos, .. } => {
                 self.last_pointer_screen = Some(pos);
                 if self.clock.is_playing && !self.gizmo.is_panning() {
+                    self.sync_cursor_event(&mut events);
+                } else if !self.gizmo.is_panning() && self.shape_builder.is_some() {
+                    if let Some(ref mut sb) = self.shape_builder {
+                        sb.pointer_up();
+                    }
                     self.sync_cursor_event(&mut events);
                 } else if !self.gizmo.is_panning() && self.vector_edit.is_some() {
                     let _ = self.evaluate();
@@ -1285,6 +1315,157 @@ impl ViewportSession {
                         self.direct_selection_armed = true;
                     }
                 }
+                self.sync_cursor_event(&mut events);
+            }
+            ViewportInput::StartMultiShapeBuilder => {
+                self.exit_vector_edit(&mut events);
+                let selected = self.gizmo.selected.clone();
+                if selected.len() >= 2 {
+                    let plan = self.evaluate().clone();
+                    let mut ordered_ids: Vec<Uuid> = plan
+                        .items
+                        .iter()
+                        .filter(|it| selected.contains(&it.node_id))
+                        .map(|it| it.node_id)
+                        .collect();
+                    ordered_ids.dedup();
+                    let mut operands = Vec::new();
+                    let mut source_ids = Vec::new();
+                    for nid in ordered_ids {
+                        let Some(item) = plan.items.iter().find(|it| it.node_id == nid) else {
+                            continue;
+                        };
+                        let Some(node) = self.scene.root.children.iter().find(|n| n.id == nid) else {
+                            continue;
+                        };
+                        let Content::Shape(ref geom) = node.content else {
+                            continue;
+                        };
+                        let lbw = item.local_bounds.width().max(1.0);
+                        let lbh = item.local_bounds.height().max(1.0);
+                        let (mut net, view_box) = match geom {
+                            ShapeGeometry::Path { d, view_box, network, .. } => {
+                                let net = network
+                                    .clone()
+                                    .unwrap_or_else(|| rona_core::VectorNetwork::from_svg_path(&d.fallback()));
+                                let vb = (*view_box).or_else(|| net.bounding_box());
+                                (net, vb)
+                            }
+                            other => {
+                                let net = rona_core::VectorNetwork::from_shape_geometry(
+                                    other,
+                                    lbw,
+                                    lbh,
+                                    node.style.corners.radius[0],
+                                );
+                                (net, Some([0.0, 0.0, lbw, lbh]))
+                            }
+                        };
+                        let (sx, sy, ox, oy) = if let Some([vx, vy, vw, vh]) = view_box {
+                            if vw > 1e-3 && vh > 1e-3 {
+                                (lbw / vw, lbh / vh, -vx, -vy)
+                            } else {
+                                (1.0, 1.0, 0.0, 0.0)
+                            }
+                        } else {
+                            (1.0, 1.0, 0.0, 0.0)
+                        };
+                        let wm = item.world_matrix;
+                        net.transform_affine([
+                            wm[0] * sx,
+                            wm[1] * sx,
+                            wm[2] * sy,
+                            wm[3] * sy,
+                            wm[0] * (ox * sx) + wm[2] * (oy * sy) + wm[4],
+                            wm[1] * (ox * sx) + wm[3] * (oy * sy) + wm[5],
+                        ]);
+                        source_ids.push(nid);
+                        operands.push(net);
+                    }
+                    if operands.len() >= 2 {
+                        self.shape_builder =
+                            crate::shape_builder::MultiShapeBuilderState::from_operands(
+                                source_ids,
+                                &operands,
+                            );
+                    }
+                }
+                self.sync_cursor_event(&mut events);
+            }
+            ViewportInput::ApplyMultiShapeBuilder => {
+                if let Some(sb) = self.shape_builder.take() {
+                    let results = sb.build_result_networks();
+                    if !results.is_empty() {
+                        let source_ids = sb.source_node_ids;
+                        let mut base_style = rona_core::Style::default();
+                        let mut base_role: Option<String> = None;
+                        let mut base_z: i32 = 0;
+                        let mut base_start: f64 = 0.0;
+                        let mut base_duration: Option<f64> = None;
+                        let mut found_base = false;
+                        let mut insert_at = self.scene.root.children.len();
+                        let mut remaining = Vec::with_capacity(self.scene.root.children.len());
+                        for (idx, child) in self.scene.root.children.drain(..).enumerate() {
+                            if source_ids.contains(&child.id) {
+                                insert_at = insert_at.min(idx);
+                                if !found_base {
+                                    base_style = child.style.clone();
+                                    base_role = child.role.clone();
+                                    base_z = child.frame.z;
+                                    base_start = child.timing.start;
+                                    base_duration = child.timing.duration;
+                                    found_base = true;
+                                }
+                            } else {
+                                remaining.push(child);
+                            }
+                        }
+                        insert_at = insert_at.min(remaining.len());
+                        let multi = results.len() > 1;
+                        let mut new_ids = Vec::with_capacity(results.len());
+                        for (i, mut net) in results.into_iter().enumerate() {
+                            let Some([min_x, min_y, w, h]) = net.tight_bounding_box() else {
+                                continue;
+                            };
+                            let w = w.max(1.0);
+                            let h = h.max(1.0);
+                            net.translate(-min_x, -min_y);
+                            let name = if multi {
+                                format!("Shape {}", i + 1)
+                            } else {
+                                "Shape".to_string()
+                            };
+                            let mut node = Node::new(
+                                name,
+                                Content::Shape(ShapeGeometry::Path {
+                                    d: Bindable::static_val(net.to_svg_path()),
+                                    view_box: Some([0.0, 0.0, w, h]),
+                                    trim_start: 0.0,
+                                    trim_end: 1.0,
+                                    trim_offset: 0.0,
+                                    fill_rule: rona_core::FillRule::EvenOdd,
+                                    network: Some(net),
+                                }),
+                            );
+                            node.frame = Frame::rect(min_x, min_y, w, h);
+                            node.frame.z = base_z;
+                            node.style = base_style.clone();
+                            node.role = base_role.clone();
+                            node.timing.start = base_start;
+                            node.timing.duration = base_duration;
+                            new_ids.push(node.id);
+                            remaining.insert(insert_at + i, node);
+                        }
+                        self.scene.root.children = remaining;
+                        self.gizmo.set_selection(new_ids.clone());
+                        self.mark_dirty();
+                        events.push(ViewportEvent::SelectionChanged { ids: new_ids });
+                    }
+                }
+                self.sync_cursor_event(&mut events);
+            }
+            ViewportInput::CancelMultiShapeBuilder => {
+                self.shape_builder = None;
                 self.sync_cursor_event(&mut events);
             }
             ViewportInput::ExitVectorEdit => {

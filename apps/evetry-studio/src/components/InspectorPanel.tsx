@@ -92,6 +92,8 @@ interface InspectorPanelProps {
   onEnterVectorEdit?: (nodeId: string) => void;
   onSetSelectedVertexRadius?: (radius: number) => void;
   onSetSelectedVertexMirroring?: (mirroring: HandleMirroring) => void;
+  onBooleanOp?: (op: BooleanOp) => void;
+  onStartShapeBuilder?: () => void;
 }
 
 const ANIM_PRESETS = [
@@ -143,6 +145,8 @@ export function InspectorPanel({
   onEnterVectorEdit,
   onSetSelectedVertexRadius,
   onSetSelectedVertexMirroring,
+  onBooleanOp,
+  onStartShapeBuilder,
 }: InspectorPanelProps) {
   const selectedIds = state?.selected ?? [];
   const selectedInfo =
@@ -364,12 +368,61 @@ export function InspectorPanel({
             </PanelTabs>
           )}
           <PanelContent>
-            {selectedIds.length > 1 && (
-              <PanelEmptyState
-                title={`${selectedIds.length} layers selected`}
-                subtitle="Move, resize, or scale (K) together with the gizmo, or press Ctrl+G to Group."
-              />
-            )}
+            {selectedIds.length > 1 && (() => {
+              const SHAPE_KINDS = new Set(["rect", "ellipse", "polygon", "star", "line", "path"]);
+              const selectedShapeCount = state
+                ? selectedIds.filter((id) => {
+                    const hit = findLayerWithAbsStart(state.layers, id);
+                    return hit ? SHAPE_KINDS.has((hit.layer.kind || "").toLowerCase()) : false;
+                  }).length
+                : 0;
+              return (
+                <div className="space-y-3">
+                  {selectedShapeCount >= 2 && onBooleanOp && (
+                    <PanelGroup title="Boolean">
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {(
+                          [
+                            ["unite", "Unite", "Merge all selected shapes into one"],
+                            ["subtract", "Subtract", "Subtract front shapes from the back shape"],
+                            ["intersect", "Intersect", "Keep only the overlapping area"],
+                            ["exclude", "Exclude", "Punch out overlapping regions (XOR)"],
+                            ["divide", "Divide", "Split all overlapping regions into separate paths"],
+                          ] as const
+                        ).map(([opId, label, tip]) => (
+                          <Tooltip key={opId} label={tip}>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => onBooleanOp(opId)}
+                              className={`h-7 justify-center border border-[#24242c] bg-[#141418] px-2 text-[11px] text-zinc-200 hover:border-zinc-500 hover:bg-[#1c1c22] hover:text-white ${opId === "divide" ? "col-span-2" : ""}`}
+                            >
+                              {label}
+                            </Button>
+                          </Tooltip>
+                        ))}
+                      </div>
+                      {onStartShapeBuilder && (
+                        <Tooltip label="Drag across regions to merge, Alt+Click to remove" shortcut="Shift+M">
+                          <Button
+                            size="sm"
+                            variant={state?.overlay?.shape_builder ? "primary" : "ghost"}
+                            onClick={onStartShapeBuilder}
+                            className="mt-1.5 h-7 w-full justify-center border border-[#24242c] bg-[#141418] px-2 text-[11px] text-zinc-100 hover:border-zinc-500 hover:bg-[#1c1c22] hover:text-white"
+                          >
+                            Shape Builder
+                          </Button>
+                        </Tooltip>
+                      )}
+                    </PanelGroup>
+                  )}
+                  <PanelEmptyState
+                    title={`${selectedIds.length} layers selected`}
+                    subtitle="Move, resize, or scale (K) together with the gizmo, or press Ctrl+G to Group."
+                  />
+                </div>
+              );
+            })()}
             {selectedIds.length === 0 && resolvedPanel === "transform" && (
               <TransformPane
                 mode={mode}

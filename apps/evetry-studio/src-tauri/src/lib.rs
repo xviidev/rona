@@ -513,6 +513,13 @@ fn ungroup_selected(state: State<'_, AppState>) -> Result<Value, String> {
 }
 
 #[tauri::command]
+fn boolean_op(op: String, state: State<'_, AppState>) -> Result<Value, String> {
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
+    ctrl.boolean_op(&op)
+}
+
+#[tauri::command]
 fn set_node_timing(
     node_id: String,
     start: f64,
@@ -1079,6 +1086,7 @@ pub fn run() {
             duplicate_selected,
             group_selected,
             ungroup_selected,
+            boolean_op,
             set_node_timing,
             toggle_keyframe_at_playhead,
             toggle_prop_keyframe,

@@ -13,6 +13,8 @@ pub mod input;
 pub mod preview;
 pub mod session;
 pub mod snap;
+pub mod boolean;
+pub mod shape_builder;
 pub mod vector_edit;
 
 #[cfg(test)]

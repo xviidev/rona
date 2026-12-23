@@ -479,6 +479,20 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
           selectTool("hand");
           return;
         }
+        const sbActive = Boolean(stateRef.current?.overlay?.shape_builder);
+        if (sbActive) {
+          if (ev.key === "Enter") {
+            ev.preventDefault();
+            enqueueRef.current({ type: "apply_multi_shape_builder" });
+            return;
+          }
+          if (ev.key === "Escape") {
+            ev.preventDefault();
+            enqueueRef.current({ type: "cancel_multi_shape_builder" });
+            return;
+          }
+          return;
+        }
         const veActive = Boolean(stateRef.current?.overlay?.vector_edit);
         if (veActive) {
           const k = ev.key.toLowerCase();
@@ -554,6 +568,14 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
             enqueueRef.current({ type: "exit_vector_edit" });
           }
           selectTool("select");
+          return;
+        }
+        if ((ev.key === "m" || ev.key === "M") && ev.shiftKey) {
+          if ((stateRef.current?.selected?.length ?? 0) >= 2) {
+            ev.preventDefault();
+            selectTool("select");
+            enqueueRef.current({ type: "start_multi_shape_builder" });
+          }
           return;
         }
         if (ev.key === "p" || ev.key === "P") {

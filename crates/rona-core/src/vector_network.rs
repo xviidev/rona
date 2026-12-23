@@ -932,6 +932,25 @@ impl VectorNetwork {
     }
 
     /// Menggeser seluruh vertex di ruang lokal sebanyak `(dx, dy)`.
+    /// Menerapkan transformasi affine 2D `[a, b, c, d, tx, ty]` ke seluruh vertex & tangent Bézier.
+    pub fn transform_affine(&mut self, m: [f32; 6]) {
+        let [a, b, c, d, tx, ty] = m;
+        for v in &mut self.vertices {
+            let nx = a * v.x + c * v.y + tx;
+            let ny = b * v.x + d * v.y + ty;
+            v.x = nx;
+            v.y = ny;
+        }
+        for s in &mut self.segments {
+            let tsx = a * s.tangent_start.x + c * s.tangent_start.y;
+            let tsy = b * s.tangent_start.x + d * s.tangent_start.y;
+            s.tangent_start = Vec2::new(tsx, tsy);
+            let tex = a * s.tangent_end.x + c * s.tangent_end.y;
+            let tey = b * s.tangent_end.x + d * s.tangent_end.y;
+            s.tangent_end = Vec2::new(tex, tey);
+        }
+    }
+
     pub fn translate(&mut self, dx: f32, dy: f32) {
         for v in &mut self.vertices {
             v.x += dx;

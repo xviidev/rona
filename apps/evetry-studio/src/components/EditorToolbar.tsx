@@ -102,6 +102,7 @@ export function EditorToolbar({
   }, [dropdownOpen]);
 
   const ve = state?.overlay?.vector_edit ?? null;
+  const sb = state?.overlay?.shape_builder ?? null;
   const penArmed = Boolean(state?.overlay?.pen_drawing_armed);
   const directArmed = Boolean(state?.overlay?.direct_selection_armed);
   const directActive = directArmed || ve?.tool === "move";
@@ -226,6 +227,37 @@ export function EditorToolbar({
           <HugeiconsIcon icon={PenTool03Icon} size={14} strokeWidth={1.8} />
         </Button>
       </Tooltip>
+
+      {/* Contextual Multi-Layer Shape Builder controls */}
+      {sb && (
+        <>
+          <div className="mx-0.5 h-4 w-px bg-zinc-800" />
+          <span className="px-1 text-[11px] text-zinc-400">
+            Drag: Merge · Alt: Remove
+          </span>
+          <Tooltip label="Apply Shape Builder" shortcut="Enter">
+            <Button
+              size="sm"
+              variant="primary"
+              onClick={() => onInput({ type: "apply_multi_shape_builder" })}
+              className="h-7 px-2 text-[11px]"
+            >
+              Apply
+            </Button>
+          </Tooltip>
+          <Tooltip label="Cancel Shape Builder" shortcut="Esc">
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => onInput({ type: "cancel_multi_shape_builder" })}
+              className="h-7 gap-1 px-2 text-[11px] text-zinc-300 hover:text-white"
+            >
+              <HugeiconsIcon icon={Cancel01Icon} size={12} strokeWidth={1.9} />
+              <span>Cancel</span>
+            </Button>
+          </Tooltip>
+        </>
+      )}
 
       {/* Contextual Vector Sub-Tools when editing a path */}
       {ve && (

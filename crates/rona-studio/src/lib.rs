@@ -280,6 +280,11 @@ impl StudioCore {
     /// Menangani input viewport (pointer, zoom, pan, seek, tick) termasuk pencatatan undo drag.
     /// Mengembalikan `(events, is_explicit_seek)`.
     pub fn handle_input(&mut self, input: ViewportInput) -> (Vec<ViewportEvent>, bool) {
+        if matches!(input, ViewportInput::ApplyMultiShapeBuilder)
+            && self.session.shape_builder.is_some()
+        {
+            self.record_undo();
+        }
         let captures_before = matches!(
             input,
             ViewportInput::PointerDown { .. }
@@ -645,6 +650,23 @@ impl StudioCore {
             }
             "ungroup_selected" => {
                 Some(self.ungroup_selected().map(|()| self.snapshot_with_meta(meta)))
+            }
+            "boolean_op" | "pathfinder_op" => {
+                let op_str = args
+                    .get("op")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unite");
+                let op = match op_str {
+                    "unite" => rona_viewport::boolean::BooleanOp::Unite,
+                    "subtract" | "minus_front" => rona_viewport::boolean::BooleanOp::Subtract,
+                    "intersect" => rona_viewport::boolean::BooleanOp::Intersect,
+                    "exclude" => rona_viewport::boolean::BooleanOp::Exclude,
+                    "divide" => rona_viewport::boolean::BooleanOp::Divide,
+                    other => {
+                        return Some(Err(format!("Operasi boolean tidak dikenal: {other}")));
+                    }
+                };
+                Some(self.boolean_op(op).map(|()| self.snapshot_with_meta(meta)))
             }
             "reorder_node" => {
                 let node_id = args
@@ -2714,6 +2736,176 @@ impl StudioCore {
             self.session.gizmo.set_selection(new_ids);
             self.session.mark_dirty();
         }
+        Ok(())
+    }
+
+    /// Menjalankan operasi boolean **Pathfinder** multi-layer (pure Rust, kurva Bézier tetap mulus)
+    /// pada 2 atau lebih layer shape yang sedang dipilih (terurut dari bawah ke atas sesuai render order).
+    pub fn boolean_op(&mut self, op: rona_viewport::boolean::BooleanOp) -> Result<(), String> {
+        let selected = self.session.gizmo.selected.clone();
+        if selected.len() < 2 {
+            return Err("Pilih minimal 2 layer shape untuk Pathfinder".to_string());
+        }
+        // Evaluasi scene untuk mendapatkan world_matrix & local_bounds eksak tiap shape
+        let plan = self.session.evaluate().clone();
+        // Kumpulkan node shape terpilih sesuai urutan render (back -> front)
+        let mut ordered_ids: Vec<Uuid> = plan
+            .items
+            .iter()
+            .filter(|it| selected.contains(&it.node_id))
+            .map(|it| it.node_id)
+            .collect();
+        ordered_ids.dedup();
+
+        let mut operands: Vec<rona_core::vector_network::VectorNetwork> = Vec::new();
+        let mut shape_ids: Vec<Uuid> = Vec::new();
+        let mut base_style: Option<rona_core::Style> = None;
+        let mut base_role: Option<String> = None;
+        let mut base_z: i32 = 0;
+        let mut base_start: f64 = 0.0;
+        let mut base_duration: Option<f64> = None;
+
+        for nid in ordered_ids {
+            let Some(item) = plan.items.iter().find(|it| it.node_id == nid) else {
+                continue;
+            };
+            let Some(node) = self.session.scene.root.children.iter().find(|n| n.id == nid) else {
+                continue;
+            };
+            let Content::Shape(ref geom) = node.content else {
+                continue;
+            };
+
+            let lbw = item.local_bounds.width().max(1.0);
+            let lbh = item.local_bounds.height().max(1.0);
+            let (mut net, view_box) = match geom {
+                ShapeGeometry::Path { d, view_box, network, .. } => {
+                    let net = network
+                        .clone()
+                        .unwrap_or_else(|| rona_core::vector_network::VectorNetwork::from_svg_path(&d.fallback()));
+                    let vb = (*view_box).or_else(|| net.bounding_box());
+                    (net, vb)
+                }
+                other => {
+                    let net = rona_core::vector_network::VectorNetwork::from_shape_geometry(
+                        other,
+                        lbw,
+                        lbh,
+                        node.style.corners.radius[0],
+                    );
+                    (net, Some([0.0, 0.0, lbw, lbh]))
+                }
+            };
+
+            // Gabungkan normalisasi view_box -> local_bounds -> world_matrix
+            let (sx, sy, ox, oy) = if let Some([vx, vy, vw, vh]) = view_box {
+                if vw > 1e-3 && vh > 1e-3 {
+                    (lbw / vw, lbh / vh, -vx, -vy)
+                } else {
+                    (1.0, 1.0, 0.0, 0.0)
+                }
+            } else {
+                (1.0, 1.0, 0.0, 0.0)
+            };
+            let wm = item.world_matrix;
+            let world_m = [
+                wm[0] * sx,
+                wm[1] * sx,
+                wm[2] * sy,
+                wm[3] * sy,
+                wm[0] * (ox * sx) + wm[2] * (oy * sy) + wm[4],
+                wm[1] * (ox * sx) + wm[3] * (oy * sy) + wm[5],
+            ];
+            net.transform_affine(world_m);
+
+            if base_style.is_none() {
+                base_style = Some(node.style.clone());
+                base_role = node.role.clone();
+                base_z = node.frame.z;
+                base_start = node.timing.start;
+                base_duration = node.timing.duration;
+            }
+            shape_ids.push(nid);
+            operands.push(net);
+        }
+
+        if operands.len() < 2 {
+            return Err("Pathfinder membutuhkan minimal 2 layer Shape/Path di root".to_string());
+        }
+
+        let results = rona_viewport::boolean::run_boolean(&operands, op);
+        if results.is_empty() {
+            return Err("Hasil Pathfinder kosong (area tidak saling beririsan)".to_string());
+        }
+
+        self.record_undo();
+
+        let op_label = match op {
+            rona_viewport::boolean::BooleanOp::Unite => "Unite",
+            rona_viewport::boolean::BooleanOp::Subtract => "Subtract",
+            rona_viewport::boolean::BooleanOp::Intersect => "Intersect",
+            rona_viewport::boolean::BooleanOp::Exclude => "Exclude",
+            rona_viewport::boolean::BooleanOp::Divide => "Divide",
+        };
+        let fill_rule = rona_viewport::boolean::recommended_fill_rule(op);
+        let style_template = base_style.unwrap_or_default();
+
+        // Cari posisi sisip paling bawah dari operand di root.children
+        let mut insert_at = self.session.scene.root.children.len();
+        let mut remaining = Vec::with_capacity(self.session.scene.root.children.len());
+        for (idx, child) in self.session.scene.root.children.drain(..).enumerate() {
+            if shape_ids.contains(&child.id) {
+                insert_at = insert_at.min(idx);
+            } else {
+                remaining.push(child);
+            }
+        }
+        insert_at = insert_at.min(remaining.len());
+
+        let mut new_ids = Vec::with_capacity(results.len());
+        let mut new_nodes = Vec::with_capacity(results.len());
+        let multi = results.len() > 1;
+        for (i, mut net) in results.into_iter().enumerate() {
+            let Some([min_x, min_y, w, h]) = net.tight_bounding_box() else {
+                continue;
+            };
+            let w = w.max(1.0);
+            let h = h.max(1.0);
+            net.translate(-min_x, -min_y);
+            let d_str = net.to_svg_path();
+            let name = if multi {
+                format!("{op_label} {}", i + 1)
+            } else {
+                op_label.to_string()
+            };
+            let mut node = Node::new(
+                name,
+                Content::Shape(ShapeGeometry::Path {
+                    d: Bindable::static_val(d_str),
+                    view_box: Some([0.0, 0.0, w, h]),
+                    trim_start: 0.0,
+                    trim_end: 1.0,
+                    trim_offset: 0.0,
+                    fill_rule,
+                    network: Some(net),
+                }),
+            );
+            node.frame = Frame::rect(min_x, min_y, w, h);
+            node.frame.z = base_z;
+            node.style = style_template.clone();
+            node.role = base_role.clone();
+            node.timing.start = base_start;
+            node.timing.duration = base_duration;
+            new_ids.push(node.id);
+            new_nodes.push(node);
+        }
+
+        for (offset, n) in new_nodes.into_iter().enumerate() {
+            remaining.insert(insert_at + offset, n);
+        }
+        self.session.scene.root.children = remaining;
+        self.session.gizmo.set_selection(new_ids);
+        self.session.mark_dirty();
         Ok(())
     }
 

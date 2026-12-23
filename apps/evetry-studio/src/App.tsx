@@ -1357,6 +1357,12 @@ export default function App() {
                     );
                   }}
                   onCloseTransitionBoundary={() => setTransitionBoundary(null)}
+                  onBooleanOp={(op) =>
+                    void runAction(`Boolean: ${op}`, () => ronaBridge.booleanOp(op))
+                  }
+                  onStartShapeBuilder={() =>
+                    void handleInput({ type: "start_multi_shape_builder" })
+                  }
                   onUpdateNode={handleUpdateNode}
                   onUpdateScene={(patch) =>
                     void runAction("Scene updated", () => ronaBridge.updateSceneSettings(patch))

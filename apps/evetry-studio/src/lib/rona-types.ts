@@ -41,6 +41,9 @@ export type ViewportInput =
   | { type: "set_preview_quality"; quality: "quarter" | "half" | "full" }
   | { type: "start_pen_drawing" }
   | { type: "start_direct_selection" }
+  | { type: "start_multi_shape_builder" }
+  | { type: "apply_multi_shape_builder" }
+  | { type: "cancel_multi_shape_builder" }
   | { type: "enter_vector_edit"; node_id: string; tool?: VectorEditTool | null }
   | { type: "exit_vector_edit" }
   | { type: "set_vector_tool"; tool: VectorEditTool }
@@ -145,6 +148,21 @@ export interface OverlayVectorEdit {
   selected_vertices: number[];
 }
 
+export interface OverlayBuilderRegion {
+  id: number;
+  group_id: number;
+  polygon: Vec2[];
+  hovered: boolean;
+  in_drag: boolean;
+}
+
+export interface OverlayShapeBuilder {
+  source_node_ids: string[];
+  regions: OverlayBuilderRegion[];
+  drag_trail?: Vec2[];
+  is_erase_mode: boolean;
+}
+
 export interface OverlayFrame {
   scene_rect: Rect2D;
   hover_box?: OverlayBox | null;
@@ -155,6 +173,7 @@ export interface OverlayFrame {
   path_guides?: OverlayPathGuide[];
   marquee_rect?: Rect2D | null;
   vector_edit?: OverlayVectorEdit | null;
+  shape_builder?: OverlayShapeBuilder | null;
   pen_drawing_armed?: boolean;
   direct_selection_armed?: boolean;
   hud?: GizmoHud | null;
@@ -162,6 +181,8 @@ export interface OverlayFrame {
 }
 
 export type HandleMirroring = "none" | "angle" | "angle_and_length";
+
+export type BooleanOp = "unite" | "subtract" | "intersect" | "exclude" | "divide";
 
 export interface VectorVertex {
   x: number;

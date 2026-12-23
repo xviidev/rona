@@ -237,6 +237,19 @@ impl StudioController {
         Ok(self.snapshot())
     }
 
+    pub fn boolean_op(&mut self, op: &str) -> Result<Value, String> {
+        let parsed = match op {
+            "unite" => rona_viewport::boolean::BooleanOp::Unite,
+            "subtract" | "minus_front" => rona_viewport::boolean::BooleanOp::Subtract,
+            "intersect" => rona_viewport::boolean::BooleanOp::Intersect,
+            "exclude" => rona_viewport::boolean::BooleanOp::Exclude,
+            "divide" => rona_viewport::boolean::BooleanOp::Divide,
+            other => return Err(format!("Operasi boolean tidak dikenal: {other}")),
+        };
+        self.core.boolean_op(parsed)?;
+        Ok(self.snapshot())
+    }
+
     pub fn set_node_timing(
         &mut self,
         node_id: &str,

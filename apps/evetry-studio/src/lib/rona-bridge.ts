@@ -332,6 +332,8 @@ export const ronaBridge = {
     isDesktopTauri() ? invoke<StudioState>("group_selected") : webStudioRuntime.invokeStudioCommand<StudioState>("group_selected"),
   ungroupSelected: () =>
     isDesktopTauri() ? invoke<StudioState>("ungroup_selected") : webStudioRuntime.invokeStudioCommand<StudioState>("ungroup_selected"),
+  booleanOp: (op: BooleanOp) =>
+    isDesktopTauri() ? invoke<StudioState>("boolean_op", { op }) : webStudioRuntime.invokeStudioCommand<StudioState>("boolean_op", { op }),
   reorderNode: (nodeId: string, targetIndex: number) =>
     isDesktopTauri()
       ? invoke<StudioState>("reorder_node", { nodeId, targetIndex })

@@ -144,6 +144,12 @@ pub enum ViewportInput {
     StartPenDrawing,
     /// Aktifkan Direct Selection Tool (`A`): klik shape/path langsung masuk edit vertex tanpa tombol Edit Path.
     StartDirectSelection,
+    /// Masuk mode Multi-Layer Shape Builder (`Shift+M`) pada >= 2 shape terpilih.
+    StartMultiShapeBuilder,
+    /// Terapkan hasil merge/erase Multi-Layer Shape Builder menjadi node Path permanen.
+    ApplyMultiShapeBuilder,
+    /// Batalkan sesi Multi-Layer Shape Builder tanpa mengubah scene.
+    CancelMultiShapeBuilder,
     /// Keluar dari Vector Edit Mode kembali ke mode seleksi/transform biasa.
     ExitVectorEdit,
     /// Mengganti tool aktif di dalam Vector Edit Mode (`move`, `pen`, `bend`, `cut`, `erase`).
