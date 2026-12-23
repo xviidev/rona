@@ -293,8 +293,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 let vh = max(vy1 - vy0, 1.0);
                 let ov_uv = clamp((p - vec2<f32>(vx0, vy0)) / vec2<f32>(vw, vh), vec2<f32>(0.0), vec2<f32>(1.0));
                 let ov = textureSampleLevel(overlay_tex, canvas_sampler, ov_uv, 0.0);
-                // Vello outputs premultiplied RGBA8
-                color = clamp(ov.rgb + color * (1.0 - ov.a), vec3<f32>(0.0), vec3<f32>(1.0));
+                // Vello `render_to_texture` outputs straight (unpremultiplied) RGBA8 (`rgba_sep`)
+                color = clamp(mix(color, ov.rgb, clamp(ov.a, 0.0, 1.0)), vec3<f32>(0.0), vec3<f32>(1.0));
             }
 
             if (u.overlay_flags.y > 0.5) {

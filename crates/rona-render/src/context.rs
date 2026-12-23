@@ -266,7 +266,7 @@ impl RenderContext {
                     base_color_rgba[3] as f64 / 255.0,
                 ];
                 self.engine
-                    .render_vello_scene_into_texture_view(&scene, target_view, w, h, base_color)
+                    .render_vello_scene_into_texture_view(&scene, target_view, w, h, base_color, vello::AaConfig::Area)
                     .map_err(RenderError::Gpu)
             }
             BuiltFrame::GpuAccumulated { width, height } => self
@@ -289,6 +289,25 @@ impl RenderContext {
         height: u32,
         base_color: [f64; 4],
     ) -> Result<(), RenderError> {
+        self.render_vello_scene_to_texture_with_aa(
+            scene,
+            target_view,
+            width,
+            height,
+            base_color,
+            vello::AaConfig::Area,
+        )
+    }
+
+    pub fn render_vello_scene_to_texture_with_aa(
+        &mut self,
+        scene: &vello::Scene,
+        target_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        base_color: [f64; 4],
+        aa_config: vello::AaConfig,
+    ) -> Result<(), RenderError> {
         self.engine
             .render_vello_scene_into_texture_view(
                 scene,
@@ -296,6 +315,7 @@ impl RenderContext {
                 width.max(1),
                 height.max(1),
                 base_color,
+                aa_config,
             )
             .map_err(RenderError::Gpu)
     }

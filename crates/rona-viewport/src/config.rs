@@ -195,7 +195,7 @@ impl ViewportConfig {
         cfg.interaction.allow_pivot = false;
         cfg.interaction.allow_double_click_scope = false;
         cfg.gizmo.show_pivot_handle = false;
-        cfg.gizmo.show_member_boxes = false;
+        cfg.gizmo.show_member_outlines = false;
         cfg.gizmo.lock_aspect_ratio = true;
         cfg.gizmo.handle_hit_radius_px = 18.0;
         cfg
@@ -206,8 +206,8 @@ impl ViewportConfig {
         let mut cfg = Self::default();
         cfg.interaction.read_only = true;
         cfg.gizmo.show_selection_box = false;
-        cfg.gizmo.show_hover_box = false;
-        cfg.gizmo.show_member_boxes = false;
+        cfg.gizmo.show_hover_outline = false;
+        cfg.gizmo.show_member_outlines = false;
         cfg.gizmo.show_hud = false;
         cfg.gizmo.show_guides = false;
         cfg

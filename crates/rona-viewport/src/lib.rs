@@ -26,7 +26,7 @@ pub use clock::PlaybackClock;
 pub use config::{CameraConfig, InteractionConfig, TextResizeBehavior, ViewportConfig};
 pub use gizmo::{
     CursorHint, DragMode, GizmoConfig, GizmoController, GizmoHandle, GizmoHandleKind, RotatePlacement, GizmoHud, GizmoHudPlacement, NodeDelta, OverlayBox,
-    OverlayFrame,
+    OverlayFrame, OverlayOutline,
 };
 pub use input::{Modifiers, PreviewQuality, ViewportEvent, ViewportInput};
 pub use overlay_render::{build_overlay_vello_scene, build_overlay_vello_scene_ex, extract_sdf_gizmo_handles, GizmoStyle, HandleShape};

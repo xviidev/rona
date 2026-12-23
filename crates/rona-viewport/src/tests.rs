@@ -340,8 +340,8 @@ fn gizmo_config_toggles_overlay_elements() {
     let mut sess = ViewportSession::new(scene, 800, 600);
     let mut cfg = ViewportConfig::design();
     cfg.gizmo.show_selection_box = false;
-    cfg.gizmo.show_member_boxes = false;
-    cfg.gizmo.show_hover_box = false;
+    cfg.gizmo.show_member_outlines = false;
+    cfg.gizmo.show_hover_outline = false;
     cfg.gizmo.show_corner_handles = false;
     cfg.gizmo.show_edge_handles = false;
     cfg.gizmo.show_rotate_handle = false;
@@ -351,8 +351,8 @@ fn gizmo_config_toggles_overlay_elements() {
 
     let ov = sess.overlay();
     assert!(ov.selection_box.is_none());
-    assert!(ov.member_boxes.is_empty());
-    assert!(ov.hover_box.is_none());
+    assert!(ov.member_outlines.is_empty());
+    assert!(ov.hover_outline.is_none());
     assert!(ov.handles.is_empty());
 }
 
@@ -1346,10 +1346,10 @@ fn play_mode_hides_all_overlay_controls_and_blocks_canvas_selection_until_paused
     sess.apply_input(ViewportInput::SetPlaying { playing: true });
     let ov_play = sess.overlay();
     assert!(ov_play.selection_box.is_none());
-    assert!(ov_play.hover_box.is_none());
+    assert!(ov_play.hover_outline.is_none());
     assert!(ov_play.handles.is_empty());
     assert!(ov_play.guides.is_empty());
-    assert!(ov_play.member_boxes.is_empty());
+    assert!(ov_play.member_outlines.is_empty());
     assert!(ov_play.marquee_rect.is_none());
     assert!(ov_play.hud.is_none());
     assert_eq!(ov_play.cursor, crate::CursorHint::Default);

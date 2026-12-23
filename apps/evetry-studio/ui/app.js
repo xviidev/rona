@@ -248,10 +248,10 @@ function drawOverlaySvg(overlay) {
   overlaySvg.appendChild(defs);
 
   // 2. Hover box (mengikuti rotasi OBB)
-  if (overlay.hover_box) {
+  if (overlay.hover_outline) {
     overlaySvg.appendChild(
       svgEl("polygon", {
-        points: cornersPoints(overlay.hover_box),
+        points: cornersPoints(overlay.hover_outline.bounds),
         fill: "none",
         stroke: "rgba(255, 255, 255, 0.55)",
         "stroke-width": 1,
@@ -261,10 +261,10 @@ function drawOverlaySvg(overlay) {
   }
 
   // 3. Multi-selection member boxes (OBB)
-  for (const mb of overlay.member_boxes || []) {
+  for (const mo of overlay.member_outlines || []) {
     overlaySvg.appendChild(
       svgEl("polygon", {
-        points: cornersPoints(mb),
+        points: cornersPoints(mo.bounds),
         fill: "none",
         stroke: "rgba(255, 255, 255, 0.45)",
         "stroke-width": 1,

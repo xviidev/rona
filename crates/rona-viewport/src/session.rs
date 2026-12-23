@@ -325,9 +325,9 @@ impl ViewportSession {
                     p0.x.max(p1.x),
                     p0.y.max(p1.y),
                 ),
-                hover_box: None,
+                hover_outline: None,
                 selection_box: None,
-                member_boxes: Vec::new(),
+                member_outlines: Vec::new(),
                 handles: Vec::new(),
                 guides: Vec::new(),
                 path_guides: Vec::new(),
@@ -350,8 +350,8 @@ impl ViewportSession {
             .build_overlay(plan, &self.camera, self.last_pointer_screen);
         if let Some(ref sb) = self.shape_builder {
             ov.selection_box = None;
-            ov.hover_box = None;
-            ov.member_boxes.clear();
+            ov.hover_outline = None;
+            ov.member_outlines.clear();
             ov.handles.clear();
             ov.shape_builder = Some(sb.build_overlay(&self.camera));
             if !self.gizmo.is_panning() {
@@ -362,7 +362,7 @@ impl ViewportSession {
         if self.pen_drawing_armed && self.vector_edit.is_none() {
             ov.pen_drawing_armed = true;
             ov.selection_box = None;
-            ov.hover_box = None;
+            ov.hover_outline = None;
             ov.handles.clear();
             if !self.gizmo.is_panning() {
                 ov.cursor = CursorHint::Crosshair;
@@ -373,8 +373,8 @@ impl ViewportSession {
         if let Some(ref ve) = self.vector_edit {
             if let Some((xf, net)) = self.vector_edit_context_ref(ve.node_id) {
                 ov.selection_box = None;
-                ov.hover_box = None;
-                ov.member_boxes.clear();
+                ov.hover_outline = None;
+                ov.member_outlines.clear();
                 ov.handles.clear();
                 ov.vector_edit = Some(ve.build_overlay(
                     net,
@@ -1642,12 +1642,13 @@ impl ViewportSession {
         );
         let _ = self.ensure_headless_renderer()?;
         let renderer = self.renderer.as_mut().expect("renderer initialized");
-        renderer.render_vello_scene_to_texture(
+        renderer.render_vello_scene_to_texture_with_aa(
             &vello_scene,
             target_view,
             width.max(1),
             height.max(1),
             [0.0, 0.0, 0.0, 0.0],
+            vello::AaConfig::Msaa16,
         )?;
         Ok(())
     }

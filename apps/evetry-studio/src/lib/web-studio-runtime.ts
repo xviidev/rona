@@ -256,8 +256,8 @@ function createInitialState(mode: "forma" | "reel"): StudioState {
     project_path: null,
     overlay: {
       scene_rect: { min_x: 0, min_y: 0, max_x: width, max_y: height },
-      hover_box: null,
-      member_boxes: [],
+      hover_outline: null,
+      member_outlines: [],
       selection_box: null,
       handles: [],
       guides: [],

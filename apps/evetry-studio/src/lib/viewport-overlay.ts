@@ -126,24 +126,58 @@ export function drawOverlayCanvas(
   );
   ctx.restore();
 
-  // 2. Hover box
-  if (overlay.hover_box) {
+  // 2. Hover outline (mengikuti bentuk asli jika tersedia, fallback ke bounds OBB)
+  if (overlay.hover_outline) {
+    const ho = overlay.hover_outline;
     ctx.save();
-    ctx.strokeStyle = "rgba(255,255,255,0.55)";
-    ctx.lineWidth = 1;
-    traceBoxPath(ctx, overlay.hover_box);
-    ctx.stroke();
+    ctx.strokeStyle = "rgba(255,255,255,0.38)";
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    if (ho.paths && ho.paths.length > 0) {
+      ctx.lineWidth = 1;
+      for (const hp of ho.paths) {
+        if (!hp.points || hp.points.length < 2) continue;
+        ctx.beginPath();
+        ctx.moveTo(hp.points[0].x, hp.points[0].y);
+        for (let i = 1; i < hp.points.length; i++) {
+          ctx.lineTo(hp.points[i].x, hp.points[i].y);
+        }
+        if (hp.closed) ctx.closePath();
+        ctx.stroke();
+      }
+    } else {
+      ctx.lineWidth = 0.75;
+      traceBoxPath(ctx, ho.bounds);
+      ctx.stroke();
+    }
     ctx.restore();
   }
 
-  // 3. Member boxes (multi-select)
-  if (overlay.member_boxes.length > 0) {
+  // 3. Member outlines (single-select shape contour & multi-select)
+  if (overlay.member_outlines && overlay.member_outlines.length > 0) {
+    const isMulti = overlay.member_outlines.length > 1;
     ctx.save();
     ctx.strokeStyle = "rgba(255,255,255,0.45)";
-    ctx.lineWidth = 1;
-    for (const mb of overlay.member_boxes) {
-      traceBoxPath(ctx, mb);
-      ctx.stroke();
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    for (const mo of overlay.member_outlines) {
+      if (mo.paths && mo.paths.length > 0) {
+        ctx.lineWidth = 1;
+        for (const mp of mo.paths) {
+          if (!mp.points || mp.points.length < 2) continue;
+          ctx.beginPath();
+          ctx.moveTo(mp.points[0].x, mp.points[0].y);
+          for (let i = 1; i < mp.points.length; i++) {
+            ctx.lineTo(mp.points[i].x, mp.points[i].y);
+          }
+          if (mp.closed) ctx.closePath();
+          ctx.stroke();
+        }
+      } else if (isMulti) {
+        ctx.lineWidth = 0.85;
+        traceBoxPath(ctx, mo.bounds);
+        ctx.stroke();
+      }
     }
     ctx.restore();
   }

@@ -159,9 +159,9 @@ pub struct GizmoConfig {
     #[serde(default = "default_true")]
     pub show_selection_box: bool,
     #[serde(default = "default_true")]
-    pub show_hover_box: bool,
+    pub show_hover_outline: bool,
     #[serde(default = "default_true")]
-    pub show_member_boxes: bool,
+    pub show_member_outlines: bool,
     #[serde(default = "default_true")]
     pub show_corner_handles: bool,
     #[serde(default = "default_true")]
@@ -194,8 +194,8 @@ impl Default for GizmoConfig {
     fn default() -> Self {
         Self {
             show_selection_box: true,
-            show_hover_box: true,
-            show_member_boxes: true,
+            show_hover_outline: true,
+            show_member_outlines: true,
             show_corner_handles: true,
             show_edge_handles: true,
             show_rotate_handle: true,
@@ -237,14 +237,30 @@ pub struct OverlayPathGuide {
     pub closed: bool,
 }
 
+/// Kontur visual sebuah node di viewport (mengikuti bentuk asli jika shape, atau OBB kotak).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverlayOutline {
+    pub node_id: Uuid,
+    /// Kontur vektor asli (Ellipse, Rounded Rect, Polygon/Star, Line, atau Path/Boolean termasuk lubang).
+    /// Kosong untuk layer non-shape atau kotak siku tajam (fallback ke `bounds`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<OverlayPathGuide>,
+    /// Fallback OBB kotak di koordinat layar.
+    pub bounds: OverlayBox,
+}
+
 /// Data overlay siap-gambar dalam koordinat layar logis (px) untuk HTML/egui/Slint/Flutter.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct OverlayFrame {
     /// Batas kertas/layar `Scene` di koordinat layar.
     pub scene_rect: Rect2D,
-    pub hover_box: Option<OverlayBox>,
+    /// Kontur node yang sedang di-hover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hover_outline: Option<OverlayOutline>,
     pub selection_box: Option<OverlayBox>,
-    pub member_boxes: Vec<OverlayBox>,
+    /// Kontur tiap node yang sedang terseleksi (single & multi-select).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_outlines: Vec<OverlayOutline>,
     pub handles: Vec<GizmoHandle>,
     pub guides: Vec<GuideLine>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1484,31 +1500,43 @@ impl GizmoController {
     pub fn build_overlay(&self, plan: &RenderPlan, camera: &Camera2D, pointer_screen: Option<Vec2>) -> OverlayFrame {
         let scene_rect = camera.world_rect_to_screen(Rect2D::from_size(plan.width as f32, plan.height as f32));
 
-        let hover_box = if self.config.show_hover_box && self.interaction.can_select() {
+        let hover_outline = if self.config.show_hover_outline && self.interaction.can_select() {
             self.hovered.and_then(|hid| {
-                if self.selected.contains(&hid) {
-                    return None;
+                let it = find_item(plan, hid)?;
+                let is_selected = self.selected.contains(&hid);
+                let paths = build_item_outline_paths(it, camera);
+                if !is_selected || !paths.is_empty() {
+                    Some(OverlayOutline {
+                        node_id: hid,
+                        paths,
+                        bounds: OverlayBox {
+                            node_id: Some(hid),
+                            screen_rect: camera.world_rect_to_screen(it.world_bounds),
+                            corners: item_screen_corners(it, camera),
+                            rotation_deg: it.rotation,
+                        },
+                    })
+                } else {
+                    None
                 }
-                find_item(plan, hid).map(|it| OverlayBox {
-                    node_id: Some(hid),
-                    screen_rect: camera.world_rect_to_screen(it.world_bounds),
-                    corners: item_screen_corners(it, camera),
-                    rotation_deg: it.rotation,
-                })
             })
         } else {
             None
         };
 
-        let mut member_boxes = Vec::new();
-        if self.config.show_member_boxes && self.interaction.can_select() {
+        let mut member_outlines = Vec::new();
+        if self.config.show_member_outlines && self.interaction.can_select() {
             for &sid in &self.selected {
                 if let Some(it) = find_item(plan, sid) {
-                    member_boxes.push(OverlayBox {
-                        node_id: Some(sid),
-                        screen_rect: camera.world_rect_to_screen(it.world_bounds),
-                        corners: item_screen_corners(it, camera),
-                        rotation_deg: it.rotation,
+                    member_outlines.push(OverlayOutline {
+                        node_id: sid,
+                        paths: build_item_outline_paths(it, camera),
+                        bounds: OverlayBox {
+                            node_id: Some(sid),
+                            screen_rect: camera.world_rect_to_screen(it.world_bounds),
+                            corners: item_screen_corners(it, camera),
+                            rotation_deg: it.rotation,
+                        },
                     });
                 }
             }
@@ -1654,9 +1682,9 @@ impl GizmoController {
 
         OverlayFrame {
             scene_rect,
-            hover_box,
+            hover_outline,
             selection_box,
-            member_boxes,
+            member_outlines,
             handles,
             guides,
             path_guides,
@@ -2097,4 +2125,237 @@ fn visible_snap_others(plan: &RenderPlan, selected: &[Uuid], camera: &Camera2D) 
         })
         .map(|i| i.world_bounds)
         .collect()
+}
+
+
+/// Membangun kontur vektor layar untuk `OverlayOutline::paths` dari geometri asli `RenderItem`
+/// (Ellipse, Rounded Rect, Polygon/Star, Line, maupun Path/Boolean dengan lubang).
+/// Mengembalikan `Vec::new()` untuk non-shape (Text, Image, Video, Group) agar fallback ke `OverlayOutline::bounds`.
+fn build_item_outline_paths(item: &RenderItem, camera: &Camera2D) -> Vec<OverlayPathGuide> {
+    use rona_core::ResolvedShapeGeometry;
+
+    let ResolvedContent::Shape(geom) = &item.content else {
+        return Vec::new();
+    };
+    let wm = item.world_matrix;
+    let to_screen = |lx: f32, ly: f32| -> Vec2 {
+        let wx = wm[0] * lx + wm[2] * ly + wm[4];
+        let wy = wm[1] * lx + wm[3] * ly + wm[5];
+        camera.world_to_screen(Vec2::new(wx, wy))
+    };
+
+    let lb = item.local_bounds;
+    match geom {
+        ResolvedShapeGeometry::Ellipse => {
+            let rx = lb.width() * 0.5;
+            let ry = lb.height() * 0.5;
+            if rx <= 0.5 || ry <= 0.5 {
+                return Vec::new();
+            }
+            let cx = lb.min_x + rx;
+            let cy = lb.min_y + ry;
+            let p0 = to_screen(cx, cy);
+            let px = to_screen(cx + rx, cy);
+            let py = to_screen(cx, cy + ry);
+            let screen_r = ((px.x - p0.x).hypot(px.y - p0.y)).max((py.x - p0.x).hypot(py.y - p0.y));
+            let steps = (screen_r * 0.75).round().clamp(96.0, 256.0) as usize;
+            let mut pts = Vec::with_capacity(steps);
+            for i in 0..steps {
+                let a = (i as f32) * std::f32::consts::TAU / (steps as f32);
+                pts.push(to_screen(cx + a.cos() * rx, cy + a.sin() * ry));
+            }
+            vec![OverlayPathGuide {
+                node_id: item.node_id,
+                points: pts,
+                closed: true,
+            }]
+        }
+        ResolvedShapeGeometry::Rect => {
+            let r = item.style.corners.radius;
+            if r.iter().all(|v| *v <= 0.25) {
+                return Vec::new(); // Kotak siku tajam cukup pakai bounds OBB
+            }
+            let w = lb.width();
+            let h = lb.height();
+            let max_r = 0.5 * w.min(h);
+            let tl = r[0].clamp(0.0, max_r);
+            let tr = r[1].clamp(0.0, max_r);
+            let br = r[2].clamp(0.0, max_r);
+            let bl = r[3].clamp(0.0, max_r);
+            let max_corner = tl.max(tr).max(br).max(bl);
+            let c0 = to_screen(lb.min_x, lb.min_y);
+            let c1 = to_screen(lb.min_x + max_corner, lb.min_y);
+            let screen_cr = (c1.x - c0.x).hypot(c1.y - c0.y);
+            let segs = (screen_cr * 0.5).round().clamp(12.0, 32.0) as usize;
+            let mut pts = Vec::with_capacity(4 * (segs + 1));
+            let corners = [
+                (lb.min_x + w - tr, lb.min_y + tr, tr, -std::f32::consts::FRAC_PI_2, 0.0),
+                (lb.min_x + w - br, lb.min_y + h - br, br, 0.0, std::f32::consts::FRAC_PI_2),
+                (lb.min_x + bl, lb.min_y + h - bl, bl, std::f32::consts::FRAC_PI_2, std::f32::consts::PI),
+                (lb.min_x + tl, lb.min_y + tl, tl, std::f32::consts::PI, 1.5 * std::f32::consts::PI),
+            ];
+            for (cx, cy, rad, a0, a1) in corners {
+                if rad <= 0.25 {
+                    pts.push(to_screen(cx, cy));
+                } else {
+                    for s in 0..=segs {
+                        let t = s as f32 / segs as f32;
+                        let a = a0 + (a1 - a0) * t;
+                        pts.push(to_screen(cx + a.cos() * rad, cy + a.sin() * rad));
+                    }
+                }
+            }
+            vec![OverlayPathGuide {
+                node_id: item.node_id,
+                points: pts,
+                closed: true,
+            }]
+        }
+        ResolvedShapeGeometry::Polygon {
+            sides,
+            inner_radius,
+            ..
+        } => {
+            let n = (*sides).max(3) as usize;
+            let rx = lb.width() * 0.5;
+            let ry = lb.height() * 0.5;
+            let cx = lb.min_x + rx;
+            let cy = lb.min_y + ry;
+            let pts: Vec<Vec2> = if let Some(ir) = inner_radius {
+                let ir = ir.clamp(0.05, 0.99);
+                let total = n * 2;
+                (0..total)
+                    .map(|i| {
+                        let ang = -std::f32::consts::FRAC_PI_2
+                            + (i as f32) * std::f32::consts::TAU / (total as f32);
+                        let sc = if i % 2 == 0 { 1.0 } else { ir };
+                        to_screen(cx + ang.cos() * rx * sc, cy + ang.sin() * ry * sc)
+                    })
+                    .collect()
+            } else {
+                (0..n)
+                    .map(|i| {
+                        let ang = -std::f32::consts::FRAC_PI_2
+                            + (i as f32) * std::f32::consts::TAU / (n as f32);
+                        to_screen(cx + ang.cos() * rx, cy + ang.sin() * ry)
+                    })
+                    .collect()
+            };
+            vec![OverlayPathGuide {
+                node_id: item.node_id,
+                points: pts,
+                closed: true,
+            }]
+        }
+        ResolvedShapeGeometry::Line { from, to } => vec![OverlayPathGuide {
+            node_id: item.node_id,
+            points: vec![to_screen(from.x, from.y), to_screen(to.x, to.y)],
+            closed: false,
+        }],
+        ResolvedShapeGeometry::Path {
+            d,
+            view_box,
+            network,
+            ..
+        } => {
+            let owned_net;
+            let net = if let Some(n) = network.as_ref() {
+                n
+            } else {
+                owned_net = rona_core::vector_network::VectorNetwork::from_svg_path(d);
+                &owned_net
+            };
+            if net.segments.is_empty() || net.vertices.is_empty() {
+                return Vec::new();
+            }
+            let vb = (*view_box).or_else(|| net.bounding_box());
+            let (sx, sy, ox, oy) = if let Some([vx, vy, vw, vh]) = vb {
+                if vw > 1e-3 && vh > 1e-3 {
+                    (lb.width() / vw, lb.height() / vh, -vx, -vy)
+                } else {
+                    (1.0, 1.0, 0.0, 0.0)
+                }
+            } else {
+                (1.0, 1.0, 0.0, 0.0)
+            };
+            let net_to_screen = |x: f32, y: f32| -> Vec2 {
+                to_screen(lb.min_x + (x + ox) * sx, lb.min_y + (y + oy) * sy)
+            };
+
+            let mut used = vec![false; net.segments.len()];
+            let mut adj: Vec<Vec<(usize, bool)>> = vec![Vec::new(); net.vertices.len()];
+            for (si, seg) in net.segments.iter().enumerate() {
+                if seg.start < adj.len() {
+                    adj[seg.start].push((si, true));
+                }
+                if seg.end < adj.len() {
+                    adj[seg.end].push((si, false));
+                }
+            }
+
+            let mut guides = Vec::new();
+            for start_si in 0..net.segments.len() {
+                if used[start_si] {
+                    continue;
+                }
+                let start_v = net.segments[start_si].start;
+                let mut cur_si = start_si;
+                let mut cur_fwd = true;
+                let mut pts: Vec<Vec2> = Vec::new();
+                let mut closed = false;
+                let mut guard = 0usize;
+
+                while !used[cur_si] && guard <= net.segments.len() + 2 {
+                    guard += 1;
+                    used[cur_si] = true;
+                    let seg = net.segments[cur_si];
+                    let (Some(vs), Some(ve)) = (net.vertices.get(seg.start), net.vertices.get(seg.end)) else {
+                        break;
+                    };
+                    let p0 = [vs.x, vs.y];
+                    let c1 = [vs.x + seg.tangent_start.x, vs.y + seg.tangent_start.y];
+                    let c2 = [ve.x + seg.tangent_end.x, ve.y + seg.tangent_end.y];
+                    let p3 = [ve.x, ve.y];
+                    let straight = seg.tangent_start.x.hypot(seg.tangent_start.y) < 1e-3
+                        && seg.tangent_end.x.hypot(seg.tangent_end.y) < 1e-3;
+                    let steps = if straight { 1 } else { 16 };
+                    for k in 0..steps {
+                        let t = k as f32 / steps as f32;
+                        let (a, b, c, d) = if cur_fwd { (p0, c1, c2, p3) } else { (p3, c2, c1, p0) };
+                        let u = 1.0 - t;
+                        let x = u * u * u * a[0] + 3.0 * u * u * t * b[0] + 3.0 * u * t * t * c[0] + t * t * t * d[0];
+                        let y = u * u * u * a[1] + 3.0 * u * u * t * b[1] + 3.0 * u * t * t * c[1] + t * t * t * d[1];
+                        pts.push(net_to_screen(x, y));
+                    }
+                    let next_v = if cur_fwd { seg.end } else { seg.start };
+                    if next_v == start_v {
+                        closed = true;
+                        break;
+                    }
+                    let next_edge = adj
+                        .get(next_v)
+                        .and_then(|list| list.iter().copied().find(|&(si, _)| !used[si]));
+                    match next_edge {
+                        Some((nsi, nfwd)) => {
+                            cur_si = nsi;
+                            cur_fwd = nfwd;
+                        }
+                        None => {
+                            let last = if cur_fwd { p3 } else { p0 };
+                            pts.push(net_to_screen(last[0], last[1]));
+                            break;
+                        }
+                    }
+                }
+                if pts.len() >= 2 {
+                    guides.push(OverlayPathGuide {
+                        node_id: item.node_id,
+                        points: pts,
+                        closed,
+                    });
+                }
+            }
+            guides
+        }
+    }
 }

@@ -30,8 +30,8 @@ pub enum HandleShape {
 #[serde(default)]
 pub struct GizmoStyle {
     pub scene_outline_rgba: [u8; 4],
-    pub hover_box_rgba: [u8; 4],
-    pub member_box_rgba: [u8; 4],
+    pub hover_outline_rgba: [u8; 4],
+    pub member_outline_rgba: [u8; 4],
     pub selection_box_rgba: [u8; 4],
     pub selection_halo_rgba: [u8; 4],
     pub selection_stroke_width: f32,
@@ -56,9 +56,9 @@ pub struct GizmoStyle {
 impl Default for GizmoStyle {
     fn default() -> Self {
         Self {
-            scene_outline_rgba: [255, 255, 255, 16],
-            hover_box_rgba: [255, 255, 255, 76],
-            member_box_rgba: [255, 255, 255, 115],
+            scene_outline_rgba: [255, 255, 255, 20],
+            hover_outline_rgba: [255, 255, 255, 96],
+            member_outline_rgba: [255, 255, 255, 115],
             selection_box_rgba: [255, 255, 255, 255],
             selection_halo_rgba: [0, 0, 0, 140],
             selection_stroke_width: 1.25,
@@ -248,21 +248,43 @@ pub fn build_overlay_vello_scene_ex(
         );
     }
 
-    // 2. Hover box
-    if let Some(hb) = &overlay.hover_box {
-        if style.hover_box_rgba[3] > 0 {
-            let p = box_path(hb);
-            scene.stroke(&Stroke::new(0.75), xf, rgba(style.hover_box_rgba), None, &p);
+    // 2. Hover outline (mengikuti bentuk asli jika tersedia, fallback ke bounds OBB)
+    if style.hover_outline_rgba[3] > 0 {
+        if let Some(ho) = &overlay.hover_outline {
+            let col = rgba(style.hover_outline_rgba);
+            if !ho.paths.is_empty() {
+                let st = Stroke::new(1.0).with_caps(Cap::Round).with_join(Join::Round);
+                for hp in &ho.paths {
+                    if hp.points.len() >= 2 {
+                        let p = poly_path(&hp.points, hp.closed);
+                        scene.stroke(&st, xf, col, None, &p);
+                    }
+                }
+            } else {
+                let p = box_path(&ho.bounds);
+                scene.stroke(&Stroke::new(0.75), xf, col, None, &p);
+            }
         }
     }
 
-    // 3. Member boxes (multi-select)
-    if !overlay.member_boxes.is_empty() {
-        let st = Stroke::new(1.0);
-        let col = rgba(style.member_box_rgba);
-        for mb in &overlay.member_boxes {
-            let p = box_path(mb);
-            scene.stroke(&st, xf, col, None, &p);
+    // 3. Member outlines (single-select shape contour & multi-select member outlines)
+    if style.member_outline_rgba[3] > 0 && !overlay.member_outlines.is_empty() {
+        let col = rgba(style.member_outline_rgba);
+        let path_st = Stroke::new(1.0).with_caps(Cap::Round).with_join(Join::Round);
+        let box_st = Stroke::new(0.85);
+        let is_multi = overlay.member_outlines.len() > 1;
+        for mo in &overlay.member_outlines {
+            if !mo.paths.is_empty() {
+                for mp in &mo.paths {
+                    if mp.points.len() >= 2 {
+                        let p = poly_path(&mp.points, mp.closed);
+                        scene.stroke(&path_st, xf, col, None, &p);
+                    }
+                }
+            } else if is_multi {
+                let p = box_path(&mo.bounds);
+                scene.stroke(&box_st, xf, col, None, &p);
+            }
         }
     }
 
@@ -575,7 +597,7 @@ pub fn build_overlay_vello_scene_ex(
                 (h.anchor_pos.x as f64, h.anchor_pos.y as f64),
                 (h.handle_pos.x as f64, h.handle_pos.y as f64),
             );
-            scene.stroke(&Stroke::new(1.0), xf, Color::from_rgba8(212, 212, 216, 192), None, &stem);
+            scene.stroke(&Stroke::new(1.0).with_caps(Cap::Round), xf, Color::from_rgba8(212, 212, 216, 192), None, &stem);
 
             let r = if h.hovered { 4.5 } else { 3.6 };
             let sq = Rect::new(-r, -r, r, r);

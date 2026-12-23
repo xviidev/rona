@@ -48,8 +48,8 @@ const KEY_OPTIONS: KeyChoice[] = ["shift", "alt", "ctrl", "meta"];
 
 const DEFAULT_GIZMO: GizmoConfig = {
   show_selection_box: true,
-  show_hover_box: true,
-  show_member_boxes: true,
+  show_hover_outline: true,
+  show_member_outlines: true,
   show_corner_handles: true,
   show_edge_handles: true,
   show_rotate_handle: true,
@@ -269,7 +269,7 @@ export function SettingsPanel({
         gizmo: {
           ...DEFAULT_GIZMO,
           show_pivot_handle: false,
-          show_member_boxes: false,
+          show_member_outlines: false,
           lock_aspect_ratio: true,
           handle_hit_radius_px: 18,
         },
@@ -287,8 +287,8 @@ export function SettingsPanel({
         gizmo: {
           ...DEFAULT_GIZMO,
           show_selection_box: false,
-          show_hover_box: false,
-          show_member_boxes: false,
+          show_hover_outline: false,
+          show_member_outlines: false,
           show_hud: false,
           show_guides: false,
         },
@@ -804,8 +804,8 @@ export function SettingsPanel({
             {(
               [
                 ["show_selection_box", "Selection Outline Box"],
-                ["show_hover_box", "Hover Highlight Box"],
-                ["show_member_boxes", "Multi-Select Member Boxes"],
+                ["show_hover_outline", "Hover Outline"],
+                ["show_member_outlines", "Selection Member Outlines"],
                 ["show_corner_handles", "Corner Handles"],
                 ["show_edge_handles", "Edge Handles"],
                 ["lock_aspect_ratio", "Lock Aspect Ratio"],

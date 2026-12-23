@@ -142,7 +142,11 @@ impl GpuEngine {
             &device,
             vello::RendererOptions {
                 use_cpu: false,
-                antialiasing_support: vello::AaSupport::area_only(),
+                antialiasing_support: vello::AaSupport {
+                    area: true,
+                    msaa8: false,
+                    msaa16: true,
+                },
                 num_init_threads: std::num::NonZeroUsize::new(1),
                 pipeline_cache: None,
             },

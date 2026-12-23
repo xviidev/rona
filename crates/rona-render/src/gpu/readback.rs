@@ -85,6 +85,7 @@ impl GpuEngine {
         width: u32,
         height: u32,
         base_color: [f64; 4],
+        aa_config: vello::AaConfig,
     ) -> Result<(), String> {
         let w = width.max(1);
         let h = height.max(1);
@@ -111,7 +112,7 @@ impl GpuEngine {
                     base_color: color,
                     width: w,
                     height: h,
-                    antialiasing_method: vello::AaConfig::Area,
+                    antialiasing_method: aa_config,
                 },
             )
             .map_err(|e| format!("Vello texture view render error: {e:?}"))

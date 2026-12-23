@@ -163,10 +163,16 @@ export interface OverlayShapeBuilder {
   is_erase_mode: boolean;
 }
 
+export interface OverlayOutline {
+  node_id: string;
+  paths?: OverlayPathGuide[];
+  bounds: OverlayBox;
+}
+
 export interface OverlayFrame {
   scene_rect: Rect2D;
-  hover_box?: OverlayBox | null;
-  member_boxes: OverlayBox[];
+  hover_outline?: OverlayOutline | null;
+  member_outlines: OverlayOutline[];
   selection_box?: OverlayBox | null;
   handles: GizmoHandle[];
   guides: GuideLine[];
@@ -484,8 +490,8 @@ export interface InteractionConfig {
 
 export interface GizmoConfig {
   show_selection_box?: boolean;
-  show_hover_box?: boolean;
-  show_member_boxes?: boolean;
+  show_hover_outline?: boolean;
+  show_member_outlines?: boolean;
   show_corner_handles: boolean;
   show_edge_handles: boolean;
   show_rotate_handle: boolean;

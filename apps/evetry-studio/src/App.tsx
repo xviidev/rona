@@ -76,8 +76,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   angle_magnet_deg: 3.5,
   gizmo: {
     show_selection_box: true,
-    show_hover_box: true,
-    show_member_boxes: true,
+    show_hover_outline: true,
+    show_member_outlines: true,
     show_corner_handles: true,
     show_edge_handles: true,
     show_rotate_handle: true,
