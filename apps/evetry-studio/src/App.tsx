@@ -733,7 +733,7 @@ export default function App() {
     const step = (now: number) => {
       if (cancelled) return;
       if (!tickInFlight) {
-        const dt = Math.min(0.1, Math.max(0.001, (now - lastSent) / 1000));
+        const dt = Math.min(0.5, Math.max(0.001, (now - lastSent) / 1000));
         lastSent = now;
         tickInFlight = true;
         void handleInput({ type: "tick", dt_secs: dt }).finally(() => {

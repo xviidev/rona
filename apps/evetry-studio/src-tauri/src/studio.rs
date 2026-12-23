@@ -112,9 +112,27 @@ impl StudioController {
     }
 
     pub fn handle_input(&mut self, input: ViewportInput) -> Value {
+        let is_tick = matches!(input, ViewportInput::Tick { .. });
+        let is_non_audio_ui = matches!(
+            input,
+            ViewportInput::PointerMove { .. }
+                | ViewportInput::ZoomAt { .. }
+                | ViewportInput::SetZoom { .. }
+                | ViewportInput::Pan { .. }
+                | ViewportInput::Resize { .. }
+                | ViewportInput::FitScene { .. }
+                | ViewportInput::ZoomToSelection { .. }
+                | ViewportInput::SetPreviewQuality { .. }
+        );
+        let was_playing = self.core.session.clock.is_playing;
         let (events, is_explicit_seek) = self.core.handle_input(input);
-        self.media.set_playing(self.core.session.clock.is_playing);
-        self.sync_audio(is_explicit_seek);
+        let now_playing = self.core.session.clock.is_playing;
+        self.media.set_playing(now_playing);
+        if is_tick && was_playing == now_playing {
+            self.sync_audio_time(false);
+        } else if !is_non_audio_ui || was_playing != now_playing {
+            self.sync_audio(is_explicit_seek);
+        }
         json!({
             "events": events,
             "state": self.snapshot(),
@@ -502,6 +520,12 @@ impl StudioController {
         self.audio_engine.sync(is_playing, time, explicit_seek, clips);
     }
 
+    pub fn sync_audio_time(&mut self, explicit_seek: bool) {
+        let is_playing = self.core.session.clock.is_playing;
+        let time = self.core.session.clock.time;
+        self.audio_engine.sync_time(is_playing, time, explicit_seek);
+    }
+
 
     /// Merender frame GPU aktif dan membungkusnya dalam paket biner mentah tanpa copy ulang buffer:
     /// `[rgba8_bytes..., width_u32_le, height_u32_le]`.
@@ -795,7 +819,7 @@ impl StudioController {
     /// Mengumpulkan seluruh klip audio aktif dari `Scene` untuk playback maupun export WAV.
     pub fn build_audio_clips(&self) -> Vec<AudioTrackClip> {
         let mut clips = Vec::new();
-        collect_audio_clips(&self.core.session.scene.root, &self.media, &mut clips);
+        collect_audio_clips(&self.core.session.scene.root, 0.0, &self.media, &mut clips);
         clips
     }
 
@@ -868,10 +892,16 @@ impl StudioController {
 
 }
 
-fn collect_audio_clips(node: &Node, media: &StudioMediaStore, out: &mut Vec<AudioTrackClip>) {
+fn collect_audio_clips(
+    node: &Node,
+    parent_start_sec: f64,
+    media: &StudioMediaStore,
+    out: &mut Vec<AudioTrackClip>,
+) {
     if !node.visible || node.audio.muted {
         return;
     }
+    let abs_start = parent_start_sec + node.timing.start;
     let media_info = match &node.content {
         Content::Audio {
             asset_id: Some(aid),
@@ -879,17 +909,18 @@ fn collect_audio_clips(node: &Node, media: &StudioMediaStore, out: &mut Vec<Audi
             speed,
             loop_media,
             ..
-        }
-        | Content::Video {
+        } => Some((*aid, *in_point, *speed, false, *loop_media)),
+        Content::Video {
             asset_id: Some(aid),
             in_point,
             speed,
+            reversed,
             loop_media,
             ..
-        } => Some((*aid, *in_point, *speed, *loop_media)),
+        } => Some((*aid, *in_point, *speed, *reversed, *loop_media)),
         _ => None,
     };
-    if let Some((aid, in_point, speed, loop_media)) = media_info {
+    if let Some((aid, in_point, speed, reversed, loop_media)) = media_info {
         let vol = node.audio.volume.clamp(0.0, 2.0);
         if vol > 0.0001 {
             if let Some(buf) = media.audio_buffers.get(&aid) {
@@ -901,11 +932,11 @@ fn collect_audio_clips(node: &Node, media: &StudioMediaStore, out: &mut Vec<Audi
                 out.push(AudioTrackClip {
                     id: node.id,
                     buffer: Arc::clone(buf),
-                    start_sec: node.timing.start,
+                    start_sec: abs_start,
                     duration_sec: dur,
                     in_point_sec: in_point,
                     speed: (speed as f64).max(0.01),
-                    reversed: false,
+                    reversed,
                     volume: vol,
                     pan: node.audio.pan.clamp(-1.0, 1.0),
                     muted: false,
@@ -920,7 +951,7 @@ fn collect_audio_clips(node: &Node, media: &StudioMediaStore, out: &mut Vec<Audi
         }
     }
     for child in &node.children {
-        collect_audio_clips(child, media, out);
+        collect_audio_clips(child, abs_start, media, out);
     }
 }
 

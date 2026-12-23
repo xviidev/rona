@@ -108,6 +108,10 @@ impl RealtimeAudioOutput {
                     move |data: &mut [T], _| {
                         if flush_requested.swap(false, Ordering::AcqRel) {
                             while consumer.try_pop().is_some() {}
+                            for s in data.iter_mut() {
+                                *s = T::from_sample(0.0_f32);
+                            }
+                            return;
                         }
                         let playing = clock.is_playing();
                         let frames = data.len() / channels;
@@ -217,9 +221,23 @@ impl RealtimeAudioOutput {
         self.flush_requested.store(true, Ordering::Release);
     }
 
+    /// Returns `true` while a flush request is still waiting for the audio callback to drain.
+    pub fn is_flush_pending(&self) -> bool {
+        self.flush_requested.load(Ordering::Acquire)
+    }
+
+    /// Resets stateful per-clip DSP filter histories (call on seek/flush).
+    pub fn reset_dsp_states(&mut self) {
+        self.mixer.reset_dsp_states();
+    }
+
     /// Mixes and pushes stereo samples into the lock-free ring buffer up to available capacity.
     /// Returns the number of stereo frames pushed.
+    /// Returns `0` while a flush is pending so new samples never interleave with stale buffered audio.
     pub fn pump_from_clips(&mut self, clips: &[AudioTrackClip], timeline_cursor_sec: f64) -> usize {
+        if self.flush_requested.load(Ordering::Acquire) {
+            return 0;
+        }
         let free_samples = self.producer.vacant_len() & !1;
         if free_samples < 256 {
             return 0;

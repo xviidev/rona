@@ -42,6 +42,122 @@ pub enum BooleanOp {
 /// Mengembalikan `Vec<VectorNetwork>`:
 /// - Untuk `Unite`, `Subtract`, `Intersect`, `Exclude`: 0 atau 1 `VectorNetwork` gabungan.
 /// - Untuk `Divide`: 1 `VectorNetwork` per potongan face tertutup (termasuk bentuk berlubang).
+
+/// Mengonversi [`vello::kurbo::BezPath`] secara eksak menjadi [`VectorNetwork`]
+/// (mempertahankan segmen garis & kurva Bézier kubik, serta menaikkan kurva kuadratik ke kubik).
+pub fn bezpath_to_vector_network(path: &vello::kurbo::BezPath) -> VectorNetwork {
+    use vello::kurbo::PathEl;
+
+    let mut net = VectorNetwork::new();
+    let mut subpath_start: Option<(usize, Vec2)> = None;
+    let mut cur: Option<(usize, Vec2)> = None;
+
+    for el in path.elements() {
+        match *el {
+            PathEl::MoveTo(p) => {
+                let pt = Vec2::new(p.x as f32, p.y as f32);
+                let idx = net.add_vertex(pt.x, pt.y, 0.0);
+                subpath_start = Some((idx, pt));
+                cur = Some((idx, pt));
+            }
+            PathEl::LineTo(p) => {
+                let pt = Vec2::new(p.x as f32, p.y as f32);
+                let Some((from_idx, _)) = cur else {
+                    let idx = net.add_vertex(pt.x, pt.y, 0.0);
+                    subpath_start = Some((idx, pt));
+                    cur = Some((idx, pt));
+                    continue;
+                };
+                let to_idx = net.add_vertex(pt.x, pt.y, 0.0);
+                net.add_segment(from_idx, to_idx, Vec2::ZERO, Vec2::ZERO);
+                cur = Some((to_idx, pt));
+            }
+            PathEl::QuadTo(q1, p2) => {
+                let p2v = Vec2::new(p2.x as f32, p2.y as f32);
+                let Some((from_idx, p0v)) = cur else {
+                    let idx = net.add_vertex(p2v.x, p2v.y, 0.0);
+                    subpath_start = Some((idx, p2v));
+                    cur = Some((idx, p2v));
+                    continue;
+                };
+                let q1v = Vec2::new(q1.x as f32, q1.y as f32);
+                let c1 = Vec2::new(
+                    p0v.x + (2.0 / 3.0) * (q1v.x - p0v.x),
+                    p0v.y + (2.0 / 3.0) * (q1v.y - p0v.y),
+                );
+                let c2 = Vec2::new(
+                    p2v.x + (2.0 / 3.0) * (q1v.x - p2v.x),
+                    p2v.y + (2.0 / 3.0) * (q1v.y - p2v.y),
+                );
+                let to_idx = net.add_vertex(p2v.x, p2v.y, 0.0);
+                net.add_segment(
+                    from_idx,
+                    to_idx,
+                    Vec2::new(c1.x - p0v.x, c1.y - p0v.y),
+                    Vec2::new(c2.x - p2v.x, c2.y - p2v.y),
+                );
+                cur = Some((to_idx, p2v));
+            }
+            PathEl::CurveTo(c1, c2, p3) => {
+                let p3v = Vec2::new(p3.x as f32, p3.y as f32);
+                let Some((from_idx, p0v)) = cur else {
+                    let idx = net.add_vertex(p3v.x, p3v.y, 0.0);
+                    subpath_start = Some((idx, p3v));
+                    cur = Some((idx, p3v));
+                    continue;
+                };
+                let to_idx = net.add_vertex(p3v.x, p3v.y, 0.0);
+                net.add_segment(
+                    from_idx,
+                    to_idx,
+                    Vec2::new(c1.x as f32 - p0v.x, c1.y as f32 - p0v.y),
+                    Vec2::new(c2.x as f32 - p3v.x, c2.y as f32 - p3v.y),
+                );
+                cur = Some((to_idx, p3v));
+            }
+            PathEl::ClosePath => {
+                if let (Some((from_idx, p0v)), Some((start_idx, start_pt))) = (cur, subpath_start) {
+                    if from_idx != start_idx {
+                        let dx = p0v.x - start_pt.x;
+                        let dy = p0v.y - start_pt.y;
+                        if dx * dx + dy * dy > 1e-4 {
+                            net.add_segment(from_idx, start_idx, Vec2::ZERO, Vec2::ZERO);
+                        } else if let Some(last_seg) = net.segments.last_mut() {
+                            if last_seg.end == from_idx {
+                                last_seg.end = start_idx;
+                            }
+                        }
+                    }
+                    cur = Some((start_idx, start_pt));
+                }
+            }
+        }
+    }
+    net
+}
+
+/// Mengekstrak geometri efektif `RenderItem` dalam koordinat world sebagai [`VectorNetwork`]
+/// melalui Single Source of Truth `rona_render::build_item_local_bezpath` (mencakup `Style.warp`,
+/// `corner_radius`, `corner_smoothing`, `polygon.corner_rounding`, dan fillet `VectorNetwork`).
+pub fn render_item_to_world_network(item: &rona_core::RenderItem) -> Option<VectorNetwork> {
+    let mut bez = rona_render::build_item_local_bezpath(item)?;
+    let wm = item.world_matrix;
+    bez.apply_affine(vello::kurbo::Affine::new([
+        wm[0] as f64,
+        wm[1] as f64,
+        wm[2] as f64,
+        wm[3] as f64,
+        wm[4] as f64,
+        wm[5] as f64,
+    ]));
+    let net = bezpath_to_vector_network(&bez);
+    if net.segments.is_empty() {
+        None
+    } else {
+        Some(net)
+    }
+}
+
 pub fn run_boolean(operands: &[VectorNetwork], op: BooleanOp) -> Vec<VectorNetwork> {
     if operands.is_empty() {
         return Vec::new();
@@ -1270,4 +1386,36 @@ mod tests {
             "Subtract on rounded rect must preserve all 4 rounded corner Bézier arcs (got {curved_count})"
         );
     }
+
+    #[test]
+    fn warped_render_item_to_world_network_preserves_warp_curves() {
+        use rona_core::{
+            evaluate_scene, Content, Frame, Node, Scene, ShapeGeometry, Style, WarpMesh,
+        };
+
+        let mut scene = Scene::new("Test", 1080, 1080, 30);
+        let mut rect = Node::new("WarpedRect", Content::Shape(ShapeGeometry::Rect));
+        rect.frame = Frame::rect(100.0, 100.0, 200.0, 120.0);
+        let mut style = Style::default();
+        let mut mesh = WarpMesh::identity(3, 3);
+        // Lengkungkan titik tengah baris atas & bawah ke atas membentuk busur
+        mesh.points[1].y -= 0.35;
+        mesh.points[7].y -= 0.25;
+        style.warp = Some(mesh);
+        rect.style = style;
+        let rect_id = rect.id;
+        scene.root.children.push(rect);
+
+        let plan = evaluate_scene(&scene, 0.0, &rona_core::EvalContext::default());
+        let item = plan.items.iter().find(|it| it.node_id == rect_id).unwrap();
+        let net = render_item_to_world_network(item).expect("warped rect must produce network");
+        let bb = net.tight_bounding_box().expect("warped rect bbox");
+        assert!(
+            net.segments.len() > 4 && bb[1] < 95.0,
+            "Warped rect network must reflect subdivided deformed warp geometry (segs={}, min_y={})",
+            net.segments.len(),
+            bb[1]
+        );
+    }
 }
+

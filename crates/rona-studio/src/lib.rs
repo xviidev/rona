@@ -2836,56 +2836,12 @@ impl StudioCore {
             let Some(node) = self.session.scene.root.children.iter().find(|n| n.id == nid) else {
                 continue;
             };
-            let Content::Shape(ref geom) = node.content else {
+            if !matches!(node.content, Content::Shape(_)) {
+                continue;
+            }
+            let Some(net) = rona_viewport::boolean::render_item_to_world_network(item) else {
                 continue;
             };
-
-            let lbw = item.local_bounds.width().max(1.0);
-            let lbh = item.local_bounds.height().max(1.0);
-            let (mut net, view_box) = match geom {
-                ShapeGeometry::Path { d, view_box, network, .. } => {
-                    let net = network
-                        .clone()
-                        .unwrap_or_else(|| rona_core::vector_network::VectorNetwork::from_svg_path(&d.fallback()));
-                    let vb = (*view_box).or_else(|| net.bounding_box());
-                    (net, vb)
-                }
-                other => {
-                    let mut net = rona_core::vector_network::VectorNetwork::from_shape_geometry(
-                        other,
-                        lbw,
-                        lbh,
-                        node.style.corners.radius[0],
-                    );
-                    if matches!(other, ShapeGeometry::Rect) && net.vertices.len() == 4 {
-                        for i in 0..4 {
-                            net.vertices[i].corner_radius = node.style.corners.radius[i].max(0.0);
-                        }
-                    }
-                    (net, Some([0.0, 0.0, lbw, lbh]))
-                }
-            };
-
-            // Gabungkan normalisasi view_box -> local_bounds -> world_matrix
-            let (sx, sy, ox, oy) = if let Some([vx, vy, vw, vh]) = view_box {
-                if vw > 1e-3 && vh > 1e-3 {
-                    (lbw / vw, lbh / vh, -vx, -vy)
-                } else {
-                    (1.0, 1.0, 0.0, 0.0)
-                }
-            } else {
-                (1.0, 1.0, 0.0, 0.0)
-            };
-            let wm = item.world_matrix;
-            let world_m = [
-                wm[0] * sx,
-                wm[1] * sx,
-                wm[2] * sy,
-                wm[3] * sy,
-                wm[0] * (ox * sx) + wm[2] * (oy * sy) + wm[4],
-                wm[1] * (ox * sx) + wm[3] * (oy * sy) + wm[5],
-            ];
-            net.transform_affine(world_m);
 
             if base_style.is_none() {
                 base_style = Some(node.style.clone());
@@ -2961,7 +2917,11 @@ impl StudioCore {
             );
             node.frame = Frame::rect(min_x, min_y, w, h);
             node.frame.z = base_z;
-            node.style = style_template.clone();
+            let mut baked_style = style_template.clone();
+            // Warp & corner radius sudah terpanggang ke geometri hasil Boolean agar tidak diterapkan dua kali.
+            baked_style.warp = None;
+            baked_style.corners = rona_core::CornerSpec::ZERO;
+            node.style = baked_style;
             node.role = base_role.clone();
             node.timing.start = base_start;
             node.timing.duration = base_duration;
