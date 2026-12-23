@@ -41,9 +41,9 @@ pub use crate::style::{
 pub use crate::validate::{ValidationCode, ValidationIssue, ValidationSeverity};
 pub use crate::{AssetKind, RonaError, SharedAsset};
 
-pub use crate::effect_package::{
+pub use crate::catalog::{
     load_packages_from_dir, load_packages_from_files, AnimationPhase, AnimationPresetDescriptor,
-    AudioDspNodeSpec, BrandDescriptor, EffectCatalog, EffectDescriptor, EffectDomain,
+    AudioDspNodeSpec, BrandDescriptor, EffectCatalog, PackageCatalog, EffectDescriptor, EffectDomain,
     ElementDescriptor, FontPackageDescriptor, FontPackageFile, PackageLoadReport,
     PaletteDescriptor, ParamSchema, PassInput, PassSampler, PassTargetFormat, ShaderPassSpec,
     ShapeDescriptor, SubtitlePresetDescriptor, TemplateDescriptor, TextPresetDescriptor,

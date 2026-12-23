@@ -22,11 +22,28 @@ import { TransitionPanel } from "@/features/inspector/TransitionPanel";
 import { GpuPackagePreview } from "@/components/ui/gpu-package-preview";
 import { PreviewGridCard } from "@/components/ui/preview-card";
 import { CodeScriptEditor } from "@/components/CodeScriptEditor";
-import { TextEditorSection } from "@/components/TextEditorSection";
+import { InspectorRail } from "@/features/inspector/InspectorRail";
+import { TextInspectorPane } from "@/features/inspector/TextInspectorPane";
+import {
+  firstEnabledTab,
+  getAutoFocusTarget,
+  getPanelDef,
+  getTabAvailability,
+  type InspectorContext,
+  type InspectorRailPanelId,
+} from "@/features/inspector/inspector-schema";
+import {
+  ColorPill,
+  InspectorRow,
+  SectionResetButton,
+  SegmentedControl,
+  SliderWithBadge,
+  UnitNumberInput,
+} from "@/components/ui/inspector-controls";
 import { EASING_PRESETS } from "@/components/TimelineDock";
 import { Button, PillToggle, SubtleButton } from "@/components/ui/button";
 import { RonaCheckbox } from "@/components/ui/checkbox";
-import { ColorPickerRow, ColorSwatchPicker } from "@/components/ui/color-picker";
+import { ColorPickerRow } from "@/components/ui/color-picker";
 import {
   CompactNumberRow,
   DragNumberInput,
@@ -44,19 +61,10 @@ import {
 } from "@/components/ui/panel";
 import { RonaSelect, SelectRow } from "@/components/ui/select";
 import { RonaSlider, StackedSliderRow } from "@/components/ui/slider";
-import { SwitchRow } from "@/components/ui/switch";
+import { RonaSwitch, SwitchRow } from "@/components/ui/switch";
 import { findLayerWithAbsStart, type LayerSummary, type StudioState } from "@/lib/rona-types";
 
 export type StudioMode = "reel" | "forma";
-
-type InspectorTabId =
-  | "teks"
-  | "desain"
-  | "bentuk"
-  | "efek"
-  | "suara"
-  | "animasi"
-  | "properti";
 
 interface InspectorPanelProps {
   mode: StudioMode;
@@ -151,82 +159,6 @@ const DOM_SCRIPT_SNIPPETS = [
     code: "// Iterasi anak node seperti DOM\nfor (const child of node.children) {\n  child.style.opacity = 0.85;\n}",
   },
 ];
-
-function panelTitleForSelection(mode: StudioMode, layer: LayerSummary | undefined): string {
-  if (!layer) return mode === "forma" ? "Halaman" : "Dokumen";
-  if (layer.child_count > 0 || layer.kind === "group") return "Grup";
-  if (layer.effect_id) return "Efek";
-  if (layer.kind === "text" || layer.text != null) return "Teks";
-  if (layer.kind === "image") return mode === "forma" ? "Gambar" : "Foto";
-  if (layer.kind === "video") return "Video";
-  if (layer.kind === "audio") return "Audio";
-  if (layer.kind === "shape") return "Bentuk";
-  if (layer.kind === "composition") return "Komposisi";
-  return "Objek";
-}
-
-function buildVisibleTabs(mode: StudioMode, layer: LayerSummary): { id: InspectorTabId; label: string }[] {
-  const isText = layer.kind === "text" || layer.text != null;
-  const isAudio = layer.kind === "audio";
-  const isVideo = layer.kind === "video";
-  const isEffect = Boolean(layer.effect_id);
-
-  if (mode === "forma") {
-    if (isText) {
-      return [
-        { id: "teks", label: "Teks" },
-        { id: "desain", label: "Dasar" },
-        { id: "properti", label: "Properti" },
-      ];
-    }
-    return [
-      { id: "desain", label: "Dasar" },
-      { id: "efek", label: "Efek" },
-      { id: "properti", label: "Properti" },
-    ];
-  }
-
-  if (isAudio) {
-    return [
-      { id: "suara", label: "Suara" },
-      { id: "properti", label: "Properti" },
-    ];
-  }
-
-  if (isEffect) {
-    return [
-      { id: "efek", label: "Efek" },
-      { id: "properti", label: "Properti" },
-    ];
-  }
-
-  if (isText) {
-    return [
-      { id: "teks", label: "Teks" },
-      { id: "desain", label: "Dasar" },
-      { id: "bentuk", label: "Bentuk" },
-      { id: "animasi", label: "Animasi" },
-      { id: "properti", label: "Properti" },
-    ];
-  }
-
-  const tabs: { id: InspectorTabId; label: string }[] = [
-    { id: "desain", label: "Dasar" },
-    { id: "efek", label: "Efek" },
-  ];
-  if (isVideo) tabs.push({ id: "suara", label: "Suara" });
-  tabs.push({ id: "animasi", label: "Animasi" });
-  tabs.push({ id: "properti", label: "Properti" });
-  return tabs;
-}
-
-function defaultTabFor(mode: StudioMode, layer: LayerSummary, curveMode: boolean): InspectorTabId {
-  if (mode === "reel" && curveMode) return "animasi";
-  if (layer.effect_id) return "efek";
-  if (layer.kind === "audio") return "suara";
-  if (layer.kind === "text" || layer.text != null) return "teks";
-  return "desain";
-}
 
 function KeyframeNumberRow({
   label,
@@ -364,7 +296,10 @@ export function InspectorPanel({
 
   const [draft, setDraft] = useState<Record<string, unknown>>({});
   const draftSeqRef = useRef(0);
-  const [activeTab, setActiveTab] = useState<InspectorTabId>("desain");
+  const [activePanel, setActivePanel] = useState<InspectorRailPanelId>("transform");
+  const [activeTab, setActiveTab] = useState<string>("geometry");
+  const [drawerOpen, setDrawerOpen] = useState<boolean>(true);
+  const lastLayerIdRef = useRef<string | undefined>(undefined);
   const [pathRadius, setPathRadius] = useState(180);
   const [pathAmp, setPathAmp] = useState(44);
   const [warpPreset, setWarpPreset] = useState<string>("none");
@@ -394,27 +329,31 @@ export function InspectorPanel({
       }
     : undefined;
 
-  const visibleTabs = useMemo(
-    () => (layer ? buildVisibleTabs(mode, layer) : []),
-    [mode, layer?.id, layer?.kind, layer?.text != null, layer?.effect_id]
+  const inspectorCtx: InspectorContext = useMemo(
+    () => ({
+      mode,
+      curveMode: Boolean(curveMode || transitionCurveOpen),
+      hasTransitionBoundary: Boolean(transitionBoundary),
+    }),
+    [mode, curveMode, transitionCurveOpen, transitionBoundary]
   );
 
-  useEffect(() => {
-    if (!layer) return;
-    if (curveMode && mode === "reel") {
-      setActiveTab("animasi");
-      return;
-    }
-    const valid = visibleTabs.some((t) => t.id === activeTab);
-    if (!valid) {
-      setActiveTab(defaultTabFor(mode, layer, curveMode));
-    }
-  }, [layer?.id, mode, curveMode, visibleTabs]);
+  const activePanelDef = useMemo(() => getPanelDef(activePanel), [activePanel]);
 
   useEffect(() => {
-    if (!layer) return;
-    setActiveTab(defaultTabFor(mode, layer, curveMode));
-  }, [layer?.id]);
+    const nodeChanged = lastLayerIdRef.current !== layer?.id;
+    lastLayerIdRef.current = layer?.id;
+    const target = getAutoFocusTarget(layer, activePanel, activeTab, inspectorCtx, nodeChanged);
+    if (target.panel !== activePanel) {
+      setActivePanel(target.panel);
+    }
+    if (target.tab !== activeTab) {
+      setActiveTab(target.tab);
+    }
+    if (curveMode || transitionBoundary) {
+      setDrawerOpen(true);
+    }
+  }, [layer?.id, layer?.kind, layer?.effect_id, layer?.text != null, mode, curveMode, transitionCurveOpen, Boolean(transitionBoundary)]);
 
   const patchNode = (nodeId: string, patch: Record<string, unknown>) => {
     const seq = ++draftSeqRef.current;
@@ -726,98 +665,38 @@ export function InspectorPanel({
       ? layer
       : playheadTransitionLayer;
 
-  // Dedicated Curve Panel (100% egui parity: Kurva Keyframe / Kurva Transisi)
-  if (curveLayer && (curveMode || (curveLayer.kind === "transition" && transitionCurveOpen))) {
-    const isTransitionCurve = curveLayer.kind === "transition";
-    const localT = Math.max(0, (state?.clock.time ?? 0) - absStart);
-    const kfs = curveLayer.keyframes ?? [];
-    const activeKf =
-      kfs.find((k) => Math.abs(k.time - localT) <= 0.05) ??
-      [...kfs].reverse().find((k) => k.time <= localT) ??
-      kfs[0];
-    const currentEasing = isTransitionCurve
-      ? curveLayer.transition_easing || "ease_in_out"
-      : activeKf?.easing || "ease_in_out";
-    const currentPoints = isTransitionCurve
-      ? curveLayer.transition_easing_points ?? null
-      : activeKf?.points ?? null;
-    return (
-      <Panel
-        side="right"
-        title={isTransitionCurve ? "Kurva Transisi" : "Kurva Keyframe"}
-        width={300}
-        headerRight={
-          <Button
-            size="sm"
-            variant="primary"
-            onPress={() => {
-              setTransitionCurveOpen(false);
-              onExitCurveMode?.();
-            }}
-          >
-            Selesai
-          </Button>
-        }
-      >
-        <CurvePanel
-          subtitle={
-            isTransitionCurve
-              ? `${curveLayer.name} · ${curveLayer.transition_id || "base:crossfade"}`
-              : activeKf
-                ? `${curveLayer.name} · t = ${activeKf.time.toFixed(2)} dtk`
-                : `${curveLayer.name} · tambahkan keyframe untuk menerapkan kurva`
-          }
-          currentEasing={currentEasing}
-          currentPoints={currentPoints}
-          onSelectEasing={(ease) => {
-            if (isTransitionCurve) {
-              patchNode(curveLayer.id, { transition_easing: ease });
-            } else if (activeKf && onSetKeyframeEasing) {
-              onSetKeyframeEasing(curveLayer.id, activeKf.time, ease);
-            }
-          }}
-        />
-      </Panel>
-    );
-  }
+  const trLayer = layer && layer.kind === "transition" ? layer : null;
+  const activeKfForCurve = (curveLayer ?? layer)
+    ? (() => {
+        const target = curveLayer ?? layer;
+        if (!target) return undefined;
+        const localT = Math.max(0, (state?.clock.time ?? 0) - absStart);
+        const list = target.keyframes ?? [];
+        return (
+          list.find((k) => Math.abs(k.time - localT) <= 0.05) ??
+          [...list].reverse().find((k) => k.time <= localT) ??
+          list[0]
+        );
+      })()
+    : undefined;
 
-  // Dedicated Transition Panel (100% egui parity: aktif saat klip transisi terpilih ATAU tombol batas transisi diklik)
-  if ((layer && layer.kind === "transition") || transitionBoundary) {
-    const trLayer = layer && layer.kind === "transition" ? layer : null;
-    return (
-      <Panel
-        side="right"
-        title="Transisi"
-        width={300}
-        headerRight={
-          <span className="truncate rounded-[4px] border border-[#202026] bg-[#18181c] px-1.5 py-0.5 text-[10px] font-normal text-[#8a8a93]">
-            {trLayer
-              ? trLayer.transition_id?.replace("base:", "").replace("vendor:", "") || "crossfade"
-              : "Tidak Ada"}
-          </span>
-        }
-      >
-        <TransitionPanel
-          layer={trLayer}
-          transitions={state?.transitions ?? []}
-          onUpdate={(patch) => {
-            if (trLayer) patchNode(trLayer.id, patch);
-          }}
-          onApplyPreset={(presetId) => onApplyBoundaryTransition?.(presetId)}
-          onRemove={() => {
-            if (trLayer) onRemoveNodeById?.(trLayer.id);
-            onCloseTransitionBoundary?.();
-          }}
-          onOpenCurve={() => setTransitionCurveOpen(true)}
-        />
-      </Panel>
-    );
-  }
+  const handleSelectRailPanel = (panelId: InspectorRailPanelId) => {
+    if (drawerOpen && activePanel === panelId) {
+      setDrawerOpen(false);
+      return;
+    }
+    setDrawerOpen(true);
+    setActivePanel(panelId);
+    const keepCurrent = getTabAvailability(panelId, activeTab, layer, inspectorCtx).enabled;
+    setActiveTab(keepCurrent ? activeTab : firstEnabledTab(panelId, layer, inspectorCtx));
+  };
 
   return (
-    <Panel
-      side="right"
-      title={panelTitleForSelection(mode, layer)}
+    <div className="flex h-full shrink-0">
+      {drawerOpen && (
+        <Panel
+          side="right"
+          title={activePanelDef.title}
       width={300}
       headerRight={
         <div className="flex items-center gap-1">
@@ -848,7 +727,34 @@ export function InspectorPanel({
       }
     >
       {!layer ? (
-        <PanelContent>
+        <div className="flex min-h-0 flex-1 flex-col">
+          <PanelTabs>
+            {activePanelDef.tabs.map((tab) => {
+              const avail = getTabAvailability(activePanel, tab.id, undefined, inspectorCtx);
+              return (
+                <PanelTab
+                  key={`canvas-${activePanel}-${tab.id}`}
+                  label={tab.label}
+                  active={activeTab === tab.id && avail.enabled}
+                  disabled={!avail.enabled}
+                  onClick={() => setActiveTab(tab.id)}
+                />
+              );
+            })}
+          </PanelTabs>
+          <PanelContent>
+            {activePanel === "color" && activeTab === "fill" && state && onUpdateScene && (
+              <PanelSection title="Latar Belakang Kanvas" defaultOpen>
+                <div className="space-y-3 py-1">
+                  <InspectorRow label="Warna Kanvas">
+                    <ColorPill
+                      value={state.scene.bg_hex || "#0C0C0F"}
+                      onChange={(hex) => onUpdateScene({ bg_hex: hex })}
+                    />
+                  </InspectorRow>
+                </div>
+              </PanelSection>
+            )}
           <PanelEmptyState
             title={selectedIds.length > 1 ? `${selectedIds.length} layer terpilih` : "Belum ada pilihan"}
             subtitle={
@@ -954,30 +860,106 @@ export function InspectorPanel({
               </PanelSection>
             </div>
           )}
-        </PanelContent>
+          </PanelContent>
+        </div>
       ) : (
         <div className="flex min-h-0 flex-1 flex-col">
-          {/* Tab Strip 1 baris ala egui panel_tabs() */}
+          {/* Fixed Tab Strip 1 baris: tab non-aktif tetap di posisinya (disabled) */}
           <PanelTabs>
-            {visibleTabs.map((tab) => (
-              <PanelTab
-                key={tab.id}
-                label={tab.label}
-                active={activeTab === tab.id}
-                onClick={() => setActiveTab(tab.id)}
-              />
-            ))}
+            {activePanelDef.tabs.map((tab) => {
+              const avail = getTabAvailability(activePanel, tab.id, layer, inspectorCtx);
+              return (
+                <PanelTab
+                  key={`${activePanel}-${tab.id}`}
+                  label={tab.label}
+                  active={activeTab === tab.id && avail.enabled}
+                  disabled={!avail.enabled}
+                  onClick={() => setActiveTab(tab.id)}
+                />
+              );
+            })}
           </PanelTabs>
 
           {/* Scrollable Tab Body dengan PanelSection flat collapsible */}
           <PanelContent innerClassName="space-y-0 px-[12px] pt-[2px] pb-4">
-            {/* ==================== TAB: TEKS ==================== */}
-            {activeTab === "teks" && (
-              <TextEditorSection layer={layer} onPatch={patchNode} />
+            {/* ==================== PANEL: TEKS ==================== */}
+            {activePanel === "text" && (
+              <TextInspectorPane
+                activeTab={activeTab}
+                layer={layer}
+                subtitlePresets={state?.subtitle_presets}
+                onPatch={patchNode}
+              />
             )}
 
-            {/* ==================== TAB: BENTUK (TEXT ON PATH + WARP + MASK) ==================== */}
-            {activeTab === "bentuk" && (
+            {/* ==================== PANEL: BENTUK — GEOMETRI & SUDUT ==================== */}
+            {activePanel === "shape" && activeTab === "geometry" && (
+              <PanelSection title="Geometri Bentuk" defaultOpen>
+                <div className="space-y-2 py-1 text-[11.5px]">
+                  <InspectorRow label="Tipe Bentuk">
+                    <span className="rounded-[5px] border border-[#24242c] bg-[#16161b] px-2 py-0.5 font-mono text-[11px] text-[#fafafa]">
+                      {layer.kind}
+                    </span>
+                  </InspectorRow>
+                  <InspectorRow label="Lebar">
+                    <UnitNumberInput
+                      value={Math.round(layer.w)}
+                      unit="px"
+                      min={1}
+                      max={8192}
+                      onChange={(v) => patchNode(layer.id, { w: v })}
+                    />
+                  </InspectorRow>
+                  <InspectorRow label="Tinggi">
+                    <UnitNumberInput
+                      value={Math.round(layer.h)}
+                      unit="px"
+                      min={1}
+                      max={8192}
+                      onChange={(v) => patchNode(layer.id, { h: v })}
+                    />
+                  </InspectorRow>
+                </div>
+              </PanelSection>
+            )}
+
+            {activePanel === "shape" && activeTab === "corners" && (
+              <PanelSection
+                title="Sudut (Corner Radius)"
+                defaultOpen
+                headerRight={
+                  <SectionResetButton
+                    disabled={(layer.corner_radius ?? 0) === 0}
+                    onClick={() => patchNode(layer.id, { corner_radius: 0, corner_smoothing: 0 })}
+                  />
+                }
+              >
+                <div className="space-y-3 py-1">
+                  <SliderWithBadge
+                    label="Radius Sudut"
+                    value={Math.round(layer.corner_radius ?? 0)}
+                    min={0}
+                    max={200}
+                    step={1}
+                    unit="px"
+                    onChange={(v) => patchNode(layer.id, { corner_radius: v })}
+                  />
+                  <SliderWithBadge
+                    label="Halus Sudut (Squircle)"
+                    value={Math.round((layer.corner_smoothing ?? 0) * 100)}
+                    min={0}
+                    max={100}
+                    step={1}
+                    unit="%"
+                    disabled={(layer.corner_radius ?? 0) <= 0}
+                    onChange={(pct) => patchNode(layer.id, { corner_smoothing: pct / 100 })}
+                  />
+                </div>
+              </PanelSection>
+            )}
+
+            {/* ==================== PANEL: BENTUK — TAB PATH (TEXT ON PATH) ==================== */}
+            {activePanel === "shape" && activeTab === "path" && (
               <div>
                 <PanelSection
                   title="Teks di Path"
@@ -1174,26 +1156,331 @@ export function InspectorPanel({
                   )}
                 </PanelSection>
 
-                {renderWarpSection(layer)}
-                {renderMaskSection(layer)}
               </div>
             )}
 
-            {/* ==================== TAB: DESAIN (TRANSFORM + GAYA + MEDIA + TIMING) ==================== */}
-            {activeTab === "desain" && (
-              <div>
-                {/* 1. Identitas */}
-                <PanelSection title="Identitas" defaultOpen>
-                  <LabeledRow label="Nama Layer">
-                    <div className="w-[156px]">
-                      <Input
-                        value={layer.name}
-                        onChange={(e) => patchNode(layer.id, { name: e.target.value })}
-                      />
+            {/* ==================== PANEL: MASK & WARP ==================== */}
+            {activePanel === "mask_warp" && activeTab === "crop" && (
+              <PanelSection title="Crop Media" defaultOpen>
+                <PanelEmptyState
+                  title="Crop tepi media"
+                  subtitle="Gunakan tab Masking untuk pemotongan bentuk bebas atau tab Warp untuk deformasi mesh."
+                />
+              </PanelSection>
+            )}
+            {activePanel === "mask_warp" && activeTab === "mask" && renderMaskSection(layer)}
+            {activePanel === "mask_warp" && activeTab === "warp" && renderWarpSection(layer)}
+
+            {/* ==================== PANEL: WARNA & GAYA ==================== */}
+            {activePanel === "color" && activeTab === "fill" && (
+              <PanelSection
+                title="Warna & Isi"
+                defaultOpen
+                headerRight={
+                  layer.fill_hex ? (
+                    <SectionResetButton
+                      onClick={() => patchNode(layer.id, { fill_kind: "solid", fill_hex: "#FFFFFF" })}
+                    />
+                  ) : undefined
+                }
+              >
+                <div className="space-y-3 py-1">
+                  <SelectRow
+                    label="Tipe Isi"
+                    value={layer.fill_kind ?? "solid"}
+                    options={[
+                      { value: "solid", label: "Solid" },
+                      { value: "linear", label: "Linear Gradient" },
+                      { value: "radial", label: "Radial Gradient" },
+                      { value: "conic", label: "Conic Gradient" },
+                    ]}
+                    onChange={(v) => patchNode(layer.id, { fill_kind: v })}
+                  />
+                  <InspectorRow label={layer.kind === "text" ? "Warna Teks" : (layer.fill_kind ?? "solid") === "solid" ? "Warna Isi" : "Warna 1"}>
+                    <ColorPill
+                      value={layer.fill_hex ?? "#FFFFFF"}
+                      onChange={(hex) => patchNode(layer.id, { fill_hex: hex })}
+                    />
+                  </InspectorRow>
+                  {(layer.fill_kind ?? "solid") !== "solid" && (
+                    <>
+                      <InspectorRow label="Warna 2">
+                        <ColorPill
+                          value={layer.fill_hex_2 ?? "#6366F1"}
+                          onChange={(hex) => patchNode(layer.id, { fill_hex_2: hex })}
+                        />
+                      </InspectorRow>
+                      {(layer.fill_kind === "linear" || layer.fill_kind === "conic") && (
+                        <SliderWithBadge
+                          label="Sudut Gradient"
+                          value={Math.round(layer.fill_angle ?? 45)}
+                          min={0}
+                          max={360}
+                          step={1}
+                          unit="°"
+                          onChange={(v) => patchNode(layer.id, { fill_angle: v })}
+                        />
+                      )}
+                    </>
+                  )}
+                  {(state?.palettes?.length ?? 0) > 0 && (
+                    <div className="space-y-1.5 border-t border-[#1f1f25] pt-2.5">
+                      <span className="text-[11px] text-[#8a8a93]">Palet Cepat</span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {(state?.palettes ?? []).flatMap((pal) =>
+                          pal.colors.slice(0, 6).map((hex, i) => (
+                            <button
+                              key={`${pal.id}-${i}`}
+                              type="button"
+                              title={`${pal.name} · ${hex}`}
+                              onClick={() => patchNode(layer.id, { fill_hex: hex })}
+                              className="h-5 w-5 cursor-pointer rounded-[4px] border border-white/15 transition-transform hover:scale-110"
+                              style={{ backgroundColor: hex }}
+                            />
+                          ))
+                        )}
+                      </div>
                     </div>
-                  </LabeledRow>
+                  )}
+                </div>
+              </PanelSection>
+            )}
+
+            {activePanel === "color" && activeTab === "stroke_shadow" && (
+              <div>
+                <PanelSection
+                  title="Garis Tepi (Stroke)"
+                  defaultOpen
+                  headerRight={
+                    <SectionResetButton
+                      disabled={(layer.stroke_width ?? 0) === 0}
+                      onClick={() => patchNode(layer.id, { stroke_width: 0 })}
+                    />
+                  }
+                >
+                  <div className="space-y-3 py-1">
+                    <InspectorRow label="Ketebalan">
+                      <UnitNumberInput
+                        value={Math.round(layer.stroke_width ?? 0)}
+                        unit="px"
+                        min={0}
+                        max={80}
+                        onChange={(v) => patchNode(layer.id, { stroke_width: v })}
+                      />
+                    </InspectorRow>
+                    <InspectorRow label="Warna Garis">
+                      <ColorPill
+                        value={layer.stroke_hex ?? "#FFFFFF"}
+                        disabled={(layer.stroke_width ?? 0) <= 0}
+                        onChange={(hex) => patchNode(layer.id, { stroke_hex: hex })}
+                      />
+                    </InspectorRow>
+                    <SegmentedControl
+                      value={(layer.stroke_align ?? (layer.kind === "text" ? "outside" : "center")) as "outside" | "center" | "inside"}
+                      disabled={(layer.stroke_width ?? 0) <= 0}
+                      options={[
+                        { value: "outside", label: "Luar" },
+                        { value: "center", label: "Tengah" },
+                        { value: "inside", label: "Dalam" },
+                      ]}
+                      onChange={(align) => patchNode(layer.id, { stroke_align: align })}
+                    />
+                  </div>
                 </PanelSection>
 
+                <PanelSection
+                  title="Bayangan (Shadow)"
+                  defaultOpen
+                  headerRight={
+                    <SectionResetButton
+                      disabled={!layer.shadow_enabled}
+                      onClick={() =>
+                        patchNode(layer.id, {
+                          shadow_enabled: false,
+                          shadow_blur: 12,
+                          shadow_offset_x: 0,
+                          shadow_offset_y: 4,
+                          shadow_hex: "#00000080",
+                        })
+                      }
+                    />
+                  }
+                >
+                  <div className="space-y-3 py-1">
+                    <InspectorRow label="Aktifkan Bayangan">
+                      <RonaSwitch
+                        checked={Boolean(layer.shadow_enabled)}
+                        onCheckedChange={(v) => patchNode(layer.id, { shadow_enabled: v })}
+                      />
+                    </InspectorRow>
+                    <InspectorRow label="Warna Bayangan">
+                      <ColorPill
+                        value={layer.shadow_hex ?? "#000000"}
+                        disabled={!layer.shadow_enabled}
+                        onChange={(hex) => patchNode(layer.id, { shadow_hex: hex })}
+                      />
+                    </InspectorRow>
+                    <SliderWithBadge
+                      label="Blur"
+                      value={Math.round(layer.shadow_blur ?? 16)}
+                      min={0}
+                      max={80}
+                      step={1}
+                      unit="px"
+                      disabled={!layer.shadow_enabled}
+                      onChange={(v) => patchNode(layer.id, { shadow_blur: v })}
+                    />
+                    <InspectorRow label="Offset X">
+                      <UnitNumberInput
+                        value={Math.round(layer.shadow_offset_x ?? 0)}
+                        unit="px"
+                        min={-200}
+                        max={200}
+                        disabled={!layer.shadow_enabled}
+                        onChange={(v) => patchNode(layer.id, { shadow_offset_x: v })}
+                      />
+                    </InspectorRow>
+                    <InspectorRow label="Offset Y">
+                      <UnitNumberInput
+                        value={Math.round(layer.shadow_offset_y ?? 4)}
+                        unit="px"
+                        min={-200}
+                        max={200}
+                        disabled={!layer.shadow_enabled}
+                        onChange={(v) => patchNode(layer.id, { shadow_offset_y: v })}
+                      />
+                    </InspectorRow>
+                  </div>
+                </PanelSection>
+              </div>
+            )}
+
+            {activePanel === "color" && activeTab === "blend" && (
+              <PanelSection
+                title="Campuran & Opasitas"
+                defaultOpen
+                headerRight={
+                  <SectionResetButton
+                    disabled={layer.opacity === 1 && (layer.blend_mode ?? "normal") === "normal"}
+                    onClick={() => patchNode(layer.id, { opacity: 1, blend_mode: "normal" })}
+                  />
+                }
+              >
+                <div className="space-y-3 py-1">
+                  <SliderWithBadge
+                    label="Opasitas"
+                    value={Math.round(layer.opacity * 100)}
+                    min={0}
+                    max={100}
+                    step={1}
+                    unit="%"
+                    onChange={(pct) => patchNode(layer.id, { opacity: pct / 100 })}
+                  />
+                  <SelectRow
+                    label="Blend Mode"
+                    value={layer.blend_mode ?? "normal"}
+                    options={BLEND_MODES}
+                    onChange={(v) => patchNode(layer.id, { blend_mode: v })}
+                  />
+                  <InspectorRow label="Clip Content">
+                    <RonaSwitch
+                      checked={Boolean(layer.clip_content)}
+                      onCheckedChange={(v) => patchNode(layer.id, { clip_content: v })}
+                    />
+                  </InspectorRow>
+                </div>
+              </PanelSection>
+            )}
+
+            {activePanel === "color" && activeTab === "adjust" && (
+              <PanelSection title="Koreksi Warna" defaultOpen>
+                <PanelEmptyState
+                  title="Koreksi Warna & LUT"
+                  subtitle="Tambahkan efek koreksi warna (Exposure, Contrast, Saturation, LUT) dari panel Efek → Tumpukan untuk mengatur grading secara non-destruktif."
+                />
+              </PanelSection>
+            )}
+
+            {/* ==================== PANEL: KURVA ==================== */}
+            {activePanel === "curve" && activeTab === "easing" && (
+              <div className="-mx-[12px]">
+                <CurvePanel
+                  subtitle={
+                    trLayer
+                      ? `${trLayer.name} · ${trLayer.transition_id || "base:crossfade"}`
+                      : activeKfForCurve
+                        ? `${(curveLayer ?? layer).name} · t = ${activeKfForCurve.time.toFixed(2)} dtk`
+                        : `${layer.name} · tambahkan keyframe untuk menerapkan kurva`
+                  }
+                  currentEasing={
+                    trLayer
+                      ? trLayer.transition_easing || "ease_in_out"
+                      : activeKfForCurve?.easing || "ease_in_out"
+                  }
+                  currentPoints={
+                    trLayer
+                      ? trLayer.transition_easing_points ?? null
+                      : activeKfForCurve?.points ?? null
+                  }
+                  onSelectEasing={(ease) => {
+                    const target = curveLayer ?? layer;
+                    if (trLayer) {
+                      patchNode(trLayer.id, { transition_easing: ease });
+                    } else if (activeKfForCurve && onSetKeyframeEasing) {
+                      onSetKeyframeEasing(target.id, activeKfForCurve.time, ease);
+                    }
+                  }}
+                />
+              </div>
+            )}
+
+            {activePanel === "curve" && activeTab === "speed" && (
+              <PanelSection
+                title="Kecepatan Klip"
+                defaultOpen
+                headerRight={
+                  <SectionResetButton
+                    disabled={(layer.media_speed ?? layer.video_speed ?? 1) === 1}
+                    onClick={() => patchNode(layer.id, { speed: 1 })}
+                  />
+                }
+              >
+                <div className="space-y-3 py-1">
+                  <SliderWithBadge
+                    label="Kecepatan"
+                    value={Number(((layer.media_speed ?? layer.video_speed ?? 1) * 100).toFixed(0))}
+                    min={10}
+                    max={400}
+                    step={5}
+                    unit="%"
+                    onChange={(pct) => patchNode(layer.id, { speed: Number((pct / 100).toFixed(2)) })}
+                  />
+                  {layer.kind === "video" && (
+                    <InspectorRow label="Putar Terbalik">
+                      <RonaSwitch
+                        checked={Boolean(layer.video_reversed)}
+                        onCheckedChange={(v) => patchNode(layer.id, { reversed: v })}
+                      />
+                    </InspectorRow>
+                  )}
+                </div>
+              </PanelSection>
+            )}
+
+            {activePanel === "curve" && activeTab === "loop" && (
+              <PanelSection title="Pengulangan Animasi" defaultOpen>
+                <PanelEmptyState
+                  title="Looping Track Keyframe"
+                  subtitle="Track keyframe aktif akan mengikuti pengaturan pengulangan dari preset Loop atau keyframe timeline."
+                />
+              </PanelSection>
+            )}
+
+            {/* ==================== PANEL: TRANSFORM ==================== */}
+            {activePanel === "transform" && (
+              <div>
+                {activeTab === "geometry" && (
+                  <div>
                 {/* 2. Transformasi + Per-Property Keyframe stepper < ◇ > (100% persis egui) */}
                 {layer.kind !== "audio" && (() => {
                   const localT = Math.max(0, (state?.clock.time ?? 0) - absStart);
@@ -1440,99 +1727,11 @@ export function InspectorPanel({
                   </PanelSection>
                 )}
 
-                {/* 3b. Kontrol Komposisi (Pre-Comp) */}
-                {layer.kind === "composition" && (
-                  <PanelSection title="Komposisi (Pre-Comp)" defaultOpen>
-                    {(layer.composition_input_defs ?? []).map((def) => {
-                      const kType = typeof def.kind === "string" ? def.kind : def.kind?.type ?? "text";
-                      const curVal =
-                        layer.composition_inputs && def.key in layer.composition_inputs
-                          ? layer.composition_inputs[def.key]
-                          : def.default_value;
-                      if (kType === "color") {
-                        return (
-                          <ColorPickerRow
-                            key={def.key}
-                            label={def.label || def.key}
-                            value={typeof curVal === "string" ? curVal : "#FFFFFF"}
-                            onChange={(hex) =>
-                              patchNode(layer.id, {
-                                composition_inputs: { [def.key]: hex },
-                              })
-                            }
-                          />
-                        );
-                      }
-                      if (kType === "boolean") {
-                        return (
-                          <SwitchRow
-                            key={def.key}
-                            label={def.label || def.key}
-                            checked={Boolean(curVal)}
-                            onCheckedChange={(v) =>
-                              patchNode(layer.id, {
-                                composition_inputs: { [def.key]: v },
-                              })
-                            }
-                          />
-                        );
-                      }
-                      if (kType === "number") {
-                        return (
-                          <CompactNumberRow
-                            key={def.key}
-                            label={def.label || def.key}
-                            value={typeof curVal === "number" ? curVal : 0}
-                            step={0.1}
-                            onChange={(v) =>
-                              patchNode(layer.id, {
-                                composition_inputs: { [def.key]: v },
-                              })
-                            }
-                          />
-                        );
-                      }
-                      return (
-                        <LabeledRow key={def.key} label={def.label || def.key}>
-                          <Input
-                            value={typeof curVal === "string" ? curVal : String(curVal ?? "")}
-                            onChange={(e) =>
-                              patchNode(layer.id, {
-                                composition_inputs: { [def.key]: e.target.value },
-                              })
-                            }
-                          />
-                        </LabeledRow>
-                      );
-                    })}
-
-                    <StackedSliderRow
-                      label="Kecepatan"
-                      value={Number((layer.composition_speed ?? 1).toFixed(2))}
-                      min={0.25}
-                      max={4}
-                      step={0.05}
-                      suffix="x"
-                      onChange={(v) => patchNode(layer.id, { composition_speed: v })}
-                    />
-
-                    <CompactNumberRow
-                      label="Titik Masuk"
-                      value={Number((layer.composition_in_point ?? 0).toFixed(2))}
-                      min={0}
-                      step={0.1}
-                      unit="dtk"
-                      onChange={(v) => patchNode(layer.id, { composition_in_point: v })}
-                    />
-
-                    <SwitchRow
-                      label="Loop Animasi"
-                      checked={Boolean(layer.composition_loop)}
-                      onCheckedChange={(v) => patchNode(layer.id, { composition_loop: v })}
-                    />
-                  </PanelSection>
+                  </div>
                 )}
 
+                {activeTab === "layout" && (
+                  <div>
                 {/* 3c. Auto Layout (Flex / Grid) */}
                 {(layer.kind === "group" || layer.child_count > 0) && (
                   <PanelSection title="Auto Layout" defaultOpen={Boolean(layer.layout)}>
@@ -1615,182 +1814,11 @@ export function InspectorPanel({
                   </PanelSection>
                 )}
 
-                {/* 4. Komposisi & Gaya (non-audio) */}
-                {layer.kind !== "audio" && (
-                  <PanelSection title="Komposisi & Gaya" defaultOpen>
-                    <StackedSliderRow
-                      label="Opasitas"
-                      value={Math.round(layer.opacity * 100)}
-                      min={0}
-                      max={100}
-                      step={1}
-                      suffix="%"
-                      onChange={(pct) => patchNode(layer.id, { opacity: pct / 100 })}
-                    />
-
-                    <SelectRow
-                      label="Blend Mode"
-                      value={layer.blend_mode ?? "normal"}
-                      options={BLEND_MODES}
-                      onChange={(v) => patchNode(layer.id, { blend_mode: v })}
-                    />
-
-                    <SwitchRow
-                      label="Clip Content"
-                      checked={Boolean(layer.clip_content)}
-                      onCheckedChange={(v) => patchNode(layer.id, { clip_content: v })}
-                    />
-
-                    {layer.kind !== "text" && layer.kind !== "effect" && layer.kind !== "composition" && (
-                      <>
-                        <StackedSliderRow
-                          label="Radius Sudut"
-                          value={Math.round(layer.corner_radius ?? 0)}
-                          min={0}
-                          max={200}
-                          step={1}
-                          suffix="px"
-                          onChange={(v) => patchNode(layer.id, { corner_radius: v })}
-                        />
-                        {(layer.corner_radius ?? 0) > 0 && (
-                          <StackedSliderRow
-                            label="Halus Sudut (Squircle)"
-                            value={Math.round((layer.corner_smoothing ?? 0) * 100)}
-                            min={0}
-                            max={100}
-                            step={1}
-                            suffix="%"
-                            onChange={(pct) => patchNode(layer.id, { corner_smoothing: pct / 100 })}
-                          />
-                        )}
-                      </>
-                    )}
-
-                    {layer.fill_hex && layer.kind !== "composition" && (
-                      <>
-                        <SelectRow
-                          label="Tipe Isi"
-                          value={layer.fill_kind ?? "solid"}
-                          options={[
-                            { value: "solid", label: "Solid" },
-                            { value: "linear", label: "Linear Gradient" },
-                            { value: "radial", label: "Radial Gradient" },
-                            { value: "conic", label: "Conic Gradient" },
-                          ]}
-                          onChange={(v) => patchNode(layer.id, { fill_kind: v })}
-                        />
-                        <ColorPickerRow
-                          label={(layer.fill_kind ?? "solid") === "solid" ? "Warna Isi (Fill)" : "Warna 1"}
-                          value={layer.fill_hex}
-                          onChange={(hex) => patchNode(layer.id, { fill_hex: hex })}
-                        />
-                        {(layer.fill_kind ?? "solid") !== "solid" && (
-                          <>
-                            <ColorPickerRow
-                              label="Warna 2"
-                              value={layer.fill_hex_2 ?? "#6366F1"}
-                              onChange={(hex) => patchNode(layer.id, { fill_hex_2: hex })}
-                            />
-                            {(layer.fill_kind === "linear" || layer.fill_kind === "conic") && (
-                              <StackedSliderRow
-                                label="Sudut Gradient"
-                                value={Math.round(layer.fill_angle ?? 45)}
-                                min={0}
-                                max={360}
-                                step={1}
-                                suffix="°"
-                                onChange={(v) => patchNode(layer.id, { fill_angle: v })}
-                              />
-                            )}
-                          </>
-                        )}
-                      </>
-                    )}
-                  </PanelSection>
+                  </div>
                 )}
 
-                {/* 5. Garis Tepi / Stroke */}
-                {layer.kind !== "audio" && (
-                  <PanelSection
-                    title="Garis Tepi (Stroke)"
-                    defaultOpen={(layer.stroke_width ?? 0) > 0}
-                    headerRight={
-                      (layer.stroke_width ?? 0) > 0 ? (
-                        <button
-                          type="button"
-                          onClick={() => patchNode(layer.id, { stroke_width: 0 })}
-                          className="cursor-pointer text-[10px] text-[#8a8a93] hover:text-[#fafafa]"
-                        >
-                          Hapus
-                        </button>
-                      ) : undefined
-                    }
-                  >
-                    <CompactNumberRow
-                      label="Ketebalan"
-                      value={Math.round(layer.stroke_width ?? 0)}
-                      min={0}
-                      max={80}
-                      step={1}
-                      unit="px"
-                      onChange={(v) => patchNode(layer.id, { stroke_width: v })}
-                    />
-                    <LabeledRow label="Warna Stroke">
-                      <ColorSwatchPicker
-                        value={layer.stroke_hex ?? "#ffffff"}
-                        onChange={(hex) => patchNode(layer.id, { stroke_hex: hex })}
-                      />
-                    </LabeledRow>
-                  </PanelSection>
-                )}
-
-                {/* 6. Bayangan / Shadow */}
-                {layer.kind !== "audio" && (
-                  <PanelSection title="Bayangan (Shadow)" defaultOpen={Boolean(layer.shadow_enabled)}>
-                    <SwitchRow
-                      label="Aktifkan Bayangan"
-                      checked={Boolean(layer.shadow_enabled)}
-                      onCheckedChange={(v) => patchNode(layer.id, { shadow_enabled: v })}
-                    />
-                    {layer.shadow_enabled && (
-                      <div className="space-y-1.5 pt-0.5">
-                        <ColorPickerRow
-                          label="Warna Bayangan"
-                          value={layer.shadow_hex ?? "#000000"}
-                          onChange={(hex) => patchNode(layer.id, { shadow_hex: hex })}
-                        />
-                        <StackedSliderRow
-                          label="Blur"
-                          value={Math.round(layer.shadow_blur ?? 16)}
-                          min={0}
-                          max={80}
-                          step={1}
-                          suffix=" px"
-                          onChange={(v) => patchNode(layer.id, { shadow_blur: v })}
-                        />
-                        <CompactNumberRow
-                          label="Offset X"
-                          value={Math.round(layer.shadow_offset_x ?? 0)}
-                          min={-200}
-                          max={200}
-                          step={1}
-                          unit="px"
-                          onChange={(v) => patchNode(layer.id, { shadow_offset_x: v })}
-                        />
-                        <CompactNumberRow
-                          label="Offset Y"
-                          value={Math.round(layer.shadow_offset_y ?? 4)}
-                          min={-200}
-                          max={200}
-                          step={1}
-                          unit="px"
-                          onChange={(v) => patchNode(layer.id, { shadow_offset_y: v })}
-                        />
-                      </div>
-                    )}
-                  </PanelSection>
-                )}
-
+                {activeTab === "timing" && (
+                  <div>
                 {/* 7. Media & Pemutaran (Image / Video) */}
                 {(layer.kind === "image" || layer.kind === "video") && (
                   <PanelSection title="Media & Pemutaran" defaultOpen>
@@ -1872,11 +1900,34 @@ export function InspectorPanel({
                     />
                   </PanelSection>
                 )}
+                  </div>
+                )}
               </div>
             )}
 
             {/* ==================== TAB: EFEK (PER-LAYER + GLOBAL + MASK + WARP) ==================== */}
-            {activeTab === "efek" && (
+            {activePanel === "effects" && activeTab === "transition" && (
+              <div className="-mx-[12px]">
+                <TransitionPanel
+                  layer={trLayer}
+                  transitions={state?.transitions ?? []}
+                  onUpdate={(patch) => {
+                    if (trLayer) patchNode(trLayer.id, patch);
+                  }}
+                  onApplyPreset={(presetId) => onApplyBoundaryTransition?.(presetId)}
+                  onRemove={() => {
+                    if (trLayer) onRemoveNodeById?.(trLayer.id);
+                    onCloseTransitionBoundary?.();
+                  }}
+                  onOpenCurve={() => {
+                    setTransitionCurveOpen(true);
+                    setActivePanel("curve");
+                    setActiveTab("easing");
+                  }}
+                />
+              </div>
+            )}
+            {activePanel === "effects" && activeTab === "params" && (
               <div>
                 {effectDesc ? (
                   <PanelSection title={effectDesc.label} defaultOpen>
@@ -1889,7 +1940,39 @@ export function InspectorPanel({
                       }
                     />
                   </PanelSection>
+                ) : (layer.attached_effects ?? []).length > 0 ? (
+                  <div className="space-y-1">
+                    {(layer.attached_effects ?? []).map((fx) => {
+                      const desc = (state?.catalog ?? []).find((e) => e.id === fx.effect_id);
+                      if (!desc) return null;
+                      return (
+                        <PanelSection key={fx.id} title={desc.label} defaultOpen>
+                          <EffectParamsEditor
+                            effectId={desc.id}
+                            descriptor={desc}
+                            params={(fx.params ?? {}) as Record<string, unknown>}
+                            onChangeParam={(key, val) =>
+                              patchNode(fx.id, { effect_params: { [key]: val } })
+                            }
+                          />
+                        </PanelSection>
+                      );
+                    })}
+                  </div>
                 ) : (
+                  <PanelSection title="Parameter Efek" defaultOpen>
+                    <PanelEmptyState
+                      title="Belum ada efek terpasang"
+                      subtitle="Tambahkan efek di tab Tumpukan terlebih dahulu untuk mengatur parameternya di sini."
+                    />
+                  </PanelSection>
+                )}
+              </div>
+            )}
+
+            {activePanel === "effects" && activeTab === "stack" && (
+              <div>
+                {(
                   <>
                     <PanelSection
                       title={`Efek Layer (${layer.attached_effects?.length ?? 0})`}
@@ -2031,15 +2114,14 @@ export function InspectorPanel({
                     )}
                   </>
                 )}
-
-                {renderMaskSection(layer)}
-                {!effectDesc && renderWarpSection(layer)}
               </div>
             )}
 
             {/* ==================== TAB: SUARA ==================== */}
-            {activeTab === "suara" && (
+            {activePanel === "audio" && (
               <div>
+                {activeTab === "mixer" && (
+                  <div>
                 <PanelSection
                   title="Mixer Audio"
                   defaultOpen
@@ -2100,6 +2182,10 @@ export function InspectorPanel({
                   </div>
                 </PanelSection>
 
+                  </div>
+                )}
+                {activeTab === "fade" && (
+                  <div>
                 <PanelSection title="Amplop / Fade" defaultOpen>
                   <CompactNumberRow
                     label="Fade In"
@@ -2125,6 +2211,10 @@ export function InspectorPanel({
                   />
                 </PanelSection>
 
+                  </div>
+                )}
+                {activeTab === "fx" && (
+                  <div>
                 <PanelSection title="Efek Audio" defaultOpen>
                   <div className="space-y-2">
                     <div className="flex flex-wrap gap-1">
@@ -2188,12 +2278,16 @@ export function InspectorPanel({
                     })()}
                   </div>
                 </PanelSection>
+                  </div>
+                )}
               </div>
             )}
 
             {/* ==================== TAB: ANIMASI ==================== */}
-            {activeTab === "animasi" && (
+            {activePanel === "animation" && (
               <div>
+                {activeTab === "presets" && (
+                  <div>
                 {layer.kind !== "audio" && (
                   <div className="space-y-2.5 border-b border-[#1d1d23] py-2.5">
                     <div className="grid grid-cols-3 rounded-[6px] border border-[#23232a] bg-[#111115] p-0.5">
@@ -2280,6 +2374,23 @@ export function InspectorPanel({
                   </div>
                 )}
 
+                <PanelSection title="Preset Gerak" defaultOpen>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {ANIM_PRESETS.map((p) => (
+                      <SubtleButton
+                        key={p.id}
+                        onClick={() => patchNode(layer.id, { anim_preset: p.id })}
+                        className="h-7 justify-center text-[11px]"
+                      >
+                        {p.label}
+                      </SubtleButton>
+                    ))}
+                  </div>
+                </PanelSection>
+                  </div>
+                )}
+                {activeTab === "keyframes" && (
+                  <div>
                 {layer.kind !== "audio" && (
                   <PanelSection
                     title={`Keyframes (${kfs.length})`}
@@ -2362,48 +2473,129 @@ export function InspectorPanel({
                   </PanelSection>
                 )}
 
-                <PanelSection title="Preset Gerak" defaultOpen>
-                  <div className="grid grid-cols-2 gap-1.5">
-                    {ANIM_PRESETS.map((p) => (
-                      <SubtleButton
-                        key={p.id}
-                        onClick={() => patchNode(layer.id, { anim_preset: p.id })}
-                        className="h-7 justify-center text-[11px]"
-                      >
-                        {p.label}
-                      </SubtleButton>
-                    ))}
                   </div>
-                </PanelSection>
+                )}
               </div>
             )}
 
             {/* ==================== TAB: PROPERTI (METADATA + SCENE DOM SCRIPT) ==================== */}
-            {activeTab === "properti" && (
+            {activePanel === "properties" && (
               <div>
-                <PanelSection title="Metadata Node" defaultOpen>
-                  <div className="space-y-1 text-[11px]">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[#8a8a93]">ID</span>
-                      <span className="mono truncate text-[#fafafa]">{layer.id}</span>
+                {activeTab === "general" && (
+                  <div>
+                {/* 1. Identitas */}
+                <PanelSection title="Identitas" defaultOpen>
+                  <LabeledRow label="Nama Layer">
+                    <div className="w-[156px]">
+                      <Input
+                        value={layer.name}
+                        onChange={(e) => patchNode(layer.id, { name: e.target.value })}
+                      />
                     </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[#8a8a93]">Tipe</span>
-                      <span className="mono text-[#fafafa]">{layer.kind}</span>
-                    </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[#8a8a93]">Anak (Children)</span>
-                      <span className="mono text-[#fafafa]">{layer.child_count}</span>
-                    </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[#8a8a93]">Status</span>
-                      <span className="text-[#d4d4d8]">
-                        {layer.visible ? "Terlihat" : "Tersembunyi"} · {layer.locked ? "Terkunci" : "Bebas"}
-                      </span>
-                    </div>
-                  </div>
+                  </LabeledRow>
                 </PanelSection>
 
+                  </div>
+                )}
+                {activeTab === "inputs" && (
+                  <div>
+                {/* 3b. Kontrol Komposisi (Pre-Comp) */}
+                {layer.kind === "composition" && (
+                  <PanelSection title="Komposisi (Pre-Comp)" defaultOpen>
+                    {(layer.composition_input_defs ?? []).map((def) => {
+                      const kType = typeof def.kind === "string" ? def.kind : def.kind?.type ?? "text";
+                      const curVal =
+                        layer.composition_inputs && def.key in layer.composition_inputs
+                          ? layer.composition_inputs[def.key]
+                          : def.default_value;
+                      if (kType === "color") {
+                        return (
+                          <ColorPickerRow
+                            key={def.key}
+                            label={def.label || def.key}
+                            value={typeof curVal === "string" ? curVal : "#FFFFFF"}
+                            onChange={(hex) =>
+                              patchNode(layer.id, {
+                                composition_inputs: { [def.key]: hex },
+                              })
+                            }
+                          />
+                        );
+                      }
+                      if (kType === "boolean") {
+                        return (
+                          <SwitchRow
+                            key={def.key}
+                            label={def.label || def.key}
+                            checked={Boolean(curVal)}
+                            onCheckedChange={(v) =>
+                              patchNode(layer.id, {
+                                composition_inputs: { [def.key]: v },
+                              })
+                            }
+                          />
+                        );
+                      }
+                      if (kType === "number") {
+                        return (
+                          <CompactNumberRow
+                            key={def.key}
+                            label={def.label || def.key}
+                            value={typeof curVal === "number" ? curVal : 0}
+                            step={0.1}
+                            onChange={(v) =>
+                              patchNode(layer.id, {
+                                composition_inputs: { [def.key]: v },
+                              })
+                            }
+                          />
+                        );
+                      }
+                      return (
+                        <LabeledRow key={def.key} label={def.label || def.key}>
+                          <Input
+                            value={typeof curVal === "string" ? curVal : String(curVal ?? "")}
+                            onChange={(e) =>
+                              patchNode(layer.id, {
+                                composition_inputs: { [def.key]: e.target.value },
+                              })
+                            }
+                          />
+                        </LabeledRow>
+                      );
+                    })}
+
+                    <StackedSliderRow
+                      label="Kecepatan"
+                      value={Number((layer.composition_speed ?? 1).toFixed(2))}
+                      min={0.25}
+                      max={4}
+                      step={0.05}
+                      suffix="x"
+                      onChange={(v) => patchNode(layer.id, { composition_speed: v })}
+                    />
+
+                    <CompactNumberRow
+                      label="Titik Masuk"
+                      value={Number((layer.composition_in_point ?? 0).toFixed(2))}
+                      min={0}
+                      step={0.1}
+                      unit="dtk"
+                      onChange={(v) => patchNode(layer.id, { composition_in_point: v })}
+                    />
+
+                    <SwitchRow
+                      label="Loop Animasi"
+                      checked={Boolean(layer.composition_loop)}
+                      onCheckedChange={(v) => patchNode(layer.id, { composition_loop: v })}
+                    />
+                  </PanelSection>
+                )}
+
+                  </div>
+                )}
+                {activeTab === "script" && (
+                  <div>
                 <PanelSection
                   title="Scene Script (DOM Tree)"
                   defaultOpen
@@ -2435,11 +2627,48 @@ export function InspectorPanel({
                     onCommit={(nextVal: string) => patchNode(layer.id, { script: nextVal })}
                   />
                 </PanelSection>
+                  </div>
+                )}
+                {activeTab === "meta" && (
+                  <div>
+                <PanelSection title="Metadata Node" defaultOpen>
+                  <div className="space-y-1 text-[11px]">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[#8a8a93]">ID</span>
+                      <span className="mono truncate text-[#fafafa]">{layer.id}</span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[#8a8a93]">Tipe</span>
+                      <span className="mono text-[#fafafa]">{layer.kind}</span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[#8a8a93]">Anak (Children)</span>
+                      <span className="mono text-[#fafafa]">{layer.child_count}</span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[#8a8a93]">Status</span>
+                      <span className="text-[#d4d4d8]">
+                        {layer.visible ? "Terlihat" : "Tersembunyi"} · {layer.locked ? "Terkunci" : "Bebas"}
+                      </span>
+                    </div>
+                  </div>
+                </PanelSection>
+
+                  </div>
+                )}
               </div>
             )}
           </PanelContent>
         </div>
       )}
-    </Panel>
+        </Panel>
+      )}
+      <InspectorRail
+        activePanel={drawerOpen ? activePanel : null}
+        layer={layer}
+        context={inspectorCtx}
+        onSelectPanel={handleSelectRailPanel}
+      />
+    </div>
   );
 }

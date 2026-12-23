@@ -28,7 +28,7 @@ import { InspectorPanel } from "@/components/InspectorPanel";
 import { LauncherView } from "@/components/LauncherView";
 import { LeftSidebar } from "@/features/sidebar/LeftSidebar";
 import { SceneSettingsDialog } from "@/components/SceneSettingsDialog";
-import { SettingsDialog } from "@/components/SettingsDialog";
+import { SettingsPanel, type SettingsPanelTab } from "@/components/SettingsPanel";
 import { TimelineDock } from "@/components/TimelineDock";
 import { Button } from "@/components/ui/button";
 import { ViewportStage } from "@/components/ViewportStage";
@@ -120,6 +120,7 @@ export default function App() {
   const [mode, setMode] = useState<"launcher" | "forma" | "reel">("launcher");
   const [sceneOpen, setSceneOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsPanelTab>("ai");
   const [aiOpen, setAiOpen] = useState(false);
   const [exportPanelOpen, setExportPanelOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
@@ -1010,7 +1011,7 @@ export default function App() {
           {mode !== "launcher" && (
             <button
               type="button"
-              onClick={() => setExportPanelOpen((v) => !v)}
+              onClick={() => { setSettingsOpen(false); setExportPanelOpen((v) => !v); }}
               className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors ${
                 exportPanelOpen
                   ? "bg-white text-[#09090b] ring-1 ring-white/40"
@@ -1044,7 +1045,7 @@ export default function App() {
             size="icon"
             variant="ghost"
             title="Pengaturan & Shortcut"
-            onClick={() => setSettingsOpen(true)}
+            onClick={() => { setExportPanelOpen(false); setSettingsOpen((v) => !v); }}
           >
             <HugeiconsIcon icon={Settings01Icon} size={14} strokeWidth={1.8} />
           </Button>
@@ -1094,6 +1095,21 @@ export default function App() {
             }
             onChangeTrackRole={(id, targetRole) => void handleChangeTrackRole(id, targetRole)}
             onAddNode={(kind, name) => void handleAddNode(kind, name)}
+            onSeek={(t) => void handleInput({ type: "seek", time: t })}
+            onDeleteNode={(id) =>
+              void runAction("Layer dihapus", () => ronaBridge.removeNodeById(id))
+            }
+            settings={settings}
+            onOpenAiSettings={() => {
+              setExportPanelOpen(false);
+              setSettingsInitialTab("ai");
+              setSettingsOpen(true);
+            }}
+            onStateSync={(next, msg) => {
+              const seq = ++stateSeqRef.current;
+              applyState(seq, next);
+              if (msg) setStatus(msg);
+            }}
             pendingImports={pendingImports}
             onImportMedia={(opts) => void handleImportMedia(opts)}
             onPasteMedia={(opts) => void handlePasteMedia(opts)}
@@ -1279,7 +1295,36 @@ export default function App() {
               </div>
 
               {/* Panel Kanan kontekstual (berhenti di atas Bottom Dock persis egui) */}
-              {exportPanelOpen ? (
+              {settingsOpen ? (
+                <SettingsPanel
+                  initialTab={settingsInitialTab}
+                  settings={settings}
+                  onClose={() => setSettingsOpen(false)}
+                  onSave={(next) => {
+                    setSettings(next);
+                    void ronaBridge.saveSettings(next).catch(() => {});
+                    const seq = ++stateSeqRef.current;
+                    void (async () => {
+                      try {
+                        let st = await ronaBridge.setSnapConfig(
+                          next.snap_threshold_px,
+                          next.angle_magnet_deg
+                        );
+                        if (next.gizmo) {
+                          st = await ronaBridge.setGizmoConfig(next.gizmo);
+                        }
+                        if (next.interaction) {
+                          st = await ronaBridge.setInteractionConfig(next.interaction);
+                        }
+                        applyState(seq, st);
+                      } catch {
+                        // Abaikan kegagalan sinkronisasi sementara
+                      }
+                    })();
+                    setStatus("Pengaturan tersimpan");
+                  }}
+                />
+              ) : exportPanelOpen ? (
                 <ExportPanel
                   mode={mode}
                   state={state}
@@ -1570,31 +1615,6 @@ export default function App() {
         onOpenChange={setSceneOpen}
         state={state}
         onApply={(patch) => void runAction("Scene updated", () => ronaBridge.updateSceneSettings(patch))}
-      />
-      <SettingsDialog
-        open={settingsOpen}
-        onOpenChange={setSettingsOpen}
-        settings={settings}
-        onSave={(next) => {
-          setSettings(next);
-          void ronaBridge.saveSettings(next).catch(() => {});
-          const seq = ++stateSeqRef.current;
-          void (async () => {
-            try {
-              let st = await ronaBridge.setSnapConfig(next.snap_threshold_px, next.angle_magnet_deg);
-              if (next.gizmo) {
-                st = await ronaBridge.setGizmoConfig(next.gizmo);
-              }
-              if (next.interaction) {
-                st = await ronaBridge.setInteractionConfig(next.interaction);
-              }
-              applyState(seq, st);
-            } catch {
-              // Abaikan kegagalan sinkronisasi sementara
-            }
-          })();
-          setStatus("Settings saved");
-        }}
       />
       <AssistantPanel
         open={aiOpen}

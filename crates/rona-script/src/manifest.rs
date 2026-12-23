@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use boa_engine::{Context, Source};
-use rona_base::{EffectCatalog, EffectDomain, ParamSchema};
+use rona_base::{PackageCatalog, EffectDomain, ParamSchema};
 use rona_core::ParamValue;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -116,8 +116,8 @@ fn param_schema_to_doc(p: &ParamSchema) -> ScriptParamDoc {
 }
 
 /// Membangun `ScriptCatalog` lengkap dari API `scene` DOM Tree v1 + seluruh efek & transisi
-/// (`base:*` maupun pihak ketiga `vendor:*`) yang terdaftar di `EffectCatalog`.
-pub fn build_script_catalog(effect_catalog: &EffectCatalog) -> ScriptCatalog {
+/// (`base:*` maupun pihak ketiga `vendor:*`) yang terdaftar di `PackageCatalog`.
+pub fn build_script_catalog(effect_catalog: &PackageCatalog) -> ScriptCatalog {
     let globals = vec![
         sym("scene", "variable", "SceneRoot", "Root dokumen DOM Tree (setara document).", None),
         sym("node", "variable", "SceneNode", "Node pemilik script saat ini (khusus Node Script).", None),

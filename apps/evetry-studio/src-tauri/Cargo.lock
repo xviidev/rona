@@ -1137,6 +1137,7 @@ dependencies = [
 name = "evetry-studio"
 version = "0.1.0"
 dependencies = [
+ "rona-ai",
  "rona-audio",
  "rona-base",
  "rona-core",
@@ -3836,6 +3837,19 @@ dependencies = [
  "crossbeam-utils",
  "portable-atomic",
  "portable-atomic-util",
+]
+
+[[package]]
+name = "rona-ai"
+version = "0.1.0"
+dependencies = [
+ "rona-core",
+ "serde",
+ "serde_json",
+ "symphonia",
+ "thiserror 2.0.21",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

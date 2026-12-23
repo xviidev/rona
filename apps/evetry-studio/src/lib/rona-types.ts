@@ -125,6 +125,7 @@ export interface LayerSummary {
   } | null;
   stroke_width?: number;
   stroke_hex?: string | null;
+  stroke_align?: "inside" | "center" | "outside" | null;
   shadow_enabled?: boolean;
   shadow_blur?: number;
   shadow_offset_x?: number;
@@ -142,6 +143,12 @@ export interface LayerSummary {
   vertical_align?: "top" | "middle" | "bottom" | null;
   text_transform?: "none" | "uppercase" | "lowercase" | "capitalize" | "title_case" | null;
   text_sizing?: "auto_width" | "auto_height" | "fixed" | null;
+  text_bg_enabled?: boolean;
+  text_bg_hex?: string | null;
+  text_bg_mode?: "box" | "per_line" | null;
+  text_bg_radius?: number | null;
+  text_bg_padding_x?: number | null;
+  text_bg_padding_y?: number | null;
   text_path_d?: string | null;
   text_path_offset?: number | null;
   text_path_baseline?: number | null;
@@ -213,6 +220,10 @@ export interface TextSpanSummary {
   fill_hex?: string | null;
   font_size?: number | null;
   font_family?: string | null;
+  start_sec?: number | null;
+  end_sec?: number | null;
+  active_fill_hex?: string | null;
+  active_scale?: number | null;
 }
 
 export interface KeyframeSummary {
@@ -338,6 +349,40 @@ export interface GizmoConfig {
   rotate_stem_px?: number;
 }
 
+export interface AiProviderEntry {
+  id: string;
+  name: string;
+  base_url: string;
+  models_url?: string;
+  api_key: string;
+  custom_headers?: string;
+  models: string[];
+}
+
+export interface AiTaskBinding {
+  provider_id: string;
+  model: string;
+}
+
+export interface AiSettingsConfig {
+  providers: AiProviderEntry[];
+  chat: AiTaskBinding;
+  image: AiTaskBinding;
+  transcriber: AiTaskBinding;
+}
+
+export interface AiTranscriptWord {
+  word: string;
+  start_sec: number;
+  end_sec: number;
+}
+
+export interface AiTranscribeResult {
+  words: AiTranscriptWord[];
+  full_text: string;
+  offset_sec: number;
+}
+
 export interface AppSettings {
   default_mode: "forma" | "reel";
   snap_threshold_px: number;
@@ -345,6 +390,7 @@ export interface AppSettings {
   gizmo?: GizmoConfig;
   interaction?: InteractionConfig;
   keymap: KeymapConfig;
+  ai?: AiSettingsConfig;
 }
 
 export interface MaskSummary {

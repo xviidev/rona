@@ -6,7 +6,7 @@
 
 use crate::provider::AssetStore;
 use rona_core::{
-    EffectCatalog, EffectDescriptor, EffectDomain, ParamValue, PassInput, ResolvedEffect,
+    PackageCatalog, EffectDescriptor, EffectDomain, ParamValue, PassInput, ResolvedEffect,
     ResolvedTransition, ShaderPassSpec, ShaderSource, TransitionDescriptor,
 };
 use std::collections::HashMap;
@@ -88,7 +88,7 @@ pub(crate) enum GpuTransitionOp {
 /// use the exact same registration API and execution path with zero special treatment.
 #[derive(Debug, Clone)]
 pub struct EffectRegistry {
-    catalog: EffectCatalog,
+    catalog: PackageCatalog,
 }
 
 impl Default for EffectRegistry {
@@ -101,7 +101,7 @@ impl EffectRegistry {
     /// Creates an empty microkernel registry with zero pre-registered effects.
     pub fn empty() -> Self {
         Self {
-            catalog: EffectCatalog::new(),
+            catalog: PackageCatalog::new(),
         }
     }
 
@@ -123,7 +123,7 @@ impl EffectRegistry {
     }
 
     /// Registers every effect, transition, and animation from a catalog.
-    pub fn register_catalog(&mut self, catalog: &EffectCatalog) {
+    pub fn register_catalog(&mut self, catalog: &PackageCatalog) {
         for desc in catalog.list_effects() {
             self.register_effect(desc.clone());
         }
@@ -135,8 +135,8 @@ impl EffectRegistry {
         }
     }
 
-    /// Returns the underlying `EffectCatalog` (for Tauri / inspector UI auto-generation).
-    pub fn catalog(&self) -> &EffectCatalog {
+    /// Returns the underlying `PackageCatalog` (for Tauri / inspector UI auto-generation).
+    pub fn catalog(&self) -> &PackageCatalog {
         &self.catalog
     }
 

@@ -9,6 +9,7 @@ import type {
   MediaImportProgress,
   ScriptCatalog,
   ScriptValidationResult,
+  AiTranscribeResult,
   StudioState,
   VideoExportOptions,
   ViewportBackendInfo,
@@ -512,6 +513,104 @@ export const ronaBridge = {
     isDesktopTauri()
       ? invoke<AppSettings>("save_settings", { settings })
       : webStudioRuntime.saveSettings(settings),
+  aiFetchModels: async (
+    baseUrl: string,
+    modelsUrl: string | null,
+    apiKey: string,
+    customHeaders: string | null = null
+  ): Promise<string[]> => {
+    if (isDesktopTauri()) {
+      return invoke<string[]>("ai_fetch_models", {
+        baseUrl,
+        modelsUrl,
+        apiKey,
+        customHeaders,
+      });
+    }
+    const endpoint =
+      modelsUrl?.trim() || `${baseUrl.replace(/\/+$/, "")}/models`;
+    const headers: Record<string, string> = {};
+    if (apiKey.trim()) headers["Authorization"] = `Bearer ${apiKey.trim()}`;
+    for (const line of (customHeaders ?? "").split(/\r?\n/)) {
+      const idx = line.indexOf(":");
+      if (idx > 0) {
+        headers[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+      }
+    }
+    const res = await fetch(endpoint, { headers });
+    if (!res.ok) throw new Error(`Gagal memuat model (${res.status})`);
+    const json = (await res.json()) as { data?: Array<{ id?: string }>; models?: Array<{ name?: string; id?: string }> };
+    const list: string[] = [];
+    if (Array.isArray(json.data)) {
+      for (const item of json.data) if (item?.id) list.push(item.id);
+    } else if (Array.isArray(json.models)) {
+      for (const item of json.models) {
+        const id = item?.id ?? item?.name;
+        if (id) list.push(id);
+      }
+    }
+    return Array.from(new Set(list)).sort();
+  },
+  aiTestChat: async (
+    baseUrl: string,
+    apiKey: string,
+    model: string,
+    customHeaders: string | null = null
+  ): Promise<string> => {
+    if (isDesktopTauri()) {
+      return invoke<string>("ai_test_chat", {
+        baseUrl,
+        apiKey,
+        model,
+        customHeaders,
+      });
+    }
+    const endpoint = `${baseUrl.replace(/\/+$/, "")}/chat/completions`;
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (apiKey.trim()) headers["Authorization"] = `Bearer ${apiKey.trim()}`;
+    for (const line of (customHeaders ?? "").split(/\r?\n/)) {
+      const idx = line.indexOf(":");
+      if (idx > 0) {
+        headers[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+      }
+    }
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        model,
+        messages: [{ role: "user", content: "Reply with OK" }],
+        max_tokens: 8,
+      }),
+    });
+    if (!res.ok) {
+      const txt = await res.text().catch(() => "");
+      throw new Error(`Uji koneksi gagal (${res.status}): ${txt.slice(0, 120)}`);
+    }
+    return `Terhubung ke ${model}`;
+  },
+  aiTranscribeTimeline: async (
+    providerName: string,
+    baseUrl: string,
+    apiKey: string,
+    model: string,
+    language: string | null = null,
+    customHeaders: string | null = null
+  ): Promise<AiTranscribeResult> => {
+    if (isDesktopTauri()) {
+      return invoke<AiTranscribeResult>("ai_transcribe_timeline", {
+        providerName,
+        baseUrl,
+        apiKey,
+        model,
+        language,
+        customHeaders,
+      });
+    }
+    throw new Error(
+      "Transkripsi audio timeline otomatis saat ini tersedia di aplikasi Desktop (Tauri). Di Web, gunakan Impor .SRT/.VTT atau tempel naskah."
+    );
+  },
   runAiCommand: (prompt: string) =>
     isDesktopTauri()
       ? invoke<{ message: string; state: StudioState }>("run_ai_command", { prompt })

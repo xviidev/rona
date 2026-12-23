@@ -35,3 +35,4 @@ rona-script = { path = "../../../crates/rona-script" }
 rona-audio = { path = "../../../crates/rona-audio", default-features = false }
 rona-media = { path = "../../../crates/rona-media", default-features = false }
 rona-export = { path = "../../../crates/rona-export" }
+rona-ai = { path = "../../../crates/rona-ai" }

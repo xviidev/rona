@@ -804,8 +804,8 @@ impl ViewportSession {
         Ok((out_w, out_h, rgba))
     }
 
-    /// Menyinkronkan `EffectCatalog` terbaru (termasuk paket eksternal user) ke `EffectRegistry` GPU.
-    pub fn sync_catalog(&mut self, catalog: &rona_base::EffectCatalog) {
+    /// Menyinkronkan `PackageCatalog` terbaru (termasuk paket eksternal user) ke `EffectRegistry` GPU.
+    pub fn sync_catalog(&mut self, catalog: &rona_base::PackageCatalog) {
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.registry_mut().register_catalog(catalog);
         }
@@ -814,7 +814,7 @@ impl ViewportSession {
     /// Merender real GPU preview (RGBA8) untuk paket transisi, efek visual, atau preset animasi.
     pub fn render_package_preview(
         &mut self,
-        catalog: &rona_base::EffectCatalog,
+        catalog: &rona_base::PackageCatalog,
         kind: &str,
         id: &str,
         progress: f32,

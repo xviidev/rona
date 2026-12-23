@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use rona_base::EffectCatalog;
+use rona_base::PackageCatalog;
 use rona_core::{
     evaluate_scene_simple, Bindable, Color, Content, CornerSpec, EffectSpec, Frame, MediaFit,
     Node, Paint, Scene, ShapeGeometry, StrokeSpec, TransitionSpec, Vec2,
@@ -42,7 +42,7 @@ fn preview_image_content(src: &str) -> Content {
 /// lalu merendernya di GPU menggunakan `RenderContext` asli.
 pub fn render_package_preview_rgba(
     renderer: &mut RenderContext,
-    catalog: &EffectCatalog,
+    catalog: &PackageCatalog,
     kind: &str,
     id: &str,
     progress: f32,

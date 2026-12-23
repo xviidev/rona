@@ -48,3 +48,11 @@ export {
 export { RonaSwitch, SwitchRow, type RonaSwitchProps } from "./switch";
 export { Tabs, TabsContent, TabsList, TabsTrigger } from "./tabs";
 export { PreviewGridCard, type PreviewGridCardProps } from "./preview-card";
+export {
+  ColorPill,
+  InspectorRow,
+  SectionResetButton,
+  SegmentedControl,
+  SliderWithBadge,
+  UnitNumberInput,
+} from "./inspector-controls";

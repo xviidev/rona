@@ -9,7 +9,7 @@
 
 
 
-use rona_base::{default_catalog, EffectCatalog, EffectDomain};
+use rona_base::{default_catalog, PackageCatalog, EffectDomain};
 use rona_core::anim::{prop as anim_prop, EasingKind, TrackKeyframe};
 use rona_core::{
     Bindable, BlendMode, Color, Content, CornerSpec, Frame, InputDef, InputKind, Length,
@@ -54,7 +54,7 @@ impl Default for StudioSnapshotMeta {
 
 pub struct StudioCore {
     pub session: ViewportSession,
-    pub catalog: EffectCatalog,
+    pub catalog: PackageCatalog,
     pub undo_stack: Vec<(Scene, Vec<Uuid>)>,
     pub redo_stack: Vec<(Scene, Vec<Uuid>)>,
     pub pre_drag_scene: Option<(Scene, Vec<Uuid>)>,
@@ -1131,6 +1131,7 @@ impl StudioCore {
                             n.style.strokes = vec![StrokeSpec {
                                 paint: Bindable::Static(Paint::solid(stroke_hex)),
                                 width: desc.stroke_width,
+                                align: rona_core::StrokeAlign::Outside,
                                 ..StrokeSpec::default()
                             }];
                         }
@@ -1512,7 +1513,10 @@ impl StudioCore {
         if let Some(clip) = obj.get("clip_content").and_then(Value::as_bool) {
             node.style.clip_content = clip;
         }
-        if obj.contains_key("stroke_width") || obj.contains_key("stroke_hex") {
+        if obj.contains_key("stroke_width")
+            || obj.contains_key("stroke_hex")
+            || obj.contains_key("stroke_align")
+        {
             let cur_width = node.style.strokes.first().map(|s| s.width).unwrap_or(0.0);
             let cur_hex = node
                 .style
@@ -1523,6 +1527,17 @@ impl StudioCore {
                     _ => None,
                 })
                 .unwrap_or_else(|| "#FFFFFF".to_string());
+            let default_align = if matches!(node.content, Content::Text(_)) {
+                rona_core::StrokeAlign::Outside
+            } else {
+                rona_core::StrokeAlign::Center
+            };
+            let cur_align = node
+                .style
+                .strokes
+                .first()
+                .map(|s| s.align)
+                .unwrap_or(default_align);
             let next_w = obj
                 .get("stroke_width")
                 .and_then(Value::as_f64)
@@ -1534,12 +1549,22 @@ impl StudioCore {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .unwrap_or(cur_hex);
+            let next_align = obj
+                .get("stroke_align")
+                .and_then(Value::as_str)
+                .map(|a| match a {
+                    "outside" => rona_core::StrokeAlign::Outside,
+                    "inside" => rona_core::StrokeAlign::Inside,
+                    _ => rona_core::StrokeAlign::Center,
+                })
+                .unwrap_or(cur_align);
             if next_w <= 0.01 {
                 node.style.strokes.clear();
             } else {
                 node.style.strokes = vec![StrokeSpec {
                     paint: Bindable::Static(Paint::solid(next_hex)),
                     width: next_w,
+                    align: next_align,
                     ..Default::default()
                 }];
             }
@@ -1670,6 +1695,32 @@ impl StudioCore {
                             sp.font_family = Some(trimmed.to_string());
                         }
                     }
+                    if let (Some(st), Some(en)) = (
+                        sp_obj.get("start_sec").and_then(Value::as_f64),
+                        sp_obj.get("end_sec").and_then(Value::as_f64),
+                    ) {
+                        sp.timing = Some(rona_core::SpanTiming {
+                            start_sec: st.max(0.0),
+                            end_sec: en.max(st.max(0.0)),
+                        });
+                    }
+                    let active_fill = sp_obj
+                        .get("active_fill_hex")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(Paint::solid);
+                    let active_scale = sp_obj
+                        .get("active_scale")
+                        .and_then(Value::as_f64)
+                        .map(|v| (v as f32).clamp(0.5, 2.5));
+                    if active_fill.is_some() || active_scale.is_some() {
+                        sp.active_style = Some(rona_core::SpanActiveStyle {
+                            fill: active_fill,
+                            scale: active_scale,
+                            ..Default::default()
+                        });
+                    }
                     parsed_spans.push(sp);
                 }
                 if parsed_spans.is_empty() {
@@ -1682,6 +1733,53 @@ impl StudioCore {
                     doc.spans.truncate(1);
                 } else {
                     doc.spans.push(TextSpan::plain(text));
+                }
+            }
+            if obj.contains_key("text_bg_enabled")
+                || obj.contains_key("text_bg_hex")
+                || obj.contains_key("text_bg_mode")
+                || obj.contains_key("text_bg_radius")
+                || obj.contains_key("text_bg_padding_x")
+                || obj.contains_key("text_bg_padding_y")
+            {
+                let explicit_enabled = obj.get("text_bg_enabled").and_then(Value::as_bool);
+                let bg_hex_opt = obj
+                    .get("text_bg_hex")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if explicit_enabled == Some(false)
+                    || (explicit_enabled.is_none()
+                        && obj.contains_key("text_bg_hex")
+                        && bg_hex_opt.is_none())
+                {
+                    doc.background = None;
+                } else {
+                    let mut bg = doc.background.clone().unwrap_or(rona_core::TextBackground {
+                        paint: Bindable::Static(Paint::solid("#FBBF24")),
+                        padding: rona_core::Vec2::new(16.0, 8.0),
+                        corner_radius: 12.0,
+                        mode: rona_core::TextBackgroundMode::Box,
+                    });
+                    if let Some(hex) = bg_hex_opt {
+                        bg.paint = Bindable::Static(Paint::solid(hex));
+                    }
+                    if let Some(px) = obj.get("text_bg_padding_x").and_then(Value::as_f64) {
+                        bg.padding.x = (px as f32).clamp(0.0, 200.0);
+                    }
+                    if let Some(py) = obj.get("text_bg_padding_y").and_then(Value::as_f64) {
+                        bg.padding.y = (py as f32).clamp(0.0, 200.0);
+                    }
+                    if let Some(rad) = obj.get("text_bg_radius").and_then(Value::as_f64) {
+                        bg.corner_radius = (rad as f32).clamp(0.0, 200.0);
+                    }
+                    if let Some(mode_str) = obj.get("text_bg_mode").and_then(Value::as_str) {
+                        bg.mode = match mode_str.to_ascii_lowercase().as_str() {
+                            "per_line" | "perline" | "line" => rona_core::TextBackgroundMode::PerLine,
+                            _ => rona_core::TextBackgroundMode::Box,
+                        };
+                    }
+                    doc.background = Some(bg);
                 }
             }
             if let Some(size) = obj.get("font_size").and_then(Value::as_f64) {
@@ -3181,6 +3279,11 @@ pub fn serialize_layer_summary(node: &Node, parent_dur: f64, eval_sizes: &std::c
             Paint::Solid(c) => Some(c.0.clone()),
             _ => None,
         }).unwrap_or_else(|| "#FFFFFF".to_string()),
+        "stroke_align": node.style.strokes.first().map(|s| match s.align {
+            rona_core::StrokeAlign::Inside => "inside",
+            rona_core::StrokeAlign::Center => "center",
+            rona_core::StrokeAlign::Outside => "outside",
+        }).unwrap_or(if matches!(node.content, Content::Text(_)) { "outside" } else { "center" }),
         "shadow_enabled": !node.style.shadows.is_empty(),
         "shadow_blur": node.style.shadows.first().map(|s| s.blur).unwrap_or(12.0),
         "shadow_offset_x": node.style.shadows.first().map(|s| s.offset.x).unwrap_or(0.0),
@@ -3261,6 +3364,10 @@ pub fn serialize_layer_summary(node: &Node, parent_dur: f64, eval_sizes: &std::c
                             Paint::Solid(c) => Some(c.0.clone()),
                             _ => None,
                         });
+                        let active_fill = sp.active_style.as_ref().and_then(|a| a.fill.as_ref()).and_then(|b| match b {
+                            Paint::Solid(c) => Some(c.0.clone()),
+                            _ => None,
+                        });
                         json!({
                             "text": sp.text.fallback(),
                             "font_weight": sp.font_weight,
@@ -3270,6 +3377,10 @@ pub fn serialize_layer_summary(node: &Node, parent_dur: f64, eval_sizes: &std::c
                             "fill_hex": sp_fill,
                             "font_size": sp.font_size,
                             "font_family": sp.font_family,
+                            "start_sec": sp.timing.map(|t| t.start_sec),
+                            "end_sec": sp.timing.map(|t| t.end_sec),
+                            "active_fill_hex": active_fill,
+                            "active_scale": sp.active_style.as_ref().and_then(|a| a.scale),
                         })
                     })
                     .collect::<Vec<_>>(),
@@ -3332,6 +3443,31 @@ pub fn serialize_layer_summary(node: &Node, parent_dur: f64, eval_sizes: &std::c
             None
         };
         map.insert("text_sizing".to_string(), json!(text_sizing));
+        if let Content::Text(ref doc) = node.content {
+            if let Some(ref bg) = doc.background {
+                let bg_hex = match bg.paint.fallback() {
+                    Paint::Solid(c) => c.0.clone(),
+                    _ => "#FBBF24".to_string(),
+                };
+                let bg_mode = match bg.mode {
+                    rona_core::TextBackgroundMode::PerLine => "per_line",
+                    rona_core::TextBackgroundMode::Box => "box",
+                };
+                map.insert("text_bg_enabled".to_string(), json!(true));
+                map.insert("text_bg_hex".to_string(), json!(bg_hex));
+                map.insert("text_bg_mode".to_string(), json!(bg_mode));
+                map.insert("text_bg_radius".to_string(), json!(bg.corner_radius));
+                map.insert("text_bg_padding_x".to_string(), json!(bg.padding.x));
+                map.insert("text_bg_padding_y".to_string(), json!(bg.padding.y));
+            } else {
+                map.insert("text_bg_enabled".to_string(), json!(false));
+                map.insert("text_bg_hex".to_string(), json!("#FBBF24"));
+                map.insert("text_bg_mode".to_string(), json!("box"));
+                map.insert("text_bg_radius".to_string(), json!(12.0));
+                map.insert("text_bg_padding_x".to_string(), json!(16.0));
+                map.insert("text_bg_padding_y".to_string(), json!(8.0));
+            }
+        }
         // Efek visual yang menempel langsung pada layer ini (per-layer effects)
         let attached_effects: Vec<Value> = node
             .children

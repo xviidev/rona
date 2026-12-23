@@ -13,16 +13,16 @@ import {
   Video01Icon,
 } from "@hugeicons/core-free-icons";
 import { Panel } from "@/components/ui/panel";
-import type { BrandKit, MediaImportProgress, StudioState } from "@/lib/rona-types";
+import type { AppSettings, BrandKit, MediaImportProgress, StudioState } from "@/lib/rona-types";
 import { AssetsPanel } from "./AssetsPanel";
 import { LayersPanel } from "./LayersPanel";
+import { TextPanel } from "./TextPanel";
 import {
   BrandKitPanel,
   DataInputsPanel,
   ProjectsPanel,
   ScriptPanel,
   TemplatesPanel,
-  TextPresetsPanel,
 } from "./SidebarSubPanels";
 
 export type LeftRailSection =
@@ -57,6 +57,11 @@ export interface LeftSidebarProps {
   onOpenProjectDialog?: () => void;
   onSaveProject?: () => void;
   onOpenRecentProject?: (path: string) => void;
+  onSeek?: (time: number) => void;
+  onDeleteNode?: (id: string) => void;
+  settings?: AppSettings;
+  onStateSync?: (next: StudioState, statusMessage?: string) => void;
+  onOpenAiSettings?: () => void;
 }
 
 interface RailItem {
@@ -119,6 +124,11 @@ export function LeftSidebar({
   onOpenProjectDialog,
   onSaveProject,
   onOpenRecentProject,
+  onSeek,
+  onDeleteNode,
+  settings,
+  onStateSync,
+  onOpenAiSettings,
 }: LeftSidebarProps) {
   const [activeSection, setActiveSection] = useState<LeftRailSection>(
     mode === "reel" ? "assets" : "layers"
@@ -206,7 +216,19 @@ export function LeftSidebar({
             />
           )}
 
-          {activeSection === "text" && <TextPresetsPanel mode={mode} onAddNode={onAddNode} />}
+          {activeSection === "text" && (
+            <TextPanel
+              mode={mode}
+              state={state}
+              settings={settings}
+              onAddNode={onAddNode}
+              onSelect={onSelect}
+              onSeek={onSeek}
+              onDeleteNode={onDeleteNode}
+              onStateSync={onStateSync}
+              onOpenAiSettings={onOpenAiSettings}
+            />
+          )}
 
           {activeSection === "templates" && (
             <TemplatesPanel state={state} onApplyTemplate={onApplyTemplate} />

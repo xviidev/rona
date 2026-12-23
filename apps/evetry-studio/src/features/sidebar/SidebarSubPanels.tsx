@@ -27,50 +27,6 @@ const SCRIPT_SNIPPETS = [
   },
 ];
 
-export function TextPresetsPanel({
-  mode,
-  onAddNode,
-}: {
-  mode: "forma" | "reel";
-  onAddNode: (kind: string, name?: string | null) => void;
-}) {
-  return (
-    <PanelContent innerClassName="space-y-2">
-      <p className="text-[11px] text-[#7e7e88]">
-        Klik preset untuk menambahkan layer teks langsung ke kanvas.
-      </p>
-      <button
-        type="button"
-        onClick={() => onAddNode("text", "Headline")}
-        className="flex w-full cursor-pointer flex-col items-start rounded-[6px] border border-[#1f1f25] bg-[#151519] px-3 py-2.5 text-left transition-colors hover:border-[#32323b] hover:bg-[#1a1a20]"
-      >
-        <span className="text-[15px] font-semibold tracking-tight text-[#f4f4f5]">Judul Utama</span>
-        <span className="text-[10px] text-[#71717a]">Headline · Bold</span>
-      </button>
-      <button
-        type="button"
-        onClick={() => onAddNode("text", "Subheading")}
-        className="flex w-full cursor-pointer flex-col items-start rounded-[6px] border border-[#1f1f25] bg-[#151519] px-3 py-2 text-left transition-colors hover:border-[#32323b] hover:bg-[#1a1a20]"
-      >
-        <span className="text-[13px] font-medium text-[#e4e4e7]">Subjudul</span>
-        <span className="text-[10px] text-[#71717a]">Subheading · Medium</span>
-      </button>
-      <button
-        type="button"
-        onClick={() => onAddNode("text", mode === "reel" ? "Caption" : "Body Text")}
-        className="flex w-full cursor-pointer flex-col items-start rounded-[6px] border border-[#1f1f25] bg-[#151519] px-3 py-2 text-left transition-colors hover:border-[#32323b] hover:bg-[#1a1a20]"
-      >
-        <span className="text-xs text-[#d4d4d8]">
-          {mode === "reel" ? "Teks Caption / Subtitle" : "Teks Paragraf"}
-        </span>
-        <span className="text-[10px] text-[#71717a]">
-          {mode === "reel" ? "Lower Third · Regular" : "Body · Regular"}
-        </span>
-      </button>
-    </PanelContent>
-  );
-}
-
 export function TemplatesPanel({
   state,
   onApplyTemplate,

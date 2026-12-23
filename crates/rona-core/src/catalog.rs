@@ -795,7 +795,7 @@ pub struct BrandDescriptor {
 /// Katalog terpusat yang dapat menampung efek, transisi, animasi, shape, dan template
 /// baik bawaan (`base:*`), frontend (offline/online), maupun ekstensi user (`vendor:*`).
 #[derive(Debug, Clone, Default)]
-pub struct EffectCatalog {
+pub struct PackageCatalog {
     effects: HashMap<String, EffectDescriptor>,
     transitions: HashMap<String, TransitionDescriptor>,
     animations: HashMap<String, AnimationPresetDescriptor>,
@@ -809,7 +809,10 @@ pub struct EffectCatalog {
     brands: HashMap<String, BrandDescriptor>,
 }
 
-impl EffectCatalog {
+/// Alias kompatibilitas untuk `PackageCatalog`.
+pub type EffectCatalog = PackageCatalog;
+
+impl PackageCatalog {
     pub fn new() -> Self {
         Self::default()
     }
@@ -1008,7 +1011,7 @@ impl EffectCatalog {
         out
     }
 
-    pub fn merge(&mut self, other: EffectCatalog) {
+    pub fn merge(&mut self, other: PackageCatalog) {
         for (_, d) in other.effects {
             self.register_effect(d);
         }
@@ -1062,7 +1065,7 @@ pub struct PackageLoadReport {
     pub errors: Vec<String>,
 }
 
-fn lookup_relative_shader<'a>(
+fn lookup_relative_file<'a>(
     by_path: &HashMap<String, &'a str>,
     parent_dir: &str,
     rel_file: &str,
@@ -1086,8 +1089,8 @@ fn resolve_shader_and_passes(
     passes: &mut [ShaderPassSpec],
 ) {
     let default_wgsl = manifest_shader
-        .and_then(|rel| lookup_relative_shader(by_path, parent_dir, rel))
-        .or_else(|| lookup_relative_shader(by_path, parent_dir, "shader.wgsl"))
+        .and_then(|rel| lookup_relative_file(by_path, parent_dir, rel))
+        .or_else(|| lookup_relative_file(by_path, parent_dir, "shader.wgsl"))
         .or_else(|| by_path.get(&format!("{stem_path}.wgsl")).copied());
 
     if wgsl_slot.is_none() {
@@ -1100,7 +1103,7 @@ fn resolve_shader_and_passes(
             let resolved = pass
                 .shader
                 .as_deref()
-                .and_then(|rel| lookup_relative_shader(by_path, parent_dir, rel))
+                .and_then(|rel| lookup_relative_file(by_path, parent_dir, rel))
                 .or(fallback_code);
             pass.wgsl = resolved.map(ToString::to_string);
         }
@@ -1111,7 +1114,7 @@ fn resolve_shader_and_passes(
 /// Dipakai identik oleh paket bawaan (`rona-base`), Desktop folder loader, dan Web/WASM upload.
 pub fn load_packages_from_files(
     files: &[(String, String)],
-    catalog: &mut EffectCatalog,
+    catalog: &mut PackageCatalog,
 ) -> PackageLoadReport {
     let mut report = PackageLoadReport::default();
     let mut by_path: HashMap<String, &str> = HashMap::new();
@@ -1174,7 +1177,7 @@ pub fn load_packages_from_files(
                 Ok(mut desc) => {
                     if desc.scene.is_none() {
                         let scene_rel = desc.scene_file.as_deref().unwrap_or("scene.json");
-                        if let Some(scene_raw) = lookup_relative_shader(&by_path, parent_dir, scene_rel) {
+                        if let Some(scene_raw) = lookup_relative_file(&by_path, parent_dir, scene_rel) {
                             match serde_json::from_str::<Scene>(scene_raw) {
                                 Ok(sc) => desc.scene = Some(sc),
                                 Err(e) => report.errors.push(format!("{path} ({scene_rel}): {e}")),
@@ -1194,7 +1197,7 @@ pub fn load_packages_from_files(
                 Ok(mut desc) => {
                     if desc.scene.is_none() {
                         let scene_rel = desc.scene_file.as_deref().unwrap_or("scene.json");
-                        if let Some(scene_raw) = lookup_relative_shader(&by_path, parent_dir, scene_rel) {
+                        if let Some(scene_raw) = lookup_relative_file(&by_path, parent_dir, scene_rel) {
                             match serde_json::from_str::<Scene>(scene_raw) {
                                 Ok(sc) => desc.scene = Some(sc),
                                 Err(e) => report.errors.push(format!("{path} ({scene_rel}): {e}")),
@@ -1275,7 +1278,7 @@ pub fn load_packages_from_files(
 
 /// Memuat seluruh paket eksternal user dari direktori lokal (Desktop/Tauri).
 /// Direktori tidak harus ada — jika belum ada, mengembalikan laporan kosong tanpa error.
-pub fn load_packages_from_dir(dir: &Path, catalog: &mut EffectCatalog) -> PackageLoadReport {
+pub fn load_packages_from_dir(dir: &Path, catalog: &mut PackageCatalog) -> PackageLoadReport {
     if !dir.exists() || !dir.is_dir() {
         return PackageLoadReport::default();
     }
@@ -1337,7 +1340,7 @@ mod tests {
                 r#"{ "id": "acme:brand", "name": "Acme", "namespace": "acme", "palette_ids": ["acme:palette/main"], "font_ids": ["acme:font/montserrat"], "text_preset_ids": ["acme:text/hero"], "subtitle_preset_ids": ["acme:subtitle/pop"] }"#.to_string(),
             ),
         ];
-        let mut cat = EffectCatalog::new();
+        let mut cat = PackageCatalog::new();
         let report = load_packages_from_files(&files, &mut cat);
         assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
         assert_eq!(report.text_presets_loaded, 1);
@@ -1371,7 +1374,7 @@ mod tests {
                 "@compute @workgroup_size(8, 8, 1) fn main() {}".to_string(),
             ),
         ];
-        let mut cat = EffectCatalog::new();
+        let mut cat = PackageCatalog::new();
         let report = load_packages_from_files(&files, &mut cat);
         assert_eq!(report.effects_loaded, 1);
         assert!(report.errors.is_empty());
@@ -1407,7 +1410,7 @@ mod tests {
                 "// dedicated blur file".to_string(),
             ),
         ];
-        let mut cat = EffectCatalog::new();
+        let mut cat = PackageCatalog::new();
         let report = load_packages_from_files(&files, &mut cat);
         assert_eq!(report.effects_loaded, 1);
         assert!(report.errors.is_empty());

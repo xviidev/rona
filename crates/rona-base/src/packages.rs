@@ -3,11 +3,11 @@
 
 pub use rona_core::{load_packages_from_dir, load_packages_from_files, PackageLoadReport};
 
-use rona_core::EffectCatalog;
+use rona_core::PackageCatalog;
 
 /// Memuat seluruh paket bawaan (`base:*`) — visual effects, audio DSP, transitions, animations,
 /// serta blank canvas templates — dari folder `crates/rona-base/packages/`.
-pub fn load_builtin_packages(catalog: &mut EffectCatalog) {
+pub fn load_builtin_packages(catalog: &mut PackageCatalog) {
     let builtin_files: &[(&str, &str)] = &[
         ("animations/blur_in.json", include_str!("../packages/animations/blur_in.json")),
         ("animations/fade_in.json", include_str!("../packages/animations/fade_in.json")),

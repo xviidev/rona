@@ -806,6 +806,148 @@ fn save_settings(settings: Value, state: State<'_, AppState>) -> Result<Value, S
     ctrl.save_settings(settings)
 }
 
+fn find_first_audio_or_video_node(node: &rona_core::Node, acc_start: f64) -> Option<(uuid::Uuid, f64)> {
+    let start = acc_start + node.timing.start.max(0.0);
+    match &node.content {
+        rona_core::Content::Audio { asset_id: Some(id), .. }
+        | rona_core::Content::Video { asset_id: Some(id), .. } => {
+            return Some((*id, start));
+        }
+        _ => {}
+    }
+    for child in &node.children {
+        if let Some(hit) = find_first_audio_or_video_node(child, start) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+#[tauri::command]
+async fn ai_fetch_models(
+    base_url: String,
+    models_url: Option<String>,
+    api_key: String,
+    custom_headers: Option<String>,
+) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let hdrs = rona_ai::parse_custom_headers(custom_headers.as_deref().unwrap_or(""));
+        let models_opt = models_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        rona_ai::fetch_models_list(&base_url, models_opt, &api_key, &hdrs)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("Task gagal: {e}"))?
+}
+
+#[tauri::command]
+async fn ai_test_chat(
+    base_url: String,
+    api_key: String,
+    model: String,
+    custom_headers: Option<String>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut client = rona_ai::OpenAiCompatLlmClient::new(base_url, api_key, model, Some(0.0));
+        client.custom_headers =
+            rona_ai::parse_custom_headers(custom_headers.as_deref().unwrap_or(""));
+        client.test_connection().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("Task gagal: {e}"))?
+}
+
+#[tauri::command]
+async fn ai_transcribe_timeline(
+    provider_name: String,
+    base_url: String,
+    api_key: String,
+    model: String,
+    language: Option<String>,
+    custom_headers: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    let (media_path, offset_sec) = {
+        let editors = state.0.lock().map_err(|e| e.to_string())?;
+        let ctrl = editors.active();
+        let (asset_id, start_sec) =
+            find_first_audio_or_video_node(&ctrl.session.scene.root, 0.0).ok_or_else(|| {
+                "Tidak ada klip video atau audio di timeline untuk ditranskripsi.".to_string()
+            })?;
+        let path = ctrl
+            .media
+            .asset_paths
+            .get(&asset_id)
+            .cloned()
+            .ok_or_else(|| "File sumber media untuk klip timeline tidak ditemukan.".to_string())?;
+        (path, start_sec)
+    };
+
+    tauri::async_runtime::spawn_blocking(move || {
+        use rona_ai::AiProvider;
+        let tmp_wav = std::env::temp_dir().join(format!("rona_sub_{}.wav", uuid::Uuid::new_v4()));
+        rona_ai::extract_audio_to_wav_16k_mono(&media_path, &tmp_wav)
+            .map_err(|e| format!("Gagal mengekstrak audio dari media: {e}"))?;
+
+        let lang_opt = language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+            .map(ToString::to_string);
+
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let req = rona_ai::AiRequest {
+            capability: rona_ai::AiCapability::SpeechToText,
+            provider_id: None,
+            prompt: None,
+            params: serde_json::json!({ "language": lang_opt }),
+            inputs: vec![rona_ai::AiMediaInput::FilePath(tmp_wav.clone())],
+        };
+
+        let lower_name = provider_name.to_ascii_lowercase();
+        let lower_url = base_url.to_ascii_lowercase();
+        let is_assembly = lower_name.contains("assembly") || lower_url.contains("assemblyai");
+
+        let output = if is_assembly {
+            let mut prov = rona_ai::AssemblyAiProvider::new(api_key, lang_opt);
+            if !base_url.trim().is_empty() {
+                prov.base_url = base_url;
+            }
+            prov.execute(&req, &cancel, &|_| {})
+        } else {
+            let mut prov = rona_ai::OpenAiWhisperProvider::new(
+                base_url,
+                api_key,
+                if model.trim().is_empty() {
+                    "whisper-1".to_string()
+                } else {
+                    model
+                },
+                lang_opt,
+            );
+            prov.custom_headers =
+                rona_ai::parse_custom_headers(custom_headers.as_deref().unwrap_or(""));
+            prov.execute(&req, &cancel, &|_| {})
+        };
+
+        let _ = std::fs::remove_file(&tmp_wav);
+
+        match output.map_err(|e| e.to_string())? {
+            rona_ai::AiOutput::Transcript { words, full_text } => Ok(serde_json::json!({
+                "words": words,
+                "full_text": full_text,
+                "offset_sec": offset_sec,
+            })),
+            _ => Err("Provider tidak mengembalikan hasil transkrip.".to_string()),
+        }
+    })
+    .await
+    .map_err(|e| format!("Task gagal: {e}"))?
+}
+
 #[tauri::command]
 fn run_ai_command(prompt: String, state: State<'_, AppState>) -> Result<Value, String> {
     let mut editors = state.0.lock().map_err(|e| e.to_string())?;
@@ -962,6 +1104,9 @@ pub fn run() {
             save_brand_kit,
             get_settings,
             save_settings,
+            ai_fetch_models,
+            ai_test_chat,
+            ai_transcribe_timeline,
             run_ai_command,
             reset_demo_scene,
             list_system_fonts,

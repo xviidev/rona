@@ -5,14 +5,14 @@ pub mod packages;
 pub mod presets;
 
 pub use rona_core::{
-    AnimationPhase, AnimationPresetDescriptor, ElementDescriptor, ShapeDescriptor, AudioDspNodeSpec, EffectCatalog, EffectDescriptor,
+    AnimationPhase, AnimationPresetDescriptor, ElementDescriptor, ShapeDescriptor, AudioDspNodeSpec, EffectCatalog, PackageCatalog, EffectDescriptor,
     EffectDomain, ParamSchema, PassInput, PassSampler, PassTargetFormat, ShaderPassSpec,
     TemplateDescriptor, TransitionDescriptor,
 };
 
 /// Membangun `EffectCatalog` berisi seluruh efek & transisi bawaan `base:*`.
-pub fn default_catalog() -> EffectCatalog {
-    let mut catalog = EffectCatalog::new();
+pub fn default_catalog() -> PackageCatalog {
+    let mut catalog = PackageCatalog::new();
     packages::load_builtin_packages(&mut catalog);
     catalog
 }

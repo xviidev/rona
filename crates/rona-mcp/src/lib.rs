@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rona_ai::AiRegistry;
-use rona_base::EffectCatalog;
+use rona_base::PackageCatalog;
 use rona_core::{save_package, Package, Scene, ScriptRuntime};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -55,7 +55,7 @@ pub struct RonaMcpSession {
     pub scene: Scene,
     pub inputs: HashMap<String, Value>,
     pub ai: AiRegistry,
-    pub catalog: EffectCatalog,
+    pub catalog: PackageCatalog,
     pub script_runtime: Option<Arc<dyn ScriptRuntime>>,
     pub asset_output_dir: Option<PathBuf>,
     pub preferred_stt_provider: Option<String>,

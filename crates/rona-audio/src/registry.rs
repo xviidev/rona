@@ -5,7 +5,7 @@
 //! `rona_base::EffectDescriptor` + `AudioDspNodeSpec` + `AudioProcessor` contract.
 
 use crate::dsp::{AudioEqParams, StereoBiquad, ThreeBandEq};
-use rona_base::{AudioDspNodeSpec, EffectCatalog, EffectDescriptor, EffectDomain};
+use rona_base::{AudioDspNodeSpec, PackageCatalog, EffectDescriptor, EffectDomain};
 use rona_core::{ParamValue, ResolvedEffect};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -183,8 +183,8 @@ impl AudioEffectRegistry {
         reg
     }
 
-    /// Mendaftarkan seluruh efek audio deklaratif dari `EffectCatalog` (`std` maupun eksternal user).
-    pub fn register_catalog(&mut self, catalog: &EffectCatalog) {
+    /// Mendaftarkan seluruh efek audio deklaratif dari `PackageCatalog` (`std` maupun eksternal user).
+    pub fn register_catalog(&mut self, catalog: &PackageCatalog) {
         for desc in catalog.list_effects().into_iter().cloned() {
             if desc.domain != EffectDomain::Audio {
                 continue;
