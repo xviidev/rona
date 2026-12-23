@@ -319,6 +319,7 @@ export interface LayerSummary {
   transition_wgsl?: string | null;
   transition_target_a?: string | null;
   transition_target_b?: string | null;
+  crop?: CropEdges | null;
   mask?: MaskSummary | null;
   keyframes?: KeyframeSummary[];
   prop_keyframes?: Record<string, number[]>;
@@ -563,6 +564,13 @@ export interface AppSettings {
   interaction?: InteractionConfig;
   keymap: KeymapConfig;
   ai?: AiSettingsConfig;
+}
+
+export interface CropEdges {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
 }
 
 export interface MaskSummary {

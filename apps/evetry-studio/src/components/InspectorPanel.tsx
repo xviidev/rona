@@ -25,6 +25,7 @@ import { CodeScriptEditor } from "@/components/CodeScriptEditor";
 import { InspectorRail } from "@/features/inspector/InspectorRail";
 import { TextInspectorPane } from "@/features/inspector/TextInspectorPane";
 import { TransformPane } from "@/features/inspector/panes/TransformPane";
+import { MaskWarpPane } from "@/features/inspector/panes/MaskWarpPane";
 import { ShapePane } from "@/features/inspector/panes/ShapePane";
 import { ColorStylePane } from "@/features/inspector/panes/ColorStylePane";
 import {
@@ -105,18 +106,6 @@ const ANIM_PRESETS = [
 ];
 
 
-const WARP_PRESETS = [
-  { id: "none", label: "Normal" },
-  { id: "arc", label: "Busur" },
-  { id: "arch", label: "Lengkungan" },
-  { id: "bulge", label: "Cembung" },
-  { id: "flag", label: "Bendera" },
-  { id: "wave", label: "Gelombang" },
-  { id: "rise", label: "Menanjak" },
-  { id: "fish", label: "Ikan" },
-  { id: "inflate", label: "Kembung" },
-];
-
 const DOM_SCRIPT_SNIPPETS = [
   {
     label: "Rotasi t",
@@ -168,10 +157,6 @@ export function InspectorPanel({
   const [activeTab, setActiveTab] = useState<string>("geometry");
   const [drawerOpen, setDrawerOpen] = useState<boolean>(true);
   const lastLayerIdRef = useRef<string | undefined>(undefined);
-  const [warpPreset, setWarpPreset] = useState<string>("none");
-  const [warpBend, setWarpBend] = useState(0.5);
-  const [warpH, setWarpH] = useState(0.0);
-  const [warpV, setWarpV] = useState(0.0);
   const [transitionCurveOpen, setTransitionCurveOpen] = useState<boolean>(false);
   const [animPhase, setAnimPhase] = useState<"in" | "loop" | "out">("in");
   const [newInputKey, setNewInputKey] = useState("");
@@ -281,249 +266,6 @@ export function InspectorPanel({
     [...kfs].reverse().find((kf) => kf.time <= localT + 0.05) ??
     kfs[0] ??
     null;
-
-  // Reusable Warp Mesh section (used in Bentuk for Text & Efek for Shape/Image)
-  const renderWarpSection = (targetLayer: LayerSummary) => (
-    <PanelSection
-      title="Distorsi / Warp"
-      defaultOpen={Boolean(targetLayer.has_warp)}
-      headerRight={
-        targetLayer.has_warp ? (
-          <button
-            type="button"
-            onClick={() => {
-              setWarpPreset("none");
-              patchNode(targetLayer.id, { warp_preset: "none" });
-            }}
-            className="cursor-pointer text-[10px] text-[#8a8a93] hover:text-[#fafafa]"
-          >
-            Reset
-          </button>
-        ) : undefined
-      }
-    >
-      <div className="grid grid-cols-3 gap-1">
-        {WARP_PRESETS.map((wp) => {
-          const isCur = wp.id === "none" ? !targetLayer.has_warp : warpPreset === wp.id && Boolean(targetLayer.has_warp);
-          return (
-            <PillToggle
-              key={wp.id}
-              active={isCur}
-              onClick={() => {
-                setWarpPreset(wp.id);
-                patchNode(targetLayer.id, {
-                  warp_preset: wp.id,
-                  warp_bend: warpBend,
-                  warp_h_distort: warpH,
-                  warp_v_distort: warpV,
-                  warp_intensity: targetLayer.warp_intensity ?? 1.0,
-                });
-              }}
-              className="h-6 justify-center text-[10px]"
-            >
-              {wp.label}
-            </PillToggle>
-          );
-        })}
-      </div>
-
-      {targetLayer.has_warp && (
-        <div className="space-y-2 pt-1">
-          <StackedSliderRow
-            label="Lengkungan (Bend)"
-            value={Math.round(warpBend * 100)}
-            min={-100}
-            max={100}
-            step={5}
-            suffix="%"
-            onChange={(pct) => {
-              const b = pct / 100;
-              setWarpBend(b);
-              if (warpPreset !== "none") {
-                patchNode(targetLayer.id, {
-                  warp_preset: warpPreset,
-                  warp_bend: b,
-                  warp_h_distort: warpH,
-                  warp_v_distort: warpV,
-                  warp_intensity: targetLayer.warp_intensity ?? 1.0,
-                });
-              }
-            }}
-          />
-          <StackedSliderRow
-            label="Distorsi Horizontal"
-            value={Math.round(warpH * 100)}
-            min={-100}
-            max={100}
-            step={5}
-            suffix="%"
-            onChange={(pct) => {
-              const h = pct / 100;
-              setWarpH(h);
-              if (warpPreset !== "none") {
-                patchNode(targetLayer.id, {
-                  warp_preset: warpPreset,
-                  warp_bend: warpBend,
-                  warp_h_distort: h,
-                  warp_v_distort: warpV,
-                  warp_intensity: targetLayer.warp_intensity ?? 1.0,
-                });
-              }
-            }}
-          />
-          <StackedSliderRow
-            label="Distorsi Vertikal"
-            value={Math.round(warpV * 100)}
-            min={-100}
-            max={100}
-            step={5}
-            suffix="%"
-            onChange={(pct) => {
-              const v = pct / 100;
-              setWarpV(v);
-              if (warpPreset !== "none") {
-                patchNode(targetLayer.id, {
-                  warp_preset: warpPreset,
-                  warp_bend: warpBend,
-                  warp_h_distort: warpH,
-                  warp_v_distort: v,
-                  warp_intensity: targetLayer.warp_intensity ?? 1.0,
-                });
-              }
-            }}
-          />
-          <StackedSliderRow
-            label="Intensitas Warp"
-            value={Math.round((targetLayer.warp_intensity ?? 1) * 100)}
-            min={0}
-            max={150}
-            step={5}
-            suffix="%"
-            onChange={(pct) => patchNode(targetLayer.id, { warp_intensity: pct / 100 })}
-          />
-        </div>
-      )}
-    </PanelSection>
-  );
-
-  // Reusable Masking section
-  const renderMaskSection = (targetLayer: LayerSummary) => (
-    <PanelSection
-      title="Masking"
-      defaultOpen={Boolean(targetLayer.mask?.mask_node_id)}
-      headerRight={
-        targetLayer.mask?.mask_node_id ? (
-          <button
-            type="button"
-            onClick={() => patchNode(targetLayer.id, { mask: null })}
-            className="cursor-pointer text-[10px] text-[#8a8a93] hover:text-[#fafafa]"
-          >
-            Hapus
-          </button>
-        ) : undefined
-      }
-    >
-      <div className="space-y-1">
-        <span className="text-[11px] text-[#8a8a93]">Mask Layer</span>
-        <RonaSelect
-          value={targetLayer.mask?.mask_node_id ?? "__none__"}
-          onChange={(mid) => {
-            if (!mid || mid === "__none__") {
-              patchNode(targetLayer.id, { mask: null });
-            } else {
-              patchNode(targetLayer.id, {
-                mask: {
-                  mask_node_id: mid,
-                  kind: targetLayer.mask?.kind ?? "alpha",
-                  feather: targetLayer.mask?.feather ?? 12,
-                  keep_mask_visible: targetLayer.mask?.keep_mask_visible ?? false,
-                },
-              });
-            }
-          }}
-          options={(() => {
-            const out: Array<{ value: string; label: string }> = [
-              { value: "__none__", label: "Tanpa Mask" },
-            ];
-            const walk = (nodes: LayerSummary[], prefix: string) => {
-              for (const cand of nodes) {
-                const isLegacyTrack =
-                  cand.kind.toLowerCase() === "group" &&
-                  (cand.role === "reel_track_audio" ||
-                    cand.role === "reel_track_video" ||
-                    cand.role === "reel_track_overlay");
-                if (
-                  !isLegacyTrack &&
-                  cand.id !== targetLayer.id &&
-                  cand.kind.toLowerCase() !== "audio" &&
-                  cand.kind.toLowerCase() !== "transition"
-                ) {
-                  out.push({
-                    value: cand.id,
-                    label: prefix
-                      ? `${prefix} / ${cand.name} (${cand.kind})`
-                      : `${cand.name} (${cand.kind})`,
-                  });
-                }
-                if (cand.children?.length) {
-                  const nextPrefix = isLegacyTrack
-                    ? prefix
-                    : prefix
-                      ? `${prefix} / ${cand.name}`
-                      : cand.name;
-                  walk(cand.children, nextPrefix);
-                }
-              }
-            };
-            walk(state?.layers ?? [], "");
-            return out;
-          })()}
-        />
-      </div>
-
-      {targetLayer.mask?.mask_node_id && (
-        <div className="space-y-2 pt-1">
-          <SelectRow
-            label="Mode Mask"
-            value={targetLayer.mask.kind}
-            onChange={(v) =>
-              patchNode(targetLayer.id, {
-                mask: { ...targetLayer.mask, kind: v },
-              })
-            }
-            options={[
-              { value: "alpha", label: "Alpha" },
-              { value: "inverted_alpha", label: "Inverted Alpha" },
-              { value: "luminance", label: "Luminance" },
-              { value: "inverted_luminance", label: "Inverted Luminance" },
-            ]}
-          />
-          <StackedSliderRow
-            label="Feather / Blur"
-            value={Math.round(targetLayer.mask.feather ?? 0)}
-            min={0}
-            max={80}
-            step={1}
-            suffix=" px"
-            onChange={(v) =>
-              patchNode(targetLayer.id, {
-                mask: { ...targetLayer.mask, feather: v },
-              })
-            }
-          />
-          <SwitchRow
-            label="Tampilkan Layer Mask"
-            checked={Boolean(targetLayer.mask.keep_mask_visible)}
-            onCheckedChange={(v) =>
-              patchNode(targetLayer.id, {
-                mask: { ...targetLayer.mask, keep_mask_visible: v },
-              })
-            }
-          />
-        </div>
-      )}
-    </PanelSection>
-  );
 
   // Fallback: cari transisi aktif di playhead (persis egui Rule 3 di active_curve_target)
   const playheadTransitionLayer = (() => {
@@ -777,16 +519,14 @@ export function InspectorPanel({
             )}
 
             {/* ==================== PANEL: MASK & WARP ==================== */}
-            {resolvedPanel === "mask_warp" && resolvedTab === "crop" && (
-              <PanelGroup title="Crop Media">
-                <PanelEmptyState
-                  title="Crop tepi media"
-                  subtitle="Gunakan tab Masking untuk pemotongan bentuk bebas atau tab Warp untuk deformasi mesh."
-                />
-              </PanelGroup>
+            {resolvedPanel === "mask_warp" && (
+              <MaskWarpPane
+                activeTab={resolvedTab}
+                layer={layer}
+                state={state}
+                onPatchNode={patchNode}
+              />
             )}
-            {resolvedPanel === "mask_warp" && resolvedTab === "mask" && renderMaskSection(layer)}
-            {resolvedPanel === "mask_warp" && resolvedTab === "warp" && renderWarpSection(layer)}
 
             {/* ==================== PANEL: COLOR ==================== */}
             {resolvedPanel === "color" && (

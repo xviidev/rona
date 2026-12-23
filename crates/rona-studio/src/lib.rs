@@ -1948,6 +1948,30 @@ impl StudioCore {
                 }
             }
         }
+        if let Some(raw_crop) = obj.get("crop") {
+            if raw_crop.is_null() {
+                node.style.crop = None;
+            } else if let Some(co) = raw_crop.as_object() {
+                let mut cur = node.style.crop.unwrap_or(rona_core::Edges::ZERO);
+                if let Some(v) = co.get("top").and_then(Value::as_f64) {
+                    cur.top = (v as f32).clamp(0.0, 0.95);
+                }
+                if let Some(v) = co.get("right").and_then(Value::as_f64) {
+                    cur.right = (v as f32).clamp(0.0, 0.95);
+                }
+                if let Some(v) = co.get("bottom").and_then(Value::as_f64) {
+                    cur.bottom = (v as f32).clamp(0.0, 0.95);
+                }
+                if let Some(v) = co.get("left").and_then(Value::as_f64) {
+                    cur.left = (v as f32).clamp(0.0, 0.95);
+                }
+                if cur.top <= 1e-4 && cur.right <= 1e-4 && cur.bottom <= 1e-4 && cur.left <= 1e-4 {
+                    node.style.crop = None;
+                } else {
+                    node.style.crop = Some(cur);
+                }
+            }
+        }
         if let Some(wp) = obj.get("warp_preset").and_then(Value::as_str) {
             if wp == "none" || wp.trim().is_empty() {
                 node.style.warp = None;
@@ -3700,6 +3724,18 @@ pub fn serialize_layer_summary(node: &Node, parent_dur: f64, eval_sizes: &std::c
             .collect::<Vec<Value>>(),
     });
     if let Value::Object(ref mut map) = val {
+        map.insert(
+            "crop".to_string(),
+            match node.style.crop {
+                Some(c) => json!({
+                    "top": c.top,
+                    "right": c.right,
+                    "bottom": c.bottom,
+                    "left": c.left,
+                }),
+                None => Value::Null,
+            },
+        );
         let text_sizing = if matches!(node.content, Content::Text(_)) {
             if node.frame.width.is_auto() && node.frame.height.is_auto() {
                 Some("auto_width")
