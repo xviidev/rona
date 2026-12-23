@@ -614,6 +614,18 @@ pub(crate) fn draw_item_into_scene<'f>(
                 let bw = bbox.width().max(1.0);
                 let bh = bbox.height().max(1.0);
                 let bounds = Rect::new(bbox.x0, bbox.y0, bbox.x0 + bw, bbox.y0 + bh);
+                let warp_bounds = if let Some([vx, vy, vw, vh]) = view_box {
+                    if *vw > 1e-3 && *vh > 1e-3 {
+                        Rect::new(*vx as f64, *vy as f64, (*vx + *vw) as f64, (*vy + *vh) as f64)
+                    } else {
+                        bounds
+                    }
+                } else {
+                    bounds
+                };
+                let active_warp = item.style.warp.as_ref().filter(|w| w.is_valid());
+                let warped_effective_owned = active_warp.map(|w| warp_bezpath(effective_path, warp_bounds, w));
+                let effective_path = warped_effective_owned.as_ref().unwrap_or(effective_path);
                 // Jika `view_box` diisi, skalakan 1:1 mengikuti `Node.frame` tanpa trade-off;
                 // jika kosong, fallback pusatkan via `bbox.center()`.
                 let path_tr = if let Some([vx, vy, vw, vh]) = view_box {
@@ -638,10 +650,10 @@ pub(crate) fn draw_item_into_scene<'f>(
                 };
                 if is_cropped {
                     let clip_rect = Rect::new(
-                        bbox.x0 + bw * cl,
-                        bbox.y0 + bh * ct,
-                        bbox.x0 + bw * cr,
-                        bbox.y0 + bh * cb,
+                        warp_bounds.x0 + warp_bounds.width() * cl,
+                        warp_bounds.y0 + warp_bounds.height() * ct,
+                        warp_bounds.x0 + warp_bounds.width() * cr,
+                        warp_bounds.y0 + warp_bounds.height() * cb,
                     );
                     scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, path_tr, &clip_rect);
                 }
@@ -650,7 +662,14 @@ pub(crate) fn draw_item_into_scene<'f>(
                 let region_fill_owned = network
                     .as_ref()
                     .filter(|vn| !vn.regions.is_empty())
-                    .map(build_vector_network_fill_path);
+                    .map(|vn| {
+                        let raw = build_vector_network_fill_path(vn);
+                        if let Some(w) = active_warp {
+                            warp_bezpath(&raw, warp_bounds, w)
+                        } else {
+                            raw
+                        }
+                    });
                 let fill_target = region_fill_owned.as_ref().unwrap_or(effective_path);
                 for b in &item.style.fills {
                     let p = b;
@@ -661,10 +680,15 @@ pub(crate) fn draw_item_into_scene<'f>(
                 for st in &item.style.strokes {
                     if !is_trimmed && has_var_width {
                         if let Some(vn) = network.as_ref() {
-                            let vw_outline = build_variable_width_stroke_outline(
+                            let raw_vw = build_variable_width_stroke_outline(
                                 vn,
                                 (st.width as f64) / vb_scale.max(1e-3),
                             );
+                            let vw_outline = if let Some(w) = active_warp {
+                                warp_bezpath(&raw_vw, warp_bounds, w)
+                            } else {
+                                raw_vw
+                            };
                             draw_paint_fill(
                                 scene,
                                 &st.paint,

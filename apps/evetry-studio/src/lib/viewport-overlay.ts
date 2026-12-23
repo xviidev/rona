@@ -126,43 +126,47 @@ export function drawOverlayCanvas(
   );
   ctx.restore();
 
-  // 2. Hover outline (mengikuti bentuk asli jika tersedia, fallback ke bounds OBB)
+  // 2. Hover outline (transparan saat tidak terseleksi; opacity 1 setara gizmo saat aktif)
   if (overlay.hover_outline) {
     const ho = overlay.hover_outline;
-    ctx.save();
-    ctx.strokeStyle = "rgba(255,255,255,0.38)";
-    ctx.lineJoin = "round";
-    ctx.lineCap = "round";
-    if (ho.paths && ho.paths.length > 0) {
-      ctx.lineWidth = 1;
-      for (const hp of ho.paths) {
-        if (!hp.points || hp.points.length < 2) continue;
-        ctx.beginPath();
-        ctx.moveTo(hp.points[0].x, hp.points[0].y);
-        for (let i = 1; i < hp.points.length; i++) {
-          ctx.lineTo(hp.points[i].x, hp.points[i].y);
+    const inMembers = Boolean(overlay.member_outlines?.some((m) => m.node_id === ho.node_id));
+    const isSelected = inMembers || overlay.selection_box?.node_id === ho.node_id;
+    if (!inMembers) {
+      ctx.save();
+      ctx.strokeStyle = isSelected ? "#ffffff" : "rgba(255,255,255,0.38)";
+      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
+      if (ho.paths && ho.paths.length > 0) {
+        ctx.lineWidth = isSelected ? 1.25 : 1;
+        for (const hp of ho.paths) {
+          if (!hp.points || hp.points.length < 2) continue;
+          ctx.beginPath();
+          ctx.moveTo(hp.points[0].x, hp.points[0].y);
+          for (let i = 1; i < hp.points.length; i++) {
+            ctx.lineTo(hp.points[i].x, hp.points[i].y);
+          }
+          if (hp.closed) ctx.closePath();
+          ctx.stroke();
         }
-        if (hp.closed) ctx.closePath();
+      } else {
+        ctx.lineWidth = isSelected ? 1.25 : 0.75;
+        traceBoxPath(ctx, ho.bounds);
         ctx.stroke();
       }
-    } else {
-      ctx.lineWidth = 0.75;
-      traceBoxPath(ctx, ho.bounds);
-      ctx.stroke();
+      ctx.restore();
     }
-    ctx.restore();
   }
 
-  // 3. Member outlines (single-select shape contour & multi-select)
+  // 3. Member outlines (single-select shape contour & multi-select, opacity 1 setara gizmo)
   if (overlay.member_outlines && overlay.member_outlines.length > 0) {
     const isMulti = overlay.member_outlines.length > 1;
     ctx.save();
-    ctx.strokeStyle = "rgba(255,255,255,0.45)";
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = 1.25;
     ctx.lineJoin = "round";
     ctx.lineCap = "round";
     for (const mo of overlay.member_outlines) {
       if (mo.paths && mo.paths.length > 0) {
-        ctx.lineWidth = 1;
         for (const mp of mo.paths) {
           if (!mp.points || mp.points.length < 2) continue;
           ctx.beginPath();
@@ -174,7 +178,6 @@ export function drawOverlayCanvas(
           ctx.stroke();
         }
       } else if (isMulti) {
-        ctx.lineWidth = 0.85;
         traceBoxPath(ctx, mo.bounds);
         ctx.stroke();
       }

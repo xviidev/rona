@@ -58,7 +58,7 @@ impl Default for GizmoStyle {
         Self {
             scene_outline_rgba: [255, 255, 255, 20],
             hover_outline_rgba: [255, 255, 255, 96],
-            member_outline_rgba: [255, 255, 255, 115],
+            member_outline_rgba: [255, 255, 255, 255],
             selection_box_rgba: [255, 255, 255, 255],
             selection_halo_rgba: [0, 0, 0, 140],
             selection_stroke_width: 1.25,
@@ -248,30 +248,50 @@ pub fn build_overlay_vello_scene_ex(
         );
     }
 
-    // 2. Hover outline (mengikuti bentuk asli jika tersedia, fallback ke bounds OBB)
-    if style.hover_outline_rgba[3] > 0 {
-        if let Some(ho) = &overlay.hover_outline {
-            let col = rgba(style.hover_outline_rgba);
-            if !ho.paths.is_empty() {
-                let st = Stroke::new(1.0).with_caps(Cap::Round).with_join(Join::Round);
-                for hp in &ho.paths {
-                    if hp.points.len() >= 2 {
-                        let p = poly_path(&hp.points, hp.closed);
-                        scene.stroke(&st, xf, col, None, &p);
-                    }
-                }
+    // 2. Hover outline (transparan saat tidak terseleksi; penuh opacity 1 saat gizmo aktif)
+    if let Some(ho) = &overlay.hover_outline {
+        let in_members = overlay.member_outlines.iter().any(|m| m.node_id == ho.node_id);
+        let is_selected = in_members
+            || overlay
+                .selection_box
+                .as_ref()
+                .and_then(|sb| sb.node_id)
+                == Some(ho.node_id);
+        // Jika sudah digambar oleh `member_outlines` di bawah (opacity 1), lewati agar tidak dobel stroke.
+        if !(in_members && style.member_outline_rgba[3] > 0) {
+            let (col_rgba, path_w, box_w) = if is_selected {
+                (
+                    style.selection_box_rgba,
+                    style.selection_stroke_width as f64,
+                    style.selection_stroke_width as f64,
+                )
             } else {
-                let p = box_path(&ho.bounds);
-                scene.stroke(&Stroke::new(0.75), xf, col, None, &p);
+                (style.hover_outline_rgba, 1.0, 0.75)
+            };
+            if col_rgba[3] > 0 {
+                let col = rgba(col_rgba);
+                if !ho.paths.is_empty() {
+                    let st = Stroke::new(path_w).with_caps(Cap::Round).with_join(Join::Round);
+                    for hp in &ho.paths {
+                        if hp.points.len() >= 2 {
+                            let p = poly_path(&hp.points, hp.closed);
+                            scene.stroke(&st, xf, col, None, &p);
+                        }
+                    }
+                } else {
+                    let p = box_path(&ho.bounds);
+                    scene.stroke(&Stroke::new(box_w), xf, col, None, &p);
+                }
             }
         }
     }
 
-    // 3. Member outlines (single-select shape contour & multi-select member outlines)
+    // 3. Member outlines (single-select shape contour & multi-select member outlines, opacity 1 setara gizmo)
     if style.member_outline_rgba[3] > 0 && !overlay.member_outlines.is_empty() {
         let col = rgba(style.member_outline_rgba);
-        let path_st = Stroke::new(1.0).with_caps(Cap::Round).with_join(Join::Round);
-        let box_st = Stroke::new(0.85);
+        let w = style.selection_stroke_width as f64;
+        let path_st = Stroke::new(w).with_caps(Cap::Round).with_join(Join::Round);
+        let box_st = Stroke::new(w);
         let is_multi = overlay.member_outlines.len() > 1;
         for mo in &overlay.member_outlines {
             if !mo.paths.is_empty() {

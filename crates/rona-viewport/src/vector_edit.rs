@@ -151,23 +151,50 @@ enum VectorDrag {
 }
 
 /// Transformasi 2D antara ruang koordinat lokal `VectorNetwork` dan ruang dunia `Scene`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct VectorTransform {
-    /// Matriks affine 2×3: `world = [a, b, c, d, tx, ty] * local`
+    /// Matriks affine 2×3: `world = [a, b, c, d, tx, ty] * local` (jalur cepat non-warp)
     m: [f32; 6],
-    /// Invers matriks affine: `local = inv * world`
+    /// Invers matriks affine: `local = inv * world` (jalur cepat non-warp)
     inv: [f32; 6],
+    /// Matriks world asli node & inversnya (untuk pemetaan presisi saat `warp` aktif)
+    wm: [f32; 6],
+    wm_inv: [f32; 6],
+    /// Skala & offset `view_box` → `box_space` `[0..base_w, 0..base_h]`
+    vb_scale: (f32, f32),
+    vb_offset: (f32, f32),
+    base_size: (f32, f32),
+    warp: Option<rona_core::ResolvedWarpMesh>,
+}
+
+fn invert_affine_2x3(m: [f32; 6]) -> [f32; 6] {
+    let [a, b, c, d, tx, ty] = m;
+    let det = a * d - b * c;
+    if det.abs() > 1e-7 {
+        let id = 1.0 / det;
+        [
+            d * id,
+            -b * id,
+            -c * id,
+            a * id,
+            (c * ty - d * tx) * id,
+            (b * tx - a * ty) * id,
+        ]
+    } else {
+        [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    }
 }
 
 impl VectorTransform {
     pub(crate) fn from_item(item: &RenderItem, view_box: Option<[f32; 4]>) -> Self {
-        let lbw = item.local_bounds.width().max(1.0);
-        let lbh = item.local_bounds.height().max(1.0);
+        let (du, dv) = crate::gizmo::warp_scale_factors(item);
+        let base_w = (item.local_bounds.width() / du).max(1.0);
+        let base_h = (item.local_bounds.height() / dv).max(1.0);
         // `rona-render` memetakan koordinat lokal `view_box` `[vx..vx+vw, vy..vy+vh]`
-        // ke `[0..lbw, 0..lbh]` sebelum `item.world_matrix`.
+        // ke `[0..base_w, 0..base_h]` sebelum warp & `item.world_matrix`.
         let (sx, sy, ox, oy) = if let Some([vx, vy, vw, vh]) = view_box {
             if vw > 1e-3 && vh > 1e-3 {
-                (lbw / vw, lbh / vh, -vx, -vy)
+                (base_w / vw, base_h / vh, -vx, -vy)
             } else {
                 (1.0, 1.0, 0.0, 0.0)
             }
@@ -175,9 +202,8 @@ impl VectorTransform {
             (1.0, 1.0, 0.0, 0.0)
         };
 
-        // local -> box_space: x' = (x + ox) * sx, y' = (y + oy) * sy
-        // box_space -> world: w = wm * [x', y', 1]
         let wm = item.world_matrix;
+        let wm_inv = invert_affine_2x3(wm);
         let a = wm[0] * sx;
         let b = wm[1] * sx;
         let c = wm[2] * sy;
@@ -185,26 +211,35 @@ impl VectorTransform {
         let tx = wm[0] * (ox * sx) + wm[2] * (oy * sy) + wm[4];
         let ty = wm[1] * (ox * sx) + wm[3] * (oy * sy) + wm[5];
         let m = [a, b, c, d, tx, ty];
+        let inv = invert_affine_2x3(m);
+        let warp = item.style.warp.as_ref().filter(|w| w.is_valid()).cloned();
 
-        let det = a * d - b * c;
-        let inv = if det.abs() > 1e-7 {
-            let id = 1.0 / det;
-            [
-                d * id,
-                -b * id,
-                -c * id,
-                a * id,
-                (c * ty - d * tx) * id,
-                (b * tx - a * ty) * id,
-            ]
-        } else {
-            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
-        };
-
-        Self { m, inv }
+        Self {
+            m,
+            inv,
+            wm,
+            wm_inv,
+            vb_scale: (sx, sy),
+            vb_offset: (ox, oy),
+            base_size: (base_w, base_h),
+            warp,
+        }
     }
 
     pub(crate) fn local_to_world(&self, p: Vec2) -> Vec2 {
+        if let Some(ref w) = self.warp {
+            let bx = (p.x + self.vb_offset.0) * self.vb_scale.0;
+            let by = (p.y + self.vb_offset.1) * self.vb_scale.1;
+            let u = bx / self.base_size.0;
+            let v = by / self.base_size.1;
+            let wp = w.eval(u, v);
+            let wx = wp.x * self.base_size.0;
+            let wy = wp.y * self.base_size.1;
+            return Vec2::new(
+                self.wm[0] * wx + self.wm[2] * wy + self.wm[4],
+                self.wm[1] * wx + self.wm[3] * wy + self.wm[5],
+            );
+        }
         Vec2::new(
             self.m[0] * p.x + self.m[2] * p.y + self.m[4],
             self.m[1] * p.x + self.m[3] * p.y + self.m[5],
@@ -212,6 +247,44 @@ impl VectorTransform {
     }
 
     pub(crate) fn world_to_local(&self, p: Vec2) -> Vec2 {
+        if let Some(ref w) = self.warp {
+            let wx = self.wm_inv[0] * p.x + self.wm_inv[2] * p.y + self.wm_inv[4];
+            let wy = self.wm_inv[1] * p.x + self.wm_inv[3] * p.y + self.wm_inv[5];
+            let tu = wx / self.base_size.0;
+            let tv = wy / self.base_size.1;
+            // Inversi numerik Newton-Raphson pada permukaan warp halus (konvergen < 1e-4 dalam 6 iterasi)
+            let mut u = tu;
+            let mut v = tv;
+            let eps = 1e-3_f32;
+            for _ in 0..6 {
+                let f = w.eval(u, v);
+                let ex = f.x - tu;
+                let ey = f.y - tv;
+                if ex * ex + ey * ey < 1e-9 {
+                    break;
+                }
+                let fu = w.eval(u + eps, v);
+                let fv = w.eval(u, v + eps);
+                let j00 = (fu.x - f.x) / eps;
+                let j10 = (fu.y - f.y) / eps;
+                let j01 = (fv.x - f.x) / eps;
+                let j11 = (fv.y - f.y) / eps;
+                let det = j00 * j11 - j01 * j10;
+                if det.abs() < 1e-7 {
+                    break;
+                }
+                let du = (j11 * ex - j01 * ey) / det;
+                let dv = (-j10 * ex + j00 * ey) / det;
+                u -= du.clamp(-0.5, 0.5);
+                v -= dv.clamp(-0.5, 0.5);
+            }
+            let bx = u * self.base_size.0;
+            let by = v * self.base_size.1;
+            return Vec2::new(
+                bx / self.vb_scale.0.max(1e-5) - self.vb_offset.0,
+                by / self.vb_scale.1.max(1e-5) - self.vb_offset.1,
+            );
+        }
         Vec2::new(
             self.inv[0] * p.x + self.inv[2] * p.y + self.inv[4],
             self.inv[1] * p.x + self.inv[3] * p.y + self.inv[5],

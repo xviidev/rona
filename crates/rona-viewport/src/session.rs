@@ -412,7 +412,10 @@ impl ViewportSession {
             .cached_plan
             .as_ref()
             .and_then(|p| p.items.iter().find(|i| i.node_id == node_id))
-            .map(|it| (it.local_bounds.width(), it.local_bounds.height()))
+            .map(|it| {
+                let (du, dv) = crate::gizmo::warp_scale_factors(it);
+                (it.local_bounds.width() / du, it.local_bounds.height() / dv)
+            })
             .unwrap_or((160.0, 160.0));
         let ok = find_node_mut(&mut self.scene.root, node_id)
             .is_some_and(|n| VectorEditState::ensure_node_network(n, eval_w, eval_h));

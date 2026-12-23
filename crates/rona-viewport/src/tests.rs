@@ -1840,3 +1840,82 @@ fn vector_edit_recomputes_tight_frame_bounds_and_pen_creates_standalone_path_nod
     let fw = new_node.frame.width.value.resolve_or(1280.0, 0.0);
     assert!(fw < 250.0 && fw > 100.0, "Drawn path frame width should be tight, got {}", fw);
 }
+
+#[test]
+fn crop_warp_and_mask_recalculate_outlines_and_gizmo_bounds() {
+    use rona_core::{Edges, MaskCombineMode, MaskKind, MaskSpec, WarpMesh};
+
+    let mut scene = Scene::new("crop-warp-mask", 1000, 1000, 30);
+
+    // 1. Cropped Rect: 200x200 at (100, 100) with 25% crop on left & right → effective width = 100
+    let mut cropped = make_box_node("Cropped", 100.0, 100.0, 200.0, 200.0);
+    cropped.style.crop = Some(Edges {
+        top: 0.0,
+        right: 0.25,
+        bottom: 0.0,
+        left: 0.25,
+    });
+    let cropped_id = cropped.id;
+
+    // 2. Warped Rect: 200x100 at (400, 100) with Arc warp → member_outlines produces dense curved path
+    let mut warped = make_box_node("Warped", 400.0, 100.0, 200.0, 100.0);
+    let mut wm = WarpMesh::identity(3, 3); wm.points[1].y = -0.35; wm.intensity = rona_core::Bindable::Static(1.0); warped.style.warp = Some(wm);
+    let warped_id = warped.id;
+
+    // 3. Masked Rect: 200x200 at (100, 400) masked by 80x80 Ellipse at (160, 460)
+    let mut mask_node = make_box_node("MaskCircle", 160.0, 460.0, 80.0, 80.0);
+    mask_node.content = Content::Shape(ShapeGeometry::Ellipse);
+    let mask_id = mask_node.id;
+
+    let mut masked = make_box_node("Masked", 100.0, 400.0, 200.0, 200.0);
+    masked.style.masks.push(MaskSpec {
+        mask_node_id: Some(mask_id),
+        kind: MaskKind::Alpha,
+        mode: MaskCombineMode::Add,
+        feather: 0.0,
+        keep_mask_visible: false,
+    });
+    let masked_id = masked.id;
+
+    scene.root.children.push(cropped);
+    scene.root.children.push(warped);
+    scene.root.children.push(mask_node);
+    scene.root.children.push(masked);
+
+    let mut sess = ViewportSession::new(scene, 1000, 1000);
+    sess.camera.zoom = 1.0;
+    sess.camera.pan = Vec2::ZERO;
+
+    // Verify Cropped gizmo bounds shrink to half width (100px instead of 200px)
+    sess.apply_input(ViewportInput::SelectNodes { ids: vec![cropped_id] });
+    let ov_crop = sess.overlay();
+    let sb_crop = ov_crop.selection_box.expect("cropped selection box");
+    assert!(
+        (sb_crop.screen_rect.width() - 100.0).abs() < 2.0,
+        "cropped gizmo width should be ~100px, got {}",
+        sb_crop.screen_rect.width()
+    );
+
+    // Verify Warped node emits dense curved outline path (> 16 points)
+    sess.apply_input(ViewportInput::SelectNodes { ids: vec![warped_id] });
+    let ov_warp = sess.overlay();
+    let mo_warp = ov_warp.member_outlines.first().expect("warped member outline");
+    assert!(
+        !mo_warp.paths.is_empty() && mo_warp.paths[0].points.len() > 16,
+        "warped rect should emit subdivided curved outline"
+    );
+
+    // Verify Masked node shrinks gizmo tightly to ~80x80 mask circle and produces curved outline
+    sess.apply_input(ViewportInput::SelectNodes { ids: vec![masked_id] });
+    let ov_mask = sess.overlay();
+    let sb_mask = ov_mask.selection_box.expect("masked selection box");
+    assert!(
+        (sb_mask.screen_rect.width() - 80.0).abs() < 3.0
+            && (sb_mask.screen_rect.height() - 80.0).abs() < 3.0,
+        "masked gizmo bounds should shrink to ~80x80, got {}x{}",
+        sb_mask.screen_rect.width(),
+        sb_mask.screen_rect.height()
+    );
+    let mo_mask = ov_mask.member_outlines.first().expect("masked member outline");
+    assert!(!mo_mask.paths.is_empty(), "masked node should emit curved mask outline");
+}

@@ -523,8 +523,9 @@ impl GizmoController {
         }
         if spatial_ids.len() == 1 {
             if let Some(it) = find_item(plan, spatial_ids[0]) {
-                let sr = camera.world_rect_to_screen(it.world_bounds);
-                let corners = item_screen_corners(it, camera);
+                let eff_wb = item_effective_world_bounds(it, camera);
+                let sr = camera.world_rect_to_screen(eff_wb);
+                let corners = item_effective_screen_corners(it, camera);
                 let pivot = item_screen_pivot(it, camera);
                 return Some((sr, corners, pivot, it.rotation));
             }
@@ -1504,15 +1505,15 @@ impl GizmoController {
             self.hovered.and_then(|hid| {
                 let it = find_item(plan, hid)?;
                 let is_selected = self.selected.contains(&hid);
-                let paths = build_item_outline_paths(it, camera);
+                let (screen_rect, corners, paths) = item_effective_overlay_geometry(it, camera);
                 if !is_selected || !paths.is_empty() {
                     Some(OverlayOutline {
                         node_id: hid,
                         paths,
                         bounds: OverlayBox {
                             node_id: Some(hid),
-                            screen_rect: camera.world_rect_to_screen(it.world_bounds),
-                            corners: item_screen_corners(it, camera),
+                            screen_rect,
+                            corners,
                             rotation_deg: it.rotation,
                         },
                     })
@@ -1528,13 +1529,14 @@ impl GizmoController {
         if self.config.show_member_outlines && self.interaction.can_select() {
             for &sid in &self.selected {
                 if let Some(it) = find_item(plan, sid) {
+                    let (screen_rect, corners, paths) = item_effective_overlay_geometry(it, camera);
                     member_outlines.push(OverlayOutline {
                         node_id: sid,
-                        paths: build_item_outline_paths(it, camera),
+                        paths,
                         bounds: OverlayBox {
                             node_id: Some(sid),
-                            screen_rect: camera.world_rect_to_screen(it.world_bounds),
-                            corners: item_screen_corners(it, camera),
+                            screen_rect,
+                            corners,
                             rotation_deg: it.rotation,
                         },
                     });
@@ -2003,7 +2005,58 @@ pub(crate) fn hit_test_spatial(plan: &RenderPlan, px: f32, py: f32) -> Option<&R
     plan.items
         .iter()
         .rev()
-        .find(|item| !item.locked && is_spatial_item(item) && item.hit_test_point(px, py))
+        .find(|item| !item.locked && is_spatial_item(item) && hit_test_item_effective(item, px, py))
+}
+
+fn hit_test_item_effective(item: &RenderItem, px: f32, py: f32) -> bool {
+    if !item.hit_test_point(px, py) {
+        return false;
+    }
+    // Cek batas crop dalam ruang lokal dasar
+    let (cl, cr, ct, cb) = effective_crop_bounds(item);
+    if cl > 0.001 || cr < 0.999 || ct > 0.001 || cb < 0.999 {
+        let inv = invert_affine_2x3(item.world_matrix);
+        let lx = inv[0] * px + inv[2] * py + inv[4];
+        let ly = inv[1] * px + inv[3] * py + inv[5];
+        let base = unwarped_local_bounds(item);
+        let bw = base.width().max(1.0);
+        let bh = base.height().max(1.0);
+        let cx0 = base.min_x + bw * cl;
+        let cx1 = base.min_x + bw * cr;
+        let cy0 = base.min_y + bh * ct;
+        let cy1 = base.min_y + bh * cb;
+        if lx < cx0 || lx > cx1 || ly < cy0 || ly > cy1 {
+            return false;
+        }
+    }
+    // Cek mask aktif (Alpha/Luminance = harus di dalam mask; Inverted = harus di luar mask)
+    if !item.masks.is_empty() {
+        let mut inside_mask = false;
+        for (idx, m) in item.masks.iter().enumerate() {
+            let hit = m.item.hit_test_point(px, py);
+            if idx == 0 {
+                inside_mask = hit;
+            } else {
+                inside_mask = match m.mode {
+                    rona_core::MaskCombineMode::Add => inside_mask || hit,
+                    rona_core::MaskCombineMode::Subtract => inside_mask && !hit,
+                    rona_core::MaskCombineMode::Intersect => inside_mask && hit,
+                    rona_core::MaskCombineMode::Exclude => inside_mask ^ hit,
+                };
+            }
+        }
+        let inverted = item.masks.first().is_some_and(|m| {
+            matches!(
+                m.kind,
+                rona_core::MaskKind::InvertedAlpha | rona_core::MaskKind::InvertedLuminance
+            )
+        });
+        let visible = if inverted { !inside_mask } else { inside_mask };
+        if !visible {
+            return false;
+        }
+    }
+    true
 }
 
 /// Memutar ikon kursor resize mengikuti rotasi objek per sektor 45° (gaya Figma/Illustrator).
@@ -2128,172 +2181,343 @@ fn visible_snap_others(plan: &RenderPlan, selected: &[Uuid], camera: &Camera2D) 
 }
 
 
-/// Membangun kontur vektor layar untuk `OverlayOutline::paths` dari geometri asli `RenderItem`
-/// (Ellipse, Rounded Rect, Polygon/Star, Line, maupun Path/Boolean dengan lubang).
-/// Mengembalikan `Vec::new()` untuk non-shape (Text, Image, Video, Group) agar fallback ke `OverlayOutline::bounds`.
-fn build_item_outline_paths(item: &RenderItem, camera: &Camera2D) -> Vec<OverlayPathGuide> {
+/// Mengembalikan batas crop ternormalisasi `(left, right_end, top, bottom_end)` dalam `[0, 1]`
+/// selaras 1:1 dengan `rona-render::vector::shapes::effective_crop_bounds`.
+fn effective_crop_bounds(item: &RenderItem) -> (f32, f32, f32, f32) {
+    let mut cl = item.anim.get_f32("style.crop.left").unwrap_or(0.0).clamp(0.0, 1.0);
+    let mut cr = (1.0 - item.anim.get_f32("style.crop.right").unwrap_or(0.0).clamp(0.0, 1.0)).clamp(cl, 1.0);
+    let mut ct = item.anim.get_f32("style.crop.top").unwrap_or(0.0).clamp(0.0, 1.0);
+    let mut cb = (1.0 - item.anim.get_f32("style.crop.bottom").unwrap_or(0.0).clamp(0.0, 1.0)).clamp(ct, 1.0);
+    if let Some(crop) = item.style.crop {
+        cl = cl.max(crop.left.clamp(0.0, 1.0));
+        cr = cr.min(1.0 - crop.right.clamp(0.0, 1.0)).max(cl);
+        ct = ct.max(crop.top.clamp(0.0, 1.0));
+        cb = cb.min(1.0 - crop.bottom.clamp(0.0, 1.0)).max(ct);
+    }
+    (cl, cr, ct, cb)
+}
+
+fn invert_affine_2x3(m: [f32; 6]) -> [f32; 6] {
+    let [a, b, c, d, tx, ty] = m;
+    let det = a * d - b * c;
+    if det.abs() > 1e-7 {
+        let id = 1.0 / det;
+        [
+            d * id,
+            -b * id,
+            -c * id,
+            a * id,
+            (c * ty - d * tx) * id,
+            (b * tx - a * ty) * id,
+        ]
+    } else {
+        [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    }
+}
+
+/// Memulihkan kotak lokal dasar sebelum ekspansi `ResolvedWarpMesh::deformed_bounds()`.
+fn unwarped_local_bounds(item: &RenderItem) -> Rect2D {
+    let lb = item.local_bounds;
+    if let Some(ref warp) = item.style.warp {
+        if warp.is_valid() {
+            let (min_u, min_v, max_u, max_v) = warp.deformed_bounds();
+            let du = (max_u - min_u).max(0.05);
+            let dv = (max_v - min_v).max(0.05);
+            let bw = (lb.width() / du).max(1.0);
+            let bh = (lb.height() / dv).max(1.0);
+            let bx0 = lb.min_x - min_u * bw;
+            let by0 = lb.min_y - min_v * bh;
+            return Rect2D::new(bx0, by0, bx0 + bw, by0 + bh);
+        }
+    }
+    lb
+}
+
+fn polylines_to_icurve(contours: &[Vec<Vec2>]) -> Vec<i_curve::FloatCurveShape<[f32; 2]>> {
+    let mut builder = i_curve::CurveBuilder::<[f32; 2]>::new();
+    let mut count = 0usize;
+    for pts in contours {
+        if pts.len() < 3 || !pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+            continue;
+        }
+        let first = pts[0];
+        if builder.move_to([first.x, first.y]).is_err() {
+            continue;
+        }
+        let mut prev = first;
+        let mut ok = true;
+        for &p in &pts[1..] {
+            if (p.x - prev.x).hypot(p.y - prev.y) < 1e-4 {
+                continue;
+            }
+            if builder.line_to([p.x, p.y]).is_err() {
+                ok = false;
+                break;
+            }
+            prev = p;
+        }
+        if ok && (first.x - prev.x).hypot(first.y - prev.y) >= 1e-4 {
+            let _ = builder.line_to([first.x, first.y]);
+        }
+        if ok && builder.close_contour().is_ok() {
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return Vec::new();
+    }
+    builder.build().map(|s| vec![s]).unwrap_or_default()
+}
+
+fn icurve_to_polylines(shapes: &[i_curve::FloatCurveShape<[f32; 2]>]) -> Vec<Vec<Vec2>> {
+    use i_curve::FloatCurveSegment;
+    let mut out = Vec::new();
+    for shape in shapes {
+        for contour in shape.contours() {
+            let segs = contour.segments();
+            if segs.is_empty() {
+                continue;
+            }
+            let mut cur = contour.start();
+            let mut pts = Vec::with_capacity(segs.len());
+            for seg in segs {
+                match *seg {
+                    FloatCurveSegment::Line { to } => {
+                        pts.push(Vec2::new(cur[0], cur[1]));
+                        cur = to;
+                    }
+                    FloatCurveSegment::Quad { ctrl, to } => {
+                        for k in 0..6 {
+                            let t = k as f32 / 6.0;
+                            let u = 1.0 - t;
+                            pts.push(Vec2::new(
+                                u * u * cur[0] + 2.0 * u * t * ctrl[0] + t * t * to[0],
+                                u * u * cur[1] + 2.0 * u * t * ctrl[1] + t * t * to[1],
+                            ));
+                        }
+                        cur = to;
+                    }
+                    FloatCurveSegment::Cubic { ctrl0, ctrl1, to } => {
+                        for k in 0..8 {
+                            let t = k as f32 / 8.0;
+                            let u = 1.0 - t;
+                            pts.push(Vec2::new(
+                                u * u * u * cur[0] + 3.0 * u * u * t * ctrl0[0] + 3.0 * u * t * t * ctrl1[0] + t * t * t * to[0],
+                                u * u * u * cur[1] + 3.0 * u * u * t * ctrl0[1] + 3.0 * u * t * t * ctrl1[1] + t * t * t * to[1],
+                            ));
+                        }
+                        cur = to;
+                    }
+                    FloatCurveSegment::Arc { .. } => {
+                        pts.push(Vec2::new(cur[0], cur[1]));
+                    }
+                }
+            }
+            if pts.len() >= 3 {
+                out.push(pts);
+            }
+        }
+    }
+    out
+}
+
+fn subdivide_polyline(pts: &[Vec2], closed: bool, max_seg_len: f32) -> Vec<Vec2> {
+    if pts.len() < 2 || max_seg_len <= 1e-3 {
+        return pts.to_vec();
+    }
+    let mut out = Vec::with_capacity(pts.len() * 2);
+    let edge_count = if closed { pts.len() } else { pts.len() - 1 };
+    for i in 0..edge_count {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        let dist = (b.x - a.x).hypot(b.y - a.y);
+        let steps = ((dist / max_seg_len).ceil() as usize).clamp(1, 32);
+        for k in 0..steps {
+            let t = k as f32 / steps as f32;
+            out.push(Vec2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t));
+        }
+    }
+    if !closed {
+        if let Some(&last) = pts.last() {
+            out.push(last);
+        }
+    }
+    out
+}
+
+/// Membangun kontur dunia `(points_world, closed)` milik `item` secara penuh dengan dukungan
+/// **Warp**, **Crop**, dan **Mask** (termasuk `Inverted` dan `MaskCombineMode`).
+/// Jika `force_rect == false` dan item tidak punya bentuk kustom/warp/crop/mask, mengembalikan `Vec::new()`.
+fn build_item_world_contours(
+    item: &RenderItem,
+    camera: &Camera2D,
+    force_rect: bool,
+    depth: u8,
+) -> Vec<(Vec<Vec2>, bool)> {
+    use i_curve::{CurveResourceOverlayExt, FillRule as ICurveFillRule, OverlayRule};
     use rona_core::ResolvedShapeGeometry;
 
-    let ResolvedContent::Shape(geom) = &item.content else {
-        return Vec::new();
-    };
+    let base = unwarped_local_bounds(item);
+    let bw = base.width().max(1.0);
+    let bh = base.height().max(1.0);
+    let active_warp = item.style.warp.as_ref().filter(|w| w.is_valid());
+    let (cl, cr, ct, cb) = effective_crop_bounds(item);
+    let is_cropped = cl > 0.001 || cr < 0.999 || ct > 0.001 || cb < 0.999;
+    let has_masks = !item.masks.is_empty() && depth < 3;
+    let needs_rect_outline = force_rect || active_warp.is_some() || has_masks;
+
     let wm = item.world_matrix;
-    let to_screen = |lx: f32, ly: f32| -> Vec2 {
+    let local_to_screen = |lx: f32, ly: f32| -> Vec2 {
         let wx = wm[0] * lx + wm[2] * ly + wm[4];
         let wy = wm[1] * lx + wm[3] * ly + wm[5];
         camera.world_to_screen(Vec2::new(wx, wy))
     };
 
-    let lb = item.local_bounds;
-    match geom {
-        ResolvedShapeGeometry::Ellipse => {
-            let rx = lb.width() * 0.5;
-            let ry = lb.height() * 0.5;
+    // 1. Geometri lokal dasar (dalam ruang `base`)
+    let mut local_contours: Vec<(Vec<Vec2>, bool)> = match &item.content {
+        ResolvedContent::Shape(ResolvedShapeGeometry::Ellipse) => {
+            let rx = bw * 0.5;
+            let ry = bh * 0.5;
             if rx <= 0.5 || ry <= 0.5 {
-                return Vec::new();
+                Vec::new()
+            } else {
+                let cx = base.min_x + rx;
+                let cy = base.min_y + ry;
+                let p0 = local_to_screen(cx, cy);
+                let px = local_to_screen(cx + rx, cy);
+                let py = local_to_screen(cx, cy + ry);
+                let screen_r = ((px.x - p0.x).hypot(px.y - p0.y)).max((py.x - p0.x).hypot(py.y - p0.y));
+                let steps = (screen_r * 0.75).round().clamp(96.0, 256.0) as usize;
+                let mut pts = Vec::with_capacity(steps);
+                for i in 0..steps {
+                    let a = (i as f32) * std::f32::consts::TAU / (steps as f32);
+                    pts.push(Vec2::new(cx + a.cos() * rx, cy + a.sin() * ry));
+                }
+                vec![(pts, true)]
             }
-            let cx = lb.min_x + rx;
-            let cy = lb.min_y + ry;
-            let p0 = to_screen(cx, cy);
-            let px = to_screen(cx + rx, cy);
-            let py = to_screen(cx, cy + ry);
-            let screen_r = ((px.x - p0.x).hypot(px.y - p0.y)).max((py.x - p0.x).hypot(py.y - p0.y));
-            let steps = (screen_r * 0.75).round().clamp(96.0, 256.0) as usize;
-            let mut pts = Vec::with_capacity(steps);
-            for i in 0..steps {
-                let a = (i as f32) * std::f32::consts::TAU / (steps as f32);
-                pts.push(to_screen(cx + a.cos() * rx, cy + a.sin() * ry));
-            }
-            vec![OverlayPathGuide {
-                node_id: item.node_id,
-                points: pts,
-                closed: true,
-            }]
         }
-        ResolvedShapeGeometry::Rect => {
+        ResolvedContent::Shape(ResolvedShapeGeometry::Rect) => {
             let r = item.style.corners.radius;
             if r.iter().all(|v| *v <= 0.25) {
-                return Vec::new(); // Kotak siku tajam cukup pakai bounds OBB
-            }
-            let w = lb.width();
-            let h = lb.height();
-            let max_r = 0.5 * w.min(h);
-            let tl = r[0].clamp(0.0, max_r);
-            let tr = r[1].clamp(0.0, max_r);
-            let br = r[2].clamp(0.0, max_r);
-            let bl = r[3].clamp(0.0, max_r);
-            let max_corner = tl.max(tr).max(br).max(bl);
-            let c0 = to_screen(lb.min_x, lb.min_y);
-            let c1 = to_screen(lb.min_x + max_corner, lb.min_y);
-            let screen_cr = (c1.x - c0.x).hypot(c1.y - c0.y);
-            let segs = (screen_cr * 0.5).round().clamp(12.0, 32.0) as usize;
-            let mut pts = Vec::with_capacity(4 * (segs + 1));
-            let corners = [
-                (lb.min_x + w - tr, lb.min_y + tr, tr, -std::f32::consts::FRAC_PI_2, 0.0),
-                (lb.min_x + w - br, lb.min_y + h - br, br, 0.0, std::f32::consts::FRAC_PI_2),
-                (lb.min_x + bl, lb.min_y + h - bl, bl, std::f32::consts::FRAC_PI_2, std::f32::consts::PI),
-                (lb.min_x + tl, lb.min_y + tl, tl, std::f32::consts::PI, 1.5 * std::f32::consts::PI),
-            ];
-            for (cx, cy, rad, a0, a1) in corners {
-                if rad <= 0.25 {
-                    pts.push(to_screen(cx, cy));
+                if needs_rect_outline {
+                    vec![(
+                        vec![
+                            Vec2::new(base.min_x, base.min_y),
+                            Vec2::new(base.max_x, base.min_y),
+                            Vec2::new(base.max_x, base.max_y),
+                            Vec2::new(base.min_x, base.max_y),
+                        ],
+                        true,
+                    )]
                 } else {
-                    for s in 0..=segs {
-                        let t = s as f32 / segs as f32;
-                        let a = a0 + (a1 - a0) * t;
-                        pts.push(to_screen(cx + a.cos() * rad, cy + a.sin() * rad));
+                    Vec::new()
+                }
+            } else {
+                let max_r = 0.5 * bw.min(bh);
+                let tl = r[0].clamp(0.0, max_r);
+                let tr = r[1].clamp(0.0, max_r);
+                let br = r[2].clamp(0.0, max_r);
+                let bl = r[3].clamp(0.0, max_r);
+                let max_corner = tl.max(tr).max(br).max(bl);
+                let c0 = local_to_screen(base.min_x, base.min_y);
+                let c1 = local_to_screen(base.min_x + max_corner, base.min_y);
+                let screen_cr = (c1.x - c0.x).hypot(c1.y - c0.y);
+                let segs = (screen_cr * 0.5).round().clamp(12.0, 32.0) as usize;
+                let mut pts = Vec::with_capacity(4 * (segs + 1));
+                let corners = [
+                    (base.min_x + bw - tr, base.min_y + tr, tr, -std::f32::consts::FRAC_PI_2, 0.0),
+                    (base.min_x + bw - br, base.min_y + bh - br, br, 0.0, std::f32::consts::FRAC_PI_2),
+                    (base.min_x + bl, base.min_y + bh - bl, bl, std::f32::consts::FRAC_PI_2, std::f32::consts::PI),
+                    (base.min_x + tl, base.min_y + tl, tl, std::f32::consts::PI, 1.5 * std::f32::consts::PI),
+                ];
+                for (cx, cy, rad, a0, a1) in corners {
+                    if rad <= 0.25 {
+                        pts.push(Vec2::new(cx, cy));
+                    } else {
+                        for s in 0..=segs {
+                            let t = s as f32 / segs as f32;
+                            let a = a0 + (a1 - a0) * t;
+                            pts.push(Vec2::new(cx + a.cos() * rad, cy + a.sin() * rad));
+                        }
                     }
                 }
+                vec![(pts, true)]
             }
-            vec![OverlayPathGuide {
-                node_id: item.node_id,
-                points: pts,
-                closed: true,
-            }]
         }
-        ResolvedShapeGeometry::Polygon {
+        ResolvedContent::Shape(ResolvedShapeGeometry::Polygon {
             sides,
             inner_radius,
             ..
-        } => {
+        }) => {
             let n = (*sides).max(3) as usize;
-            let rx = lb.width() * 0.5;
-            let ry = lb.height() * 0.5;
-            let cx = lb.min_x + rx;
-            let cy = lb.min_y + ry;
+            let rx = bw * 0.5;
+            let ry = bh * 0.5;
+            let cx = base.min_x + rx;
+            let cy = base.min_y + ry;
             let pts: Vec<Vec2> = if let Some(ir) = inner_radius {
                 let ir = ir.clamp(0.05, 0.99);
                 let total = n * 2;
                 (0..total)
                     .map(|i| {
-                        let ang = -std::f32::consts::FRAC_PI_2
+                        let a = -std::f32::consts::FRAC_PI_2
                             + (i as f32) * std::f32::consts::TAU / (total as f32);
-                        let sc = if i % 2 == 0 { 1.0 } else { ir };
-                        to_screen(cx + ang.cos() * rx * sc, cy + ang.sin() * ry * sc)
+                        let mul = if i % 2 == 0 { 1.0 } else { ir };
+                        Vec2::new(cx + a.cos() * rx * mul, cy + a.sin() * ry * mul)
                     })
                     .collect()
             } else {
                 (0..n)
                     .map(|i| {
-                        let ang = -std::f32::consts::FRAC_PI_2
+                        let a = -std::f32::consts::FRAC_PI_2
                             + (i as f32) * std::f32::consts::TAU / (n as f32);
-                        to_screen(cx + ang.cos() * rx, cy + ang.sin() * ry)
+                        Vec2::new(cx + a.cos() * rx, cy + a.sin() * ry)
                     })
                     .collect()
             };
-            vec![OverlayPathGuide {
-                node_id: item.node_id,
-                points: pts,
-                closed: true,
-            }]
+            vec![(pts, true)]
         }
-        ResolvedShapeGeometry::Line { from, to } => vec![OverlayPathGuide {
-            node_id: item.node_id,
-            points: vec![to_screen(from.x, from.y), to_screen(to.x, to.y)],
-            closed: false,
-        }],
-        ResolvedShapeGeometry::Path {
+        ResolvedContent::Shape(ResolvedShapeGeometry::Line { from, to }) => {
+            vec![(vec![*from, *to], false)]
+        }
+        ResolvedContent::Shape(ResolvedShapeGeometry::Path {
             d,
             view_box,
             network,
             ..
-        } => {
+        }) => {
             let owned_net;
-            let net = if let Some(n) = network.as_ref() {
-                n
+            let net = if let Some(vn) = network.as_ref().filter(|n| !n.is_empty()) {
+                vn
             } else {
-                owned_net = rona_core::vector_network::VectorNetwork::from_svg_path(d);
+                owned_net = rona_core::VectorNetwork::from_svg_path(d);
+                if owned_net.is_empty() {
+                    return Vec::new();
+                }
                 &owned_net
             };
-            if net.segments.is_empty() || net.vertices.is_empty() {
-                return Vec::new();
-            }
-            let vb = (*view_box).or_else(|| net.bounding_box());
+            let vb = view_box.or_else(|| net.bounding_box());
             let (sx, sy, ox, oy) = if let Some([vx, vy, vw, vh]) = vb {
                 if vw > 1e-3 && vh > 1e-3 {
-                    (lb.width() / vw, lb.height() / vh, -vx, -vy)
+                    (bw / vw, bh / vh, -vx, -vy)
                 } else {
                     (1.0, 1.0, 0.0, 0.0)
                 }
             } else {
                 (1.0, 1.0, 0.0, 0.0)
             };
-            let net_to_screen = |x: f32, y: f32| -> Vec2 {
-                to_screen(lb.min_x + (x + ox) * sx, lb.min_y + (y + oy) * sy)
+            let net_to_local = |nx: f32, ny: f32| -> Vec2 {
+                Vec2::new(base.min_x + (nx + ox) * sx, base.min_y + (ny + oy) * sy)
             };
 
-            let mut used = vec![false; net.segments.len()];
             let mut adj: Vec<Vec<(usize, bool)>> = vec![Vec::new(); net.vertices.len()];
             for (si, seg) in net.segments.iter().enumerate() {
-                if seg.start < adj.len() {
+                if seg.start < adj.len() && seg.end < adj.len() {
                     adj[seg.start].push((si, true));
-                }
-                if seg.end < adj.len() {
                     adj[seg.end].push((si, false));
                 }
             }
-
-            let mut guides = Vec::new();
+            let mut used = vec![false; net.segments.len()];
+            let mut out = Vec::new();
             for start_si in 0..net.segments.len() {
                 if used[start_si] {
                     continue;
@@ -2325,7 +2549,7 @@ fn build_item_outline_paths(item: &RenderItem, camera: &Camera2D) -> Vec<Overlay
                         let u = 1.0 - t;
                         let x = u * u * u * a[0] + 3.0 * u * u * t * b[0] + 3.0 * u * t * t * c[0] + t * t * t * d[0];
                         let y = u * u * u * a[1] + 3.0 * u * u * t * b[1] + 3.0 * u * t * t * c[1] + t * t * t * d[1];
-                        pts.push(net_to_screen(x, y));
+                        pts.push(net_to_local(x, y));
                     }
                     let next_v = if cur_fwd { seg.end } else { seg.start };
                     if next_v == start_v {
@@ -2342,20 +2566,291 @@ fn build_item_outline_paths(item: &RenderItem, camera: &Camera2D) -> Vec<Overlay
                         }
                         None => {
                             let last = if cur_fwd { p3 } else { p0 };
-                            pts.push(net_to_screen(last[0], last[1]));
+                            pts.push(net_to_local(last[0], last[1]));
                             break;
                         }
                     }
                 }
                 if pts.len() >= 2 {
-                    guides.push(OverlayPathGuide {
-                        node_id: item.node_id,
-                        points: pts,
-                        closed,
-                    });
+                    out.push((pts, closed));
                 }
             }
-            guides
+            out
+        }
+        _ => {
+            // Image / Video / Text / Composition: buat kontur kotak dasar jika butuh warp/mask/force_rect
+            if needs_rect_outline {
+                vec![(
+                    vec![
+                        Vec2::new(base.min_x, base.min_y),
+                        Vec2::new(base.max_x, base.min_y),
+                        Vec2::new(base.max_x, base.max_y),
+                        Vec2::new(base.min_x, base.max_y),
+                    ],
+                    true,
+                )]
+            } else {
+                Vec::new()
+            }
+        }
+    };
+
+    if local_contours.is_empty() {
+        return Vec::new();
+    }
+
+    // 2. Terapkan Warp pada ruang lokal dasar (subdivisi dulu agar garis lurus melengkung halus)
+    if let Some(warp) = active_warp {
+        let max_seg = (bw.max(bh) / 20.0).max(4.0);
+        for (pts, closed) in &mut local_contours {
+            let dense = subdivide_polyline(pts, *closed, max_seg);
+            *pts = dense
+                .into_iter()
+                .map(|p| {
+                    let u = (p.x - base.min_x) / bw;
+                    let v = (p.y - base.min_y) / bh;
+                    let wp = warp.eval(u, v);
+                    Vec2::new(base.min_x + wp.x * bw, base.min_y + wp.y * bh)
+                })
+                .collect();
         }
     }
+
+    // 3. Terapkan Crop pada ruang lokal dasar (Boolean Intersect terhadap kotak crop)
+    if is_cropped {
+        let cx0 = base.min_x + bw * cl;
+        let cx1 = base.min_x + bw * cr;
+        let cy0 = base.min_y + bh * ct;
+        let cy1 = base.min_y + bh * cb;
+        let crop_rect_poly = vec![vec![
+            Vec2::new(cx0, cy0),
+            Vec2::new(cx1, cy0),
+            Vec2::new(cx1, cy1),
+            Vec2::new(cx0, cy1),
+        ]];
+        let crop_shapes = polylines_to_icurve(&crop_rect_poly);
+        let mut closed_in = Vec::new();
+        let mut open_keep = Vec::new();
+        for (pts, closed) in local_contours {
+            if closed && pts.len() >= 3 {
+                closed_in.push(pts);
+            } else {
+                open_keep.push((pts, closed));
+            }
+        }
+        let mut next_contours = open_keep;
+        if !closed_in.is_empty() && !crop_shapes.is_empty() {
+            let subj = polylines_to_icurve(&closed_in);
+            let clipped = subj.overlay(&crop_shapes, OverlayRule::Intersect, ICurveFillRule::NonZero);
+            for poly in icurve_to_polylines(&clipped) {
+                next_contours.push((poly, true));
+            }
+        }
+        local_contours = next_contours;
+    }
+
+    // 4. Transformasi ke ruang dunia (world space)
+    let mut world_contours: Vec<(Vec<Vec2>, bool)> = local_contours
+        .into_iter()
+        .map(|(pts, closed)| {
+            let wpts = pts
+                .into_iter()
+                .map(|p| transform_local_point(&wm, p.x, p.y))
+                .collect();
+            (wpts, closed)
+        })
+        .collect();
+
+    // 5. Terapkan Masks di ruang dunia (mendukung Add/Subtract/Intersect/Exclude & Inverted)
+    if has_masks && !world_contours.is_empty() {
+        let mut combined_mask: Vec<i_curve::FloatCurveShape<[f32; 2]>> = Vec::new();
+        for (idx, m) in item.masks.iter().enumerate() {
+            let m_contours = build_item_world_contours(&m.item, camera, true, depth + 1);
+            let m_closed: Vec<Vec<Vec2>> = m_contours
+                .into_iter()
+                .filter_map(|(pts, closed)| if closed && pts.len() >= 3 { Some(pts) } else { None })
+                .collect();
+            let m_shapes = polylines_to_icurve(&m_closed);
+            if idx == 0 {
+                combined_mask = m_shapes;
+            } else if !m_shapes.is_empty() {
+                let rule = match m.mode {
+                    rona_core::MaskCombineMode::Add => OverlayRule::Union,
+                    rona_core::MaskCombineMode::Subtract => OverlayRule::Difference,
+                    rona_core::MaskCombineMode::Intersect => OverlayRule::Intersect,
+                    rona_core::MaskCombineMode::Exclude => OverlayRule::Xor,
+                };
+                combined_mask = combined_mask.overlay(&m_shapes, rule, ICurveFillRule::NonZero);
+            }
+        }
+        if !combined_mask.is_empty() {
+            let inverted = item.masks.first().is_some_and(|m| {
+                matches!(
+                    m.kind,
+                    rona_core::MaskKind::InvertedAlpha | rona_core::MaskKind::InvertedLuminance
+                )
+            });
+            let rule = if inverted {
+                OverlayRule::Difference
+            } else {
+                OverlayRule::Intersect
+            };
+            let mut closed_in = Vec::new();
+            let mut open_keep = Vec::new();
+            for (pts, closed) in world_contours {
+                if closed && pts.len() >= 3 {
+                    closed_in.push(pts);
+                } else {
+                    open_keep.push((pts, closed));
+                }
+            }
+            let mut next_world = open_keep;
+            if !closed_in.is_empty() {
+                let subj = polylines_to_icurve(&closed_in);
+                let masked = subj.overlay(&combined_mask, rule, ICurveFillRule::NonZero);
+                for poly in icurve_to_polylines(&masked) {
+                    next_world.push((poly, true));
+                }
+            }
+            world_contours = next_world;
+        }
+    }
+
+    world_contours
+}
+
+/// Menghitung kotak batas lokal efektif (memperhitungkan Warp, Crop, dan Mask)
+/// agar gizmo seleksi & handle menempel pas pada area yang benar-benar terlihat.
+fn item_effective_local_bounds_from_contours(
+    item: &RenderItem,
+    world_contours: &[(Vec<Vec2>, bool)],
+) -> Rect2D {
+    // Jika memiliki mask dan siluet hasil mask tidak kosong, rekalkulasi tight local bounds dari kontur dunia.
+    if !item.masks.is_empty() && !world_contours.is_empty() {
+        let inv = invert_affine_2x3(item.world_matrix);
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for (pts, _) in world_contours {
+            for p in pts {
+                let lx = inv[0] * p.x + inv[2] * p.y + inv[4];
+                let ly = inv[1] * p.x + inv[3] * p.y + inv[5];
+                min_x = min_x.min(lx);
+                min_y = min_y.min(ly);
+                max_x = max_x.max(lx);
+                max_y = max_y.max(ly);
+            }
+        }
+        if min_x.is_finite() && max_x > min_x + 0.5 && max_y > min_y + 0.5 {
+            return Rect2D::new(min_x, min_y, max_x, max_y);
+        }
+    }
+
+    // Jika memiliki crop, potong `local_bounds` sesuai inset crop.
+    let (cl, cr, ct, cb) = effective_crop_bounds(item);
+    if cl > 0.001 || cr < 0.999 || ct > 0.001 || cb < 0.999 {
+        let base = unwarped_local_bounds(item);
+        let bw = base.width().max(1.0);
+        let bh = base.height().max(1.0);
+        let cx0 = base.min_x + bw * cl;
+        let cx1 = base.min_x + bw * cr;
+        let cy0 = base.min_y + bh * ct;
+        let cy1 = base.min_y + bh * cb;
+        let lb = item.local_bounds;
+        let x0 = lb.min_x.max(cx0);
+        let y0 = lb.min_y.max(cy0);
+        let x1 = lb.max_x.min(cx1);
+        let y1 = lb.max_y.min(cy1);
+        if x1 > x0 + 0.5 && y1 > y0 + 0.5 {
+            return Rect2D::new(x0, y0, x1, y1);
+        }
+    }
+
+    item.local_bounds
+}
+
+fn item_effective_world_bounds(item: &RenderItem, camera: &Camera2D) -> Rect2D {
+    let has_crop = {
+        let (cl, cr, ct, cb) = effective_crop_bounds(item);
+        cl > 0.001 || cr < 0.999 || ct > 0.001 || cb < 0.999
+    };
+    if !has_crop && item.masks.is_empty() {
+        return item.world_bounds;
+    }
+    let contours = if !item.masks.is_empty() {
+        build_item_world_contours(item, camera, false, 0)
+    } else {
+        Vec::new()
+    };
+    let eff_local = item_effective_local_bounds_from_contours(item, &contours);
+    let m = &item.world_matrix;
+    let pts = [
+        transform_local_point(m, eff_local.min_x, eff_local.min_y),
+        transform_local_point(m, eff_local.max_x, eff_local.min_y),
+        transform_local_point(m, eff_local.max_x, eff_local.max_y),
+        transform_local_point(m, eff_local.min_x, eff_local.max_y),
+    ];
+    let min_x = pts.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+    let min_y = pts.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+    let max_x = pts.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
+    let max_y = pts.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+    Rect2D::new(min_x, min_y, max_x, max_y)
+}
+
+fn item_effective_screen_corners(item: &RenderItem, camera: &Camera2D) -> [Vec2; 4] {
+    let has_crop = {
+        let (cl, cr, ct, cb) = effective_crop_bounds(item);
+        cl > 0.001 || cr < 0.999 || ct > 0.001 || cb < 0.999
+    };
+    if !has_crop && item.masks.is_empty() {
+        return item_screen_corners(item, camera);
+    }
+    let contours = if !item.masks.is_empty() {
+        build_item_world_contours(item, camera, false, 0)
+    } else {
+        Vec::new()
+    };
+    let b = item_effective_local_bounds_from_contours(item, &contours);
+    let m = &item.world_matrix;
+    [
+        camera.world_to_screen(transform_local_point(m, b.min_x, b.min_y)),
+        camera.world_to_screen(transform_local_point(m, b.max_x, b.min_y)),
+        camera.world_to_screen(transform_local_point(m, b.max_x, b.max_y)),
+        camera.world_to_screen(transform_local_point(m, b.min_x, b.max_y)),
+    ]
+}
+
+/// Mengembalikan `(screen_rect, screen_corners, outline_paths)` efektif sebuah node
+/// setelah memperhitungkan Warp, Crop, dan Mask dalam satu pass.
+fn item_effective_overlay_geometry(
+    item: &RenderItem,
+    camera: &Camera2D,
+) -> (Rect2D, [Vec2; 4], Vec<OverlayPathGuide>) {
+    let world_contours = build_item_world_contours(item, camera, false, 0);
+    let eff_local = item_effective_local_bounds_from_contours(item, &world_contours);
+    let m = &item.world_matrix;
+    let corners = [
+        camera.world_to_screen(transform_local_point(m, eff_local.min_x, eff_local.min_y)),
+        camera.world_to_screen(transform_local_point(m, eff_local.max_x, eff_local.min_y)),
+        camera.world_to_screen(transform_local_point(m, eff_local.max_x, eff_local.max_y)),
+        camera.world_to_screen(transform_local_point(m, eff_local.min_x, eff_local.max_y)),
+    ];
+    let min_x = corners.iter().map(|c| c.x).fold(f32::INFINITY, f32::min);
+    let min_y = corners.iter().map(|c| c.y).fold(f32::INFINITY, f32::min);
+    let max_x = corners.iter().map(|c| c.x).fold(f32::NEG_INFINITY, f32::max);
+    let max_y = corners.iter().map(|c| c.y).fold(f32::NEG_INFINITY, f32::max);
+    let screen_rect = Rect2D::new(min_x, min_y, max_x, max_y);
+
+    let paths = world_contours
+        .into_iter()
+        .filter(|(pts, _)| pts.len() >= 2)
+        .map(|(pts, closed)| OverlayPathGuide {
+            node_id: item.node_id,
+            points: pts.into_iter().map(|w| camera.world_to_screen(w)).collect(),
+            closed,
+        })
+        .collect();
+
+    (screen_rect, corners, paths)
 }
