@@ -150,6 +150,10 @@ pub enum ViewportInput {
     SetSelectedVertexRadius {
         radius: f32,
     },
+    /// Mengatur mode mirroring handle (`none`, `angle`, `angle_and_length`) pada vertex terpilih.
+    SetSelectedVertexMirroring {
+        mirroring: rona_core::HandleMirroring,
+    },
     /// Menghapus seluruh vertex yang sedang terpilih di Vector Edit Mode.
     DeleteSelectedVertices,
 }

@@ -1377,6 +1377,9 @@ export default function App() {
                   onSetSelectedVertexRadius={(radius) =>
                     void handleInput({ type: "set_selected_vertex_radius", radius })
                   }
+                  onSetSelectedVertexMirroring={(mirroring) =>
+                    void handleInput({ type: "set_selected_vertex_mirroring", mirroring })
+                  }
                   onSetTiming={(id, start, duration) =>
                     void runAction("Timing updated", () =>
                       ronaBridge.setNodeTiming(id, start, duration)

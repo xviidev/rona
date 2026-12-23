@@ -65,7 +65,7 @@ import {
 import { RonaSelect, SelectRow } from "@/components/ui/select";
 import { RonaSlider, StackedSliderRow } from "@/components/ui/slider";
 import { RonaSwitch, SwitchRow } from "@/components/ui/switch";
-import { findLayerWithAbsStart, type LayerSummary, type StudioState } from "@/lib/rona-types";
+import { findLayerWithAbsStart, type HandleMirroring, type LayerSummary, type StudioState } from "@/lib/rona-types";
 
 export type StudioMode = "reel" | "forma";
 
@@ -90,6 +90,7 @@ interface InspectorPanelProps {
   onExitCurveMode?: () => void;
   onEnterVectorEdit?: (nodeId: string) => void;
   onSetSelectedVertexRadius?: (radius: number) => void;
+  onSetSelectedVertexMirroring?: (mirroring: HandleMirroring) => void;
 }
 
 const ANIM_PRESETS = [
@@ -152,6 +153,7 @@ export function InspectorPanel({
   onExitCurveMode,
   onEnterVectorEdit,
   onSetSelectedVertexRadius,
+  onSetSelectedVertexMirroring,
 }: InspectorPanelProps) {
   const selectedIds = state?.selected ?? [];
   const selectedInfo =
@@ -770,6 +772,7 @@ export function InspectorPanel({
                 onPatchNode={patchNode}
                 onEnterVectorEdit={onEnterVectorEdit}
                 onSetSelectedVertexRadius={onSetSelectedVertexRadius}
+                onSetSelectedVertexMirroring={onSetSelectedVertexMirroring}
               />
             )}
 

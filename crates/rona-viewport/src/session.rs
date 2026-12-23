@@ -631,7 +631,7 @@ impl ViewportSession {
                                 ..
                             }) = node.content
                             {
-                                mutated = ve.pointer_move(pos, net, &xf, &self.camera);
+                                mutated = ve.pointer_move(pos, modifiers, net, &xf, &self.camera);
                                 if mutated {
                                     *d = Bindable::static_val(net.to_svg_path());
                                 }
@@ -688,9 +688,29 @@ impl ViewportSession {
                 if self.clock.is_playing && !self.gizmo.is_panning() {
                     self.sync_cursor_event(&mut events);
                 } else if !self.gizmo.is_panning() && self.vector_edit.is_some() {
+                    let _ = self.evaluate();
                     let node_id = self.vector_edit.as_ref().unwrap().node_id;
-                    if let Some(ref mut ve) = self.vector_edit {
-                        ve.pointer_up();
+                    let xf_opt = self.cached_plan.as_ref().and_then(|p| {
+                        let item = p.items.iter().find(|i| i.node_id == node_id)?;
+                        let node = find_node_ref(&self.scene.root, node_id)?;
+                        if let Content::Shape(ShapeGeometry::Path { view_box, .. }) = node.content {
+                            Some(VectorTransform::from_item(item, view_box))
+                        } else {
+                            None
+                        }
+                    });
+                    if let (Some(xf), Some(ref mut ve)) = (xf_opt, self.vector_edit.as_mut()) {
+                        if let Some(node) = find_node_ref(&self.scene.root, node_id) {
+                            if let Content::Shape(ShapeGeometry::Path {
+                                network: Some(ref net),
+                                ..
+                            }) = node.content
+                            {
+                                ve.pointer_up(net, &xf, &self.camera);
+                            }
+                        }
+                    } else if let Some(ref mut ve) = self.vector_edit {
+                        ve.cancel_drag();
                     }
                     if self.vector_edit_dirty {
                         self.vector_edit_dirty = false;
@@ -920,6 +940,29 @@ impl ViewportSession {
                             }
                             if changed {
                                 *d = Bindable::static_val(net.to_svg_path());
+                            }
+                        }
+                    }
+                    if changed {
+                        self.mark_dirty();
+                        events.push(ViewportEvent::VectorNetworkCommitted { node_id: nid });
+                    }
+                }
+            }
+            ViewportInput::SetSelectedVertexMirroring { mirroring } => {
+                if let Some(ref ve) = self.vector_edit {
+                    let nid = ve.node_id;
+                    let selected = ve.selected_vertices.clone();
+                    let mut changed = false;
+                    if let Some(node) = find_node_mut(&mut self.scene.root, nid) {
+                        if let Content::Shape(ShapeGeometry::Path {
+                            network: Some(ref mut net),
+                            ..
+                        }) = node.content
+                        {
+                            for vi in selected {
+                                net.set_vertex_mirroring(vi, mirroring);
+                                changed = true;
                             }
                         }
                     }

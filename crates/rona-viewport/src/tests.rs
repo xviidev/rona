@@ -1487,3 +1487,99 @@ fn vector_edit_mode_end_to_end() {
     assert!(ov_exit.vector_edit.is_none());
     assert!(ov_exit.selection_box.is_some());
 }
+
+#[test]
+fn vector_edit_lasso_constrain_and_mirroring() {
+    let mut scene = Scene::new("LassoTest", 1280, 720, 30);
+    let mut rect = Node::new("Box", Content::Shape(ShapeGeometry::Rect));
+    rect.frame = Frame::rect(200.0, 150.0, 300.0, 200.0);
+    let rid = rect.id;
+    scene.root.children.push(rect);
+
+    let mut sess = ViewportSession::new(scene, 1280, 720);
+    sess.camera.zoom = 1.0;
+    sess.camera.pan = Vec2::ZERO;
+    sess.apply_input(ViewportInput::EnterVectorEdit {
+        node_id: rid,
+        tool: Some(crate::VectorEditTool::Lasso),
+    });
+
+    let ov0 = sess.overlay();
+    let verts = &ov0.vector_edit.as_ref().unwrap().vertices;
+    // Top two vertices are v0 (200, 150) and v1 (500, 150)
+    let v0 = verts[0].screen_pos;
+    let v1 = verts[1].screen_pos;
+
+    // 1. Draw lasso polygon around top two vertices only
+    let mods = Modifiers::default();
+    sess.apply_input(ViewportInput::PointerDown {
+        pos: Vec2::new(v0.x - 20.0, v0.y - 20.0),
+        pan: false,
+        modifiers: mods,
+    });
+    sess.apply_input(ViewportInput::PointerMove {
+        pos: Vec2::new(v1.x + 20.0, v1.y - 20.0),
+        modifiers: mods,
+    });
+    sess.apply_input(ViewportInput::PointerMove {
+        pos: Vec2::new(v1.x + 20.0, v1.y + 20.0),
+        modifiers: mods,
+    });
+    sess.apply_input(ViewportInput::PointerMove {
+        pos: Vec2::new(v0.x - 20.0, v0.y + 20.0),
+        modifiers: mods,
+    });
+    // While dragging, lasso_polygon is populated for canvas preview
+    let ov_mid = sess.overlay();
+    assert!(ov_mid.vector_edit.as_ref().unwrap().lasso_polygon.len() >= 4);
+
+    sess.apply_input(ViewportInput::PointerUp {
+        pos: Vec2::new(v0.x - 20.0, v0.y + 20.0),
+        modifiers: mods,
+    });
+    let ov_after = sess.overlay();
+    let ve = ov_after.vector_edit.as_ref().unwrap();
+    assert!(ve.lasso_polygon.is_empty());
+    assert_eq!(ve.selected_vertices, vec![0, 1]);
+
+    // 2. Shift-constrained drag of selected vertices (move +35 x, +10 y -> locks to +35 x, 0 y)
+    let shift = Modifiers {
+        constrain: true,
+        ..Default::default()
+    };
+    sess.apply_input(ViewportInput::PointerDown {
+        pos: v0,
+        pan: false,
+        modifiers: Modifiers::default(),
+    });
+    sess.apply_input(ViewportInput::PointerMove {
+        pos: Vec2::new(v0.x + 35.0, v0.y + 10.0),
+        modifiers: shift,
+    });
+    sess.apply_input(ViewportInput::PointerUp {
+        pos: Vec2::new(v0.x + 35.0, v0.y + 10.0),
+        modifiers: shift,
+    });
+    let ov_shifted = sess.overlay();
+    let v0_new = ov_shifted.vector_edit.as_ref().unwrap().vertices[0].screen_pos;
+    assert!((v0_new.x - (v0.x + 35.0)).abs() < 0.5);
+    assert!((v0_new.y - v0.y).abs() < 0.5, "Shift constrain should lock Y delta to 0");
+
+    // 3. SetSelectedVertexMirroring updates mirroring on both selected vertices
+    let m_evs = sess.apply_input(ViewportInput::SetSelectedVertexMirroring {
+        mirroring: rona_core::HandleMirroring::Angle,
+    });
+    assert!(m_evs.iter().any(|e| matches!(
+        e,
+        ViewportEvent::VectorNetworkCommitted { node_id } if *node_id == rid
+    )));
+    let ov_mir = sess.overlay();
+    assert_eq!(
+        ov_mir.vector_edit.as_ref().unwrap().vertices[0].mirroring,
+        rona_core::HandleMirroring::Angle
+    );
+    assert_eq!(
+        ov_mir.vector_edit.as_ref().unwrap().vertices[1].mirroring,
+        rona_core::HandleMirroring::Angle
+    );
+}

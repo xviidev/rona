@@ -17,7 +17,7 @@ import { PanelGroup, PanelSection } from "@/components/ui/panel";
 import { RonaSelect, SelectRow } from "@/components/ui/select";
 import { StackedSliderRow } from "@/components/ui/slider";
 import { SwitchRow } from "@/components/ui/switch";
-import type { LayerSummary, StudioState } from "@/lib/rona-types";
+import type { HandleMirroring, LayerSummary, StudioState } from "@/lib/rona-types";
 
 const PATH_PRESETS = [
   { id: "none", label: "None" },
@@ -35,9 +35,10 @@ export interface ShapePaneProps {
   onPatchNode: (nodeId: string, patch: Record<string, unknown>) => void;
   onEnterVectorEdit?: (nodeId: string) => void;
   onSetSelectedVertexRadius?: (radius: number) => void;
+  onSetSelectedVertexMirroring?: (mirroring: HandleMirroring) => void;
 }
 
-export function ShapePane({ activeTab, layer, state, onPatchNode, onEnterVectorEdit, onSetSelectedVertexRadius }: ShapePaneProps) {
+export function ShapePane({ activeTab, layer, state, onPatchNode, onEnterVectorEdit, onSetSelectedVertexRadius, onSetSelectedVertexMirroring }: ShapePaneProps) {
   const [perCorner, setPerCorner] = useState<boolean>(() => {
     const r = layer.corner_radii;
     if (r && r.length === 4) {
@@ -542,6 +543,26 @@ export function ShapePane({ activeTab, layer, state, onPatchNode, onEnterVectorE
                 unit="px"
                 onChange={(r) => onSetSelectedVertexRadius(r)}
               />
+            )}
+          {state?.overlay?.vector_edit?.node_id === layer.id &&
+            state.overlay.vector_edit.selected_vertices.length > 0 &&
+            onSetSelectedVertexMirroring && (
+              <div className="space-y-1">
+                <span className="text-[11px] text-[#8a8a93]">Mirroring</span>
+                <SegmentedControl
+                  value={
+                    state.overlay.vector_edit.vertices.find(
+                      (v) => v.index === state.overlay.vector_edit?.selected_vertices[0]
+                    )?.mirroring ?? "none"
+                  }
+                  options={[
+                    { value: "none", label: "None" },
+                    { value: "angle", label: "Angle" },
+                    { value: "angle_and_length", label: "Symmetry" },
+                  ]}
+                  onChange={(m) => onSetSelectedVertexMirroring(m as HandleMirroring)}
+                />
+              </div>
             )}
           <div className="space-y-1">
             <span className="text-[11px] text-[#8a8a93]">SVG d</span>

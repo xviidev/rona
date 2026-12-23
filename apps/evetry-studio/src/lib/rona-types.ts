@@ -43,6 +43,7 @@ export type ViewportInput =
   | { type: "exit_vector_edit" }
   | { type: "set_vector_tool"; tool: VectorEditTool }
   | { type: "set_selected_vertex_radius"; radius: number }
+  | { type: "set_selected_vertex_mirroring"; mirroring: HandleMirroring }
   | { type: "delete_selected_vertices" };
 
 export interface OverlayBox {
@@ -78,7 +79,7 @@ export interface OverlayPathGuide {
   closed: boolean;
 }
 
-export type VectorEditTool = "move" | "pen" | "bend" | "cut" | "erase";
+export type VectorEditTool = "move" | "lasso" | "pen" | "bend" | "cut" | "erase";
 
 export interface OverlayVectorVertex {
   index: number;
@@ -86,6 +87,7 @@ export interface OverlayVectorVertex {
   selected: boolean;
   hovered: boolean;
   corner_radius: number;
+  mirroring: HandleMirroring;
 }
 
 export interface OverlayVectorSegment {
@@ -117,6 +119,7 @@ export interface OverlayVectorEdit {
   segments: OverlayVectorSegment[];
   handles: OverlayVectorHandle[];
   pen_preview?: OverlayPenPreview | null;
+  lasso_polygon?: Vec2[];
   selected_vertices: number[];
 }
 

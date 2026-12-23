@@ -285,6 +285,7 @@ impl StudioCore {
             ViewportInput::PointerDown { .. }
                 | ViewportInput::DeleteSelectedVertices
                 | ViewportInput::SetSelectedVertexRadius { .. }
+                | ViewportInput::SetSelectedVertexMirroring { .. }
         );
         let is_pointer_up = matches!(input, ViewportInput::PointerUp { .. });
         let is_explicit_seek = matches!(

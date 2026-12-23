@@ -23,6 +23,7 @@ use crate::input::Modifiers;
 pub enum VectorEditTool {
     #[default]
     Move,
+    Lasso,
     Pen,
     Bend,
     Cut,
@@ -36,6 +37,7 @@ pub struct OverlayVectorVertex {
     pub selected: bool,
     pub hovered: bool,
     pub corner_radius: f32,
+    pub mirroring: HandleMirroring,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -73,6 +75,8 @@ pub struct OverlayVectorEdit {
     pub handles: Vec<OverlayVectorHandle>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pen_preview: Option<OverlayPenPreview>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lasso_polygon: Vec<Vec2>,
     pub selected_vertices: Vec<usize>,
 }
 
@@ -100,6 +104,10 @@ enum VectorDrag {
     PenPullHandle {
         v_idx: usize,
         incoming_seg: Option<usize>,
+    },
+    Lasso {
+        points_screen: Vec<Vec2>,
+        additive: bool,
     },
 }
 
@@ -216,6 +224,10 @@ impl VectorEditState {
             VectorEditTool::Move => match self.hover {
                 Some(VectorHit::Vertex(_)) | Some(VectorHit::Handle { .. }) => CursorHint::Move,
                 _ => CursorHint::Default,
+            },
+            VectorEditTool::Lasso => match self.hover {
+                Some(VectorHit::Vertex(i)) if self.selected_vertices.contains(&i) => CursorHint::Move,
+                _ => CursorHint::Crosshair,
             },
             VectorEditTool::Pen | VectorEditTool::Cut => CursorHint::Crosshair,
             VectorEditTool::Bend => match self.hover {
@@ -424,6 +436,28 @@ impl VectorEditState {
                     }
                 }
             }
+            VectorEditTool::Lasso => {
+                // Klik langsung di atas vertex yang sudah terpilih = geser grup vertex terpilih
+                if let Some(VectorHit::Vertex(v_idx)) = hit {
+                    if self.selected_vertices.contains(&v_idx) && !modifiers.additive_select {
+                        let origins = self
+                            .selected_vertices
+                            .iter()
+                            .filter_map(|&idx| net.vertices.get(idx).map(|v| (idx, v.pos())))
+                            .collect();
+                        self.drag = Some(VectorDrag::MoveVertices {
+                            start_local: local,
+                            origins,
+                        });
+                        return false;
+                    }
+                }
+                self.drag = Some(VectorDrag::Lasso {
+                    points_screen: vec![screen],
+                    additive: modifiers.additive_select,
+                });
+                false
+            }
             VectorEditTool::Pen => {
                 match hit {
                     Some(VectorHit::Vertex(v_idx)) => {
@@ -571,18 +605,39 @@ impl VectorEditState {
     pub(crate) fn pointer_move(
         &mut self,
         screen: Vec2,
+        modifiers: Modifiers,
         net: &mut VectorNetwork,
         xf: &VectorTransform,
         camera: &Camera2D,
     ) -> bool {
+        if let Some(VectorDrag::Lasso {
+            ref mut points_screen,
+            ..
+        }) = self.drag
+        {
+            let should_push = points_screen
+                .last()
+                .map_or(true, |last| (last.x - screen.x).hypot(last.y - screen.y) >= 3.0);
+            if should_push {
+                points_screen.push(screen);
+            }
+            return false;
+        }
         let local = xf.screen_to_local(screen, camera);
         match self.drag.clone() {
             Some(VectorDrag::MoveVertices {
                 start_local,
                 origins,
             }) => {
-                let dx = local.x - start_local.x;
-                let dy = local.y - start_local.y;
+                let mut dx = local.x - start_local.x;
+                let mut dy = local.y - start_local.y;
+                if modifiers.constrain {
+                    if dx.abs() >= dy.abs() {
+                        dy = 0.0;
+                    } else {
+                        dx = 0.0;
+                    }
+                }
                 for (idx, orig) in origins {
                     net.move_vertex(idx, orig.x + dx, orig.y + dy);
                 }
@@ -594,11 +649,11 @@ impl VectorEditState {
                     net.vertices.get(vi).map(|v| v.pos())
                 });
                 if let Some(a) = anchor {
-                    net.set_segment_tangent(
-                        seg,
-                        is_start,
-                        Vec2::new(local.x - a.x, local.y - a.y),
-                    );
+                    let mut vec = Vec2::new(local.x - a.x, local.y - a.y);
+                    if modifiers.constrain {
+                        vec = snap_angle_45(vec);
+                    }
+                    net.set_segment_tangent(seg, is_start, vec);
                     return true;
                 }
                 false
@@ -612,7 +667,10 @@ impl VectorEditState {
                 incoming_seg,
             }) => {
                 if let Some(v) = net.vertices.get(v_idx).copied() {
-                    let pull = Vec2::new(local.x - v.x, local.y - v.y);
+                    let mut pull = Vec2::new(local.x - v.x, local.y - v.y);
+                    if modifiers.constrain {
+                        pull = snap_angle_45(pull);
+                    }
                     if pull.x.hypot(pull.y) > 2.0 {
                         net.set_vertex_mirroring(v_idx, HandleMirroring::AngleAndLength);
                         if let Some(si) = incoming_seg {
@@ -626,6 +684,7 @@ impl VectorEditState {
                 }
                 false
             }
+            Some(VectorDrag::Lasso { .. }) => false,
             None => {
                 self.hover = self.hit_test(screen, net, xf, camera);
                 false
@@ -633,8 +692,36 @@ impl VectorEditState {
         }
     }
 
-    pub(crate) fn pointer_up(&mut self) {
-        self.drag = None;
+    pub(crate) fn pointer_up(
+        &mut self,
+        net: &VectorNetwork,
+        xf: &VectorTransform,
+        camera: &Camera2D,
+    ) {
+        if let Some(VectorDrag::Lasso {
+            points_screen,
+            additive,
+        }) = self.drag.take()
+        {
+            if points_screen.len() >= 3 {
+                let mut inside = Vec::new();
+                for (i, v) in net.vertices.iter().enumerate() {
+                    let sp = xf.local_to_screen(v.pos(), camera);
+                    if point_in_polygon(sp, &points_screen) {
+                        inside.push(i);
+                    }
+                }
+                if additive {
+                    for idx in inside {
+                        if !self.selected_vertices.contains(&idx) {
+                            self.selected_vertices.push(idx);
+                        }
+                    }
+                } else {
+                    self.selected_vertices = inside;
+                }
+            }
+        }
     }
 
     /// Membangun `OverlayVectorEdit` dalam koordinat layar untuk digambar frontend.
@@ -655,6 +742,7 @@ impl VectorEditState {
                 selected: self.selected_vertices.contains(&i),
                 hovered: self.hover == Some(VectorHit::Vertex(i)),
                 corner_radius: v.corner_radius,
+                mirroring: v.mirroring,
             })
             .collect();
 
@@ -729,6 +817,11 @@ impl VectorEditState {
             None
         };
 
+        let lasso_polygon = match &self.drag {
+            Some(VectorDrag::Lasso { points_screen, .. }) => points_screen.clone(),
+            _ => Vec::new(),
+        };
+
         OverlayVectorEdit {
             node_id: self.node_id,
             tool: self.tool,
@@ -736,6 +829,7 @@ impl VectorEditState {
             segments,
             handles,
             pen_preview,
+            lasso_polygon,
             selected_vertices: self.selected_vertices.clone(),
         }
     }
@@ -751,4 +845,34 @@ fn eval_cubic(p0: Vec2, c1: Vec2, c2: Vec2, p3: Vec2, t: f32) -> Vec2 {
         uuu * p0.x + 3.0 * uu * t * c1.x + 3.0 * u * tt * c2.x + ttt * p3.x,
         uuu * p0.y + 3.0 * uu * t * c1.y + 3.0 * u * tt * c2.y + ttt * p3.y,
     )
+}
+
+fn snap_angle_45(v: Vec2) -> Vec2 {
+    let len = v.x.hypot(v.y);
+    if len < 1e-4 {
+        return Vec2::ZERO;
+    }
+    let step = std::f32::consts::FRAC_PI_4;
+    let angle = (v.y.atan2(v.x) / step).round() * step;
+    Vec2::new(angle.cos() * len, angle.sin() * len)
+}
+
+fn point_in_polygon(pt: Vec2, poly: &[Vec2]) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let pi = poly[i];
+        let pj = poly[j];
+        let intersect = ((pi.y > pt.y) != (pj.y > pt.y))
+            && (pt.x < (pj.x - pi.x) * (pt.y - pi.y) / (pj.y - pi.y + 1e-12) + pi.x);
+        if intersect {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
 }

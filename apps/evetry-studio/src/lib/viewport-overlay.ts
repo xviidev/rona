@@ -329,6 +329,24 @@ export function drawOverlayCanvas(
       ctx.restore();
     }
 
+    // 8a2. Lasso freehand selection polygon
+    if (ve.lasso_polygon && ve.lasso_polygon.length >= 2) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(ve.lasso_polygon[0].x, ve.lasso_polygon[0].y);
+      for (let i = 1; i < ve.lasso_polygon.length; i++) {
+        ctx.lineTo(ve.lasso_polygon[i].x, ve.lasso_polygon[i].y);
+      }
+      ctx.closePath();
+      ctx.fillStyle = "rgba(255,255,255,0.08)";
+      ctx.fill();
+      ctx.setLineDash([4, 3]);
+      ctx.strokeStyle = "rgba(250,250,250,0.9)";
+      ctx.lineWidth = 1.25;
+      ctx.stroke();
+      ctx.restore();
+    }
+
     // 8b. Pen rubber-band preview
     if (ve.pen_preview) {
       ctx.save();

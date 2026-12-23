@@ -7,6 +7,7 @@ import {
   BendToolIcon,
   Cancel01Icon,
   Cursor01Icon,
+  DashedLineCircleIcon,
   EraserIcon,
   PenTool01Icon,
   Scissor01Icon,
@@ -485,6 +486,10 @@ export function ViewportStage({ state, nativeGpu = false, editorMode = "forma", 
             enqueueRef.current({ type: "set_vector_tool", tool: "move" });
             return;
           }
+          if (k === "l") {
+            enqueueRef.current({ type: "set_vector_tool", tool: "lasso" });
+            return;
+          }
           if (k === "p") {
             enqueueRef.current({ type: "set_vector_tool", tool: "pen" });
             return;
@@ -721,6 +726,7 @@ export function ViewportStage({ state, nativeGpu = false, editorMode = "forma", 
           {(
             [
               ["move", "Move", "V", Cursor01Icon],
+              ["lasso", "Lasso", "L", DashedLineCircleIcon],
               ["pen", "Pen", "P", PenTool01Icon],
               ["bend", "Bend", "B", BendToolIcon],
               ["cut", "Cut", "C", Scissor01Icon],
