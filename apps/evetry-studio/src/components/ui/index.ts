@@ -59,3 +59,4 @@ export {
 } from "./inspector-controls";
 export { RailButton, RailNav, type RailButtonProps, type RailNavProps } from "./rail";
 export { ScrollArea, type ScrollAreaProps } from "./scroll-area";
+export { Tooltip, type TooltipProps } from "./tooltip";

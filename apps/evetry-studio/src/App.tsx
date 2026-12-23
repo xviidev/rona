@@ -6,25 +6,16 @@ import { HugeiconsIcon } from "@hugeicons/react";
 import {
   ArrowLeft01Icon,
   ArrowRight01Icon,
-  BendToolIcon,
-  Cancel01Icon,
   CircleIcon,
-  Cursor02Icon,
-  DashedLineCircleIcon,
   Download01Icon,
-  EraserIcon,
   FolderOpenIcon,
   Home01Icon,
   Image01Icon,
   MagnetIcon,
-  PaintBucketIcon,
   PauseIcon,
-  PenTool03Icon,
   PlayIcon,
   RedoIcon,
-  Scissor01Icon,
   Settings01Icon,
-  Shapes01Icon,
   SlidersHorizontalIcon,
   SparklesIcon,
   SquareIcon,
@@ -32,6 +23,7 @@ import {
   UndoIcon,
 } from "@hugeicons/core-free-icons";
 import { AssistantPanel } from "@/components/AssistantPanel";
+import { EditorToolbar, type CanvasToolMode } from "@/components/EditorToolbar";
 import { ExportPanel } from "@/components/ExportPanel";
 import { InspectorPanel } from "@/components/InspectorPanel";
 import { LauncherView } from "@/components/LauncherView";
@@ -68,7 +60,6 @@ import {
   type MediaImportProgress,
   type VideoExportOptions,
   type StudioState,
-  type VectorEditTool,
   type ViewportInput,
 } from "@/lib/rona-types";
 
@@ -140,6 +131,7 @@ export default function App() {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [activeCompoundId, setActiveCompoundId] = useState<string | null>(null);
   const [curveMode, setCurveMode] = useState(false);
+  const [toolMode, setToolMode] = useState<CanvasToolMode>("select");
   const [transitionBoundary, setTransitionBoundary] = useState<{
     clipAId: string;
     clipBId: string;
@@ -1017,87 +1009,6 @@ export default function App() {
           )}
         </div>
 
-        {mode !== "launcher" && (
-          <div className="flex shrink-0 items-center gap-1 rounded-lg border border-[#222229] bg-[#131317] px-1 py-0.5">
-            {(() => {
-              const ve = state?.overlay?.vector_edit ?? null;
-              const penArmed = Boolean(state?.overlay?.pen_drawing_armed);
-              const firstSelectedId = state?.selected_ids?.[0] ?? null;
-              const directActive = ve?.tool === "move";
-              const penActive = penArmed || ve?.tool === "pen";
-              return (
-                <>
-                  <Button
-                    size="icon"
-                    variant={directActive ? "primary" : "ghost"}
-                    disabled={!ve && !firstSelectedId}
-                    title="Direct Selection (A)"
-                    onClick={() => {
-                      if (ve) {
-                        void handleInput({ type: "set_vector_tool", tool: "move" });
-                      } else if (firstSelectedId) {
-                        void handleInput({ type: "enter_vector_edit", node_id: firstSelectedId, tool: "move" });
-                      }
-                    }}
-                    className="h-7 w-7"
-                  >
-                    <HugeiconsIcon icon={Cursor02Icon} size={14} strokeWidth={1.8} />
-                  </Button>
-                  <Button
-                    size="icon"
-                    variant={penActive ? "primary" : "ghost"}
-                    title="Pen Tool (P) — Draw new path"
-                    onClick={() => {
-                      void handleInput({ type: "start_pen_drawing" });
-                    }}
-                    className="h-7 w-7"
-                  >
-                    <HugeiconsIcon icon={PenTool03Icon} size={14} strokeWidth={1.8} />
-                  </Button>
-                  {ve && (
-                    <>
-                      <div className="mx-0.5 h-4 w-px bg-[#26262f]" />
-                      {(
-                        [
-                          ["lasso", "Lasso", "L", DashedLineCircleIcon],
-                          ["paint", "Paint", "G", PaintBucketIcon],
-                          ["bend", "Bend", "B", BendToolIcon],
-                          ["cut", "Cut", "C", Scissor01Icon],
-                          ["erase", "Erase", "E", EraserIcon],
-                          ["shape_builder", "Shape Builder", "M", Shapes01Icon],
-                          ["variable_width", "Variable Width", "Shift+W", SlidersHorizontalIcon],
-                        ] as const satisfies readonly (readonly [VectorEditTool, string, string, typeof DashedLineCircleIcon])[]
-                      ).map(([toolId, label, shortcut, icon]) => (
-                        <Button
-                          key={toolId}
-                          size="icon"
-                          variant={ve.tool === toolId ? "primary" : "ghost"}
-                          title={`${label} (${shortcut})`}
-                          onClick={() => void handleInput({ type: "set_vector_tool", tool: toolId })}
-                          className="h-7 w-7"
-                        >
-                          <HugeiconsIcon icon={icon} size={13} strokeWidth={1.8} />
-                        </Button>
-                      ))}
-                      <div className="mx-0.5 h-4 w-px bg-[#26262f]" />
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        title="Done editing path (Esc)"
-                        onClick={() => void handleInput({ type: "exit_vector_edit" })}
-                        className="h-7 gap-1 px-2 text-[11px] text-zinc-300 hover:text-white"
-                      >
-                        <HugeiconsIcon icon={Cancel01Icon} size={12} strokeWidth={1.9} />
-                        <span>Done</span>
-                      </Button>
-                    </>
-                  )}
-                </>
-              );
-            })()}
-          </div>
-        )}
-
         <div className="flex shrink-0 items-center gap-1.5">
           {mode !== "launcher" && (
             <button
@@ -1256,6 +1167,8 @@ export default function App() {
                 nativeGpu={nativeGpu}
                 editorMode={mode === "reel" ? "reel" : "forma"}
                 statusText={status}
+                toolMode={toolMode}
+                onSelectTool={setToolMode}
                 keymap={settings.keymap}
                 onState={setState}
                 onInput={handleInput}
@@ -1500,6 +1413,15 @@ export default function App() {
             {mode === "reel" ? (
               <TimelineDock
                 state={state}
+                toolbarSlot={
+                  <EditorToolbar
+                    state={state}
+                    toolMode={toolMode}
+                    onSelectTool={setToolMode}
+                    onFit={fitCanvas}
+                    onInput={(inp) => void handleInput(inp)}
+                  />
+                }
                 activeCompoundId={activeCompoundId}
                 curveMode={curveMode}
                 onActiveCompoundChange={(gid) => {
@@ -1634,6 +1556,14 @@ export default function App() {
                     >
                       <HugeiconsIcon icon={Image01Icon} size={14} strokeWidth={1.8} />
                     </Button>
+                    <div className="mx-1 h-4 w-px bg-zinc-800" />
+                    <EditorToolbar
+                      state={state}
+                      toolMode={toolMode}
+                      onSelectTool={setToolMode}
+                      onFit={fitCanvas}
+                      onInput={(inp) => void handleInput(inp)}
+                    />
                     <div className="mx-1 h-4 w-px bg-zinc-800" />
                     <Button
                       size="icon"

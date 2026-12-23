@@ -31,6 +31,8 @@ interface ViewportStageProps {
   nativeGpu?: boolean;
   editorMode?: "forma" | "reel";
   statusText: string;
+  toolMode?: "select" | "scale" | "hand";
+  onSelectTool?: (next: "select" | "scale" | "hand") => void;
   keymap?: KeymapConfig;
   onState: (next: StudioState) => void;
   onInput: (input: ViewportInput) => Promise<StudioState | null>;
@@ -44,7 +46,7 @@ function keyActive(ev: { shiftKey: boolean; altKey: boolean; ctrlKey: boolean; m
   return false;
 }
 
-export function ViewportStage({ state, nativeGpu = false, editorMode = "forma", statusText, keymap, onState, onInput }: ViewportStageProps) {
+export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMode = "forma", statusText: _statusText, toolMode: toolModeProp, onSelectTool, keymap, onState, onInput }: ViewportStageProps) {
   const containerRef = useRef<HTMLElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -451,14 +453,20 @@ export function ViewportStage({ state, nativeGpu = false, editorMode = "forma", 
 
   // Mode alat viewport ala Figma: Select (V), Scale (K), Hand (H) + Space+Drag pan
   const [spaceHeld, setSpaceHeld] = useState(false);
-  const [toolMode, setToolMode] = useState<"select" | "scale" | "hand">("select");
+  const [localToolMode, setLocalToolMode] = useState<"select" | "scale" | "hand">("select");
+  const toolMode = toolModeProp ?? localToolMode;
   const [spacePanning, setSpacePanning] = useState(false);
   const spaceHeldRef = useRef(false);
-  const toolModeRef = useRef<"select" | "scale" | "hand">("select");
+  const toolModeRef = useRef<"select" | "scale" | "hand">(toolMode);
+  toolModeRef.current = toolMode;
   const selectTool = useCallback((next: "select" | "scale" | "hand") => {
     toolModeRef.current = next;
-    setToolMode(next);
-  }, []);
+    if (onSelectTool) {
+      onSelectTool(next);
+    } else {
+      setLocalToolMode(next);
+    }
+  }, [onSelectTool]);
 
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
@@ -531,7 +539,7 @@ export function ViewportStage({ state, nativeGpu = false, editorMode = "forma", 
           return;
         }
         if (ev.key === "v" || ev.key === "V") {
-          if (stateRef.current?.overlay?.pen_drawing_armed) {
+          if (stateRef.current?.overlay?.pen_drawing_armed || stateRef.current?.overlay?.direct_selection_armed) {
             enqueueRef.current({ type: "exit_vector_edit" });
           }
           selectTool("select");
@@ -544,12 +552,9 @@ export function ViewportStage({ state, nativeGpu = false, editorMode = "forma", 
           return;
         }
         if (ev.key === "a" || ev.key === "A") {
-          const firstSel = stateRef.current?.selected_ids?.[0];
-          if (firstSel) {
-            ev.preventDefault();
-            selectTool("select");
-            enqueueRef.current({ type: "enter_vector_edit", node_id: firstSel, tool: "move" });
-          }
+          ev.preventDefault();
+          selectTool("select");
+          enqueueRef.current({ type: "start_direct_selection" });
           return;
         }
         if (ev.key === "Escape") {
@@ -742,63 +747,6 @@ export function ViewportStage({ state, nativeGpu = false, editorMode = "forma", 
         className="mono pointer-events-none absolute left-0 top-0 rounded-md border border-white/25 bg-zinc-900/90 px-2 py-0.5 text-[11px] font-medium text-zinc-100 shadow-md backdrop-blur-sm data-[snapped=1]:border-zinc-200 data-[snapped=1]:bg-zinc-100 data-[snapped=1]:text-zinc-950"
       />
 
-      {/* Viewport Status & Tool Pill: di mode Reel diletakkan di atas agar tidak bertumpuk dengan tombol Play bawah */}
-      {!isPlaying && (
-      <div
-        onPointerDown={(ev) => ev.stopPropagation()}
-        className={`mono absolute left-1/2 z-20 flex max-w-[calc(100%-24px)] -translate-x-1/2 items-center gap-2 rounded-full border border-[#202026] bg-[#141417]/90 px-3 py-1 text-[11px] text-[#8a8a93] backdrop-blur ${editorMode === "reel" ? "top-3" : "bottom-4"}`}
-      >
-        <button
-          type="button"
-          title="Zoom 100% (Shift+0)"
-          onClick={() => enqueueInput({ type: "set_zoom", zoom: 1 })}
-          className="cursor-pointer text-[#fafafa] transition-colors hover:text-white"
-        >
-          {Math.round((state?.camera.zoom ?? 1) * 100)}%
-        </button>
-        <span className="text-[#52525b]">•</span>
-        <button
-          type="button"
-          title="Pas-kan kanvas ke layar (0 / Shift+1)"
-          onClick={() => enqueueInput({ type: "fit_scene", padding_px: 32 })}
-          className="cursor-pointer transition-colors hover:text-[#fafafa]"
-        >
-          Fit
-        </button>
-        <span className="text-[#52525b]">•</span>
-        <div className="inline-flex items-center gap-0.5 rounded-full bg-[#1c1c22] p-0.5">
-          {(
-            [
-              ["select", "V", "Select (V)"],
-              ["scale", "K", "Scale Proporsional ala Figma (K)"],
-              ["hand", "H", "Hand / Pan (H)"],
-            ] as const
-          ).map(([id, keyLabel, title]) => (
-            <button
-              key={id}
-              type="button"
-              title={title}
-              onClick={() => selectTool(id)}
-              className={`cursor-pointer rounded-full px-1.5 py-0.5 text-[10px] font-semibold transition-colors ${
-                toolMode === id
-                  ? id === "scale"
-                    ? "bg-[#f4f4f5] text-[#09090b]"
-                    : "bg-[#25252e] text-[#fafafa]"
-                  : "text-[#8a8a93] hover:text-[#fafafa]"
-              }`}
-            >
-              {keyLabel}
-            </button>
-          ))}
-        </div>
-        <span className="text-[#52525b]">•</span>
-        <span>
-          {state?.scene.width ?? 1280}×{state?.scene.height ?? 720}
-        </span>
-        <span className="text-[#52525b]">•</span>
-        <span title={statusText} className={`max-w-[280px] truncate ${/gagal|error|tidak tersedia|belum didukung/i.test(statusText) ? "text-rose-400" : "text-[#d4d4d8]"}`}>{statusText}</span>
-      </div>
-      )}
     </section>
   );
 }

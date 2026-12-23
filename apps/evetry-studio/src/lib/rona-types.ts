@@ -40,6 +40,7 @@ export type ViewportInput =
   | { type: "set_auto_keyframe"; enabled: boolean }
   | { type: "set_preview_quality"; quality: "quarter" | "half" | "full" }
   | { type: "start_pen_drawing" }
+  | { type: "start_direct_selection" }
   | { type: "enter_vector_edit"; node_id: string; tool?: VectorEditTool | null }
   | { type: "exit_vector_edit" }
   | { type: "set_vector_tool"; tool: VectorEditTool }
@@ -155,6 +156,7 @@ export interface OverlayFrame {
   marquee_rect?: Rect2D | null;
   vector_edit?: OverlayVectorEdit | null;
   pen_drawing_armed?: boolean;
+  direct_selection_armed?: boolean;
   hud?: GizmoHud | null;
   cursor: string;
 }

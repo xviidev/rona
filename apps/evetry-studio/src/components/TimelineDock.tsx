@@ -102,6 +102,7 @@ interface TimelineDockProps {
   onActiveCompoundChange: (groupId: string | null) => void;
   onCurveModeChange: (active: boolean) => void;
   onPlayToggle: () => void;
+  toolbarSlot?: React.ReactNode;
   onSeek: (time: number) => void | Promise<void>;
   onSelectNode: (id: string, additive?: boolean) => void;
   onSplitSelected: () => void;
@@ -396,6 +397,7 @@ export function TimelineDock({
   onActiveCompoundChange,
   onCurveModeChange,
   onPlayToggle: _onPlayToggle,
+  toolbarSlot,
   onSeek,
   onSelectNode,
   onSplitSelected,
@@ -1656,6 +1658,12 @@ export function TimelineDock({
                   <span className="text-[11px] font-medium text-zinc-100">Edit Group</span>
                 </ToolButton>
               )}
+            </>
+          )}
+          {toolbarSlot && (
+            <>
+              <div className="mx-1 h-4 w-px bg-zinc-800" />
+              {toolbarSlot}
             </>
           )}
         </div>

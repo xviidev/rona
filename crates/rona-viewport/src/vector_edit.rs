@@ -260,6 +260,16 @@ impl VectorEditState {
         self.drag.is_some()
     }
 
+    /// Mulai tarikan outgoing handle langsung pada anchor pertama saat membuat node Path baru.
+    pub fn begin_pen_pull(&mut self, v_idx: usize) {
+        self.active_pen_vertex = Some(v_idx);
+        self.selected_vertices = vec![v_idx];
+        self.drag = Some(VectorDrag::PenPullHandle {
+            v_idx,
+            incoming_seg: None,
+        });
+    }
+
     pub fn cancel_drag(&mut self) {
         self.drag = None;
     }
@@ -677,11 +687,56 @@ impl VectorEditState {
                 planarized
             }
             VectorEditTool::VariableWidth => {
-                if let Some(VectorHit::Segment { seg, t }) = hit {
-                    self.drag = Some(VectorDrag::VariableWidthPull { seg, t });
-                    return false;
+                // 1. Cek width handle yang sudah ada agar bisa langsung ditarik ulang
+                for wp in &net.width_profile {
+                    if let Some((pt, tan)) = net.eval_segment_point_and_tangent(wp.seg_index, wp.t) {
+                        let len = tan.x.hypot(tan.y).max(1e-4);
+                        let nx = -tan.y / len;
+                        let ny = tan.x / len;
+                        let left_s = xf.local_to_screen(
+                            Vec2::new(pt.x + nx * wp.left_width, pt.y + ny * wp.left_width),
+                            camera,
+                        );
+                        let right_s = xf.local_to_screen(
+                            Vec2::new(pt.x - nx * wp.right_width, pt.y - ny * wp.right_width),
+                            camera,
+                        );
+                        let center_s = xf.local_to_screen(pt, camera);
+                        let hit_existing = [left_s, right_s, center_s]
+                            .iter()
+                            .any(|sp| (sp.x - screen.x).hypot(sp.y - screen.y) <= 10.0);
+                        if hit_existing {
+                            self.drag = Some(VectorDrag::VariableWidthPull {
+                                seg: wp.seg_index,
+                                t: wp.t,
+                            });
+                            return false;
+                        }
+                    }
                 }
-                false
+                // 2. Dukungan langsung di area segmen MAUPUN area anchor/vertex (t=0.0 atau t=1.0)
+                match hit {
+                    Some(VectorHit::Segment { seg, t }) => {
+                        self.drag = Some(VectorDrag::VariableWidthPull { seg, t });
+                        false
+                    }
+                    Some(VectorHit::Vertex(v_idx)) => {
+                        let incident = net.segments.iter().enumerate().find_map(|(si, seg)| {
+                            if seg.start == v_idx {
+                                Some((si, 0.0_f32))
+                            } else if seg.end == v_idx {
+                                Some((si, 1.0_f32))
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some((seg, t)) = incident {
+                            self.drag = Some(VectorDrag::VariableWidthPull { seg, t });
+                        }
+                        false
+                    }
+                    _ => false,
+                }
             }
         }
     }
@@ -1006,7 +1061,7 @@ impl VectorEditState {
                 hovered,
             });
 
-            let show_handles = matches!(self.tool, VectorEditTool::Move | VectorEditTool::Bend);
+            let show_handles = matches!(self.tool, VectorEditTool::Move | VectorEditTool::Bend | VectorEditTool::Pen);
             if (show_handles || self.selected_vertices.contains(&seg.start))
                 && seg.tangent_start.x.hypot(seg.tangent_start.y) > 1e-3
             {

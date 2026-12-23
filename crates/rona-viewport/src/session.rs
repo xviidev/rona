@@ -89,6 +89,7 @@ pub struct ViewportSession {
     vector_edit_dirty: bool,
     /// `true` saat Pen Tool aktif menunggu klik pertama di kanvas untuk membuat node Path baru.
     pub pen_drawing_armed: bool,
+    pub direct_selection_armed: bool,
     background_hex: Option<String>,
     registered_fonts: Vec<Vec<u8>>,
 }
@@ -123,6 +124,7 @@ impl ViewportSession {
             dirty_render: true,
             vector_edit_dirty: false,
             pen_drawing_armed: false,
+            direct_selection_armed: false,
             background_hex: None,
             registered_fonts: Vec::new(),
         }
@@ -328,6 +330,7 @@ impl ViewportSession {
                 marquee_rect: None,
                 vector_edit: None,
                 pen_drawing_armed: false,
+                direct_selection_armed: false,
                 cursor: if self.gizmo.is_panning() {
                     CursorHint::Grabbing
                 } else {
@@ -347,6 +350,8 @@ impl ViewportSession {
             if !self.gizmo.is_panning() {
                 ov.cursor = CursorHint::Crosshair;
             }
+        } else if self.direct_selection_armed && self.vector_edit.is_none() {
+            ov.direct_selection_armed = true;
         }
         if let Some(ref ve) = self.vector_edit {
             if let Some((xf, net)) = self.vector_edit_context_ref(ve.node_id) {
@@ -512,11 +517,11 @@ impl ViewportSession {
         self.scene.root.children.push(node);
         self.gizmo.set_selection(vec![nid]);
         let mut ve = VectorEditState::new(nid, VectorEditTool::Pen);
-        ve.active_pen_vertex = Some(v0);
-        ve.selected_vertices = vec![v0];
+        ve.begin_pen_pull(v0);
         ve.drawing_new_path = true;
         self.vector_edit = Some(ve);
         self.pen_drawing_armed = false;
+        self.direct_selection_armed = false;
         self.vector_edit_dirty = true;
         self.mark_dirty();
         events.push(ViewportEvent::SelectionChanged { ids: vec![nid] });
@@ -529,6 +534,7 @@ impl ViewportSession {
 
     fn exit_vector_edit(&mut self, events: &mut Vec<ViewportEvent>) {
         self.pen_drawing_armed = false;
+        self.direct_selection_armed = false;
         if let Some(ve) = self.vector_edit.take() {
             if self.recompute_path_frame_bounds(ve.node_id) {
                 self.mark_dirty();
@@ -691,6 +697,72 @@ impl ViewportSession {
                     // Evaluasi segera agar drag pertama Pen langsung bisa tarik outgoing handle
                     let _ = self.evaluate();
                     self.sync_cursor_event(&mut events);
+                } else if !pan && self.direct_selection_armed && self.vector_edit.is_none() {
+                    let _ = self.evaluate();
+                    let world_pt = self.camera.screen_to_world(pos);
+                    let hit_id = self
+                        .cached_plan
+                        .as_ref()
+                        .and_then(|p| p.items.iter().rev().find(|it| !it.locked && it.world_bounds.min_x <= world_pt.x && world_pt.x <= it.world_bounds.max_x && it.world_bounds.min_y <= world_pt.y && world_pt.y <= it.world_bounds.max_y).map(|it| it.node_id));
+                    if let Some(nid) = hit_id {
+                        let is_shape = find_node_ref(&self.scene.root, nid)
+                            .is_some_and(|n| matches!(n.content, Content::Shape(_)));
+                        if is_shape {
+                            let (ew, eh) = self
+                                .cached_plan
+                                .as_ref()
+                                .and_then(|p| p.items.iter().find(|i| i.node_id == nid))
+                                .map(|i| (i.local_bounds.width(), i.local_bounds.height()))
+                                .unwrap_or((100.0, 100.0));
+                            if let Some(node) = find_node_mut(&mut self.scene.root, nid) {
+                                VectorEditState::ensure_node_network(node, ew, eh);
+                            }
+                            self.gizmo.set_selection(vec![nid]);
+                            self.vector_edit = Some(VectorEditState::new(nid, VectorEditTool::Move));
+                            self.direct_selection_armed = false;
+                            self.mark_dirty();
+                            let _ = self.evaluate();
+                            events.push(ViewportEvent::SelectionChanged { ids: vec![nid] });
+                            events.push(ViewportEvent::VectorEditChanged {
+                                node_id: Some(nid),
+                                tool: Some(VectorEditTool::Move),
+                            });
+                            let xf_opt = self.cached_plan.as_ref().and_then(|p| {
+                                let item = p.items.iter().find(|i| i.node_id == nid)?;
+                                let node = find_node_ref(&self.scene.root, nid)?;
+                                if let Content::Shape(ShapeGeometry::Path { view_box, .. }) = node.content {
+                                    Some(VectorTransform::from_item(item, view_box))
+                                } else {
+                                    None
+                                }
+                            });
+                            if let (Some(xf), Some(ref mut ve)) = (xf_opt, self.vector_edit.as_mut()) {
+                                if let Some(node) = find_node_mut(&mut self.scene.root, nid) {
+                                    if let Content::Shape(ShapeGeometry::Path {
+                                        ref mut d,
+                                        network: Some(ref mut net),
+                                        ..
+                                    }) = node.content
+                                    {
+                                        if ve.pointer_down(pos, modifiers, net, &xf, &self.camera) {
+                                            *d = Bindable::static_val(net.to_svg_path());
+                                            self.vector_edit_dirty = true;
+                                            self.mark_dirty();
+                                        }
+                                    }
+                                }
+                            }
+                            self.sync_cursor_event(&mut events);
+                        } else {
+                            self.gizmo.set_selection(vec![nid]);
+                            events.push(ViewportEvent::SelectionChanged { ids: vec![nid] });
+                            self.sync_cursor_event(&mut events);
+                        }
+                    } else {
+                        self.gizmo.set_selection(Vec::new());
+                        events.push(ViewportEvent::SelectionChanged { ids: Vec::new() });
+                        self.sync_cursor_event(&mut events);
+                    }
                 } else if !pan && self.vector_edit.is_some() {
                     let _ = self.evaluate();
                     let node_id = self.vector_edit.as_ref().unwrap().node_id;
@@ -1107,6 +1179,42 @@ impl ViewportSession {
                 // Jika sedang edit path lain, selesaikan & rapikan bounds-nya dulu
                 self.exit_vector_edit(&mut events);
                 self.pen_drawing_armed = true;
+                self.sync_cursor_event(&mut events);
+            }
+            ViewportInput::StartDirectSelection => {
+                self.pen_drawing_armed = false;
+                if let Some(ref mut ve) = self.vector_edit {
+                    ve.tool = VectorEditTool::Move;
+                    events.push(ViewportEvent::VectorEditChanged {
+                        node_id: Some(ve.node_id),
+                        tool: Some(VectorEditTool::Move),
+                    });
+                } else {
+                    let selected_shape = self.gizmo.selected.first().copied().filter(|id| {
+                        find_node_ref(&self.scene.root, *id)
+                            .is_some_and(|n| matches!(n.content, Content::Shape(_)))
+                    });
+                    if let Some(nid) = selected_shape {
+                        let _ = self.evaluate();
+                        let (ew, eh) = self
+                            .cached_plan
+                            .as_ref()
+                            .and_then(|p| p.items.iter().find(|i| i.node_id == nid))
+                            .map(|i| (i.local_bounds.width(), i.local_bounds.height()))
+                            .unwrap_or((100.0, 100.0));
+                        if let Some(node) = find_node_mut(&mut self.scene.root, nid) {
+                            VectorEditState::ensure_node_network(node, ew, eh);
+                        }
+                        self.vector_edit = Some(VectorEditState::new(nid, VectorEditTool::Move));
+                        self.mark_dirty();
+                        events.push(ViewportEvent::VectorEditChanged {
+                            node_id: Some(nid),
+                            tool: Some(VectorEditTool::Move),
+                        });
+                    } else {
+                        self.direct_selection_armed = true;
+                    }
+                }
                 self.sync_cursor_event(&mut events);
             }
             ViewportInput::ExitVectorEdit => {

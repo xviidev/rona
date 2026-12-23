@@ -142,6 +142,8 @@ pub enum ViewportInput {
     },
     /// Memulai mode Pen Tool untuk menggambar node Path baru langsung di kanvas.
     StartPenDrawing,
+    /// Aktifkan Direct Selection Tool (`A`): klik shape/path langsung masuk edit vertex tanpa tombol Edit Path.
+    StartDirectSelection,
     /// Keluar dari Vector Edit Mode kembali ke mode seleksi/transform biasa.
     ExitVectorEdit,
     /// Mengganti tool aktif di dalam Vector Edit Mode (`move`, `pen`, `bend`, `cut`, `erase`).

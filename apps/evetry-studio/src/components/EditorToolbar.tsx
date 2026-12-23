@@ -1,0 +1,223 @@
+import { useEffect, useRef, useState } from "react";
+import { HugeiconsIcon } from "@hugeicons/react";
+import {
+  AddCircleIcon,
+  ArrowDown01Icon,
+  BendToolIcon,
+  Cancel01Icon,
+  Cursor02Icon,
+  DashedLineCircleIcon,
+  DiameterIcon,
+  FitToScreenIcon,
+  HandIcon,
+  ImageUpscaleIcon,
+  MinusSignCircleIcon,
+  MousePointerIcon,
+  PaintBucketIcon,
+  PenTool03Icon,
+  Shapes01Icon,
+} from "@hugeicons/core-free-icons";
+import { Button } from "@/components/ui/button";
+import { Tooltip } from "@/components/ui/tooltip";
+import type { StudioState, VectorEditTool, ViewportInput } from "@/lib/rona-types";
+
+export type CanvasToolMode = "select" | "hand" | "scale";
+
+interface EditorToolbarProps {
+  state: StudioState | null;
+  toolMode: CanvasToolMode;
+  onSelectTool: (mode: CanvasToolMode) => void;
+  onFit: () => void;
+  onInput: (input: ViewportInput) => void;
+  showZoomPct?: boolean;
+}
+
+const CANVAS_TOOLS = [
+  { id: "select", label: "Select", shortcut: "V", icon: MousePointerIcon },
+  { id: "hand", label: "Hand", shortcut: "H", icon: HandIcon },
+  { id: "scale", label: "Scale", shortcut: "K", icon: ImageUpscaleIcon },
+] as const;
+
+const VECTOR_SUB_TOOLS: readonly (readonly [
+  VectorEditTool,
+  string,
+  string,
+  typeof DashedLineCircleIcon,
+])[] = [
+  ["lasso", "Lasso", "L", DashedLineCircleIcon],
+  ["cut", "Add Node", "C", AddCircleIcon],
+  ["erase", "Remove", "E", MinusSignCircleIcon],
+  ["bend", "Bend", "B", BendToolIcon],
+  ["paint", "Paint", "G", PaintBucketIcon],
+  ["shape_builder", "Shape Builder", "M", Shapes01Icon],
+  ["variable_width", "Variable Width", "Shift+W", DiameterIcon],
+];
+
+export function EditorToolbar({
+  state,
+  toolMode,
+  onSelectTool,
+  onFit,
+  onInput,
+  showZoomPct = true,
+}: EditorToolbarProps) {
+  const [dropdownOpen, setDropdownOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!dropdownOpen) return;
+    const onDown = (ev: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(ev.target as Node)) {
+        setDropdownOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [dropdownOpen]);
+
+  const ve = state?.overlay?.vector_edit ?? null;
+  const penArmed = Boolean(state?.overlay?.pen_drawing_armed);
+  const directArmed = Boolean(state?.overlay?.direct_selection_armed);
+  const directActive = directArmed || ve?.tool === "move";
+  const penActive = penArmed || ve?.tool === "pen";
+  const activeCanvasTool =
+    CANVAS_TOOLS.find((t) => t.id === toolMode) ?? CANVAS_TOOLS[0];
+  const zoomPct = Math.round((state?.camera.zoom ?? 1) * 100);
+
+  return (
+    <div className="flex shrink-0 items-center gap-1">
+      {/* V / H / K Dropdown */}
+      <div ref={menuRef} className="relative inline-flex items-center">
+        <Tooltip label={`${activeCanvasTool.label} Tools`} shortcut={activeCanvasTool.shortcut}>
+          <Button
+            size="sm"
+            variant={!directActive && !penActive && !ve ? "active" : "ghost"}
+            onClick={() => setDropdownOpen((v) => !v)}
+            className="h-7 gap-1 px-1.5"
+          >
+            <HugeiconsIcon icon={activeCanvasTool.icon} size={14} strokeWidth={1.8} />
+            <HugeiconsIcon icon={ArrowDown01Icon} size={11} strokeWidth={1.9} className="text-zinc-400" />
+          </Button>
+        </Tooltip>
+
+        {dropdownOpen && (
+          <div className="absolute bottom-full left-0 z-50 mb-1.5 w-36 rounded-lg border border-[#2a2a33] bg-[#141418]/98 p-1 shadow-2xl backdrop-blur">
+            {CANVAS_TOOLS.map((t) => {
+              const selected = toolMode === t.id && !directActive && !penActive && !ve;
+              return (
+                <Button
+                  key={t.id}
+                  size="sm"
+                  variant={selected ? "primary" : "ghost"}
+                  onClick={() => {
+                    if (ve || penArmed || directArmed) {
+                      onInput({ type: "exit_vector_edit" });
+                    }
+                    onSelectTool(t.id);
+                    setDropdownOpen(false);
+                  }}
+                  className="h-7 w-full justify-between px-2 text-[11px]"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <HugeiconsIcon icon={t.icon} size={13} strokeWidth={1.8} />
+                    <span>{t.label}</span>
+                  </span>
+                  <span className={`font-mono text-[10px] ${selected ? "text-[#09090b]/70" : "text-zinc-500"}`}>
+                    {t.shortcut}
+                  </span>
+                </Button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Fit to Screen (separate button) */}
+      <Tooltip label="Fit to Screen" shortcut="Shift+1">
+        <Button
+          size="icon"
+          variant="ghost"
+          onClick={onFit}
+          className="h-7 w-7"
+        >
+          <HugeiconsIcon icon={FitToScreenIcon} size={14} strokeWidth={1.8} />
+        </Button>
+      </Tooltip>
+
+      {showZoomPct && (
+        <Tooltip label="Reset Zoom 100%" shortcut="Shift+0">
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => onInput({ type: "set_zoom", zoom: 1 })}
+            className="mono h-7 px-1.5 text-[11px] text-zinc-400 hover:text-zinc-100"
+          >
+            {zoomPct}%
+          </Button>
+        </Tooltip>
+      )}
+
+      <div className="mx-0.5 h-4 w-px bg-zinc-800" />
+
+      {/* Direct Selection (A) — works directly on canvas shapes without Edit Path button */}
+      <Tooltip label="Direct Selection" shortcut="A">
+        <Button
+          size="icon"
+          variant={directActive ? "primary" : "ghost"}
+          onClick={() => {
+            onSelectTool("select");
+            onInput({ type: "start_direct_selection" });
+          }}
+          className="h-7 w-7"
+        >
+          <HugeiconsIcon icon={Cursor02Icon} size={14} strokeWidth={1.8} />
+        </Button>
+      </Tooltip>
+
+      {/* Pen Tool (P) — creates new standalone Path node */}
+      <Tooltip label="Pen Tool" shortcut="P">
+        <Button
+          size="icon"
+          variant={penActive ? "primary" : "ghost"}
+          onClick={() => {
+            onSelectTool("select");
+            onInput({ type: "start_pen_drawing" });
+          }}
+          className="h-7 w-7"
+        >
+          <HugeiconsIcon icon={PenTool03Icon} size={14} strokeWidth={1.8} />
+        </Button>
+      </Tooltip>
+
+      {/* Contextual Vector Sub-Tools when editing a path */}
+      {ve && (
+        <>
+          <div className="mx-0.5 h-4 w-px bg-zinc-800" />
+          {VECTOR_SUB_TOOLS.map(([toolId, label, shortcut, icon]) => (
+            <Tooltip key={toolId} label={label} shortcut={shortcut}>
+              <Button
+                size="icon"
+                variant={ve.tool === toolId ? "primary" : "ghost"}
+                onClick={() => onInput({ type: "set_vector_tool", tool: toolId })}
+                className="h-7 w-7"
+              >
+                <HugeiconsIcon icon={icon} size={13} strokeWidth={1.8} />
+              </Button>
+            </Tooltip>
+          ))}
+          <Tooltip label="Done Editing Path" shortcut="Esc">
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => onInput({ type: "exit_vector_edit" })}
+              className="h-7 gap-1 px-2 text-[11px] text-zinc-300 hover:text-white"
+            >
+              <HugeiconsIcon icon={Cancel01Icon} size={12} strokeWidth={1.9} />
+              <span>Done</span>
+            </Button>
+          </Tooltip>
+        </>
+      )}
+    </div>
+  );
+}
