@@ -2,22 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { isEditableEvent } from "@/lib/editable-target";
 import { ronaBridge } from "@/lib/rona-bridge";
 import { mountWebGpuRonaEngine } from "@/lib/wasm-engine-loader";
-import { HugeiconsIcon } from "@hugeicons/react";
-import {
-  ArrowDown01Icon,
-  BendToolIcon,
-  Cancel01Icon,
-  Cursor01Icon,
-  DashedLineCircleIcon,
-  EraserIcon,
-  PaintBucketIcon,
-  PenTool01Icon,
-  Scissor01Icon,
-  Shapes01Icon,
-  SlidersHorizontalIcon,
-} from "@hugeicons/core-free-icons";
-import { Button, IconButton } from "@/components/ui/button";
-import type { KeymapConfig, Modifiers, OverlayFrame, StudioState, VectorEditTool, ViewportInput } from "@/lib/rona-types";
+import type { KeymapConfig, Modifiers, OverlayFrame, StudioState, ViewportInput } from "@/lib/rona-types";
 import { CURSOR_MAP, drawOverlayCanvas } from "@/lib/viewport-overlay";
 
 // Host-side keybinding map: user/settings dapat mengubah ini tanpa menyentuh Rust.
@@ -468,7 +453,6 @@ export function ViewportStage({ state, nativeGpu = false, editorMode = "forma", 
   const [spaceHeld, setSpaceHeld] = useState(false);
   const [toolMode, setToolMode] = useState<"select" | "scale" | "hand">("select");
   const [spacePanning, setSpacePanning] = useState(false);
-  const [vectorMoreOpen, setVectorMoreOpen] = useState(false);
   const spaceHeldRef = useRef(false);
   const toolModeRef = useRef<"select" | "scale" | "hand">("select");
   const selectTool = useCallback((next: "select" | "scale" | "hand") => {
@@ -487,7 +471,7 @@ export function ViewportStage({ state, nativeGpu = false, editorMode = "forma", 
         const veActive = Boolean(stateRef.current?.overlay?.vector_edit);
         if (veActive) {
           const k = ev.key.toLowerCase();
-          if (k === "v") {
+          if (k === "v" || k === "a") {
             enqueueRef.current({ type: "set_vector_tool", tool: "move" });
             return;
           }
@@ -547,10 +531,33 @@ export function ViewportStage({ state, nativeGpu = false, editorMode = "forma", 
           return;
         }
         if (ev.key === "v" || ev.key === "V") {
+          if (stateRef.current?.overlay?.pen_drawing_armed) {
+            enqueueRef.current({ type: "exit_vector_edit" });
+          }
           selectTool("select");
           return;
         }
+        if (ev.key === "p" || ev.key === "P") {
+          ev.preventDefault();
+          selectTool("select");
+          enqueueRef.current({ type: "start_pen_drawing" });
+          return;
+        }
+        if (ev.key === "a" || ev.key === "A") {
+          const firstSel = stateRef.current?.selected_ids?.[0];
+          if (firstSel) {
+            ev.preventDefault();
+            selectTool("select");
+            enqueueRef.current({ type: "enter_vector_edit", node_id: firstSel, tool: "move" });
+          }
+          return;
+        }
         if (ev.key === "Escape") {
+          if (stateRef.current?.overlay?.pen_drawing_armed) {
+            ev.preventDefault();
+            enqueueRef.current({ type: "exit_vector_edit" });
+            return;
+          }
           if (isDraggingRef.current) {
             isDraggingRef.current = false;
             setSpacePanning(false);
@@ -735,107 +742,8 @@ export function ViewportStage({ state, nativeGpu = false, editorMode = "forma", 
         className="mono pointer-events-none absolute left-0 top-0 rounded-md border border-white/25 bg-zinc-900/90 px-2 py-0.5 text-[11px] font-medium text-zinc-100 shadow-md backdrop-blur-sm data-[snapped=1]:border-zinc-200 data-[snapped=1]:bg-zinc-100 data-[snapped=1]:text-zinc-950"
       />
 
-      {/* Floating Vector Edit Toolbar (Figma-style monochrome pill) */}
-      {!isPlaying && overlay?.vector_edit && (
-        <div
-          onPointerDown={(ev) => ev.stopPropagation()}
-          className="absolute bottom-4 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1 rounded-xl border border-[#2a2a33] bg-[#141417]/95 p-1 shadow-xl backdrop-blur"
-        >
-          {(
-            [
-              ["move", "Move", "V", Cursor01Icon],
-              ["lasso", "Lasso", "L", DashedLineCircleIcon],
-              ["pen", "Pen", "P", PenTool01Icon],
-              ["paint", "Paint", "G", PaintBucketIcon],
-              ["bend", "Bend", "B", BendToolIcon],
-              ["cut", "Cut", "C", Scissor01Icon],
-              ["erase", "Erase", "E", EraserIcon],
-            ] as const satisfies readonly (readonly [VectorEditTool, string, string, typeof Cursor01Icon])[]
-          ).map(([toolId, label, shortcut, icon]) => {
-            const active = overlay.vector_edit?.tool === toolId;
-            return (
-              <Button
-                key={toolId}
-                variant={active ? "primary" : "ghost"}
-                size="sm"
-                title={`${label} (${shortcut})`}
-                onClick={() => {
-                  setVectorMoreOpen(false);
-                  enqueueInput({ type: "set_vector_tool", tool: toolId });
-                }}
-                className="h-7 gap-1.5 px-2.5 text-[11px]"
-              >
-                <HugeiconsIcon icon={icon} size={13} strokeWidth={1.8} />
-                <span>{label}</span>
-              </Button>
-            );
-          })}
-          <div className="relative">
-            <Button
-              variant={
-                overlay.vector_edit.tool === "shape_builder" ||
-                overlay.vector_edit.tool === "variable_width"
-                  ? "primary"
-                  : "ghost"
-              }
-              size="sm"
-              title="More vector tools"
-              onClick={() => setVectorMoreOpen((v) => !v)}
-              className="h-7 gap-1 px-2 text-[11px]"
-            >
-              <span>More</span>
-              <HugeiconsIcon icon={ArrowDown01Icon} size={11} strokeWidth={1.9} />
-            </Button>
-            {vectorMoreOpen && (
-              <div className="absolute bottom-full right-0 mb-2 w-48 rounded-lg border border-[#2a2a33] bg-[#141417]/98 p-1 shadow-2xl backdrop-blur">
-                {(
-                  [
-                    ["shape_builder", "Shape builder", "M", Shapes01Icon],
-                    ["variable_width", "Variable width", "Shift+W", SlidersHorizontalIcon],
-                  ] as const satisfies readonly (readonly [VectorEditTool, string, string, typeof Shapes01Icon])[]
-                ).map(([toolId, label, shortcut, icon]) => {
-                  const active = overlay.vector_edit?.tool === toolId;
-                  return (
-                    <Button
-                      key={toolId}
-                      variant={active ? "primary" : "ghost"}
-                      size="sm"
-                      onClick={() => {
-                        setVectorMoreOpen(false);
-                        enqueueInput({ type: "set_vector_tool", tool: toolId });
-                      }}
-                      className="h-7 w-full justify-between px-2 text-[11px]"
-                    >
-                      <span className="inline-flex items-center gap-1.5">
-                        <HugeiconsIcon icon={icon} size={13} strokeWidth={1.8} />
-                        <span>{label}</span>
-                      </span>
-                      <span className={`font-mono text-[10px] ${active ? "text-[#09090b]/70" : "text-[#71717a]"}`}>
-                        {shortcut}
-                      </span>
-                    </Button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-          <div className="mx-0.5 h-4 w-px bg-[#2a2a33]" />
-          <IconButton
-            size="sm"
-            title="Done (Esc)"
-            onClick={() => {
-              setVectorMoreOpen(false);
-              enqueueInput({ type: "exit_vector_edit" });
-            }}
-            className="h-7 w-7 text-[#a1a1aa] hover:text-[#fafafa]"
-          >
-            <HugeiconsIcon icon={Cancel01Icon} size={13} strokeWidth={1.9} />
-          </IconButton>
-        </div>
-      )}
-
       {/* Viewport Status & Tool Pill: di mode Reel diletakkan di atas agar tidak bertumpuk dengan tombol Play bawah */}
-      {!isPlaying && !overlay?.vector_edit && (
+      {!isPlaying && (
       <div
         onPointerDown={(ev) => ev.stopPropagation()}
         className={`mono absolute left-1/2 z-20 flex max-w-[calc(100%-24px)] -translate-x-1/2 items-center gap-2 rounded-full border border-[#202026] bg-[#141417]/90 px-3 py-1 text-[11px] text-[#8a8a93] backdrop-blur ${editorMode === "reel" ? "top-3" : "bottom-4"}`}

@@ -254,6 +254,8 @@ pub struct OverlayFrame {
     pub marquee_rect: Option<Rect2D>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vector_edit: Option<crate::vector_edit::OverlayVectorEdit>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pen_drawing_armed: bool,
     pub cursor: CursorHint,
 }
 
@@ -1657,6 +1659,7 @@ impl GizmoController {
             hud,
             marquee_rect,
             vector_edit: None,
+            pen_drawing_armed: false,
             cursor,
         }
     }

@@ -87,6 +87,8 @@ pub struct ViewportSession {
     dirty_eval: bool,
     dirty_render: bool,
     vector_edit_dirty: bool,
+    /// `true` saat Pen Tool aktif menunggu klik pertama di kanvas untuk membuat node Path baru.
+    pub pen_drawing_armed: bool,
     background_hex: Option<String>,
     registered_fonts: Vec<Vec<u8>>,
 }
@@ -120,6 +122,7 @@ impl ViewportSession {
             dirty_eval: true,
             dirty_render: true,
             vector_edit_dirty: false,
+            pen_drawing_armed: false,
             background_hex: None,
             registered_fonts: Vec::new(),
         }
@@ -324,6 +327,7 @@ impl ViewportSession {
                 hud: None,
                 marquee_rect: None,
                 vector_edit: None,
+                pen_drawing_armed: false,
                 cursor: if self.gizmo.is_panning() {
                     CursorHint::Grabbing
                 } else {
@@ -335,6 +339,15 @@ impl ViewportSession {
         let mut ov = self
             .gizmo
             .build_overlay(plan, &self.camera, self.last_pointer_screen);
+        if self.pen_drawing_armed && self.vector_edit.is_none() {
+            ov.pen_drawing_armed = true;
+            ov.selection_box = None;
+            ov.hover_box = None;
+            ov.handles.clear();
+            if !self.gizmo.is_panning() {
+                ov.cursor = CursorHint::Crosshair;
+            }
+        }
         if let Some(ref ve) = self.vector_edit {
             if let Some((xf, net)) = self.vector_edit_context_ref(ve.node_id) {
                 ov.selection_box = None;
@@ -398,8 +411,128 @@ impl ViewportSession {
         true
     }
 
+    /// Menghitung ulang `frame` dan `view_box` node Path agar gizmo selalu pas 100%
+    /// dengan bentuk kurva terbaru tanpa menggeser posisi visualnya di kanvas.
+    fn recompute_path_frame_bounds(&mut self, node_id: Uuid) -> bool {
+        let Some(node) = find_node_mut(&mut self.scene.root, node_id) else {
+            return false;
+        };
+        let Content::Shape(ShapeGeometry::Path {
+            ref mut d,
+            ref mut view_box,
+            network: Some(ref mut net),
+            ..
+        }) = node.content
+        else {
+            return false;
+        };
+        let Some([min_x, min_y, new_vb_w, new_vb_h]) = net.tight_bounding_box() else {
+            return false;
+        };
+        let [old_vx, old_vy, old_vw, old_vh] = view_box.unwrap_or([0.0, 0.0, new_vb_w, new_vb_h]);
+        let old_vw = old_vw.max(1.0);
+        let old_vh = old_vh.max(1.0);
+
+        let scene_w = self.scene.width.max(1) as f32;
+        let scene_h = self.scene.height.max(1) as f32;
+        let cur_fw = node.frame.width.value.resolve_or(scene_w, old_vw).max(1.0);
+        let cur_fh = node.frame.height.value.resolve_or(scene_h, old_vh).max(1.0);
+
+        let sx = cur_fw / old_vw;
+        let sy = cur_fh / old_vh;
+        let new_fw = (new_vb_w * sx).max(2.0);
+        let new_fh = (new_vb_h * sy).max(2.0);
+
+        // Delta posisi sudut kiri-atas di ruang lokal frame sebelum rotasi/skala
+        let dx_local = (min_x - old_vx) * sx;
+        let dy_local = (min_y - old_vy) * sy;
+
+        // Koreksi pergeseran akibat anchor/rotasi/skala agar titik dunia tetap terkunci 1:1
+        let ax = node.transform.anchor.x;
+        let ay = node.transform.anchor.y;
+        let d_pivot_local_x = dx_local + ax * (new_fw - cur_fw);
+        let d_pivot_local_y = dy_local + ay * (new_fh - cur_fh);
+        let rad = node.transform.rotation.to_radians();
+        let (sin_r, cos_r) = rad.sin_cos();
+        let scx = node.transform.scale.x;
+        let scy = node.transform.scale.y;
+        let px_scaled = d_pivot_local_x * scx;
+        let py_scaled = d_pivot_local_y * scy;
+        let world_dp_x = px_scaled * cos_r - py_scaled * sin_r;
+        let world_dp_y = px_scaled * sin_r + py_scaled * cos_r;
+
+        let new_fx_delta = world_dp_x - ax * (new_fw - cur_fw);
+        let new_fy_delta = world_dp_y - ay * (new_fh - cur_fh);
+
+        if min_x.abs() > 1e-4 || min_y.abs() > 1e-4 {
+            net.translate(-min_x, -min_y);
+        }
+        *view_box = Some([0.0, 0.0, new_vb_w, new_vb_h]);
+        *d = Bindable::static_val(net.to_svg_path());
+
+        match node.frame.x {
+            Length::Px(ref mut x) => *x += new_fx_delta,
+            Length::Percent(ref mut p) => *p += (new_fx_delta / scene_w) * 100.0,
+            Length::Auto => {}
+        }
+        match node.frame.y {
+            Length::Px(ref mut y) => *y += new_fy_delta,
+            Length::Percent(ref mut p) => *p += (new_fy_delta / scene_h) * 100.0,
+            Length::Auto => {}
+        }
+        node.frame.width = SizeSpec::px(new_fw);
+        node.frame.height = SizeSpec::px(new_fh);
+        true
+    }
+
+    fn spawn_pen_path_node(&mut self, world_pt: Vec2, events: &mut Vec<ViewportEvent>) -> Uuid {
+        let sw = self.scene.width.max(1) as f32;
+        let sh = self.scene.height.max(1) as f32;
+        let mut net = rona_core::VectorNetwork::new();
+        let v0 = net.add_vertex(world_pt.x, world_pt.y, 0.0);
+        let mut node = Node::new(
+            "Path",
+            Content::Shape(ShapeGeometry::Path {
+                d: Bindable::static_val(net.to_svg_path()),
+                view_box: Some([0.0, 0.0, sw, sh]),
+                trim_start: 0.0,
+                trim_end: 1.0,
+                trim_offset: 0.0,
+                fill_rule: rona_core::FillRule::NonZero,
+                network: Some(net),
+            }),
+        );
+        node.frame = Frame::rect(0.0, 0.0, sw, sh);
+        node.style.strokes.push(rona_core::StrokeSpec {
+            paint: Bindable::static_val(rona_core::Paint::solid("#f4f4f5")),
+            width: 2.5,
+            ..Default::default()
+        });
+        let nid = node.id;
+        self.scene.root.children.push(node);
+        self.gizmo.set_selection(vec![nid]);
+        let mut ve = VectorEditState::new(nid, VectorEditTool::Pen);
+        ve.active_pen_vertex = Some(v0);
+        ve.selected_vertices = vec![v0];
+        ve.drawing_new_path = true;
+        self.vector_edit = Some(ve);
+        self.pen_drawing_armed = false;
+        self.vector_edit_dirty = true;
+        self.mark_dirty();
+        events.push(ViewportEvent::SelectionChanged { ids: vec![nid] });
+        events.push(ViewportEvent::VectorEditChanged {
+            node_id: Some(nid),
+            tool: Some(VectorEditTool::Pen),
+        });
+        nid
+    }
+
     fn exit_vector_edit(&mut self, events: &mut Vec<ViewportEvent>) {
-        if self.vector_edit.take().is_some() {
+        self.pen_drawing_armed = false;
+        if let Some(ve) = self.vector_edit.take() {
+            if self.recompute_path_frame_bounds(ve.node_id) {
+                self.mark_dirty();
+            }
             self.vector_edit_dirty = false;
             events.push(ViewportEvent::VectorEditChanged {
                 node_id: None,
@@ -551,6 +684,12 @@ impl ViewportSession {
             } => {
                 self.last_pointer_screen = Some(pos);
                 if self.clock.is_playing && !pan {
+                    self.sync_cursor_event(&mut events);
+                } else if !pan && self.pen_drawing_armed && self.vector_edit.is_none() {
+                    let world_pt = self.camera.screen_to_world(pos);
+                    let _nid = self.spawn_pen_path_node(world_pt, &mut events);
+                    // Evaluasi segera agar drag pertama Pen langsung bisa tarik outgoing handle
+                    let _ = self.evaluate();
                     self.sync_cursor_event(&mut events);
                 } else if !pan && self.vector_edit.is_some() {
                     let _ = self.evaluate();
@@ -722,6 +861,26 @@ impl ViewportSession {
                         self.mark_dirty();
                     }
                     if self.vector_edit_dirty {
+                        let is_pen_chaining = self.vector_edit.as_ref().is_some_and(|ve| {
+                            ve.tool == VectorEditTool::Pen && ve.active_pen_vertex.is_some()
+                        });
+                        if !is_pen_chaining {
+                            if self.recompute_path_frame_bounds(node_id) {
+                                self.mark_dirty();
+                            }
+                            // Jika Pen baru saja menutup loop pada path baru, keluar rapi ke mode normal
+                            if self.vector_edit.as_ref().is_some_and(|ve| {
+                                ve.drawing_new_path
+                                    && ve.tool == VectorEditTool::Pen
+                                    && ve.active_pen_vertex.is_none()
+                            }) {
+                                self.vector_edit = None;
+                                events.push(ViewportEvent::VectorEditChanged {
+                                    node_id: None,
+                                    tool: None,
+                                });
+                            }
+                        }
                         self.vector_edit_dirty = false;
                         events.push(ViewportEvent::VectorNetworkCommitted { node_id });
                     }
@@ -942,6 +1101,12 @@ impl ViewportSession {
             }
             ViewportInput::EnterVectorEdit { node_id, tool } => {
                 self.enter_vector_edit(node_id, tool.unwrap_or(VectorEditTool::Move), &mut events);
+                self.sync_cursor_event(&mut events);
+            }
+            ViewportInput::StartPenDrawing => {
+                // Jika sedang edit path lain, selesaikan & rapikan bounds-nya dulu
+                self.exit_vector_edit(&mut events);
+                self.pen_drawing_armed = true;
                 self.sync_cursor_event(&mut events);
             }
             ViewportInput::ExitVectorEdit => {

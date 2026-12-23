@@ -140,6 +140,8 @@ pub enum ViewportInput {
         #[serde(default)]
         tool: Option<VectorEditTool>,
     },
+    /// Memulai mode Pen Tool untuk menggambar node Path baru langsung di kanvas.
+    StartPenDrawing,
     /// Keluar dari Vector Edit Mode kembali ke mode seleksi/transform biasa.
     ExitVectorEdit,
     /// Mengganti tool aktif di dalam Vector Edit Mode (`move`, `pen`, `bend`, `cut`, `erase`).

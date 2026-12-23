@@ -1755,3 +1755,81 @@ fn vector_edit_move_mode_shows_all_bezier_handles_and_supports_double_click_and_
         rona_core::HandleMirroring::None
     );
 }
+
+#[test]
+fn vector_edit_recomputes_tight_frame_bounds_and_pen_creates_standalone_path_node() {
+    let mut scene = Scene::new("BoundsAndPenTest", 1280, 720, 30);
+    let mut rect = Node::new("Card", Content::Shape(ShapeGeometry::Rect));
+    rect.frame = Frame::rect(200.0, 200.0, 200.0, 100.0);
+    let rid = rect.id;
+    scene.root.children.push(rect);
+
+    let mut sess = ViewportSession::new(scene, 1280, 720);
+    sess.camera.zoom = 1.0;
+    sess.camera.pan = Vec2::ZERO;
+    let mods = Modifiers::default();
+
+    // 1. Enter Vector Edit Mode on Rect & drag top-left vertex (-60, -50) outside original frame
+    sess.apply_input(ViewportInput::EnterVectorEdit {
+        node_id: rid,
+        tool: Some(crate::VectorEditTool::Move),
+    });
+    let v0 = sess.overlay().vector_edit.as_ref().unwrap().vertices[0].screen_pos;
+    sess.apply_input(ViewportInput::PointerDown { pos: v0, pan: false, modifiers: mods });
+    sess.apply_input(ViewportInput::PointerMove {
+        pos: Vec2::new(v0.x - 60.0, v0.y - 50.0),
+        modifiers: mods,
+    });
+    sess.apply_input(ViewportInput::PointerUp {
+        pos: Vec2::new(v0.x - 60.0, v0.y - 50.0),
+        modifiers: mods,
+    });
+    sess.apply_input(ViewportInput::ExitVectorEdit);
+
+    // Gizmo selection_box & node.frame MUST expand to [140..400, 150..300] (260x150)
+    let ov_after = sess.overlay();
+    let sbox = ov_after.selection_box.expect("selection box after exit");
+    assert!((sbox.screen_rect.min_x - 140.0).abs() < 1.5, "min_x={}", sbox.screen_rect.min_x);
+    assert!((sbox.screen_rect.min_y - 150.0).abs() < 1.5, "min_y={}", sbox.screen_rect.min_y);
+    assert!((sbox.screen_rect.max_x - 400.0).abs() < 1.5, "max_x={}", sbox.screen_rect.max_x);
+    assert!((sbox.screen_rect.max_y - 300.0).abs() < 1.5, "max_y={}", sbox.screen_rect.max_y);
+
+    // 2. StartPenDrawing -> clicking canvas creates a BRAND-NEW Path node (children.len() == 2)
+    sess.apply_input(ViewportInput::StartPenDrawing);
+    assert!(sess.pen_drawing_armed);
+    sess.apply_input(ViewportInput::PointerDown {
+        pos: Vec2::new(500.0, 200.0),
+        pan: false,
+        modifiers: mods,
+    });
+    sess.apply_input(ViewportInput::PointerUp {
+        pos: Vec2::new(500.0, 200.0),
+        modifiers: mods,
+    });
+    assert_eq!(sess.scene.root.children.len(), 2, "Pen tool must create a separate Path node");
+
+    // Place 2nd anchor with drag -> pulls outgoing handle (pending_out_tangent)
+    sess.apply_input(ViewportInput::PointerDown {
+        pos: Vec2::new(620.0, 220.0),
+        pan: false,
+        modifiers: mods,
+    });
+    sess.apply_input(ViewportInput::PointerMove {
+        pos: Vec2::new(660.0, 260.0),
+        modifiers: mods,
+    });
+    sess.apply_input(ViewportInput::PointerUp {
+        pos: Vec2::new(660.0, 260.0),
+        modifiers: mods,
+    });
+    assert!(
+        sess.vector_edit.as_ref().unwrap().pending_out_tangent.is_some(),
+        "Illustrator Pen must keep outgoing tangent handle for next segment"
+    );
+
+    // Finish open path -> frame recomputes tightly around drawn path
+    sess.apply_input(ViewportInput::ExitVectorEdit);
+    let new_node = &sess.scene.root.children[1];
+    let fw = new_node.frame.width.value.resolve_or(1280.0, 0.0);
+    assert!(fw < 250.0 && fw > 100.0, "Drawn path frame width should be tight, got {}", fw);
+}

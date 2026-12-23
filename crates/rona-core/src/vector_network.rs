@@ -893,6 +893,52 @@ fn tokenize_svg_path(d: &str) -> Vec<String> {
 
 
 impl VectorNetwork {
+
+    /// Menghitung tight bounding box `[min_x, min_y, max_x, max_y]` termasuk titik ekstremum kurva kubik.
+    pub fn tight_bounding_box(&self) -> Option<[f32; 4]> {
+        if self.vertices.is_empty() {
+            return None;
+        }
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut include = |pt: Vec2| {
+            if pt.x.is_finite() && pt.y.is_finite() {
+                min_x = min_x.min(pt.x);
+                min_y = min_y.min(pt.y);
+                max_x = max_x.max(pt.x);
+                max_y = max_y.max(pt.y);
+            }
+        };
+        for v in &self.vertices {
+            include(v.pos());
+        }
+        for si in 0..self.segments.len() {
+            if !self.segments[si].is_straight() {
+                const STEPS: usize = 24;
+                for k in 1..STEPS {
+                    let t = k as f32 / STEPS as f32;
+                    if let Some((pt, _)) = self.eval_segment_point_and_tangent(si, t) {
+                        include(pt);
+                    }
+                }
+            }
+        }
+        if !min_x.is_finite() {
+            return None;
+        }
+        Some([min_x, min_y, (max_x - min_x).max(1.0), (max_y - min_y).max(1.0)])
+    }
+
+    /// Menggeser seluruh vertex di ruang lokal sebanyak `(dx, dy)`.
+    pub fn translate(&mut self, dx: f32, dy: f32) {
+        for v in &mut self.vertices {
+            v.x += dx;
+            v.y += dy;
+        }
+    }
+
     /// Mengembalikan `true` jika path memiliki titik profil lebar stroke variabel.
     pub fn has_variable_width(&self) -> bool {
         !self.width_profile.is_empty()

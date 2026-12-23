@@ -423,15 +423,16 @@ export function drawOverlayCanvas(
       }
     }
 
-    // 8b. Pen rubber-band preview
+    // 8b. Pen rubber-band preview (cubic Bezier live preview)
     if (ve.pen_preview) {
+      const pp = ve.pen_preview;
       ctx.save();
       ctx.setLineDash([4, 4]);
       ctx.strokeStyle = "rgba(250,250,250,0.85)";
       ctx.lineWidth = 1.25;
       ctx.beginPath();
-      ctx.moveTo(ve.pen_preview.from.x, ve.pen_preview.from.y);
-      ctx.lineTo(ve.pen_preview.to.x, ve.pen_preview.to.y);
+      ctx.moveTo(pp.p0.x, pp.p0.y);
+      ctx.bezierCurveTo(pp.c1.x, pp.c1.y, pp.c2.x, pp.c2.y, pp.p3.x, pp.p3.y);
       ctx.stroke();
       ctx.restore();
     }

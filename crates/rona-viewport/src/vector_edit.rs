@@ -64,8 +64,10 @@ pub struct OverlayVectorHandle {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OverlayPenPreview {
-    pub from: Vec2,
-    pub to: Vec2,
+    pub p0: Vec2,
+    pub c1: Vec2,
+    pub c2: Vec2,
+    pub p3: Vec2,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -232,6 +234,10 @@ pub struct VectorEditState {
     pub tool: VectorEditTool,
     pub selected_vertices: Vec<usize>,
     pub active_pen_vertex: Option<usize>,
+    /// Outgoing tangent handle milik anchor Pen terakhir (gaya Adobe Illustrator).
+    pub pending_out_tangent: Option<Vec2>,
+    /// `true` jika sesi ini sedang menggambar node Path baru dari kanvas kosong.
+    pub drawing_new_path: bool,
     hover: Option<VectorHit>,
     drag: Option<VectorDrag>,
 }
@@ -243,6 +249,8 @@ impl VectorEditState {
             tool,
             selected_vertices: Vec::new(),
             active_pen_vertex: None,
+            pending_out_tangent: None,
+            drawing_new_path: false,
             hover: None,
             drag: None,
         }
@@ -511,19 +519,25 @@ impl VectorEditState {
                 match hit {
                     Some(VectorHit::Vertex(v_idx)) => {
                         if let Some(prev) = self.active_pen_vertex {
-                            if prev != v_idx {
-                                let seg_idx = net.add_segment(prev, v_idx, Vec2::ZERO, Vec2::ZERO);
-                                self.selected_vertices = vec![v_idx];
-                                // Menutup loop: hentikan rantai pen aktif
-                                self.active_pen_vertex = None;
-                                self.drag = Some(VectorDrag::PenPullHandle {
-                                    v_idx,
-                                    incoming_seg: Some(seg_idx),
-                                });
-                                return true;
+                            if prev == v_idx {
+                                // Gaya Illustrator: klik ulang anchor aktif = potong outgoing handle (sudut tajam keluar)
+                                self.pending_out_tangent = None;
+                                return false;
                             }
+                            let out_tan = self.pending_out_tangent.take().unwrap_or(Vec2::ZERO);
+                            let seg_idx = net.add_segment(prev, v_idx, out_tan, Vec2::ZERO);
+                            self.selected_vertices = vec![v_idx];
+                            // Menutup loop: hentikan rantai pen aktif
+                            self.active_pen_vertex = None;
+                            self.pending_out_tangent = None;
+                            self.drag = Some(VectorDrag::PenPullHandle {
+                                v_idx,
+                                incoming_seg: Some(seg_idx),
+                            });
+                            return true;
                         }
                         self.active_pen_vertex = Some(v_idx);
+                        self.pending_out_tangent = None;
                         self.selected_vertices = vec![v_idx];
                         false
                     }
@@ -532,15 +546,17 @@ impl VectorEditState {
                         if let Some(new_v) = net.split_segment(seg, t) {
                             self.selected_vertices = vec![new_v];
                             self.active_pen_vertex = Some(new_v);
+                            self.pending_out_tangent = None;
                             return true;
                         }
                         false
                     }
                     _ => {
                         let new_v = net.add_vertex(local.x, local.y, 0.0);
+                        let out_tan = self.pending_out_tangent.take().unwrap_or(Vec2::ZERO);
                         let incoming_seg = if let Some(prev) = self.active_pen_vertex {
                             if prev < net.vertices.len() && prev != new_v {
-                                Some(net.add_segment(prev, new_v, Vec2::ZERO, Vec2::ZERO))
+                                Some(net.add_segment(prev, new_v, out_tan, Vec2::ZERO))
                             } else {
                                 None
                             }
@@ -799,11 +815,20 @@ impl VectorEditState {
                         pull = snap_angle_45(pull);
                     }
                     if pull.x.hypot(pull.y) > 2.0 {
-                        net.set_vertex_mirroring(v_idx, HandleMirroring::AngleAndLength);
-                        if let Some(si) = incoming_seg {
-                            if let Some(s) = net.segments.get_mut(si) {
-                                // Handle masuk berlawanan arah dengan tarikan keluar
-                                s.tangent_end = Vec2::new(-pull.x, -pull.y);
+                        // Simpan outgoing handle untuk segmen berikutnya (gaya Illustrator)
+                        if self.active_pen_vertex == Some(v_idx) {
+                            self.pending_out_tangent = Some(pull);
+                        }
+                        if modifiers.from_center {
+                            // Alt+Drag saat menarik = patahkan sudut handle keluar saja (cusp)
+                            net.set_vertex_mirroring(v_idx, HandleMirroring::None);
+                        } else {
+                            net.set_vertex_mirroring(v_idx, HandleMirroring::AngleAndLength);
+                            if let Some(si) = incoming_seg {
+                                if let Some(s) = net.segments.get_mut(si) {
+                                    // Handle masuk berlawanan arah dengan tarikan keluar
+                                    s.tangent_end = Vec2::new(-pull.x, -pull.y);
+                                }
                             }
                         }
                         return true;
@@ -1014,11 +1039,39 @@ impl VectorEditState {
             }
         }
 
-        let pen_preview = if self.tool == VectorEditTool::Pen {
+        // Tampilkan outgoing handle aktif saat menggambar dengan Pen Tool
+        if self.tool == VectorEditTool::Pen {
+            if let (Some(av), Some(out_t)) = (self.active_pen_vertex, self.pending_out_tangent) {
+                if out_t.x.hypot(out_t.y) > 1e-3 {
+                    if let Some(v) = net.vertices.get(av) {
+                        let ap = xf.local_to_screen(v.pos(), camera);
+                        let hp = xf.local_to_screen(Vec2::new(v.x + out_t.x, v.y + out_t.y), camera);
+                        handles.push(OverlayVectorHandle {
+                            seg_index: usize::MAX,
+                            is_start: true,
+                            anchor_pos: ap,
+                            handle_pos: hp,
+                            hovered: false,
+                        });
+                    }
+                }
+            }
+        }
+
+        let pen_preview = if self.tool == VectorEditTool::Pen && self.drag.is_none() {
             if let (Some(av), Some(ptr)) = (self.active_pen_vertex, pointer_screen) {
-                net.vertices.get(av).map(|v| OverlayPenPreview {
-                    from: xf.local_to_screen(v.pos(), camera),
-                    to: ptr,
+                net.vertices.get(av).map(|v| {
+                    let p0 = xf.local_to_screen(v.pos(), camera);
+                    let c1 = match self.pending_out_tangent {
+                        Some(ot) => xf.local_to_screen(Vec2::new(v.x + ot.x, v.y + ot.y), camera),
+                        None => p0,
+                    };
+                    OverlayPenPreview {
+                        p0,
+                        c1,
+                        c2: ptr,
+                        p3: ptr,
+                    }
                 })
             } else {
                 None
