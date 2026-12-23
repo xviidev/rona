@@ -25,9 +25,12 @@ pub enum VectorEditTool {
     Move,
     Lasso,
     Pen,
+    Paint,
     Bend,
     Cut,
     Erase,
+    ShapeBuilder,
+    VariableWidth,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -65,6 +68,23 @@ pub struct OverlayPenPreview {
     pub to: Vec2,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverlayVectorRegion {
+    pub polygon: Vec<Vec2>,
+    pub filled: bool,
+    pub hovered: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverlayWidthHandle {
+    pub seg_index: usize,
+    pub t: f32,
+    pub center_pos: Vec2,
+    pub left_pos: Vec2,
+    pub right_pos: Vec2,
+    pub width: f32,
+}
+
 /// Snapshot overlay layar penuh untuk Vector Edit Mode di dalam `OverlayFrame`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OverlayVectorEdit {
@@ -77,6 +97,12 @@ pub struct OverlayVectorEdit {
     pub pen_preview: Option<OverlayPenPreview>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lasso_polygon: Vec<Vec2>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regions: Vec<OverlayVectorRegion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shape_builder_trail: Vec<Vec2>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub width_handles: Vec<OverlayWidthHandle>,
     pub selected_vertices: Vec<usize>,
 }
 
@@ -108,6 +134,14 @@ enum VectorDrag {
     Lasso {
         points_screen: Vec<Vec2>,
         additive: bool,
+    },
+    ShapeBuilderMerge {
+        points_local: Vec<Vec2>,
+        points_screen: Vec<Vec2>,
+    },
+    VariableWidthPull {
+        seg: usize,
+        t: f32,
     },
 }
 
@@ -234,7 +268,7 @@ impl VectorEditState {
                 Some(VectorHit::Segment { .. }) | Some(VectorHit::Vertex(_)) => CursorHint::Move,
                 _ => CursorHint::Crosshair,
             },
-            VectorEditTool::Erase => CursorHint::Crosshair,
+            VectorEditTool::Paint | VectorEditTool::Erase | VectorEditTool::ShapeBuilder | VectorEditTool::VariableWidth => CursorHint::Crosshair,
         }
     }
 
@@ -583,6 +617,7 @@ impl VectorEditState {
                 }
                 false
             }
+            VectorEditTool::Paint => net.toggle_region_at(local),
             VectorEditTool::Erase => match hit {
                 Some(VectorHit::Vertex(v_idx)) => {
                     net.remove_vertex(v_idx);
@@ -598,6 +633,25 @@ impl VectorEditState {
                 }
                 _ => false,
             },
+            VectorEditTool::ShapeBuilder => {
+                let planarized = net.planarize_intersections() > 0;
+                if modifiers.from_center {
+                    // Alt+Click = hapus/lubangi face yang diklik
+                    return net.shape_builder_remove_region(local) || planarized;
+                }
+                self.drag = Some(VectorDrag::ShapeBuilderMerge {
+                    points_local: vec![local],
+                    points_screen: vec![screen],
+                });
+                planarized
+            }
+            VectorEditTool::VariableWidth => {
+                if let Some(VectorHit::Segment { seg, t }) = hit {
+                    self.drag = Some(VectorDrag::VariableWidthPull { seg, t });
+                    return false;
+                }
+                false
+            }
         }
     }
 
@@ -610,6 +664,20 @@ impl VectorEditState {
         xf: &VectorTransform,
         camera: &Camera2D,
     ) -> bool {
+        if let Some(VectorDrag::ShapeBuilderMerge {
+            ref mut points_local,
+            ref mut points_screen,
+        }) = self.drag
+        {
+            let should_push = points_screen
+                .last()
+                .map_or(true, |last| (last.x - screen.x).hypot(last.y - screen.y) >= 4.0);
+            if should_push {
+                points_screen.push(screen);
+                points_local.push(xf.screen_to_local(screen, camera));
+            }
+            return false;
+        }
         if let Some(VectorDrag::Lasso {
             ref mut points_screen,
             ..
@@ -684,7 +752,15 @@ impl VectorEditState {
                 }
                 false
             }
-            Some(VectorDrag::Lasso { .. }) => false,
+            Some(VectorDrag::VariableWidthPull { seg, t }) => {
+                if let Some((pt, _)) = net.eval_segment_point_and_tangent(seg, t) {
+                    let half_w = (local.x - pt.x).hypot(local.y - pt.y).clamp(0.5, 250.0);
+                    net.upsert_width_point(seg, t, half_w, half_w);
+                    return true;
+                }
+                false
+            }
+            Some(VectorDrag::Lasso { .. }) | Some(VectorDrag::ShapeBuilderMerge { .. }) => false,
             None => {
                 self.hover = self.hit_test(screen, net, xf, camera);
                 false
@@ -694,33 +770,39 @@ impl VectorEditState {
 
     pub(crate) fn pointer_up(
         &mut self,
-        net: &VectorNetwork,
+        net: &mut VectorNetwork,
         xf: &VectorTransform,
         camera: &Camera2D,
-    ) {
-        if let Some(VectorDrag::Lasso {
-            points_screen,
-            additive,
-        }) = self.drag.take()
-        {
-            if points_screen.len() >= 3 {
-                let mut inside = Vec::new();
-                for (i, v) in net.vertices.iter().enumerate() {
-                    let sp = xf.local_to_screen(v.pos(), camera);
-                    if point_in_polygon(sp, &points_screen) {
-                        inside.push(i);
-                    }
-                }
-                if additive {
-                    for idx in inside {
-                        if !self.selected_vertices.contains(&idx) {
-                            self.selected_vertices.push(idx);
+    ) -> bool {
+        match self.drag.take() {
+            Some(VectorDrag::Lasso {
+                points_screen,
+                additive,
+            }) => {
+                if points_screen.len() >= 3 {
+                    let mut inside = Vec::new();
+                    for (i, v) in net.vertices.iter().enumerate() {
+                        let sp = xf.local_to_screen(v.pos(), camera);
+                        if point_in_polygon(sp, &points_screen) {
+                            inside.push(i);
                         }
                     }
-                } else {
-                    self.selected_vertices = inside;
+                    if additive {
+                        for idx in inside {
+                            if !self.selected_vertices.contains(&idx) {
+                                self.selected_vertices.push(idx);
+                            }
+                        }
+                    } else {
+                        self.selected_vertices = inside;
+                    }
                 }
+                false
             }
+            Some(VectorDrag::ShapeBuilderMerge { points_local, .. }) => {
+                net.shape_builder_merge_regions(&points_local)
+            }
+            _ => false,
         }
     }
 
@@ -822,6 +904,60 @@ impl VectorEditState {
             _ => Vec::new(),
         };
 
+        let regions = if matches!(
+            self.tool,
+            VectorEditTool::Paint | VectorEditTool::ShapeBuilder
+        ) {
+            let ptr_local = pointer_screen.map(|sp| xf.screen_to_local(sp, camera));
+            net.extract_planar_regions()
+                .into_iter()
+                .map(|r| {
+                    let hovered = ptr_local.is_some_and(|p| point_in_polygon(p, &r.polygon));
+                    let polygon = r
+                        .polygon
+                        .into_iter()
+                        .map(|p| xf.local_to_screen(p, camera))
+                        .collect();
+                    OverlayVectorRegion {
+                        polygon,
+                        filled: r.filled,
+                        hovered,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let shape_builder_trail = match &self.drag {
+            Some(VectorDrag::ShapeBuilderMerge { points_screen, .. }) => points_screen.clone(),
+            _ => Vec::new(),
+        };
+
+        let width_handles = if self.tool == VectorEditTool::VariableWidth {
+            net.width_profile
+                .iter()
+                .filter_map(|wp| {
+                    let (pt, tan) = net.eval_segment_point_and_tangent(wp.seg_index, wp.t)?;
+                    let len = tan.x.hypot(tan.y).max(1e-4);
+                    let nx = -tan.y / len;
+                    let ny = tan.x / len;
+                    let left = Vec2::new(pt.x + nx * wp.left_width, pt.y + ny * wp.left_width);
+                    let right = Vec2::new(pt.x - nx * wp.right_width, pt.y - ny * wp.right_width);
+                    Some(OverlayWidthHandle {
+                        seg_index: wp.seg_index,
+                        t: wp.t,
+                        center_pos: xf.local_to_screen(pt, camera),
+                        left_pos: xf.local_to_screen(left, camera),
+                        right_pos: xf.local_to_screen(right, camera),
+                        width: wp.left_width + wp.right_width,
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         OverlayVectorEdit {
             node_id: self.node_id,
             tool: self.tool,
@@ -830,6 +966,9 @@ impl VectorEditState {
             handles,
             pen_preview,
             lasso_polygon,
+            regions,
+            shape_builder_trail,
+            width_handles,
             selected_vertices: self.selected_vertices.clone(),
         }
     }

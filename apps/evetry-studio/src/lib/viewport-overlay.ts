@@ -313,6 +313,33 @@ export function drawOverlayCanvas(
   // 8. Vector Edit Mode overlay (segments, Bezier tangent handles, anchor vertices, Pen preview)
   const ve = overlay.vector_edit;
   if (ve) {
+    // 8a0. Planar Regions (Paint Bucket & Shape Builder hover highlight)
+    if (ve.regions && ve.regions.length > 0) {
+      for (const reg of ve.regions) {
+        if (reg.polygon.length < 3) continue;
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(reg.polygon[0].x, reg.polygon[0].y);
+        for (let i = 1; i < reg.polygon.length; i++) {
+          ctx.lineTo(reg.polygon[i].x, reg.polygon[i].y);
+        }
+        ctx.closePath();
+        if (reg.hovered) {
+          ctx.fillStyle = reg.filled ? "rgba(255,255,255,0.18)" : "rgba(255,255,255,0.10)";
+          ctx.fill();
+          ctx.strokeStyle = "rgba(255,255,255,0.9)";
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        } else if (!reg.filled) {
+          ctx.setLineDash([3, 3]);
+          ctx.strokeStyle = "rgba(161,161,170,0.45)";
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+    }
+
     // 8a. Segments
     for (const seg of ve.segments) {
       ctx.save();
@@ -345,6 +372,55 @@ export function drawOverlayCanvas(
       ctx.lineWidth = 1.25;
       ctx.stroke();
       ctx.restore();
+    }
+
+    // 8a3. Shape Builder merge drag trail
+    if (ve.shape_builder_trail && ve.shape_builder_trail.length >= 2) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(ve.shape_builder_trail[0].x, ve.shape_builder_trail[0].y);
+      for (let i = 1; i < ve.shape_builder_trail.length; i++) {
+        ctx.lineTo(ve.shape_builder_trail[i].x, ve.shape_builder_trail[i].y);
+      }
+      ctx.strokeStyle = "rgba(9,9,11,0.7)";
+      ctx.lineWidth = 4;
+      ctx.stroke();
+      ctx.setLineDash([5, 3]);
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 8a4. Variable Width profile handles
+    if (ve.width_handles && ve.width_handles.length > 0) {
+      for (const wh of ve.width_handles) {
+        ctx.save();
+        ctx.strokeStyle = "rgba(250,250,250,0.9)";
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(wh.left_pos.x, wh.left_pos.y);
+        ctx.lineTo(wh.right_pos.x, wh.right_pos.y);
+        ctx.stroke();
+
+        for (const pt of [wh.left_pos, wh.right_pos]) {
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, 4, 0, Math.PI * 2);
+          ctx.fillStyle = "#ffffff";
+          ctx.fill();
+          ctx.strokeStyle = "#18181b";
+          ctx.lineWidth = 1.3;
+          ctx.stroke();
+        }
+        ctx.beginPath();
+        ctx.arc(wh.center_pos.x, wh.center_pos.y, 3, 0, Math.PI * 2);
+        ctx.fillStyle = "#18181b";
+        ctx.fill();
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 1.3;
+        ctx.stroke();
+        ctx.restore();
+      }
     }
 
     // 8b. Pen rubber-band preview

@@ -699,18 +699,27 @@ impl ViewportSession {
                             None
                         }
                     });
+                    let mut up_mutated = false;
                     if let (Some(xf), Some(ref mut ve)) = (xf_opt, self.vector_edit.as_mut()) {
-                        if let Some(node) = find_node_ref(&self.scene.root, node_id) {
+                        if let Some(node) = find_node_mut(&mut self.scene.root, node_id) {
                             if let Content::Shape(ShapeGeometry::Path {
-                                network: Some(ref net),
+                                ref mut d,
+                                network: Some(ref mut net),
                                 ..
                             }) = node.content
                             {
-                                ve.pointer_up(net, &xf, &self.camera);
+                                up_mutated = ve.pointer_up(net, &xf, &self.camera);
+                                if up_mutated {
+                                    *d = Bindable::static_val(net.to_svg_path());
+                                }
                             }
                         }
                     } else if let Some(ref mut ve) = self.vector_edit {
                         ve.cancel_drag();
+                    }
+                    if up_mutated {
+                        self.vector_edit_dirty = true;
+                        self.mark_dirty();
                     }
                     if self.vector_edit_dirty {
                         self.vector_edit_dirty = false;

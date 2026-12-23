@@ -709,6 +709,73 @@ pub(crate) fn build_vector_network_path(
     out
 }
 
+
+/// Membangun `BezPath` khusus region yang berstatus `filled == true` (untuk Paint Bucket).
+pub(crate) fn build_vector_network_fill_path(net: &rona_core::VectorNetwork) -> BezPath {
+    let mut out = BezPath::new();
+    for region in net.extract_planar_regions() {
+        if !region.filled || region.polygon.len() < 3 {
+            continue;
+        }
+        out.move_to((region.polygon[0].x as f64, region.polygon[0].y as f64));
+        for pt in &region.polygon[1..] {
+            out.line_to((pt.x as f64, pt.y as f64));
+        }
+        out.close_path();
+    }
+    out
+}
+
+/// Mengekspansi stroke variabel menjadi outline tertutup `BezPath` untuk di-fill Vello di GPU.
+/// Hanya dipanggil bila `net.has_variable_width() == true` (0% overhead untuk path biasa).
+pub(crate) fn build_variable_width_stroke_outline(
+    net: &rona_core::VectorNetwork,
+    base_stroke_width: f64,
+) -> BezPath {
+    const STEPS: usize = 24;
+    let default_half = (base_stroke_width.max(0.5) * 0.5) as f32;
+    let mut out = BezPath::new();
+
+    for si in 0..net.segments.len() {
+        let mut left_pts = Vec::with_capacity(STEPS + 1);
+        let mut right_pts = Vec::with_capacity(STEPS + 1);
+        let mut last_n = (0.0_f64, -1.0_f64);
+
+        for k in 0..=STEPS {
+            let t = k as f32 / STEPS as f32;
+            let Some((pt, tan)) = net.eval_segment_point_and_tangent(si, t) else {
+                continue;
+            };
+            let len = (tan.x as f64).hypot(tan.y as f64);
+            let (nx, ny) = if len > 1e-4 {
+                let n = (-(tan.y as f64) / len, (tan.x as f64) / len);
+                last_n = n;
+                n
+            } else {
+                last_n
+            };
+            let (lw, rw) = net.eval_width_at(si, t, default_half);
+            let px = pt.x as f64;
+            let py = pt.y as f64;
+            left_pts.push((px + nx * (lw as f64), py + ny * (lw as f64)));
+            right_pts.push((px - nx * (rw as f64), py - ny * (rw as f64)));
+        }
+
+        if left_pts.len() < 2 {
+            continue;
+        }
+        out.move_to(left_pts[0]);
+        for &p in &left_pts[1..] {
+            out.line_to(p);
+        }
+        for &p in right_pts.iter().rev() {
+            out.line_to(p);
+        }
+        out.close_path();
+    }
+    out
+}
+
 #[cfg(test)]
 mod path_fillet_tests {
     use super::build_rounded_bezpath;
@@ -786,4 +853,26 @@ mod path_fillet_tests {
         let bb = rounded.bounding_box();
         assert!(bb.x0 >= -0.1 && bb.x1 <= 20.1 && bb.y0 >= -0.1 && bb.y1 <= 20.1);
     }
+
+    #[test]
+    fn variable_width_outline_and_region_fill_path_generate_valid_geometry() {
+        use super::{build_variable_width_stroke_outline, build_vector_network_fill_path};
+        let mut net = rona_core::VectorNetwork::from_shape_geometry(
+            &rona_core::ShapeGeometry::Rect,
+            120.0,
+            80.0,
+            0.0,
+        );
+        net.upsert_width_point(0, 0.5, 14.0, 14.0);
+        let outline = build_variable_width_stroke_outline(&net, 4.0);
+        assert!(!outline.elements().is_empty());
+        assert!(outline.bounding_box().height() > 80.0);
+
+        let fill_before = build_vector_network_fill_path(&net);
+        assert!(!fill_before.elements().is_empty());
+        assert!(net.toggle_region_at(rona_core::Vec2::new(60.0, 40.0)));
+        let fill_after = build_vector_network_fill_path(&net);
+        assert!(fill_after.elements().is_empty());
+    }
+
 }

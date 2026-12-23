@@ -84,13 +84,41 @@ impl VectorSegment {
     }
 }
 
-/// Region tertutup di dalam `VectorNetwork` (fondasi Paint Bucket & Shape Builder).
+fn default_true() -> bool {
+    true
+}
+
+/// Region tertutup di dalam `VectorNetwork` (Paint Bucket & Shape Builder).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VectorRegion {
     /// Daftar loop pembentuk region; tiap loop berisi urutan indeks segmen.
     pub loops: Vec<Vec<usize>>,
     #[serde(default)]
     pub fill_rule: FillRule,
+    /// `true` jika region diisi warna fill, `false` jika dilubangi lewat Paint Bucket.
+    #[serde(default = "default_true")]
+    pub filled: bool,
+}
+
+/// Titik profil ketebalan stroke variabel pada suatu segmen (`Shift+W`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WidthProfilePoint {
+    pub seg_index: usize,
+    /// Posisi parameter sepanjang segmen (`0.0..=1.0`).
+    pub t: f32,
+    /// Setengah lebar ke sisi kiri normal kurva (koordinat lokal).
+    pub left_width: f32,
+    /// Setengah lebar ke sisi kanan normal kurva (koordinat lokal).
+    pub right_width: f32,
+}
+
+/// Face planar tertutup hasil deteksi topologi graf untuk Paint Bucket & Shape Builder.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DetectedRegion {
+    pub segment_indices: Vec<usize>,
+    pub polygon: Vec<Vec2>,
+    pub filled: bool,
+    pub area: f32,
 }
 
 /// Satu segmen terorientasi pada kontur hasil ekstraksi `VectorNetwork::extract_contours`.
@@ -125,6 +153,9 @@ pub struct VectorNetwork {
     pub segments: Vec<VectorSegment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub regions: Vec<VectorRegion>,
+    /// Profil ketebalan stroke variabel (kosong = 100% GPU stroke normal tanpa overhead).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub width_profile: Vec<WidthProfilePoint>,
 }
 
 impl VectorNetwork {
@@ -860,6 +891,533 @@ fn tokenize_svg_path(d: &str) -> Vec<String> {
     tokens
 }
 
+
+impl VectorNetwork {
+    /// Mengembalikan `true` jika path memiliki titik profil lebar stroke variabel.
+    pub fn has_variable_width(&self) -> bool {
+        !self.width_profile.is_empty()
+    }
+
+    /// Menambah atau memperbarui titik ketebalan variabel pada `(seg_index, t)`.
+    pub fn upsert_width_point(
+        &mut self,
+        seg_index: usize,
+        t: f32,
+        left_width: f32,
+        right_width: f32,
+    ) {
+        if seg_index >= self.segments.len() {
+            return;
+        }
+        let tc = t.clamp(0.0, 1.0);
+        let lw = left_width.clamp(0.25, 400.0);
+        let rw = right_width.clamp(0.25, 400.0);
+        if let Some(existing) = self
+            .width_profile
+            .iter_mut()
+            .find(|p| p.seg_index == seg_index && (p.t - tc).abs() <= 0.06)
+        {
+            existing.t = tc;
+            existing.left_width = lw;
+            existing.right_width = rw;
+        } else {
+            self.width_profile.push(WidthProfilePoint {
+                seg_index,
+                t: tc,
+                left_width: lw,
+                right_width: rw,
+            });
+        }
+        self.width_profile.sort_by(|a, b| {
+            a.seg_index
+                .cmp(&b.seg_index)
+                .then_with(|| a.t.total_cmp(&b.t))
+        });
+    }
+
+    /// Mengevaluasi `(left_width, right_width)` secara halus (smoothstep) pada `(seg_index, t)`.
+    pub fn eval_width_at(&self, seg_index: usize, t: f32, default_half_width: f32) -> (f32, f32) {
+        let base = default_half_width.max(0.25);
+        let stops: Vec<&WidthProfilePoint> = self
+            .width_profile
+            .iter()
+            .filter(|p| p.seg_index == seg_index)
+            .collect();
+        if stops.is_empty() {
+            return (base, base);
+        }
+        let tc = t.clamp(0.0, 1.0);
+        let mut pts: Vec<(f32, f32, f32)> = Vec::with_capacity(stops.len() + 2);
+        if stops[0].t > 0.01 {
+            pts.push((0.0, base, base));
+        }
+        for s in &stops {
+            pts.push((s.t, s.left_width, s.right_width));
+        }
+        if stops.last().unwrap().t < 0.99 {
+            pts.push((1.0, base, base));
+        }
+        for w in pts.windows(2) {
+            let (t0, l0, r0) = w[0];
+            let (t1, l1, r1) = w[1];
+            if tc >= t0 && tc <= t1 {
+                let span = (t1 - t0).max(1e-4);
+                let u = ((tc - t0) / span).clamp(0.0, 1.0);
+                let sm = u * u * (3.0 - 2.0 * u);
+                return (l0 + (l1 - l0) * sm, r0 + (r1 - r0) * sm);
+            }
+        }
+        let last = pts.last().copied().unwrap_or((1.0, base, base));
+        (last.1, last.2)
+    }
+
+    /// Mengevaluasi posisi & tangent lokal pada `(seg_index, t)`.
+    pub fn eval_segment_point_and_tangent(&self, seg_index: usize, t: f32) -> Option<(Vec2, Vec2)> {
+        let seg = self.segments.get(seg_index)?;
+        let vs = self.vertices.get(seg.start)?;
+        let ve = self.vertices.get(seg.end)?;
+        let p0 = vs.pos();
+        let c1 = Vec2::new(vs.x + seg.tangent_start.x, vs.y + seg.tangent_start.y);
+        let c2 = Vec2::new(ve.x + seg.tangent_end.x, ve.y + seg.tangent_end.y);
+        let p3 = ve.pos();
+        let tc = t.clamp(0.0, 1.0);
+        let u = 1.0 - tc;
+        let pt = Vec2::new(
+            u * u * u * p0.x
+                + 3.0 * u * u * tc * c1.x
+                + 3.0 * u * tc * tc * c2.x
+                + tc * tc * tc * p3.x,
+            u * u * u * p0.y
+                + 3.0 * u * u * tc * c1.y
+                + 3.0 * u * tc * tc * c2.y
+                + tc * tc * tc * p3.y,
+        );
+        let dtx = 3.0 * u * u * (c1.x - p0.x)
+            + 6.0 * u * tc * (c2.x - c1.x)
+            + 3.0 * tc * tc * (p3.x - c2.x);
+        let dty = 3.0 * u * u * (c1.y - p0.y)
+            + 6.0 * u * tc * (c2.y - c1.y)
+            + 3.0 * tc * tc * (p3.y - c2.y);
+        let tan = if dtx.hypot(dty) > 1e-4 {
+            Vec2::new(dtx, dty)
+        } else {
+            Vec2::new(p3.x - p0.x, p3.y - p0.y)
+        };
+        Some((pt, tan))
+    }
+
+    /// Mengekstrak seluruh face planar tertutup dari graf menggunakan traversal half-edge.
+    pub fn extract_planar_regions(&self) -> Vec<DetectedRegion> {
+        if self.vertices.len() < 3 || self.segments.len() < 3 {
+            return Vec::new();
+        }
+        // Setiap segmen menghasilkan 2 half-edge: 2*i (start->end) dan 2*i+1 (end->start)
+        let num_he = self.segments.len() * 2;
+        let mut adj: Vec<Vec<(usize, f32)>> = vec![Vec::new(); self.vertices.len()];
+        for (si, seg) in self.segments.iter().enumerate() {
+            let (Some(vs), Some(ve)) = (self.vertices.get(seg.start), self.vertices.get(seg.end)) else {
+                continue;
+            };
+            if seg.start == seg.end {
+                continue;
+            }
+            let d_fwd = if seg.tangent_start.x.hypot(seg.tangent_start.y) > 1e-3 {
+                seg.tangent_start
+            } else {
+                Vec2::new(ve.x - vs.x, ve.y - vs.y)
+            };
+            let d_rev = if seg.tangent_end.x.hypot(seg.tangent_end.y) > 1e-3 {
+                seg.tangent_end
+            } else {
+                Vec2::new(vs.x - ve.x, vs.y - ve.y)
+            };
+            adj[seg.start].push((si * 2, d_fwd.y.atan2(d_fwd.x)));
+            adj[seg.end].push((si * 2 + 1, d_rev.y.atan2(d_rev.x)));
+        }
+        for list in &mut adj {
+            list.sort_by(|a, b| a.1.total_cmp(&b.1));
+        }
+
+        let mut visited = vec![false; num_he];
+        let mut faces: Vec<DetectedRegion> = Vec::new();
+
+        for start_he in 0..num_he {
+            if visited[start_he] {
+                continue;
+            }
+            let mut cur_he = start_he;
+            let mut seg_indices = Vec::new();
+            let mut poly = Vec::new();
+            let mut valid = true;
+            let mut guard = 0usize;
+
+            loop {
+                if visited[cur_he] || guard > num_he + 2 {
+                    valid = false;
+                    break;
+                }
+                visited[cur_he] = true;
+                guard += 1;
+
+                let si = cur_he / 2;
+                let fwd = cur_he % 2 == 0;
+                let seg = self.segments[si];
+                seg_indices.push(si);
+
+                // Sample 6 titik sepanjang segmen untuk poligon uji hit & area
+                let steps = if seg.is_straight() { 1 } else { 6 };
+                for st in 0..steps {
+                    let t_raw = st as f32 / steps as f32;
+                    let t = if fwd { t_raw } else { 1.0 - t_raw };
+                    if let Some((pt, _)) = self.eval_segment_point_and_tangent(si, t) {
+                        poly.push(pt);
+                    }
+                }
+
+                let dst_v = if fwd { seg.end } else { seg.start };
+                let twin_he = cur_he ^ 1;
+                let list = &adj[dst_v];
+                if list.len() < 2 {
+                    valid = false;
+                    break;
+                }
+                let Some(pos) = list.iter().position(|(he, _)| *he == twin_he) else {
+                    valid = false;
+                    break;
+                };
+                // Belok paling tajam ke kanan (counter-clockwise di Y-down) = face minimal
+                let next_pos = if pos == 0 { list.len() - 1 } else { pos - 1 };
+                cur_he = list[next_pos].0;
+                if cur_he == start_he {
+                    break;
+                }
+            }
+
+            if !valid || seg_indices.len() < 3 || poly.len() < 3 {
+                continue;
+            }
+            // Signed area (Y-down: positif = searah jarum jam = face interior, negatif = outer boundary)
+            let signed_area = polygon_signed_area(&poly);
+            if signed_area <= 1.0 {
+                continue;
+            }
+            let mut key = seg_indices.clone();
+            key.sort_unstable();
+            key.dedup();
+            // Hindari duplikat face yang sama
+            if faces.iter().any(|f| {
+                let mut fk = f.segment_indices.clone();
+                fk.sort_unstable();
+                fk.dedup();
+                fk == key
+            }) {
+                continue;
+            }
+
+            let filled = if self.regions.is_empty() {
+                true
+            } else {
+                self.regions.iter().any(|r| {
+                    r.filled
+                        && r.loops.iter().any(|lp| {
+                            let mut lk = lp.clone();
+                            lk.sort_unstable();
+                            lk.dedup();
+                            lk == key
+                        })
+                })
+            };
+
+            faces.push(DetectedRegion {
+                segment_indices: seg_indices,
+                polygon: poly,
+                filled,
+                area: signed_area,
+            });
+        }
+
+        faces.sort_by(|a, b| a.area.total_cmp(&b.area));
+        faces
+    }
+
+    /// Paint Bucket: toggle status `filled` pada face planar terkecil yang mengandung `pt`.
+    pub fn toggle_region_at(&mut self, pt: Vec2) -> bool {
+        let faces = self.extract_planar_regions();
+        let Some(hit_idx) = faces.iter().position(|f| point_in_poly_2d(pt, &f.polygon)) else {
+            return false;
+        };
+        if self.regions.is_empty() {
+            self.regions = faces
+                .iter()
+                .enumerate()
+                .map(|(i, f)| VectorRegion {
+                    loops: vec![f.segment_indices.clone()],
+                    fill_rule: FillRule::NonZero,
+                    filled: i != hit_idx,
+                })
+                .collect();
+            return true;
+        }
+        let mut target_key = faces[hit_idx].segment_indices.clone();
+        target_key.sort_unstable();
+        target_key.dedup();
+
+        if let Some(reg) = self.regions.iter_mut().find(|r| {
+            r.loops.iter().any(|lp| {
+                let mut lk = lp.clone();
+                lk.sort_unstable();
+                lk.dedup();
+                lk == target_key
+            })
+        }) {
+            reg.filled = !reg.filled;
+        } else {
+            self.regions.push(VectorRegion {
+                loops: vec![faces[hit_idx].segment_indices.clone()],
+                fill_rule: FillRule::NonZero,
+                filled: !faces[hit_idx].filled,
+            });
+        }
+        true
+    }
+
+    /// Memecah seluruh perpotongan segmen (planarisasi) untuk Shape Builder.
+    /// Mengembalikan jumlah titik potong baru yang disisipkan.
+    pub fn planarize_intersections(&mut self) -> usize {
+        const SAMPLES: usize = 12;
+        let seg_count = self.segments.len();
+        if seg_count < 2 {
+            return 0;
+        }
+        let mut polylines: Vec<Vec<(f32, Vec2)>> = Vec::with_capacity(seg_count);
+        for si in 0..seg_count {
+            let mut pts = Vec::with_capacity(SAMPLES + 1);
+            for k in 0..=SAMPLES {
+                let t = k as f32 / SAMPLES as f32;
+                if let Some((pt, _)) = self.eval_segment_point_and_tangent(si, t) {
+                    pts.push((t, pt));
+                }
+            }
+            polylines.push(pts);
+        }
+
+        let mut splits: Vec<Vec<f32>> = vec![Vec::new(); seg_count];
+        let mut found = 0usize;
+        for i in 0..seg_count {
+            for j in (i + 1)..seg_count {
+                let si = self.segments[i];
+                let sj = self.segments[j];
+                let pi = &polylines[i];
+                let pj = &polylines[j];
+                for a in 0..pi.len().saturating_sub(1) {
+                    for b in 0..pj.len().saturating_sub(1) {
+                        if let Some((u, v)) =
+                            segment_intersection_2d(pi[a].1, pi[a + 1].1, pj[b].1, pj[b + 1].1)
+                        {
+                            let ti = pi[a].0 + (pi[a + 1].0 - pi[a].0) * u;
+                            let tj = pj[b].0 + (pj[b + 1].0 - pj[b].0) * v;
+                            // Abaikan ujung segmen yang memang bertetangga di vertex sama
+                            let near_end_i = ti < 0.02 || ti > 0.98;
+                            let near_end_j = tj < 0.02 || tj > 0.98;
+                            let shares_vertex = si.start == sj.start
+                                || si.start == sj.end
+                                || si.end == sj.start
+                                || si.end == sj.end;
+                            if shares_vertex && near_end_i && near_end_j {
+                                continue;
+                            }
+                            if !near_end_i {
+                                splits[i].push(ti);
+                            }
+                            if !near_end_j {
+                                splits[j].push(tj);
+                            }
+                            found += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        if found == 0 {
+            return 0;
+        }
+
+        // Belah tiap segmen dari t terbesar ke terkecil agar parameter t yang tersisa tetap proporsional
+        for si in 0..seg_count {
+            let mut ts = std::mem::take(&mut splits[si]);
+            ts.sort_by(|a, b| b.total_cmp(a));
+            ts.dedup_by(|a, b| (*a - *b).abs() < 0.02);
+            let mut prev_t = 1.0_f32;
+            for t in ts {
+                let rel_t = (t / prev_t.max(1e-4)).clamp(0.02, 0.98);
+                let _ = self.split_segment(si, rel_t);
+                prev_t = t;
+            }
+        }
+
+        // Las (weld) vertex yang berimpit dalam epsilon 0.5px agar topologi face menyatu sempurna
+        self.weld_coincident_vertices(0.5);
+        found
+    }
+
+    fn weld_coincident_vertices(&mut self, eps: f32) {
+        let n = self.vertices.len();
+        let mut remap: Vec<usize> = (0..n).collect();
+        for i in 0..n {
+            if remap[i] != i {
+                continue;
+            }
+            for j in (i + 1)..n {
+                if remap[j] == j {
+                    let dx = self.vertices[i].x - self.vertices[j].x;
+                    let dy = self.vertices[i].y - self.vertices[j].y;
+                    if dx.hypot(dy) <= eps {
+                        remap[j] = i;
+                    }
+                }
+            }
+        }
+        for seg in &mut self.segments {
+            seg.start = remap[seg.start];
+            seg.end = remap[seg.end];
+        }
+        self.segments.retain(|s| s.start != s.end);
+    }
+
+    /// Shape Builder (Merge): gabungkan semua face yang dilewati garis drag `pts` dengan menghapus
+    /// segmen dinding pembatas internal di antara face-face tersebut.
+    pub fn shape_builder_merge_regions(&mut self, pts: &[Vec2]) -> bool {
+        if pts.is_empty() {
+            return false;
+        }
+        let faces = self.extract_planar_regions();
+        if faces.len() < 2 {
+            return false;
+        }
+        let mut touched: Vec<usize> = Vec::new();
+        for &p in pts {
+            if let Some(fi) = faces.iter().position(|f| point_in_poly_2d(p, &f.polygon)) {
+                if !touched.contains(&fi) {
+                    touched.push(fi);
+                }
+            }
+        }
+        if touched.len() < 2 {
+            return false;
+        }
+        // Hitung berapa kali tiap segmen muncul di antara face-face yang disentuh
+        let mut seg_counts = std::collections::HashMap::<usize, usize>::new();
+        for &fi in &touched {
+            let mut uniq = faces[fi].segment_indices.clone();
+            uniq.sort_unstable();
+            uniq.dedup();
+            for si in uniq {
+                *seg_counts.entry(si).or_insert(0) += 1;
+            }
+        }
+        let mut to_remove: Vec<usize> = seg_counts
+            .into_iter()
+            .filter_map(|(si, cnt)| if cnt >= 2 { Some(si) } else { None })
+            .collect();
+        if to_remove.is_empty() {
+            return false;
+        }
+        to_remove.sort_unstable();
+        for si in to_remove.into_iter().rev() {
+            self.remove_segment(si);
+        }
+        self.regions.clear();
+        true
+    }
+
+    /// Shape Builder (Alt+Click Subtract): hapus face di bawah `pt` (menghapus segmen tepi ekslusifnya,
+    /// atau melubanginya jika seluruh segmennya dipakai bersama oleh face tetangga).
+    pub fn shape_builder_remove_region(&mut self, pt: Vec2) -> bool {
+        let faces = self.extract_planar_regions();
+        let Some(hit_idx) = faces.iter().position(|f| point_in_poly_2d(pt, &f.polygon)) else {
+            return false;
+        };
+        let mut seg_usage = std::collections::HashMap::<usize, usize>::new();
+        for f in &faces {
+            let mut uniq = f.segment_indices.clone();
+            uniq.sort_unstable();
+            uniq.dedup();
+            for si in uniq {
+                *seg_usage.entry(si).or_insert(0) += 1;
+            }
+        }
+        let mut exclusive: Vec<usize> = faces[hit_idx]
+            .segment_indices
+            .iter()
+            .copied()
+            .filter(|si| seg_usage.get(si).copied().unwrap_or(0) == 1)
+            .collect();
+        exclusive.sort_unstable();
+        exclusive.dedup();
+        if !exclusive.is_empty() {
+            for si in exclusive.into_iter().rev() {
+                self.remove_segment(si);
+            }
+            self.regions.clear();
+            true
+        } else {
+            self.toggle_region_at(pt)
+        }
+    }
+}
+
+fn polygon_signed_area(poly: &[Vec2]) -> f32 {
+    let n = poly.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0_f32;
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        sum += a.x * b.y - b.x * a.y;
+    }
+    sum * 0.5
+}
+
+fn point_in_poly_2d(pt: Vec2, poly: &[Vec2]) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let pi = poly[i];
+        let pj = poly[j];
+        let intersect = ((pi.y > pt.y) != (pj.y > pt.y))
+            && (pt.x < (pj.x - pi.x) * (pt.y - pi.y) / (pj.y - pi.y + 1e-12) + pi.x);
+        if intersect {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn segment_intersection_2d(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> Option<(f32, f32)> {
+    let r = Vec2::new(b.x - a.x, b.y - a.y);
+    let s = Vec2::new(d.x - c.x, d.y - c.y);
+    let denom = r.x * s.y - r.y * s.x;
+    if denom.abs() < 1e-6 {
+        return None;
+    }
+    let qp = Vec2::new(c.x - a.x, c.y - a.y);
+    let t = (qp.x * s.y - qp.y * s.x) / denom;
+    let u = (qp.x * r.y - qp.y * r.x) / denom;
+    if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
+        Some((t, u))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -926,4 +1484,49 @@ mod tests {
         assert_eq!(contours.len(), 1);
         assert!(contours[0].closed);
     }
+
+    #[test]
+    fn planar_regions_paint_bucket_shape_builder_and_variable_width() {
+        // Dua kotak bersebelahan berbagi dinding tengah: [0..100, 0..100] & [100..200, 0..100]
+        let mut net = VectorNetwork::new();
+        let v0 = net.add_vertex(0.0, 0.0, 0.0);
+        let v1 = net.add_vertex(100.0, 0.0, 0.0);
+        let v2 = net.add_vertex(200.0, 0.0, 0.0);
+        let v3 = net.add_vertex(200.0, 100.0, 0.0);
+        let v4 = net.add_vertex(100.0, 100.0, 0.0);
+        let v5 = net.add_vertex(0.0, 100.0, 0.0);
+        net.add_segment(v0, v1, Vec2::ZERO, Vec2::ZERO);
+        net.add_segment(v1, v2, Vec2::ZERO, Vec2::ZERO);
+        net.add_segment(v2, v3, Vec2::ZERO, Vec2::ZERO);
+        net.add_segment(v3, v4, Vec2::ZERO, Vec2::ZERO);
+        net.add_segment(v4, v5, Vec2::ZERO, Vec2::ZERO);
+        net.add_segment(v5, v0, Vec2::ZERO, Vec2::ZERO);
+        // Dinding tengah pemisah
+        net.add_segment(v1, v4, Vec2::ZERO, Vec2::ZERO);
+
+        let regions = net.extract_planar_regions();
+        assert_eq!(regions.len(), 2, "harus mendeteksi 2 face planar");
+        assert!(regions.iter().all(|r| r.filled));
+
+        // 1. Paint Bucket toggle region kiri -> jadi tidak terisi
+        assert!(net.toggle_region_at(Vec2::new(50.0, 50.0)));
+        let regions_after = net.extract_planar_regions();
+        assert_eq!(regions_after.iter().filter(|r| r.filled).count(), 1);
+
+        // 2. Shape Builder merge kedua region -> menghapus dinding tengah, tersisa 1 face besar
+        assert!(net.shape_builder_merge_regions(&[Vec2::new(50.0, 50.0), Vec2::new(150.0, 50.0)]));
+        let merged = net.extract_planar_regions();
+        assert_eq!(merged.len(), 1);
+        assert!((merged[0].area - 20000.0).abs() < 10.0);
+
+        // 3. Variable width profile interpolation
+        assert!(!net.has_variable_width());
+        net.upsert_width_point(0, 0.5, 16.0, 16.0);
+        assert!(net.has_variable_width());
+        let (lw, rw) = net.eval_width_at(0, 0.5, 4.0);
+        assert!((lw - 16.0).abs() < 0.01 && (rw - 16.0).abs() < 0.01);
+        let (lw0, _) = net.eval_width_at(0, 0.0, 4.0);
+        assert!((lw0 - 4.0).abs() < 0.01);
+    }
+
 }

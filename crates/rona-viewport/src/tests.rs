@@ -1583,3 +1583,108 @@ fn vector_edit_lasso_constrain_and_mirroring() {
         rona_core::HandleMirroring::Angle
     );
 }
+
+#[test]
+fn vector_edit_paint_shape_builder_and_variable_width() {
+    let mut scene = Scene::new("Stage3Test", 1280, 720, 30);
+    // Buat 2 kotak bersebelahan dengan dinding tengah di x=100
+    let mut net = rona_core::VectorNetwork::new();
+    let v0 = net.add_vertex(0.0, 0.0, 0.0);
+    let v1 = net.add_vertex(100.0, 0.0, 0.0);
+    let v2 = net.add_vertex(200.0, 0.0, 0.0);
+    let v3 = net.add_vertex(200.0, 100.0, 0.0);
+    let v4 = net.add_vertex(100.0, 100.0, 0.0);
+    let v5 = net.add_vertex(0.0, 100.0, 0.0);
+    net.add_segment(v0, v1, Vec2::ZERO, Vec2::ZERO);
+    net.add_segment(v1, v2, Vec2::ZERO, Vec2::ZERO);
+    net.add_segment(v2, v3, Vec2::ZERO, Vec2::ZERO);
+    net.add_segment(v3, v4, Vec2::ZERO, Vec2::ZERO);
+    net.add_segment(v4, v5, Vec2::ZERO, Vec2::ZERO);
+    net.add_segment(v5, v0, Vec2::ZERO, Vec2::ZERO);
+    net.add_segment(v1, v4, Vec2::ZERO, Vec2::ZERO);
+
+    let d_str = net.to_svg_path();
+    let mut path_node = Node::new(
+        "DualBox",
+        Content::Shape(ShapeGeometry::Path {
+            d: rona_core::Bindable::static_val(d_str),
+            view_box: Some([0.0, 0.0, 200.0, 100.0]),
+            trim_start: 0.0,
+            trim_end: 1.0,
+            trim_offset: 0.0,
+            fill_rule: rona_core::FillRule::NonZero,
+            network: Some(net),
+        }),
+    );
+    path_node.frame = Frame::rect(100.0, 100.0, 200.0, 100.0);
+    let nid = path_node.id;
+    scene.root.children.push(path_node);
+
+    let mut sess = ViewportSession::new(scene, 1280, 720);
+    sess.camera.zoom = 1.0;
+    sess.camera.pan = Vec2::ZERO;
+    let mods = Modifiers::default();
+
+    // 1. Paint tool: click left face (150, 150) toggles its fill off
+    sess.apply_input(ViewportInput::EnterVectorEdit {
+        node_id: nid,
+        tool: Some(crate::VectorEditTool::Paint),
+    });
+    let ov_paint0 = sess.overlay();
+    assert_eq!(ov_paint0.vector_edit.as_ref().unwrap().regions.len(), 2);
+    let evs = sess.apply_input(ViewportInput::PointerDown {
+        pos: Vec2::new(150.0, 150.0),
+        pan: false,
+        modifiers: mods,
+    });
+    assert!(evs.iter().any(|e| matches!(e, ViewportEvent::VectorNetworkCommitted { .. })));
+    let ov_paint1 = sess.overlay();
+    assert_eq!(
+        ov_paint1.vector_edit.as_ref().unwrap().regions.iter().filter(|r| r.filled).count(),
+        1
+    );
+
+    // 2. Shape Builder tool: drag from left face (150, 150) to right face (250, 150) merges them
+    sess.apply_input(ViewportInput::SetVectorTool {
+        tool: crate::VectorEditTool::ShapeBuilder,
+    });
+    sess.apply_input(ViewportInput::PointerDown {
+        pos: Vec2::new(150.0, 150.0),
+        pan: false,
+        modifiers: mods,
+    });
+    sess.apply_input(ViewportInput::PointerMove {
+        pos: Vec2::new(250.0, 150.0),
+        modifiers: mods,
+    });
+    let merge_evs = sess.apply_input(ViewportInput::PointerUp {
+        pos: Vec2::new(250.0, 150.0),
+        modifiers: mods,
+    });
+    assert!(merge_evs.iter().any(|e| matches!(e, ViewportEvent::VectorNetworkCommitted { .. })));
+    let ov_merged = sess.overlay();
+    assert_eq!(ov_merged.vector_edit.as_ref().unwrap().regions.len(), 1);
+
+    // 3. Variable Width tool: click top segment (150, 100) and drag outward to (150, 82)
+    sess.apply_input(ViewportInput::SetVectorTool {
+        tool: crate::VectorEditTool::VariableWidth,
+    });
+    sess.apply_input(ViewportInput::PointerDown {
+        pos: Vec2::new(150.0, 100.0),
+        pan: false,
+        modifiers: mods,
+    });
+    sess.apply_input(ViewportInput::PointerMove {
+        pos: Vec2::new(150.0, 82.0),
+        modifiers: mods,
+    });
+    let vw_evs = sess.apply_input(ViewportInput::PointerUp {
+        pos: Vec2::new(150.0, 82.0),
+        modifiers: mods,
+    });
+    assert!(vw_evs.iter().any(|e| matches!(e, ViewportEvent::VectorNetworkCommitted { .. })));
+    let ov_vw = sess.overlay();
+    let handles = &ov_vw.vector_edit.as_ref().unwrap().width_handles;
+    assert_eq!(handles.len(), 1);
+    assert!(handles[0].width > 30.0);
+}

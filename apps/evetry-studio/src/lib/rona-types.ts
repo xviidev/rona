@@ -79,7 +79,7 @@ export interface OverlayPathGuide {
   closed: boolean;
 }
 
-export type VectorEditTool = "move" | "lasso" | "pen" | "bend" | "cut" | "erase";
+export type VectorEditTool = "move" | "lasso" | "pen" | "paint" | "bend" | "cut" | "erase" | "shape_builder" | "variable_width";
 
 export interface OverlayVectorVertex {
   index: number;
@@ -112,6 +112,21 @@ export interface OverlayPenPreview {
   to: Vec2;
 }
 
+export interface OverlayVectorRegion {
+  polygon: Vec2[];
+  filled: boolean;
+  hovered: boolean;
+}
+
+export interface OverlayWidthHandle {
+  seg_index: number;
+  t: number;
+  center_pos: Vec2;
+  left_pos: Vec2;
+  right_pos: Vec2;
+  width: number;
+}
+
 export interface OverlayVectorEdit {
   node_id: string;
   tool: VectorEditTool;
@@ -120,6 +135,9 @@ export interface OverlayVectorEdit {
   handles: OverlayVectorHandle[];
   pen_preview?: OverlayPenPreview | null;
   lasso_polygon?: Vec2[];
+  regions?: OverlayVectorRegion[];
+  shape_builder_trail?: Vec2[];
+  width_handles?: OverlayWidthHandle[];
   selected_vertices: number[];
 }
 
@@ -156,12 +174,21 @@ export interface VectorSegment {
 export interface VectorRegion {
   loops: number[][];
   fill_rule?: "non_zero" | "even_odd";
+  filled?: boolean;
+}
+
+export interface WidthProfilePoint {
+  seg_index: number;
+  t: number;
+  left_width: number;
+  right_width: number;
 }
 
 export interface VectorNetwork {
   vertices: VectorVertex[];
   segments: VectorSegment[];
   regions?: VectorRegion[];
+  width_profile?: WidthProfilePoint[];
 }
 
 export interface LayerSummary {

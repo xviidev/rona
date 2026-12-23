@@ -12,7 +12,7 @@ use crate::vector::cache::{
 use crate::vector::effects::{draw_drop_shadows_for_shape, draw_inner_shadows_for_shape};
 use crate::vector::shapes::{
     unwarped_item_size,
-    build_item_affine, build_polygon_path, build_rounded_bezpath, build_rounded_rect_path, build_vector_network_path,
+    build_item_affine, build_polygon_path, build_rounded_bezpath, build_rounded_rect_path, build_variable_width_stroke_outline, build_vector_network_fill_path, build_vector_network_path,
     build_rounded_rect_path_from_rect, cropped_local_rect, draw_paint_fill, draw_paint_stroke,
     draw_stroke, draw_stroke_with_width, effective_crop_bounds,
     map_stroke_spec, warp_bezpath,
@@ -647,13 +647,35 @@ pub(crate) fn draw_item_into_scene<'f>(
                 }
                 draw_drop_shadows_for_shape(scene, effective_path, path_tr, &item.style.shadows, 0.0);
 
+                let region_fill_owned = network
+                    .as_ref()
+                    .filter(|vn| !vn.regions.is_empty())
+                    .map(build_vector_network_fill_path);
+                let fill_target = region_fill_owned.as_ref().unwrap_or(effective_path);
                 for b in &item.style.fills {
                     let p = b;
-                    draw_paint_fill(scene, p, vello_rule, path_tr, effective_path, bounds, 1.0);
+                    draw_paint_fill(scene, p, vello_rule, path_tr, fill_target, bounds, 1.0);
                 }
                 let is_trimmed = *trim_start > 0.001 || *trim_end < 0.999;
+                let has_var_width = network.as_ref().is_some_and(|vn| vn.has_variable_width());
                 for st in &item.style.strokes {
-                    if is_trimmed {
+                    if !is_trimmed && has_var_width {
+                        if let Some(vn) = network.as_ref() {
+                            let vw_outline = build_variable_width_stroke_outline(
+                                vn,
+                                (st.width as f64) / vb_scale.max(1e-3),
+                            );
+                            draw_paint_fill(
+                                scene,
+                                &st.paint,
+                                Fill::NonZero,
+                                path_tr,
+                                &vw_outline,
+                                bounds,
+                                1.0,
+                            );
+                        }
+                    } else if is_trimmed {
                         let s = trim_start.clamp(0.0, 1.0) as f64;
                         let e = trim_end.clamp(s as f32, 1.0) as f64;
                         let span = e - s;
