@@ -1919,3 +1919,101 @@ fn crop_warp_and_mask_recalculate_outlines_and_gizmo_bounds() {
     let mo_mask = ov_mask.member_outlines.first().expect("masked member outline");
     assert!(!mo_mask.paths.is_empty(), "masked node should emit curved mask outline");
 }
+
+#[test]
+fn interactive_crop_edit_drag_symmetric_pan_cancel_and_apply() {
+    use crate::crop_edit::CropHandleKind;
+    use crate::overlay_render::{build_overlay_vello_scene, GizmoStyle};
+    use rona_core::Length;
+
+    let mut scene = Scene::new("CropEditTest", 1000, 1000, 30);
+    let node = make_box_node("Photo", 200.0, 200.0, 400.0, 200.0);
+    let node_id = node.id;
+    scene.root.children.push(node);
+
+    let mut sess = ViewportSession::new(scene, 1000, 1000);
+    sess.camera.zoom = 1.0;
+    sess.camera.pan = Vec2::ZERO;
+
+    // 1. Enter Interactive Crop Mode
+    let evs = sess.apply_input(ViewportInput::EnterCropEdit { node_id });
+    assert!(evs.iter().any(|e| matches!(e, ViewportEvent::CropEditChanged { node_id: Some(id) } if *id == node_id)));
+    let ov = sess.overlay();
+    assert!(ov.selection_box.is_none());
+    assert!(ov.handles.is_empty());
+    let ce = ov.crop_edit.as_ref().expect("crop_edit overlay active");
+    assert_eq!(ce.handles.len(), 8);
+
+    // Verify Vello renders crop overlay cleanly
+    let vello_sc = build_overlay_vello_scene(&ov, 2.0, &GizmoStyle::default());
+    assert!(!vello_sc.encoding().is_empty());
+
+    // 2. Drag West handle inward by +80px (20% of 400px width)
+    let west = ce.handles.iter().find(|h| h.kind == CropHandleKind::West).unwrap().screen_pos;
+    sess.apply_input(ViewportInput::PointerDown {
+        pos: west,
+        pan: false,
+        modifiers: Modifiers::default(),
+    });
+    sess.apply_input(ViewportInput::PointerMove {
+        pos: Vec2::new(west.x + 80.0, west.y),
+        modifiers: Modifiers::default(),
+    });
+    sess.apply_input(ViewportInput::PointerUp {
+        pos: Vec2::new(west.x + 80.0, west.y),
+        modifiers: Modifiers::default(),
+    });
+    let crop1 = sess.scene.root.children[0].style.crop.expect("crop set");
+    assert!((crop1.left - 0.2).abs() < 0.01, "expected left ~0.2, got {}", crop1.left);
+    assert!(crop1.right.abs() < 0.01);
+
+    // 3. Drag East handle inward by -40px (10%) with Alt (from_center) -> symmetric +0.1 on both right & left
+    let ov2 = sess.overlay();
+    let east = ov2.crop_edit.as_ref().unwrap().handles.iter().find(|h| h.kind == CropHandleKind::East).unwrap().screen_pos;
+    let sym_mod = Modifiers { from_center: true, ..Modifiers::default() };
+    sess.apply_input(ViewportInput::PointerDown { pos: east, pan: false, modifiers: sym_mod });
+    sess.apply_input(ViewportInput::PointerMove { pos: Vec2::new(east.x - 40.0, east.y), modifiers: sym_mod });
+    sess.apply_input(ViewportInput::PointerUp { pos: Vec2::new(east.x - 40.0, east.y), modifiers: sym_mod });
+    let crop2 = sess.scene.root.children[0].style.crop.expect("crop set");
+    assert!((crop2.right - 0.1).abs() < 0.01, "expected right ~0.1, got {}", crop2.right);
+    assert!((crop2.left - 0.3).abs() < 0.01, "expected left ~0.3, got {}", crop2.left);
+
+    // 4. Drag Inside (+40px right) -> pans content +40px while crop window stays fixed on screen
+    let ov3 = sess.overlay();
+    let cc_before = ov3.crop_edit.as_ref().unwrap().crop_corners;
+    let inside_pt = Vec2::new((cc_before[0].x + cc_before[2].x) * 0.5, (cc_before[0].y + cc_before[2].y) * 0.5);
+    sess.apply_input(ViewportInput::PointerDown { pos: inside_pt, pan: false, modifiers: Modifiers::default() });
+    sess.apply_input(ViewportInput::PointerMove { pos: Vec2::new(inside_pt.x + 40.0, inside_pt.y), modifiers: Modifiers::default() });
+    sess.apply_input(ViewportInput::PointerUp { pos: Vec2::new(inside_pt.x + 40.0, inside_pt.y), modifiers: Modifiers::default() });
+    let crop3 = sess.scene.root.children[0].style.crop.expect("crop set");
+    assert!((crop3.left - 0.2).abs() < 0.01, "expected left ~0.2 after pan, got {}", crop3.left);
+    assert!((crop3.right - 0.2).abs() < 0.01, "expected right ~0.2 after pan, got {}", crop3.right);
+    match sess.scene.root.children[0].frame.x {
+        Length::Px(x) => assert!((x - 240.0).abs() < 1.0, "expected frame.x ~240, got {}", x),
+        other => panic!("unexpected length {:?}", other),
+    }
+
+    // 5. CancelCropEdit restores original uncropped state and position
+    let cancel_evs = sess.apply_input(ViewportInput::CancelCropEdit);
+    assert!(cancel_evs.iter().any(|e| matches!(e, ViewportEvent::DragCancelled)));
+    assert!(cancel_evs.iter().any(|e| matches!(e, ViewportEvent::CropEditChanged { node_id: None })));
+    assert!(sess.scene.root.children[0].style.crop.is_none());
+    assert_eq!(sess.scene.root.children[0].frame.x, Length::Px(200.0));
+
+    // 6. Re-enter, crop West by 100px (25%), and click outside to apply (CropCommitted)
+    sess.apply_input(ViewportInput::EnterCropEdit { node_id });
+    let ov4 = sess.overlay();
+    let west4 = ov4.crop_edit.as_ref().unwrap().handles.iter().find(|h| h.kind == CropHandleKind::West).unwrap().screen_pos;
+    sess.apply_input(ViewportInput::PointerDown { pos: west4, pan: false, modifiers: Modifiers::default() });
+    sess.apply_input(ViewportInput::PointerMove { pos: Vec2::new(west4.x + 100.0, west4.y), modifiers: Modifiers::default() });
+    sess.apply_input(ViewportInput::PointerUp { pos: Vec2::new(west4.x + 100.0, west4.y), modifiers: Modifiers::default() });
+    let apply_evs = sess.apply_input(ViewportInput::PointerDown {
+        pos: Vec2::new(10.0, 10.0),
+        pan: false,
+        modifiers: Modifiers::default(),
+    });
+    assert!(apply_evs.iter().any(|e| matches!(e, ViewportEvent::CropCommitted { node_id: id } if *id == node_id)));
+    assert!(sess.overlay().crop_edit.is_none());
+    let final_crop = sess.scene.root.children[0].style.crop.expect("final crop preserved");
+    assert!((final_crop.left - 0.25).abs() < 0.01);
+}

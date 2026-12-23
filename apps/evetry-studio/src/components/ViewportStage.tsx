@@ -479,6 +479,20 @@ export function ViewportStage({ state, nativeGpu = false, editorMode: _editorMod
           selectTool("hand");
           return;
         }
+        const cropActive = Boolean(stateRef.current?.overlay?.crop_edit);
+        if (cropActive) {
+          if (ev.key === "Enter") {
+            ev.preventDefault();
+            enqueueRef.current({ type: "apply_crop_edit" });
+            return;
+          }
+          if (ev.key === "Escape") {
+            ev.preventDefault();
+            enqueueRef.current({ type: "cancel_crop_edit" });
+            return;
+          }
+          return;
+        }
         const sbActive = Boolean(stateRef.current?.overlay?.shape_builder);
         if (sbActive) {
           if (ev.key === "Enter") {

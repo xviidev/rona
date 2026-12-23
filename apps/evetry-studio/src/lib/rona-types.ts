@@ -49,7 +49,10 @@ export type ViewportInput =
   | { type: "set_vector_tool"; tool: VectorEditTool }
   | { type: "set_selected_vertex_radius"; radius: number }
   | { type: "set_selected_vertex_mirroring"; mirroring: HandleMirroring }
-  | { type: "delete_selected_vertices" };
+  | { type: "delete_selected_vertices" }
+  | { type: "enter_crop_edit"; node_id: string }
+  | { type: "apply_crop_edit" }
+  | { type: "cancel_crop_edit" };
 
 export interface OverlayBox {
   node_id?: string | null;
@@ -163,6 +166,35 @@ export interface OverlayShapeBuilder {
   is_erase_mode: boolean;
 }
 
+export type CropHandleKind =
+  | "north_west"
+  | "north"
+  | "north_east"
+  | "east"
+  | "south_east"
+  | "south"
+  | "south_west"
+  | "west"
+  | "inside";
+
+export interface OverlayCropHandle {
+  kind: CropHandleKind;
+  screen_pos: Vec2;
+  hovered: boolean;
+  active: boolean;
+}
+
+export interface OverlayCropEdit {
+  node_id: string;
+  full_corners: [Vec2, Vec2, Vec2, Vec2];
+  crop_corners: [Vec2, Vec2, Vec2, Vec2];
+  rotation_deg: number;
+  handles: OverlayCropHandle[];
+  active_handle?: CropHandleKind | null;
+  crop_edges: [number, number, number, number];
+  is_dragging: boolean;
+}
+
 export interface OverlayOutline {
   node_id: string;
   paths?: OverlayPathGuide[];
@@ -180,6 +212,7 @@ export interface OverlayFrame {
   marquee_rect?: Rect2D | null;
   vector_edit?: OverlayVectorEdit | null;
   shape_builder?: OverlayShapeBuilder | null;
+  crop_edit?: OverlayCropEdit | null;
   pen_drawing_armed?: boolean;
   direct_selection_armed?: boolean;
   hud?: GizmoHud | null;

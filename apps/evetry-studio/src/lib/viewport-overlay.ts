@@ -604,4 +604,122 @@ export function drawOverlayCanvas(
       ctx.restore();
     }
   }
+
+  // 10. Interactive Crop Edit overlay (Canvas 2D fallback parity)
+  if (overlay.crop_edit) {
+    const ce = overlay.crop_edit;
+    const fc = ce.full_corners;
+    const cc = ce.crop_corners;
+
+    // 10a. Dimmed outside region (evenodd between full frame & crop window)
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(fc[0].x, fc[0].y);
+    for (let i = 1; i < 4; i++) ctx.lineTo(fc[i].x, fc[i].y);
+    ctx.closePath();
+    ctx.moveTo(cc[0].x, cc[0].y);
+    for (let i = 1; i < 4; i++) ctx.lineTo(cc[i].x, cc[i].y);
+    ctx.closePath();
+    ctx.fillStyle = "rgba(9,9,11,0.60)";
+    ctx.fill("evenodd");
+    ctx.restore();
+
+    // 10b. Dashed outline of full original frame
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(fc[0].x, fc[0].y);
+    for (let i = 1; i < 4; i++) ctx.lineTo(fc[i].x, fc[i].y);
+    ctx.closePath();
+    ctx.setLineDash([4, 4]);
+    ctx.strokeStyle = "rgba(255,255,255,0.38)";
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.restore();
+
+    // 10c. Rule-of-thirds grid inside crop window
+    const lerpPt = (a: { x: number; y: number }, b: { x: number; y: number }, t: number) => ({
+      x: a.x + (b.x - a.x) * t,
+      y: a.y + (b.y - a.y) * t,
+    });
+    ctx.save();
+    ctx.strokeStyle = ce.is_dragging ? "rgba(255,255,255,0.45)" : "rgba(255,255,255,0.27)";
+    ctx.lineWidth = 0.75;
+    for (const t of [1 / 3, 2 / 3]) {
+      const vt0 = lerpPt(cc[0], cc[1], t);
+      const vt1 = lerpPt(cc[3], cc[2], t);
+      ctx.beginPath();
+      ctx.moveTo(vt0.x, vt0.y);
+      ctx.lineTo(vt1.x, vt1.y);
+      ctx.stroke();
+
+      const ht0 = lerpPt(cc[0], cc[3], t);
+      const ht1 = lerpPt(cc[1], cc[2], t);
+      ctx.beginPath();
+      ctx.moveTo(ht0.x, ht0.y);
+      ctx.lineTo(ht1.x, ht1.y);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // 10d. Crisp active crop border with subtle halo
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(cc[0].x, cc[0].y);
+    for (let i = 1; i < 4; i++) ctx.lineTo(cc[i].x, cc[i].y);
+    ctx.closePath();
+    ctx.strokeStyle = "rgba(9,9,11,0.55)";
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = 1.25;
+    ctx.stroke();
+    ctx.restore();
+
+    // 10e. Rotated L-bracket corners & edge bars
+    const unit = (a: { x: number; y: number }, b: { x: number; y: number }) => {
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const len = Math.hypot(dx, dy) || 1;
+      return { x: dx / len, y: dy / len };
+    };
+    const ux = unit(cc[0], cc[1]);
+    const uy = unit(cc[0], cc[3]);
+    const arm = 14;
+    const edgeHalf = 11;
+
+    for (const h of ce.handles) {
+      if (h.kind === "inside") continue;
+      const p = h.screen_pos;
+      const hl = h.hovered || h.active;
+      ctx.save();
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.beginPath();
+      if (
+        h.kind === "north_west" ||
+        h.kind === "north_east" ||
+        h.kind === "south_east" ||
+        h.kind === "south_west"
+      ) {
+        const sx = h.kind === "north_west" || h.kind === "south_west" ? 1 : -1;
+        const sy = h.kind === "north_west" || h.kind === "north_east" ? 1 : -1;
+        ctx.moveTo(p.x + ux.x * sx * arm, p.y + ux.y * sx * arm);
+        ctx.lineTo(p.x, p.y);
+        ctx.lineTo(p.x + uy.x * sy * arm, p.y + uy.y * sy * arm);
+      } else if (h.kind === "north" || h.kind === "south") {
+        ctx.moveTo(p.x - ux.x * edgeHalf, p.y - ux.y * edgeHalf);
+        ctx.lineTo(p.x + ux.x * edgeHalf, p.y + ux.y * edgeHalf);
+      } else {
+        ctx.moveTo(p.x - uy.x * edgeHalf, p.y - uy.y * edgeHalf);
+        ctx.lineTo(p.x + uy.x * edgeHalf, p.y + uy.y * edgeHalf);
+      }
+      ctx.strokeStyle = "rgba(9,9,11,0.78)";
+      ctx.lineWidth = hl ? 6.5 : 5.5;
+      ctx.stroke();
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = hl ? 4 : 3.25;
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
 }

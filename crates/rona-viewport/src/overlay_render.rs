@@ -12,6 +12,7 @@ use vello::kurbo::{Affine, Arc, BezPath, Cap, Circle, Join, Line, Point, Rect, R
 use vello::peniko::{Color, Fill};
 use vello::Scene;
 
+use crate::crop_edit::CropHandleKind;
 use crate::gizmo::{GizmoHandleKind, OverlayBox, OverlayFrame};
 use crate::snap::GuideKind;
 
@@ -705,6 +706,113 @@ pub fn build_overlay_vello_scene_ex(
                 Color::from_rgba8(255, 255, 255, 255)
             };
             scene.stroke(&st, xf, col, None, &p);
+        }
+    }
+
+    // 9. Interactive Crop Edit overlay
+    if let Some(ref ce) = overlay.crop_edit {
+        let fc = &ce.full_corners;
+        let cc = &ce.crop_corners;
+
+        // 9a. Dimmed outside region (EvenOdd between full frame & active crop window)
+        let mut dim_path = BezPath::new();
+        dim_path.move_to(Point::new(fc[0].x as f64, fc[0].y as f64));
+        for p in &fc[1..] {
+            dim_path.line_to(Point::new(p.x as f64, p.y as f64));
+        }
+        dim_path.close_path();
+        dim_path.move_to(Point::new(cc[0].x as f64, cc[0].y as f64));
+        for p in &cc[1..] {
+            dim_path.line_to(Point::new(p.x as f64, p.y as f64));
+        }
+        dim_path.close_path();
+        scene.fill(Fill::EvenOdd, xf, Color::from_rgba8(9, 9, 11, 152), None, &dim_path);
+
+        // 9b. Subtle dashed outline of full original uncropped frame
+        let full_path = poly_path(fc, true);
+        let full_st = Stroke::new(1.0).with_dashes(0.0, [4.0, 4.0]);
+        scene.stroke(&full_st, xf, Color::from_rgba8(255, 255, 255, 96), None, &full_path);
+
+        // 9c. Rule-of-thirds grid inside active crop window
+        let lerp_pt = |a: rona_core::Vec2, b: rona_core::Vec2, t: f32| -> Point {
+            Point::new((a.x + (b.x - a.x) * t) as f64, (a.y + (b.y - a.y) * t) as f64)
+        };
+        let grid_col = if ce.is_dragging {
+            Color::from_rgba8(255, 255, 255, 115)
+        } else {
+            Color::from_rgba8(255, 255, 255, 68)
+        };
+        let grid_st = Stroke::new(0.75);
+        for &t in &[1.0_f32 / 3.0, 2.0_f32 / 3.0] {
+            let vline = Line::new(lerp_pt(cc[0], cc[1], t), lerp_pt(cc[3], cc[2], t));
+            let hline = Line::new(lerp_pt(cc[0], cc[3], t), lerp_pt(cc[1], cc[2], t));
+            scene.stroke(&grid_st, xf, grid_col, None, &vline);
+            scene.stroke(&grid_st, xf, grid_col, None, &hline);
+        }
+
+        // 9d. Crisp active crop border with subtle dark halo
+        let crop_path = poly_path(cc, true);
+        scene.stroke(&Stroke::new(3.0), xf, Color::from_rgba8(9, 9, 11, 140), None, &crop_path);
+        scene.stroke(&Stroke::new(1.25), xf, Color::from_rgba8(255, 255, 255, 255), None, &crop_path);
+
+        // 9e. Rotated L-bracket corner handles & centered edge pill bars
+        let unit = |a: rona_core::Vec2, b: rona_core::Vec2| -> (f64, f64) {
+            let dx = (b.x - a.x) as f64;
+            let dy = (b.y - a.y) as f64;
+            let len = dx.hypot(dy).max(1e-4);
+            (dx / len, dy / len)
+        };
+        let ux = unit(cc[0], cc[1]);
+        let uy = unit(cc[0], cc[3]);
+        let arm = 14.0_f64;
+        let edge_half = 11.0_f64;
+
+        for h in &ce.handles {
+            let p = Point::new(h.screen_pos.x as f64, h.screen_pos.y as f64);
+            let highlight = h.hovered || h.active;
+            let halo_w = if highlight { 6.5 } else { 5.5 };
+            let fg_w = if highlight { 4.0 } else { 3.25 };
+            let halo_st = Stroke::new(halo_w).with_caps(Cap::Round).with_join(Join::Round);
+            let fg_st = Stroke::new(fg_w).with_caps(Cap::Round).with_join(Join::Round);
+            let halo_col = Color::from_rgba8(9, 9, 11, 200);
+            let fg_col = Color::from_rgba8(255, 255, 255, 255);
+
+            match h.kind {
+                CropHandleKind::NorthWest
+                | CropHandleKind::NorthEast
+                | CropHandleKind::SouthEast
+                | CropHandleKind::SouthWest => {
+                    let (sx, sy) = match h.kind {
+                        CropHandleKind::NorthWest => (1.0, 1.0),
+                        CropHandleKind::NorthEast => (-1.0, 1.0),
+                        CropHandleKind::SouthEast => (-1.0, -1.0),
+                        _ => (1.0, -1.0),
+                    };
+                    let mut bp = BezPath::new();
+                    bp.move_to(Point::new(p.x + ux.0 * sx * arm, p.y + ux.1 * sx * arm));
+                    bp.line_to(p);
+                    bp.line_to(Point::new(p.x + uy.0 * sy * arm, p.y + uy.1 * sy * arm));
+                    scene.stroke(&halo_st, xf, halo_col, None, &bp);
+                    scene.stroke(&fg_st, xf, fg_col, None, &bp);
+                }
+                CropHandleKind::North | CropHandleKind::South => {
+                    let ln = Line::new(
+                        Point::new(p.x - ux.0 * edge_half, p.y - ux.1 * edge_half),
+                        Point::new(p.x + ux.0 * edge_half, p.y + ux.1 * edge_half),
+                    );
+                    scene.stroke(&halo_st, xf, halo_col, None, &ln);
+                    scene.stroke(&fg_st, xf, fg_col, None, &ln);
+                }
+                CropHandleKind::East | CropHandleKind::West => {
+                    let ln = Line::new(
+                        Point::new(p.x - uy.0 * edge_half, p.y - uy.1 * edge_half),
+                        Point::new(p.x + uy.0 * edge_half, p.y + uy.1 * edge_half),
+                    );
+                    scene.stroke(&halo_st, xf, halo_col, None, &ln);
+                    scene.stroke(&fg_st, xf, fg_col, None, &ln);
+                }
+                CropHandleKind::Inside => {}
+            }
         }
     }
 

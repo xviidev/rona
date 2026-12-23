@@ -17,6 +17,7 @@ use uuid::Uuid;
 use crate::camera::Camera2D;
 use crate::clock::PlaybackClock;
 use crate::config::{CameraConfig, InteractionConfig, TextResizeBehavior, ViewportConfig};
+use crate::crop_edit::CropEditState;
 use crate::gizmo::{CursorHint, GizmoConfig, GizmoController, NodeDelta, OverlayFrame};
 use crate::input::{PreviewQuality, ViewportEvent, ViewportInput};
 use crate::snap::{SnapConfig, SnapEngine};
@@ -71,6 +72,8 @@ pub struct ViewportSession {
     pub edit_scope: Option<Uuid>,
     /// State aktif Vector Edit Mode ala Figma (`None` = mode normal).
     pub vector_edit: Option<VectorEditState>,
+    /// State aktif Interactive Crop Mode langsung di viewport (`None` = mode normal).
+    pub crop_edit: Option<CropEditState>,
     /// Jika `true`, transformasi di viewport otomatis membuat/memperbarui keyframe pada `clock.time`.
     pub auto_keyframe: bool,
     /// Tingkat kualitas preview (`Quarter`, `Half`, `Full`).
@@ -114,6 +117,7 @@ impl ViewportSession {
             gizmo_style: crate::overlay_render::GizmoStyle::default(),
             edit_scope: None,
             vector_edit: None,
+            crop_edit: None,
             auto_keyframe: false,
             preview_quality: PreviewQuality::Full,
             wireframe: false,
@@ -335,6 +339,7 @@ impl ViewportSession {
                 marquee_rect: None,
                 vector_edit: None,
                 shape_builder: None,
+                crop_edit: None,
                 pen_drawing_armed: false,
                 direct_selection_armed: false,
                 cursor: if self.gizmo.is_panning() {
@@ -348,6 +353,19 @@ impl ViewportSession {
         let mut ov = self
             .gizmo
             .build_overlay(plan, &self.camera, self.last_pointer_screen);
+        if let Some(ref ce) = self.crop_edit {
+            if let Some(item) = plan.items.iter().find(|i| i.node_id == ce.node_id) {
+                ov.selection_box = None;
+                ov.hover_outline = None;
+                ov.member_outlines.clear();
+                ov.handles.clear();
+                ov.crop_edit = Some(ce.build_overlay(item, &self.camera));
+                if !self.gizmo.is_panning() {
+                    ov.cursor = ce.cursor_hint(item.rotation);
+                }
+                return ov;
+            }
+        }
         if let Some(ref sb) = self.shape_builder {
             ov.selection_box = None;
             ov.hover_outline = None;
@@ -404,6 +422,59 @@ impl ViewportSession {
         } else {
             None
         }
+    }
+
+    fn enter_crop_edit(&mut self, node_id: Uuid, events: &mut Vec<ViewportEvent>) -> bool {
+        self.exit_vector_edit(events);
+        if self.crop_edit.as_ref().is_some_and(|c| c.node_id == node_id) {
+            return true;
+        }
+        if self.crop_edit.is_some() {
+            self.apply_crop_edit(events);
+        }
+        let Some(node) = find_node_ref(&self.scene.root, node_id) else {
+            return false;
+        };
+        if matches!(node.content, Content::Audio { .. }) {
+            return false;
+        }
+        let ce = CropEditState::new(node);
+        self.gizmo.cancel_drag();
+        self.drag_origin_nodes.clear();
+        self.pen_drawing_armed = false;
+        self.direct_selection_armed = false;
+        self.shape_builder = None;
+        self.gizmo.set_selection(vec![node_id]);
+        self.crop_edit = Some(ce);
+        self.mark_dirty();
+        events.push(ViewportEvent::SelectionChanged { ids: vec![node_id] });
+        events.push(ViewportEvent::CropEditChanged { node_id: Some(node_id) });
+        true
+    }
+
+    fn apply_crop_edit(&mut self, events: &mut Vec<ViewportEvent>) {
+        let Some(ce) = self.crop_edit.take() else {
+            return;
+        };
+        let node_id = ce.node_id;
+        let dirty = ce.dirty;
+        self.mark_dirty();
+        if dirty {
+            events.push(ViewportEvent::CropCommitted { node_id });
+        }
+        events.push(ViewportEvent::CropEditChanged { node_id: None });
+    }
+
+    fn cancel_crop_edit(&mut self, events: &mut Vec<ViewportEvent>) {
+        let Some(ce) = self.crop_edit.take() else {
+            return;
+        };
+        if let Some(node) = find_node_mut(&mut self.scene.root, ce.node_id) {
+            ce.cancel(node);
+        }
+        self.mark_dirty();
+        events.push(ViewportEvent::DragCancelled);
+        events.push(ViewportEvent::CropEditChanged { node_id: None });
     }
 
     fn enter_vector_edit(&mut self, node_id: Uuid, tool: VectorEditTool, events: &mut Vec<ViewportEvent>) -> bool {
@@ -712,6 +783,26 @@ impl ViewportSession {
                 self.last_pointer_screen = Some(pos);
                 if self.clock.is_playing && !pan {
                     self.sync_cursor_event(&mut events);
+                } else if !pan && self.crop_edit.is_some() {
+                    let _ = self.evaluate();
+                    let node_id = self.crop_edit.as_ref().unwrap().node_id;
+                    let item_opt = self
+                        .cached_plan
+                        .as_ref()
+                        .and_then(|p| p.items.iter().find(|i| i.node_id == node_id))
+                        .cloned();
+                    let hit = match (item_opt, find_node_ref(&self.scene.root, node_id)) {
+                        (Some(item), Some(node)) => self
+                            .crop_edit
+                            .as_mut()
+                            .unwrap()
+                            .pointer_down(pos, &item, node, &self.camera),
+                        _ => false,
+                    };
+                    if !hit {
+                        self.apply_crop_edit(&mut events);
+                    }
+                    self.sync_cursor_event(&mut events);
                 } else if !pan && self.shape_builder.is_some() {
                     if let Some(ref mut sb) = self.shape_builder {
                         sb.pointer_down(pos, modifiers, &self.camera);
@@ -917,6 +1008,34 @@ impl ViewportSession {
                 self.last_pointer_screen = Some(pos);
                 if self.clock.is_playing && !self.gizmo.is_panning() {
                     self.sync_cursor_event(&mut events);
+                } else if !self.gizmo.is_panning() && self.crop_edit.is_some() {
+                    let _ = self.evaluate();
+                    let node_id = self.crop_edit.as_ref().unwrap().node_id;
+                    let item_opt = self
+                        .cached_plan
+                        .as_ref()
+                        .and_then(|p| p.items.iter().find(|i| i.node_id == node_id))
+                        .cloned();
+                    let scene_w = self.scene.width.max(1) as f32;
+                    let scene_h = self.scene.height.max(1) as f32;
+                    let mut mutated = false;
+                    if let (Some(item), Some(ce)) = (item_opt, self.crop_edit.as_mut()) {
+                        if let Some(node) = find_node_mut(&mut self.scene.root, node_id) {
+                            mutated = ce.pointer_move(
+                                pos,
+                                modifiers,
+                                &item,
+                                node,
+                                &self.camera,
+                                scene_w,
+                                scene_h,
+                            );
+                        }
+                    }
+                    if mutated {
+                        self.mark_dirty();
+                    }
+                    self.sync_cursor_event(&mut events);
                 } else if !self.gizmo.is_panning() && self.shape_builder.is_some() {
                     if let Some(ref mut sb) = self.shape_builder {
                         sb.pointer_move(pos, modifiers, &self.camera);
@@ -999,6 +1118,11 @@ impl ViewportSession {
                 self.last_pointer_screen = Some(pos);
                 if self.clock.is_playing && !self.gizmo.is_panning() {
                     self.sync_cursor_event(&mut events);
+                } else if !self.gizmo.is_panning() && self.crop_edit.is_some() {
+                    if let Some(ref mut ce) = self.crop_edit {
+                        ce.pointer_up();
+                    }
+                    self.sync_cursor_event(&mut events);
                 } else if !self.gizmo.is_panning() && self.shape_builder.is_some() {
                     if let Some(ref mut sb) = self.shape_builder {
                         sb.pointer_up();
@@ -1080,6 +1204,11 @@ impl ViewportSession {
                 }
             }
             ViewportInput::CancelDrag => {
+                if self.crop_edit.is_some() {
+                    self.cancel_crop_edit(&mut events);
+                    self.sync_cursor_event(&mut events);
+                    return events;
+                }
                 if let Some(ref mut ve) = self.vector_edit {
                     if ve.is_dragging() {
                         ve.cancel_drag();
@@ -1138,6 +1267,11 @@ impl ViewportSession {
                 let hit_id = crate::gizmo::hit_test_spatial(plan, world_pos.x, world_pos.y)
                     .map(|i| i.node_id);
 
+                if self.crop_edit.is_some() {
+                    self.apply_crop_edit(&mut events);
+                    self.sync_cursor_event(&mut events);
+                    return events;
+                }
                 if self.vector_edit.is_some() {
                     let node_id = self.vector_edit.as_ref().unwrap().node_id;
                     let xf_opt = self.cached_plan.as_ref().and_then(|p| {
@@ -1178,12 +1312,17 @@ impl ViewportSession {
                     return events;
                 }
                 if let Some(id) = hit_id {
-                    if find_node_ref(&self.scene.root, id)
-                        .is_some_and(|n| matches!(n.content, Content::Shape(_)))
-                    {
-                        self.enter_vector_edit(id, VectorEditTool::Move, &mut events);
-                        self.sync_cursor_event(&mut events);
-                        return events;
+                    if let Some(n) = find_node_ref(&self.scene.root, id) {
+                        if matches!(n.content, Content::Shape(_)) {
+                            self.enter_vector_edit(id, VectorEditTool::Move, &mut events);
+                            self.sync_cursor_event(&mut events);
+                            return events;
+                        }
+                        if matches!(n.content, Content::Image { .. } | Content::Video { .. }) {
+                            self.enter_crop_edit(id, &mut events);
+                            self.sync_cursor_event(&mut events);
+                            return events;
+                        }
                     }
                 }
 
@@ -1233,6 +1372,9 @@ impl ViewportSession {
             }
             ViewportInput::SetPlaying { playing } => {
                 if playing {
+                    if self.crop_edit.is_some() {
+                        self.apply_crop_edit(&mut events);
+                    }
                     self.clock.play();
                     self.gizmo.cancel_drag();
                     self.drag_origin_nodes.clear();
@@ -1259,6 +1401,7 @@ impl ViewportSession {
                 }
             }
             ViewportInput::ClearSelection => {
+                self.apply_crop_edit(&mut events);
                 self.exit_vector_edit(&mut events);
                 if !self.gizmo.selected.is_empty() {
                     self.gizmo.clear_selection();
@@ -1266,6 +1409,9 @@ impl ViewportSession {
                 }
             }
             ViewportInput::SelectNodes { mut ids } => {
+                if self.crop_edit.as_ref().is_some_and(|ce| !ids.contains(&ce.node_id)) {
+                    self.apply_crop_edit(&mut events);
+                }
                 if self.vector_edit.as_ref().is_some_and(|ve| !ids.contains(&ve.node_id)) {
                     self.exit_vector_edit(&mut events);
                 }
@@ -1576,6 +1722,18 @@ impl ViewportSession {
                         events.push(ViewportEvent::VectorNetworkCommitted { node_id: nid });
                     }
                 }
+                self.sync_cursor_event(&mut events);
+            }
+            ViewportInput::EnterCropEdit { node_id } => {
+                self.enter_crop_edit(node_id, &mut events);
+                self.sync_cursor_event(&mut events);
+            }
+            ViewportInput::ApplyCropEdit => {
+                self.apply_crop_edit(&mut events);
+                self.sync_cursor_event(&mut events);
+            }
+            ViewportInput::CancelCropEdit => {
+                self.cancel_crop_edit(&mut events);
                 self.sync_cursor_event(&mut events);
             }
         }

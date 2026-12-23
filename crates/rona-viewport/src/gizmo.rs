@@ -272,6 +272,8 @@ pub struct OverlayFrame {
     pub vector_edit: Option<crate::vector_edit::OverlayVectorEdit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shape_builder: Option<crate::shape_builder::OverlayShapeBuilder>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop_edit: Option<crate::crop_edit::OverlayCropEdit>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pen_drawing_armed: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1694,6 +1696,7 @@ impl GizmoController {
             marquee_rect,
             vector_edit: None,
             shape_builder: None,
+            crop_edit: None,
             pen_drawing_armed: false,
             direct_selection_armed: false,
             cursor,
@@ -1722,7 +1725,7 @@ fn rect_corners(r: Rect2D) -> [Vec2; 4] {
     ]
 }
 
-fn transform_local_point(m: &[f32; 6], lx: f32, ly: f32) -> Vec2 {
+pub(crate) fn transform_local_point(m: &[f32; 6], lx: f32, ly: f32) -> Vec2 {
     Vec2::new(m[0] * lx + m[2] * ly + m[4], m[1] * lx + m[3] * ly + m[5])
 }
 
@@ -2197,7 +2200,7 @@ fn effective_crop_bounds(item: &RenderItem) -> (f32, f32, f32, f32) {
     (cl, cr, ct, cb)
 }
 
-fn invert_affine_2x3(m: [f32; 6]) -> [f32; 6] {
+pub(crate) fn invert_affine_2x3(m: [f32; 6]) -> [f32; 6] {
     let [a, b, c, d, tx, ty] = m;
     let det = a * d - b * c;
     if det.abs() > 1e-7 {
@@ -2216,7 +2219,7 @@ fn invert_affine_2x3(m: [f32; 6]) -> [f32; 6] {
 }
 
 /// Memulihkan kotak lokal dasar sebelum ekspansi `ResolvedWarpMesh::deformed_bounds()`.
-fn unwarped_local_bounds(item: &RenderItem) -> Rect2D {
+pub(crate) fn unwarped_local_bounds(item: &RenderItem) -> Rect2D {
     let lb = item.local_bounds;
     if let Some(ref warp) = item.style.warp {
         if warp.is_valid() {

@@ -869,6 +869,11 @@ export default function App() {
           }
         }
       } else if (ev.key === "Escape") {
+        if (state?.overlay?.crop_edit) {
+          ev.preventDefault();
+          void handleInput({ type: "cancel_crop_edit" });
+          return;
+        }
         void handleInput({ type: "cancel_drag" });
         if (aiOpen) {
           setAiOpen(false);
@@ -1384,6 +1389,10 @@ export default function App() {
                   onEnterVectorEdit={(nodeId) =>
                     void handleInput({ type: "enter_vector_edit", node_id: nodeId })
                   }
+                  onEnterCropEdit={(nodeId) =>
+                    void handleInput({ type: "enter_crop_edit", node_id: nodeId })
+                  }
+                  onApplyCropEdit={() => void handleInput({ type: "apply_crop_edit" })}
                   onSetSelectedVertexRadius={(radius) =>
                     void handleInput({ type: "set_selected_vertex_radius", radius })
                   }

@@ -166,6 +166,14 @@ pub enum ViewportInput {
     },
     /// Menghapus seluruh vertex yang sedang terpilih di Vector Edit Mode.
     DeleteSelectedVertices,
+    /// Masuk ke mode Interactive Crop langsung di viewport pada node tertentu.
+    EnterCropEdit {
+        node_id: Uuid,
+    },
+    /// Menerapkan perubahan crop aktif dan keluar dari mode Interactive Crop.
+    ApplyCropEdit,
+    /// Membatalkan sesi Interactive Crop aktif dan mengembalikan crop & posisi awal.
+    CancelCropEdit,
 }
 
 /// Umpan balik terstruktur dari `ViewportSession` ke host UI.
@@ -186,6 +194,12 @@ pub enum ViewportEvent {
         tool: Option<VectorEditTool>,
     },
     VectorNetworkCommitted {
+        node_id: Uuid,
+    },
+    CropEditChanged {
+        node_id: Option<Uuid>,
+    },
+    CropCommitted {
         node_id: Uuid,
     },
 }

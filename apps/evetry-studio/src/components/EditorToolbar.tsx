@@ -103,6 +103,8 @@ export function EditorToolbar({
 
   const ve = state?.overlay?.vector_edit ?? null;
   const sb = state?.overlay?.shape_builder ?? null;
+  const ce = state?.overlay?.crop_edit ?? null;
+  const singleSelectedId = state?.selected?.length === 1 ? state.selected[0] : null;
   const penArmed = Boolean(state?.overlay?.pen_drawing_armed);
   const directArmed = Boolean(state?.overlay?.direct_selection_armed);
   const directActive = directArmed || ve?.tool === "move";
@@ -227,6 +229,51 @@ export function EditorToolbar({
           <HugeiconsIcon icon={PenTool03Icon} size={14} strokeWidth={1.8} />
         </Button>
       </Tooltip>
+
+      {/* Contextual Interactive Crop controls */}
+      {ce && (
+        <>
+          <div className="mx-0.5 h-4 w-px bg-zinc-800" />
+          <span className="px-1 text-[11px] text-zinc-400">
+            Drag edges · Alt: Symmetric · Drag inside: Pan
+          </span>
+          <Tooltip label="Apply Crop" shortcut="Enter">
+            <Button
+              size="sm"
+              variant="primary"
+              onClick={() => onInput({ type: "apply_crop_edit" })}
+              className="h-7 px-2 text-[11px]"
+            >
+              Apply
+            </Button>
+          </Tooltip>
+          <Tooltip label="Cancel Crop" shortcut="Esc">
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => onInput({ type: "cancel_crop_edit" })}
+              className="h-7 gap-1 px-2 text-[11px] text-zinc-300 hover:text-white"
+            >
+              <HugeiconsIcon icon={Cancel01Icon} size={12} strokeWidth={1.9} />
+              <span>Cancel</span>
+            </Button>
+          </Tooltip>
+        </>
+      )}
+
+      {/* Quick Crop trigger when a single layer is selected */}
+      {!ce && !sb && !ve && singleSelectedId && (
+        <Tooltip label="Crop on Canvas">
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => onInput({ type: "enter_crop_edit", node_id: singleSelectedId })}
+            className="h-7 px-2 text-[11px] text-zinc-300 hover:text-white"
+          >
+            Crop
+          </Button>
+        </Tooltip>
+      )}
 
       {/* Contextual Multi-Layer Shape Builder controls */}
       {sb && (

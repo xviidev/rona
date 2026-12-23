@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { PillToggle } from "@/components/ui/button";
+import { Button, PillToggle } from "@/components/ui/button";
 import { SectionResetButton, SliderWithBadge } from "@/components/ui/inspector-controls";
 import { PanelSection } from "@/components/ui/panel";
 import { RonaSelect, SelectRow } from "@/components/ui/select";
@@ -31,6 +31,8 @@ interface MaskWarpPaneProps {
   layer: LayerSummary;
   state: StudioState | null;
   onPatchNode: (nodeId: string, patch: Record<string, unknown>) => void;
+  onEnterCropEdit?: (nodeId: string) => void;
+  onApplyCropEdit?: () => void;
 }
 
 function collectMaskCandidates(
@@ -77,6 +79,8 @@ export function MaskWarpPane({
   layer,
   state,
   onPatchNode,
+  onEnterCropEdit,
+  onApplyCropEdit,
 }: MaskWarpPaneProps) {
   const [warpPreset, setWarpPreset] = useState<string>("none");
   const [warpBend, setWarpBend] = useState(0.5);
@@ -140,6 +144,21 @@ export function MaskWarpPane({
             />
           }
         >
+          {onEnterCropEdit && (
+            <Button
+              size="sm"
+              variant={state?.overlay?.crop_edit?.node_id === layer.id ? "primary" : "secondary"}
+              onClick={() =>
+                state?.overlay?.crop_edit?.node_id === layer.id
+                  ? onApplyCropEdit?.()
+                  : onEnterCropEdit(layer.id)
+              }
+              className="h-7 w-full justify-center text-[11px]"
+            >
+              {state?.overlay?.crop_edit?.node_id === layer.id ? "Done Cropping" : "Crop on Canvas"}
+            </Button>
+          )}
+
           <div className="grid grid-cols-5 gap-1">
             {CROP_ASPECT_PRESETS.map((preset) => (
               <PillToggle

@@ -285,13 +285,20 @@ impl StudioCore {
         {
             self.record_undo();
         }
-        let captures_before = matches!(
-            input,
-            ViewportInput::PointerDown { .. }
-                | ViewportInput::DeleteSelectedVertices
-                | ViewportInput::SetSelectedVertexRadius { .. }
-                | ViewportInput::SetSelectedVertexMirroring { .. }
-        );
+        let in_crop_before = self.session.crop_edit.is_some();
+        let captures_before = if in_crop_before {
+            false
+        } else {
+            matches!(
+                input,
+                ViewportInput::PointerDown { .. }
+                    | ViewportInput::EnterCropEdit { .. }
+                    | ViewportInput::DoubleClick { .. }
+                    | ViewportInput::DeleteSelectedVertices
+                    | ViewportInput::SetSelectedVertexRadius { .. }
+                    | ViewportInput::SetSelectedVertexMirroring { .. }
+            )
+        };
         let is_pointer_up = matches!(input, ViewportInput::PointerUp { .. });
         let is_explicit_seek = matches!(
             input,
@@ -310,13 +317,18 @@ impl StudioCore {
                 e,
                 ViewportEvent::TransformCommitted { .. }
                     | ViewportEvent::VectorNetworkCommitted { .. }
+                    | ViewportEvent::CropCommitted { .. }
             )
         });
+        let exited_crop_without_commit = !committed
+            && events
+                .iter()
+                .any(|e| matches!(e, ViewportEvent::CropEditChanged { node_id: None }));
         if committed {
             if let Some(before) = self.pre_drag_scene.take() {
                 self.push_undo_state(before);
             }
-        } else if is_pointer_up {
+        } else if exited_crop_without_commit || (is_pointer_up && self.session.crop_edit.is_none()) {
             self.pre_drag_scene = None;
         }
         (events, is_explicit_seek)

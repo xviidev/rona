@@ -15,6 +15,7 @@ pub mod preview;
 pub mod session;
 pub mod snap;
 pub mod boolean;
+pub mod crop_edit;
 pub mod shape_builder;
 pub mod vector_edit;
 
@@ -24,6 +25,7 @@ mod tests;
 pub use camera::Camera2D;
 pub use clock::PlaybackClock;
 pub use config::{CameraConfig, InteractionConfig, TextResizeBehavior, ViewportConfig};
+pub use crop_edit::{CropEditState, CropHandleKind, OverlayCropEdit, OverlayCropHandle};
 pub use gizmo::{
     CursorHint, DragMode, GizmoConfig, GizmoController, GizmoHandle, GizmoHandleKind, RotatePlacement, GizmoHud, GizmoHudPlacement, NodeDelta, OverlayBox,
     OverlayFrame, OverlayOutline,

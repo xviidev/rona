@@ -90,6 +90,8 @@ interface InspectorPanelProps {
   onApplyAnimationPreset?: (nodeId: string, presetId: string | null, phase?: "in" | "loop" | "out" | "all") => void;
   onExitCurveMode?: () => void;
   onEnterVectorEdit?: (nodeId: string) => void;
+  onEnterCropEdit?: (nodeId: string) => void;
+  onApplyCropEdit?: () => void;
   onSetSelectedVertexRadius?: (radius: number) => void;
   onSetSelectedVertexMirroring?: (mirroring: HandleMirroring) => void;
   onBooleanOp?: (op: BooleanOp) => void;
@@ -143,6 +145,8 @@ export function InspectorPanel({
   onApplyAnimationPreset,
   onExitCurveMode,
   onEnterVectorEdit,
+  onEnterCropEdit,
+  onApplyCropEdit,
   onSetSelectedVertexRadius,
   onSetSelectedVertexMirroring,
   onBooleanOp,
@@ -574,6 +578,8 @@ export function InspectorPanel({
                 layer={layer}
                 state={state}
                 onPatchNode={patchNode}
+                onEnterCropEdit={onEnterCropEdit}
+                onApplyCropEdit={onApplyCropEdit}
               />
             )}
 
