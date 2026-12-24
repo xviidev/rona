@@ -4,26 +4,19 @@ import {
   Add01Icon,
   CodeIcon,
   Delete02Icon,
-  EaseInOutIcon,
-  KeyframeAddIcon,
-  KeyframeRemoveIcon,
   LockIcon,
   SquareUnlock01Icon,
   ViewIcon,
   ViewOffIcon,
-  VolumeHighIcon,
-  VolumeMute02Icon,
 } from "@hugeicons/core-free-icons";
-import { CubicBezierEditor } from "@/components/CubicBezierEditor";
 import { CurvePanel } from "@/features/inspector/CurvePanel";
-import { EffectParamsEditor } from "@/features/inspector/EffectParamsEditor";
-import { GpuPackagePreview } from "@/components/ui/gpu-package-preview";
-import { PreviewGridCard } from "@/components/ui/preview-card";
 import { CodeScriptEditor } from "@/components/CodeScriptEditor";
 import { InspectorRail } from "@/features/inspector/InspectorRail";
 import { TextInspectorPane } from "@/features/inspector/TextInspectorPane";
 import { TransformPane } from "@/features/inspector/panes/TransformPane";
 import { MaskWarpPane } from "@/features/inspector/panes/MaskWarpPane";
+import { AudioPane } from "@/features/inspector/panes/AudioPane";
+import { AnimationPane } from "@/features/inspector/panes/AnimationPane";
 import { EffectsPane } from "@/features/inspector/panes/EffectsPane";
 import { ShapePane } from "@/features/inspector/panes/ShapePane";
 import { ColorStylePane } from "@/features/inspector/panes/ColorStylePane";
@@ -43,7 +36,12 @@ import {
   SliderWithBadge,
   UnitNumberInput,
 } from "@/components/ui/inspector-controls";
-import { Button, IconButton, PillToggle, SubtleButton } from "@/components/ui/button";
+import {
+  Button,
+  IconButton,
+  PillToggle,
+  SubtleButton,
+} from "@/components/ui/button";
 import { Tooltip } from "@/components/ui/tooltip";
 import { RonaCheckbox } from "@/components/ui/checkbox";
 import { ColorPickerRow } from "@/components/ui/color-picker";
@@ -63,9 +61,14 @@ import {
   PanelTabs,
 } from "@/components/ui/panel";
 import { RonaSelect, SelectRow } from "@/components/ui/select";
-import { RonaSlider, StackedSliderRow } from "@/components/ui/slider";
+import { StackedSliderRow } from "@/components/ui/slider";
 import { RonaSwitch, SwitchRow } from "@/components/ui/switch";
-import { findLayerWithAbsStart, type HandleMirroring, type LayerSummary, type StudioState } from "@/lib/rona-types";
+import {
+  findLayerWithAbsStart,
+  type HandleMirroring,
+  type LayerSummary,
+  type StudioState,
+} from "@/lib/rona-types";
 
 export type StudioMode = "reel" | "forma";
 
@@ -73,10 +76,17 @@ interface InspectorPanelProps {
   mode: StudioMode;
   state: StudioState | null;
   curveMode?: boolean;
-  transitionBoundary?: { clipAId: string; clipBId: string; cutTime: number } | null;
+  transitionBoundary?: {
+    clipAId: string;
+    clipBId: string;
+    cutTime: number;
+  } | null;
   onApplyBoundaryTransition?: (transitionId: string) => void;
   onCloseTransitionBoundary?: () => void;
-  onUpdateNode: (nodeId: string, patch: Record<string, unknown>) => void | Promise<void>;
+  onUpdateNode: (
+    nodeId: string,
+    patch: Record<string, unknown>,
+  ) => void | Promise<void>;
   onUpdateScene?: (patch: Record<string, unknown>) => void | Promise<void>;
   onAddNode?: (kind: string, name?: string | null) => void;
   onSetTiming: (nodeId: string, start: number, duration: number | null) => void;
@@ -84,9 +94,17 @@ interface InspectorPanelProps {
   onToggleKeyframe?: (nodeId: string) => void;
   onTogglePropKeyframe?: (nodeId: string, prop: string, value?: number) => void;
   onSetKeyframeEasing?: (nodeId: string, time: number, easing: string) => void;
-  onAttachLayerEffect?: (parentId: string, effectId: string, name?: string | null) => void;
+  onAttachLayerEffect?: (
+    parentId: string,
+    effectId: string,
+    name?: string | null,
+  ) => void;
   onRemoveNodeById?: (nodeId: string) => void;
-  onApplyAnimationPreset?: (nodeId: string, presetId: string | null, phase?: "in" | "loop" | "out" | "all") => void;
+  onApplyAnimationPreset?: (
+    nodeId: string,
+    presetId: string | null,
+    phase?: "in" | "loop" | "out" | "all",
+  ) => void;
   onExitCurveMode?: () => void;
   onEnterVectorEdit?: (nodeId: string) => void;
   onEnterCropEdit?: (nodeId: string) => void;
@@ -148,11 +166,13 @@ export function InspectorPanel({
 
   const [draft, setDraft] = useState<Record<string, unknown>>({});
   const draftSeqRef = useRef(0);
-  const [activePanel, setActivePanel] = useState<InspectorRailPanelId>("transform");
+  const [activePanel, setActivePanel] =
+    useState<InspectorRailPanelId>("transform");
   const [activeTab, setActiveTab] = useState<string>("geometry");
   const [drawerOpen, setDrawerOpen] = useState<boolean>(true);
   const lastLayerIdRef = useRef<string | undefined>(undefined);
-  const [transitionCurveOpen, setTransitionCurveOpen] = useState<boolean>(false);
+  const [transitionCurveOpen, setTransitionCurveOpen] =
+    useState<boolean>(false);
   const [newInputKey, setNewInputKey] = useState("");
   const [newInputLabel, setNewInputLabel] = useState("");
   const [newInputKind, setNewInputKind] = useState("text");
@@ -167,7 +187,10 @@ export function InspectorPanel({
         ...(draft as Partial<LayerSummary>),
         effect_params:
           draft.effect_params && typeof draft.effect_params === "object"
-            ? { ...(rawLayer.effect_params ?? {}), ...(draft.effect_params as Record<string, unknown>) }
+            ? {
+                ...(rawLayer.effect_params ?? {}),
+                ...(draft.effect_params as Record<string, unknown>),
+              }
             : rawLayer.effect_params,
       }
     : undefined;
@@ -178,37 +201,50 @@ export function InspectorPanel({
       curveMode: Boolean(curveMode || transitionCurveOpen),
       hasTransitionBoundary: Boolean(transitionBoundary),
     }),
-    [mode, curveMode, transitionCurveOpen, transitionBoundary]
+    [mode, curveMode, transitionCurveOpen, transitionBoundary],
   );
 
   const resolvedPanel: InspectorRailPanelId = useMemo(() => {
     if (getPanelAvailability(activePanel, layer, inspectorCtx).enabled) {
       return activePanel;
     }
-    return getAutoFocusTarget(layer, activePanel, activeTab, inspectorCtx, true).panel;
+    return getAutoFocusTarget(layer, activePanel, activeTab, inspectorCtx, true)
+      .panel;
   }, [activePanel, activeTab, layer, inspectorCtx]);
 
-  const activePanelDef = useMemo(() => getPanelDef(resolvedPanel), [resolvedPanel]);
+  const activePanelDef = useMemo(
+    () => getPanelDef(resolvedPanel),
+    [resolvedPanel],
+  );
 
   const visibleTabs = useMemo(
     () =>
       activePanelDef.tabs.filter(
-        (t) => getTabAvailability(resolvedPanel, t.id, layer, inspectorCtx).enabled
+        (t) =>
+          getTabAvailability(resolvedPanel, t.id, layer, inspectorCtx).enabled,
       ),
-    [activePanelDef, resolvedPanel, layer, inspectorCtx]
+    [activePanelDef, resolvedPanel, layer, inspectorCtx],
   );
 
   const resolvedTab: string = useMemo(() => {
     if (visibleTabs.some((t) => t.id === activeTab)) {
       return activeTab;
     }
-    return visibleTabs[0]?.id ?? firstEnabledTab(resolvedPanel, layer, inspectorCtx);
+    return (
+      visibleTabs[0]?.id ?? firstEnabledTab(resolvedPanel, layer, inspectorCtx)
+    );
   }, [visibleTabs, activeTab, resolvedPanel, layer, inspectorCtx]);
 
   useEffect(() => {
     const nodeChanged = lastLayerIdRef.current !== layer?.id;
     lastLayerIdRef.current = layer?.id;
-    const target = getAutoFocusTarget(layer, activePanel, activeTab, inspectorCtx, nodeChanged);
+    const target = getAutoFocusTarget(
+      layer,
+      activePanel,
+      activeTab,
+      inspectorCtx,
+      nodeChanged,
+    );
     if (target.panel !== activePanel) {
       setActivePanel(target.panel);
     }
@@ -218,7 +254,16 @@ export function InspectorPanel({
     if (curveMode || transitionBoundary) {
       setDrawerOpen(true);
     }
-  }, [layer?.id, layer?.kind, layer?.effect_id, layer?.text != null, mode, curveMode, transitionCurveOpen, Boolean(transitionBoundary)]);
+  }, [
+    layer?.id,
+    layer?.kind,
+    layer?.effect_id,
+    layer?.text != null,
+    mode,
+    curveMode,
+    transitionCurveOpen,
+    Boolean(transitionBoundary),
+  ]);
 
   const patchNode = (nodeId: string, patch: Record<string, unknown>) => {
     const seq = ++draftSeqRef.current;
@@ -243,7 +288,6 @@ export function InspectorPanel({
       }
     });
   };
-
 
   const curTime = state?.clock.time ?? 0;
   const absStart = selectedInfo?.absStart ?? 0;
@@ -275,19 +319,20 @@ export function InspectorPanel({
       : playheadTransitionLayer;
 
   const trLayer = layer && layer.kind === "transition" ? layer : null;
-  const activeKfForCurve = (curveLayer ?? layer)
-    ? (() => {
-        const target = curveLayer ?? layer;
-        if (!target) return undefined;
-        const localT = Math.max(0, (state?.clock.time ?? 0) - absStart);
-        const list = target.keyframes ?? [];
-        return (
-          list.find((k) => Math.abs(k.time - localT) <= 0.05) ??
-          [...list].reverse().find((k) => k.time <= localT) ??
-          list[0]
-        );
-      })()
-    : undefined;
+  const activeKfForCurve =
+    (curveLayer ?? layer)
+      ? (() => {
+          const target = curveLayer ?? layer;
+          if (!target) return undefined;
+          const localT = Math.max(0, (state?.clock.time ?? 0) - absStart);
+          const list = target.keyframes ?? [];
+          return (
+            list.find((k) => Math.abs(k.time - localT) <= 0.05) ??
+            [...list].reverse().find((k) => k.time <= localT) ??
+            list[0]
+          );
+        })()
+      : undefined;
 
   const handleSelectRailPanel = (panelId: InspectorRailPanelId) => {
     if (drawerOpen && resolvedPanel === panelId) {
@@ -296,8 +341,15 @@ export function InspectorPanel({
     }
     setDrawerOpen(true);
     setActivePanel(panelId);
-    const keepCurrent = getTabAvailability(panelId, resolvedTab, layer, inspectorCtx).enabled;
-    setActiveTab(keepCurrent ? resolvedTab : firstEnabledTab(panelId, layer, inspectorCtx));
+    const keepCurrent = getTabAvailability(
+      panelId,
+      resolvedTab,
+      layer,
+      inspectorCtx,
+    ).enabled;
+    setActiveTab(
+      keepCurrent ? resolvedTab : firstEnabledTab(panelId, layer, inspectorCtx),
+    );
   };
 
   return (
@@ -306,931 +358,728 @@ export function InspectorPanel({
         <Panel
           side="right"
           title={activePanelDef.title}
-      width={300}
-      headerRight={
-        <div className="flex items-center gap-1">
-          {layer && (
-            <>
-              <IconButton
-                title={layer.visible ? "Hide layer" : "Show layer"}
-                onClick={() => patchNode(layer.id, { visible: !layer.visible })}
-              >
-                <HugeiconsIcon icon={layer.visible ? ViewIcon : ViewOffIcon} size={13} strokeWidth={1.8} />
-              </IconButton>
-              <IconButton
-                title={layer.locked ? "Unlock layer" : "Lock layer"}
-                onClick={() => patchNode(layer.id, { locked: !layer.locked })}
-              >
-                <HugeiconsIcon icon={layer.locked ? LockIcon : SquareUnlock01Icon} size={13} strokeWidth={1.8} />
-              </IconButton>
-            </>
-          )}
-          <span className="truncate rounded-[4px] border border-[#202026] bg-[#18181c] px-1.5 py-0.5 text-[10px] font-normal text-[#8a8a93]">
-            {layer?.kind ?? (selectedIds.length > 1 ? `${selectedIds.length} selected` : "—")}
-          </span>
-        </div>
-      }
-    >
-      {!layer ? (
-        <div className="flex min-h-0 flex-1 flex-col">
-          {visibleTabs.length > 0 && (
-            <PanelTabs>
-              {visibleTabs.map((tab) => (
-                <PanelTab
-                  key={`canvas-${resolvedPanel}-${tab.id}`}
-                  label={tab.label}
-                  active={resolvedTab === tab.id}
-                  onClick={() => setActiveTab(tab.id)}
-                />
-              ))}
-            </PanelTabs>
-          )}
-          <PanelContent>
-            {selectedIds.length > 1 && (() => {
-              const SHAPE_KINDS = new Set(["rect", "ellipse", "polygon", "star", "line", "path"]);
-              const selectedShapeCount = state
-                ? selectedIds.filter((id) => {
-                    const hit = findLayerWithAbsStart(state.layers, id);
-                    return hit ? SHAPE_KINDS.has((hit.layer.kind || "").toLowerCase()) : false;
-                  }).length
-                : 0;
-              return (
-                <div className="space-y-3">
-                  {selectedShapeCount >= 2 && onBooleanOp && (
-                    <PanelGroup title="Boolean">
-                      <div className="grid grid-cols-2 gap-1.5">
-                        {(
-                          [
-                            ["unite", "Unite", "Merge all selected shapes into one"],
-                            ["subtract", "Subtract", "Subtract front shapes from the back shape"],
-                            ["intersect", "Intersect", "Keep only the overlapping area"],
-                            ["exclude", "Exclude", "Punch out overlapping regions (XOR)"],
-                            ["divide", "Divide", "Split all overlapping regions into separate paths"],
-                          ] as const
-                        ).map(([opId, label, tip]) => (
-                          <Tooltip key={opId} label={tip}>
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              onClick={() => onBooleanOp(opId)}
-                              className={`h-7 justify-center border border-[#24242c] bg-[#141418] px-2 text-[11px] text-zinc-200 hover:border-zinc-500 hover:bg-[#1c1c22] hover:text-white ${opId === "divide" ? "col-span-2" : ""}`}
-                            >
-                              {label}
-                            </Button>
-                          </Tooltip>
-                        ))}
-                      </div>
-                      {onStartShapeBuilder && (
-                        <Tooltip label="Drag across regions to merge, Alt+Click to remove" shortcut="Shift+M">
-                          <Button
-                            size="sm"
-                            variant={state?.overlay?.shape_builder ? "primary" : "ghost"}
-                            onClick={onStartShapeBuilder}
-                            className="mt-1.5 h-7 w-full justify-center border border-[#24242c] bg-[#141418] px-2 text-[11px] text-zinc-100 hover:border-zinc-500 hover:bg-[#1c1c22] hover:text-white"
-                          >
-                            Shape Builder
-                          </Button>
-                        </Tooltip>
-                      )}
-                    </PanelGroup>
-                  )}
-                  <PanelEmptyState
-                    title={`${selectedIds.length} layers selected`}
-                    subtitle="Move, resize, or scale (K) together with the gizmo, or press Ctrl+G to Group."
-                  />
-                </div>
-              );
-            })()}
-            {selectedIds.length === 0 && resolvedPanel === "transform" && (
-              <TransformPane
-                mode={mode}
-                activeTab={resolvedTab}
-                state={state}
-                absStart={0}
-                onPatchNode={patchNode}
-                onUpdateScene={onUpdateScene}
-                onSetTiming={onSetTiming}
-              />
-            )}
-            {selectedIds.length === 0 && resolvedPanel === "color" && (
-              <ColorStylePane
-                activeTab={resolvedTab}
-                state={state}
-                onPatchNode={patchNode}
-                onUpdateNodeDirect={onUpdateNode}
-                onUpdateScene={onUpdateScene}
-                onAttachLayerEffect={onAttachLayerEffect}
-                onRemoveNodeById={onRemoveNodeById}
-              />
-            )}
-          {selectedIds.length === 0 && resolvedPanel === "properties" && state && onUpdateScene && (
-            <div className="space-y-2">
-              <PanelSection title="Input Template" defaultOpen>
-                {(state.scene.inputs ?? []).length === 0 ? (
-                  <p className="text-[11px] text-[#71717a]">
-                    Belum ada input dinamis. Tambahkan input untuk binding teks `${"{key}"}` atau warna.
-                  </p>
-                ) : (
-                  <div className="space-y-1.5">
-                    {(state.scene.inputs ?? []).map((inp) => {
-                      const kType = typeof inp.kind === "string" ? inp.kind : inp.kind?.type ?? "text";
-                      return (
-                        <div
-                          key={inp.key}
-                          className="flex items-center justify-between gap-2 rounded-[4px] border border-[#22222a] bg-[#141418] px-2 py-1"
-                        >
-                          <div className="min-w-0">
-                            <div className="truncate text-[11px] font-medium text-[#e4e4e7]">
-                              {inp.label || inp.key}
-                            </div>
-                            <div className="truncate text-[10px] text-[#71717a]">
-                              {inp.key} · {kType}
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => onUpdateScene({ remove_input_key: inp.key })}
-                            className="cursor-pointer rounded px-1.5 py-0.5 text-[10px] text-[#8a8a93] hover:bg-[#23232a] hover:text-rose-400"
-                          >
-                            Hapus
-                          </button>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-                <div className="mt-2 space-y-1.5 border-t border-[#202026] pt-2">
-                  <div className="grid grid-cols-2 gap-1.5">
-                    <Input
-                      value={newInputKey}
-                      onChange={(e) => setNewInputKey(e.target.value)}
-                      placeholder="key (mis. color)"
-                    />
-                    <Input
-                      value={newInputLabel}
-                      onChange={(e) => setNewInputLabel(e.target.value)}
-                      placeholder="Label"
-                    />
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <RonaSelect
-                      value={newInputKind}
-                      options={[
-                        { value: "text", label: "Teks" },
-                        { value: "color", label: "Warna" },
-                        { value: "number", label: "Angka" },
-                        { value: "boolean", label: "Boolean" },
-                      ]}
-                      onChange={setNewInputKind}
-                    />
-                    <Button
-                      size="sm"
-                      onClick={() => {
-                        const k = newInputKey.trim().replace(/\s+/g, "_");
-                        if (!k) return;
-                        onUpdateScene({
-                          upsert_input: {
-                            key: k,
-                            label: newInputLabel.trim() || k,
-                            kind: newInputKind,
-                          },
-                        });
-                        setNewInputKey("");
-                        setNewInputLabel("");
-                      }}
-                    >
-                      Tambah
-                    </Button>
-                  </div>
-                </div>
-              </PanelSection>
-            </div>
-          )}
-          </PanelContent>
-        </div>
-      ) : (
-        <div className="flex min-h-0 flex-1 flex-col">
-          {/* Tab Strip kontekstual: hanya tampilkan tab aktif & otomatis pilih tab pertama */}
-          {visibleTabs.length > 0 && (
-            <PanelTabs>
-              {visibleTabs.map((tab) => (
-                <PanelTab
-                  key={`${resolvedPanel}-${tab.id}`}
-                  label={tab.label}
-                  active={resolvedTab === tab.id}
-                  onClick={() => setActiveTab(tab.id)}
-                />
-              ))}
-            </PanelTabs>
-          )}
-
-          {/* Scrollable Tab Body dengan PanelSection flat collapsible */}
-          <PanelContent innerClassName="space-y-0 px-[12px] pt-[2px] pb-4">
-            {/* ==================== PANEL: TEKS ==================== */}
-            {resolvedPanel === "text" && (
-              <TextInspectorPane
-                activeTab={resolvedTab}
-                layer={layer}
-                subtitlePresets={state?.subtitle_presets}
-                onPatch={patchNode}
-              />
-            )}
-
-            {/* ==================== PANEL: BENTUK ==================== */}
-            {resolvedPanel === "shape" && (
-              <ShapePane
-                activeTab={resolvedTab}
-                layer={layer}
-                state={state}
-                onPatchNode={patchNode}
-                onEnterVectorEdit={onEnterVectorEdit}
-                onSetSelectedVertexRadius={onSetSelectedVertexRadius}
-                onSetSelectedVertexMirroring={onSetSelectedVertexMirroring}
-              />
-            )}
-
-            {/* ==================== PANEL: MASK & WARP ==================== */}
-            {resolvedPanel === "mask_warp" && (
-              <MaskWarpPane
-                activeTab={resolvedTab}
-                layer={layer}
-                state={state}
-                onPatchNode={patchNode}
-                onEnterCropEdit={onEnterCropEdit}
-                onApplyCropEdit={onApplyCropEdit}
-              />
-            )}
-
-            {/* ==================== PANEL: COLOR ==================== */}
-            {resolvedPanel === "color" && (
-              <ColorStylePane
-                activeTab={resolvedTab}
-                layer={layer}
-                state={state}
-                onPatchNode={patchNode}
-                onUpdateNodeDirect={onUpdateNode}
-                onUpdateScene={onUpdateScene}
-                onAttachLayerEffect={onAttachLayerEffect}
-                onRemoveNodeById={onRemoveNodeById}
-              />
-            )}
-
-            {/* ==================== PANEL: KURVA ==================== */}
-            {resolvedPanel === "curve" && resolvedTab === "easing" && (
-              <div className="-mx-[12px]">
-                <CurvePanel
-                  subtitle={
-                    trLayer
-                      ? `${trLayer.name} · ${trLayer.transition_id || "base:crossfade"}`
-                      : activeKfForCurve
-                        ? `${(curveLayer ?? layer).name} · t = ${activeKfForCurve.time.toFixed(2)} dtk`
-                        : `${layer.name} · tambahkan keyframe untuk menerapkan kurva`
-                  }
-                  currentEasing={
-                    trLayer
-                      ? trLayer.transition_easing || "ease_in_out"
-                      : activeKfForCurve?.easing || "ease_in_out"
-                  }
-                  currentPoints={
-                    trLayer
-                      ? trLayer.transition_easing_points ?? null
-                      : activeKfForCurve?.points ?? null
-                  }
-                  onSelectEasing={(ease) => {
-                    const target = curveLayer ?? layer;
-                    if (trLayer) {
-                      patchNode(trLayer.id, { transition_easing: ease });
-                    } else if (activeKfForCurve && onSetKeyframeEasing) {
-                      onSetKeyframeEasing(target.id, activeKfForCurve.time, ease);
+          width={300}
+          headerRight={
+            <div className="flex items-center gap-1">
+              {layer && (
+                <>
+                  <IconButton
+                    title={layer.visible ? "Hide layer" : "Show layer"}
+                    onClick={() =>
+                      patchNode(layer.id, { visible: !layer.visible })
                     }
-                  }}
-                />
-              </div>
-            )}
-
-            {resolvedPanel === "curve" && resolvedTab === "speed" && (
-              <PanelGroup
-                title="Kecepatan Klip"
-                headerRight={
-                  <SectionResetButton
-                    disabled={(layer.media_speed ?? layer.video_speed ?? 1) === 1}
-                    onClick={() => patchNode(layer.id, { speed: 1 })}
-                  />
-                }
-              >
-                <div className="space-y-3 py-1">
-                  <SliderWithBadge
-                    label="Kecepatan"
-                    value={Number(((layer.media_speed ?? layer.video_speed ?? 1) * 100).toFixed(0))}
-                    min={10}
-                    max={400}
-                    step={5}
-                    unit="%"
-                    onChange={(pct) => patchNode(layer.id, { speed: Number((pct / 100).toFixed(2)) })}
-                  />
-                  {layer.kind === "video" && (
-                    <InspectorRow label="Putar Terbalik">
-                      <RonaSwitch
-                        checked={Boolean(layer.video_reversed)}
-                        onCheckedChange={(v) => patchNode(layer.id, { reversed: v })}
-                      />
-                    </InspectorRow>
-                  )}
-                </div>
-              </PanelGroup>
-            )}
-
-            {resolvedPanel === "curve" && resolvedTab === "loop" && (
-              <PanelGroup title="Pengulangan Animasi">
-                <PanelEmptyState
-                  title="Looping Track Keyframe"
-                  subtitle="Track keyframe aktif akan mengikuti pengaturan pengulangan dari preset Loop atau keyframe timeline."
-                />
-              </PanelGroup>
-            )}
-
-            {/* ==================== PANEL: TRANSFORM ==================== */}
-            {/* ==================== PANEL: TRANSFORM ==================== */}
-            {resolvedPanel === "transform" && (
-              <TransformPane
-                mode={mode}
-                activeTab={resolvedTab}
-                layer={layer}
-                state={state}
-                absStart={absStart}
-                onPatchNode={patchNode}
-                onUpdateScene={onUpdateScene}
-                onSetTiming={onSetTiming}
-                onSeek={onSeek}
-                onTogglePropKeyframe={onTogglePropKeyframe}
-              />
-            )}
-
-            {/* ==================== PANEL 6: EFFECTS ==================== */}
-            {resolvedPanel === "effects" && (
-              <EffectsPane
-                activeTab={resolvedTab}
-                layer={layer}
-                trLayer={trLayer}
-                state={state}
-                onPatchNode={patchNode}
-                onAddNode={onAddNode}
-                onAttachLayerEffect={onAttachLayerEffect}
-                onRemoveNodeById={onRemoveNodeById}
-                onApplyBoundaryTransition={onApplyBoundaryTransition}
-                onCloseTransitionBoundary={onCloseTransitionBoundary}
-                onOpenTransitionCurve={() => {
-                  setTransitionCurveOpen(true);
-                  setActivePanel("curve");
-                  setActiveTab("easing");
-                }}
-              />
-            )}
-
-            {/* ==================== TAB: SUARA ==================== */}
-            {resolvedPanel === "audio" && (
-              <div>
-                {resolvedTab === "mixer" && (
-                  <div>
-                <PanelSection
-                  title="Mixer Audio"
-                  defaultOpen
-                  headerRight={
+                  >
                     <HugeiconsIcon
-                      icon={layer.audio_muted ? VolumeMute02Icon : VolumeHighIcon}
+                      icon={layer.visible ? ViewIcon : ViewOffIcon}
                       size={13}
                       strokeWidth={1.8}
-                      className={layer.audio_muted ? "text-rose-400" : "text-[#d4d4d8]"}
                     />
-                  }
-                >
-                  <SwitchRow
-                    label="Mute"
-                    checked={Boolean(layer.audio_muted)}
-                    onCheckedChange={(v) => patchNode(layer.id, { audio_muted: v })}
-                  />
-
-                  <StackedSliderRow
-                    label="Volume"
-                    value={Math.round((layer.audio_volume ?? 1) * 100)}
-                    min={0}
-                    max={200}
-                    step={5}
-                    suffix="%"
-                    onChange={(pct) => patchNode(layer.id, { audio_volume: pct / 100 })}
-                  />
-
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between text-[11px] text-[#8a8a93]">
-                      <span>Stereo Pan</span>
-                      <div className="flex items-center gap-1.5">
-                        <span className="mono text-[#fafafa]">
-                          {Math.abs(layer.audio_pan ?? 0) < 0.02
-                            ? "Center"
-                            : (layer.audio_pan ?? 0) < 0
-                              ? `L ${Math.round(Math.abs(layer.audio_pan ?? 0) * 100)}%`
-                              : `R ${Math.round((layer.audio_pan ?? 0) * 100)}%`}
-                        </span>
-                        {Math.abs(layer.audio_pan ?? 0) >= 0.02 && (
-                          <button
-                            type="button"
-                            onClick={() => patchNode(layer.id, { audio_pan: 0 })}
-                            className="cursor-pointer text-[10px] text-[#a1a1aa] hover:text-[#f4f4f5]"
-                          >
-                            0
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                    <RonaSlider
-                      value={layer.audio_pan ?? 0}
-                      min={-1}
-                      max={1}
-                      step={0.05}
-                      onChange={(v) => patchNode(layer.id, { audio_pan: v })}
+                  </IconButton>
+                  <IconButton
+                    title={layer.locked ? "Unlock layer" : "Lock layer"}
+                    onClick={() =>
+                      patchNode(layer.id, { locked: !layer.locked })
+                    }
+                  >
+                    <HugeiconsIcon
+                      icon={layer.locked ? LockIcon : SquareUnlock01Icon}
+                      size={13}
+                      strokeWidth={1.8}
                     />
-                  </div>
-                </PanelSection>
-
-                  </div>
-                )}
-                {resolvedTab === "fade" && (
-                  <div>
-                <PanelSection title="Amplop / Fade" defaultOpen>
-                  <CompactNumberRow
-                    label="Fade In"
-                    value={Number((layer.audio_fade_in ?? 0).toFixed(2))}
-                    min={0}
-                    max={30}
-                    step={0.1}
-                    speed={0.1}
-                    decimals={2}
-                    unit="s"
-                    onChange={(v) => patchNode(layer.id, { audio_fade_in: v })}
-                  />
-                  <CompactNumberRow
-                    label="Fade Out"
-                    value={Number((layer.audio_fade_out ?? 0).toFixed(2))}
-                    min={0}
-                    max={30}
-                    step={0.1}
-                    speed={0.1}
-                    decimals={2}
-                    unit="s"
-                    onChange={(v) => patchNode(layer.id, { audio_fade_out: v })}
-                  />
-                </PanelSection>
-
-                  </div>
-                )}
-                {resolvedTab === "fx" && (
-                  <div>
-                <PanelSection title="Efek Audio" defaultOpen>
-                  <div className="space-y-2">
-                    <div className="flex flex-wrap gap-1">
-                      {(state?.audio_effects ?? []).map((fx) => (
-                        <button
-                          key={fx.id}
-                          type="button"
-                          onClick={() => onAttachLayerEffect?.(layer.id, fx.id, fx.label)}
-                          className="cursor-pointer rounded-[4px] border border-[#23232a] bg-[#141418] px-2 py-1 text-[10.5px] text-[#d4d4d8] transition-colors hover:border-[#3f3f46] hover:bg-[#1e1e24] hover:text-white"
-                        >
-                          + {fx.label}
-                        </button>
-                      ))}
-                    </div>
-
-                    {(() => {
-                      const audioCatalog = state?.audio_effects ?? [];
-                      const audioIds = new Set(audioCatalog.map((d) => d.id));
-                      const attachedAudio = (layer.attached_effects ?? []).filter(
-                        (fx) => audioIds.has(fx.effect_id) || fx.effect_id.includes("audio/")
-                      );
-                      if (attachedAudio.length === 0) {
-                        return (
-                          <p className="text-[10.5px] text-[#71717a]">
-                            Belum ada efek audio terpasang pada klip ini.
-                          </p>
-                        );
-                      }
-                      return (
-                        <div className="space-y-2 pt-1">
-                          {attachedAudio.map((fx) => {
-                            const desc = audioCatalog.find((d) => d.id === fx.effect_id);
-                            return (
-                              <div
-                                key={fx.id}
-                                className="rounded-[6px] border border-[#202026] bg-[#121216] p-2"
+                  </IconButton>
+                </>
+              )}
+              <span className="truncate rounded-[4px] border border-[#202026] bg-[#18181c] px-1.5 py-0.5 text-[10px] font-normal text-[#8a8a93]">
+                {layer?.kind ??
+                  (selectedIds.length > 1
+                    ? `${selectedIds.length} selected`
+                    : "—")}
+              </span>
+            </div>
+          }
+        >
+          {!layer ? (
+            <div className="flex min-h-0 flex-1 flex-col">
+              {visibleTabs.length > 0 && (
+                <PanelTabs>
+                  {visibleTabs.map((tab) => (
+                    <PanelTab
+                      key={`canvas-${resolvedPanel}-${tab.id}`}
+                      label={tab.label}
+                      active={resolvedTab === tab.id}
+                      onClick={() => setActiveTab(tab.id)}
+                    />
+                  ))}
+                </PanelTabs>
+              )}
+              <PanelContent>
+                {selectedIds.length > 1 &&
+                  (() => {
+                    const SHAPE_KINDS = new Set([
+                      "rect",
+                      "ellipse",
+                      "polygon",
+                      "star",
+                      "line",
+                      "path",
+                    ]);
+                    const selectedShapeCount = state
+                      ? selectedIds.filter((id) => {
+                          const hit = findLayerWithAbsStart(state.layers, id);
+                          return hit
+                            ? SHAPE_KINDS.has(
+                                (hit.layer.kind || "").toLowerCase(),
+                              )
+                            : false;
+                        }).length
+                      : 0;
+                    return (
+                      <div className="space-y-3">
+                        {selectedShapeCount >= 2 && onBooleanOp && (
+                          <PanelGroup title="Boolean">
+                            <div className="grid grid-cols-2 gap-1.5">
+                              {(
+                                [
+                                  [
+                                    "unite",
+                                    "Unite",
+                                    "Merge all selected shapes into one",
+                                  ],
+                                  [
+                                    "subtract",
+                                    "Subtract",
+                                    "Subtract front shapes from the back shape",
+                                  ],
+                                  [
+                                    "intersect",
+                                    "Intersect",
+                                    "Keep only the overlapping area",
+                                  ],
+                                  [
+                                    "exclude",
+                                    "Exclude",
+                                    "Punch out overlapping regions (XOR)",
+                                  ],
+                                  [
+                                    "divide",
+                                    "Divide",
+                                    "Split all overlapping regions into separate paths",
+                                  ],
+                                ] as const
+                              ).map(([opId, label, tip]) => (
+                                <Tooltip key={opId} label={tip}>
+                                  <Button
+                                    size="sm"
+                                    variant="ghost"
+                                    onClick={() => onBooleanOp(opId)}
+                                    className={`h-7 justify-center border border-[#24242c] bg-[#141418] px-2 text-[11px] text-zinc-200 hover:border-zinc-500 hover:bg-[#1c1c22] hover:text-white ${opId === "divide" ? "col-span-2" : ""}`}
+                                  >
+                                    {label}
+                                  </Button>
+                                </Tooltip>
+                              ))}
+                            </div>
+                            {onStartShapeBuilder && (
+                              <Tooltip
+                                label="Drag across regions to merge, Alt+Click to remove"
+                                shortcut="Shift+M"
                               >
-                                <div className="mb-1.5 flex items-center justify-between">
-                                  <span className="text-[11px] font-medium text-[#fafafa]">
-                                    {desc?.label || fx.name}
-                                  </span>
+                                <Button
+                                  size="sm"
+                                  variant={
+                                    state?.overlay?.shape_builder
+                                      ? "primary"
+                                      : "ghost"
+                                  }
+                                  onClick={onStartShapeBuilder}
+                                  className="mt-1.5 h-7 w-full justify-center border border-[#24242c] bg-[#141418] px-2 text-[11px] text-zinc-100 hover:border-zinc-500 hover:bg-[#1c1c22] hover:text-white"
+                                >
+                                  Shape Builder
+                                </Button>
+                              </Tooltip>
+                            )}
+                          </PanelGroup>
+                        )}
+                        <PanelEmptyState
+                          title={`${selectedIds.length} layers selected`}
+                          subtitle="Move, resize, or scale (K) together with the gizmo, or press Ctrl+G to Group."
+                        />
+                      </div>
+                    );
+                  })()}
+                {selectedIds.length === 0 && resolvedPanel === "transform" && (
+                  <TransformPane
+                    mode={mode}
+                    activeTab={resolvedTab}
+                    state={state}
+                    absStart={0}
+                    onPatchNode={patchNode}
+                    onUpdateScene={onUpdateScene}
+                    onSetTiming={onSetTiming}
+                  />
+                )}
+                {selectedIds.length === 0 && resolvedPanel === "color" && (
+                  <ColorStylePane
+                    activeTab={resolvedTab}
+                    state={state}
+                    onPatchNode={patchNode}
+                    onUpdateNodeDirect={onUpdateNode}
+                    onUpdateScene={onUpdateScene}
+                    onAttachLayerEffect={onAttachLayerEffect}
+                    onRemoveNodeById={onRemoveNodeById}
+                  />
+                )}
+                {selectedIds.length === 0 &&
+                  resolvedPanel === "properties" &&
+                  state &&
+                  onUpdateScene && (
+                    <div className="space-y-2">
+                      <PanelSection title="Input Template" defaultOpen>
+                        {(state.scene.inputs ?? []).length === 0 ? (
+                          <p className="text-[11px] text-[#71717a]">
+                            Belum ada input dinamis. Tambahkan input untuk
+                            binding teks `${"{key}"}` atau warna.
+                          </p>
+                        ) : (
+                          <div className="space-y-1.5">
+                            {(state.scene.inputs ?? []).map((inp) => {
+                              const kType =
+                                typeof inp.kind === "string"
+                                  ? inp.kind
+                                  : (inp.kind?.type ?? "text");
+                              return (
+                                <div
+                                  key={inp.key}
+                                  className="flex items-center justify-between gap-2 rounded-[4px] border border-[#22222a] bg-[#141418] px-2 py-1"
+                                >
+                                  <div className="min-w-0">
+                                    <div className="truncate text-[11px] font-medium text-[#e4e4e7]">
+                                      {inp.label || inp.key}
+                                    </div>
+                                    <div className="truncate text-[10px] text-[#71717a]">
+                                      {inp.key} · {kType}
+                                    </div>
+                                  </div>
                                   <button
                                     type="button"
-                                    onClick={() => onRemoveNodeById?.(fx.id)}
-                                    className="cursor-pointer text-[10px] text-[#8a8a93] hover:text-rose-400"
+                                    onClick={() =>
+                                      onUpdateScene({
+                                        remove_input_key: inp.key,
+                                      })
+                                    }
+                                    className="cursor-pointer rounded px-1.5 py-0.5 text-[10px] text-[#8a8a93] hover:bg-[#23232a] hover:text-rose-400"
                                   >
                                     Hapus
                                   </button>
                                 </div>
-                                <EffectParamsEditor
-                                  effectId={fx.effect_id}
-                                  descriptor={desc}
-                                  params={fx.effect_params ?? {}}
-                                  onPatch={(patch) => patchNode(fx.id, { effect_params: patch })}
-                                />
-                              </div>
-                            );
-                          })}
-                        </div>
-                      );
-                    })()}
-                  </div>
-                </PanelSection>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* ==================== TAB: ANIMASI ==================== */}
-            {resolvedPanel === "animation" && (
-              <div>
-                {resolvedTab === "presets" && (
-                  <div>
-                {layer.kind !== "audio" && (
-                  <div className="space-y-2.5 border-b border-[#1d1d23] py-2.5">
-                    <div className="grid grid-cols-3 rounded-[6px] border border-[#23232a] bg-[#111115] p-0.5">
-                      {(["in", "loop", "out"] as const).map((ph) => {
-                        const active = animPhase === ph;
-                        const label = ph === "in" ? "In" : ph === "loop" ? "Loop" : "Out";
-                        return (
-                          <button
-                            key={ph}
-                            type="button"
-                            onClick={() => setAnimPhase(ph)}
-                            className={`h-6 cursor-pointer rounded-[4px] text-[11px] font-medium transition-colors ${
-                              active
-                                ? "bg-[#24242d] text-[#fafafa]"
-                                : "text-[#8a8a93] hover:text-[#e4e4e7]"
-                            }`}
-                          >
-                            {label}
-                          </button>
-                        );
-                      })}
-                    </div>
-
-                    <div className="flex items-center justify-between">
-                      <span className="text-[11px] font-medium text-[#d4d4d8]">
-                        {animPhase === "in"
-                          ? "Preset Masuk (In)"
-                          : animPhase === "loop"
-                            ? "Preset Berulang (Loop)"
-                            : "Preset Keluar (Out)"}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => onApplyAnimationPreset?.(layer.id, null, "all")}
-                        className="cursor-pointer rounded-[4px] border border-[#23232a] bg-[#16161b] px-2 py-0.5 text-[10px] text-[#a1a1aa] transition-colors hover:border-[#3f3f46] hover:text-white"
-                      >
-                        Reset Semua
-                      </button>
-                    </div>
-
-                    {(() => {
-                      const phasePresets = (state?.animations ?? []).filter(
-                        (a) => a.phase === animPhase
-                      );
-                      const activePresetId =
-                        animPhase === "in"
-                          ? layer.anim_in ?? null
-                          : animPhase === "loop"
-                            ? layer.anim_loop ?? null
-                            : layer.anim_out ?? null;
-                      return (
-                        <div className="grid grid-cols-2 gap-2">
-                          <PreviewGridCard
-                            label="Tidak Ada"
-                            selected={!activePresetId}
-                            onPress={() => onApplyAnimationPreset?.(layer.id, null, animPhase)}
-                            preview={
-                              <div className="flex h-full w-full items-center justify-center bg-[#0e0e12]">
-                                <div className="h-[1px] w-7 rotate-[-28deg] bg-[#3f3f46]" />
-                              </div>
-                            }
-                          />
-                          {phasePresets.map((preset) => (
-                            <PreviewGridCard
-                              key={preset.id}
-                              label={preset.label}
-                              selected={activePresetId === preset.id}
-                              onHoverChange={(h) => setHoveredAnimId(h ? preset.id : null)}
-                              onPress={() =>
-                                onApplyAnimationPreset?.(layer.id, preset.id, animPhase)
-                              }
-                              preview={
-                                <GpuPackagePreview
-                                  kind="animation"
-                                  id={preset.id}
-                                  hovered={hoveredAnimId === preset.id}
-                                />
-                              }
+                              );
+                            })}
+                          </div>
+                        )}
+                        <div className="mt-2 space-y-1.5 border-t border-[#202026] pt-2">
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <Input
+                              value={newInputKey}
+                              onChange={(e) => setNewInputKey(e.target.value)}
+                              placeholder="key (mis. color)"
                             />
-                          ))}
+                            <Input
+                              value={newInputLabel}
+                              onChange={(e) => setNewInputLabel(e.target.value)}
+                              placeholder="Label"
+                            />
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <RonaSelect
+                              value={newInputKind}
+                              options={[
+                                { value: "text", label: "Teks" },
+                                { value: "color", label: "Warna" },
+                                { value: "number", label: "Angka" },
+                                { value: "boolean", label: "Boolean" },
+                              ]}
+                              onChange={setNewInputKind}
+                            />
+                            <Button
+                              size="sm"
+                              onClick={() => {
+                                const k = newInputKey
+                                  .trim()
+                                  .replace(/\s+/g, "_");
+                                if (!k) return;
+                                onUpdateScene({
+                                  upsert_input: {
+                                    key: k,
+                                    label: newInputLabel.trim() || k,
+                                    kind: newInputKind,
+                                  },
+                                });
+                                setNewInputKey("");
+                                setNewInputLabel("");
+                              }}
+                            >
+                              Tambah
+                            </Button>
+                          </div>
                         </div>
-                      );
-                    })()}
+                      </PanelSection>
+                    </div>
+                  )}
+              </PanelContent>
+            </div>
+          ) : (
+            <div className="flex min-h-0 flex-1 flex-col">
+              {/* Tab Strip kontekstual: hanya tampilkan tab aktif & otomatis pilih tab pertama */}
+              {visibleTabs.length > 0 && (
+                <PanelTabs>
+                  {visibleTabs.map((tab) => (
+                    <PanelTab
+                      key={`${resolvedPanel}-${tab.id}`}
+                      label={tab.label}
+                      active={resolvedTab === tab.id}
+                      onClick={() => setActiveTab(tab.id)}
+                    />
+                  ))}
+                </PanelTabs>
+              )}
+
+              {/* Scrollable Tab Body dengan PanelSection flat collapsible */}
+              <PanelContent innerClassName="space-y-0 px-[12px] pt-[2px] pb-4">
+                {/* ==================== PANEL: TEKS ==================== */}
+                {resolvedPanel === "text" && (
+                  <TextInspectorPane
+                    activeTab={resolvedTab}
+                    layer={layer}
+                    subtitlePresets={state?.subtitle_presets}
+                    onPatch={patchNode}
+                  />
+                )}
+
+                {/* ==================== PANEL: BENTUK ==================== */}
+                {resolvedPanel === "shape" && (
+                  <ShapePane
+                    activeTab={resolvedTab}
+                    layer={layer}
+                    state={state}
+                    onPatchNode={patchNode}
+                    onEnterVectorEdit={onEnterVectorEdit}
+                    onSetSelectedVertexRadius={onSetSelectedVertexRadius}
+                    onSetSelectedVertexMirroring={onSetSelectedVertexMirroring}
+                  />
+                )}
+
+                {/* ==================== PANEL: MASK & CROP ==================== */}
+                {resolvedPanel === "mask_warp" && (
+                  <MaskWarpPane
+                    activeTab={resolvedTab}
+                    layer={layer}
+                    state={state}
+                    onPatchNode={patchNode}
+                    onEnterCropEdit={onEnterCropEdit}
+                    onApplyCropEdit={onApplyCropEdit}
+                  />
+                )}
+
+                {/* ==================== PANEL: COLOR ==================== */}
+                {resolvedPanel === "color" && (
+                  <ColorStylePane
+                    activeTab={resolvedTab}
+                    layer={layer}
+                    state={state}
+                    onPatchNode={patchNode}
+                    onUpdateNodeDirect={onUpdateNode}
+                    onUpdateScene={onUpdateScene}
+                    onAttachLayerEffect={onAttachLayerEffect}
+                    onRemoveNodeById={onRemoveNodeById}
+                  />
+                )}
+
+                {/* ==================== PANEL: KURVA ==================== */}
+                {resolvedPanel === "curve" && resolvedTab === "easing" && (
+                  <div className="-mx-[12px]">
+                    <CurvePanel
+                      subtitle={
+                        trLayer
+                          ? `${trLayer.name} · ${trLayer.transition_id || "base:crossfade"}`
+                          : activeKfForCurve
+                            ? `${(curveLayer ?? layer).name} · t = ${activeKfForCurve.time.toFixed(2)} dtk`
+                            : `${layer.name} · tambahkan keyframe untuk menerapkan kurva`
+                      }
+                      currentEasing={
+                        trLayer
+                          ? trLayer.transition_easing || "ease_in_out"
+                          : activeKfForCurve?.easing || "ease_in_out"
+                      }
+                      currentPoints={
+                        trLayer
+                          ? (trLayer.transition_easing_points ?? null)
+                          : (activeKfForCurve?.points ?? null)
+                      }
+                      onSelectEasing={(ease) => {
+                        const target = curveLayer ?? layer;
+                        if (trLayer) {
+                          patchNode(trLayer.id, { transition_easing: ease });
+                        } else if (activeKfForCurve && onSetKeyframeEasing) {
+                          onSetKeyframeEasing(
+                            target.id,
+                            activeKfForCurve.time,
+                            ease,
+                          );
+                        }
+                      }}
+                    />
                   </div>
                 )}
 
-                <PanelSection title="Preset Gerak" defaultOpen>
-                  <div className="grid grid-cols-2 gap-1.5">
-                    {ANIM_PRESETS.map((p) => (
-                      <SubtleButton
-                        key={p.id}
-                        onClick={() => patchNode(layer.id, { anim_preset: p.id })}
-                        className="h-7 justify-center text-[11px]"
-                      >
-                        {p.label}
-                      </SubtleButton>
-                    ))}
-                  </div>
-                </PanelSection>
-                  </div>
-                )}
-                {resolvedTab === "keyframes" && (
-                  <div>
-                {layer.kind !== "audio" && (
-                  <PanelSection
-                    title={`Keyframes (${kfs.length})`}
-                    defaultOpen
+                {resolvedPanel === "curve" && resolvedTab === "speed" && (
+                  <PanelGroup
+                    title="Kecepatan Klip"
                     headerRight={
-                      onToggleKeyframe ? (
-                        <button
-                          type="button"
-                          onClick={() => onToggleKeyframe(layer.id)}
-                          className={`inline-flex cursor-pointer items-center gap-1 rounded-[4px] border px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
-                            hasKfHere
-                              ? "border-[#fbbf24]/70 bg-[#fbbf24]/15 text-[#fbbf24]"
-                              : "border-[#202026] bg-[#18181c] text-[#d4d4d8] hover:border-[#383845]"
-                          }`}
-                        >
-                          <HugeiconsIcon
-                            icon={hasKfHere ? KeyframeRemoveIcon : KeyframeAddIcon}
-                            size={11}
-                            strokeWidth={1.8}
-                          />
-                          {hasKfHere ? "Hapus" : "Tambah"}
-                        </button>
-                      ) : undefined
+                      <SectionResetButton
+                        disabled={
+                          (layer.media_speed ?? layer.video_speed ?? 1) === 1
+                        }
+                        onClick={() => patchNode(layer.id, { speed: 1 })}
+                      />
                     }
                   >
-                    {activeKf && onSetKeyframeEasing ? (
-                      <div className="space-y-2">
-                        <div className="flex items-center justify-between text-[11px] text-[#8a8a93]">
-                          <span className="flex items-center gap-1">
-                            <HugeiconsIcon icon={EaseInOutIcon} size={12} strokeWidth={1.8} className="text-[#d4d4d8]" />
-                            Kurva Easing
-                          </span>
-                          <span className="mono text-[#fbbf24]">@{activeKf.time.toFixed(2)}s</span>
-                        </div>
-                        <div className="grid grid-cols-3 gap-1">
-                          {EASING_PRESETS.map((preset) => {
-                            const isCur = activeKf.easing === preset.id;
-                            return (
-                              <button
-                                key={preset.id}
-                                type="button"
-                                onClick={() => onSetKeyframeEasing(layer.id, activeKf.time, preset.id)}
-                                className={`flex cursor-pointer flex-col items-center gap-0.5 rounded-[5px] border p-1.5 text-[9.5px] transition-colors ${
-                                  isCur
-                                    ? "border-white/30 bg-[#25252d] text-[#fafafa]"
-                                    : "border-[#202026] bg-[#16161a] text-[#8a8a93] hover:border-[#383845] hover:text-[#fafafa]"
-                                }`}
-                              >
-                                <svg width="16" height="16" viewBox="0 0 16 16">
-                                  <path
-                                    d={preset.path}
-                                    fill="none"
-                                    stroke="currentColor"
-                                    strokeWidth="1.6"
-                                    strokeLinecap="round"
-                                    strokeLinejoin="round"
-                                  />
-                                </svg>
-                                <span className="truncate">{preset.label}</span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                        <CubicBezierEditor
-                          points={activeKf.points ?? [0.42, 0, 0.58, 1]}
-                          onCommit={([x1, y1, x2, y2]) =>
-                            onSetKeyframeEasing(
-                              layer.id,
-                              activeKf.time,
-                              `cubic_bezier(${x1},${y1},${x2},${y2})`
-                            )
-                          }
-                        />
-                      </div>
-                    ) : (
-                      <p className="text-[11px] text-[#8a8a93]">
-                        Tambah keyframe di playhead untuk mengatur animasi &amp; kurva easing.
-                      </p>
-                    )}
-                  </PanelSection>
-                )}
-
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* ==================== TAB: PROPERTI (METADATA + SCENE DOM SCRIPT) ==================== */}
-            {resolvedPanel === "properties" && (
-              <div>
-                {resolvedTab === "general" && (
-                  <div>
-                {/* 1. Identitas */}
-                <PanelSection title="Identitas" defaultOpen>
-                  <LabeledRow label="Nama Layer">
-                    <div className="w-[156px]">
-                      <Input
-                        value={layer.name}
-                        onChange={(e) => patchNode(layer.id, { name: e.target.value })}
+                    <div className="space-y-3 py-1">
+                      <SliderWithBadge
+                        label="Kecepatan"
+                        value={Number(
+                          (
+                            (layer.media_speed ?? layer.video_speed ?? 1) * 100
+                          ).toFixed(0),
+                        )}
+                        min={10}
+                        max={400}
+                        step={5}
+                        unit="%"
+                        onChange={(pct) =>
+                          patchNode(layer.id, {
+                            speed: Number((pct / 100).toFixed(2)),
+                          })
+                        }
                       />
-                    </div>
-                  </LabeledRow>
-                </PanelSection>
-
-                  </div>
-                )}
-                {resolvedTab === "inputs" && (
-                  <div>
-                {/* 3b. Kontrol Komposisi (Pre-Comp) */}
-                {layer.kind === "composition" && (
-                  <PanelSection title="Komposisi (Pre-Comp)" defaultOpen>
-                    {(layer.composition_input_defs ?? []).map((def) => {
-                      const kType = typeof def.kind === "string" ? def.kind : def.kind?.type ?? "text";
-                      const curVal =
-                        layer.composition_inputs && def.key in layer.composition_inputs
-                          ? layer.composition_inputs[def.key]
-                          : def.default_value;
-                      if (kType === "color") {
-                        return (
-                          <ColorPickerRow
-                            key={def.key}
-                            label={def.label || def.key}
-                            value={typeof curVal === "string" ? curVal : "#FFFFFF"}
-                            onChange={(hex) =>
-                              patchNode(layer.id, {
-                                composition_inputs: { [def.key]: hex },
-                              })
-                            }
-                          />
-                        );
-                      }
-                      if (kType === "boolean") {
-                        return (
-                          <SwitchRow
-                            key={def.key}
-                            label={def.label || def.key}
-                            checked={Boolean(curVal)}
+                      {layer.kind === "video" && (
+                        <InspectorRow label="Putar Terbalik">
+                          <RonaSwitch
+                            checked={Boolean(layer.video_reversed)}
                             onCheckedChange={(v) =>
-                              patchNode(layer.id, {
-                                composition_inputs: { [def.key]: v },
-                              })
+                              patchNode(layer.id, { reversed: v })
                             }
                           />
-                        );
-                      }
-                      if (kType === "number") {
-                        return (
-                          <CompactNumberRow
-                            key={def.key}
-                            label={def.label || def.key}
-                            value={typeof curVal === "number" ? curVal : 0}
-                            step={0.1}
-                            onChange={(v) =>
-                              patchNode(layer.id, {
-                                composition_inputs: { [def.key]: v },
-                              })
-                            }
-                          />
-                        );
-                      }
-                      return (
-                        <LabeledRow key={def.key} label={def.label || def.key}>
-                          <Input
-                            value={typeof curVal === "string" ? curVal : String(curVal ?? "")}
-                            onChange={(e) =>
-                              patchNode(layer.id, {
-                                composition_inputs: { [def.key]: e.target.value },
-                              })
-                            }
-                          />
-                        </LabeledRow>
-                      );
-                    })}
-
-                    <StackedSliderRow
-                      label="Kecepatan"
-                      value={Number((layer.composition_speed ?? 1).toFixed(2))}
-                      min={0.25}
-                      max={4}
-                      step={0.05}
-                      suffix="x"
-                      onChange={(v) => patchNode(layer.id, { composition_speed: v })}
-                    />
-
-                    <CompactNumberRow
-                      label="Titik Masuk"
-                      value={Number((layer.composition_in_point ?? 0).toFixed(2))}
-                      min={0}
-                      step={0.1}
-                      unit="dtk"
-                      onChange={(v) => patchNode(layer.id, { composition_in_point: v })}
-                    />
-
-                    <SwitchRow
-                      label="Loop Animasi"
-                      checked={Boolean(layer.composition_loop)}
-                      onCheckedChange={(v) => patchNode(layer.id, { composition_loop: v })}
-                    />
-                  </PanelSection>
+                        </InspectorRow>
+                      )}
+                    </div>
+                  </PanelGroup>
                 )}
 
-                  </div>
+                {resolvedPanel === "curve" && resolvedTab === "loop" && (
+                  <PanelGroup title="Pengulangan Animasi">
+                    <PanelEmptyState
+                      title="Looping Track Keyframe"
+                      subtitle="Track keyframe aktif akan mengikuti pengaturan pengulangan dari preset Loop atau keyframe timeline."
+                    />
+                  </PanelGroup>
                 )}
-                {resolvedTab === "script" && (
-                  <div>
-                <PanelSection
-                  title="Scene Script (DOM Tree)"
-                  defaultOpen
-                  headerRight={
-                    <HugeiconsIcon icon={CodeIcon} size={12} strokeWidth={1.8} className="text-[#d4d4d8]" />
-                  }
-                >
-                  <div className="flex flex-wrap gap-1">
-                    {DOM_SCRIPT_SNIPPETS.map((sn) => (
-                      <SubtleButton
-                        key={sn.label}
-                        onClick={() => {
-                          const current = layer.script ?? "";
-                          const nextVal = current.trim()
-                            ? `${current.trimEnd()}\n\n${sn.code}`
-                            : sn.code;
-                          patchNode(layer.id, { script: nextVal });
-                        }}
-                        className="h-5 px-1.5 text-[10px]"
-                      >
-                        + {sn.label}
-                      </SubtleButton>
-                    ))}
-                  </div>
-                  <CodeScriptEditor
-                    key={`script-${layer.id}`}
-                    value={layer.script ?? ""}
-                    layers={state?.layers ?? []}
-                    onCommit={(nextVal: string) => patchNode(layer.id, { script: nextVal })}
+
+                {/* ==================== PANEL: TRANSFORM ==================== */}
+                {/* ==================== PANEL: TRANSFORM ==================== */}
+                {resolvedPanel === "transform" && (
+                  <TransformPane
+                    mode={mode}
+                    activeTab={resolvedTab}
+                    layer={layer}
+                    state={state}
+                    absStart={absStart}
+                    onPatchNode={patchNode}
+                    onUpdateScene={onUpdateScene}
+                    onSetTiming={onSetTiming}
+                    onSeek={onSeek}
+                    onTogglePropKeyframe={onTogglePropKeyframe}
                   />
-                </PanelSection>
-                  </div>
                 )}
-                {resolvedTab === "meta" && (
-                  <div>
-                <PanelGroup title="Metadata Node">
-                  <div className="space-y-1 text-[11px]">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[#8a8a93]">ID</span>
-                      <span className="mono truncate text-[#fafafa]">{layer.id}</span>
-                    </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[#8a8a93]">Tipe</span>
-                      <span className="mono text-[#fafafa]">{layer.kind}</span>
-                    </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[#8a8a93]">Anak (Children)</span>
-                      <span className="mono text-[#fafafa]">{layer.child_count}</span>
-                    </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[#8a8a93]">Status</span>
-                      <span className="text-[#d4d4d8]">
-                        {layer.visible ? "Terlihat" : "Tersembunyi"} · {layer.locked ? "Terkunci" : "Bebas"}
-                      </span>
-                    </div>
-                  </div>
-                </PanelGroup>
 
+                {/* ==================== PANEL 6: EFFECTS ==================== */}
+                {resolvedPanel === "effects" && (
+                  <EffectsPane
+                    activeTab={resolvedTab}
+                    layer={layer}
+                    trLayer={trLayer}
+                    state={state}
+                    onPatchNode={patchNode}
+                    onAddNode={onAddNode}
+                    onAttachLayerEffect={onAttachLayerEffect}
+                    onRemoveNodeById={onRemoveNodeById}
+                    onApplyBoundaryTransition={onApplyBoundaryTransition}
+                    onCloseTransitionBoundary={onCloseTransitionBoundary}
+                    onOpenTransitionCurve={() => {
+                      setTransitionCurveOpen(true);
+                      setActivePanel("curve");
+                      setActiveTab("easing");
+                    }}
+                  />
+                )}
+
+                {/* ==================== PANEL: AUDIO ==================== */}
+                {resolvedPanel === "audio" && (
+                  <AudioPane
+                    activeTab={resolvedTab}
+                    layer={layer}
+                    state={state}
+                    onPatchNode={patchNode}
+                    onAttachLayerEffect={onAttachLayerEffect}
+                    onRemoveNodeById={onRemoveNodeById}
+                  />
+                )}
+
+                {/* ==================== PANEL: ANIMATION ==================== */}
+                {resolvedPanel === "animation" && (
+                  <AnimationPane
+                    activeTab={resolvedTab}
+                    layer={layer}
+                    state={state}
+                    absStart={absStart}
+                    localTime={localT}
+                    onPatchNode={patchNode}
+                    onApplyAnimationPreset={onApplyAnimationPreset}
+                    onToggleKeyframe={onToggleKeyframe}
+                    onSetKeyframeEasing={onSetKeyframeEasing}
+                    onSeek={onSeek}
+                  />
+                )}
+
+                {/* ==================== TAB: PROPERTI (METADATA + SCENE DOM SCRIPT) ==================== */}
+                {resolvedPanel === "properties" && (
+                  <div>
+                    {resolvedTab === "general" && (
+                      <div>
+                        {/* 1. Identitas */}
+                        <PanelSection title="Identitas" defaultOpen>
+                          <LabeledRow label="Nama Layer">
+                            <div className="w-[156px]">
+                              <Input
+                                value={layer.name}
+                                onChange={(e) =>
+                                  patchNode(layer.id, { name: e.target.value })
+                                }
+                              />
+                            </div>
+                          </LabeledRow>
+                        </PanelSection>
+                      </div>
+                    )}
+                    {resolvedTab === "inputs" && (
+                      <div>
+                        {/* 3b. Kontrol Komposisi (Pre-Comp) */}
+                        {layer.kind === "composition" && (
+                          <PanelSection
+                            title="Komposisi (Pre-Comp)"
+                            defaultOpen
+                          >
+                            {(layer.composition_input_defs ?? []).map((def) => {
+                              const kType =
+                                typeof def.kind === "string"
+                                  ? def.kind
+                                  : (def.kind?.type ?? "text");
+                              const curVal =
+                                layer.composition_inputs &&
+                                def.key in layer.composition_inputs
+                                  ? layer.composition_inputs[def.key]
+                                  : def.default_value;
+                              if (kType === "color") {
+                                return (
+                                  <ColorPickerRow
+                                    key={def.key}
+                                    label={def.label || def.key}
+                                    value={
+                                      typeof curVal === "string"
+                                        ? curVal
+                                        : "#FFFFFF"
+                                    }
+                                    onChange={(hex) =>
+                                      patchNode(layer.id, {
+                                        composition_inputs: { [def.key]: hex },
+                                      })
+                                    }
+                                  />
+                                );
+                              }
+                              if (kType === "boolean") {
+                                return (
+                                  <SwitchRow
+                                    key={def.key}
+                                    label={def.label || def.key}
+                                    checked={Boolean(curVal)}
+                                    onCheckedChange={(v) =>
+                                      patchNode(layer.id, {
+                                        composition_inputs: { [def.key]: v },
+                                      })
+                                    }
+                                  />
+                                );
+                              }
+                              if (kType === "number") {
+                                return (
+                                  <CompactNumberRow
+                                    key={def.key}
+                                    label={def.label || def.key}
+                                    value={
+                                      typeof curVal === "number" ? curVal : 0
+                                    }
+                                    step={0.1}
+                                    onChange={(v) =>
+                                      patchNode(layer.id, {
+                                        composition_inputs: { [def.key]: v },
+                                      })
+                                    }
+                                  />
+                                );
+                              }
+                              return (
+                                <LabeledRow
+                                  key={def.key}
+                                  label={def.label || def.key}
+                                >
+                                  <Input
+                                    value={
+                                      typeof curVal === "string"
+                                        ? curVal
+                                        : String(curVal ?? "")
+                                    }
+                                    onChange={(e) =>
+                                      patchNode(layer.id, {
+                                        composition_inputs: {
+                                          [def.key]: e.target.value,
+                                        },
+                                      })
+                                    }
+                                  />
+                                </LabeledRow>
+                              );
+                            })}
+
+                            <StackedSliderRow
+                              label="Kecepatan"
+                              value={Number(
+                                (layer.composition_speed ?? 1).toFixed(2),
+                              )}
+                              min={0.25}
+                              max={4}
+                              step={0.05}
+                              suffix="x"
+                              onChange={(v) =>
+                                patchNode(layer.id, { composition_speed: v })
+                              }
+                            />
+
+                            <CompactNumberRow
+                              label="Titik Masuk"
+                              value={Number(
+                                (layer.composition_in_point ?? 0).toFixed(2),
+                              )}
+                              min={0}
+                              step={0.1}
+                              unit="dtk"
+                              onChange={(v) =>
+                                patchNode(layer.id, { composition_in_point: v })
+                              }
+                            />
+
+                            <SwitchRow
+                              label="Loop Animasi"
+                              checked={Boolean(layer.composition_loop)}
+                              onCheckedChange={(v) =>
+                                patchNode(layer.id, { composition_loop: v })
+                              }
+                            />
+                          </PanelSection>
+                        )}
+                      </div>
+                    )}
+                    {resolvedTab === "script" && (
+                      <div>
+                        <PanelSection
+                          title="Scene Script (DOM Tree)"
+                          defaultOpen
+                          headerRight={
+                            <HugeiconsIcon
+                              icon={CodeIcon}
+                              size={12}
+                              strokeWidth={1.8}
+                              className="text-[#d4d4d8]"
+                            />
+                          }
+                        >
+                          <div className="flex flex-wrap gap-1">
+                            {DOM_SCRIPT_SNIPPETS.map((sn) => (
+                              <SubtleButton
+                                key={sn.label}
+                                onClick={() => {
+                                  const current = layer.script ?? "";
+                                  const nextVal = current.trim()
+                                    ? `${current.trimEnd()}\n\n${sn.code}`
+                                    : sn.code;
+                                  patchNode(layer.id, { script: nextVal });
+                                }}
+                                className="h-5 px-1.5 text-[10px]"
+                              >
+                                + {sn.label}
+                              </SubtleButton>
+                            ))}
+                          </div>
+                          <CodeScriptEditor
+                            key={`script-${layer.id}`}
+                            value={layer.script ?? ""}
+                            layers={state?.layers ?? []}
+                            onCommit={(nextVal: string) =>
+                              patchNode(layer.id, { script: nextVal })
+                            }
+                          />
+                        </PanelSection>
+                      </div>
+                    )}
+                    {resolvedTab === "meta" && (
+                      <div>
+                        <PanelGroup title="Metadata Node">
+                          <div className="space-y-1 text-[11px]">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[#8a8a93]">ID</span>
+                              <span className="mono truncate text-[#fafafa]">
+                                {layer.id}
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[#8a8a93]">Tipe</span>
+                              <span className="mono text-[#fafafa]">
+                                {layer.kind}
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[#8a8a93]">
+                                Anak (Children)
+                              </span>
+                              <span className="mono text-[#fafafa]">
+                                {layer.child_count}
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[#8a8a93]">Status</span>
+                              <span className="text-[#d4d4d8]">
+                                {layer.visible ? "Terlihat" : "Tersembunyi"} ·{" "}
+                                {layer.locked ? "Terkunci" : "Bebas"}
+                              </span>
+                            </div>
+                          </div>
+                        </PanelGroup>
+                      </div>
+                    )}
                   </div>
                 )}
-              </div>
-            )}
-          </PanelContent>
-        </div>
-      )}
+              </PanelContent>
+            </div>
+          )}
         </Panel>
       )}
       <InspectorRail

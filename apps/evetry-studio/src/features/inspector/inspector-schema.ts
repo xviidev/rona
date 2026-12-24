@@ -50,6 +50,7 @@ export const INSPECTOR_PANELS: InspectorPanelDef[] = [
     tabs: [
       { id: "geometry", label: "Geometry" },
       { id: "layout", label: "Layout" },
+      { id: "warp", label: "Warp" },
       { id: "timing", label: "Timing" },
     ],
   },
@@ -89,13 +90,12 @@ export const INSPECTOR_PANELS: InspectorPanelDef[] = [
   },
   {
     id: "mask_warp",
-    label: "Mask & Warp",
+    label: "Mask & Crop",
     shortLabel: "Mask",
-    title: "Mask & Warp",
+    title: "Mask & Crop",
     tabs: [
       { id: "crop", label: "Crop" },
       { id: "mask", label: "Mask" },
-      { id: "warp", label: "Warp" },
     ],
   },
   {
@@ -247,7 +247,7 @@ export function getPanelAvailability(
     case "mask_warp":
       return c.isVisual
         ? { enabled: true }
-        : { enabled: false, reason: "Mask & Warp only applies to visual layers." };
+        : { enabled: false, reason: "Mask & Crop only applies to visual layers." };
     case "effects":
       return c.isVisual || c.isEffect || c.isTransition
         ? { enabled: true }
@@ -311,6 +311,11 @@ export function getTabAvailability(
         return c.isGroup || c.isComposition || (layer?.child_count ?? 0) > 0
           ? { enabled: true }
           : { enabled: false, reason: "Auto Layout is active for Group / Container layers." };
+      }
+      if (tabId === "warp") {
+        return c.isVisual
+          ? { enabled: true }
+          : { enabled: false, reason: "Warp only applies to visual layers." };
       }
       if (tabId === "timing") {
         if (ctx.mode === "forma" && !c.isImage && !c.isVideo && !c.isAudio && !c.isComposition) {

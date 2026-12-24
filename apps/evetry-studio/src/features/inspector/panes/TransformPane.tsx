@@ -51,6 +51,18 @@ const CANVAS_RATIO_PRESETS = [
 const FPS_PRESETS = [24, 30, 60];
 const SPEED_PRESETS = [0.5, 1, 1.5, 2];
 
+const WARP_PRESETS = [
+  { id: "none", label: "None" },
+  { id: "arc", label: "Arc" },
+  { id: "arch", label: "Arch" },
+  { id: "bulge", label: "Bulge" },
+  { id: "flag", label: "Flag" },
+  { id: "wave", label: "Wave" },
+  { id: "rise", label: "Rise" },
+  { id: "fish", label: "Fish" },
+  { id: "inflate", label: "Inflate" },
+] as const;
+
 function TransformNumberRow({
   label,
   hideLabel = false,
@@ -192,6 +204,10 @@ export function TransformPane({
 }: TransformPaneProps) {
   const [lockAspect, setLockAspect] = useState(false);
   const [lockScale, setLockScale] = useState(true);
+  const [warpPreset, setWarpPreset] = useState<string>("none");
+  const [warpBend, setWarpBend] = useState(0.5);
+  const [warpH, setWarpH] = useState(0.0);
+  const [warpV, setWarpV] = useState(0.0);
 
   // ==================== CANVAS MODE ====================
   if (!layer) {
@@ -1009,6 +1025,137 @@ export function TransformPane({
             )}
           </PanelGroup>
         )}
+      </div>
+    );
+  }
+
+  // ==================== TAB 4: WARP ====================
+  if (activeTab === "warp") {
+    const hasWarp = Boolean(layer.has_warp);
+    const warpIntensity = layer.warp_intensity ?? 1.0;
+
+    const patchWarp = (next: {
+      preset?: string;
+      bend?: number;
+      h?: number;
+      v?: number;
+      intensity?: number;
+    }) => {
+      const p = next.preset ?? warpPreset;
+      const b = next.bend ?? warpBend;
+      const h = next.h ?? warpH;
+      const v = next.v ?? warpV;
+      const intensity = next.intensity ?? warpIntensity;
+      if (p === "none") {
+        onPatchNode(layer.id, { warp_preset: "none" });
+      } else {
+        onPatchNode(layer.id, {
+          warp_preset: p,
+          warp_bend: b,
+          warp_h_distort: h,
+          warp_v_distort: v,
+          warp_intensity: intensity,
+        });
+      }
+    };
+
+    return (
+      <div className="space-y-3">
+        <PanelSection
+          title="Mesh Warp"
+          defaultOpen
+          headerRight={
+            <SectionResetButton
+              disabled={!hasWarp}
+              onClick={() => {
+                setWarpPreset("none");
+                onPatchNode(layer.id, { warp_preset: "none" });
+              }}
+            />
+          }
+        >
+          <div className="grid grid-cols-3 gap-1">
+            {WARP_PRESETS.map((wp) => {
+              const isCur =
+                wp.id === "none" ? !hasWarp : warpPreset === wp.id && hasWarp;
+              return (
+                <PillToggle
+                  key={wp.id}
+                  active={isCur}
+                  onClick={() => {
+                    setWarpPreset(wp.id);
+                    patchWarp({ preset: wp.id });
+                  }}
+                  className="h-6 justify-center text-[10px]"
+                >
+                  {wp.label}
+                </PillToggle>
+              );
+            })}
+          </div>
+
+          {hasWarp && (
+            <div className="space-y-2 pt-1">
+              <SliderWithBadge
+                label="Bend"
+                value={Math.round(warpBend * 100)}
+                min={-100}
+                max={100}
+                step={5}
+                unit="%"
+                onChange={(pct) => {
+                  const b = pct / 100;
+                  setWarpBend(b);
+                  if (warpPreset !== "none") {
+                    patchWarp({ bend: b });
+                  }
+                }}
+              />
+              <SliderWithBadge
+                label="Horizontal"
+                value={Math.round(warpH * 100)}
+                min={-100}
+                max={100}
+                step={5}
+                unit="%"
+                onChange={(pct) => {
+                  const h = pct / 100;
+                  setWarpH(h);
+                  if (warpPreset !== "none") {
+                    patchWarp({ h });
+                  }
+                }}
+              />
+              <SliderWithBadge
+                label="Vertical"
+                value={Math.round(warpV * 100)}
+                min={-100}
+                max={100}
+                step={5}
+                unit="%"
+                onChange={(pct) => {
+                  const v = pct / 100;
+                  setWarpV(v);
+                  if (warpPreset !== "none") {
+                    patchWarp({ v });
+                  }
+                }}
+              />
+              <TransformNumberRow
+                label="Intensity"
+                value={Math.round(warpIntensity * 100)}
+                min={0}
+                max={150}
+                step={5}
+                unit="%"
+                onChange={(pct) =>
+                  onPatchNode(layer.id, { warp_intensity: pct / 100 })
+                }
+                {...propKfProps("style.warp.intensity", warpIntensity)}
+              />
+            </div>
+          )}
+        </PanelSection>
       </div>
     );
   }

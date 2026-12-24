@@ -1,22 +1,9 @@
-import { useState } from "react";
 import { Button, PillToggle } from "@/components/ui/button";
 import { SectionResetButton, SliderWithBadge } from "@/components/ui/inspector-controls";
 import { PanelSection } from "@/components/ui/panel";
 import { RonaSelect, SelectRow } from "@/components/ui/select";
 import { SwitchRow } from "@/components/ui/switch";
 import type { CropEdges, LayerSummary, StudioState } from "@/lib/rona-types";
-
-const WARP_PRESETS = [
-  { id: "none", label: "None" },
-  { id: "arc", label: "Arc" },
-  { id: "arch", label: "Arch" },
-  { id: "bulge", label: "Bulge" },
-  { id: "flag", label: "Flag" },
-  { id: "wave", label: "Wave" },
-  { id: "rise", label: "Rise" },
-  { id: "fish", label: "Fish" },
-  { id: "inflate", label: "Inflate" },
-] as const;
 
 const CROP_ASPECT_PRESETS = [
   { id: "full", label: "Full", ratio: null },
@@ -82,11 +69,6 @@ export function MaskWarpPane({
   onEnterCropEdit,
   onApplyCropEdit,
 }: MaskWarpPaneProps) {
-  const [warpPreset, setWarpPreset] = useState<string>("none");
-  const [warpBend, setWarpBend] = useState(0.5);
-  const [warpH, setWarpH] = useState(0.0);
-  const [warpV, setWarpV] = useState(0.0);
-
   if (activeTab === "crop") {
     const crop: CropEdges = layer.crop ?? { top: 0, right: 0, bottom: 0, left: 0 };
     const isDefault =
@@ -290,134 +272,6 @@ export function MaskWarpPane({
                   onPatchNode(layer.id, {
                     mask: { ...layer.mask, keep_mask_visible: v },
                   })
-                }
-              />
-            </div>
-          )}
-        </PanelSection>
-      </div>
-    );
-  }
-
-  if (activeTab === "warp") {
-    const hasWarp = Boolean(layer.has_warp);
-
-    const patchWarp = (next: {
-      preset?: string;
-      bend?: number;
-      h?: number;
-      v?: number;
-      intensity?: number;
-    }) => {
-      const p = next.preset ?? warpPreset;
-      const b = next.bend ?? warpBend;
-      const h = next.h ?? warpH;
-      const v = next.v ?? warpV;
-      const intensity = next.intensity ?? (layer.warp_intensity ?? 1.0);
-      if (p === "none") {
-        onPatchNode(layer.id, { warp_preset: "none" });
-      } else {
-        onPatchNode(layer.id, {
-          warp_preset: p,
-          warp_bend: b,
-          warp_h_distort: h,
-          warp_v_distort: v,
-          warp_intensity: intensity,
-        });
-      }
-    };
-
-    return (
-      <div className="space-y-3">
-        <PanelSection
-          title="Mesh Warp"
-          defaultOpen
-          headerRight={
-            <SectionResetButton
-              disabled={!hasWarp}
-              onClick={() => {
-                setWarpPreset("none");
-                onPatchNode(layer.id, { warp_preset: "none" });
-              }}
-            />
-          }
-        >
-          <div className="grid grid-cols-3 gap-1">
-            {WARP_PRESETS.map((wp) => {
-              const isCur =
-                wp.id === "none" ? !hasWarp : warpPreset === wp.id && hasWarp;
-              return (
-                <PillToggle
-                  key={wp.id}
-                  active={isCur}
-                  onClick={() => {
-                    setWarpPreset(wp.id);
-                    patchWarp({ preset: wp.id });
-                  }}
-                  className="h-6 justify-center text-[10px]"
-                >
-                  {wp.label}
-                </PillToggle>
-              );
-            })}
-          </div>
-
-          {hasWarp && (
-            <div className="space-y-2 pt-1">
-              <SliderWithBadge
-                label="Bend"
-                value={Math.round(warpBend * 100)}
-                min={-100}
-                max={100}
-                step={5}
-                unit="%"
-                onChange={(pct) => {
-                  const b = pct / 100;
-                  setWarpBend(b);
-                  if (warpPreset !== "none") {
-                    patchWarp({ bend: b });
-                  }
-                }}
-              />
-              <SliderWithBadge
-                label="Horizontal"
-                value={Math.round(warpH * 100)}
-                min={-100}
-                max={100}
-                step={5}
-                unit="%"
-                onChange={(pct) => {
-                  const h = pct / 100;
-                  setWarpH(h);
-                  if (warpPreset !== "none") {
-                    patchWarp({ h });
-                  }
-                }}
-              />
-              <SliderWithBadge
-                label="Vertical"
-                value={Math.round(warpV * 100)}
-                min={-100}
-                max={100}
-                step={5}
-                unit="%"
-                onChange={(pct) => {
-                  const v = pct / 100;
-                  setWarpV(v);
-                  if (warpPreset !== "none") {
-                    patchWarp({ v });
-                  }
-                }}
-              />
-              <SliderWithBadge
-                label="Intensity"
-                value={Math.round((layer.warp_intensity ?? 1) * 100)}
-                min={0}
-                max={150}
-                step={5}
-                unit="%"
-                onChange={(pct) =>
-                  onPatchNode(layer.id, { warp_intensity: pct / 100 })
                 }
               />
             </div>
