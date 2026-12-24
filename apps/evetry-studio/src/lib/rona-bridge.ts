@@ -635,6 +635,10 @@ export const ronaBridge = {
     isDesktopTauri()
       ? invoke<string[]>("list_system_fonts")
       : webStudioRuntime.invokeStudioCommand<string[]>("list_system_fonts", undefined, () => ["Inter", "Outfit", "Space Grotesk", "JetBrains Mono", "Georgia"]),
+  listFontWeights: (family: string) =>
+    isDesktopTauri()
+      ? invoke<number[]>("list_font_weights", { family })
+      : webStudioRuntime.invokeStudioCommand<number[]>("list_font_weights", { family }, () => [300, 400, 500, 600, 700, 800, 900]),
   registerFontBytes: (bytes: number[]) =>
     isDesktopTauri()
       ? invoke<void>("register_font_bytes", { bytes })

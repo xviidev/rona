@@ -205,6 +205,10 @@ pub(super) fn resolve_text_doc(
             let mut offset = Vec2::ZERO;
             let mut rotation = 0.0_f32;
             let mut opacity = 1.0_f32;
+            let mut font_family = sp
+                .font_family
+                .clone()
+                .unwrap_or_else(|| doc.font_family.clone());
             let mut font_weight = sp.font_weight.unwrap_or(doc.font_weight);
             let mut italic = sp.italic || doc.italic;
             let mut underline = sp.underline;
@@ -239,6 +243,11 @@ pub(super) fn resolve_text_doc(
                     if let Some(op) = act.opacity {
                         opacity = op.clamp(0.0, 1.0);
                     }
+                    if let Some(ref ff) = act.font_family {
+                        if !ff.trim().is_empty() {
+                            font_family = ff.clone();
+                        }
+                    }
                     if let Some(fw) = act.font_weight {
                         font_weight = fw;
                     }
@@ -269,10 +278,7 @@ pub(super) fn resolve_text_doc(
             ResolvedTextSpan {
                 text: transformed,
                 fill,
-                font_family: sp
-                    .font_family
-                    .clone()
-                    .unwrap_or_else(|| doc.font_family.clone()),
+                font_family,
                 font_size: sp.font_size.unwrap_or(font_size),
                 font_weight,
                 italic,

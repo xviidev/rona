@@ -61,8 +61,9 @@ export const INSPECTOR_PANELS: InspectorPanelDef[] = [
     title: "Text",
     tabs: [
       { id: "typography", label: "Typography" },
+      { id: "style", label: "Style" },
       { id: "background", label: "Background" },
-      { id: "karaoke", label: "Karaoke" },
+      { id: "subtitle", label: "Subtitle" },
     ],
   },
   {

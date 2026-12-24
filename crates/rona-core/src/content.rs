@@ -135,6 +135,8 @@ pub struct SpanActiveStyle {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opacity: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_weight: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub italic: Option<bool>,

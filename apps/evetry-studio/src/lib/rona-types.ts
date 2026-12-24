@@ -429,7 +429,27 @@ export interface TextSpanSummary {
   start_sec?: number | null;
   end_sec?: number | null;
   active_fill_hex?: string | null;
+  active_font_family?: string | null;
+  active_font_weight?: number | null;
+  active_italic?: boolean | null;
+  active_underline?: boolean | null;
+  active_strikethrough?: boolean | null;
   active_scale?: number | null;
+  active_offset_x?: number | null;
+  active_offset_y?: number | null;
+  active_rotation?: number | null;
+  active_stroke_hex?: string | null;
+  active_stroke_width?: number | null;
+  active_shadow_enabled?: boolean | null;
+  active_shadow_hex?: string | null;
+  active_shadow_blur?: number | null;
+  active_shadow_offset_x?: number | null;
+  active_shadow_offset_y?: number | null;
+  active_bg_enabled?: boolean | null;
+  active_bg_hex?: string | null;
+  active_bg_radius?: number | null;
+  active_bg_padding_x?: number | null;
+  active_bg_padding_y?: number | null;
 }
 
 export interface KeyframeSummary {

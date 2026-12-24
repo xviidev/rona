@@ -978,6 +978,13 @@ fn list_system_fonts(state: State<'_, AppState>) -> Result<Vec<String>, String> 
 }
 
 #[tauri::command]
+fn list_font_weights(family: String, state: State<'_, AppState>) -> Result<Vec<u16>, String> {
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
+    Ok(ctrl.session.available_font_weights(&family))
+}
+
+#[tauri::command]
 fn register_font_bytes(bytes: Vec<u8>, state: State<'_, AppState>) -> Result<(), String> {
     if bytes.is_empty() {
         return Err("Data font kosong".to_string());
@@ -1118,6 +1125,7 @@ pub fn run() {
             run_ai_command,
             reset_demo_scene,
             list_system_fonts,
+            list_font_weights,
             register_font_bytes,
             get_script_catalog,
             validate_script,

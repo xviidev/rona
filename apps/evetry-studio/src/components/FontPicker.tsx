@@ -1,4 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { HugeiconsIcon } from "@hugeicons/react";
+import { ArrowDown01Icon, FolderOpenIcon } from "@hugeicons/core-free-icons";
+import { Button, IconButton } from "@/components/ui/button";
+import { Tooltip } from "@/components/ui/tooltip";
 import {
   fetchFontsourceCatalog,
   importLocalFontFile,
@@ -10,9 +14,9 @@ import { ronaBridge } from "@/lib/rona-bridge";
 
 const FALLBACK_LOCAL_FONTS = [
   "Inter",
-  "sans-serif",
-  "serif",
-  "monospace",
+  "Outfit",
+  "Space Grotesk",
+  "JetBrains Mono",
   "Arial",
   "Segoe UI",
   "Georgia",
@@ -27,12 +31,19 @@ interface FontPickerProps {
   value: string;
   weight?: number;
   italic?: boolean;
-  onChange: (family: string) => void;
+  placeholder?: string;
+  onChange: (family: string, availableWeights?: number[]) => void;
 }
 
-export function FontPicker({ value, weight = 400, italic = false, onChange }: FontPickerProps) {
+export function FontPicker({
+  value,
+  weight = 400,
+  italic = false,
+  placeholder = "Select font",
+  onChange,
+}: FontPickerProps) {
   const [open, setOpen] = useState(false);
-  const [tab, setTab] = useState<"local" | "fontsource">("local");
+  const [tab, setTab] = useState<"local" | "online">("local");
   const [query, setQuery] = useState("");
   const [systemFonts, setSystemFonts] = useState<string[]>(FALLBACK_LOCAL_FONTS);
   const [catalog, setCatalog] = useState<FontsourceCatalogItem[]>([]);
@@ -43,7 +54,6 @@ export function FontPicker({ value, weight = 400, italic = false, onChange }: Fo
   const rootRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Tutup popover saat klik di luar
   useEffect(() => {
     if (!open) return;
     const onDown = (e: MouseEvent) => {
@@ -55,7 +65,6 @@ export function FontPicker({ value, weight = 400, italic = false, onChange }: Fo
     return () => window.removeEventListener("mousedown", onDown);
   }, [open]);
 
-  // Ambil daftar font sistem OS saat pertama kali dibuka
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
@@ -66,17 +75,14 @@ export function FontPicker({ value, weight = 400, italic = false, onChange }: Fo
           setSystemFonts(list);
         }
       })
-      .catch(() => {
-        // fallback ke FALLBACK_LOCAL_FONTS (mis. di Web/WASM)
-      });
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
   }, [open]);
 
-  // Muat katalog Fontsource saat tab Fontsource dibuka
   useEffect(() => {
-    if (!open || tab !== "fontsource") return;
+    if (!open || tab !== "online") return;
     let cancelled = false;
     setErrorMsg(null);
     void listCachedFontsourceKeys().then((set) => {
@@ -89,7 +95,9 @@ export function FontPicker({ value, weight = 400, italic = false, onChange }: Fo
         if (!cancelled) setCatalog(items);
       })
       .catch((err) => {
-        if (!cancelled) setErrorMsg(err instanceof Error ? err.message : "Gagal memuat katalog Fontsource");
+        if (!cancelled) {
+          setErrorMsg(err instanceof Error ? err.message : "Failed to load online font catalog");
+        }
       })
       .finally(() => {
         if (!cancelled) setLoadingCatalog(false);
@@ -105,7 +113,7 @@ export function FontPicker({ value, weight = 400, italic = false, onChange }: Fo
     return list.slice(0, 120);
   }, [systemFonts, query]);
 
-  const filteredFontsource = useMemo(() => {
+  const filteredOnline = useMemo(() => {
     const q = query.trim().toLowerCase();
     const list = q
       ? catalog.filter(
@@ -115,16 +123,16 @@ export function FontPicker({ value, weight = 400, italic = false, onChange }: Fo
     return list.slice(0, 100);
   }, [catalog, query]);
 
-  const handleSelectFontsource = async (item: FontsourceCatalogItem) => {
+  const handleSelectOnline = async (item: FontsourceCatalogItem) => {
     setErrorMsg(null);
     setLoadingFontId(item.id);
     try {
       await loadFontsourceFont(item, weight, italic);
       setCachedIds((prev) => new Set(prev).add(item.id));
-      onChange(item.family);
+      onChange(item.family, item.weights);
       setOpen(false);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Gagal mengunduh font");
+      setErrorMsg(err instanceof Error ? err.message : "Failed to download font");
     } finally {
       setLoadingFontId(null);
     }
@@ -142,32 +150,30 @@ export function FontPicker({ value, weight = 400, italic = false, onChange }: Fo
       onChange(fam);
       setOpen(false);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Gagal memuat file font");
+      setErrorMsg(err instanceof Error ? err.message : "Failed to import font file");
     } finally {
       setLoadingFontId(null);
     }
   };
 
   return (
-    <div ref={rootRef} className="relative">
-      <button
-        type="button"
+    <div ref={rootRef} className="relative w-full">
+      <Button
+        variant="secondary"
+        size="sm"
         onClick={() => setOpen((v) => !v)}
-        className="flex h-7 w-full cursor-pointer items-center justify-between rounded-md border border-zinc-800 bg-zinc-900 px-2 text-left text-xs text-zinc-100 transition-colors hover:border-zinc-700 hover:bg-zinc-800/80"
+        className="flex h-7 w-full items-center justify-between rounded-[6px] border border-[#23232a] bg-[#141418] px-2.5 text-left text-[12px] font-normal text-[#fafafa] hover:border-[#32323b] hover:bg-[#1a1a20]"
       >
         <span className="truncate" style={{ fontFamily: value || "sans-serif" }}>
-          {value || "Inter"}
+          {value || placeholder}
         </span>
-        <svg
-          className={`h-3.5 w-3.5 shrink-0 text-zinc-400 transition-transform ${open ? "rotate-180" : ""}`}
-          viewBox="0 0 16 16"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth={1.6}
-        >
-          <path d="M4 6l4 4 4-4" strokeLinecap="round" strokeLinejoin="round" />
-        </svg>
-      </button>
+        <HugeiconsIcon
+          icon={ArrowDown01Icon}
+          size={12}
+          strokeWidth={1.8}
+          className={`shrink-0 text-[#8a8a93] transition-transform ${open ? "rotate-180" : ""}`}
+        />
+      </Button>
 
       <input
         ref={fileInputRef}
@@ -178,42 +184,46 @@ export function FontPicker({ value, weight = 400, italic = false, onChange }: Fo
       />
 
       {open && (
-        <div className="absolute left-0 right-0 top-8 z-50 rounded-lg border border-zinc-800 bg-zinc-950 p-2 shadow-xl">
-          {/* Tabs + Import TTF/OTF */}
+        <div className="absolute left-0 right-0 top-8 z-50 rounded-[8px] border border-[#27272f] bg-[#111115] p-2 shadow-xl">
+          {/* Tabs: Local & Online + Import TTF/OTF Icon */}
           <div className="mb-2 flex items-center gap-1">
-            <div className="grid flex-1 grid-cols-2 rounded-md border border-zinc-800 bg-zinc-900/70 p-0.5">
-              <button
-                type="button"
+            <div className="grid flex-1 grid-cols-2 rounded-[6px] border border-[#23232a] bg-[#16161c] p-0.5">
+              <Button
+                variant="ghost"
+                size="sm"
                 onClick={() => setTab("local")}
-                className={`cursor-pointer rounded py-1 text-[11px] font-medium transition-colors ${
+                className={`h-6 w-full justify-center rounded-[4px] px-1.5 text-[11px] font-medium ${
                   tab === "local"
-                    ? "bg-zinc-800 text-zinc-50"
-                    : "text-zinc-400 hover:text-zinc-200"
+                    ? "bg-[#26262f] text-[#fafafa]"
+                    : "text-[#8a8a93] hover:text-[#e4e4e7]"
                 }`}
               >
-                Lokal ({systemFonts.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setTab("fontsource")}
-                className={`cursor-pointer rounded py-1 text-[11px] font-medium transition-colors ${
-                  tab === "fontsource"
-                    ? "bg-zinc-800 text-zinc-50"
-                    : "text-zinc-400 hover:text-zinc-200"
+                Local ({systemFonts.length})
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setTab("online")}
+                className={`h-6 w-full justify-center rounded-[4px] px-1.5 text-[11px] font-medium ${
+                  tab === "online"
+                    ? "bg-[#26262f] text-[#fafafa]"
+                    : "text-[#8a8a93] hover:text-[#e4e4e7]"
                 }`}
               >
-                Fontsource
-              </button>
+                Online
+              </Button>
             </div>
-            <button
-              type="button"
-              title="Impor file .ttf atau .otf lokal"
-              onClick={() => fileInputRef.current?.click()}
-              disabled={loadingFontId === "__file__"}
-              className="h-7 shrink-0 cursor-pointer rounded-md border border-zinc-800 bg-zinc-900 px-2 text-[10px] text-zinc-300 transition-colors hover:border-zinc-700 hover:bg-zinc-800 hover:text-zinc-50"
-            >
-              + TTF
-            </button>
+            <Tooltip label="Import .ttf / .otf font">
+              <IconButton
+                size="sm"
+                disabled={loadingFontId === "__file__"}
+                onClick={() => fileInputRef.current?.click()}
+                aria-label="Import .ttf / .otf font"
+                className="h-7 w-7 shrink-0 border border-[#23232a] bg-[#16161c]"
+              >
+                <HugeiconsIcon icon={FolderOpenIcon} size={13} strokeWidth={1.8} />
+              </IconButton>
+            </Tooltip>
           </div>
 
           {/* Search box */}
@@ -221,13 +231,13 @@ export function FontPicker({ value, weight = 400, italic = false, onChange }: Fo
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder={tab === "local" ? "Cari font lokal..." : "Cari 1.500+ Fontsource..."}
+            placeholder={tab === "local" ? "Search local fonts..." : "Search online fonts..."}
             autoFocus
-            className="mb-2 h-7 w-full rounded-md border border-zinc-800 bg-zinc-900 px-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-zinc-600 focus:outline-none"
+            className="mb-2 h-7 w-full rounded-[6px] border border-[#23232a] bg-[#16161c] px-2 text-[11.5px] text-[#fafafa] placeholder:text-[#63636e] focus:border-white/30 focus:outline-none"
           />
 
           {errorMsg && (
-            <div className="mb-1.5 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-[10px] text-zinc-300">
+            <div className="mb-1.5 rounded border border-red-500/30 bg-red-950/30 px-2 py-1 text-[10.5px] text-red-300">
               {errorMsg}
             </div>
           )}
@@ -236,58 +246,60 @@ export function FontPicker({ value, weight = 400, italic = false, onChange }: Fo
           <div className="max-h-56 overflow-y-auto pr-0.5">
             {tab === "local" ? (
               filteredLocal.length === 0 ? (
-                <p className="py-4 text-center text-[11px] text-zinc-500">Font tidak ditemukan</p>
+                <p className="py-4 text-center text-[11px] text-[#71717a]">No fonts found</p>
               ) : (
                 filteredLocal.map((fam) => {
                   const active = fam.toLowerCase() === (value || "").toLowerCase();
                   return (
-                    <button
+                    <Button
                       key={fam}
-                      type="button"
+                      variant="ghost"
+                      size="sm"
                       onClick={() => {
                         onChange(fam);
                         setOpen(false);
                       }}
-                      className={`flex w-full cursor-pointer items-center justify-between rounded px-2 py-1.5 text-left text-xs transition-colors ${
+                      className={`flex h-7 w-full items-center justify-between rounded-[5px] px-2 text-left text-[12px] font-normal ${
                         active
-                          ? "bg-zinc-800 text-zinc-50"
-                          : "text-zinc-300 hover:bg-zinc-900 hover:text-zinc-100"
+                          ? "bg-[#26262f] text-[#fafafa]"
+                          : "text-[#d4d4d8] hover:bg-[#1a1a22] hover:text-[#fafafa]"
                       }`}
                     >
                       <span className="truncate" style={{ fontFamily: fam }}>
                         {fam}
                       </span>
-                      {active && <span className="text-[10px] text-zinc-400">Aktif</span>}
-                    </button>
+                      {active && <span className="text-[10px] text-[#8a8a93]">Active</span>}
+                    </Button>
                   );
                 })
               )
             ) : loadingCatalog ? (
-              <p className="py-4 text-center text-[11px] text-zinc-400">Memuat katalog Fontsource...</p>
-            ) : filteredFontsource.length === 0 ? (
-              <p className="py-4 text-center text-[11px] text-zinc-500">Font tidak ditemukan</p>
+              <p className="py-4 text-center text-[11px] text-[#71717a]">Loading online fonts...</p>
+            ) : filteredOnline.length === 0 ? (
+              <p className="py-4 text-center text-[11px] text-[#71717a]">No fonts found</p>
             ) : (
-              filteredFontsource.map((item) => {
+              filteredOnline.map((item) => {
                 const active = item.family.toLowerCase() === (value || "").toLowerCase();
-                const isDownloading = loadingFontId === item.id;
+                const isLoading = loadingFontId === item.id;
                 const isCached = cachedIds.has(item.id);
                 return (
-                  <button
+                  <Button
                     key={item.id}
-                    type="button"
-                    disabled={loadingFontId !== null}
-                    onClick={() => void handleSelectFontsource(item)}
-                    className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors ${
+                    variant="ghost"
+                    size="sm"
+                    disabled={isLoading}
+                    onClick={() => void handleSelectOnline(item)}
+                    className={`flex h-7 w-full items-center justify-between rounded-[5px] px-2 text-left text-[12px] font-normal ${
                       active
-                        ? "bg-zinc-800 text-zinc-50"
-                        : "text-zinc-300 hover:bg-zinc-900 hover:text-zinc-100"
+                        ? "bg-[#26262f] text-[#fafafa]"
+                        : "text-[#d4d4d8] hover:bg-[#1a1a22] hover:text-[#fafafa]"
                     }`}
                   >
                     <span className="truncate">{item.family}</span>
-                    <span className="shrink-0 text-[10px] text-zinc-500">
-                      {isDownloading ? "Unduh..." : isCached ? "Tersimpan" : item.category}
+                    <span className="shrink-0 text-[10px] text-[#71717a]">
+                      {isLoading ? "Loading..." : active ? "Active" : isCached ? "Cached" : item.category}
                     </span>
-                  </button>
+                  </Button>
                 );
               })
             )}

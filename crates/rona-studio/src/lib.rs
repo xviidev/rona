@@ -963,6 +963,13 @@ impl StudioCore {
                 )
             }
             "list_system_fonts" => Some(Ok(json!(self.session.system_font_families()))),
+            "list_font_weights" => {
+                let family = args
+                    .get("family")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                Some(Ok(json!(self.session.available_font_weights(family))))
+            }
             "register_font_bytes" => {
                 if let Some(arr) = args.get("bytes").and_then(Value::as_array) {
                     let bytes: Vec<u8> = arr
@@ -1870,14 +1877,148 @@ impl StudioCore {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(Paint::solid);
+                    let active_font_family = sp_obj
+                        .get("active_font_family")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    let active_font_weight = sp_obj
+                        .get("active_font_weight")
+                        .and_then(Value::as_u64)
+                        .map(|w| (w as u16).clamp(100, 900));
+                    let active_italic = sp_obj.get("active_italic").and_then(Value::as_bool);
+                    let active_underline = sp_obj.get("active_underline").and_then(Value::as_bool);
+                    let active_strikethrough = sp_obj
+                        .get("active_strikethrough")
+                        .and_then(Value::as_bool);
                     let active_scale = sp_obj
                         .get("active_scale")
                         .and_then(Value::as_f64)
                         .map(|v| (v as f32).clamp(0.5, 2.5));
-                    if active_fill.is_some() || active_scale.is_some() {
+                    let active_ox = sp_obj.get("active_offset_x").and_then(Value::as_f64);
+                    let active_oy = sp_obj.get("active_offset_y").and_then(Value::as_f64);
+                    let active_offset = if active_ox.is_some() || active_oy.is_some() {
+                        Some(rona_core::Vec2::new(
+                            active_ox.unwrap_or(0.0) as f32,
+                            active_oy.unwrap_or(0.0) as f32,
+                        ))
+                    } else {
+                        None
+                    };
+                    let active_rotation = sp_obj
+                        .get("active_rotation")
+                        .and_then(Value::as_f64)
+                        .map(|v| (v as f32).clamp(-180.0, 180.0));
+                    let active_stroke_w = sp_obj
+                        .get("active_stroke_width")
+                        .and_then(Value::as_f64)
+                        .map(|v| (v as f32).clamp(0.0, 80.0));
+                    let active_stroke = active_stroke_w.filter(|&w| w > 0.01).map(|w| {
+                        let col = sp_obj
+                            .get("active_stroke_hex")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("#000000");
+                        StrokeSpec {
+                            paint: Bindable::Static(Paint::solid(col)),
+                            width: w,
+                            align: rona_core::StrokeAlign::Outside,
+                            ..Default::default()
+                        }
+                    });
+                    let active_shadow_on = sp_obj
+                        .get("active_shadow_enabled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let active_shadow = if active_shadow_on {
+                        let col = sp_obj
+                            .get("active_shadow_hex")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("#00000099");
+                        let blur = sp_obj
+                            .get("active_shadow_blur")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(12.0) as f32;
+                        let ox = sp_obj
+                            .get("active_shadow_offset_x")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(0.0) as f32;
+                        let oy = sp_obj
+                            .get("active_shadow_offset_y")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(4.0) as f32;
+                        Some(rona_core::ShadowSpec {
+                            inset: false,
+                            color: Bindable::Static(Color(col.to_string())),
+                            offset: rona_core::Vec2::new(ox, oy),
+                            blur: blur.clamp(0.0, 120.0),
+                            spread: 0.0,
+                        })
+                    } else {
+                        None
+                    };
+                    let active_bg_on = sp_obj
+                        .get("active_bg_enabled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let active_bg = if active_bg_on {
+                        let col = sp_obj
+                            .get("active_bg_hex")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("#FACC15");
+                        let radius = sp_obj
+                            .get("active_bg_radius")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(8.0) as f32;
+                        let px = sp_obj
+                            .get("active_bg_padding_x")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(10.0) as f32;
+                        let py = sp_obj
+                            .get("active_bg_padding_y")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(4.0) as f32;
+                        Some(rona_core::TextBackground {
+                            paint: Bindable::Static(Paint::solid(col)),
+                            padding: rona_core::Vec2::new(px.clamp(0.0, 120.0), py.clamp(0.0, 120.0)),
+                            corner_radius: radius.clamp(0.0, 64.0),
+                            mode: rona_core::TextBackgroundMode::Box,
+                        })
+                    } else {
+                        None
+                    };
+                    if active_fill.is_some()
+                        || active_font_family.is_some()
+                        || active_font_weight.is_some()
+                        || active_italic.is_some()
+                        || active_underline.is_some()
+                        || active_strikethrough.is_some()
+                        || active_scale.is_some()
+                        || active_offset.is_some()
+                        || active_rotation.is_some()
+                        || active_stroke.is_some()
+                        || active_shadow.is_some()
+                        || active_bg.is_some()
+                    {
                         sp.active_style = Some(rona_core::SpanActiveStyle {
                             fill: active_fill,
+                            background: active_bg,
                             scale: active_scale,
+                            offset: active_offset,
+                            rotation: active_rotation,
+                            font_family: active_font_family,
+                            font_weight: active_font_weight,
+                            italic: active_italic,
+                            underline: active_underline,
+                            strikethrough: active_strikethrough,
+                            stroke: active_stroke,
+                            shadow: active_shadow,
                             ..Default::default()
                         });
                     }
@@ -3948,11 +4089,23 @@ pub fn serialize_layer_summary(node: &Node, parent_dur: f64, eval_sizes: &std::c
                             Paint::Solid(c) => Some(c.0.clone()),
                             _ => None,
                         });
-                        let active_fill = sp.active_style.as_ref().and_then(|a| a.fill.as_ref()).and_then(|b| match b {
+                        let act = sp.active_style.as_ref();
+                        let active_fill = act.and_then(|a| a.fill.as_ref()).and_then(|b| match b {
                             Paint::Solid(c) => Some(c.0.clone()),
                             _ => None,
                         });
-                        json!({
+                        let active_stroke = act.and_then(|a| a.stroke.as_ref());
+                        let active_stroke_hex = active_stroke.and_then(|st| match st.paint.fallback() {
+                            Paint::Solid(c) => Some(c.0.clone()),
+                            _ => None,
+                        });
+                        let active_shadow = act.and_then(|a| a.shadow.as_ref());
+                        let active_bg = act.and_then(|a| a.background.as_ref());
+                        let active_bg_hex = active_bg.and_then(|bg| match bg.paint.fallback() {
+                            Paint::Solid(c) => Some(c.0.clone()),
+                            _ => None,
+                        });
+                        let mut sp_val = json!({
                             "text": sp.text.fallback(),
                             "font_weight": sp.font_weight,
                             "italic": sp.italic,
@@ -3964,8 +4117,55 @@ pub fn serialize_layer_summary(node: &Node, parent_dur: f64, eval_sizes: &std::c
                             "start_sec": sp.timing.map(|t| t.start_sec),
                             "end_sec": sp.timing.map(|t| t.end_sec),
                             "active_fill_hex": active_fill,
-                            "active_scale": sp.active_style.as_ref().and_then(|a| a.scale),
-                        })
+                            "active_scale": act.and_then(|a| a.scale),
+                        });
+                        if let Value::Object(ref mut m) = sp_val {
+                            if let Some(ff) = act.and_then(|a| a.font_family.as_ref()) {
+                                m.insert("active_font_family".into(), json!(ff));
+                            }
+                            if let Some(fw) = act.and_then(|a| a.font_weight) {
+                                m.insert("active_font_weight".into(), json!(fw));
+                            }
+                            if let Some(it) = act.and_then(|a| a.italic) {
+                                m.insert("active_italic".into(), json!(it));
+                            }
+                            if let Some(ul) = act.and_then(|a| a.underline) {
+                                m.insert("active_underline".into(), json!(ul));
+                            }
+                            if let Some(st) = act.and_then(|a| a.strikethrough) {
+                                m.insert("active_strikethrough".into(), json!(st));
+                            }
+                            if let Some(off) = act.and_then(|a| a.offset) {
+                                m.insert("active_offset_x".into(), json!(off.x));
+                                m.insert("active_offset_y".into(), json!(off.y));
+                            }
+                            if let Some(rot) = act.and_then(|a| a.rotation) {
+                                m.insert("active_rotation".into(), json!(rot));
+                            }
+                            if let Some(st) = active_stroke {
+                                m.insert("active_stroke_width".into(), json!(st.width));
+                                if let Some(hex) = active_stroke_hex {
+                                    m.insert("active_stroke_hex".into(), json!(hex));
+                                }
+                            }
+                            if let Some(sh) = active_shadow {
+                                m.insert("active_shadow_enabled".into(), json!(true));
+                                m.insert("active_shadow_hex".into(), json!(sh.color.fallback().0));
+                                m.insert("active_shadow_blur".into(), json!(sh.blur));
+                                m.insert("active_shadow_offset_x".into(), json!(sh.offset.x));
+                                m.insert("active_shadow_offset_y".into(), json!(sh.offset.y));
+                            }
+                            if let Some(bg) = active_bg {
+                                m.insert("active_bg_enabled".into(), json!(true));
+                                if let Some(hex) = active_bg_hex {
+                                    m.insert("active_bg_hex".into(), json!(hex));
+                                }
+                                m.insert("active_bg_radius".into(), json!(bg.corner_radius));
+                                m.insert("active_bg_padding_x".into(), json!(bg.padding.x));
+                                m.insert("active_bg_padding_y".into(), json!(bg.padding.y));
+                            }
+                        }
+                        sp_val
                     })
                     .collect::<Vec<_>>(),
             ),

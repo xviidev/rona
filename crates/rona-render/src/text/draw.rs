@@ -123,7 +123,7 @@ pub(crate) fn draw_text_doc_into_scene(
                     y1: f64,
                 }
                 let mut boxes: Vec<LineBox> = Vec::with_capacity(line_inks.len());
-                for (i, ink) in line_inks.iter().enumerate() {
+                for ink in &line_inks {
                     let line = &layout.lines[ink.idx];
                     let lw = line.width.max(1.0);
                     let lx = match doc.align {
@@ -131,22 +131,8 @@ pub(crate) fn draw_text_doc_into_scene(
                         TextAlign::Center => x0 + (mw - lw) * 0.5,
                         TextAlign::Right => x0 + (mw - lw),
                     };
-                    let has_prev = i > 0 && line_inks[i - 1].idx + 1 == ink.idx;
-                    let has_next =
-                        i + 1 < line_inks.len() && line_inks[i + 1].idx == ink.idx + 1;
-                    let y_top = if has_prev {
-                        let prev = &line_inks[i - 1];
-                        y0 + (prev.bot + ink.top) * 0.5
-                    } else {
-                        y0 + ink.top - py
-                    };
-                    let y_bot = if has_next {
-                        let next = &line_inks[i + 1];
-                        y0 + (ink.bot + next.top) * 0.5
-                    } else {
-                        y0 + ink.bot + py
-                    }
-                    .max(y_top + 1.0);
+                    let y_top = y0 + ink.top - py;
+                    let y_bot = (y0 + ink.bot + py).max(y_top + 1.0);
                     boxes.push(LineBox {
                         idx: ink.idx,
                         x0: lx - px,
@@ -188,12 +174,18 @@ pub(crate) fn draw_text_doc_into_scene(
                     const KAPPA: f64 = 0.5522847498;
                     for i in 0..boxes.len() {
                         let b = &boxes[i];
-                        let prev = if i > 0 && boxes[i - 1].idx + 1 == b.idx {
+                        let prev = if i > 0
+                            && boxes[i - 1].idx + 1 == b.idx
+                            && boxes[i - 1].y1 >= b.y0 - 0.5
+                        {
                             Some(&boxes[i - 1])
                         } else {
                             None
                         };
-                        let next = if i + 1 < boxes.len() && boxes[i + 1].idx == b.idx + 1 {
+                        let next = if i + 1 < boxes.len()
+                            && boxes[i + 1].idx == b.idx + 1
+                            && b.y1 >= boxes[i + 1].y0 - 0.5
+                        {
                             Some(&boxes[i + 1])
                         } else {
                             None
@@ -223,7 +215,10 @@ pub(crate) fn draw_text_doc_into_scene(
                             _ => 0.0,
                         };
 
-                        let y1_draw = if next.is_some() { b.y1 + 0.5 } else { b.y1 };
+                        let y1_draw = match next {
+                            Some(n) if b.y1 < n.y0 + 0.5 => n.y0 + 0.5,
+                            _ => b.y1,
+                        };
                         let rect = Rect::new(b.x0, b.y0, b.x1, y1_draw);
                         let shape = RoundedRect::from_rect(
                             rect,
@@ -236,46 +231,44 @@ pub(crate) fn draw_text_doc_into_scene(
                         for i in 0..boxes.len().saturating_sub(1) {
                             let a = &boxes[i];
                             let b = &boxes[i + 1];
-                            if b.idx != a.idx + 1 {
+                            if b.idx != a.idx + 1 || a.y1 < b.y0 - 0.5 {
                                 continue;
                             }
-                            let y_seam = a.y1;
-                            let ha = (a.y1 - a.y0).max(1.0);
-                            let hb = (b.y1 - b.y0).max(1.0);
 
                             let dl = (a.x0 - b.x0).abs();
                             if dl > 1.0 {
-                                let r = if a.x0 > b.x0 {
-                                    rx.min(dl * 0.5).min(ha * 0.5)
+                                let (y_corner, avail_h) = if a.x0 > b.x0 {
+                                    (b.y0, (b.y0 - a.y0).max(0.0))
                                 } else {
-                                    rx.min(dl * 0.5).min(hb * 0.5)
+                                    (a.y1, (b.y1 - a.y1).max(0.0))
                                 };
+                                let r = rx.min(dl * 0.5).min(avail_h * 0.5);
                                 if r > 0.5 {
                                     let mut p = BezPath::new();
                                     let c = r * (1.0 - KAPPA);
                                     if a.x0 > b.x0 {
                                         let cx = a.x0;
-                                        p.move_to((cx + 0.5, y_seam + 0.5));
-                                        p.line_to((cx + 0.5, y_seam - r));
-                                        p.line_to((cx, y_seam - r));
+                                        p.move_to((cx + 0.5, y_corner + 0.5));
+                                        p.line_to((cx + 0.5, y_corner - r));
+                                        p.line_to((cx, y_corner - r));
                                         p.curve_to(
-                                            (cx, y_seam - c),
-                                            (cx - c, y_seam),
-                                            (cx - r, y_seam),
+                                            (cx, y_corner - c),
+                                            (cx - c, y_corner),
+                                            (cx - r, y_corner),
                                         );
-                                        p.line_to((cx - r, y_seam + 0.5));
+                                        p.line_to((cx - r, y_corner + 0.5));
                                         p.close_path();
                                     } else {
                                         let cx = b.x0;
-                                        p.move_to((cx + 0.5, y_seam - 0.5));
-                                        p.line_to((cx + 0.5, y_seam + r));
-                                        p.line_to((cx, y_seam + r));
+                                        p.move_to((cx + 0.5, y_corner - 0.5));
+                                        p.line_to((cx + 0.5, y_corner + r));
+                                        p.line_to((cx, y_corner + r));
                                         p.curve_to(
-                                            (cx, y_seam + c),
-                                            (cx - c, y_seam),
-                                            (cx - r, y_seam),
+                                            (cx, y_corner + c),
+                                            (cx - c, y_corner),
+                                            (cx - r, y_corner),
                                         );
-                                        p.line_to((cx - r, y_seam - 0.5));
+                                        p.line_to((cx - r, y_corner - 0.5));
                                         p.close_path();
                                     }
                                     draw_paint_fill(
@@ -292,37 +285,38 @@ pub(crate) fn draw_text_doc_into_scene(
 
                             let dr = (a.x1 - b.x1).abs();
                             if dr > 1.0 {
-                                let r = if a.x1 < b.x1 {
-                                    rx.min(dr * 0.5).min(ha * 0.5)
+                                let (y_corner, avail_h) = if a.x1 < b.x1 {
+                                    (b.y0, (b.y0 - a.y0).max(0.0))
                                 } else {
-                                    rx.min(dr * 0.5).min(hb * 0.5)
+                                    (a.y1, (b.y1 - a.y1).max(0.0))
                                 };
+                                let r = rx.min(dr * 0.5).min(avail_h * 0.5);
                                 if r > 0.5 {
                                     let mut p = BezPath::new();
                                     let c = r * (1.0 - KAPPA);
                                     if a.x1 < b.x1 {
                                         let cx = a.x1;
-                                        p.move_to((cx - 0.5, y_seam + 0.5));
-                                        p.line_to((cx - 0.5, y_seam - r));
-                                        p.line_to((cx, y_seam - r));
+                                        p.move_to((cx - 0.5, y_corner + 0.5));
+                                        p.line_to((cx - 0.5, y_corner - r));
+                                        p.line_to((cx, y_corner - r));
                                         p.curve_to(
-                                            (cx, y_seam - c),
-                                            (cx + c, y_seam),
-                                            (cx + r, y_seam),
+                                            (cx, y_corner - c),
+                                            (cx + c, y_corner),
+                                            (cx + r, y_corner),
                                         );
-                                        p.line_to((cx + r, y_seam + 0.5));
+                                        p.line_to((cx + r, y_corner + 0.5));
                                         p.close_path();
                                     } else {
                                         let cx = b.x1;
-                                        p.move_to((cx - 0.5, y_seam - 0.5));
-                                        p.line_to((cx - 0.5, y_seam + r));
-                                        p.line_to((cx, y_seam + r));
+                                        p.move_to((cx - 0.5, y_corner - 0.5));
+                                        p.line_to((cx - 0.5, y_corner + r));
+                                        p.line_to((cx, y_corner + r));
                                         p.curve_to(
-                                            (cx, y_seam + c),
-                                            (cx + c, y_seam),
-                                            (cx + r, y_seam),
+                                            (cx, y_corner + c),
+                                            (cx + c, y_corner),
+                                            (cx + r, y_corner),
                                         );
-                                        p.line_to((cx + r, y_seam - 0.5));
+                                        p.line_to((cx + r, y_corner - 0.5));
                                         p.close_path();
                                     }
                                     draw_paint_fill(
@@ -352,6 +346,7 @@ pub(crate) fn draw_text_doc_into_scene(
         span_tr: Affine,
         seg_bounds: Rect,
         sw: f64,
+        seg_baseline: f64,
         ink_top: f64,
         ink_bot: f64,
         is_active: bool,
@@ -403,6 +398,7 @@ pub(crate) fn draw_text_doc_into_scene(
                 span_tr,
                 seg_bounds: Rect::new(0.0, 0.0, sw, sh),
                 sw,
+                seg_baseline,
                 ink_top,
                 ink_bot,
                 is_active: seg.span.active_progress > 0.001,
@@ -670,13 +666,14 @@ pub(crate) fn draw_text_doc_into_scene(
                         .unwrap_or(Color::WHITE),
                 };
                 let thick = (seg.font_size as f64 * 0.07).max(1.5);
-                let base_y = seg.font_size as f64 * 0.92;
+                let base_y = ps.seg_baseline;
                 if seg.span.underline {
-                    let u_rect = Rect::new(0.0, base_y + thick, sw, base_y + thick * 2.0);
+                    let uy = base_y + (seg.font_size as f64 * 0.12).max(thick * 0.8);
+                    let u_rect = Rect::new(0.0, uy, sw, uy + thick);
                     scene.fill(Fill::NonZero, span_tr, deco_color, None, &u_rect);
                 }
                 if seg.span.strikethrough {
-                    let sy = base_y - seg.font_size as f64 * 0.32;
+                    let sy = base_y - seg.font_size as f64 * 0.30;
                     let s_rect = Rect::new(0.0, sy, sw, sy + thick);
                     scene.fill(Fill::NonZero, span_tr, deco_color, None, &s_rect);
                 }
@@ -865,6 +862,7 @@ pub(crate) fn try_draw_text_doc_glyph_atlas(
         seg: &'a TextDocSegment<'a>,
         span_tr: Affine,
         sw: f64,
+        seg_baseline: f64,
         eff_scale: f32,
         color: [f32; 4],
         is_active: bool,
@@ -938,6 +936,7 @@ pub(crate) fn try_draw_text_doc_glyph_atlas(
                 seg,
                 span_tr,
                 sw,
+                seg_baseline,
                 eff_scale,
                 color,
                 is_active: seg.span.active_progress > 0.001,
@@ -972,10 +971,11 @@ pub(crate) fn try_draw_text_doc_glyph_atlas(
             }
             if ps.seg.span.underline || ps.seg.span.strikethrough {
                 let thick = (ps.seg.font_size as f64 * 0.07).max(1.5);
-                let base_y = ps.seg.font_size as f64 * 0.92;
+                let base_y = ps.seg_baseline;
                 if ps.seg.span.underline {
-                    let p0 = ps.span_tr * vello::kurbo::Point::new(0.0, base_y + thick);
-                    let p1 = ps.span_tr * vello::kurbo::Point::new(ps.sw, base_y + thick * 2.0);
+                    let uy = base_y + (ps.seg.font_size as f64 * 0.12).max(thick * 0.8);
+                    let p0 = ps.span_tr * vello::kurbo::Point::new(0.0, uy);
+                    let p1 = ps.span_tr * vello::kurbo::Point::new(ps.sw, uy + thick);
                     cmds.push(crate::gpu::glyph_atlas::GlyphAtlasDrawCmd::Rect {
                         x0: p0.x as f32,
                         y0: p0.y as f32,
@@ -985,7 +985,7 @@ pub(crate) fn try_draw_text_doc_glyph_atlas(
                     });
                 }
                 if ps.seg.span.strikethrough {
-                    let sy = base_y - ps.seg.font_size as f64 * 0.32;
+                    let sy = base_y - ps.seg.font_size as f64 * 0.30;
                     let p0 = ps.span_tr * vello::kurbo::Point::new(0.0, sy);
                     let p1 = ps.span_tr * vello::kurbo::Point::new(ps.sw, sy + thick);
                     cmds.push(crate::gpu::glyph_atlas::GlyphAtlasDrawCmd::Rect {

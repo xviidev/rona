@@ -160,6 +160,15 @@ impl ViewportSession {
         reg.system_font_families().to_vec()
     }
 
+    /// Mengembalikan daftar font weight (100..=900) yang tersedia untuk `family` di `FontRegistry`.
+    pub fn available_font_weights(&mut self, family: &str) -> Vec<u16> {
+        if let Some(ref mut renderer) = self.renderer {
+            return renderer.fonts_mut().available_weights(family);
+        }
+        let mut reg = rona_render::FontRegistry::new();
+        reg.available_weights(family)
+    }
+
     /// Mendaftarkan byte font `.ttf`/`.otf` (mis. dari Fontsource atau file lokal) ke `FontRegistry`
     /// sekaligus menyimpannya agar tetap aktif jika `RenderContext` dipasang ulang.
     pub fn register_font_bytes(&mut self, bytes: Vec<u8>) {

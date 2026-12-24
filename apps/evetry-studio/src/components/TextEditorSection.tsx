@@ -9,16 +9,18 @@ import {
   TextItalicIcon,
   TextStrikethroughIcon,
   TextUnderlineIcon,
+  UndoIcon,
 } from "@hugeicons/core-free-icons";
 import { FontPicker } from "@/components/FontPicker";
-import { PillToggle } from "@/components/ui/button";
+import { IconButton, PillToggle } from "@/components/ui/button";
+import { ColorSwatchPicker } from "@/components/ui/color-picker";
+import { CompactNumberRow, SegmentedGroup } from "@/components/ui/input";
 import { SegmentedControl } from "@/components/ui/inspector-controls";
-import { ColorPickerRow, ColorSwatchPicker } from "@/components/ui/color-picker";
-import { CompactNumberRow, LabeledRow, SegmentedGroup } from "@/components/ui/input";
 import { PanelSection } from "@/components/ui/panel";
 import { SelectRow } from "@/components/ui/select";
 import { StackedSliderRow } from "@/components/ui/slider";
-import { SwitchRow } from "@/components/ui/switch";
+import { Tooltip } from "@/components/ui/tooltip";
+import { ronaBridge } from "@/lib/rona-bridge";
 import type { LayerSummary, TextSpanSummary } from "@/lib/rona-types";
 import {
   applyStyleToRange,
@@ -29,15 +31,34 @@ import {
   type SpanStylePatch,
 } from "@/lib/text-spans";
 
-const FONT_WEIGHTS: { value: string; label: string }[] = [
-  { value: "300", label: "Light (300)" },
-  { value: "400", label: "Regular (400)" },
-  { value: "500", label: "Medium (500)" },
-  { value: "600", label: "SemiBold (600)" },
-  { value: "700", label: "Bold (700)" },
-  { value: "800", label: "ExtraBold (800)" },
-  { value: "900", label: "Black (900)" },
-];
+const EDITOR_DEFAULT_COLOR = "#fafafa";
+
+const WEIGHT_NAMES: Record<number, string> = {
+  100: "Thin (100)",
+  200: "ExtraLight (200)",
+  300: "Light (300)",
+  400: "Regular (400)",
+  500: "Medium (500)",
+  600: "SemiBold (600)",
+  700: "Bold (700)",
+  800: "ExtraBold (800)",
+  900: "Black (900)",
+};
+
+export function formatWeightOptions(weights: number[], currentWeight?: number): { value: string; label: string }[] {
+  const unique = new Set<number>(
+    weights.length > 0 ? weights : [400, 700]
+  );
+  if (typeof currentWeight === "number" && currentWeight >= 100 && currentWeight <= 900) {
+    unique.add(currentWeight);
+  }
+  return Array.from(unique)
+    .sort((a, b) => a - b)
+    .map((w) => ({
+      value: String(w),
+      label: WEIGHT_NAMES[w] ?? `Weight (${w})`,
+    }));
+}
 
 const TEXT_TRANSFORMS: { value: string; label: string }[] = [
   { value: "none", label: "Normal" },
@@ -54,14 +75,13 @@ interface TextEditorSectionProps {
   onPatch: (nodeId: string, patch: Record<string, unknown>) => void;
 }
 
-/** Signature ringan untuk mendeteksi apakah spans + gaya dasar benar-benar berubah. */
+/** Lightweight signature to detect external span or base-weight/italic changes. */
 function computeSpansSignature(
   spans: TextSpanSummary[],
   baseWeight: number,
-  baseItalic: boolean,
-  baseFillHex: string
+  baseItalic: boolean
 ): string {
-  let out = `${baseWeight}|${baseItalic ? 1 : 0}|${baseFillHex}`;
+  let out = `${baseWeight}|${baseItalic ? 1 : 0}`;
   for (let i = 0; i < spans.length; i++) {
     const s = spans[i];
     out += `\u001f${s.text}\u001e${s.font_weight ?? ""}:${s.italic ? 1 : 0}:${s.underline ? 1 : 0}:${s.strikethrough ? 1 : 0}:${s.fill_hex ?? ""}:${s.font_size ?? ""}:${s.font_family ?? ""}`;
@@ -69,7 +89,7 @@ function computeSpansSignature(
   return out;
 }
 
-/** Hitung offset karakter (start, end) dari DOM Selection di dalam elemen contentEditable. */
+/** Read character offsets (start, end) from the DOM Selection inside contentEditable. */
 function readEditorSelection(root: HTMLElement): { start: number; end: number } | null {
   const sel = window.getSelection();
   if (!sel || sel.rangeCount === 0) return null;
@@ -88,7 +108,7 @@ function readEditorSelection(root: HTMLElement): { start: number; end: number } 
   return a <= b ? { start: a, end: b } : { start: b, end: a };
 }
 
-/** Pulihkan DOM Selection berdasarkan offset karakter (start, end) di dalam elemen contentEditable. */
+/** Restore DOM Selection by character offsets inside contentEditable. */
 function restoreEditorSelection(root: HTMLElement, start: number, end: number): void {
   const sel = window.getSelection();
   if (!sel) return;
@@ -119,13 +139,16 @@ function restoreEditorSelection(root: HTMLElement, start: number, end: number): 
   sel.addRange(range);
 }
 
-/** Render DOM anak untuk rich-text spans langsung di dalam satu kotak WYSIWYG. */
+/**
+ * Render formatted rich-text spans into the editor box.
+ * Default text color is always white (#fafafa); only explicit per-span rich-text
+ * colors (`sp.fill_hex`) override it.
+ */
 function syncSpansToDom(
   root: HTMLElement,
   spans: TextSpanSummary[],
   baseWeight: number,
-  baseItalic: boolean,
-  baseFillHex: string
+  baseItalic: boolean
 ): void {
   const frag = document.createDocumentFragment();
   const plain = spansToPlainText(spans);
@@ -140,7 +163,7 @@ function syncSpansToDom(
     el.textContent = sp.text;
     const w = sp.font_weight ?? baseWeight;
     const it = sp.italic ?? baseItalic;
-    const col = sp.fill_hex ?? baseFillHex;
+    const col = sp.fill_hex || EDITOR_DEFAULT_COLOR;
     el.style.fontWeight = String(w);
     el.style.fontStyle = it ? "italic" : "normal";
     el.style.color = col;
@@ -152,7 +175,6 @@ function syncSpansToDom(
     }
     frag.appendChild(el);
   }
-  // Browser tidak merender baris kosong di akhir pre-wrap tanpa sentinel <br>
   if (plain.endsWith("\n")) {
     const br = document.createElement("br");
     br.setAttribute("data-rona-sentinel", "1");
@@ -165,18 +187,38 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
   const editorRef = useRef<HTMLDivElement>(null);
   const [selection, setSelection] = useState<{ start: number; end: number }>({ start: 0, end: 0 });
   const [colorPopoverOpen, setColorPopoverOpen] = useState(false);
+  const [availableWeights, setAvailableWeights] = useState<number[]>([400, 700]);
 
+  const fontFamily = layer.font_family ?? "Outfit";
   const baseWeight = layer.font_weight ?? 700;
   const baseItalic = Boolean(layer.italic);
-  const baseFillHex = layer.fill_hex ?? "#fafafa";
+
+  // Dynamically query real available font weights from FontRegistry whenever fontFamily changes
+  useEffect(() => {
+    let cancelled = false;
+    ronaBridge
+      .listFontWeights(fontFamily)
+      .then((weights) => {
+        if (!cancelled && Array.isArray(weights) && weights.length > 0) {
+          setAvailableWeights(weights);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [fontFamily]);
+
+  const weightOptions = useMemo(
+    () => formatWeightOptions(availableWeights, baseWeight),
+    [availableWeights, baseWeight]
+  );
 
   const propSpans = useMemo(
     () => normalizeSpans(layer.text_spans, layer.text ?? ""),
     [layer.text_spans, layer.text]
   );
 
-  // State lokal otoritatif agar ketikan selalu instan (0ms), tidak ter-overwrite oleh
-  // respons async updateNode yang terlambat, dan tidak membangun ulang DOM di tiap ketukan.
   const [localSpans, setLocalSpans] = useState<TextSpanSummary[]>(propSpans);
   const localSpansRef = useRef<TextSpanSummary[]>(propSpans);
   const domSigRef = useRef<string>("");
@@ -199,14 +241,12 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
     }
   }, []);
 
-  // Flush ketikan tertunda saat unmount agar tidak ada karakter yang hilang
   useEffect(() => {
     return () => {
       flushPendingTextPatch();
     };
   }, [flushPendingTextPatch]);
 
-  // Saat berpindah layer, flush perubahan layer lama lalu reset editor ke layer baru
   useLayoutEffect(() => {
     if (activeLayerIdRef.current !== layer.id) {
       flushPendingTextPatch();
@@ -215,44 +255,54 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
       localSpansRef.current = propSpans;
       setLocalSpans(propSpans);
       setSelection({ start: 0, end: 0 });
+      setColorPopoverOpen(false);
     }
   }, [layer.id, propSpans, flushPendingTextPatch]);
 
   const textValue = useMemo(() => spansToPlainText(localSpans), [localSpans]);
   const hasSelection = selection.end > selection.start && selection.end <= textValue.length;
 
+  useEffect(() => {
+    if (!hasSelection && colorPopoverOpen) {
+      setColorPopoverOpen(false);
+    }
+  }, [hasSelection, colorPopoverOpen]);
+
   const rangeStyle = useMemo(
     () =>
       inspectRangeStyle(localSpans, selection.start, selection.end, {
         font_weight: baseWeight,
         italic: baseItalic,
-        fill_hex: baseFillHex,
+        fill_hex: EDITOR_DEFAULT_COLOR,
       }),
-    [localSpans, selection.start, selection.end, baseWeight, baseItalic, baseFillHex]
+    [localSpans, selection.start, selection.end, baseWeight, baseItalic]
   );
 
   const currentTransform = layer.text_transform ?? "none";
   const currentAlign = layer.text_align ?? "left";
   const currentVAlign = layer.vertical_align ?? "top";
   const currentSizing = layer.text_sizing ?? "auto_width";
+  const currentOverflow = layer.text_overflow ?? "wrap";
 
-  const cssTextTransform: React.CSSProperties["textTransform"] =
-    currentTransform === "uppercase"
-      ? "uppercase"
-      : currentTransform === "lowercase"
-        ? "lowercase"
-        : currentTransform === "capitalize" || currentTransform === "title_case"
-          ? "capitalize"
-          : "none";
+  const isTypographyDefault =
+    fontFamily === "Outfit" &&
+    Math.round(layer.font_size ?? 48) === 48 &&
+    baseWeight === 700 &&
+    !baseItalic &&
+    currentTransform === "none" &&
+    currentAlign === "left" &&
+    currentVAlign === "top" &&
+    Math.abs(layer.letter_spacing ?? 0) < 0.01 &&
+    Math.abs((layer.line_height ?? 1.2) - 1.2) < 0.01 &&
+    currentSizing === "auto_width" &&
+    currentOverflow === "wrap";
 
-  // Sinkronkan DOM hanya saat perubahan benar-benar datang dari luar (Undo/Redo, pindah layer,
-  // perubahan base style) — JANGAN pernah merusak DOM saat pengguna sedang mengetik.
   useLayoutEffect(() => {
     const el = editorRef.current;
     if (!el) return;
     if (pendingPatchRef.current || isComposingRef.current) return;
 
-    const incomingSig = computeSpansSignature(propSpans, baseWeight, baseItalic, baseFillHex);
+    const incomingSig = computeSpansSignature(propSpans, baseWeight, baseItalic);
     if (incomingSig === domSigRef.current) return;
 
     const isFocused = document.activeElement === el;
@@ -260,7 +310,7 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
 
     localSpansRef.current = propSpans;
     setLocalSpans(propSpans);
-    syncSpansToDom(el, propSpans, baseWeight, baseItalic, baseFillHex);
+    syncSpansToDom(el, propSpans, baseWeight, baseItalic);
     domSigRef.current = incomingSig;
 
     if (isFocused && savedSel) {
@@ -271,7 +321,7 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
         Math.min(savedSel.end, maxLen)
       );
     }
-  }, [propSpans, baseWeight, baseItalic, baseFillHex]);
+  }, [propSpans, baseWeight, baseItalic]);
 
   const syncSelectionFromDom = useCallback(() => {
     const el = editorRef.current;
@@ -283,7 +333,6 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
     );
   }, []);
 
-  /** Terapkan perubahan spans yang membutuhkan pembaruan DOM segera (format, Enter, paste). */
   const commitSpansImmediate = useCallback(
     (
       nextSpans: TextSpanSummary[],
@@ -292,7 +341,6 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
         extraPatch?: Record<string, unknown>;
         nextBaseWeight?: number;
         nextBaseItalic?: boolean;
-        nextBaseFillHex?: string;
         refocus?: boolean;
       }
     ) => {
@@ -308,11 +356,10 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
       const el = editorRef.current;
       const effWeight = opts?.nextBaseWeight ?? baseWeight;
       const effItalic = opts?.nextBaseItalic ?? baseItalic;
-      const effFill = opts?.nextBaseFillHex ?? baseFillHex;
 
       if (el) {
-        syncSpansToDom(el, nextSpans, effWeight, effItalic, effFill);
-        domSigRef.current = computeSpansSignature(nextSpans, effWeight, effItalic, effFill);
+        syncSpansToDom(el, nextSpans, effWeight, effItalic);
+        domSigRef.current = computeSpansSignature(nextSpans, effWeight, effItalic);
         if (opts?.preserveSel) {
           const maxLen = spansToPlainText(nextSpans).length;
           const s = Math.min(opts.preserveSel.start, maxLen);
@@ -327,7 +374,7 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
 
       onPatch(layer.id, { ...(opts?.extraPatch ?? {}), text_spans: nextSpans });
     },
-    [layer.id, onPatch, baseWeight, baseItalic, baseFillHex]
+    [layer.id, onPatch, baseWeight, baseItalic]
   );
 
   const applyFormat = useCallback(
@@ -356,15 +403,13 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
             typeof docFallback.font_weight === "number" ? docFallback.font_weight : baseWeight,
           nextBaseItalic:
             typeof docFallback.italic === "boolean" ? docFallback.italic : baseItalic,
-          nextBaseFillHex:
-            typeof docFallback.fill_hex === "string" ? docFallback.fill_hex : baseFillHex,
         });
       } else if (curLen > 0) {
         const next = applyStyleToRange(currentSpans, 0, curLen, patch);
         commitSpansImmediate(next);
       }
     },
-    [selection, commitSpansImmediate, baseWeight, baseItalic, baseFillHex]
+    [selection, commitSpansImmediate, baseWeight, baseItalic]
   );
 
   const toggleBold = useCallback(() => {
@@ -415,11 +460,8 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
 
   const handleRangeColor = useCallback(
     (hex: string) => {
-      if (hasSelection) {
-        applyFormat({ fill_hex: hex });
-      } else {
-        applyFormat({ fill_hex: null }, { fill_hex: hex });
-      }
+      if (!hasSelection) return;
+      applyFormat({ fill_hex: hex });
     },
     [hasSelection, applyFormat]
   );
@@ -446,8 +488,7 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
     const nextSpans = applyTextDiffToSpans(localSpansRef.current, nextText);
     localSpansRef.current = nextSpans;
     setLocalSpans(nextSpans);
-    // Tandai signature DOM saat ini agar echo async dari backend tidak memicu rebuild DOM
-    domSigRef.current = computeSpansSignature(nextSpans, baseWeight, baseItalic, baseFillHex);
+    domSigRef.current = computeSpansSignature(nextSpans, baseWeight, baseItalic);
     scheduleDebouncedTextPatch(nextSpans);
     syncSelectionFromDom();
   };
@@ -462,7 +503,6 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
   };
 
   const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    // Blokir semua shortcut global studio (Space, Backspace, Delete, Arrow, Ctrl+A/Z/B, dll.)
     e.stopPropagation();
 
     if (e.key === "Escape") {
@@ -531,88 +571,97 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
     });
   };
 
-  const toolBtnCls = (active: boolean) =>
-    `inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-[4px] border transition-colors ${
-      active
-        ? "border-white/25 bg-[#f4f4f5] text-[#09090b]"
-        : "border-transparent text-[#8a8a93] hover:bg-[#22222a] hover:text-[#fafafa]"
-    }`;
-
   return (
     <div className="space-y-3">
-      {/* 1. Isi Teks — satu kotak WYSIWYG terpadu persis egui (toolbar di atas + area edit langsung) */}
+      {/* 1. Content — lightweight rich-text editor (always left-aligned, white default) */}
       <div className="space-y-1.5">
-        <span className="block text-[11.5px] text-[#7e7e88]">Isi Teks</span>
+        <span className="block text-[11.5px] text-[#7e7e88]">Content</span>
         <div className="overflow-hidden rounded-[6px] border border-[#23232a] bg-[#141418] focus-within:border-white/35">
-          {/* Toolbar format langsung di bagian atas kotak */}
-          <div className="flex items-center gap-0.5 border-b border-[#23232a] bg-[#1a1a20] px-1.5 py-1">
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={toggleBold}
-              title="Tebal (Ctrl+B)"
-              className={toolBtnCls(rangeStyle.isBold)}
-            >
-              <HugeiconsIcon icon={TextBoldIcon} size={13} strokeWidth={2} />
-            </button>
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={toggleItalic}
-              title="Miring (Ctrl+I)"
-              className={toolBtnCls(rangeStyle.isItalic)}
-            >
-              <HugeiconsIcon icon={TextItalicIcon} size={13} strokeWidth={1.9} />
-            </button>
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={toggleUnderline}
-              title="Garis bawah (Ctrl+U)"
-              className={toolBtnCls(rangeStyle.isUnderline)}
-            >
-              <HugeiconsIcon icon={TextUnderlineIcon} size={13} strokeWidth={1.9} />
-            </button>
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={toggleStrikethrough}
-              title="Coret"
-              className={toolBtnCls(rangeStyle.isStrikethrough)}
-            >
-              <HugeiconsIcon icon={TextStrikethroughIcon} size={13} strokeWidth={1.9} />
-            </button>
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={resetFormatting}
-              title={hasSelection ? "Bersihkan format teks terpilih" : "Bersihkan semua format"}
-              className={toolBtnCls(false)}
-            >
-              <HugeiconsIcon icon={EraserIcon} size={13} strokeWidth={1.8} />
-            </button>
+          <div
+            onMouseDown={(e) => e.preventDefault()}
+            className="flex items-center gap-0.5 border-b border-[#23232a] bg-[#1a1a20] px-1.5 py-1"
+          >
+            <Tooltip label="Bold (Ctrl+B)">
+              <IconButton
+                size="sm"
+                active={rangeStyle.isBold}
+                onClick={toggleBold}
+                aria-label="Bold"
+                className="h-6 w-6"
+              >
+                <HugeiconsIcon icon={TextBoldIcon} size={13} strokeWidth={2} />
+              </IconButton>
+            </Tooltip>
+            <Tooltip label="Italic (Ctrl+I)">
+              <IconButton
+                size="sm"
+                active={rangeStyle.isItalic}
+                onClick={toggleItalic}
+                aria-label="Italic"
+                className="h-6 w-6"
+              >
+                <HugeiconsIcon icon={TextItalicIcon} size={13} strokeWidth={1.9} />
+              </IconButton>
+            </Tooltip>
+            <Tooltip label="Underline (Ctrl+U)">
+              <IconButton
+                size="sm"
+                active={rangeStyle.isUnderline}
+                onClick={toggleUnderline}
+                aria-label="Underline"
+                className="h-6 w-6"
+              >
+                <HugeiconsIcon icon={TextUnderlineIcon} size={13} strokeWidth={1.9} />
+              </IconButton>
+            </Tooltip>
+            <Tooltip label="Strikethrough">
+              <IconButton
+                size="sm"
+                active={rangeStyle.isStrikethrough}
+                onClick={toggleStrikethrough}
+                aria-label="Strikethrough"
+                className="h-6 w-6"
+              >
+                <HugeiconsIcon icon={TextStrikethroughIcon} size={13} strokeWidth={1.9} />
+              </IconButton>
+            </Tooltip>
+            <Tooltip label={hasSelection ? "Clear selected formatting" : "Clear all formatting"}>
+              <IconButton
+                size="sm"
+                onClick={resetFormatting}
+                aria-label="Clear formatting"
+                className="h-6 w-6"
+              >
+                <HugeiconsIcon icon={EraserIcon} size={13} strokeWidth={1.8} />
+              </IconButton>
+            </Tooltip>
 
             <div className="mx-1 h-3.5 w-px bg-[#26262e]" />
 
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => setColorPopoverOpen((v) => !v)}
-              title={hasSelection ? "Warna teks terpilih" : "Warna teks"}
-              className={`inline-flex h-6 cursor-pointer items-center gap-1 rounded-[4px] border px-1.5 transition-colors ${
-                colorPopoverOpen
-                  ? "border-white/30 bg-[#26262e]"
-                  : "border-transparent hover:bg-[#22222a]"
-              }`}
+            <Tooltip
+              label={
+                hasSelection
+                  ? "Selected text color"
+                  : "Select text to override span color"
+              }
             >
-              <span
-                className="h-3 w-3 rounded-[2.5px] border border-white/30"
-                style={{ backgroundColor: rangeStyle.fillHex }}
-              />
-            </button>
+              <IconButton
+                size="sm"
+                active={colorPopoverOpen}
+                disabled={!hasSelection}
+                onClick={() => setColorPopoverOpen((v) => !v)}
+                aria-label="Selected text color"
+                className="h-6 w-6"
+              >
+                <span
+                  className="h-3 w-3 rounded-[2.5px] border border-white/30"
+                  style={{ backgroundColor: rangeStyle.fillHex }}
+                />
+              </IconButton>
+            </Tooltip>
           </div>
 
-          {colorPopoverOpen && (
+          {colorPopoverOpen && hasSelection && (
             <div className="border-b border-[#23232a] bg-[#16161b] px-2 py-1.5">
               <ColorSwatchPicker
                 value={rangeStyle.fillHex}
@@ -624,14 +673,13 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
             </div>
           )}
 
-          {/* Satu-satunya permukaan editor WYSIWYG (langsung ketik & blok teks berformat di sini) */}
           <div
             ref={editorRef}
             contentEditable
             suppressContentEditableWarning
             role="textbox"
             aria-multiline="true"
-            aria-label="Isi Teks"
+            aria-label="Text content"
             spellCheck={false}
             onInput={handleEditorInput}
             onCompositionStart={handleCompositionStart}
@@ -642,34 +690,65 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
             onBlur={flushPendingTextPatch}
             onMouseUp={syncSelectionFromDom}
             onSelect={syncSelectionFromDom}
-            style={{
-              fontFamily: layer.font_family ? `"${layer.font_family}", sans-serif` : undefined,
-              textTransform: cssTextTransform,
-              textAlign:
-                currentAlign === "center"
-                  ? "center"
-                  : currentAlign === "right"
-                    ? "right"
-                    : "left",
-            }}
-            className="min-h-[76px] max-h-[160px] w-full overflow-y-auto px-2.5 py-2 text-[12.5px] leading-relaxed whitespace-pre-wrap break-words outline-none select-text"
+            className="min-h-[76px] max-h-[160px] w-full overflow-y-auto px-2.5 py-2 text-left text-[12.5px] leading-relaxed text-[#fafafa] whitespace-pre-wrap break-words outline-none select-text"
           />
         </div>
       </div>
 
-      {/* 2. Section Tipografi (persis urutan & tata letak egui `forma/inspector/text.rs`) */}
-      <PanelSection title="Tipografi" defaultOpen>
-        <LabeledRow label="Font">
-          <div className="w-[152px]">
-            <FontPicker
-              value={layer.font_family ?? "Outfit"}
-              onChange={(font_family) => onPatch(layer.id, { font_family })}
-            />
-          </div>
-        </LabeledRow>
+      {/* 2. Typography Section */}
+      <PanelSection
+        title="Typography"
+        defaultOpen
+        headerRight={
+          <Tooltip label="Reset typography">
+            <IconButton
+              size="sm"
+              disabled={isTypographyDefault}
+              aria-label="Reset typography"
+              className="h-6 w-6"
+              onClick={() =>
+                onPatch(layer.id, {
+                  font_family: "Outfit",
+                  font_size: 48,
+                  font_weight: 700,
+                  italic: false,
+                  text_transform: "none",
+                  text_align: "left",
+                  vertical_align: "top",
+                  letter_spacing: 0,
+                  line_height: 1.2,
+                  text_sizing: "auto_width",
+                  text_overflow: "wrap",
+                })
+              }
+            >
+              <HugeiconsIcon icon={UndoIcon} size={12} strokeWidth={1.8} />
+            </IconButton>
+          </Tooltip>
+        }
+      >
+        <div className="space-y-1">
+          <span className="block text-[11px] text-[#8a8a93]">Font</span>
+          <FontPicker
+            value={fontFamily}
+            weight={baseWeight}
+            italic={baseItalic}
+            onChange={(nextFamily, onlineWeights) => {
+              if (onlineWeights && onlineWeights.length > 0) {
+                setAvailableWeights(onlineWeights);
+                const closest = onlineWeights.reduce((prev, curr) =>
+                  Math.abs(curr - baseWeight) < Math.abs(prev - baseWeight) ? curr : prev
+                );
+                onPatch(layer.id, { font_family: nextFamily, font_weight: closest });
+              } else {
+                onPatch(layer.id, { font_family: nextFamily });
+              }
+            }}
+          />
+        </div>
 
         <StackedSliderRow
-          label="Ukuran Font"
+          label="Font Size"
           value={Math.round(layer.font_size ?? 48)}
           min={8}
           max={240}
@@ -679,48 +758,58 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
         />
 
         <SelectRow
-          label="Ketebalan"
+          label="Weight"
           value={String(baseWeight)}
-          options={FONT_WEIGHTS}
+          options={weightOptions}
           onChange={(v) => onPatch(layer.id, { font_weight: Number(v) })}
         />
 
         <SelectRow
-          label="Kapitalisasi"
+          label="Case"
           value={currentTransform}
           options={TEXT_TRANSFORMS}
           onChange={(v) => onPatch(layer.id, { text_transform: v })}
         />
 
-        {/* Bar Miring | Garis | Coret */}
         <div className="grid grid-cols-3 gap-1">
-          <PillToggle active={rangeStyle.isItalic} onClick={toggleItalic} className="h-[26px] gap-1 text-[10.5px]">
+          <PillToggle
+            active={rangeStyle.isItalic}
+            onClick={toggleItalic}
+            className="h-[26px] gap-1 text-[10.5px]"
+          >
             <HugeiconsIcon icon={TextItalicIcon} size={11} strokeWidth={1.8} />
-            <span>Miring</span>
+            <span>Italic</span>
           </PillToggle>
-          <PillToggle active={rangeStyle.isUnderline} onClick={toggleUnderline} className="h-[26px] gap-1 text-[10.5px]">
+          <PillToggle
+            active={rangeStyle.isUnderline}
+            onClick={toggleUnderline}
+            className="h-[26px] gap-1 text-[10.5px]"
+          >
             <HugeiconsIcon icon={TextUnderlineIcon} size={11} strokeWidth={1.8} />
-            <span>Garis</span>
+            <span>Underline</span>
           </PillToggle>
-          <PillToggle active={rangeStyle.isStrikethrough} onClick={toggleStrikethrough} className="h-[26px] gap-1 text-[10.5px]">
+          <PillToggle
+            active={rangeStyle.isStrikethrough}
+            onClick={toggleStrikethrough}
+            className="h-[26px] gap-1 text-[10.5px]"
+          >
             <HugeiconsIcon icon={TextStrikethroughIcon} size={11} strokeWidth={1.8} />
-            <span>Coret</span>
+            <span>Strike</span>
           </PillToggle>
         </div>
 
-        {/* Bar Kiri | Tengah | Kanan */}
         <div className="grid grid-cols-3 gap-1">
           {(
             [
-              ["left", TextAlignLeftIcon, "Kiri"],
-              ["center", TextAlignCenterIcon, "Tengah"],
-              ["right", TextAlignRightIcon, "Kanan"],
+              ["left", TextAlignLeftIcon, "Left"],
+              ["center", TextAlignCenterIcon, "Center"],
+              ["right", TextAlignRightIcon, "Right"],
             ] as const
           ).map(([al, icon, lbl]) => (
             <PillToggle
               key={al}
               active={currentAlign === al}
-              title={`Rata ${lbl}`}
+              title={`Align ${lbl}`}
               onClick={() => onPatch(layer.id, { text_align: al })}
               className="h-[26px] gap-1 text-[10.5px]"
             >
@@ -731,7 +820,7 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
         </div>
 
         <CompactNumberRow
-          label="Jarak Huruf"
+          label="Letter Spacing"
           value={Number((layer.letter_spacing ?? 0).toFixed(1))}
           min={-20}
           max={60}
@@ -743,7 +832,7 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
         />
 
         <CompactNumberRow
-          label="Tinggi Baris"
+          label="Line Height"
           value={Number((layer.line_height ?? 1.2).toFixed(2))}
           min={0.6}
           max={4}
@@ -758,108 +847,35 @@ export function TextEditorSection({ layer, onPatch }: TextEditorSectionProps) {
           value={currentVAlign}
           onChange={(v) => onPatch(layer.id, { vertical_align: v })}
           options={[
-            { value: "top", label: "Atas" },
-            { value: "middle", label: "Tengah" },
-            { value: "bottom", label: "Bawah" },
+            { value: "top", label: "Top" },
+            { value: "middle", label: "Middle" },
+            { value: "bottom", label: "Bottom" },
           ]}
         />
 
         <SegmentedGroup
-          label="Ukuran Box"
+          label="Box Sizing"
           value={currentSizing}
           onChange={(v) => onPatch(layer.id, { text_sizing: v })}
           options={[
-            { value: "auto_width", label: "Auto W", title: "Point Type: kotak mengikuti lebar teks" },
-            { value: "auto_height", label: "Auto H", title: "Lebar tetap (word-wrap), tinggi otomatis" },
-            { value: "fixed", label: "Fixed", title: "Area Type: lebar & tinggi terkunci" },
+            { value: "auto_width", label: "Auto W", title: "Point Type: width grows with text" },
+            { value: "auto_height", label: "Auto H", title: "Fixed width (word-wrap), auto height" },
+            { value: "fixed", label: "Fixed", title: "Area Type: locked width & height" },
           ]}
         />
 
         <div className="space-y-1">
-          <span className="text-[11px] text-[#8a8a93]">Overflow Teks</span>
+          <span className="text-[11px] text-[#8a8a93]">Overflow</span>
           <SegmentedControl
-            value={layer.text_overflow ?? "wrap"}
+            value={currentOverflow}
             options={[
               { value: "wrap", label: "Wrap" },
-              { value: "ellipsis", label: "Elipsis" },
-              { value: "shrink_to_fit", label: "Kecilkan" },
+              { value: "ellipsis", label: "Ellipsis" },
+              { value: "shrink_to_fit", label: "Shrink" },
             ]}
             onChange={(v) => onPatch(layer.id, { text_overflow: v })}
           />
         </div>
-      </PanelSection>
-
-      {/* 3. Warna & Gaya Teks */}
-      <PanelSection title="Warna & Gaya Teks" defaultOpen>
-        {layer.fill_hex && (
-          <ColorPickerRow
-            label="Warna Teks"
-            value={layer.fill_hex}
-            onChange={(hex) => onPatch(layer.id, { fill_hex: hex })}
-          />
-        )}
-
-        <CompactNumberRow
-          label="Garis Tepi (Stroke)"
-          value={Math.round(layer.stroke_width ?? 0)}
-          min={0}
-          max={80}
-          step={1}
-          unit="px"
-          onChange={(v) => onPatch(layer.id, { stroke_width: v })}
-        />
-
-        {(layer.stroke_width ?? 0) > 0 && (
-          <LabeledRow label="Warna Stroke">
-            <ColorSwatchPicker
-              value={layer.stroke_hex ?? "#ffffff"}
-              onChange={(hex) => onPatch(layer.id, { stroke_hex: hex })}
-            />
-          </LabeledRow>
-        )}
-
-        <SwitchRow
-          label="Bayangan (Shadow)"
-          checked={Boolean(layer.shadow_enabled)}
-          onCheckedChange={(v) => onPatch(layer.id, { shadow_enabled: v })}
-        />
-
-        {layer.shadow_enabled && (
-          <div className="space-y-1.5 pt-0.5">
-            <ColorPickerRow
-              label="Warna Bayangan"
-              value={layer.shadow_hex ?? "#000000"}
-              onChange={(hex) => onPatch(layer.id, { shadow_hex: hex })}
-            />
-            <StackedSliderRow
-              label="Blur Bayangan"
-              value={Math.round(layer.shadow_blur ?? 16)}
-              min={0}
-              max={80}
-              step={1}
-              suffix=" px"
-              onChange={(v) => onPatch(layer.id, { shadow_blur: v })}
-            />
-            <CompactNumberRow
-              label="Offset X"
-              value={Math.round(layer.shadow_offset_x ?? 0)}
-              min={-200}
-              max={200}
-              step={1}
-              unit="px"
-              onChange={(v) => onPatch(layer.id, { shadow_offset_x: v })}
-            />
-            <CompactNumberRow
-              label="Offset Y"
-              value={Math.round(layer.shadow_offset_y ?? 0)}
-              min={-200}
-              max={200}
-              step={1}
-              unit="px"
-              onChange={(v) => onPatch(layer.id, { shadow_offset_y: v })}
-            />
-          </div>
-        )}
       </PanelSection>
     </div>
   );
