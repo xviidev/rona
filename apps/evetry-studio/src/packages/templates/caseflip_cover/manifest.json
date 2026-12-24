@@ -1,0 +1,12 @@
+{
+  "bg_hex": "#222328",
+  "category": "Caseflip",
+  "description": "Foto penuh 4:5 dengan gradasi plum, logo Caseflip, judul, dan varian produk.",
+  "duration": 6.0,
+  "height": 1350,
+  "id": "evetry:caseflip_cover",
+  "label": "Sampul Caseflip",
+  "mode": "forma",
+  "scene_file": "scene.json",
+  "width": 1080
+}

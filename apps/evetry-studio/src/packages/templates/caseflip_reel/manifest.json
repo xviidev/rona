@@ -1,0 +1,12 @@
+{
+  "bg_hex": "#09090B",
+  "category": "Caseflip",
+  "description": "Template video vertikal 9:16 3 babak (Hook, Produk, CTA) dengan logo dan gaya visual Caseflip.",
+  "duration": 10.0,
+  "height": 1920,
+  "id": "evetry:caseflip_reel",
+  "label": "Konten Caseflip",
+  "mode": "reel",
+  "scene_file": "scene.json",
+  "width": 1080
+}

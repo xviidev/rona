@@ -431,20 +431,8 @@ export function ScriptPanel({
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-[#111114] text-xs">
-      {/* Top IDE Toolbar */}
+      {/* Top Script Toolbar */}
       <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-[#1f1f25] bg-[#131317] px-2.5 py-1.5">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <span className="mono rounded-[4px] border border-[#26262e] bg-[#18181e] px-1.5 py-0.5 text-[10px] font-medium text-[#d4d4d8]">
-            Boa JS
-          </span>
-          {isDirty && (
-            <span
-              className="h-1.5 w-1.5 rounded-full bg-amber-400"
-              title="Unsaved changes"
-            />
-          )}
-        </div>
-
         <div className="flex items-center gap-1">
           <Tooltip content="Snippets">
             <IconButton
@@ -478,6 +466,15 @@ export function ScriptPanel({
               </IconButton>
             </Tooltip>
           )}
+          {isDirty && (
+            <span
+              className="ml-0.5 h-1.5 w-1.5 rounded-full bg-amber-400"
+              title="Unsaved changes"
+            />
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5">
           <Tooltip content="Run preview (Ctrl+Enter)">
             <Button
               size="sm"
@@ -493,7 +490,7 @@ export function ScriptPanel({
           <Button
             size="sm"
             variant="primary"
-            className="h-6 px-2 text-[10.5px]"
+            className="h-6 px-2.5 text-[10.5px]"
             onClick={() => handleApplyAndRun()}
           >
             Apply
@@ -530,7 +527,7 @@ export function ScriptPanel({
         <div className="max-h-[210px] shrink-0 space-y-2 overflow-y-auto border-b border-[#1f1f25] bg-[#141418] p-2.5">
           <div className="flex items-center justify-between">
             <span className="text-[10.5px] font-medium text-[#d4d4d8]">
-              Scene Script API ({catalog?.engine ?? "Boa JS"})
+              Script API
             </span>
             <SubtleButton onClick={() => setDrawerTab("none")}>Close</SubtleButton>
           </div>
@@ -605,8 +602,8 @@ export function ScriptPanel({
         </div>
       )}
 
-      {/* Main CodeMirror 6 Editor Area */}
-      <div className="min-h-0 flex-1 overflow-y-auto p-2">
+      {/* Main Code Editor Area (full-bleed height) */}
+      <div className="min-h-0 flex-1 overflow-hidden">
         <CodeScriptEditor
           value={scriptDraft}
           onChange={setScriptDraft}
@@ -619,9 +616,10 @@ export function ScriptPanel({
             handleApplyAndRun(current);
           }}
           layers={state?.layers ?? []}
-          minHeight={220}
+          fullHeight
+          className="h-full"
           placeholder={
-            '// Scene script evaluated per frame (Boa JS)\n// Globals: t, duration, fps, scene, inputs, ease, console.log\n// Press Ctrl+Enter to apply & run'
+            '// Write JavaScript for this scene\n// t, duration, fps, scene, inputs, ease\n// Ctrl+Enter to run'
           }
         />
       </div>

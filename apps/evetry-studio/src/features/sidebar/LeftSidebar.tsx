@@ -171,7 +171,7 @@ export function LeftSidebar({
         <Panel
           side="left"
           title={SECTION_TITLE[activeSection]}
-          width={activeSection === "script" ? 380 : 310}
+          width={310}
           onClose={() => setDrawerOpen(false)}
           closeTitle="Close left panel"
         >

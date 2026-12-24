@@ -46,6 +46,7 @@ export interface CodeScriptEditorProps {
   layers?: LayerSummary[];
   placeholder?: string;
   minHeight?: number;
+  fullHeight?: boolean;
   className?: string;
 }
 
@@ -408,7 +409,7 @@ const ronaDarkHighlight = HighlightStyle.define([
 const ronaEditorTheme = EditorView.theme(
   {
     "&": {
-      backgroundColor: "#16161a",
+      backgroundColor: "#111114",
       color: "#fafafa",
       fontSize: "11px",
       fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
@@ -418,39 +419,39 @@ const ronaEditorTheme = EditorView.theme(
     },
     "&.cm-focused": {
       outline: "none",
-      borderColor: "#4f46e5",
+      borderColor: "#3f3f46",
     },
     ".cm-scroller": {
       fontFamily: "inherit",
-      lineHeight: "1.5",
+      lineHeight: "1.55",
       maxHeight: "320px",
       overflow: "auto",
     },
     ".cm-content": {
-      caretColor: "#818cf8",
-      padding: "6px 0",
+      caretColor: "#fafafa",
+      padding: "8px 0",
     },
     ".cm-line": {
-      padding: "0 8px",
+      padding: "0 10px",
     },
     ".cm-gutters": {
-      backgroundColor: "#121216",
+      backgroundColor: "#0e0e11",
       color: "#52525b",
-      borderRight: "1px solid #202026",
+      borderRight: "1px solid #1c1c22",
       fontSize: "10px",
     },
     ".cm-activeLineGutter": {
-      backgroundColor: "#1b1b22",
+      backgroundColor: "#18181d",
       color: "#a1a1aa",
     },
     ".cm-activeLine": {
-      backgroundColor: "rgba(79, 70, 229, 0.08)",
+      backgroundColor: "rgba(255, 255, 255, 0.035)",
     },
     ".cm-selectionBackground, ::selection": {
-      backgroundColor: "rgba(79, 70, 229, 0.35) !important",
+      backgroundColor: "rgba(255, 255, 255, 0.14) !important",
     },
     ".cm-cursor": {
-      borderLeftColor: "#818cf8",
+      borderLeftColor: "#fafafa",
     },
     ".cm-placeholder": {
       color: "#52525b",
@@ -471,8 +472,8 @@ const ronaEditorTheme = EditorView.theme(
       padding: "3px 8px",
     },
     ".cm-tooltip-autocomplete > ul > li[aria-selected]": {
-      backgroundColor: "#4f46e5",
-      color: "#ffffff",
+      backgroundColor: "#27272a",
+      color: "#fafafa",
     },
     ".cm-completionDetail": {
       color: "#8a8a93",
@@ -480,7 +481,7 @@ const ronaEditorTheme = EditorView.theme(
       fontSize: "10px",
     },
     ".cm-tooltip-autocomplete > ul > li[aria-selected] .cm-completionDetail": {
-      color: "#e0e7ff",
+      color: "#a1a1aa",
     },
     ".cm-completionInfo": {
       backgroundColor: "#121216",
@@ -512,6 +513,7 @@ export function CodeScriptEditor({
   layers = [],
   placeholder = '// Root: scene (DOM Tree)\n// const el = scene.querySelector("#Title");\n// node.transform.rotation = t * 45;',
   minHeight = 148,
+  fullHeight = false,
   className,
 }: CodeScriptEditorProps) {
   const hostRef = useRef<HTMLDivElement>(null);
@@ -587,10 +589,24 @@ export function CodeScriptEditor({
         javascript(),
         syntaxHighlighting(ronaDarkHighlight),
         syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
+        EditorView.lineWrapping,
         ronaEditorTheme,
-        EditorView.theme({
-          ".cm-scroller": { minHeight: `${minHeight}px` },
-        }),
+        fullHeight
+          ? EditorView.theme({
+              "&": {
+                height: "100%",
+                border: "none",
+                borderRadius: "0",
+              },
+              ".cm-scroller": {
+                height: "100%",
+                maxHeight: "none",
+                minHeight: "0",
+              },
+            })
+          : EditorView.theme({
+              ".cm-scroller": { minHeight: `${minHeight}px` },
+            }),
         placeholderComp.current.of(cmPlaceholder(placeholder)),
         autocompletion({
           override: [buildCompletionSource(catalogRef, layersRef)],
