@@ -5,30 +5,98 @@ use crate::text::layout::draw_gpu_glyph_runs;
 use crate::text::GpuGlyphRun;
 use crate::registry::GpuEffectOp;
 use rona_core::{BlendMode, ResolvedShadow};
-use vello::kurbo::{Affine, BezPath, Rect, Shape, Stroke};
+use vello::kurbo::{Affine, BezPath, Shape, Stroke};
 use vello::peniko::{Color, Fill, Mix};
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_drop_shadows_for_shape(
     scene: &mut vello::Scene,
     shape: &impl Shape,
+    fill_rule: Fill,
     tr: Affine,
     shadows: &[ResolvedShadow],
     corner_radius: f64,
+    use_fast_rounded_rect: bool,
+    can_flush_gpu_accum: bool,
+    engine: &GpuEngine,
+    out_w: u32,
+    out_h: u32,
+    sx_scale: f32,
+    sy_scale: f32,
+    gpu_accum: &mut Option<&mut GpuAccumState<'_>>,
 ) {
     for sh in shadows.iter().filter(|s| !s.inset) {
         if let Some([r, g, b, a]) = sh.color.to_rgba8() {
             let sh_tr = tr * Affine::translate((sh.offset.x as f64, sh.offset.y as f64));
-            let color = Color::from_rgba8(r, g, b, ((a as f32) * 0.8).round() as u8);
+            let base_alpha = (a as f32) * 0.8;
+            let color = Color::from_rgba8(r, g, b, base_alpha.round().clamp(0.0, 255.0) as u8);
             let spread = sh.spread as f64;
             if sh.blur > 0.5 {
-                let bb = shape.bounding_box().inflate(spread, spread);
-                if bb.width() > 0.0 && bb.height() > 0.0 {
-                    let max_r = (bb.width().min(bb.height()) * 0.5).max(0.0);
-                    let eff_r = (corner_radius + spread).clamp(0.0, max_r);
-                    scene.draw_blurred_rounded_rect(sh_tr, bb, color, eff_r, sh.blur as f64);
+                if use_fast_rounded_rect {
+                    let bb = shape.bounding_box().inflate(spread, spread);
+                    if bb.width() > 0.0 && bb.height() > 0.0 {
+                        let max_r = (bb.width().min(bb.height()) * 0.5).max(0.0);
+                        let eff_r = (corner_radius + spread).clamp(0.0, max_r);
+                        scene.draw_blurred_rounded_rect(sh_tr, bb, color, eff_r, sh.blur as f64);
+                    }
+                    continue;
+                }
+
+                // True shape-accurate GPU Gaussian blur (matches draw_blurred_glyph_shadow)
+                if can_flush_gpu_accum {
+                    if let Some(ga) = gpu_accum.as_deref_mut() {
+                        if ga.flush_scene(engine, scene, out_w, out_h).is_ok() {
+                            let mut sh_scene = vello::Scene::new();
+                            sh_scene.fill(fill_rule, sh_tr, color, None, shape);
+                            if spread > 0.01 {
+                                sh_scene.stroke(
+                                    &Stroke::new(spread * 2.0),
+                                    sh_tr,
+                                    color,
+                                    None,
+                                    shape,
+                                );
+                            }
+                            let blur_r =
+                                (sh.blur * ((sx_scale + sy_scale) * 0.5).max(0.25)).max(0.5);
+                            if engine
+                                .gpu_accum_composite_vello_scene(
+                                    &sh_scene,
+                                    out_w,
+                                    out_h,
+                                    &[GpuEffectOp::blur_op(blur_r)],
+                                    BlendMode::Normal,
+                                    1.0,
+                                )
+                                .is_ok()
+                            {
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                // Shape-accurate soft multi-pass feather fallback when inside push_layer / crop / no gpu_accum
+                let blur = sh.blur.max(0.5) as f64;
+                let steps: usize = (blur.ceil() as usize).clamp(4, 12);
+                let core_a = (base_alpha * 0.42).round().clamp(1.0, 255.0) as u8;
+                scene.fill(fill_rule, sh_tr, Color::from_rgba8(r, g, b, core_a), None, shape);
+                let per_step_a = (base_alpha / steps as f32).clamp(1.0, 128.0);
+                for s in 1..=steps {
+                    let frac = s as f32 / steps as f32;
+                    let w = (spread.max(0.0) * 2.0 + blur * frac as f64 * 2.0).max(1.0);
+                    let falloff = (1.0 - frac * 0.72).max(0.12);
+                    let ca = (per_step_a * falloff).round().clamp(1.0, 255.0) as u8;
+                    scene.stroke(
+                        &Stroke::new(w),
+                        sh_tr,
+                        Color::from_rgba8(r, g, b, ca),
+                        None,
+                        shape,
+                    );
                 }
             } else {
-                scene.fill(Fill::NonZero, sh_tr, color, None, shape);
+                scene.fill(fill_rule, sh_tr, color, None, shape);
                 if spread > 0.01 {
                     let spread_stroke = Stroke::new(spread * 2.0);
                     scene.stroke(&spread_stroke, sh_tr, color, None, shape);
@@ -49,8 +117,9 @@ pub(crate) fn draw_inner_shadows_for_shape(
     if !shadows.iter().any(|s| s.inset) {
         return;
     }
-    let outer_pad = bw.max(bh).max(64.0) * 2.0;
-    let outer_rect = Rect::new(-outer_pad, -outer_pad, outer_pad, outer_pad);
+    let bb = shape.bounding_box();
+    let outer_pad = bw.max(bh).max(bb.width()).max(bb.height()).max(64.0) * 2.0;
+    let outer_rect = bb.inflate(outer_pad, outer_pad);
     let mut ring = BezPath::new();
     ring.move_to((outer_rect.x0, outer_rect.y0));
     ring.line_to((outer_rect.x1, outer_rect.y0));

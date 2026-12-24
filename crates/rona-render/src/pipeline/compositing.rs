@@ -402,19 +402,21 @@ pub(crate) fn draw_item_into_scene<'f>(
         return;
     }
 
-    let draw_shape_with_style = |scene: &mut vello::Scene,
-                                 shape: &kurbo::BezPath,
-                                 fill_rule: Fill,
-                                 bounds: Rect,
-                                 shadow_radius: f64,
-                                 body_fill: Option<&Paint>,
-                                 body_stroke: Option<&ResolvedStroke>| {
+    let mut draw_shape_with_style = |scene: &mut vello::Scene,
+                                     shape: &kurbo::BezPath,
+                                     fill_rule: Fill,
+                                     bounds: Rect,
+                                     shadow_radius: f64,
+                                     allow_fast_rounded_rect: bool,
+                                     body_fill: Option<&Paint>,
+                                     body_stroke: Option<&ResolvedStroke>| {
         let warped_storage: Option<kurbo::BezPath> = item
             .style
             .warp
             .as_ref()
             .filter(|w| w.is_valid())
             .map(|w| warp_bezpath(shape, bounds, w));
+        let is_warped = warped_storage.is_some();
         let shape: &kurbo::BezPath = warped_storage.as_ref().unwrap_or(shape);
         let bw = bounds.width().max(1.0);
         let bh = bounds.height().max(1.0);
@@ -427,7 +429,22 @@ pub(crate) fn draw_item_into_scene<'f>(
             );
             scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, tr, &clip_rect);
         }
-        draw_drop_shadows_for_shape(scene, shape, tr, &item.style.shadows, shadow_radius);
+        draw_drop_shadows_for_shape(
+            scene,
+            shape,
+            fill_rule,
+            tr,
+            &item.style.shadows,
+            shadow_radius,
+            allow_fast_rounded_rect && !is_warped,
+            !needs_layer && !is_cropped,
+            engine,
+            out_w,
+            out_h,
+            sx_scale,
+            sy_scale,
+            &mut gpu_accum,
+        );
         for st in body_stroke.into_iter().chain(item.style.strokes.iter()) {
             if st.align == StrokeAlign::Outside && st.width > 0.001 {
                 draw_stroke_with_width(scene, st, st.width * 2.0, tr, shape, bounds, 1.0);
@@ -468,12 +485,16 @@ pub(crate) fn draw_item_into_scene<'f>(
             let avg_r = (effective_cr[0] + effective_cr[1] + effective_cr[2] + effective_cr[3])
                 as f64
                 * 0.25;
+            let uniform_corners = (effective_cr[0] - effective_cr[1]).abs() < 0.25
+                && (effective_cr[0] - effective_cr[2]).abs() < 0.25
+                && (effective_cr[0] - effective_cr[3]).abs() < 0.25;
             draw_shape_with_style(
                 scene,
                 &shape,
                 Fill::NonZero,
                 bounds,
                 avg_r,
+                uniform_corners,
                 None,
                 None,
             );
@@ -484,12 +505,14 @@ pub(crate) fn draw_item_into_scene<'f>(
             let ery = (uh * 0.5).max(0.0);
             let ellipse = kurbo::Ellipse::new(Point::ZERO, (erx, ery), 0.0).to_path(0.1);
             let bounds = Rect::new(-erx, -ery, erx, ery);
+            let is_circle = (erx - ery).abs() <= 0.5;
             draw_shape_with_style(
                 scene,
                 &ellipse,
                 Fill::NonZero,
                 bounds,
                 erx.min(ery),
+                is_circle,
                 None,
                 None,
             );
@@ -531,6 +554,7 @@ pub(crate) fn draw_item_into_scene<'f>(
                 Fill::NonZero,
                 bounds,
                 0.0,
+                false,
                 None,
                 None,
             );
@@ -552,6 +576,7 @@ pub(crate) fn draw_item_into_scene<'f>(
                 Fill::NonZero,
                 bounds,
                 0.0,
+                false,
                 None,
                 None,
             );
@@ -657,7 +682,22 @@ pub(crate) fn draw_item_into_scene<'f>(
                     );
                     scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, path_tr, &clip_rect);
                 }
-                draw_drop_shadows_for_shape(scene, effective_path, path_tr, &item.style.shadows, 0.0);
+                draw_drop_shadows_for_shape(
+                    scene,
+                    effective_path,
+                    vello_rule,
+                    path_tr,
+                    &item.style.shadows,
+                    0.0,
+                    false,
+                    !needs_layer && !is_cropped,
+                    engine,
+                    out_w,
+                    out_h,
+                    sx_scale,
+                    sy_scale,
+                    &mut gpu_accum,
+                );
 
                 let region_fill_owned = network
                     .as_ref()
@@ -675,6 +715,7 @@ pub(crate) fn draw_item_into_scene<'f>(
                     let p = b;
                     draw_paint_fill(scene, p, vello_rule, path_tr, fill_target, bounds, 1.0);
                 }
+                draw_inner_shadows_for_shape(scene, fill_target, path_tr, &item.style.shadows, bw, bh);
                 let is_trimmed = *trim_start > 0.001 || *trim_end < 0.999;
                 let has_var_width = network.as_ref().is_some_and(|vn| vn.has_variable_width());
                 for st in &item.style.strokes {
@@ -823,7 +864,24 @@ pub(crate) fn draw_item_into_scene<'f>(
                 let avg_r = (effective_cr[0] + effective_cr[1] + effective_cr[2] + effective_cr[3])
                     as f64
                     * 0.25;
-                draw_drop_shadows_for_shape(scene, &clip_shape, tr, &item.style.shadows, avg_r);
+                let uniform_corners = effective_cr.windows(2).all(|w| (w[0] - w[1]).abs() < 0.01)
+                    && item.style.corners.smoothing < 0.01;
+                draw_drop_shadows_for_shape(
+                    scene,
+                    &clip_shape,
+                    Fill::NonZero,
+                    tr,
+                    &item.style.shadows,
+                    avg_r,
+                    uniform_corners,
+                    !needs_layer,
+                    engine,
+                    out_w,
+                    out_h,
+                    sx_scale,
+                    sy_scale,
+                    &mut gpu_accum,
+                );
                 for st in &item.style.strokes {
                     if st.align == StrokeAlign::Outside && st.width > 0.001 {
                         draw_stroke_with_width(
@@ -959,17 +1017,25 @@ pub(crate) fn draw_item_into_scene<'f>(
                         build_rounded_rect_path(lbw, lbh, item.style.corners.radius, item.style.corners.smoothing)
                     };
                     let vid_bounds = Rect::new(-lbw * 0.5, -lbh * 0.5, lbw * 0.5, lbh * 0.5);
-                    let avg_r = (item.style.corners.radius[0]
-                        + item.style.corners.radius[1]
-                        + item.style.corners.radius[2]
-                        + item.style.corners.radius[3]) as f64
-                        * 0.25;
+                    let cr_v = item.style.corners.radius;
+                    let avg_r = (cr_v[0] + cr_v[1] + cr_v[2] + cr_v[3]) as f64 * 0.25;
+                    let uniform_corners = cr_v.windows(2).all(|w| (w[0] - w[1]).abs() < 0.01)
+                        && item.style.corners.smoothing < 0.01;
                     draw_drop_shadows_for_shape(
                         scene,
                         &clip_shape,
+                        Fill::NonZero,
                         tr,
                         &item.style.shadows,
                         avg_r,
+                        uniform_corners,
+                        !needs_layer,
+                        engine,
+                        out_w,
+                        out_h,
+                        sx_scale,
+                        sy_scale,
+                        &mut gpu_accum,
                     );
                     for st in &item.style.strokes {
                         if st.align == StrokeAlign::Outside && st.width > 0.001 {
