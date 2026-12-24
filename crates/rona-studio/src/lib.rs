@@ -4051,9 +4051,6 @@ pub fn serialize_layer_summary(node: &Node, parent_dur: f64, eval_sizes: &std::c
             .iter()
             .filter_map(|child| {
                 if let Content::Effect(ref fx) = child.content {
-                    if fx.is_audio() {
-                        return None;
-                    }
                     let mut pmap = Map::new();
                     for (k, v) in &fx.params {
                         let jv = match v.fallback() {
