@@ -143,15 +143,10 @@ export const INSPECTOR_PANELS: InspectorPanelDef[] = [
   },
   {
     id: "properties",
-    label: "Properties",
+    label: "Info",
     shortLabel: "Info",
-    title: "Properties",
-    tabs: [
-      { id: "general", label: "General" },
-      { id: "inputs", label: "Inputs" },
-      { id: "script", label: "Script" },
-      { id: "meta", label: "Metadata" },
-    ],
+    title: "Info",
+    tabs: [{ id: "general", label: "Info" }],
   },
 ];
 
@@ -293,9 +288,7 @@ export function getTabAvailability(
         : { enabled: false, reason: "Canvas background is configured in the Fill tab." };
     }
     if (panelId === "properties") {
-      return tabId === "general" || tabId === "inputs"
-        ? { enabled: true }
-        : { enabled: false, reason: "Select a layer to edit scripts or metadata." };
+      return { enabled: true };
     }
     return { enabled: false };
   }
@@ -308,14 +301,14 @@ export function getTabAvailability(
           : { enabled: false, reason: "Non-visual layers have no canvas geometry." };
       }
       if (tabId === "layout") {
-        return c.isGroup || c.isComposition || (layer?.child_count ?? 0) > 0
+        return c.isGroup || c.isComposition
           ? { enabled: true }
           : { enabled: false, reason: "Auto Layout is active for Group / Container layers." };
       }
       if (tabId === "warp") {
-        return c.isVisual
+        return c.isShape || c.isText
           ? { enabled: true }
-          : { enabled: false, reason: "Warp only applies to visual layers." };
+          : { enabled: false, reason: "Warp only applies to Shape and Text layers." };
       }
       if (tabId === "timing") {
         if (ctx.mode === "forma" && !c.isImage && !c.isVideo && !c.isAudio && !c.isComposition) {
@@ -438,11 +431,6 @@ export function getTabAvailability(
       return { enabled: true };
 
     case "properties":
-      if (tabId === "inputs") {
-        return c.isComposition
-          ? { enabled: true }
-          : { enabled: false, reason: "Composition inputs are only active for Pre-Comp layers." };
-      }
       return { enabled: true };
 
     default:

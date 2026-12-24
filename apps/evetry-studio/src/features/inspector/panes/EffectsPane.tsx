@@ -5,6 +5,7 @@ import {
   ArrowRight01Icon,
   Delete02Icon,
   SparklesIcon,
+  UndoIcon,
   ViewIcon,
   ViewOffIcon,
 } from "@hugeicons/core-free-icons";
@@ -14,7 +15,6 @@ import {
   PanelSearchInput,
   PanelSection,
   PreviewGridCard,
-  SectionResetButton,
   Tooltip,
 } from "@/components/ui";
 import { GpuPackagePreview } from "@/components/ui/gpu-package-preview";
@@ -129,10 +129,16 @@ export function EffectsPane({
             defaultOpen
             headerRight={
               (standaloneEffectDesc.params?.length ?? 0) > 0 ? (
-                <SectionResetButton
-                  label="Reset effect parameters"
-                  onClick={() => resetEffectParams(layer.id, standaloneEffectDesc)}
-                />
+                <Tooltip label="Reset effect parameters">
+                  <IconButton
+                    size="sm"
+                    className="h-5 w-5"
+                    aria-label="Reset effect parameters"
+                    onPress={() => resetEffectParams(layer.id, standaloneEffectDesc)}
+                  >
+                    <HugeiconsIcon icon={UndoIcon} size={12} strokeWidth={1.8} />
+                  </IconButton>
+                </Tooltip>
               ) : undefined
             }
           >
@@ -162,10 +168,16 @@ export function EffectsPane({
                 defaultOpen
                 headerRight={
                   (desc.params?.length ?? 0) > 0 ? (
-                    <SectionResetButton
-                      label="Reset effect parameters"
-                      onClick={() => resetEffectParams(fx.id, desc)}
-                    />
+                    <Tooltip label="Reset effect parameters">
+                      <IconButton
+                        size="sm"
+                        className="h-5 w-5"
+                        aria-label="Reset effect parameters"
+                        onPress={() => resetEffectParams(fx.id, desc)}
+                      >
+                        <HugeiconsIcon icon={UndoIcon} size={12} strokeWidth={1.8} />
+                      </IconButton>
+                    </Tooltip>
                   ) : undefined
                 }
               >
@@ -248,10 +260,16 @@ export function EffectsPane({
                       </div>
                       <div className="flex shrink-0 items-center gap-0.5">
                         {hasParams && (
-                          <SectionResetButton
-                            label="Reset effect parameters"
-                            onClick={() => resetEffectParams(fx.id, fxDesc)}
-                          />
+                          <Tooltip label="Reset effect parameters">
+                            <IconButton
+                              size="sm"
+                              className="h-5 w-5"
+                              aria-label="Reset effect parameters"
+                              onPress={() => resetEffectParams(fx.id, fxDesc)}
+                            >
+                              <HugeiconsIcon icon={UndoIcon} size={12} strokeWidth={1.8} />
+                            </IconButton>
+                          </Tooltip>
                         )}
                         <Tooltip label={fx.visible ? "Disable effect" : "Enable effect"}>
                           <IconButton

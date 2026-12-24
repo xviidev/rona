@@ -4,6 +4,7 @@ import {
   ArrowDown01Icon,
   ArrowRight01Icon,
   Delete02Icon,
+  UndoIcon,
   ViewIcon,
   ViewOffIcon,
   VolumeHighIcon,
@@ -17,11 +18,11 @@ import {
   PanelSection,
   PillToggle,
   RonaSlider,
-  SectionResetButton,
   SliderWithBadge,
   SwitchRow,
   Tooltip,
 } from "@/components/ui";
+import { Button as AriaButton } from "react-aria-components";
 import { PreviewGridCard } from "@/components/ui/preview-card";
 import {
   buildEffectDefaultParams,
@@ -251,10 +252,10 @@ function AudioFxCurveGlyph({
   }
 
   return (
-    <div className="relative flex h-full w-full items-center justify-center bg-[#0c0c10]">
+    <div className="pointer-events-none relative flex h-full w-full items-center justify-center bg-[#0c0c10]">
       <svg
         viewBox={vb}
-        className="h-full w-full"
+        className="pointer-events-none h-full w-full"
         fill="none"
         preserveAspectRatio="none"
         aria-hidden="true"
@@ -507,13 +508,19 @@ export function AudioPane({
           title="Fade Envelope"
           defaultOpen
           headerRight={
-            <SectionResetButton
-              label="Reset fade envelope"
-              disabled={isFadeDefault}
-              onClick={() =>
-                onPatchNode(layer.id, { audio_fade_in: 0, audio_fade_out: 0 })
-              }
-            />
+            <Tooltip label="Reset fade envelope">
+              <IconButton
+                size="sm"
+                className="h-5 w-5"
+                aria-label="Reset fade envelope"
+                isDisabled={isFadeDefault}
+                onPress={() =>
+                  onPatchNode(layer.id, { audio_fade_in: 0, audio_fade_out: 0 })
+                }
+              >
+                <HugeiconsIcon icon={UndoIcon} size={12} strokeWidth={1.8} />
+              </IconButton>
+            </Tooltip>
           }
         >
           {/* Monochrome visual envelope preview */}
@@ -640,17 +647,16 @@ export function AudioPane({
                           !isCollapsed ? "border-b border-[#1e1e25] pb-2" : ""
                         }`}
                       >
-                        <div className="flex min-w-0 items-center gap-1.5">
-                          <IconButton
-                            size="sm"
-                            className="h-5 w-5 shrink-0"
-                            aria-label={
-                              isCollapsed
-                                ? "Expand parameters"
-                                : "Collapse parameters"
-                            }
-                            onPress={() => toggleCollapsed(fx.id)}
-                          >
+                        <AriaButton
+                          onPress={() => toggleCollapsed(fx.id)}
+                          aria-label={
+                            isCollapsed
+                              ? "Expand parameters"
+                              : "Collapse parameters"
+                          }
+                          className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-[4px] py-0.5 text-left outline-none focus-visible:ring-1 focus-visible:ring-[#fafafa]/40"
+                        >
+                          <span className="flex h-5 w-4 shrink-0 items-center justify-center text-[#8a8a93]">
                             <HugeiconsIcon
                               icon={
                                 isCollapsed ? ArrowRight01Icon : ArrowDown01Icon
@@ -658,7 +664,7 @@ export function AudioPane({
                               size={11}
                               strokeWidth={2}
                             />
-                          </IconButton>
+                          </span>
                           <div
                             className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-[5px] border ${
                               fx.visible
@@ -669,17 +675,15 @@ export function AudioPane({
                             <AudioFxCurveGlyph kind={fxMeta.kind} compact />
                           </div>
                           <div className="flex min-w-0 flex-col">
-                            <div className="flex items-center gap-1.5">
-                              <span
-                                className={`truncate text-[11.5px] font-medium leading-tight ${
-                                  fx.visible
-                                    ? "text-[#fafafa]"
-                                    : "text-[#71717a] line-through"
-                                }`}
-                              >
-                                {desc?.label ?? fx.name}
-                              </span>
-                            </div>
+                            <span
+                              className={`truncate text-[11.5px] font-medium leading-tight ${
+                                fx.visible
+                                  ? "text-[#fafafa]"
+                                  : "text-[#71717a] line-through"
+                              }`}
+                            >
+                              {desc?.label ?? fx.name}
+                            </span>
                             <div className="flex items-center gap-1.5">
                               <span
                                 className={`h-1.5 w-1.5 rounded-full ${
@@ -691,14 +695,24 @@ export function AudioPane({
                               </span>
                             </div>
                           </div>
-                        </div>
+                        </AriaButton>
 
                         <div className="flex shrink-0 items-center gap-0.5">
                           {hasParams && (
-                            <SectionResetButton
-                              label="Reset audio effect parameters"
-                              onClick={() => resetEffectParams(fx.id, desc)}
-                            />
+                            <Tooltip label="Reset audio effect parameters">
+                              <IconButton
+                                size="sm"
+                                className="h-5 w-5"
+                                aria-label="Reset audio effect parameters"
+                                onPress={() => resetEffectParams(fx.id, desc)}
+                              >
+                                <HugeiconsIcon
+                                  icon={UndoIcon}
+                                  size={12}
+                                  strokeWidth={1.8}
+                                />
+                              </IconButton>
+                            </Tooltip>
                           )}
                           <Tooltip
                             label={
@@ -832,17 +846,23 @@ export function AudioPane({
               strokeWidth={1.8}
               className={muted ? "text-rose-400" : "text-[#d4d4d8]"}
             />
-            <SectionResetButton
-              label="Reset audio mixer"
-              disabled={isMixerDefault}
-              onClick={() =>
-                onPatchNode(layer.id, {
-                  audio_muted: false,
-                  audio_volume: 1,
-                  audio_pan: 0,
-                })
-              }
-            />
+            <Tooltip label="Reset audio mixer">
+              <IconButton
+                size="sm"
+                className="h-5 w-5"
+                aria-label="Reset audio mixer"
+                isDisabled={isMixerDefault}
+                onPress={() =>
+                  onPatchNode(layer.id, {
+                    audio_muted: false,
+                    audio_volume: 1,
+                    audio_pan: 0,
+                  })
+                }
+              >
+                <HugeiconsIcon icon={UndoIcon} size={12} strokeWidth={1.8} />
+              </IconButton>
+            </Tooltip>
           </div>
         }
       >
@@ -899,10 +919,20 @@ export function AudioPane({
             <div className="flex items-center gap-1">
               <span className="mono text-[#fafafa]">{formatPanLabel(pan)}</span>
               {Math.abs(pan) >= 0.02 && (
-                <SectionResetButton
-                  label="Center stereo pan"
-                  onClick={() => onPatchNode(layer.id, { audio_pan: 0 })}
-                />
+                <Tooltip label="Center stereo pan">
+                  <IconButton
+                    size="sm"
+                    className="h-5 w-5"
+                    aria-label="Center stereo pan"
+                    onPress={() => onPatchNode(layer.id, { audio_pan: 0 })}
+                  >
+                    <HugeiconsIcon
+                      icon={UndoIcon}
+                      size={12}
+                      strokeWidth={1.8}
+                    />
+                  </IconButton>
+                </Tooltip>
               )}
             </div>
           </div>
@@ -935,13 +965,19 @@ export function AudioPane({
           title="Playback"
           defaultOpen
           headerRight={
-            <SectionResetButton
-              label="Reset audio playback"
-              disabled={Math.abs(speed - 1) < 0.005 && !loopMedia}
-              onClick={() =>
-                onPatchNode(layer.id, { audio_speed: 1, audio_loop: false })
-              }
-            />
+            <Tooltip label="Reset audio playback">
+              <IconButton
+                size="sm"
+                className="h-5 w-5"
+                aria-label="Reset audio playback"
+                isDisabled={Math.abs(speed - 1) < 0.005 && !loopMedia}
+                onPress={() =>
+                  onPatchNode(layer.id, { audio_speed: 1, audio_loop: false })
+                }
+              >
+                <HugeiconsIcon icon={UndoIcon} size={12} strokeWidth={1.8} />
+              </IconButton>
+            </Tooltip>
           }
         >
           <CompactNumberRow

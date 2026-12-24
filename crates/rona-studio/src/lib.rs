@@ -1685,15 +1685,15 @@ impl StudioCore {
             || obj.contains_key("shadow_offset_y")
             || obj.contains_key("shadow_hex")
         {
-            let cur = node.style.shadows.first().cloned();
+            let cur = node.style.shadows.iter().find(|s| !s.inset).cloned();
             let enabled = obj
                 .get("shadow_enabled")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            if !enabled {
-                node.style.shadows.clear();
-            } else {
+            node.style.shadows.retain(|s| s.inset);
+            if enabled {
                 let mut sh = cur.unwrap_or_default();
+                sh.inset = false;
                 if let Some(b) = obj.get("shadow_blur").and_then(Value::as_f64) {
                     sh.blur = (b as f32).clamp(0.0, 200.0);
                 }
@@ -1708,7 +1708,49 @@ impl StudioCore {
                         sh.color = Bindable::Static(Color::hex(hx.trim()));
                     }
                 }
-                node.style.shadows = vec![sh];
+                node.style.shadows.insert(0, sh);
+            }
+        }
+        if obj.contains_key("inner_shadow_enabled")
+            || obj.contains_key("inner_shadow_blur")
+            || obj.contains_key("inner_shadow_spread")
+            || obj.contains_key("inner_shadow_offset_x")
+            || obj.contains_key("inner_shadow_offset_y")
+            || obj.contains_key("inner_shadow_hex")
+        {
+            let cur = node.style.shadows.iter().find(|s| s.inset).cloned();
+            let enabled = obj
+                .get("inner_shadow_enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            node.style.shadows.retain(|s| !s.inset);
+            if enabled {
+                let mut sh = cur.unwrap_or_else(|| rona_core::ShadowSpec {
+                    inset: true,
+                    color: Bindable::Static(Color::hex("#00000099")),
+                    offset: rona_core::Vec2::new(0.0, 2.0),
+                    blur: 10.0,
+                    spread: 0.0,
+                });
+                sh.inset = true;
+                if let Some(b) = obj.get("inner_shadow_blur").and_then(Value::as_f64) {
+                    sh.blur = (b as f32).clamp(0.0, 200.0);
+                }
+                if let Some(sp) = obj.get("inner_shadow_spread").and_then(Value::as_f64) {
+                    sh.spread = (sp as f32).clamp(0.0, 1.0);
+                }
+                if let Some(ox) = obj.get("inner_shadow_offset_x").and_then(Value::as_f64) {
+                    sh.offset.x = ox as f32;
+                }
+                if let Some(oy) = obj.get("inner_shadow_offset_y").and_then(Value::as_f64) {
+                    sh.offset.y = oy as f32;
+                }
+                if let Some(hx) = obj.get("inner_shadow_hex").and_then(Value::as_str) {
+                    if !hx.trim().is_empty() {
+                        sh.color = Bindable::Static(Color::hex(hx.trim()));
+                    }
+                }
+                node.style.shadows.push(sh);
             }
         }
         if let Some(mask_val) = obj.get("mask") {
@@ -2061,6 +2103,10 @@ impl StudioCore {
         if let Some(wp) = obj.get("warp_preset").and_then(Value::as_str) {
             if wp == "none" || wp.trim().is_empty() {
                 node.style.warp = None;
+                node.extras.remove("warp_preset");
+                node.extras.remove("warp_bend");
+                node.extras.remove("warp_h_distort");
+                node.extras.remove("warp_v_distort");
             } else {
                 let bend = obj.get("warp_bend").and_then(Value::as_f64).map(|v| v as f32).unwrap_or(0.5);
                 let hd = obj.get("warp_h_distort").and_then(Value::as_f64).map(|v| v as f32).unwrap_or(0.0);
@@ -2069,6 +2115,10 @@ impl StudioCore {
                 if let Some(mut mesh) = rona_base::presets::warp::resolve(wp, bend, hd, vd) {
                     mesh.intensity = Bindable::Static(intensity.clamp(-2.0, 2.0));
                     node.style.warp = Some(mesh);
+                    node.extras.insert("warp_preset".to_string(), json!(wp));
+                    node.extras.insert("warp_bend".to_string(), json!(bend));
+                    node.extras.insert("warp_h_distort".to_string(), json!(hd));
+                    node.extras.insert("warp_v_distort".to_string(), json!(vd));
                 }
             }
         }
@@ -2447,6 +2497,26 @@ impl StudioCore {
                 for (k, v) in inp_map {
                     inputs.insert(k.clone(), v.clone());
                 }
+            }
+        }
+        if let Some(loop_obj) = obj.get("anim_loop_spec").and_then(Value::as_object) {
+            let mode = match loop_obj.get("mode").and_then(Value::as_str) {
+                Some("repeat") => rona_core::LoopMode::Repeat,
+                Some("ping_pong") => rona_core::LoopMode::PingPong,
+                _ => rona_core::LoopMode::Clamp,
+            };
+            let count = loop_obj
+                .get("count")
+                .and_then(Value::as_u64)
+                .and_then(|n| if n == 0 { None } else { Some(n.min(u32::MAX as u64) as u32) });
+            let fit_to_duration = loop_obj
+                .get("fit_to_duration")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            for track in node.anim.tracks.values_mut() {
+                track.looping.mode = mode;
+                track.looping.count = count;
+                track.looping.fit_to_duration = fit_to_duration;
             }
         }
         if let Some(preset) = obj.get("anim_preset").and_then(Value::as_str) {
@@ -3789,11 +3859,11 @@ pub fn serialize_layer_summary(node: &Node, parent_dur: f64, eval_sizes: &std::c
             rona_core::StrokeAlign::Center => "center",
             rona_core::StrokeAlign::Outside => "outside",
         }).unwrap_or(if matches!(node.content, Content::Text(_)) { "outside" } else { "center" }),
-        "shadow_enabled": !node.style.shadows.is_empty(),
-        "shadow_blur": node.style.shadows.first().map(|s| s.blur).unwrap_or(12.0),
-        "shadow_offset_x": node.style.shadows.first().map(|s| s.offset.x).unwrap_or(0.0),
-        "shadow_offset_y": node.style.shadows.first().map(|s| s.offset.y).unwrap_or(4.0),
-        "shadow_hex": node.style.shadows.first().map(|s| s.color.fallback().0.clone()).unwrap_or_else(|| "#00000080".to_string()),
+        "shadow_enabled": node.style.shadows.iter().any(|s| !s.inset),
+        "shadow_blur": node.style.shadows.iter().find(|s| !s.inset).map(|s| s.blur).unwrap_or(12.0),
+        "shadow_offset_x": node.style.shadows.iter().find(|s| !s.inset).map(|s| s.offset.x).unwrap_or(0.0),
+        "shadow_offset_y": node.style.shadows.iter().find(|s| !s.inset).map(|s| s.offset.y).unwrap_or(4.0),
+        "shadow_hex": node.style.shadows.iter().find(|s| !s.inset).map(|s| s.color.fallback().0.clone()).unwrap_or_else(|| "#00000080".to_string()),
         "font_family": match &node.content { Content::Text(d) => Some(d.font_family.as_str()), _ => None },
         "font_weight": match &node.content { Content::Text(d) => Some(d.font_weight), _ => None },
         "italic": match &node.content { Content::Text(d) => Some(d.italic), _ => None },
@@ -3945,6 +4015,37 @@ pub fn serialize_layer_summary(node: &Node, parent_dur: f64, eval_sizes: &std::c
             .collect::<Vec<Value>>(),
     });
     if let Value::Object(ref mut map) = val {
+        let anim_loop_spec = node
+            .anim
+            .tracks
+            .values()
+            .find(|t| !t.looping.is_default())
+            .or_else(|| node.anim.tracks.values().next())
+            .map(|t| {
+                json!({
+                    "mode": match t.looping.mode {
+                        rona_core::LoopMode::Clamp => "clamp",
+                        rona_core::LoopMode::Repeat => "repeat",
+                        rona_core::LoopMode::PingPong => "ping_pong",
+                    },
+                    "count": t.looping.count,
+                    "fit_to_duration": t.looping.fit_to_duration,
+                })
+            });
+        map.insert(
+            "anim_loop_spec".to_string(),
+            anim_loop_spec.unwrap_or(Value::Null),
+        );
+        let inner_sh = node.style.shadows.iter().find(|s| s.inset);
+        map.insert("inner_shadow_enabled".to_string(), json!(inner_sh.is_some()));
+        map.insert("inner_shadow_blur".to_string(), json!(inner_sh.map(|s| s.blur).unwrap_or(10.0)));
+        map.insert("inner_shadow_spread".to_string(), json!(inner_sh.map(|s| s.spread).unwrap_or(0.0)));
+        map.insert("inner_shadow_offset_x".to_string(), json!(inner_sh.map(|s| s.offset.x).unwrap_or(0.0)));
+        map.insert("inner_shadow_offset_y".to_string(), json!(inner_sh.map(|s| s.offset.y).unwrap_or(2.0)));
+        map.insert(
+            "inner_shadow_hex".to_string(),
+            json!(inner_sh.map(|s| s.color.fallback().0.clone()).unwrap_or_else(|| "#00000099".to_string())),
+        );
         map.insert(
             "crop".to_string(),
             match node.style.crop {
@@ -4116,6 +4217,18 @@ pub fn serialize_layer_summary(node: &Node, parent_dur: f64, eval_sizes: &std::c
             map.insert("warp_intensity".to_string(), json!(*w.intensity.fallback()));
             map.insert("warp_cols".to_string(), json!(w.cols));
             map.insert("warp_rows".to_string(), json!(w.rows));
+            if let Some(wp) = node.extras.get("warp_preset").and_then(Value::as_str) {
+                map.insert("warp_preset".to_string(), json!(wp));
+            }
+            if let Some(wb) = node.extras.get("warp_bend").and_then(Value::as_f64) {
+                map.insert("warp_bend".to_string(), json!(wb));
+            }
+            if let Some(wh) = node.extras.get("warp_h_distort").and_then(Value::as_f64) {
+                map.insert("warp_h_distort".to_string(), json!(wh));
+            }
+            if let Some(wv) = node.extras.get("warp_v_distort").and_then(Value::as_f64) {
+                map.insert("warp_v_distort".to_string(), json!(wv));
+            }
         }
     }
     val

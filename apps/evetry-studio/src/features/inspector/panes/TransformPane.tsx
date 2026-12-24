@@ -14,19 +14,21 @@ import {
   FlipVertical01Icon,
   LinkIcon,
   LinkOffIcon,
+  UndoIcon,
 } from "@hugeicons/core-free-icons";
 import { Button, IconButton, PillToggle } from "@/components/ui/button";
 import { DragNumberInput } from "@/components/ui/input";
 import {
   InspectorRow,
-  SectionResetButton,
   SegmentedControl,
   SliderWithBadge,
   UnitNumberInput,
 } from "@/components/ui/inspector-controls";
 import { PanelGroup, PanelSection } from "@/components/ui/panel";
+import { PreviewGridCard } from "@/components/ui/preview-card";
 import { SelectRow } from "@/components/ui/select";
 import { SwitchRow } from "@/components/ui/switch";
+import { Tooltip } from "@/components/ui/tooltip";
 import type { LayerSummary, StudioState } from "@/lib/rona-types";
 
 const ANCHOR_GRID: Array<[number, number, string]> = [
@@ -62,6 +64,124 @@ const WARP_PRESETS = [
   { id: "fish", label: "Fish" },
   { id: "inflate", label: "Inflate" },
 ] as const;
+
+type WarpPresetId = (typeof WARP_PRESETS)[number]["id"];
+
+function evalWarpPreviewPoint(preset: WarpPresetId, u: number, v: number): [number, number] {
+  const s = u - 0.5;
+  const t = v - 0.5;
+  let x = u;
+  let y = v;
+  switch (preset) {
+    case "arc": {
+      const ang = s * 1.15;
+      const r = 0.85 - t * 0.42;
+      x = 0.5 + Math.sin(ang) * r * 0.85;
+      y = 0.88 - Math.cos(ang) * r * 0.82;
+      break;
+    }
+    case "arch":
+      y = v - Math.cos(s * Math.PI) * 0.24 + 0.1;
+      break;
+    case "bulge": {
+      const env = Math.cos(s * Math.PI);
+      y = 0.5 + t * (0.72 + 0.48 * env);
+      break;
+    }
+    case "flag":
+      y = v + Math.sin(u * Math.PI * 2) * 0.16;
+      break;
+    case "wave":
+      x = u + Math.sin(v * Math.PI) * 0.08;
+      y = v + Math.sin(u * Math.PI * 2) * 0.14;
+      break;
+    case "rise":
+      y = v - s * 0.32 + Math.sin(u * Math.PI) * 0.06;
+      break;
+    case "fish": {
+      const env = Math.sin(u * Math.PI * 1.5);
+      y = 0.5 + t * (0.85 + 0.42 * env);
+      break;
+    }
+    case "inflate": {
+      const envX = Math.cos(s * Math.PI);
+      const envY = Math.cos(t * Math.PI);
+      x = 0.5 + s * (0.82 + 0.3 * envY);
+      y = 0.5 + t * (0.74 + 0.42 * envX);
+      break;
+    }
+    default:
+      break;
+  }
+  return [14 + x * 52, 10 + y * 30];
+}
+
+function WarpWireframePreview({ preset }: { preset: WarpPresetId }) {
+  const cols = 4;
+  const rows = 3;
+  const hLines: string[] = [];
+  const vLines: string[] = [];
+
+  for (let r = 0; r <= rows; r++) {
+    const v = r / rows;
+    const pts: string[] = [];
+    for (let i = 0; i <= 12; i++) {
+      const [px, py] = evalWarpPreviewPoint(preset, i / 12, v);
+      pts.push(`${i === 0 ? "M" : "L"}${px.toFixed(1)} ${py.toFixed(1)}`);
+    }
+    hLines.push(pts.join(" "));
+  }
+
+  for (let c = 0; c <= cols; c++) {
+    const u = c / cols;
+    const pts: string[] = [];
+    for (let j = 0; j <= 10; j++) {
+      const [px, py] = evalWarpPreviewPoint(preset, u, j / 10);
+      pts.push(`${j === 0 ? "M" : "L"}${px.toFixed(1)} ${py.toFixed(1)}`);
+    }
+    vLines.push(pts.join(" "));
+  }
+
+  const topPts: string[] = [];
+  const botPts: string[] = [];
+  for (let i = 0; i <= 12; i++) {
+    const [tx, ty] = evalWarpPreviewPoint(preset, i / 12, 0);
+    topPts.push(`${i === 0 ? "M" : "L"}${tx.toFixed(1)} ${ty.toFixed(1)}`);
+  }
+  for (let i = 12; i >= 0; i--) {
+    const [bx, by] = evalWarpPreviewPoint(preset, i / 12, 1);
+    botPts.push(`L${bx.toFixed(1)} ${by.toFixed(1)}`);
+  }
+  const fillPath = `${topPts.join(" ")} ${botPts.join(" ")} Z`;
+
+  return (
+    <div className="pointer-events-none flex h-full w-full items-center justify-center bg-[#0c0c10]">
+      <svg viewBox="0 0 80 50" className="pointer-events-none h-full w-full" fill="none" aria-hidden="true">
+        <path d={fillPath} fill="#fafafa" fillOpacity={preset === "none" ? "0.03" : "0.08"} />
+        {hLines.map((d, idx) => (
+          <path
+            key={`h-${idx}`}
+            d={d}
+            stroke={idx === 0 || idx === rows ? "#e4e4e7" : "#52525b"}
+            strokeWidth={idx === 0 || idx === rows ? 1.35 : 0.85}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        ))}
+        {vLines.map((d, idx) => (
+          <path
+            key={`v-${idx}`}
+            d={d}
+            stroke={idx === 0 || idx === cols ? "#e4e4e7" : "#52525b"}
+            strokeWidth={idx === 0 || idx === cols ? 1.35 : 0.85}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        ))}
+      </svg>
+    </div>
+  );
+}
 
 function TransformNumberRow({
   label,
@@ -204,10 +324,6 @@ export function TransformPane({
 }: TransformPaneProps) {
   const [lockAspect, setLockAspect] = useState(false);
   const [lockScale, setLockScale] = useState(true);
-  const [warpPreset, setWarpPreset] = useState<string>("none");
-  const [warpBend, setWarpBend] = useState(0.5);
-  const [warpH, setWarpH] = useState(0.0);
-  const [warpV, setWarpV] = useState(0.0);
 
   // ==================== CANVAS MODE ====================
   if (!layer) {
@@ -558,18 +674,25 @@ export function TransformPane({
           title="Transform"
           defaultOpen
           headerRight={
-            <SectionResetButton
-              disabled={isTransformDefault}
-              onClick={() =>
-                onPatchNode(layer.id, {
-                  rotation: 0,
-                  scale_x: 1,
-                  scale_y: 1,
-                  skew_x: 0,
-                  skew_y: 0,
-                })
-              }
-            />
+            <Tooltip label="Reset transform">
+              <IconButton
+                size="sm"
+                className="h-5 w-5"
+                aria-label="Reset transform"
+                isDisabled={isTransformDefault}
+                onPress={() =>
+                  onPatchNode(layer.id, {
+                    rotation: 0,
+                    scale_x: 1,
+                    scale_y: 1,
+                    skew_x: 0,
+                    skew_y: 0,
+                  })
+                }
+              >
+                <HugeiconsIcon icon={UndoIcon} size={12} strokeWidth={1.8} />
+              </IconButton>
+            </Tooltip>
           }
         >
           <div className="flex items-stretch justify-between gap-1.5">
@@ -702,10 +825,17 @@ export function TransformPane({
           title="Anchor"
           defaultOpen
           headerRight={
-            <SectionResetButton
-              disabled={isAnchorDefault}
-              onClick={() => onPatchNode(layer.id, { anchor_x: 0.5, anchor_y: 0.5 })}
-            />
+            <Tooltip label="Reset anchor">
+              <IconButton
+                size="sm"
+                className="h-5 w-5"
+                aria-label="Reset anchor"
+                isDisabled={isAnchorDefault}
+                onPress={() => onPatchNode(layer.id, { anchor_x: 0.5, anchor_y: 0.5 })}
+              >
+                <HugeiconsIcon icon={UndoIcon} size={12} strokeWidth={1.8} />
+              </IconButton>
+            </Tooltip>
           }
         >
           <div className="flex items-center justify-between gap-2">
@@ -980,12 +1110,19 @@ export function TransformPane({
             title="Framing"
             headerRight={
               isImage ? (
-                <SectionResetButton
-                  disabled={isFocalDefault && (layer.media_fit ?? "cover") === "cover"}
-                  onClick={() =>
-                    onPatchNode(layer.id, { media_fit: "cover", focal_x: 0.5, focal_y: 0.5 })
-                  }
-                />
+                <Tooltip label="Reset framing">
+                  <IconButton
+                    size="sm"
+                    className="h-5 w-5"
+                    aria-label="Reset framing"
+                    isDisabled={isFocalDefault && (layer.media_fit ?? "cover") === "cover"}
+                    onPress={() =>
+                      onPatchNode(layer.id, { media_fit: "cover", focal_x: 0.5, focal_y: 0.5 })
+                    }
+                  >
+                    <HugeiconsIcon icon={UndoIcon} size={12} strokeWidth={1.8} />
+                  </IconButton>
+                </Tooltip>
               ) : undefined
             }
           >
@@ -1032,6 +1169,10 @@ export function TransformPane({
   // ==================== TAB 4: WARP ====================
   if (activeTab === "warp") {
     const hasWarp = Boolean(layer.has_warp);
+    const warpPreset = hasWarp ? (layer.warp_preset ?? "arc") : "none";
+    const warpBend = layer.warp_bend ?? 0.5;
+    const warpH = layer.warp_h_distort ?? 0.0;
+    const warpV = layer.warp_v_distort ?? 0.0;
     const warpIntensity = layer.warp_intensity ?? 1.0;
 
     const patchWarp = (next: {
@@ -1065,37 +1206,36 @@ export function TransformPane({
           title="Mesh Warp"
           defaultOpen
           headerRight={
-            <SectionResetButton
-              disabled={!hasWarp}
-              onClick={() => {
-                setWarpPreset("none");
-                onPatchNode(layer.id, { warp_preset: "none" });
-              }}
-            />
+            <Tooltip label="Reset warp">
+              <IconButton
+                size="sm"
+                className="h-5 w-5"
+                aria-label="Reset warp"
+                isDisabled={!hasWarp}
+                onPress={() => onPatchNode(layer.id, { warp_preset: "none" })}
+              >
+                <HugeiconsIcon icon={UndoIcon} size={12} strokeWidth={1.8} />
+              </IconButton>
+            </Tooltip>
           }
         >
-          <div className="grid grid-cols-3 gap-1">
+          <div className="grid grid-cols-3 gap-1.5">
             {WARP_PRESETS.map((wp) => {
-              const isCur =
-                wp.id === "none" ? !hasWarp : warpPreset === wp.id && hasWarp;
+              const isCur = wp.id === "none" ? !hasWarp : hasWarp && warpPreset === wp.id;
               return (
-                <PillToggle
+                <PreviewGridCard
                   key={wp.id}
-                  active={isCur}
-                  onClick={() => {
-                    setWarpPreset(wp.id);
-                    patchWarp({ preset: wp.id });
-                  }}
-                  className="h-6 justify-center text-[10px]"
-                >
-                  {wp.label}
-                </PillToggle>
+                  label={wp.label}
+                  selected={isCur}
+                  onPress={() => patchWarp({ preset: wp.id })}
+                  preview={<WarpWireframePreview preset={wp.id} />}
+                />
               );
             })}
           </div>
 
           {hasWarp && (
-            <div className="space-y-2 pt-1">
+            <div className="space-y-2 pt-1.5">
               <SliderWithBadge
                 label="Bend"
                 value={Math.round(warpBend * 100)}
@@ -1103,13 +1243,7 @@ export function TransformPane({
                 max={100}
                 step={5}
                 unit="%"
-                onChange={(pct) => {
-                  const b = pct / 100;
-                  setWarpBend(b);
-                  if (warpPreset !== "none") {
-                    patchWarp({ bend: b });
-                  }
-                }}
+                onChange={(pct) => patchWarp({ bend: pct / 100 })}
               />
               <SliderWithBadge
                 label="Horizontal"
@@ -1118,13 +1252,7 @@ export function TransformPane({
                 max={100}
                 step={5}
                 unit="%"
-                onChange={(pct) => {
-                  const h = pct / 100;
-                  setWarpH(h);
-                  if (warpPreset !== "none") {
-                    patchWarp({ h });
-                  }
-                }}
+                onChange={(pct) => patchWarp({ h: pct / 100 })}
               />
               <SliderWithBadge
                 label="Vertical"
@@ -1133,13 +1261,7 @@ export function TransformPane({
                 max={100}
                 step={5}
                 unit="%"
-                onChange={(pct) => {
-                  const v = pct / 100;
-                  setWarpV(v);
-                  if (warpPreset !== "none") {
-                    patchWarp({ v });
-                  }
-                }}
+                onChange={(pct) => patchWarp({ v: pct / 100 })}
               />
               <TransformNumberRow
                 label="Intensity"

@@ -314,6 +314,12 @@ export interface LayerSummary {
   shadow_offset_x?: number;
   shadow_offset_y?: number;
   shadow_hex?: string | null;
+  inner_shadow_enabled?: boolean;
+  inner_shadow_blur?: number;
+  inner_shadow_spread?: number;
+  inner_shadow_offset_x?: number;
+  inner_shadow_offset_y?: number;
+  inner_shadow_hex?: string | null;
   text?: string | null;
   text_spans?: TextSpanSummary[] | null;
   font_size?: number | null;
@@ -343,6 +349,10 @@ export interface LayerSummary {
   text_path_flip?: boolean | null;
   has_warp?: boolean | null;
   warp_intensity?: number | null;
+  warp_preset?: string | null;
+  warp_bend?: number | null;
+  warp_h_distort?: number | null;
+  warp_v_distort?: number | null;
   warp_cols?: number | null;
   warp_rows?: number | null;
   audio_pan?: number;
@@ -389,7 +399,14 @@ export interface LayerSummary {
   mask?: MaskSummary | null;
   keyframes?: KeyframeSummary[];
   prop_keyframes?: Record<string, number[]>;
+  anim_loop_spec?: AnimLoopSpec | null;
   children?: LayerSummary[];
+}
+
+export interface AnimLoopSpec {
+  mode: "clamp" | "repeat" | "ping_pong";
+  count?: number | null;
+  fit_to_duration?: boolean;
 }
 
 export interface AttachedEffectSummary {

@@ -1,11 +1,11 @@
 import {
   AlignSelectionIcon,
+  BlurIcon,
   EaseInOutIcon,
+  InfoIcon,
   KeyframeAddIcon,
   LayerMask01Icon,
-  Settings01Icon,
   Shapes01Icon,
-  SparklesIcon,
   SwatchBookIcon,
   TextIcon,
   VolumeHighIcon,
@@ -25,11 +25,11 @@ const PANEL_ICON: Record<InspectorRailPanelId, typeof AlignSelectionIcon> = {
   shape: Shapes01Icon,
   color: SwatchBookIcon,
   mask_warp: LayerMask01Icon,
-  effects: SparklesIcon,
+  effects: BlurIcon,
   audio: VolumeHighIcon,
   animation: KeyframeAddIcon,
   curve: EaseInOutIcon,
-  properties: Settings01Icon,
+  properties: InfoIcon,
 };
 
 export interface InspectorRailProps {
