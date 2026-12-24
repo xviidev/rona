@@ -19,6 +19,7 @@ mod imp {
         is_playing: bool,
         target_time_sec: f64,
         seek_seq: u64,
+        clips_seq: u64,
         clips: Arc<Vec<AudioTrackClip>>,
     }
 
@@ -36,6 +37,7 @@ mod imp {
                 is_playing: false,
                 target_time_sec: 0.0,
                 seek_seq: 0,
+                clips_seq: 0,
                 clips: Arc::new(Vec::new()),
             }));
             let shutdown = Arc::new(AtomicBool::new(false));
@@ -113,6 +115,7 @@ mod imp {
                 }
                 if let Some(c) = clips {
                     st.clips = c;
+                    st.clips_seq = st.clips_seq.wrapping_add(1);
                 }
             }
         }
@@ -135,14 +138,16 @@ mod imp {
         let mut init_failed = false;
         let mut cursor_sec = 0.0_f64;
         let mut last_seek_seq = 0_u64;
+        let mut last_clips_seq = 0_u64;
         let mut was_playing = false;
 
         while !shutdown.load(Ordering::Relaxed) {
-            let (is_playing, target_t, seek_seq, clips) = match state.lock() {
+            let (is_playing, target_t, seek_seq, clips_seq, clips) = match state.lock() {
                 Ok(st) => (
                     st.is_playing,
                     st.target_time_sec,
                     st.seek_seq,
+                    st.clips_seq,
                     Arc::clone(&st.clips),
                 ),
                 Err(_) => break,
@@ -184,6 +189,7 @@ mod imp {
             if !was_playing || seek_seq != last_seek_seq || drift_exceeded {
                 cursor_sec = target_t;
                 last_seek_seq = seek_seq;
+                last_clips_seq = clips_seq;
                 output.request_flush();
                 output.reset_dsp_states();
                 output.clock().seek(target_t);
@@ -191,6 +197,16 @@ mod imp {
                 was_playing = true;
                 // Tunggu callback cpal menguras buffer lama sebelum mendorong sampel baru.
                 std::thread::sleep(Duration::from_millis(4));
+                continue;
+            }
+
+            if clips_seq != last_clips_seq {
+                last_clips_seq = clips_seq;
+                // Flush stale dry samples immediately when audio effects/params change live
+                cursor_sec = audible_t;
+                output.request_flush();
+                output.clock().seek(audible_t);
+                std::thread::sleep(Duration::from_millis(3));
                 continue;
             }
 

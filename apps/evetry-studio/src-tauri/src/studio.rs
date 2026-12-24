@@ -103,11 +103,17 @@ impl StudioController {
 
     pub fn undo(&mut self) -> Result<Value, String> {
         self.core.undo()?;
+        if self.core.session.clock.is_playing {
+            self.sync_audio(false);
+        }
         Ok(self.snapshot())
     }
 
     pub fn redo(&mut self) -> Result<Value, String> {
         self.core.redo()?;
+        if self.core.session.clock.is_playing {
+            self.sync_audio(false);
+        }
         Ok(self.snapshot())
     }
 
@@ -224,6 +230,9 @@ impl StudioController {
         name: Option<&str>,
     ) -> Result<Value, String> {
         self.core.attach_layer_effect(parent_id, effect_id, name)?;
+        if self.core.session.clock.is_playing {
+            self.sync_audio(false);
+        }
         Ok(self.snapshot())
     }
 
@@ -237,6 +246,9 @@ impl StudioController {
 
     pub fn reorder_node(&mut self, node_id: &str, target_index: usize) -> Result<Value, String> {
         self.core.reorder_node(node_id, target_index)?;
+        if self.core.session.clock.is_playing {
+            self.sync_audio(false);
+        }
         Ok(self.snapshot())
     }
 
@@ -335,6 +347,9 @@ impl StudioController {
         target_index: Option<usize>,
     ) -> Result<Value, String> {
         self.core.move_node(node_id, target_parent_id, target_index)?;
+        if self.core.session.clock.is_playing {
+            self.sync_audio(false);
+        }
         Ok(self.snapshot())
     }
 

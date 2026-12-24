@@ -993,3 +993,12 @@ export interface ScriptValidationResult {
   line?: number | null;
   column?: number | null;
 }
+
+export interface ScriptRunResult {
+  ok: boolean;
+  error?: string | null;
+  logs: string[];
+  overrides: Record<string, unknown>;
+  mutations_applied: number;
+  engine?: string;
+}

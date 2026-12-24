@@ -41,9 +41,12 @@ import type {
 export interface CodeScriptEditorProps {
   value: string;
   onCommit: (nextValue: string) => void;
+  onChange?: (nextValue: string) => void;
+  onRun?: (currentValue: string) => void;
   layers?: LayerSummary[];
   placeholder?: string;
   minHeight?: number;
+  className?: string;
 }
 
 function flattenLayers(layers: LayerSummary[]): LayerSummary[] {
@@ -504,20 +507,27 @@ const ronaEditorTheme = EditorView.theme(
 export function CodeScriptEditor({
   value,
   onCommit,
+  onChange,
+  onRun,
   layers = [],
   placeholder = '// Root: scene (DOM Tree)\n// const el = scene.querySelector("#Title");\n// node.transform.rotation = t * 45;',
   minHeight = 148,
+  className,
 }: CodeScriptEditorProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   const catalogRef = useRef<ScriptCatalog | null>(null);
   const layersRef = useRef<LayerSummary[]>(layers);
   const onCommitRef = useRef(onCommit);
+  const onChangeRef = useRef(onChange);
+  const onRunRef = useRef(onRun);
   const lastCommittedRef = useRef(value);
   const placeholderComp = useRef(new Compartment());
 
   layersRef.current = layers;
   onCommitRef.current = onCommit;
+  onChangeRef.current = onChange;
+  onRunRef.current = onRun;
 
   useEffect(() => {
     let alive = true;
@@ -553,7 +563,7 @@ export function CodeScriptEditor({
               from,
               to: Math.max(from, to),
               severity: "error",
-              message: res.message ?? "Kesalahan sintaks skrip",
+              message: res.message ?? "Script syntax error",
             },
           ];
         } catch {
@@ -590,12 +600,27 @@ export function CodeScriptEditor({
         lintGutter(),
         boaLinter,
         keymap.of([
+          {
+            key: "Mod-Enter",
+            run: (view) => {
+              const current = view.state.doc.toString();
+              lastCommittedRef.current = current;
+              onCommitRef.current(current);
+              onRunRef.current?.(current);
+              return true;
+            },
+          },
           ...closeBracketsKeymap,
           ...defaultKeymap,
           ...historyKeymap,
           ...completionKeymap,
           indentWithTab,
         ]),
+        EditorView.updateListener.of((update) => {
+          if (update.docChanged) {
+            onChangeRef.current?.(update.state.doc.toString());
+          }
+        }),
         EditorView.domEventHandlers({
           blur: (_ev, view) => {
             const current = view.state.doc.toString();
@@ -639,7 +664,7 @@ export function CodeScriptEditor({
   return (
     <div
       ref={hostRef}
-      className="w-full"
+      className={className ? `w-full ${className}` : "w-full"}
       aria-label="Scene Script Editor"
     />
   );

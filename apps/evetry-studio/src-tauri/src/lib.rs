@@ -1008,6 +1008,16 @@ fn validate_script(source: String) -> rona_script::ScriptValidationResult {
     rona_script::validate_script_syntax(&source)
 }
 
+#[tauri::command]
+fn run_script(
+    source: String,
+    time: Option<f64>,
+    state: State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let app = state.0.lock().map_err(|e| e.to_string())?;
+    Ok(app.active().core.run_script_eval(&source, time))
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -1129,6 +1139,7 @@ pub fn run() {
             register_font_bytes,
             get_script_catalog,
             validate_script,
+            run_script,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Evetry Studio Tauri application");

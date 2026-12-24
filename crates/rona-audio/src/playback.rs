@@ -81,8 +81,8 @@ impl RealtimeAudioOutput {
         let device_sr = supported.sample_rate();
         let config: StreamConfig = supported.into();
 
-        // ~180ms stereo ring buffer
-        let rb_cap = ((device_sr as usize) * 2 * 180 / 1000).max(8192) & !1;
+        // ~75ms stereo ring buffer for responsive live DSP/EQ/effect tweaking
+        let rb_cap = ((device_sr as usize) * 2 * 75 / 1000).max(4096) & !1;
         let rb = HeapRb::<f32>::new(rb_cap);
         let (producer, consumer) = rb.split();
 
@@ -242,7 +242,7 @@ impl RealtimeAudioOutput {
         if free_samples < 256 {
             return 0;
         }
-        let max_chunk_samples = free_samples.min(8192);
+        let max_chunk_samples = free_samples.min(4096);
         let mut scratch = vec![0.0_f32; max_chunk_samples];
         let m = self.mixer.mix_block(clips, timeline_cursor_sec, &mut scratch);
         if let Ok(mut g) = self.meter.lock() {

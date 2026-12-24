@@ -8,6 +8,7 @@ import type {
   InteractionConfig,
   MediaImportProgress,
   ScriptCatalog,
+  ScriptRunResult,
   ScriptValidationResult,
   AiTranscribeResult,
   StudioState,
@@ -659,6 +660,22 @@ export const ronaBridge = {
       return Promise.resolve({ ok: true });
     }
     return invoke<ScriptValidationResult>("validate_script", { source });
+  },
+  runScript(source: string, time?: number): Promise<ScriptRunResult> {
+    if (isDesktopTauri()) {
+      return invoke<ScriptRunResult>("run_script", { source, time: time ?? null });
+    }
+    return webStudioRuntime.invokeStudioCommand<ScriptRunResult>(
+      "run_script",
+      { source, time: time ?? null },
+      () => ({
+        ok: false,
+        error: "Script runtime is not available in preview mode.",
+        logs: [],
+        overrides: {},
+        mutations_applied: 0,
+      })
+    );
   },
   pumpAudio: () => (isDesktopTauri() ? invoke<number>("pump_audio") : Promise.resolve(0)),
   onMediaImportProgress(handler: (progress: MediaImportProgress) => void): () => void {

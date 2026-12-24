@@ -7,7 +7,7 @@
     {
       "key": "threshold_db",
       "label": "Threshold",
-      "default": -14.0,
+      "default": -20.0,
       "min": -48.0,
       "max": 0.0,
       "step": 1.0,
@@ -24,7 +24,7 @@
     {
       "key": "makeup_db",
       "label": "Makeup",
-      "default": 2.0,
+      "default": 4.0,
       "min": 0.0,
       "max": 24.0,
       "step": 0.5,

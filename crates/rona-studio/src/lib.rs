@@ -983,7 +983,77 @@ impl StudioCore {
                 }
                 Some(Ok(Value::Null))
             }
+            "run_script" => {
+                let source = args.get("source").and_then(Value::as_str).unwrap_or("");
+                let time = args.get("time").and_then(Value::as_f64);
+                Some(Ok(self.run_script_eval(source, time)))
+            }
             _ => None,
+        }
+    }
+
+    /// Evaluasi skrip scene (Boa JS) terhadap salinan preview scene pada waktu tertentu
+    /// dan mengembalikan log `console.log`, jumlah mutasi, overrides, serta error bila ada.
+    pub fn run_script_eval(&self, source: &str, time: Option<f64>) -> Value {
+        let trimmed = source.trim();
+        if trimmed.is_empty() {
+            return json!({
+                "ok": true,
+                "error": Value::Null,
+                "logs": [],
+                "overrides": {},
+                "mutations_applied": 0,
+                "engine": self.session.script_runtime.as_ref().map(|rt| rt.engine_name()).unwrap_or("boa")
+            });
+        }
+        let Some(rt) = self.session.script_runtime.as_ref() else {
+            return json!({
+                "ok": false,
+                "error": "ECMAScript runtime (Boa JS) is not initialized in this environment.",
+                "logs": [],
+                "overrides": {},
+                "mutations_applied": 0,
+                "engine": "none"
+            });
+        };
+        let mut preview_scene = self.session.scene.clone();
+        let t = time.unwrap_or(self.session.clock.time);
+        let dur = preview_scene.root.timing.duration.unwrap_or(10.0).max(0.05);
+        let mut inputs = std::collections::HashMap::new();
+        for inp in &preview_scene.inputs {
+            inputs.insert(inp.key.clone(), inp.default_value.clone());
+        }
+        for (k, v) in &self.session.inputs {
+            inputs.insert(k.clone(), v.clone());
+        }
+        let ctx = rona_core::ScriptEvalContext {
+            time: t,
+            duration: dur,
+            scene_width: preview_scene.width,
+            scene_height: preview_scene.height,
+            fps: preview_scene.fps,
+            inputs,
+            assets: Vec::new(),
+            current_node_id: None,
+            local_time: t,
+        };
+        match rt.run_eval(trimmed, &mut preview_scene, &ctx) {
+            Ok(out) => json!({
+                "ok": true,
+                "error": Value::Null,
+                "logs": out.logs,
+                "overrides": out.overrides,
+                "mutations_applied": out.mutations_applied,
+                "engine": rt.engine_name()
+            }),
+            Err(err) => json!({
+                "ok": false,
+                "error": err,
+                "logs": [],
+                "overrides": {},
+                "mutations_applied": 0,
+                "engine": rt.engine_name()
+            }),
         }
     }
 

@@ -10,7 +10,7 @@ export interface RailNavProps {
 }
 
 /**
- * Kontainer Rail vertikal seragam (kiri & kanan): lebar 48px, latar #101013, border 1px.
+ * Uniform vertical icon rail (left & right): 48px wide, #101013 background, 1px divider.
  */
 export function RailNav({ side, ariaLabel, children, className }: RailNavProps) {
   return (
@@ -37,11 +37,10 @@ export interface RailButtonProps {
 }
 
 /**
- * Tombol Rail standar Rona (identik untuk Rail Kiri dan Rail Kanan):
- * 40×40px, indikator garis aktif 2px di sisi luar, ikon 15px + label 9px.
+ * Standard monochrome rail button (shared by Left & Right rails):
+ * 40×40px pill surface without side indicator bars, 15px icon + 9px label.
  */
 export function RailButton({
-  side,
   icon,
   label,
   title,
@@ -53,22 +52,14 @@ export function RailButton({
       type="button"
       onClick={onClick}
       title={title ?? label}
+      aria-pressed={active}
       className={cn(
         "group relative flex h-[40px] w-[40px] shrink-0 cursor-pointer flex-col items-center justify-center gap-0.5 rounded-[7px] transition-colors",
         active
-          ? "bg-[#1e1e26] text-[#fafafa]"
+          ? "bg-[#22222b] text-[#fafafa]"
           : "text-[#8a8a93] hover:bg-[#18181f] hover:text-[#e4e4e7]"
       )}
     >
-      {active && (
-        <span
-          aria-hidden
-          className={cn(
-            "absolute top-2 bottom-2 w-[2px] bg-[#fafafa]",
-            side === "left" ? "left-0 rounded-r-full" : "right-0 rounded-l-full"
-          )}
-        />
-      )}
       <HugeiconsIcon icon={icon} size={15} strokeWidth={active ? 2 : 1.7} />
       <span className="max-w-[38px] truncate text-[9px] leading-none font-medium">
         {label}

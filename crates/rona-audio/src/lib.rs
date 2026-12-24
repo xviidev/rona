@@ -273,4 +273,96 @@ mod tests {
         assert!((peaks[0] - 0.25).abs() < 1e-4);
         assert!((peaks[39] - 1.0).abs() < 1e-4);
     }
+
+    #[test]
+    fn builtin_lowpass_highpass_compressor_and_eq_audibly_process_signal() {
+        // 1. Low-Pass @ 500 Hz must heavily attenuate 4000 Hz while passing 150 Hz
+        let mut lp_hi = base_clip(sine_buffer(4000.0, 0.25, TARGET_SAMPLE_RATE), 0.0, 0.25);
+        lp_hi.effects.push(ResolvedEffect {
+            id: "base:audio/lowpass".to_string(),
+            params: HashMap::from([("cutoff_hz".to_string(), ParamValue::Float(500.0))]),
+            shader: None,
+            requires: vec![],
+        });
+        let (_, lp_hi_meter) = render_mixdown_f32(&[lp_hi], 0.25, TARGET_SAMPLE_RATE);
+
+        let mut lp_lo = base_clip(sine_buffer(150.0, 0.25, TARGET_SAMPLE_RATE), 0.0, 0.25);
+        lp_lo.effects.push(ResolvedEffect {
+            id: "base:audio/lowpass".to_string(),
+            params: HashMap::from([("cutoff_hz".to_string(), ParamValue::Float(500.0))]),
+            shader: None,
+            requires: vec![],
+        });
+        let (_, lp_lo_meter) = render_mixdown_f32(&[lp_lo], 0.25, TARGET_SAMPLE_RATE);
+        assert!(
+            lp_hi_meter.rms_l < lp_lo_meter.rms_l * 0.05,
+            "Expected 24dB/oct lowpass @ 500Hz to strongly attenuate 4kHz (hi={}, lo={})",
+            lp_hi_meter.rms_l,
+            lp_lo_meter.rms_l
+        );
+
+        // 2. High-Pass @ 1500 Hz must heavily attenuate 150 Hz while passing 4000 Hz
+        let mut hp_lo = base_clip(sine_buffer(150.0, 0.25, TARGET_SAMPLE_RATE), 0.0, 0.25);
+        hp_lo.effects.push(ResolvedEffect {
+            id: "base:audio/highpass".to_string(),
+            params: HashMap::from([("cutoff_hz".to_string(), ParamValue::Float(1500.0))]),
+            shader: None,
+            requires: vec![],
+        });
+        let (_, hp_lo_meter) = render_mixdown_f32(&[hp_lo], 0.25, TARGET_SAMPLE_RATE);
+
+        let mut hp_hi = base_clip(sine_buffer(4000.0, 0.25, TARGET_SAMPLE_RATE), 0.0, 0.25);
+        hp_hi.effects.push(ResolvedEffect {
+            id: "base:audio/highpass".to_string(),
+            params: HashMap::from([("cutoff_hz".to_string(), ParamValue::Float(1500.0))]),
+            shader: None,
+            requires: vec![],
+        });
+        let (_, hp_hi_meter) = render_mixdown_f32(&[hp_hi], 0.25, TARGET_SAMPLE_RATE);
+        assert!(
+            hp_lo_meter.rms_l < hp_hi_meter.rms_l * 0.05,
+            "Expected 24dB/oct highpass @ 1500Hz to strongly attenuate 150Hz (lo={}, hi={})",
+            hp_lo_meter.rms_l,
+            hp_hi_meter.rms_l
+        );
+
+        // 3. Compressor @ -24 dB, 8:1, 0 dB makeup must measurably reduce a 0.5-amp (-6 dBFS) sine
+        let dry_clip = base_clip(sine_buffer(440.0, 0.25, TARGET_SAMPLE_RATE), 0.0, 0.25);
+        let (_, dry_meter) = render_mixdown_f32(&[dry_clip], 0.25, TARGET_SAMPLE_RATE);
+
+        let mut comp_clip = base_clip(sine_buffer(440.0, 0.25, TARGET_SAMPLE_RATE), 0.0, 0.25);
+        comp_clip.effects.push(ResolvedEffect {
+            id: "base:audio/compressor".to_string(),
+            params: HashMap::from([
+                ("threshold_db".to_string(), ParamValue::Float(-24.0)),
+                ("ratio".to_string(), ParamValue::Float(8.0)),
+                ("makeup_db".to_string(), ParamValue::Float(0.0)),
+            ]),
+            shader: None,
+            requires: vec![],
+        });
+        let (_, comp_meter) = render_mixdown_f32(&[comp_clip], 0.25, TARGET_SAMPLE_RATE);
+        assert!(
+            comp_meter.rms_l < dry_meter.rms_l * 0.45,
+            "Expected compressor to reduce RMS (comp={}, dry={})",
+            comp_meter.rms_l,
+            dry_meter.rms_l
+        );
+
+        // 4. 3-Band EQ with -12 dB gain must drop RMS by ~4x
+        let mut eq_clip = base_clip(sine_buffer(440.0, 0.25, TARGET_SAMPLE_RATE), 0.0, 0.25);
+        eq_clip.effects.push(ResolvedEffect {
+            id: "base:audio/eq".to_string(),
+            params: HashMap::from([("gain_db".to_string(), ParamValue::Float(-12.0))]),
+            shader: None,
+            requires: vec![],
+        });
+        let (_, eq_meter) = render_mixdown_f32(&[eq_clip], 0.25, TARGET_SAMPLE_RATE);
+        assert!(
+            eq_meter.rms_l < dry_meter.rms_l * 0.32,
+            "Expected EQ -12 dB gain to drop RMS ~4x (eq={}, dry={})",
+            eq_meter.rms_l,
+            dry_meter.rms_l
+        );
+    }
 }

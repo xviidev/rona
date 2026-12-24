@@ -1,16 +1,14 @@
 import type { ReelTrackRole } from "@/lib/reel-tracks";
 import { useEffect, useState } from "react";
-import { HugeiconsIcon } from "@hugeicons/react";
 import {
   CodeIcon,
   Folder01Icon,
   Image01Icon,
   Layers01Icon,
-  Settings01Icon,
   SlidersHorizontalIcon,
   SparklesIcon,
+  SwatchBookIcon,
   TextIcon,
-  Video01Icon,
 } from "@hugeicons/core-free-icons";
 import { Panel } from "@/components/ui/panel";
 import { RailButton, RailNav } from "@/components/ui/rail";
@@ -43,7 +41,14 @@ export interface LeftSidebarProps {
   onSelect: (ids: string[]) => void;
   onToggleVisible: (id: string, visible: boolean) => void;
   onToggleLock: (id: string, locked: boolean) => void;
-  onMoveNode: (id: string, targetParentId: string | null, targetIndex: number | null, targetZ?: number, zUpdates?: Array<{ id: string; z: number }>, targetRole?: ReelTrackRole) => void;
+  onMoveNode: (
+    id: string,
+    targetParentId: string | null,
+    targetIndex: number | null,
+    targetZ?: number,
+    zUpdates?: Array<{ id: string; z: number }>,
+    targetRole?: ReelTrackRole
+  ) => void;
   onChangeTrackRole?: (id: string, targetRole: ReelTrackRole) => void;
   onAddNode: (kind: string, name?: string | null) => void;
   onImportMedia?: (options?: { addToTimeline?: boolean; asOverlay?: boolean }) => void;
@@ -71,37 +76,30 @@ interface RailItem {
   icon: typeof Layers01Icon;
 }
 
-const FORMA_RAIL: RailItem[] = [
-  { id: "templates", label: "Template", icon: SparklesIcon },
-  { id: "layers", label: "Layer", icon: Layers01Icon },
+/**
+ * Unified left rail shared identically across Forma and Reel modes
+ * (consistent order, icons, and concise English labels).
+ */
+const LEFT_RAIL: RailItem[] = [
+  { id: "templates", label: "Templates", icon: SparklesIcon },
+  { id: "layers", label: "Layers", icon: Layers01Icon },
   { id: "assets", label: "Assets", icon: Image01Icon },
-  { id: "text", label: "Teks", icon: TextIcon },
-  { id: "brand", label: "Brand", icon: SlidersHorizontalIcon },
-  { id: "data", label: "Data", icon: Settings01Icon },
+  { id: "text", label: "Text", icon: TextIcon },
+  { id: "brand", label: "Brand", icon: SwatchBookIcon },
+  { id: "data", label: "Data", icon: SlidersHorizontalIcon },
   { id: "script", label: "Script", icon: CodeIcon },
-  { id: "projects", label: "Proyek", icon: Folder01Icon },
-];
-
-const REEL_RAIL: RailItem[] = [
-  { id: "templates", label: "Template", icon: SparklesIcon },
-  { id: "assets", label: "Assets", icon: Video01Icon },
-  { id: "text", label: "Teks", icon: TextIcon },
-  { id: "layers", label: "Layer", icon: Layers01Icon },
-  { id: "brand", label: "Brand", icon: SlidersHorizontalIcon },
-  { id: "data", label: "Data", icon: Settings01Icon },
-  { id: "script", label: "Script", icon: CodeIcon },
-  { id: "projects", label: "Proyek", icon: Folder01Icon },
+  { id: "projects", label: "Project", icon: Folder01Icon },
 ];
 
 const SECTION_TITLE: Record<LeftRailSection, string> = {
-  templates: "Template",
-  layers: "Layer",
-  assets: "Assets & Media",
-  text: "Teks",
+  templates: "Templates",
+  layers: "Layers",
+  assets: "Assets",
+  text: "Text",
   brand: "Brand Kit",
-  data: "Data & Variabel",
-  script: "Script (Boa JS)",
-  projects: "Proyek & Kanvas",
+  data: "Variables",
+  script: "Script",
+  projects: "Project",
 };
 
 export function LeftSidebar({
@@ -141,8 +139,6 @@ export function LeftSidebar({
     setDrawerOpen(true);
   }, [mode]);
 
-  const railItems = mode === "reel" ? REEL_RAIL : FORMA_RAIL;
-
   const toggleSection = (id: LeftRailSection) => {
     if (drawerOpen && activeSection === id) {
       setDrawerOpen(false);
@@ -154,9 +150,8 @@ export function LeftSidebar({
 
   return (
     <div className="flex h-full shrink-0 select-none bg-[#0e0e11]">
-      {/* Vertical Icon Rail — monokrom minimalis */}
-      <RailNav side="left" ariaLabel="Navigasi Alat Kiri">
-        {railItems.map((item) => {
+      <RailNav side="left" ariaLabel="Left Tool Navigation">
+        {LEFT_RAIL.map((item) => {
           const isActive = drawerOpen && activeSection === item.id;
           return (
             <RailButton
@@ -164,7 +159,7 @@ export function LeftSidebar({
               side="left"
               icon={item.icon}
               label={item.label}
-              title={`${item.label}${isActive ? " (klik untuk tutup)" : ""}`}
+              title={`${item.label}${isActive ? " (click to collapse)" : ""}`}
               active={isActive}
               onClick={() => toggleSection(item.id)}
             />
@@ -172,14 +167,13 @@ export function LeftSidebar({
         })}
       </RailNav>
 
-      {/* Collapsible Left Panel */}
       {drawerOpen && (
         <Panel
           side="left"
           title={SECTION_TITLE[activeSection]}
-          width={310}
+          width={activeSection === "script" ? 380 : 310}
           onClose={() => setDrawerOpen(false)}
-          closeTitle="Tutup panel kiri"
+          closeTitle="Close left panel"
         >
           {activeSection === "layers" && (
             <LayersPanel

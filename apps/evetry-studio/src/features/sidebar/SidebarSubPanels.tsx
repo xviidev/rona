@@ -1,13 +1,25 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { Cancel01Icon } from "@hugeicons/core-free-icons";
-import { Button } from "@/components/ui/button";
+import {
+  ArrowDown01Icon,
+  ArrowRight01Icon,
+  Cancel01Icon,
+  Delete02Icon,
+  InfoIcon,
+  PlayIcon,
+  SparklesIcon,
+  UndoIcon,
+} from "@hugeicons/core-free-icons";
+import { CodeScriptEditor } from "@/components/CodeScriptEditor";
+import { Button, IconButton, PillToggle, SubtleButton } from "@/components/ui/button";
 import { RonaCheckbox } from "@/components/ui/checkbox";
 import { ColorPickerRow } from "@/components/ui/color-picker";
 import { Input } from "@/components/ui/input";
 import { PanelContent, PanelEmptyState } from "@/components/ui/panel";
 import { RonaSelect } from "@/components/ui/select";
-import type { StudioState } from "@/lib/rona-types";
+import { Tooltip } from "@/components/ui/tooltip";
+import { ronaBridge } from "@/lib/rona-bridge";
+import type { ScriptCatalog, ScriptRunResult, StudioState } from "@/lib/rona-types";
 
 const CANVAS_PRESETS = [
   { label: "16:9 HD", w: 1920, h: 1080 },
@@ -16,14 +28,71 @@ const CANVAS_PRESETS = [
   { label: "4:5 Feed", w: 1080, h: 1350 },
 ];
 
-const SCRIPT_SNIPPETS = [
+const SCRIPT_SNIPPETS: Array<{ label: string; desc: string; code: string }> = [
   {
-    label: "Rotasi Halus",
-    code: "// Putar semua child perlahan\n// node.transform.rotation = t * 30;\n",
+    label: "Log Scene",
+    desc: "Inspect current time, resolution, and child count",
+    code: [
+      "// Inspect scene metrics at current playhead",
+      'console.log("time:", t.toFixed(2), "size:", scene.width + "x" + scene.height);',
+      'console.log("layers:", scene.children.length);',
+    ].join("\n"),
   },
   {
-    label: "Denyut Skala",
-    code: "// Efek pulse berdasarkan waktu t\n// const s = 1 + Math.sin(t * 4) * 0.08;\n",
+    label: "Pulse Scale",
+    desc: "Animate the first layer with a smooth sine pulse",
+    code: [
+      "// Smooth scale pulse on first layer",
+      "const target = scene.children[0];",
+      "if (target) {",
+      "  const s = 1 + Math.sin(t * 4) * 0.08;",
+      "  target.transform.scale = [s, s];",
+      "}",
+    ].join("\n"),
+  },
+  {
+    label: "Smooth Rotate",
+    desc: "Rotate a queried layer continuously over time",
+    code: [
+      "// Rotate layer by name or fallback to first child",
+      'const el = scene.querySelector("#Title") || scene.children[0];',
+      "if (el) {",
+      "  el.transform.rotation = t * 30;",
+      "}",
+    ].join("\n"),
+  },
+  {
+    label: "Fade In",
+    desc: "Ease opacity from 0 to 1 over the first second",
+    code: [
+      "// Ease-out fade in over 1.0s",
+      "const el = scene.children[0];",
+      "if (el) {",
+      "  el.opacity = ease.outCubic(Math.min(1, t / 1.0));",
+      "}",
+    ].join("\n"),
+  },
+  {
+    label: "Input Variable",
+    desc: "Bind a scene.inputs value to a text layer",
+    code: [
+      "// Read parametric variable from Data tab",
+      'const headline = inputs.title_text ?? "Evetry Studio";',
+      'const el = scene.querySelector("#Title");',
+      "if (el) el.text = String(headline);",
+    ].join("\n"),
+  },
+  {
+    label: "Create Node",
+    desc: "Spawn a procedural shape node dynamically",
+    code: [
+      "// Spawn a procedural badge rectangle",
+      'const badge = scene.createNode("rect", "AutoBadge");',
+      "badge.frame.x = 64;",
+      "badge.frame.y = 64;",
+      "badge.frame.width = 240;",
+      "badge.frame.height = 64;",
+    ].join("\n"),
   },
 ];
 
@@ -37,19 +106,23 @@ export function TemplatesPanel({
   const templates = state?.templates ?? [];
   return (
     <PanelContent innerClassName="space-y-1.5">
-      {templates.map((tpl) => (
-        <button
-          key={tpl.id}
-          type="button"
-          onClick={() => onApplyTemplate(tpl.id)}
-          className="w-full cursor-pointer rounded-[6px] border border-[#1f1f25] bg-[#151519] p-2.5 text-left transition-colors hover:border-[#32323b] hover:bg-[#1a1a20]"
-        >
-          <div className="text-xs font-medium text-[#f4f4f5]">{tpl.name}</div>
-          <div className="mono mt-0.5 text-[10px] text-[#7e7e88]">
-            {tpl.category} · {tpl.width}×{tpl.height} · {tpl.duration}s
-          </div>
-        </button>
-      ))}
+      {templates.length === 0 ? (
+        <PanelEmptyState>No templates available.</PanelEmptyState>
+      ) : (
+        templates.map((tpl) => (
+          <Button
+            key={tpl.id}
+            variant="default"
+            onClick={() => onApplyTemplate(tpl.id)}
+            className="h-auto w-full flex-col items-start gap-0.5 rounded-[6px] border-[#1f1f25] bg-[#151519] p-2.5 text-left font-normal data-[hovered]:border-[#32323b] data-[hovered]:bg-[#1a1a20]"
+          >
+            <span className="text-xs font-medium text-[#f4f4f5]">{tpl.name}</span>
+            <span className="mono text-[10px] text-[#7e7e88]">
+              {tpl.category} · {tpl.width}×{tpl.height} · {tpl.duration}s
+            </span>
+          </Button>
+        ))
+      )}
     </PanelContent>
   );
 }
@@ -64,23 +137,23 @@ export function BrandKitPanel({
   const brand = state?.brand_kit;
   return (
     <PanelContent innerClassName="space-y-3">
-      <div className="text-xs font-medium text-[#f4f4f5]">{brand?.brand_name ?? "Rona Brand"}</div>
+      <div className="text-xs font-medium text-[#f4f4f5]">{brand?.brand_name ?? "Brand Kit"}</div>
       <div className="grid grid-cols-3 gap-2">
         {(brand?.colors ?? []).map((hex) => (
-          <button
-            key={hex}
-            type="button"
-            onClick={() => onApplyBrandColor(hex)}
-            title={`Terapkan ${hex} ke layer terpilih`}
-            className="flex cursor-pointer flex-col items-center gap-1 rounded-[6px] border border-[#1f1f25] bg-[#151519] p-1.5 transition-colors hover:border-[#32323b]"
-          >
-            <span className="h-7 w-full rounded-[4px]" style={{ background: hex }} />
-            <span className="mono text-[9px] text-[#7e7e88]">{hex}</span>
-          </button>
+          <Tooltip key={hex} content={`Apply ${hex} to selected layer`}>
+            <Button
+              variant="default"
+              onClick={() => onApplyBrandColor(hex)}
+              className="h-auto w-full flex-col items-center gap-1 rounded-[6px] border-[#1f1f25] bg-[#151519] p-1.5 font-normal data-[hovered]:border-[#32323b] data-[hovered]:bg-[#1a1a20]"
+            >
+              <span className="h-7 w-full rounded-[4px]" style={{ background: hex }} />
+              <span className="mono text-[9px] text-[#7e7e88]">{hex}</span>
+            </Button>
+          </Tooltip>
         ))}
       </div>
       <p className="text-[10.5px] text-[#71717a]">
-        Klik swatch warna untuk langsung mewarnai layer yang sedang dipilih.
+        Click a swatch to apply it to the selected layer.
       </p>
     </PanelContent>
   );
@@ -100,11 +173,12 @@ export function DataInputsPanel({
   return (
     <PanelContent innerClassName="space-y-3 text-xs">
       <p className="text-[11px] leading-relaxed text-[#7e7e88]">
-        Variabel input parametrik scene (`scene.inputs`) untuk template dinamis dan binding data.
+        Parametric scene inputs (<span className="mono text-[#a1a1aa]">scene.inputs</span>) for
+        dynamic templates and script bindings.
       </p>
       <div className="space-y-1.5">
         {(state?.scene.inputs ?? []).length === 0 ? (
-          <PanelEmptyState>Belum ada variabel input. Tambahkan di bawah.</PanelEmptyState>
+          <PanelEmptyState>No input variables yet. Add one below.</PanelEmptyState>
         ) : (
           (state?.scene.inputs ?? []).map((inp) => {
             const ktype = typeof inp.kind === "object" && inp.kind ? inp.kind.type : "text";
@@ -115,23 +189,26 @@ export function DataInputsPanel({
               >
                 <div className="flex items-center justify-between gap-1">
                   <div className="min-w-0">
-                    <div className="truncate text-[11px] font-medium text-[#f4f4f5]">{inp.label}</div>
+                    <div className="truncate text-[11px] font-medium text-[#f4f4f5]">
+                      {inp.label}
+                    </div>
                     <div className="mono text-[9.5px] text-[#71717a]">
                       {inp.key} · {ktype}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => onUpdateScene?.({ remove_input_key: inp.key })}
-                    className="cursor-pointer rounded p-1 text-[#71717a] hover:bg-[#23232a] hover:text-[#f4f4f5]"
-                    title="Hapus variabel"
-                  >
-                    <HugeiconsIcon icon={Cancel01Icon} size={11} strokeWidth={1.8} />
-                  </button>
+                  <Tooltip content="Remove variable">
+                    <IconButton
+                      size="sm"
+                      onClick={() => onUpdateScene?.({ remove_input_key: inp.key })}
+                      className="h-5 w-5 text-[#71717a] data-[hovered]:text-[#f4f4f5]"
+                    >
+                      <HugeiconsIcon icon={Cancel01Icon} size={11} strokeWidth={1.8} />
+                    </IconButton>
+                  </Tooltip>
                 </div>
                 {ktype === "color" ? (
                   <ColorPickerRow
-                    label="Warna"
+                    label="Color"
                     value={String(inp.default_value ?? "#f4f4f5")}
                     onChange={(hex) =>
                       onUpdateScene?.({
@@ -146,7 +223,7 @@ export function DataInputsPanel({
                   />
                 ) : ktype === "boolean" ? (
                   <RonaCheckbox
-                    label="Aktif"
+                    label="Enabled"
                     checked={Boolean(inp.default_value)}
                     onCheckedChange={(checked) =>
                       onUpdateScene?.({
@@ -199,17 +276,17 @@ export function DataInputsPanel({
       </div>
 
       <div className="space-y-1.5 rounded-[6px] border border-[#1f1f25] bg-[#151519] p-2.5">
-        <div className="text-[11px] font-medium text-[#e4e4e7]">Tambah Variabel</div>
+        <div className="text-[11px] font-medium text-[#e4e4e7]">Add Variable</div>
         <Input
           type="text"
-          placeholder="key (mis: title_text)"
+          placeholder="Key (e.g. title_text)"
           value={newInputKey}
           onChange={(e) => setNewInputKey(e.target.value)}
           className="mono h-7 text-[11px]"
         />
         <Input
           type="text"
-          placeholder="Label tampilan"
+          placeholder="Display label"
           value={newInputLabel}
           onChange={(e) => setNewInputLabel(e.target.value)}
           className="h-7 text-[11px]"
@@ -220,9 +297,9 @@ export function DataInputsPanel({
               value={newInputKind}
               onChange={(v) => setNewInputKind(v as "text" | "number" | "color" | "boolean")}
               options={[
-                { value: "text", label: "Teks" },
-                { value: "number", label: "Angka" },
-                { value: "color", label: "Warna" },
+                { value: "text", label: "Text" },
+                { value: "number", label: "Number" },
+                { value: "color", label: "Color" },
                 { value: "boolean", label: "Boolean" },
               ]}
             />
@@ -245,13 +322,15 @@ export function DataInputsPanel({
               setNewInputLabel("");
             }}
           >
-            Tambah
+            Add
           </Button>
         </div>
       </div>
     </PanelContent>
   );
 }
+
+type ScriptDrawerTab = "none" | "snippets" | "docs";
 
 export function ScriptPanel({
   state,
@@ -260,54 +339,412 @@ export function ScriptPanel({
   state: StudioState | null;
   onUpdateScene?: (patch: Record<string, unknown>) => void;
 }) {
-  const [scriptDraft, setScriptDraft] = useState(state?.scene.root_script ?? "");
+  const savedScript = state?.scene.root_script ?? "";
+  const [scriptDraft, setScriptDraft] = useState(savedScript);
+  const [drawerTab, setDrawerTab] = useState<ScriptDrawerTab>("none");
+  const [catalog, setCatalog] = useState<ScriptCatalog | null>(null);
+  const [running, setRunning] = useState(false);
+  const [runResult, setRunResult] = useState<ScriptRunResult | null>(null);
+  const [consoleOpen, setConsoleOpen] = useState(true);
+  const [consoleHeight, setConsoleHeight] = useState(148);
+  const dragStartRef = useRef<{ y: number; h: number } | null>(null);
 
   useEffect(() => {
-    setScriptDraft(state?.scene.root_script ?? "");
-  }, [state?.scene.root_script, state?.scene.name]);
+    setScriptDraft(savedScript);
+  }, [savedScript, state?.scene.name]);
+
+  useEffect(() => {
+    if (drawerTab !== "docs" || catalog) return;
+    let alive = true;
+    void ronaBridge.getScriptCatalog().then((cat) => {
+      if (alive) setCatalog(cat);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [drawerTab, catalog]);
+
+  const isDirty = scriptDraft !== savedScript;
+
+  const handleRun = useCallback(
+    async (sourceOverride?: string) => {
+      const src = sourceOverride ?? scriptDraft;
+      setRunning(true);
+      setConsoleOpen(true);
+      try {
+        const res = await ronaBridge.runScript(src, state?.scene.time);
+        setRunResult(res);
+      } catch (err) {
+        setRunResult({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+          logs: [],
+          overrides: {},
+          mutations_applied: 0,
+        });
+      } finally {
+        setRunning(false);
+      }
+    },
+    [scriptDraft, state?.scene.time]
+  );
+
+  const handleApplyAndRun = useCallback(
+    (sourceOverride?: string) => {
+      const src = sourceOverride ?? scriptDraft;
+      onUpdateScene?.({ root_script: src });
+      void handleRun(src);
+    },
+    [scriptDraft, onUpdateScene, handleRun]
+  );
+
+  const handleInsertSnippet = useCallback((code: string) => {
+    setScriptDraft((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${code}\n` : `${code}\n`));
+  }, []);
+
+  const startConsoleResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragStartRef.current = { y: e.clientY, h: consoleHeight };
+  };
+
+  const moveConsoleResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!dragStartRef.current) return;
+    const dy = dragStartRef.current.y - e.clientY;
+    const next = Math.max(84, Math.min(340, dragStartRef.current.h + dy));
+    setConsoleHeight(next);
+  };
+
+  const endConsoleResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (dragStartRef.current) {
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // ignore if already released
+      }
+      dragStartRef.current = null;
+    }
+  };
+
+  const overrideEntries = Object.entries(runResult?.overrides ?? {});
+  const logCount = (runResult?.logs.length ?? 0) + (runResult?.error ? 1 : 0);
 
   return (
-    <PanelContent innerClassName="space-y-3 text-xs">
-      <div className="flex items-center justify-between">
-        <span className="text-[11px] font-medium text-[#e4e4e7]">Scene Script (Boa JS)</span>
-        <Button
-          size="sm"
-          variant="primary"
-          className="h-6 px-2 text-[10.5px]"
-          onClick={() => onUpdateScene?.({ root_script: scriptDraft })}
-        >
-          Terapkan
-        </Button>
-      </div>
-      <textarea
-        rows={10}
-        value={scriptDraft}
-        onChange={(e) => setScriptDraft(e.target.value)}
-        placeholder={
-          "// Script level scene (dievaluasi setiap frame)\n// Variabel tersedia: t, duration, fps, width, height"
-        }
-        className="mono w-full resize-y rounded-[6px] border border-[#23232a] bg-[#141418] p-2 text-[11px] text-[#f4f4f5] focus:border-white/40 focus:outline-none"
-      />
-      <div className="space-y-1">
-        <span className="text-[10px] text-[#7e7e88]">Sisipkan Snippet Cepat</span>
-        <div className="grid grid-cols-2 gap-1">
-          {SCRIPT_SNIPPETS.map((sn) => (
-            <button
-              key={sn.label}
-              type="button"
-              onClick={() => setScriptDraft((prev) => (prev ? `${prev}\n${sn.code}` : sn.code))}
-              className="cursor-pointer rounded-[5px] border border-[#23232a] bg-[#151519] px-2 py-1 text-[10px] text-[#a1a1aa] transition-colors hover:border-[#32323b] hover:text-[#f4f4f5]"
+    <div className="flex h-full min-h-0 flex-col bg-[#111114] text-xs">
+      {/* Top IDE Toolbar */}
+      <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-[#1f1f25] bg-[#131317] px-2.5 py-1.5">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className="mono rounded-[4px] border border-[#26262e] bg-[#18181e] px-1.5 py-0.5 text-[10px] font-medium text-[#d4d4d8]">
+            Boa JS
+          </span>
+          {isDirty && (
+            <span
+              className="h-1.5 w-1.5 rounded-full bg-amber-400"
+              title="Unsaved changes"
+            />
+          )}
+        </div>
+
+        <div className="flex items-center gap-1">
+          <Tooltip content="Snippets">
+            <IconButton
+              size="sm"
+              active={drawerTab === "snippets"}
+              onClick={() => setDrawerTab((t) => (t === "snippets" ? "none" : "snippets"))}
             >
-              + {sn.label}
-            </button>
-          ))}
+              <HugeiconsIcon icon={SparklesIcon} size={13} strokeWidth={1.8} />
+            </IconButton>
+          </Tooltip>
+          <Tooltip content="API Reference">
+            <IconButton
+              size="sm"
+              active={drawerTab === "docs"}
+              onClick={() => setDrawerTab((t) => (t === "docs" ? "none" : "docs"))}
+            >
+              <HugeiconsIcon icon={InfoIcon} size={13} strokeWidth={1.8} />
+            </IconButton>
+          </Tooltip>
+          {scriptDraft.trim().length > 0 && (
+            <Tooltip content="Clear script">
+              <IconButton
+                size="sm"
+                onClick={() => {
+                  setScriptDraft("");
+                  onUpdateScene?.({ root_script: "" });
+                  setRunResult(null);
+                }}
+              >
+                <HugeiconsIcon icon={UndoIcon} size={13} strokeWidth={1.8} />
+              </IconButton>
+            </Tooltip>
+          )}
+          <Tooltip content="Run preview (Ctrl+Enter)">
+            <Button
+              size="sm"
+              variant="default"
+              disabled={running}
+              className="h-6 gap-1 px-2 text-[10.5px]"
+              onClick={() => void handleRun()}
+            >
+              <HugeiconsIcon icon={PlayIcon} size={11} strokeWidth={2} />
+              {running ? "Running…" : "Run"}
+            </Button>
+          </Tooltip>
+          <Button
+            size="sm"
+            variant="primary"
+            className="h-6 px-2 text-[10.5px]"
+            onClick={() => handleApplyAndRun()}
+          >
+            Apply
+          </Button>
         </div>
       </div>
-      <p className="text-[10px] leading-relaxed text-[#71717a]">
-        Script per-node dapat diedit melalui panel kanan → tab{" "}
-        <span className="text-[#d4d4d8]">Properti</span>.
-      </p>
-    </PanelContent>
+
+      {/* Optional Collapsible Snippets Drawer */}
+      {drawerTab === "snippets" && (
+        <div className="shrink-0 space-y-1.5 border-b border-[#1f1f25] bg-[#141418] p-2.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[10.5px] font-medium text-[#d4d4d8]">Quick Snippets</span>
+            <SubtleButton onClick={() => setDrawerTab("none")}>Close</SubtleButton>
+          </div>
+          <div className="grid grid-cols-2 gap-1">
+            {SCRIPT_SNIPPETS.map((sn) => (
+              <Tooltip key={sn.label} content={sn.desc}>
+                <Button
+                  size="sm"
+                  variant="subtle"
+                  onClick={() => handleInsertSnippet(sn.code)}
+                  className="h-6 w-full justify-start px-2 text-[10.5px] font-normal text-[#d4d4d8]"
+                >
+                  + {sn.label}
+                </Button>
+              </Tooltip>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Optional Collapsible API Reference Drawer */}
+      {drawerTab === "docs" && (
+        <div className="max-h-[210px] shrink-0 space-y-2 overflow-y-auto border-b border-[#1f1f25] bg-[#141418] p-2.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[10.5px] font-medium text-[#d4d4d8]">
+              Scene Script API ({catalog?.engine ?? "Boa JS"})
+            </span>
+            <SubtleButton onClick={() => setDrawerTab("none")}>Close</SubtleButton>
+          </div>
+
+          <div className="space-y-1.5 text-[10.5px]">
+            <div>
+              <div className="mb-1 text-[10px] font-medium text-[#8a8a93]">Globals</div>
+              <div className="space-y-1">
+                {(catalog?.globals ?? []).map((g) => (
+                  <div
+                    key={g.name}
+                    className="rounded-[4px] border border-[#1f1f25] bg-[#111114] px-2 py-1"
+                  >
+                    <div className="mono text-[10.5px] text-[#f4f4f5]">
+                      {g.name}
+                      {g.signature ? (
+                        <span className="text-[#7e7e88]"> — {g.signature}</span>
+                      ) : null}
+                    </div>
+                    {g.doc ? <div className="text-[10px] text-[#8a8a93]">{g.doc}</div> : null}
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {(catalog?.scene_members ?? []).length > 0 && (
+              <div>
+                <div className="mb-1 text-[10px] font-medium text-[#8a8a93]">scene.*</div>
+                <div className="flex flex-wrap gap-1">
+                  {catalog!.scene_members.map((m) => (
+                    <Tooltip key={m.name} content={m.doc || m.signature || m.name}>
+                      <span className="mono rounded-[4px] border border-[#23232a] bg-[#111114] px-1.5 py-0.5 text-[10px] text-[#d4d4d8]">
+                        {m.name}
+                      </span>
+                    </Tooltip>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {(catalog?.node_members ?? []).length > 0 && (
+              <div>
+                <div className="mb-1 text-[10px] font-medium text-[#8a8a93]">node.*</div>
+                <div className="flex flex-wrap gap-1">
+                  {catalog!.node_members.map((m) => (
+                    <Tooltip key={m.name} content={m.doc || m.signature || m.name}>
+                      <span className="mono rounded-[4px] border border-[#23232a] bg-[#111114] px-1.5 py-0.5 text-[10px] text-[#d4d4d8]">
+                        {m.name}
+                      </span>
+                    </Tooltip>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {(catalog?.ease_members ?? []).length > 0 && (
+              <div>
+                <div className="mb-1 text-[10px] font-medium text-[#8a8a93]">ease.*</div>
+                <div className="flex flex-wrap gap-1">
+                  {catalog!.ease_members.map((m) => (
+                    <span
+                      key={m.name}
+                      className="mono rounded-[4px] border border-[#23232a] bg-[#111114] px-1.5 py-0.5 text-[10px] text-[#a1a1aa]"
+                    >
+                      {m.name}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Main CodeMirror 6 Editor Area */}
+      <div className="min-h-0 flex-1 overflow-y-auto p-2">
+        <CodeScriptEditor
+          value={scriptDraft}
+          onChange={setScriptDraft}
+          onCommit={(next) => {
+            setScriptDraft(next);
+            onUpdateScene?.({ root_script: next });
+          }}
+          onRun={(current) => {
+            setScriptDraft(current);
+            handleApplyAndRun(current);
+          }}
+          layers={state?.layers ?? []}
+          minHeight={220}
+          placeholder={
+            '// Scene script evaluated per frame (Boa JS)\n// Globals: t, duration, fps, scene, inputs, ease, console.log\n// Press Ctrl+Enter to apply & run'
+          }
+        />
+      </div>
+
+      {/* Connected Console Output Drawer with Drag Resize Handle */}
+      <div className="flex shrink-0 flex-col border-t border-[#1f1f25] bg-[#0e0e11]">
+        {consoleOpen && (
+          <div
+            onPointerDown={startConsoleResize}
+            onPointerMove={moveConsoleResize}
+            onPointerUp={endConsoleResize}
+            className="flex h-1.5 cursor-ns-resize items-center justify-center bg-[#131317] hover:bg-[#23232a]"
+            title="Drag to resize console"
+          >
+            <span className="h-[2px] w-8 rounded-full bg-[#32323b]" />
+          </div>
+        )}
+
+        <div className="flex items-center justify-between gap-1.5 border-b border-[#1c1c22] bg-[#131317] px-2.5 py-1">
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => setConsoleOpen((o) => !o)}
+            className="h-5 gap-1 px-1 text-[10.5px] text-[#d4d4d8]"
+          >
+            <HugeiconsIcon
+              icon={consoleOpen ? ArrowDown01Icon : ArrowRight01Icon}
+              size={11}
+              strokeWidth={1.8}
+            />
+            <span>Console</span>
+            {logCount > 0 && (
+              <span className="mono rounded bg-[#23232a] px-1 text-[9.5px] text-[#a1a1aa]">
+                {logCount}
+              </span>
+            )}
+          </Button>
+
+          <div className="flex items-center gap-1.5">
+            {runResult && (
+              <span
+                className={`mono text-[10px] ${
+                  runResult.ok ? "text-[#a1a1aa]" : "text-red-400"
+                }`}
+              >
+                {runResult.ok
+                  ? `OK · ${runResult.mutations_applied} mutation${
+                      runResult.mutations_applied === 1 ? "" : "s"
+                    }`
+                  : "Error"}
+              </span>
+            )}
+            {runResult && (
+              <Tooltip content="Clear console">
+                <IconButton
+                  size="sm"
+                  onClick={() => setRunResult(null)}
+                  className="h-5 w-5 text-[#71717a] data-[hovered]:text-[#f4f4f5]"
+                >
+                  <HugeiconsIcon icon={Delete02Icon} size={11} strokeWidth={1.8} />
+                </IconButton>
+              </Tooltip>
+            )}
+          </div>
+        </div>
+
+        {consoleOpen && (
+          <div
+            style={{ height: consoleHeight }}
+            className="mono overflow-y-auto p-2 text-[10.5px] leading-relaxed"
+          >
+            {!runResult ? (
+              <div className="text-[#71717a]">
+                Press Run or Ctrl+Enter to evaluate at t ={" "}
+                {(state?.scene.time ?? 0).toFixed(2)}s.
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                {runResult.error && (
+                  <div className="rounded-[4px] border border-red-500/30 bg-red-950/35 px-2 py-1.5 whitespace-pre-wrap text-red-300">
+                    {runResult.error}
+                  </div>
+                )}
+
+                {runResult.logs.map((line, idx) => (
+                  <div
+                    key={`${idx}-${line}`}
+                    className="flex gap-2 border-b border-[#19191f] pb-1 text-[#e4e4e7]"
+                  >
+                    <span className="w-5 shrink-0 select-none text-right text-[#52525b]">
+                      {idx + 1}
+                    </span>
+                    <span className="min-w-0 break-all whitespace-pre-wrap">{line}</span>
+                  </div>
+                ))}
+
+                {overrideEntries.length > 0 && (
+                  <div className="space-y-0.5 pt-1">
+                    <div className="text-[9.5px] uppercase tracking-wider text-[#71717a]">
+                      Overrides ({overrideEntries.length})
+                    </div>
+                    {overrideEntries.map(([k, v]) => (
+                      <div key={k} className="text-[#a1a1aa]">
+                        <span className="text-[#e4e4e7]">{k}</span> ={" "}
+                        <span>{JSON.stringify(v)}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {runResult.ok && runResult.logs.length === 0 && overrideEntries.length === 0 && (
+                  <div className="text-[#71717a]">
+                    Evaluated cleanly ({runResult.mutations_applied} mutation
+                    {runResult.mutations_applied === 1 ? "" : "s"}). Use{" "}
+                    <span className="text-[#a1a1aa]">console.log(...)</span> to print output.
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -331,20 +768,35 @@ export function ProjectsPanel({
   return (
     <PanelContent innerClassName="space-y-3 text-xs">
       <div className="grid grid-cols-3 gap-1">
-        <Button size="sm" variant="default" className="h-7 px-1.5 text-[10.5px]" onClick={() => onResetDemo?.()}>
-          Baru
+        <Button
+          size="sm"
+          variant="default"
+          className="h-7 px-1.5 text-[10.5px]"
+          onClick={() => onResetDemo?.()}
+        >
+          New
         </Button>
-        <Button size="sm" variant="default" className="h-7 px-1.5 text-[10.5px]" onClick={() => onOpenProjectDialog?.()}>
-          Buka
+        <Button
+          size="sm"
+          variant="default"
+          className="h-7 px-1.5 text-[10.5px]"
+          onClick={() => onOpenProjectDialog?.()}
+        >
+          Open
         </Button>
-        <Button size="sm" variant="primary" className="h-7 px-1.5 text-[10.5px]" onClick={() => onSaveProject?.()}>
-          Simpan
+        <Button
+          size="sm"
+          variant="primary"
+          className="h-7 px-1.5 text-[10.5px]"
+          onClick={() => onSaveProject?.()}
+        >
+          Save
         </Button>
       </div>
 
       {state && (
         <div className="space-y-2 rounded-[6px] border border-[#1f1f25] bg-[#151519] p-2.5">
-          <div className="text-[11px] font-medium text-[#e4e4e7]">Pengaturan Kanvas</div>
+          <div className="text-[11px] font-medium text-[#e4e4e7]">Canvas Settings</div>
           <Input
             type="text"
             value={state.scene.name}
@@ -355,18 +807,14 @@ export function ProjectsPanel({
             {CANVAS_PRESETS.map((pr) => {
               const active = state.scene.width === pr.w && state.scene.height === pr.h;
               return (
-                <button
+                <PillToggle
                   key={pr.label}
-                  type="button"
+                  active={active}
                   onClick={() => onUpdateScene?.({ width: pr.w, height: pr.h })}
-                  className={`cursor-pointer rounded-[5px] border px-1.5 py-1 text-[10px] transition-colors ${
-                    active
-                      ? "border-white/25 bg-[#f4f4f5] font-medium text-[#09090b]"
-                      : "border-[#23232a] bg-[#141418] text-[#8a8a93] hover:border-[#32323b] hover:text-[#e4e4e7]"
-                  }`}
+                  className="h-6 text-[10px]"
                 >
                   {pr.label}
-                </button>
+                </PillToggle>
               );
             })}
           </div>
@@ -384,7 +832,7 @@ export function ProjectsPanel({
             </label>
             {mode === "reel" && (
               <label className="space-y-0.5">
-                <span className="text-[10px] text-[#7e7e88]">Durasi (dtk)</span>
+                <span className="text-[10px] text-[#7e7e88]">Duration (s)</span>
                 <Input
                   type="number"
                   min={0.5}
@@ -397,7 +845,7 @@ export function ProjectsPanel({
             )}
           </div>
           <ColorPickerRow
-            label="Latar Kanvas"
+            label="Background"
             value={state.scene.bg_hex ?? "#0E131F"}
             onChange={(hex) => onUpdateScene?.({ bg_hex: hex })}
             className="pt-1"
@@ -406,22 +854,24 @@ export function ProjectsPanel({
       )}
 
       <div className="space-y-1.5">
-        <div className="text-[11px] font-medium text-[#d4d4d8]">Proyek Terakhir</div>
+        <div className="text-[11px] font-medium text-[#d4d4d8]">Recent Projects</div>
         {(state?.recent_projects ?? []).length === 0 ? (
-          <PanelEmptyState>Belum ada riwayat proyek tersimpan.</PanelEmptyState>
+          <PanelEmptyState>No recent projects yet.</PanelEmptyState>
         ) : (
           (state?.recent_projects ?? []).map((rp) => (
-            <button
+            <Button
               key={rp.path}
-              type="button"
+              variant="default"
               onClick={() => onOpenRecentProject?.(rp.path)}
-              className="w-full cursor-pointer rounded-[6px] border border-[#1f1f25] bg-[#151519] p-2 text-left transition-colors hover:border-[#32323b] hover:bg-[#1a1a20]"
+              className="h-auto w-full flex-col items-start gap-0.5 rounded-[6px] border-[#1f1f25] bg-[#151519] p-2 text-left font-normal data-[hovered]:border-[#32323b] data-[hovered]:bg-[#1a1a20]"
             >
-              <div className="truncate text-[11px] font-medium text-[#f4f4f5]">{rp.name}</div>
-              <div className="mono truncate text-[9.5px] text-[#71717a]">
+              <span className="w-full truncate text-[11px] font-medium text-[#f4f4f5]">
+                {rp.name}
+              </span>
+              <span className="mono w-full truncate text-[9.5px] text-[#71717a]">
                 {rp.width}×{rp.height} · {rp.path}
-              </div>
-            </button>
+              </span>
+            </Button>
           ))
         )}
       </div>
