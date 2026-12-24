@@ -252,6 +252,7 @@ fn script_catalog_includes_base_and_third_party_effects() {
         shader: None,
         wgsl: None,
         passes: Vec::new(),
+        dsp_chain: None,
     });
 
     let catalog = crate::build_script_catalog(&effects);
@@ -278,4 +279,30 @@ const y = (;");
     assert!(!bad.ok, "Invalid syntax must fail");
     assert!(bad.message.is_some());
     assert!(bad.line.is_some());
+}
+
+
+#[test]
+fn console_log_serializes_scene_node_as_structured_dom_snapshot() {
+    let mut title = Node::new("Title", Content::Text(TextDoc::plain("Nano Glaze")))
+        .with_role("text");
+    title.frame = Frame::sized(948.0, 139.0);
+
+    let mut scene = Scene::new("ConsoleDomDemo", 1080, 1350, 30);
+    scene.root = scene.root.with_child(title);
+    let script = r##"console.log("node:", scene.querySelector("#Title"));"##;
+
+    let rt = BoaScriptRuntime::new();
+    let out = rona_core::ScriptRuntime::run_eval(&rt, script, &mut scene, &rona_core::ScriptEvalContext::default())
+        .expect("run_eval failed");
+    assert_eq!(out.logs.len(), 1);
+    let line = &out.logs[0];
+    assert!(line.starts_with("node: "), "unexpected line: {line}");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&line["node: ".len()..]).expect("node json must parse");
+    assert_eq!(parsed["__rona_node"], true);
+    assert_eq!(parsed["name"], "Title");
+    assert_eq!(parsed["type"], "text");
+    assert_eq!(parsed["role"], "text");
+    assert_eq!(parsed["text"], "Nano Glaze");
 }

@@ -4,7 +4,7 @@ use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
 use rona_core::{apply_easing, format_rgba_hex, lerp_hex_color, EasingKind, TextTransform};
 use serde_json::{json, Value};
 
-use crate::host::with_bridge_mut;
+use crate::host::{snapshot_node_proxy_for_console, with_bridge_mut};
 
 pub(crate) fn js_to_json(val: &JsValue, ctx: &mut Context) -> JsResult<Value> {
     js_to_json_depth(val, ctx, 0)
@@ -72,6 +72,80 @@ pub(crate) fn json_to_js(val: &Value, ctx: &mut Context) -> JsResult<JsValue> {
     JsValue::from_json(val, ctx)
 }
 
+fn js_to_console_json(val: &JsValue, ctx: &mut Context, depth: usize) -> Value {
+    if depth > 8 {
+        return Value::String("…".into());
+    }
+    if val.is_undefined() {
+        return Value::String("undefined".into());
+    }
+    if val.is_null() {
+        return Value::Null;
+    }
+    if let Some(b) = val.as_boolean() {
+        return Value::Bool(b);
+    }
+    if let Some(n) = val.as_number() {
+        if n.is_finite()
+            && n.fract() == 0.0
+            && (n != 0.0 || !n.is_sign_negative())
+            && n >= (i64::MIN as f64)
+            && n <= (i64::MAX as f64)
+        {
+            return Value::Number(serde_json::Number::from(n as i64));
+        }
+        return serde_json::Number::from_f64(n)
+            .map(Value::Number)
+            .unwrap_or_else(|| Value::String(n.to_string()));
+    }
+    if let Some(s) = val.as_string() {
+        return Value::String(s.to_std_string_escaped());
+    }
+    if let Some(obj) = val.as_object() {
+        if let Some(node_snap) = snapshot_node_proxy_for_console(&obj, ctx) {
+            return node_snap;
+        }
+        if obj.is_callable() {
+            return Value::String("[Function]".into());
+        }
+        if obj.is_array() {
+            let len = obj
+                .get(js_string!("length"), ctx)
+                .ok()
+                .and_then(|v| v.to_number(ctx).ok())
+                .unwrap_or(0.0) as usize;
+            let mut arr = Vec::with_capacity(len.min(64));
+            for i in 0..len.min(64) {
+                if let Ok(item) = obj.get(i, ctx) {
+                    arr.push(js_to_console_json(&item, ctx, depth + 1));
+                }
+            }
+            return Value::Array(arr);
+        }
+        if let Ok(keys) = obj.own_property_keys(ctx) {
+            let mut map = serde_json::Map::new();
+            for key in keys.into_iter().take(64) {
+                let key_str = match &key {
+                    boa_engine::property::PropertyKey::String(s) => s.to_std_string_escaped(),
+                    boa_engine::property::PropertyKey::Index(i) => i.get().to_string(),
+                    boa_engine::property::PropertyKey::Symbol(_) => continue,
+                };
+                if key_str.starts_with("__evetry_") {
+                    continue;
+                }
+                if let Ok(v) = obj.get(key, ctx) {
+                    if v.is_callable() {
+                        continue;
+                    }
+                    map.insert(key_str, js_to_console_json(&v, ctx, depth + 1));
+                }
+            }
+            return Value::Object(map);
+        }
+    }
+    Value::Null
+}
+
 fn format_js_arg(val: &JsValue, ctx: &mut Context) -> String {
     if val.is_undefined() {
         return "undefined".to_string();
@@ -92,13 +166,12 @@ fn format_js_arg(val: &JsValue, ctx: &mut Context) -> String {
     if let Some(s) = val.as_string() {
         return s.to_std_string_escaped();
     }
-    val.to_json(ctx)
-        .map(|v| serde_json::to_string(&v).unwrap_or_default())
-        .unwrap_or_else(|_| {
-            val.to_string(ctx)
-                .map(|s| s.to_std_string_escaped())
-                .unwrap_or_default()
-        })
+    let json_val = js_to_console_json(val, ctx, 0);
+    serde_json::to_string(&json_val).unwrap_or_else(|_| {
+        val.to_string(ctx)
+            .map(|s| s.to_std_string_escaped())
+            .unwrap_or_default()
+    })
 }
 
 fn log_args(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {

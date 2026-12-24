@@ -30,6 +30,7 @@ use crate::selector::{
 
 const MAX_CREATED_NODES_PER_EVAL: usize = 2000;
 const NODE_ID_KEY: &str = "__evetry_node_id";
+const NODE_PROXY_MARKER: &str = "__evetry_is_node";
 
 pub(crate) struct BridgeState {
     pub(crate) scene: Scene,
@@ -1434,6 +1435,7 @@ pub(crate) fn build_node_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
 
     ObjectInitializer::new(ctx)
         .property(js_string!(NODE_ID_KEY), js_string!(id.to_string()), Attribute::READONLY)
+        .property(js_string!(NODE_PROXY_MARKER), true, Attribute::READONLY)
         .accessor(js_string!("id"), Some(g_id), None, Attribute::all())
         .accessor(js_string!("name"), Some(g_name), Some(s_name), Attribute::all())
         .accessor(js_string!("role"), Some(g_role), Some(s_role), Attribute::all())
@@ -2218,4 +2220,72 @@ pub(crate) fn build_scene_root_object(ctx: &mut Context) -> JsResult<JsObject> {
         .build();
 
     Ok(obj)
+}
+
+
+fn serialize_node_for_console(node: &Node, scene_w: f32, scene_h: f32, depth: usize) -> Value {
+    let kind = node_type_tag(node);
+    let x = node.frame.x.resolve(scene_w).unwrap_or(0.0);
+    let y = node.frame.y.resolve(scene_h).unwrap_or(0.0);
+    let w = node.frame.width.resolve(scene_w, 0.0);
+    let h = node.frame.height.resolve(scene_h, 0.0);
+
+    let mut map = serde_json::Map::new();
+    map.insert("__rona_node".into(), Value::Bool(true));
+    map.insert("id".into(), Value::String(node.id.to_string()));
+    map.insert("name".into(), Value::String(node.name.clone()));
+    map.insert("type".into(), Value::String(kind.into()));
+    if let Some(ref role) = node.role {
+        map.insert("role".into(), Value::String(role.clone()));
+    }
+    map.insert("visible".into(), Value::Bool(node.visible));
+    map.insert("x".into(), json!((x * 100.0).round() / 100.0));
+    map.insert("y".into(), json!((y * 100.0).round() / 100.0));
+    map.insert("width".into(), json!((w * 100.0).round() / 100.0));
+    map.insert("height".into(), json!((h * 100.0).round() / 100.0));
+    map.insert("z".into(), json!(node.frame.z));
+    map.insert("opacity".into(), json!((node.style.opacity * 1000.0).round() / 1000.0));
+    if let Content::Text(_) = &node.content {
+        let txt = get_node_plain_text(node);
+        if !txt.is_empty() {
+            map.insert("text".into(), Value::String(txt));
+        }
+    }
+    if !node.children.is_empty() {
+        if depth < 5 {
+            let kids: Vec<Value> = node
+                .children
+                .iter()
+                .map(|c| serialize_node_for_console(c, scene_w, scene_h, depth + 1))
+                .collect();
+            map.insert("children".into(), Value::Array(kids));
+        } else {
+            map.insert("childCount".into(), json!(node.children.len()));
+        }
+    }
+    Value::Object(map)
+}
+
+/// Mengonversi proxy `SceneNode` menjadi JSON terstruktur agar Console UI dapat merendernya ala DOM DevTools.
+pub(crate) fn snapshot_node_proxy_for_console(obj: &JsObject, ctx: &mut Context) -> Option<Value> {
+    let is_node = obj
+        .get(js_string!(NODE_PROXY_MARKER), ctx)
+        .ok()
+        .and_then(|v| v.as_boolean())
+        .unwrap_or(false);
+    if !is_node {
+        return None;
+    }
+    let id = obj
+        .get(js_string!(NODE_ID_KEY), ctx)
+        .ok()
+        .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
+        .and_then(|s| Uuid::parse_str(&s).ok())?;
+    with_bridge(ctx, |b| {
+        let sw = b.scene.width as f32;
+        let sh = b.scene.height as f32;
+        Ok(find_node_any(b, id).map(|n| serialize_node_for_console(n, sw, sh, 0)))
+    })
+    .ok()
+    .flatten()
 }

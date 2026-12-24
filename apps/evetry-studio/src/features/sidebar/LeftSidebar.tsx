@@ -6,7 +6,7 @@ import {
   Image01Icon,
   Layers01Icon,
   SlidersHorizontalIcon,
-  SparklesIcon,
+  AiCollageTemplateIcon,
   SwatchBookIcon,
   TextIcon,
 } from "@hugeicons/core-free-icons";
@@ -81,7 +81,7 @@ interface RailItem {
  * (consistent order, icons, and concise English labels).
  */
 const LEFT_RAIL: RailItem[] = [
-  { id: "templates", label: "Templates", icon: SparklesIcon },
+  { id: "templates", label: "Templates", icon: AiCollageTemplateIcon },
   { id: "layers", label: "Layers", icon: Layers01Icon },
   { id: "assets", label: "Assets", icon: Image01Icon },
   { id: "text", label: "Text", icon: TextIcon },

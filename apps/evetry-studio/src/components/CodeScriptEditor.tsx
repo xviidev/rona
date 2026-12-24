@@ -3,13 +3,14 @@ import {
   autocompletion,
   closeBrackets,
   closeBracketsKeymap,
+  completeFromList,
   completionKeymap,
   type Completion,
   type CompletionContext,
   type CompletionResult,
 } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
-import { javascript } from "@codemirror/lang-javascript";
+import { javascript, javascriptLanguage, localCompletionSource, snippets as jsSnippets } from "@codemirror/lang-javascript";
 import {
   bracketMatching,
   defaultHighlightStyle,
@@ -47,6 +48,7 @@ export interface CodeScriptEditorProps {
   placeholder?: string;
   minHeight?: number;
   fullHeight?: boolean;
+  wordWrap?: boolean;
   className?: string;
 }
 
@@ -156,6 +158,91 @@ function detectActiveEffectId(beforeCursor: string): string | null {
   if (addEffectMatch) return addEffectMatch[1];
 
   return null;
+}
+
+
+const JS_STANDARD_GLOBALS: Completion[] = [
+  { label: "Math", type: "namespace", detail: "built-in", info: "Standard JavaScript Math object" },
+  { label: "Object", type: "namespace", detail: "built-in", info: "Standard JavaScript Object utilities" },
+  { label: "Array", type: "namespace", detail: "built-in", info: "Standard JavaScript Array utilities" },
+  { label: "JSON", type: "namespace", detail: "built-in", info: "JSON.parse / JSON.stringify" },
+  { label: "Number", type: "namespace", detail: "built-in", info: "Number utilities" },
+  { label: "String", type: "namespace", detail: "built-in", info: "String utilities" },
+  { label: "Boolean", type: "function", detail: "built-in" },
+  { label: "Date", type: "class", detail: "built-in" },
+  { label: "Map", type: "class", detail: "built-in" },
+  { label: "Set", type: "class", detail: "built-in" },
+  { label: "RegExp", type: "class", detail: "built-in" },
+  { label: "parseInt", type: "function", detail: "(str, radix?)", apply: "parseInt(" },
+  { label: "parseFloat", type: "function", detail: "(str)", apply: "parseFloat(" },
+  { label: "isNaN", type: "function", detail: "(v)", apply: "isNaN(" },
+  { label: "isFinite", type: "function", detail: "(v)", apply: "isFinite(" },
+  { label: "console", type: "namespace", detail: "built-in", info: "Debug console (log, info, warn)" },
+];
+
+const JS_MEMBER_MAP: Record<string, Completion[]> = {
+  Math: [
+    "PI", "E", "TAU", "abs", "acos", "asin", "atan", "atan2", "cbrt", "ceil",
+    "cos", "exp", "floor", "hypot", "log", "log10", "log2", "max", "min",
+    "pow", "random", "round", "sign", "sin", "sqrt", "tan", "trunc",
+  ].map((m) => ({
+    label: m,
+    type: m === m.toUpperCase() ? "constant" : "method",
+    detail: m === m.toUpperCase() ? "number" : "Math." + m + "()",
+    apply: m === m.toUpperCase() ? m : `${m}(`,
+  })),
+  console: [
+    { label: "log", type: "method", detail: "(...args)", apply: "log(" },
+    { label: "info", type: "method", detail: "(...args)", apply: "info(" },
+    { label: "warn", type: "method", detail: "(...args)", apply: "warn(" },
+  ],
+  JSON: [
+    { label: "stringify", type: "method", detail: "(value, replacer?, space?)", apply: "stringify(" },
+    { label: "parse", type: "method", detail: "(text)", apply: "parse(" },
+  ],
+  Object: [
+    { label: "keys", type: "method", detail: "(obj)", apply: "keys(" },
+    { label: "values", type: "method", detail: "(obj)", apply: "values(" },
+    { label: "entries", type: "method", detail: "(obj)", apply: "entries(" },
+    { label: "assign", type: "method", detail: "(target, ...sources)", apply: "assign(" },
+    { label: "fromEntries", type: "method", detail: "(iterable)", apply: "fromEntries(" },
+  ],
+  Array: [
+    { label: "isArray", type: "method", detail: "(value)", apply: "isArray(" },
+    { label: "from", type: "method", detail: "(iterable, mapFn?)", apply: "from(" },
+  ],
+  Number: [
+    { label: "isFinite", type: "method", detail: "(v)", apply: "isFinite(" },
+    { label: "isInteger", type: "method", detail: "(v)", apply: "isInteger(" },
+    { label: "isNaN", type: "method", detail: "(v)", apply: "isNaN(" },
+    { label: "parseFloat", type: "method", detail: "(s)", apply: "parseFloat(" },
+    { label: "parseInt", type: "method", detail: "(s, radix?)", apply: "parseInt(" },
+  ],
+};
+
+function jsBuiltinsCompletionSource(context: CompletionContext): CompletionResult | null {
+  const line = context.state.doc.lineAt(context.pos);
+  const lineBefore = line.text.slice(0, context.pos - line.from);
+  const dotMatch = lineBefore.match(/(Math|console|JSON|Object|Array|Number)\.([\w$]*)$/);
+  if (dotMatch) {
+    const [, ns, prefix] = dotMatch;
+    const list = JS_MEMBER_MAP[ns];
+    if (list) {
+      return {
+        from: context.pos - prefix.length,
+        options: list,
+        validFor: /^[\w$]*$/,
+      };
+    }
+  }
+  const word = context.matchBefore(/[A-Za-z_$][\w$]*$/);
+  if (!word && !context.explicit) return null;
+  if (word && word.from === word.to && !context.explicit) return null;
+  return {
+    from: word ? word.from : context.pos,
+    options: JS_STANDARD_GLOBALS,
+    validFor: /^[\w$]*$/,
+  };
 }
 
 function buildCompletionSource(
@@ -514,6 +601,7 @@ export function CodeScriptEditor({
   placeholder = '// Root: scene (DOM Tree)\n// const el = scene.querySelector("#Title");\n// node.transform.rotation = t * 45;',
   minHeight = 148,
   fullHeight = false,
+  wordWrap = true,
   className,
 }: CodeScriptEditorProps) {
   const hostRef = useRef<HTMLDivElement>(null);
@@ -525,6 +613,7 @@ export function CodeScriptEditor({
   const onRunRef = useRef(onRun);
   const lastCommittedRef = useRef(value);
   const placeholderComp = useRef(new Compartment());
+  const wrapComp = useRef(new Compartment());
 
   layersRef.current = layers;
   onCommitRef.current = onCommit;
@@ -589,7 +678,7 @@ export function CodeScriptEditor({
         javascript(),
         syntaxHighlighting(ronaDarkHighlight),
         syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
-        EditorView.lineWrapping,
+        wrapComp.current.of(wordWrap ? EditorView.lineWrapping : []),
         ronaEditorTheme,
         fullHeight
           ? EditorView.theme({
@@ -602,14 +691,32 @@ export function CodeScriptEditor({
                 height: "100%",
                 maxHeight: "none",
                 minHeight: "0",
+                alignItems: "stretch",
+              },
+              ".cm-gutters": {
+                minHeight: "100%",
+              },
+              ".cm-content": {
+                minHeight: "100%",
               },
             })
           : EditorView.theme({
               ".cm-scroller": { minHeight: `${minHeight}px` },
             }),
         placeholderComp.current.of(cmPlaceholder(placeholder)),
+        javascriptLanguage.data.of({
+          autocomplete: buildCompletionSource(catalogRef, layersRef),
+        }),
+        javascriptLanguage.data.of({
+          autocomplete: jsBuiltinsCompletionSource,
+        }),
+        javascriptLanguage.data.of({
+          autocomplete: localCompletionSource,
+        }),
+        javascriptLanguage.data.of({
+          autocomplete: completeFromList(jsSnippets),
+        }),
         autocompletion({
-          override: [buildCompletionSource(catalogRef, layersRef)],
           activateOnTyping: true,
           icons: false,
         }),
@@ -676,6 +783,14 @@ export function CodeScriptEditor({
       });
     }
   }, [value]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: wrapComp.current.reconfigure(wordWrap ? EditorView.lineWrapping : []),
+    });
+  }, [wordWrap]);
 
   return (
     <div

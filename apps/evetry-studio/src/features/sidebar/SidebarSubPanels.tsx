@@ -8,9 +8,13 @@ import {
   InfoIcon,
   PlayIcon,
   SparklesIcon,
+  TextAlignLeftIcon,
+  TextWrapIcon,
   UndoIcon,
 } from "@hugeicons/core-free-icons";
 import { CodeScriptEditor } from "@/components/CodeScriptEditor";
+import { formatJavaScript } from "@/lib/format-js";
+import { ConsoleLogRow } from "./ConsoleOutput";
 import { Button, IconButton, PillToggle, SubtleButton } from "@/components/ui/button";
 import { RonaCheckbox } from "@/components/ui/checkbox";
 import { ColorPickerRow } from "@/components/ui/color-picker";
@@ -140,7 +144,7 @@ export function BrandKitPanel({
       <div className="text-xs font-medium text-[#f4f4f5]">{brand?.brand_name ?? "Brand Kit"}</div>
       <div className="grid grid-cols-3 gap-2">
         {(brand?.colors ?? []).map((hex) => (
-          <Tooltip key={hex} content={`Apply ${hex} to selected layer`}>
+          <Tooltip key={hex} label={`Apply ${hex} to selected layer`}>
             <Button
               variant="default"
               onClick={() => onApplyBrandColor(hex)}
@@ -196,7 +200,7 @@ export function DataInputsPanel({
                       {inp.key} · {ktype}
                     </div>
                   </div>
-                  <Tooltip content="Remove variable">
+                  <Tooltip label="Remove variable">
                     <IconButton
                       size="sm"
                       onClick={() => onUpdateScene?.({ remove_input_key: inp.key })}
@@ -342,6 +346,7 @@ export function ScriptPanel({
   const savedScript = state?.scene.root_script ?? "";
   const [scriptDraft, setScriptDraft] = useState(savedScript);
   const [drawerTab, setDrawerTab] = useState<ScriptDrawerTab>("none");
+  const [wordWrap, setWordWrap] = useState(true);
   const [catalog, setCatalog] = useState<ScriptCatalog | null>(null);
   const [running, setRunning] = useState(false);
   const [runResult, setRunResult] = useState<ScriptRunResult | null>(null);
@@ -434,7 +439,7 @@ export function ScriptPanel({
       {/* Top Script Toolbar */}
       <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-[#1f1f25] bg-[#131317] px-2.5 py-1.5">
         <div className="flex items-center gap-1">
-          <Tooltip content="Snippets">
+          <Tooltip label="Snippets">
             <IconButton
               size="sm"
               active={drawerTab === "snippets"}
@@ -443,7 +448,7 @@ export function ScriptPanel({
               <HugeiconsIcon icon={SparklesIcon} size={13} strokeWidth={1.8} />
             </IconButton>
           </Tooltip>
-          <Tooltip content="API Reference">
+          <Tooltip label="API Reference">
             <IconButton
               size="sm"
               active={drawerTab === "docs"}
@@ -452,8 +457,30 @@ export function ScriptPanel({
               <HugeiconsIcon icon={InfoIcon} size={13} strokeWidth={1.8} />
             </IconButton>
           </Tooltip>
+          <Tooltip label="Format code">
+            <IconButton
+              size="sm"
+              disabled={scriptDraft.trim().length === 0}
+              onClick={() => {
+                const formatted = formatJavaScript(scriptDraft);
+                setScriptDraft(formatted);
+                onUpdateScene?.({ root_script: formatted });
+              }}
+            >
+              <HugeiconsIcon icon={TextAlignLeftIcon} size={13} strokeWidth={1.8} />
+            </IconButton>
+          </Tooltip>
+          <Tooltip label={wordWrap ? "Word wrap: On" : "Word wrap: Off"}>
+            <IconButton
+              size="sm"
+              active={wordWrap}
+              onClick={() => setWordWrap((w) => !w)}
+            >
+              <HugeiconsIcon icon={TextWrapIcon} size={13} strokeWidth={1.8} />
+            </IconButton>
+          </Tooltip>
           {scriptDraft.trim().length > 0 && (
-            <Tooltip content="Clear script">
+            <Tooltip label="Clear script">
               <IconButton
                 size="sm"
                 onClick={() => {
@@ -475,7 +502,7 @@ export function ScriptPanel({
         </div>
 
         <div className="flex items-center gap-1.5">
-          <Tooltip content="Run preview (Ctrl+Enter)">
+          <Tooltip label="Run script" shortcut="Ctrl+Enter">
             <Button
               size="sm"
               variant="default"
@@ -507,7 +534,7 @@ export function ScriptPanel({
           </div>
           <div className="grid grid-cols-2 gap-1">
             {SCRIPT_SNIPPETS.map((sn) => (
-              <Tooltip key={sn.label} content={sn.desc}>
+              <Tooltip key={sn.label} label={sn.desc}>
                 <Button
                   size="sm"
                   variant="subtle"
@@ -558,7 +585,7 @@ export function ScriptPanel({
                 <div className="mb-1 text-[10px] font-medium text-[#8a8a93]">scene.*</div>
                 <div className="flex flex-wrap gap-1">
                   {catalog!.scene_members.map((m) => (
-                    <Tooltip key={m.name} content={m.doc || m.signature || m.name}>
+                    <Tooltip key={m.name} label={m.doc || m.signature || m.name}>
                       <span className="mono rounded-[4px] border border-[#23232a] bg-[#111114] px-1.5 py-0.5 text-[10px] text-[#d4d4d8]">
                         {m.name}
                       </span>
@@ -573,7 +600,7 @@ export function ScriptPanel({
                 <div className="mb-1 text-[10px] font-medium text-[#8a8a93]">node.*</div>
                 <div className="flex flex-wrap gap-1">
                   {catalog!.node_members.map((m) => (
-                    <Tooltip key={m.name} content={m.doc || m.signature || m.name}>
+                    <Tooltip key={m.name} label={m.doc || m.signature || m.name}>
                       <span className="mono rounded-[4px] border border-[#23232a] bg-[#111114] px-1.5 py-0.5 text-[10px] text-[#d4d4d8]">
                         {m.name}
                       </span>
@@ -617,6 +644,7 @@ export function ScriptPanel({
           }}
           layers={state?.layers ?? []}
           fullHeight
+          wordWrap={wordWrap}
           className="h-full"
           placeholder={
             '// Write JavaScript for this scene\n// t, duration, fps, scene, inputs, ease\n// Ctrl+Enter to run'
@@ -673,7 +701,7 @@ export function ScriptPanel({
               </span>
             )}
             {runResult && (
-              <Tooltip content="Clear console">
+              <Tooltip label="Clear console">
                 <IconButton
                   size="sm"
                   onClick={() => setRunResult(null)}
@@ -705,15 +733,7 @@ export function ScriptPanel({
                 )}
 
                 {runResult.logs.map((line, idx) => (
-                  <div
-                    key={`${idx}-${line}`}
-                    className="flex gap-2 border-b border-[#19191f] pb-1 text-[#e4e4e7]"
-                  >
-                    <span className="w-5 shrink-0 select-none text-right text-[#52525b]">
-                      {idx + 1}
-                    </span>
-                    <span className="min-w-0 break-all whitespace-pre-wrap">{line}</span>
-                  </div>
+                  <ConsoleLogRow key={`${idx}-${line}`} line={line} index={idx} />
                 ))}
 
                 {overrideEntries.length > 0 && (
