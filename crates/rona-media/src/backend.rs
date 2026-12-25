@@ -26,7 +26,7 @@ pub struct BackendInfo {
 
 /// Kontrak tunggal lintas-platform untuk probing, decoding, encoding, audio PCM, dan proxy media.
 ///
-/// Seluruh kode inti Rona (`rona-media`, `rona-reel`, `rona-app`) hanya berinteraksi melalui trait ini
+/// Seluruh kode inti Rona (`rona-media`, `rona-studio`, `evetry-studio`) hanya berinteraksi melalui trait ini
 /// sehingga implementasi backend dapat diganti secara bebas antar platform (desktop, Android, Web).
 pub trait MediaBackend: Send + Sync {
     /// Identitas dan kapabilitas backend.

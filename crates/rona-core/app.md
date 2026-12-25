@@ -41,7 +41,7 @@ await window.rona.invoke("printer.print", { html: "<h1>Struk</h1>" });
 ```
 
 Setiap host native mengarahkan `window.rona.invoke` ke transport masing-masing dan memvalidasi izin menggunakan `validate_app_request` dari `rona-core`:
-- **Desktop (`rona-app`)**: `wry` (`window.ipc.postMessage` + custom protocol `resolve_app_asset`).
+- **Desktop (`apps/evetry-studio`)**: Tauri v2 (`invoke` + custom asset protocol).
 - **Android (Jetpack Compose)**: `AndroidView` + `WebView` (`WebViewClient.shouldInterceptRequest` + `WebMessageListener` / `RonaAndroidBridge`).
 - **iOS / macOS Native**: `WKWebView` (`window.webkit.messageHandlers.rona`).
 - **Web / WASM**: sandboxed `iframe` (`window.parent.postMessage`).

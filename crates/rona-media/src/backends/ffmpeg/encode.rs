@@ -483,7 +483,11 @@ impl FfmpegVideoEncodeSink {
 
     fn drain_video_packets(&mut self) -> Result<(), MediaError> {
         let mut packet = Packet::empty();
-        let ost_tb = self.octx.stream(self.video_stream_index).unwrap().time_base();
+        let ost_tb = self
+            .octx
+            .stream(self.video_stream_index)
+            .ok_or_else(|| MediaError::EncodeFailed("Stream video output tidak ditemukan".to_string()))?
+            .time_base();
         while self.video_encoder.receive_packet(&mut packet).is_ok() {
             packet.set_stream(self.video_stream_index);
             packet.rescale_ts(self.video_time_base, ost_tb);
@@ -500,7 +504,11 @@ impl FfmpegVideoEncodeSink {
         };
         let mut packet = Packet::empty();
         let enc_tb = audio.encoder.time_base();
-        let ost_tb = self.octx.stream(audio.stream_index).unwrap().time_base();
+        let ost_tb = self
+            .octx
+            .stream(audio.stream_index)
+            .ok_or_else(|| MediaError::EncodeFailed("Stream audio output tidak ditemukan".to_string()))?
+            .time_base();
         while audio.encoder.receive_packet(&mut packet).is_ok() {
             packet.set_stream(audio.stream_index);
             packet.rescale_ts(enc_tb, ost_tb);
@@ -563,7 +571,11 @@ impl FfmpegVideoEncodeSink {
             {
                 let mut packet = Packet::empty();
                 let enc_tb = audio.encoder.time_base();
-                let ost_tb = self.octx.stream(audio.stream_index).unwrap().time_base();
+                let ost_tb = self
+                    .octx
+                    .stream(audio.stream_index)
+                    .ok_or_else(|| MediaError::EncodeFailed("Stream audio output tidak ditemukan".to_string()))?
+                    .time_base();
                 while audio.encoder.receive_packet(&mut packet).is_ok() {
                     packet.set_stream(audio.stream_index);
                     packet.rescale_ts(enc_tb, ost_tb);
@@ -658,7 +670,7 @@ impl VideoEncodeSink for FfmpegVideoEncodeSink {
             let mut converted = VideoFrame::empty();
             self.scaler
                 .as_mut()
-                .unwrap()
+                .ok_or_else(|| MediaError::EncodeFailed("Scaler encode belum diinisialisasi".to_string()))?
                 .run(&src_frame, &mut converted)
                 .map_err(|e| MediaError::EncodeFailed(format!("Gagal konversi format piksel: {e}")))?;
             converted.set_pts(Some(frame_index as i64));

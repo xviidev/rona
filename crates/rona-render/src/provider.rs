@@ -18,7 +18,7 @@ pub enum TransitionSource {
     Plan(Box<RenderPlan>),
 }
 
-/// Video and transition frame provider trait implemented by `rona-reel` / `rona-app` / `rona-media`.
+/// Video and transition frame provider trait implemented by `rona-studio` / `rona-media` / `evetry-studio`.
 pub trait FrameProvider {
     /// Returns a shared RGBA8 frame (`width * height * 4` bytes) for `asset_id` at `media_time`.
     fn sample_video_frame(

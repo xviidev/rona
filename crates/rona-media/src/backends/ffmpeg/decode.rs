@@ -300,15 +300,15 @@ impl VideoDecodeStream for FfmpegDecodeStream {
         self.out_frame_idx += 1;
 
         // Jika pending frame sudah jauh di depan target_pts, ulangi last_frame agar pacing FPS tepat
-        if let Some(ref pending) = self.pending_frame {
+        if let Some(pending) = self.pending_frame.take() {
             if pending.pts_secs > target_pts + frame_step * 0.5 {
                 if let Some(ref prev) = self.last_frame {
+                    self.pending_frame = Some(pending);
                     return Some(prev.clone());
                 }
             }
-            let frame = self.pending_frame.take().unwrap();
-            self.last_frame = Some(frame.clone());
-            return Some(frame);
+            self.last_frame = Some(pending.clone());
+            return Some(pending);
         }
 
         // Majukan dekoder sampai mencapai >= target_pts (atau EOF)

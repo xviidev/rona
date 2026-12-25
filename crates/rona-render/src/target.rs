@@ -15,7 +15,7 @@ pub enum RenderTarget<'a> {
     RgbaCpu,
     /// Asynchronous double-buffered NV12 readback ring slot (`0` or `1`).
     Nv12AsyncRing { slot: usize, bt709: bool },
-    /// Static SVG string output (for `rona-forma` vector export).
+    /// Static SVG string output (for vector export).
     #[cfg(feature = "svg")]
     Svg,
 }

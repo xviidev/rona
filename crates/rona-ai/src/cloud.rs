@@ -39,6 +39,39 @@ fn validate_curl_http_url(url: &str) -> Result<(), AiError> {
     Ok(())
 }
 
+/// Menyamarkan nilai parameter query sensitif (`key`, `api_key`, `token`, `secret`, `auth`)
+/// agar tidak pernah bocor ke pesan error atau log aplikasi.
+fn redact_url_for_log(url: &str) -> String {
+    let Some((base, query_and_frag)) = url.split_once('?') else {
+        return url.to_string();
+    };
+    let (query, frag) = match query_and_frag.split_once('#') {
+        Some((q, f)) => (q, Some(f)),
+        None => (query_and_frag, None),
+    };
+    let redacted_pairs: Vec<String> = query
+        .split('&')
+        .map(|pair| {
+            if let Some((k, _v)) = pair.split_once('=') {
+                let lk = k.trim().to_ascii_lowercase();
+                if matches!(
+                    lk.as_str(),
+                    "key" | "api_key" | "apikey" | "token" | "access_token" | "secret" | "auth"
+                ) {
+                    return format!("{k}=[REDACTED]");
+                }
+            }
+            pair.to_string()
+        })
+        .collect();
+    let mut out = format!("{base}?{}", redacted_pairs.join("&"));
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
 /// Menyimpan header HTTP (termasuk `Authorization: Bearer ...`) ke berkas sementara acak (`curl -H @file`)
 /// dan menghapusnya otomatis saat keluar dari scope agar API key tidak pernah bocor di `argv` proses OS.
 struct TempHeaderFile(PathBuf);
@@ -60,7 +93,20 @@ impl TempHeaderFile {
             return Ok(None);
         }
         let path = std::env::temp_dir().join(format!("rona_hdr_{}.tmp", uuid::Uuid::new_v4()));
-        std::fs::write(&path, lines.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)?;
+            file.write_all(lines.as_bytes())?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&path, lines.as_bytes())?;
+        }
         Ok(Some(Self(path)))
     }
 
@@ -81,7 +127,11 @@ fn build_curl_cmd() -> Command {
     cmd.arg("--proto")
         .arg("=http,https")
         .arg("--proto-redir")
-        .arg("=http,https");
+        .arg("=http,https")
+        .arg("--connect-timeout")
+        .arg("15")
+        .arg("--max-redirs")
+        .arg("5");
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -137,8 +187,9 @@ fn curl_json_request(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    let safe_url = redact_url_for_log(url);
     let mut child = cmd.spawn().map_err(|e| {
-        AiError::ProviderUnavailable(format!("Gagal menjalankan curl untuk {url}: {e}"))
+        AiError::ProviderUnavailable(format!("Gagal menjalankan curl untuk {safe_url}: {e}"))
     })?;
 
     if let Some(body) = body_json {
@@ -152,7 +203,7 @@ fn curl_json_request(
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(AiError::ExecutionFailed(format!(
-            "HTTP request ke {url} gagal: {}",
+            "HTTP request ke {safe_url} gagal: {}",
             stderr.trim()
         )));
     }
@@ -197,13 +248,14 @@ fn curl_upload_binary(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    let safe_url = redact_url_for_log(url);
     let output = cmd.output().map_err(|e| {
-        AiError::ProviderUnavailable(format!("Gagal menjalankan curl upload ke {url}: {e}"))
+        AiError::ProviderUnavailable(format!("Gagal menjalankan curl upload ke {safe_url}: {e}"))
     })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(AiError::ExecutionFailed(format!(
-            "Upload binary ke {url} gagal: {}",
+            "Upload binary ke {safe_url} gagal: {}",
             stderr.trim()
         )));
     }
@@ -225,13 +277,14 @@ fn curl_download_bytes(url: &str, timeout_secs: u32) -> Result<Vec<u8>, AiError>
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    let safe_url = redact_url_for_log(url);
     let output = cmd.output().map_err(|e| {
-        AiError::ProviderUnavailable(format!("Gagal mengunduh media dari {url}: {e}"))
+        AiError::ProviderUnavailable(format!("Gagal mengunduh media dari {safe_url}: {e}"))
     })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(AiError::ExecutionFailed(format!(
-            "Download dari {url} gagal: {}",
+            "Download dari {safe_url} gagal: {}",
             stderr.trim()
         )));
     }
@@ -239,6 +292,7 @@ fn curl_download_bytes(url: &str, timeout_secs: u32) -> Result<Vec<u8>, AiError>
 }
 
 fn parse_curl_http_json(raw_stdout: &[u8], url: &str) -> Result<Value, AiError> {
+    let safe_url = redact_url_for_log(url);
     let text = String::from_utf8_lossy(raw_stdout);
     let (body_part, code_part) = match text.rfind('\n') {
         Some(idx) => (&text[..idx], text[idx + 1..].trim()),
@@ -248,12 +302,12 @@ fn parse_curl_http_json(raw_stdout: &[u8], url: &str) -> Result<Value, AiError> 
     if !(200..300).contains(&status_code) {
         let snippet: String = body_part.trim().chars().take(360).collect();
         return Err(AiError::ExecutionFailed(format!(
-            "HTTP {status_code} dari {url}: {snippet}"
+            "HTTP {status_code} dari {safe_url}: {snippet}"
         )));
     }
     serde_json::from_str::<Value>(body_part).map_err(|e| {
         let snippet: String = body_part.trim().chars().take(240).collect();
-        AiError::ExecutionFailed(format!("Respon JSON tidak valid dari {url}: {e} ({snippet})"))
+        AiError::ExecutionFailed(format!("Respon JSON tidak valid dari {safe_url}: {e} ({snippet})"))
     })
 }
 
@@ -1688,9 +1742,10 @@ fn execute_single_http_request(
         .arg(&url)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let safe_url = redact_url_for_log(&url);
     let output = if let Some(bytes) = stdin_bytes {
         let mut child = cmd.spawn().map_err(|e| {
-            AiError::ProviderUnavailable(format!("Gagal menjalankan curl ke {url}: {e}"))
+            AiError::ProviderUnavailable(format!("Gagal menjalankan curl ke {safe_url}: {e}"))
         })?;
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(&bytes)?;
@@ -1698,14 +1753,14 @@ fn execute_single_http_request(
         child.wait_with_output()?
     } else {
         cmd.output().map_err(|e| {
-            AiError::ProviderUnavailable(format!("Gagal menjalankan curl ke {url}: {e}"))
+            AiError::ProviderUnavailable(format!("Gagal menjalankan curl ke {safe_url}: {e}"))
         })?
     };
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(AiError::ExecutionFailed(format!(
-            "HTTP request ke {url} gagal: {}",
+            "HTTP request ke {safe_url} gagal: {}",
             stderr.trim()
         )));
     }
@@ -2876,5 +2931,14 @@ mod tests {
             assert!(hf.arg_value().starts_with('@'));
         }
         assert!(!saved_path.exists(), "TempHeaderFile must remove file on Drop");
+
+        assert_eq!(
+            redact_url_for_log("https://api.example.com/v1/gen?model=fast&api_key=sk-12345&token=abc#frag"),
+            "https://api.example.com/v1/gen?model=fast&api_key=[REDACTED]&token=[REDACTED]#frag"
+        );
+        assert_eq!(
+            redact_url_for_log("https://api.example.com/v1/models"),
+            "https://api.example.com/v1/models"
+        );
     }
 }

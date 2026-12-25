@@ -56,7 +56,7 @@ impl<'a> GpuAccumState<'a> {
     }
 }
 
-/// Downsample dimensions for `CanvasBackground::BlurredSource` shared between preview and export.
+/// Downsample dimensions for blurred canvas background shared between preview and export.
 pub fn blurred_bg_dims(w: u32, h: u32) -> (u32, u32) {
     if w <= 360 && h <= 360 {
         return (w.max(1), h.max(1));
