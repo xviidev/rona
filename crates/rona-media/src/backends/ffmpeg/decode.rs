@@ -137,7 +137,6 @@ impl FfmpegDecodeStream {
         dec_ctx.set_threading(ffmpeg::threading::Config {
             kind: ffmpeg::threading::Type::Frame,
             count: decode_threads,
-            ..Default::default()
         });
 
         let decoder = dec_ctx

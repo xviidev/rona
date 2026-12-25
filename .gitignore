@@ -3,6 +3,8 @@
 *.pdb
 *.patch
 .vscode/
+.cargo/
+
 .idea/
 *.slint.log
 .rona_cache/

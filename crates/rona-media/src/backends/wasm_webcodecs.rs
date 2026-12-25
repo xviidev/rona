@@ -146,14 +146,17 @@ impl MediaBackend for WebCodecsBackend {
     }
 }
 
+/// Log frame tertulis in-memory: `(frame_index, timestamp_secs, byte_len, pixel_format)`.
+pub type WrittenFrameLog = Arc<Mutex<Vec<(u32, f64, usize, VideoPixelFormat)>>>;
+
 /// Sink in-memory untuk pengujian dan jalur ekspor browser yang menampung frame mentah sebelum dimux.
 pub struct InMemoryEncodeSink {
-    pub frames_written: Arc<Mutex<Vec<(u32, f64, usize, VideoPixelFormat)>>>,
+    pub frames_written: WrittenFrameLog,
     pub prefers_nv12: bool,
 }
 
 impl InMemoryEncodeSink {
-    pub fn new(prefers_nv12: bool) -> (Self, Arc<Mutex<Vec<(u32, f64, usize, VideoPixelFormat)>>>) {
+    pub fn new(prefers_nv12: bool) -> (Self, WrittenFrameLog) {
         let log = Arc::new(Mutex::new(Vec::new()));
         (
             Self {

@@ -200,13 +200,15 @@ fn evict_oldest_buckets<V>(cache: &mut HashMap<(Uuid, i64), V>, max_entries: usi
     }
 }
 
+type FrameCacheMap = HashMap<(Uuid, i64, u32, u32), Arc<Vec<u8>>>;
+
 /// Penyedia aset gambar, audio, dan video untuk `ViewportSession`.
 #[derive(Default)]
 pub struct StudioMediaStore {
     pub assets: HashMap<Uuid, ImportedMedia>,
     pub asset_paths: HashMap<Uuid, PathBuf>,
     pub audio_buffers: HashMap<Uuid, Arc<AudioSampleBuffer>>,
-    frame_cache: Arc<Mutex<HashMap<(Uuid, i64, u32, u32), Arc<Vec<u8>>>>>,
+    frame_cache: Arc<Mutex<FrameCacheMap>>,
     native_rgba_cache: Arc<Mutex<HashMap<(Uuid, i64), NativeRgbaEntry>>>,
     native_nv12_cache: Arc<Mutex<HashMap<(Uuid, i64), NativeNv12Entry>>>,
     stream_pool: Arc<Mutex<rona_media::VideoStreamPool>>,

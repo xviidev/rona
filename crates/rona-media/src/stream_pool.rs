@@ -180,6 +180,7 @@ pub struct VideoStreamPool {
     streams: HashMap<StreamKey, BackgroundStreamSlot>,
     export_streams: HashMap<StreamKey, SyncExportSlot>,
     scrub_queue: Arc<(Mutex<VecDeque<ScrubReq>>, Condvar)>,
+    #[allow(clippy::type_complexity)]
     in_flight: Arc<Mutex<Vec<(Uuid, i64, u32, u32, bool)>>>,
     workers_started: bool,
 }
@@ -317,6 +318,7 @@ impl VideoStreamPool {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn sync_playback_stream(
         &mut self,
         asset_id: Uuid,
@@ -340,7 +342,7 @@ impl VideoStreamPool {
                 let in_window = if slot.paused.load(Ordering::Relaxed) {
                     diff.abs() <= 45
                 } else {
-                    diff >= -60 && diff <= 120
+                    (-60..=120).contains(&diff)
                 };
                 if in_window {
                     slot.paused.store(false, Ordering::Relaxed);
@@ -451,6 +453,7 @@ impl VideoStreamPool {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn enqueue_scrub(
         &mut self,
         asset_id: Uuid,
@@ -466,7 +469,7 @@ impl VideoStreamPool {
         let already = self
             .in_flight
             .lock()
-            .map(|fl| fl.iter().any(|k| *k == key))
+            .map(|fl| fl.contains(&key))
             .unwrap_or(false);
         if already {
             return;

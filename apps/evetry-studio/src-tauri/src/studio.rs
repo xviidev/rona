@@ -742,7 +742,7 @@ impl StudioController {
                     },
                 )
                 .with_frame(Frame::rect(x, y, w, h))
-                .with_timing(playhead, Some(5.0_f64.min(scene_dur.max(5.0))))
+                .with_timing(playhead, Some(5.0))
             }
             AssetKind::Video => {
                 let raw_w = info.width.unwrap_or(1280).max(1) as f32;
@@ -1009,7 +1009,7 @@ fn collect_audio_clips(
                     start_sec: abs_start,
                     duration_sec: dur,
                     in_point_sec: in_point,
-                    speed: (speed as f64).max(0.01),
+                    speed: speed.max(0.01),
                     reversed,
                     volume: vol,
                     pan: node.audio.pan.clamp(-1.0, 1.0),

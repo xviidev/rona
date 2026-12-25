@@ -63,6 +63,12 @@ impl MultiEditorState {
     }
 }
 
+impl Default for MultiEditorState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct AppState(pub Mutex<MultiEditorState>);
 
 /// Runtime presenter native `wgpu::Surface` di belakang WebView transparan (nol readback & nol IPC frame).

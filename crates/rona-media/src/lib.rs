@@ -37,7 +37,7 @@ mod backend_contract_tests {
 
     struct MockWebCodecsBridge {
         queue: MemoryVideoFrameQueue,
-        sink_log: Arc<std::sync::Mutex<Vec<(u32, f64, usize, VideoPixelFormat)>>>,
+        sink_log: crate::backends::wasm_webcodecs::WrittenFrameLog,
     }
 
     impl WebCodecsBridge for MockWebCodecsBridge {
