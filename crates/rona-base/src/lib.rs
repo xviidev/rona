@@ -75,6 +75,11 @@ mod tests {
             assert!(tpl.id.starts_with("base:blank_"), "unexpected template id: {}", tpl.id);
             let scene = tpl.scene.as_ref().expect("blank template must have scene");
             assert!(scene.root.children.is_empty(), "base template {} must be blank", tpl.id);
+            // Frame root harus sama dengan ukuran scene (sumber kebenaran ukuran kotak = Node.frame).
+            let (w, h) = (scene.width as f32, scene.height as f32);
+            let fw = scene.root.frame.width.as_px();
+            let fh = scene.root.frame.height.as_px();
+            assert_eq!((fw, fh), (Some(w), Some(h)), "root frame template {} tidak sesuai ukuran scene", tpl.id);
         }
     }
 

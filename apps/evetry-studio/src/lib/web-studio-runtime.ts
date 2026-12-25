@@ -19,6 +19,11 @@ import {
   exportWebWavWithMediabunny,
   probeWebMediaWithMediabunny,
 } from "./web-media-backend";
+import {
+  registerWebAudioAssetFile,
+  unregisterWebAudioAssetFile,
+  webAudioPreview,
+} from "./web-audio-preview";
 
 /**
  * Kontrak pluggable untuk mesin WASM + WebGPU (`crates/rona-wasm`) di Tahap 2.
@@ -395,6 +400,7 @@ function emitExportProgress(p: ExportProgress): void {
 export const webStudioRuntime = {
   async setActiveEditor(mode: "forma" | "reel"): Promise<StudioState> {
     activeMode = mode;
+    webAudioPreview.stop();
     if (registeredWasmEngine) return registeredWasmEngine.invoke("set_active_editor", { mode });
     return cloneState(bucket().state);
   },
@@ -431,11 +437,16 @@ export const webStudioRuntime = {
       st.clock.time = Math.max(0, Math.min(st.scene.duration, input.time));
       st.needs_render = true;
     } else if (input.type === "set_playing") {
+      if (input.playing) webAudioPreview.unlockFromUserGesture();
       st.clock.is_playing = input.playing;
     } else if (input.type === "tick" && st.clock.is_playing) {
       st.clock.time = (st.clock.time + input.dt_secs) % Math.max(0.5, st.scene.duration);
       st.needs_render = true;
     }
+    webAudioPreview.sync(st, {
+      explicitSeek: input.type === "seek",
+      isTick: input.type === "tick",
+    });
     return { events: [], state: cloneState(st) };
   },
 
@@ -542,6 +553,7 @@ export const webStudioRuntime = {
     } else {
       updateEffectParamRecursive(st.layers, nodeId, patch);
     }
+    webAudioPreview.sync(st);
     return cloneState(st);
   },
 
@@ -572,6 +584,7 @@ export const webStudioRuntime = {
     const st = bucket().state;
     st.layers = removeFromTree(st.layers, new Set([nodeId]));
     st.selected = st.selected.filter((id) => id !== nodeId);
+    webAudioPreview.sync(st);
     return cloneState(st);
   },
 
@@ -582,6 +595,7 @@ export const webStudioRuntime = {
       pushUndo();
       st.layers = removeFromTree(st.layers, new Set(st.selected));
       st.selected = [];
+      webAudioPreview.sync(st);
     }
     return cloneState(st);
   },
@@ -650,6 +664,9 @@ export const webStudioRuntime = {
         waveform_peaks: [] as number[],
       }));
       const assetId = newId();
+      if (kind === "audio" || kind === "video") {
+        registerWebAudioAssetFile(assetId, f);
+      }
       const item: MediaItem = {
         id: assetId,
         name: f.name,
@@ -853,6 +870,7 @@ export const webStudioRuntime = {
     if (registeredWasmEngine) {
       return registeredWasmEngine.invoke("remove_media_asset", { assetId });
     }
+    unregisterWebAudioAssetFile(assetId);
     const st = bucket().state;
     st.media = st.media.filter((m) => m.id !== assetId);
     st.media_count = st.media.length;

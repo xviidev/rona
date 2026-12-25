@@ -20,6 +20,7 @@ import {
   getFirstEncodableVideoCodec,
 } from "mediabunny";
 import { downloadBrowserBlob } from "./platform";
+import { renderMixedWebExportAudio } from "./web-audio-preview";
 import type {
   ExportProgress,
   ImageExportOptions,
@@ -378,10 +379,7 @@ export async function exportWebVideoWithMediabunny(
   videoSource.close();
 
   if (audioSource && typeof OfflineAudioContext !== "undefined") {
-    const sampleRate = 48000;
-    const frameCount = Math.max(1, Math.ceil(duration * sampleRate));
-    const offline = new OfflineAudioContext(2, frameCount, sampleRate);
-    const rendered = await offline.startRendering();
+    const rendered = await renderMixedWebExportAudio(state, duration);
     await audioSource.add(rendered);
     audioSource.close();
   }
@@ -426,9 +424,7 @@ export async function exportWebWavWithMediabunny(
   filename = "mixdown.wav"
 ): Promise<string> {
   const duration = Math.max(0.1, state.scene.duration || 5);
-  const sampleRate = 48000;
-  const offline = new OfflineAudioContext(2, Math.ceil(duration * sampleRate), sampleRate);
-  const rendered = await offline.startRendering();
+  const rendered = await renderMixedWebExportAudio(state, duration);
 
   const format = new WavOutputFormat();
   const target = new BufferTarget();

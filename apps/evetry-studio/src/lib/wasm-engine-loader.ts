@@ -31,6 +31,12 @@ import type {
   ViewportInput,
 } from "./rona-types";
 import { exportWebImage, probeWebMediaWithMediabunny } from "./web-media-backend";
+import {
+  registerWebAudioAssetFile,
+  renderMixedWebExportAudio,
+  unregisterWebAudioAssetFile,
+  webAudioPreview,
+} from "./web-audio-preview";
 import { getPreferredWebEditorMode, registerWasmStudioEngine, type WasmStudioEngineAdapter } from "./web-studio-runtime";
 import { collectOfflineBuiltinPackages } from "../packages/loader";
 
@@ -89,7 +95,6 @@ let activeEngine: RawRonaWasmEngine | null = null;
 let activeCanvas: HTMLCanvasElement | null = null;
 let layoutRect = { x: 0, y: 0, width: 960, height: 600, dpr: 1, visible: true };
 const webVideoSinks = new Map<string, WebVideoSinkEntry>();
-const webAudioFiles = new Map<string, File>();
 
 function inferMediaKind(file: File): "video" | "audio" | "image" {
   if (file.type.startsWith("video/")) return "video";
@@ -127,23 +132,6 @@ function collectVisibleVideoLayers(layers: LayerSummary[], out: LayerSummary[]):
   }
 }
 
-function collectAudibleLayers(layers: LayerSummary[], out: LayerSummary[]): void {
-  for (const l of layers) {
-    if (!l.visible) continue;
-    if (
-      (l.kind === "audio" || l.kind === "video") &&
-      l.asset_id &&
-      !l.audio_muted &&
-      (l.audio_volume ?? 1) > 0.001
-    ) {
-      out.push(l);
-    }
-    if (l.children?.length) {
-      collectAudibleLayers(l.children, out);
-    }
-  }
-}
-
 /**
  * Decodes and mixes all active timeline audio + video audio tracks into a stereo 48kHz
  * `AudioBuffer` honoring clip `start`, `duration`, `in_point`, speed, loop, volume, pan, and fades.
@@ -152,91 +140,7 @@ async function renderMixedExportAudio(
   state: StudioState,
   duration: number
 ): Promise<AudioBuffer> {
-  const sampleRate = 48000;
-  const totalFrames = Math.max(1, Math.ceil(duration * sampleRate));
-  const offline = new OfflineAudioContext(2, totalFrames, sampleRate);
-
-  const audibleLayers: LayerSummary[] = [];
-  collectAudibleLayers(state.layers, audibleLayers);
-  if (audibleLayers.length === 0) {
-    return offline.startRendering();
-  }
-
-  const decodedCache = new Map<string, AudioBuffer | null>();
-  for (const layer of audibleLayers) {
-    const assetId = layer.asset_id;
-    if (!assetId || decodedCache.has(assetId)) continue;
-    const file = webAudioFiles.get(assetId) ?? webVideoSinks.get(assetId)?.file ?? null;
-    if (!file) {
-      decodedCache.set(assetId, null);
-      continue;
-    }
-    try {
-      const arrayBuf = await file.arrayBuffer();
-      const audioBuf = await offline.decodeAudioData(arrayBuf.slice(0));
-      decodedCache.set(assetId, audioBuf);
-    } catch {
-      // Video clip without an audio stream or unsupported audio codec — skip cleanly.
-      decodedCache.set(assetId, null);
-    }
-  }
-
-  for (const layer of audibleLayers) {
-    const assetId = layer.asset_id;
-    if (!assetId) continue;
-    const audioBuf = decodedCache.get(assetId);
-    if (!audioBuf || audioBuf.duration <= 0.001) continue;
-
-    const startSec = Math.max(0, layer.start ?? 0);
-    if (startSec >= duration) continue;
-    const rawDur = layer.duration ?? audioBuf.duration;
-    const clipDur = Math.max(0.01, Math.min(duration - startSec, rawDur));
-    const endSec = startSec + clipDur;
-    const inPoint = Math.max(0, Math.min(audioBuf.duration - 0.005, layer.in_point ?? 0));
-    const speed = Math.max(0.1, Math.min(8, layer.media_speed ?? layer.video_speed ?? 1));
-    const vol = Math.max(0, Math.min(2, layer.audio_volume ?? 1));
-    const pan = Math.max(-1, Math.min(1, layer.audio_pan ?? 0));
-    const fadeIn = Math.max(0, Math.min(clipDur * 0.5, layer.audio_fade_in ?? 0));
-    const fadeOut = Math.max(0, Math.min(clipDur * 0.5, layer.audio_fade_out ?? 0));
-
-    const src = offline.createBufferSource();
-    src.buffer = audioBuf;
-    src.playbackRate.value = speed;
-    src.loop = Boolean(layer.video_loop);
-
-    const gain = offline.createGain();
-    if (fadeIn > 0.005) {
-      gain.gain.setValueAtTime(0, startSec);
-      gain.gain.linearRampToValueAtTime(vol, startSec + fadeIn);
-    } else {
-      gain.gain.setValueAtTime(vol, startSec);
-    }
-    if (fadeOut > 0.005) {
-      const fadeOutStart = Math.max(startSec + fadeIn, endSec - fadeOut);
-      gain.gain.setValueAtTime(vol, fadeOutStart);
-      gain.gain.linearRampToValueAtTime(0, endSec);
-    }
-
-    if (Math.abs(pan) > 0.005 && typeof offline.createStereoPanner === "function") {
-      const panner = offline.createStereoPanner();
-      panner.pan.setValueAtTime(pan, startSec);
-      src.connect(gain);
-      gain.connect(panner);
-      panner.connect(offline.destination);
-    } else {
-      src.connect(gain);
-      gain.connect(offline.destination);
-    }
-
-    src.start(startSec, inPoint);
-    try {
-      src.stop(endSec);
-    } catch {
-      // Ignore if clip ends naturally before endSec
-    }
-  }
-
-  return offline.startRendering();
+  return renderMixedWebExportAudio(state, duration);
 }
 
 function resetVideoStream(entry: WebVideoSinkEntry): void {
@@ -555,6 +459,7 @@ async function importBrowserMediaToWasm(
         console.warn("[Evetry Studio] push_image_bitmap failed:", err);
       }
     } else if (kind === "video") {
+      registerWebAudioAssetFile(assetId, f);
       try {
         const input = new Input({ source: new BlobSource(f), formats: ALL_FORMATS });
         const videoTrack = await input.getPrimaryVideoTrack();
@@ -583,7 +488,7 @@ async function importBrowserMediaToWasm(
         console.warn("[Evetry Studio] Mediabunny video sink init failed:", err);
       }
     } else if (kind === "audio") {
-      webAudioFiles.set(assetId, f);
+      registerWebAudioAssetFile(assetId, f);
     }
 
     const item: MediaItem = {
@@ -925,7 +830,16 @@ export async function mountWebGpuRonaEngine(
             entry.input.dispose();
             webVideoSinks.delete(args.assetId);
           }
-          webAudioFiles.delete(args.assetId);
+          unregisterWebAudioAssetFile(args.assetId);
+        }
+        if (cmd === "set_active_editor" || cmd === "reset_demo_scene") {
+          webAudioPreview.stop();
+        }
+        if (cmd === "send_input" && args?.input) {
+          const inp = args.input as ViewportInput;
+          if (inp.type === "set_playing" && inp.playing) {
+            webAudioPreview.unlockFromUserGesture();
+          }
         }
 
         const resJson = engine.invoke_json(cmd, JSON.stringify(args ?? {}));
@@ -933,9 +847,13 @@ export async function mountWebGpuRonaEngine(
 
         if (cmd === "send_input" && args?.input) {
           const inp = args.input as ViewportInput;
-          if (inp.type === "seek" || inp.type === "tick") {
-            const payload = parsed as unknown as { events: unknown[]; state: StudioState };
-            if (payload?.state) {
+          const payload = parsed as unknown as { events: unknown[]; state: StudioState };
+          if (payload?.state) {
+            webAudioPreview.sync(payload.state, {
+              explicitSeek: inp.type === "seek",
+              isTick: inp.type === "tick",
+            });
+            if (inp.type === "seek" || inp.type === "tick") {
               const uploaded = await syncVideoFramesForState(
                 engine,
                 payload.state,
@@ -946,6 +864,14 @@ export async function mountWebGpuRonaEngine(
               }
             }
           }
+        } else if (
+          parsed &&
+          typeof parsed === "object" &&
+          "clock" in (parsed as Record<string, unknown>) &&
+          "layers" in (parsed as Record<string, unknown>)
+        ) {
+          // Sinkronkan juga perubahan parameter audio live (volume, mute, pan, split, undo/redo)
+          webAudioPreview.sync(parsed as unknown as StudioState);
         }
         return parsed;
       },

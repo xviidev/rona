@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import {
   ArrowDown01Icon,
@@ -19,11 +19,11 @@ import { Button, IconButton, PillToggle, SubtleButton } from "@/components/ui/bu
 import { RonaCheckbox } from "@/components/ui/checkbox";
 import { ColorPickerRow } from "@/components/ui/color-picker";
 import { Input } from "@/components/ui/input";
-import { PanelContent, PanelEmptyState } from "@/components/ui/panel";
+import { PanelContent, PanelEmptyState, PanelHeaderTabs, PanelSearchInput, PanelTab, PanelTabs } from "@/components/ui/panel";
 import { RonaSelect } from "@/components/ui/select";
 import { Tooltip } from "@/components/ui/tooltip";
 import { ronaBridge } from "@/lib/rona-bridge";
-import type { ScriptCatalog, ScriptRunResult, StudioState } from "@/lib/rona-types";
+import type { BrandKit, ScriptCatalog, ScriptRunResult, StudioState } from "@/lib/rona-types";
 
 const CANVAS_PRESETS = [
   { label: "16:9 HD", w: 1920, h: 1080 },
@@ -101,61 +101,273 @@ const SCRIPT_SNIPPETS: Array<{ label: string; desc: string; code: string }> = [
 ];
 
 export function TemplatesPanel({
+  mode,
   state,
   onApplyTemplate,
 }: {
+  mode: "forma" | "reel";
   state: StudioState | null;
   onApplyTemplate: (templateId: string) => void;
 }) {
-  const templates = state?.templates ?? [];
+  const [query, setQuery] = useState("");
+  const [category, setCategory] = useState("all");
+
+  const modeTemplates = useMemo(() => {
+    const all = state?.templates ?? [];
+    return all.filter((tpl) => {
+      const m = (tpl.mode ?? "").trim().toLowerCase();
+      if (!m || m === "both") return true;
+      return m === mode;
+    });
+  }, [state?.templates, mode]);
+
+  const categories = useMemo(() => {
+    const cats = new Set<string>();
+    for (const tpl of modeTemplates) {
+      if (tpl.category) cats.add(tpl.category);
+    }
+    return ["all", ...Array.from(cats)];
+  }, [modeTemplates]);
+
+  useEffect(() => {
+    if (category !== "all" && !categories.includes(category)) {
+      setCategory("all");
+    }
+  }, [categories, category]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return modeTemplates.filter((tpl) => {
+      if (category !== "all" && tpl.category !== category) return false;
+      if (
+        q &&
+        !tpl.name.toLowerCase().includes(q) &&
+        !tpl.category.toLowerCase().includes(q) &&
+        !(tpl.description ?? "").toLowerCase().includes(q) &&
+        !tpl.id.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [modeTemplates, query, category]);
+
   return (
-    <PanelContent innerClassName="space-y-1.5">
-      {templates.length === 0 ? (
-        <PanelEmptyState>No templates available.</PanelEmptyState>
-      ) : (
-        templates.map((tpl) => (
-          <Button
-            key={tpl.id}
-            variant="default"
-            onClick={() => onApplyTemplate(tpl.id)}
-            className="h-auto w-full flex-col items-start gap-0.5 rounded-[6px] border-[#1f1f25] bg-[#151519] p-2.5 text-left font-normal data-[hovered]:border-[#32323b] data-[hovered]:bg-[#1a1a20]"
-          >
-            <span className="text-xs font-medium text-[#f4f4f5]">{tpl.name}</span>
-            <span className="mono text-[10px] text-[#7e7e88]">
-              {tpl.category} · {tpl.width}×{tpl.height} · {tpl.duration}s
-            </span>
-          </Button>
-        ))
-      )}
-    </PanelContent>
+    <div className="flex min-h-0 flex-1 flex-col">
+      <PanelHeaderTabs
+        header={
+          <PanelSearchInput
+            value={query}
+            onChange={setQuery}
+            placeholder="Search templates..."
+          />
+        }
+        tabs={
+          <PanelTabs>
+            {categories.map((cat) => (
+              <PanelTab
+                key={cat}
+                label={cat === "all" ? "All" : cat}
+                active={category === cat}
+                onClick={() => setCategory(cat)}
+              />
+            ))}
+          </PanelTabs>
+        }
+      />
+
+      <PanelContent innerClassName="space-y-2">
+        {filtered.length === 0 ? (
+          <PanelEmptyState>
+            {modeTemplates.length === 0
+              ? `No ${mode === "reel" ? "Reel" : "Forma"} templates available.`
+              : "No templates match the current filter."}
+          </PanelEmptyState>
+        ) : (
+          <div className="grid grid-cols-2 gap-2">
+            {filtered.map((tpl) => {
+              const aspect = tpl.width > 0 && tpl.height > 0 ? tpl.width / tpl.height : 16 / 9;
+              const thumbW = aspect >= 1 ? 56 : Math.max(24, Math.round(44 * aspect));
+              const thumbH = aspect >= 1 ? Math.max(24, Math.round(56 / aspect)) : 44;
+              const modeBadge =
+                tpl.mode === "reel" ? "Reel" : tpl.mode === "forma" ? "Forma" : "Blank";
+
+              return (
+                <button
+                  key={tpl.id}
+                  type="button"
+                  onClick={() => onApplyTemplate(tpl.id)}
+                  title={tpl.description || `${tpl.name} (${tpl.width}×${tpl.height})`}
+                  className="group flex cursor-pointer flex-col overflow-hidden rounded-[7px] border border-[#23232a] bg-[#141418] text-left transition-colors hover:border-[#3a3a46] hover:bg-[#1a1a20]"
+                >
+                  <div className="relative flex h-[64px] w-full items-center justify-center overflow-hidden border-b border-[#1e1e24] bg-[#0e0e12]">
+                    {tpl.thumbnail ? (
+                      <img
+                        src={tpl.thumbnail}
+                        alt={tpl.name}
+                        className="h-full w-full object-cover"
+                      />
+                    ) : (
+                      <div
+                        style={{ width: thumbW, height: thumbH }}
+                        className="flex items-center justify-center rounded-[3px] border border-[#2d2d36] bg-[#18181f] text-[9px] font-medium text-[#71717a] transition-colors group-hover:border-[#52525b] group-hover:text-[#a1a1aa]"
+                      >
+                        {tpl.width}×{tpl.height}
+                      </div>
+                    )}
+                    <span className="pointer-events-none absolute right-1.5 top-1 rounded border border-[#23232a] bg-[#0e0e12]/85 px-1 py-[1px] text-[8.5px] font-medium text-[#a1a1aa]">
+                      {modeBadge}
+                    </span>
+                  </div>
+                  <div className="space-y-0.5 px-2 py-1.5">
+                    <div className="truncate text-[11px] font-medium text-[#e4e4e7] group-hover:text-[#fafafa]">
+                      {tpl.name}
+                    </div>
+                    <div className="mono truncate text-[9.5px] text-[#71717a]">
+                      {tpl.category}
+                      {mode === "reel" ? ` · ${tpl.duration}s` : ""}
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </PanelContent>
+    </div>
   );
 }
 
 export function BrandKitPanel({
   state,
   onApplyBrandColor,
+  onSaveBrandKit,
 }: {
   state: StudioState | null;
   onApplyBrandColor: (hex: string) => void;
+  onSaveBrandKit?: (kit: BrandKit) => void;
 }) {
   const brand = state?.brand_kit;
+  const [brandName, setBrandName] = useState(brand?.brand_name ?? "Brand Kit");
+  const [fontFamily, setFontFamily] = useState(brand?.font_family ?? "Inter");
+  const [colors, setColors] = useState<string[]>(brand?.colors ?? []);
+  const [newColor, setNewColor] = useState("#fafafa");
+  const [editing, setEditing] = useState(false);
+
+  useEffect(() => {
+    if (!brand) return;
+    setBrandName(brand.brand_name);
+    setFontFamily(brand.font_family);
+    setColors(brand.colors);
+  }, [brand]);
+
+  const commitBrand = (next: Partial<BrandKit>) => {
+    const merged: BrandKit = {
+      brand_name: (next.brand_name ?? brandName).trim() || "Brand Kit",
+      font_family: (next.font_family ?? fontFamily).trim() || "Inter",
+      colors: next.colors ?? colors,
+    };
+    setBrandName(merged.brand_name);
+    setFontFamily(merged.font_family);
+    setColors(merged.colors);
+    onSaveBrandKit?.(merged);
+  };
+
+  const handleAddColor = () => {
+    const normalized = newColor.trim().toUpperCase();
+    if (!/^#[0-9A-F]{6}$/.test(normalized)) return;
+    if (colors.some((c) => c.toUpperCase() === normalized)) return;
+    commitBrand({ colors: [...colors, normalized] });
+  };
+
+  const handleRemoveColor = (hex: string) => {
+    commitBrand({ colors: colors.filter((c) => c !== hex) });
+  };
+
   return (
     <PanelContent innerClassName="space-y-3">
-      <div className="text-xs font-medium text-[#f4f4f5]">{brand?.brand_name ?? "Brand Kit"}</div>
-      <div className="grid grid-cols-3 gap-2">
-        {(brand?.colors ?? []).map((hex) => (
-          <Tooltip key={hex} label={`Apply ${hex} to selected layer`}>
-            <Button
-              variant="default"
-              onClick={() => onApplyBrandColor(hex)}
-              className="h-auto w-full flex-col items-center gap-1 rounded-[6px] border-[#1f1f25] bg-[#151519] p-1.5 font-normal data-[hovered]:border-[#32323b] data-[hovered]:bg-[#1a1a20]"
-            >
-              <span className="h-7 w-full rounded-[4px]" style={{ background: hex }} />
-              <span className="mono text-[9px] text-[#7e7e88]">{hex}</span>
-            </Button>
-          </Tooltip>
-        ))}
+      <div className="flex items-center justify-between gap-2">
+        <div className="min-w-0">
+          <div className="truncate text-xs font-medium text-[#f4f4f5]">{brandName}</div>
+          <div className="mono truncate text-[10px] text-[#71717a]">Font · {fontFamily}</div>
+        </div>
+        {onSaveBrandKit && (
+          <SubtleButton onClick={() => setEditing((v) => !v)} className="h-6 px-2 text-[10.5px]">
+            {editing ? "Done" : "Edit"}
+          </SubtleButton>
+        )}
       </div>
+
+      {editing && onSaveBrandKit && (
+        <div className="space-y-2 rounded-[6px] border border-[#1f1f25] bg-[#151519] p-2.5">
+          <div className="space-y-1">
+            <label className="text-[10px] text-[#7e7e88]">Brand Name</label>
+            <Input
+              value={brandName}
+              onChange={(e) => setBrandName(e.target.value)}
+              onBlur={() => commitBrand({ brand_name: brandName })}
+              placeholder="Brand name"
+              className="h-7 text-[11.5px]"
+            />
+          </div>
+          <div className="space-y-1">
+            <label className="text-[10px] text-[#7e7e88]">Primary Font</label>
+            <Input
+              value={fontFamily}
+              onChange={(e) => setFontFamily(e.target.value)}
+              onBlur={() => commitBrand({ font_family: fontFamily })}
+              placeholder="Inter"
+              className="h-7 text-[11.5px]"
+            />
+          </div>
+          <div className="space-y-1.5 pt-1">
+            <ColorPickerRow
+              label="New Color"
+              value={newColor}
+              onChange={setNewColor}
+            />
+            <Button
+              variant="subtle"
+              onClick={handleAddColor}
+              className="h-7 w-full text-[11px]"
+            >
+              Add Swatch
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {colors.length === 0 ? (
+        <PanelEmptyState>No brand colors yet.</PanelEmptyState>
+      ) : (
+        <div className="grid grid-cols-3 gap-2">
+          {colors.map((hex) => (
+            <div key={hex} className="group relative">
+              <Tooltip label={`Apply ${hex} to selected layer`}>
+                <Button
+                  variant="default"
+                  onClick={() => onApplyBrandColor(hex)}
+                  className="h-auto w-full flex-col items-center gap-1 rounded-[6px] border-[#1f1f25] bg-[#151519] p-1.5 font-normal data-[hovered]:border-[#32323b] data-[hovered]:bg-[#1a1a20]"
+                >
+                  <span className="h-7 w-full rounded-[4px]" style={{ background: hex }} />
+                  <span className="mono text-[9px] text-[#7e7e88]">{hex}</span>
+                </Button>
+              </Tooltip>
+              {editing && onSaveBrandKit && (
+                <button
+                  type="button"
+                  title={`Remove ${hex}`}
+                  onClick={() => handleRemoveColor(hex)}
+                  className="absolute -right-1 -top-1 flex h-4 w-4 cursor-pointer items-center justify-center rounded-full border border-[#2a2a33] bg-[#141418] text-[#a1a1aa] hover:border-red-500/60 hover:text-red-300"
+                >
+                  <HugeiconsIcon icon={Cancel01Icon} size={9} strokeWidth={2} />
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
       <p className="text-[10.5px] text-[#71717a]">
         Click a swatch to apply it to the selected layer.
       </p>

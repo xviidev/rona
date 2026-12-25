@@ -1,3 +1,4 @@
+import { useMemo, useState } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import {
   FolderOpenIcon,
@@ -25,6 +26,16 @@ export function LauncherView({
   onApplyTemplate,
 }: LauncherViewProps) {
   const caps = getPlatformCapabilities();
+  const [tplFilter, setTplFilter] = useState<"all" | "forma" | "reel">("all");
+
+  const filteredTemplates = useMemo(() => {
+    if (tplFilter === "all") return templates;
+    return templates.filter((tpl) => {
+      const m = (tpl.mode ?? "").trim().toLowerCase();
+      if (!m || m === "both") return true;
+      return m === tplFilter;
+    });
+  }, [templates, tplFilter]);
 
   return (
     <div className="flex flex-1 flex-col overflow-y-auto bg-[#0e0e11] px-8 py-10">
@@ -83,28 +94,61 @@ export function LauncherView({
 
         {templates.length > 0 && (
           <section className="space-y-3">
-            <h2 className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-[#71717a]">
-              <HugeiconsIcon icon={SparklesIcon} size={13} strokeWidth={1.8} /> Template Cepat
-            </h2>
+            <div className="flex items-center justify-between gap-3">
+              <h2 className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-[#71717a]">
+                <HugeiconsIcon icon={SparklesIcon} size={13} strokeWidth={1.8} /> Quick Templates
+              </h2>
+              <div className="flex items-center gap-1 rounded-[6px] border border-[#23232a] bg-[#141418] p-0.5">
+                {(["all", "forma", "reel"] as const).map((tab) => (
+                  <button
+                    key={tab}
+                    type="button"
+                    onClick={() => setTplFilter(tab)}
+                    className={`cursor-pointer rounded-[4px] px-2 py-0.5 text-[10.5px] font-medium capitalize transition-colors ${
+                      tplFilter === tab
+                        ? "bg-[#272730] text-[#fafafa]"
+                        : "text-[#71717a] hover:text-[#d4d4d8]"
+                    }`}
+                  >
+                    {tab}
+                  </button>
+                ))}
+              </div>
+            </div>
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-5">
-              {templates.map((tpl) => (
-                <button
-                  key={tpl.id}
-                  type="button"
-                  onClick={() =>
-                    onApplyTemplate(
-                      tpl.id,
-                      tpl.category === "Video" || tpl.category === "Motion" ? "reel" : "forma"
-                    )
-                  }
-                  className="cursor-pointer rounded-[8px] border border-[#23232a] bg-[#141418] p-3 text-left transition-colors hover:border-[#fafafa]/40 hover:bg-[#191920]"
-                >
-                  <div className="truncate text-[12px] font-medium text-[#fafafa]">{tpl.name}</div>
-                  <div className="mt-1 text-[10.5px] text-[#71717a]">
-                    {tpl.width}×{tpl.height} · {tpl.category}
-                  </div>
-                </button>
-              ))}
+              {filteredTemplates.map((tpl) => {
+                const targetMode: "forma" | "reel" =
+                  tpl.mode === "reel"
+                    ? "reel"
+                    : tpl.mode === "forma"
+                      ? "forma"
+                      : tplFilter === "reel"
+                        ? "reel"
+                        : "forma";
+                const badge =
+                  tpl.mode === "reel" ? "Reel" : tpl.mode === "forma" ? "Forma" : "Blank";
+
+                return (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    onClick={() => onApplyTemplate(tpl.id, targetMode)}
+                    className="cursor-pointer rounded-[8px] border border-[#23232a] bg-[#141418] p-3 text-left transition-colors hover:border-[#fafafa]/40 hover:bg-[#191920]"
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <div className="truncate text-[12px] font-medium text-[#fafafa]">
+                        {tpl.name}
+                      </div>
+                      <span className="shrink-0 rounded border border-[#23232a] bg-[#0e0e12] px-1 py-[1px] text-[9px] font-medium text-[#a1a1aa]">
+                        {badge}
+                      </span>
+                    </div>
+                    <div className="mt-1 text-[10.5px] text-[#71717a]">
+                      {tpl.width}×{tpl.height} · {tpl.category}
+                    </div>
+                  </button>
+                );
+              })}
             </div>
           </section>
         )}

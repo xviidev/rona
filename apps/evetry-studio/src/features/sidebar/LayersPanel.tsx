@@ -4,6 +4,7 @@ import { HugeiconsIcon } from "@hugeicons/react";
 import {
   ArrowRight01Icon,
   CircleIcon,
+  Delete02Icon,
   Folder01Icon,
   Image01Icon,
   Layers01Icon,
@@ -18,7 +19,7 @@ import {
   ViewIcon,
   ViewOffIcon,
 } from "@hugeicons/core-free-icons";
-import { PanelContent, PanelEmptyState } from "@/components/ui/panel";
+import { PanelContent, PanelEmptyState, PanelSearchInput } from "@/components/ui/panel";
 import type { LayerSummary } from "@/lib/rona-types";
 import {
   REEL_TRACK_AUDIO,
@@ -114,6 +115,8 @@ export interface LayersPanelProps {
     targetRole?: ReelTrackRole,
   ) => void;
   onChangeTrackRole?: (id: string, targetRole: ReelTrackRole) => void;
+  onRenameNode?: (id: string, name: string) => void;
+  onDeleteNode?: (id: string) => void;
 }
 
 const LANE_META: Record<
@@ -228,7 +231,12 @@ export function LayersPanel({
   onToggleLock,
   onMoveNode,
   onChangeTrackRole,
+  onRenameNode,
+  onDeleteNode,
 }: LayersPanelProps) {
+  const [searchQuery, setSearchQuery] = useState("");
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(
     () => new Set(),
   );
@@ -265,16 +273,47 @@ export function LayersPanel({
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const indexMap = useMemo(() => indexLayerTree(layers), [layers]);
 
+  const filteredLayers = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return layers;
+    const filterTree = (nodes: LayerSummary[]): LayerSummary[] => {
+      const out: LayerSummary[] = [];
+      for (const n of nodes) {
+        const matchedChildren = n.children ? filterTree(n.children) : [];
+        const selfMatch =
+          n.name.toLowerCase().includes(q) || n.kind.toLowerCase().includes(q);
+        if (selfMatch || matchedChildren.length > 0) {
+          out.push(
+            matchedChildren.length > 0 ? { ...n, children: matchedChildren } : n,
+          );
+        }
+      }
+      return out;
+    };
+    return filterTree(layers);
+  }, [layers, searchQuery]);
+
+  const commitRename = useCallback(
+    (id: string, originalName: string) => {
+      const next = renameDraft.trim();
+      setRenamingId(null);
+      if (next && next !== originalName) {
+        onRenameNode?.(id, next);
+      }
+    },
+    [renameDraft, onRenameNode],
+  );
+
   const isReel = mode === "reel";
   const reelSections = useMemo(() => {
     if (!isReel) return null;
-    const partitioned = partitionReelLayers(layers);
+    const partitioned = partitionReelLayers(filteredLayers);
     return [
       { role: REEL_TRACK_OVERLAY as ReelTrackRole, items: partitioned.overlay },
       { role: REEL_TRACK_VIDEO as ReelTrackRole, items: partitioned.video },
       { role: REEL_TRACK_AUDIO as ReelTrackRole, items: partitioned.audio },
     ];
-  }, [isReel, layers]);
+  }, [isReel, filteredLayers]);
 
   const toggleCollapse = useCallback((id: string) => {
     setCollapsedIds((prev) => {
@@ -907,9 +946,39 @@ export function LayersPanel({
               className={`shrink-0 ${active ? "text-zinc-100" : "text-zinc-500"}`}
             />
 
-            <span className="min-w-0 flex-1 truncate text-[11.5px] font-medium leading-none">
-              {layer.name}
-            </span>
+            {renamingId === layer.id ? (
+              <input
+                type="text"
+                autoFocus
+                value={renameDraft}
+                onChange={(ev) => setRenameDraft(ev.target.value)}
+                onClick={(ev) => ev.stopPropagation()}
+                onPointerDown={(ev) => ev.stopPropagation()}
+                onBlur={() => commitRename(layer.id, layer.name)}
+                onKeyDown={(ev) => {
+                  ev.stopPropagation();
+                  if (ev.key === "Enter") {
+                    commitRename(layer.id, layer.name);
+                  } else if (ev.key === "Escape") {
+                    setRenamingId(null);
+                  }
+                }}
+                className="min-w-0 flex-1 rounded border border-white/30 bg-[#0e0e12] px-1 py-0.5 text-[11.5px] font-medium leading-none text-zinc-100 outline-none"
+              />
+            ) : (
+              <span
+                onDoubleClick={(ev) => {
+                  if (!onRenameNode) return;
+                  ev.stopPropagation();
+                  setRenamingId(layer.id);
+                  setRenameDraft(layer.name);
+                }}
+                title={onRenameNode ? `${layer.name} (double-click to rename)` : layer.name}
+                className="min-w-0 flex-1 truncate text-[11.5px] font-medium leading-none"
+              >
+                {layer.name}
+              </span>
+            )}
 
             {hasChildren && (
               <span className="shrink-0 rounded bg-white/[0.06] px-1 py-px text-[9px] tabular-nums text-zinc-400">
@@ -930,8 +999,8 @@ export function LayersPanel({
                   type="button"
                   title={
                     isReel && !canAssignTrackRole(layer, trackRole)
-                      ? "Keluarkan dari parent ke Overlay"
-                      : "Keluarkan dari parent ke root"
+                      ? "Unparent to Overlay"
+                      : "Unparent to root"
                   }
                   onClick={() => {
                     if (isReel && onChangeTrackRole) {
@@ -957,7 +1026,7 @@ export function LayersPanel({
               )}
               <button
                 type="button"
-                title="Toggle visibilitas"
+                title="Toggle visibility"
                 onClick={() => onToggleVisible(layer.id, !layer.visible)}
                 className="cursor-pointer rounded p-0.5 text-zinc-400 hover:bg-white/10 hover:text-white"
               >
@@ -970,7 +1039,7 @@ export function LayersPanel({
               </button>
               <button
                 type="button"
-                title="Toggle kunci"
+                title="Toggle lock"
                 onClick={() => onToggleLock(layer.id, !layer.locked)}
                 className="cursor-pointer rounded p-0.5 text-zinc-400 hover:bg-white/10 hover:text-white"
               >
@@ -981,6 +1050,20 @@ export function LayersPanel({
                   className={layer.locked ? "text-amber-400" : ""}
                 />
               </button>
+              {onDeleteNode && (
+                <button
+                  type="button"
+                  title="Delete layer"
+                  onClick={() => onDeleteNode(layer.id)}
+                  className="cursor-pointer rounded p-0.5 text-zinc-500 hover:bg-red-500/15 hover:text-red-300"
+                >
+                  <HugeiconsIcon
+                    icon={Delete02Icon}
+                    size={11}
+                    strokeWidth={1.7}
+                  />
+                </button>
+              )}
             </div>
           </div>
 
@@ -1139,7 +1222,15 @@ export function LayersPanel({
   // Mode Reel: 3 sekat visual berbasis `node.role` (Overlay Z2, Video Utama Z1, Audio Z0)
   if (reelSections) {
     return (
-      <PanelContent innerClassName="space-y-3">
+      <div className="flex min-h-0 flex-1 flex-col">
+        <div className="border-b border-[#1c1c22] px-3 py-2">
+          <PanelSearchInput
+            value={searchQuery}
+            onChange={setSearchQuery}
+            placeholder="Filter layers..."
+          />
+        </div>
+        <PanelContent innerClassName="space-y-3">
         <div ref={panelRootRef} className="space-y-3">
           {reelSections.map(({ role, items }) => {
             const meta = LANE_META[role] ?? LANE_META[REEL_TRACK_OVERLAY];
@@ -1195,37 +1286,51 @@ export function LayersPanel({
         </div>
         {floatingGhost}
       </PanelContent>
+      </div>
     );
   }
 
   // Mode Forma: tree bebas dengan drag-and-drop card-slot reorder & reparent penuh
   return (
-    <PanelContent innerClassName="space-y-1">
-      <div
-        ref={panelRootRef}
-        className={`min-h-[140px] space-y-0.5 rounded-[7px] border p-1 transition-colors ${
-          dragState?.target?.kind === "root"
-            ? "border-white/45 bg-white/[0.04]"
-            : "border-transparent"
-        }`}
-      >
-        {layers.length === 0 ? (
-          <PanelEmptyState>
-            <div className="flex flex-col items-center gap-1.5 py-2">
-              <HugeiconsIcon
-                icon={Layers01Icon}
-                size={16}
-                strokeWidth={1.5}
-                className="text-[#52525b]"
-              />
-              <span>Belum ada layer di scene.</span>
-            </div>
-          </PanelEmptyState>
-        ) : (
-          renderLayerTree(layers, null, 0, REEL_TRACK_OVERLAY)
-        )}
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="border-b border-[#1c1c22] px-3 py-2">
+        <PanelSearchInput
+          value={searchQuery}
+          onChange={setSearchQuery}
+          placeholder="Filter layers..."
+        />
       </div>
-      {floatingGhost}
-    </PanelContent>
+      <PanelContent innerClassName="space-y-1">
+        <div
+          ref={panelRootRef}
+          className={`min-h-[140px] space-y-0.5 rounded-[7px] border p-1 transition-colors ${
+            dragState?.target?.kind === "root"
+              ? "border-white/45 bg-white/[0.04]"
+              : "border-transparent"
+          }`}
+        >
+          {filteredLayers.length === 0 ? (
+            <PanelEmptyState>
+              <div className="flex flex-col items-center gap-1.5 py-2">
+                <HugeiconsIcon
+                  icon={Layers01Icon}
+                  size={16}
+                  strokeWidth={1.5}
+                  className="text-[#52525b]"
+                />
+                <span>
+                  {layers.length === 0
+                    ? "No layers in scene."
+                    : "No layers match the current filter."}
+                </span>
+              </div>
+            </PanelEmptyState>
+          ) : (
+            renderLayerTree(filteredLayers, null, 0, REEL_TRACK_OVERLAY)
+          )}
+        </div>
+        {floatingGhost}
+      </PanelContent>
+    </div>
   );
 }

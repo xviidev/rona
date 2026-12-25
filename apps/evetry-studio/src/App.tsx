@@ -1091,8 +1091,11 @@ export default function App() {
             onChangeTrackRole={(id, targetRole) => void handleChangeTrackRole(id, targetRole)}
             onAddNode={(kind, name) => void handleAddNode(kind, name)}
             onSeek={(t) => void handleInput({ type: "seek", time: t })}
+            onRenameNode={(id, name) =>
+              void runAction("Layer renamed", () => ronaBridge.updateNode(id, { name }))
+            }
             onDeleteNode={(id) =>
-              void runAction("Layer dihapus", () => ronaBridge.removeNodeById(id))
+              void runAction("Layer deleted", () => ronaBridge.removeNodeById(id))
             }
             settings={settings}
             settingsOpen={settingsOpen}

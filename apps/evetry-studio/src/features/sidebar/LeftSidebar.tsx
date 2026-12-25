@@ -65,6 +65,7 @@ export interface LeftSidebarProps {
   onSaveProject?: () => void;
   onOpenRecentProject?: (path: string) => void;
   onSeek?: (time: number) => void;
+  onRenameNode?: (id: string, name: string) => void;
   onDeleteNode?: (id: string) => void;
   settings?: AppSettings;
   onStateSync?: (next: StudioState, statusMessage?: string) => void;
@@ -121,12 +122,14 @@ export function LeftSidebar({
   onRemoveMediaAsset,
   onApplyTemplate,
   onApplyBrandColor,
+  onSaveBrandKit,
   onUpdateScene,
   onResetDemo,
   onOpenProjectDialog,
   onSaveProject,
   onOpenRecentProject,
   onSeek,
+  onRenameNode,
   onDeleteNode,
   settings,
   onStateSync,
@@ -203,6 +206,8 @@ export function LeftSidebar({
               onToggleLock={onToggleLock}
               onMoveNode={onMoveNode}
               onChangeTrackRole={onChangeTrackRole}
+              onRenameNode={onRenameNode}
+              onDeleteNode={onDeleteNode}
             />
           )}
 
@@ -234,11 +239,15 @@ export function LeftSidebar({
           )}
 
           {activeSection === "templates" && (
-            <TemplatesPanel state={state} onApplyTemplate={onApplyTemplate} />
+            <TemplatesPanel mode={mode} state={state} onApplyTemplate={onApplyTemplate} />
           )}
 
           {activeSection === "brand" && (
-            <BrandKitPanel state={state} onApplyBrandColor={onApplyBrandColor} />
+            <BrandKitPanel
+              state={state}
+              onApplyBrandColor={onApplyBrandColor}
+              onSaveBrandKit={onSaveBrandKit}
+            />
           )}
 
           {activeSection === "data" && (

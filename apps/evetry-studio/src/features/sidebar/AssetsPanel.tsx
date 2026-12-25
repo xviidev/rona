@@ -25,9 +25,9 @@ export interface AssetsPanelProps {
 
 const ASSET_TABS = [
   { id: "media", label: "Media" },
-  { id: "shapes", label: "Bentuk" },
-  { id: "elements", label: "Elemen" },
-  { id: "effects", label: "Efek" },
+  { id: "shapes", label: "Shapes" },
+  { id: "elements", label: "Elements" },
+  { id: "effects", label: "Effects" },
 ] as const;
 
 type AssetSubTab = (typeof ASSET_TABS)[number]["id"];
@@ -77,7 +77,13 @@ export function AssetsPanel({
     });
   }, [shapes, shapeQuery, shapeCategory]);
 
-  const elements = state?.elements ?? [];
+  const elements = useMemo(() => {
+    const all = state?.elements ?? [];
+    if (mode === "forma") {
+      return all.filter((el) => el.duration == null || el.duration <= 0);
+    }
+    return all;
+  }, [state?.elements, mode]);
   const elementCategories = useMemo(() => {
     const cats = new Set<string>();
     for (const el of elements) {
@@ -161,7 +167,7 @@ export function AssetsPanel({
               <PanelSearchInput
                 value={shapeQuery}
                 onChange={setShapeQuery}
-                placeholder="Cari bentuk..."
+                placeholder="Search shapes..."
               />
             }
             tabs={
@@ -169,7 +175,7 @@ export function AssetsPanel({
                 {shapeCategories.map((cat) => (
                   <PanelTab
                     key={cat}
-                    label={cat === "all" ? "Semua" : cat}
+                    label={cat === "all" ? "All" : cat}
                     active={shapeCategory === cat}
                     onClick={() => setShapeCategory(cat)}
                   />
@@ -182,8 +188,8 @@ export function AssetsPanel({
             {filteredShapes.length === 0 ? (
               <PanelEmptyState>
                 {shapes.length === 0
-                  ? "Belum ada paket bentuk yang dimuat."
-                  : "Tidak ada bentuk yang cocok dengan filter."}
+                  ? "No shape packages loaded."
+                  : "No shapes match the current filter."}
               </PanelEmptyState>
             ) : (
               filteredShapes.map((shape) => {
@@ -230,7 +236,7 @@ export function AssetsPanel({
                         ev.stopPropagation();
                         onAddNode(shape.id, shape.label);
                       }}
-                      title={`Tambahkan ${shape.label}`}
+                      title={`Add ${shape.label}`}
                       className="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-[4px] border border-[#26262e] bg-[#1a1a20] text-[#d4d4d8] transition-colors hover:border-white/25 hover:bg-[#f4f4f5] hover:text-[#09090b]"
                     >
                       <svg
@@ -260,7 +266,7 @@ export function AssetsPanel({
               <PanelSearchInput
                 value={elementQuery}
                 onChange={setElementQuery}
-                placeholder="Cari elemen..."
+                placeholder="Search elements..."
               />
             }
             tabs={
@@ -268,7 +274,7 @@ export function AssetsPanel({
                 {elementCategories.map((cat) => (
                   <PanelTab
                     key={cat}
-                    label={cat === "all" ? "Semua" : cat}
+                    label={cat === "all" ? "All" : cat}
                     active={elementCategory === cat}
                     onClick={() => setElementCategory(cat)}
                   />
@@ -281,8 +287,8 @@ export function AssetsPanel({
             {filteredElements.length === 0 ? (
               <PanelEmptyState>
                 {elements.length === 0
-                  ? "Belum ada paket elemen yang dimuat."
-                  : "Tidak ada elemen yang cocok dengan filter."}
+                  ? "No element packages loaded."
+                  : "No elements match the current filter."}
               </PanelEmptyState>
             ) : (
               <div className="grid grid-cols-2 gap-2">
@@ -290,6 +296,7 @@ export function AssetsPanel({
                   <PreviewGridCard
                     key={el.id}
                     label={el.label}
+                    badge={el.duration != null && el.duration > 0 ? "Anim" : undefined}
                     onHoverChange={(h) => setHoveredElementId(h ? el.id : null)}
                     onPress={() => onAddNode(el.id, el.label)}
                     preview={
@@ -316,7 +323,7 @@ export function AssetsPanel({
               <PanelSearchInput
                 value={effectQuery}
                 onChange={setEffectQuery}
-                placeholder="Cari efek..."
+                placeholder="Search effects..."
               />
             }
             tabs={
@@ -324,7 +331,7 @@ export function AssetsPanel({
                 {effectCategories.map((cat) => (
                   <PanelTab
                     key={cat}
-                    label={cat === "all" ? "Semua" : cat}
+                    label={cat === "all" ? "All" : cat}
                     active={effectCategory === cat}
                     onClick={() => setEffectCategory(cat)}
                   />
@@ -335,7 +342,7 @@ export function AssetsPanel({
 
           <PanelContent innerClassName="p-3">
             {filteredEffects.length === 0 ? (
-              <PanelEmptyState>Tidak ada efek yang cocok dengan filter.</PanelEmptyState>
+              <PanelEmptyState>No effects match the current filter.</PanelEmptyState>
             ) : (
               <div className="grid grid-cols-2 gap-2">
                 {filteredEffects.map((fx) => (
