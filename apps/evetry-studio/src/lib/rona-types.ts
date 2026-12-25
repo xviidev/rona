@@ -772,6 +772,13 @@ export interface EffectDescriptor {
   params: EffectParamSchema[];
 }
 
+export interface PlaybackTickResult {
+  time: number;
+  is_playing: boolean;
+  duration: number;
+  needs_render: boolean;
+}
+
 export interface StudioState {
   scene: {
     name: string;

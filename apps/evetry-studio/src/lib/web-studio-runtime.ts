@@ -6,6 +6,7 @@ import type {
   ImageExportOptions,
   LayerSummary,
   MediaItem,
+  PlaybackTickResult,
   StudioState,
   VideoExportOptions,
   ViewportBackendInfo,
@@ -448,6 +449,25 @@ export const webStudioRuntime = {
       isTick: input.type === "tick",
     });
     return { events: [], state: cloneState(st) };
+  },
+
+  async tickPlayback(dtSecs: number): Promise<PlaybackTickResult> {
+    if (registeredWasmEngine) {
+      return registeredWasmEngine.invoke<PlaybackTickResult>("tick_playback", { dtSecs });
+    }
+    const st = bucket().state;
+    const dur = Math.max(0.5, st.scene.duration);
+    if (st.clock.is_playing) {
+      st.clock.time = (st.clock.time + dtSecs) % dur;
+      st.needs_render = true;
+    }
+    webAudioPreview.sync(st, { isTick: true });
+    return {
+      time: st.clock.time,
+      is_playing: st.clock.is_playing,
+      duration: dur,
+      needs_render: st.needs_render,
+    };
   },
 
   async renderPackagePreview(

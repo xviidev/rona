@@ -1,7 +1,7 @@
 use super::planner::item_needs_gpu_mask;
 pub(crate) use super::masking::composite_gpu_masked_item;
-pub(crate) use super::text_roi::try_composite_text_roi;
-pub(crate) use super::video_quad::try_composite_gpu_video_quad;
+pub(crate) use super::text_roi::{try_composite_shape_roi, try_composite_text_roi};
+pub(crate) use super::video_quad::{try_composite_gpu_image_quad, try_composite_gpu_video_quad};
 use crate::gpu::GpuEngine;
 use crate::provider::{AssetStore, FrameProvider};
 use crate::text::fonts::FontRegistry;

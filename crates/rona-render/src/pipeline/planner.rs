@@ -87,7 +87,8 @@ pub(crate) fn plain_fullframe_video_params(
     Some((aid, fit, media_time))
 }
 
-/// Fast path NV12: single unmodified full-frame video with plain black/transparent background uploads NV12 directly to GPU.
+/// Fast path NV12: single unmodified full-frame video uploads NV12 directly to GPU.
+/// Allows any `bg_hex` when `fit` is `Cover` or `Fill` (100% canvas coverage).
 pub(crate) fn try_plain_single_video_nv12_bypass<'f>(
     plan: &RenderPlan,
     dw: u32,
@@ -97,7 +98,7 @@ pub(crate) fn try_plain_single_video_nv12_bypass<'f>(
     bg_hex: Option<&str>,
     frames: &mut Option<&mut (dyn FrameProvider + 'f)>,
 ) -> Option<(Arc<Vec<u8>>, bool, bool)> {
-    if !w.is_multiple_of(4) || !h.is_multiple_of(2) || !bg_is_plain_black(plan, bg_hex) {
+    if !w.is_multiple_of(4) || !h.is_multiple_of(2) {
         return None;
     }
     let mut candidate: Option<&RenderItem> = None;
@@ -114,6 +115,9 @@ pub(crate) fn try_plain_single_video_nv12_bypass<'f>(
     }
     let item = candidate?;
     let (aid, fit, media_time) = plain_fullframe_video_params(item, dw, dh, true)?;
+    if !bg_is_plain_black(plan, bg_hex) && !matches!(fit, MediaFit::Cover | MediaFit::Fill) {
+        return None;
+    }
     let fp = frames.as_deref_mut()?;
     let (nv12, bt709, tv_range) = fp.sample_video_frame_nv12_fit(aid, media_time, w, h, fit)?;
     let expected = (w as usize) * (h as usize) * 3 / 2;
@@ -135,10 +139,6 @@ pub(crate) fn try_plain_single_video_bypass<'f>(
     bg_hex: Option<&str>,
     frames: &mut Option<&mut (dyn FrameProvider + 'f)>,
 ) -> Option<Arc<Vec<u8>>> {
-    if !bg_is_plain_black(plan, bg_hex) {
-        return None;
-    }
-
     let mut candidate: Option<&RenderItem> = None;
     for it in &plan.items {
         if it.opacity <= 0.004
@@ -153,6 +153,9 @@ pub(crate) fn try_plain_single_video_bypass<'f>(
     }
     let item = candidate?;
     let (aid, fit, media_time) = plain_fullframe_video_params(item, dw, dh, true)?;
+    if !bg_is_plain_black(plan, bg_hex) && !matches!(fit, MediaFit::Cover | MediaFit::Fill) {
+        return None;
+    }
 
     let fp = frames.as_deref_mut()?;
     let rgba = fp.sample_video_frame_fit(aid, media_time, w, h, fit)?;

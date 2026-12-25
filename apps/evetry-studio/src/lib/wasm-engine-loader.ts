@@ -23,6 +23,7 @@ import type {
   ImageExportOptions,
   LayerSummary,
   MediaItem,
+  PlaybackTickResult,
   StudioState,
   VideoExportOptions,
   VideoQualityPreset,
@@ -96,6 +97,7 @@ const wasmModules = import.meta.glob<RawRonaWasmModule>("../wasm-pkg/rona_wasm.j
 
 let activeEngine: RawRonaWasmEngine | null = null;
 let activeCanvas: HTMLCanvasElement | null = null;
+let lastKnownState: StudioState | null = null;
 let layoutRect = { x: 0, y: 0, width: 960, height: 600, dpr: 1, visible: true };
 const webVideoSinks = new Map<string, WebVideoSinkEntry>();
 
@@ -511,10 +513,13 @@ async function importBrowserMediaToWasm(
       JSON.stringify({ item, addToTimeline })
     );
     latestState = JSON.parse(resJson) as StudioState;
+    lastKnownState = latestState;
   }
 
   if (latestState) return latestState;
-  return JSON.parse(engine.invoke_json("get_state", "{}")) as StudioState;
+  const fallback = JSON.parse(engine.invoke_json("get_state", "{}")) as StudioState;
+  lastKnownState = fallback;
+  return fallback;
 }
 
 /**
@@ -615,22 +620,40 @@ async function exportZeroCpuWebGpuVideo(
     await output.start();
     const startedAt = performance.now();
     const frameDur = 1 / fps;
+    let pendingEncode: Promise<void> | null = null;
 
-    for (let frame = 0; frame < totalFrames; frame++) {
-      const t = frame * frameDur;
-      await syncVideoFramesForState(engine, state, t, frame === 0);
-      engine.render_export_frame(t, outW, outH);
-      await videoSource.add(t, frameDur, { keyFrame: frame % (fps * 2) === 0 });
+    try {
+      for (let frame = 0; frame < totalFrames; frame++) {
+        const t = frame * frameDur;
+        // Aman dioverlap: CanvasSource.add() mengambil snapshot VideoSample dari exportCanvas
+        // secara sinkron sebelum menunggu backpressure encoder, sedangkan syncVideoFramesForState
+        // hanya mengunggah frame ke GpuExternalFrameStore.
+        await syncVideoFramesForState(engine, state, t, frame === 0);
+        if (pendingEncode) {
+          await pendingEncode;
+          pendingEncode = null;
+        }
+        engine.render_export_frame(t, outW, outH);
+        pendingEncode = videoSource.add(t, frameDur, { keyFrame: frame % (fps * 2) === 0 });
 
-      if (frame === 0 || frame === totalFrames - 1 || frame % 3 === 0) {
-        const elapsedSec = Math.max(0.001, (performance.now() - startedAt) / 1000);
-        onProgress?.({
-          current: frame + 1,
-          total: totalFrames,
-          percent: Math.min(96, Math.max(1, Math.round(((frame + 1) / totalFrames) * 96))),
-          fps: (frame + 1) / elapsedSec,
-          stage: "Merender frame...",
-        });
+        if (frame === 0 || frame === totalFrames - 1 || frame % 3 === 0) {
+          const elapsedSec = Math.max(0.001, (performance.now() - startedAt) / 1000);
+          onProgress?.({
+            current: frame + 1,
+            total: totalFrames,
+            percent: Math.min(96, Math.max(1, Math.round(((frame + 1) / totalFrames) * 96))),
+            fps: (frame + 1) / elapsedSec,
+            stage: "Merender frame...",
+          });
+        }
+      }
+      if (pendingEncode) {
+        await pendingEncode;
+        pendingEncode = null;
+      }
+    } finally {
+      if (pendingEncode) {
+        await pendingEncode.catch(() => {});
       }
     }
     videoSource.close();
@@ -808,6 +831,7 @@ export async function mountWebGpuRonaEngine(
     }
     activeEngine = engine;
     activeCanvas = canvas;
+    lastKnownState = null;
     layoutRect = {
       x: 0,
       y: 0,
@@ -848,10 +872,29 @@ export async function mountWebGpuRonaEngine(
         const resJson = engine.invoke_json(cmd, JSON.stringify(args ?? {}));
         const parsed = JSON.parse(resJson) as T;
 
-        if (cmd === "send_input" && args?.input) {
+        if (cmd === "tick_playback") {
+          const tickRes = parsed as unknown as PlaybackTickResult;
+          if (!lastKnownState) {
+            try {
+              lastKnownState = JSON.parse(engine.invoke_json("get_state", "{}")) as StudioState;
+            } catch {
+              lastKnownState = null;
+            }
+          }
+          if (lastKnownState) {
+            lastKnownState.clock.time = tickRes.time;
+            lastKnownState.clock.is_playing = tickRes.is_playing;
+            webAudioPreview.sync(lastKnownState, { isTick: true });
+            const uploaded = await syncVideoFramesForState(engine, lastKnownState, tickRes.time);
+            if (uploaded) {
+              tickRes.needs_render = true;
+            }
+          }
+        } else if (cmd === "send_input" && args?.input) {
           const inp = args.input as ViewportInput;
           const payload = parsed as unknown as { events: unknown[]; state: StudioState };
           if (payload?.state) {
+            lastKnownState = payload.state;
             webAudioPreview.sync(payload.state, {
               explicitSeek: inp.type === "seek",
               isTick: inp.type === "tick",
@@ -873,8 +916,9 @@ export async function mountWebGpuRonaEngine(
           "clock" in (parsed as Record<string, unknown>) &&
           "layers" in (parsed as Record<string, unknown>)
         ) {
+          lastKnownState = parsed as unknown as StudioState;
           // Sinkronkan juga perubahan parameter audio live (volume, mute, pan, split, undo/redo)
-          webAudioPreview.sync(parsed as unknown as StudioState);
+          webAudioPreview.sync(lastKnownState);
         }
         return parsed;
       },

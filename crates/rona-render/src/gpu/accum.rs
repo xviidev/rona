@@ -6,6 +6,17 @@ use crate::registry::GpuEffectOp;
 use rona_core::BlendMode;
 
 impl GpuEngine {
+    /// Mengembalikan `true` jika tekstur `accum` saat ini berstatus opaque (`dst.a == 1.0`).
+    /// Digunakan `GpuGlyphAtlas` karena hardware `ALPHA_BLENDING` hanya akurat 1:1 terhadap
+    /// format straight-alpha ketika target `accum` bersifat opaque.
+    pub(crate) fn is_accum_opaque(&self) -> bool {
+        self.pool
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|p| p.accum_is_opaque))
+            .unwrap_or(false)
+    }
+
     /// Samples a zero-copy GPU `wgpu::TextureView` (e.g. Android `MediaCodec` `AHardwareBuffer` or desktop HW surface)
     /// directly into `accum` using hardware bilinear filtering + `MediaFit` aspect handling (0 CPU byte copies!).
     #[allow(clippy::too_many_arguments)]

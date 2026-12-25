@@ -799,7 +799,7 @@ export default function App() {
     return () => window.removeEventListener("paste", onPaste);
   }, [applyState, mode, state?.layers]);
 
-  // Playback tick loop (single-flight agar tick tidak menumpuk atau menimpa pause/seek;
+  // Playback tick loop ringan (tanpa serialisasi penuh StudioState di 60Hz;
   // audio real-time dipompa mandiri oleh thread background rona-audio-feeder di backend Rust)
   useEffect(() => {
     if (!state?.clock.is_playing || !ronaBridge.isAvailable()) return;
@@ -813,9 +813,35 @@ export default function App() {
         const dt = Math.min(0.5, Math.max(0.001, (now - lastSent) / 1000));
         lastSent = now;
         tickInFlight = true;
-        void handleInput({ type: "tick", dt_secs: dt }).finally(() => {
-          tickInFlight = false;
-        });
+        const seq = stateSeqRef.current;
+        void ronaBridge
+          .tickPlayback(dt)
+          .then(async (tickRes) => {
+            if (cancelled || seq < lastAppliedSeqRef.current) return;
+            if (!tickRes.is_playing) {
+              const refreshSeq = ++stateSeqRef.current;
+              const fresh = await ronaBridge.getState();
+              if (!cancelled) applyState(refreshSeq, fresh);
+              return;
+            }
+            setState((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    needs_render: prev.needs_render || tickRes.needs_render,
+                    clock: {
+                      ...prev.clock,
+                      time: tickRes.time,
+                      is_playing: tickRes.is_playing,
+                    },
+                  }
+                : prev
+            );
+          })
+          .catch(() => {})
+          .finally(() => {
+            tickInFlight = false;
+          });
       }
       raf = requestAnimationFrame(step);
     };
@@ -824,7 +850,7 @@ export default function App() {
       cancelled = true;
       cancelAnimationFrame(raf);
     };
-  }, [state?.clock.is_playing, handleInput]);
+  }, [state?.clock.is_playing, applyState]);
 
   // Global keyboard shortcuts
   useEffect(() => {

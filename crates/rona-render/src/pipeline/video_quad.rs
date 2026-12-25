@@ -191,3 +191,145 @@ pub(crate) fn try_composite_gpu_video_quad<'f>(
     Ok(false)
 }
 
+/// Attempts to composite an unmasked static `Content::Image` item directly on GPU via
+/// `video_quad.wgsl` using the VRAM-cached texture in `pool.asset_tex_cache` (0 Vello!).
+/// Falls back to Vello for strokes, shadows, warps, corner smoothing, or aspect-mismatched Cover/None.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_composite_gpu_image_quad(
+    item: &rona_core::RenderItem,
+    doc_w: u32,
+    out_w: u32,
+    out_h: u32,
+    sx_scale: f32,
+    sy_scale: f32,
+    assets: &AssetStore<'_>,
+    engine: &GpuEngine,
+    fonts: &mut FontRegistry,
+    cache: &mut VectorCache,
+    filters: &[GpuEffectOp],
+    opacity: f32,
+    scene: &mut vello::Scene,
+    gpu_accum: &mut GpuAccumState<'_>,
+) -> Result<bool, String> {
+    if !item.masks.is_empty()
+        || !item.style.strokes.is_empty()
+        || !item.style.shadows.is_empty()
+        || item.style.corners.smoothing >= 0.01
+        || item.style.warp.as_ref().is_some_and(|w| w.is_valid())
+    {
+        return Ok(false);
+    }
+    let rona_core::ResolvedContent::Image {
+        asset_id,
+        ref src,
+        fit,
+        ..
+    } = item.content
+    else {
+        return Ok(false);
+    };
+    let bw = item.local_bounds.width();
+    let bh = item.local_bounds.height();
+    if bw <= 0.5 || bh <= 0.5 {
+        return Ok(false);
+    }
+
+    let cache_id = asset_id.unwrap_or_else(|| {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        src.hash(&mut h);
+        Uuid::from_u128(h.finish() as u128)
+    });
+    let img_opt = asset_id
+        .and_then(|aid| assets.asset_path(aid))
+        .and_then(|path| cache.load_image(cache_id, path))
+        .or_else(|| {
+            if !src.is_empty() {
+                if let Some(bytes) = assets.bundled_asset(src.as_str()) {
+                    return cache.load_image_from_bytes(cache_id, bytes);
+                }
+                let p = std::path::PathBuf::from(src);
+                if p.exists() {
+                    return cache.load_image(cache_id, &p);
+                }
+            }
+            None
+        });
+    let Some(img) = img_opt else {
+        return Ok(false);
+    };
+    let sw = img.width.max(1) as f32;
+    let sh = img.height.max(1) as f32;
+    let src_aspect = sw / sh;
+    let box_aspect = bw / bh;
+    let aspect_matches = (src_aspect - box_aspect).abs() <= 0.015 * src_aspect.max(1.0);
+    let has_radii = item.style.corners.radius.iter().any(|&r| r > 0.01);
+    let (cl, cr, ct, cb) = effective_crop_bounds(item);
+    let is_cropped = cl > 0.001 || cr < 0.999 || ct > 0.001 || cb < 0.999;
+
+    let (eff_bw, eff_bh, eff_crop, eff_radii) = match fit {
+        rona_core::MediaFit::Fill => (bw, bh, [cl as f32, cr as f32, ct as f32, cb as f32], item.style.corners.radius),
+        rona_core::MediaFit::Cover if aspect_matches => {
+            (bw, bh, [cl as f32, cr as f32, ct as f32, cb as f32], item.style.corners.radius)
+        }
+        rona_core::MediaFit::Contain if aspect_matches => {
+            (bw, bh, [cl as f32, cr as f32, ct as f32, cb as f32], item.style.corners.radius)
+        }
+        rona_core::MediaFit::Contain if !has_radii && !is_cropped => {
+            let s = (bw / sw).min(bh / sh);
+            ((sw * s).max(1.0), (sh * s).max(1.0), [0.0, 1.0, 0.0, 1.0], [0.0; 4])
+        }
+        _ => return Ok(false),
+    };
+
+    let tr = build_item_affine(
+        item,
+        0.0,
+        0.0,
+        sx_scale as f64,
+        sy_scale as f64,
+        doc_w,
+        assets.elements,
+        fonts,
+        cache,
+    );
+    let det = tr.determinant();
+    if !det.is_finite() || det.abs() < 1e-10 {
+        return Ok(false);
+    }
+    let inv = tr.inverse().as_coeffs();
+    if inv.iter().any(|v| !v.is_finite()) {
+        return Ok(false);
+    }
+    let quad = VideoQuadParams {
+        inv_a: inv[0] as f32,
+        inv_b: inv[1] as f32,
+        inv_c: inv[2] as f32,
+        inv_d: inv[3] as f32,
+        inv_e: inv[4] as f32,
+        inv_f: inv[5] as f32,
+        lbw: eff_bw,
+        lbh: eff_bh,
+        crop: eff_crop,
+        radii: eff_radii,
+    };
+    let tex_cache_key = (std::sync::Arc::as_ptr(&img.rgba) as u64)
+        ^ ((img.width as u64) << 32)
+        ^ ((img.height as u64) << 16);
+
+    gpu_accum.flush_scene(engine, scene, out_w, out_h)?;
+    engine.gpu_accum_composite_cached_rgba_quad(
+        tex_cache_key,
+        &img.rgba,
+        img.width,
+        img.height,
+        out_w,
+        out_h,
+        quad,
+        filters,
+        item.style.blend_mode,
+        opacity,
+    )?;
+    Ok(true)
+}
+

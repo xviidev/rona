@@ -349,4 +349,138 @@ impl GpuEngine {
         self.queue.submit(Some(encoder.finish()));
         Ok(())
     }
+
+    /// Uploads a static RGBA8 image once into `pool.asset_tex_cache` and renders it via
+    /// `video_quad.wgsl` (2D affine, crop, rounded-rect SDF, filters, blend mode) — 0 Vello!
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gpu_accum_composite_cached_rgba_quad(
+        &self,
+        cache_key: u64,
+        rgba: &[u8],
+        src_w: u32,
+        src_h: u32,
+        out_w: u32,
+        out_h: u32,
+        quad: VideoQuadParams,
+        filters: &[GpuEffectOp],
+        blend_mode: BlendMode,
+        opacity: f32,
+    ) -> Result<(), String> {
+        let sw = src_w.max(1);
+        let sh = src_h.max(1);
+        let ow = out_w.max(1);
+        let oh = out_h.max(1);
+        let needed = (sw as usize) * (sh as usize) * 4;
+        if rgba.len() < needed {
+            return Err("Cached image RGBA buffer too small".to_string());
+        }
+        let _op = self.lock_op();
+        self.ensure_pool(ow, oh)?;
+        let mut guard = self
+            .pool
+            .lock()
+            .map_err(|_| "GPU surface pool lock poisoned".to_string())?;
+        let pool = guard.as_mut().ok_or("GPU surface pool missing")?;
+
+        let needs_upload = match pool.asset_tex_cache.get(&cache_key) {
+            Some(surf) => surf.tex.width() != sw || surf.tex.height() != sh,
+            None => true,
+        };
+        if needs_upload {
+            if pool.asset_tex_cache.len() >= 64 {
+                pool.asset_tex_cache.clear();
+            }
+            let surf = super::pool::TexSurface::new_sampled_2d(
+                &self.device,
+                "rona_cached_image_tex",
+                sw,
+                sh,
+                wgpu::TextureFormat::Rgba8Unorm,
+            );
+            self.queue.write_texture(
+                surf.tex.as_image_copy(),
+                &rgba[..needed],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(sw * 4),
+                    rows_per_image: Some(sh),
+                },
+                wgpu::Extent3d {
+                    width: sw,
+                    height: sh,
+                    depth_or_array_layers: 1,
+                },
+            );
+            pool.asset_tex_cache.insert(cache_key, surf);
+        }
+        let tex_view = &pool
+            .asset_tex_cache
+            .get(&cache_key)
+            .ok_or("cached image texture missing")?
+            .view;
+
+        let aux_off = SLOT_AUX_PARAMS * UNIFORM_STRIDE;
+        let vq_words = quad.to_uniform_words(ow, oh, sw, sh);
+        self.queue
+            .write_buffer(&pool.extra_buf, aux_off, bytemuck::cast_slice(&vq_words));
+
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rona_cached_img_quad_bg"),
+            layout: &self.pipelines.video_quad.0,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&pool.pixel_tex.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(tex_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.pipelines.linear_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &pool.extra_buf,
+                        offset: aux_off,
+                        size: std::num::NonZeroU64::new(80),
+                    }),
+                },
+            ],
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rona_cached_img_quad_enc"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("rona_cached_img_quad_pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipelines.video_quad.1);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(ow.div_ceil(8), oh.div_ceil(8), 1);
+        }
+        if !filters.is_empty() {
+            self.encode_filters_in_place(&mut encoder, pool, ow, oh, filters);
+        }
+        let was_opaque = pool.accum_is_opaque;
+        pool.accum_is_opaque = false;
+        self.encode_composite_pixel_over_accum(
+            &mut encoder,
+            pool,
+            ow,
+            oh,
+            opacity.clamp(0.0, 1.0),
+            Self::blend_mode_to_u32(blend_mode),
+            [0.0; 4],
+        );
+        pool.accum_is_opaque = was_opaque;
+        self.queue.submit(Some(encoder.finish()));
+        Ok(())
+    }
 }

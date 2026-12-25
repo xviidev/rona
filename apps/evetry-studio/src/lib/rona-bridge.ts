@@ -13,6 +13,7 @@ import type {
   InteractionConfig,
   MediaImportProgress,
   PackagePreviewKind,
+  PlaybackTickResult,
   ScriptCatalog,
   ScriptRunResult,
   ScriptValidationResult,
@@ -250,6 +251,10 @@ export const ronaBridge = {
     isDesktopTauri()
       ? invoke<{ events: unknown[]; state: StudioState }>("send_input", { input })
       : webStudioRuntime.sendInput(input),
+  tickPlayback: (dtSecs: number): Promise<PlaybackTickResult> =>
+    isDesktopTauri()
+      ? invoke<PlaybackTickResult>("tick_playback", { dtSecs })
+      : webStudioRuntime.tickPlayback(dtSecs),
   renderFrame: (scale = 1) =>
     isDesktopTauri()
       ? invoke<ArrayBuffer>("render_frame", { scale })

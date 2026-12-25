@@ -11,7 +11,8 @@ use crate::registry::EffectRegistry;
 use crate::text::fonts::FontRegistry;
 use crate::vector::cache::VectorCache;
 use compositing::{
-    draw_item_into_scene, try_composite_gpu_video_quad, try_composite_text_roi, GpuAccumState,
+    draw_item_into_scene, try_composite_gpu_image_quad, try_composite_gpu_video_quad,
+    try_composite_shape_roi, try_composite_text_roi, GpuAccumState,
 };
 use planner::{
     bg_is_plain_black, item_needs_gpu_mask, plain_fullframe_video_params, plan_requires_gpu_graph,
@@ -107,8 +108,10 @@ pub(crate) fn execute_render_plan<'f>(
     let mut gpu_accum_active = plan_requires_gpu_graph(plan);
     let mut skipped_base_video_idx: Option<usize> = None;
 
-    // Fast path 2: base-video upload directly to accum_buf so Vello only draws transparent overlays
-    if opaque_tr_idx.is_none() && bg_is_plain_black(plan, bg_hex) {
+    // Fast path 2: base-video upload directly to accum_buf so Vello only draws transparent overlays.
+    // Allows any `bg_hex` when the base video fully covers the canvas.
+    if opaque_tr_idx.is_none() {
+        let plain_bg = bg_is_plain_black(plan, bg_hex);
         if let Some((first_idx, first_item)) = plan.items.iter().enumerate().find(|(_, it)| {
             it.opacity > 0.004
                 && !matches!(it.content, ResolvedContent::Empty)
@@ -116,21 +119,29 @@ pub(crate) fn execute_render_plan<'f>(
             if let Some((aid, fit, media_time)) =
                 plain_fullframe_video_params(first_item, dw, dh, true)
             {
+                let fit_covers = matches!(fit, rona_core::MediaFit::Cover | rona_core::MediaFit::Fill);
                 if let Some(fp) = frames.as_deref_mut() {
                     let tex_done = if let Some((tex_view, src_w, src_h)) =
                         fp.sample_video_texture_fit(aid, media_time, w, h, fit)
                     {
-                        engine.gpu_accum_upload_texture(&tex_view, src_w, src_h, w, h, fit)?;
-                        base_color_rgba = [0, 0, 0, 0];
-                        gpu_accum_active = true;
-                        skipped_base_video_idx = Some(first_idx);
-                        true
+                        let src_ar = src_w.max(1) as f32 / src_h.max(1) as f32;
+                        let out_ar = w as f32 / h.max(1) as f32;
+                        let ar_matches = (src_ar - out_ar).abs() <= 0.015 * out_ar.max(1.0);
+                        if plain_bg || fit_covers || ar_matches {
+                            engine.gpu_accum_upload_texture(&tex_view, src_w, src_h, w, h, fit)?;
+                            base_color_rgba = [0, 0, 0, 0];
+                            gpu_accum_active = true;
+                            skipped_base_video_idx = Some(first_idx);
+                            true
+                        } else {
+                            false
+                        }
                     } else {
                         false
                     };
                     let nv12_done = if tex_done {
                         true
-                    } else if w.is_multiple_of(4) && h.is_multiple_of(2) {
+                    } else if (plain_bg || fit_covers) && w.is_multiple_of(4) && h.is_multiple_of(2) {
                         if let Some((nv12, bt709, tv_range)) =
                             fp.sample_video_frame_nv12_fit(aid, media_time, w, h, fit)
                         {
@@ -149,7 +160,7 @@ pub(crate) fn execute_render_plan<'f>(
                     } else {
                         false
                     };
-                    if !nv12_done {
+                    if !nv12_done && (plain_bg || fit_covers) {
                         if let Some(rgba) = fp.sample_video_frame_fit(aid, media_time, w, h, fit) {
                             if rgba.len() == (w as usize) * (h as usize) * 4 {
                                 engine.gpu_accum_upload_rgba(&rgba, w, h)?;
@@ -431,6 +442,27 @@ pub(crate) fn execute_render_plan<'f>(
                 {
                     continue;
                 }
+                if matches!(item.content, ResolvedContent::Image { .. })
+                    && item.masks.is_empty()
+                    && try_composite_gpu_image_quad(
+                        item,
+                        dw,
+                        w,
+                        h,
+                        sx_scale,
+                        sy_scale,
+                        assets,
+                        engine,
+                        fonts,
+                        cache,
+                        &item_ops,
+                        op,
+                        &mut scene,
+                        &mut ga,
+                    )?
+                {
+                    continue;
+                }
                 if !item_ops.is_empty() {
                     ga.flush_scene(engine, &mut scene, w, h)?;
                     let mut iso_item = item.clone();
@@ -465,9 +497,30 @@ pub(crate) fn execute_render_plan<'f>(
                     continue;
                 }
                 if *ga.active
-                    && capturing_overlay_cache_key.is_none()
                     && matches!(item.content, ResolvedContent::Text(_))
                     && try_composite_text_roi(
+                        item,
+                        dw,
+                        dh,
+                        w,
+                        h,
+                        sx_scale,
+                        sy_scale,
+                        assets,
+                        &mut frames,
+                        engine,
+                        fonts,
+                        cache,
+                        op,
+                        &mut scene,
+                        &mut ga,
+                    )?
+                {
+                    continue;
+                }
+                if *ga.active
+                    && matches!(item.content, ResolvedContent::Shape(_))
+                    && try_composite_shape_roi(
                         item,
                         dw,
                         dh,
@@ -530,11 +583,374 @@ pub(crate) fn execute_render_plan<'f>(
     })
 }
 
-struct OverlayDebugHasher<'a>(&'a mut std::collections::hash_map::DefaultHasher);
-impl std::fmt::Write for OverlayDebugHasher<'_> {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        std::hash::Hasher::write(self.0, s.as_bytes());
-        Ok(())
+fn hash_paint_fast<H: std::hash::Hasher>(paint: &rona_core::Paint, hasher: &mut H) {
+    use std::hash::Hash;
+    match paint {
+        rona_core::Paint::Solid(c) => {
+            0u8.hash(hasher);
+            c.0.hash(hasher);
+        }
+        rona_core::Paint::LinearGradient { start, end, stops } => {
+            1u8.hash(hasher);
+            start.x.to_bits().hash(hasher);
+            start.y.to_bits().hash(hasher);
+            end.x.to_bits().hash(hasher);
+            end.y.to_bits().hash(hasher);
+            stops.len().hash(hasher);
+            for st in stops {
+                st.offset.to_bits().hash(hasher);
+                st.color.0.hash(hasher);
+            }
+        }
+        rona_core::Paint::RadialGradient {
+            center,
+            radius,
+            focal,
+            stops,
+        } => {
+            2u8.hash(hasher);
+            center.x.to_bits().hash(hasher);
+            center.y.to_bits().hash(hasher);
+            radius.to_bits().hash(hasher);
+            focal.is_some().hash(hasher);
+            if let Some(f) = focal {
+                f.x.to_bits().hash(hasher);
+                f.y.to_bits().hash(hasher);
+            }
+            stops.len().hash(hasher);
+            for st in stops {
+                st.offset.to_bits().hash(hasher);
+                st.color.0.hash(hasher);
+            }
+        }
+        rona_core::Paint::ConicGradient {
+            center,
+            start_angle_deg,
+            stops,
+        } => {
+            3u8.hash(hasher);
+            center.x.to_bits().hash(hasher);
+            center.y.to_bits().hash(hasher);
+            start_angle_deg.to_bits().hash(hasher);
+            stops.len().hash(hasher);
+            for st in stops {
+                st.offset.to_bits().hash(hasher);
+                st.color.0.hash(hasher);
+            }
+        }
+    }
+}
+
+fn hash_stroke_fast<H: std::hash::Hasher>(st: &rona_core::ResolvedStroke, hasher: &mut H) {
+    use std::hash::Hash;
+    hash_paint_fast(&st.paint, hasher);
+    st.width.to_bits().hash(hasher);
+    (st.line_cap as u8).hash(hasher);
+    (st.line_join as u8).hash(hasher);
+    st.miter_limit.to_bits().hash(hasher);
+    (st.align as u8).hash(hasher);
+    st.dash.is_some().hash(hasher);
+    if let Some(ref d) = st.dash {
+        d.offset.to_bits().hash(hasher);
+        d.pattern.len().hash(hasher);
+        for p in &d.pattern {
+            p.to_bits().hash(hasher);
+        }
+    }
+}
+
+fn hash_shadow_fast<H: std::hash::Hasher>(sh: &rona_core::ResolvedShadow, hasher: &mut H) {
+    use std::hash::Hash;
+    sh.inset.hash(hasher);
+    sh.color.0.hash(hasher);
+    sh.offset.x.to_bits().hash(hasher);
+    sh.offset.y.to_bits().hash(hasher);
+    sh.blur.to_bits().hash(hasher);
+    sh.spread.to_bits().hash(hasher);
+}
+
+fn hash_text_bg_fast<H: std::hash::Hasher>(
+    bg: &rona_core::ResolvedTextBackground,
+    hasher: &mut H,
+) {
+    use std::hash::Hash;
+    hash_paint_fast(&bg.paint, hasher);
+    bg.padding.x.to_bits().hash(hasher);
+    bg.padding.y.to_bits().hash(hasher);
+    bg.corner_radius.to_bits().hash(hasher);
+    (bg.mode as u8).hash(hasher);
+}
+
+fn hash_render_item_fast<H: std::hash::Hasher>(it: &rona_core::RenderItem, hasher: &mut H) {
+    use std::hash::Hash;
+    it.node_id.hash(hasher);
+    it.local_bounds.min_x.to_bits().hash(hasher);
+    it.local_bounds.min_y.to_bits().hash(hasher);
+    it.local_bounds.max_x.to_bits().hash(hasher);
+    it.local_bounds.max_y.to_bits().hash(hasher);
+    it.world_bounds.min_x.to_bits().hash(hasher);
+    it.world_bounds.min_y.to_bits().hash(hasher);
+    it.world_bounds.max_x.to_bits().hash(hasher);
+    it.world_bounds.max_y.to_bits().hash(hasher);
+    it.world_pos.x.to_bits().hash(hasher);
+    it.world_pos.y.to_bits().hash(hasher);
+    it.scale.x.to_bits().hash(hasher);
+    it.scale.y.to_bits().hash(hasher);
+    it.rotation.to_bits().hash(hasher);
+    it.skew.x.to_bits().hash(hasher);
+    it.skew.y.to_bits().hash(hasher);
+    it.anchor.x.to_bits().hash(hasher);
+    it.anchor.y.to_bits().hash(hasher);
+    it.opacity.to_bits().hash(hasher);
+
+    let s = &it.style;
+    s.opacity.to_bits().hash(hasher);
+    (s.blend_mode as u8).hash(hasher);
+    s.clip_content.hash(hasher);
+    for r in s.corners.radius {
+        r.to_bits().hash(hasher);
+    }
+    s.corners.smoothing.to_bits().hash(hasher);
+    if let Some(c) = s.crop {
+        1u8.hash(hasher);
+        c.left.to_bits().hash(hasher);
+        c.right.to_bits().hash(hasher);
+        c.top.to_bits().hash(hasher);
+        c.bottom.to_bits().hash(hasher);
+    } else {
+        0u8.hash(hasher);
+    }
+    if let Some(ref w) = s.warp {
+        1u8.hash(hasher);
+        w.cols.hash(hasher);
+        w.rows.hash(hasher);
+        w.intensity.to_bits().hash(hasher);
+        w.points.len().hash(hasher);
+        for p in &w.points {
+            p.x.to_bits().hash(hasher);
+            p.y.to_bits().hash(hasher);
+        }
+    } else {
+        0u8.hash(hasher);
+    }
+    s.fills.len().hash(hasher);
+    for f in &s.fills {
+        hash_paint_fast(f, hasher);
+    }
+    s.strokes.len().hash(hasher);
+    for st in &s.strokes {
+        hash_stroke_fast(st, hasher);
+    }
+    s.shadows.len().hash(hasher);
+    for sh in &s.shadows {
+        hash_shadow_fast(sh, hasher);
+    }
+
+    it.masks.len().hash(hasher);
+    for m in &it.masks {
+        (m.kind as u8).hash(hasher);
+        (m.mode as u8).hash(hasher);
+        m.feather.to_bits().hash(hasher);
+        m.keep_mask_visible.hash(hasher);
+        hash_render_item_fast(&m.item, hasher);
+    }
+
+    match &it.content {
+        ResolvedContent::Empty => 0u8.hash(hasher),
+        ResolvedContent::Shape(geom) => {
+            1u8.hash(hasher);
+            match geom {
+                rona_core::ResolvedShapeGeometry::Rect => 0u8.hash(hasher),
+                rona_core::ResolvedShapeGeometry::Ellipse => 1u8.hash(hasher),
+                rona_core::ResolvedShapeGeometry::Polygon {
+                    sides,
+                    inner_radius,
+                    corner_rounding,
+                } => {
+                    2u8.hash(hasher);
+                    sides.hash(hasher);
+                    inner_radius.map(f32::to_bits).hash(hasher);
+                    corner_rounding.to_bits().hash(hasher);
+                }
+                rona_core::ResolvedShapeGeometry::Line { from, to } => {
+                    3u8.hash(hasher);
+                    from.x.to_bits().hash(hasher);
+                    from.y.to_bits().hash(hasher);
+                    to.x.to_bits().hash(hasher);
+                    to.y.to_bits().hash(hasher);
+                }
+                rona_core::ResolvedShapeGeometry::Path {
+                    d,
+                    view_box,
+                    trim_start,
+                    trim_end,
+                    trim_offset,
+                    fill_rule,
+                    network,
+                } => {
+                    4u8.hash(hasher);
+                    d.hash(hasher);
+                    if let Some(vb) = view_box {
+                        1u8.hash(hasher);
+                        for v in vb {
+                            v.to_bits().hash(hasher);
+                        }
+                    } else {
+                        0u8.hash(hasher);
+                    }
+                    trim_start.to_bits().hash(hasher);
+                    trim_end.to_bits().hash(hasher);
+                    trim_offset.to_bits().hash(hasher);
+                    (*fill_rule as u8).hash(hasher);
+                    if let Some(net) = network {
+                        1u8.hash(hasher);
+                        net.vertices.len().hash(hasher);
+                        for v in &net.vertices {
+                            v.x.to_bits().hash(hasher);
+                            v.y.to_bits().hash(hasher);
+                            v.corner_radius.to_bits().hash(hasher);
+                            (v.mirroring as u8).hash(hasher);
+                        }
+                        net.segments.len().hash(hasher);
+                        for sg in &net.segments {
+                            sg.start.hash(hasher);
+                            sg.end.hash(hasher);
+                            sg.tangent_start.x.to_bits().hash(hasher);
+                            sg.tangent_start.y.to_bits().hash(hasher);
+                            sg.tangent_end.x.to_bits().hash(hasher);
+                            sg.tangent_end.y.to_bits().hash(hasher);
+                        }
+                        net.regions.len().hash(hasher);
+                        for rg in &net.regions {
+                            rg.filled.hash(hasher);
+                            (rg.fill_rule as u8).hash(hasher);
+                            rg.loops.hash(hasher);
+                        }
+                        net.width_profile.len().hash(hasher);
+                        for wp in &net.width_profile {
+                            wp.seg_index.hash(hasher);
+                            wp.t.to_bits().hash(hasher);
+                            wp.left_width.to_bits().hash(hasher);
+                            wp.right_width.to_bits().hash(hasher);
+                        }
+                    } else {
+                        0u8.hash(hasher);
+                    }
+                }
+            }
+        }
+        ResolvedContent::Text(doc) => {
+            2u8.hash(hasher);
+            doc.font_family.hash(hasher);
+            doc.font_size.to_bits().hash(hasher);
+            doc.font_weight.hash(hasher);
+            doc.italic.hash(hasher);
+            (doc.align as u8).hash(hasher);
+            (doc.vertical_align as u8).hash(hasher);
+            doc.line_height.to_bits().hash(hasher);
+            doc.letter_spacing.to_bits().hash(hasher);
+            doc.max_width.map(f32::to_bits).hash(hasher);
+            doc.max_height.map(f32::to_bits).hash(hasher);
+            (doc.overflow as u8).hash(hasher);
+            doc.text_reveal.to_bits().hash(hasher);
+            hash_paint_fast(&doc.fill, hasher);
+            doc.stroke.is_some().hash(hasher);
+            if let Some(ref st) = doc.stroke {
+                hash_stroke_fast(st, hasher);
+            }
+            doc.background.is_some().hash(hasher);
+            if let Some(ref bg) = doc.background {
+                hash_text_bg_fast(bg, hasher);
+            }
+            doc.path.is_some().hash(hasher);
+            if let Some(ref p) = doc.path {
+                p.d.hash(hasher);
+                p.start_offset.to_bits().hash(hasher);
+                p.baseline_offset.to_bits().hash(hasher);
+                (p.align as u8).hash(hasher);
+                (p.side as u8).hash(hasher);
+                (p.effect as u8).hash(hasher);
+                p.fit_to_path.hash(hasher);
+                p.flip.hash(hasher);
+            }
+            doc.spans.len().hash(hasher);
+            for sp in &doc.spans {
+                sp.text.hash(hasher);
+                sp.font_family.hash(hasher);
+                sp.font_size.to_bits().hash(hasher);
+                sp.font_weight.hash(hasher);
+                sp.italic.hash(hasher);
+                sp.underline.hash(hasher);
+                sp.strikethrough.hash(hasher);
+                sp.opacity.to_bits().hash(hasher);
+                sp.scale.to_bits().hash(hasher);
+                sp.rotation.to_bits().hash(hasher);
+                sp.offset.x.to_bits().hash(hasher);
+                sp.offset.y.to_bits().hash(hasher);
+                sp.active_progress.to_bits().hash(hasher);
+                hash_paint_fast(&sp.fill, hasher);
+                sp.stroke.is_some().hash(hasher);
+                if let Some(ref st) = sp.stroke {
+                    hash_stroke_fast(st, hasher);
+                }
+                sp.background.is_some().hash(hasher);
+                if let Some(ref bg) = sp.background {
+                    hash_text_bg_fast(bg, hasher);
+                }
+                sp.highlight.is_some().hash(hasher);
+                if let Some(ref hl) = sp.highlight {
+                    hash_paint_fast(hl, hasher);
+                }
+                sp.drop_shadow.is_some().hash(hasher);
+                if let Some(ref sh) = sp.drop_shadow {
+                    hash_shadow_fast(sh, hasher);
+                }
+            }
+        }
+        ResolvedContent::Image {
+            asset_id,
+            src,
+            fit,
+            focal,
+        } => {
+            3u8.hash(hasher);
+            asset_id.hash(hasher);
+            src.hash(hasher);
+            (*fit as u8).hash(hasher);
+            focal.x.to_bits().hash(hasher);
+            focal.y.to_bits().hash(hasher);
+        }
+        ResolvedContent::Video {
+            asset_id,
+            src,
+            fit,
+            media_time,
+            ..
+        } => {
+            4u8.hash(hasher);
+            asset_id.hash(hasher);
+            src.hash(hasher);
+            (*fit as u8).hash(hasher);
+            media_time.to_bits().hash(hasher);
+        }
+        ResolvedContent::Composition {
+            element_id,
+            source_width,
+            source_height,
+            plan,
+        } => {
+            5u8.hash(hasher);
+            element_id.hash(hasher);
+            source_width.hash(hasher);
+            source_height.hash(hasher);
+            plan.time.to_bits().hash(hasher);
+            plan.items.len().hash(hasher);
+            for sub in &plan.items {
+                hash_render_item_fast(sub, hasher);
+            }
+        }
+        ResolvedContent::Effect(_) => 6u8.hash(hasher),
+        ResolvedContent::Transition(_) => 7u8.hash(hasher),
     }
 }
 
@@ -557,28 +973,7 @@ fn compute_overlay_cache_key(
         {
             continue;
         }
-        use std::fmt::Write as _;
-        it.node_id.hash(&mut hasher);
-        it.local_bounds.min_x.to_bits().hash(&mut hasher);
-        it.local_bounds.min_y.to_bits().hash(&mut hasher);
-        it.local_bounds.max_x.to_bits().hash(&mut hasher);
-        it.local_bounds.max_y.to_bits().hash(&mut hasher);
-        it.world_bounds.min_x.to_bits().hash(&mut hasher);
-        it.world_bounds.min_y.to_bits().hash(&mut hasher);
-        it.world_bounds.max_x.to_bits().hash(&mut hasher);
-        it.world_bounds.max_y.to_bits().hash(&mut hasher);
-        it.world_pos.x.to_bits().hash(&mut hasher);
-        it.world_pos.y.to_bits().hash(&mut hasher);
-        it.scale.x.to_bits().hash(&mut hasher);
-        it.scale.y.to_bits().hash(&mut hasher);
-        it.rotation.to_bits().hash(&mut hasher);
-        it.skew.x.to_bits().hash(&mut hasher);
-        it.skew.y.to_bits().hash(&mut hasher);
-        it.anchor.x.to_bits().hash(&mut hasher);
-        it.anchor.y.to_bits().hash(&mut hasher);
-        it.opacity.to_bits().hash(&mut hasher);
-        let mut dw_h = OverlayDebugHasher(&mut hasher);
-        let _ = write!(dw_h, "{:?}|{:?}|{:?}", it.style, it.masks, it.content);
+        hash_render_item_fast(it, &mut hasher);
     }
     hasher.finish()
 }
@@ -598,7 +993,7 @@ pub(crate) fn try_fused_nv12_export<'f>(
     engine: &GpuEngine,
     format: crate::target::ExportFormat,
 ) -> Result<Option<crate::target::AsyncExportTicket>, String> {
-    if !w.is_multiple_of(4) || !h.is_multiple_of(2) || !bg_is_plain_black(plan, bg_hex) {
+    if !w.is_multiple_of(4) || !h.is_multiple_of(2) {
         return Ok(None);
     }
     if let Some((nv12, src_bt709, src_tv_range)) =
@@ -644,6 +1039,9 @@ pub(crate) fn try_fused_nv12_export<'f>(
     let Some((aid, fit, media_time)) = plain_fullframe_video_params(first_item, dw, dh, true) else {
         return Ok(None);
     };
+    if !bg_is_plain_black(plan, bg_hex) && !matches!(fit, rona_core::MediaFit::Cover | rona_core::MediaFit::Fill) {
+        return Ok(None);
+    }
     let tail = &plan.items[first_idx + 1..];
     let mut has_visible = false;
     for it in tail {

@@ -210,6 +210,13 @@ fn send_input(input: ViewportInput, state: State<'_, AppState>) -> Result<Value,
     Ok(ctrl.handle_input(input))
 }
 
+#[tauri::command]
+fn tick_playback(dt_secs: f64, state: State<'_, AppState>) -> Result<Value, String> {
+    let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+    let ctrl = editors.active_mut();
+    Ok(ctrl.tick_playback(dt_secs))
+}
+
 /// Merender frame GPU aktif dari `ViewportSession` dan mengirimkannya sebagai biner mentah
 /// `[rgba8_bytes..., width_u32_le, height_u32_le]` (`ArrayBuffer` di JS, nol double-copy & nol Base64/PNG).
 #[tauri::command]
@@ -1190,6 +1197,7 @@ pub fn run() {
             present_native_frame,
             get_state,
             send_input,
+            tick_playback,
             render_frame,
             add_node,
             compact_children,

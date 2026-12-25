@@ -572,6 +572,17 @@ impl StudioCore {
         })
     }
 
+    /// Memajukan playback satu tick tanpa menserialisasi seluruh `StudioState`.
+    pub fn tick_playback(&mut self, dt_secs: f64) -> Value {
+        let _ = self.handle_input(ViewportInput::Tick { dt_secs });
+        json!({
+            "time": self.session.clock.time,
+            "is_playing": self.session.clock.is_playing,
+            "duration": self.session.scene.effective_duration().unwrap_or(6.0),
+            "needs_render": self.session.needs_render(),
+        })
+    }
+
     /// Dispatcher JSON terpadu untuk seluruh command lintas platform (dipakai langsung oleh `rona-wasm`).
     /// Mengembalikan `None` hanya jika command khusus host (mis. `register_media`, `set_active_editor`).
     pub fn dispatch_json(
@@ -582,6 +593,14 @@ impl StudioCore {
     ) -> Option<Result<Value, String>> {
         match cmd {
             "get_state" => Some(Ok(self.snapshot_with_meta(meta))),
+            "tick_playback" => {
+                let dt_secs = args
+                    .get("dtSecs")
+                    .or_else(|| args.get("dt_secs"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                Some(Ok(self.tick_playback(dt_secs)))
+            }
             "send_input" => {
                 let input_val = args.get("input").cloned().unwrap_or(Value::Null);
                 let input: ViewportInput = match serde_json::from_value(input_val) {

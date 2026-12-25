@@ -145,6 +145,25 @@ impl StudioController {
         })
     }
 
+    /// Memajukan playback satu tick tanpa menserialisasi seluruh `StudioState` (menghindari beban JSON 60Hz).
+    pub fn tick_playback(&mut self, dt_secs: f64) -> Value {
+        let was_playing = self.core.session.clock.is_playing;
+        let _ = self.core.handle_input(ViewportInput::Tick { dt_secs });
+        let now_playing = self.core.session.clock.is_playing;
+        self.media.set_playing(now_playing);
+        if was_playing == now_playing {
+            self.sync_audio_time(false);
+        } else {
+            self.sync_audio(false);
+        }
+        json!({
+            "time": self.core.session.clock.time,
+            "is_playing": now_playing,
+            "duration": self.core.session.scene.effective_duration().unwrap_or(6.0),
+            "needs_render": self.core.session.needs_render(),
+        })
+    }
+
     pub fn add_node(
         &mut self,
         kind: &str,
