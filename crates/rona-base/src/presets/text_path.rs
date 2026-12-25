@@ -9,7 +9,7 @@ use std::f32::consts::PI;
 pub fn circle(radius: f32) -> String {
     let r = radius.clamp(24.0, 2000.0);
     // Empat segmen kubik Bezier presisi tinggi (kappa = 0.55228475)
-    let k = r * 0.552_284_75;
+    let k = r * 0.552_284_8;
     format!(
         "M 0 {:.2} C {:.2} {:.2} {:.2} {:.2} {:.2} 0 C {:.2} {:.2} {:.2} {:.2} 0 {:.2} C {:.2} {:.2} {:.2} {:.2} {:.2} 0 C {:.2} {:.2} {:.2} {:.2} 0 {:.2}",
         -r,

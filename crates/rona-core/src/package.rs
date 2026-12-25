@@ -284,7 +284,7 @@ fn read_package_zip<R: Read + Seek>(reader: R) -> Result<Package, RonaError> {
         if entry.is_dir() {
             continue;
         }
-        let name = entry.name().to_string();
+        let name = entry.name()?.into_owned();
         if !is_safe_entry_name(&name) {
             return Err(RonaError::InvalidPackage(format!(
                 "Nama entri arsip tidak aman: `{name}`"

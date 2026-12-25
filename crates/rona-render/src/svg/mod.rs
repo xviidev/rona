@@ -793,7 +793,7 @@ fn rounded_rect_path(w: f32, h: f32, radii: [f32; 4], smoothing: f32) -> String 
     let ext = |rad: f32| -> (f32, f32) {
         let r = rad.clamp(0.0, max_r);
         let p = (r * (1.0 + 0.5 * s)).min(hw).min(hh);
-        let k = r * (1.0 - 0.55228475) * (1.0 - 0.65 * s);
+        let k = r * (1.0 - 0.552_284_8) * (1.0 - 0.65 * s);
         (p, k)
     };
     let (ptl, ktl) = ext(radii[0]);
