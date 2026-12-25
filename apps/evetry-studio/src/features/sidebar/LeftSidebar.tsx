@@ -246,7 +246,7 @@ export function LeftSidebar({
           )}
 
           {activeSection === "script" && (
-            <ScriptPanel state={state} onUpdateScene={onUpdateScene} />
+            <ScriptPanel state={state} onUpdateScene={onUpdateScene} onStateSync={onStateSync} />
           )}
 
           {activeSection === "projects" && (

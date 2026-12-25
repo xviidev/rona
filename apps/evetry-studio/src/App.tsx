@@ -1394,24 +1394,6 @@ export default function App() {
                 />
               )}
 
-              {state && (
-                <AiCopilotDrawer
-                  open={aiOpen}
-                  state={state}
-                  settings={settings}
-                  onClose={() => setAiOpen(false)}
-                  onOpenSettings={() => {
-                    setSettingsInitialTab("ai");
-                    setSettingsOpen(true);
-                  }}
-                  onApplyState={(next, statusText) => {
-                    const seq = ++stateSeqRef.current;
-                    applyState(seq, next);
-                    if (statusText) setStatus(statusText);
-                  }}
-                  onUndo={() => void runAction("Undo AI", () => ronaBridge.undo())}
-                />
-              )}
             </div>
 
             {/* Bottom Dock penuh di bawah Viewport + Panel Kanan */}
@@ -1642,6 +1624,24 @@ export default function App() {
             )}
           </div>
 
+          {state && (
+            <AiCopilotDrawer
+              open={aiOpen}
+              state={state}
+              settings={settings}
+              onClose={() => setAiOpen(false)}
+              onOpenSettings={() => {
+                setSettingsInitialTab("ai");
+                setSettingsOpen(true);
+              }}
+              onApplyState={(next, statusText) => {
+                const seq = ++stateSeqRef.current;
+                applyState(seq, next);
+                if (statusText) setStatus(statusText);
+              }}
+              onUndo={() => void runAction("Undo AI", () => ronaBridge.undo())}
+            />
+          )}
         </main>
       )}
 

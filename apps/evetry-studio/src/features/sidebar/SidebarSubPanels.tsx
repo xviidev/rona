@@ -339,9 +339,11 @@ type ScriptDrawerTab = "none" | "snippets" | "docs";
 export function ScriptPanel({
   state,
   onUpdateScene,
+  onStateSync,
 }: {
   state: StudioState | null;
   onUpdateScene?: (patch: Record<string, unknown>) => void;
+  onStateSync?: (next: StudioState, statusText?: string) => void;
 }) {
   const savedScript = state?.scene.root_script ?? "";
   const [scriptDraft, setScriptDraft] = useState(savedScript);

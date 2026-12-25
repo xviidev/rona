@@ -29,24 +29,24 @@ export function PromptInput({
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 140)}px`;
+    el.style.height = `${Math.min(el.scrollHeight, 128)}px`;
   }, [value]);
 
-  const canSend = !disabled && !loading && value.trim().length > 0;
+  const canSend = !loading && value.trim().length > 0;
 
   return (
-    <div className="rounded-xl border border-[#26262f] bg-[#111116] transition-colors focus-within:border-[#3f3f4c]">
-      {/* Context & Model Header Strip */}
-      <div className="flex items-center justify-between gap-2 border-b border-[#1c1c23] px-3 py-1.5">
-        <span className="truncate text-[10.5px] text-[#71717a]">{contextLabel}</span>
+    <div className="rounded-[6px] border border-[#23232a] bg-[#141418] transition-colors focus-within:border-[#3b3b47]">
+      {/* Context & Model Strip */}
+      <div className="flex items-center justify-between gap-2 border-b border-[#1c1c23] px-2.5 py-1">
+        <span className="truncate text-[10px] text-[#7e7e88]">{contextLabel}</span>
         <button
           type="button"
           onClick={onOpenSettings}
           title="Configure AI Provider & Model"
-          className="flex shrink-0 items-center gap-1 rounded-md border border-[#24242d] bg-[#16161c] px-1.5 py-0.5 font-mono text-[10px] text-[#a1a1aa] transition-colors hover:border-[#3f3f4a] hover:text-[#fafafa]"
+          className="flex shrink-0 cursor-pointer items-center gap-1 rounded-[4px] border border-[#23232a] bg-[#101014] px-1.5 py-[1px] font-mono text-[9.5px] text-[#a1a1aa] transition-colors hover:border-[#353540] hover:text-[#f4f4f5]"
         >
-          <HugeiconsIcon icon={Settings01Icon} size={10} strokeWidth={1.8} />
-          <span className="max-w-[140px] truncate">{modelLabel ?? "Configure AI"}</span>
+          <HugeiconsIcon icon={Settings01Icon} size={9.5} strokeWidth={1.8} />
+          <span className="max-w-[128px] truncate">{modelLabel ?? "Configure AI"}</span>
         </button>
       </div>
 
@@ -65,17 +65,15 @@ export function PromptInput({
         disabled={loading}
         placeholder={
           disabled
-            ? "Configure an AI provider in Settings to start chatting..."
-            : "Ask Copilot to edit, animate, style, or build on this scene..."
+            ? "Configure an AI provider in Settings to chat..."
+            : "Ask Copilot to edit, animate, or style..."
         }
-        className="w-full resize-none bg-transparent px-3 pt-2.5 pb-1 text-[12.5px] leading-relaxed text-[#fafafa] placeholder-[#52525b] focus:outline-none disabled:opacity-50"
+        className="w-full resize-none bg-transparent px-2.5 pt-2 pb-1 text-[11.5px] leading-relaxed text-[#f4f4f5] placeholder-[#52525b] focus:outline-none disabled:opacity-50"
       />
 
       {/* Footer Controls */}
-      <div className="flex items-center justify-between px-2.5 pb-2 pt-1">
-        <span className="text-[10px] text-[#52525b]">
-          Enter to send · Shift+Enter for newline
-        </span>
+      <div className="flex items-center justify-between px-2 pb-1.5 pt-0.5">
+        <span className="text-[9.5px] text-[#52525b]">Enter to send</span>
         <button
           type="button"
           disabled={!canSend}
@@ -83,19 +81,19 @@ export function PromptInput({
           aria-label="Send message"
           className={
             canSend
-              ? "flex h-7 items-center gap-1.5 rounded-lg bg-[#fafafa] px-2.5 text-[11.5px] font-medium text-[#09090b] transition-colors hover:bg-[#e4e4e7]"
-              : "flex h-7 items-center gap-1.5 rounded-lg bg-[#1d1d24] px-2.5 text-[11.5px] font-medium text-[#52525b] cursor-not-allowed"
+              ? "flex h-6 cursor-pointer items-center gap-1 rounded-[4px] bg-[#f4f4f5] px-2 text-[11px] font-medium text-[#09090b] transition-colors hover:bg-white"
+              : "flex h-6 cursor-not-allowed items-center gap-1 rounded-[4px] bg-[#1d1d24] px-2 text-[11px] font-medium text-[#52525b]"
           }
         >
           {loading ? (
             <>
-              <span className="h-3 w-3 animate-spin rounded-full border-2 border-[#71717a] border-t-transparent" />
+              <span className="h-2.5 w-2.5 animate-spin rounded-full border-[1.5px] border-[#71717a] border-t-transparent" />
               <span>Working</span>
             </>
           ) : (
             <>
               <span>Send</span>
-              <HugeiconsIcon icon={SentIcon} size={12} strokeWidth={2} />
+              <HugeiconsIcon icon={SentIcon} size={11} strokeWidth={2} />
             </>
           )}
         </button>
