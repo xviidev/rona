@@ -51,7 +51,6 @@ impl Default for StudioSnapshotMeta {
 
 /// Inti sesi editor lintas platform (100% pure Rust, jalan identik di Windows Desktop & Web WASM).
 // StudioCore is mode-agnostic: track groups, roles, and workflow rules live in the host/frontend.
-
 pub struct StudioCore {
     pub session: ViewportSession,
     pub catalog: PackageCatalog,
@@ -1461,6 +1460,7 @@ impl StudioCore {
             None
         };
 
+        #[allow(clippy::type_complexity)]
         let (eval_wh, shape_wh, old_text_anchor): ((f32, f32), (f32, f32), Option<(f32, f32, f32, f32)>) = {
             let plan = self.session.evaluate();
             let cur_item = plan.items.iter().find(|it| it.node_id == id);
@@ -2530,27 +2530,25 @@ impl StudioCore {
                             };
                         }
                     }
-                    "path" => {
-                        if !matches!(geom, ShapeGeometry::Path { .. }) {
-                            let w = eval_wh.0.max(2.0);
-                            let h = eval_wh.1.max(2.0);
-                            let net = rona_core::VectorNetwork::from_shape_geometry(
-                                geom,
-                                w,
-                                h,
-                                node.style.corners.radius[0],
-                            );
-                            let d = net.to_svg_path();
-                            *geom = ShapeGeometry::Path {
-                                d: Bindable::static_val(d),
-                                view_box: Some([0.0, 0.0, w, h]),
-                                trim_start: 0.0,
-                                trim_end: 1.0,
-                                trim_offset: 0.0,
-                                fill_rule: rona_core::FillRule::NonZero,
-                                network: Some(net),
-                            };
-                        }
+                    "path" if !matches!(geom, ShapeGeometry::Path { .. }) => {
+                        let w = eval_wh.0.max(2.0);
+                        let h = eval_wh.1.max(2.0);
+                        let net = rona_core::VectorNetwork::from_shape_geometry(
+                            geom,
+                            w,
+                            h,
+                            node.style.corners.radius[0],
+                        );
+                        let d = net.to_svg_path();
+                        *geom = ShapeGeometry::Path {
+                            d: Bindable::static_val(d),
+                            view_box: Some([0.0, 0.0, w, h]),
+                            trim_start: 0.0,
+                            trim_end: 1.0,
+                            trim_offset: 0.0,
+                            fill_rule: rona_core::FillRule::NonZero,
+                            network: Some(net),
+                        };
                     }
                     _ => {}
                 }
@@ -3807,10 +3805,10 @@ impl StudioCore {
         right.timing.duration = Some(right_dur);
         match right.content {
             Content::Video { ref mut in_point, speed, .. } => {
-                *in_point += left_dur * (speed as f64).max(0.1);
+                *in_point += left_dur * speed.max(0.1);
             }
             Content::Audio { ref mut in_point, speed, .. } => {
-                *in_point += left_dur * (speed as f64).max(0.1);
+                *in_point += left_dur * speed.max(0.1);
             }
             Content::Composition { ref mut in_point, speed, .. } => {
                 *in_point += left_dur * speed.max(0.1);

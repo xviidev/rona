@@ -717,8 +717,6 @@ impl StudioController {
             .map_err(|e| e.to_string())
     }
 
-    /// Merapatkan klip pada track Video Utama secara magnetic (tanpa celah & tanpa tumpang tindih).
-
     fn build_node_from_media(&self, info: &ImportedMedia, _as_overlay: bool) -> Result<Node, String> {
         let scene_w = self.core.session.scene.width as f32;
         let scene_h = self.core.session.scene.height as f32;
@@ -926,8 +924,6 @@ impl StudioController {
         std::fs::write(&tmp, bytes).map_err(|e| format!("Gagal menulis file sementara: {e}"))?;
         self.import_media(&tmp.to_string_lossy())
     }
-
-    /// Menerapkan konfigurasi magnet (`threshold_px` & `angle_magnet_deg`) secara langsung.
 
     pub fn export_mp4(&mut self, output_path: &str) -> Result<String, String> {
         run_export_mp4(self.export_snapshot(), output_path)

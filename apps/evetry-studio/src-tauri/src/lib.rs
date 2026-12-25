@@ -128,6 +128,7 @@ fn get_viewport_backend(native: State<'_, NativeViewportState>) -> Result<Value,
 
 /// Memperbarui posisi/ukuran lubang viewport di WebView (koordinat CSS) dan langsung melakukan blit ulang.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn set_viewport_surface_layout(
     x: f32,
     y: f32,
@@ -861,6 +862,7 @@ async fn ai_fetch_models(
 
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn ai_agent_chat(
     messages: Vec<rona_mcp::AgentChatMessage>,
     base_url: String,
