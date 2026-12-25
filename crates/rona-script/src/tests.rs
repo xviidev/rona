@@ -306,3 +306,105 @@ fn console_log_serializes_scene_node_as_structured_dom_snapshot() {
     assert_eq!(parsed["role"], "text");
     assert_eq!(parsed["text"], "Nano Glaze");
 }
+
+
+#[test]
+fn full_power_script_api_style_text_effects_media_path_audio_and_anim() {
+    let mut title = Node::new("Title", Content::Text(TextDoc::plain("Hello"))).with_role("text");
+    title.frame = Frame::sized(600.0, 120.0);
+
+    let mut path_node = Node::new(
+        "StrokePath",
+        Content::Shape(rona_core::ShapeGeometry::Path {
+            d: Bindable::Static("M0 0 L100 100".into()),
+            view_box: None,
+            trim_start: 0.0,
+            trim_end: 1.0,
+            trim_offset: 0.0,
+            fill_rule: Default::default(),
+            network: None,
+        }),
+    );
+    path_node.frame = Frame::sized(200.0, 200.0);
+
+    let mut vid = Node::new(
+        "Clip",
+        Content::Video {
+            asset_id: None,
+            src: Bindable::Static("clip.mp4".into()),
+            fit: Default::default(),
+            in_point: 0.0,
+            speed: 1.0,
+            reversed: false,
+            loop_media: false,
+            freeze_frame: None,
+        },
+    );
+    vid.frame = Frame::sized(1080.0, 1920.0);
+
+    let mut scene = Scene::new("FullApiTest", 1080, 1920, 30);
+    scene.root = scene.root.with_child(title).with_child(path_node).with_child(vid);
+
+    let script = r##"
+        const tNode = scene.querySelector("#Title");
+        tNode.style.blendMode = "screen";
+        tNode.style.clipContent = true;
+        tNode.style.corners = [12, 12, 4, 4];
+        tNode.style.stroke = "#FACC15";
+        tNode.style.strokeWidth = 3;
+        tNode.style.setGradient([[0, "#FFF1DB"], [1, "#FFC19B"]], [0.5, 0], [0.5, 1]);
+        tNode.style.setShadow({ color: "#00000088", x: 0, y: 6, blur: 16 });
+
+        tNode.textStyle.fontFamily = "Oswald";
+        tNode.textStyle.fontSize = 96;
+        tNode.textStyle.fontWeight = 700;
+        tNode.textStyle.align = "left";
+        tNode.textStyle.lineHeight = 1.08;
+        tNode.textStyle.transform = "uppercase";
+        tNode.textStyle.setBackground({ color: "#1A0D17CC", paddingX: 20, paddingY: 10, radius: 14, mode: "per_line" });
+
+        const fx = tNode.addEffect("base:blur", { radius: 8 }, "SoftBlur");
+        tNode.setEffectParam("SoftBlur", "radius", 12);
+
+        tNode.anim.setKeyframe("style.opacity", 0.0, 0.0, "linear");
+        tNode.anim.setKeyframe("style.opacity", 0.5, 1.0, "linear");
+
+        const pNode = scene.querySelector("#StrokePath");
+        pNode.path.trimStart = 0.1;
+        pNode.path.trimEnd = 0.85;
+        pNode.path.trimOffset = 0.25;
+
+        const vNode = scene.querySelector("#Clip");
+        vNode.media.fit = "cover";
+        vNode.media.speed = 1.5;
+        vNode.media.inPoint = 2.0;
+        vNode.media.loop = true;
+        vNode.audio.pan = -0.5;
+        vNode.audio.fadeIn = 0.4;
+        vNode.audio.fadeOut = 0.6;
+
+        scene.export("fxCount", tNode.getEffects().length);
+        scene.export("trackCount", tNode.anim.tracks.length);
+        scene.export("trimEnd", pNode.path.trimEnd);
+        scene.export("speed", vNode.media.speed);
+        scene.export("pan", vNode.audio.pan);
+    "##;
+
+    let rt = BoaScriptRuntime::new();
+    let out = rona_core::ScriptRuntime::run_eval(&rt, script, &mut scene, &rona_core::ScriptEvalContext::default())
+        .expect("full power script failed");
+
+    assert_eq!(out.overrides.get("fxCount"), Some(&json!(1)));
+    assert_eq!(out.overrides.get("trackCount"), Some(&json!(1)));
+    assert!((out.overrides["trimEnd"].as_f64().unwrap() - 0.85).abs() < 1e-4);
+    assert!((out.overrides["speed"].as_f64().unwrap() - 1.5).abs() < 1e-4);
+    assert!((out.overrides["pan"].as_f64().unwrap() - (-0.5)).abs() < 1e-4);
+
+    let title_after = &scene.root.children[0];
+    assert_eq!(title_after.style.blend_mode, rona_core::BlendMode::Screen);
+    assert!(title_after.style.clip_content);
+    assert_eq!(title_after.style.corners.radius, [12.0, 12.0, 4.0, 4.0]);
+    assert_eq!(title_after.style.shadows.len(), 1);
+    assert_eq!(title_after.children.len(), 1);
+    assert_eq!(title_after.anim.tracks.get("style.opacity").unwrap().keyframes.len(), 2);
+}

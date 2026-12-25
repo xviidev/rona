@@ -181,7 +181,11 @@ pub fn build_script_catalog(effect_catalog: &PackageCatalog) -> ScriptCatalog {
         sym("transform", "property", "TransformProxy", "Sub-properti transformasi { scaleX, scaleY, rotation, skewX, skewY }.", None),
         sym("style", "property", "StyleProxy", "Sub-properti gaya { opacity, fill, radius }.", None),
         sym("timing", "property", "TimingProxy", "Sub-properti waktu { start, duration }.", None),
-        sym("audio", "property", "AudioProxy", "Sub-properti audio { muted, volume }.", None),
+        sym("audio", "property", "AudioProxy", "Sub-properti audio { muted, volume, pan, fadeIn, fadeOut }.", None),
+        sym("textStyle", "property", "TextStyleProxy", "Sub-properti tipografi, background teks, dan rich text spans.", None),
+        sym("media", "property", "MediaProxy", "Sub-properti media { src, fit, inPoint, speed, reversed, loop }.", None),
+        sym("path", "property", "PathProxy", "Sub-properti vektor path { d, trimStart, trimEnd, trimOffset }.", None),
+        sym("anim", "property", "AnimProxy", "Sub-properti keyframe { tracks, setKeyframe, clearTrack, clearAll }.", None),
         sym("dataset", "property", "Record<string, any>", "Metadata kustom (node.extras).", None),
         sym("parent", "property", "SceneNode | null", "Node induk langsung.", None),
         sym("children", "property", "SceneNode[]", "Daftar anak langsung.", None),
@@ -202,6 +206,10 @@ pub fn build_script_catalog(effect_catalog: &PackageCatalog) -> ScriptCatalog {
         sym("getData", "method", "(key: string) => any", "Baca nilai dari node.extras.", None),
         sym("setData", "method", "(key: string, value: any) => void", "Simpan nilai ke node.extras.", None),
         sym("defineInput", "method", "(key: string, spec: any) => any", "Daftarkan input dengan grup otomatis = node.name.", None),
+        sym("addEffect", "method", "(effectId: string, params?: object, name?: string) => SceneNode", "Pasang efek visual/audio langsung ke layer ini.", Some(r#"addEffect("base:blur", { radius: 8 })"#)),
+        sym("getEffects", "method", "() => SceneNode[]", "Ambil daftar node efek yang terpasang pada layer ini.", None),
+        sym("setEffectParam", "method", "(effectIdOrKey: string, keyOrVal: any, val?: any) => boolean", "Ubah parameter efek pada layer ini.", None),
+        sym("removeEffect", "method", "(effectIdOrName: string) => boolean", "Hapus efek tertentu dari layer ini.", None),
     ];
 
     let inputs_members = vec![
@@ -257,6 +265,17 @@ pub fn build_script_catalog(effect_catalog: &PackageCatalog) -> ScriptCatalog {
             sym("opacity", "property", "number", "Opasitas (0..1).", None),
             sym("fill", "property", "string", "Warna isi solid hex (#RRGGBB).", None),
             sym("radius", "property", "number", "Radius sudut seragam (px).", None),
+            sym("corners", "property", "[tl, tr, br, bl]", "Radius sudut individual 4 sisi (px).", None),
+            sym("blendMode", "property", "string", "Blend mode (normal, multiply, screen, overlay, dll.).", None),
+            sym("clipContent", "property", "boolean", "Potong anak di luar batas frame node.", None),
+            sym("stroke", "property", "string", "Warna garis tepi hex (#RRGGBB).", None),
+            sym("strokeWidth", "property", "number", "Ketebalan garis tepi (px).", None),
+            sym("shadows", "property", "ShadowSpec[]", "Daftar bayangan aktif pada node.", None),
+            sym("setGradient", "method", "(stops, start?, end?) => void", "Atur linear gradient fill.", Some(r##"setGradient([[0, "#000000"], [1, "#FFFFFF"]], [0.5, 0], [0.5, 1])"##)),
+            sym("setRadialGradient", "method", "(stops, center?, radius?) => void", "Atur radial gradient fill.", None),
+            sym("setShadow", "method", "(opts | null) => void", "Atur atau hapus drop/inset shadow.", Some(r##"setShadow({ color: "#00000080", x: 0, y: 8, blur: 20 })"##)),
+            sym("addShadow", "method", "(opts) => void", "Tambahkan shadow baru.", None),
+            sym("clearShadows", "method", "() => void", "Hapus semua shadow.", None),
         ],
     );
     sub_members.insert(
@@ -271,6 +290,55 @@ pub fn build_script_catalog(effect_catalog: &PackageCatalog) -> ScriptCatalog {
         vec![
             sym("muted", "property", "boolean", "Bisukan audio node.", None),
             sym("volume", "property", "number", "Volume audio (0..4).", None),
+            sym("pan", "property", "number", "Stereo pan (-1 kiri .. +1 kanan).", None),
+            sym("fadeIn", "property", "number", "Durasi fade-in audio (detik).", None),
+            sym("fadeOut", "property", "number", "Durasi fade-out audio (detik).", None),
+        ],
+    );
+    sub_members.insert(
+        "textStyle".to_string(),
+        vec![
+            sym("fontFamily", "property", "string", "Nama keluarga font (mis. Oswald, Inter).", None),
+            sym("fontSize", "property", "number", "Ukuran font (px).", None),
+            sym("fontWeight", "property", "number", "Ketebalan font (100..900).", None),
+            sym("italic", "property", "boolean", "Gaya miring (italic).", None),
+            sym("align", "property", "string", "Perataan horizontal (left, center, right, justify).", None),
+            sym("verticalAlign", "property", "string", "Perataan vertikal (top, middle, bottom).", None),
+            sym("lineHeight", "property", "number", "Tinggi baris relatif (mis. 1.2).", None),
+            sym("letterSpacing", "property", "number", "Jarak antar huruf (px).", None),
+            sym("overflow", "property", "string", "Perilaku overflow (wrap, ellipsis, shrink_to_fit).", None),
+            sym("transform", "property", "string", "Transformasi huruf (none, uppercase, lowercase, title_case, capitalize).", None),
+            sym("spans", "property", "TextSpan[]", "Daftar rich text / subtitle spans lengkap.", None),
+            sym("setBackground", "method", "(opts | null) => void", "Atur/hapus kotak latar teks.", Some(r##"setBackground({ color: "#000000CC", paddingX: 16, paddingY: 8, radius: 12, mode: "per_line" })"##)),
+        ],
+    );
+    sub_members.insert(
+        "media".to_string(),
+        vec![
+            sym("src", "property", "string", "Path/URL sumber media (image, video, audio).", None),
+            sym("fit", "property", "string", "Mode penyesuaian (contain, cover, fill, none).", None),
+            sym("inPoint", "property", "number", "Titik awal trim sumber media (detik).", None),
+            sym("speed", "property", "number", "Kecepatan putar media (0.1..16).", None),
+            sym("reversed", "property", "boolean", "Putar video mundur.", None),
+            sym("loop", "property", "boolean", "Ulangi media secara otomatis.", None),
+        ],
+    );
+    sub_members.insert(
+        "path".to_string(),
+        vec![
+            sym("d", "property", "string", "Data path SVG (M/L/C/Z).", None),
+            sym("trimStart", "property", "number", "Awal trim path (0..1).", None),
+            sym("trimEnd", "property", "number", "Akhir trim path (0..1).", None),
+            sym("trimOffset", "property", "number", "Offset trim path.", None),
+        ],
+    );
+    sub_members.insert(
+        "anim".to_string(),
+        vec![
+            sym("tracks", "property", "string[]", "Daftar jalur properti yang memiliki keyframe.", None),
+            sym("setKeyframe", "method", "(track, time, value, easing?) => void", "Tambah/ubah keyframe pada jalur properti.", Some(r#"setKeyframe("style.opacity", 0.0, 0.0, "ease_out")"#)),
+            sym("clearTrack", "method", "(track: string) => void", "Hapus semua keyframe pada satu track.", None),
+            sym("clearAll", "method", "() => void", "Hapus seluruh track animasi node.", None),
         ],
     );
 

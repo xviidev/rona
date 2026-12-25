@@ -17,8 +17,11 @@ use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
 use boa_engine::property::Attribute;
 use boa_engine::{js_string, Context, JsError, JsObject, JsResult, JsValue, NativeFunction};
 use rona_core::{
-    Bindable, Color, Content, EffectSpec, InputDef, InputKind, Length, Node, Paint, ParamValue,
-    CornerSpec, Scene, ScriptAssetInfo, ScriptEvalContext, ShapeGeometry, SizeSpec, StrokeSpec, TextDoc, TextSpan,
+    AnimValue, Bindable, BlendMode, Color, Content, CornerSpec, EasingKind, EffectSpec, Frame,
+    GradientStop, InputDef, InputKind, Length, MediaFit, Node, Paint, ParamValue, Scene,
+    ScriptAssetInfo, ScriptEvalContext, ShadowSpec, ShapeGeometry, SizeSpec, StrokeSpec,
+    TextAlign, TextBackground, TextBackgroundMode, TextDoc, TextOverflow, TextSpan, TextTransform,
+    TrackKeyframe, Vec2, VerticalAlign,
 };
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
@@ -918,11 +921,165 @@ fn build_style_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
         })
     });
 
+    let g_blend = make_getter(ctx, |this, _, c| {
+        let id = extract_node_id(this, c)?;
+        with_bridge(c, |b| {
+            let s = find_node_any(b, id)
+                .and_then(|n| serde_json::to_value(n.style.blend_mode).ok())
+                .and_then(|v| v.as_str().map(ToString::to_string))
+                .unwrap_or_else(|| "normal".into());
+            Ok(JsValue::from(js_string!(s)))
+        })
+    });
+    let s_blend = make_setter(ctx, |this, args, c| {
+        let id = extract_node_id(this, c)?;
+        let raw = args.first().map(|a| a.to_string(c)).transpose()?.map(|s| s.to_std_string_escaped()).unwrap_or_default();
+        with_bridge_mut(c, |b| {
+            ensure_mutations_allowed(b, "node.style.blendMode")?;
+            if let Ok(bm) = serde_json::from_value::<BlendMode>(Value::String(raw.to_lowercase())) {
+                if let Some(n) = find_node_any_mut(b, id) {
+                    n.style.blend_mode = bm;
+                    b.mutations_applied += 1;
+                }
+            }
+            Ok(JsValue::undefined())
+        })
+    });
+    let g_clip = make_getter(ctx, |this, _, c| {
+        let id = extract_node_id(this, c)?;
+        with_bridge(c, |b| {
+            Ok(JsValue::from(find_node_any(b, id).map(|n| n.style.clip_content).unwrap_or(false)))
+        })
+    });
+    let s_clip = make_setter(ctx, |this, args, c| {
+        let id = extract_node_id(this, c)?;
+        let v = args.first().map(|a| a.to_boolean()).unwrap_or(false);
+        with_bridge_mut(c, |b| {
+            ensure_mutations_allowed(b, "node.style.clipContent")?;
+            if let Some(n) = find_node_any_mut(b, id) {
+                n.style.clip_content = v;
+                b.mutations_applied += 1;
+            }
+            Ok(JsValue::undefined())
+        })
+    });
+    let g_corners = make_getter(ctx, |this, _, c| {
+        let id = extract_node_id(this, c)?;
+        let val = with_bridge(c, |b| {
+            let r = find_node_any(b, id).map(|n| n.style.corners.radius).unwrap_or([0.0; 4]);
+            Ok(json!([r[0], r[1], r[2], r[3]]))
+        })?;
+        json_to_js(&val, c)
+    });
+    let s_corners = make_setter(ctx, |this, args, c| {
+        let id = extract_node_id(this, c)?;
+        let jv = args.first().map(|a| js_to_json(a, c)).transpose()?.unwrap_or(Value::Null);
+        with_bridge_mut(c, |b| {
+            ensure_mutations_allowed(b, "node.style.corners")?;
+            if let Some(n) = find_node_any_mut(b, id) {
+                if let Some(num) = jv.as_f64() {
+                    n.style.corners = CornerSpec::all(num.max(0.0) as f32);
+                    b.mutations_applied += 1;
+                } else if let Some(arr) = jv.as_array() {
+                    let mut r = [0.0f32; 4];
+                    for i in 0..4 {
+                        r[i] = arr.get(i).and_then(Value::as_f64).unwrap_or(0.0).max(0.0) as f32;
+                    }
+                    n.style.corners.radius = r;
+                    b.mutations_applied += 1;
+                }
+            }
+            Ok(JsValue::undefined())
+        })
+    });
+    let g_stroke = make_getter(ctx, |this, _, c| {
+        let id = extract_node_id(this, c)?;
+        with_bridge(c, |b| {
+            let hex = find_node_any(b, id)
+                .and_then(|n| n.style.strokes.first())
+                .map(|st| match st.paint.resolve_paint(&b.eval_ctx.inputs) {
+                    Paint::Solid(col) => col.0.clone(),
+                    _ => String::new(),
+                })
+                .unwrap_or_default();
+            Ok(JsValue::from(js_string!(hex)))
+        })
+    });
+    let s_stroke = make_setter(ctx, |this, args, c| {
+        let id = extract_node_id(this, c)?;
+        let col = args.first().map(|a| a.to_string(c)).transpose()?.map(|s| s.to_std_string_escaped()).unwrap_or_default();
+        with_bridge_mut(c, |b| {
+            ensure_mutations_allowed(b, "node.style.stroke")?;
+            if let Some(n) = find_node_any_mut(b, id) {
+                if col.trim().is_empty() {
+                    n.style.strokes.clear();
+                } else if n.style.strokes.is_empty() {
+                    n.style.strokes.push(StrokeSpec { paint: Bindable::Static(Paint::solid(Color::hex(col))), width: 2.0, ..Default::default() });
+                } else {
+                    n.style.strokes[0].paint = Bindable::Static(Paint::solid(Color::hex(col)));
+                }
+                b.mutations_applied += 1;
+            }
+            Ok(JsValue::undefined())
+        })
+    });
+    let g_stroke_w = make_getter(ctx, |this, _, c| {
+        let id = extract_node_id(this, c)?;
+        with_bridge(c, |b| {
+            let w = find_node_any(b, id).and_then(|n| n.style.strokes.first()).map(|s| s.width).unwrap_or(0.0);
+            Ok(JsValue::from(f64::from(w)))
+        })
+    });
+    let s_stroke_w = make_setter(ctx, |this, args, c| {
+        let id = extract_node_id(this, c)?;
+        let v = args.first().map(|a| a.to_number(c)).transpose()?.unwrap_or(0.0).max(0.0) as f32;
+        with_bridge_mut(c, |b| {
+            ensure_mutations_allowed(b, "node.style.strokeWidth")?;
+            if let Some(n) = find_node_any_mut(b, id) {
+                if n.style.strokes.is_empty() && v > 0.0 {
+                    n.style.strokes.push(StrokeSpec { paint: Bindable::Static(Paint::solid(Color::hex("#FFFFFF"))), width: v, ..Default::default() });
+                } else if let Some(st) = n.style.strokes.first_mut() {
+                    st.width = v;
+                }
+                b.mutations_applied += 1;
+            }
+            Ok(JsValue::undefined())
+        })
+    });
+    let g_shadows = make_getter(ctx, |this, _, c| {
+        let id = extract_node_id(this, c)?;
+        let val = with_bridge(c, |b| {
+            let list: Vec<Value> = find_node_any(b, id)
+                .map(|n| n.style.shadows.iter().map(|sh| json!({
+                    "color": sh.color.fallback().0,
+                    "x": sh.offset.x,
+                    "y": sh.offset.y,
+                    "blur": sh.blur,
+                    "spread": sh.spread,
+                    "inset": sh.inset,
+                })).collect())
+                .unwrap_or_default();
+            Ok(Value::Array(list))
+        })?;
+        json_to_js(&val, c)
+    });
+
     ObjectInitializer::new(ctx)
         .property(js_string!(NODE_ID_KEY), js_string!(id.to_string()), Attribute::READONLY)
         .accessor(js_string!("opacity"), Some(g_op), Some(s_op), Attribute::all())
         .accessor(js_string!("fill"), Some(g_fill), Some(s_fill), Attribute::all())
         .accessor(js_string!("radius"), Some(g_rad), Some(s_rad), Attribute::all())
+        .accessor(js_string!("blendMode"), Some(g_blend), Some(s_blend), Attribute::all())
+        .accessor(js_string!("clipContent"), Some(g_clip), Some(s_clip), Attribute::all())
+        .accessor(js_string!("corners"), Some(g_corners), Some(s_corners), Attribute::all())
+        .accessor(js_string!("stroke"), Some(g_stroke), Some(s_stroke), Attribute::all())
+        .accessor(js_string!("strokeWidth"), Some(g_stroke_w), Some(s_stroke_w), Attribute::all())
+        .accessor(js_string!("shadows"), Some(g_shadows), None, Attribute::all())
+        .function(NativeFunction::from_fn_ptr(style_fn_set_gradient), js_string!("setGradient"), 3)
+        .function(NativeFunction::from_fn_ptr(style_fn_set_radial_gradient), js_string!("setRadialGradient"), 3)
+        .function(NativeFunction::from_fn_ptr(style_fn_set_shadow), js_string!("setShadow"), 1)
+        .function(NativeFunction::from_fn_ptr(style_fn_add_shadow), js_string!("addShadow"), 1)
+        .function(NativeFunction::from_fn_ptr(style_fn_clear_shadows), js_string!("clearShadows"), 0)
         .build()
 }
 
@@ -1023,10 +1180,62 @@ fn build_audio_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
         })
     });
 
+    let g_pan = make_getter(ctx, |this, _, c| {
+        let id = extract_node_id(this, c)?;
+        with_bridge(c, |b| Ok(JsValue::from(f64::from(find_node_any(b, id).map(|n| n.audio.pan).unwrap_or(0.0)))))
+    });
+    let s_pan = make_setter(ctx, |this, args, c| {
+        let id = extract_node_id(this, c)?;
+        let v = args.first().map(|a| a.to_number(c)).transpose()?.unwrap_or(0.0);
+        with_bridge_mut(c, |b| {
+            ensure_mutations_allowed(b, "node.audio.pan")?;
+            if let Some(n) = find_node_any_mut(b, id) {
+                n.audio.pan = (v as f32).clamp(-1.0, 1.0);
+                b.mutations_applied += 1;
+            }
+            Ok(JsValue::undefined())
+        })
+    });
+    let g_fi = make_getter(ctx, |this, _, c| {
+        let id = extract_node_id(this, c)?;
+        with_bridge(c, |b| Ok(JsValue::from(find_node_any(b, id).map(|n| n.audio.fade.in_sec).unwrap_or(0.0))))
+    });
+    let s_fi = make_setter(ctx, |this, args, c| {
+        let id = extract_node_id(this, c)?;
+        let v = args.first().map(|a| a.to_number(c)).transpose()?.unwrap_or(0.0).max(0.0);
+        with_bridge_mut(c, |b| {
+            ensure_mutations_allowed(b, "node.audio.fadeIn")?;
+            if let Some(n) = find_node_any_mut(b, id) {
+                n.audio.fade.in_sec = v;
+                b.mutations_applied += 1;
+            }
+            Ok(JsValue::undefined())
+        })
+    });
+    let g_fo = make_getter(ctx, |this, _, c| {
+        let id = extract_node_id(this, c)?;
+        with_bridge(c, |b| Ok(JsValue::from(find_node_any(b, id).map(|n| n.audio.fade.out_sec).unwrap_or(0.0))))
+    });
+    let s_fo = make_setter(ctx, |this, args, c| {
+        let id = extract_node_id(this, c)?;
+        let v = args.first().map(|a| a.to_number(c)).transpose()?.unwrap_or(0.0).max(0.0);
+        with_bridge_mut(c, |b| {
+            ensure_mutations_allowed(b, "node.audio.fadeOut")?;
+            if let Some(n) = find_node_any_mut(b, id) {
+                n.audio.fade.out_sec = v;
+                b.mutations_applied += 1;
+            }
+            Ok(JsValue::undefined())
+        })
+    });
+
     ObjectInitializer::new(ctx)
         .property(js_string!(NODE_ID_KEY), js_string!(id.to_string()), Attribute::READONLY)
         .accessor(js_string!("muted"), Some(g_muted), Some(s_muted), Attribute::all())
         .accessor(js_string!("volume"), Some(g_vol), Some(s_vol), Attribute::all())
+        .accessor(js_string!("pan"), Some(g_pan), Some(s_pan), Attribute::all())
+        .accessor(js_string!("fadeIn"), Some(g_fi), Some(s_fi), Attribute::all())
+        .accessor(js_string!("fadeOut"), Some(g_fo), Some(s_fo), Attribute::all())
         .build()
 }
 
@@ -1432,6 +1641,10 @@ pub(crate) fn build_node_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
     let style_obj = build_style_proxy(id, ctx);
     let timing_obj = build_timing_proxy(id, ctx);
     let audio_obj = build_audio_proxy(id, ctx);
+    let text_style_obj = build_text_style_proxy(id, ctx);
+    let media_obj = build_media_proxy(id, ctx);
+    let path_obj = build_path_proxy(id, ctx);
+    let anim_obj = build_anim_proxy(id, ctx);
 
     ObjectInitializer::new(ctx)
         .property(js_string!(NODE_ID_KEY), js_string!(id.to_string()), Attribute::READONLY)
@@ -1463,6 +1676,10 @@ pub(crate) fn build_node_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
         .property(js_string!("style"), style_obj, Attribute::READONLY)
         .property(js_string!("timing"), timing_obj, Attribute::READONLY)
         .property(js_string!("audio"), audio_obj, Attribute::READONLY)
+        .property(js_string!("textStyle"), text_style_obj, Attribute::READONLY)
+        .property(js_string!("media"), media_obj, Attribute::READONLY)
+        .property(js_string!("path"), path_obj, Attribute::READONLY)
+        .property(js_string!("anim"), anim_obj, Attribute::READONLY)
         .function(NativeFunction::from_fn_ptr(node_fn_query_selector), js_string!("querySelector"), 1)
         .function(NativeFunction::from_fn_ptr(node_fn_query_selector_all), js_string!("querySelectorAll"), 1)
         .function(NativeFunction::from_fn_ptr(node_fn_closest), js_string!("closest"), 1)
@@ -1476,6 +1693,10 @@ pub(crate) fn build_node_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
         .function(NativeFunction::from_fn_ptr(node_fn_get_data), js_string!("getData"), 1)
         .function(NativeFunction::from_fn_ptr(node_fn_set_data), js_string!("setData"), 2)
         .function(NativeFunction::from_fn_ptr(node_fn_define_input), js_string!("defineInput"), 2)
+        .function(NativeFunction::from_fn_ptr(node_fn_add_effect), js_string!("addEffect"), 3)
+        .function(NativeFunction::from_fn_ptr(node_fn_get_effects), js_string!("getEffects"), 0)
+        .function(NativeFunction::from_fn_ptr(node_fn_set_effect_param), js_string!("setEffectParam"), 3)
+        .function(NativeFunction::from_fn_ptr(node_fn_remove_effect), js_string!("removeEffect"), 1)
         .build()
 }
 
@@ -2288,4 +2509,910 @@ pub(crate) fn snapshot_node_proxy_for_console(obj: &JsObject, ctx: &mut Context)
     })
     .ok()
     .flatten()
+}
+
+
+// ============================================================================
+// Full-Power Sub-Proxies: style methods, textStyle, media, path, anim, effects
+// ============================================================================
+
+fn parse_gradient_stops(val: &Value) -> Vec<GradientStop> {
+    let mut stops = Vec::new();
+    if let Some(arr) = val.as_array() {
+        for item in arr {
+            if let Some(pair) = item.as_array() {
+                if let (Some(off), Some(col)) = (pair.first().and_then(Value::as_f64), pair.get(1).and_then(Value::as_str)) {
+                    stops.push(GradientStop { offset: off.clamp(0.0, 1.0) as f32, color: Color::hex(col) });
+                }
+            } else if let Some(obj) = item.as_object() {
+                if let (Some(off), Some(col)) = (obj.get("offset").and_then(Value::as_f64), obj.get("color").and_then(Value::as_str)) {
+                    stops.push(GradientStop { offset: off.clamp(0.0, 1.0) as f32, color: Color::hex(col) });
+                }
+            }
+        }
+    }
+    stops
+}
+
+fn parse_vec2(val: Option<&Value>, default: Vec2) -> Vec2 {
+    match val {
+        Some(Value::Array(a)) if a.len() >= 2 => Vec2::new(
+            a[0].as_f64().unwrap_or(f64::from(default.x)) as f32,
+            a[1].as_f64().unwrap_or(f64::from(default.y)) as f32,
+        ),
+        Some(Value::Object(m)) => Vec2::new(
+            m.get("x").and_then(Value::as_f64).unwrap_or(f64::from(default.x)) as f32,
+            m.get("y").and_then(Value::as_f64).unwrap_or(f64::from(default.y)) as f32,
+        ),
+        _ => default,
+    }
+}
+
+fn parse_shadow_spec(val: &Value) -> ShadowSpec {
+    let mut sh = ShadowSpec::default();
+    if let Some(m) = val.as_object() {
+        if let Some(c) = m.get("color").and_then(Value::as_str) {
+            sh.color = Bindable::Static(Color::hex(c));
+        }
+        if let Some(x) = m.get("x").or_else(|| m.get("offsetX")).and_then(Value::as_f64) {
+            sh.offset.x = x as f32;
+        }
+        if let Some(y) = m.get("y").or_else(|| m.get("offsetY")).and_then(Value::as_f64) {
+            sh.offset.y = y as f32;
+        }
+        if let Some(blur) = m.get("blur").and_then(Value::as_f64) {
+            sh.blur = blur.max(0.0) as f32;
+        }
+        if let Some(sp) = m.get("spread").and_then(Value::as_f64) {
+            sh.spread = sp as f32;
+        }
+        if let Some(ins) = m.get("inset").and_then(Value::as_bool) {
+            sh.inset = ins;
+        }
+    }
+    sh
+}
+
+fn style_fn_set_gradient(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let id = extract_node_id(this, ctx)?;
+    let stops_val = args.first().map(|a| js_to_json(a, ctx)).transpose()?.unwrap_or(Value::Null);
+    let start_val = args.get(1).map(|a| js_to_json(a, ctx)).transpose()?;
+    let end_val = args.get(2).map(|a| js_to_json(a, ctx)).transpose()?;
+    let stops = parse_gradient_stops(&stops_val);
+    let start = parse_vec2(start_val.as_ref(), Vec2::new(0.5, 0.0));
+    let end = parse_vec2(end_val.as_ref(), Vec2::new(0.5, 1.0));
+    with_bridge_mut(ctx, |b| {
+        ensure_mutations_allowed(b, "node.style.setGradient")?;
+        if let Some(n) = find_node_any_mut(b, id) {
+            let paint = Bindable::Static(Paint::LinearGradient { start, end, stops });
+            if n.style.fills.is_empty() { n.style.fills.push(paint); } else { n.style.fills[0] = paint; }
+            b.mutations_applied += 1;
+        }
+        Ok(JsValue::undefined())
+    })
+}
+
+fn style_fn_set_radial_gradient(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let id = extract_node_id(this, ctx)?;
+    let stops_val = args.first().map(|a| js_to_json(a, ctx)).transpose()?.unwrap_or(Value::Null);
+    let center_val = args.get(1).map(|a| js_to_json(a, ctx)).transpose()?;
+    let radius = args.get(2).map(|a| a.to_number(ctx)).transpose()?.unwrap_or(0.5).max(0.01) as f32;
+    let stops = parse_gradient_stops(&stops_val);
+    let center = parse_vec2(center_val.as_ref(), Vec2::HALF);
+    with_bridge_mut(ctx, |b| {
+        ensure_mutations_allowed(b, "node.style.setRadialGradient")?;
+        if let Some(n) = find_node_any_mut(b, id) {
+            let paint = Bindable::Static(Paint::RadialGradient { center, radius, focal: None, stops });
+            if n.style.fills.is_empty() { n.style.fills.push(paint); } else { n.style.fills[0] = paint; }
+            b.mutations_applied += 1;
+        }
+        Ok(JsValue::undefined())
+    })
+}
+
+fn style_fn_set_shadow(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let id = extract_node_id(this, ctx)?;
+    let first = args.first().cloned().unwrap_or(JsValue::null());
+    let opt = if first.is_null() || first.is_undefined() { None } else { Some(js_to_json(&first, ctx)?) };
+    with_bridge_mut(ctx, |b| {
+        ensure_mutations_allowed(b, "node.style.setShadow")?;
+        if let Some(n) = find_node_any_mut(b, id) {
+            n.style.shadows.clear();
+            if let Some(v) = opt {
+                n.style.shadows.push(parse_shadow_spec(&v));
+            }
+            b.mutations_applied += 1;
+        }
+        Ok(JsValue::undefined())
+    })
+}
+
+fn style_fn_add_shadow(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let id = extract_node_id(this, ctx)?;
+    let jv = args.first().map(|a| js_to_json(a, ctx)).transpose()?.unwrap_or(Value::Null);
+    with_bridge_mut(ctx, |b| {
+        ensure_mutations_allowed(b, "node.style.addShadow")?;
+        if let Some(n) = find_node_any_mut(b, id) {
+            n.style.shadows.push(parse_shadow_spec(&jv));
+            b.mutations_applied += 1;
+        }
+        Ok(JsValue::undefined())
+    })
+}
+
+fn style_fn_clear_shadows(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let id = extract_node_id(this, ctx)?;
+    with_bridge_mut(ctx, |b| {
+        ensure_mutations_allowed(b, "node.style.clearShadows")?;
+        if let Some(n) = find_node_any_mut(b, id) {
+            n.style.shadows.clear();
+            b.mutations_applied += 1;
+        }
+        Ok(JsValue::undefined())
+    })
+}
+
+fn build_text_style_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
+    let g_family = make_getter(ctx, |this, _, c| {
+        let id = extract_node_id(this, c)?;
+        with_bridge(c, |b| {
+            let s = find_node_any(b, id).and_then(|n| match &n.content { Content::Text(d) => Some(d.font_family.clone()), _ => None }).unwrap_or_default();
+            Ok(JsValue::from(js_string!(s)))
+        })
+    });
+    let s_family = make_setter(ctx, |this, args, c| {
+        let id = extract_node_id(this, c)?;
+        let v = args.first().map(|a| a.to_string(c)).transpose()?.map(|s| s.to_std_string_escaped()).unwrap_or_default();
+        with_bridge_mut(c, |b| {
+            ensure_mutations_allowed(b, "node.textStyle.fontFamily")?;
+            if let Some(n) = find_node_any_mut(b, id) {
+                if let Content::Text(ref mut d) = n.content { d.font_family = v; b.mutations_applied += 1; }
+            }
+            Ok(JsValue::undefined())
+        })
+    });
+    let g_size = make_getter(ctx, |this, _, c| {
+        let id = extract_node_id(this, c)?;
+        with_bridge(c, |b| {
+            let v = find_node_any(b, id).and_then(|n| match &n.content { Content::Text(d) => Some(d.font_size), _ => None }).unwrap_or(48.0);
+            Ok(JsValue::from(f64::from(v)))
+        })
+    });
+    let s_size = make_setter(ctx, |this, args, c| {
+        let id = extract_node_id(this, c)?;
+        let v = args.first().map(|a| a.to_number(c)).transpose()?.unwrap_or(48.0).max(1.0) as f32;
+        with_bridge_mut(c, |b| {
+            ensure_mutations_allowed(b, "node.textStyle.fontSize")?;
+            if let Some(n) = find_node_any_mut(b, id) {
+                if let Content::Text(ref mut d) = n.content { d.font_size = v; b.mutations_applied += 1; }
+            }
+            Ok(JsValue::undefined())
+        })
+    });
+    let g_weight = make_getter(ctx, |this, _, c| {
+        let id = extract_node_id(this, c)?;
+        with_bridge(c, |b| {
+            let v = find_node_any(b, id).and_then(|n| match &n.content { Content::Text(d) => Some(d.font_weight), _ => None }).unwrap_or(400);
+            Ok(JsValue::from(i32::from(v)))
+        })
+    });
+    let s_weight = make_setter(ctx, |this, args, c| {
+        let id = extract_node_id(this, c)?;
+        let v = args.first().map(|a| a.to_number(c)).transpose()?.unwrap_or(400.0).clamp(100.0, 900.0) as u16;
+        with_bridge_mut(c, |b| {
+            ensure_mutations_allowed(b, "node.textStyle.fontWeight")?;
+            if let Some(n) = find_node_any_mut(b, id) {
+                if let Content::Text(ref mut d) = n.content { d.font_weight = v; b.mutations_applied += 1; }
+            }
+            Ok(JsValue::undefined())
+        })
+    });
+    let g_italic = make_getter(ctx, |this, _, c| {
+        let id = extract_node_id(this, c)?;
+        with_bridge(c, |b| {
+            let v = find_node_any(b, id).and_then(|n| match &n.content { Content::Text(d) => Some(d.italic), _ => None }).unwrap_or(false);
+            Ok(JsValue::from(v))
+        })
+    });
+    let s_italic = make_setter(ctx, |this, args, c| {
+        let id = extract_node_id(this, c)?;
+        let v = args.first().map(|a| a.to_boolean()).unwrap_or(false);
+        with_bridge_mut(c, |b| {
+            ensure_mutations_allowed(b, "node.textStyle.italic")?;
+            if let Some(n) = find_node_any_mut(b, id) {
+                if let Content::Text(ref mut d) = n.content { d.italic = v; b.mutations_applied += 1; }
+            }
+            Ok(JsValue::undefined())
+        })
+    });
+    let g_align = make_getter(ctx, |this, _, c| {
+        let id = extract_node_id(this, c)?;
+        with_bridge(c, |b| {
+            let s = find_node_any(b, id)
+                .and_then(|n| match &n.content { Content::Text(d) => serde_json::to_value(d.align).ok(), _ => None })
+                .and_then(|v| v.as_str().map(ToString::to_string))
+                .unwrap_or_else(|| "center".into());
+            Ok(JsValue::from(js_string!(s)))
+        })
+    });
+    let s_align = make_setter(ctx, |this, args, c| {
+        let id = extract_node_id(this, c)?;
+        let raw = args.first().map(|a| a.to_string(c)).transpose()?.map(|s| s.to_std_string_escaped()).unwrap_or_default();
+        with_bridge_mut(c, |b| {
+            ensure_mutations_allowed(b, "node.textStyle.align")?;
+            if let Ok(a) = serde_json::from_value::<TextAlign>(Value::String(raw.to_lowercase())) {
+                if let Some(n) = find_node_any_mut(b, id) {
+                    if let Content::Text(ref mut d) = n.content { d.align = a; b.mutations_applied += 1; }
+                }
+            }
+            Ok(JsValue::undefined())
+        })
+    });
+    let g_valign = make_getter(ctx, |this, _, c| {
+        let id = extract_node_id(this, c)?;
+        with_bridge(c, |b| {
+            let s = find_node_any(b, id)
+                .and_then(|n| match &n.content { Content::Text(d) => serde_json::to_value(d.vertical_align).ok(), _ => None })
+                .and_then(|v| v.as_str().map(ToString::to_string))
+                .unwrap_or_else(|| "middle".into());
+            Ok(JsValue::from(js_string!(s)))
+        })
+    });
+    let s_valign = make_setter(ctx, |this, args, c| {
+        let id = extract_node_id(this, c)?;
+        let raw = args.first().map(|a| a.to_string(c)).transpose()?.map(|s| s.to_std_string_escaped()).unwrap_or_default();
+        with_bridge_mut(c, |b| {
+            ensure_mutations_allowed(b, "node.textStyle.verticalAlign")?;
+            if let Ok(a) = serde_json::from_value::<VerticalAlign>(Value::String(raw.to_lowercase())) {
+                if let Some(n) = find_node_any_mut(b, id) {
+                    if let Content::Text(ref mut d) = n.content { d.vertical_align = a; b.mutations_applied += 1; }
+                }
+            }
+            Ok(JsValue::undefined())
+        })
+    });
+    let g_lh = make_getter(ctx, |this, _, c| {
+        let id = extract_node_id(this, c)?;
+        with_bridge(c, |b| {
+            let v = find_node_any(b, id).and_then(|n| match &n.content { Content::Text(d) => Some(d.line_height), _ => None }).unwrap_or(1.2);
+            Ok(JsValue::from(f64::from(v)))
+        })
+    });
+    let s_lh = make_setter(ctx, |this, args, c| {
+        let id = extract_node_id(this, c)?;
+        let v = args.first().map(|a| a.to_number(c)).transpose()?.unwrap_or(1.2).max(0.5) as f32;
+        with_bridge_mut(c, |b| {
+            ensure_mutations_allowed(b, "node.textStyle.lineHeight")?;
+            if let Some(n) = find_node_any_mut(b, id) {
+                if let Content::Text(ref mut d) = n.content { d.line_height = v; b.mutations_applied += 1; }
+            }
+            Ok(JsValue::undefined())
+        })
+    });
+    let g_ls = make_getter(ctx, |this, _, c| {
+        let id = extract_node_id(this, c)?;
+        with_bridge(c, |b| {
+            let v = find_node_any(b, id).and_then(|n| match &n.content { Content::Text(d) => Some(d.letter_spacing), _ => None }).unwrap_or(0.0);
+            Ok(JsValue::from(f64::from(v)))
+        })
+    });
+    let s_ls = make_setter(ctx, |this, args, c| {
+        let id = extract_node_id(this, c)?;
+        let v = args.first().map(|a| a.to_number(c)).transpose()?.unwrap_or(0.0) as f32;
+        with_bridge_mut(c, |b| {
+            ensure_mutations_allowed(b, "node.textStyle.letterSpacing")?;
+            if let Some(n) = find_node_any_mut(b, id) {
+                if let Content::Text(ref mut d) = n.content { d.letter_spacing = v; b.mutations_applied += 1; }
+            }
+            Ok(JsValue::undefined())
+        })
+    });
+    let g_ov = make_getter(ctx, |this, _, c| {
+        let id = extract_node_id(this, c)?;
+        with_bridge(c, |b| {
+            let s = find_node_any(b, id)
+                .and_then(|n| match &n.content { Content::Text(d) => serde_json::to_value(d.overflow).ok(), _ => None })
+                .and_then(|v| v.as_str().map(ToString::to_string))
+                .unwrap_or_else(|| "wrap".into());
+            Ok(JsValue::from(js_string!(s)))
+        })
+    });
+    let s_ov = make_setter(ctx, |this, args, c| {
+        let id = extract_node_id(this, c)?;
+        let raw = args.first().map(|a| a.to_string(c)).transpose()?.map(|s| s.to_std_string_escaped()).unwrap_or_default();
+        with_bridge_mut(c, |b| {
+            ensure_mutations_allowed(b, "node.textStyle.overflow")?;
+            if let Ok(ov) = serde_json::from_value::<TextOverflow>(Value::String(raw.to_lowercase())) {
+                if let Some(n) = find_node_any_mut(b, id) {
+                    if let Content::Text(ref mut d) = n.content { d.overflow = ov; b.mutations_applied += 1; }
+                }
+            }
+            Ok(JsValue::undefined())
+        })
+    });
+    let g_tf = make_getter(ctx, |this, _, c| {
+        let id = extract_node_id(this, c)?;
+        with_bridge(c, |b| {
+            let s = find_node_any(b, id)
+                .and_then(|n| match &n.content { Content::Text(d) => serde_json::to_value(d.text_transform).ok(), _ => None })
+                .and_then(|v| v.as_str().map(ToString::to_string))
+                .unwrap_or_else(|| "none".into());
+            Ok(JsValue::from(js_string!(s)))
+        })
+    });
+    let s_tf = make_setter(ctx, |this, args, c| {
+        let id = extract_node_id(this, c)?;
+        let raw = args.first().map(|a| a.to_string(c)).transpose()?.map(|s| s.to_std_string_escaped()).unwrap_or_default();
+        with_bridge_mut(c, |b| {
+            ensure_mutations_allowed(b, "node.textStyle.transform")?;
+            if let Ok(tf) = serde_json::from_value::<TextTransform>(Value::String(raw.to_lowercase())) {
+                if let Some(n) = find_node_any_mut(b, id) {
+                    if let Content::Text(ref mut d) = n.content { d.text_transform = tf; b.mutations_applied += 1; }
+                }
+            }
+            Ok(JsValue::undefined())
+        })
+    });
+    let g_spans = make_getter(ctx, |this, _, c| {
+        let id = extract_node_id(this, c)?;
+        let val = with_bridge(c, |b| {
+            let v = find_node_any(b, id)
+                .and_then(|n| match &n.content { Content::Text(d) => serde_json::to_value(&d.spans).ok(), _ => None })
+                .unwrap_or_else(|| Value::Array(Vec::new()));
+            Ok(v)
+        })?;
+        json_to_js(&val, c)
+    });
+    let s_spans = make_setter(ctx, |this, args, c| {
+        let id = extract_node_id(this, c)?;
+        let jv = args.first().map(|a| js_to_json(a, c)).transpose()?.unwrap_or(Value::Null);
+        with_bridge_mut(c, |b| {
+            ensure_mutations_allowed(b, "node.textStyle.spans")?;
+            if let Ok(spans) = serde_json::from_value::<Vec<TextSpan>>(jv) {
+                if let Some(n) = find_node_any_mut(b, id) {
+                    if let Content::Text(ref mut d) = n.content {
+                        d.spans = spans;
+                        b.mutations_applied += 1;
+                    }
+                }
+            }
+            Ok(JsValue::undefined())
+        })
+    });
+
+    ObjectInitializer::new(ctx)
+        .property(js_string!(NODE_ID_KEY), js_string!(id.to_string()), Attribute::READONLY)
+        .accessor(js_string!("fontFamily"), Some(g_family), Some(s_family), Attribute::all())
+        .accessor(js_string!("fontSize"), Some(g_size), Some(s_size), Attribute::all())
+        .accessor(js_string!("fontWeight"), Some(g_weight), Some(s_weight), Attribute::all())
+        .accessor(js_string!("italic"), Some(g_italic), Some(s_italic), Attribute::all())
+        .accessor(js_string!("align"), Some(g_align), Some(s_align), Attribute::all())
+        .accessor(js_string!("verticalAlign"), Some(g_valign), Some(s_valign), Attribute::all())
+        .accessor(js_string!("lineHeight"), Some(g_lh), Some(s_lh), Attribute::all())
+        .accessor(js_string!("letterSpacing"), Some(g_ls), Some(s_ls), Attribute::all())
+        .accessor(js_string!("overflow"), Some(g_ov), Some(s_ov), Attribute::all())
+        .accessor(js_string!("transform"), Some(g_tf), Some(s_tf), Attribute::all())
+        .accessor(js_string!("spans"), Some(g_spans), Some(s_spans), Attribute::all())
+        .function(NativeFunction::from_fn_ptr(text_style_fn_set_background), js_string!("setBackground"), 1)
+        .build()
+}
+
+fn text_style_fn_set_background(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let id = extract_node_id(this, ctx)?;
+    let first = args.first().cloned().unwrap_or(JsValue::null());
+    let opt = if first.is_null() || first.is_undefined() { None } else { Some(js_to_json(&first, ctx)?) };
+    with_bridge_mut(ctx, |b| {
+        ensure_mutations_allowed(b, "node.textStyle.setBackground")?;
+        if let Some(n) = find_node_any_mut(b, id) {
+            if let Content::Text(ref mut d) = n.content {
+                if let Some(v) = opt {
+                    let mut bg = d.background.clone().unwrap_or(TextBackground {
+                        paint: Bindable::Static(Paint::solid(Color::hex("#000000AA"))),
+                        padding: Vec2::new(16.0, 8.0),
+                        corner_radius: 12.0,
+                        mode: TextBackgroundMode::Box,
+                    });
+                    if let Some(m) = v.as_object() {
+                        if let Some(c) = m.get("color").and_then(Value::as_str) {
+                            bg.paint = Bindable::Static(Paint::solid(Color::hex(c)));
+                        }
+                        if let Some(px) = m.get("paddingX").and_then(Value::as_f64) {
+                            bg.padding.x = px.max(0.0) as f32;
+                        }
+                        if let Some(py) = m.get("paddingY").and_then(Value::as_f64) {
+                            bg.padding.y = py.max(0.0) as f32;
+                        }
+                        if let Some(r) = m.get("radius").or_else(|| m.get("cornerRadius")).and_then(Value::as_f64) {
+                            bg.corner_radius = r.max(0.0) as f32;
+                        }
+                        if let Some(mode_str) = m.get("mode").and_then(Value::as_str) {
+                            if let Ok(mode) = serde_json::from_value::<TextBackgroundMode>(Value::String(mode_str.to_lowercase())) {
+                                bg.mode = mode;
+                            }
+                        }
+                    }
+                    d.background = Some(bg);
+                } else {
+                    d.background = None;
+                }
+                b.mutations_applied += 1;
+            }
+        }
+        Ok(JsValue::undefined())
+    })
+}
+
+fn build_media_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
+    let g_src = make_getter(ctx, |this, _, c| {
+        let id = extract_node_id(this, c)?;
+        with_bridge(c, |b| {
+            let s = find_node_any(b, id).and_then(|n| match &n.content {
+                Content::Image { src, .. } | Content::Video { src, .. } | Content::Audio { src, .. } => Some(src.fallback().clone()),
+                _ => None,
+            }).unwrap_or_default();
+            Ok(JsValue::from(js_string!(s)))
+        })
+    });
+    let s_src = make_setter(ctx, |this, args, c| {
+        let id = extract_node_id(this, c)?;
+        let v = args.first().map(|a| a.to_string(c)).transpose()?.map(|s| s.to_std_string_escaped()).unwrap_or_default();
+        with_bridge_mut(c, |b| {
+            ensure_mutations_allowed(b, "node.media.src")?;
+            if let Some(n) = find_node_any_mut(b, id) {
+                match &mut n.content {
+                    Content::Image { src, .. } | Content::Video { src, .. } | Content::Audio { src, .. } => {
+                        *src = Bindable::Static(v);
+                        b.mutations_applied += 1;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(JsValue::undefined())
+        })
+    });
+    let g_fit = make_getter(ctx, |this, _, c| {
+        let id = extract_node_id(this, c)?;
+        with_bridge(c, |b| {
+            let s = find_node_any(b, id).and_then(|n| match &n.content {
+                Content::Image { fit, .. } | Content::Video { fit, .. } => serde_json::to_value(fit).ok(),
+                _ => None,
+            }).and_then(|v| v.as_str().map(ToString::to_string)).unwrap_or_else(|| "contain".into());
+            Ok(JsValue::from(js_string!(s)))
+        })
+    });
+    let s_fit = make_setter(ctx, |this, args, c| {
+        let id = extract_node_id(this, c)?;
+        let raw = args.first().map(|a| a.to_string(c)).transpose()?.map(|s| s.to_std_string_escaped()).unwrap_or_default();
+        with_bridge_mut(c, |b| {
+            ensure_mutations_allowed(b, "node.media.fit")?;
+            if let Ok(f) = serde_json::from_value::<MediaFit>(Value::String(raw.to_lowercase())) {
+                if let Some(n) = find_node_any_mut(b, id) {
+                    match &mut n.content {
+                        Content::Image { fit, .. } | Content::Video { fit, .. } => { *fit = f; b.mutations_applied += 1; }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(JsValue::undefined())
+        })
+    });
+    let g_in = make_getter(ctx, |this, _, c| {
+        let id = extract_node_id(this, c)?;
+        with_bridge(c, |b| {
+            let v = find_node_any(b, id).and_then(|n| match &n.content {
+                Content::Video { in_point, .. } | Content::Audio { in_point, .. } => Some(*in_point),
+                _ => None,
+            }).unwrap_or(0.0);
+            Ok(JsValue::from(v))
+        })
+    });
+    let s_in = make_setter(ctx, |this, args, c| {
+        let id = extract_node_id(this, c)?;
+        let v = args.first().map(|a| a.to_number(c)).transpose()?.unwrap_or(0.0).max(0.0);
+        with_bridge_mut(c, |b| {
+            ensure_mutations_allowed(b, "node.media.inPoint")?;
+            if let Some(n) = find_node_any_mut(b, id) {
+                match &mut n.content {
+                    Content::Video { in_point, .. } | Content::Audio { in_point, .. } => { *in_point = v; b.mutations_applied += 1; }
+                    _ => {}
+                }
+            }
+            Ok(JsValue::undefined())
+        })
+    });
+    let g_speed = make_getter(ctx, |this, _, c| {
+        let id = extract_node_id(this, c)?;
+        with_bridge(c, |b| {
+            let v = find_node_any(b, id).and_then(|n| match &n.content {
+                Content::Video { speed, .. } | Content::Audio { speed, .. } => Some(*speed),
+                _ => None,
+            }).unwrap_or(1.0);
+            Ok(JsValue::from(v))
+        })
+    });
+    let s_speed = make_setter(ctx, |this, args, c| {
+        let id = extract_node_id(this, c)?;
+        let v = args.first().map(|a| a.to_number(c)).transpose()?.unwrap_or(1.0).clamp(0.1, 16.0);
+        with_bridge_mut(c, |b| {
+            ensure_mutations_allowed(b, "node.media.speed")?;
+            if let Some(n) = find_node_any_mut(b, id) {
+                match &mut n.content {
+                    Content::Video { speed, .. } | Content::Audio { speed, .. } => { *speed = v; b.mutations_applied += 1; }
+                    _ => {}
+                }
+            }
+            Ok(JsValue::undefined())
+        })
+    });
+    let g_rev = make_getter(ctx, |this, _, c| {
+        let id = extract_node_id(this, c)?;
+        with_bridge(c, |b| {
+            let v = find_node_any(b, id).and_then(|n| match &n.content {
+                Content::Video { reversed, .. } => Some(*reversed),
+                _ => None,
+            }).unwrap_or(false);
+            Ok(JsValue::from(v))
+        })
+    });
+    let s_rev = make_setter(ctx, |this, args, c| {
+        let id = extract_node_id(this, c)?;
+        let v = args.first().map(|a| a.to_boolean()).unwrap_or(false);
+        with_bridge_mut(c, |b| {
+            ensure_mutations_allowed(b, "node.media.reversed")?;
+            if let Some(n) = find_node_any_mut(b, id) {
+                if let Content::Video { reversed, .. } = &mut n.content { *reversed = v; b.mutations_applied += 1; }
+            }
+            Ok(JsValue::undefined())
+        })
+    });
+    let g_loop = make_getter(ctx, |this, _, c| {
+        let id = extract_node_id(this, c)?;
+        with_bridge(c, |b| {
+            let v = find_node_any(b, id).and_then(|n| match &n.content {
+                Content::Video { loop_media, .. } | Content::Audio { loop_media, .. } => Some(*loop_media),
+                _ => None,
+            }).unwrap_or(false);
+            Ok(JsValue::from(v))
+        })
+    });
+    let s_loop = make_setter(ctx, |this, args, c| {
+        let id = extract_node_id(this, c)?;
+        let v = args.first().map(|a| a.to_boolean()).unwrap_or(false);
+        with_bridge_mut(c, |b| {
+            ensure_mutations_allowed(b, "node.media.loop")?;
+            if let Some(n) = find_node_any_mut(b, id) {
+                match &mut n.content {
+                    Content::Video { loop_media, .. } | Content::Audio { loop_media, .. } => { *loop_media = v; b.mutations_applied += 1; }
+                    _ => {}
+                }
+            }
+            Ok(JsValue::undefined())
+        })
+    });
+
+    ObjectInitializer::new(ctx)
+        .property(js_string!(NODE_ID_KEY), js_string!(id.to_string()), Attribute::READONLY)
+        .accessor(js_string!("src"), Some(g_src), Some(s_src), Attribute::all())
+        .accessor(js_string!("fit"), Some(g_fit), Some(s_fit), Attribute::all())
+        .accessor(js_string!("inPoint"), Some(g_in), Some(s_in), Attribute::all())
+        .accessor(js_string!("speed"), Some(g_speed), Some(s_speed), Attribute::all())
+        .accessor(js_string!("reversed"), Some(g_rev), Some(s_rev), Attribute::all())
+        .accessor(js_string!("loop"), Some(g_loop), Some(s_loop), Attribute::all())
+        .build()
+}
+
+fn build_path_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
+    let g_d = make_getter(ctx, |this, _, c| {
+        let id = extract_node_id(this, c)?;
+        with_bridge(c, |b| {
+            let s = find_node_any(b, id).and_then(|n| match &n.content {
+                Content::Shape(ShapeGeometry::Path { d, .. }) => Some(d.fallback().clone()),
+                _ => None,
+            }).unwrap_or_default();
+            Ok(JsValue::from(js_string!(s)))
+        })
+    });
+    let s_d = make_setter(ctx, |this, args, c| {
+        let id = extract_node_id(this, c)?;
+        let v = args.first().map(|a| a.to_string(c)).transpose()?.map(|s| s.to_std_string_escaped()).unwrap_or_default();
+        with_bridge_mut(c, |b| {
+            ensure_mutations_allowed(b, "node.path.d")?;
+            if let Some(n) = find_node_any_mut(b, id) {
+                if let Content::Shape(ShapeGeometry::Path { d, .. }) = &mut n.content {
+                    *d = Bindable::Static(v);
+                    b.mutations_applied += 1;
+                }
+            }
+            Ok(JsValue::undefined())
+        })
+    });
+    let g_ts = make_getter(ctx, |this, _, c| {
+        let id = extract_node_id(this, c)?;
+        with_bridge(c, |b| {
+            let v = find_node_any(b, id).and_then(|n| match &n.content {
+                Content::Shape(ShapeGeometry::Path { trim_start, .. }) => Some(*trim_start),
+                _ => None,
+            }).unwrap_or(0.0);
+            Ok(JsValue::from(f64::from(v)))
+        })
+    });
+    let s_ts = make_setter(ctx, |this, args, c| {
+        let id = extract_node_id(this, c)?;
+        let v = args.first().map(|a| a.to_number(c)).transpose()?.unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+        with_bridge_mut(c, |b| {
+            ensure_mutations_allowed(b, "node.path.trimStart")?;
+            if let Some(n) = find_node_any_mut(b, id) {
+                if let Content::Shape(ShapeGeometry::Path { trim_start, .. }) = &mut n.content {
+                    *trim_start = v;
+                    b.mutations_applied += 1;
+                }
+            }
+            Ok(JsValue::undefined())
+        })
+    });
+    let g_te = make_getter(ctx, |this, _, c| {
+        let id = extract_node_id(this, c)?;
+        with_bridge(c, |b| {
+            let v = find_node_any(b, id).and_then(|n| match &n.content {
+                Content::Shape(ShapeGeometry::Path { trim_end, .. }) => Some(*trim_end),
+                _ => None,
+            }).unwrap_or(1.0);
+            Ok(JsValue::from(f64::from(v)))
+        })
+    });
+    let s_te = make_setter(ctx, |this, args, c| {
+        let id = extract_node_id(this, c)?;
+        let v = args.first().map(|a| a.to_number(c)).transpose()?.unwrap_or(1.0).clamp(0.0, 1.0) as f32;
+        with_bridge_mut(c, |b| {
+            ensure_mutations_allowed(b, "node.path.trimEnd")?;
+            if let Some(n) = find_node_any_mut(b, id) {
+                if let Content::Shape(ShapeGeometry::Path { trim_end, .. }) = &mut n.content {
+                    *trim_end = v;
+                    b.mutations_applied += 1;
+                }
+            }
+            Ok(JsValue::undefined())
+        })
+    });
+    let g_to = make_getter(ctx, |this, _, c| {
+        let id = extract_node_id(this, c)?;
+        with_bridge(c, |b| {
+            let v = find_node_any(b, id).and_then(|n| match &n.content {
+                Content::Shape(ShapeGeometry::Path { trim_offset, .. }) => Some(*trim_offset),
+                _ => None,
+            }).unwrap_or(0.0);
+            Ok(JsValue::from(f64::from(v)))
+        })
+    });
+    let s_to = make_setter(ctx, |this, args, c| {
+        let id = extract_node_id(this, c)?;
+        let v = args.first().map(|a| a.to_number(c)).transpose()?.unwrap_or(0.0) as f32;
+        with_bridge_mut(c, |b| {
+            ensure_mutations_allowed(b, "node.path.trimOffset")?;
+            if let Some(n) = find_node_any_mut(b, id) {
+                if let Content::Shape(ShapeGeometry::Path { trim_offset, .. }) = &mut n.content {
+                    *trim_offset = v;
+                    b.mutations_applied += 1;
+                }
+            }
+            Ok(JsValue::undefined())
+        })
+    });
+
+    ObjectInitializer::new(ctx)
+        .property(js_string!(NODE_ID_KEY), js_string!(id.to_string()), Attribute::READONLY)
+        .accessor(js_string!("d"), Some(g_d), Some(s_d), Attribute::all())
+        .accessor(js_string!("trimStart"), Some(g_ts), Some(s_ts), Attribute::all())
+        .accessor(js_string!("trimEnd"), Some(g_te), Some(s_te), Attribute::all())
+        .accessor(js_string!("trimOffset"), Some(g_to), Some(s_to), Attribute::all())
+        .build()
+}
+
+fn build_anim_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
+    let g_tracks = make_getter(ctx, |this, _, c| {
+        let id = extract_node_id(this, c)?;
+        let val = with_bridge(c, |b| {
+            let keys: Vec<Value> = find_node_any(b, id)
+                .map(|n| n.anim.tracks.keys().cloned().map(Value::String).collect())
+                .unwrap_or_default();
+            Ok(Value::Array(keys))
+        })?;
+        json_to_js(&val, c)
+    });
+
+    ObjectInitializer::new(ctx)
+        .property(js_string!(NODE_ID_KEY), js_string!(id.to_string()), Attribute::READONLY)
+        .accessor(js_string!("tracks"), Some(g_tracks), None, Attribute::all())
+        .function(NativeFunction::from_fn_ptr(anim_fn_set_keyframe), js_string!("setKeyframe"), 4)
+        .function(NativeFunction::from_fn_ptr(anim_fn_clear_track), js_string!("clearTrack"), 1)
+        .function(NativeFunction::from_fn_ptr(anim_fn_clear_all), js_string!("clearAll"), 0)
+        .build()
+}
+
+fn anim_fn_set_keyframe(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let id = extract_node_id(this, ctx)?;
+    let path = args.first().map(|a| a.to_string(ctx)).transpose()?.map(|s| s.to_std_string_escaped()).unwrap_or_default();
+    let time = args.get(1).map(|a| a.to_number(ctx)).transpose()?.unwrap_or(0.0).max(0.0);
+    let val_json = args.get(2).map(|a| js_to_json(a, ctx)).transpose()?.unwrap_or(Value::Null);
+    let easing_str = args.get(3).and_then(|a| if a.is_undefined() || a.is_null() { None } else { a.to_string(ctx).ok().map(|s| s.to_std_string_escaped()) });
+
+    let anim_val = match &val_json {
+        Value::Number(n) => AnimValue::Float(n.as_f64().unwrap_or(0.0) as f32),
+        Value::String(s) => AnimValue::Color(Color::hex(s)),
+        Value::Array(a) if a.len() >= 2 => AnimValue::Vec2(Vec2::new(
+            a[0].as_f64().unwrap_or(0.0) as f32,
+            a[1].as_f64().unwrap_or(0.0) as f32,
+        )),
+        _ => return Err(err_msg("Nilai keyframe harus berupa angka, [x, y], atau warna #hex")),
+    };
+    let easing = easing_str
+        .and_then(|s| serde_json::from_value::<EasingKind>(Value::String(s.to_lowercase())).ok())
+        .unwrap_or(EasingKind::Linear);
+
+    with_bridge_mut(ctx, |b| {
+        ensure_mutations_allowed(b, "node.anim.setKeyframe")?;
+        if let Some(n) = find_node_any_mut(b, id) {
+            let track = n.anim.tracks.entry(path).or_default();
+            track.keyframes.retain(|kf| (kf.time - time).abs() > 1e-4);
+            track.keyframes.push(TrackKeyframe { time, from_end: false, value: anim_val, easing });
+            track.keyframes.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(std::cmp::Ordering::Equal));
+            b.mutations_applied += 1;
+        }
+        Ok(JsValue::undefined())
+    })
+}
+
+fn anim_fn_clear_track(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let id = extract_node_id(this, ctx)?;
+    let path = args.first().map(|a| a.to_string(ctx)).transpose()?.map(|s| s.to_std_string_escaped()).unwrap_or_default();
+    with_bridge_mut(ctx, |b| {
+        ensure_mutations_allowed(b, "node.anim.clearTrack")?;
+        if let Some(n) = find_node_any_mut(b, id) {
+            n.anim.tracks.remove(&path);
+            b.mutations_applied += 1;
+        }
+        Ok(JsValue::undefined())
+    })
+}
+
+fn anim_fn_clear_all(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let id = extract_node_id(this, ctx)?;
+    with_bridge_mut(ctx, |b| {
+        ensure_mutations_allowed(b, "node.anim.clearAll")?;
+        if let Some(n) = find_node_any_mut(b, id) {
+            n.anim.tracks.clear();
+            b.mutations_applied += 1;
+        }
+        Ok(JsValue::undefined())
+    })
+}
+
+fn node_fn_add_effect(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let parent_id = extract_node_id(this, ctx)?;
+    let effect_id = args
+        .first()
+        .map(|a| a.to_string(ctx))
+        .transpose()?
+        .map(|s| s.to_std_string_escaped())
+        .unwrap_or_default();
+    if effect_id.trim().is_empty() {
+        return Err(err_msg("addEffect membutuhkan effectId (mis. \"base:blur\")"));
+    }
+    let params_val = args.get(1).and_then(|a| if a.is_undefined() || a.is_null() { None } else { js_to_json(a, ctx).ok() });
+    let custom_name = args.get(2).and_then(|a| if a.is_undefined() || a.is_null() { None } else { a.to_string(ctx).ok().map(|s| s.to_std_string_escaped()) });
+
+    let new_id = with_bridge_mut(ctx, |b| {
+        ensure_mutations_allowed(b, "node.addEffect")?;
+        if b.created_nodes_count >= MAX_CREATED_NODES_PER_EVAL {
+            return Err(err_msg("Batas pembuatan node per evaluasi tercapai"));
+        }
+        let mut spec = EffectSpec::new(effect_id.clone());
+        if let Some(Value::Object(map)) = params_val {
+            for (k, v) in map {
+                spec.params.insert(k, Bindable::Static(json_to_param_value(&v)));
+            }
+        }
+        let label = custom_name.unwrap_or_else(|| effect_id.clone());
+        let mut fx = Node::new(label, Content::Effect(spec)).with_frame(Frame::full());
+        fx.timing.start = 0.0;
+        fx.timing.duration = None;
+        let fx_id = fx.id;
+        if let Some(parent) = find_node_any_mut(b, parent_id) {
+            parent.children.push(fx);
+            b.created_nodes_count += 1;
+            b.mutations_applied += 1;
+            Ok(Some(fx_id))
+        } else {
+            Ok(None)
+        }
+    })?;
+
+    match new_id {
+        Some(id) => Ok(JsValue::from(build_node_proxy(id, ctx))),
+        None => Ok(JsValue::null()),
+    }
+}
+
+fn node_fn_get_effects(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let id = extract_node_id(this, ctx)?;
+    let ids = with_bridge(ctx, |b| {
+        let list: Vec<Uuid> = find_node_any(b, id)
+            .map(|n| {
+                n.children
+                    .iter()
+                    .filter(|c| matches!(c.content, Content::Effect(_)))
+                    .map(|c| c.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(list)
+    })?;
+    let arr = JsArray::new(ctx);
+    for fx_id in ids {
+        arr.push(JsValue::from(build_node_proxy(fx_id, ctx)), ctx)?;
+    }
+    Ok(arr.into())
+}
+
+fn node_fn_set_effect_param(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let id = extract_node_id(this, ctx)?;
+    let a0 = args.first().map(|a| a.to_string(ctx)).transpose()?.map(|s| s.to_std_string_escaped()).unwrap_or_default();
+    let a1 = args.get(1).cloned().unwrap_or(JsValue::undefined());
+    let a2 = args.get(2).cloned();
+
+    // Support both:
+    //   effectNode.setEffectParam("radius", 12)
+    //   parentNode.setEffectParam("base:blur", "radius", 12)
+    let (target_fx, param_key, val_js) = if let Some(v) = a2 {
+        let key = a1.to_string(ctx)?.to_std_string_escaped();
+        (Some(a0), key, v)
+    } else {
+        (None, a0, a1)
+    };
+    let val_json = js_to_json(&val_js, ctx)?;
+    let pv = json_to_param_value(&val_json);
+
+    let updated = with_bridge_mut(ctx, |b| {
+        ensure_mutations_allowed(b, "node.setEffectParam")?;
+        if let Some(n) = find_node_any_mut(b, id) {
+            if let Some(ref fx_key) = target_fx {
+                for ch in &mut n.children {
+                    if let Content::Effect(ref mut spec) = ch.content {
+                        if spec.id == *fx_key || ch.name == *fx_key {
+                            spec.params.insert(param_key.clone(), Bindable::Static(pv.clone()));
+                            b.mutations_applied += 1;
+                            return Ok(true);
+                        }
+                    }
+                }
+            } else if let Content::Effect(ref mut spec) = n.content {
+                spec.params.insert(param_key, Bindable::Static(pv));
+                b.mutations_applied += 1;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })?;
+    Ok(JsValue::from(updated))
+}
+
+fn node_fn_remove_effect(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let id = extract_node_id(this, ctx)?;
+    let target = args.first().map(|a| a.to_string(ctx)).transpose()?.map(|s| s.to_std_string_escaped()).unwrap_or_default();
+    let removed = with_bridge_mut(ctx, |b| {
+        ensure_mutations_allowed(b, "node.removeEffect")?;
+        if let Some(n) = find_node_any_mut(b, id) {
+            let before = n.children.len();
+            n.children.retain(|ch| match &ch.content {
+                Content::Effect(spec) => spec.id != target && ch.name != target,
+                _ => true,
+            });
+            if n.children.len() < before {
+                b.mutations_applied += 1;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })?;
+    Ok(JsValue::from(removed))
 }
