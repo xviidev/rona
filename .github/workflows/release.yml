@@ -36,7 +36,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: C:\ffmpeg
-          key: ffmpeg-n7.1-win64-lgpl-shared-v3
+          key: ffmpeg-n9.1-win64-lgpl-shared-v1
 
       - name: Setup FFmpeg SDK & LLVM with SHA-256 verification
         shell: pwsh
@@ -45,7 +45,7 @@ jobs:
           $ffmpegRoot = "C:\ffmpeg"
           if (-not (Test-Path (Join-Path $ffmpegRoot "include"))) {
             $baseUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest"
-            $assetName = "ffmpeg-n7.1-latest-win64-lgpl-shared-7.1.zip"
+            $assetName = "ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip"
             $zipPath = Join-Path $env:RUNNER_TEMP $assetName
             $sumsPath = Join-Path $env:RUNNER_TEMP "checksums.sha256"
             $extractDir = Join-Path $env:RUNNER_TEMP "ffmpeg-extract"
