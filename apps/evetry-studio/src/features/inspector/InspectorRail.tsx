@@ -6,6 +6,7 @@ import {
   KeyframeAddIcon,
   LayerMask01Icon,
   Shapes01Icon,
+  SparklesIcon,
   SwatchBookIcon,
   TextIcon,
   VolumeHighIcon,
@@ -37,6 +38,8 @@ export interface InspectorRailProps {
   layer: LayerSummary | undefined;
   context: InspectorContext;
   onSelectPanel: (panelId: InspectorRailPanelId) => void;
+  aiOpen?: boolean;
+  onToggleAi?: () => void;
 }
 
 /**
@@ -48,6 +51,8 @@ export function InspectorRail({
   layer,
   context,
   onSelectPanel,
+  aiOpen = false,
+  onToggleAi,
 }: InspectorRailProps) {
   const visiblePanels = INSPECTOR_PANELS.filter(
     (panel) => getPanelAvailability(panel.id, layer, context).enabled
@@ -69,6 +74,19 @@ export function InspectorRail({
           />
         );
       })}
+      {onToggleAi && (
+        <div className="mt-auto flex flex-col items-center pt-2">
+          <div className="mb-1.5 h-px w-6 bg-[#23232a]" />
+          <RailButton
+            side="right"
+            icon={SparklesIcon}
+            label="AI"
+            title="AI Assistant (Ctrl+K)"
+            active={aiOpen}
+            onClick={onToggleAi}
+          />
+        </div>
+      )}
     </RailNav>
   );
 }

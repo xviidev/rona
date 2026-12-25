@@ -5,6 +5,7 @@ import {
   Folder01Icon,
   Image01Icon,
   Layers01Icon,
+  Settings01Icon,
   SlidersHorizontalIcon,
   AiCollageTemplateIcon,
   SwatchBookIcon,
@@ -68,6 +69,8 @@ export interface LeftSidebarProps {
   settings?: AppSettings;
   onStateSync?: (next: StudioState, statusMessage?: string) => void;
   onOpenAiSettings?: () => void;
+  settingsOpen?: boolean;
+  onToggleSettings?: () => void;
 }
 
 interface RailItem {
@@ -128,6 +131,8 @@ export function LeftSidebar({
   settings,
   onStateSync,
   onOpenAiSettings,
+  settingsOpen = false,
+  onToggleSettings,
 }: LeftSidebarProps) {
   const [activeSection, setActiveSection] = useState<LeftRailSection>(
     mode === "reel" ? "assets" : "layers"
@@ -165,6 +170,19 @@ export function LeftSidebar({
             />
           );
         })}
+        {onToggleSettings && (
+          <div className="mt-auto flex flex-col items-center pt-2">
+            <div className="mb-1.5 h-px w-6 bg-[#23232a]" />
+            <RailButton
+              side="left"
+              icon={Settings01Icon}
+              label="Settings"
+              title="Settings & Shortcuts"
+              active={settingsOpen}
+              onClick={onToggleSettings}
+            />
+          </div>
+        )}
       </RailNav>
 
       {drawerOpen && (

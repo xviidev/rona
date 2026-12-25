@@ -15,14 +15,11 @@ import {
   PauseIcon,
   PlayIcon,
   RedoIcon,
-  Settings01Icon,
   SlidersHorizontalIcon,
-  SparklesIcon,
   SquareIcon,
   TextIcon,
   UndoIcon,
 } from "@hugeicons/core-free-icons";
-import { AssistantPanel } from "@/components/AssistantPanel";
 import { EditorToolbar, type CanvasToolMode } from "@/components/EditorToolbar";
 import { ExportPanel } from "@/components/ExportPanel";
 import { InspectorPanel } from "@/components/InspectorPanel";
@@ -757,7 +754,7 @@ export default function App() {
 
       if (mod && ev.key.toLowerCase() === "k") {
         ev.preventDefault();
-        setAiOpen((v) => !v);
+        setSettingsOpen(false); setExportPanelOpen(false); setAiOpen((v) => !v);
       } else if (mod && ev.key.toLowerCase() === "b") {
         const sel = state?.selected ?? [];
         if (sel.length === 1) {
@@ -1034,27 +1031,11 @@ export default function App() {
 
           <Button
             size="icon"
-            variant={aiOpen ? "active" : "ghost"}
-            title="AI Command (Ctrl+K)"
-            onClick={() => setAiOpen((v) => !v)}
-          >
-            <HugeiconsIcon icon={SparklesIcon} size={14} strokeWidth={1.8} />
-          </Button>
-          <Button
-            size="icon"
             variant="ghost"
-            title="Pengaturan Kanvas / Scene"
+            title="Canvas / Scene Settings"
             onClick={() => setSceneOpen(true)}
           >
             <HugeiconsIcon icon={SlidersHorizontalIcon} size={14} strokeWidth={1.8} />
-          </Button>
-          <Button
-            size="icon"
-            variant="ghost"
-            title="Pengaturan & Shortcut"
-            onClick={() => { setExportPanelOpen(false); setSettingsOpen((v) => !v); }}
-          >
-            <HugeiconsIcon icon={Settings01Icon} size={14} strokeWidth={1.8} />
           </Button>
         </div>
       </header>
@@ -1107,8 +1088,15 @@ export default function App() {
               void runAction("Layer dihapus", () => ronaBridge.removeNodeById(id))
             }
             settings={settings}
+            settingsOpen={settingsOpen}
+            onToggleSettings={() => {
+              setExportPanelOpen(false);
+              setAiOpen(false);
+              setSettingsOpen((v) => !v);
+            }}
             onOpenAiSettings={() => {
               setExportPanelOpen(false);
+              setAiOpen(false);
               setSettingsInitialTab("ai");
               setSettingsOpen(true);
             }}
@@ -1368,6 +1356,25 @@ export default function App() {
                   onStartShapeBuilder={() =>
                     void handleInput({ type: "start_multi_shape_builder" })
                   }
+                  aiOpen={aiOpen}
+                  onToggleAi={() => {
+                    setSettingsOpen(false);
+                    setExportPanelOpen(false);
+                    setSettingsOpen(false); setExportPanelOpen(false); setAiOpen((v) => !v);
+                  }}
+                  onRunAi={async (prompt) => {
+                    const seq = ++stateSeqRef.current;
+                    const res = await ronaBridge.runAiCommand(prompt);
+                    applyState(seq, res.state);
+                    setStatus(res.message);
+                    return res.message;
+                  }}
+                  onOpenAiSettings={() => {
+                    setAiOpen(false);
+                    setExportPanelOpen(false);
+                    setSettingsInitialTab("ai");
+                    setSettingsOpen(true);
+                  }}
                   onUpdateNode={handleUpdateNode}
                   onUpdateScene={(patch) =>
                     void runAction("Scene updated", () => ronaBridge.updateSceneSettings(patch))
@@ -1661,17 +1668,7 @@ export default function App() {
         state={state}
         onApply={(patch) => void runAction("Scene updated", () => ronaBridge.updateSceneSettings(patch))}
       />
-      <AssistantPanel
-        open={aiOpen}
-        onClose={() => setAiOpen(false)}
-        onRun={async (prompt) => {
-          const seq = ++stateSeqRef.current;
-          const res = await ronaBridge.runAiCommand(prompt);
-          applyState(seq, res.state);
-          setStatus(res.message);
-          return res.message;
-        }}
-      />
+
     </div>
   );
 }

@@ -54,14 +54,14 @@ export function RailButton({
       title={title ?? label}
       aria-pressed={active}
       className={cn(
-        "group relative flex h-[40px] w-[40px] shrink-0 cursor-pointer flex-col items-center justify-center gap-0.5 rounded-[7px] transition-colors",
+        "group relative flex h-[40px] w-[44px] shrink-0 cursor-pointer flex-col items-center justify-center gap-0.5 rounded-[7px] transition-colors",
         active
           ? "bg-[#22222b] text-[#fafafa]"
           : "text-[#8a8a93] hover:bg-[#18181f] hover:text-[#e4e4e7]"
       )}
     >
       <HugeiconsIcon icon={icon} size={15} strokeWidth={active ? 2 : 1.7} />
-      <span className="max-w-[38px] truncate text-[9px] leading-none font-medium">
+      <span className="max-w-[44px] truncate text-[8.5px] leading-none font-medium">
         {label}
       </span>
     </button>

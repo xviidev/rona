@@ -6,6 +6,7 @@ import {
   ViewIcon,
   ViewOffIcon,
 } from "@hugeicons/core-free-icons";
+import { AssistantPanel } from "@/components/AssistantPanel";
 import { InspectorRail } from "@/features/inspector/InspectorRail";
 import { TextInspectorPane } from "@/features/inspector/TextInspectorPane";
 import { TransformPane } from "@/features/inspector/panes/TransformPane";
@@ -87,6 +88,10 @@ interface InspectorPanelProps {
   onSetSelectedVertexMirroring?: (mirroring: HandleMirroring) => void;
   onBooleanOp?: (op: BooleanOp) => void;
   onStartShapeBuilder?: () => void;
+  aiOpen?: boolean;
+  onToggleAi?: () => void;
+  onRunAi?: (prompt: string) => Promise<string>;
+  onOpenAiSettings?: () => void;
 }
 
 export function InspectorPanel({
@@ -115,6 +120,10 @@ export function InspectorPanel({
   onSetSelectedVertexMirroring,
   onBooleanOp,
   onStartShapeBuilder,
+  aiOpen = false,
+  onToggleAi,
+  onRunAi,
+  onOpenAiSettings,
 }: InspectorPanelProps) {
   const selectedIds = state?.selected ?? [];
   const selectedInfo =
@@ -291,6 +300,14 @@ export function InspectorPanel({
       : undefined;
 
   const handleSelectRailPanel = (panelId: InspectorRailPanelId) => {
+    if (aiOpen) {
+      onToggleAi?.();
+      setDrawerOpen(true);
+      setActivePanel(panelId);
+      const keepCurrent = getTabAvailability(panelId, resolvedTab, layer, inspectorCtx).enabled;
+      setActiveTab(keepCurrent ? resolvedTab : firstEnabledTab(panelId, layer, inspectorCtx));
+      return;
+    }
     if (drawerOpen && resolvedPanel === panelId) {
       setDrawerOpen(false);
       return;
@@ -310,7 +327,14 @@ export function InspectorPanel({
 
   return (
     <div className="flex h-full shrink-0">
-      {drawerOpen && (
+      {aiOpen && onRunAi ? (
+        <AssistantPanel
+          activeLayerName={layer?.name ?? null}
+          onClose={() => onToggleAi?.()}
+          onRun={onRunAi}
+          onOpenSettings={onOpenAiSettings}
+        />
+      ) : drawerOpen ? (
         <Panel
           side="right"
           title={activePanelDef.title}
@@ -654,12 +678,14 @@ export function InspectorPanel({
             </div>
           )}
         </Panel>
-      )}
+      ) : null}
       <InspectorRail
-        activePanel={drawerOpen ? resolvedPanel : null}
+        activePanel={!aiOpen && drawerOpen ? resolvedPanel : null}
         layer={layer}
         context={inspectorCtx}
         onSelectPanel={handleSelectRailPanel}
+        aiOpen={aiOpen}
+        onToggleAi={onToggleAi}
       />
     </div>
   );
