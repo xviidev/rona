@@ -66,6 +66,7 @@ pub trait FrameProvider {
 
     /// Optional native-resolution NV12 path: returns `(src_w, src_h, nv12_bytes, bt709, tv_range)`
     /// (`src_w % 4 == 0 && src_h % 2 == 0`) independent of gizmo/box size for 100% GPU scaling + YUV->RGBA.
+    #[allow(clippy::type_complexity)]
     fn sample_video_frame_nv12_native(
         &mut self,
         _asset_id: Uuid,
@@ -118,7 +119,7 @@ impl<'a, 'b> SceneTransitionProvider<'a, 'b> {
         Self { scene, inner }
     }
 
-    fn find_node<'n>(root: &'n Node, target: Uuid) -> Option<&'n Node> {
+    fn find_node(root: &Node, target: Uuid) -> Option<&Node> {
         if root.id == target {
             return Some(root);
         }
@@ -140,9 +141,9 @@ impl<'a, 'b> SceneTransitionProvider<'a, 'b> {
         let eval_time = timeline_time.clamp(start, max_t);
 
         let mut sub_scene = Scene::new(scene.root.name.clone(), scene.width, scene.height, scene.fps);
-        sub_scene.root.timing = scene.root.timing.clone();
+        sub_scene.root.timing = scene.root.timing;
         sub_scene.inputs = scene.inputs.clone();
-        sub_scene.root.timing = scene.root.timing.clone();
+        sub_scene.root.timing = scene.root.timing;
         sub_scene.root.children.push(isolated);
         evaluate_scene(&sub_scene, eval_time, &EvalContext::default())
     }

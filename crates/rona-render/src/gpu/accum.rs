@@ -89,7 +89,7 @@ impl GpuEngine {
             });
             pass.set_pipeline(&self.pipelines.tex_sample_to_accum.1);
             pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups((ow + 7) / 8, (oh + 7) / 8, 1);
+            pass.dispatch_workgroups(ow.div_ceil(8), oh.div_ceil(8), 1);
         }
         self.queue.submit(Some(encoder.finish()));
         Ok(())
@@ -242,7 +242,7 @@ impl GpuEngine {
                     });
                     pass.set_pipeline(&self.pipelines.tex_composite.1);
                     pass.set_bind_group(0, &bg, &[]);
-                    pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+                    pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
                 }
                 pool.flip_accum();
             }
@@ -352,7 +352,7 @@ impl GpuEngine {
                 });
                 pass.set_pipeline(&self.pipelines.composite.1);
                 pass.set_bind_group(0, bg, &[]);
-                pass.dispatch_workgroups((rw + 7) / 8, (rh + 7) / 8, 1);
+                pass.dispatch_workgroups(rw.div_ceil(8), rh.div_ceil(8), 1);
             }
             pool.flip_accum();
         }

@@ -249,6 +249,7 @@ impl GpuGlyphAtlas {
         self.ensure_white_texel(queue);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_get_or_upload(
         &mut self,
         queue: &wgpu::Queue,
@@ -361,6 +362,7 @@ pub(crate) enum GlyphAtlasDrawCmd<'a> {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 fn flush_glyph_batch(
     device: &wgpu::Device,
     queue: &wgpu::Queue,

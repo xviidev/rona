@@ -66,11 +66,10 @@ pub(crate) fn try_composite_text_roi<'f>(
         fonts,
         cache,
     );
-    if !*gpu_accum.scene_has_content {
-        if try_draw_text_doc_glyph_atlas(item, doc, tr_atlas, out_w, out_h, opacity, fonts, engine)? {
+    if !*gpu_accum.scene_has_content
+        && try_draw_text_doc_glyph_atlas(item, doc, tr_atlas, out_w, out_h, opacity, fonts, engine)? {
             return Ok(true);
         }
-    }
     let (lbw, lbh) = crate::vector::shapes::unwarped_item_size(item);
     let (tbw, tbh) = cached_text_doc_bounds(doc, fonts);
     let bw = lbw.max(tbw);

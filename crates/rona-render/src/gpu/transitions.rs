@@ -162,7 +162,7 @@ impl GpuEngine {
             });
             pass.set_pipeline(&self.pipelines.nv12_to_rgba.1);
             pass.set_bind_group(0, bg, &[]);
-            pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
         }
         self.queue.submit(Some(encoder.finish()));
         Ok(())
@@ -444,7 +444,7 @@ impl GpuEngine {
                         });
                         pass.set_pipeline(&pipe.1);
                         pass.set_bind_group(0, &bg, &[]);
-                        pass.dispatch_workgroups((pw + 7) / 8, (ph + 7) / 8, 1);
+                        pass.dispatch_workgroups(pw.div_ceil(8), ph.div_ceil(8), 1);
                     }
                     cur_is_hdr = next_is_hdr;
                     hdr_in_a = next_hdr_in_a;
@@ -536,7 +536,7 @@ impl GpuEngine {
                                 });
                             pass.set_pipeline(&custom_tex.1);
                             pass.set_bind_group(0, &bg, &[]);
-                            pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+                            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
                         }
                         return;
                     }
@@ -601,7 +601,7 @@ impl GpuEngine {
                                 });
                             pass.set_pipeline(&custom.1);
                             pass.set_bind_group(0, &bg, &[]);
-                            pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+                            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
                         }
                         self.encode_buf_to_straight_tex(
                             encoder,
@@ -741,7 +741,7 @@ impl GpuEngine {
             });
             pass.set_pipeline(&self.pipelines.video_quad_yuv.1);
             pass.set_bind_group(0, &pool.bg_yuv_a_to_scratch_a, &[]);
-            pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
         }
         {
             let bg_b = pool.bg_yuv_b_to_scratch_b.as_ref().unwrap();
@@ -751,7 +751,7 @@ impl GpuEngine {
             });
             pass.set_pipeline(&self.pipelines.video_quad_yuv.1);
             pass.set_bind_group(0, bg_b, &[]);
-            pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
         }
         self.encode_transition_into_pixel_tex(&mut encoder, pool, w, h, op, progress);
         if !post_filters.is_empty() {

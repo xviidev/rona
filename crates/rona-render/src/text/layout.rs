@@ -114,7 +114,7 @@ pub(crate) fn layout_text_doc_lines<'a>(
                 let initial = layout_text_doc_lines_scaled(doc, fonts, 1.0, opt_w, None);
                 let fits = |l: &TextDocLayout<'_>| {
                     l.block_h <= limit_h + 0.5
-                        && opt_w.map_or(true, |lw| l.max_line_w <= lw + 0.5)
+                        && opt_w.is_none_or(|lw| l.max_line_w <= lw + 0.5)
                 };
                 if fits(&initial) {
                     if fonts.text_doc_meta_cache.len() >= 256 {
@@ -252,7 +252,7 @@ fn layout_text_doc_lines_scaled<'a>(
             }
             if let Some(limit_w) = max_w {
                 let at_ellipsis_line = doc.overflow == TextOverflow::Ellipsis
-                    && max_lines.map_or(true, |ml| lines.len() >= ml);
+                    && max_lines.is_none_or(|ml| lines.len() >= ml);
                 if at_ellipsis_line {
                     let cur_line_w = lines.last().unwrap().width;
                     let (m_full, runs_full) = shape_seg(part, s_fam, s_size, s_wt, span.italic);
@@ -375,8 +375,8 @@ fn layout_text_doc_lines_scaled<'a>(
                         }
                         // Cari prefix karakter terpanjang yang masih muat dalam `limit_w` (minimal 1 char)
                         let mut fit_len = 0usize;
-                        let mut char_iter = buf.char_indices().peekable();
-                        while let Some((idx, ch)) = char_iter.next() {
+                        let char_iter = buf.char_indices().peekable();
+                        for (idx, ch) in char_iter {
                             let next_end = idx + ch.len_utf8();
                             let (mp, _) = shape_seg(&buf[..next_end], s_fam, s_size, s_wt, span.italic);
                             if cur_w + (mp.width as f64) <= limit_w {

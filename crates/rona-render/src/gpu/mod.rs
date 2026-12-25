@@ -55,6 +55,7 @@ pub(crate) struct GpuEngine {
     pub(crate) overlay_cache_misses: AtomicU64,
     pub(crate) current_frame_time_bits: std::sync::atomic::AtomicU32,
     #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::type_complexity)]
     pub(crate) wgsl_file_cache: Mutex<
         std::collections::HashMap<
             String,
@@ -406,7 +407,7 @@ impl GpuEngine {
         });
         pass.set_pipeline(&self.pipelines.tex_to_buf.1);
         pass.set_bind_group(0, &bg, &[]);
-        pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+        pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
     }
 
     /// Custom-WGSL bridge: unpacks linear `src_buf` (`array<u32>`) into `dst_view` (`Rgba8Unorm`).
@@ -451,7 +452,7 @@ impl GpuEngine {
         });
         pass.set_pipeline(&self.pipelines.buf_to_straight_tex.1);
         pass.set_bind_group(0, &bg, &[]);
-        pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+        pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
     }
 
     /// Renders `scene` into a pooled Vello texture and encodes `tex_to_straight` -> `pool.pixel_tex`.
@@ -523,7 +524,7 @@ impl GpuEngine {
         });
         pass.set_pipeline(&self.pipelines.tex_to_straight.1);
         pass.set_bind_group(0, &bg, &[]);
-        pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+        pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
         Ok(())
     }
 
@@ -574,6 +575,7 @@ impl GpuEngine {
         rpass.draw(0..3, 0..1);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_composite_pixel_over_accum(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -613,7 +615,7 @@ impl GpuEngine {
             });
             pass.set_pipeline(&self.pipelines.composite.1);
             pass.set_bind_group(0, bg, &[]);
-            pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
         }
         pool.flip_accum();
     }

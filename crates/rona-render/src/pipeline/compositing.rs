@@ -335,7 +335,8 @@ pub(crate) fn draw_item_into_scene<'f>(
     }
 
     let tr = if let Some(ptr) = parent_tr {
-        let base = ptr
+        
+        ptr
             * build_item_affine(
                 item,
                 0.0,
@@ -346,8 +347,7 @@ pub(crate) fn draw_item_into_scene<'f>(
                 assets.elements,
                 fonts,
                 cache,
-            );
-        base
+            )
     } else {
         build_item_affine(
             item,
@@ -610,11 +610,7 @@ pub(crate) fn draw_item_into_scene<'f>(
                 / vb_scale.max(1e-3);
             let smoothing = item.style.corners.smoothing as f64;
 
-            let owned_path: Option<BezPath> = if let Some(vn) = network.as_ref().filter(|n| !n.is_empty()) {
-                Some(build_vector_network_path(vn, corner_r, smoothing))
-            } else {
-                None
-            };
+            let owned_path: Option<BezPath> = network.as_ref().filter(|n| !n.is_empty()).map(|vn| build_vector_network_path(vn, corner_r, smoothing));
             let cached_path = if owned_path.is_none() {
                 cache.parse_svg_path(d)
             } else {

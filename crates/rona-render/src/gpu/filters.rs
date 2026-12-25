@@ -5,6 +5,7 @@ use crate::registry::{GpuEffectOp, ResolvedAssetTexture};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
+#[allow(clippy::enum_variant_names)]
 enum FilterPass {
     CustomShader {
         wgsl: String,
@@ -120,8 +121,8 @@ impl GpuEngine {
             }
         }
 
-        let wg_x = (w + 7) / 8;
-        let wg_y = (h + 7) / 8;
+        let wg_x = w.div_ceil(8);
+        let wg_y = h.div_ceil(8);
         let needed = (w as u64) * (h as u64) * 4;
         let mut src_in_pixel = true;
 
@@ -444,7 +445,7 @@ impl GpuEngine {
                                     });
                                 cpass.set_pipeline(&pipe.1);
                                 cpass.set_bind_group(0, &bg, &[]);
-                                cpass.dispatch_workgroups((pw + 7) / 8, (ph + 7) / 8, 1);
+                                cpass.dispatch_workgroups(pw.div_ceil(8), ph.div_ceil(8), 1);
                             }
                             cur_is_hdr = next_is_hdr;
                             hdr_in_a = next_hdr_in_a;

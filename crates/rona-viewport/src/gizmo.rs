@@ -335,6 +335,7 @@ struct ActiveDrag {
 
 /// Pengendali interaksi seleksi, drag, resize, rotasi, dan marquee untuk `ViewportSession`.
 #[derive(Debug, Clone)]
+#[derive(Default)]
 pub struct GizmoController {
     pub selected: Vec<Uuid>,
     pub hovered: Option<Uuid>,
@@ -346,20 +347,6 @@ pub struct GizmoController {
     last_modifiers: Modifiers,
 }
 
-impl Default for GizmoController {
-    fn default() -> Self {
-        Self {
-            selected: Vec::new(),
-            hovered: None,
-            config: GizmoConfig::default(),
-            interaction: InteractionConfig::default(),
-            active_guides_world: Vec::new(),
-            active_hud: None,
-            active_drag: None,
-            last_modifiers: Modifiers::default(),
-        }
-    }
-}
 
 impl GizmoController {
     pub fn new() -> Self {
@@ -1776,7 +1763,7 @@ impl GizmoController {
     }
 }
 
-fn find_item<'a>(plan: &'a RenderPlan, id: Uuid) -> Option<&'a RenderItem> {
+fn find_item(plan: &RenderPlan, id: Uuid) -> Option<&RenderItem> {
     plan.items.iter().find(|i| i.node_id == id)
 }
 
@@ -1894,6 +1881,7 @@ struct PointerLockedBox {
     flip_y: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rebuild_box_interval(
     w0: f32,
     h0: f32,

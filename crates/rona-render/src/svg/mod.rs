@@ -179,8 +179,8 @@ fn render_items_to_svg_inner(
     items: &[RenderItem],
     elements: &[Package],
     fonts: &mut FontRegistry,
-    mut defs: &mut String,
-    mut grad_idx: &mut usize,
+    defs: &mut String,
+    grad_idx: &mut usize,
 ) -> String {
     let cx = w as f32 * 0.5;
     let cy = h as f32 * 0.5;
@@ -227,19 +227,19 @@ fn render_items_to_svg_inner(
 
         let filter_attr = build_svg_filter_attr(
             &item.style.shadows,
-            &mut defs,
-            &mut grad_idx,
+            defs,
+            grad_idx,
         );
         let blend_attr = svg_blend_mode_attr(item.style.blend_mode);
 
-        let primary_fill: Option<&Paint> = item.style.fills.first().map(|b| b);
+        let primary_fill: Option<&Paint> = item.style.fills.first();
         let primary_stroke: Option<&ResolvedStroke> = item.style.strokes.first();
         match &item.content {
             ResolvedContent::Shape(ResolvedShapeGeometry::Rect) => {
                 let width = &item.local_bounds.width();
                 let height = &item.local_bounds.height();
-                let st_attr = format_stroke_spec(primary_stroke, &mut defs, &mut grad_idx);
-                let fill_attr = format_fill_attr(primary_fill, &mut defs, &mut grad_idx);
+                let st_attr = format_stroke_spec(primary_stroke, defs, grad_idx);
+                let fill_attr = format_fill_attr(primary_fill, defs, grad_idx);
                 let eff_cr = item.style.corners.radius;
                 let [r_tl, r_tr, r_br, r_bl] = eff_cr;
                 let smoothing = item.style.corners.smoothing;
@@ -266,8 +266,8 @@ fn render_items_to_svg_inner(
                 let ry_v = (item.local_bounds.height() * 0.5).max(0.0);
                 let rx = &rx_v;
                 let ry = &ry_v;
-                let st_attr = format_stroke_spec(primary_stroke, &mut defs, &mut grad_idx);
-                let fill_attr = format_fill_attr(primary_fill, &mut defs, &mut grad_idx);
+                let st_attr = format_stroke_spec(primary_stroke, defs, grad_idx);
+                let fill_attr = format_fill_attr(primary_fill, defs, grad_idx);
                 body_svg.push_str(&format!(
                     "<g transform=\"{}\" opacity=\"{:.3}\"{}{}><ellipse cx=\"0\" cy=\"0\" rx=\"{:.2}\" ry=\"{:.2}\" {} {}/></g>",
                     transform, op, filter_attr, blend_attr, rx, ry, fill_attr, st_attr
@@ -280,8 +280,8 @@ fn render_items_to_svg_inner(
             }) => {
                 let radius_v = (item.local_bounds.width().min(item.local_bounds.height()) * 0.5).max(0.0);
                 let radius = &radius_v;
-                let st_attr = format_stroke_spec(primary_stroke, &mut defs, &mut grad_idx);
-                let fill_attr = format_fill_attr(primary_fill, &mut defs, &mut grad_idx);
+                let st_attr = format_stroke_spec(primary_stroke, defs, grad_idx);
+                let fill_attr = format_fill_attr(primary_fill, defs, grad_idx);
                 let count = (*sides).max(3);
                 let raw_pts: Vec<[f32; 2]> = if let Some(ir) = inner_radius {
                     let total = count * 2;
@@ -323,7 +323,7 @@ fn render_items_to_svg_inner(
             }
             ResolvedContent::Shape(ResolvedShapeGeometry::Line { from, to }) => {
 
-                let st_attr = format_stroke_spec(primary_stroke, &mut defs, &mut grad_idx);
+                let st_attr = format_stroke_spec(primary_stroke, defs, grad_idx);
                 body_svg.push_str(&format!(
                     "<g transform=\"{}\" opacity=\"{:.3}\"{}{}><line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" {}/></g>",
                     transform, op, filter_attr, blend_attr, from.x, from.y, to.x, to.y, st_attr
@@ -341,11 +341,11 @@ fn render_items_to_svg_inner(
                 let is_trimmed = *trim_start > 0.001 || *trim_end < 0.999;
                 let st_attr = format_stroke_spec_ex(
                     primary_stroke,
-                    &mut defs,
-                    &mut grad_idx,
+                    defs,
+                    grad_idx,
                     !is_trimmed,
                 );
-                let fill_attr = format_fill_attr(primary_fill, &mut defs, &mut grad_idx);
+                let fill_attr = format_fill_attr(primary_fill, defs, grad_idx);
                 let rule = match fill_rule {
                     FillRule::EvenOdd => "evenodd",
                     FillRule::NonZero => "nonzero",
@@ -579,7 +579,7 @@ fn render_items_to_svg_inner(
 
                 // Optional rounded text background (Box or PerLine)
                 if let Some(bg) = doc.background.as_ref() {
-                    let bg_fill_attr = format_fill_attr(Some(&bg.paint), &mut defs, &mut grad_idx);
+                    let bg_fill_attr = format_fill_attr(Some(&bg.paint), defs, grad_idx);
                     let rx = bg.corner_radius.max(0.0);
                     match bg.mode {
                         TextBackgroundMode::Box => {
@@ -647,9 +647,9 @@ fn render_items_to_svg_inner(
                         let s_size = (span.font_size.max(1.0) * shrink_scale).max(1.0);
                         let s_style = if span.italic { "italic" } else { "normal" };
                         let s_fill_attr =
-                            format_fill_attr(Some(&span.fill), &mut defs, &mut grad_idx);
+                            format_fill_attr(Some(&span.fill), defs, grad_idx);
                         let eff_stroke = span.stroke.as_ref().or(doc.stroke.as_ref());
-                        let s_st = format_stroke_spec(eff_stroke, &mut defs, &mut grad_idx);
+                        let s_st = format_stroke_spec(eff_stroke, defs, grad_idx);
                         let s_deco = match (span.underline, span.strikethrough) {
                             (true, true) => " text-decoration=\"underline line-through\"",
                             (true, false) => " text-decoration=\"underline\"",
@@ -668,7 +668,7 @@ fn render_items_to_svg_inner(
                         }
                         if let Some(hl_paint) = span.highlight.as_ref() {
                             let hl_fill =
-                                format_fill_attr(Some(hl_paint), &mut defs, &mut grad_idx);
+                                format_fill_attr(Some(hl_paint), defs, grad_idx);
                             let pad_x = (s_size * 0.16).clamp(3.0, 10.0);
                             let pad_y = (s_size * 0.10).clamp(2.0, 6.0);
                             let pill_r = (s_size * 0.28).clamp(4.0, 14.0);

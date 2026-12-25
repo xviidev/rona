@@ -859,9 +859,11 @@ mod tests {
 
     #[test]
     fn gizmo_style_roundtrips_json_and_builds_vello_scene() {
-        let mut style = GizmoStyle::default();
-        style.corner_handle_shape = HandleShape::RoundedSquare;
-        style.selection_box_rgba = [59, 130, 246, 255];
+        let style = GizmoStyle {
+            corner_handle_shape: HandleShape::RoundedSquare,
+            selection_box_rgba: [59, 130, 246, 255],
+            ..GizmoStyle::default()
+        };
         let json = serde_json::to_string(&style).unwrap();
         let parsed: GizmoStyle = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, style);

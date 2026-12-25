@@ -704,8 +704,8 @@ impl ViewportSession {
                 };
                 self.drag_origin_nodes.push(NodeDragSnapshot {
                     id,
-                    frame: node.frame.clone(),
-                    transform: node.transform.clone(),
+                    frame: node.frame,
+                    transform: node.transform,
                     anim: node.anim.clone(),
                     eval_w,
                     eval_h,
@@ -1238,7 +1238,7 @@ impl ViewportSession {
                             if let (Content::Text(ref mut doc), Some(torig)) = (&mut node.content, snap.text_origin) {
                                 doc.font_size = torig.font_size;
                                 doc.letter_spacing = torig.letter_spacing;
-                                for (sp, ofs) in doc.spans.iter_mut().zip(torig.span_font_sizes.into_iter()) {
+                                for (sp, ofs) in doc.spans.iter_mut().zip(torig.span_font_sizes) {
                                     sp.font_size = ofs;
                                 }
                                 if let (Some(ref mut bg), Some(pad), Some(cr)) = (&mut doc.background, torig.bg_padding, torig.bg_corner_radius) {
@@ -1246,11 +1246,11 @@ impl ViewportSession {
                                     bg.corner_radius = cr;
                                 }
                             }
-                            for (st, w) in node.style.strokes.iter_mut().zip(snap.style_origin.stroke_widths.into_iter()) {
+                            for (st, w) in node.style.strokes.iter_mut().zip(snap.style_origin.stroke_widths) {
                                 st.width = w;
                             }
                             node.style.corners.radius = snap.style_origin.corner_radii;
-                            for (sh, (off, blur, spread)) in node.style.shadows.iter_mut().zip(snap.style_origin.shadows.into_iter()) {
+                            for (sh, (off, blur, spread)) in node.style.shadows.iter_mut().zip(snap.style_origin.shadows) {
                                 sh.offset = off;
                                 sh.blur = blur;
                                 sh.spread = spread;
@@ -1508,7 +1508,7 @@ impl ViewportSession {
                             ShapeGeometry::Path { d, view_box, network, .. } => {
                                 let net = network
                                     .clone()
-                                    .unwrap_or_else(|| rona_core::VectorNetwork::from_svg_path(&d.fallback()));
+                                    .unwrap_or_else(|| rona_core::VectorNetwork::from_svg_path(d.fallback()));
                                 let vb = (*view_box).or_else(|| net.bounding_box());
                                 (net, vb)
                             }
@@ -2015,8 +2015,8 @@ fn apply_single_from_snapshot(
 
         if child.id == d.node_id {
             // Mulai dari snapshot asal drag (nol feedback-loop, nol floating-point drift)
-            child.frame = snap.frame.clone();
-            child.transform = snap.transform.clone();
+            child.frame = snap.frame;
+            child.transform = snap.transform;
             child.anim = snap.anim.clone();
 
             // Konversi delta dunia kumulatif ke ruang lokal parent (inverse rotation + inverse scale)

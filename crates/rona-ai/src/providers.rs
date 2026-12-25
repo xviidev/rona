@@ -517,7 +517,7 @@ impl AiProvider for SilenceCutProvider {
                 ));
             }
             bytes
-                .chunks_exact(4)
+                .as_chunks::<4>().0.iter()
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect()
         } else if let Some(arr) = req.params.get("samples").and_then(Value::as_array) {
@@ -802,7 +802,8 @@ fn decode_webhook_output(val: &Value) -> Result<AiOutput, AiError> {
                 .unwrap_or_default();
             Ok(AiOutput::RonaNodes(nodes))
         }
-        "media_asset" | _ => {
+        // "media_asset" and any fallback kind
+        _ => {
             let asset_kind: rona_core::AssetKind = val
                 .get("kind")
                 .cloned()

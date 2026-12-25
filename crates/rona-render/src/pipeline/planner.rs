@@ -97,7 +97,7 @@ pub(crate) fn try_plain_single_video_nv12_bypass<'f>(
     bg_hex: Option<&str>,
     frames: &mut Option<&mut (dyn FrameProvider + 'f)>,
 ) -> Option<(Arc<Vec<u8>>, bool, bool)> {
-    if w % 4 != 0 || h % 2 != 0 || !bg_is_plain_black(plan, bg_hex) {
+    if !w.is_multiple_of(4) || !h.is_multiple_of(2) || !bg_is_plain_black(plan, bg_hex) {
         return None;
     }
     let mut candidate: Option<&RenderItem> = None;

@@ -234,6 +234,7 @@ impl CropEditState {
     }
 
     /// Memperbarui crop secara real-time saat drag atau memperbarui hover. Mengembalikan `true` jika node berubah.
+    #[allow(clippy::too_many_arguments)]
     pub fn pointer_move(
         &mut self,
         screen: Vec2,

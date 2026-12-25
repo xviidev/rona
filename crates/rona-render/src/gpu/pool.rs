@@ -17,7 +17,7 @@ pub(super) const VELLO_TARGET_POOL_CAP: usize = 8;
 pub(crate) fn aligned_rgba_bpr(width: u32) -> u32 {
     let raw = width.max(1) * 4;
     let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    ((raw + align - 1) / align) * align
+    raw.div_ceil(align) * align
 }
 
 pub(crate) struct TexSurface {

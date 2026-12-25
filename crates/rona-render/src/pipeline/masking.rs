@@ -92,21 +92,21 @@ fn try_build_sdf_mask_desc(
         }) => {
             let count = (*sides).max(3) as usize;
             let total = if inner_radius.is_some() { count * 2 } else { count };
-            if is_cropped || *corner_rounding > 0.01 || total < 3 || total > 16 {
+            if is_cropped || *corner_rounding > 0.01 || !(3..=16).contains(&total) {
                 return None;
             }
             let fa = solid_fill_alpha(&m_item.style.fills)?;
             let outer_r = (m_item.local_bounds.width().min(m_item.local_bounds.height()) * 0.5).max(0.0);
             let mut v = [[0.0_f32; 2]; 16];
-            for i in 0..total {
+            for (i, slot) in v.iter_mut().enumerate().take(total) {
                 let r = if let Some(ir) = inner_radius {
-                    if i % 2 == 0 { outer_r } else { *ir }
+                    if i.is_multiple_of(2) { outer_r } else { *ir }
                 } else {
                     outer_r
                 } as f64;
                 let a = -std::f64::consts::FRAC_PI_2
                     + (i as f64 / total as f64) * std::f64::consts::TAU;
-                v[i] = [(r * a.cos()) as f32, (r * a.sin()) as f32];
+                *slot = [(r * a.cos()) as f32, (r * a.sin()) as f32];
             }
             (3u32, fa, [0.0; 4], [0.0; 4], v, total as u32)
         }
@@ -194,7 +194,7 @@ pub(crate) fn composite_gpu_masked_item<'f>(
         Vello(vello::Scene),
     }
 
-    let held_target = if parent_tr.is_none() && out_w % 4 == 0 && out_h % 2 == 0 {
+    let held_target = if parent_tr.is_none() && out_w.is_multiple_of(4) && out_h.is_multiple_of(2) {
         if let Some((nv12, bt709, tv_range)) =
             super::planner::plain_fullframe_video_params(&unmasked, doc_w, doc_h, true)
                 .and_then(|(aid, fit, media_time)| {

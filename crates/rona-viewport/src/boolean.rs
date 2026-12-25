@@ -36,12 +36,12 @@ pub enum BooleanOp {
     Divide,
 }
 
-/// Menjalankan operasi Boolean pada daftar `operands` (sudah dalam koordinat world bersama,
-/// terurut dari paling bawah `0` ke paling atas `n-1`).
-///
-/// Mengembalikan `Vec<VectorNetwork>`:
-/// - Untuk `Unite`, `Subtract`, `Intersect`, `Exclude`: 0 atau 1 `VectorNetwork` gabungan.
-/// - Untuk `Divide`: 1 `VectorNetwork` per potongan face tertutup (termasuk bentuk berlubang).
+// Menjalankan operasi Boolean pada daftar `operands` (sudah dalam koordinat world bersama,
+// terurut dari paling bawah `0` ke paling atas `n-1`).
+//
+// Mengembalikan `Vec<VectorNetwork>`:
+// - Untuk `Unite`, `Subtract`, `Intersect`, `Exclude`: 0 atau 1 `VectorNetwork` gabungan.
+// - Untuk `Divide`: 1 `VectorNetwork` per potongan face tertutup (termasuk bentuk berlubang).
 
 /// Mengonversi [`vello::kurbo::BezPath`] secara eksak menjadi [`VectorNetwork`]
 /// (mempertahankan segmen garis & kurva Bézier kubik, serta menaikkan kurva kuadratik ke kubik).
@@ -769,11 +769,11 @@ fn split_t_junctions(net: &mut VectorNetwork, tol: f32) {
         let bb = cubic_bbox(p0, c1, c2, p3);
         let straight = is_straight_seg(seg);
 
-        for vi in 0..n_verts {
+        for (vi, vert) in net.vertices.iter().enumerate().take(n_verts) {
             if vi == seg.start || vi == seg.end {
                 continue;
             }
-            let vp = net.vertices[vi].pos();
+            let vp = vert.pos();
             if vp.x < bb.0 - tol || vp.x > bb.2 + tol || vp.y < bb.1 - tol || vp.y > bb.3 + tol {
                 continue;
             }
@@ -1490,8 +1490,10 @@ mod tests {
         let mut mesh = WarpMesh::identity(3, 3);
         mesh.points[1].y -= 0.35;
         mesh.points[7].y -= 0.25;
-        let mut st = Style::default();
-        st.warp = Some(mesh);
+        let st = Style {
+            warp: Some(mesh),
+            ..Style::default()
+        };
         wr.style = st;
         let wid = wr.id;
         let mut el = Node::new("Ellipse", Content::Shape(ShapeGeometry::Ellipse));

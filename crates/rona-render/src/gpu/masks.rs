@@ -102,9 +102,9 @@ pub(crate) enum GpuMaskTarget<'a> {
 }
 
 impl GpuEngine {
-    /// Renders `target` (direct GPU NV12/Texture video or Vello scene) + `masks` (Analytic SDF or Vello)
-    /// + optional `post_filters` 100% GPU-resident on 2D `wgpu::Texture`s using cached `BindGroup`s
-    /// and composites the masked result onto `accum` with zero CPU readbacks.
+    /// Renders `target` (direct GPU NV12/Texture video or Vello scene), `masks` (Analytic SDF or Vello),
+    /// and optional `post_filters` 100% GPU-resident on 2D `wgpu::Texture`s using cached `BindGroup`s,
+    /// then composites the masked result onto `accum` with zero CPU readbacks.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn gpu_accum_composite_masked_scene(
         &self,
@@ -193,7 +193,7 @@ impl GpuEngine {
                     });
                     cpass.set_pipeline(&self.pipelines.nv12_to_rgba.1);
                     cpass.set_bind_group(0, bg_n2m, &[]);
-                    cpass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+                    cpass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
                 }
                 GpuMaskTarget::Nv12VideoQuad {
                     data,
@@ -228,7 +228,7 @@ impl GpuEngine {
                         });
                         cpass.set_pipeline(&self.pipelines.video_quad_yuv.1);
                         cpass.set_bind_group(0, bg_vq, &[]);
-                        cpass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+                        cpass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
                     }
                 }
                 GpuMaskTarget::TextureVideoQuad {
@@ -281,7 +281,7 @@ impl GpuEngine {
                     });
                     cpass.set_pipeline(&self.pipelines.video_quad.1);
                     cpass.set_bind_group(0, &bg_vq, &[]);
-                    cpass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+                    cpass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
                 }
                 GpuMaskTarget::Vello(scene) => {
                     self.encode_vello_into_pixel_tex(
@@ -322,7 +322,7 @@ impl GpuEngine {
                 });
                 cpass.set_pipeline(&self.pipelines.mask.1);
                 cpass.set_bind_group(0, init_bg, &[]);
-                cpass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+                cpass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
             }
 
             // Fast single-submit path when there is exactly 1 Analytic SDF mask:
@@ -351,7 +351,7 @@ impl GpuEngine {
                         });
                         cpass.set_pipeline(&self.pipelines.sdf_mask.1);
                         cpass.set_bind_group(0, sdf_bg, &[]);
-                        cpass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+                        cpass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
                     }
                     // mask_is_a flipped to false -> mask_accum_b holds final mask
                     let apply_off = SLOT_MASK_APPLY * UNIFORM_STRIDE;
@@ -375,7 +375,7 @@ impl GpuEngine {
                         });
                         cpass.set_pipeline(&self.pipelines.mask.1);
                         cpass.set_bind_group(0, apply_bg, &[]);
-                        cpass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+                        cpass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
                     }
                     if !post_filters.is_empty() {
                         self.encode_filters_in_place(&mut enc, pool, w, h, post_filters);
@@ -443,7 +443,7 @@ impl GpuEngine {
                     });
                     cpass.set_pipeline(&self.pipelines.sdf_mask.1);
                     cpass.set_bind_group(0, sdf_bg, &[]);
-                    cpass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+                    cpass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
                 }
                 GpuMaskSource::Vello {
                     scene,
@@ -493,7 +493,7 @@ impl GpuEngine {
                     });
                     cpass.set_pipeline(&self.pipelines.mask.1);
                     cpass.set_bind_group(0, comb_bg, &[]);
-                    cpass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+                    cpass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
                 }
             }
             mask_is_a = !mask_is_a;
@@ -526,7 +526,7 @@ impl GpuEngine {
                     });
                     cpass.set_pipeline(&self.pipelines.mask.1);
                     cpass.set_bind_group(0, apply_bg, &[]);
-                    cpass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+                    cpass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
                 }
                 if !post_filters.is_empty() {
                     self.encode_filters_in_place(&mut enc, pool, w, h, post_filters);
@@ -576,7 +576,7 @@ impl GpuEngine {
             });
             cpass.set_pipeline(&self.pipelines.mask.1);
             cpass.set_bind_group(0, apply_bg, &[]);
-            cpass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+            cpass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
         }
 
         if !post_filters.is_empty() {

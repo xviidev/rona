@@ -59,9 +59,9 @@ pub fn render_package_preview_rgba(
 
     let mut scene = Scene::new("Preview", w, h, 30);
     scene.root.timing.duration = Some(2.0);
-    let eval_time: f64;
+    
 
-    match kind {
+    let eval_time: f64 = match kind {
         "transition" => {
             // Clip A (pegunungan golden-hour hangat) -> Clip B (kota pesisir blue-hour dingin)
             let clip_a = Node::new("ClipA", preview_image_content(PREVIEW_SCENE_A_KEY))
@@ -89,7 +89,7 @@ pub fn render_package_preview_rgba(
             scene.root.children.push(clip_a);
             scene.root.children.push(clip_b);
             scene.root.children.push(tr_node);
-            eval_time = 0.5 + t * 0.998;
+            0.5 + t * 0.998
         }
         "effect" => {
             // Foto referensi full-frame dengan efek asli diterapkan di atasnya
@@ -107,7 +107,7 @@ pub fn render_package_preview_rgba(
 
             scene.root.children.push(photo);
             scene.root.children.push(fx_node);
-            eval_time = t * 1.0;
+            t * 1.0
         }
         "animation" => {
             // Latar studio gelap monokrom + kartu foto rounded yang dianimasikan oleh preset asli
@@ -134,7 +134,7 @@ pub fn render_package_preview_rgba(
 
             scene.root.children.push(bg);
             scene.root.children.push(card);
-            eval_time = (t * dur).min(dur - 0.001).max(0.0);
+            (t * dur).min(dur - 0.001).max(0.0)
         }
         "shape" => {
             let mut bg = Node::new("Bg", Content::Shape(ShapeGeometry::Rect))
@@ -172,7 +172,7 @@ pub fn render_package_preview_rgba(
                 }
                 scene.root.children.push(shape_node);
             }
-            eval_time = 0.0;
+            0.0
         }
         "element" => {
             let mut bg = Node::new("Bg", Content::Shape(ShapeGeometry::Rect))
@@ -213,12 +213,12 @@ pub fn render_package_preview_rgba(
                     }
                 }
             }
-            eval_time = target_eval;
+            target_eval
         }
         _ => {
-            eval_time = 0.0;
+            0.0
         }
-    }
+    };
 
     let plan = evaluate_scene_simple(&scene, eval_time);
     let mut tr_provider = SceneTransitionProvider::new(&scene, None);

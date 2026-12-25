@@ -129,14 +129,14 @@ fn ensure_mutations_allowed(b: &BridgeState, op: &str) -> JsResult<()> {
 // Pencarian & Mutasi Pohon Node (termasuk detached_nodes)
 // ============================================================================
 
-fn find_node_any<'a>(b: &'a BridgeState, id: Uuid) -> Option<&'a Node> {
+fn find_node_any(b: &BridgeState, id: Uuid) -> Option<&Node> {
     b.scene
         .root
         .find(id)
         .or_else(|| b.detached_nodes.get(&id))
 }
 
-fn find_node_any_mut<'a>(b: &'a mut BridgeState, id: Uuid) -> Option<&'a mut Node> {
+fn find_node_any_mut(b: &mut BridgeState, id: Uuid) -> Option<&mut Node> {
     if let Some(n) = b.scene.root.find_mut(id) {
         return Some(n);
     }
@@ -1016,8 +1016,8 @@ fn build_style_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
                     b.mutations_applied += 1;
                 } else if let Some(arr) = jv.as_array() {
                     let mut r = [0.0f32; 4];
-                    for i in 0..4 {
-                        r[i] = arr.get(i).and_then(Value::as_f64).unwrap_or(0.0).max(0.0) as f32;
+                    for (i, slot) in r.iter_mut().enumerate() {
+                        *slot = arr.get(i).and_then(Value::as_f64).unwrap_or(0.0).max(0.0) as f32;
                     }
                     n.style.corners.radius = r;
                     b.mutations_applied += 1;
@@ -1974,7 +1974,7 @@ fn node_fn_set(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<
         Ok(JsValue::undefined())
     })?;
     if let (Some(proxy_obj), Some(patch_obj)) = (this.as_object(), arg0.as_object()) {
-        apply_nested_js_patch(&proxy_obj, &patch_obj, ctx)?;
+        apply_nested_js_patch(proxy_obj, patch_obj, ctx)?;
     }
     Ok(this.clone())
 }
@@ -2383,7 +2383,7 @@ fn fn_scene_create_node(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsR
 
     let proxy = build_node_proxy(new_id, ctx);
     if let Some(props_obj) = args.get(1).and_then(|a| a.as_object()) {
-        apply_nested_js_patch(&proxy, &props_obj, ctx)?;
+        apply_nested_js_patch(&proxy, props_obj, ctx)?;
     }
     Ok(JsValue::from(proxy))
 }

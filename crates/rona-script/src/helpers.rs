@@ -102,7 +102,7 @@ fn js_to_console_json(val: &JsValue, ctx: &mut Context, depth: usize) -> Value {
         return Value::String(s.to_std_string_escaped());
     }
     if let Some(obj) = val.as_object() {
-        if let Some(node_snap) = snapshot_node_proxy_for_console(&obj, ctx) {
+        if let Some(node_snap) = snapshot_node_proxy_for_console(obj, ctx) {
             return node_snap;
         }
         if obj.is_callable() {
@@ -990,37 +990,37 @@ pub(crate) fn register_helpers(ctx: &mut Context) -> JsResult<()> {
                 obj.set(js_string!(name), func, false, ctx)?;
                 Ok(())
             };
-            attach(&ease_obj, "linear", |_, a, c| {
+            attach(ease_obj, "linear", |_, a, c| {
                 let t = num_arg(a, 0, c)?.clamp(0.0, 1.0);
                 Ok(JsValue::from(t))
             }, ctx)?;
-            attach(&ease_obj, "inQuad", |_, a, c| {
+            attach(ease_obj, "inQuad", |_, a, c| {
                 let t = num_arg(a, 0, c)?.clamp(0.0, 1.0);
                 Ok(JsValue::from(t * t))
             }, ctx)?;
-            attach(&ease_obj, "outQuad", |_, a, c| {
+            attach(ease_obj, "outQuad", |_, a, c| {
                 let t = num_arg(a, 0, c)?.clamp(0.0, 1.0);
                 Ok(JsValue::from(1.0 - (1.0 - t) * (1.0 - t)))
             }, ctx)?;
-            attach(&ease_obj, "inOutQuad", |_, a, c| {
+            attach(ease_obj, "inOutQuad", |_, a, c| {
                 let t = num_arg(a, 0, c)?.clamp(0.0, 1.0);
                 let v = if t < 0.5 { 2.0 * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(2) / 2.0 };
                 Ok(JsValue::from(v))
             }, ctx)?;
-            attach(&ease_obj, "inCubic", |_, a, c| {
+            attach(ease_obj, "inCubic", |_, a, c| {
                 let t = num_arg(a, 0, c)?.clamp(0.0, 1.0);
                 Ok(JsValue::from(t * t * t))
             }, ctx)?;
-            attach(&ease_obj, "outCubic", |_, a, c| {
+            attach(ease_obj, "outCubic", |_, a, c| {
                 let t = num_arg(a, 0, c)?.clamp(0.0, 1.0);
                 Ok(JsValue::from(1.0 - (1.0 - t).powi(3)))
             }, ctx)?;
-            attach(&ease_obj, "inOutCubic", |_, a, c| {
+            attach(ease_obj, "inOutCubic", |_, a, c| {
                 let t = num_arg(a, 0, c)?.clamp(0.0, 1.0);
                 let v = if t < 0.5 { 4.0 * t * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0 };
                 Ok(JsValue::from(v))
             }, ctx)?;
-            attach(&ease_obj, "outBack", |_, a, c| {
+            attach(ease_obj, "outBack", |_, a, c| {
                 let t = num_arg(a, 0, c)?.clamp(0.0, 1.0);
                 let c1 = 1.70158_f64;
                 let c3 = c1 + 1.0;

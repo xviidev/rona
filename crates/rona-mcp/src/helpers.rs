@@ -12,7 +12,7 @@ pub(crate) fn parse_uuid(s: &str) -> Result<Uuid, String> {
     Uuid::parse_str(s.trim()).map_err(|e| format!("Invalid UUID '{s}': {e}"))
 }
 
-pub(crate) fn find_node_by_id<'a>(node: &'a Node, id: Uuid) -> Option<&'a Node> {
+pub(crate) fn find_node_by_id(node: &Node, id: Uuid) -> Option<&Node> {
     if node.id == id {
         return Some(node);
     }

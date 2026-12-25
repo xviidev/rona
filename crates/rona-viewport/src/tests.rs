@@ -495,8 +495,8 @@ fn warped_node_resize_normalizes_by_warp_deformed_bounds() {
     let mut scene = Scene::new("WarpedResize", 1000, 1000, 30);
     let mut card = make_box_node("WarpedCard", 200.0, 200.0, 200.0, 100.0);
     let mut mesh = rona_core::WarpMesh::identity(4, 4);
-    for c in 0..4usize {
-        mesh.points[c].y -= 0.4; // deformed height = 1.4x base height (140px)
+    for pt in mesh.points.iter_mut().take(4) {
+        pt.y -= 0.4; // deformed height = 1.4x base height (140px)
     }
     card.style.warp = Some(mesh);
     let id = card.id;

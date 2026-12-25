@@ -20,6 +20,7 @@ use planner::{
 use rona_core::{parse_hex_rgba, BlendMode, RenderPlan, ResolvedContent};
 use transition::execute_gpu_transition;
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum BuiltFrame {
     Scene {
         scene: vello::Scene,
@@ -116,7 +117,7 @@ pub(crate) fn execute_render_plan<'f>(
                     };
                     let nv12_done = if tex_done {
                         true
-                    } else if w % 4 == 0 && h % 2 == 0 {
+                    } else if w.is_multiple_of(4) && h.is_multiple_of(2) {
                         if let Some((nv12, bt709, tv_range)) =
                             fp.sample_video_frame_nv12_fit(aid, media_time, w, h, fit)
                         {
@@ -561,7 +562,7 @@ fn compute_overlay_cache_key(
         it.anchor.y.to_bits().hash(&mut hasher);
         it.opacity.to_bits().hash(&mut hasher);
         let mut dw_h = OverlayDebugHasher(&mut hasher);
-        let _ = write!(dw_h, "{:?}|{:?}|{:?}", &it.style, &it.masks, &it.content);
+        let _ = write!(dw_h, "{:?}|{:?}|{:?}", it.style, it.masks, it.content);
     }
     hasher.finish()
 }
@@ -581,7 +582,7 @@ pub(crate) fn try_fused_nv12_export<'f>(
     engine: &GpuEngine,
     format: crate::target::ExportFormat,
 ) -> Result<Option<crate::target::AsyncExportTicket>, String> {
-    if w % 4 != 0 || h % 2 != 0 || !bg_is_plain_black(plan, bg_hex) {
+    if !w.is_multiple_of(4) || !h.is_multiple_of(2) || !bg_is_plain_black(plan, bg_hex) {
         return Ok(None);
     }
     if let Some((nv12, src_bt709, src_tv_range)) =

@@ -381,7 +381,7 @@ impl VectorEditState {
                 ..
             } => {
                 if network.is_none() {
-                    let net = VectorNetwork::from_svg_path(&d.fallback());
+                    let net = VectorNetwork::from_svg_path(d.fallback());
                     if view_box.is_none() {
                         *view_box = net.bounding_box();
                     }
@@ -462,7 +462,7 @@ impl VectorEditState {
         for (i, v) in net.vertices.iter().enumerate() {
             let sp = xf.local_to_screen(v.pos(), camera);
             let dist = (sp.x - screen.x).hypot(sp.y - screen.y);
-            if dist <= VERTEX_R && best_v.map_or(true, |(_, d)| dist < d) {
+            if dist <= VERTEX_R && best_v.is_none_or(|(_, d)| dist < d) {
                 best_v = Some((i, dist));
             }
         }
@@ -492,7 +492,7 @@ impl VectorEditState {
                 let t = step as f32 / STEPS as f32;
                 let pt = eval_cubic(p0, c1, c2, p3, t);
                 let dist = (pt.x - screen.x).hypot(pt.y - screen.y);
-                if dist <= SEG_R && best_seg.map_or(true, |(_, _, d)| dist < d) {
+                if dist <= SEG_R && best_seg.is_none_or(|(_, _, d)| dist < d) {
                     best_seg = Some((seg_idx, t, dist));
                 }
             }
@@ -835,7 +835,7 @@ impl VectorEditState {
         {
             let should_push = points_screen
                 .last()
-                .map_or(true, |last| (last.x - screen.x).hypot(last.y - screen.y) >= 4.0);
+                .is_none_or(|last| (last.x - screen.x).hypot(last.y - screen.y) >= 4.0);
             if should_push {
                 points_screen.push(screen);
                 points_local.push(xf.screen_to_local(screen, camera));
@@ -849,7 +849,7 @@ impl VectorEditState {
         {
             let should_push = points_screen
                 .last()
-                .map_or(true, |last| (last.x - screen.x).hypot(last.y - screen.y) >= 3.0);
+                .is_none_or(|last| (last.x - screen.x).hypot(last.y - screen.y) >= 3.0);
             if should_push {
                 points_screen.push(screen);
             }

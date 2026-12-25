@@ -393,11 +393,11 @@ pub fn rasterize_glyph_coverage_ext(
                     let span_end = ix - x0 as f32;
                     let c0 = (span_start.floor() as i32).clamp(0, w as i32) as usize;
                     let c1 = (span_end.ceil() as i32).clamp(0, w as i32) as usize;
-                    for px in c0..c1 {
+                    for (px, cell) in row_accum.iter_mut().enumerate().take(c1).skip(c0) {
                         let lo = span_start.max(px as f32);
                         let hi = span_end.min((px + 1) as f32);
                         if hi > lo {
-                            row_accum[px] += (hi - lo) / (SUB_Y as f32);
+                            *cell += (hi - lo) / (SUB_Y as f32);
                         }
                     }
                 }
@@ -466,10 +466,12 @@ pub struct TextStyleSpec<'a> {
 
 /// Isolated per-session font & shaping registry powered by Linebender `parley` (`fontique` + `harfrust` + `skrifa`).
 /// Contains zero global `OnceLock` state and shares the exact `FontData` stack with `vello`.
+type FontBlobCache = HashMap<(u64, u32), (Arc<Vec<u8>>, FontVerticalMetrics)>;
+
 pub struct FontRegistry {
     pub font_cx: FontContext,
     pub layout_cx: LayoutContext<[u8; 4]>,
-    font_blob_cache: HashMap<(u64, u32), (Arc<Vec<u8>>, FontVerticalMetrics)>,
+    font_blob_cache: FontBlobCache,
     font_blob_cache_order: VecDeque<(u64, u32)>,
     loaded_font_hashes: HashSet<u64>,
     shape_cache: HashMap<u64, (TextLayoutMetrics, Vec<GpuGlyphRun>)>,
@@ -964,7 +966,7 @@ impl FontRegistry {
                 let mut glyphs = Vec::new();
                 for g in glyph_run.positioned_glyphs() {
                     glyphs.push(GpuGlyph {
-                        id: g.id as u32,
+                        id: g.id,
                         x: g.x,
                         y: g.y,
                     });
@@ -1100,7 +1102,7 @@ mod tests {
         assert!(w > 16 && h > 16);
         assert_eq!(rgba.len(), (w * h * 4) as usize);
         assert!(metrics.lines.len() >= 2);
-        assert!(rgba.chunks_exact(4).any(|px| px[3] > 10));
+        assert!(rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 10));
     }
 
     #[test]

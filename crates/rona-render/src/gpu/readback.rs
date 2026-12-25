@@ -71,7 +71,7 @@ impl GpuEngine {
             });
             pass.set_pipeline(&self.pipelines.straight_to_premul_tex.1);
             pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
         }
         self.queue.submit(Some(encoder.finish()));
         Ok(())
@@ -283,7 +283,7 @@ impl GpuEngine {
         let slot_idx = slot % 3;
         let w = width.max(1);
         let h = height.max(1);
-        if matches!(format, ExportFormat::Nv12 { .. }) && (w % 4 != 0 || h % 2 != 0) {
+        if matches!(format, ExportFormat::Nv12 { .. }) && (!w.is_multiple_of(4) || !h.is_multiple_of(2)) {
             return Err(format!(
                 "NV12 requires width % 4 == 0 and height % 2 == 0, got {w}x{h}"
             ));
@@ -361,7 +361,7 @@ impl GpuEngine {
                     });
                     pass.set_pipeline(&self.pipelines.rgba_to_nv12.1);
                     pass.set_bind_group(0, bg, &[]);
-                    pass.dispatch_workgroups((w4 + 7) / 8, (h2 + 7) / 8, 1);
+                    pass.dispatch_workgroups(w4.div_ceil(8), h2.div_ceil(8), 1);
                 }
                 encoder.copy_buffer_to_buffer(
                     &pool.nv12_out_buf,
@@ -497,7 +497,7 @@ impl GpuEngine {
                 });
                 pass.set_pipeline(&self.pipelines.nv12_overlay_nv12.1);
                 pass.set_bind_group(0, bg_nv12_ov, &[]);
-                pass.dispatch_workgroups((w4 + 7) / 8, (h2 + 7) / 8, 1);
+                pass.dispatch_workgroups(w4.div_ceil(8), h2.div_ceil(8), 1);
             }
             encoder.copy_buffer_to_buffer(
                 &pool.nv12_out_buf,
@@ -515,7 +515,7 @@ impl GpuEngine {
                 });
                 pass.set_pipeline(&self.pipelines.nv12_to_rgba.1);
                 pass.set_bind_group(0, pool.bg_nv12_to_accum(), &[]);
-                pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+                pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
             }
 
             if use_overlay {
@@ -531,7 +531,7 @@ impl GpuEngine {
                     });
                     pass.set_pipeline(&self.pipelines.composite.1);
                     pass.set_bind_group(0, bg_ov, &[]);
-                    pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+                    pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
                 }
                 pool.flip_accum();
                 self.overlay_cache_hits.fetch_add(1, Ordering::Relaxed);
@@ -566,7 +566,7 @@ impl GpuEngine {
                         });
                         pass.set_pipeline(&self.pipelines.rgba_to_nv12.1);
                         pass.set_bind_group(0, pool.bg_nv12_from_accum(), &[]);
-                        pass.dispatch_workgroups((w4 + 7) / 8, (h2 + 7) / 8, 1);
+                        pass.dispatch_workgroups(w4.div_ceil(8), h2.div_ceil(8), 1);
                     }
                     encoder.copy_buffer_to_buffer(
                         &pool.nv12_out_buf,

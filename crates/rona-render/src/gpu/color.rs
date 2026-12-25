@@ -19,7 +19,7 @@ pub(crate) struct VideoQuadParams {
 }
 
 impl VideoQuadParams {
-    pub(crate) fn to_uniform_words(&self, out_w: u32, out_h: u32, src_w: u32, src_h: u32) -> [f32; 20] {
+    pub(crate) fn to_uniform_words(self, out_w: u32, out_h: u32, src_w: u32, src_h: u32) -> [f32; 20] {
         [
             out_w as f32,
             out_h as f32,
@@ -62,7 +62,7 @@ impl VideoQuadParams {
     }
 
     pub(crate) fn to_yuv_uniform_words(
-        &self,
+        self,
         out_w: u32,
         out_h: u32,
         src_w: u32,
@@ -173,7 +173,7 @@ impl GpuEngine {
             });
             pass.set_pipeline(&self.pipelines.nv12_to_rgba.1);
             pass.set_bind_group(0, pool.bg_nv12_to_accum(), &[]);
-            pass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
         }
         self.queue.submit(Some(encoder.finish()));
         Ok(())
@@ -237,7 +237,7 @@ impl GpuEngine {
             });
             pass.set_pipeline(&self.pipelines.video_quad_yuv.1);
             pass.set_bind_group(0, &pool.bg_video_quad_yuv_to_pixel, &[]);
-            pass.dispatch_workgroups((ow + 7) / 8, (oh + 7) / 8, 1);
+            pass.dispatch_workgroups(ow.div_ceil(8), oh.div_ceil(8), 1);
         }
         if !filters.is_empty() {
             self.encode_filters_in_place(&mut encoder, pool, ow, oh, filters);
@@ -329,7 +329,7 @@ impl GpuEngine {
             });
             pass.set_pipeline(&self.pipelines.video_quad.1);
             pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups((ow + 7) / 8, (oh + 7) / 8, 1);
+            pass.dispatch_workgroups(ow.div_ceil(8), oh.div_ceil(8), 1);
         }
         if !filters.is_empty() {
             self.encode_filters_in_place(&mut encoder, pool, ow, oh, filters);

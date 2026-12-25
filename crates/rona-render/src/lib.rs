@@ -52,6 +52,8 @@ pub fn save_rgba_png(path: &std::path::Path, rgba: &[u8], w: u32, h: u32) -> Res
         .map_err(|e| RenderError::Io(format!("Failed to save PNG: {e}")))
 }
 
+pub use crate::text::draw::sample_text_path_local_points;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,5 +331,3 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         assert_eq!(out.len(), 64 * 64 * 4);
     }
 }
-
-pub use crate::text::draw::sample_text_path_local_points;
