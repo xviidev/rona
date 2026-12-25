@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 rona-core.workspace = true
 rona-base.workspace = true
+rona-script = { path = "../rona-script" }
 rona-render.workspace = true
 rona-ai.workspace = true
 image.workspace = true

@@ -394,6 +394,33 @@ export function ScriptPanel({
     [scriptDraft, state?.scene.time]
   );
 
+  const handleBakeOnce = useCallback(
+    async (sourceOverride?: string) => {
+      const src = sourceOverride ?? scriptDraft;
+      setRunning(true);
+      setConsoleOpen(true);
+      try {
+        const res = await ronaBridge.bakeScript(src, state?.scene.time ?? 0);
+        setRunResult(res);
+        if (res.ok && res.mutations_applied > 0) {
+          const fresh = await ronaBridge.getState();
+          onStateSync?.(fresh, `Baked script (${res.mutations_applied} mutation${res.mutations_applied === 1 ? "" : "s"})`);
+        }
+      } catch (err) {
+        setRunResult({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+          logs: [],
+          overrides: {},
+          mutations_applied: 0,
+        });
+      } finally {
+        setRunning(false);
+      }
+    },
+    [scriptDraft, state?.scene.time, onStateSync]
+  );
+
   const handleApplyAndRun = useCallback(
     (sourceOverride?: string) => {
       const src = sourceOverride ?? scriptDraft;
@@ -514,14 +541,27 @@ export function ScriptPanel({
               {running ? "Running…" : "Run"}
             </Button>
           </Tooltip>
-          <Button
-            size="sm"
-            variant="primary"
-            className="h-6 px-2.5 text-[10.5px]"
-            onClick={() => handleApplyAndRun()}
-          >
-            Apply
-          </Button>
+          <Tooltip label="Bake once into scene (undoable, gizmos stay free)">
+            <Button
+              size="sm"
+              variant="default"
+              disabled={running}
+              className="h-6 px-2 text-[10.5px]"
+              onClick={() => void handleBakeOnce()}
+            >
+              Bake
+            </Button>
+          </Tooltip>
+          <Tooltip label="Save as Live per-frame script for playback & render">
+            <Button
+              size="sm"
+              variant="primary"
+              className="h-6 px-2 text-[10.5px]"
+              onClick={() => handleApplyAndRun()}
+            >
+              Live
+            </Button>
+          </Tooltip>
         </div>
       </div>
 

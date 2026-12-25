@@ -995,6 +995,11 @@ impl StudioCore {
                 let time = args.get("time").and_then(Value::as_f64);
                 Some(Ok(self.run_script_eval(source, time)))
             }
+            "bake_script" => {
+                let source = args.get("source").and_then(Value::as_str).unwrap_or("");
+                let time = args.get("time").and_then(Value::as_f64);
+                Some(Ok(self.bake_script_eval(source, time)))
+            }
             _ => None,
         }
     }
@@ -1009,6 +1014,85 @@ impl StudioCore {
     /// Single source of truth for JS syntax validation (Desktop + Web).
     pub fn validate_script(&self, source: &str) -> rona_script::ScriptValidationResult {
         rona_script::validate_script_syntax(source)
+    }
+
+
+    /// Eksekusi skrip sekali pakai (Init / Bake) langsung ke base `self.session.scene`
+    /// dengan Undo snapshot — tanpa menyimpannya ke `scene.root.script` sehingga
+    /// gizmo tetap bebas dan tidak ada overhead render per-frame.
+    pub fn bake_script_eval(&mut self, source: &str, time: Option<f64>) -> Value {
+        let trimmed = source.trim();
+        if trimmed.is_empty() {
+            return json!({
+                "ok": true,
+                "error": Value::Null,
+                "logs": [],
+                "overrides": {},
+                "mutations_applied": 0,
+                "controlled_nodes": {}
+            });
+        }
+        let Some(rt) = self.session.script_runtime.clone() else {
+            return json!({
+                "ok": false,
+                "error": "Script runtime is not initialized in this environment.",
+                "logs": [],
+                "overrides": {},
+                "mutations_applied": 0,
+                "controlled_nodes": {}
+            });
+        };
+        let t = time.unwrap_or(self.session.clock.time);
+        let dur = self.session.scene.root.timing.duration.unwrap_or(10.0).max(0.05);
+        let mut inputs = std::collections::HashMap::new();
+        for inp in &self.session.scene.inputs {
+            inputs.insert(inp.key.clone(), inp.default_value.clone());
+        }
+        for (k, v) in &self.session.inputs {
+            inputs.insert(k.clone(), v.clone());
+        }
+        let ctx = rona_core::ScriptEvalContext {
+            time: t,
+            duration: dur,
+            scene_width: self.session.scene.width,
+            scene_height: self.session.scene.height,
+            fps: self.session.scene.fps,
+            inputs,
+            assets: Vec::new(),
+            current_node_id: None,
+            local_time: t,
+        };
+        let mut candidate = self.session.scene.clone();
+        match rt.run_eval(trimmed, &mut candidate, &ctx) {
+            Ok(out) => {
+                if out.mutations_applied > 0 {
+                    self.record_undo();
+                    self.session.scene = candidate;
+                    self.session.mark_dirty();
+                }
+                for (k, v) in &out.overrides {
+                    self.session.inputs.insert(k.clone(), v.clone());
+                }
+                json!({
+                    "ok": true,
+                    "error": Value::Null,
+                    "logs": out.logs,
+                    "overrides": out.overrides,
+                    "mutations_applied": out.mutations_applied,
+                    "controlled_nodes": out.controlled_nodes,
+                    "engine": rt.engine_name()
+                })
+            }
+            Err(err) => json!({
+                "ok": false,
+                "error": err,
+                "logs": [],
+                "overrides": {},
+                "mutations_applied": 0,
+                "controlled_nodes": {},
+                "engine": rt.engine_name()
+            }),
+        }
     }
 
     pub fn run_script_eval(&self, source: &str, time: Option<f64>) -> Value {
@@ -1061,6 +1145,7 @@ impl StudioCore {
                 "logs": out.logs,
                 "overrides": out.overrides,
                 "mutations_applied": out.mutations_applied,
+                "controlled_nodes": out.controlled_nodes,
                 "engine": rt.engine_name()
             }),
             Err(err) => json!({

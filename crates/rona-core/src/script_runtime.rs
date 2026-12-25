@@ -64,11 +64,60 @@ pub struct ScriptEvalContext {
 }
 
 /// Hasil eksekusi skrip dari sebuah `ScriptRuntime`.
+/// Per-axis & per-domain bitmask tracking which properties of a node
+/// are actively driven by a live script during frame evaluation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptControlMask {
+    /// Properties overwritten unconditionally (`node.x = 200`): gizmo handle is locked.
+    pub overwrite: u32,
+    /// Properties read before being written (`node.x += Math.sin(t) * 20`): base stays editable.
+    pub relative: u32,
+}
+
+impl ScriptControlMask {
+    pub const POS_X: u32 = 1 << 0;
+    pub const POS_Y: u32 = 1 << 1;
+    pub const WIDTH: u32 = 1 << 2;
+    pub const HEIGHT: u32 = 1 << 3;
+    pub const Z: u32 = 1 << 4;
+    pub const ROTATION: u32 = 1 << 5;
+    pub const SCALE_X: u32 = 1 << 6;
+    pub const SCALE_Y: u32 = 1 << 7;
+    pub const SKEW: u32 = 1 << 8;
+    pub const STYLE: u32 = 1 << 9;
+    pub const TEXT: u32 = 1 << 10;
+    pub const AUDIO: u32 = 1 << 11;
+    pub const MEDIA: u32 = 1 << 12;
+    pub const PATH: u32 = 1 << 13;
+    pub const TIMING: u32 = 1 << 14;
+
+    pub fn record_write(&mut self, bits: u32, was_read_bits: u32) {
+        let rel = bits & was_read_bits;
+        let ovr = bits & !was_read_bits;
+        self.relative |= rel;
+        self.overwrite |= ovr;
+    }
+
+    pub fn is_locked(&self, bits: u32) -> bool {
+        (self.overwrite & bits) != 0
+    }
+
+    pub fn is_driven(&self, bits: u32) -> bool {
+        ((self.overwrite | self.relative) & bits) != 0
+    }
+
+    pub fn any(&self) -> bool {
+        (self.overwrite | self.relative) != 0
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ScriptRuntimeOutput {
     pub overrides: HashMap<String, Value>,
     pub mutations_applied: usize,
     pub logs: Vec<String>,
+    #[serde(default)]
+    pub controlled_nodes: HashMap<uuid::Uuid, ScriptControlMask>,
 }
 
 /// Pemeriksaan cepat apakah sebuah skrip atau ekspresi bergantung pada waktu frame (`t`, `localTime`,

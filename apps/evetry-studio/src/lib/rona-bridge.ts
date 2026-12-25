@@ -293,14 +293,18 @@ export const ronaBridge = {
       return null;
     }
   },
-  loadExternalPackages: (dir: string | null = null) =>
-    isDesktopTauri()
+  loadExternalPackages: (dir: string | null = null) => {
+    cachedScriptCatalogPromise = null;
+    return isDesktopTauri()
       ? invoke<StudioState>("load_external_packages", { dir })
-      : webStudioRuntime.getState(),
-  registerPackageFiles: (files: Array<[string, string]>) =>
-    isDesktopTauri()
+      : webStudioRuntime.getState();
+  },
+  registerPackageFiles: (files: Array<[string, string]>) => {
+    cachedScriptCatalogPromise = null;
+    return isDesktopTauri()
       ? invoke<StudioState>("register_package_files", { files })
-      : webStudioRuntime.invokeStudioCommand<StudioState>("register_package_files", { files }),
+      : webStudioRuntime.invokeStudioCommand<StudioState>("register_package_files", { files });
+  },
   loadOnlinePackages: async (indexUrl: string, signal?: AbortSignal) => {
     const files = await fetchOnlinePackages(indexUrl, signal);
     return files.length > 0 ? ronaBridge.registerPackageFiles(files) : ronaBridge.getState();
@@ -674,6 +678,22 @@ export const ronaBridge = {
     }
     return webStudioRuntime.invokeStudioCommand<ScriptRunResult>(
       "run_script",
+      { source, time: time ?? null },
+      () => ({
+        ok: false,
+        error: "Script runtime is not available in preview mode.",
+        logs: [],
+        overrides: {},
+        mutations_applied: 0,
+      })
+    );
+  },
+  bakeScript(source: string, time?: number): Promise<ScriptRunResult> {
+    if (isDesktopTauri()) {
+      return invoke<ScriptRunResult>("bake_script", { source, time: time ?? null });
+    }
+    return webStudioRuntime.invokeStudioCommand<ScriptRunResult>(
+      "bake_script",
       { source, time: time ?? null },
       () => ({
         ok: false,

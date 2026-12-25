@@ -44,6 +44,7 @@ fn collect_asset_refs(node: &Node, out: &mut Vec<Value>) {
 
 impl RonaMcpSession {
     pub(crate) fn tool_get_rona_api(&self, _args: &Value) -> Result<Value, String> {
+        let catalog = rona_script::build_script_catalog(&self.catalog);
         Ok(json!({
             "schema_version": rona_core::CURRENT_SCHEMA_VERSION,
             "engine": self.script_runtime.as_ref().map(|r| r.engine_name()).unwrap_or("none"),
@@ -54,16 +55,19 @@ impl RonaMcpSession {
                 "fps": self.scene.fps,
                 "duration": self.scene.effective_duration(),
                 "children_count": self.scene.root.children.len(),
+                "has_live_script": self.scene.root.script.as_ref().is_some_and(|s| !s.trim().is_empty()),
             },
-            "js_api": {
-                "globals": ["t", "duration", "progress", "inputs", "rona"],
-                "scene": "rona.scene.set({ width, height, fps, duration, name })",
-                "node": "rona.node(key).set({ x, y, width, height, opacity, rotation, fill, text, start, duration }) | rona.node.add(kind, props) | rona.node.remove(key)",
-                "input": "rona.input(key) | rona.input.add(key, { default, label })",
-                "asset": "rona.asset(key) | rona.asset.list(kind?)",
-                "export": "rona.export(key, value) or return { key: value } from render()",
-                "effects": "rona.node.add('effect', { name, effect_id: 'base:blur' | 'vendor:*', params: {...} })",
-            }
+            "lifecycle": {
+                "one_shot_bake": "Use `run_rona_script` to mutate the base Scene tree permanently (create nodes, set styles, inject keyframes via node.anim.setKeyframe). Leaves gizmos 100% free and adds zero per-frame render overhead.",
+                "live_per_frame": "Use `set_script` to attach a reactive per-frame script evaluated on every frame (using `t`, `progress`, `inputs`). Unconditional writes (`node.x = ...`) lock that axis; relative writes (`node.x += ...`) keep the base editable.",
+            },
+            "quick_examples": [
+                "const title = scene.querySelector('#Title'); if (title && t > 2) title.style.fill = '#FF0000';",
+                "const badge = scene.createNode('text', { name: 'Badge', text: 'NEW', frame: { x: 80, y: 120, width: 320, height: 80 }, style: { opacity: 0.9, corners: [16,16,16,16] }, textStyle: { fontSize: 48, fontWeight: 700 } }); scene.root.append(badge);",
+                "title.anim.setKeyframe('frame.x', 0.0, 100, 'ease_out'); title.anim.setKeyframe('frame.x', 1.5, 540, 'ease_in_out');",
+                "title.addEffect('base:blur', { radius: 8 });"
+            ],
+            "catalog": catalog,
         }))
     }
 
@@ -102,6 +106,7 @@ impl RonaMcpSession {
             "mutations_applied": out.mutations_applied,
             "overrides": out.overrides,
             "logs": out.logs,
+            "controlled_nodes": out.controlled_nodes,
         }))
     }
 

@@ -307,7 +307,7 @@ impl ScriptRuntime for BoaScriptRuntime {
             let call_res = func.call(&JsValue::undefined(), &args, &mut session.ctx);
 
             // Selalu tukar `scene` kembali ke pemanggil sebelum mengembalikan Result.
-            let (mut overrides, mutations_applied, logs) = {
+            let (mut overrides, mutations_applied, logs, controlled_nodes) = {
                 let mut b = session.bridge.borrow_mut();
                 std::mem::swap(&mut b.scene, scene);
                 b.detached_nodes.clear();
@@ -315,6 +315,7 @@ impl ScriptRuntime for BoaScriptRuntime {
                     std::mem::take(&mut b.overrides),
                     b.mutations_applied,
                     std::mem::take(&mut b.logs),
+                    std::mem::take(&mut b.controlled_nodes),
                 )
             };
 
@@ -329,6 +330,7 @@ impl ScriptRuntime for BoaScriptRuntime {
                 overrides,
                 mutations_applied,
                 logs,
+                controlled_nodes,
             })
         })
     }

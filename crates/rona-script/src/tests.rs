@@ -469,3 +469,38 @@ fn hybrid_js_object_style_set_object_assign_and_create_node() {
         panic!("expected Content::Text node");
     }
 }
+
+#[test]
+fn per_axis_script_control_mask_distinguishes_overwrite_vs_relative() {
+    let mut title = Node::new("Title", Content::Text(TextDoc::plain("Hi"))).with_role("text");
+    title.frame = Frame::sized(400.0, 100.0);
+    let tid = title.id;
+    let mut scene = Scene::new("MaskTest", 1080, 1920, 30);
+    scene.root = scene.root.with_child(title);
+
+    let script = r##"
+        const n = scene.querySelector("#Title");
+        n.x = 240;                 // overwrite POS_X (locked)
+        n.y += 35;                 // relative POS_Y (base stays editable!)
+        n.transform.rotation = 15; // overwrite ROTATION (locked)
+        n.style.opacity = 0.8;     // overwrite STYLE
+    "##;
+
+    let rt = BoaScriptRuntime::new();
+    let out = rona_core::ScriptRuntime::run_eval(
+        &rt,
+        script,
+        &mut scene,
+        &rona_core::ScriptEvalContext::default(),
+    )
+    .expect("mask test ok");
+
+    let mask = out.controlled_nodes.get(&tid).expect("Title mask should be recorded");
+    assert!(mask.is_locked(rona_core::ScriptControlMask::POS_X));
+    assert!(!mask.is_locked(rona_core::ScriptControlMask::POS_Y));
+    assert!(mask.is_driven(rona_core::ScriptControlMask::POS_Y));
+    assert!(mask.is_locked(rona_core::ScriptControlMask::ROTATION));
+    assert!(!mask.is_driven(rona_core::ScriptControlMask::WIDTH));
+    assert!(!mask.is_driven(rona_core::ScriptControlMask::HEIGHT));
+    assert!(mask.is_locked(rona_core::ScriptControlMask::STYLE));
+}

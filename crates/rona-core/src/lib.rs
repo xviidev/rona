@@ -13,6 +13,7 @@ pub mod primitives;
 pub mod render;
 pub mod scene;
 pub mod script_runtime;
+pub use script_runtime::ScriptControlMask;
 pub mod style;
 pub mod validate;
 pub mod vector_network;

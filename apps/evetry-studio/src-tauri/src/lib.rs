@@ -1018,6 +1018,16 @@ fn run_script(
     Ok(app.active().core.run_script_eval(&source, time))
 }
 
+#[tauri::command]
+fn bake_script(
+    source: String,
+    time: Option<f64>,
+    state: State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let mut app = state.0.lock().map_err(|e| e.to_string())?;
+    Ok(app.active_mut().core.bake_script_eval(&source, time))
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -1140,6 +1150,7 @@ pub fn run() {
             get_script_catalog,
             validate_script,
             run_script,
+            bake_script,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Evetry Studio Tauri application");

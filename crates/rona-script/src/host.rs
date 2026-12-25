@@ -44,6 +44,24 @@ pub(crate) struct BridgeState {
     pub(crate) logs: Vec<String>,
     pub(crate) mutations_applied: usize,
     pub(crate) created_nodes_count: usize,
+    pub(crate) read_masks: HashMap<Uuid, u32>,
+    pub(crate) controlled_nodes: HashMap<Uuid, rona_core::ScriptControlMask>,
+}
+
+impl BridgeState {
+    #[inline]
+    pub(crate) fn record_read(&mut self, id: Uuid, bits: u32) {
+        *self.read_masks.entry(id).or_insert(0) |= bits;
+    }
+
+    #[inline]
+    pub(crate) fn record_write(&mut self, id: Uuid, bits: u32) {
+        let read_bits = self.read_masks.get(&id).copied().unwrap_or(0);
+        self.controlled_nodes
+            .entry(id)
+            .or_default()
+            .record_write(bits, read_bits);
+    }
 }
 
 impl Default for BridgeState {
@@ -57,6 +75,8 @@ impl Default for BridgeState {
             logs: Vec::new(),
             mutations_applied: 0,
             created_nodes_count: 0,
+            read_masks: HashMap::new(),
+            controlled_nodes: HashMap::new(),
         }
     }
 }
@@ -622,8 +642,8 @@ fn make_setter(
 fn build_frame_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
     let g_x = make_getter(ctx, |this, _, c| {
         let id = extract_node_id(this, c)?;
-        with_bridge(c, |b| {
-            let v = find_node_any(b, id).map(|n| n.frame.x.resolve(b.scene.width as f32).unwrap_or(0.0)).unwrap_or(0.0);
+        with_bridge_mut(c, |b| {
+            let v = { b.record_read(id, rona_core::ScriptControlMask::POS_X); find_node_any(b, id).map(|n| n.frame.x.resolve(b.scene.width as f32).unwrap_or(0.0)).unwrap_or(0.0) };
             Ok(JsValue::from(f64::from(v)))
         })
     });
@@ -634,6 +654,7 @@ fn build_frame_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
             ensure_mutations_allowed(b, "node.frame.x")?;
             if let Some(n) = find_node_any_mut(b, id) {
                 n.frame.x = Length::Px(v as f32);
+                b.record_write(id, rona_core::ScriptControlMask::POS_X);
                 b.mutations_applied += 1;
             }
             Ok(JsValue::undefined())
@@ -641,8 +662,8 @@ fn build_frame_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
     });
     let g_y = make_getter(ctx, |this, _, c| {
         let id = extract_node_id(this, c)?;
-        with_bridge(c, |b| {
-            let v = find_node_any(b, id).map(|n| n.frame.y.resolve(b.scene.height as f32).unwrap_or(0.0)).unwrap_or(0.0);
+        with_bridge_mut(c, |b| {
+            let v = { b.record_read(id, rona_core::ScriptControlMask::POS_Y); find_node_any(b, id).map(|n| n.frame.y.resolve(b.scene.height as f32).unwrap_or(0.0)).unwrap_or(0.0) };
             Ok(JsValue::from(f64::from(v)))
         })
     });
@@ -653,6 +674,7 @@ fn build_frame_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
             ensure_mutations_allowed(b, "node.frame.y")?;
             if let Some(n) = find_node_any_mut(b, id) {
                 n.frame.y = Length::Px(v as f32);
+                b.record_write(id, rona_core::ScriptControlMask::POS_Y);
                 b.mutations_applied += 1;
             }
             Ok(JsValue::undefined())
@@ -674,6 +696,7 @@ fn build_frame_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
             ensure_mutations_allowed(b, "node.frame.width")?;
             if let Some(n) = find_node_any_mut(b, id) {
                 n.frame.width = SizeSpec::px(v.max(0.0) as f32);
+                b.record_write(id, rona_core::ScriptControlMask::WIDTH);
                 b.mutations_applied += 1;
             }
             Ok(JsValue::undefined())
@@ -695,6 +718,7 @@ fn build_frame_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
             ensure_mutations_allowed(b, "node.frame.height")?;
             if let Some(n) = find_node_any_mut(b, id) {
                 n.frame.height = SizeSpec::px(v.max(0.0) as f32);
+                b.record_write(id, rona_core::ScriptControlMask::HEIGHT);
                 b.mutations_applied += 1;
             }
             Ok(JsValue::undefined())
@@ -714,6 +738,7 @@ fn build_frame_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
             ensure_mutations_allowed(b, "node.frame.z")?;
             if let Some(n) = find_node_any_mut(b, id) {
                 n.frame.z = v.round() as i32;
+                b.record_write(id, rona_core::ScriptControlMask::Z);
                 b.mutations_applied += 1;
             }
             Ok(JsValue::undefined())
@@ -733,9 +758,9 @@ fn build_frame_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
 fn build_transform_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
     let g_sx = make_getter(ctx, |this, _, c| {
         let id = extract_node_id(this, c)?;
-        with_bridge(c, |b| {
+        with_bridge_mut(c, |b| {
             Ok(JsValue::from(f64::from(
-                find_node_any(b, id).map(|n| n.transform.scale.x).unwrap_or(1.0),
+                { b.record_read(id, rona_core::ScriptControlMask::SCALE_X); find_node_any(b, id).map(|n| n.transform.scale.x).unwrap_or(1.0) },
             )))
         })
     });
@@ -746,6 +771,7 @@ fn build_transform_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
             ensure_mutations_allowed(b, "node.transform.scaleX")?;
             if let Some(n) = find_node_any_mut(b, id) {
                 n.transform.scale.x = v as f32;
+                b.record_write(id, rona_core::ScriptControlMask::SCALE_X);
                 b.mutations_applied += 1;
             }
             Ok(JsValue::undefined())
@@ -753,9 +779,9 @@ fn build_transform_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
     });
     let g_sy = make_getter(ctx, |this, _, c| {
         let id = extract_node_id(this, c)?;
-        with_bridge(c, |b| {
+        with_bridge_mut(c, |b| {
             Ok(JsValue::from(f64::from(
-                find_node_any(b, id).map(|n| n.transform.scale.y).unwrap_or(1.0),
+                { b.record_read(id, rona_core::ScriptControlMask::SCALE_Y); find_node_any(b, id).map(|n| n.transform.scale.y).unwrap_or(1.0) },
             )))
         })
     });
@@ -766,6 +792,7 @@ fn build_transform_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
             ensure_mutations_allowed(b, "node.transform.scaleY")?;
             if let Some(n) = find_node_any_mut(b, id) {
                 n.transform.scale.y = v as f32;
+                b.record_write(id, rona_core::ScriptControlMask::SCALE_Y);
                 b.mutations_applied += 1;
             }
             Ok(JsValue::undefined())
@@ -773,9 +800,9 @@ fn build_transform_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
     });
     let g_rot = make_getter(ctx, |this, _, c| {
         let id = extract_node_id(this, c)?;
-        with_bridge(c, |b| {
+        with_bridge_mut(c, |b| {
             Ok(JsValue::from(f64::from(
-                find_node_any(b, id).map(|n| n.transform.rotation).unwrap_or(0.0),
+                { b.record_read(id, rona_core::ScriptControlMask::ROTATION); find_node_any(b, id).map(|n| n.transform.rotation).unwrap_or(0.0) },
             )))
         })
     });
@@ -786,6 +813,7 @@ fn build_transform_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
             ensure_mutations_allowed(b, "node.transform.rotation")?;
             if let Some(n) = find_node_any_mut(b, id) {
                 n.transform.rotation = v as f32;
+                b.record_write(id, rona_core::ScriptControlMask::ROTATION);
                 b.mutations_applied += 1;
             }
             Ok(JsValue::undefined())
@@ -806,6 +834,7 @@ fn build_transform_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
             ensure_mutations_allowed(b, "node.transform.skewX")?;
             if let Some(n) = find_node_any_mut(b, id) {
                 n.transform.skew.x = v as f32;
+                b.record_write(id, rona_core::ScriptControlMask::SKEW);
                 b.mutations_applied += 1;
             }
             Ok(JsValue::undefined())
@@ -826,6 +855,7 @@ fn build_transform_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
             ensure_mutations_allowed(b, "node.transform.skewY")?;
             if let Some(n) = find_node_any_mut(b, id) {
                 n.transform.skew.y = v as f32;
+                b.record_write(id, rona_core::ScriptControlMask::SKEW);
                 b.mutations_applied += 1;
             }
             Ok(JsValue::undefined())
@@ -859,6 +889,7 @@ fn build_style_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
             ensure_mutations_allowed(b, "node.style.opacity")?;
             if let Some(n) = find_node_any_mut(b, id) {
                 n.style.opacity = (v as f32).clamp(0.0, 1.0);
+                b.record_write(id, rona_core::ScriptControlMask::STYLE);
                 b.mutations_applied += 1;
             }
             Ok(JsValue::undefined())
@@ -1347,9 +1378,9 @@ pub(crate) fn build_node_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
     });
     let g_x = make_getter(ctx, |this, _, c| {
         let id = extract_node_id(this, c)?;
-        with_bridge(c, |b| {
+        with_bridge_mut(c, |b| {
             Ok(JsValue::from(f64::from(
-                find_node_any(b, id).map(|n| n.frame.x.resolve(b.scene.width as f32).unwrap_or(0.0)).unwrap_or(0.0),
+                { b.record_read(id, rona_core::ScriptControlMask::POS_X); find_node_any(b, id).map(|n| n.frame.x.resolve(b.scene.width as f32).unwrap_or(0.0)).unwrap_or(0.0) },
             )))
         })
     });
@@ -1360,6 +1391,7 @@ pub(crate) fn build_node_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
             ensure_mutations_allowed(b, "node.x")?;
             if let Some(n) = find_node_any_mut(b, id) {
                 n.frame.x = Length::Px(v as f32);
+                b.record_write(id, rona_core::ScriptControlMask::POS_X);
                 b.mutations_applied += 1;
             }
             Ok(JsValue::undefined())
@@ -1367,9 +1399,9 @@ pub(crate) fn build_node_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
     });
     let g_y = make_getter(ctx, |this, _, c| {
         let id = extract_node_id(this, c)?;
-        with_bridge(c, |b| {
+        with_bridge_mut(c, |b| {
             Ok(JsValue::from(f64::from(
-                find_node_any(b, id).map(|n| n.frame.y.resolve(b.scene.height as f32).unwrap_or(0.0)).unwrap_or(0.0),
+                { b.record_read(id, rona_core::ScriptControlMask::POS_Y); find_node_any(b, id).map(|n| n.frame.y.resolve(b.scene.height as f32).unwrap_or(0.0)).unwrap_or(0.0) },
             )))
         })
     });
@@ -1380,6 +1412,7 @@ pub(crate) fn build_node_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
             ensure_mutations_allowed(b, "node.y")?;
             if let Some(n) = find_node_any_mut(b, id) {
                 n.frame.y = Length::Px(v as f32);
+                b.record_write(id, rona_core::ScriptControlMask::POS_Y);
                 b.mutations_applied += 1;
             }
             Ok(JsValue::undefined())
@@ -1401,6 +1434,7 @@ pub(crate) fn build_node_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
             ensure_mutations_allowed(b, "node.width")?;
             if let Some(n) = find_node_any_mut(b, id) {
                 n.frame.width = SizeSpec::px(v.max(0.0) as f32);
+                b.record_write(id, rona_core::ScriptControlMask::WIDTH);
                 b.mutations_applied += 1;
             }
             Ok(JsValue::undefined())
@@ -1422,6 +1456,7 @@ pub(crate) fn build_node_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
             ensure_mutations_allowed(b, "node.height")?;
             if let Some(n) = find_node_any_mut(b, id) {
                 n.frame.height = SizeSpec::px(v.max(0.0) as f32);
+                b.record_write(id, rona_core::ScriptControlMask::HEIGHT);
                 b.mutations_applied += 1;
             }
             Ok(JsValue::undefined())
@@ -1442,6 +1477,7 @@ pub(crate) fn build_node_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
             ensure_mutations_allowed(b, "node.z")?;
             if let Some(n) = find_node_any_mut(b, id) {
                 n.frame.z = v.round() as i32;
+                b.record_write(id, rona_core::ScriptControlMask::Z);
                 b.mutations_applied += 1;
             }
             Ok(JsValue::undefined())
@@ -1449,9 +1485,9 @@ pub(crate) fn build_node_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
     });
     let g_rot = make_getter(ctx, |this, _, c| {
         let id = extract_node_id(this, c)?;
-        with_bridge(c, |b| {
+        with_bridge_mut(c, |b| {
             Ok(JsValue::from(f64::from(
-                find_node_any(b, id).map(|n| n.transform.rotation).unwrap_or(0.0),
+                { b.record_read(id, rona_core::ScriptControlMask::ROTATION); find_node_any(b, id).map(|n| n.transform.rotation).unwrap_or(0.0) },
             )))
         })
     });
@@ -1462,6 +1498,7 @@ pub(crate) fn build_node_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
             ensure_mutations_allowed(b, "node.rotation")?;
             if let Some(n) = find_node_any_mut(b, id) {
                 n.transform.rotation = v as f32;
+                b.record_write(id, rona_core::ScriptControlMask::ROTATION);
                 b.mutations_applied += 1;
             }
             Ok(JsValue::undefined())
@@ -1469,9 +1506,9 @@ pub(crate) fn build_node_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
     });
     let g_scale = make_getter(ctx, |this, _, c| {
         let id = extract_node_id(this, c)?;
-        with_bridge(c, |b| {
+        with_bridge_mut(c, |b| {
             Ok(JsValue::from(f64::from(
-                find_node_any(b, id).map(|n| n.transform.scale.x).unwrap_or(1.0),
+                { b.record_read(id, rona_core::ScriptControlMask::SCALE_X); find_node_any(b, id).map(|n| n.transform.scale.x).unwrap_or(1.0) },
             )))
         })
     });
@@ -1483,6 +1520,7 @@ pub(crate) fn build_node_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
             if let Some(n) = find_node_any_mut(b, id) {
                 n.transform.scale.x = v as f32;
                 n.transform.scale.y = v as f32;
+                b.record_write(id, rona_core::ScriptControlMask::SCALE_Y);
                 b.mutations_applied += 1;
             }
             Ok(JsValue::undefined())
@@ -1504,6 +1542,7 @@ pub(crate) fn build_node_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
             ensure_mutations_allowed(b, "node.opacity")?;
             if let Some(n) = find_node_any_mut(b, id) {
                 n.style.opacity = (v as f32).clamp(0.0, 1.0);
+                b.record_write(id, rona_core::ScriptControlMask::STYLE);
                 b.mutations_applied += 1;
             }
             Ok(JsValue::undefined())
@@ -1530,6 +1569,7 @@ pub(crate) fn build_node_proxy(id: Uuid, ctx: &mut Context) -> JsObject {
             ensure_mutations_allowed(b, "node.text")?;
             if let Some(n) = find_node_any_mut(b, id) {
                 set_node_plain_text(n, &txt);
+                b.record_write(id, rona_core::ScriptControlMask::TEXT);
                 b.mutations_applied += 1;
             }
             Ok(JsValue::undefined())
