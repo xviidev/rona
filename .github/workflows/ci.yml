@@ -126,13 +126,15 @@ jobs:
       - name: Clippy workspace (-D warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run workspace unit tests
-        run: cargo test --workspace
+      - name: Run workspace unit tests (non-GPU crates)
+        run: cargo test --workspace --exclude rona-render
 
-      - name: Run rona-render golden visual regression tests
+      - name: Run rona-render unit & golden visual regression tests (DX12 single-threaded)
         env:
           WGPU_BACKEND: dx12
-        run: cargo test -p rona-render --test golden -- --test-threads=1 --nocapture
+        run: |
+          cargo test -p rona-render --lib -- --test-threads=1 --nocapture
+          cargo test -p rona-render --test golden -- --test-threads=1 --nocapture
 
       - name: Check & test Evetry Studio Tauri host
         run: |

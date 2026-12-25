@@ -204,8 +204,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         assert!(svg.contains("RONA V1") || svg.contains("<rect"));
     }
 
+    static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn gpu_render_base_effect_and_vendor_wgsl_if_adapter_available() {
+        let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(mut ctx) = RenderContext::new_headless(RenderConfig::new(64, 64)) else {
             // Headless VM without GPU/llvmpipe skips hardware execution gracefully
             return;
@@ -252,6 +255,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
     #[test]
     fn gpu_mask_and_transition_v1_if_adapter_available() {
+        let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(mut ctx) = RenderContext::new_headless(RenderConfig::new(64, 64)) else {
             return;
         };
