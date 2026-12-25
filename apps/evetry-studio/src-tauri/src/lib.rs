@@ -850,6 +850,79 @@ async fn ai_fetch_models(
     .map_err(|e| format!("Task gagal: {e}"))?
 }
 
+
+#[tauri::command]
+async fn ai_agent_chat(
+    messages: Vec<rona_mcp::AgentChatMessage>,
+    base_url: String,
+    api_key: String,
+    model: String,
+    custom_headers: Option<String>,
+    http_spec: Option<rona_ai::HttpEndpointSpec>,
+    max_steps: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    let (scene_snapshot, catalog_snapshot, script_rt, selected_ids, playhead_time) = {
+        let editors = state.0.lock().map_err(|e| e.to_string())?;
+        let ctrl = editors.active();
+        (
+            ctrl.session.scene.clone(),
+            ctrl.core.catalog.clone(),
+            ctrl.session.script_runtime.clone(),
+            ctrl.session
+                .gizmo
+                .selected
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>(),
+            ctrl.session.clock.time,
+        )
+    };
+
+    let cfg = rona_mcp::AgentChatConfig {
+        base_url,
+        api_key,
+        model,
+        custom_headers,
+        http_spec,
+        max_steps,
+        playhead_time,
+        selected_ids,
+    };
+
+    let (out, updated_scene) = tauri::async_runtime::spawn_blocking(move || -> Result<(rona_mcp::AgentChatOutput, rona_core::Scene), String> {
+        let mut mcp = rona_mcp::RonaMcpSession::new(scene_snapshot);
+        mcp.catalog = catalog_snapshot;
+        mcp.script_runtime = Some(
+            script_rt.unwrap_or_else(|| std::sync::Arc::new(rona_script::BoaScriptRuntime::new())),
+        );
+        let out = rona_mcp::run_chat_agent(&mut mcp, &messages, &cfg)?;
+        Ok((out, mcp.scene))
+    })
+    .await
+    .map_err(|e| format!("AI agent task gagal: {e}"))??;
+
+    let next_state = {
+        let mut editors = state.0.lock().map_err(|e| e.to_string())?;
+        let ctrl = editors.active_mut();
+        if out.mutated {
+            let prev = (ctrl.session.scene.clone(), ctrl.session.gizmo.selected.clone());
+            ctrl.core.push_undo_state(prev);
+            ctrl.session.scene = updated_scene;
+            ctrl.session.mark_dirty();
+        }
+        ctrl.snapshot()
+    };
+
+    Ok(serde_json::json!({
+        "reply": out.reply,
+        "steps": out.steps,
+        "mutated": out.mutated,
+        "model": out.model,
+        "state": next_state,
+    }))
+}
+
 #[tauri::command]
 async fn ai_test_chat(
     base_url: String,
@@ -1140,6 +1213,7 @@ pub fn run() {
             get_settings,
             save_settings,
             ai_fetch_models,
+            ai_agent_chat,
             ai_test_chat,
             ai_transcribe_timeline,
             run_ai_command,

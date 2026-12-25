@@ -1,5 +1,9 @@
 import { fetchOnlinePackages } from "../packages/loader";
 import type {
+  AiAgentChatResult,
+  AiAgentMessageInput,
+  AiAgentToolStep,
+  HttpEndpointSpec,
   AppSettings,
   BrandKit,
   ExportProgress,
@@ -617,6 +621,215 @@ export const ronaBridge = {
     throw new Error(
       "Transkripsi audio timeline otomatis saat ini tersedia di aplikasi Desktop (Tauri). Di Web, gunakan Impor .SRT/.VTT atau tempel naskah."
     );
+  },
+  aiAgentChat: async (params: {
+    messages: AiAgentMessageInput[];
+    baseUrl: string;
+    apiKey: string;
+    model: string;
+    customHeaders?: string;
+    httpSpec?: HttpEndpointSpec;
+    maxSteps?: number;
+    currentState?: StudioState | null;
+  }): Promise<AiAgentChatResult> => {
+    if (isDesktopTauri()) {
+      return invoke<AiAgentChatResult>("ai_agent_chat", {
+        messages: params.messages,
+        baseUrl: params.baseUrl,
+        apiKey: params.apiKey,
+        model: params.model,
+        customHeaders: params.customHeaders ?? null,
+        httpSpec: params.httpSpec ?? null,
+        maxSteps: params.maxSteps ?? 8,
+      });
+    }
+
+    // Web Browser SPA parity: direct OpenAI-compatible tool-calling ReAct loop
+    const base = params.baseUrl.trim().replace(/\/+$/, "");
+    if (!base) {
+      throw new Error("Base URL AI belum dikonfigurasi di Settings > AI.");
+    }
+    const endpoint = params.httpSpec?.endpoint_path?.trim()
+      ? params.httpSpec.endpoint_path.startsWith("http")
+        ? params.httpSpec.endpoint_path
+        : `${base}/${params.httpSpec.endpoint_path.replace(/^\/+/, "")}`
+      : `${base}/chat/completions`;
+
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+    };
+    if (params.apiKey.trim()) {
+      headers["Authorization"] = `Bearer ${params.apiKey.trim()}`;
+    }
+    if (params.customHeaders) {
+      for (const line of params.customHeaders.split(/\r?\n/)) {
+        const idx = line.indexOf(":");
+        if (idx > 0) {
+          const k = line.slice(0, idx).trim();
+          const v = line.slice(idx + 1).trim();
+          if (k && v) headers[k] = v;
+        }
+      }
+    }
+
+    const cur = params.currentState ?? (await ronaBridge.getState());
+    const sceneSummary = {
+      scene: cur.scene,
+      playhead: cur.clock.time,
+      selected: cur.selected,
+      layers: cur.layers.map((l) => ({
+        id: l.id,
+        name: l.name,
+        kind: l.kind,
+        x: l.x,
+        y: l.y,
+        w: l.w,
+        h: l.h,
+        rotation: l.rotation,
+        opacity: l.opacity,
+        start: l.start,
+        duration: l.duration,
+        text: l.text,
+      })),
+    };
+
+    const webTools = [
+      {
+        type: "function",
+        function: {
+          name: "get_rona_api",
+          description: "Inspect available scripting API, scene properties, effects, and easing functions.",
+          parameters: { type: "object", properties: {} },
+        },
+      },
+      {
+        type: "function",
+        function: {
+          name: "run_rona_script",
+          description: "Execute a JavaScript scene mutation script against the active project with Undo support.",
+          parameters: {
+            type: "object",
+            properties: {
+              script: { type: "string", description: "JavaScript source using scene.querySelector, scene.createNode, node.set, node.anim, etc." },
+            },
+            required: ["script"],
+          },
+        },
+      },
+    ];
+
+    const llmMessages: Array<Record<string, unknown>> = [
+      {
+        role: "system",
+        content:
+          `You are Evetry Studio AI Copilot. Reply concisely in the user's language (Indonesian or English). ` +
+          `Use tools to edit the scene directly. Active project: ${JSON.stringify(sceneSummary)}`,
+      },
+      ...params.messages.map((m) => ({ role: m.role, content: m.content })),
+    ];
+
+    const steps: AiAgentToolStep[] = [];
+    let mutated = false;
+    let latestState: StudioState = cur;
+    let finalReply = "";
+    const maxTurns = Math.min(Math.max(params.maxSteps ?? 6, 1), 10);
+
+    for (let turn = 0; turn < maxTurns; turn++) {
+      const resp = await fetch(endpoint, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: params.model,
+          messages: llmMessages,
+          tools: webTools,
+          tool_choice: "auto",
+          temperature: 0.2,
+        }),
+      });
+      if (!resp.ok) {
+        const errText = (await resp.text()).slice(0, 320);
+        throw new Error(`HTTP ${resp.status}: ${errText}`);
+      }
+      const data = await resp.json();
+      const msg = data?.choices?.[0]?.message;
+      const toolCalls = Array.isArray(msg?.tool_calls) ? msg.tool_calls : [];
+
+      if (toolCalls.length === 0) {
+        finalReply = typeof msg?.content === "string" ? msg.content : "";
+        break;
+      }
+
+      llmMessages.push({
+        role: "assistant",
+        content: msg?.content ?? null,
+        tool_calls: toolCalls,
+      });
+
+      for (const tc of toolCalls) {
+        const callId = String(tc.id ?? `call_${turn}_${steps.length}`);
+        const fnName = String(tc.function?.name ?? "");
+        let fnArgs: Record<string, unknown> = {};
+        try {
+          fnArgs =
+            typeof tc.function?.arguments === "string"
+              ? JSON.parse(tc.function.arguments || "{}")
+              : (tc.function?.arguments ?? {});
+        } catch {
+          fnArgs = {};
+        }
+
+        const t0 = performance.now();
+        let ok = true;
+        let output: unknown = {};
+        try {
+          if (fnName === "get_rona_api") {
+            output = await ronaBridge.getScriptCatalog();
+          } else if (fnName === "run_rona_script") {
+            const scriptSrc = String(fnArgs.script ?? "");
+            const baked = await ronaBridge.bakeScript(scriptSrc);
+            ok = baked.ok;
+            output = {
+              ok: baked.ok,
+              mutations_applied: baked.mutations_applied,
+              logs: baked.logs,
+              error: baked.error,
+            };
+            if (baked.ok && baked.state) {
+              mutated = true;
+              latestState = baked.state;
+            }
+          } else {
+            ok = false;
+            output = { error: `Unknown tool: ${fnName}` };
+          }
+        } catch (err) {
+          ok = false;
+          output = { error: String(err) };
+        }
+        const duration_ms = Math.round(performance.now() - t0);
+        steps.push({ id: callId, name: fnName, arguments: fnArgs, output, ok, duration_ms });
+        llmMessages.push({
+          role: "tool",
+          tool_call_id: callId,
+          content: JSON.stringify(output),
+        });
+      }
+    }
+
+    if (!finalReply.trim()) {
+      finalReply =
+        steps.length > 0
+          ? `Selesai menjalankan ${steps.length} langkah pada scene.`
+          : "Tidak ada respons dari model AI.";
+    }
+
+    return {
+      reply: finalReply,
+      steps,
+      mutated,
+      model: params.model,
+      state: latestState,
+    };
   },
   runAiCommand: (prompt: string) =>
     isDesktopTauri()

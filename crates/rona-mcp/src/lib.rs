@@ -5,7 +5,10 @@
 //! JSON-RPC 2.0 via `stdio` untuk klien agen seperti Claude Desktop, Cursor, dan VS Code.
 
 mod helpers;
+pub mod agent;
 mod schema;
+
+pub use agent::{run_chat_agent, AgentChatConfig, AgentChatMessage, AgentChatOutput, AgentToolStep};
 mod tools_ai_script;
 mod tools_effects;
 mod tools_scene;

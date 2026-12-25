@@ -81,7 +81,7 @@ export function InspectorRail({
             side="right"
             icon={SparklesIcon}
             label="AI"
-            title="AI Assistant (Ctrl+K)"
+            title="AI Copilot (Ctrl+J)"
             active={aiOpen}
             onClick={onToggleAi}
           />

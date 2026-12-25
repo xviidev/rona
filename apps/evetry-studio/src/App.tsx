@@ -26,7 +26,8 @@ import { InspectorPanel } from "@/components/InspectorPanel";
 import { LauncherView } from "@/components/LauncherView";
 import { LeftSidebar } from "@/features/sidebar/LeftSidebar";
 import { SceneSettingsDialog } from "@/components/SceneSettingsDialog";
-import { SettingsPanel, type SettingsPanelTab } from "@/components/SettingsPanel";
+import { SettingsModal, type SettingsPanelTab } from "@/components/SettingsModal";
+import { AiCopilotDrawer } from "@/features/ai/AiCopilotDrawer";
 import { TimelineDock } from "@/components/TimelineDock";
 import { Button } from "@/components/ui/button";
 import { ViewportStage } from "@/components/ViewportStage";
@@ -865,6 +866,12 @@ export default function App() {
             }
           }
         }
+      } else if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "j") {
+        ev.preventDefault();
+        setAiOpen((v) => !v);
+      } else if ((ev.metaKey || ev.ctrlKey) && ev.key === ",") {
+        ev.preventDefault();
+        setSettingsOpen((v) => !v);
       } else if (ev.key === "Escape") {
         if (state?.overlay?.crop_edit) {
           ev.preventDefault();
@@ -1291,37 +1298,8 @@ export default function App() {
               </AnimatePresence>
               </div>
 
-              {/* Panel Kanan kontekstual (berhenti di atas Bottom Dock persis egui) */}
-              {settingsOpen ? (
-                <SettingsPanel
-                  initialTab={settingsInitialTab}
-                  settings={settings}
-                  onClose={() => setSettingsOpen(false)}
-                  onSave={(next) => {
-                    setSettings(next);
-                    void ronaBridge.saveSettings(next).catch(() => {});
-                    const seq = ++stateSeqRef.current;
-                    void (async () => {
-                      try {
-                        let st = await ronaBridge.setSnapConfig(
-                          next.snap_threshold_px,
-                          next.angle_magnet_deg
-                        );
-                        if (next.gizmo) {
-                          st = await ronaBridge.setGizmoConfig(next.gizmo);
-                        }
-                        if (next.interaction) {
-                          st = await ronaBridge.setInteractionConfig(next.interaction);
-                        }
-                        applyState(seq, st);
-                      } catch {
-                        // Abaikan kegagalan sinkronisasi sementara
-                      }
-                    })();
-                    setStatus("Pengaturan tersimpan");
-                  }}
-                />
-              ) : exportPanelOpen ? (
+              {/* Panel Kanan kontekstual + Detached AI Copilot */}
+              {exportPanelOpen ? (
                 <ExportPanel
                   mode={mode}
                   state={state}
@@ -1358,22 +1336,8 @@ export default function App() {
                   }
                   aiOpen={aiOpen}
                   onToggleAi={() => {
-                    setSettingsOpen(false);
                     setExportPanelOpen(false);
-                    setSettingsOpen(false); setExportPanelOpen(false); setAiOpen((v) => !v);
-                  }}
-                  onRunAi={async (prompt) => {
-                    const seq = ++stateSeqRef.current;
-                    const res = await ronaBridge.runAiCommand(prompt);
-                    applyState(seq, res.state);
-                    setStatus(res.message);
-                    return res.message;
-                  }}
-                  onOpenAiSettings={() => {
-                    setAiOpen(false);
-                    setExportPanelOpen(false);
-                    setSettingsInitialTab("ai");
-                    setSettingsOpen(true);
+                    setAiOpen((v) => !v);
                   }}
                   onUpdateNode={handleUpdateNode}
                   onUpdateScene={(patch) =>
@@ -1427,6 +1391,25 @@ export default function App() {
                       ronaBridge.setKeyframeEasing(id, time, easing)
                     )
                   }
+                />
+              )}
+
+              {state && (
+                <AiCopilotDrawer
+                  open={aiOpen}
+                  state={state}
+                  settings={settings}
+                  onClose={() => setAiOpen(false)}
+                  onOpenSettings={() => {
+                    setSettingsInitialTab("ai");
+                    setSettingsOpen(true);
+                  }}
+                  onApplyState={(next, statusText) => {
+                    const seq = ++stateSeqRef.current;
+                    applyState(seq, next);
+                    if (statusText) setStatus(statusText);
+                  }}
+                  onUndo={() => void runAction("Undo AI", () => ronaBridge.undo())}
                 />
               )}
             </div>
@@ -1667,6 +1650,36 @@ export default function App() {
         onOpenChange={setSceneOpen}
         state={state}
         onApply={(patch) => void runAction("Scene updated", () => ronaBridge.updateSceneSettings(patch))}
+      />
+
+      <SettingsModal
+        open={settingsOpen}
+        initialTab={settingsInitialTab}
+        settings={settings}
+        onClose={() => setSettingsOpen(false)}
+        onSave={(next) => {
+          setSettings(next);
+          void ronaBridge.saveSettings(next).catch(() => {});
+          const seq = ++stateSeqRef.current;
+          void (async () => {
+            try {
+              let st = await ronaBridge.setSnapConfig(
+                next.snap_threshold_px,
+                next.angle_magnet_deg
+              );
+              if (next.gizmo) {
+                st = await ronaBridge.setGizmoConfig(next.gizmo);
+              }
+              if (next.interaction) {
+                st = await ronaBridge.setInteractionConfig(next.interaction);
+              }
+              applyState(seq, st);
+            } catch {
+              // Ignore transient sync failures
+            }
+          })();
+          setStatus("Settings saved");
+        }}
       />
 
     </div>

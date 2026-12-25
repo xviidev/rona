@@ -1029,3 +1029,26 @@ export interface ScriptRunResult {
   mutations_applied: number;
   engine?: string;
 }
+
+
+export interface AiAgentMessageInput {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export interface AiAgentToolStep {
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+  output: unknown;
+  ok: boolean;
+  duration_ms: number;
+}
+
+export interface AiAgentChatResult {
+  reply: string;
+  steps: AiAgentToolStep[];
+  mutated: boolean;
+  model: string;
+  state: StudioState;
+}

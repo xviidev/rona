@@ -1142,6 +1142,7 @@ dependencies = [
  "rona-base",
  "rona-core",
  "rona-export",
+ "rona-mcp",
  "rona-media",
  "rona-render",
  "rona-script",
@@ -3952,6 +3953,23 @@ dependencies = [
  "rona-render",
  "serde",
  "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
+name = "rona-mcp"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "rona-ai",
+ "rona-base",
+ "rona-core",
+ "rona-render",
+ "rona-script",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
  "uuid",
 ]
 
