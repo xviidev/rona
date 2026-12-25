@@ -601,18 +601,15 @@ const ronaEditorTheme = EditorView.theme(
       color: "#fafafa",
       fontSize: "11px",
       fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
-      borderRadius: "6px",
-      border: "1px solid #202026",
+      borderRadius: "0",
       overflow: "hidden",
     },
     "&.cm-focused": {
       outline: "none",
-      borderColor: "#3f3f46",
     },
     ".cm-scroller": {
       fontFamily: "inherit",
       lineHeight: "1.55",
-      maxHeight: "320px",
       overflow: "auto",
     },
     ".cm-content": {
@@ -790,19 +787,29 @@ export function CodeScriptEditor({
               },
               ".cm-scroller": {
                 height: "100%",
-                maxHeight: "none",
-                minHeight: "0",
+                minHeight: "100%",
                 alignItems: "stretch",
               },
               ".cm-gutters": {
                 minHeight: "100%",
+                alignSelf: "stretch",
               },
               ".cm-content": {
                 minHeight: "100%",
               },
             })
           : EditorView.theme({
-              ".cm-scroller": { minHeight: `${minHeight}px` },
+              "&": {
+                border: "1px solid #202026",
+                borderRadius: "0",
+              },
+              "&.cm-focused": {
+                borderColor: "#3f3f46",
+              },
+              ".cm-scroller": {
+                minHeight: `${minHeight}px`,
+                maxHeight: "320px",
+              },
             }),
         placeholderComp.current.of(cmPlaceholder(placeholder)),
         javascriptLanguage.data.of({

@@ -2491,6 +2491,32 @@ pub(crate) fn build_scene_root_object(ctx: &mut Context) -> JsResult<JsObject> {
 }
 
 
+fn r2(v: f32) -> f64 {
+    ((f64::from(v)) * 100.0).round() / 100.0
+}
+
+fn r3(v: f32) -> f64 {
+    ((f64::from(v)) * 1000.0).round() / 1000.0
+}
+
+fn color_to_json(c: &rona_core::Color) -> Value {
+    serde_json::to_value(c).unwrap_or(Value::Null)
+}
+
+fn bindable_static<T>(b: &Bindable<T>) -> Option<&T> {
+    match b {
+        Bindable::Static(v) => Some(v),
+        Bindable::Input { fallback, .. } => Some(fallback),
+    }
+}
+
+fn serialize_paint_for_console(paint: &rona_core::Paint) -> Value {
+    match paint {
+        rona_core::Paint::Solid(c) => color_to_json(c),
+        other => serde_json::to_value(other).unwrap_or(Value::Null),
+    }
+}
+
 fn serialize_node_for_console(node: &Node, scene_w: f32, scene_h: f32, depth: usize) -> Value {
     let kind = node_type_tag(node);
     let x = node.frame.x.resolve(scene_w).unwrap_or(0.0);
@@ -2507,20 +2533,231 @@ fn serialize_node_for_console(node: &Node, scene_w: f32, scene_h: f32, depth: us
         map.insert("role".into(), Value::String(role.clone()));
     }
     map.insert("visible".into(), Value::Bool(node.visible));
-    map.insert("x".into(), json!((x * 100.0).round() / 100.0));
-    map.insert("y".into(), json!((y * 100.0).round() / 100.0));
-    map.insert("width".into(), json!((w * 100.0).round() / 100.0));
-    map.insert("height".into(), json!((h * 100.0).round() / 100.0));
-    map.insert("z".into(), json!(node.frame.z));
-    map.insert("opacity".into(), json!((node.style.opacity * 1000.0).round() / 1000.0));
-    if let Content::Text(_) = &node.content {
-        let txt = get_node_plain_text(node);
+
+    if let Content::Text(ref doc) = node.content {
+        let txt = doc.plain_text();
         if !txt.is_empty() {
             map.insert("text".into(), Value::String(txt));
         }
     }
+
+    // frame
+    map.insert(
+        "frame".into(),
+        json!({
+            "x": r2(x),
+            "y": r2(y),
+            "width": r2(w),
+            "height": r2(h),
+            "z": node.frame.z,
+        }),
+    );
+
+    // transform
+    map.insert(
+        "transform".into(),
+        json!({
+            "scaleX": r3(node.transform.scale.x),
+            "scaleY": r3(node.transform.scale.y),
+            "rotation": r2(node.transform.rotation),
+            "skewX": r2(node.transform.skew.x),
+            "skewY": r2(node.transform.skew.y),
+            "anchorX": r3(node.transform.anchor.x),
+            "anchorY": r3(node.transform.anchor.y),
+        }),
+    );
+
+    // style
+    let mut style_map = serde_json::Map::new();
+    style_map.insert("opacity".into(), json!(r3(node.style.opacity)));
+    style_map.insert(
+        "fill".into(),
+        node.style
+            .fills
+            .first()
+            .and_then(|f| bindable_static(f))
+            .map(serialize_paint_for_console)
+            .unwrap_or(Value::Null),
+    );
+    if let Some(st) = node.style.strokes.first() {
+        let st_paint = bindable_static(&st.paint)
+            .map(serialize_paint_for_console)
+            .unwrap_or(Value::Null);
+        style_map.insert("stroke".into(), st_paint);
+        style_map.insert("strokeWidth".into(), json!(r2(st.width)));
+    } else {
+        style_map.insert("stroke".into(), Value::Null);
+        style_map.insert("strokeWidth".into(), json!(0));
+    }
+    style_map.insert(
+        "blendMode".into(),
+        serde_json::to_value(node.style.blend_mode).unwrap_or(Value::String("normal".into())),
+    );
+    style_map.insert("clipContent".into(), Value::Bool(node.style.clip_content));
+    style_map.insert(
+        "corners".into(),
+        json!(node.style.corners.radius.map(r2)),
+    );
+    if !node.style.shadows.is_empty() {
+        let shadows: Vec<Value> = node
+            .style
+            .shadows
+            .iter()
+            .map(|sh| {
+                let col = bindable_static(&sh.color)
+                    .map(color_to_json)
+                    .unwrap_or_else(|| Value::String("#00000080".into()));
+                json!({
+                    "color": col,
+                    "x": r2(sh.offset.x),
+                    "y": r2(sh.offset.y),
+                    "blur": r2(sh.blur),
+                    "spread": r2(sh.spread),
+                    "inset": sh.inset,
+                })
+            })
+            .collect();
+        style_map.insert("shadows".into(), Value::Array(shadows));
+    }
+    map.insert("style".into(), Value::Object(style_map));
+
+    // content-specific sub-objects
+    match &node.content {
+        Content::Text(doc) => {
+            let mut ts = serde_json::Map::new();
+            ts.insert("fontFamily".into(), Value::String(doc.font_family.clone()));
+            ts.insert("fontSize".into(), json!(r2(doc.font_size)));
+            ts.insert("fontWeight".into(), json!(doc.font_weight));
+            ts.insert("italic".into(), Value::Bool(doc.italic));
+            ts.insert("align".into(), serde_json::to_value(doc.align).unwrap_or(Value::Null));
+            ts.insert("verticalAlign".into(), serde_json::to_value(doc.vertical_align).unwrap_or(Value::Null));
+            ts.insert("lineHeight".into(), json!(r3(doc.line_height)));
+            ts.insert("letterSpacing".into(), json!(r2(doc.letter_spacing)));
+            ts.insert("overflow".into(), serde_json::to_value(doc.overflow).unwrap_or(Value::Null));
+            ts.insert("transform".into(), serde_json::to_value(doc.text_transform).unwrap_or(Value::Null));
+            if let Some(ref bg) = doc.background {
+                let bg_col = bindable_static(&bg.paint)
+                    .map(serialize_paint_for_console)
+                    .unwrap_or(Value::Null);
+                ts.insert(
+                    "background".into(),
+                    json!({
+                        "color": bg_col,
+                        "paddingX": r2(bg.padding.x),
+                        "paddingY": r2(bg.padding.y),
+                        "radius": r2(bg.corner_radius),
+                        "mode": serde_json::to_value(bg.mode).unwrap_or(Value::Null),
+                    }),
+                );
+            }
+            if doc.spans.len() > 1 {
+                ts.insert("spans".into(), serde_json::to_value(&doc.spans).unwrap_or(Value::Null));
+            }
+            map.insert("textStyle".into(), Value::Object(ts));
+        }
+        Content::Image { src, fit, .. } => {
+            map.insert(
+                "media".into(),
+                json!({
+                    "src": bindable_static(src).cloned().unwrap_or_default(),
+                    "fit": serde_json::to_value(fit).unwrap_or(Value::Null),
+                }),
+            );
+        }
+        Content::Video { src, fit, in_point, speed, reversed, loop_media, .. } => {
+            map.insert(
+                "media".into(),
+                json!({
+                    "src": bindable_static(src).cloned().unwrap_or_default(),
+                    "fit": serde_json::to_value(fit).unwrap_or(Value::Null),
+                    "inPoint": (in_point * 1000.0).round() / 1000.0,
+                    "speed": (speed * 1000.0).round() / 1000.0,
+                    "reversed": reversed,
+                    "loop": loop_media,
+                }),
+            );
+        }
+        Content::Shape(rona_core::ShapeGeometry::Path { d, trim_start, trim_end, trim_offset, .. }) => {
+            map.insert(
+                "path".into(),
+                json!({
+                    "d": bindable_static(d).cloned().unwrap_or_default(),
+                    "trimStart": r3(*trim_start),
+                    "trimEnd": r3(*trim_end),
+                    "trimOffset": r3(*trim_offset),
+                }),
+            );
+        }
+        Content::Effect(eff) => {
+            map.insert(
+                "effect".into(),
+                json!({
+                    "id": eff.id,
+                    "enabled": node.visible,
+                    "params": serde_json::to_value(&eff.params).unwrap_or(Value::Null),
+                }),
+            );
+        }
+        _ => {}
+    }
+
+    // timing
+    map.insert(
+        "timing".into(),
+        json!({
+            "start": (node.timing.start * 1000.0).round() / 1000.0,
+            "duration": node.timing.duration.map(|d| (d * 1000.0).round() / 1000.0),
+        }),
+    );
+
+    // audio
+    map.insert(
+        "audio".into(),
+        json!({
+            "volume": r3(node.audio.volume),
+            "muted": node.audio.muted,
+            "pan": r3(node.audio.pan),
+            "fadeIn": (node.audio.fade.in_sec * 1000.0).round() / 1000.0,
+            "fadeOut": (node.audio.fade.out_sec * 1000.0).round() / 1000.0,
+        }),
+    );
+
+    // direct child effects summary
+    let effects: Vec<Value> = node
+        .children
+        .iter()
+        .filter_map(|c| match &c.content {
+            Content::Effect(eff) => Some(json!({
+                "id": c.id.to_string(),
+                "name": c.name,
+                "effectId": eff.id,
+                "enabled": c.visible,
+                "params": serde_json::to_value(&eff.params).unwrap_or(Value::Null),
+            })),
+            _ => None,
+        })
+        .collect();
+    if !effects.is_empty() {
+        map.insert("effects".into(), Value::Array(effects));
+    }
+
+    // animation tracks
+    if !node.anim.tracks.is_empty() {
+        let mut tracks_map = serde_json::Map::new();
+        for (k, tr) in &node.anim.tracks {
+            tracks_map.insert(k.clone(), json!(format!("{} keyframe(s)", tr.keyframes.len())));
+        }
+        map.insert("anim".into(), json!({ "tracks": tracks_map }));
+    }
+
+    // custom data / extras
+    if !node.extras.is_empty() {
+        map.insert("data".into(), serde_json::to_value(&node.extras).unwrap_or(Value::Null));
+    }
+
+    // children
     if !node.children.is_empty() {
-        if depth < 5 {
+        if depth < 4 {
             let kids: Vec<Value> = node
                 .children
                 .iter()
@@ -2531,6 +2768,7 @@ fn serialize_node_for_console(node: &Node, scene_w: f32, scene_h: f32, depth: us
             map.insert("childCount".into(), json!(node.children.len()));
         }
     }
+
     Value::Object(map)
 }
 

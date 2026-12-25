@@ -9,15 +9,22 @@ interface RonaConsoleNode {
   type: string;
   role?: string;
   visible?: boolean;
-  x?: number;
-  y?: number;
-  width?: number;
-  height?: number;
-  z?: number;
-  opacity?: number;
   text?: string;
+  frame?: Record<string, unknown>;
+  transform?: Record<string, unknown>;
+  style?: Record<string, unknown>;
+  textStyle?: Record<string, unknown>;
+  media?: Record<string, unknown>;
+  path?: Record<string, unknown>;
+  effect?: Record<string, unknown>;
+  effects?: unknown[];
+  timing?: Record<string, unknown>;
+  audio?: Record<string, unknown>;
+  anim?: Record<string, unknown>;
+  data?: Record<string, unknown>;
   children?: RonaConsoleNode[];
   childCount?: number;
+  [key: string]: unknown;
 }
 
 function isRonaConsoleNode(val: unknown): val is RonaConsoleNode {
@@ -162,26 +169,40 @@ function highlightPlainText(text: string): ReactNode[] {
 /** Browser DevTools-style collapsible JS Object view for Rona SceneNodes. */
 function ConsoleDomNode({ node, defaultExpanded = false }: { node: RonaConsoleNode; defaultExpanded?: boolean }) {
   const [expanded, setExpanded] = useState(defaultExpanded);
-  const children = node.children ?? [];
+  const CANONICAL_ORDER = [
+    "id",
+    "name",
+    "type",
+    "role",
+    "visible",
+    "text",
+    "frame",
+    "transform",
+    "style",
+    "textStyle",
+    "media",
+    "path",
+    "effect",
+    "effects",
+    "timing",
+    "audio",
+    "anim",
+    "data",
+    "children",
+    "childCount",
+  ];
+  const seen = new Set<string>(["__rona_node"]);
   const propsEntries: Array<[string, unknown]> = [];
-
-  propsEntries.push(["id", node.id]);
-  propsEntries.push(["name", node.name]);
-  propsEntries.push(["type", node.type]);
-  if (node.role) propsEntries.push(["role", node.role]);
-  if (node.x !== undefined || node.y !== undefined) {
-    propsEntries.push([
-      "frame",
-      { x: node.x ?? 0, y: node.y ?? 0, width: node.width ?? 0, height: node.height ?? 0, z: node.z ?? 0 },
-    ]);
+  for (const key of CANONICAL_ORDER) {
+    if (key in node && node[key] !== undefined) {
+      propsEntries.push([key, node[key]]);
+      seen.add(key);
+    }
   }
-  if (node.opacity !== undefined) propsEntries.push(["opacity", node.opacity]);
-  if (node.visible !== undefined) propsEntries.push(["visible", node.visible]);
-  if (node.text !== undefined) propsEntries.push(["text", node.text]);
-  if (children.length > 0) {
-    propsEntries.push(["children", children]);
-  } else if ((node.childCount ?? 0) > 0) {
-    propsEntries.push(["childCount", node.childCount]);
+  for (const [key, val] of Object.entries(node)) {
+    if (!seen.has(key) && val !== undefined) {
+      propsEntries.push([key, val]);
+    }
   }
 
   const previewText =
@@ -395,14 +416,11 @@ function ConsoleJsonValue({ value }: { value: unknown }) {
   return <span className="text-[#e4e4e7]">{String(value)}</span>;
 }
 
-export function ConsoleLogRow({ line, index }: { line: string; index: number }) {
+export function ConsoleLogRow({ line }: { line: string; index?: number }) {
   const parts = parseConsoleLine(line);
   return (
-    <div className="flex items-start gap-2 border-b border-[#19191f] pb-1 text-[#e4e4e7]">
-      <span className="w-5 shrink-0 select-none text-right text-[#52525b]">
-        {index + 1}
-      </span>
-      <div className="min-w-0 flex-1 break-words whitespace-pre-wrap">
+    <div className="select-text border-b border-[#19191f] pb-1 text-[#e4e4e7]">
+      <div className="min-w-0 break-words whitespace-pre-wrap select-text">
         {parts.map((part, idx) =>
           part.kind === "json" ? (
             <ConsoleJsonValue key={idx} value={part.value} />

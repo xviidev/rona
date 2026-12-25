@@ -2398,6 +2398,7 @@ version = "0.1.0"
 dependencies = [
  "rona-base",
  "rona-core",
+ "rona-script",
  "rona-viewport",
  "serde",
  "serde_json",

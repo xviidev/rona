@@ -717,7 +717,7 @@ export function ScriptPanel({
         {consoleOpen && (
           <div
             style={{ height: consoleHeight }}
-            className="mono overflow-y-auto p-2 text-[10.5px] leading-relaxed"
+            className="mono select-text cursor-text overflow-y-auto p-2 text-[10.5px] leading-relaxed"
           >
             {!runResult ? (
               <div className="text-[#71717a]">

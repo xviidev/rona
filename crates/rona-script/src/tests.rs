@@ -305,6 +305,12 @@ fn console_log_serializes_scene_node_as_structured_dom_snapshot() {
     assert_eq!(parsed["type"], "text");
     assert_eq!(parsed["role"], "text");
     assert_eq!(parsed["text"], "Nano Glaze");
+    assert!(parsed["frame"].is_object());
+    assert!(parsed["transform"].is_object());
+    assert!(parsed["style"].is_object());
+    assert!(parsed["textStyle"].is_object());
+    assert!(parsed["timing"].is_object());
+    assert!(parsed["audio"].is_object());
 }
 
 
