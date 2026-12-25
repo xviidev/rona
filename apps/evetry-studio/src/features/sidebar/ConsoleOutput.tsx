@@ -159,20 +159,33 @@ function highlightPlainText(text: string): ReactNode[] {
   return nodes;
 }
 
-/** Browser DevTools-style collapsible DOM element view for Rona SceneNodes. */
+/** Browser DevTools-style collapsible JS Object view for Rona SceneNodes. */
 function ConsoleDomNode({ node, defaultExpanded = false }: { node: RonaConsoleNode; defaultExpanded?: boolean }) {
   const [expanded, setExpanded] = useState(defaultExpanded);
   const children = node.children ?? [];
-  const hasChildren = children.length > 0 || (node.childCount ?? 0) > 0;
   const propsEntries: Array<[string, unknown]> = [];
 
+  propsEntries.push(["id", node.id]);
+  propsEntries.push(["name", node.name]);
+  propsEntries.push(["type", node.type]);
+  if (node.role) propsEntries.push(["role", node.role]);
   if (node.x !== undefined || node.y !== undefined) {
-    propsEntries.push(["frame", { x: node.x ?? 0, y: node.y ?? 0, w: node.width ?? 0, h: node.height ?? 0, z: node.z ?? 0 }]);
+    propsEntries.push([
+      "frame",
+      { x: node.x ?? 0, y: node.y ?? 0, width: node.width ?? 0, height: node.height ?? 0, z: node.z ?? 0 },
+    ]);
   }
   if (node.opacity !== undefined) propsEntries.push(["opacity", node.opacity]);
   if (node.visible !== undefined) propsEntries.push(["visible", node.visible]);
-  if (node.text) propsEntries.push(["text", node.text]);
-  propsEntries.push(["id", node.id]);
+  if (node.text !== undefined) propsEntries.push(["text", node.text]);
+  if (children.length > 0) {
+    propsEntries.push(["children", children]);
+  } else if ((node.childCount ?? 0) > 0) {
+    propsEntries.push(["childCount", node.childCount]);
+  }
+
+  const previewText =
+    node.text && node.text.length > 18 ? `${node.text.slice(0, 18)}…` : node.text;
 
   return (
     <div className="inline-block max-w-full align-top">
@@ -186,49 +199,47 @@ function ConsoleDomNode({ node, defaultExpanded = false }: { node: RonaConsoleNo
             setExpanded((e) => !e);
           }
         }}
-        className="inline-flex cursor-pointer items-center gap-0.5 rounded-[3px] px-0.5 hover:bg-white/[0.05]"
+        className="inline-flex max-w-full cursor-pointer items-center whitespace-nowrap rounded-[3px] px-0.5 hover:bg-white/[0.05]"
       >
-        <span className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center text-[#71717a]">
+        <span className="mr-0.5 inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center text-[#71717a]">
           <HugeiconsIcon
             icon={expanded ? ArrowDown01Icon : ArrowRight01Icon}
             size={10}
             strokeWidth={2}
           />
         </span>
-        <span className="text-[#71717a]">&lt;</span>
+        <span className="italic text-[#93c5fd]">SceneNode</span>
+        <span className="text-[#71717a]">(</span>
         <span className="text-[#7dd3fc]">{node.type}</span>
-        {node.name && (
-          <>
-            <span className="text-[#c4b5fd]"> name</span>
-            <span className="text-[#71717a]">=</span>
-            <span className="text-[#86efac]">"{node.name}"</span>
-          </>
-        )}
-        {node.role && (
-          <>
-            <span className="text-[#c4b5fd]"> role</span>
-            <span className="text-[#71717a]">=</span>
-            <span className="text-[#86efac]">"{node.role}"</span>
-          </>
-        )}
-        {!expanded && hasChildren ? (
-          <>
-            <span className="text-[#71717a]">&gt;…&lt;/</span>
-            <span className="text-[#7dd3fc]">{node.type}</span>
-            <span className="text-[#71717a]">&gt;</span>
-          </>
-        ) : !expanded && node.text ? (
-          <>
-            <span className="text-[#71717a]">&gt;</span>
-            <span className="max-w-[140px] truncate text-[#e4e4e7]">
-              {node.text.length > 24 ? `${node.text.slice(0, 24)}…` : node.text}
-            </span>
-            <span className="text-[#71717a]">&lt;/</span>
-            <span className="text-[#7dd3fc]">{node.type}</span>
-            <span className="text-[#71717a]">&gt;</span>
-          </>
-        ) : (
-          <span className="text-[#71717a]">{expanded ? ">" : " />"}</span>
+        <span className="text-[#71717a]">)</span>
+        {!expanded && (
+          <span className="ml-1 truncate">
+            <span className="text-[#71717a]">{"{ "}</span>
+            {node.name && (
+              <>
+                <span className="text-[#c4b5fd]">name</span>
+                <span className="text-[#71717a]">: </span>
+                <span className="text-[#86efac]">{JSON.stringify(node.name)}</span>
+              </>
+            )}
+            {node.role && (
+              <>
+                <span className="text-[#71717a]">, </span>
+                <span className="text-[#c4b5fd]">role</span>
+                <span className="text-[#71717a]">: </span>
+                <span className="text-[#86efac]">{JSON.stringify(node.role)}</span>
+              </>
+            )}
+            {previewText && (
+              <>
+                <span className="text-[#71717a]">, </span>
+                <span className="text-[#c4b5fd]">text</span>
+                <span className="text-[#71717a]">: </span>
+                <span className="text-[#86efac]">{JSON.stringify(previewText)}</span>
+              </>
+            )}
+            <span className="text-[#71717a]">{" … }"}</span>
+          </span>
         )}
       </div>
 
@@ -236,29 +247,17 @@ function ConsoleDomNode({ node, defaultExpanded = false }: { node: RonaConsoleNo
         <div className="ml-3.5 border-l border-[#23232a] pl-2 pt-0.5">
           {propsEntries.map(([k, v]) => (
             <div key={k} className="leading-[1.45]">
-              <span className="text-[#93c5fd]">{k}</span>
+              <span className="text-[#c4b5fd]">{k}</span>
               <span className="text-[#71717a]">: </span>
               <ConsoleJsonValue value={v} />
             </div>
           ))}
-          {children.map((child) => (
-            <div key={child.id} className="leading-[1.45]">
-              <ConsoleDomNode node={child} />
-            </div>
-          ))}
-          {children.length === 0 && (node.childCount ?? 0) > 0 && (
-            <div className="text-[#71717a] italic">… {node.childCount} children</div>
-          )}
-          <div className="text-[#71717a]">
-            &lt;/<span className="text-[#7dd3fc]">{node.type}</span>&gt;
-          </div>
         </div>
       )}
     </div>
   );
 }
 
-/** Browser DevTools-style syntax-highlighted & collapsible JSON value viewer. */
 function ConsoleJsonValue({ value }: { value: unknown }) {
   const [expanded, setExpanded] = useState(false);
 

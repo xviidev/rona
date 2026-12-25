@@ -10,6 +10,7 @@ description = "Shared cross-platform Studio session core (scene editing, node pa
 rona-core = { path = "../rona-core" }
 rona-base = { path = "../rona-base" }
 rona-viewport = { path = "../rona-viewport" }
+rona-script = { path = "../rona-script" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }

@@ -1876,9 +1876,49 @@ fn node_fn_clone(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
     Ok(JsValue::from(build_node_proxy(cloned_id, ctx)))
 }
 
+
+/// Applies nested JS object sections (`frame`, `transform`, `style`, `textStyle`,
+/// `media`, `path`, `audio`, `timing`) directly onto a SceneNode proxy using
+/// standard JS property assignment so `node.set({ style: {...}, textStyle: {...} })`
+/// and `scene.createNode(type, { ... })` automatically stay in 100% parity with
+/// every sub-proxy getter/setter.
+fn apply_nested_js_patch(
+    proxy_obj: &JsObject,
+    patch_obj: &JsObject,
+    ctx: &mut Context,
+) -> JsResult<()> {
+    const SUB_SECTIONS: &[&str] = &[
+        "frame",
+        "transform",
+        "style",
+        "textStyle",
+        "media",
+        "path",
+        "audio",
+        "timing",
+    ];
+    for &section in SUB_SECTIONS {
+        let sec_key = js_string!(section);
+        let patch_val = patch_obj.get(sec_key.clone(), ctx)?;
+        if let Some(patch_sub) = patch_val.as_object() {
+            let target_val = proxy_obj.get(sec_key, ctx)?;
+            if let Some(target_sub) = target_val.as_object() {
+                let keys = patch_sub.own_property_keys(ctx)?;
+                for k in keys {
+                    let v = patch_sub.get(k.clone(), ctx)?;
+                    target_sub.set(k, v, false, ctx)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn node_fn_set(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let id = extract_node_id(this, ctx)?;
-    let patch_val = js_to_json(args.first().unwrap_or(&JsValue::undefined()), ctx)?;
+    let undef = JsValue::undefined();
+    let arg0 = args.first().unwrap_or(&undef);
+    let patch_val = js_to_json(arg0, ctx)?;
     let Some(map) = patch_val.as_object() else {
         return Err(err_msg("node.set({...}) membutuhkan objek"));
     };
@@ -1890,6 +1930,9 @@ fn node_fn_set(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<
         }
         Ok(JsValue::undefined())
     })?;
+    if let (Some(proxy_obj), Some(patch_obj)) = (this.as_object(), arg0.as_object()) {
+        apply_nested_js_patch(&proxy_obj, &patch_obj, ctx)?;
+    }
     Ok(this.clone())
 }
 
@@ -2295,7 +2338,11 @@ fn fn_scene_create_node(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsR
         Ok(id)
     })?;
 
-    Ok(JsValue::from(build_node_proxy(new_id, ctx)))
+    let proxy = build_node_proxy(new_id, ctx);
+    if let Some(props_obj) = args.get(1).and_then(|a| a.as_object()) {
+        apply_nested_js_patch(&proxy, &props_obj, ctx)?;
+    }
+    Ok(JsValue::from(proxy))
 }
 
 fn fn_scene_define_inputs(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {

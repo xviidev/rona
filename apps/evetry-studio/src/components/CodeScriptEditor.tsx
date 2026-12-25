@@ -5,6 +5,7 @@ import {
   closeBracketsKeymap,
   completeFromList,
   completionKeymap,
+  snippet,
   type Completion,
   type CompletionContext,
   type CompletionResult,
@@ -77,7 +78,7 @@ function symbolToCompletion(s: ScriptSymbolDoc, boost = 0): Completion {
             : "property",
     detail: s.detail,
     info: s.doc,
-    apply: s.insert_text ?? s.name,
+    apply: s.insert_text?.includes("${") ? snippet(s.insert_text) : (s.insert_text ?? s.name),
     boost,
   };
 }
@@ -162,68 +163,155 @@ function detectActiveEffectId(beforeCursor: string): string | null {
 
 
 const JS_STANDARD_GLOBALS: Completion[] = [
+  { label: "console", type: "namespace", detail: "built-in", info: "Console logging (log, info, warn, error, dir, table)" },
   { label: "Math", type: "namespace", detail: "built-in", info: "Standard JavaScript Math object" },
+  { label: "JSON", type: "namespace", detail: "built-in", info: "JSON.parse / JSON.stringify" },
   { label: "Object", type: "namespace", detail: "built-in", info: "Standard JavaScript Object utilities" },
   { label: "Array", type: "namespace", detail: "built-in", info: "Standard JavaScript Array utilities" },
-  { label: "JSON", type: "namespace", detail: "built-in", info: "JSON.parse / JSON.stringify" },
-  { label: "Number", type: "namespace", detail: "built-in", info: "Number utilities" },
+  { label: "Number", type: "namespace", detail: "built-in", info: "Number utilities & constants" },
   { label: "String", type: "namespace", detail: "built-in", info: "String utilities" },
   { label: "Boolean", type: "function", detail: "built-in" },
-  { label: "Date", type: "class", detail: "built-in" },
+  { label: "Date", type: "class", detail: "built-in", info: "Date & timestamp utilities" },
   { label: "Map", type: "class", detail: "built-in" },
   { label: "Set", type: "class", detail: "built-in" },
   { label: "RegExp", type: "class", detail: "built-in" },
+  { label: "Promise", type: "class", detail: "built-in" },
+  { label: "Reflect", type: "namespace", detail: "built-in" },
+  { label: "Error", type: "class", detail: "built-in" },
   { label: "parseInt", type: "function", detail: "(str, radix?)", apply: "parseInt(" },
   { label: "parseFloat", type: "function", detail: "(str)", apply: "parseFloat(" },
   { label: "isNaN", type: "function", detail: "(v)", apply: "isNaN(" },
   { label: "isFinite", type: "function", detail: "(v)", apply: "isFinite(" },
-  { label: "console", type: "namespace", detail: "built-in", info: "Debug console (log, info, warn)" },
+  { label: "encodeURIComponent", type: "function", detail: "(str)", apply: "encodeURIComponent(" },
+  { label: "decodeURIComponent", type: "function", detail: "(str)", apply: "decodeURIComponent(" },
 ];
 
 const JS_MEMBER_MAP: Record<string, Completion[]> = {
   Math: [
-    "PI", "E", "TAU", "abs", "acos", "asin", "atan", "atan2", "cbrt", "ceil",
-    "cos", "exp", "floor", "hypot", "log", "log10", "log2", "max", "min",
-    "pow", "random", "round", "sign", "sin", "sqrt", "tan", "trunc",
+    "PI", "E", "LN2", "LN10", "SQRT2", "abs", "acos", "asin", "atan", "atan2", "cbrt", "ceil",
+    "cos", "exp", "floor", "fround", "hypot", "imul", "log", "log10", "log2", "max", "min",
+    "pow", "random", "round", "sign", "sin", "sqrt", "tan", "tanh", "trunc",
   ].map((m) => ({
     label: m,
     type: m === m.toUpperCase() ? "constant" : "method",
-    detail: m === m.toUpperCase() ? "number" : "Math." + m + "()",
+    detail: m === m.toUpperCase() ? "number" : `Math.${m}()`,
     apply: m === m.toUpperCase() ? m : `${m}(`,
+    boost: 25,
   })),
   console: [
-    { label: "log", type: "method", detail: "(...args)", apply: "log(" },
-    { label: "info", type: "method", detail: "(...args)", apply: "info(" },
-    { label: "warn", type: "method", detail: "(...args)", apply: "warn(" },
+    { label: "log", type: "method", detail: "(...args)", info: "Print values to the Script Console", apply: "log(", boost: 30 },
+    { label: "info", type: "method", detail: "(...args)", info: "Print info log", apply: "info(", boost: 25 },
+    { label: "warn", type: "method", detail: "(...args)", info: "Print warning log", apply: "warn(", boost: 25 },
+    { label: "error", type: "method", detail: "(...args)", info: "Print error log", apply: "error(", boost: 25 },
+    { label: "dir", type: "method", detail: "(obj)", info: "Inspect object properties", apply: "dir(", boost: 20 },
+    { label: "table", type: "method", detail: "(data)", info: "Print tabular data", apply: "table(", boost: 18 },
+    { label: "assert", type: "method", detail: "(cond, ...args)", apply: "assert(", boost: 15 },
+    { label: "time", type: "method", detail: "(label?)", apply: "time(", boost: 15 },
+    { label: "timeEnd", type: "method", detail: "(label?)", apply: "timeEnd(", boost: 15 },
+    { label: "count", type: "method", detail: "(label?)", apply: "count(", boost: 15 },
+    { label: "clear", type: "method", detail: "()", apply: "clear()", boost: 15 },
   ],
   JSON: [
-    { label: "stringify", type: "method", detail: "(value, replacer?, space?)", apply: "stringify(" },
-    { label: "parse", type: "method", detail: "(text)", apply: "parse(" },
+    { label: "stringify", type: "method", detail: "(value, replacer?, space?)", info: "Serialize JS value to JSON string", apply: "stringify(", boost: 30 },
+    { label: "parse", type: "method", detail: "(text, reviver?)", info: "Parse JSON string into JS value", apply: "parse(", boost: 30 },
   ],
   Object: [
-    { label: "keys", type: "method", detail: "(obj)", apply: "keys(" },
-    { label: "values", type: "method", detail: "(obj)", apply: "values(" },
-    { label: "entries", type: "method", detail: "(obj)", apply: "entries(" },
-    { label: "assign", type: "method", detail: "(target, ...sources)", apply: "assign(" },
-    { label: "fromEntries", type: "method", detail: "(iterable)", apply: "fromEntries(" },
+    { label: "keys", type: "method", detail: "(obj) => string[]", apply: "keys(", boost: 28 },
+    { label: "values", type: "method", detail: "(obj) => any[]", apply: "values(", boost: 28 },
+    { label: "entries", type: "method", detail: "(obj) => [string, any][]", apply: "entries(", boost: 28 },
+    { label: "assign", type: "method", detail: "(target, ...sources)", apply: "assign(", boost: 28 },
+    { label: "fromEntries", type: "method", detail: "(iterable)", apply: "fromEntries(", boost: 24 },
+    { label: "hasOwn", type: "method", detail: "(obj, prop) => boolean", apply: "hasOwn(", boost: 22 },
+    { label: "freeze", type: "method", detail: "(obj)", apply: "freeze(", boost: 20 },
+    { label: "create", type: "method", detail: "(proto, props?)", apply: "create(", boost: 18 },
+    { label: "is", type: "method", detail: "(a, b) => boolean", apply: "is(", boost: 16 },
+    { label: "getOwnPropertyNames", type: "method", detail: "(obj) => string[]", apply: "getOwnPropertyNames(", boost: 15 },
   ],
   Array: [
-    { label: "isArray", type: "method", detail: "(value)", apply: "isArray(" },
-    { label: "from", type: "method", detail: "(iterable, mapFn?)", apply: "from(" },
+    { label: "isArray", type: "method", detail: "(value) => boolean", apply: "isArray(", boost: 28 },
+    { label: "from", type: "method", detail: "(iterable, mapFn?)", apply: "from(", boost: 26 },
+    { label: "of", type: "method", detail: "(...items)", apply: "of(", boost: 22 },
   ],
   Number: [
-    { label: "isFinite", type: "method", detail: "(v)", apply: "isFinite(" },
-    { label: "isInteger", type: "method", detail: "(v)", apply: "isInteger(" },
-    { label: "isNaN", type: "method", detail: "(v)", apply: "isNaN(" },
-    { label: "parseFloat", type: "method", detail: "(s)", apply: "parseFloat(" },
-    { label: "parseInt", type: "method", detail: "(s, radix?)", apply: "parseInt(" },
+    { label: "isFinite", type: "method", detail: "(v) => boolean", apply: "isFinite(", boost: 25 },
+    { label: "isInteger", type: "method", detail: "(v) => boolean", apply: "isInteger(", boost: 25 },
+    { label: "isNaN", type: "method", detail: "(v) => boolean", apply: "isNaN(", boost: 25 },
+    { label: "isSafeInteger", type: "method", detail: "(v) => boolean", apply: "isSafeInteger(", boost: 20 },
+    { label: "parseFloat", type: "method", detail: "(s) => number", apply: "parseFloat(", boost: 22 },
+    { label: "parseInt", type: "method", detail: "(s, radix?) => number", apply: "parseInt(", boost: 22 },
+    { label: "MAX_VALUE", type: "constant", detail: "number", boost: 15 },
+    { label: "MIN_VALUE", type: "constant", detail: "number", boost: 15 },
+    { label: "MAX_SAFE_INTEGER", type: "constant", detail: "number", boost: 15 },
+    { label: "EPSILON", type: "constant", detail: "number", boost: 15 },
+  ],
+  String: [
+    { label: "fromCharCode", type: "method", detail: "(...codes)", apply: "fromCharCode(", boost: 22 },
+    { label: "fromCodePoint", type: "method", detail: "(...codes)", apply: "fromCodePoint(", boost: 20 },
+    { label: "raw", type: "method", detail: "(template, ...subs)", apply: "raw(", boost: 15 },
+  ],
+  Date: [
+    { label: "now", type: "method", detail: "() => number", apply: "now()", boost: 25 },
+    { label: "parse", type: "method", detail: "(dateStr) => number", apply: "parse(", boost: 20 },
+    { label: "UTC", type: "method", detail: "(year, month, ...)", apply: "UTC(", boost: 18 },
+  ],
+  Promise: [
+    { label: "all", type: "method", detail: "(iterable)", apply: "all(", boost: 24 },
+    { label: "allSettled", type: "method", detail: "(iterable)", apply: "allSettled(", boost: 20 },
+    { label: "race", type: "method", detail: "(iterable)", apply: "race(", boost: 20 },
+    { label: "resolve", type: "method", detail: "(value)", apply: "resolve(", boost: 22 },
+    { label: "reject", type: "method", detail: "(reason)", apply: "reject(", boost: 20 },
+  ],
+  Reflect: [
+    { label: "get", type: "method", detail: "(target, prop)", apply: "get(", boost: 20 },
+    { label: "set", type: "method", detail: "(target, prop, value)", apply: "set(", boost: 20 },
+    { label: "has", type: "method", detail: "(target, prop)", apply: "has(", boost: 20 },
+    { label: "ownKeys", type: "method", detail: "(target)", apply: "ownKeys(", boost: 20 },
   ],
 };
+
+const JS_COMMON_PROTOTYPE_MEMBERS: Completion[] = [
+  { label: "length", type: "property", detail: "number", boost: -20 },
+  { label: "map", type: "method", detail: "(fn) => any[]", apply: "map(", boost: -20 },
+  { label: "filter", type: "method", detail: "(fn) => any[]", apply: "filter(", boost: -20 },
+  { label: "forEach", type: "method", detail: "(fn) => void", apply: "forEach(", boost: -20 },
+  { label: "find", type: "method", detail: "(fn)", apply: "find(", boost: -20 },
+  { label: "findIndex", type: "method", detail: "(fn) => number", apply: "findIndex(", boost: -20 },
+  { label: "reduce", type: "method", detail: "(fn, init?)", apply: "reduce(", boost: -20 },
+  { label: "some", type: "method", detail: "(fn) => boolean", apply: "some(", boost: -20 },
+  { label: "every", type: "method", detail: "(fn) => boolean", apply: "every(", boost: -20 },
+  { label: "includes", type: "method", detail: "(item) => boolean", apply: "includes(", boost: -20 },
+  { label: "indexOf", type: "method", detail: "(item) => number", apply: "indexOf(", boost: -20 },
+  { label: "slice", type: "method", detail: "(start?, end?)", apply: "slice(", boost: -20 },
+  { label: "splice", type: "method", detail: "(start, deleteCount?, ...items)", apply: "splice(", boost: -20 },
+  { label: "join", type: "method", detail: "(sep?) => string", apply: "join(", boost: -20 },
+  { label: "push", type: "method", detail: "(...items) => number", apply: "push(", boost: -20 },
+  { label: "pop", type: "method", detail: "()", apply: "pop()", boost: -20 },
+  { label: "sort", type: "method", detail: "(compareFn?)", apply: "sort(", boost: -20 },
+  { label: "reverse", type: "method", detail: "()", apply: "reverse()", boost: -20 },
+  { label: "flat", type: "method", detail: "(depth?)", apply: "flat(", boost: -20 },
+  { label: "at", type: "method", detail: "(index)", apply: "at(", boost: -20 },
+  { label: "trim", type: "method", detail: "() => string", apply: "trim()", boost: -20 },
+  { label: "split", type: "method", detail: "(sep) => string[]", apply: "split(", boost: -20 },
+  { label: "replace", type: "method", detail: "(search, replace) => string", apply: "replace(", boost: -20 },
+  { label: "replaceAll", type: "method", detail: "(search, replace) => string", apply: "replaceAll(", boost: -20 },
+  { label: "startsWith", type: "method", detail: "(str) => boolean", apply: "startsWith(", boost: -20 },
+  { label: "endsWith", type: "method", detail: "(str) => boolean", apply: "endsWith(", boost: -20 },
+  { label: "toLowerCase", type: "method", detail: "() => string", apply: "toLowerCase()", boost: -20 },
+  { label: "toUpperCase", type: "method", detail: "() => string", apply: "toUpperCase()", boost: -20 },
+  { label: "substring", type: "method", detail: "(start, end?) => string", apply: "substring(", boost: -20 },
+  { label: "padStart", type: "method", detail: "(len, fill?) => string", apply: "padStart(", boost: -20 },
+  { label: "toFixed", type: "method", detail: "(digits?) => string", apply: "toFixed(", boost: -20 },
+  { label: "toString", type: "method", detail: "() => string", apply: "toString()", boost: -20 },
+];
+
+const JS_RESERVED_NAMESPACES = new Set([
+  "scene", "ease", "inputs", "frame", "transform", "style", "textStyle", "media", "path", "audio", "timing", "anim",
+]);
 
 function jsBuiltinsCompletionSource(context: CompletionContext): CompletionResult | null {
   const line = context.state.doc.lineAt(context.pos);
   const lineBefore = line.text.slice(0, context.pos - line.from);
-  const dotMatch = lineBefore.match(/(Math|console|JSON|Object|Array|Number)\.([\w$]*)$/);
+  const dotMatch = lineBefore.match(/\b(Math|console|JSON|Object|Array|Number|String|Date|Promise|Reflect)\.([\w$]*)$/);
   if (dotMatch) {
     const [, ns, prefix] = dotMatch;
     const list = JS_MEMBER_MAP[ns];
@@ -234,6 +322,19 @@ function jsBuiltinsCompletionSource(context: CompletionContext): CompletionResul
         validFor: /^[\w$]*$/,
       };
     }
+  }
+  // Common JS prototype fallback for general variables / literals (e.g. arr., str., (1.23).)
+  const anyDot = lineBefore.match(/([A-Za-z_$][\w$]*|\)|\]|["'`])\.([\w$]*)$/);
+  if (anyDot) {
+    const [, lhs, prefix] = anyDot;
+    if (!JS_RESERVED_NAMESPACES.has(lhs) && !JS_MEMBER_MAP[lhs]) {
+      return {
+        from: context.pos - prefix.length,
+        options: JS_COMMON_PROTOTYPE_MEMBERS,
+        validFor: /^[\w$]*$/,
+      };
+    }
+    return null;
   }
   const word = context.matchBefore(/[A-Za-z_$][\w$]*$/);
   if (!word && !context.explicit) return null;
@@ -795,7 +896,7 @@ export function CodeScriptEditor({
   return (
     <div
       ref={hostRef}
-      className={className ? `w-full ${className}` : "w-full"}
+      className={`${fullHeight ? "h-full " : ""}w-full${className ? ` ${className}` : ""}`}
       aria-label="Scene Script Editor"
     />
   );

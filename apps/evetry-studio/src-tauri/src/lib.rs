@@ -998,9 +998,9 @@ fn register_font_bytes(bytes: Vec<u8>, state: State<'_, AppState>) -> Result<(),
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 
 #[tauri::command]
-fn get_script_catalog() -> rona_script::ScriptCatalog {
-    let catalog = rona_base::default_catalog();
-    rona_script::build_script_catalog(&catalog)
+fn get_script_catalog(state: State<'_, AppState>) -> Result<rona_script::ScriptCatalog, String> {
+    let app = state.0.lock().map_err(|e| e.to_string())?;
+    Ok(app.active().core.script_catalog())
 }
 
 #[tauri::command]

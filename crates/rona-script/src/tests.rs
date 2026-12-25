@@ -408,3 +408,58 @@ fn full_power_script_api_style_text_effects_media_path_audio_and_anim() {
     assert_eq!(title_after.children.len(), 1);
     assert_eq!(title_after.anim.tracks.get("style.opacity").unwrap().keyframes.len(), 2);
 }
+
+#[test]
+fn hybrid_js_object_style_set_object_assign_and_create_node() {
+    let mut scene = Scene::new("HybridApiTest", 1080, 1920, 30);
+    let script = r##"
+        const badge = scene.createNode("text", {
+            name: "PromoBadge",
+            text: "FLASH SALE",
+            frame: { x: 80, y: 120, width: 420, height: 96 },
+            style: { opacity: 0.9, blendMode: "screen", corners: [20, 20, 20, 20], stroke: "#FFFFFF", strokeWidth: 3 },
+            textStyle: { fontSize: 54, fontWeight: 800, align: "center" }
+        });
+        scene.root.append(badge);
+
+        // Standard JS Object.assign on sub-proxy
+        Object.assign(badge.style, { opacity: 0.75, clipContent: true });
+
+        // Chainable nested node.set({...})
+        badge.set({
+            text: "DISKON 50%",
+            textStyle: { italic: true, letterSpacing: 2.5 },
+            audio: { volume: 0.6, pan: -0.25, fadeIn: 0.5 }
+        });
+    "##;
+    let rt = BoaScriptRuntime::new();
+    let out = rona_core::ScriptRuntime::run_eval(
+        &rt,
+        script,
+        &mut scene,
+        &rona_core::ScriptEvalContext::default(),
+    )
+    .expect("hybrid script ok");
+    assert!(out.mutations_applied > 0);
+    let badge = scene
+        .root
+        .children
+        .iter()
+        .find(|n| n.name == "PromoBadge")
+        .expect("PromoBadge node should exist");
+    assert!((badge.style.opacity - 0.75).abs() < 1e-4);
+    assert!(badge.style.clip_content);
+    assert_eq!(badge.style.blend_mode, rona_core::BlendMode::Screen);
+    assert!((badge.audio.volume - 0.6).abs() < 1e-4);
+    assert!((badge.audio.pan - (-0.25)).abs() < 1e-4);
+    assert!((badge.audio.fade.in_sec - 0.5).abs() < 1e-4);
+    if let Content::Text(t) = &badge.content {
+        assert_eq!(t.plain_text(), "DISKON 50%");
+        assert!((t.font_size - 54.0).abs() < 1e-4);
+        assert_eq!(t.font_weight, 800);
+        assert!(t.italic);
+        assert!((t.letter_spacing - 2.5).abs() < 1e-4);
+    } else {
+        panic!("expected Content::Text node");
+    }
+}

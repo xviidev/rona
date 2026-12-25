@@ -983,6 +983,13 @@ impl StudioCore {
                 }
                 Some(Ok(Value::Null))
             }
+            "get_script_catalog" => {
+                Some(serde_json::to_value(self.script_catalog()).map_err(|e| e.to_string()))
+            }
+            "validate_script" => {
+                let source = args.get("source").and_then(Value::as_str).unwrap_or("");
+                Some(serde_json::to_value(self.validate_script(source)).map_err(|e| e.to_string()))
+            }
             "run_script" => {
                 let source = args.get("source").and_then(Value::as_str).unwrap_or("");
                 let time = args.get("time").and_then(Value::as_f64);
@@ -994,6 +1001,16 @@ impl StudioCore {
 
     /// Evaluasi skrip scene (Boa JS) terhadap salinan preview scene pada waktu tertentu
     /// dan mengembalikan log `console.log`, jumlah mutasi, overrides, serta error bila ada.
+    /// Single source of truth for the Script API manifest & active package effects (Desktop + Web).
+    pub fn script_catalog(&self) -> rona_script::ScriptCatalog {
+        rona_script::build_script_catalog(&self.catalog)
+    }
+
+    /// Single source of truth for JS syntax validation (Desktop + Web).
+    pub fn validate_script(&self, source: &str) -> rona_script::ScriptValidationResult {
+        rona_script::validate_script_syntax(source)
+    }
+
     pub fn run_script_eval(&self, source: &str, time: Option<f64>) -> Value {
         let trimmed = source.trim();
         if trimmed.is_empty() {

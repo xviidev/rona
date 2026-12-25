@@ -645,21 +645,28 @@ export const ronaBridge = {
       ? invoke<void>("register_font_bytes", { bytes })
       : webStudioRuntime.invokeStudioCommand<void>("register_font_bytes", { bytes }, () => undefined),
   getScriptCatalog(forceRefresh = false): Promise<ScriptCatalog> {
-    if (!isDesktopTauri()) {
-      return Promise.resolve(FALLBACK_SCRIPT_CATALOG);
-    }
     if (!cachedScriptCatalogPromise || forceRefresh) {
-      cachedScriptCatalogPromise = invoke<ScriptCatalog>("get_script_catalog").catch(
-        () => FALLBACK_SCRIPT_CATALOG
-      );
+      cachedScriptCatalogPromise = (
+        isDesktopTauri()
+          ? invoke<ScriptCatalog>("get_script_catalog")
+          : webStudioRuntime.invokeStudioCommand<ScriptCatalog>(
+              "get_script_catalog",
+              {},
+              () => FALLBACK_SCRIPT_CATALOG
+            )
+      ).catch(() => FALLBACK_SCRIPT_CATALOG);
     }
     return cachedScriptCatalogPromise;
   },
   validateScript(source: string): Promise<ScriptValidationResult> {
-    if (!isDesktopTauri()) {
-      return Promise.resolve({ ok: true });
+    if (isDesktopTauri()) {
+      return invoke<ScriptValidationResult>("validate_script", { source });
     }
-    return invoke<ScriptValidationResult>("validate_script", { source });
+    return webStudioRuntime.invokeStudioCommand<ScriptValidationResult>(
+      "validate_script",
+      { source },
+      () => ({ ok: true })
+    );
   },
   runScript(source: string, time?: number): Promise<ScriptRunResult> {
     if (isDesktopTauri()) {
